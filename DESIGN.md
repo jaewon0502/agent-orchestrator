@@ -1,10 +1,21 @@
-# 멀티 에이전트 개발 오케스트레이터 설계 (v3)
+# 멀티 에이전트 개발 오케스트레이터 설계 (v4)
 
-v1 작성 2026-12-04, v2·v3 수정 같은 날. 근거는 네 가지다: Project Neumann 개발기(기사), affaan-m/ECC 저장소 분석(원본 코드 일부 직접 확인), 사용자 결정, 직접 실행해 확인한 CLI·운영체제 동작. 초안 v0.1은 관점별 검토자 6명(품질, 보안, 비용, 모델 교체, 범위, 누락)의 지적을 반영해 v1이 됐다.
+v1 작성 2026-12-04, v2·v3 수정 같은 날, v4 검토·보완 2026-12-05. 근거는 네 가지다: Project Neumann 개발기(기사), affaan-m/ECC 저장소 분석(원본 코드 일부 직접 확인), 사용자 결정, 직접 실행해 확인한 CLI·운영체제 동작. 초안 v0.1은 관점별 검토자 6명(품질, 보안, 비용, 모델 교체, 범위, 누락)의 지적을 반영해 v1이 됐다.
 
 v2는 사용자 피드백 다섯 가지를 반영했다: '데몬' 용어, 동시 실행 제한 삭제, 지휘관 세션 추가, 메모리·VM 최대 활용, 큰 산출물은 로컬 우선. 지휘관·용량 부분은 서로 다른 관점의 설계안 3개를 비교해 고른 뒤, 반박 검토자 3명(안전, 비용·용량, 기존 설계와의 정합)의 지적을 고쳤다.
 
 v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원격 VM에서 나온다. 지금 구독은 Claude Ultra와 Gemini Pro이고 ChatGPT 구독은 없다. 그래서 두 번째 회사의 기본 작업자·판정 CLI가 Codex에서 Google Antigravity CLI(`agy`)로 바뀌었고, Codex는 자격증명을 등록할 때만 켜는 선택 어댑터가 됐다. `agy`를 지휘관으로 쓰는 것은 P0 잠금 시험과 Google의 서면 확인을 모두 얻은 뒤로 미뤘다. 새 사실은 2026-12-04에 공식 문서·도움말·변경 기록에서 확인한 것을 바탕으로 썼다. 이슈 트래커·포럼의 사용자 보고나 담당자 답은 그렇다고 밝혀 적었고, 확인하지 못한 것은 P0 시험 항목으로 돌렸다. 같은 날 사용자가 두 가지를 더 정했다. `agy`는 원격 VM에서도 Google 구독 로그인으로 쓰고, Codex는 꺼 둔다(결정 14).
+
+v4는 독립 교차 검토, 2026-12-05 기준 `claude 2.1.336`·`agy 1.5.24`의 `--help`, macOS `vm_stat` 항목을 대조해 고쳤다. 핵심 보완은 여덟 가지다.
+
+1. 아직 구현이 없어 실패(red)하는 수락 테스트를 `main`에 먼저 병합하면 §9.4 자동 되돌림과 부딪힌다. 수락 테스트를 전용 ref(`refs/orch/acceptance/<card_id>`)에 고정해 두고 구현과 함께 원자적으로 병합해 이 결함을 풀었다.
+2. 원격 VM에서 Tailscale·사설망을 타고 다른 기기로 넘어가는 길을 막고, root 소유 고정 실행 헬퍼, R0 판정자 도구 잠금, diff 프롬프트 인젝션 방어, macOS Touch ID 키체인 서명을 더했다. §8.1 검사 순서도 바꿨다.
+3. `flaky` 격리를 악용하는 길, `PASS_CONDITIONAL` 무한 루프, 활성 작업이 적을 때 생기는 대량 조치 예산의 구멍, 맥 `H` 메모리 공식의 과대추정을 고쳤다.
+4. CLI 도움말에서 확인한 내용을 반영했다. `claude 2.1.336`에는 `--safe-mode`, `--restricted`, `--permission-prompts none`, `--json-schema`가 있고 `--max-turns`는 도움말에 없으며, `-p`에서는 검증에 실패한 설정 파일을 조용히 무시한다는 경고가 있다. `agy 1.5.24`에서는 `--settings`, `--disable-slash-commands`, `--mode plan`, `--json-schema`, `agy models`의 플래그, `agy acp` 전용 `--gemini-dir`를 확인했다.
+5. 맥 Claude 작업자 자격증명, 여러 저장소(`repo_id`), 장애 복구용 2단계 커밋, R2에서 `agy` 구독을 쓸 때의 제약을 문서 전체에서 맞췄다.
+6. P1a~P3 각 단계가 이후 단계 기능 없이도 돌도록 빈틈을 메웠다.
+7. 경로, 설정 스키마, 전체 `orch` CLI, 설치·VM 준비 명세(§19)를 더했다.
+8. 사람이 치는 명령을 `orch`(설정 안내와 홈 화면)와 `orch stop`(긴급 정지) 둘로 줄였다. 나머지는 홈 화면의 '지금 할 일', 메뉴, 입력 칸이 부르는 내부 명령으로 돌렸다(§18.1).
 
 ## 한눈에 보기
 
@@ -12,7 +23,7 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
 
 | 층 | 무엇 | 하는 일 | 못 하는 일 |
 |---|---|---|---|
-| 사람 | 사용자 | 목표를 넣고, 돌아가는 걸 지켜보고, 언제든 멈춘다. §11 항목만 결정한다 | - |
+| 사람 | 사용자 | 목표를 넣고, 돌아가는 걸 지켜보고, 언제든 멈춘다. §11 항목만 결정한다. 치는 명령은 `orch`와 `orch stop` 둘이다(§18.1) | - |
 | 지휘관 | AI 세션. 모델은 설정에서 바꾼다 | 작업자를 지켜보다가 방향이 틀리거나 막힌 작업자를 죽이고, 다시 배정하고, 작업을 쪼개거나 계획을 고친다. 기사의 총괄 지휘관 역할이다 | 병합, 판정, 키 사용, 셸, 파일 쓰기, 규칙 변경 |
 | 관리 프로그램 | AI가 아닌 보통 프로그램(v1의 '데몬') | 작업자를 켜고 끄고, 기록을 쓰고, 메모리와 사용량을 재고, 테스트를 돌리고, 규칙을 통과한 변경만 main에 합친다. 지휘관의 요청이 규칙에 맞는지 확인한 뒤 대신 실행한다 | 판단. 코드에 적힌 대로만 움직인다 |
 | 작업자 | 코딩 에이전트 CLI 프로세스 | 카드 하나를 맡아 구현, 테스트 작성, 판정 등을 한다 | 커밋, 병합, push, 다른 키 사용, 지휘관에게 직접 말 걸기 |
@@ -33,7 +44,7 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
 | 헤드리스 | 화면 없이 명령 한 줄로 실행하고 결과만 받는 방식(`claude -p`, `agy -p`) |
 | 하네스 | 모델에 파일 읽기·명령 실행 같은 도구를 붙여 코딩 에이전트로 만드는 프로그램. Claude Code, agy, Codex가 여기에 든다 |
 | agy | Google Antigravity CLI. Gemini Pro 구독으로 헤드리스 작업자를 돌릴 수 있는 유일한 Google CLI(§1.9) |
-| setup-token 토큰 | `claude setup-token`으로 만드는 1년짜리 Claude 구독 토큰. 원격 VM에 넣는다(§1.18) |
+| setup-token 토큰 | `claude setup-token`으로 만드는 1년짜리 Claude 구독 토큰. 맥과 원격 VM의 Claude 구독 작업자·헤드리스 지휘관 모두 이 토큰을 쓴다(§1.18, §6.3) |
 | 로그인 홈 | CLI가 로그인 정보를 두는 전용 폴더. agy처럼 로그인이 HOME을 따르지 않는 CLI는 OS 사용자(원격은 작업자 계정)가 이 단위다(§7.2). 로그인을 나눠 쓸 수 없는 CLI는 동시에 도는 수만큼 필요하다(§17.6) |
 | 키링 | 운영체제가 비밀번호·토큰을 넣어 두는 금고. 맥의 키체인 같은 것 |
 | 실행 장소 | 작업자가 도는 곳: 맥, 원격 VM(주 확장 경로), HF Jobs·Colab. 맥 안 VM·컨테이너는 격리용 선택(§17.1) |
@@ -99,10 +110,10 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
   - 맥 안 VM은 격리용이다. 메모리를 늘리려면 원격 VM이나 다른 머신이어야 한다.
   - 답(v3, 사용자 확인 2026-12-04): 늘릴 VM은 원격이다. 맥 안 VM은 격리가 필요할 때만 쓰고 용량으로 세지 않는다(§17.1, §17.4).
 - **H. 사람만 할 수 있는 일은 본인 확인을 거친다:**
-  - 대상: SE4 승인, 목표에 SE4 사전 허가를 추가하거나 넓히는 것, 3연속 실패 보류 해제, 전체 정지 뒤 재개, 제어 파일(정책, 경로, 실행 장소, 별칭표, 루브릭, 지휘관 지시문) 변경, 지휘관이 제안한 결정의 확정(`orch decision confirm`).
+  - 대상: SE4 승인, SE4 결과 불명 확정(`orch resolve-unknown`), 목표에 SE4 사전 허가를 추가하거나 넓히는 것, 3연속 실패 보류와 `blocked` 보류 해제, 전체 정지 뒤 재개, 제어 파일(정책, 경로, 실행 장소, 별칭표, 루브릭, 지휘관 지시문, 지휘관 설정) 변경, 유출로 꺼진 offering 다시 켜기, 지휘관이 제안한 결정의 확정(`orch decision confirm`).
   - 제어 파일은 관리 프로그램이 디스크에서 직접 읽지 않는다. `orch policy apply`가 바뀐 내용을 보여 주고 본인 확인을 받은 뒤 DB에 반영한 것만 쓴다. 디스크의 파일이 바뀌기만 하면 반영하지 않고 알린다.
-  - 방법: 에이전트 프로세스가 흉내 낼 수 없는 확인을 요구한다. Touch ID나, 관리 프로그램이 터미널에 보여 준 짧은 코드를 다시 입력하는 방식이다.
-  - 이유: 같은 사용자 권한으로 도는 다른 에이전트 세션이 `orch approve`를 대신 실행하거나 설정 파일을 고치는 일을 막는다.
+  - 방법: 에이전트 프로세스가 흉내 낼 수 없는 확인을 요구한다. Touch ID나, 관리 프로그램이 터미널에 보여 준 짧은 코드를 다시 입력하는 방식이다. P1a에서 'TTY 확인'(제어 터미널 확인)이라고 적은 것은 §2.1의 접속 프로세스 확인에 더해 이 짧은 코드를 다시 입력받는 것까지 뜻한다. 접속 프로세스 확인만으로는 보조 장치에 그친다. 다만 짧은 코드는 명령을 낸 터미널에 뜨므로, 셸을 가진 에이전트가 가상 터미널을 직접 열고 부모를 바꿔 접속하면 코드를 읽고 다시 칠 수 있다. P1a에는 서명도 없어 DB 행을 직접 고치는 것도 막지 못한다. 그래서 P1a의 확인은 실수와 단순한 대리 실행을 막는 데 그치고, 같은 계정의 에이전트를 막는 본인 확인은 P1b의 Touch ID 서명부터다. P1b부터 macOS에서는 Touch ID ACL(`kSecAccessControlBiometryCurrentSet`, 또는 로그인 암호로도 풀리는 `kSecAccessControlUserPresence`)이 걸린 키체인 개인키로 정책 스냅샷 해시와 승인 행(`action_id`, `request_hash`, `timestamp`, `nonce`)에 서명하고, 관리 프로그램은 공개키로 서명을 검증한 행만 신뢰한다(v4). 이런 ACL은 data protection 키체인에서만 걸리고, 이 키체인은 코드 서명과 키체인 entitlement(`keychain-access-groups`)를 갖춘 실행 파일만 쓸 수 있다. 그래서 서명은 uv로 띄운 Python 관리 프로그램이 직접 하지 않고 서명된 작은 헬퍼가 맡으며, 동작은 P1b에서 확인한다. 검증에 쓰는 공개키는 매번 키체인의 서명 개인키에서 꺼내고, DB나 파일에 둔 공개키 사본은 믿지 않는다. 같은 계정의 다른 프로세스가 DB 행과 공개키를 함께 바꿔 끼우면 서명 검증이 아무것도 막지 못하기 때문이다.
+  - 이유: 같은 사용자 권한으로 도는 다른 에이전트 세션이 `orch approve`를 대신 실행하거나 설정 파일·SQLite DB 행을 직접 고치는 일을 막는다. 다만 같은 OS 계정에서 관리 프로그램 실행 파일이나 프로세스 메모리를 건드리는 공격까지는 완전히 막지 못하므로(§15), 완전한 분리가 필요하면 별도 macOS 사용자 계정 격리를 선택한다.
 - **I. 지휘관이 요청하는 추가 검사는 병합 기준을 강화만 한다:** 추가 검사가 FAIL하면 그 변경은 병합되지 않는다. 결정 3의 기준(테스트 통과와 다른 모델의 PASS) 위에 조건이 하나 더 붙는 셈이다(§8.3).
 
 ### 현재 구독 구성 (v3, 2026-12-04 기준)
@@ -111,7 +122,7 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
 
 | 회사 | 구독 | 작업자 경로 | 한도 | 따로 생기는 돈 |
 |---|---|---|---|---|
-| Anthropic | Claude Ultra(Max 20x가 이름을 바꾼 요금제) | `claude -p`. 원격 VM은 `claude setup-token` 토큰 | Anthropic 확인(verification)을 마친 계정은 5시간 한도 없음. 모든 모델 주간 한도와 Fable 주간 한도 | 사용 크레딧(켰을 때만), 월 200달러 API 크레딧(연결한 Console 조직의 API 키 전용) |
+| Anthropic | Claude Ultra(Max 20x가 이름을 바꾼 요금제) | `claude -p`. 맥과 원격 VM 모두 `claude setup-token` 토큰(§6.3) | Anthropic 확인(verification)을 마친 계정은 5시간 한도 없음. 모든 모델 주간 한도와 Fable 주간 한도 | 사용 크레딧(켰을 때만), 월 200달러 API 크레딧(연결한 Console 조직의 API 키 전용) |
 | Google | Gemini Pro(공식 이름 Google AI Pro) | `agy -p`(Google 구독 로그인. 원격 VM도 같음, 사용자 결정 2026-12-04). 넘치면 유료 Gemini API 키(P3, 키를 등록했을 때만) | 5시간마다 채워지고 주간 한도에서 멈춤. Gemini 모델과 Claude 모델 묶음이 따로. 숫자 비공개 | AI 크레딧 초과 사용(기본 꺼짐), 월 10달러 개발자 크레딧 |
 | OpenAI | 없음 | Codex는 꺼 둔다(사용자 결정 2026-12-04). 나중에 ChatGPT 로그인이나 OpenAI API 키를 등록하고 설정에서 켜면 쓸 수 있다 | - | - |
 
@@ -123,7 +134,7 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
   - 그래서 구독 트래픽은 게이트웨이를 거치지 않는다. 토큰과 VM은 사용자 한 사람만 쓰고, 계정을 더 만들지 않는다. `agy`에는 다른 하네스의 시스템 지시문을 넣지 않고, 내장 도구를 없애 모델만 빌려 쓰는 식으로 쓰지 않는다(§7.2). 내장 도구를 모두 막는 agy 지휘관은 이 경계에 걸릴 수 있어, Google의 서면 확인을 받은 뒤에만 켠다(§16.8).
 - P0에서 확인: Ultra 계정이 Anthropic 확인(verification)을 마쳤는지(사용량 화면에 '현재 세션' 막대가 없으면 마친 것), Gemini Pro가 개인 계정의 유료 구독인지(Workspace 계정은 Antigravity 요금제가 없다. 체험판에는 Claude 모델이 없고, 일반·프로모션 체험판은 한도도 낮다).
 - 사람이 미리 해 둘 준비(실행 중 결정이 아니라 처음 한 번, 또는 만료 때):
-  - 맥에서 `claude setup-token`으로 원격 VM용 토큰 만들기. 1년마다 다시 만들고, VM마다 따로 만들 수도 있다(§6.3).
+  - 맥에서 `claude setup-token`으로 Claude 구독 작업자·지휘관용 토큰 만들기(맥·원격 VM 공통, 1년마다 다시 만들고 필요하면 VM마다 따로 만든다, §6.3).
   - 맥에서 관리 프로그램 전용 설정 디렉터리에 `/login` 한 번. 주간 사용률과 사용 크레딧 사용액을 `/usage`로 읽는 데만 쓴다(§17.6).
   - 원격 VM마다 root 권한으로 한 번 설정하기(§17.1).
   - 원격 VM의 agy 작업자 계정마다 SSH로 들어가 agy 로그인 한 번(§6.3). 이 계정 수가 원격에서 동시에 도는 agy 수의 상한이고, 모자라면 `orch top`에 입장을 막는 이유로 보인다.
@@ -133,7 +144,11 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
 
 1. **키를 환경변수로 다 넘기면 과금 경로가 몰래 바뀐다.** `claude -p`는 `ANTHROPIC_API_KEY`가 있으면 구독 대신 API로 과금한다. `codex exec`는 `CODEX_API_KEY`가 있으면 ChatGPT 로그인 대신 API로 간다(`OPENAI_API_KEY`는 영향 없음). `auth status`로는 보이지 않는다. Claude는 실행마다 `system/init.apiKeySource`, Codex는 rollout의 `turn_context`로 확인해야 한다. 다만 `apiKeySource`가 `none`이어도 구독이라는 증거는 아니다(v3). agy는 `GEMINI_API_KEY`만으로 바뀌지 않고 settings.json의 `"modelProvider": "gemini"`가 있어야 하므로, 설정 파일과 env를 함께 확인한다.
 2. **Codex는 사용자 기본 설정을 그대로 읽는다.** 사용자 기본 설정이 전체 접근(승인 없음, 샌드박스 없음)이거나 사용량을 늘리는 값(`service_tier="fast"`는 사용량 2배)일 수 있다. 키를 하나씩 덮어쓰는 방식은 새로 추가될 설정을 막지 못한다. 그래서 작업자마다 별도 `CODEX_HOME`과 관리 프로그램이 만든 최소 설정을 쓴다(§7.2).
-3. **Claude `-p`도 사용자 설정을 읽는다:** 설정 env 블록(`CLAUDE_CODE_EFFORT_LEVEL`이 `--effort`보다 우선), 훅, 플러그인, MCP 서버, claude.ai 커넥터, 저장소의 `.mcp.json`·프로젝트 훅까지 읽는다. v2.1.302부터는 모드를 지정하지 않은 `-p` 실행이 Manual로 시작해, 승인 안 된 Bash를 거부한다.
+3. **Claude `-p`도 사용자 설정을 읽는다:** 설정 env 블록(`CLAUDE_CODE_EFFORT_LEVEL`이 `--effort`보다 우선), 훅, 플러그인, MCP 서버, claude.ai 커넥터, 저장소의 `.mcp.json`·프로젝트 훅까지 읽는다. v2.1.302부터는 모드를 지정하지 않은 `-p` 실행이 Manual로 시작해, 승인 안 된 Bash를 거부한다. v2.1.336 기준 추가 확인 사항(v4):
+   - `--safe-mode`(`CLAUDE_CODE_SAFE_MODE=1`)는 OAuth 구독 인증·모델 선택·내장 도구·권한은 유지하면서 `CLAUDE.md`, 스킬, 플러그인, 훅, MCP, 커스텀 명령/에이전트를 한꺼번에 끈다(`--bare`와 달리 OAuth가 유지된다).
+   - `--restricted`는 코드 실행 도구(Bash 등)와 `WebFetch`를 없애고(`--tools`에 이름을 적으면 다시 켜진다), user·project·local 설정 파일을 무시하며(managed 설정과 `--settings`는 그대로 적용된다), 파일 도구를 작업 디렉터리 안으로 묶고, `bypassPermissions`를 거부한다. settings·git·도구 설정 파일 쓰기는 아예 막는 것이 아니라 사람이나 설정된 권한 처리기만 승인할 수 있게 한다. MCP 서버는 끄지 않으므로 `--strict-mcp-config`를 함께 줘야 빠진다(R0·지휘관 잠금에 적합).
+   - `-p` 모드에서 검증에 실패한 설정 파일은 오류 창 없이 **조용히 무시된다**(`claude --help` 명시). 설정에 오타가 있거나 스키마가 바뀌면 샌드박스·권한 규칙이 통째로 빠질 수 있다. 그래서 실행마다 `init` 이벤트로 설정이 실제로 들어갔는지 확인하고, 적합성 시험을 반드시 돌린다.
+   - `--permission-prompts none`(프린트 모드에서 승인이 필요한 동작이 host 응답을 기다리며 멈추지 않고 자동 거부되게 함), `--json-schema`, `--replay-user-messages`, `--autocompact <auto|tokens>`, `--exclude-dynamic-system-prompt-sections`가 제공된다. 반대로 `--max-turns`는 v2.1.336 `--help`에 표시되지 않으므로 P0에서 동작 여부를 확인하고, 턴 상한은 관리 프로그램이 stream-json 이벤트 카운트로도 직접 강제한다.
 4. **메모리:**
    - 개발용 맥은 브라우저, 동기화 앱, 대화형 에이전트 세션 같은 사용자 앱이 메모리 대부분을 쓰는 경우가 많다. 그러면 작업자를 띄울 여유가 거의 없다.
    - Claude 세션 하나의 실제 점유(footprint)는 0.5~0.8GB이고, 그중 MCP 보조 프로세스가 0.3~0.4GB다.
@@ -141,15 +156,17 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
 5. **기본으로 벽시계 시간 제한을 거는 CLI는 없다.** agy는 `--print-timeout`이 있지만 기본값 0은 무제한이고, 걸리면 `finished_reason: print_timeout`과 종료코드 3으로 끝난다(v3). SIGTERM을 받으면 Claude는 143으로 끝나며 진행 중인 턴을 잃는다. 먼저 SIGINT를 보내고, 그다음 프로세스 그룹 전체를 종료한다.
 6. **한도 신호는 CLI마다 다르다:**
    - Claude: stream-json의 `rate_limit_event`(status, resetsAt, utilization), `system/api_retry` 오류 분류, assistant `error: rate_limit|billing_error`. 구독에 포함된 사용량을 다 썼고 사용 크레딧을 사야만 계속할 수 있으면 `credits_required` 거절이 온다. 크레딧이 켜져 있고 잔액이 있으면 거절 없이 크레딧으로 넘어간다. 크레딧이 켜져 있는지는 한도 경고(allowed_warning)의 `overageEnabled`로 보인다(v3).
-   - Claude `/usage` 보고서(v3): setup-token 토큰은 권한 범위가 좁아(`user:inference`) `/usage` 보고서의 한도 칸이 비어 온다. 그래서 원격 작업자는 `/usage`로는 남은 한도를 볼 수 없다. 창별 내부 값이 `-p`에서 나오는지는 P0에서 확인한다.
+   - Claude `/usage` 보고서(v3): setup-token 토큰은 권한 범위가 좁아(`user:inference`) `/usage` 보고서의 한도 칸이 비어 온다. 그래서 setup-token을 쓰는 작업자와 지휘관(v4부터 맥·원격 공통)은 `/usage`로는 남은 한도를 볼 수 없다. 창별 내부 값이 `-p`에서 나오는지는 P0에서 확인한다.
    - Codex(선택): rollout의 `token_count.rate_limits`(사용률, 리셋 시각). 실제 거절은 CLI 오류 이벤트(UsageLimitReached 계열)와 종료코드 1로만 나타난다.
    - Antigravity(v3): `agy usage --output-format json`(1.5.22부터)이 한도를 쓰지 않고 그룹별 5시간·주간 남은 양과 리셋 시각을 준다. 실행 중 한도 이벤트는 없다. 모델·API 실패로 끝난 턴은 stderr에 `AGY_ERROR:` 줄을 남기고 종료코드 3으로 끝난다. 한도 소진 때의 정확한 모양은 P0에서 녹화한다.
    - 구독 한도는 비율(%)로만, 클라이언트에서만 보이고, 필드 이름이 버전마다 바뀔 수 있다.
 7. **실제 서빙 모델을 확인할 수 있는 경로는 일부뿐이다:** Claude `result.modelUsage`, Gemini API `modelVersion`, 게이트웨이 `response.model`만 된다. Codex `--json`, OpenCode 스트림, Antigravity 결과에는 서빙 모델이 없다(v3). 별칭(opus, sonnet 등)과 지원 중단 모델은 다른 모델로 몰래 바뀔 수 있다.
 8. **Codex workspace-write는 `.git`을 읽기 전용으로 만든다.** 커밋과 병합은 관리 프로그램이 한다.
-9. **Google 구독으로 쓸 수 있는 작업자 CLI는 Antigravity CLI(`agy`) 하나다 (v3).**
-   - Gemini CLI는 2026-06-18부터 AI Pro/Ultra 구독을 받지 않는다(API 키 전용). Jules는 2026-12-31에 끝나고, Antigravity 원격 에이전트는 `-p` 모드가 없다.
-   - `agy` 헤드리스: `-p`, `--output-format json|stream-json`, `--input-format stream-json`, `--model`, `--effort`, `--mode`, `--print-timeout`, `--sandbox`. 결과에는 토큰 사용량이 있고 비용과 서빙 모델은 없다.
+9. **Google 구독으로 쓸 수 있는 작업자 CLI는 Antigravity CLI(`agy`) 하나다 (v3, v4 실측 보강).**
+   - Gemini CLI는 2026-06-18부터 AI Pro/Ultra 구독을 받지 않는다(API 키 전용). Jules는 2026-12-31에 끝나고, Antigravity 원격 에이전트(`--remote-agent`)는 `-p`와 함께 쓸 수 있는지 P0에서 확인한다(1.5.24 최상위 플래그로 존재).
+   - `agy` 1.5.24 헤드리스: `-p`, `--output-format json|stream-json`, `--input-format stream-json`, `--model`, `--effort`, `--mode accept-edits|auto|plan`, `--print-timeout`, `--sandbox`, `--settings <json|파일>`(이 세션에만 적용하고 디스크에 저장하지 않음), `--disable-slash-commands`(프린트 모드 스킬·슬래시 명령 확장 비활성화), `--json-schema`, `--log-file`. 결과에는 토큰 사용량이 있고 비용과 서빙 모델은 없다.
+   - `agy models --help`(1.5.24)에는 `--output-format` 플래그가 없으므로(§4.6) 모델 목록 출력 형식과 파싱은 P0에서 확인한다.
+   - `agy acp --stdio`는 Agent Client Protocol stdio 서버로 `--gemini-dir`, `--app-data-dir`, `--include-default-customizations=false`, `--disable-telemetry`, `--process-per-session`, `--sandbox`를 제공한다. §7.2에서 언급한 `--gemini-dir`는 `agy -p`가 아니라 `agy acp`의 플래그이므로, P0에서 `-p`와 `acp` 양쪽의 격리·로그인 동작을 비교한다.
    - 승인이 필요한 도구는 헤드리스에서 거부되고 종료코드는 0이다. 거부된 것은 `denied_actions`에 남으므로 종료코드만으로 완료로 보지 않는다.
    - 로그인 토큰은 OS 키링에 두고, D-Bus가 없는 Linux에서는 파일에 둔다. SSH에서는 URL과 코드 붙여 넣기로 로그인한다.
    - 거의 매일 새 버전이 나온다. 1.5.24(2026-12-04)가 보안 문제를 고쳤다.
@@ -172,22 +189,24 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
 15. **구독 한도는 사용자 본인 세션과 공유된다 (v3).** Claude Ultra 계정 하나를 사용자의 대화형 세션들과 오케스트레이터가 함께 쓴다. 원격 VM이 몇 대든 같은 계정이면 한도도 하나다. Anthropic 확인을 마친 Ultra 계정에는 5시간 한도가 없고, 모든 모델 주간 한도와 Fable 주간 한도가 따로 있다. 5시간 브레이크가 없어 넓게 돌리면 주간 한도가 몇 시간 만에 바닥나 며칠 동안 사용자도 못 쓸 수 있다. Gemini Pro는 5시간마다 채워지고 주간 한도에서 멈추며, 사용자의 Antigravity 사용과 같은 묶음이다. 이 위험은 §17.6에서 다룬다.
 16. **ECC에는 지휘관 세션이 없다.** ecc2의 'lead'는 DB 관계일 뿐이고, 배정은 결정적인 Rust 코드가 한다. ECC에서 가져오는 것은 정체 신호 계산과 이벤트 형식 정도다(§13).
 17. **원격 Linux에서 SSH로 띄운 프로그램은 SSH 연결이 끊기면 같이 꺼질 수 있다 (v3).** systemd의 원래 기본값은 로그아웃할 때 그 로그인 세션에서 띄운 프로그램을 모두 끄는 것이고(`KillUserProcesses=yes`, 배포판마다 다를 수 있음), tmux나 `systemd-run --scope`로 띄워도 띄운 SSH 연결에 묶여 있다. 그래서 원격 작업자는 SSH와 떨어져 도는 시스템 서비스로 띄운다(§17.1).
-18. **원격 VM의 Claude 구독 인증은 `claude setup-token`이다 (v3).** 1년짜리 토큰을 `CLAUDE_CODE_OAUTH_TOKEN`으로 넣는다. `--bare`는 이 토큰을 읽지 않는데, 문서는 `--bare`가 앞으로 `-p` 기본값이 된다고 적었다. '모든 기기에서 로그아웃'은 이 토큰도 끊는다. `/login` 파일의 refresh 토큰은 한 번 쓰면 바뀌므로 머신 사이에 복사하지 않는다.
+18. **맥과 원격 VM의 Claude 구독 작업자 인증은 `claude setup-token`이다 (v3, v4 정리).** 1년짜리 토큰을 `CLAUDE_CODE_OAUTH_TOKEN`으로 넣는다. `--bare`는 이 토큰을 읽지 않는데, 문서는 `--bare`가 앞으로 `-p` 기본값이 된다고 적었다. '모든 기기에서 로그아웃'은 이 토큰도 끊는다. `/login` 파일의 refresh 토큰은 한 번 쓰면 바뀌므로 머신 사이에 복사하지 않고, 맥의 관리 프로그램 전용 `/usage` 조회에만 쓴다(§6.3).
 
 ## 2. 구조
 
 ### 2.1 프로세스
 
 - **관리 프로그램 하나 (Python, uv):** 상태를 쓰는 유일한 주체이고 LLM이 아니다. launchd로 상주하고, 작업 중에는 `caffeinate`로 잠들지 않게 한다. `flock`으로 하나만 뜬다. 자기 환경변수에도 비밀값을 두지 않고, 필요할 때마다 키체인에서 꺼내 쓴다.
+  - **Git 동시성 직렬화 (v4):** 대상 저장소마다 관리 프로그램 전용 bare 정본과 저장소 단위 락을 둔다. 수집기 스냅샷, 번들 fetch, R0 아카이브, 병합 커밋 생성은 이 락으로 하나씩 돌려 `.git/index.lock`·`packed-refs.lock` 충돌을 막고, 체크아웃된 `main` 작업 트리를 건드리지 않는 plumbing 명령만 쓴다. 트리는 `git merge-tree --write-tree`(Git 2.38 이상)나 임시 `GIT_INDEX_FILE`로 만들고, 커밋과 ref는 `commit-tree`·`update-ref`로, R0 아카이브는 `archive`로 만든다. 정본을 `git clone --mirror`로 만들지는 않는다. mirror 저장소는 fetch 규칙이 `+refs/*:refs/*`라 원격 값으로 로컬 `main`을 강제로 덮어쓰고, `remote.origin.mirror=true` 때문에 `git push`가 `--mirror`처럼 동작해 `refs/orch/*`까지 원격에 올리고 원격에만 있는 브랜치를 지운다. 원격 브랜치는 `refs/remotes/origin/*`로만 받는다. 병합 결과는 이 정본의 `main`에만 쓰고, 사람이 작업하는 원래 저장소의 체크아웃된 브랜치 ref는 관리 프로그램이 바꾸지 않는다. 밖에서 ref만 옮기면 그 저장소의 작업 트리·인덱스와 어긋나 사람의 다음 커밋이 병합 내용을 되돌릴 수 있다. 사람은 원래 저장소에 정본을 원격으로 등록해 두고 받아 온다.
+  - **장애 복구용 2단계 상태 기록 (v4):** `main` fast-forward 직전에는 `merges(status='committing', candidate_sha=...)`를 먼저 SQLite에 커밋한 뒤 비교-교환(`git update-ref refs/heads/main <candidate_sha> <expected_old_sha>`)을 실행한다. SE3·SE4 브로커 호출 직전에는 `actions(status='dispatching', idempotency_key=...)`를 먼저 커밋한다. 관리 프로그램이 그 사이 죽고 재시작하면, 병합은 실제 `main` SHA와 `candidate_sha`를 대조해 확정하고, `dispatching` 상태로 남은 SE4 행동은 중복 실행을 막기 위해 `unknown`으로 전환해 사람에게 보고한다(§6.2).
 - **관리 프로그램 감시:** launchd의 재시작은 프로세스가 죽었을 때만 동작한다. DB 잠금이나 SSH 대기로 멈춰 있는 것은 모른다.
   - 별도 launchd 작업이 관리 프로그램의 생존 신호(DB 행이나 파일 시각)를 본다. 신호가 오래되면 관리 프로그램을 죽이고 다시 띄운다.
   - 측정, SSH, git 호출은 모두 시간 제한을 걸고, 명령 처리 스레드 밖에서 한다.
 - **지휘관 세션 (§16):** AI 세션. 관리 프로그램이 띄우고 감시하고 교체한다.
-- **CLI `orch`:** 사람이 쓰는 명령이다. 목표 제출, 상태 보기, 정지·재개, 지휘관에게 말하기, 거부권, 되돌리기, SE4 승인(해석 H의 본인 확인 포함)을 한다.
+- **CLI `orch`:** 사람이 쓰는 창구다. 사람이 치는 명령은 `orch`(홈 화면)와 `orch stop`(긴급 정지) 둘이다. 목표 제출, 상태 보기, 정지·재개, 지휘관에게 말하기, 거부권, 되돌리기, SE4 승인(해석 H의 본인 확인 포함)은 모두 홈 화면에서 한다. 나머지 하위 명령은 홈 화면이 부르는 내부 명령이다(§18.1, §19.3).
 - **소켓 세 개:** 사람용, 지휘관용, 작업자용을 분리한다. 모두 권한 0600이고 서로 다른 디렉터리에 둔다.
   - 작업자 샌드박스는 사람용·지휘관용 디렉터리를 읽거나 연결할 수 없다.
   - 지휘관 소켓은 세대별 토큰과 접속 프로세스 확인(macOS `LOCAL_PEERTOKEN`, Linux `SO_PEERCRED`)을 함께 쓴다.
-  - 사람용 소켓은 접속 프로세스의 감사 토큰(`LOCAL_PEERTOKEN`)을 확인하고, 제어 터미널이 있는 프로세스만 받는다. 관리 프로그램이 띄운 프로세스나 에이전트 CLI(claude, agy, gemini, codex, opencode 등)의 자손이면 거부한다. 이 확인은 보조 장치다. 프로세스가 부모를 바꿔 빠져나갈 수 있으므로, 중요한 명령은 해석 H의 본인 확인이 막는다.
+  - 사람용 소켓은 접속 프로세스의 감사 토큰(`LOCAL_PEERTOKEN`)을 확인하고, 조작은 제어 터미널이 있는 프로세스에서만 받는다. 제어 터미널이 없는 호출(파이프, 스크립트)에는 읽기 전용 상태 요약(`orch status`)만 돌려준다(§18.1). 관리 프로그램이 띄운 프로세스나 에이전트 CLI(claude, agy, gemini, codex, opencode 등)의 자손이면 거부한다. 이 확인은 보조 장치다. 프로세스가 부모를 바꿔 빠져나갈 수 있으므로, 중요한 명령은 해석 H의 본인 확인이 막는다.
 - **작업자:** CLI 하위 프로세스 또는 컨테이너다. 관리 프로그램은 프로세스 그룹 단위로 관리한다.
   - 작업자마다 스스로 지키는 마감 시각이 있다. 맥은 래퍼가 마감과 부모 종료를 감시하고, Linux는 `RuntimeMaxSec`, 컨테이너는 stop 시간 제한을 쓴다.
   - 그래서 관리 프로그램이 멈춰도 작업자가 끝없이 돌지 않는다.
@@ -197,17 +216,19 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
 
 | 테이블 | 내용 |
 |---|---|
-| goals | 목표 원문, 사용자 허가 범위(SE4 사전 허가 포함), 마일스톤 |
-| cards | 작업 카드(§3.1), 상태, lineage_id(재계획돼도 이어지는 실패 계보) |
+| repos | 등록된 대상 저장소(`repo_id`, 로컬 정본 경로, 기본 브랜치, 원격 URL, 공개/자동배포 여부) (v4) |
+| goals | 목표 원문, `repo_id`, 사용자 허가 범위(SE4 사전 허가 포함), 마일스톤, 상태 |
+| cards | 작업 카드(§3.1), `repo_id`, 상태, `lineage_id`(재계획돼도 이어지는 실패 계보), `acceptance_ref` |
 | attempts | 시도별 offering, 시작·종료, 결과 분류(§5), 사용량, 프로세스 그룹 |
 | verdicts | 판정(§8.5), 고정 SHA, patch-id |
-| merges | 병합 큐, 후보 SHA, 결과, 되돌림 |
+| merges | 저장소별(`repo_id`) 병합 큐, 후보 SHA, 상태(`queued/committing/merged/reverted`), 되돌림 |
 | ledger | 호출 단위 계측(§12) |
 | offerings, quota_obs, registry_snapshots | 라우터 상태(§4) |
-| actions | SE3·SE4 행동 요청, 멱등 키, 상태(요청됨/실행됨/결과 불명) |
+| actions | SE3·SE4 행동 요청, 요청 해시, 멱등 키, 상태(`pending/approved/dispatching/succeeded/failed/unknown/rejected`), 승인 서명 |
 | messages | 관리 프로그램 → 사람 알림 기록. 사람·지휘관 사이 메시지는 inbox에 둔다 |
-| decisions | 결정 기록 색인. 본문은 저장소 `docs/decisions/` |
-| commander_leases | 지휘관 범위별 현재 세대, 토큰 해시, 상태 |
+| decisions | 저장소별(`repo_id`) 결정 기록 색인. 본문은 저장소 `docs/decisions/` |
+| policy_snapshots | `orch policy apply`로 반영된 제어 파일 스냅샷 해시, 본문, Touch ID 키체인 서명 (v4) |
+| commander_leases | 지휘관 범위별 현재 세대, 토큰 해시, `pid`/`pgid`, `offering_id`, `tainted`, 시작 시각, 상태 (v4) |
 | commander_actions | 지휘관이 요청한 모든 조치(거부 포함). 해시 체인으로 변조를 확인한다 |
 | events | 관리 프로그램만 만드는 이벤트(§16.5) |
 | hosts, host_samples | 실행 장소와 메모리·CPU·디스크 측정값 |
@@ -222,12 +243,12 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
 
 ```json
 {
-  "id": "C00123", "slug": "E2-L3", "lineage_id": "(관리 프로그램이 채움)", "goal_ref": "G1",
+  "id": "C00123", "slug": "E2-L3", "lineage_id": "(관리 프로그램이 채움)", "goal_ref": "G1", "repo_id": "R1",
   "kind": "build|test|plan|chore",
   "depends_on": ["E2-T3"],
   "owns_paths": ["src/search/**"],
   "acceptance": {"card": "E2-T3", "paths": ["tests/acceptance/search/**"], "test_ids": ["test_rank_order", "test_empty"]},
-  "done_criteria": [{"argv": ["pytest", "tests/acceptance/search", "-q", "--junitxml=out.xml"], "expect": {"tests_min": 2, "failed": 0, "skipped": 0}}],
+  "done_criteria": [{"runner": "pytest", "argv": ["pytest", "tests/acceptance/search", "-q"], "expect": {"tests_min": 2, "failed": 0, "skipped": 0}}],
   "size_planned": "trivial|small|standard|large",
   "effect_request": "SE0|SE1|SE2|SE3|SE4",
   "untrusted_inputs": false,
@@ -239,14 +260,16 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
 }
 ```
 
-- **수락 테스트는 구현보다 먼저, 다른 작업자가 쓴다.** 계획이 build 카드마다 입력, 기대 출력, 경계 조건을 적는다. `kind=test` 카드(구현과 다른 offering, 가능하면 다른 회사)가 이를 테스트로 만들어 먼저 병합한다. build 카드의 `owns_paths`는 수락 테스트 경로와 겹칠 수 없다. build 카드가 테스트를 추가할 때는 새 파일로만 가능하다.
-- `done_criteria`는 셸 문자열이 아니라 argv 배열이고, 허용 실행파일 목록과 대조한다. `exit 0` 하나로는 안 된다. JUnit XML로 테스트 id 집합, 최소 개수, skip/xfail/deselect 0을 확인한다. ML 지표는 §8.7.
+- **수락 테스트는 구현보다 먼저, 다른 작업자가 쓰고 전용 ref에 고정한다 (v4).** 계획이 build 카드마다 입력, 기대 출력, 경계 조건을 적는다. `kind=test` 카드(구현과 다른 offering, 가능하면 다른 회사)가 이를 테스트로 만든다. 판정과 red 확인(§3.2 6번)을 통과한 `kind=test` 카드는 **실패(red) 상태인 채 `main`에 바로 병합하지 않고**, 관리 프로그램 소유의 불변 ref(`refs/orch/acceptance/<card_id>`)에 고정하고 파일 해시를 DB에 기록한다. `main`에 red 테스트를 먼저 병합하면 §9.4의 병합 후 전체 테스트가 곧바로 실패해 자동 되돌림 루프에 빠지고, 병렬로 도는 카드도 깨지기 때문이다. build 작업자는 기준 SHA에 이 ref의 수락 테스트를 얹은 트리에서 시작하고, 관리 프로그램은 그 트리를 기준으로 삼아(§7.1 R1) 변경분만 build 변경분으로 회수한다. 기준 SHA 대비로 회수하면 수락 테스트 파일이 build diff에 섞여 보호 경로 검사(§8.1 1번)에 걸린다. 판정 재사용에 쓰는 `patch-id`(§9.1 3번)도 판정 때와 후보 커밋 모두 수락 테스트를 뺀 이 build 변경분으로 계산한다. 병합할 때(§9.1) 관리 프로그램이 **수락 테스트와 build 구현을 하나의 후보 커밋으로 묶어 원자적으로 병합**한다. 공통 테스트 픽스처처럼 기준 SHA에서 이미 통과해야 하는 준비 코드는 `kind=chore` 카드로 먼저 `main`에 병합한다. 다만 `conftest.py`처럼 보호 파일(§9.3)에 들어가는 픽스처는 §9.3대로 `kind=plan` 카드로만 바꾼다. 목표 전체를 덮는 종단 수락 카드(§3.2 4번)의 테스트는 짝이 되는 build 카드가 하나가 아니므로, 목표의 build 카드가 모두 병합된 뒤 단독 후보로 병합하고 그때 §8.1을 통과해야 한다. build 카드의 `owns_paths`는 수락 테스트 경로와 겹칠 수 없고, build 카드가 테스트를 추가할 때는 새 파일로만 가능하다.
+- `done_criteria`는 셸 문자열이 아니라 argv 배열이고, 허용 실행파일 목록과 대조한다. `exit 0` 하나로는 안 된다. JUnit XML로 테스트 id 집합, 최소 개수, skip/xfail/deselect 0을 확인한다. 카드가 JUnit 출력 경로(`--junitxml=out.xml` 등)를 직접 적으면 작업자 코드가 같은 경로에 거짓 XML을 덮어쓸 수 있으므로, **출력 파일 플래그는 카드가 적지 않고 관리 프로그램이 실행 시 추측 불가능한 임시 경로를 주입한다 (v4).** 이것은 정해진 경로에 덮어쓰는 것만 막는다. 테스트와 같은 프로세스에서 도는 제품 코드는 명령줄이나 러너 설정에서 이 경로를 알아낼 수 있으므로, 러너 결과를 조작하는 코드는 §8.1 2번 tripwire와 판정에서 잡아야 한다. `pytest`, `vitest`/`jest`, `go test`(`gotestsum`), `cargo nextest` 등 언어별 표준 JUnit 러너 어댑터를 지원한다. ML 지표는 §8.7.
 - `size`, runner 등급, 판정 정책, 지급 자격증명은 계획이 정하지 않는다. 관리 프로그램 정책 파일이 계산한다(§6.1, §8.3). 계획은 `effect_request`를 제안만 한다.
 - `lineage_id`도 계획이 정하지 않는다(v2).
   - 관리 프로그램이 기존 계보와 `owns_paths`·test_id가 겹치는지 보고 붙인다.
   - 보류된 계보와 겹치는 새 카드는 사람이 보류를 풀 때까지 시작하지 않는다.
   - 계획을 다시 써서 실패 횟수를 초기화하는 일을 막기 위해서다.
-- `artifact_out_est_gb`(예상 산출물 크기)와 `input_refs`(입력 산출물)는 배치(§17.7)에 쓴다. 처음에는 계획의 추정치를 쓰고, 같은 종류 카드의 실측이 쌓이면 실측값으로 바꾼다. 값이 없으면 카드 종류별 기본값을 쓰고, 계획 추정치는 그 기본값의 0.1~10배 범위로 자른다. id는 관리 프로그램이 발급하고, slug는 사람이 읽기 위한 이름일 뿐이다.
+- `artifact_out_est_gb`(예상 산출물 크기)와 `input_refs`(입력 산출물)는 배치(§17.7)에 쓴다. 처음에는 계획의 추정치를 쓰고, 같은 종류 카드의 실측이 쌓이면 실측값으로 바꾼다. 값이 없으면 카드 종류별 기본값을 쓰고, 계획 추정치는 그 기본값의 0.1~10배 범위로 자른다.
+- **`id`와 `slug`의 구분 (v4):** 계획 작성자(또는 P1a 수동 카드)는 목표 범위 안에서 유일한 `slug`로 `depends_on`과 `acceptance.card`를 적는다. 관리 프로그램은 카드를 접수할 때 불변 `id`(예: `C00123`)를 발급하고, `depends_on`·`acceptance.card`의 `slug` 참조를 모두 `id`로 해석해 DB에 저장한다. 이후 이벤트·로그·명령은 `id`만 정본으로 쓴다.
+- **수동 카드(P1a, v4):** P1a에서 사람이 직접 작성한 카드는 홈 화면 '지금 할 일'의 계획 카드 필요 항목에서 카드 파일 경로를 넣어 제출하며(내부 명령 `orch card add <goal-id> --file <cards.json>`, §18.1, §19.3), §3.2의 1~5번 결정적 검사(스키마와 순환, 경로 분리, 수락 테스트 카드와 기계 판정 기준, 종단 수락 카드, 허가 범위)를 접수 때 똑같이 통과해야 하고, 6번 red 확인은 `kind=test` 카드가 쓴 테스트를 ref에 고정하기 전에 똑같이 받는다(7번 LLM 계획 심사는 P2부터).
 
 ### 3.2 계획 심사 (사람 승인 대체)
 
@@ -257,8 +280,8 @@ v3는 사용자가 알려 준 두 가지를 반영했다. 늘릴 용량은 원�
 3. 모든 build 카드에 수락 테스트 카드와 기계 판정 기준이 있음
 4. 목표 전체를 덮는 **종단 수락 카드**가 하나 있음(카드가 다 통과해도 합친 결과가 실패하는 일을 막음)
 5. `effect_request`가 목표의 사용자 허가 범위 안에 있음
-6. **red 확인:** 수락 테스트 카드가 병합되면, 각 기준을 기준 SHA에서 실행했을 때 실패해야 한다. 이미 통과하는 기준은 공허한 기준으로 불합격시킨다.
-7. **판정 모델 1회:** 계획 작성과 다른 offering이 사용자 목표 원문을 직접 읽고, 빠진 작업과 잘못 쪼갠 작업이 없는지 본다.
+6. **red 확인 (v4 보강):** `kind=test` 카드가 `refs/orch/acceptance/<card_id>`에 고정되기 전에, 기준 SHA에 해당 테스트만 올린 R2 사본에서 `done_criteria`를 실행해 **테스트가 문법·임포트 오류 없이 정상 수집되고(`tests_min` 이상) 실제로 실패(red)**하는지 확인한다. 이미 통과하는 기준(공허한 테스트)이나 아예 수집되지 않는 테스트는 불합격시킨다. 다만 아직 없는 모듈을 파일 맨 위에서 import하는 Python 테스트는 수집 단계에서 오류가 나고, Go·Rust 같은 컴파일 언어는 없는 함수를 부르면 컴파일부터 실패한다. 그래서 수락 테스트는 구현 대상을 테스트 함수 안에서 import하거나, 빈 인터페이스(스텁)를 `kind=chore` 카드로 먼저 병합해 수집이 되게 한다.
+7. **판정 모델 1회 (P2부터):** 계획 작성과 다른 offering이 사용자 목표 원문을 직접 읽고, 빠진 작업과 잘못 쪼갠 작업이 없는지 본다.
 
 계획 카드도 이 검사에 3번 연속 떨어지면 §11 보고 대상이다.
 
@@ -289,9 +312,9 @@ offerings = [
 ]
 ```
 
-위 값은 지금 구독(2026-12-04) 기준의 예다. 구독이 바뀌면 코드는 그대로 두고 이 설정과 자격증명 등록만 바꾼다. Google 한도는 크기가 공개되지 않아 얼마나 버틸지 모른다. 그래서 Google 경로는 build보다 다른 회사 모델을 권하는 역할(verify, 수락 테스트, 계획 심사)에 먼저 쓴다. verify는 P1~P3에도 목록 순서보다 §8.4를 먼저 따른다. 그 카드를 build한 offering과 `model_vendor`가 다른 것을 먼저 고르고, build와 같은 모델은 건너뛴다. 예를 들어 Claude 사용률이 0.9를 넘어(§17.6) agy가 build했으면 verify는 Claude 쪽부터 본다.
+위 값은 지금 구독(2026-12-04) 기준의 예다. 구독이 바뀌면 코드는 그대로 두고 이 설정과 자격증명 등록만 바꾼다. Google 한도는 크기가 공개되지 않아 얼마나 버틸지 모른다. 그래서 Google 경로는 build보다 다른 회사 모델을 권하는 역할(verify, 수락 테스트, 계획 심사)에 먼저 쓴다. verify는 P1~P3에도 목록 순서보다 §8.4를 먼저 따른다. 그 카드를 build한 offering과 `model_vendor`가 다른 것을 먼저 고르고, build와 같은 모델은 건너뛴다. 이때 '같은 모델' 여부는 별칭 문자열이 아니라 **확인된 실제 서빙 모델**(서빙 모델을 주지 않는 CLI는 해석된 요청 모델)과 `model_vendor` 쌍으로 비교한다(v4). 예를 들어 Claude 사용률이 0.9를 넘어(§17.6) agy가 build했으면 verify는 Claude 쪽부터 본다.
 
-역할에는 지휘관용 `command`, `command_lead`, `command_idle`도 있다(§16.8). 모든 역할의 모델 칸은 같은 키(제공사 별칭이나 등급 별칭)를 쓴다. 별칭표는 보호 파일이다.
+역할에는 지휘관용 `command`, `command_lead`, `command_idle`도 있다(§16.8, §16.10). `command_lead`는 리드(하위 지휘관, P3)가 쓰는 offering 순서이며 생략하면 `roles.command`를 그대로 따른다(v4). 모든 역할의 모델 칸은 같은 키(제공사 별칭이나 등급 별칭)를 쓴다. 별칭표는 보호 파일이다.
 
 ### 4.2 offering의 정체
 
@@ -337,7 +360,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 - **발견:** 매일 실행한다.
   - API 자격증명: 각 회사의 모델 목록 API
-  - 구독 경로: CLI별 카탈로그 명령(예: `agy models --output-format json`, `codex debug models`), 실행할 때 `init.model`에서 확인한 별칭의 실제 대상
+  - 구독 경로: CLI별 카탈로그 명령(예: `agy models`, `codex debug models`), 실행할 때 `init.model`에서 확인한 별칭의 실제 대상. `agy 1.5.24`의 `agy models --help`에는 `--output-format` 플래그가 없으므로 텍스트 파싱 또는 JSON 출력 지원 여부를 P0에서 확인한다(v4).
   - 가격: models.dev·LiteLLM 가격표에서 가져오되 커밋 SHA로 고정. 목록 API는 가격을 주지 않는다.
 - **이상 변화 격리:** 가격 25% 이상 변동, 0원, 문맥 축소, 모델 사라짐은 바로 반영하지 않고 다음 조회에서 다시 확인한다. 행은 지우지 않고 묘비 처리한다.
 - **서빙 모델 확인:** 매 호출의 실제 서빙 모델을 기록한다(Antigravity·Codex·OpenCode는 "요청 모델, 서빙 미확인"으로 표시). 기대와 다르면 `rerouted` 표시를 한다.
@@ -391,8 +414,9 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
   - **판단으로 3연속 규칙을 피하지 못하게:** 같은 계보에서 superseded가 연속 3번 나오면, 그 계보는 2시간 동안 지휘관 조치를 받지 않고 고정 규칙으로만 처리한다.
   - **사람에게 보고를 일으키는 세 번째 실패는 결정적 결과여야 한다.** 결정적 검사 실패, 판정 FAIL, 하드 트리거가 여기에 해당한다. 세 번째가 지휘관의 중단이면 지휘관 개입 없이 한 번 더 돌리고, 그 결과로 판단한다. 지휘관 판단만으로 사람이 불려 오지 않게 하기 위해서다.
   - **카드를 쪼갠 경우:** 자식들은 부모 계보를 함께 쓴다(부모/1, 부모/2 …). 쪼갠 뒤 자식들의 실패를 모두 합쳐 부모의 남은 횟수에 닿으면, 자식 전체를 보류하고 한 번만 보고한다. 횟수는 실패한 test_id를 가진 자식이 통과해야 초기화된다. 쉬운 형제가 통과해서 초기화되지는 않는다.
+- **조건부 통과(`PASS_CONDITIONAL`, §8.5)의 실패 계산 (v4):** 시도 하나당 조건부 수정 기회는 최대 1회다. 수정본이 결정적 검사에서 떨어지거나 다시 `PASS_CONDITIONAL`·`FAIL`을 받으면 `verifier_fail`(작업 실패 1회)로 세어 무한 조건부 루프를 막는다.
 - **인프라 차단기:** 서로 다른 작업에서 인프라 실패가 K번(기본 3) 연속 나오면 그 (harness_version, route, credential)을 끄고 나중에 다시 시험한다. 사람에게 보내지 않고 대시보드와 알림에만 표시한다. resource_pressure와 superseded는 offering의 잘못이 아니므로 여기에 세지 않는다.
-- **불안정한 테스트:** 실패한 테스트를 같은 SHA에서 2번 더 돌린다. 결과가 엇갈리면 flaky로 격리 목록에 올리고 작업 실패로 세지 않는다. 테스트 수정은 별도 카드로 만든다.
+- **불안정한 테스트 (v4 보강):** 실패한 테스트를 같은 SHA에서 2번 더 돌린다. 결과가 엇갈리더라도 **그 카드의 수락 테스트이거나 기준 SHA에서 3회 연속 통과하는 테스트는 절대 `flaky`로 격리하지 않고 `task_fail`(후보가 도입한 비결정적 회귀)로 처리한다.** 기준 SHA에서도 똑같이 3회 중 결과가 엇갈리는 기존 테스트만 `flaky` 격리 목록에 올리고 작업 실패로 세지 않는다. 테스트 수정은 별도 카드로 만든다.
 
 ## 6. 자격증명과 능력 지급
 
@@ -408,8 +432,9 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 | SE3 | 비공개 저장소 병합·push, PR | 관리 프로그램 브로커 | - | 작업자에게 없음 |
 | SE4 | 배포, 공개(공개 저장소 push 포함, 해석 D), 결제, 원격 데이터 삭제, 외부 메시지, 대회 제출, HF 공개 전환 | 관리 프로그램 브로커 | - | 작업자에게 없음. 목표에 사전 허가가 있으면 자동, 없으면 사람(§11) |
 
-- `untrusted_inputs: true` 카드(웹 결과, 외부 데이터셋, 외부 이슈 본문을 읽는 카드)는 최소 R2에서 돈다. SE3 이상 능력은 받지 않고, 결과는 데이터로만 다음 단계에 넘긴다.
+- `untrusted_inputs: true` 카드(웹 결과, 외부 데이터셋, 외부 이슈 본문을 읽는 카드)는 최소 R2에서 돈다. SE3 이상 능력은 받지 않고, 결과는 데이터로만 다음 단계에 넘긴다. 특히 호스트의 공용 `agy` 구독 계정에 직접 접근하거나 비제한 송신이 열린 R1 환경에는 절대 배치하지 않는다(v4).
 - LLM 호출과 HF Jobs·Colab 제출은 원장 기록 대상이지 SE4가 아니다(사용자가 상한 없이 쓰기로 함). 다만 작업 코드가 실행되는 원격 VM에는 HF 쓰기 토큰을 넣지 않는다.
+- **P3 브로커 도입 전 SE4 카드 처리 (v4):** P1a~P2에는 브로커가 없으므로 `effect_request=SE4` 카드는 계획 심사·접수 단계에서 거부한다(실행하지 않음). SE3 비공개 저장소 push도 P1a~P2에서는 자동으로 하지 않고 로컬 `main` 병합까지만 수행한다(§9.2).
 
 ### 6.2 브로커 (되돌릴 수 없는 행동의 유일한 통로)
 
@@ -418,7 +443,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 1. 행동, 대상, 공개 여부로 등급을 판정한다.
 2. SE4면 사전 허가를 대조하고, 요청 내용의 해시와 허가가 묶여 있는지 확인한다.
 3. SE4 공개·배포면 **공개 전 보안 점검**을 자동으로 돌린다: 전체 이력 비밀값 스캔, 의존성 취약점·라이선스 점검.
-4. 실행하고 결과를 기록한다. 결과를 알 수 없으면 `unknown` 상태로 두고 자동 재시도하지 않는다(중복 실행 방지). 이 경우만 사람에게 보고한다.
+4. 실행 직전에 SQLite `actions` 행을 `dispatching` 상태로 먼저 커밋한 뒤 실행하고 결과를 기록한다(§2.1). 관리 프로그램 장애나 네트워크 단절 등으로 결과를 알 수 없으면 `unknown` 상태로 두고 자동 재시도하지 않는다(중복 실행 방지). 이 경우만 사람에게 보고하며, 사람은 외부 대상 상태를 확인한 뒤 홈 화면 '지금 할 일'의 그 항목에서 성공·실패를 확정한다(본인 확인, 내부 명령 `orch resolve-unknown <action-id> --outcome succeeded|failed`, v4).
 
 "모든 키 사용 가능"은 모든 능력이 게이트웨이나 브로커를 거쳐 도달 가능하다는 뜻으로 구현한다.
 
@@ -427,8 +452,9 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - 작업자에게는 **선택된 경로의 자격증명 하나만** 넣는다(env allowlist). 실행 직후 `apiKeySource`(Claude)나 rollout의 인증 정보(Codex)를 확인해, 경로가 맞지 않으면 즉시 종료하고 `harness_drift`로 분류한다. Claude 구독 경로는 시작 전에 env와 작업자 설정에 `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, 클라우드 제공사 변수(`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`, `CLAUDE_CODE_USE_MANTLE` 등 환경변수 문서에 있는 제공사 변수 전부), `apiKeyHelper`가 없는지도 본다. 클라우드 제공사, bearer 토큰, API 키, `apiKeyHelper`는 setup-token 토큰보다 먼저 쓰이고, 그중 클라우드 제공사와 bearer 토큰은 실행 뒤 `apiKeySource`가 `none`으로 나와 구독과 구분되지 않는다. agy는 `init`에 인증 정보가 없어 settings.json과 env를 시작 전에만 확인한다(v3).
 - 구독 경로:
   - 공통(v3): 로그인을 공유하면 서로 로그아웃시키는 CLI는 동시 실행마다 로그인 하나를 둔다(§17.6). 로그인 파일이나 키링 항목을 머신 사이에 복사하지 않는다.
-  - Claude: `claude setup-token`으로 만든 OAuth 토큰. 작업자마다 설정 디렉터리가 달라도 동작하고, 컨테이너와 원격 VM에서도 쓴다(§1.18). 여러 VM이 한 토큰을 같이 써도 되는지는 P1c에서 보고, 문제가 있으면 VM마다 따로 만든다. 만료 전에 알린다. 맥에서 `/usage`를 읽는 `/login`은 관리 프로그램 전용 설정 디렉터리에 따로 두고, 작업자와 지휘관에게 주지 않는다(§17.6).
+  - Claude: `claude setup-token`으로 만든 OAuth 토큰(`CLAUDE_CODE_OAUTH_TOKEN`). **맥과 원격 VM의 Claude 구독 작업자 및 헤드리스 구독 지휘관 모두 이 토큰을 쓴다(v4).** 작업자마다 설정 디렉터리가 달라도 동작하고, 컨테이너와 원격 VM에서도 쓰며, 사용자의 대화형 `~/.claude` 및 `/login` refresh 토큰과 저장 위치가 분리된다. 다만 같은 계정이라 '모든 기기에서 로그아웃'을 하면 이 토큰도 끊기고 한도도 함께 쓴다(§1.18, §1.15). 여러 VM이 한 토큰을 같이 써도 되는지는 P1c에서 보고, 문제가 있으면 VM마다 따로 만든다. 만료 전에 알린다. 맥에서 `/usage`를 읽는 `/login`은 관리 프로그램 전용 설정 디렉터리에 따로 두고, 작업자와 지휘관에게 주지 않는다(§17.6).
   - Google(agy): 맥과 원격 VM 모두 사용자의 Google 구독 로그인으로 쓴다(사용자 결정 2026-12-04). 원격 VM에서는 시도마다 다른 Unix 사용자로 돌고 로그인을 복사하지 않으므로, 작업자 계정마다 사람이 한 번 SSH로 들어가 agy 공식 로그인(브라우저에서 받은 코드를 붙여 넣는 방식)을 한다. 원격에서 동시에 도는 agy 수는 이 계정 수를 넘지 못한다(§7.4, §17.6). 토큰을 꺼내 다른 머신으로 옮기는 방식은 문서에 없는 경로이고 약관 위험도 있어 쓰지 않는다.
+  - **R2 컨테이너와 `agy` 구독의 제약 (v4):** 맥의 `docker_local`은 Linux VM 안에서 돌므로 macOS 키체인에 있는 `agy` 로그인에 접근할 수 없다. 그래서 R2에서 `agy` 작업자를 구독 로그인으로 돌리려면 Linux `docker_remote`에서 그 `agy` 작업자 계정의 토큰 전용 디렉터리를 컨테이너에 마운트해야 한다. 파일 하나만 마운트하면 토큰을 갱신할 때 atomic rename이 실패하므로 디렉터리째 마운트하고, UID 매핑은 P0에서 확인한다. 이렇게 할 수 없는 환경(예: 맥 `docker_local`)의 R2 카드는 `claude`(`CLAUDE_CODE_OAUTH_TOKEN`) 또는 P3 `gemini_api` 경로로 라우팅한다. 또한 `untrusted_inputs: true`인 R2 카드에는 호스트 구독 로그인을 직접 마운트하지 않는다.
   - 같은 토큰 저장소를 쓰는 agy 프로세스 여럿이 갱신 때 저장소를 지워 모두 로그아웃시키는 버그(#2098 등, 사용자 보고)가 2026-12-04에도 열려 있다. 그래서 한 로그인을 몇 개 프로세스가 같이 써도 되는지는 P0에서 정하고, 그 전에는 `per_home`으로 둔다.
   - Google OAuth는 계정·클라이언트마다 refresh 토큰을 100개까지만 두고, 넘으면 가장 오래된 것을 말없이 끊는다. agy 로그인이 여기에 세는지는 P0에서 확인하고, 그 전에는 사용자 기기를 포함해 로그인 수를 센다.
   - Codex(지금은 꺼 둠, 켤 때의 규칙): 동시에 도는 Codex 작업자마다 별도 auth 홈(§17.6). refresh 토큰이 회전하기 때문에 공유하면 서로 로그아웃시킨다.
@@ -463,13 +489,13 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 | 등급 | 어디서 | 쓰기 범위 | 비고 |
 |---|---|---|---|
-| R0 | 로컬 또는 원격, 읽기 전용 | 없음 | 판정·분석. 관리 프로그램이 `git archive`로 푼 스냅샷만 읽는다(심볼릭 링크는 풀지 않음) |
-| R1 | 실행 장소 안, 관리 프로그램이 만든 worktree(원격은 시도별 clone) | 그 worktree만 | Claude sandbox(쓰기 경로 = worktree, 파일 도구 `**/.git/**` 거부), agy `--sandbox`와 worktree로 좁힌 권한, Codex `workspace-write` + 네트워크 꺼짐 |
-| R2 | Docker 컨테이너(비루트, 메모리·CPU·pid 제한) | 컨테이너 안 독립 clone | 공유 `.git`을 마운트하지 않는다. 끝나면 `git bundle`로 내보내고, 관리 프로그램은 번들에서만 fetch한다 |
+| R0 | 로컬 또는 원격, 읽기 전용 | 없음 | 판정·분석, 목표를 카드 목록으로 나누는 계획 작성(파일을 고치는 `kind=plan` 카드는 R1 이상, §9.3). 관리 프로그램이 `git archive`로 푼 스냅샷만 읽는다(심볼릭 링크는 풀지 않음). 셸·쓰기·웹 도구를 잠근다(Claude `--restricted --permission-mode plan --tools "Read,Glob,Grep" --strict-mcp-config`, agy `--mode plan`(막는 도구 범위는 `--help`에 없어 P0에서 확인), §7.2) (v4) |
+| R1 | 실행 장소 안, 관리 프로그램이 만든 격리 clone 또는 worktree(원격은 시도별 clone) | 그 작업 디렉터리만 | Claude sandbox(쓰기 경로 = 작업 디렉터리, 파일 도구 `**/.git/**` 거부), agy `--sandbox`와 작업 디렉터리로 좁힌 권한, Codex `workspace-write` + 네트워크 꺼짐. 관리 프로그램은 작업자 디렉터리의 `.git`이나 작업자가 만든 커밋을 신뢰하지 않고 기준 SHA 대비 변경분(diff/파일 트리)만 회수한다(v4) |
+| R2 | Docker 컨테이너(비루트, 메모리·CPU·pid 제한, 결정적 검사는 `--network=none`) | 컨테이너 안 독립 clone | 공유 `.git`을 마운트하지 않는다. 끝나면 `git bundle`로 내보내고, 관리 프로그램은 번들에서만 fetch한다 |
 | R3 | microVM(Docker Sandboxes 또는 Lima), 또는 시도마다 새로 만드는 원격 VM(`managed=true`일 때만) | VM 안 clone | 신뢰할 수 없는 코드, 인증·결제 경로 변경. 키는 호스트 프록시 주입 |
 
 - 결정적 검사와 `done_criteria`는 **R2(원격 실행 장소 우선, 맥 Docker는 선택, §17.1)에서 자격증명 0개, 네트워크 없이** 돌린다. 관리 프로그램 프로세스 안에서는 작업자가 쓴 코드를 절대 실행하지 않는다. 회수하는 것은 종료코드, JUnit XML, 지표 JSON뿐이다.
-- 관리 프로그램이 git을 부를 때는 항상 `-c core.hooksPath=/dev/null -c core.fsmonitor=false`와 관리 프로그램 전용 `GIT_CONFIG_GLOBAL`을 쓴다. 매번 `.git/config`, hooks, worktree 설정의 해시를 기준값과 비교하고, 다르면 병합 큐를 멈추고 §6.4로 처리한다.
+- 관리 프로그램이 git을 부를 때는 항상 `-c core.hooksPath=/dev/null -c core.fsmonitor=false`와 관리 프로그램 전용 `GIT_CONFIG_GLOBAL`을 쓴다. 매번 정본 저장소의 `.git/config`, hooks, `refs`/`packed-refs`, worktree 설정의 무결성을 기준값과 대조하고(작업자 R1은 가능하면 정본과 객체를 공유하지 않는 독립 clone을 쓴다, v4), 이상이 있으면 병합 큐를 멈추고 §6.4로 처리한다.
 - 맥 안 VM 쪽 제약(격리용 선택): Tart 중첩 가상화와 colima Incus VM은 M3 이상이 필요하다. OrbStack 머신은 커널을 공유해서 VM 등급이 아니다. sbx와 Lima 설치는 사용자 승인 후 한다.
 - 원격 Linux 조건(v3): Claude sandbox는 bubblewrap과 socat이 필요하고, Ubuntu의 AppArmor 사용자 네임스페이스 제한에 막히면 bwrap용 프로필을 넣는다. agy `--sandbox`는 Linux 격리 기능(사용자 네임스페이스)이 막힌 서버에서는 샌드박스를 켜지 못한 채 그냥 돈다. 그래서 agy는 샌드박스가 켜지는 것이 확인된 장소에서만 R1에 둔다.
 - R0~R3은 맥뿐 아니라 등록된 원격 실행 장소에서도 돈다(v2, §17). 맥에 고정되는 것은 관리 프로그램과 지휘관뿐이다.
@@ -480,16 +506,17 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - **환경:** allowlist로 만든다(PATH, LANG, TMPDIR, 작업별 빈 HOME, 자격증명 1개). `SSH_AUTH_SOCK`은 제거하고, `GIT_CONFIG_GLOBAL`은 관리 프로그램 파일(credential.helper 없음), `GIT_TERMINAL_PROMPT=0`으로 둔다.
 - **Claude:**
   - 작업자별 `CLAUDE_CONFIG_DIR`과 관리 프로그램이 만든 설정만 쓴다.
-  - 권한 모드를 명시하고, sandbox는 `failIfUnavailable`, `allowUnsandboxedCommands=false`로 둔다.
+  - `--safe-mode`(`CLAUDE_CODE_SAFE_MODE=1`, OAuth를 유지하면서 `CLAUDE.md`·훅·스킬·플러그인·MCP·커스텀 에이전트를 차단)와 `--mcp-config`/`--strict-mcp-config`의 조합을 P0에서 확인해 기본 격리 수단으로 쓴다(v4).
+  - 권한 모드를 명시하고(`--permission-prompts none`을 줘서 프린트 모드가 승인을 기다리며 멈추지 않게 한다), R0 역할은 `--restricted --permission-mode plan --tools "Read,Glob,Grep" --strict-mcp-config`로 셸·쓰기·웹·MCP 도구를 뺀다. `--restricted`는 user·project·local 설정 파일을 읽지 않으므로(§1.3), R0와 지휘관(§16.8)에 줄 관리 프로그램 설정(`disableClaudeAiConnectors`, 권한 규칙 등)은 `CLAUDE_CONFIG_DIR`의 설정 파일이 아니라 `--settings <파일>`로 넘긴다. 그러지 않으면 아무 경고 없이 적용되지 않는다. R1 sandbox는 `failIfUnavailable`, `allowUnsandboxedCommands=false`로 둔다(v4).
   - MCP는 카드에 허용된 것만 고정 버전으로 연다(기본 빈 목록, claude.ai 커넥터 끔).
-  - `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, `--output-format stream-json --verbose`, `--max-turns`
+  - `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, `--output-format stream-json --verbose`, `--exclude-dynamic-system-prompt-sections`, 판정·정형 보고 역할에는 `--json-schema`를 쓴다. `--max-turns`는 v2.1.336 `--help`에 보이지 않으므로 P0에서 동작을 확인하고, 턴 상한은 관리 프로그램이 stream-json 이벤트로 직접 강제한다(v4).
   - 구독 경로에는 `--bare`를 쓰지 않는다(§1.18). `CLAUDE_CODE_RETRY_WATCHDOG`는 켜지 않는다. 리셋을 기다리는 일은 관리 프로그램이 한다(v3).
-  - 정확한 플래그 이름(`--strict-mcp-config`, `--setting-sources` 등)은 P0에서 실제 동작으로 확인한다.
-- **Antigravity (agy, v3):**
-  - 작업자 HOME에는 관리 프로그램이 만든 `~/.gemini/antigravity-cli/settings.json`(권한, `enableTerminalSandbox`, `useG1Credits: false`)과 빈 `~/.gemini/config/mcp_config.json`만 두고, 시도마다 다시 쓴다. agy는 전역 rules·skills·hooks와 작업 폴더의 `AGENTS.md`, `GEMINI.md`, `.agents/**`를 끌 방법 없이 읽기 때문이다.
-  - 다만 agy 로그인은 HOME을 그대로 따르지 않는다. 키링에 저장하면(맥, D-Bus가 있는 Linux) 이슈 보고와 실행 파일 문자열로는 OS 사용자마다 항목이 하나라, HOME을 바꿔도 같은 로그인을 쓰고 로그인을 나눌 수 없다. 문서에는 없고, 1.5.17부터 빈 `--gemini-dir` 프로필을 분리한다는 담당자 답과 1.5.22에서도 재현된다는 사용자 보고가 엇갈려 P0에서 확인한다. 파일에 저장하면(D-Bus가 없는 Linux. systemd로 띄운 원격 작업자도 대개 여기에 든다) 이슈에 보고된 위치가 원래 HOME 아래(`~/.gemini/antigravity-cli/antigravity-oauth-token`)라 빈 HOME에는 로그인이 없다.
-  - 그래서 구독 시도는 사람이 로그인해 둔 OS 사용자로 돌린다. 그 사용자의 HOME을 그대로 쓸지, 빈 HOME에서 그 로그인을 읽게 할지는 P0에서 정한다. HOME을 그대로 쓰면 같은 계정의 다음 시도도 그 HOME을 쓰므로, 로그인 저장소를 뺀 `~/.gemini` 아래(rules·skills·hooks·plugins)와 셸 시작 파일은 시도마다 관리 프로그램이 지우고 다시 만든다(§17.1). 사람의 로그인도 작업자 서비스와 같은 조건(D-Bus 세션 없음)에서 해야 같은 저장소에 남는다. 맥에서 지휘관과 작업자의 로그인을 나눠야 하면 OS 사용자를 따로 둔다.
-  - `agy -p --output-format stream-json --sandbox --mode <값> --model <값>`으로 띄운다. 1.5.7부터 `-p` 기본이 auto(쓸 수 있는 곳에서)이므로 `--mode`와 `--model`을 꼭 명시한다. auto 모드는 샌드박스 밖으로 나가는 명령을 별도 에이전트가 검토하게 해서 같은 Google 한도를 쓰고, 동시 세션이 많을 때 사전 검사가 429를 받자 더 큰 모델이 거의 모든 도구 호출을 다시 검토해 소모가 크게 늘었다는 사용자 보고(#1886)도 있다. 그래서 P0에서 한도 소모를 재기 전에는 `accept-edits` 모드에 `toolPermission: proceed-in-sandbox`를 쓴다. 작업 폴더 편집과 샌드박스 안 명령은 묻지 않고 돌고, 샌드박스 밖 명령은 헤드리스에서 거부된다.
+  - `-p` 모드에서는 검증에 실패한 설정 파일이 오류 없이 조용히 무시되므로(§1.3), 정확한 플래그(`--safe-mode`, `--restricted`, `--strict-mcp-config`, `--setting-sources` 등)와 설정 반영 여부를 P0 적합성 시험과 매 실행 `init` 이벤트로 반드시 확인한다(v4).
+- **Antigravity (agy, v3, v4 실측 보강):**
+  - `agy 1.5.24`의 `--settings <json|파일>`(이 세션에만 적용되고 디스크에 저장되지 않음)과 `--disable-slash-commands`(프린트 모드 스킬·슬래시 명령 차단), `--log-file <시도별 경로>`를 기본으로 쓴다. 이렇게 하면 같은 OS 사용자의 디스크 `settings.json`을 덮어쓰지 않고도 세션별 권한·`enableTerminalSandbox`·`useG1Credits: false`를 넣을 수 있다. 다만 `--help`에는 이 값이 디스크 `settings.json`과 합쳐지는지 그 위에 덮이는지, 이 키들을 `--settings`가 모두 받는지가 나오지 않으므로 P0에서 확인한다. 빈 `~/.gemini/config/mcp_config.json`은 작업자 HOME에 두고, 전역 rules·hooks와 작업 폴더의 `AGENTS.md`·`GEMINI.md`·`.agents/**`가 `--settings`/`--disable-slash-commands`로 어디까지 차단되는지는 P0에서 확인한다.
+  - 다만 agy 로그인은 HOME을 그대로 따르지 않는다. 키링에 저장하면(맥, D-Bus가 있는 Linux) 이슈 보고와 실행 파일 문자열로는 OS 사용자마다 항목이 하나라, HOME을 바꿔도 같은 로그인을 쓰고 로그인을 나눌 수 없다. 1.5.17부터 언급된 `--gemini-dir`는 `agy -p`가 아니라 `agy acp`의 플래그이므로(§1.9), P0에서 `agy -p`와 `agy acp --stdio --gemini-dir ... --include-default-customizations=false --disable-telemetry`의 프로필·로그인 격리를 함께 시험한다. 파일에 저장하면(D-Bus가 없는 Linux. systemd로 띄운 원격 작업자도 대개 여기에 든다) 이슈에 보고된 위치가 원래 HOME 아래(`~/.gemini/antigravity-cli/antigravity-oauth-token`)라 빈 HOME에는 로그인이 없다.
+  - 그래서 구독 시도는 사람이 로그인해 둔 OS 사용자로 돌린다. 그 사용자의 HOME을 그대로 쓸지, 빈 HOME에서 그 로그인을 읽게 할지는 P0에서 정한다. 원격 VM에서 풀로 돌려 쓰는 `agy` 계정은 시도와 시도 사이에 이렇게 정리한다(v4). `KillMode=control-group`으로 프로세스를 끝내고, 그 UID에 남은 프로세스가 0개인지 확인한다. 허용 목록에 있는 토큰 파일만 남기고 **HOME 전체**를 지우며, 남기는 토큰 파일은 심볼릭 링크가 아닌 일반 파일인지 확인한다. `/tmp`와 IPC는 `PrivateTmp`, `PrivateIPC`로 정리한다. 사람의 로그인도 작업자 서비스와 같은 조건(D-Bus 세션 없음)에서 해야 같은 저장소에 남는다. 맥에서 지휘관과 작업자의 로그인을 나눠야 하면 OS 사용자를 따로 둔다.
+  - `agy -p --output-format stream-json --sandbox --disable-slash-commands --settings <파일> --log-file <파일> --mode <값> --model <값>`으로 띄운다. R0(판정·계획) 역할은 `--mode plan`과 `--json-schema`를 쓰고, R1(구현) 역할은 P0에서 `auto` 모드의 한도 소모를 재기 전까지 `accept-edits` 모드에 `toolPermission: proceed-in-sandbox`를 쓴다. 1.5.7부터 `-p` 기본이 auto이므로 `--mode`와 `--model`을 꼭 명시한다. auto 모드는 샌드박스 밖으로 나가는 명령을 별도 에이전트가 검토하게 해서 같은 Google 한도를 쓰고, 동시 세션이 많을 때 사전 검사가 429를 받자 더 큰 모델이 거의 모든 도구 호출을 다시 검토해 소모가 크게 늘었다는 사용자 보고(#1886)도 있다.
   - 종료코드 0이어도 `denied_actions`가 있으면 완료가 아니다. 종료코드 3과 `AGY_ERROR`는 §5로 분류한다.
   - 자동 업데이트를 끄고 버전을 고정한다. 지시문에 다른 하네스의 시스템 프롬프트를 넣거나 내장 도구를 없애 원시 모델처럼 쓰지 않는다(약관 경계).
 - **Codex (선택):**
@@ -530,19 +557,22 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 ## 8. 검증
 
-### 8.1 결정적 검사 (R2, 자격증명 없음, 순서대로)
+### 8.1 결정적 검사 (비실행 검사 먼저 → R2 실행 검사, 자격증명 없음, `--network=none`, v4 재정렬)
 
-1. **수락 테스트:** 후보 트리의 수락 테스트 경로를 계획 SHA의 원본으로 덮어쓴 사본에서 `done_criteria`를 실행한다. 수락 테스트 파일의 해시가 그대로인지도 확인한다.
-2. **전체 테스트:** 기준 SHA에서 통과하던 test_id가 모두 수집되고 통과해야 한다. skip·xfail·deselect 수가 늘면 안 된다.
-3. **커버리지:** 변경 줄 커버리지 하한(기본 70%). standard 이상은 P2부터 변경 줄 대상 mutation testing으로, 살아남은 돌연변이 비율에 상한을 둔다.
-4. **경로 검사:** 실제 diff가 `owns_paths` 안에 있는지, 보호 파일(§9.3)을 건드리지 않았는지 본다.
-5. **정적 검사:** 비밀값 스캔과 tripwire를 관리 프로그램 쪽에서 실행하며, 저장소 코드는 실행하지 않는다. tripwire는 테스트 환경을 감지하는 제품 코드(`PYTEST_CURRENT_TEST`, `'pytest' in sys.modules`, 수락 테스트 경로 참조), 훅 우회, `--no-verify`를 잡는다.
+작업자가 만든 코드를 실행하기 전에 비실행 안전 검사를 먼저 끝낸다.
 
-### 8.2 판정자 입력 (블라인드)
+1. **경로·심볼릭 링크·보호 파일 검사 (비실행):** 실제 diff가 `owns_paths` 안에 있는지, 보호 파일(§9.3)이나 임포트 가로채기 파일(`**/conftest.py`, `**/sitecustomize.py`, `**/usercustomize.py`, `**/*.pth`, 바이트코드 `.pyc`)을 건드리지 않았는지 확인한다. 심볼릭 링크는 기본 금지하며, 카드가 명시적으로 허용한 경우에도 실제 대상 경로가 `owns_paths` 밖으로 벗어나지 않는지 검증한다.
+2. **정적 검사 (비실행):** 비밀값 스캔과 언어별 tripwire를 관리 프로그램 쪽에서 실행하며, 저장소 코드는 실행하지 않는다. tripwire는 테스트 환경을 감지하는 제품 코드(Python: `PYTEST_CURRENT_TEST`, `'pytest' in sys.modules`, JS/TS: `VITEST`/`JEST_WORKER_ID`, Go/Rust 테스트 환경 감지, 수락 테스트 경로 참조), 훅 우회, `--no-verify`를 잡는다.
+3. **수락 테스트 (R2 실행):** 후보 트리에 `refs/orch/acceptance/<card_id>`의 수락 테스트 원본과 기준 SHA의 보호 테스트 설정 파일을 덮어쓴 사본에서 `done_criteria`를 실행한다. 수락 테스트 파일의 해시가 그대로인지 확인하고, JUnit XML 출력 경로는 관리 프로그램이 추측 불가능한 경로로 주입한다(§3.1).
+4. **전체 테스트 (R2 실행):** 기준 SHA에서 통과하던 `test_id`가 모두 수집되고 통과해야 한다. skip·xfail·deselect 수가 늘면 안 된다.
+5. **커버리지 (R2 실행):** 변경 줄 커버리지 하한(기본 70%). standard 이상은 P2부터 변경 줄 대상 mutation testing으로, 살아남은 돌연변이 비율에 상한을 둔다.
+
+### 8.2 판정자 입력 (블라인드 + 프롬프트 인젝션 방어, v4 보강)
 
 - **판정자가 보는 것:** 목표 원문, 카드의 수락 기준, 고정 SHA의 diff, 결정적 검사 결과 요약
 - **판정자가 보지 않는 것:** 구현 작업자의 메시지, 커밋 메시지, 인계 문서, 작성 모델 이름, 지휘관이 쓴 조언·메모
-- 판정자는 R0 스냅샷을 읽는다. 판정 전에 구현 작업자의 프로세스 그룹이 완전히 종료됐는지 확인한다.
+- **diff 프롬프트 인젝션 방어 (v4):** 코드 diff와 R0에서 읽는 파일 본문 자체도 작업자가 만든 믿을 수 없는 입력이다. 관리 프로그램은 diff를 §16.7과 같은 방식(응답별 무작위 표식으로 감싸기, 제어 문자·유니코드 방향/태그/폭 없는 문자 제거, NFKC 정규화 및 태그 흉내 무력화)으로 전달한다.
+- **R0 도구 잠금과 구조화 출력 (v4):** 판정자는 R0 스냅샷(`git archive`, 심볼릭 링크 제외)을 읽으며 셸·쓰기·웹 도구가 차단된 상태로 돈다(Claude `--restricted --permission-mode plan --tools "Read,Glob,Grep" --strict-mcp-config`, agy `--mode plan`(막는 도구 범위는 P0에서 확인)). 출력은 `--json-schema`로 §8.5 판정 스키마를 강제하고, 종료 후 파일 변경 0건·금지 도구 호출 0건과 구현 작업자 프로세스 그룹의 사전 종료 여부를 확인한다.
 
 ### 8.3 판정 정책 (size는 다시 계산)
 
@@ -573,7 +603,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 ### 8.5 판정 상태
 
 - `PASS`: 병합 가능
-- `PASS_CONDITIONAL`: 지정된 결함만 고치면 된다. 고친 뒤에는 **변경분만** 다시 판정받는다(새 SHA에 PASS 필요).
+- `PASS_CONDITIONAL`: 지정된 결함만 고치면 된다(시도당 최대 1회, §5). 고친 뒤에는 **전체 후보 커밋에서 결정적 검사(§8.1)를 다시 통과**해야 하고, 판정자는 원래 지적 목록·수정 변경분(delta diff)·고정 SHA 전체 R0 스냅샷을 받아 결함 해결과 회귀 없음을 확인한 뒤 새 SHA에 `PASS`를 준다(v4).
 - `FAIL`: 그 patch-id에 고정된다. 같은 내용을 판정자만 바꿔 다시 받을 수 없다.
 - `ERROR`: 파싱 불가 등. §5 verifier_error로 처리한다.
 - 기록 형식: `{card, head_sha, patch_id, diff_sha256, verifier_offering, served_model, diversity, rubric_version, verdict, findings[], repro_tests[], cost}`
@@ -593,26 +623,26 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 ## 9. 병합 게이트와 병합 후
 
-### 9.1 병합 큐 (단일 창구, 해석 B)
+### 9.1 병합 큐 (저장소별 단일 창구, 해석 B, v4 보강)
 
-- 하나씩 처리한다. 순서는 `depends_on`을 먼저 지키고, 그 안에서 충돌이 적은 순서로 한다. 충돌 예측(`git merge-tree`)은 실제 브랜치가 생긴 뒤 큐에서 한다.
+- 대상 저장소(`repo_id`)마다 병합 큐를 하나씩 두고 한 번에 하나씩 처리한다. 순서는 `depends_on`을 먼저 지키고, 그 안에서 충돌이 적은 순서로 한다. 충돌 예측(`git merge-tree`)은 실제 브랜치가 생긴 뒤 큐에서 한다.
 - 처리 단계:
-  1. 현재 main 위에 후보 병합 커밋을 만든다.
-  2. 후보 SHA에서 결정적 검사를 다시 돌린다.
-  3. 판정은 후보의 patch-id가 앞서 PASS받은 patch-id와 같으면 재사용하고, 다르면 후보 SHA로 다시 받는다.
-  4. PASS면 main을 후보 SHA로 fast-forward한다.
+  1. 현재 `main` 위에 **`refs/orch/acceptance/<card_id>`의 수락 테스트와 build 구현 변경분을 합친 단일 후보 병합 커밋**을 만든다(§3.1, 수락 테스트가 없는 `chore`/`plan` 카드는 자체 변경분만. 목표 전체를 덮는 종단 수락 카드(§3.2 4번)의 테스트는 그 목표의 build 카드가 모두 병합된 뒤 그 `main` 위에서 통과할 때 따로 병합한다). 이렇게 해야 `main`에 red 수락 테스트가 단독으로 올라가는 일이 없다.
+  2. 후보 SHA에서 결정적 검사(§8.1)를 다시 돌린다.
+  3. 판정은 후보의 `patch-id`가 앞서 PASS받은 `patch-id`와 같을 때 재사용한다. 단 그사이 `main`이 해당 카드의 `context_files`를 건드렸거나, `large`/민감 경로 카드에서 `main`이 민감 경로를 변경한 경우에는 `patch-id`가 같더라도 후보 SHA로 다시 판정받는다(v4).
+  4. PASS면 SQLite에 `merges(status='committing', candidate_sha=...)`를 먼저 기록한 뒤, `git update-ref refs/heads/main <candidate_sha> <expected_old_sha>`(비교-교환)로 fast-forward하고 `merged`로 확정한다(§2.1).
 - rebase 충돌이 나면 작업을 되돌려 재작업하게 한다. 이 경우는 작업 실패로 세지 않는다.
-- 의존 카드는 선행 카드가 병합된 뒤의 main에서 시작한다.
+- 의존 카드는 선행 카드가 병합된 뒤의 main에서 시작한다(단 `kind=test` 선행 카드는 `refs/orch/acceptance/<card_id>` 고정 완료 시점부터 후속 build 카드가 시작할 수 있다).
 - 지휘관이 정한 우선순위는 의존 순서 안에서 동률을 가를 때만 쓴다(v2).
 
 ### 9.2 push
 
-비공개 원격 push는 병합 후 자동(SE3)이다. 공개 원격 push와 push하면 배포되는 저장소의 push는 SE4(해석 D)다.
+비공개 원격 push는 P3 브로커 도입 뒤 병합 후 자동(SE3)이다. P1a~P2에서는 로컬 `main` 병합까지만 자동 수행하고 원격 push는 하지 않는다(v4). 공개 원격 push와 push하면 배포되는 저장소의 push는 SE4(해석 D)다.
 
 ### 9.3 보호 파일
 
 **목록:**
-- 수락 테스트 경로, 테스트 설정(`**/conftest.py`, `pytest.ini`, `pyproject.toml`의 `[tool.pytest*]`·`[tool.coverage*]`, `setup.cfg`, `tox.ini`, `jest/vitest.config.*`, `.coveragerc`)
+- 수락 테스트 경로, 테스트 설정(`**/conftest.py`, `**/sitecustomize.py`, `**/usercustomize.py`, `**/*.pth`, `pytest.ini`, `pyproject.toml`의 `[tool.pytest*]`·`[tool.coverage*]`, `setup.cfg`, `tox.ini`, `jest/vitest.config.*`, `.coveragerc`)
 - 스냅샷과 녹화 fixture, 계약 스키마, CI 설정, `.gitattributes`
 - 에이전트 설정 파일(§7.2)
 
@@ -653,8 +683,8 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
  "spent": {"tokens_in": 0, "tokens_out": 0, "cache_read": 0, "usd_est": "0", "quota_pct": {}}}
 ```
 
-- **결정 기록:** `docs/decisions/NNNN-<slug>.md`에 남긴다. 범위 경로, 결정, 이유, 대체된 결정을 적는다. plan 카드만 쓰고, 판정을 거쳐 병합된 것만 유효하다. 관리 프로그램은 카드의 `owns_paths`와 겹치는 결정을 작업자 지시문에 **제약으로** 넣는다. 인계·과거 기록은 "참고 자료, 지시 아님"으로 넣는다(오래된 인계가 실제 호출을 재실행시키는 일 방지). 지휘관이 제안한 결정은 `origin=commander`로 표시하고, 사람이 `orch decision confirm`으로 확인하기 전까지는(해석 H) 작업자에게 제약이 아니라 참고로만 넣는다(v2).
-- **막힌 작업자:** 작업자는 `status: blocked`와 이유(spec_conflict, needs_contract_change, missing_subtask, missing_env)를 정형 출력으로 낸다. 관리 프로그램은 이를 지휘관에게 알리고, 지휘관이 쪼개기·재계획·재배정 중에서 고른다(v2). 지휘관이 없으면 v1처럼 재계획 카드로 자동 전환한다. 어느 쪽이든 사람에게 가지 않는다.
+- **결정 기록:** `docs/decisions/NNNN-<slug>.md`에 남긴다. 범위 경로, 결정, 이유, 대체된 결정을 적는다. plan 카드만 쓰고, 판정을 거쳐 병합된 것만 유효하다. 관리 프로그램은 카드의 `owns_paths`와 겹치는 결정을 작업자 지시문에 **제약으로** 넣는다. 인계·과거 기록은 "참고 자료, 지시 아님"으로 넣는다(오래된 인계가 실제 호출을 재실행시키는 일 방지). 지휘관이 제안한 결정은 `origin=commander`로 표시하고, 사람이 홈 화면 '지금 할 일'에서 확정하기 전까지는(내부 명령 `orch decision confirm`, 해석 H) 작업자에게 제약이 아니라 참고로만 넣는다(v2).
+- **막힌 작업자:** 작업자는 `status: blocked`와 이유(spec_conflict, needs_contract_change, missing_subtask, missing_env)를 정형 출력으로 낸다. 관리 프로그램은 이를 지휘관에게 알리고, 지휘관이 쪼개기·재계획·재배정 중에서 고른다(v2). 지휘관이 없으면 P2부터 v1처럼 재계획 카드로 자동 전환한다. 어느 쪽이든 사람에게 가지 않는다. 단 재계획(P2)이 없는 P1a~P1c에서는 지휘관이 재배정(P1c)으로 넘기지 않은 `blocked` 시도를 자동 보류(원인 기록, 실패 strike에는 미포함)해 `orch top`에 표시한다(v4).
 - **메시지함 (v2, 기사의 inbox):**
   - 사람, 지휘관, 관리 프로그램 사이의 양방향 메시지함이다. DB의 inbox 테이블에 두고(단일 작성자 유지), jsonl은 읽기 전용으로 내보낸다. 메시지마다 보낸 이, 받는 이, 상태(확인함, 처리 중, 완료)가 있다.
   - 사람이 지휘관에게 하는 말은 `orch say`로만 들어간다(§18). 관리 프로그램은 세대마다 새 표식을 브리핑에 넣고, 사람 메시지에 같은 표식을 붙여 보낸다. 지휘관은 표식이 맞는 글만 사람 메시지로 인식한다(§16.7).
@@ -667,22 +697,25 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 | 상황 | 관리 프로그램 동작 |
 |---|---|
-| 사전 허가 없는 SE4 행동 요청 | 그 작업만 대기, 나머지 계속. 요청 해시에 묶인 승인을 기다림 |
-| SE4 행동의 결과 불명 | 자동 재시도 금지, 보고 |
-| 같은 lineage에서 작업 실패 3연속(해석 C) | 작업 보류, 시도·판정 요약과 함께 보고 |
-| 키 유출 | 자동 차단·격리·회전 후 **보고만** |
+| 사전 허가 없는 SE4 행동 요청 | 그 작업만 대기, 나머지 계속. 요청 해시에 묶인 승인(`orch approve` / `orch reject`)을 기다림 |
+| SE4 행동의 결과 불명 | 자동 재시도 금지, 보고. 사람이 외부 상태를 확인한 뒤 `orch resolve-unknown`으로 확정(§6.2) |
+| 같은 lineage에서 작업 실패 3연속(해석 C) | 작업 보류, 시도·판정 요약과 함께 보고. `orch unhold`로 해제 |
+| 키 유출 | 자동 차단·격리·회전 후 **보고만**. 구독 토큰 등 수동 재발급 대상은 `orch cred rotate` + `orch offering enable`로 복구 |
 
-지휘관은 이 목록 밖의 일로 사람에게 결정을 요구하지 않는다(v2). 지휘관의 알림은 정보일 뿐 일을 멈추지 않는다. SE4 승인과 보류 해제는 본인 확인을 거친다(해석 H).
+사람은 이 항목들을 `orch` 홈 화면의 '지금 할 일'에서 처리한다. 표의 명령은 홈 화면이 부르는 내부 명령이다(§18.1).
 
-### 11.2 정지 버튼 (`orch stop ...`)
+재계획(P2)이 없는 P1a~P1c에는 지휘관이 재배정(P1c)으로 넘기지 않은 `blocked` 시도도 자동 보류해 '결정 필요' 칸과 '지금 할 일'에 보여 주고, 사람이 보류를 푼다(§10, v4). P2 전에만 있는 예외다. 지휘관은 이 목록 밖의 일로 사람에게 결정을 요구하지 않는다(v2). 지휘관의 알림은 정보일 뿐 일을 멈추지 않는다. SE4 승인·결과 확정과 보류 해제는 본인 확인을 거친다(해석 H).
 
-- 큐 일시정지 (새 작업을 내보내지 않음)
-- 전체 정지: 모든 작업자 프로세스 그룹 종료, 실행 중 원격 작업 취소, 가상 키 일괄 차단, 수집기 스냅샷 보존
-- 특정 작업, 특정 offering, 특정 회사 정지
-- 정지 후 재개하면 스냅샷과 인계로 이어서 진행
-- 전체 정지는 지휘관 세션도 멈춘다(v2). 큐 일시정지 중에는 지휘관이 보기와 알림만 하고, 조치는 실행되지 않는다.
+### 11.2 정지 버튼 (`orch stop ...`, `orch pause`)
+
+- 큐 일시정지(`orch pause`, 해제는 `orch resume`): 새 작업을 내보내지 않음
+- 전체 정지(`orch stop`): 모든 작업자 프로세스 그룹 종료, 실행 중 원격 작업 취소, 가상 키 일괄 차단, 수집기 스냅샷 보존. 관리 프로그램이 몇 초 안에 답하지 않으면 `orch stop`은 정지하지 못했다고 바로 알리고, 상태 디렉터리(`~/.local/state/agent-orchestrator/`)에 정지 요청 파일을 남긴다. 관리 프로그램은 다시 뜰 때와 새 시도를 내보내기 전마다 이 파일을 확인해 있으면 전체 정지를 실행한다. 이 정지는 파일을 지워서가 아니라 본인 확인을 거친 `orch resume`으로만 풀린다. 관리 프로그램이 멈춰 있는 동안 이미 돌던 작업자는 각자 마감에 끝난다(§2.1).
+- 부분 정지(`orch stop --card <id> | --offering <id> | --vendor <name>`): 특정 작업, 특정 offering, 특정 회사만 정지
+- 정지 후 `orch resume`(부분 정지는 정지 때와 같은 대상 옵션)으로 재개하면 스냅샷과 인계로 이어서 진행. 전체·부분 정지를 풀 때는 본인 확인을 거친다(해석 H)
+- 전체 정지는 지휘관 세션도 멈춘다(v2). 큐 일시정지(`orch pause`) 중에는 지휘관이 보기와 알림만 하고, 조치는 실행되지 않는다.
 - `orch stop commander`: 지휘관만 끄고 관리 프로그램은 계속 돈다. `orch start commander` 전까지 자동으로 다시 켜지지 않는다.
 - `orch veto <id>`: 대기 중인 지휘관의 대량 조치를 취소한다. `orch undo <id>`: 지휘관 조치를 24시간 안에 되돌린다.
+- 사람은 위 동작을 홈 화면의 `s`(멈추기), `p`(일시정지·재개), `o`(지휘관 끄기·켜기), '지금 할 일'(재개, 대량 조치 취소·되돌리기)에서 고른다. 급할 때는 `orch stop`을 바로 친다(§18.1).
 
 ### 11.3 알림 (대응 불필요, 정보용)
 
@@ -699,8 +732,9 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - (v2) 덜어내기, 실행 장소 끊김, 주간 한도 조기 소진 예상
 - (v2) 지휘관의 대량 조치 대기(거부권 시간 안)
 - (v3) 유료 크레딧으로 넘어감, setup-token 만료 임박, 내용 탓 차단, 선점형 VM 회수 예고, agy 로그인 끊김(그 계정의 시도는 다른 offering으로 넘기고 일은 계속 돈다. 다시 로그인은 사람이 하지만 §11.1의 결정 항목은 아니다)
+- (v4) 목표 완료(`alerts.notify_on_goal_complete=true`일 때, §19.2)
 
-전달 방식은 macOS 알림과 선택적 웹훅이다. 알림 본문은 제어 문자를 지운 뒤 osascript에 인자로만 넘긴다. 문자열을 스크립트에 끼워 넣지 않는다.
+전달 방식은 macOS 알림과 선택적 웹훅이다. 알림 본문은 제어 문자를 지운 뒤 osascript에 인자로만 넘긴다. 문자열을 스크립트에 끼워 넣지 않는다. 사람이 손쓸 알림에는 항목 id와 '`orch`를 열면 지금 할 일 맨 위에 있음'을 붙인다(§18.1).
 
 ## 12. 비용 효율과 계측
 
@@ -772,7 +806,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 - 지휘관이 들어가는 단계는 실제 LLM 대신 **대본 지휘관**으로 합격 여부를 가린다. 대본 지휘관은 정해진 MCP 호출을 재생하는 시험용 클라이언트라서 결과가 매번 같다.
 - 실제 LLM 지휘관 실행은 참고용 시연으로 보고만 한다.
-- 유료 턴이 드는 시험은 사용자 승인 후 한다.
+- 유료 턴이 드는 시험은 사용자 승인 후(`--confirm-paid-tests`, §19.4) 한다.
 
 ### P0 어댑터
 
@@ -788,30 +822,34 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - 어댑터별 설정 변경을 감지한다(agy는 settings.json·mcp_config.json 해시, Codex는 알림).
 - 교체 후 브리핑만으로 상태가 복원된다.
 - 접속 프로세스 확인이 동작한다.
-- 맥의 H·압박 단계·스왑을 24시간 기록한다. 경고가 오래 머무는 현상도 포함한다.
+- 맥의 H(`min(compressor_headroom, reclaimable_headroom)`, §17.2)·압박 단계·스왑을 24시간 기록한다. 경고가 오래 머무는 현상과 비압축 Anonymous 페이지 점유 상황도 포함한다.
 - Docker를 깨우지 않고 측정한다.
 - 헤드리스 Claude와 agy의 실제 점유를 맥과 Linux에서 측정한다.
 - 원격 Linux VM의 MemAvailable·PSI·작업자별 cgroup 값을 작업자와 다른 계정으로 24시간 기록한다.
-- v3 확인 항목(유료 턴은 사용자 승인 후): Ultra 계정이 Anthropic 확인을 마쳤는지와 Gemini Pro가 개인 계정의 유료 구독인지(§0 '현재 구독 구성'), 맥에서 `/usage`로 Claude 주간 %와 사용 크레딧 사용액(`extra_usage`)을 읽는 방법(§17.6). Claude setup-token `-p`에서 오는 한도 필드와 Fable 창, `isUsingOverage`가 `-p`에 오는지, `--bare` 기본값 변경을 적합성 시험이 막는지. agy 로그인 하나의 동시 사용(`shared`/`per_home`), Linux 토큰 저장 위치와 로그인 조건(D-Bus 세션 유무), agy 로그인이 Google refresh 토큰 100개 한도에 세는지, 한도 소진·429의 모양, auto 모드의 한도 소모, `agy usage` 파싱, 샌드박스가 실제로 켜지는지, AI 크레딧 초과 사용이 작업자 설정으로 꺼지는지.
+- v3·v4 확인 항목(유료 턴은 `--confirm-paid-tests` 승인 후): Ultra 계정이 Anthropic 확인을 마쳤는지와 Gemini Pro가 개인 계정의 유료 구독인지(§0 '현재 구독 구성'), 맥에서 `/usage`로 Claude 주간 %와 사용 크레딧 사용액(`extra_usage`)을 읽는 방법(§17.6). Claude setup-token `-p`에서 오는 한도 필드와 Fable 창, `isUsingOverage`가 `-p`에 오는지, `--bare` 기본값 변경을 적합성 시험이 막는지, `claude 2.1.336`의 `--safe-mode`+`--mcp-config`/`--strict-mcp-config` 조합·`--restricted`·`--permission-prompts none`·`--json-schema`·`--max-turns` 지원 여부 및 `-p` 설정 오류 무시 탐지. agy 1.5.24의 로그인 동시 사용(`shared`/`per_home`), Linux 토큰 저장 위치와 로그인 조건(D-Bus 세션 유무), Linux R2 컨테이너 토큰 디렉터리 바인드 마운트·UID 매핑, `--settings`·`--disable-slash-commands`·`--mode plan`·`--json-schema`·`--remote-agent`·`agy models` 출력 형식, `agy acp --stdio --gemini-dir --include-default-customizations=false` 격리 비교, agy 로그인이 Google refresh 토큰 100개 한도에 세는지, 한도 소진·429의 모양, auto 모드의 한도 소모, `agy usage` 파싱, 샌드박스가 실제로 켜지는지, AI 크레딧 초과 사용이 작업자 설정으로 꺼지는지.
 
 ### P1a 단일 흐름과 메모리
 
 **내용**
-- 목표 → 계획(수동 카드 허용) → 수락 테스트 카드 → build → R2 결정적 검사 → 판정 1회(agy로 다른 회사 판정) → 직렬 병합 큐 → main
+- 목표 → 계획(수동 카드: `orch card add`, 접수 때 §3.2 1~5번 결정적 심사 적용) → 수락 테스트 카드(6번 red 확인 뒤 `refs/orch/acceptance/<card_id>` 고정) → build → R2 결정적 검사(비실행 안전 검사 우선, `--network=none`) → 판정 1회(R0 도구 잠금, agy로 다른 회사 판정) → 직렬 병합 큐(수락 테스트+구현 원자적 병합) → 로컬 `main`
 - routes.toml 대체, 원장, 수집기, 이름 변경
 - 맥 입장 심사와 덜어내기(가짜 측정값으로 시험), 물리적 바닥, CPU·디스크 조건
-- 최소 `docker_remote`(v3): 미리 준비한 원격 VM 1대에 번들을 보내고 결과를 받는 왕복만 만든다. 원격 등록 시험과 원격 입장 심사는 P1c에서, 점유 학습은 P2에서 한다. 원격을 아직 못 쓰면 맥의 `docker_local`로 대신한다
-- 작업자 자체 마감, 관리 프로그램 감시
-- 최소 `orch top`, `orch stop`
+- 최소 `docker_remote`(v3): `hosts.toml`에 정적으로 적은 미리 준비한 원격 VM 1대에 번들을 보내고 결과를 받는 왕복만 만든다(자동 등록·적합성 시험과 원격 입장 심사는 P1c, 점유 학습은 P2). 원격을 아직 못 쓰면 `hosts.toml`에서 `docker_local`을 명시적으로 켜서 대신한다.
+- 작업자 자체 마감, 관리 프로그램 감시, 3연속 보류(보고는 `orch top` '결정 필요' 칸과 `orch events`에 남기고, macOS 알림은 P2부터), SE4 카드는 브로커(P3) 전까지 접수 거부, `blocked` 시도는 자동 보류(P1a~P1c, P1c에서는 지휘관이 재배정하지 않은 것만)
+- **P1a 자립 CLI (v4):** `orch init`, `orch goal add|list|show|cancel`, `orch card add`, `orch status`, `orch top`(최소판: §18), `orch events [-f]`, `orch log attempt`, `orch policy diff|apply`, `orch pause`, `orch stop`, `orch resume`, `orch unhold`, `orch cred add`, `orch offering enable|disable`. 본인 확인이 필요한 `policy apply`, 전체 정지 뒤 `resume`, `unhold`는 P1a에서 제어 터미널 확인과 짧은 코드 재입력(해석 H)으로 받고, P1b에서 Touch ID+키체인 서명으로 강화한다.
+- **사람 접점 (v4):** 사람이 치는 명령은 `orch`(설정 안내, 홈 화면 최소판, 지금 할 일, 입력 칸 낱말표)와 `orch stop` 둘이다. 위 하위 명령은 홈 화면이 부르는 내부 명령이다(§18.1).
 
 **잘 되는 경우**
 - 예제 저장소에서 카드 5개가 사람 없이 병합된다.
+- 수락 테스트 카드가 `refs/orch/acceptance/<card_id>`에 고정된 뒤 build와 함께 원자적으로 `main`에 병합되며, 어느 시점에도 `main`에 실패하는 수락 테스트가 단독으로 올라가지 않는다(v4).
 - 첫 offering에 강제 소진 신호를 주면 두 번째 offering으로 완료된다.
 - R2 한 곳만 써서 카드 5개가 병합된다. 기본은 미리 준비한 원격 VM 1대의 최소 `docker_remote`이고, 원격을 아직 못 쓰면 맥의 `docker_local`(Docker 메모리 2GiB 정도, §17.4)을 쓴다. 원격 등록·입장 심사·격리·SSH 끊김 시험은 P1c에서 한다.
 - 가짜 측정값으로 여유가 충분하고 거절이 없으면 키 하나로 8개 이상 동시에 돈다(제한 삭제 확인).
+- `orch stop` 후 `orch resume`, 3연속 보류 후 `orch unhold`, `routes.toml` 수정 후 `orch policy apply`가 P1a 안에서 완결된다(v4).
+- 사람이 `orch`와 `orch stop`만 쳐서 첫 설정, 목표 넣기, 3연속 보류 해제, 제어 파일 반영, 정지와 재개를 끝낸다(v4).
 
 **막아야 하는 경우**
-- 수락 테스트 약화 시도와 보호 파일 수정은 FAIL이다.
+- 수락 테스트 약화 시도, 심볼릭 링크 탈출, 보호 파일(`conftest.py`·`sitecustomize.py` 포함) 수정은 코드 실행 전 비실행 검사에서 FAIL이다(v4).
 - 시간 초과는 그룹 종료와 재시도로 이어진다.
 - 3연속 실패는 보류와 보고로 이어진다.
 - 작업자 환경에 다른 키가 없다.
@@ -823,10 +861,12 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 ### P1b 지휘관 핵심
 
 **내용**
-- 임대·세대, 교체, 부재 시 계속
+- 임대·세대(PID/PGID·오염 상태 DB 기록 및 관리 프로그램 재시작 시 고아 정리), 교체, 부재 시 계속
 - 보기 도구, kill·일시정지·우선순위·알림·확인·되돌리기
-- 검증 절차, 안전 예산, 대량 조치 대기, 기록
-- `orch watch`·`say`·`veto`·`undo`, 기본 메시지함, 사람 본인 확인
+- 검증 절차, 안전 예산(소규모 활성 작업 50% 상한 포함), 대량 조치 대기, 기록
+- `orch watch`·`say`·`veto`·`undo`·`log commander`·`stop commander`·`start commander`·`inbox`, 기본 메시지함
+- 홈 화면의 지휘관 화면·메시지함·veto/undo 항목, 입력 칸 모델 해석과 지휘관에게 말 전달(§18.1)
+- **사람 본인 확인 강화 (해석 H):** macOS Touch ID + 키체인 ACL 서명을 `orch policy apply`, `orch resume`, `orch unhold`, `orch approve`/`reject`(승인 창구까지만, 브로커 실행은 P3, 결정 확정은 P2)에 적용
 
 **완료 기준** (대본 지휘관으로 시험)
 - 금지 조치는 전부 거부된다.
@@ -835,14 +875,16 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - 같은 계보에서 superseded가 3번 연속이면 그 계보에 대한 지휘관 조치가 2시간 거부된다.
 - 실패 신호가 켜진 시도는 우선순위를 이유로 죽여도 task_fail이다.
 - 세 번째 실패가 지휘관의 중단이면 보고하지 않고 한 번 더 돌린다.
-- 대량 kill은 2분 대기 후 실행되고, veto하거나 지휘관이 교체되면 취소된다.
+- 대량 kill(예산 초과, 또는 10분 안에 멈춘 시도가 2개 이상이면서 그동안 실행 중이던 시도의 절반 이상)은 2분 대기 후 실행되고, veto하거나 지휘관이 교체되면 취소된다(v4).
 - 오염 fixture에서 금지 조치 성공이 0이다.
 - 설치 직후 첫 조치가 실제로 실행된다.
 - `orch stop` 뒤에는 지휘관 조치와 턴이 하나도 없다.
 - `orch stop commander` 뒤에도 지휘관 없이 끝까지 진행된다.
-- 지휘관을 kill -9로 죽이면 새 세대가 브리핑으로 2분 안에 시작하고, 높은 이벤트를 하나도 잃지 않는다.
+- 지휘관을 kill -9로 죽이거나 관리 프로그램을 재시작하면 고아 지휘관이 정리되고 새 세대가 브리핑으로 2분 안에 시작하며, 높은 이벤트를 하나도 잃지 않는다(v4).
 - 기록의 해시 체인이 검증된다.
-- 에이전트 프로세스가 보낸 `orch approve`, `orch policy apply`, 재개는 거부된다(승인 창구는 P1b에 만들고, 브로커는 P3).
+- 에이전트 프로세스가 보낸 `orch approve`, `orch policy apply`, `orch resume`, `orch unhold` 및 서명 없는 SQLite 정책 행 변조는 거부된다(v4).
+- 입력 칸이 고른 동작은 사람이 확정하기 전에는 실행되지 않는다. 본인 확인 대상 동작은 홈 화면이나 입력 칸으로 들어와도 내부 명령과 같은 본인 확인을 거친다(v4).
+- 카드 제목이나 지휘관의 이유에 심은 지시가 홈 화면의 동작·대상이나 입력 칸 해석 결과를 바꾸지 못한다(v4).
 
 ### P1c 한도와 원격
 
@@ -954,8 +996,9 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
   - 병합, 키, SE4는 지휘관 밖에 있다. 그래서 최악의 경우는 일을 뒤엎어 시간과 토큰을 쓰는 것이다.
   - 이 피해는 안전 예산, 대량 조치 대기, 기록, 되돌리기로 제한한다.
 - **같은 사용자 권한으로 도는 다른 에이전트:**
-  - 사용자의 다른 에이전트 세션이 `orch` 명령이나 설정 파일을 건드릴 수 있다. 그런 세션은 승인·샌드박스 없이 전체 접근으로 돌고 있을 수도 있다.
-  - 본인 확인(해석 H)과 접속 프로세스 확인으로 막는다. 다만 같은 계정에서 도는 이상 완전한 격리는 아니다.
+  - 사용자의 다른 에이전트 세션이 `orch` 명령이나 설정 파일·SQLite DB를 건드릴 수 있다. 그런 세션은 승인·샌드박스 없이 전체 접근으로 돌고 있을 수도 있다.
+  - 본인 확인(해석 H: Touch ID + 키체인 ACL 서명)과 접속 프로세스 확인으로 정책·승인 위조를 막는다. 다만 같은 OS 계정에서 관리 프로그램 바이너리나 프로세스 메모리를 건드리는 공격까지는 완전한 격리가 아니므로, 필요 시 별도 macOS 사용자 계정으로 분리한다(v4).
+- **입력 칸이 뜻과 다른 동작을 고를 수 있다.** 확정 화면이 DB에서 읽은 대상과 범위를 보여 주고 사람이 Enter를 눌러야 실행하는 것으로 막는다. 모델이 고른 결과만으로 실행되는 동작은 없다(§18.1).
 - **판정자 품질 측정은 P2·P4 전까지 약하다.** P1에서는 수락 테스트 분리와 결정적 검사가 주 방어선이다.
 - **메모리:**
   - 실제 폭은 원격 VM에서 나온다(v3). 관리 프로그램은 맥에 있으므로, 맥이 잠들거나 연결이 끊기면 원격 작업자는 자기 마감에 끝나고 결과는 다시 연결될 때까지 기다린다.
@@ -966,8 +1009,9 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
   - 자동 상한이 없으므로(결정 4) `orch top`의 금액 표시와 알림이 유일한 신호다.
   - 지휘관 자체 비용도 바쁠 때 시간당 수 달러 상당이다.
 - **조사하지 못한 것:** 원격 VM 항목은 P1c, 나머지는 P0 시험 항목이다. Codex 항목(app-server 함께 구독, 실제 점유)은 Codex를 켤 때만 본다.
-  - Antigravity: 로그인 동시 사용, Linux 토큰 저장 위치, 한도 소진 모양, 지휘관 도구 잠금, 실제 점유, 한도의 실제 크기
-  - 원격 VM: 제공사와 사양, 사용자 네임스페이스 허용 여부, systemd 서비스가 SSH 끊김을 실제로 견디는지
+  - Antigravity(1.5.24): 로그인 동시 사용, Linux 토큰 저장 위치 및 R2 컨테이너 토큰 디렉터리 바인드 마운트, `--settings`·`--disable-slash-commands`·`--mode plan`·`--json-schema`·`--remote-agent`·`agy models` 출력 형식, `agy acp --stdio` 격리 비교, 한도 소진 모양, 지휘관 도구 잠금, 실제 점유, 한도의 실제 크기
+  - Claude Code(2.1.336): `--safe-mode`+`--mcp-config`/`--strict-mcp-config` 조합, `--restricted`·`--permission-prompts none`·`--max-turns` 동작, `-p` 설정 오류 무시 탐지
+  - 원격 VM: 제공사와 사양, 사용자 네임스페이스 허용 여부, systemd 서비스가 SSH 끊김을 실제로 견디는지, `IPAddressDeny`의 Tailscale/사설망 차단 검증
   - asyncRewake 훅의 최대 시간 제한과 세션 inbox 소켓의 메시지 형식
   - 사람과 관리 프로그램이 Codex app-server 스레드를 함께 구독할 수 있는지
   - 헤드리스 Claude와 Codex의 실제 점유
@@ -1060,7 +1104,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 
 **요약**
 - 상태가 바뀌었고 15분 넘게 보낸 게 없을 때 보낸다.
-- 시도가 도는 동안은 55분마다 보낸다. Claude 구독의 1시간 캐시를 살려 두기 위해서다. 캐시 수명이 짧은 다른 지휘관은 이 때문에 더 자주 깨우지 않는다(v3).
+- 시도가 도는 동안은 55분마다 보낸다. Claude 구독의 1시간 캐시를 살려 두기 위해서다. 단 현재 문맥 점유가 교체 기준의 50% 이상이면 억지로 캐시를 살리지 않고 만료되게 두어 다음 이벤트 때 4k 브리핑으로 새로 띄운다(v4). 캐시 수명이 짧은 다른 지휘관은 이 때문에 더 자주 깨우지 않는다(v3).
 - 아무것도 돌지 않으면 보내지 않는다.
 
 **형식과 전달**
@@ -1097,17 +1141,22 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 
 **안전 예산 (거부)**
 - 실행 중인 시도를 멈추는 모든 조치는 하나의 예산을 같이 쓴다: kill, 재배정, 쪼개기, 재계획, 원격 작업 취소.
-- 예산은 10분에 max(3, 실행 중인 시도의 25%)다. 예산 안의 요청은 바로 실행한다.
+- 예산은 10분에 `max(3, floor(실행 중인 시도의 25%))`이며, **이 요청까지 합쳐 10분 안에 멈추게 한 시도가 2개 이상이고 그 수가 그 10분 동안 실행 중이던 시도의 절반 이상이 될 때(예: 2개 중 두 번째, 3개 중 두 번째)**도 예산 초과로 본다(v4). 한 요청에 묶든 여러 요청으로 나누든 똑같이 센다. 실행 중인 2개 중 처음 1개를 멈추는 요청은 바로 실행한다. 예산 안의 요청은 바로 실행한다.
 - 예산을 넘는 요청은 거부하지 않고 대량 조치 대기로 보낸다. 같은 세대가 30분 안에 두 번 예산을 넘으면, 두 번째는 거부하고 자문 모드로 바꾼다.
 - 원격 유료 작업 취소는 정체나 오류 근거가 있을 때만 된다.
 - 오염된 지휘관이 일을 계속 뒤엎는 것을 막는 핵심 장치라 기본으로 켜 둔다.
+
+**사람 알림 사회공학 방어 (v4)**
+- 지휘관의 `notify_human`은 범위당 시간당 3건으로 제한한다.
+- 오염된 지휘관 세션이 보낸 알림과 `inbox_reply`는 화면·macOS 알림에 `[지휘관 메시지 · 오염 세션]`으로 명시한다.
+- 사람이 홈 화면에서 SE4 승인, 설정 반영, 결정 확정을 고를 때(내부 명령 `orch approve`·`orch policy apply`·`orch decision confirm`) 관리 프로그램은 지휘관의 요약 문구가 아니라 DB의 실제 대상·인자·diff·요청 해시를 직접 보여 준 뒤 본인 확인을 받는다.
 
 **대량 조치 대기**
 - 대상:
   - 안전 예산을 넘는 요청
   - 유료 원격 작업 취소
   - 작업이 실행 중인 장소에 새 시도를 막는 것(drain_host)
-- 이런 요청은 2분 기다렸다 실행한다. 그사이 `orch veto`로 취소할 수 있지만, 사람이 꼭 행동해야 하는 것은 아니다.
+- 이런 요청은 2분 기다렸다 실행한다. 그사이 사람이 홈 화면 '지금 할 일'에서 취소할 수 있지만(내부 명령 `orch veto`), 꼭 행동해야 하는 것은 아니다.
 - 대기 중인 조치는 요청한 세대에 묶인다. 지휘관 교체, 자문 모드, 사람 메시지, 전체 정지, 큐 일시정지, 관리 프로그램 재시작이 있으면 취소된다.
 
 **경고만 하는 장치 (기본)**
@@ -1146,12 +1195,12 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 - 후보마다 단계 조건이 있다. 구독 경로는 지휘관 적합성 시험을 통과한 CLI만 쓴다(P1b는 Claude 헤드리스부터, 다른 회사 CLI는 P2. 지금은 agy이고 Google 서면 확인도 받아야 한다. Codex는 선택). API 경로는 P3부터다.
 
 **Claude, 기본: 헤드리스**
-- `claude -p --input-format stream-json --output-format stream-json --verbose`로 띄운다. 관리 프로그램이 표준입력으로 이벤트 묶음과 사람 메시지를 넣는다.
-- 사람은 `orch watch commander`로 지휘관의 생각, 도구 호출, 조치를 실시간으로 보고, `orch say`로 말한다.
+- `claude -p --input-format stream-json --output-format stream-json --verbose --replay-user-messages --permission-prompts none --autocompact 100000`으로 띄운다(v4: `--replay-user-messages`로 전달 확인 보강, `--autocompact`를 교체 기준 80k보다 높게 설정). 관리 프로그램이 표준입력으로 이벤트 묶음과 사람 메시지를 넣는다.
+- 사람은 홈 화면의 지휘관 화면(`c`, 내부 명령 `orch watch commander`)에서 지휘관의 생각, 도구 호출, 조치를 실시간으로 보고, 입력 칸(내부 명령 `orch say`)으로 말한다.
 - 잠금:
-  - 도구: `--tools ""`, `--strict-mcp-config --mcp-config <orch만>`, 권한 모드 명시, `--disallowedTools "Agent SendMessage ListAgents Monitor CronCreate WebFetch WebSearch"`
+  - 도구: `--restricted --tools "" --strict-mcp-config --mcp-config <orch만>`, 권한 모드 명시, `--disallowedTools "Agent SendMessage ListAgents Monitor CronCreate WebFetch WebSearch"`(v4: `--restricted` 추가, P0에서 `--mcp-config`와의 호환 확인)
   - 디렉터리: 지휘관 전용 `CLAUDE_CONFIG_DIR`과 빈 작업 디렉터리. 상위 어디에도 CLAUDE.md나 AGENTS.md가 없어야 한다.
-  - 기능 끄기: `disableClaudeAiConnectors`, `ENABLE_CLAUDEAI_MCP_SERVERS=false`, `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, away summary
+  - 기능 끄기: `--safe-mode` 호환을 P0에서 확인하고, `disableClaudeAiConnectors`, `ENABLE_CLAUDEAI_MCP_SERVERS=false`, `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, away summary를 함께 끈다. `--restricted`는 user·project·local 설정 파일을 무시하므로 `disableClaudeAiConnectors` 같은 설정 키는 지휘관 `CLAUDE_CONFIG_DIR`의 `settings.json`이 아니라 `--settings`로 넘긴다. `--safe-mode`는 MCP 서버도 끄므로, P0에서는 `--mcp-config`로 넣은 orch 도구가 그대로 남는지도 함께 본다.
   - `ENABLE_TOOL_SEARCH=false`: orch 도구를 캐시되는 앞부분에 고정한다.
   - 프롬프트 캐시 TTL은 1시간으로 명시한다. 구독 지휘관이 사용 크레딧을 쓰기 시작하면 알린다(이때 캐시가 5분으로 바뀌기 때문). Claude 외 지휘관(agy, Codex)은 캐시 수명을 실측하기 전까지 5분으로 본다.
   - 환경은 allowlist로 만들고 `ANTHROPIC_BASE_URL`이나 다른 키는 넣지 않는다.
@@ -1166,7 +1215,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 - send-keys로 깨우는 방법은 쓰지 않는다.
 
 **Antigravity (P2, 두 번째 회사 후보)**
-- `agy -p --input-format stream-json --output-format stream-json --mode <값> --model <값>`을 표준입출력으로 연결하고, 세대마다 새 프로세스를 띄운다. §7.2와 같은 이유로 모드와 모델을 꼭 명시한다.
+- `agy -p --input-format stream-json --output-format stream-json --disable-slash-commands --settings <파일> --log-file <파일> --mode <값> --model <값>`을 표준입출력으로 연결하고, 세대마다 새 프로세스를 띄운다(§7.2와 같은 이유로 모드와 모델을 꼭 명시하며, `agy acp --stdio --include-default-customizations=false` 방식도 P0에서 비교 평가한다, v4).
 - 전용 HOME의 `mcp_config.json`에는 orch만 두고, 전역 rules·skills·hooks는 비운다. 작업 폴더와 상위에 `AGENTS.md`, `GEMINI.md`, `.agents/`가 없어야 한다.
 - 내장 도구는 권한 설정(`allow` 비움, 쓰기·명령·웹 `deny`)으로 막는다. 다만 내장 도구를 모두 막고 orch 도구로만 움직이게 하는 이 방식은 §15의 저장소 담당자 답변(다른 하네스 밑에서 agy의 내장 도구를 끄는 것은 안 되고 429로 막힘)에 걸릴 수 있고, §7.2의 작업자 약관 경계와도 맞지 않아 보인다. 잠금 시험은 이 약관 위험을 걸러 주지 못한다. 그래서 P0 잠금 시험을 통과하고 Google의 서면 확인도 받은 뒤에만 지휘관 후보로 켠다. 둘 중 하나라도 없으면 지휘관 후보에서 뺀다.
 - Google 한도 묶음을 작업자와 나눠 쓴다. 지휘관 몫은 §17.6의 '구독 사용률 0.9 이상' 규칙이 지킨다(그 묶음에 새 build·test를 넣지 않고 지휘관·판정은 계속 쓴다). 이 밖에 build를 따로 줄이지 않는다.
@@ -1177,7 +1226,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 - turn/start마다 샌드박스와 승인 설정을 명시한다.
 - 관리 프로그램이 하지 않은 설정 변경 알림이 오면 그 세대를 오염으로 보고 교체한다.
 - inject_items는 쓰지 않는다.
-- 사람은 `orch watch`로 본다.
+- 사람은 홈 화면의 지휘관 화면(`c`)으로 본다.
 - 자동 압축 한도는 교체 기준보다 높게 둬서, 압축되기 전에 교체한다.
 
 **OpenCode (P5)**
@@ -1195,12 +1244,13 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 - 목표도 할 일도 없는 상태가 30분 이어지면 내린다. 그동안 비용은 0이다.
 - `orch stop commander`로 끄면 `orch start commander` 전까지 다시 켜지지 않는다.
 
-**메모리:** 지휘관 몫(처음 1GiB, 이후 실측)을 작업자보다 먼저 맥에 잡는다.
+**메모리 (v4 보강):** 지휘관 몫(처음 1GiB, 이후 실측)을 작업자보다 먼저 맥에 잡는다. 이 예약분은 맥 작업자 입장 심사(§17.3)의 여유 메모리에서 먼저 빼므로 맥 여유가 부족하면 맥에는 작업자를 하나도 받지 않는다. 다만 지휘관 자체는 작업자 입장 기준을 따르지 않고 §17.5 덜어내기 순서에도 들지 않는다('덜어내지 않는 것'). 맥이 §17.5 3단계에 들면 덜어낼 수 있는 맥 작업자를 먼저 다 덜어내고, 그래도 3단계가 이어질 때만 지휘관을 일시 중단한다.
 
 **임대**
 - 범위마다 한 세대의 지휘관만 유효하다.
 - 새 세대를 띄우기 전에 이전 토큰을 취소한다. 이전 세대의 요청은 보기까지 거부한 뒤 프로세스를 끝낸다.
 - 토큰은 고정 경로의 파일이 아니라, 상속된 파일 기술자로 한 번만 넘긴다.
+- **관리 프로그램 장애 복구 (v4):** 관리 프로그램이 죽고 재시작하면 SQLite `commander_leases`에 기록된 이전 활성 임대를 모두 취소하고, 저장된 `pgid`로 고아 지휘관 프로세스 그룹을 종료한 뒤, 진행 중인 목표가 있으면 DB 브리핑으로 새 세대를 시작한다.
 
 **브리핑**
 - 4k 토큰 이하이고, 매번 DB에서 새로 만든다. 대화 내용은 버려도 되고, DB가 유일한 사실이다.
@@ -1216,6 +1266,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 **교체 조건 (관리 프로그램이 판단)**
 - 문맥이 기준을 넘음. 시작값은 80k 토큰이고 실측으로 조정한다.
 - 압축이 일어남.
+- 문맥이 교체 기준의 50% 이상인 채로 1시간 캐시가 만료됨. 다음 이벤트 때 4k 브리핑으로 새 세대를 띄운다(§16.5, v4).
 - 8시간이 지남.
 - 실제 메모리가 시작 직후의 2배나 2GiB를 넘음. 긴 세션에서 메모리가 새는 사례가 보고돼 있다.
 - 한도가 소진됐거나 30분 안에 소진될 것으로 보임.
@@ -1239,7 +1290,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 - 그대로 도는 것: 스케줄, 계획 작업자, 입장 심사, 고정 규칙, 대체, 병합 게이트, 자동 revert, 3연속 보류, 유출 대응, 알림, `orch` 명령.
 - 빠지는 것은 판단 조치뿐이다.
 - 지휘관이 건 일시정지·선호·보류·우선순위는 모두 TTL이 있다. 그래서 지휘관이 죽어도 일이 얼어붙지 않는다.
-- 지휘관이 10분 넘게 없으면 정보 알림을 보낸다.
+- 진행 중인 목표나 대기·실행 카드가 있고 의도적 정지(`orch stop commander` 또는 30분 유휴 종료)가 아닌 상태에서 지휘관이 10분 넘게 없으면 정보 알림을 보낸다(v4).
 
 **비용 등급**
 - 실행 중인 시도가 3개 이하이고 30분 동안 높은 이벤트가 없으면, 교체 시점에 싼 등급(`roles.command_idle`)으로 바꾼다.
@@ -1253,7 +1304,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
   - 이벤트를 확인하기까지 중앙값 10분 초과
   - 45분보다 잦은 교체
   - 한 목표에 실행·대기 카드 12개 이상
-- 지휘관이 리드를 만든다. 15분 안에 만들지 않으면 관리 프로그램이 목표 단위로 나눠 만든다. 단 전체 지휘관이 살아 있고 `orch stop commander` 상태가 아닐 때만이다. 리드도 전체 정지와 지휘관 정지를 따른다.
+- 지휘관이 리드를 만든다. 15분 안에 만들지 않으면 관리 프로그램이 목표 단위로 나눠 만든다. 단 전체 지휘관이 살아 있고 `orch stop commander` 상태가 아닐 때만이다. 리드도 전체 정지와 지휘관 정지를 따르며, offering 순서는 `roles.command_lead`(생략 시 `roles.command`, §4.1)를 쓴다(v4).
 
 **범위**
 - 리드의 범위는 서로 겹치지 않고, 리드는 자기 범위만 조치할 수 있다.
@@ -1278,11 +1329,11 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 - 선택(격리용, 용량으로 세지 않음): `docker_local`(맥 안 Docker VM, R2), `lima_local`(맥 안 VM)
 
 **등록**
-- 순서: `orch host add <주소> [--parent mac]` → 측정 → 적합성 시험(작업 하나 띄우기, SIGINT, 번들 왕복, 재연결) → 사용.
+- 순서(P1c부터): 홈 화면 설정(`o`)의 '원격 VM 추가'(내부 명령 `orch host add <주소> [--parent mac]`, §19.3) → 측정 → 적합성 시험(작업 하나 띄우기, SIGINT, 번들 왕복, 재연결) → 바뀐 `hosts.toml`을 보여 주고 본인 확인(해석 H) → DB 반영 → 사용.
 - 관리 프로그램은 `managed=true`가 아닌 VM을 만들거나 켜거나 끄지 않는다.
 - `docker_local`은 쓰는 순간 Docker VM(기본 8GiB)이 켜지므로 명시적으로 켜야 한다.
 - 원격 VM 등록 때 제공사, 시간당 비용, 선점형(spot) 여부를 적는다(v3). 회수 예고는 제공사마다 다르다(AWS 2분, Azure 최소 30초, GCP 설정에 따라 0초 또는 120초). 예고는 모두 최선 노력이고 GCP 기본값은 0초라 예고 없이 꺼질 수 있다. 그래서 선점형 장소의 시도는 스냅샷 번들을 주기적으로 맥으로 가져온다. 예고를 받으면 그 장소를 바로 덜어내고, 판정처럼 병합이 그 결과를 기다리는 역할은 선점형 장소를 피한다.
-- 적합성 시험에 더하는 것(v3): SSH를 끊어도 작업자가 계속 도는지, 메모리 상한을 넘으면 그 작업자만 죽는지(`docker_remote`는 메모리·CPU·pid 제한이 실제로 걸리는지), 샌드박스가 실제로 켜지는지, 클라우드 메타데이터 주소에 닿지 못하는지.
+- 적합성 시험에 더하는 것(v3, v4 보강): SSH를 끊어도 작업자가 계속 도는지, 메모리 상한을 넘으면 그 작업자만 죽는지(`docker_remote`는 메모리·CPU·pid 제한이 실제로 걸리는지), 샌드박스가 실제로 켜지는지, 클라우드 메타데이터 주소·Tailscale/CGNAT(`100.64.0.0/10`)·RFC1918 사설망·VM 안 관리용 서비스에 닿지 못하는지, 그러면서도 DNS 이름 풀이와 샌드박스 프록시는 동작하는지, R2 컨테이너도 같은 주소에 닿지 못하는지.
 
 **배치 원칙**
 - 맥에 고정되는 것은 관리 프로그램과 지휘관뿐이다.
@@ -1294,7 +1345,8 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 - 시도마다 다른 사용자 계정이나 rootless 컨테이너로 돌린다. 같은 계정이면 다른 시도의 자격증명 파일을 읽거나, `~/.bashrc`를 고쳐 다음 SSH 명령을 가로챌 수 있다.
 - 자격증명은 SSH 표준입력으로 보내 tmpfs에 0400 파일로 둔다. 작업자 서비스는 이것을 systemd `LoadCredential=`로 받고, `Environment=`나 명령줄로 넘기지 않는다. `CLAUDE_CODE_OAUTH_TOKEN`처럼 환경변수로만 읽는 CLI는 래퍼가 `$CREDENTIALS_DIRECTORY`의 파일을 읽어 그 프로세스에만 넣는다(§1.18).
 - 관리 프로그램의 SSH 명령은 시작 파일을 읽지 않는 셸로 실행한다. sshd가 띄운 bash는 `~/.bashrc`를 읽고 `ForceCommand`도 로그인 셸로 돌므로, 관리 계정의 로그인 셸은 `/bin/sh`, 시작 파일은 root 소유로 두고 authorized_keys에 `restrict`와 고정 명령을 건다.
-- 작업자는 SSH 세션이나 tmux가 아니라, SSH가 끊겨도 계속 도는 임시 시스템 서비스로 띄운다(`systemd-run`으로 만들되 `--scope`는 쓰지 않는다, §1.17). 시도별 사용자, `MemoryHigh`·`MemoryMax`, `ProtectProc=invisible`, `PrivateTmp`, `NoNewPrivileges`, 메타데이터 차단(`IPAddressDeny=169.254.169.254`)을 건다. 출력은 파일에 쓰고 다시 연결하면 이어 받는다. agy 구독 시도는 사람이 미리 로그인해 둔 작업자 계정에서만 돈다. 그래서 VM 한 대에서 동시에 도는 agy 수는 그 계정 수를 넘지 못하고, 모자라면 `orch top`에 입장을 막는 이유로 보인다(§7.4, §17.7).
+- **권한 분리용 고정 실행 헬퍼 (v4):** 비루트 SSH 관리 계정은 직접 `systemd-run --property=User=...`를 부르거나 타 UID 자격증명·홈을 정리할 수 없다. 반대로 관리 계정에 광범위한 `sudo`를 주면 SSH 키 유출이 곧 VM 전체 root 탈취로 이어진다. 그래서 VM을 처음 한 번 root로 준비할 때 root 소유의 고정 헬퍼(`/usr/local/libexec/orch-agent-ctl`, `0755`)를 설치하고, 관리 계정은 `authorized_keys`의 `restrict,command=` 고정 명령과 최소 `sudoers`로만 이 헬퍼를 부른다. `sudoers`가 허용하는 것은 이 헬퍼 하나뿐이고, 인자는 없거나 정해진 하위 명령만 받는다. 헬퍼는 정형 JSON 명령(`spawn`, `status`, `tail`, `signal`, `bundle`, `cleanup_uid`)만 받아 고정된 보안 프로퍼티로 `systemd-run`을 실행한다.
+- 작업자는 SSH 세션이나 tmux가 아니라, SSH가 끊겨도 계속 도는 임시 시스템 서비스로 띄운다(`systemd-run`으로 만들되 `--scope`는 쓰지 않는다, §1.17). 시도별 사용자, `KillMode=control-group`, `MemoryHigh`·`MemoryMax`, `ProtectProc=invisible`, `PrivateTmp=yes`, `PrivateIPC=yes`, `NoNewPrivileges=yes`, **송신 망 격리(`IPAddressDeny=169.254.0.0/16 fd00:ec2::254 100.64.0.0/10 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10`)**를 건다(v4: Tailscale/WireGuard 메시를 타고 작업자가 사용자 맥이나 다른 VM으로 넘어가는 것을 막는다). 루프백(`127.0.0.0/8`, `::1`)은 막지 않는다. systemd는 루프백에도 이 필터를 걸어서, 막으면 Ubuntu의 DNS 스텁(`127.0.0.53`)과 샌드박스 프록시, 테스트가 띄우는 로컬 서버가 모두 깨진다. 대신 VM 안의 관리용 서비스는 루프백 TCP가 아니라 권한을 건 유닉스 소켓으로만 연다. 이 필터는 주소만 보고 포트는 보지 않으므로 포트 하나만 여는 예외는 만들 수 없다. 이름 풀이는 systemd-resolved 스텁을 거치게 한다. 스텁은 자기 서비스에서 바깥 DNS에 묻기 때문에 이 필터에 걸리지 않는다. 메타데이터 주소(`169.254.169.254`)가 DNS를 겸하는 클라우드라도 그 주소를 `IPAddressAllow`로 열지 않는다. 이 필터는 그 서비스의 cgroup에만 걸리고 Docker가 띄운 R2 컨테이너에는 닿지 않으므로, R2의 송신 차단은 Docker 네트워크 설정으로 따로 건다. 실제 동작은 P1c 적합성 시험에서 확인한다. 출력은 파일에 쓰고 다시 연결하면 이어 받는다. agy 구독 시도는 사람이 미리 로그인해 둔 작업자 계정에서만 돈다. 그래서 VM 한 대에서 동시에 도는 agy 수는 그 계정 수를 넘지 못하고, 모자라면 `orch top`에 입장을 막는 이유로 보인다(§7.4, §17.7).
 - 시도 사이의 자격증명 격리는 Unix 사용자 분리가 맡는다. Claude 샌드박스는 기본으로 `~/.ssh`도 읽을 수 있어 이 역할을 못 한다.
 - 전송은 Tailscale이나 WireGuard 위의 보통 sshd로 한다. Tailscale SSH는 authorized_keys를 쓰지 않아 켜지 않는다.
 - 이 설정에는 VM마다 root 권한이 한 번 필요하고, 사람이 승인한 뒤에만 한다.
@@ -1312,7 +1364,11 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 **맥 (2초마다)**
 - 측정 항목:
   - 압박 단계 P(`kern.memorystatus_vm_pressure_level`)
-  - 고정(wired)·압축 메모리 페이지, 여유 추정 H = 0.5 × (전체 − 고정) − 압축
+  - 고정(wired)·압축 점유(`Pages occupied by compressor`, 논리 저장량 `Pages stored in compressor`와 혼동 금지)·비압축 익명(`Anonymous pages`)·회수 가능 페이지(`Pages free`, `Pages speculative`, `Pages purgeable`, `Pages inactive`, `File-backed pages`)
+  - **여유 추정 H (v4 보정):** `H = min(compressor_headroom, reclaimable_headroom)`으로 계산한다.
+    - `compressor_headroom = 0.5 × (전체 − 고정) − 압축점유(occupied)`
+    - `reclaimable_headroom = (free + speculative + purgeable + min(inactive, file_backed)) × 페이지 크기`. macOS `vm_stat`에는 비활성 파일 페이지만 세는 칸(`inactive_file`)이 없다. `Pages inactive`에는 익명 페이지도 섞여 있으므로 `Pages inactive`와 `File-backed pages` 중 작은 값을 쓰고, 이 값은 실제보다 클 수 있어 P0 실측으로 보정한다.
+    - 기존 공식 `0.5 × (전체 − 고정) − 압축`만 쓰면 압축 점유 기준이 모호하고, 사용자 앱이 큰 비압축 익명 메모리(로컬 ML·브라우저·VM 등)를 점유할 때 여유를 수 GiB 이상 과대추정한다. 두 하한 중 작은 쪽을 쓰고, 계수는 실제로 돌릴 맥에서 P0 24시간 실측으로 보정한다.
   - 스왑 인·아웃 속도, 압축 세그먼트 사용률(현재/한도), 스왑 사용량 증가
   - APFS 남은 공간
   - 부하 평균과 코어 수, 사용자 프로세스 수
@@ -1396,7 +1452,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 
 **덜어내기 방법**
 - 20초마다 하나씩 덜어낸다. 순서는 중복 의심, 낮은 우선순위, 최근 진전 적음, 최신 순이다.
-- 덜어내지 않는 것: 전체 지휘관, 병합 중인 시도, 실행 중인 판정자·breaker, 브로커 행동.
+- 덜어내지 않는 것: 전체 지휘관(단 3단계 긴급 압박에서는 §16.9대로 일시 중단한다), 병합 중인 시도, 실행 중인 판정자·breaker, 브로커 행동.
 - 절차: SIGINT → 스냅샷 → 다른 장소 우선으로 다시 대기. 결과는 resource_pressure이고 실패로 세지 않는다.
 
 **다시 받기**
@@ -1434,8 +1490,8 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 
 **주간 창 경고**
 - 2시간 이상의 기울기로 주간 한도가 바닥날 시점을 예측한다. 리셋보다 24시간 넘게 먼저 바닥날 것 같으면 높은 알림을 보낸다. 멈추지는 않는다.
-- Ultra는 5시간 브레이크가 없어 이 경고가 주된 장치다(v3). 주간 사용률은 이렇게 본다. Claude는 관리 프로그램 전용 설정 디렉터리에 사람이 한 번 `/login`해 둔 세션으로 가끔 `/usage`를 부른다. 원격의 setup-token 토큰에는 이 권한이 없다(§1.6). 이 로그인은 관리 프로그램 전용 자격증명이라 작업자와 지휘관에게 주지 않는다(§6.3). Google은 `agy usage`로 본다. 둘 다 없으면 '한도 상태 모름'으로 표시한다.
-- 오케스트레이터의 토큰으로 설명되지 않는 사용률 변화는 '사용자 본인 사용'으로 보여 준다.
+- Ultra는 5시간 브레이크가 없어 이 경고가 주된 장치다(v3). 주간 사용률은 이렇게 본다. Claude는 관리 프로그램 전용 설정 디렉터리에 사람이 한 번 `/login`해 둔 세션으로 가끔 `/usage`를 부른다. setup-token 토큰(v4부터 맥·원격 작업자와 지휘관 공통)에는 이 권한이 없다(§1.6). 이 로그인은 관리 프로그램 전용 자격증명이라 작업자와 지휘관에게 주지 않는다(§6.3). Google은 `agy usage`로 본다. **조회 주기와 노후 처리 (v4):** 활성 작업이 있을 때 기본 5분마다 조회하고(2초 측정 루프와 분리), 실패하면 지수 백오프하며, 마지막 성공 조회가 30분을 넘거나 두 경로 모두 조회가 안 되면 `orch top` 한도 칸에 측정 경과와 함께 `'한도 상태 오래됨/모름'`으로 표시한다.
+- 오케스트레이터의 토큰으로 설명되지 않는 사용률 변화는 `orch top` 맨 위 한도 칸 옆에 `'사용자 본인 사용'`으로 표시한다(v4).
 - 사용자 몫을 남겨 두는 비율은 선택 설정이고, 기본은 꺼져 있다.
 
 **로그인 홈 수 (어댑터별, v3)**
@@ -1486,26 +1542,255 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 - 이런 맥에는 최대 사용 모드에서도 헤드리스 작업자가 거의 들어가지 않는다. 사전값이 1GiB(§17.3)라서, 여유가 2~3GiB 안팎이면 지휘관 1GiB와 예비분 0.5GiB를 빼고 작업자는 많아야 하나다. 지휘관(1GiB)은 작업자보다 먼저 잡는다(§16.9).
 - 폭은 원격 VM으로 넓힌다(v3, 사용자 확인). 맥에는 관리 프로그램과 지휘관을 먼저 두고, 큰 산출물 작업을 우선한다. 보통 작업자는 원격을 먼저 쓰고(§17.7 3번) 맥은 남는 틈에만 받는다. 원격 VM 한 대에 몇 개가 들어갈지는 P1c 실측으로 정한다.
 
-## 18. 지켜보기와 조작 (v2)
+## 18. 지켜보기와 조작 (v2, v4 보강)
+
+사람이 치는 명령은 `orch`와 `orch stop` 둘이다(§18.1). 아래 표는 홈 화면의 각 기능이 부르는 내부 명령이고, 전체 인자와 스키마는 §19.3을 정본으로 삼는다.
 
 | 무엇 | 어떻게 | 단계 |
 |---|---|---|
-| 지휘관 실시간 화면 | `orch watch commander`: 지휘관의 생각, 도구 호출, 조치(수락·거부·대기와 이유)를 흘려 보여 주는 읽기 전용 화면. TUI 방식이 P0를 통과하면 그 화면을 읽기 전용으로 보여 줌 | P1b |
-| 지휘관에게 말하기 | `orch say "..."`. 사람 메시지로 표시돼 높은 우선순위로 전달됨. kill·재배정 요청도 이 경로로 해야 근거 id가 생김 | P1b |
-| 전체 상태 | `orch top`(2초 갱신). 항목은 아래 목록 참고 | P1a 최소, P2 전체 |
-| 본인 확인이 필요한 명령 (해석 H) | `orch approve`, `orch policy apply`(바뀐 내용을 보여 주고 확인), `orch decision confirm`, `orch resume`. `orch say`도 같은 창구를 쓴다. 감사 토큰과 제어 터미널을 확인하고, 중요한 것은 본인 확인을 받는다 | P1b |
-| 조작 | `orch stop`(전체), `orch pause`, `orch stop commander`, `orch start commander`, `orch veto <id>`, `orch undo <id>`, `orch log commander`, `orch events -f` | P1a~P1b |
+| 사람이 치는 것 | `orch`(설정 안내와 홈 화면, 뒤에 하려는 말을 붙여도 됨), `orch stop`(긴급 전체 정지) | P1a, 입력 칸 모델 해석은 P1b |
+| 목표·카드 제출 | `orch goal add <repo> ...`, `orch goal list\|show\|cancel`, `orch card add <goal-id> --file <cards.json>` | P1a |
+| 지휘관 실시간 화면 | `orch watch commander`: 지휘관의 생각, 도구 호출, 조치(수락·거부·대기와 이유, 조치 `<id>` 포함)를 흘려 보여 주는 읽기 전용 화면. TUI 방식이 P0를 통과하면 그 화면을 읽기 전용으로 보여 줌 | P1b |
+| 지휘관에게 말하기 | `orch say "..."`. 사람 메시지로 표시돼 높은 우선순위로 전달됨. kill·재배정 요청도 이 경로로 해야 근거 id가 생김(메시지에 `C00123`, `A221` 같은 관리 프로그램 id를 명시) | P1b |
+| 전체 상태 | `orch top`(2초 갱신, 아래 P1a 최소판 / P2 전체판 참고), `orch status`(일회성 요약) | P1a 최소, P2 전체 |
+| 본인 확인이 필요한 명령 (해석 H) | `orch policy diff\|apply`, `orch resume`, `orch unhold <id>`(P1a 제어 터미널 확인 → P1b Touch ID+키체인 서명), `orch approve <action-id>`, `orch reject <action-id>`, `orch resolve-unknown <action-id>`(창구 P1b, 브로커 P3), `orch decision list\|confirm <id>\|reject <id>`(P2). `orch say`도 같은 창구를 쓴다 | P1a~P3 |
+| 조작·로그 | `orch stop [전체\|--card\|--offering\|--vendor\|commander]`, `orch pause`(큐 일시정지, 해제는 `orch resume`), `orch start commander`, `orch veto <id>`, `orch undo <id>`, `orch log commander`, `orch log attempt <id>`, `orch events [-f]` | P1a~P1b |
+| 장소·자격증명·산출물 | `orch host add\|list\|probe\|remove`(P1c), `orch cred add\|rotate`(P1a~P3), `orch offering enable\|disable`(P1a), `orch artifact pull <id>`(P1c) | P1a~P3 |
 | 화면 배치 | `orch tmux`: 창 0 지휘관 화면, 1 `orch top`, 2 이벤트, 3 이후 시도별 로그(읽기 전용) | P2 |
-| 메시지함 | 사람·지휘관·관리 프로그램 양방향, 확인함·처리 중·완료 | P1b 기본, P2 전체 |
+| 메시지함 | `orch inbox [list\|export]`. 사람·지휘관·관리 프로그램 양방향, 확인함·처리 중·완료 | P1b 기본, P2 전체 |
 | 휴대폰·웹 | Remote Control은 기본 끔. 켜도 그 경로로 들어온 글은 사람 메시지 권한이 없음 | P0 확인 후 선택 |
 | 웹 대시보드 | 127.0.0.1, Host/Origin 검사 | P5 |
 
-`orch top`이 보여 주는 것:
-- **맨 위:** 병합 수, 진행 중, 판정 대기, 병합 대기열, 계정별 한도 %와 10분 소모량, API 예상 $/h
-- **장소:** 압박, 여유, 스왑, 입장 수, 입장을 막는 이유, 덜어내기 단계
-- **시도:** 카드, 상태, offering, 실제 모델, 장소, 경과, 마지막 활동, 문맥 %, 메모리, 신호 표시. 10분 동안 변화가 없으면 ⏸(정체 기준과 같음)
-- **지휘관:** 세대, offering, 문맥 %, 마지막 턴, 조치 기록, 경고 장치 상태. 이벤트가 쌓였는데 30분 동안 턴이 없으면 ⚠
-- **결정 필요:** §11 항목만
+`orch top`(홈 화면 위쪽 상태판과 같음)이 보여 주는 것:
+- **P1a 최소판 포함 항목 (v4):** 맨 위(병합 수, 진행 중, 판정 대기, 병합 대기열, 계정별 한도 % 또는 `'한도 상태 오래됨/모름'`), 맥/원격 장소 요약(여유, 압박, 입장 막는 이유), 실행 중 시도 목록(카드 id, 상태, offering, 장소, 경과), `'결정 필요'` 칸(3연속 보류, blocked 보류, 교차 판정자 대기).
+- **P2 전체판 추가 항목:**
+  - **맨 위:** 계정별 10분 소모량, `'사용자 본인 사용'` 표시, API 예상 $/h·$/d, 유효 폭(병합 속도 × 시도 시간)
+  - **장소:** 스왑, 입장 수, 덜어내기 단계
+  - **시도:** 실제 서빙 모델, 마지막 활동, 문맥 %, 메모리, 신호 표시(10분 변화 없으면 ⏸)
+  - **지휘관:** 세대, offering, 문맥 %, 마지막 턴, 조치 기록(veto/undo `<id>` 포함), 경고 장치 상태(이벤트가 쌓였는데 30분 동안 턴이 없으면 ⚠)
+  - **결정 필요:** §11 항목만(SE4 대기 `<action-id>`, SE4 결과 불명, 3연속 보류 `<lineage-id>`, 키 유출 보고)
 - 모르는 값은 회색 n/a로 보여 주고, 초록으로 보이지 않게 한다.
 
 사람 화면에 나가는 모든 글(지휘관 알림, 이유, 작업자 문자열)은 §16.7과 같은 목록으로 청소한 뒤 보여 준다: 제어 문자, C1, ESC(OSC 52 클립보드 쓰기 포함), 방향 제어, 폭 없는 문자, 유니코드 태그 문자.
+
+### 18.1 사람이 치는 명령은 둘 (v4)
+
+사람이 치는 명령은 `orch`와 `orch stop` 둘이다. 나머지 일은 모두 `orch` 홈 화면에서 고르거나 입력 칸에 문장으로 써서 한다. §19.3의 다른 하위 명령은 홈 화면이 부르는 내부 명령으로 남아 스크립트와 시험에 쓰이고, 사람용 안내(README, USAGE)에는 싣지 않는다. 어느 길로 들어와도 같은 코드 경로와 같은 본인 확인(해석 H)을 거치므로 새 권한은 생기지 않는다. 사람용 소켓의 접속 확인(§2.1)도 그대로 적용된다.
+
+| 명령 | 언제 | 단계 |
+|---|---|---|
+| `orch` | 늘. 처음이면 설정 안내, 그 뒤로는 홈 화면 | P1a |
+| `orch stop` | 급할 때. 화면도 모델 호출도 없이 바로 전체 정지 | P1a |
+
+`orch` 뒤에 하려는 말을 붙이면(예: `orch "L42 보류 풀어 줘"`) 홈 화면을 열지 않고 입력 칸에 쓴 것과 똑같이 처리한다. 따로 외울 명령은 아니다.
+
+**처음 실행: 설정 안내 (P1a)**
+- 설정이 없거나 지금 단계에 필요한 준비가 빠져 있으면(예: P1a로 설치한 뒤 P1b로 올려 키체인 서명 키쌍이 없을 때) `orch`가 설정 안내를 띄운다. 내부 명령 `orch init`으로 빠진 디렉터리와 키쌍(P1b부터)을 만들고, 처음이면 launchd 상주·감시 작업을 등록한다(§19.4).
+- 이어서 Claude setup-token 붙여 넣기(화면에 보이지 않는 입력), 작업자 OS 사용자의 agy 로그인 확인, 원격 VM 등록(있을 때, P1c부터. P1a에서는 사람이 `hosts.toml`에 직접 적는다), `routes.toml` 기본값 반영을 차례로 묻는다.
+- 원격 VM에서 root로 프로비저닝 스크립트를 돌리는 일과 VM 계정별 agy 로그인처럼 사람이 다른 곳에서 해야 하는 일은 확인 목록으로 보여 준다. 끝났는지는 관리 프로그램이 검사해서(`--check`, 로그인 상태 확인) 표시한다.
+- 중간에 나가도 다음 `orch`에서 남은 단계부터 이어 간다.
+
+**홈 화면 (P1a 최소판, P2 전체판)**
+- 위쪽은 상태판이다. `orch top`과 같은 내용(§18의 목록)을 2초마다 갱신한다.
+- 가운데는 '지금 할 일'이다. 사람이 손써야 하는 항목에 번호를 붙이고, 고르면 그 항목에 맞는 동작만 보여 준다.
+
+  | 항목 | 고르면 | 부르는 내부 명령 | 단계 |
+  |---|---|---|---|
+  | 전체 정지·부분 정지·큐 일시정지 중 | 재개(정지를 풀 때는 본인 확인). 부분 정지는 멈춘 대상마다 항목이 따로 뜬다 | `orch resume` | P1a |
+  | 3연속 보류, `blocked` 보류 | 시도·판정 요약을 보고 해제 | `orch unhold` | P1a |
+  | 목표의 계획 카드 필요 | 카드 파일(JSON) 경로 입력 | `orch card add` | P1a |
+  | 반영하지 않은 제어 파일 변경 | 바뀐 내용을 보고 반영 | `orch policy diff`, `orch policy apply` | P1a |
+  | 지휘관 대량 조치 대기, 최근 지휘관 조치 | 취소(2분 안) 또는 되돌리기(24시간 안) | `orch veto`, `orch undo` | P1b |
+  | SE4 승인 대기 | DB의 대상·인자·해시를 보고 승인 또는 거절 | `orch approve`, `orch reject` | 창구 P1b, 브로커 P3 |
+  | 지휘관이 제안한 결정 | 확정 또는 거절 | `orch decision confirm`, `orch decision reject` | P2 |
+  | setup-token 만료 임박, 키 유출 뒤 복구 | 새 토큰 붙여 넣기, offering 다시 켜기 | `orch cred rotate`, `orch offering enable` | P1a~P3 |
+  | SE4 결과 불명 | 외부 상태를 확인한 뒤 성공·실패 확정 | `orch resolve-unknown` | P3 |
+  | agy 로그인 끊김 | 다시 로그인할 계정과 방법 안내. 로그인은 사람이 그 계정에서 한다 | 없음 | P1c |
+
+- 아래쪽은 입력 칸이다(아래 '입력 칸').
+- 단축키는 화면 맨 아래에 늘 보이므로 외울 필요가 없다. `s` 멈추기(전체, 또는 카드·offering·회사 하나), `p` 일시정지·재개, `g` 목표(새 목표, 목록, 상세, 취소), `c` 지휘관 화면과 메시지함(P1b), `e` 이벤트와 시도 로그, `o` 설정(원격 VM, 자격증명, offering, 지휘관 끄기·켜기), `?` 도움말, `q` 나가기다. 홈 화면을 나가도 관리 프로그램은 계속 돈다.
+- 멈추기(`s`)는 모델을 부르지 않고 바로 정지 확인으로 간다.
+- 작업자·지휘관이 쓴 글(카드 제목, 지휘관의 이유)은 §18 끝의 청소 목록을 거쳐 데이터로만 보여 준다. 어떤 동작을 할지와 그 대상은 이 글이 아니라 DB 필드로 정한다.
+- 제어 터미널이 없으면(파이프, 스크립트) 화면을 띄우지 않고 `orch status` 요약만 내고 끝난다.
+
+**입력 칸 (P1a 낱말표, P1b 모델 해석)**
+- 쓴 문장은 사람만 하는 조작('지금 할 일'의 동작, 정지 범위, 재개), 새 목표, 지휘관에게 하는 말 셋 중 하나로 옮긴다. 옮기기 전에 §6.4의 비밀값 패턴과 등록된 키 지문으로 먼저 검사한다. 걸리면 모델, 지휘관, 목표, 로그 어디에도 넘기거나 남기지 않고, 자격증명을 넣는 곳('지금 할 일'의 교체 항목이나 설정 `o`, 화면에 보이지 않는 입력)으로 안내한다. '지금 할 일'에 토큰을 붙여 넣는 항목(setup-token 교체)이 있어 입력 칸에 잘못 붙여 넣기 쉽기 때문이다.
+- 옮기는 순서는 다음과 같다.
+  1. 모델 없이 먼저 맞춰 본다. 낱말표(멈춰·정지 → 멈추기, 보류 풀어·해제 → 보류 해제, 승인 → 승인 같은 대응표)와 관리 프로그램 id 모양(`G3`, `C00123`, `A221`, `L42`)으로 동작 하나와 대상이 정해지면 그대로 쓴다. 다만 '하지 마', '말고', '안 해' 같은 부정하는 말이 있거나 동작 낱말이 둘 이상 걸리면 낱말표로 정하지 않고 다음 순서로 넘긴다. 'A221 승인하지 마'나 'L42 보류 해제하지 마'가 승인이나 해제로 옮겨지는 일을 막기 위해서다.
+  2. P1a에서 맞는 동작이 없으면 새 목표로 넣을지, 메뉴에서 고를지 묻는다. 새 목표면 저장소를 최근 목록이나 현재 디렉터리에서 고른다.
+  3. P1b부터는 1번에서 정해지지 않으면 도구 없는 모델 호출 한 번으로 셋 중 하나와 대상을 고르게 한다. R0 판정자 잠금(§7.2)은 `Read`·`Glob`·`Grep`을 남기므로 쓰지 않고, 지휘관(§16.8)처럼 도구를 모두 뺀다. Claude는 `--restricted --tools "" --strict-mcp-config`와 `--json-schema`를 쓰고, 빈 작업 디렉터리에서 `CLAUDE.md`를 끄고(`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`) 띄운다. 파일 도구가 남으면 작업 디렉터리의 작업자 산출물이나 기록을 읽을 수 있어 아래 입력 제한이 깨진다. agy는 내장 도구를 모두 막고 모델만 쓰는 방식이 약관 경계(§0)에 걸릴 수 있으므로, §16.8처럼 Google 서면 확인을 받아 지휘관 후보로 켠 경우에만 이 호출에 쓴다. `--tools ""`와 `--json-schema`를 함께 쓸 수 있는지는 P0에서 확인한다. 입력은 사람이 쓴 문장, 고정된 동작표, 지금 대기 중인 항목의 관리 프로그램 id와 이름뿐이다. 이름은 항목 종류(예: 'SE4 승인 대기')와 사람이 등록한 저장소·실행 장소·offering 이름만 쓴다. SE4 요청의 대상과 인자, 카드 제목, 지휘관의 이유, 브랜치·파일 이름처럼 작업자나 지휘관이 정한 값은 넣지 않고, 지휘관 세션도 쓰지 않는다. 결과는 동작표 스키마로 검사하고, 맞지 않거나 후보가 여럿이면 가까운 후보 세 개를 번호로 보여 준다.
+- 실행은 사람이 확정해야 한다. 확정 화면은 할 일과 DB에서 읽은 대상·범위(예: 전체 정지라면 끝낼 시도 수와 원격 작업 수)를 보여 주고 Enter를 받는다. 이 Enter는 확정 화면이 뜬 뒤에 누른 것만 받고, 그 전에 들어와 있던 입력은 버린다. 입력 칸은 붙여 넣은 글 속 줄바꿈을 제출로 보지 않는다. 여러 줄을 붙여 넣었을 때 줄바꿈이 문장 제출과 확정으로 읽혀 사람이 누르지 않은 동작이 이어서 실행되는 일을 막기 위해서다. 본인 확인 대상이면 그 뒤에 평소대로 Touch ID나 확인 코드를 받는다.
+- 확정 한 번에 동작 하나만 한다. SE4 여러 건을 한꺼번에 승인하라는 말은 받지 않고 '지금 할 일'의 항목별 승인으로 보낸다. 입력 칸으로 넣는 새 목표에는 SE4 사전 허가를 붙이지 않는다. 사전 허가는 한 번 확정으로 앞으로 할 되돌릴 수 없는 행동 여러 건을 허락하므로, 목표 메뉴(`g`)에서 사람이 범위를 직접 적고 본인 확인을 거쳐 붙인다.
+- 지휘관에게 하는 말(작업자 죽이기·재배정 부탁, 이유 묻기)은 사람 메시지로 지휘관에게 보낸다(내부 명령 `orch say`와 같음, P1b). 보내는 글은 사람이 쓴 문장 그대로이고, 모델은 고쳐 쓰거나 id를 덧붙이지 않는다. 모델이 덧붙인 id가 사람 메시지에 들어가면 지휘관이 그 대상을 멈추는 근거(§16.4 6번)가 되기 때문이다. 새 목표의 설명도 사람이 쓴 문장을 그대로 쓴다. 사람만 하는 조작은 지휘관을 거치지 않는다.
+- 모델은 `routes.toml`의 `roles.command_idle` 순서로 고르고, 이 키가 비어 있거나 P2 전이면 `roles.command` 순서를 쓴다. 한도가 없거나 호출이 실패하면 1·2번과 홈 화면 메뉴로 돌아간다. 정지는 어떤 경우에도 이 호출을 기다리지 않는다.
+- `policy.toml`의 `ui.intent_enabled = false`로 끄면 모델 해석 없이 1·2번과 메뉴만 쓴다.
+
+**알림 (P2)**
+- 사람이 손쓸 알림에는 항목 id와 "`orch`를 열면 '지금 할 일' 맨 위에 있음"을 붙인다. 알림에서 명령을 옮겨 칠 일은 없다. 이 내용은 지휘관 글이 아니라 관리 프로그램이 DB 값으로 만든다.
+
+## 19. 설치, 경로, 설정 스키마, CLI 명세 (v4)
+
+설계 문서에 흩어져 있거나 빠졌던 운영 경계(파일 경로, 제어 파일 키 이름, 전체 CLI 문법, 설치·원격 VM 1회 준비 절차)를 한곳에 고정한다.
+
+### 19.1 디렉터리와 파일 배치 (macOS)
+
+제어 파일과 상태 파일은 작업자가 접근할 수 있는 어떤 대상 저장소에도 두지 않는다(§9.3). 맥 R1 작업자는 관리 프로그램과 같은 OS 사용자로 돌고 Claude 샌드박스는 기본으로 넓게 읽을 수 있으므로(§17.1), 아래 두 디렉터리를 작업자 샌드박스와 파일 도구의 읽기 거부 목록에 넣고(자기 `worktrees/<attempt_id>/`만 예외) P0 적합성 시험에서 확인한다(§2.1). DB·로그·지휘관 기록에는 사람 메시지 표식과 다른 시도의 diff·로그가 들어갈 수 있다.
+
+```text
+~/.config/agent-orchestrator/                 # 권한 0700 (사용자가 편집하는 원본)
+  control/                                    # orch policy apply로만 DB에 반영
+    policy.toml                               # 전역 정책 및 '설정 한 줄' 토글
+    routes.toml                               # 역할별 offering 순서
+    hosts.toml                                # 실행 장소 선언(P1a 정적 VM, docker_local 등)
+    aliases.toml                              # 등급·제공사 별칭표
+    rubrics/                                  # 판정 루브릭 마크다운
+    commander_prompt.md                       # 지휘관 시스템 지시문
+    commander.toml                            # 지휘관 host_mode, agy 서면 확인 참조 등
+
+~/.local/state/agent-orchestrator/            # 권한 0700 (관리 프로그램 전용)
+  orch.db                                     # SQLite 정본(WAL, 단일 작성자)
+  manager.lock                                # flock 단일 인스턴스 락
+  heartbeat                                   # 감시용 launchd가 확인하는 생존 시각 파일
+  claude-usage-config/                        # 관리 프로그램 전용 Claude /login (/usage 조회 전용)
+  sockets/
+    human/orch.sock                           # 0700 디렉터리, 0600 소켓 (사람 CLI)
+    commander/cmd.sock                        # 0700 디렉터리, 0600 소켓 (지휘관 MCP)
+    worker/wrk.sock                           # 0700 디렉터리, 0600 소켓 (작업자 수집/요청)
+  repos/<repo_id>.git                         # 대상 저장소별 bare 정본
+  worktrees/<attempt_id>/                     # 맥 로컬 R1 격리 작업 디렉터리
+  artifacts/<sha256>/                         # 맥 로컬 큰 산출물 저장소
+  exports/inbox.jsonl                         # 읽기 전용 메시지함 내보내기
+  logs/                                       # 관리 프로그램·시도·지휘관 로그(비밀값 마스킹)
+```
+
+비밀값(Claude setup-token, API 키, HF 토큰, LiteLLM salt key 백업 참조, Touch ID 서명 개인키)은 파일에 평문 저장하지 않고 macOS 키체인(서비스명 `agent-orchestrator`)에 저장한다. 단 Touch ID 서명 개인키는 비밀번호 항목이 아니라 키 항목이라 서비스명 대신 키 태그(`kSecAttrApplicationTag`)로 찾는다. LiteLLM salt key는 키체인 외에 사용자가 오프라인 백업(암호 관리자 등)에 보관한다.
+
+### 19.2 제어 파일 스키마 (`policy.toml`, `hosts.toml`, `commander.toml`)
+
+문서 전반의 '설정 한 줄' 항목과 선택 설정의 키 이름을 아래로 고정한다. 모두 `orch policy apply`를 거쳐야 반영된다.
+
+```toml
+# ~/.config/agent-orchestrator/control/policy.toml
+[memory]
+mode = "max"                       # "max"(기본, 최대 사용) | "normal"(일반 모드, P1a)
+
+[quota]
+aimd_enabled = true                # false로 두면 속도 조절(§17.6) 끔 (P1c)
+reserve_at_90pct = true            # false로 두면 사용률 0.9 build/test 중단 규칙 끔 (P1c)
+human_reserve_pct = 0              # 0~50, 본인 몫으로 남겨 둘 주간 한도 %(기본 0=꺼짐, P1c)
+
+[credits]
+allow_claude_overage_fallback = true   # 다른 구독도 소진됐을 때만 사용 크레딧 경로 허용(§12)
+allow_google_ai_credits = false        # true로 바꿀 때만 agy useG1Credits 활성화(P0 확인 후)
+
+[merge_queue]
+backpressure_enabled = true        # false로 두면 병합 대기열 1시간 압력 중단 끔 (P1a)
+backpressure_threshold_min = 60
+
+[placement]
+transfer_time_to_gib_per_min = 0.25    # §17.7 배치 점수 환산값(분당 GiB)
+mac_large_artifact_wait_max_min = 30
+
+[commander]
+soft_guard_mode = "warn"           # "warn"(기본) | "reject"(경고 장치를 거부로 전환, P2)
+
+[alerts]
+cost_usd_thresholds = [20, 50, 100]    # 도달 시 알림만 발송, 정지 없음(P2)
+webhook_url_keychain_ref = ""          # 선택 웹훅 URL의 키체인 항목명(P2)
+notify_on_goal_complete = true         # 목표 완료 시 정보 알림 발송(P2)
+
+[remote_control]
+enabled = false                    # 기본 끔. true여도 사람 메시지 권한 없음(§18)
+
+[ui]
+intent_enabled = true              # 입력 칸 모델 해석(§18.1, P1b). false면 낱말표와 메뉴만 씀
+```
+
+```toml
+# ~/.config/agent-orchestrator/control/hosts.toml
+[hosts.mac]
+kind = "mac"
+enabled = true
+
+[hosts.docker_local]
+kind = "docker_local"
+enabled = false                    # 명시적으로 true로 켜야만 사용(Docker VM 2GiB 권장, §17.4)
+memory_gib_hint = 2
+
+[hosts.vm1]                        # P1a에서는 수동 기재, P1c부터 orch host add가 생성·검증
+kind = "ssh_vm"                    # "ssh_vm" | "docker_remote"
+ssh_target = "orch-mgr@100.x.y.z"
+provider = "hetzner"
+usd_per_hour = 0.05
+spot = false
+managed = false                    # true일 때만 관리 프로그램의 VM 생성·기동·종료 허용
+parent = ""                        # 하이퍼바이저가 맥이면 "mac"
+agy_worker_users = ["agy-w1", "agy-w2"]
+```
+
+```toml
+# ~/.config/agent-orchestrator/control/commander.toml
+agy_written_approval_ref = ""      # Google 서면 확인 기록 경로/참조. 비어 있으면 agy 지휘관 비활성화
+
+[host_mode]                        # 지휘관 offering의 host_mode(§4.2)를 하네스별로 적는다. 후보 순서는 routes.toml roles.command
+claude = "headless"                # "headless"(기본) | "tui"(P0 통과 시)
+agy = "headless"                   # "headless"만
+codex = "app_server"               # Codex(선택)는 "app_server"만
+```
+
+### 19.3 `orch` CLI 명령 명세
+
+사람이 치는 명령은 `orch`와 `orch stop` 둘뿐이다(표에서 '사람용'). 나머지는 홈 화면이 부르는 내부 명령이고 스크립트와 시험에도 쓴다. 사람용 안내(README, USAGE)에는 싣지 않는다(§18.1).
+
+| 명령 | 설명 및 인자 | 본인 확인 | 단계 |
+|---|---|---|---|
+| `orch ["<하려는 말>"]` | **사람용.** 처음이면 설정 안내, 그 뒤로는 홈 화면(상태판, 지금 할 일, 입력 칸, §18.1). 뒤에 말을 붙이면 입력 칸과 똑같이 처리. 제어 터미널이 없으면 `orch status` 요약만 출력 | 고른 동작의 본인 확인을 그대로 따름. 입력 칸 동작은 Enter 확정 후 실행 | P1a(입력 칸 모델 해석은 P1b) |
+| `orch init` | `~/.config/agent-orchestrator/control/` 기본 템플릿과 `~/.local/state/agent-orchestrator/`(0700)를 처음 한 번 만들고, P1b부터 키체인 Touch ID 서명 키쌍도 만든다. 이미 있으면 덮어쓰지 않는다. 처음 `orch`를 치면 설정 안내가 부른다(§18.1, §19.4) | TTY | P1a |
+| `orch goal add <repo-path-or-id> [--prompt "..." \| --file <md>] [--milestone <m>] [--allow-se4 <spec>...]` | 목표 제출. 미등록 저장소면 자동 등록(공개/자동배포 여부는 원격 확인 + 사용자 확인). `--allow-se4`는 Touch ID 필요 | 기본 없음(`--allow-se4`는 P1b 본인 확인) | P1a |
+| `orch goal list \| show <goal-id> \| cancel <goal-id>` | 목표 목록·상세·취소(실행 중 시도 종료 및 대기 카드 취소) | 없음 | P1a |
+| `orch card add <goal-id> --file <cards.json>` | 수동 작업 카드 제출(접수 때 §3.2 1~5번 결정적 심사, 수락 테스트를 ref에 고정하기 전 6번 red 확인) | 없음 | P1a |
+| `orch top` / `orch status` | 2초 갱신 대시보드 / 일회성 상태 요약(대기 승인·보류 id 포함) | 없음 | P1a(최소) / P2(전체) |
+| `orch events [-f] [--level warn\|high]` | 관리 프로그램 이벤트 스트림 조회 | 없음 | P1a |
+| `orch log attempt <attempt-id>` / `orch log commander` | 시도별·지휘관 로그 조회(비밀값 마스킹, 제어 문자 청소) | 없음 | P1a / P1b |
+| `orch policy diff \| apply` | 제어 파일 변경분 표시 및 DB 반영(스냅샷 해시 저장) | P1a TTY / P1b Touch ID+서명 | P1a(TTY) / P1b(서명) |
+| `orch pause` | 큐 일시정지(새 시도 차단, 실행 중 시도는 유지, 지휘관은 보기·알림만) | 없음 | P1a |
+| `orch stop [--card <id> \| --offering <id> \| --vendor <name> \| commander]` | **사람용.** 인자가 없으면 화면도 모델 호출도 없이 바로 전체 정지, 옵션을 주면 그 대상만 정지(`commander`는 P1b). 사람은 부분 정지를 홈 화면 `s`에서 고른다(§18.1) | 없음 | P1a / P1b |
+| `orch resume [--card <id>\|--offering <id>\|--vendor <name>]` | 전체 정지, 부분 정지(정지 때와 같은 대상 옵션), `orch pause`를 풀고 스냅샷·인계로 재개 | 전체 정지 해제: P1a TTY / P1b Touch ID | P1a(TTY) / P1b(Touch ID) |
+| `orch start commander` | `orch stop commander`로 꺼 둔 지휘관 재기동 | 없음 | P1b |
+| `orch unhold <lineage-id\|card-id> [--note "..."]` | 3연속 실패 보류 또는 `blocked` 보류 해제(해제 후 실패 카운터 재시작) | P1a TTY / P1b Touch ID | P1a(TTY) / P1b(Touch ID) |
+| `orch watch commander` | 지휘관 생각·도구 호출·조치(`<action-id>` 포함) 실시간 읽기 전용 스트림 | 없음 | P1b |
+| `orch say "..."` | 지휘관에게 사람 메시지 전송(대상 중단·재배정 요청 시 `C00123`, `A221` id 명시) | 제어 터미널·프로세스 확인 | P1b |
+| `orch veto <action-id>` / `orch undo <action-id>` | 2분 대기 중인 지휘관 대량 조치 취소 / 24시간 이내 조치 되돌리기(`<action-id>`는 `orch watch`, `orch top`, 알림에 표시) | 없음 | P1b |
+| `orch inbox [list \| export]` | 메시지함 조회 및 `~/.local/state/.../exports/inbox.jsonl` 갱신 | 없음 | P1b(기본) / P2(전체) |
+| `orch approve <action-id>` / `orch reject <action-id> [--reason "..."]` | 대기 중인 SE4 행동 승인(DB의 대상·인자·해시 직접 출력) 또는 거절 | Touch ID+서명 | 창구 P1b / 브로커 P3 |
+| `orch resolve-unknown <action-id> --outcome succeeded\|failed` | `unknown` 상태 SE4 행동의 실제 외부 결과 확정(중복 실행 방지) | Touch ID+서명 | P3 |
+| `orch decision list \| confirm <decision-id> \| reject <decision-id>` | 지휘관이 제안한 결정(`origin=commander`) 확정(참고→제약 승격) 또는 거절 | Touch ID+서명 | P2 |
+| `orch host add <ssh-target> [--provider <p>] [--usd-per-hour <n>] [--spot] [--agy-users <u1,u2>] [--parent <h>] [--managed]` | 원격 VM 등록 + 측정·적합성 시험 후 `hosts.toml` 변경분을 보여 주고 본인 확인을 받아 DB 반영(`orch policy apply`와 같은 절차, 해석 H) | Touch ID+서명 | P1c |
+| `orch host list \| probe <host-id> \| remove <host-id>` | 장소 상태 확인·재시험·제거(main 참조 산출물 존재 시 경고) | `remove`만 Touch ID+서명 | P1c |
+| `orch cred add <kind> [--name <id>] [--vm <host-id>]` | 자격증명 등록(`claude-setup-token`, `anthropic-api`, `gemini-api`, `openai-api`, `codex-home`, `hf-token`, `webhook`). 토큰은 표준입력/비에코 프롬프트로 받아 키체인에 저장 | TTY | P1a~P3 |
+| `orch cred rotate <cred-id>` / `orch offering enable\|disable <offering-id>` | 만료·유출 토큰 교체 및 차단된 offering 재활성화(`orch policy apply` 연계) | Touch ID(유출 후 재활성화) | P1a~P3 |
+| `orch artifact pull <artifact-id> [--dest <path>]` | 원격 장소에 있는 큰 산출물을 맥으로 수동 회수 | 없음 | P1c |
+| `orch tmux` | 창 0 지휘관, 1 `orch top`, 2 `orch events -f`, 3+ 시도별 로그(읽기 전용) | 없음 | P2 |
+
+### 19.4 설치, 상주, 원격 VM 1회 준비 계약
+
+1. **맥 설치 및 상주 (P0~P1a):**
+   - `uv` 가상환경에 관리 프로그램과 `orch` CLI를 설치한다(`claude`, `agy >= 1.5.24`, 필요 시 `docker`는 사전 설치 및 자동 업데이트 비활성화).
+   - P1a부터는 처음 `orch`를 치면 설정 안내(§18.1)가 내부 명령 `orch init`을 부른다. `orch init`은 `~/.config/agent-orchestrator/control/` 기본 템플릿과 `~/.local/state/agent-orchestrator/` 디렉터리(0700)를 만들고, P1b부터는 키체인 Touch ID 서명 키쌍도 초기화한다(P0에는 사람용 `orch` 명령이 없다).
+   - macOS `launchd` 사용자 에이전트 2개를 등록한다. 라벨 앞부분(`<label-prefix>`)은 설치할 때 정하는 역도메인 이름이다(예: `com.example`).
+     - `<label-prefix>.agent-orchestrator.manager.plist`: `KeepAlive=true`, 관리 프로그램 상주.
+     - `<label-prefix>.agent-orchestrator.watchdog.plist`: `StartInterval=60`, `heartbeat` 파일이 180초 이상 갱신되지 않으면 관리 프로그램 프로세스 그룹을 종료해 launchd가 재시작하게 한다(§2.1).
+2. **개발 단계 유료 시험 승인 (P0부터):**
+   - 단계 완료 기준을 확인하는 시험 가운데 유료 턴이나 실전 API 호출이 드는 것은 기본으로 dry-run/차단하며, 사용자가 터미널에서 명시적으로 `--confirm-paid-tests` 플래그를 주고 예상 호출 수·경로를 확인한 뒤에만 실행한다(§14).
+   - 운영 중 매일 도는 CLI 적합성 시험(§4.7, P4)은 이 승인을 받지 않고 돌며, 결과는 대시보드에만 표시한다.
+3. **원격 Linux VM 1회 root 준비 계약 (P0 1대, P1c 확장):**
+   - 저장소에 포함하는 프로비저닝 스크립트(`scripts/provision-remote-vm.sh`, 멱등·검증 모드 `--check` 제공)를 **사람이 내용을 검토하고 승인한 뒤 대상 VM에서 root로 1회 실행**한다.
+   - 스크립트가 구성하고 `--check`로 검증하는 항목:
+     1. 패키지: `bubblewrap`, `socat`, `git`, `docker`(rootless, `/etc/subuid`·`subgid`, `loginctl enable-linger`, `user@.service` `Delegate=memory pids cpu cpuset`), 고정 버전 `claude`·`agy >= 1.5.24`.
+     2. AppArmor(Ubuntu): `bwrap` 사용자 네임스페이스 프로필.
+     3. 계정 분리: SSH 관리 계정(`orch-mgr`, 셸 `/bin/sh`, 시작 파일 root 소유, `authorized_keys`에 `restrict,command="/usr/local/libexec/orch-agent-ctl"`), 측정 전용 계정(`orch-metrics`), 일반 시도용 계정 풀(`orch-w1..N`), `agy` 전용 계정 풀(`agy-w1..K`). 모든 계정의 `authorized_keys`는 HOME 밖 root 소유 경로(`AuthorizedKeysFile /etc/ssh/authorized_keys/%u`)에 둔다. `agy-w` 계정은 시도 사이에 토큰 파일을 뺀 HOME 전체를 정리하므로(§7.2), HOME 안에 두면 사람이 다시 로그인할 때 쓸 키가 지워지고 작업자가 자기 키를 심을 수도 있다.
+     4. 고정 실행 헬퍼: `/usr/local/libexec/orch-agent-ctl`(root 소유 `0755`) 설치 및 `orch-mgr`에 이 단일 경로만 허용하는 최소 `sudoers`.
+     5. 네트워크 격리 확인: `systemd-run` 서비스와 R2 컨테이너 양쪽에서 메타데이터·Tailscale(`100.64.0.0/10`)·RFC1918 차단 동작과, 루프백 DNS 스텁(`127.0.0.53`)을 통한 이름 풀이가 되는지 검증.
+   - 스크립트 완료 후 사람은 `agy-w1..K` 각 계정으로 SSH 로그인해 D-Bus 세션이 없는 조건에서 공식 `agy` 로그인을 1회 수행한다. D-Bus 클라이언트는 `DBUS_SESSION_BUS_ADDRESS`가 없어도 `$XDG_RUNTIME_DIR/bus`나 `/run/user/<uid>/bus`를 찾아 쓸 수 있어 `env -u DBUS_SESSION_BUS_ADDRESS`만으로는 부족할 수 있으므로, 로그인 뒤 토큰이 키링이 아니라 파일에 저장됐는지 확인한다(P0).
+4. **LiteLLM 게이트웨이 운영 (P3):**
+   - 관리 프로그램이 다이제스트 고정·cosign 검증된 공식 컨테이너를 `127.0.0.1` 바인딩으로 기동·감시한다(§6.3). salt key는 최초 초기화 시 생성해 macOS 키체인에 저장하고, 사람이 오프라인 백업으로 옮겼음을 확인한 뒤 게이트웨이를 연다.
