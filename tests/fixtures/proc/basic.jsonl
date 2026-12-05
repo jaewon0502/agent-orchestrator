@@ -1,0 +1,5 @@
+{"type": "init", "session_id": "s-basic", "tools": ["Read", "Grep"]}
+{"type": "text", "text": "looking at the repo"}
+{"type": "tool_use", "id": "t1", "name": "Read", "input": {"path": "README.md"}}
+{"type": "tool_result", "tool_use_id": "t1"}
+{"type": "result", "is_error": false, "text": "done"}

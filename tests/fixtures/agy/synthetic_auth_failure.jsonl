@@ -1,0 +1,2 @@
+{"type":"init","conversation_id":"synthetic-conv-auth","version":"1.5.24","model":"gemini-3.1-pro","permission_mode":"plan","cwd":"/synthetic/snapshot","tools":["view_file"],"mcp_servers":[]}
+{"type":"result","status":"ERROR","finished_reason":"error","conversation_id":"synthetic-conv-auth","error":"Request had invalid authentication credentials."}

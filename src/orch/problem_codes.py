@@ -1,0 +1,213 @@
+"""Problem codes emitted by the adapters, detection and process control.
+
+A ``Problem`` (orch.types) refuses a launch or stops a run (§4.7, §5, §7.2).
+Callers match on these constants, never on the detail text. The values are
+stable strings that end up in logs and the attempt record.
+
+Groups (frozensets at the bottom) say where a code comes from:
+
+- ``PRECHECK``: ``adapter.precheck`` refused the launch, nothing was spawned.
+- ``INIT_CHECK``: ``adapter.check_init`` found the init event differs from the
+  launch; the run is stopped at once (§7.2).
+- ``PROC``: ``orch.proc`` could not start the run or saw drift around it.
+- ``DETECT``: ``orch.adapters.detect`` refuses the binary (§4.7).
+- ``HARNESS_DRIFT``: codes that classify the attempt as harness_drift (§5:
+  expected event missing, flag rejected, settings mismatch).
+"""
+
+from __future__ import annotations
+
+# -------------------- argv (precheck)
+# Flags the manager never passes, or must always pass (§7.2, §16.8).
+
+FLAG_BARE = "flag_bare"  # claude --bare skips the setup-token (§1.18)
+FLAG_RESUME = "flag_resume"  # resume or fork an old session; each attempt starts fresh
+FLAG_BYPASS_PERMISSIONS = "flag_bypass_permissions"
+FORBIDDEN_FLAG = "forbidden_flag"  # agy: resume, bypass, remote, extra workspace dirs
+FLAG_PRINT_MISSING = "flag_print_missing"  # claude without -p/--print
+FLAG_STRICT_MCP_MISSING = "flag_strict_mcp_missing"
+FLAG_RESTRICTED_MISSING = "flag_restricted_missing"  # claude R0 and commander lock (§7.2, §16.8)
+FLAG_MISSING = "flag_missing"  # a required flag with a value is absent
+UNEXPECTED_ARGUMENT = "unexpected_argument"  # agy positional argument
+PROMPT_STARTS_WITH_DASH = "prompt_starts_with_dash"  # agy would read it as a flag
+NO_INPUT = "no_input"  # agy: neither -p nor --input-format stream-json
+STDIN_NOT_PIPE = "stdin_not_pipe"  # stream-json input without a stdin pipe
+OUTPUT_FORMAT = "output_format"  # not stream-json
+MISSING_MODE = "missing_mode"  # agy -p defaults to auto since 1.5.7 (§7.2)
+MODE_NOT_ALLOWED = "mode_not_allowed"  # agy auto mode before P0 measures it (§7.2)
+MISSING_MODEL = "missing_model"  # model always explicit (§7.2)
+SANDBOX_MISSING = "sandbox_missing"  # agy worker without --sandbox (§7.1)
+ROLE_MODE_MISMATCH = "role_mode_mismatch"  # configured permission mode is not the role's mode
+COMMANDER_BUILTIN_TOOLS = "commander_builtin_tools"  # claude commander needs --tools "" (§16.8)
+R0_TOOLS_NOT_READ_ONLY = "r0_tools_not_read_only"  # claude R0 tools beyond Read/Glob/Grep (§7.1)
+
+# -------------------- credentials and env (precheck)
+# One credential per launch, no route switches, no auto-update (§4.7, §6.3, §7.2).
+
+MULTIPLE_CREDENTIALS = "multiple_credentials"
+NO_CREDENTIAL = "no_credential"
+ENV_FORBIDDEN_KEY = "env_forbidden_key"  # moves the CLI to another route or provider
+VENDOR_ENV = "vendor_env"  # agy: any GEMINI_/GOOGLE_/AGY_/... key
+ENV_RETRY_WATCHDOG = "env_retry_watchdog"  # the manager waits for resets itself
+ENV_SCRUB_OFF = "env_scrub_off"  # claude CLAUDE_CODE_SUBPROCESS_ENV_SCRUB != 1
+AUTOUPDATER_ENABLED = "autoupdater_enabled"
+HOME_MISSING = "home_missing"
+CONFIG_DIR_MISSING = "config_dir_missing"  # claude CLAUDE_CONFIG_DIR
+CONFIG_DIR_INSIDE_WORKDIR = "config_dir_inside_workdir"
+
+# -------------------- launch files and settings (precheck)
+# Files the manager writes, and the settings inside them (§6.3, §7.2, §12, §19.2).
+
+FILE_INSIDE_WORKDIR = "file_inside_workdir"  # the worker could edit it
+FILE_NOT_MANAGED = "file_not_managed"  # a flag names a file the launch does not write
+SETTINGS_NOT_WRITTEN = "settings_not_written"
+SETTINGS_INVALID = "settings_invalid"
+SETTINGS_API_KEY_HELPER = "settings_api_key_helper"
+SETTINGS_ENV_BLOCK = "settings_env_block"
+SETTINGS_FORBIDDEN_KEY = "settings_forbidden_key"
+SETTINGS_BYPASS_MODE = "settings_bypass_mode"
+SANDBOX_NOT_ENFORCED = "sandbox_not_enforced"  # claude Bash without failIfUnavailable sandbox
+TERMINAL_SANDBOX_OFF = "terminal_sandbox_off"  # agy enableTerminalSandbox not true
+TOOL_PERMISSION = "tool_permission"  # agy R1 toolPermission not proceed-in-sandbox
+TOOL_PERMISSION_ALWAYS_PROCEED = "tool_permission_always_proceed"
+PERMISSIONS_ALLOW_NOT_EMPTY = "permissions_allow_not_empty"
+LOCKDOWN_DENY_MISSING = "lockdown_deny_missing"  # agy R0/commander deny rules (§7.1, §16.8)
+MODEL_PROVIDER_SET = "model_provider_set"  # agy modelProvider moves off the subscription (§1.1)
+G1_CREDITS_ENABLED = "g1_credits_enabled"  # useG1Credits on while policy is off (§19.2)
+G1_CREDITS_NOT_EXPLICIT = "g1_credits_not_explicit"
+MCP_CONFIG_INVALID = "mcp_config_invalid"
+MCP_CONFIG_MISMATCH = "mcp_config_mismatch"
+
+# -------------------- init event (check_init)
+# The init event must match the launch, else harness_drift (§7.2, §14 P0).
+
+TOOLS_MISMATCH = "tools_mismatch"
+COMMANDER_FORBIDDEN_TOOL = "commander_forbidden_tool"  # §14 P0 commander lock, §16.8
+MCP_NOT_ALLOWED = "mcp_not_allowed"
+MCP_NOT_CONNECTED = "mcp_not_connected"
+AUTH_SOURCE_MISMATCH = "auth_source_mismatch"  # wrong auth route (§6.3)
+PERMISSION_MODE_MISMATCH = "permission_mode_mismatch"  # e.g. an ignored --settings file
+INIT_PERMISSION_MODE_MISSING = "init_permission_mode_missing"
+MODEL_MISMATCH = "model_mismatch"
+SANDBOX_UNAVAILABLE = "sandbox_unavailable"  # agy reports no sandbox for a writing role (§7.1)
+CWD_MISMATCH = "cwd_mismatch"
+CLI_VERSION_MISSING = "cli_version_missing"
+CLI_VERSION_UNTESTED = "cli_version_untested"  # §4.7 tested range
+
+# -------------------- process control (orch.proc)
+
+LAUNCH_FILES_UNSAFE = "launch_files_unsafe"  # symlink, relative path or inside the workdir
+LAUNCH_FILES_FAILED = "launch_files_failed"  # OSError while writing them
+SPAWN_FAILED = "spawn_failed"
+INIT_TIMEOUT = "init_timeout"  # output arrived but no init event: likely format drift
+SETTINGS_CHANGED = "settings_changed"  # a watched file's hash changed during the run (§14 P0)
+
+# -------------------- detection (orch.adapters.detect)
+
+EXE_RELATIVE = "exe_relative"
+EXE_MISSING = "exe_missing"
+EXE_NOT_EXECUTABLE = "exe_not_executable"
+EXE_LAUNCH_FAILED = "exe_launch_failed"
+DETECT_TIMEOUT = "timeout"  # a --version/--help command did not finish
+NONZERO_EXIT = "nonzero_exit"
+VERSION_UNPARSABLE = "version_unparsable"
+VERSION_OUT_OF_RANGE = "version_out_of_range"  # §4.7: refuse to start
+TESTED_VERSIONS_INVALID = "tested_versions_invalid"
+MISSING_FLAGS = "missing_flags"
+
+# -------------------- groups
+
+PRECHECK = frozenset(
+    {
+        FLAG_BARE,
+        FLAG_RESUME,
+        FLAG_BYPASS_PERMISSIONS,
+        FORBIDDEN_FLAG,
+        FLAG_PRINT_MISSING,
+        FLAG_STRICT_MCP_MISSING,
+        FLAG_RESTRICTED_MISSING,
+        FLAG_MISSING,
+        UNEXPECTED_ARGUMENT,
+        PROMPT_STARTS_WITH_DASH,
+        NO_INPUT,
+        STDIN_NOT_PIPE,
+        OUTPUT_FORMAT,
+        MISSING_MODE,
+        MODE_NOT_ALLOWED,
+        MISSING_MODEL,
+        SANDBOX_MISSING,
+        ROLE_MODE_MISMATCH,
+        COMMANDER_BUILTIN_TOOLS,
+        R0_TOOLS_NOT_READ_ONLY,
+        MULTIPLE_CREDENTIALS,
+        NO_CREDENTIAL,
+        ENV_FORBIDDEN_KEY,
+        VENDOR_ENV,
+        ENV_RETRY_WATCHDOG,
+        ENV_SCRUB_OFF,
+        AUTOUPDATER_ENABLED,
+        HOME_MISSING,
+        CONFIG_DIR_MISSING,
+        CONFIG_DIR_INSIDE_WORKDIR,
+        FILE_INSIDE_WORKDIR,
+        FILE_NOT_MANAGED,
+        SETTINGS_NOT_WRITTEN,
+        SETTINGS_INVALID,
+        SETTINGS_API_KEY_HELPER,
+        SETTINGS_ENV_BLOCK,
+        SETTINGS_FORBIDDEN_KEY,
+        SETTINGS_BYPASS_MODE,
+        SANDBOX_NOT_ENFORCED,
+        TERMINAL_SANDBOX_OFF,
+        TOOL_PERMISSION,
+        TOOL_PERMISSION_ALWAYS_PROCEED,
+        PERMISSIONS_ALLOW_NOT_EMPTY,
+        LOCKDOWN_DENY_MISSING,
+        MODEL_PROVIDER_SET,
+        G1_CREDITS_ENABLED,
+        G1_CREDITS_NOT_EXPLICIT,
+        MCP_CONFIG_INVALID,
+        MCP_CONFIG_MISMATCH,
+    }
+)
+
+INIT_CHECK = frozenset(
+    {
+        TOOLS_MISMATCH,
+        COMMANDER_FORBIDDEN_TOOL,
+        MCP_NOT_ALLOWED,
+        MCP_NOT_CONNECTED,
+        AUTH_SOURCE_MISMATCH,
+        PERMISSION_MODE_MISMATCH,
+        INIT_PERMISSION_MODE_MISSING,
+        MODEL_MISMATCH,
+        SANDBOX_UNAVAILABLE,
+        CWD_MISMATCH,
+        CLI_VERSION_MISSING,
+        CLI_VERSION_UNTESTED,
+    }
+)
+
+PROC = frozenset({LAUNCH_FILES_UNSAFE, LAUNCH_FILES_FAILED, SPAWN_FAILED, INIT_TIMEOUT, SETTINGS_CHANGED})
+
+DETECT = frozenset(
+    {
+        EXE_RELATIVE,
+        EXE_MISSING,
+        EXE_NOT_EXECUTABLE,
+        EXE_LAUNCH_FAILED,
+        DETECT_TIMEOUT,
+        NONZERO_EXIT,
+        VERSION_UNPARSABLE,
+        VERSION_OUT_OF_RANGE,
+        TESTED_VERSIONS_INVALID,
+        MISSING_FLAGS,
+    }
+)
+
+#: Run problems that make the attempt harness_drift (§5, §7.2, §14 P0). Precheck and
+#: detection problems are not here: nothing ran, so there is no attempt outcome.
+HARNESS_DRIFT = INIT_CHECK | {SETTINGS_CHANGED, INIT_TIMEOUT}
+
+#: Every known code.
+ALL = PRECHECK | INIT_CHECK | PROC | DETECT

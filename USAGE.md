@@ -1,6 +1,6 @@
-# 사용법 (설계 기준, 아직 구현 전)
+# 사용법 (설계 기준, P0 구현 중)
 
-아직 구현된 것은 하나도 없습니다. 이 글은 DESIGN.md(v4)대로 다 만들어졌을 때 쓰는 방법이고, 기능마다 들어오는 단계(P0~P5)를 붙였습니다. 처음 준비가 몇 가지 있지만, 돌아가기 시작하면 사람이 칠 명령은 `orch`와 `orch stop` 둘뿐입니다. 나머지는 `orch`를 치면 뜨는 홈 화면에서 고르거나 문장으로 씁니다. 사람에게 오는 보고는 네 가지이고, 그중 사람이 본인 확인을 거쳐 풀어 줘야 하는 것은 SE4 승인·결과 확정과 3연속 보류 해제입니다(아래 4절).
+지금은 P0의 어댑터·측정 코드와 개발자용 `orch-p0` 명령만 있고, 사람이 쓰는 `orch`는 아직 없습니다. 이 글은 DESIGN.md(v4)대로 다 만들어졌을 때 쓰는 방법이고, 기능마다 들어오는 단계(P0~P5)를 붙였습니다. 처음 준비가 몇 가지 있지만, 돌아가기 시작하면 사람이 칠 명령은 `orch`와 `orch stop` 둘뿐입니다. 나머지는 `orch`를 치면 뜨는 홈 화면에서 고르거나 문장으로 씁니다. 사람에게 오는 보고는 네 가지이고, 그중 사람이 본인 확인을 거쳐 풀어 줘야 하는 것은 SE4 승인·결과 확정과 3연속 보류 해제입니다(아래 4절).
 
 ## 용어
 
@@ -170,4 +170,4 @@ v4에서 경로, 설정 스키마, 전체 `orch` CLI, 설치와 VM 준비 명세
 - **P0 실측에 달린 어댑터 세부**: `claude 2.1.336`의 `--safe-mode`+`--mcp-config`/`--strict-mcp-config` 조합과 `--max-turns` 동작, `agy 1.5.24`의 로그인 동시 사용(`shared`/`per_home`)·Linux R2 컨테이너 토큰 디렉터리 바인드 마운트·`agy models` 출력 형식·`agy acp --stdio` 격리 비교·`useG1Credits: false` 실제 차단 여부, 맥 `H = min(compressor_headroom, reclaimable_headroom)`의 24시간 실측 계수.
 - **선택·후속 기능 스키마**: Codex를 ChatGPT 구독 로그인으로 켤 때 `routes.toml`에 넣을 `route` 이름(지금은 Codex가 꺼져 있어 `openai_api` 주석 예시만 있음), `aliases.toml`과 `rubrics/`의 구체적 파일 형식(P1a 구현 시 스키마 고정), 목표 수정과 SE4 사전 허가 사후 확대의 세부 동작(P3 브로커 설계 시 고정).
 - **홈 화면 세부**: 화면 배치와 입력 칸 낱말표의 구체적 목록은 P1a 구현 때 정하고, 모델 해석의 정확도는 P1b에서 잽니다.
-- **구현 산출물 자체**: `scripts/provision-remote-vm.sh`, `/usr/local/libexec/orch-agent-ctl`, `launchd` plist 템플릿은 아직 설계 계약만 있고, `verify.sh`는 자리만 잡아 둔 상태입니다.
+- **구현 산출물 자체**: `scripts/provision-remote-vm.sh`는 P0에서 들어왔습니다. `/usr/local/libexec/orch-agent-ctl`과 `launchd` plist 템플릿은 아직 설계 계약만 있습니다.

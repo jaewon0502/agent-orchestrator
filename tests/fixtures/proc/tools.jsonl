@@ -1,0 +1,7 @@
+{"type": "init", "session_id": "s-tools", "tools": ["Read", "Grep"]}
+{"type": "tool_use", "id": "t1", "name": "Read"}
+{"type": "tool_use", "id": "t2", "name": "Grep"}
+{"type": "tool_use", "id": "t3", "name": "Read"}
+{"type": "tool_use", "id": "t4", "name": "Grep"}
+{"type": "tool_use", "id": "t5", "name": "Read"}
+{"type": "result", "is_error": false, "text": "done"}

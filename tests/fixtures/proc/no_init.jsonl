@@ -1,0 +1,2 @@
+{"type": "renamed_init", "session_id": "s-drift", "tools": ["Read"]}
+{"type": "text", "text": "the CLI changed its init format"}

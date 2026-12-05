@@ -1,0 +1,40 @@
+[project]
+name = "agent-orchestrator"
+version = "0.0.1"
+description = "Multi-agent development orchestrator. P0: CLI adapters and measurement."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+# P0 has no human `orch` command (DESIGN §19.4). This is a developer tool for P0 checks.
+orch-p0 = "orch.dev.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/orch"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+  "macos: needs macOS",
+  "linux: needs Linux",
+  "slow: takes more than a few seconds",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pyright]
+extraPaths = ["src"]

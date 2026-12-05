@@ -1,0 +1,6 @@
+#!/bin/sh
+# Synthetic CLI with no X.Y.Z version (see SOURCES.md).
+case "$1" in
+  --version) echo "dev build" ;;
+  *) echo "Usage: nover [--print]" ;;
+esac
