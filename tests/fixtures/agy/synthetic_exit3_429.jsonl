@@ -1,0 +1,3 @@
+{"type":"init","conversation_id":"synthetic-conv-429","version":"1.5.24","model":"gemini-3.1-pro","permission_mode":"accept-edits","cwd":"/synthetic/workdir","tools":["view_file","run_command"],"mcp_servers":[]}
+{"type":"step_update","step_index":1,"step_type":"planner_response","status":"running","delta":"Looking at the code"}
+{"type":"result","status":"ERROR","finished_reason":"error","conversation_id":"synthetic-conv-429","response":"Looking at the code","error":"Resource has been exhausted (e.g. check quota).","usage":{"input_tokens":3000,"output_tokens":10,"cache_read_tokens":0,"thinking_tokens":0,"total_tokens":3010}}

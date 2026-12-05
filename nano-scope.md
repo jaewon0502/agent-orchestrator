@@ -17,9 +17,14 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 - 자동 지출 상한 (사용자 결정: 직접 정지)
 - 관리 프로그램이 VM을 만들거나 켜고 끄는 일 (사용자가 managed로 지정한 경우만)
 
+## progress
+2026-12-05: P0(어댑터·측정·시험 목록) 구현 시작. 브랜치 `feat/p0-adapters`. 무료 시험과 단위 시험은 `./verify.sh`로 돌고, 유료 시험(`orch-p0 checks run --kind paid --confirm-paid-tests`)과 맥 24시간 측정, 원격 VM 준비는 사람이 직접 돌린다. 같은 날 claude가 2.1.337로 자동 업데이트돼 도움말을 비교한 뒤 시험 범위를 `>=2.1.336,<=2.1.337`로 넓혔다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
 v3(2026-12-04, 사용자 답): 구독이 Claude Ultra와 Gemini Pro라서 Antigravity CLI(agy) 어댑터를 P5에서 P0로 당기고, Codex를 P1 주 경로에서 뺐다. 용량은 원격 VM으로 늘린다. 같은 날 사용자가 agy는 원격 VM에서도 구독 로그인으로 쓰고 Codex는 꺼 두기로 정했다.
 
 v4(2026-12-05, 교차 검토·보완): 수락 테스트 단독 main 병합과 자동 되돌림 충돌을 전용 ref + 원자적 병합으로 해결하고, 원격 VM의 Tailscale·사설망 송신 차단, R0 판정자 도구 잠금, Touch ID 키체인 서명을 더하고, §8.1 검사 순서와 맥 H 메모리 공식을 고쳤다. 플래그는 2026-12-05 기준 CLI 도움말(`claude 2.1.336`, `agy 1.5.24`)에 맞췄고, §19 경로·설정 스키마·CLI 명세와 P1a 자립성을 채웠다. 같은 날 사용자 제안으로 사람이 치는 명령을 `orch`(홈 화면)와 `orch stop` 둘로 줄이고 나머지는 홈 화면이 부르는 내부 명령으로 돌렸다(§18.1).
+
+P0 원격 VM 준비 범위(2026-12-05, 검토 결과): DESIGN §19.4 3항은 원격 VM 1대 준비를 P0로 잡았지만, P0 스크립트(`scripts/provision-remote-vm.sh`)는 `orch-metrics` 계정과 24시간 기록 유닛만 만든다. 3항의 1~5(패키지·rootless docker·고정 버전 CLI, AppArmor bwrap 프로필, orch-w/agy-w 계정과 SSH 강화, orch-agent-ctl과 sudoers, 망 격리 확인)는 P1c로 옮긴다. 그때까지 수동 시험 `manual-linux-agy-token-location`, `manual-linux-r2-token-mount`와 24시간 기록의 작업자별 cgroup 부분은 agy-w 계정, rootless docker, `orch-*.service` 이름의 systemd-run 작업자 유닛을 손으로 만들어야 돌릴 수 있다.

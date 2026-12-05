@@ -1,0 +1,3 @@
+{"type":"init","conversation_id":"synthetic-conv-timeout","version":"1.5.24","model":"gemini-3.1-pro","permission_mode":"accept-edits","cwd":"/synthetic/workdir","tools":["view_file","run_command"],"mcp_servers":[]}
+{"type":"step_update","step_index":1,"step_type":"tool_call","status":"running","tool_info":{"name":"run_command","parameters":{"CommandLine":"pytest -q"}}}
+{"type":"result","status":"ERROR","finished_reason":"print_timeout","conversation_id":"synthetic-conv-timeout","response":"Running the tests","usage":{"input_tokens":4000,"output_tokens":30,"cache_read_tokens":1000,"thinking_tokens":0,"total_tokens":4030}}

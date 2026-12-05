@@ -1,0 +1,244 @@
+"""Adapter interface shared by every CLI (DESIGN §4.7, §7.2, §16.8).
+
+An adapter is pure: it builds argv/env/files for a launch, checks them before
+start, parses output lines into normalized events, and checks the init event.
+Spawning and killing processes lives in ``orch.proc``.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, ClassVar, Protocol
+
+from orch.types import Event, Init, Problem
+
+
+class Role(StrEnum):
+    R0 = "r0"  # read-only judge or planner on a git-archive snapshot (§7.1)
+    R1 = "r1"  # build inside an isolated worktree or clone (§7.1)
+    COMMANDER = "commander"  # commander session, only the orch MCP tools (§16.8)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Credential:
+    """The one credential a launch gets (§6.3). ``value`` never appears in repr."""
+
+    #: "claude_oauth_token" (setup-token), "anthropic_api_key", "agy_os_login"
+    #: (the OS user's own agy login, no value), ...
+    kind: str
+    value: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class LaunchSpec:
+    role: Role
+    exe: str  # absolute path of the pinned CLI binary (§4.7)
+    workdir: Path  # worktree (R1), snapshot (R0) or empty dir (commander)
+    home: Path  # per-attempt empty HOME
+    state_dir: Path  # per-attempt private dir for config, settings and log files, outside workdir
+    tmpdir: Path
+    git_config_global: Path  # manager-owned git config without credential.helper (§7.2)
+    model: str  # always explicit, never left to the CLI default (§7.2)
+    credential: Credential
+    effort: str | None = None
+    prompt: str | None = None  # one-shot prompt; None when input is stream-json on stdin
+    stream_input: bool = False
+    json_schema: str | None = None  # schema text or file path
+    #: Allowed MCP servers, name -> server config. Commander: only "orch".
+    mcp_servers: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    #: Overrides the role's default tool list when given.
+    tools: tuple[str, ...] | None = None
+    #: The manager's own environment, used only to pick allowlisted keys.
+    source_env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    #: Extra manager settings merged into the settings the adapter writes.
+    extra_settings: Mapping[str, Any] = field(default_factory=dict)
+    #: Per-launch policy value of policy.toml ``[credits] allow_google_ai_credits``
+    #: (§19.2). Only agy uses it (``useG1Credits``); its adapter has a second gate.
+    allow_google_ai_credits: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class Launch:
+    argv: tuple[str, ...]
+    env: Mapping[str, str] = field(repr=False)
+    cwd: Path
+    #: Files the caller writes (mode 0600) before spawning. Path -> content.
+    files: Mapping[Path, str] = field(default_factory=dict)
+    stdin: str = "devnull"  # "devnull" | "pipe"
+    #: Exact tool set the init event must report. None: not checked.
+    expected_tools: frozenset[str] | None = None
+    #: MCP servers allowed to appear in init.
+    expected_mcp: frozenset[str] = frozenset()
+    #: Allowed values of the init auth source. None: the CLI does not report it.
+    expected_auth_sources: frozenset[str] | None = None
+    #: Paths whose content hash must not change during the run (§14 P0).
+    watched_files: tuple[Path, ...] = ()
+    #: Role the launch was built for. ``precheck`` and ``check_init`` take the
+    #: expected locks from it (§7.1, §7.2, §16.8), never from argv. None only for a
+    #: hand-built Launch; adapters then fall back to inferring the role.
+    role: Role | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Capability:
+    """One row of the capability table (§4.7)."""
+
+    harness: str
+    auth_check_point: str  # "init_event" | "prestart_only"
+    auth_concurrency: str  # "shared" | "per_home" | "unknown"
+    credential_delivery: str  # e.g. "env:CLAUDE_CODE_OAUTH_TOKEN", "os_user_login"
+    serving_model_visible: bool
+    limit_signals: tuple[str, ...]
+    commander_tool_lock: str
+    #: Whether the CLI stops when it cannot turn on its sandbox. None: unknown until P0.
+    halts_without_sandbox: bool | None
+    cache_ttl_s: int | None
+    catalog_cmd: tuple[str, ...] | None
+    #: Versions that passed conformance, e.g. ">=2.1.336,<2.2". Outside: refuse to start.
+    tested_versions: str
+    required_flags: tuple[str, ...]
+    autoupdate_env: Mapping[str, str]
+
+
+@dataclass(frozen=True, kw_only=True)
+class Detection:
+    harness: str
+    exe: str
+    version: str | None
+    flags: frozenset[str]
+    missing_flags: tuple[str, ...]
+    in_tested_range: bool
+    problems: tuple[Problem, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+class WorkerAdapter(Protocol):
+    harness: ClassVar[str]
+    capability: ClassVar[Capability]
+
+    def build_launch(self, spec: LaunchSpec) -> Launch:
+        """argv/env/files for one launch. Sets ``Launch.role`` to ``spec.role``."""
+        ...
+
+    def precheck(self, launch: Launch) -> list[Problem]:
+        """Problems that forbid spawning this launch (§7.2). Uses ``launch.role``."""
+        ...
+
+    def parse_stdout_line(self, line: str) -> list[Event]:
+        """One stdout line -> normalized events. Never raises on vendor input."""
+        ...
+
+    def parse_stderr(self, text: str) -> list[Event]:
+        """Known error lines of the stderr tail -> Error events (§4.4: never model text)."""
+        ...
+
+    def check_init(self, init: Init, launch: Launch) -> list[Problem]:
+        """Compare the init event with the launch. Any Problem means harness_drift (§7.2)."""
+        ...
+
+    def encode_user_message(self, text: str) -> str:
+        """One stream-json input message for ``text``.
+
+        Returns exactly ONE line WITHOUT a trailing newline; ``text`` may hold
+        newlines, which the encoding must escape. ``proc.Running.send_line``
+        adds the newline and refuses a value that still contains one.
+        """
+        ...
+
+
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+_CLAUSE_RE = re.compile(r"^\s*(>=|<=|==|>|<)\s*(\d+(?:\.\d+){0,2})\s*$")
+
+
+def parse_version(text: str | None) -> tuple[int, int, int] | None:
+    """First ``X.Y.Z`` in ``text``, e.g. "2.1.336 (Claude Code)" -> (2, 1, 336)."""
+    if not text:
+        return None
+    m = _VERSION_RE.search(text)
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def _pad(v: str) -> tuple[int, int, int]:
+    parts = [int(p) for p in v.split(".")] + [0, 0]
+    return (parts[0], parts[1], parts[2])
+
+
+def version_in_range(version: tuple[int, int, int] | None, spec: str) -> bool:
+    """Check ``version`` against a comma-separated spec such as ">=1.5.24,<1.6"."""
+    if version is None:
+        return False
+    for clause in filter(None, (c.strip() for c in spec.split(","))):
+        m = _CLAUSE_RE.match(clause)
+        if not m:
+            raise ValueError(f"bad version clause: {clause!r}")
+        op, bound = m[1], _pad(m[2])
+        ok = {
+            ">=": version >= bound,
+            "<=": version <= bound,
+            "==": version == bound,
+            ">": version > bound,
+            "<": version < bound,
+        }[op]
+        if not ok:
+            return False
+    return True
+
+
+_FLAG_RE = re.compile(r"(?<![\w-])(--[a-zA-Z][\w-]*|-[a-zA-Z])\b")
+#: A line whose first non-space character starts a flag ("-p", "--print").
+_OPTION_LINE_RE = re.compile(r"^( *)--?[a-zA-Z]")
+#: Option column, then 2+ spaces, then a description on the same line.
+_INLINE_DESC_RE = re.compile(r"^( *)\S.*?( {2,})\S")
+_COLUMN_GAP_RE = re.compile(r" {2,}")
+#: Without any inline description, option lines may be indented this much more
+#: than the least indented one (GNU puts long-only options at 6, short ones at 2).
+_NO_DESC_INDENT_SLACK = 5
+
+
+def flags_from_help(help_text: str, *, loose: bool = False) -> frozenset[str]:
+    """Flags a CLI's ``--help`` lists in its option column (§4.7 detection).
+
+    Strict (default): only lines whose first non-space character is ``-`` count,
+    and only the text before the first run of 2+ spaces (the option column).
+    A flag merely mentioned in another option's description does not count, so
+    ``-p, --print`` and ``--tools <tools...>`` yield their flags, while a wrapped
+    description line such as ``--permission-prompt-tool) or "none"`` does not.
+    Description lines are told apart by indentation: a dash-led line indented to
+    the usual description column (the most common column where inline
+    descriptions start) or beyond is a continuation, not an option.
+
+    Limit: a description wrapped under a long option at a small indent (claude
+    puts these at 6 spaces) still counts if it starts with ``-``; none does in the
+    recorded 2.1.336 and 1.5.24 captures. Single-dash long flags (Go ``-name``)
+    are not recognized; agy prints ``--name``.
+
+    ``loose=True``: every ``--flag`` or ``-f`` token anywhere in the text (the
+    pre-P0 behaviour).
+    """
+    if loose:
+        return frozenset(_FLAG_RE.findall(help_text))
+    lines = [ln.expandtabs(8).rstrip() for ln in help_text.splitlines()]
+    option_lines = [(len(m[1]), ln) for ln in lines if (m := _OPTION_LINE_RE.match(ln))]
+    if not option_lines:
+        return frozenset()
+    desc_cols = Counter(m.end(2) for _, ln in option_lines if (m := _INLINE_DESC_RE.match(ln)))
+    if desc_cols:
+        # Most common column; on a tie the leftmost one (stricter).
+        limit = max(desc_cols.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+    else:
+        limit = min(indent for indent, _ in option_lines) + _NO_DESC_INDENT_SLACK
+    found: set[str] = set()
+    for indent, line in option_lines:
+        if indent >= limit:
+            continue
+        column = _COLUMN_GAP_RE.split(line.strip(), maxsplit=1)[0]
+        found.update(_FLAG_RE.findall(column))
+    return frozenset(found)
