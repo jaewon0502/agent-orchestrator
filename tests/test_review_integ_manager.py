@@ -521,9 +521,14 @@ def test_a_shed_attempt_records_what_it_had_spent(world: World) -> None:
     world.ready(m, "P1", "P2", "P3", behave=sleepers(3))
     world.drive(m, lambda: len(m.running) >= 3, timeout=60)
     newest = max(m.running.values(), key=lambda ra: ra.started_at)
+    calm = (world.meter.pressure, world.meter.h)
     world.meter.urgent()
     world.clock.advance(5)
-    m.tick()
+    world.drive(m, lambda: newest.stop_kind is not None, timeout=30, step=3)
+    # One shed is the point here. Lift the pressure before waiting for the shed worker
+    # to end: on a busy machine that wait can outlast the 20 s shed interval of the
+    # manager clock, and a second attempt would be shed too.
+    world.meter.pressure, world.meter.h = calm
     world.drive(m, lambda: newest.attempt_id not in m.running, timeout=30, step=3)
     fin = [
         e for e in world.events(m, "attempt_finished") if e["subjects"].get("attempt") == newest.attempt_id

@@ -254,7 +254,15 @@ def test_waiting_judges_are_released_at_the_reset_pace_r48(world: World) -> None
     m.bundles[("anthropic:subscription", "seven_day_sonnet")] = BundleState(
         exhausted_until=reset, models=frozenset({"sonnet"})
     )
-    world.drive(m, lambda: all(c in m.judge_waiting for c in chores), timeout=drive_s)
+
+    def all_wait_on_the_limits() -> bool:
+        # Not on their build workers: a worker group that outlives JUDGE_BUILDER_HOLD_S of
+        # the fast manager clock (a busy machine) also puts its card in judge_waiting, but
+        # with no reset to pace it, so it would start unpaced after the reset.
+        why = [m.judge_waiting.get(c) for c in chores]
+        return all(w is not None and judge.BUILDER_ALIVE_KO not in w for w in why)
+
+    world.drive(m, all_wait_on_the_limits, timeout=drive_s)
     assert world.judge.calls == []
     world.clock.t = reset + 1
     m.tick()

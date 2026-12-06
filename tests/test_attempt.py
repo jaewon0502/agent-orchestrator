@@ -395,13 +395,17 @@ def test_worker_env_holds_one_credential_and_nothing_else(env):
 
 # --------------------------------------------------------------------------- timeouts and stops
 
+#: A real deadline that the wrapper, the fake CLI and its grandchild beat to their first
+#: lines even on a busy machine (the suite runs files in parallel); the fakes sleep 20 s.
+DEADLINE_S = 3.0
+
 
 def test_timeout_kills_the_group_and_is_classified_for_retry(env):
     env.fake([init_line(env.worktree), text_line("생각 중")], sleep="20", spawn_child="1", ignore_sigint="1")
     seen = []
     t0 = time.monotonic()
-    res = env.run(env.plan(timeout_s=1.0), on_event=seen.append)
-    assert time.monotonic() - t0 < 10
+    res = env.run(env.plan(timeout_s=DEADLINE_S), on_event=seen.append)
+    assert time.monotonic() - t0 < 15  # the deadline, not the fake's 20 s sleep, ended it
     assert res.timed_out and res.killed_by_manager and res.stop_reason is proc.StopReason.DEADLINE
     assert res.outcome is Outcome.TIMEOUT_INFRA and not res.counts_as_failure  # 0 tool calls: retry
     assert wait_gone(child_pid(seen))  # the grandchild in the group is gone too
@@ -412,7 +416,7 @@ def test_timeout_after_tool_calls_is_task_fail(env):
     env.fake(
         [init_line(env.worktree), tool_use_line(1), tool_result_line(1)], sleep="20", sigint_line=SIGINT_LINE
     )
-    res = env.run(env.plan(timeout_s=1.0))
+    res = env.run(env.plan(timeout_s=DEADLINE_S))
     assert res.timed_out and res.outcome is Outcome.TASK_FAIL and res.counts_as_failure
 
 
