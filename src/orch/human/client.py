@@ -12,7 +12,9 @@ bracketed paste) never counts as Enter.
 
 When the manager does not answer, :class:`ManagerUnavailable` is raised with a
 plain Korean message; `orch stop` then leaves the stop-request file (§11.2,
-wave 3).
+wave 3). When it answers that this terminal may not run the op (the peer check,
+§2.1), :class:`PeerRefused` carries its reason; that is an answer, so no
+stop-request file is left.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from typing import Any, Protocol
 from orch.human.identity import MAX_TRIES
 from orch.human.protocol import (
     MAX_MESSAGE_BYTES,
+    PEER_REFUSAL_CODES,
     Confirm,
     ErrorCode,
     Op,
@@ -48,6 +51,7 @@ __all__ = [
     "HumanClient",
     "HumanError",
     "ManagerUnavailable",
+    "PeerRefused",
     "TtyIO",
     "confirm_enter",
     "open_tty",
@@ -87,6 +91,11 @@ class ManagerUnavailable(HumanError):
 
     def __init__(self, message_ko: str = _MSG_UNAVAILABLE) -> None:
         super().__init__("unavailable", message_ko)
+
+
+class PeerRefused(HumanError):
+    """The manager answered that this terminal may not run the op (denied, readonly,
+    stop_only; §2.1). ``message_ko`` says why and where to type instead."""
 
 
 # --------------------------------------------------------------------------- terminal
@@ -319,5 +328,7 @@ def _result(resp: Response) -> dict[str, Any]:
     if resp.ok:
         return dict(resp.result or {})
     if resp.error is not None:
+        if resp.error.code in PEER_REFUSAL_CODES:
+            raise PeerRefused(resp.error.code, resp.error.message_ko)
         raise HumanError(resp.error.code, resp.error.message_ko)
     raise HumanError(ErrorCode.INTERNAL.value, "관리 프로그램 응답을 읽지 못했습니다")

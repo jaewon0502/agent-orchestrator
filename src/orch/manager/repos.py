@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from orch import acceptance, ids
-from orch.gitops import Canonical, Git
+from orch.gitops import Canonical, CommitIdentity, Git
 from orch.model import AttemptRecord, Card, CardKind, CardState, DoneCriterion, Expect
 from orch.paths import Paths
 from orch.store import repo as store
@@ -100,17 +100,34 @@ def criterion_from_json(d: Mapping[str, Any] | None) -> DoneCriterion | None:
 
 
 class Canonicals:
-    """``Canonical`` per repo id, built from the stored canonical path."""
+    """``Canonical`` per repo id, built from the stored canonical path.
 
-    def __init__(self, paths: Paths) -> None:
+    ``identity``: author and committer of the commits that land on branches (merge
+    commits on main); None is ``gitops.DEFAULT_IDENTITY``. The manager sets the one
+    setup stored (owner decision 4) at start, before any git call.
+    """
+
+    def __init__(self, paths: Paths, *, identity: CommitIdentity | None = None) -> None:
         self.paths = paths
+        self._identity = identity
         self._git: Git | None = None
         self._cache: dict[str, Canonical] = {}
 
     @property
+    def identity(self) -> CommitIdentity | None:
+        return self._identity
+
+    def set_identity(self, identity: CommitIdentity | None) -> None:
+        """Commit as ``identity`` from now on (the cached ``Git`` and canonicals are rebuilt)."""
+        if identity != self._identity:
+            self._identity = identity
+            self._git = None
+            self._cache.clear()
+
+    @property
     def git(self) -> Git:
         if self._git is None:
-            self._git = Git(self.paths.git_config)
+            self._git = Git(self.paths.git_config, identity=self._identity)
         return self._git
 
     def get(self, conn: Connection, repo_id: str) -> Canonical:

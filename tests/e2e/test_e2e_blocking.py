@@ -477,8 +477,8 @@ exit 1
 @pytest.mark.slow
 def test_a_dead_r2_place_holds_the_card_instead_of_rerunning_workers_forever(world: E2EWorld) -> None:
     """§5: an R2 place that never answers is not the card's fault (not counted), but
-    INFRA_HOLD_AFTER infra failures in a row hold the card (P1a-DEFAULT) with a HIGH event.
-    Real DockerLocalBackend; only the docker binary is a stand-in whose daemon is down.
+    INFRA_HOLD_AFTER infra failures in a row hold the card (owner decision 5: 5) with a HIGH
+    event. Real DockerLocalBackend; only the docker binary is a stand-in whose daemon is down.
     An infra check failure keeps the worker's result and re-checks the same attempt (no new
     paid worker run); the cap still holds."""
     docker = world.root / "docker-down"
@@ -498,7 +498,7 @@ def test_a_dead_r2_place_holds_the_card_instead_of_rerunning_workers_forever(wor
     assert not atts[0].counts_as_failure
     assert lineage(world, m, cid).strikes == 0
     fails = [e for e in world.events(m, "check_failed") if e["subjects"].get("card") == cid]
-    assert len(fails) == 3 and all(e["payload"]["infra"] for e in fails)
+    assert len(fails) == schedule.INFRA_HOLD_AFTER and all(e["payload"]["infra"] for e in fails)
     assert {e["subjects"].get("attempt") for e in fails} == {atts[0].id}
     held = [e for e in world.events(m, "held") if e["subjects"].get("card") == cid]
     assert held and held[-1]["level"] == "high" and "인프라" in held[-1]["payload"]["reason"]

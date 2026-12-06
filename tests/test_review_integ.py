@@ -24,6 +24,7 @@ from orch.human import render
 from orch.judge import JUDGE_NOT_STARTED, run_judge
 from orch.manager import __main__ as main_mod
 from orch.manager import schedule
+from orch.paths import Paths
 from orch.runners import DockerLocalBackend
 from orch.runners.base import STOPPED_KO, CommandPlan, R2Result, StoppableBackend
 from orch.store import db
@@ -310,7 +311,7 @@ def test_production_adapters_get_the_secret_paths(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(main_mod, "worker_secret_paths", lambda *, skip=(): (secret, *skip))
     monkeypatch.setattr(main_mod, "Manager", lambda paths, **kw: seen.update(kw))
     monkeypatch.setattr(main_mod, "mac_measure", lambda: None)
-    main_mod.build(SimpleNamespace(config_root=tmp_path / "c", state_root=tmp_path / "s"))
+    main_mod.build(Paths(tmp_path / "c", tmp_path / "s"))
     assert seen["adapters"]["claude"].secret_paths == (secret,)
     assert seen["adapters"]["agy"].secret_paths == (secret, Path(os.path.abspath(".gemini")))
 
@@ -338,12 +339,12 @@ def test_keep_awake_runs_caffeinate_for_the_manager_on_macos() -> None:
     assert len(calls) == 1
 
 
-def test_detection_failure_carries_its_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_detection_failure_carries_its_codes() -> None:
     probs = (SimpleNamespace(code="timeout"), SimpleNamespace(code="exe_launch_failed"))
-    bad = SimpleNamespace(ok=False, exe="", problems=probs)
-    monkeypatch.setattr(main_mod.detect, "detect", lambda *a, **k: bad)
+    bad = SimpleNamespace(ok=False, exe=None, problems=probs)
+    store = SimpleNamespace(ensure_pinned=lambda capability: bad)  # orch.cliver stand-in
     with pytest.raises(main_mod.DetectionFailed) as ei:
-        main_mod.PinnedExe()("claude")
+        main_mod.PinnedExe(store)("claude")
     assert str(ei.value) == "claude: timeout; exe_launch_failed"  # the message stays
     assert [p.code for p in ei.value.problems] == ["timeout", "exe_launch_failed"]
     assert isinstance(ei.value, RuntimeError)

@@ -1256,6 +1256,8 @@ def run_judge(
         source_env=plan.source_env,
         allow_google_ai_credits=plan.allow_google_ai_credits,
     )
+    # allowed_cli_versions (versions orch.cliver followed) is added by the manager's
+    # adapter wrapper (manager.__main__.follow_allowed_versions), not here.
     try:
         launch = adapter.build_launch(spec)
     except ValueError as e:

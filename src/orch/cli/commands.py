@@ -17,14 +17,15 @@ from dataclasses import asdict
 from typing import Any
 
 from orch import events as events_mod
-from orch import ids
+from orch import ids, owner_names
 from orch.control.init import init as control_init
 from orch.human.client import HumanError, ManagerUnavailable
 from orch.human.protocol import CRED_KINDS, MAX_MESSAGE_BYTES, Op, ProtocolError
 from orch.human.render import render_status, render_top
-from orch.human.server import SocketPathTooLong, check_socket_path
+from orch.human.server import SocketPathTooLong, check_socket_path, refusal_ko
 from orch.human.wordtable import SECRET_HINT_KO, SecretDetected, interpret
 from orch.model import GoalState
+from orch.peercheck import PeerLevel
 from orch.store import repo
 
 from .backend import EXIT_FAILED, EXIT_OK, EXIT_UNAVAILABLE, EXIT_USAGE
@@ -32,7 +33,7 @@ from .context import Context
 from .fmt import clean_block, clean_line, event_line, goal_line, goal_show_lines, result_ko
 from .home import REFRESH_S, HomeScreen
 from .inputs import InputError, read_text_file, resolve_repo
-from .setup import SetupDeps, SetupGuide, needs_setup, store_claude_token
+from .setup import SetupDeps, SetupGuide, check_agy_login, needs_setup, popen_runner, store_claude_token
 from .term import CLEAR, AnsiTerminal
 
 __all__ = ["HELP_KO", "INTERNAL_COMMANDS", "STOP_HELP_KO", "build_parser", "run"]
@@ -425,6 +426,20 @@ def cmd_policy_apply(ctx: Context, plan_hash: str | None) -> int:
     return _simple(ctx, Op.POLICY_APPLY, {"plan_hash": plan_hash})
 
 
+def local_refusal(ctx: Context) -> str | None:
+    """Why this terminal may not run a step the CLI does on its own (the setup guide, the
+    Claude token into the keychain, starting the manager), else None.
+
+    Owner decision 2: those steps reach no manager, so its peer check cannot refuse them;
+    the CLI applies the same check to itself. Only a terminal the manager would let
+    operate runs them (not the Claude desktop app's panel, not under an agent CLI).
+    """
+    v = ctx.own_verdict()
+    if v.level is PeerLevel.OPERATE:
+        return None
+    return refusal_ko(v.level, v.reasons, v.agent)
+
+
 def cmd_cred_add(ctx: Context, kind: str, name: str | None, vm: str | None) -> int:
     # P1a-DEFAULT: only claude-setup-token in P1a; every other kind names its phase and
     # exits 1. The token in the keychain with the manager down is still exit 0 (the
@@ -438,6 +453,10 @@ def cmd_cred_add(ctx: Context, kind: str, name: str | None, vm: str | None) -> i
         return EXIT_FAILED
     if not ctx.interactive():
         _err(ctx, "토큰은 security가 터미널에서 묻습니다. 터미널에서 직접 실행하세요.")
+        return EXIT_FAILED
+    refused = local_refusal(ctx)
+    if refused is not None:
+        _err(ctx, f"토큰을 넣지 않았습니다. {refused}.")
         return EXIT_FAILED
     ok = store_claude_token(ctx.err.write, ctx.run_attached, ctx.client(), name=name)
     return EXIT_OK if ok else EXIT_FAILED
@@ -491,6 +510,9 @@ def dispatch(ns: argparse.Namespace, ctx: Context) -> int:
 
 
 def _setup_deps(ctx: Context, tty: Any) -> SetupDeps:
+    # The free checks (gh, git config, scutil, agy usage) start through ctx.popen, like
+    # start_detached, so a context that refuses process starts refuses them too.
+    probe = popen_runner(ctx.popen)
     return SetupDeps(
         init=control_init,
         run_attached=ctx.run_attached,
@@ -499,6 +521,8 @@ def _setup_deps(ctx: Context, tty: Any) -> SetupDeps:
         client=lambda: ctx.client(tty=tty),
         clock=ctx.clock,
         sleep=ctx.sleep,
+        detect_names=lambda: owner_names.detect(run=probe, environ=ctx.environ),
+        check_agy=lambda: check_agy_login(probe, environ=ctx.environ),
     )
 
 
@@ -506,6 +530,10 @@ def cmd_home(ctx: Context) -> int:
     if not ctx.interactive():
         return print_status(ctx)
     if needs_setup(ctx.paths):
+        refused = local_refusal(ctx)
+        if refused is not None:
+            _err(ctx, f"설정 안내를 열지 않았습니다. {refused}.")
+            return print_status(ctx)
         tty = ctx.open_tty()
         if tty is None:
             return print_status(ctx)
@@ -528,6 +556,7 @@ def run_home(ctx: Context, text: str | None = None) -> int:
             cwd=ctx.cwd,
             run_attached=ctx.run_attached,
             start_manager=ctx.start_manager,
+            local_refusal=lambda: local_refusal(ctx),
             fullscreen=text is None,
         )
         if text is not None:

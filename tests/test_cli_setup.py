@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 
 import pytest
 
@@ -14,6 +15,7 @@ from orch.cli.commands import run
 from orch.cli.setup import (
     STATE_FILE,
     STEPS,
+    AgyLoginCheck,
     SetupDeps,
     SetupGuide,
     check_control,
@@ -24,6 +26,7 @@ from orch.cli.setup import (
 from orch.control.init import init as control_init
 from orch.creds import keychain_add_argv
 from orch.human.protocol import Op, validate_args
+from orch.owner_names import OwnerNames, load_local
 
 PLAN = "ef" * 32
 
@@ -34,10 +37,25 @@ def paths():
         yield pp
 
 
-class Rig:
-    """Injected runners for the guide; the fake manager comes up when started."""
+OK_AGY = AgyLoginCheck("ok")
+GITHUB = OwnerNames(kind="github", name="Octo-Cat", via="gh")
 
-    def __init__(self, paths, *, up: bool = False, keychain_rc: int = 0) -> None:
+
+class Rig:
+    """Injected runners for the guide; the fake manager comes up when started.
+
+    ``agy``: results of the agy login check, in order; the last one repeats.
+    """
+
+    def __init__(
+        self,
+        paths,
+        *,
+        up: bool = False,
+        keychain_rc: int = 0,
+        agy: list[AgyLoginCheck] | None = None,
+        names: OwnerNames = GITHUB,
+    ) -> None:
         self.paths = paths
         self.clock = Clock()
         self.client = FakeClient(
@@ -52,9 +70,14 @@ class Rig:
         )
         self.attached: list[list[str]] = []
         self.installed: list = []
+        self.prefixes: list[str] = []
         self.started: list = []
         self.keychain_rc = keychain_rc
         self.inits = 0
+        self.agy = list(agy or [OK_AGY])
+        self.agy_checks = 0
+        self.names = names
+        self.detections = 0
 
     def init(self, paths):
         self.inits += 1
@@ -64,8 +87,9 @@ class Rig:
         self.attached.append(list(argv))
         return self.keychain_rc
 
-    def install(self, paths):
+    def install(self, paths, *, label_prefix):
         self.installed.append(paths)
+        self.prefixes.append(label_prefix)
         self.client.down = False
 
         class Report:
@@ -81,6 +105,14 @@ class Rig:
     def sleep(self, s):
         self.clock.t += s
 
+    def check_agy(self) -> AgyLoginCheck:
+        self.agy_checks += 1
+        return self.agy.pop(0) if len(self.agy) > 1 else self.agy[0]
+
+    def detect_names(self) -> OwnerNames:
+        self.detections += 1
+        return self.names
+
     def deps(self) -> SetupDeps:
         return SetupDeps(
             init=self.init,
@@ -90,6 +122,9 @@ class Rig:
             client=lambda: self.client,
             clock=self.clock,
             sleep=self.sleep,
+            detect_names=self.detect_names,
+            check_agy=self.check_agy,
+            uid=501,
         )
 
     def guide(self, answers) -> tuple[SetupGuide, FakeIO]:
@@ -110,10 +145,10 @@ def fix_control_files(paths) -> str:
 
 
 def test_guide_resumes_across_runs(paths):
-    rig = Rig(paths)
+    rig = Rig(paths, agy=[AgyLoginCheck("failed", "종료 코드 1: not logged in"), OK_AGY])
     assert needs_setup(paths)
 
-    # run 1: init, token, then leave at the agy step
+    # run 1: init, token, then leave at the agy step (its check failed)
     guide, io = rig.guide(["", "q"])
     assert guide.run() is False
     assert rig.inits == 1
@@ -125,9 +160,11 @@ def test_guide_resumes_across_runs(paths):
     assert rig.client.calls == []  # manager down: nothing sent, the keychain has the token
     assert needs_setup(paths)
 
-    # run 2: picks up at agy; fixes the control files; no LaunchAgents; starts the manager; applies
-    guide, io = rig.guide(["y", Line(lambda: fix_control_files(paths)), "n", "y", b"\r"])
+    # run 2: picks up at agy (checked, no question); fixes the control files; no
+    # LaunchAgents; starts the manager; applies
+    guide, io = rig.guide([Line(lambda: fix_control_files(paths)), "n", "y", b"\r"])
     assert guide.run() is True
+    assert rig.agy_checks == 2 and "agy 로그인을 확인했습니다" in io.text()
     assert rig.inits == 1 and len(rig.attached) == 1  # done steps are not repeated
     assert rig.installed == []  # the person said n to LaunchAgents
     assert rig.started == [paths]
@@ -155,12 +192,13 @@ def test_launch_agents_only_after_explicit_yes(paths):
     guide, io = rig.guide(["y", b"\r"])
     assert guide.run() is True
     assert rig.installed == [paths] and rig.started == []
+    assert rig.prefixes == ["io.github.octo-cat"]
     assert load_state(paths)["resident"] == "done"
 
 
 def test_put_off_steps_count_as_handled(paths):
-    rig = Rig(paths)
-    guide, io = rig.guide(["n", "n", "n", "n", "", "n"])
+    rig = Rig(paths, agy=[AgyLoginCheck("failed", "x")])
+    guide, io = rig.guide(["n", "s", "n", "n", "", "n"])
     assert guide.run() is True
     assert load_state(paths) == {
         "init": "done",
@@ -259,3 +297,261 @@ def test_orch_without_tty_never_starts_the_guide(paths):
     assert run([], ctx) == 3
     assert not paths.state_root.exists()
     assert "상태를 읽을 수 없습니다" in err_of(ctx)
+
+
+# --------------------------------------------------------------------------- agy login (owner decision 5)
+
+
+def _at(paths, step: str) -> None:
+    control_init(paths)
+    save_state(paths, {s: "done" for s in STEPS[: STEPS.index(step)]})
+
+
+def test_agy_step_done_when_the_check_passes(paths):
+    _at(paths, "agy_login")
+    rig = Rig(paths)
+    guide, io = rig.guide(["q"])  # the next question (control files) leaves
+    assert guide.run() is False
+    assert rig.agy_checks == 1 and load_state(paths)["agy_login"] == "done"
+    assert "모델을 부르지 않아" in io.text()
+
+
+def test_agy_step_failure_says_why_and_retries(paths):
+    _at(paths, "agy_login")
+    rig = Rig(paths, agy=[AgyLoginCheck("failed", "종료 코드 1: please log in"), OK_AGY])
+    guide, io = rig.guide(["y", "r", "q"])  # "y" is not an answer here any more
+    assert guide.run() is False
+    text = io.text()
+    assert "확인하지 못했습니다: 종료 코드 1: please log in" in text
+    assert "Google 계정으로 로그인" in text and "다시 골라 주세요" in text
+    assert rig.agy_checks == 2 and load_state(paths)["agy_login"] == "done"
+
+
+def test_agy_step_skip_is_recorded_unverified(paths):
+    _at(paths, "agy_login")
+    rig = Rig(paths, agy=[AgyLoginCheck("failed", "x")])
+    guide, io = rig.guide(["s", "q"])
+    assert guide.run() is False
+    assert load_state(paths)["agy_login"] == "skipped"
+    assert "관리 프로그램이 나중에 다시 확인" in io.text()
+
+
+def test_agy_step_that_cannot_tell_suggests_retry_not_login(paths):
+    _at(paths, "agy_login")
+    rig = Rig(paths, agy=[AgyLoginCheck("unknown", "agy usage가 사용량 정보를 돌려주지 않았습니다"), OK_AGY])
+    guide, io = rig.guide(["r", "q"])
+    assert guide.run() is False
+    text = io.text()
+    assert "로그인 여부를 알 수 없습니다: agy usage가 사용량 정보를" in text
+    assert "다시 확인해 보세요" in text and "Google 계정으로 로그인" not in text
+    assert rig.agy_checks == 2 and load_state(paths)["agy_login"] == "done"
+
+
+def test_agy_step_that_cannot_tell_can_be_skipped_unverified(paths):
+    _at(paths, "agy_login")
+    rig = Rig(paths, agy=[AgyLoginCheck("unknown", "30초 안에 답하지 않았습니다")])
+    guide, io = rig.guide(["s", "q"])
+    assert guide.run() is False
+    assert load_state(paths)["agy_login"] == "skipped"
+    assert "확인하지 않은 것으로 적어 두고" in io.text()
+
+
+def test_agy_check_default_cannot_tell(paths):
+    rig = Rig(paths)
+    deps = SetupDeps(  # no check_agy given: the default runs nothing and cannot tell
+        init=rig.init,
+        run_attached=rig.run_attached,
+        install_launchd=rig.install,
+        start_manager=rig.start,
+        client=lambda: rig.client,
+        clock=rig.clock,
+        sleep=rig.sleep,
+    )
+    res = deps.check_agy()
+    assert res.state == "unknown" and not res.ok
+
+
+def test_agy_step_missing_agy_says_so(paths):
+    _at(paths, "agy_login")
+    rig = Rig(paths, agy=[AgyLoginCheck("missing", "PATH에 agy가 없습니다")])
+    guide, io = rig.guide(["q"])
+    assert guide.run() is False
+    assert "agy를 찾지 못했습니다" in io.text()
+    assert "agy_login" not in load_state(paths)
+
+
+# --------------------------------------------------------------------------- resident: names and labels
+
+
+def test_resident_shows_labels_and_stores_names_even_without_launchd(paths):
+    _at(paths, "resident")
+    rig = Rig(paths)
+    guide, io = rig.guide(["n", "", "n"])  # no LaunchAgents, no start, policy later
+    assert guide.run() is True
+    text = io.text()
+    assert "io.github.octo-cat.agent-orchestrator.manager" in text
+    assert "io.github.octo-cat.agent-orchestrator.watchdog" in text
+    assert "60초마다" in text and "launchctl bootout gui/501/" in text
+    assert "GitHub 로그인 Octo-Cat에서 정함" in text
+    assert "Octo-Cat <Octo-Cat@users.noreply.github.com>" in text
+    assert rig.installed == [] and rig.detections == 1
+    local = load_local(paths)
+    assert local is not None and local.label_prefix == "io.github.octo-cat"
+    assert local.identity.email == "Octo-Cat@users.noreply.github.com"
+    # the guide's progress and the names live in one file; neither drops the other
+    obj = json.loads((paths.state_root / STATE_FILE).read_text())
+    assert obj["names"]["label_prefix"] == "io.github.octo-cat" and obj["steps"]["resident"] == "skipped"
+
+
+def test_resident_prefix_can_be_changed_and_is_validated(paths):
+    _at(paths, "resident")
+    rig = Rig(paths, names=OwnerNames(kind="computer", name="desk-1", via="scutil"))
+    guide, io = rig.guide(["e", "../evil", "com.example.me", "", b"\r"])
+    assert guide.run() is True
+    text = io.text()
+    assert "local.desk-1.agent-orchestrator.manager" in text  # first shown
+    assert "이 컴퓨터 이름 desk-1에서 정함" in text and "desk-1 <orch@desk-1.local>" in text
+    assert "쓸 수 없는 앞부분입니다" in text
+    assert "com.example.me.agent-orchestrator.watchdog" in text and "직접 정함" in text
+    assert rig.prefixes == ["com.example.me"]
+    local = load_local(paths)
+    assert local is not None and local.label_prefix == "com.example.me"
+    assert local.identity.name == "desk-1"  # the commit identity keeps the detected name
+
+
+def test_resident_reuses_stored_names_and_never_passes_the_library_default(paths):
+    _at(paths, "resident")
+    rig = Rig(paths)
+    guide, io = rig.guide(["e", "", "q"])  # Enter keeps the prefix; then leave
+    assert guide.run() is False
+    guide, io = rig.guide(["", b"\r"])
+    assert guide.run() is True
+    assert rig.detections == 1  # stored after the first run
+    assert rig.prefixes == ["io.github.octo-cat"] and "dev" not in rig.prefixes
+
+
+# --------------------------------------------------------------------------- control files: R2 advice
+
+
+def test_control_checklist_recommends_mac_docker_and_calls_remote_optional(paths):
+    _at(paths, "control_files")
+    rig = Rig(paths)
+    guide, io = rig.guide(["q"])
+    assert guide.run() is False
+    text = io.text()
+    assert "docker_local)를 먼저 켜기를 권합니다" in text
+    assert "클라우드 VM이나 개인 서버" in text and "선택입니다" in text
+    assert "root와 같은 권한" in text
+    fix_control_files(paths)
+    from orch.cli.setup import control_checklist
+
+    assert not any("권합니다" in line for line in control_checklist(paths, check_control(paths)))
+
+
+def test_hosts_template_guidance_keeps_defaults(paths):
+    import tomllib
+
+    control_init(paths)
+    text = paths.control_file("hosts.toml").read_text()
+    data = tomllib.loads(text)
+    assert set(data["hosts"]) == {"mac", "docker_local"}  # the remote block stays commented out
+    assert data["hosts"]["docker_local"]["enabled"] is False
+    assert "권합니다" in text and "선택" in text and "개인 서버" in text and "root" in text
+
+
+# --------------------------------------------------------------------------- check_agy_login
+
+
+class AgyRun:
+    """Fake runner for `agy usage`: records the call, answers with a CompletedProcess or raises."""
+
+    def __init__(self, rc: int = 0, stdout: str = "", stderr: str = "", exc: BaseException | None = None):
+        self.rc, self.stdout, self.stderr, self.exc = rc, stdout, stderr, exc
+        self.calls: list[tuple[list[str], dict]] = []
+
+    def __call__(self, argv, **kw):
+        self.calls.append((list(argv), kw))
+        if self.exc is not None:
+            raise self.exc
+        return subprocess.CompletedProcess(argv, self.rc, self.stdout.encode(), self.stderr.encode())
+
+
+USAGE_JSON = json.dumps(
+    {"groups": [{"name": "g", "buckets": [{"name": "Weekly", "remaining_percentage": 40}]}]}
+)
+
+
+@pytest.fixture
+def agy_env(tmp_path):
+    """A PATH holding a stub file named agy (never executed: the runner is fake)."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    stub = bindir / "agy"
+    stub.write_text("#!/bin/sh\nexit 97\n")
+    stub.chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    return {"PATH": str(bindir), "HOME": str(home), "LANG": "C.UTF-8"}, os.path.realpath(stub)
+
+
+def test_check_agy_login_ok_runs_the_adapter_argv(agy_env):
+    from orch.adapters.agy import AUTOUPDATE_ENV, AgyAdapter
+    from orch.cli.setup import check_agy_login
+
+    environ, exe = agy_env
+    run = AgyRun(stdout=USAGE_JSON)
+    assert check_agy_login(run, environ=environ, timeout=7.0) == AgyLoginCheck("ok")
+    ((argv, kw),) = run.calls
+    assert argv == list(AgyAdapter.usage_argv(exe)) == [exe, "usage", "--output-format", "json"]
+    assert kw["timeout"] == 7.0 and kw["stdin"] == subprocess.DEVNULL and kw["check"] is False
+    assert kw["env"]["HOME"] == environ["HOME"] and kw["cwd"] == environ["HOME"]
+    assert AUTOUPDATE_ENV.items() <= kw["env"].items()
+
+
+@pytest.mark.parametrize(
+    ("run", "state", "needle"),
+    [
+        (
+            AgyRun(rc=1, stderr="\nError: not signed in. Run agy to log in. token=" + FAKE_TOKEN + "\n"),
+            "failed",
+            "not signed in",
+        ),
+        # Cannot tell, as the manager's check: never "not logged in" (owner decision 5).
+        # M1: offline during setup is no reason to log in again.
+        (
+            AgyRun(rc=1, stderr="dial tcp: lookup cloudcode-pa.googleapis.com: no such host\n"),
+            "unknown",
+            "종료 코드 1: dial tcp",
+        ),
+        (
+            AgyRun(rc=3, stderr="\n auth failed token=" + FAKE_TOKEN + "\n"),
+            "unknown",
+            "종료 코드 3: auth failed",
+        ),
+        (AgyRun(rc=0, stdout="not json"), "unknown", "출력을 읽지 못했습니다"),
+        (AgyRun(rc=0, stdout='{"groups": []}'), "unknown", "사용량 정보를 돌려주지 않았습니다"),
+        (AgyRun(rc=0, stdout=""), "unknown", "출력을 읽지 못했습니다"),
+        (AgyRun(exc=subprocess.TimeoutExpired(["agy"], 30)), "unknown", "30초 안에"),
+        (
+            AgyRun(exc=PermissionError(13, "Permission denied")),
+            "unknown",
+            "실행하지 못했습니다 (Permission denied)",
+        ),
+    ],
+)
+def test_check_agy_login_failures_are_short_and_redacted(agy_env, run, state, needle):
+    from orch.cli.setup import check_agy_login
+
+    environ, _ = agy_env
+    res = check_agy_login(run, environ=environ, timeout=30.0)
+    assert res.state == state and not res.ok
+    assert needle in res.reason_ko and FAKE_TOKEN not in res.reason_ko
+    assert len(res.reason_ko) <= 160
+
+
+def test_check_agy_login_missing_agy_runs_nothing(tmp_path):
+    from orch.cli.setup import check_agy_login
+
+    run = AgyRun(stdout=USAGE_JSON)
+    res = check_agy_login(run, environ={"PATH": str(tmp_path), "HOME": str(tmp_path)})
+    assert res.state == "missing" and run.calls == []

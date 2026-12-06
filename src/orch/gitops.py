@@ -107,13 +107,33 @@ TYPE_CHANGE_TRIES = 3
 #: Default byte limit of ``blob_text``.
 DEFAULT_TEXT_LIMIT = 256 * 1024
 
-#: P1a-DEFAULT: identity of every commit the manager makes (public repo, so
-#: no person's name or machine).
+#: OWNER-OK 2026-12-06: fallback identity of the manager's commits. The identity
+#: setup stores (GitHub login or computer name, ``orch.owner_names``) is passed to
+#: ``Git(identity=...)``; these constants hold when none is stored (public repo,
+#: so no person's name or machine here).
 MANAGER_NAME = "agent-orchestrator"
 MANAGER_EMAIL = "orch@localhost"
 #: Date of commits that only wrap a tree (``commit_for_tree``, the worker's
 #: start commit), so the same tree and parent always give the same commit.
 FIXED_DATE = "1000000000 +0000"
+_IDENTITY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
+_IDENTITY_EMAIL_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]{1,190}$")
+
+
+@dataclass(frozen=True, slots=True)
+class CommitIdentity:
+    """Author and committer of the manager's commits (GIT_AUTHOR_* and GIT_COMMITTER_*)."""
+
+    name: str
+    email: str
+
+    def __post_init__(self) -> None:
+        # fullmatch: with match, "$" would also accept a trailing newline.
+        if not _IDENTITY_NAME_RE.fullmatch(self.name) or not _IDENTITY_EMAIL_RE.fullmatch(self.email):
+            raise ValueError(f"unusable commit identity: {self.name!r} <{self.email!r}>")
+
+
+DEFAULT_IDENTITY = CommitIdentity(MANAGER_NAME, MANAGER_EMAIL)
 
 FILE_MODE = "100644"
 EXEC_MODE = "100755"
@@ -476,12 +496,12 @@ def _reap(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
         return b"", b""
 
 
-def _identity_env(date: str | None) -> dict[str, str]:
+def _identity_env(date: str | None, identity: CommitIdentity = DEFAULT_IDENTITY) -> dict[str, str]:
     env = {
-        "GIT_AUTHOR_NAME": MANAGER_NAME,
-        "GIT_AUTHOR_EMAIL": MANAGER_EMAIL,
-        "GIT_COMMITTER_NAME": MANAGER_NAME,
-        "GIT_COMMITTER_EMAIL": MANAGER_EMAIL,
+        "GIT_AUTHOR_NAME": identity.name,
+        "GIT_AUTHOR_EMAIL": identity.email,
+        "GIT_COMMITTER_NAME": identity.name,
+        "GIT_COMMITTER_EMAIL": identity.email,
     }
     if date is not None:
         env["GIT_AUTHOR_DATE"] = date
@@ -498,6 +518,13 @@ class Git:
     helpers, LFS filters, signing) never applies. The environment is built
     from scratch: PATH, ``LC_ALL=C`` and git's own switches. No HOME, no
     SSH_AUTH_SOCK, no GIT_DIR / GIT_INDEX_FILE / GIT_CONFIG_* from the caller.
+
+    ``identity`` is the author and committer of the commits that land on branches
+    (``commit_tree``); default :data:`DEFAULT_IDENTITY`. The manager passes the one
+    setup stored (``owner_names.load_commit_identity``). P1a-DEFAULT: commits that
+    only wrap a tree (``commit_for_tree``, the worker's start commit) keep
+    :data:`DEFAULT_IDENTITY`, so the same tree and parent give the same commit even
+    after the person's names change (an acceptance pin is compared by commit id).
     """
 
     def __init__(
@@ -507,7 +534,9 @@ class Git:
         binary: str | None = None,
         timeout: float = DEFAULT_TIMEOUT,
         path: str | None = None,
+        identity: CommitIdentity | None = None,
     ) -> None:
+        self.identity = DEFAULT_IDENTITY if identity is None else identity
         self.config_global = Path(config_global).absolute()
         self.path = path or os.environ.get("PATH") or DEFAULT_PATH
         found = binary or shutil.which("git", path=self.path)
@@ -1345,21 +1374,32 @@ class Canonical:
         return self.run(["cat-file", "-e", _check_oid(oid)], ok=(0, 1, 128)).returncode == 0
 
     def commit_tree(
-        self, tree: str, parents: Sequence[str] = (), message: str = "orch commit", *, date: str | None = None
+        self,
+        tree: str,
+        parents: Sequence[str] = (),
+        message: str = "orch commit",
+        *,
+        date: str | None = None,
+        identity: CommitIdentity | None = None,
     ) -> str:
-        """``commit-tree`` with the manager identity; ``date`` like "1700000000 +0000"."""
+        """``commit-tree`` as ``identity`` (default: the Git's identity); ``date`` like
+        "1700000000 +0000"."""
         args = ["commit-tree", "--no-gpg-sign", _check_rev(tree)]
         for p in parents:
             args += ["-p", _check_rev(p)]
         msg = message if message.endswith("\n") else message + "\n"
-        out = self.run(args, input=msg.encode("utf-8"), env=_identity_env(date)).stdout
+        who = self.git.identity if identity is None else identity
+        out = self.run(args, input=msg.encode("utf-8"), env=_identity_env(date, who)).stdout
         return out.strip().decode("ascii")
 
     def commit_for_tree(self, tree: str, parent: str | None) -> str:
-        """Deterministic commit wrapping a tree, so trees can go to merge-tree."""
+        """Deterministic commit wrapping a tree, so trees can go to merge-tree.
+
+        Fixed date and :data:`DEFAULT_IDENTITY` (see ``Git``)."""
         tree = self.tree_of(tree)
         parents = [self.rev_parse(f"{_check_rev(parent)}^{{commit}}")] if parent else []
-        return self.commit_tree(tree, parents, f"orch: tree {tree}", date=FIXED_DATE)
+        msg = f"orch: tree {tree}"
+        return self.commit_tree(tree, parents, msg, date=FIXED_DATE, identity=DEFAULT_IDENTITY)
 
     def set_ref(self, ref: str, new: str) -> None:
         self.run(["update-ref", "--no-deref", "-m", "orch", _check_ref(ref), _check_oid(new)])

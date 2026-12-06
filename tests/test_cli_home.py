@@ -13,14 +13,14 @@ from collections.abc import Iterator
 
 import pytest
 
-from cli_fakes import FAKE_TOKEN, TICK, Clock, FakeClient, FakeTerm, Line, short_paths
+from cli_fakes import FAKE_TOKEN, TICK, Clock, FakeClient, FakeTerm, Line, no_agent, short_paths
 from orch.cli.backend import Backend
 from orch.cli.home import HomeScreen
 from orch.human import protocol as p
 from orch.human.client import HumanClient, HumanError, ManagerUnavailable
 from orch.human.identity import IdentityGate
 from orch.human.protocol import Op, validate_args
-from orch.human.render import AttemptView, DecisionView, PlaceView, TopView
+from orch.human.render import AttemptView, CliRefusedView, DecisionView, PlaceView, TopView
 from orch.human.server import HumanServer
 from orch.human.wordtable import SECRET_HINT_KO
 from orch.model import AttemptRecord, Card, CardKind, CardSpec, CardState, Goal, GoalState, Repo, RoleName
@@ -78,7 +78,7 @@ class World:
                 **answers,
             }
         )
-        self.backend = Backend(paths, self.client.factory(), clock=self.clock)
+        self.backend = Backend(paths, self.client.factory(), clock=self.clock, own_agent=no_agent)
 
     def _pause(self, args):
         self.view = TopView.from_dict({**self.view.to_dict(), "paused": True})
@@ -233,7 +233,12 @@ def test_todo_unhold_with_identity_code(paths):
         clock = Clock(T0)
         script = [b"1", b"1", ENTER, Line(writer.code), b"q"]
         term = FakeTerm(script, clock=clock)
-        backend = Backend(paths, lambda t: HumanClient(paths.human_socket, tty=term, timeout=t), clock=clock)
+        backend = Backend(
+            paths,
+            lambda t: HumanClient(paths.human_socket, tty=term, timeout=t),
+            clock=clock,
+            own_agent=no_agent,
+        )
         screen = HomeScreen(term, backend, clock=clock, color=False)
         run_screen(screen, term)
     ops = [req.op for req, _ in calls]
@@ -253,7 +258,12 @@ def test_todo_unhold_wrong_code_is_refused(paths):
         clock = Clock(T0)
         bad = [Line("ZZZZZZ")] * 3
         term = FakeTerm([b"1", b"1", ENTER, *bad, b"q"], clock=clock)
-        backend = Backend(paths, lambda t: HumanClient(paths.human_socket, tty=term, timeout=t), clock=clock)
+        backend = Backend(
+            paths,
+            lambda t: HumanClient(paths.human_socket, tty=term, timeout=t),
+            clock=clock,
+            own_agent=no_agent,
+        )
         screen = HomeScreen(term, backend, clock=clock, color=False)
         while term.script and not screen.done:
             screen.step()
@@ -274,6 +284,70 @@ def test_todo_number_out_of_range(paths):
     run_screen(screen, term)
     assert w.actions() == []
     assert "7번 항목이 없습니다" in screen.message
+
+
+LONG_REASON = "agy usage: " + "로그인 정보가 만료되어 다시 로그인해야 합니다 " * 3 + "(끝)"
+
+
+def test_todo_agy_login_shows_full_text_and_steps(paths):
+    view = make_view(decisions=(), agy_login_needed=True, agy_login_reason=LONG_REASON)
+    w = World(paths, view)
+    screen, term = w.screen([b"1", b"x", b"q"])
+    run_screen(screen, term)
+    text = term.text()
+    assert "== 지금 할 일 1 ==" in text and "agy 로그인 필요" in text
+    assert "자세한 이유: " + " ".join(LONG_REASON.split()) in text  # the board cut it at 60
+    assert "Google 계정으로 로그인합니다" in text and "꺼 둔 agy offering을 다시 켭니다" in text
+    assert "이 항목에는 아직 고를 동작이 없습니다" not in text
+    assert w.actions() == [] and screen.outcome is None and screen.message == ""
+
+
+def test_todo_cli_refused_shows_what_happens_next(paths):
+    view = make_view(
+        decisions=(),
+        cli_refused=(CliRefusedView("claude", "9.9.9", "2.1.338", "--help에서 플래그 2개가 빠짐"),),
+    )
+    w = World(paths, view)
+    screen, term = w.screen([b"1", b"x", b"q"])
+    run_screen(screen, term)
+    text = term.text()
+    assert "claude 새 9.9.9 버전은 쓰지 않습니다: --help에서 플래그 2개가 빠짐" in text
+    assert "자세한 이유" not in text  # the board already showed all of it
+    assert "자기 사본으로 계속 일합니다" in text and "무료 검사" in text
+    assert w.actions() == []
+
+
+def test_todo_cli_refused_with_no_copy_names_the_versions_to_install(paths):
+    """I2: nothing pinned and the CLI outside tested_versions: orch has no copy to keep
+    working with, so the page names the tested versions and what turns the offerings on."""
+    from orch.cliver import CAPABILITIES
+
+    view = make_view(
+        decisions=(),
+        cli_refused=(
+            CliRefusedView("claude", "2.1.338", None, "시험한 범위 밖이고 비교할 고정 버전이 없음"),
+        ),
+    )
+    w = World(paths, view)
+    screen, term = w.screen([b"1", b"x", b"q"])
+    run_screen(screen, term)
+    text = term.text()
+    assert "자기 사본으로 계속 일합니다" not in text and "따로 없어도 됩니다" not in text
+    assert "자기 사본이 없어" in text and CAPABILITIES["claude"].tested_versions in text
+    assert "다시 켭니다" in text
+    assert w.actions() == []
+
+
+def test_todo_item_of_an_unknown_kind_shows_its_text(paths):
+    from orch.human.render import TodoItem
+
+    w = World(paths)
+    screen, term = w.screen([b"x", b"q"])
+    screen.refresh()
+    screen.todo_flow(TodoItem(number=3, kind="later_kind", target_id=None, label_ko="새 종류 안내", op=None))
+    run_screen(screen, term)
+    assert "== 지금 할 일 3 ==" in term.text() and "새 종류 안내" in term.text()
+    assert w.actions() == []
 
 
 # --------------------------------------------------------------------------- input box

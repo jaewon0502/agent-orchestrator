@@ -1,0 +1,295 @@
+"""The public docs agree with the code on the rules a person must follow, and carry no
+owner-specific values (DESIGN §19.4 item 1: names are detected at setup and kept in
+local state only).
+
+Only facts that are already settled in code are checked here: card runners and the
+full-test command (§3.1, §9.1), the fixed ``main`` branch, the agy commander deny
+list (§16.8), section references and the synthetic Claude fixture ids. The owner
+decisions of 2026-12-06 add: the setup guide's step order (§18.1), the agent-app
+terminal limits and refusal events (§2.1), the CLI follow-up (§4.7), the agy login
+check (§6.3), the watchdog time (§19.4) and the manual Linux checks (§14 P1c).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from orch import cards, cliver
+from orch.adapters import agy
+from orch.cli import setup
+from orch.dev import checks
+from orch.human import protocol, server
+from orch.manager import core, repos, watch
+
+REPO = Path(__file__).resolve().parents[1]
+DESIGN = REPO / "DESIGN.md"
+USAGE = REPO / "USAGE.md"
+PROVISION = REPO / "scripts" / "provision-remote-vm.sh"
+PUBLIC_DOCS = (
+    DESIGN,
+    USAGE,
+    REPO / "README.md",
+    REPO / "nano-scope.md",
+    REPO / "scripts" / "README.md",
+    REPO / "tests" / "fixtures" / "claude" / "SOURCES.md",
+)
+CLAUDE_FIXTURES = REPO / "tests" / "fixtures" / "claude"
+
+#: Well-known addresses and ranges the design names (metadata, resolver, loopback,
+#: private and CGNAT ranges for egress rules). Anything else may be someone's host.
+ALLOWED_IPV4 = frozenset(
+    {
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "127.0.0.1",
+        "127.0.0.53",
+        "169.254.0.0/16",
+        "169.254.169.254",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    }
+)
+DOC_NETS = tuple(ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
+_IPV4 = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?(?![\d.])")
+_HOME_PATH = re.compile(r"/(?:Users|home)/[A-Za-z0-9_.-]+")
+_SECTION_REF = re.compile(r"§(\d+(?:\.\d+)?)")
+_PLACEHOLDER_ID = "00000000-0000-4000-8000-"
+
+
+def _text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _usage_card_rules() -> str:
+    """The '카드를 쓸 때 지킬 것 (P1a)' list: from its heading to the next blank line."""
+    text = _text(USAGE)
+    start = text.index("**카드를 쓸 때 지킬 것 (P1a).**")
+    end = text.find("\n\n", start)
+    return text[start : end if end != -1 else len(text)]
+
+
+def _design_section(heading_prefix: str) -> str:
+    text = _text(DESIGN)
+    start = text.index(heading_prefix)
+    nxt = re.compile(r"^#{2,3} ", re.M).search(text, start + len(heading_prefix))
+    return text[start : nxt.start() if nxt else len(text)]
+
+
+def _design_section_ids() -> set[str]:
+    ids: set[str] = set()
+    for line in _text(DESIGN).splitlines():
+        if m := re.match(r"^## (\d+)\.", line):
+            ids.add(m.group(1))
+        elif m := re.match(r"^### (\d+\.\d+)\b", line):
+            ids.add(m.group(1))
+    # §1 is a numbered list of facts, cited as §1.N.
+    facts = _design_section("## 1. ")
+    ids.update(f"1.{n}" for n in re.findall(r"^(\d+)\. ", facts, re.M))
+    return ids
+
+
+# ------------------------------------------------------------------ card rules
+
+
+def test_usage_card_rules_name_every_runner_and_prefix() -> None:
+    rules = _usage_card_rules()
+    for runner, prefixes in cards.RUNNER_PREFIXES.items():
+        assert f"`{runner}`" in rules, runner
+        for prefix in prefixes:
+            assert " ".join(prefix) in rules, prefix
+
+
+@pytest.mark.parametrize("wrapper", ["uv run", "poetry run", "pnpm", "yarn"])
+def test_usage_card_rules_name_refused_wrappers(wrapper: str) -> None:
+    assert f"`{wrapper}`" in _usage_card_rules()
+
+
+def test_usage_card_rules_state_full_test_and_branch() -> None:
+    rules = _usage_card_rules()
+    assert f"`{' '.join(repos.DEFAULT_FULL_TEST.argv)}`" in rules
+    assert f"`{repos.MAIN_BRANCH}` 브랜치" in rules
+
+
+def test_usage_card_rules_state_skip_and_test_only_rules() -> None:
+    rules = _usage_card_rules()
+    assert "plan·chore 카드뿐" in rules  # skipped > 0 (cards: only plan and chore)
+    assert "테스트 파일만 가리키는 `owns_paths`" in rules
+    assert "build 카드는 테스트 파일을 더하거나 고치거나 지울 수 없습니다" in rules
+
+
+# ------------------------------------------------------------- agy commander
+
+
+def test_design_commander_section_names_the_adapter_deny_list() -> None:
+    section = _design_section("### 16.8 ")
+    for rule in agy.LOCKDOWN_DENY:
+        tool = rule.split("(", 1)[0]
+        assert f"`{tool}`" in section, tool
+    assert "agy-commander-lock" in section
+
+
+# ------------------------------------------------- owner decisions 2026-12-06
+
+#: The words each setup step goes by in DESIGN §18.1 '처음 실행', in setup.STEPS order.
+_SETUP_STEP_WORDS = {
+    "init": "`orch init`",
+    "claude_token": "setup-token",
+    "agy_login": "agy 로그인 확인",
+    "control_files": "제어 파일 확인",
+    "resident": "관리 프로그램 상주",
+    "policy": "제어 파일 반영",
+}
+
+
+def _hours(seconds: float) -> str:
+    assert seconds % 3600 == 0, seconds
+    return f"{int(seconds // 3600)}시간마다"
+
+
+def _minutes(seconds: float) -> str:
+    assert seconds % 60 == 0, seconds
+    return f"{int(seconds // 60)}분마다"
+
+
+def test_design_first_run_lists_the_setup_steps_in_code_order() -> None:
+    assert tuple(_SETUP_STEP_WORDS) == setup.STEPS  # a new or moved step needs the doc too
+    text = _text(DESIGN)
+    start = text.index("**처음 실행: 설정 안내 (P1a)**")
+    block = text[start : text.index("**홈 화면", start)]
+    items = re.findall(r"^  \d+\. (.+)$", block, re.M)
+    assert len(items) == len(setup.STEPS), items
+    for step, item in zip(setup.STEPS, items, strict=True):
+        assert _SETUP_STEP_WORDS[step] in item, (step, item)
+
+
+def test_usage_first_run_names_the_steps_in_code_order() -> None:
+    text = _text(USAGE)
+    para = text[text.index("**맥 설정 (P1a부터).**") :]
+    para = para[: para.index("\n\n")]
+    words = (
+        "setup-token 붙여 넣기",
+        "agy 로그인 확인",
+        "제어 파일 채우기",
+        "`launchd` 상주",
+        "제어 파일 반영",
+    )
+    assert len(words) == len(setup.STEPS) - 1  # `orch init` is "디렉터리를 만든 뒤"
+    at = [para.index(w) for w in words]
+    assert at == sorted(at), dict(zip(words, at, strict=True))
+
+
+def test_docs_name_the_agent_app_terminal_ops_and_refusal_events() -> None:
+    section = _design_section("### 2.1 ")
+    for op in protocol.STOP_ONLY_OPS:
+        assert f"`orch {op.value}`" in section, op
+    assert "peer_refused" in section
+    interval = server.REFUSAL_EVENT_INTERVAL_S
+    assert f"{int(interval)}초에 한 번" in section
+    assert interval % 60 == 0 and f"{int(interval // 60)}분에 한 번" in _text(USAGE)
+
+
+def test_docs_state_the_cli_follow_up_schedule_and_probation() -> None:
+    section = _design_section("### 4.7 ")
+    usage = _text(USAGE)
+    for doc in (section, usage):
+        assert _hours(core.CLI_FOLLOW_EVERY_S) in doc
+        assert f"처음 끝난 시도 {cliver.PROBATION_ATTEMPTS}개" in doc
+    for argv in cliver.EXTRA_HELP[agy.HARNESS]:
+        assert f"`{argv[0]}`" in section, argv
+    assert "auto_promoted" in section and "PATH의 CLI" in section
+
+
+def test_docs_state_the_agy_login_check_schedule() -> None:
+    section = _design_section("### 6.3 ")
+    usage = _text(USAGE)
+    for doc in (section, usage):
+        assert _hours(core.AGY_LOGIN_EVERY_S) in doc
+        assert _minutes(core.AGY_LOGIN_RECHECK_S) in doc
+    assert f"`{core.AGY_LOGIN_OFF_KO}`" in section
+
+
+def test_docs_state_the_watchdog_time() -> None:
+    stale = f"{int(watch.STALE_S)}초"
+    assert stale in _design_section("### 19.4 ")
+    assert stale in _text(USAGE)
+
+
+_MANUAL_LINUX = sorted(i for i in checks.MANUAL_STEPS if i.startswith("manual-linux-"))
+
+
+def test_there_are_manual_linux_checks() -> None:
+    assert len(_MANUAL_LINUX) >= 4
+
+
+@pytest.mark.parametrize("check_id", _MANUAL_LINUX)
+def test_manual_linux_checks_are_p1c_entry_checks_for_an_optional_host(check_id: str) -> None:
+    """Owner decision 1: remote hosts are optional and the Linux checks are P1c entry
+    checks (§14 P1c '시작 전 확인'); the provision script names each of them."""
+    title, source, instructions = checks.MANUAL_STEPS[check_id]
+    assert "원격 Linux 호스트(있을 때만)" in title
+    assert "§14 P1c" in source
+    assert "declared deviation" not in instructions and "원격 VM" not in title + instructions
+    header = []
+    for line in _text(PROVISION).splitlines()[1:]:
+        if not line.startswith("#"):
+            break
+        header.append(line)
+    assert check_id in "\n".join(header)
+
+
+def test_check_sources_resolve() -> None:
+    known = _design_section_ids()
+    for check in checks.REGISTRY:
+        missing = sorted({r for r in _SECTION_REF.findall(check.source) if r not in known})
+        assert not missing, (check.id, missing)
+
+
+# -------------------------------------------------------------- section refs
+
+
+@pytest.mark.parametrize("doc", [p for p in PUBLIC_DOCS if p != DESIGN], ids=lambda p: p.name)
+def test_section_references_resolve(doc: Path) -> None:
+    known = _design_section_ids()
+    missing = sorted({ref for ref in _SECTION_REF.findall(_text(doc)) if ref not in known})
+    assert not missing, f"{doc.name} cites sections DESIGN.md does not have: {missing}"
+
+
+# ------------------------------------------------------- no owner-specific data
+
+
+@pytest.mark.parametrize("doc", PUBLIC_DOCS, ids=lambda p: p.name)
+def test_public_docs_hold_no_home_paths_or_host_addresses(doc: Path) -> None:
+    text = _text(doc)
+    assert not _HOME_PATH.findall(text)
+    for found in _IPV4.findall(text):
+        if found in ALLOWED_IPV4:
+            continue
+        net = ipaddress.ip_network(found, strict=False)
+        assert any(net.subnet_of(d) for d in DOC_NETS), f"{doc.name}: {found}"
+
+
+@pytest.mark.parametrize("doc", PUBLIC_DOCS, ids=lambda p: p.name)
+def test_public_docs_hold_no_concrete_github_names(doc: Path) -> None:
+    text = _text(doc)
+    assert not re.findall(r"[A-Za-z0-9][A-Za-z0-9-]*@users\.noreply\.github\.com", text)
+    assert not re.findall(r"\bio\.github\.[A-Za-z0-9]", text)
+
+
+def test_claude_synthetic_fixture_ids_are_placeholders() -> None:
+    files = sorted(CLAUDE_FIXTURES.glob("synthetic_*.jsonl"))
+    assert files
+    for path in files:
+        for line in _text(path).splitlines():
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            for key in ("session_id", "uuid", "user_message_uuid"):
+                value = obj.get(key)
+                if value is not None:
+                    assert value.startswith(_PLACEHOLDER_ID), (path.name, key, value)

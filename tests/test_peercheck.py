@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from orch import peercheck
 from orch.peercheck import (
     PS_ARGV,
     AuditToken,
@@ -22,11 +23,14 @@ from orch.peercheck import (
     PeerVerdict,
     ProcessTableError,
     ProcRow,
+    agent_cli_above,
     agent_cli_name,
+    agent_host_app,
     ancestry,
     check_commander_peer,
     check_human_peer,
     is_agent_cli,
+    more_restrictive,
     parse_ps,
     peer_audit_token,
     peer_cred_linux,
@@ -79,6 +83,12 @@ LINUX_PS = """\
 
 UID = 501
 MANAGER_PID = 900  # never a pid in the synthetic tables
+
+
+@pytest.fixture(autouse=True)
+def own_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The manager user's home is /Users/dev in these tables, whoever runs the tests."""
+    monkeypatch.setattr(peercheck, "_own_home", lambda: "/Users/dev")
 
 
 def row(pid, ppid, *, pgid=None, uid=UID, tty="ttys001", comm="zsh", args=None, tpgid=None):
@@ -242,7 +252,43 @@ def test_ancestry_cycle_missing_parent_and_unknown_pid():
         ("2.1.336", "/Users/dev/.local/bin/claude", "claude"),
         ("claude", "/Users/dev/Library/Application Support/Claude/claude-code/2.1.336/claude", "claude"),
         ("2.1.336", "/Users/dev/Library/Application Support/x/claude --verbose", "claude"),
-        ("Claude", "/Applications/Claude.app/Contents/MacOS/Claude", "claude"),
+        # The desktop app's own copy of the CLI is an .app, but not an installed one.
+        (
+            "claude",
+            "/Users/dev/Library/Application Support/Claude/claude-code/2.1.336/claude.app/Contents/MacOS/"
+            "claude",
+            "claude",
+        ),
+        ("claude", "/Applications/Claude.app/Contents/Resources/claude --verbose", "claude"),
+        ("Claude", "/Applications/Claude.app/Contents/MacOS/Claude /Users/dev/bin/claude", "claude"),
+        (
+            "Claude",
+            "/Applications/Claude.app/Contents/MacOS/Claude /x/node_modules/@anthropic-ai/claude-code/cli.js",
+            "claude",
+        ),
+        ("Claude", "/Applications/Claude.app/Contents/MacOS/Claude cli.js", "claude"),
+        ("2.1.336", "/Applications/Claude.app/Contents/MacOS/Claude", "claude"),  # comm is not the app's
+        ("Claude", "/Users/dev/Downloads/Claude.app/Contents/MacOS/Claude", "claude"),  # not installed
+        # Installed only under /Applications, /System/Applications or the user's own
+        # ~/Applications, spelled without '..' (SP-2).
+        ("Claude", "/Applications/../Users/dev/Downloads/Claude.app/Contents/MacOS/Claude", "claude"),
+        ("Claude", "/Users/Shared/Applications/Claude.app/Contents/MacOS/Claude", "claude"),
+        ("Claude", "/Users/other/Applications/Claude.app/Contents/MacOS/Claude", "claude"),
+        ("Claude", "/Applications//Claude.app/Contents/MacOS/Claude", "claude"),
+        ("C", "/Applications/Claude.app/Contents/MacOS/Claude", "claude"),  # comm only a prefix
+        # Only the host app's main or helper executable is the app (SP-1): a sidecar in
+        # Contents/MacOS, a CLI under Contents/Frameworks/<dir>/, another agent-named app.
+        ("opencode", "/Applications/OpenCode.app/Contents/MacOS/opencode serve", "opencode"),
+        (
+            "claude",
+            "/Applications/Claude.app/Contents/Frameworks/claude-code/2.1.400/claude"
+            " --output-format stream-json",
+            "claude",
+        ),
+        ("claude", "/Applications/Foo.app/Contents/MacOS/claude -p hi", "claude"),
+        ("claude", "/Applications/Claude.app/Contents/MacOS/claude -p hi", "claude"),  # not the main exe
+        ("OpenCode", "/Applications/OpenCode.app/Contents/MacOS/OpenCode", "opencode"),  # not a host app
+        ("Codex", "/Applications/Codex.app/Contents/MacOS/Codex", "codex"),
         ("agy", "agy", "agy"),
         ("agy", "/usr/local/bin/agy -p hi", "agy"),
         ("codex", "codex exec", "codex"),
@@ -261,6 +307,96 @@ def test_is_agent_cli_matches(comm, args, name):
     r = row(1000, 1, comm=comm, args=args)
     assert is_agent_cli(r)
     assert agent_cli_name(r) == name
+    assert agent_host_app(r) is None
+
+
+@pytest.mark.parametrize(
+    ("comm", "args", "app"),
+    [
+        # The Claude desktop app: its terminal panel can be typed into by its AI (owner decision 2).
+        ("Claude", "/Applications/Claude.app/Contents/MacOS/Claude", "Claude"),
+        ("Claude", "/Users/dev/Applications/Claude.app/Contents/MacOS/Claude", "Claude"),
+        (
+            "Claude Helper (R",
+            "/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/"
+            "Claude Helper (Renderer) --type=renderer"
+            " --user-data-dir=/Users/dev/Library/Application Support/Claude",
+            "Claude",
+        ),
+        (
+            "Claude Helper (P",
+            "/Applications/Claude.app/Contents/Frameworks/Claude Helper (Plugin).app/Contents/MacOS/"
+            "Claude Helper (Plugin) --type=utility",
+            "Claude",
+        ),
+    ],
+)
+def test_agent_host_app_matches(comm, args, app):
+    r = row(1000, 1, comm=comm, args=args)
+    assert agent_host_app(r) == app
+    assert not is_agent_cli(r) and agent_cli_name(r) is None
+
+
+@pytest.mark.parametrize(
+    ("comm", "args"),
+    [
+        ("Terminal", "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"),
+        ("Rex", "/Applications/Rex.app/Contents/MacOS/Rex"),
+        ("disclaimer", "/Applications/Claude.app/Contents/Helpers/disclaimer --pgroup -- /x/claude"),
+    ],
+)
+def test_agent_host_app_needs_an_agent_name(comm, args):
+    r = row(1000, 1, comm=comm, args=args)
+    assert agent_host_app(r) is None and not is_agent_cli(r)
+
+
+def test_an_agent_named_app_other_than_claude_denies_its_whole_tree():
+    """SP-1: OpenCode.app main -> an 'opencode-cli' sidecar (no agent name) -> zsh -> orch.
+    Only the Claude desktop app is a host app, so the OpenCode main process is a CLI."""
+    t = table_of(
+        row(1, 0, uid=0, tty=None, comm="launchd", args="/sbin/launchd"),
+        row(5000, 1, tty=None, comm="OpenCode", args="/Applications/OpenCode.app/Contents/MacOS/OpenCode"),
+        row(
+            5001,
+            5000,
+            tty=None,
+            comm="opencode-cli",
+            args="/Applications/OpenCode.app/Contents/MacOS/opencode-cli serve",
+        ),
+        row(5002, 5001, tty="ttys009", args="/bin/zsh -l", tpgid=5003),
+        row(5003, 5002, comm="Python", args="/usr/bin/python3 /Users/dev/.local/bin/orch", tpgid=5003),
+    )
+    v = human(5003, t)
+    assert v.level is PeerLevel.DENY
+    assert "agent_cli_ancestor:pid=5000,name=opencode" in v.reasons and v.agent == "opencode"
+    assert agent_cli_above(5003, t) == "opencode"
+
+
+def test_own_applications_follows_the_user_database(monkeypatch):
+    r = row(1000, 1, comm="Claude", args="/Users/dev/Applications/Claude.app/Contents/MacOS/Claude")
+    assert agent_host_app(r) == "Claude"
+    monkeypatch.setattr(peercheck, "_own_home", lambda: "/Users/someone")
+    assert agent_host_app(r) is None and agent_cli_name(r) == "claude"
+    monkeypatch.setattr(peercheck, "_own_home", lambda: None)
+    assert agent_host_app(r) is None
+    assert agent_host_app(row(1000, 1, comm="Claude", args="/Applications/Claude.app/Contents/MacOS/Claude"))
+
+
+def test_agent_cli_above_walks_the_chain():
+    mac = parse_ps(MACOS_PS)
+    assert agent_cli_above(5031, mac) == "claude"  # under the desktop app's claude
+    assert agent_cli_above(6020, mac) == "claude"
+    assert agent_cli_above(4120, mac) is None  # a plain terminal
+    assert agent_cli_above(5010, mac) is None  # the desktop app's helper is no CLI
+    assert agent_cli_above(4999, mac) is None  # not in the table
+
+
+def test_desktop_app_capture_splits_app_and_cli():
+    mac = parse_ps(MACOS_PS)
+    assert agent_host_app(mac[5000]) == "Claude"  # main app
+    assert agent_host_app(mac[5010]) == "Claude"  # renderer helper
+    assert agent_host_app(mac[5021]) is None and agent_cli_name(mac[5021]) == "claude"  # its CLI
+    assert agent_host_app(mac[5020]) is None and not is_agent_cli(mac[5020])  # disclaimer
 
 
 @pytest.mark.parametrize(
@@ -381,13 +517,23 @@ def test_human_on_parsed_captures():
     mac = parse_ps(MACOS_PS)
     assert human(4120, mac).level is PeerLevel.OPERATE
     assert human(4130, mac).level is PeerLevel.READONLY
-    assert human(5031, mac).level is PeerLevel.DENY  # under the desktop app's claude
+    v = human(5031, mac)
+    assert v.level is PeerLevel.DENY  # under the desktop app's claude
+    assert "agent_cli_ancestor:pid=5021,name=claude" in v.reasons and v.agent == "claude"
+    assert "agent_host_app:pid=5000,name=Claude" not in v.reasons  # deny keeps only deny reasons
     assert human(6020, mac).level is PeerLevel.DENY  # `!` shell under a claude TUI
     assert human(6010, mac).level is PeerLevel.DENY  # MCP server in claude's foreground group
     lin = parse_ps(LINUX_PS)
     assert human(4300, lin, my_uid=1000, peer_uid=1000).level is PeerLevel.OPERATE
     v = human(5001, lin, my_uid=1000, peer_uid=1000)
     assert v.level is PeerLevel.DENY and "agent_cli_ancestor:pid=5000,name=gemini" in v.reasons
+
+
+def test_more_restrictive_order():
+    deny, ro, stop, op = PeerLevel.DENY, PeerLevel.READONLY, PeerLevel.STOP_ONLY, PeerLevel.OPERATE
+    assert more_restrictive(op, stop) is stop and more_restrictive(stop, ro) is ro
+    assert more_restrictive(ro, deny) is deny and more_restrictive(deny, op) is deny
+    assert more_restrictive(op) is op and more_restrictive() is deny
 
 
 def test_human_unreadable_socket_denies():

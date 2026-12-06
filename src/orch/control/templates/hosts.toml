@@ -1,5 +1,6 @@
 # 실행 장소 (DESIGN §17.1, §19.2). kind: "mac" | "docker_local" | "ssh_vm" | "docker_remote"
 # mac 말고는 enabled = true로 직접 켜야만 씁니다. 동시 실행 개수를 고정하는 키는 두지 않습니다.
+# R2(검사) 장소는 아래 docker_local(이 맥의 Docker)을 먼저 켜기를 권합니다.
 
 [hosts.mac]
 kind = "mac"
@@ -11,7 +12,9 @@ enabled = false                    # 명시적으로 true로 켜야만 사용(Do
 memory_gib_hint = 2
 r2_image = "orch-r2:local"         # 테스트 도구를 넣어 직접 만든 이미지 이름으로 바꾸세요
 
-# 미리 준비한 원격 VM 1대 (P1a 최소 docker_remote). 쓰려면 주석을 풀고 값을 고치세요.
+# 원격 장소 (선택): 클라우드 VM이나 개인 서버처럼 SSH와 docker가 되는 리눅스가 있는 사람만 씁니다.
+# P1c 전까지는 rootful docker면 ssh_target 계정이 그 서버의 root와 같은 권한입니다.
+# 쓰려면 주석을 풀고 값을 고치세요 (P1a 최소 docker_remote).
 # [hosts.vm1]
 # kind = "docker_remote"             # "ssh_vm" | "docker_remote"
 # enabled = true

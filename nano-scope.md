@@ -1,10 +1,10 @@
 # nano-scope: agent-orchestrator
 
 ## target
-사용자가 목표 하나를 넣으면 지휘관 AI 세션과 여러 회사의 코딩 에이전트 CLI가 사람 개입 없이 계획·구현·교차검증·병합까지 끝낸다. 모델·구독이 바뀌거나 한도가 차도 자동으로 다른 경로로 넘어가고, 동시 실행 폭은 맥과 원격 VM의 실측 여유와 제공사 신호로만 정한다.
+사용자가 목표 하나를 넣으면 지휘관 AI 세션과 여러 회사의 코딩 에이전트 CLI가 사람 개입 없이 계획·구현·교차검증·병합까지 끝낸다. 모델·구독이 바뀌거나 한도가 차도 자동으로 다른 경로로 넘어가고, 동시 실행 폭은 맥과 (있으면) 원격 Linux 호스트의 실측 여유와 제공사 신호로만 정한다.
 
 ## smallest-runnable
-DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 테스트 전용 ref 고정, claude 작업자, 비실행 안전 검사 + R2 결정적 검사(원격 VM 1대의 컨테이너, 없으면 맥 Docker), R0 도구 잠금 상태의 agy(Google)로 받는 다른 회사 판정 1회, 직렬 병합 큐(수락 테스트+구현 원자적 병합)를 거쳐 사람 없이 로컬 main에 병합된다. 가짜 측정값으로 메모리 입장 심사와 덜어내기가 동작하고, 설정에 고정 동시 개수가 없다. P1a 안에서 `orch stop`/`resume`, `unhold`, `policy apply`까지 자립한다.
+DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 테스트 전용 ref 고정, claude 작업자, 비실행 안전 검사 + R2 결정적 검사(맥 Docker 권장, 원격 호스트 1대의 컨테이너도 됨), R0 도구 잠금 상태의 agy(Google)로 받는 다른 회사 판정 1회, 직렬 병합 큐(수락 테스트+구현 원자적 병합)를 거쳐 사람 없이 로컬 main에 병합된다. 가짜 측정값으로 메모리 입장 심사와 덜어내기가 동작하고, 설정에 고정 동시 개수가 없다. P1a 안에서 `orch stop`/`resume`, `unhold`, `policy apply`까지 자립한다.
 
 ## verify-command
 ./verify.sh
@@ -29,6 +29,26 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 - 테스트 카드를 나눠 쓰는 build 카드끼리 수락 경로가 겹치면 접수에서 거절한다.
 - build가 싣고 가는 고정 수락 테스트가 실패하면 그 카드를 실패로 세지 않고 보류한다.
 
+2026-12-06(사용자 결정): P0는 PR #3으로 main에 병합됐고, P1a는 PR #4에서 검토 중이다. P1a 구현 뒤 사용자가 다음을 정했다. 같은 날 여섯 가지를 모두 코드로 구현하고 DESIGN·USAGE·README와 원격 준비 스크립트 설명, 수동 시험 문구를 코드에 맞췄다. 검증이 끝날 때까지는 `feat/p1a-single-flow`에 커밋하지 않은 변경으로 둔다.
+- 원격 Linux 호스트는 있는 사람만 쓰는 선택이다. 클라우드 VM이든 개인 서버든 SSH와 docker가 되는 Linux면 된다. P0 스크립트는 측정 준비만 하고, 나머지 Linux 확인은 원격 호스트가 있을 때 P1c 전에 한다. P1c 전에는 R2를 맥 Docker에서 돌리기를 권한다(rootful docker에서는 `docker_remote`의 ssh 계정이 root와 같다).
+- `orch`는 주로 Rex나 macOS 터미널에서 친다. Claude 데스크톱 앱의 터미널 패널에서는 상태 보기와 `orch stop`만 받는다. 이 검사는 방지턱이고, 실제로 막는 장치는 P1b의 Touch ID다.
+- 관리 프로그램은 CLI마다 자기 사본을 두고, 사람의 CLI가 업데이트되면 무료 검사(버전, `--help` 플래그)를 통과할 때 따라간다. 떨어지면 옛 사본을 쓰며 묻고, 따라간 뒤 첫 시도들에서 `harness_drift`가 나면 되돌린다. 유료 적합성 시험은 P4 전까지 사람이 돌린다.
+- launchd 라벨과 커밋 작성자 이름은 GitHub 로그인에서, 안 되면 컴퓨터 이름에서 정하고 로컬 상태 파일에만 둔다.
+- 기본값: agy 로그인은 무료 `agy usage`로 확인, 감시 180초, 인프라 실패 5연속이면 카드 보류(작업자·병합 경로 모두 점점 길게 기다림), 사람을 기다리지 않는 미완료 카드가 있는 동안 맥을 깨워 둔다.
+- Codex는 계속 꺼 둔다. agy는 작업자·판정자로만 쓰고, agy 지휘관에 대해 Google에 묻는 일은 P2 가까이에서 한다. 유료 잠금 시험이 셸 명령과 파일 쓰기만 보는 것과, 어댑터가 읽기 도구를 남기는 것도 P2 전에 정한다.
+
+구현한 것(커밋 전, 가짜 claude·agy와 가짜 프로세스 표로만 시험):
+- 사람용 소켓의 접속 단계에 '상태 보기와 정지만'을 더했다. 설치된 에이전트 앱(Claude 데스크톱 앱)의 터미널 패널은 `status`·`top`·`stop`만 받고, 사이에 에이전트 CLI가 있으면 거부한다. 거부에는 한국어 이유가 붙고, `peer_refused` 이벤트는 같은 이유·동작·이름마다 60초에 한 번만 남긴다.
+- `src/orch/cliver.py`: 상태 디렉터리 `cli/<harness>/`의 CLI 사본(못 만들면 원래 파일 경로). 관리 프로그램이 시작할 때와 6시간마다 무료 검사로 따라가고, 따라가지 않은 버전은 '지금 할 일'에 띄운다. 저절로 따라간 버전이 처음 시도 3개 안에서 `harness_drift`를 내면 되돌린다. 유료 시험은 따라간 버전을 받아들이되 PATH의 CLI를 띄운다.
+- `src/orch/owner_names.py`: launchd 라벨 앞부분과 커밋 작성자 이름을 GitHub 로그인이나 컴퓨터 이름에서 정해 `setup.json`에만 둔다.
+- agy 로그인 확인: 설정 안내와 관리 프로그램(시작할 때, 6시간마다, 로그인이 필요한 동안 15분마다)이 `agy usage`로 본다. 로그인이 없으면 agy offering을 끄고, 확인되면 저절로 다시 켠다. 망 오류처럼 알 수 없는 실패로는 끄지 않는다.
+- 나머지 기본값: 감시 180초, 인프라 실패 5연속이면 카드 보류, 사람을 기다리지 않는 카드가 있는 동안만 `caffeinate`, P1c 전 R2는 맥 `docker_local` 권장. Codex는 꺼 둔 그대로다.
+
+아직 열린 것:
+- P0-CONFIRM: Claude 데스크톱 앱 터미널 패널에서 연 셸의 실제 프로세스 트리. 지금 판별은 패널 셸의 부모가 앱 본체나 도우미라고 가정한다.
+- 유료 적합성 시험과 실제 claude·agy로 목표를 끝까지 돌리는 첫 실행, 맥 24시간 측정. 그 전까지 위 구현은 가짜 CLI로만 확인한 것이다.
+- agy 지휘관을 Google에 묻는 일과 잠금 시험 범위(위 마지막 항목)는 P2 가까이에서 정한다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
@@ -36,4 +56,4 @@ v3(2026-12-04, 사용자 답): 구독이 Claude Ultra와 Gemini Pro라서 Antigr
 
 v4(2026-12-05, 교차 검토·보완): 수락 테스트 단독 main 병합과 자동 되돌림 충돌을 전용 ref + 원자적 병합으로 해결하고, 원격 VM의 Tailscale·사설망 송신 차단, R0 판정자 도구 잠금, Touch ID 키체인 서명을 더하고, §8.1 검사 순서와 맥 H 메모리 공식을 고쳤다. 플래그는 2026-12-05 기준 CLI 도움말(`claude 2.1.336`, `agy 1.5.24`)에 맞췄고, §19 경로·설정 스키마·CLI 명세와 P1a 자립성을 채웠다. 같은 날 사용자 제안으로 사람이 치는 명령을 `orch`(홈 화면)와 `orch stop` 둘로 줄이고 나머지는 홈 화면이 부르는 내부 명령으로 돌렸다(§18.1).
 
-P0 원격 VM 준비 범위(2026-12-05, 검토 결과): DESIGN §19.4 3항은 원격 VM 1대 준비를 P0로 잡았지만, P0 스크립트(`scripts/provision-remote-vm.sh`)는 `orch-metrics` 계정과 24시간 기록 유닛만 만든다. 3항의 1~5(패키지·rootless docker·고정 버전 CLI, AppArmor bwrap 프로필, orch-w/agy-w 계정과 SSH 강화, orch-agent-ctl과 sudoers, 망 격리 확인)는 P1c로 옮긴다. 그때까지 수동 시험 `manual-linux-agy-token-location`, `manual-linux-r2-token-mount`와 24시간 기록의 작업자별 cgroup 부분은 agy-w 계정, rootless docker, `orch-*.service` 이름의 systemd-run 작업자 유닛을 손으로 만들어야 돌릴 수 있다.
+P0 원격 VM 준비 범위(2026-12-05, 검토 결과): DESIGN §19.4 3항은 원격 VM 1대 준비를 P0로 잡았지만, P0 스크립트(`scripts/provision-remote-vm.sh`)는 `orch-metrics` 계정과 24시간 기록 유닛만 만든다. 3항의 1~5(패키지·rootless docker·고정 버전 CLI, AppArmor bwrap 프로필, orch-w/agy-w 계정과 SSH 강화, orch-agent-ctl과 sudoers, 망 격리 확인)는 P1c로 옮긴다. 그때까지 수동 시험 `manual-linux-agy-token-location`, `manual-linux-r2-token-mount`와 24시간 기록의 작업자별 cgroup 부분은 agy-w 계정, rootless docker, `orch-*.service` 이름의 systemd-run 작업자 유닛을 손으로 만들어야 돌릴 수 있다. 2026-12-06 사용자 결정으로 DESIGN §14와 §19.4 3번을 이 범위에 맞췄다. 원격 호스트는 선택이 됐고, 위 수동 시험과 작업자별 cgroup 기록은 원격 호스트가 있을 때 P1c 전에 한다(§14 P1c '시작 전 확인'). 그래서 이 항목은 이제 설계와 어긋나지 않는다.

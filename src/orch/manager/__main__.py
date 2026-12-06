@@ -5,10 +5,16 @@ non-zero status when the manager lock is held, and a state root whose socket pat
 too long exits with ``EXIT_BAD_STATE_ROOT`` before the lock, the DB or any event
 (KeepAlive restarts it, so each start must stay free of side effects). SIGTERM / SIGINT end the loop:
 running attempts are stopped (not counted) and the manager exits.
+
+Owner decisions 2026-12-06 wired here: orch's own pinned CLI copies (``orch.cliver``,
+decision 3), the free ``agy usage`` login check and ``caffeinate`` only while a card moves
+without the person (decision 5). The commit identity (decision 4) is read by the manager.
 """
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import os
 import signal
 import subprocess
@@ -18,32 +24,42 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
-from orch import admission
+from orch import admission, cliver
+from orch import problem_codes as pc
 from orch.adapters import agy as agy_mod
 from orch.adapters import claude as claude_mod
 from orch.adapters import detect
-from orch.adapters.base import home_secret_paths
+from orch.adapters.base import LaunchSpec, WorkerAdapter, home_secret_paths
 from orch.admission import MacPoint
 from orch.control.schema import HostConfig
 from orch.creds import KeychainSource
 from orch.human.identity import IdentityGate, TtyWriter, write_to_tty
 from orch.human.server import SocketPathTooLong, check_socket_path
-from orch.manager.core import Manager, ManagerLocked
+from orch.manager.core import AgyLoginResult, Manager, ManagerLocked
 from orch.measure import mac as mac_mod
 from orch.paths import Paths
+from orch.redact import redact
 from orch.runners.base import R2Backend
+from orch.session import clean_text
+from orch.types import Problem
 
 EXIT_LOCKED = 3
 #: The state root cannot hold the human socket (path too long for sun_path).
 EXIT_BAD_STATE_ROOT = 4
 #: Fixed environment for ``ps`` (as ``orch.measure.mac`` runs it).
 PS_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
-CAPABILITIES = {claude_mod.HARNESS: claude_mod.CAPABILITY, agy_mod.HARNESS: agy_mod.CAPABILITY}
-#: Sub-command help read during detection (free, §4.7), as ``orch.dev.checks`` does.
-EXTRA_HELP = {agy_mod.HARNESS: (("usage", "--help"), ("models", "--help"), ("acp", "--help"))}
-#: §2.1 "작업 중에는 caffeinate로 잠들지 않게 한다".
+#: One source with ``orch.cliver`` and ``orch-p0`` (§4.7).
+CAPABILITIES = cliver.CAPABILITIES
+#: Sub-command help read during detection (free, §4.7).
+EXTRA_HELP = cliver.EXTRA_HELP
+#: §2.1: the Mac does not sleep while a card moves without the person (owner decision 5).
 CAFFEINATE = "/usr/bin/caffeinate"
+#: P1a-DEFAULT: a caffeinate that could not start (or exited) is started again after this long.
+CAFFEINATE_RETRY_S = 60.0
+#: P1a-DEFAULT: ``agy usage`` login check time limit (the setup guide's too).
+AGY_USAGE_TIMEOUT_S = 30.0
 
 
 class DetectionFailed(RuntimeError):
@@ -57,43 +73,199 @@ class DetectionFailed(RuntimeError):
         self.problems = tuple(problems)
 
 
-def _file_id(path: str) -> tuple[int, int, int, int] | None:
-    """(device, inode, size, mtime) of an executable regular file, else None."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    if not os.path.isfile(path) or not os.access(path, os.X_OK):
-        return None
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
-
-
 class PinnedExe:
-    """harness -> the absolute CLI path detected and pinned for this run (§4.7).
+    """harness -> orch's own pinned copy of its CLI (§4.7; owner decision 3, ``orch.cliver``).
 
-    Detection runs ``--version``/``--help`` only (free). A detection with problems
-    raises, so the attempt ends as a setup failure and the router moves on.
+    ``store.ensure_pinned`` keeps the current copy while it is unchanged and allowed,
+    else pins the CLI on PATH when detection accepts it (auto-promoted versions too),
+    else goes back to the previous copy. Only ``--version``/``--help`` run (free). A
+    refusal raises ``DetectionFailed`` with detection's codes, so the attempt ends as a
+    setup failure and the router moves on; a store that cannot be written is a passing
+    problem (``EXE_LAUNCH_FAILED``), never a reason to turn the harness off.
 
-    The pin holds while the pinned file is the same file. When an outside update
-    removed or replaced it, detection runs again (and checks the new version)
-    instead of handing out a dead path that every attempt would end on as
-    harness_drift, turning off all offerings of the harness until a restart.
+    It is also the manager's ``cli`` hook (``core.CliPins``): ``follow_up`` judges the CLIs
+    on PATH and ``note_attempt`` keeps probation of an auto-promoted version, both on
+    worker threads. The version each handed-out path was pinned as is remembered, so a
+    run's probation counts against the version it really launched.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, store: cliver.CliVersions, harnesses: Sequence[str] = tuple(cliver.CAPABILITIES)
+    ) -> None:
+        self.store = store
+        self.harnesses = tuple(harnesses)
         self._lock = threading.Lock()
-        self._exe: dict[str, tuple[str, tuple[int, int, int, int] | None]] = {}
+        self._version_of: dict[str, str | None] = {}
 
     def __call__(self, harness: str) -> str:
+        try:
+            p = self.store.ensure_pinned(CAPABILITIES[harness])
+        except OSError as e:
+            raise DetectionFailed(
+                harness, (Problem(code=pc.EXE_LAUNCH_FAILED, detail=f"cannot pin: {e}"[:200]),)
+            ) from e
+        if not p.ok or p.exe is None:
+            raise DetectionFailed(harness, p.problems)
         with self._lock:
-            pinned = self._exe.get(harness)
-            if pinned is not None and pinned[1] is not None and _file_id(pinned[0]) == pinned[1]:
-                return pinned[0]
-            d = detect.detect(CAPABILITIES[harness], harness, extra_help=EXTRA_HELP.get(harness, ()))
-            if not d.ok:
-                raise DetectionFailed(harness, d.problems)
-            self._exe[harness] = (d.exe, _file_id(d.exe))
-            return d.exe
+            self._version_of[p.exe] = p.version
+        return p.exe
+
+    def follow_up(self) -> list[cliver.FollowUp]:
+        out: list[cliver.FollowUp] = []
+        for h in self.harnesses:
+            try:
+                out.append(self.store.follow_up(CAPABILITIES[h]))
+            except Exception as e:  # one harness's trouble does not hide the other's result
+                out.append(
+                    cliver.FollowUp(
+                        harness=h, action="none", message_ko=f"{h}: 새 버전 점검 실패({type(e).__name__})"
+                    )
+                )
+        return out
+
+    def note_attempt(self, harness: str, exe: str, *, drift: bool) -> cliver.Rollback | None:
+        with self._lock:
+            version = self._version_of.get(exe)
+        return self.store.note_attempt(harness, version, drift=drift)
+
+
+def follow_allowed_versions(
+    adapter: WorkerAdapter, allowed: Callable[[str], frozenset[str]]
+) -> WorkerAdapter:
+    """Every launch of ``adapter`` also accepts the CLI versions orch followed by the free
+    checks (owner decision 3): ``allowed(harness)`` goes into the ``LaunchSpec`` and the
+    ``Launch``, which ``check_init`` compares the reported version with. Returns the same
+    adapter object (its ``build_launch`` wrapped), so policy copies still reach it."""
+    build = adapter.build_launch
+
+    def build_launch(spec: LaunchSpec) -> Any:
+        more = allowed(adapter.harness)
+        launch = build(dataclasses.replace(spec, allowed_cli_versions=spec.allowed_cli_versions | more))
+        return dataclasses.replace(launch, allowed_cli_versions=launch.allowed_cli_versions | more)
+
+    adapter.build_launch = build_launch  # type: ignore[method-assign]
+    return adapter
+
+
+class AgyLoginProbe:
+    """The manager's free agy login check (owner decision 5): ``agy usage --output-format
+    json`` (the adapter's argv, no model turn) with orch's pinned agy, as this OS user with
+    its own HOME, where the agy login lives. Runs on a manager worker thread.
+
+    Logged in: exit 0 with at least one quota bucket. Not logged in ("auth"): a failed run
+    whose output agy's error rules read as an authentication error. Everything else (a
+    timeout, a network error, an answer it cannot read) is "error": nothing is turned off.
+    """
+
+    def __init__(
+        self,
+        exe_for: Callable[[str], str],
+        *,
+        run: Callable[..., Any] = detect.run_in_new_group,
+        environ: Mapping[str, str] | None = None,
+        timeout_s: float = AGY_USAGE_TIMEOUT_S,
+    ) -> None:
+        self.exe_for = exe_for
+        self.run = run
+        self.environ = os.environ if environ is None else environ
+        self.timeout_s = timeout_s
+
+    def __call__(self) -> AgyLoginResult:
+        try:
+            exe = self.exe_for(agy_mod.HARNESS)
+        except Exception as e:
+            return AgyLoginResult("error", _short(f"agy를 쓸 수 없어 확인하지 못함: {e}"))
+        home = self.environ.get("HOME") or str(Path.home())
+        env = {
+            "PATH": self.environ.get("PATH") or "/usr/bin:/bin",
+            "HOME": home,
+            "LANG": self.environ.get("LANG") or "en_US.UTF-8",
+            **agy_mod.AUTOUPDATE_ENV,
+        }
+        try:
+            cp = self.run(
+                list(agy_mod.AgyAdapter.usage_argv(exe)),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=env,
+                cwd=home if os.path.isdir(home) else "/",
+                timeout=self.timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return AgyLoginResult("error", f"agy usage가 {int(self.timeout_s)}초 안에 답하지 않음")
+        except (OSError, subprocess.SubprocessError) as e:
+            return AgyLoginResult("error", _short(f"agy usage를 실행하지 못함({type(e).__name__})"))
+        return classify_agy_usage(cp.returncode, _text(cp.stdout), _text(cp.stderr))
+
+
+def classify_agy_usage(code: int, stdout: str, stderr: str) -> AgyLoginResult:
+    """``agy usage --output-format json`` -> logged in, not logged in, or cannot tell
+    (``orch.adapters.agy.classify_usage_run``, the setup guide's rule too)."""
+    state, reason = agy_mod.classify_usage_run(code, stdout, stderr)
+    return AgyLoginResult(state, _short(reason) if reason else "")
+
+
+def _text(v: Any) -> str:
+    return v.decode("utf-8", "replace") if isinstance(v, bytes) else (v or "")
+
+
+def _short(text: str) -> str:
+    """One redacted line of at most 160 characters for the person."""
+    return " ".join(clean_text(redact(str(text))).split())[:160]
+
+
+class KeepAwake:
+    """``caffeinate -i -w <manager pid>`` while the manager says the Mac must stay awake
+    (owner decision 5), ended when nothing needs it.
+
+    Called with the manager's answer on its main thread every tick, so it stays cheap: a
+    ``poll`` when nothing changed. A caffeinate that could not start or exited by itself
+    is started again after ``retry_s``. ``-w`` ends it with the manager in any case.
+    """
+
+    def __init__(
+        self,
+        *,
+        start: Callable[[], Any] | None = None,
+        retry_s: float = CAFFEINATE_RETRY_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._start = start or keep_awake
+        self.retry_s = retry_s
+        self._clock = clock
+        self._proc: Any = None
+        self._tried_at: float | None = None
+
+    @property
+    def holding(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def __call__(self, want: bool) -> None:
+        if not want:
+            self.release()
+            return
+        if self.holding:
+            return
+        self._proc = None
+        now = self._clock()
+        if self._tried_at is not None and now - self._tried_at < self.retry_s:
+            return
+        self._tried_at = now
+        self._proc = self._start()
+
+    def release(self) -> None:
+        proc, self._proc = self._proc, None
+        self._tried_at = None
+        if proc is None:
+            return
+        with contextlib.suppress(Exception):
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
 
 
 class AttemptFootprints:
@@ -205,18 +377,23 @@ def worker_secret_paths(*, skip: Iterable[str] = (), home: Path | None = None) -
 
 def build(paths: Paths, *, tty_writer: TtyWriter = write_to_tty) -> Manager:
     protected = (paths.config_root, paths.state_root)
+    store = cliver.CliVersions.for_paths(paths)
+    pins = PinnedExe(store)
+    adapters: dict[str, WorkerAdapter] = {
+        claude_mod.HARNESS: claude_mod.ClaudeAdapter(
+            protected_dirs=protected, secret_paths=worker_secret_paths()
+        ),
+        # agy keeps its own OS login under ~/.gemini.
+        agy_mod.HARNESS: agy_mod.AgyAdapter(
+            protected_dirs=protected, secret_paths=worker_secret_paths(skip=(".gemini",))
+        ),
+    }
+    for adapter in adapters.values():
+        follow_allowed_versions(adapter, store.allowed_versions)
     return Manager(
         paths,
-        adapters={
-            claude_mod.HARNESS: claude_mod.ClaudeAdapter(
-                protected_dirs=protected, secret_paths=worker_secret_paths()
-            ),
-            # agy keeps its own OS login under ~/.gemini.
-            agy_mod.HARNESS: agy_mod.AgyAdapter(
-                protected_dirs=protected, secret_paths=worker_secret_paths(skip=(".gemini",))
-            ),
-        },
-        exe_for=PinnedExe(),
+        adapters=adapters,
+        exe_for=pins,
         credential_source=KeychainSource(),
         r2_factory=r2_factory(paths),
         measure=mac_measure(),
@@ -224,6 +401,9 @@ def build(paths: Paths, *, tty_writer: TtyWriter = write_to_tty) -> Manager:
         # Interpretation H (§0 H, §14 P1a): policy apply, unhold and resume after a
         # full stop need the terminal check plus the short code shown on that terminal.
         identity=IdentityGate(time.time, tty_writer),
+        cli=pins,
+        agy_login=AgyLoginProbe(pins),
+        awake=KeepAwake(),
     )
 
 
@@ -250,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
-    keep_awake()
+    # The Mac is kept awake by the manager's ``awake`` hook (KeepAwake), tick by tick.
     manager.run_forever()
     return 0
 
@@ -261,13 +441,12 @@ def keep_awake(
     exe: str = CAFFEINATE,
     popen: Callable[..., object] = subprocess.Popen,
 ) -> object | None:
-    """§2.1: the Mac does not sleep while the manager runs. ``caffeinate -i -w <pid>``
-    holds an idle-sleep assertion and exits by itself when the manager exits.
+    """Start ``caffeinate -i -w <pid>``: an idle-sleep assertion that exits by itself when
+    the manager exits. ``KeepAwake`` starts and ends it as cards need (§2.1).
 
-    P1a-DEFAULT: for the manager's whole life, not only while workers run (the sleep
-    a worker needs to avoid can start between two attempts). A missing caffeinate
-    (another platform) or a failed start is not an error: the watchdog and the
-    self-deadline are sleep-safe on their own.
+    OWNER-OK 2026-12-06: held while any card is unfinished and not waiting on the person,
+    not for the manager's whole life. A missing caffeinate (another platform) or a failed
+    start is not an error: the watchdog and the self-deadline are sleep-safe on their own.
     """
     if platform != "darwin" or not os.access(exe, os.X_OK):
         return None

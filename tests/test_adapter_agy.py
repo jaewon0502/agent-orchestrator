@@ -701,6 +701,32 @@ def test_check_init_mode_fallback_detected(agy, tmp_path):
     assert pcodes(agy.check_init(unsandboxed, launch)) == {"sandbox_unavailable"}
 
 
+@pytest.mark.parametrize("role", [Role.R1, Role.R0, Role.COMMANDER])
+def test_launch_carries_the_versions_orch_followed(agy, tmp_path, role):
+    """Owner decision 3: an auto-promoted version (orch.cliver) reaches check_init via the launch."""
+    followed = frozenset({"1.5.25"})
+    launch = agy.build_launch(make_spec(tmp_path, role, allowed_cli_versions=followed))
+    assert launch.allowed_cli_versions == followed
+    assert agy.build_launch(make_spec(tmp_path, role)).allowed_cli_versions == frozenset()
+
+
+def test_check_init_accepts_a_version_orch_followed(agy, tmp_path):
+    spec = make_spec(tmp_path, allowed_cli_versions=frozenset({"1.5.25"}))
+    launch = agy.build_launch(spec)
+    fields = dict(permission_mode="accept-edits", cwd=str(spec.workdir), mcp_servers=[])
+    for ok in ("1.5.25", "agy 1.5.25", "1.5.24"):
+        assert agy.check_init(init_from(agy, version=ok, **fields), launch) == [], ok
+    bad = agy.check_init(init_from(agy, version="1.5.26", **fields), launch)
+    assert [(p.code, p.detail) for p in bad] == [(pc.CLI_VERSION_UNTESTED, "1.5.26")]
+    # Without the set (a hand-built launch, or the version was rolled back) it is refused.
+    plain = agy.build_launch(make_spec(tmp_path))
+    refused = agy.check_init(init_from(agy, version="1.5.25", **fields), plain)
+    assert pcodes(refused) == {pc.CLI_VERSION_UNTESTED}
+    # Every other drift check stays.
+    drift = init_from(agy, version="1.5.25", permission_mode="default", cwd="/elsewhere", mcp_servers=[])
+    assert pcodes(agy.check_init(drift, launch)) == {"permission_mode_mismatch", "cwd_mismatch"}
+
+
 def test_check_init_mcp_model_cwd(agy, tmp_path):
     launch = agy.build_launch(make_spec(tmp_path))
     init = init_from(

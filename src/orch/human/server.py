@@ -3,10 +3,18 @@
 ``sockets/human/orch.sock`` in a 0700 directory, the socket itself 0600. Every
 connection is checked once, right after accept, with orch.peercheck:
 
-* operate: a controlling terminal, not below an agent CLI, a manager-spawned
-  process group or the manager itself -> every op;
+* operate: a controlling terminal, not below an agent CLI, an agent host app,
+  a manager-spawned process group or the manager itself -> every op;
+* stop_only: a terminal inside an agent host app (the Claude desktop app's
+  terminal panel) -> ``status``, ``top`` and ``stop`` (owner decision 2);
 * readonly: no controlling terminal (pipe, script) -> ``status`` only (§18.1);
 * deny: anything else, or the peer cannot be read (fail closed).
+
+A refused or limited request gets a short Korean reason (which agent or app,
+where to type instead). Each one is also handed to ``on_refusal`` as a
+:class:`Refusal`, at most one per identical (reason, op, name) every
+:data:`REFUSAL_EVENT_INTERVAL_S`; the manager records it as an event on its main
+thread.
 
 Ops that need the person (protocol.IDENTITY_OPS) go through the P1a form of
 interpretation H before the handler runs: the server asks the IdentityGate to
@@ -32,6 +40,7 @@ import socket
 import stat
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -42,9 +51,12 @@ from orch.human.identity import IdentityError, IdentityGate
 from orch.human.protocol import (
     ALWAYS_IDENTITY_OPS,
     CONDITIONAL_IDENTITY_OPS,
+    LIMIT_NOTE_KEY,
     MAX_MESSAGE_BYTES,
     READONLY_OPS,
+    STOP_ONLY_OPS,
     ErrorCode,
+    Op,
     ProtocolError,
     Request,
     Response,
@@ -53,17 +65,19 @@ from orch.human.protocol import (
     encode_response,
     fail,
 )
-from orch.peercheck import PeerIdentity, PeerLevel, PeerVerdict
+from orch.peercheck import PeerIdentity, PeerLevel, PeerVerdict, primary_reason
 
 __all__ = [
     "Handler",
     "HumanServer",
     "PeerCheck",
     "PeerContext",
+    "Refusal",
     "SocketPathTooLong",
     "check_socket_path",
     "make_peer_check",
     "prepare_socket_dir",
+    "refusal_ko",
     "remove_stale_socket",
 ]
 
@@ -102,10 +116,27 @@ def check_socket_path(sock_path: str | os.PathLike[str]) -> Path:
 READ_TIMEOUT_S = 10.0
 #: P1a-DEFAULT: connections served at once; more get BUSY and are closed.
 MAX_CONNECTIONS = 16
+#: P1a-DEFAULT: a refused (deny) peer gets its one answer within this long, so a silent
+#: one does not hold a connection slot for READ_TIMEOUT_S.
+DENY_READ_TIMEOUT_S = 1.0
+#: P1a-DEFAULT: identical refusals (reason, op, name) are handed to ``on_refusal`` at most
+#: once per this many seconds, so a board polling every 2 s does not flood the events.
+REFUSAL_EVENT_INTERVAL_S = 60.0
+#: P1a-DEFAULT: refusal keys remembered for rate limiting; older ones are dropped beyond this.
+_REFUSAL_KEYS_MAX = 256
+#: P1a-DEFAULT: an agent or app name from the process table is cut to this many characters.
+_NAME_MAX = 40
 _UNKNOWN_ID = "-"
 
 _MSG_DENIED = "이 프로세스에서는 관리 프로그램을 조작할 수 없습니다"
 _MSG_READONLY = "제어 터미널이 없는 곳에서는 상태 요약만 볼 수 있습니다"
+_MSG_BACKGROUND = "백그라운드에서 실행한 명령은 상태 요약만 볼 수 있습니다"
+_MSG_ANCESTRY = "명령을 실행한 프로세스를 끝까지 확인하지 못해 상태 요약만 볼 수 있습니다"
+_MSG_AGENT_CLI = "이 명령은 AI 에이전트({name}) 안에서 실행되어 받지 않았습니다. 직접 연 터미널에서 치세요"
+_MSG_HOST_APP = (
+    "이 터미널은 AI가 직접 입력할 수 있는 앱({name}) 안에 있어 상태 보기와 orch stop만 됩니다."
+    " 다른 명령은 따로 연 터미널에서 치세요"
+)
 _MSG_NO_IDENTITY = "본인 확인을 할 수 없습니다. 관리 프로그램을 다시 띄우세요"
 _MSG_NO_TTY = "제어 터미널이 없어 본인 확인을 할 수 없습니다. 터미널에서 직접 실행하세요"
 _MSG_INTERNAL = "관리 프로그램 내부 오류입니다. orch events를 확인하세요"
@@ -124,6 +155,78 @@ class PeerContext:
     identity_verified: bool = False
     #: Terminal the identity code was shown on (set with identity_verified).
     tty_path: str | None = None
+    #: Agent CLI (deny) or agent host app (stop_only) found above the peer, cleaned.
+    agent: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """A request the peer check refused or limited, for the manager's event log.
+
+    Ids and kinds only: no pids, no request arguments.
+    """
+
+    #: Reason code (orch.peercheck.primary_reason): "agent_cli_ancestor",
+    #: "agent_host_app", "no_controlling_tty", "uid_mismatch", ...
+    reason: str
+    level: PeerLevel
+    #: The op asked for; None when the request could not be read.
+    op: str | None
+    #: The agent CLI or agent host app that set the level, if any.
+    name: str | None
+
+    @property
+    def denied(self) -> bool:
+        return self.level is PeerLevel.DENY
+
+    def payload(self) -> dict[str, str]:
+        out = {"reason": self.reason, "level": self.level.value}
+        if self.op:
+            out["op"] = self.op
+        if self.name:
+            out["name"] = self.name
+        return out
+
+
+def _safe_name(name: str | None) -> str | None:
+    """A process-table name fit for a message: printable characters only, cut short."""
+    if not name:
+        return None
+    text = "".join(c for c in str(name) if c.isprintable())[:_NAME_MAX].strip()
+    return text or None
+
+
+def refusal_ko(level: PeerLevel, reasons: tuple[str, ...], agent: str | None = None) -> str:
+    """Why a peer at ``level`` cannot run the op it asked for, for the person."""
+    code = primary_reason(level, reasons)
+    name = _safe_name(agent)
+    if level is PeerLevel.DENY:
+        if code == "agent_cli_ancestor":
+            return _MSG_AGENT_CLI.format(name=name or "?")
+        return _MSG_DENIED
+    if level is PeerLevel.READONLY:
+        return {"not_terminal_foreground": _MSG_BACKGROUND, "ancestry_incomplete": _MSG_ANCESTRY}.get(
+            code, _MSG_READONLY
+        )
+    if level is PeerLevel.STOP_ONLY:
+        return _MSG_HOST_APP.format(name=name or "?")
+    return _MSG_DENIED
+
+
+def _allowed(level: PeerLevel, op: Op) -> bool:
+    if level is PeerLevel.OPERATE:
+        return True
+    if level is PeerLevel.STOP_ONLY:
+        return op in STOP_ONLY_OPS
+    if level is PeerLevel.READONLY:
+        return op in READONLY_OPS
+    return False
+
+
+_REFUSAL_CODES = {
+    PeerLevel.READONLY: ErrorCode.READONLY,
+    PeerLevel.STOP_ONLY: ErrorCode.STOP_ONLY,
+}
 
 
 #: socket -> (identity or None, verdict). Must not raise; deny on any doubt.
@@ -218,7 +321,10 @@ class HumanServer:
 
     ``identity`` None means ops that need interpretation H are refused with
     IDENTITY_UNAVAILABLE. ``tty_of_pid`` maps the peer pid to its terminal device
-    path (default: ``ps -o tty= -p <pid>``).
+    path (default: ``ps -o tty= -p <pid>``). ``on_refusal`` gets each refused or
+    limited request (rate-limited, see :data:`REFUSAL_EVENT_INTERVAL_S`) on the
+    connection thread; it must not touch the DB there (the manager posts it to its
+    main thread) and its errors are ignored. ``clock`` is monotonic seconds.
     """
 
     def __init__(
@@ -231,12 +337,18 @@ class HumanServer:
         tty_of_pid: Callable[[int], str | None] = identity_mod.tty_of_pid,
         read_timeout: float = READ_TIMEOUT_S,
         max_connections: int = MAX_CONNECTIONS,
+        on_refusal: Callable[[Refusal], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.path = check_socket_path(sock_path)
         self._handler = handler
         self._peer_check = peer_check or make_peer_check()
         self._identity = identity
         self._tty_of_pid = tty_of_pid
+        self._on_refusal = on_refusal
+        self._clock = clock
+        self._refusals: dict[tuple[str, str | None, str | None], float] = {}
+        self._refusal_lock = threading.Lock()
         self._read_timeout = float(read_timeout)
         self._slots = threading.BoundedSemaphore(max_connections)
         self._sock: socket.socket | None = None
@@ -379,12 +491,15 @@ class HumanServer:
             uid=None if ident is None else ident.uid,
             level=verdict.level,
             reasons=verdict.reasons,
+            agent=_safe_name(verdict.agent),
         )
 
     def _serve(self, conn: socket.socket) -> None:
         try:
             conn.settimeout(self._read_timeout)
             ctx = self._context(conn)
+            if ctx.level is PeerLevel.DENY:
+                conn.settimeout(min(self._read_timeout, DENY_READ_TIMEOUT_S))
             buf = bytearray()
             while not self._stop.is_set():
                 try:
@@ -410,19 +525,19 @@ class HumanServer:
     # -- requests (no socket needed: tests call these directly)
 
     def handle_line(self, line: bytes, ctx: PeerContext) -> Response:
-        if ctx.level is PeerLevel.DENY:
-            return fail(_UNKNOWN_ID, ErrorCode.DENIED, _MSG_DENIED)
         try:
             req = decode_request(line)
         except ProtocolError as e:
+            if ctx.level is PeerLevel.DENY:
+                return self._refuse(_UNKNOWN_ID, None, ctx)
             return fail(_UNKNOWN_ID, e.code, e.message_ko)
+        if ctx.level is PeerLevel.DENY:
+            return self._refuse(_UNKNOWN_ID, req.op, ctx)
         return self.dispatch(req, ctx)
 
     def dispatch(self, req: Request, ctx: PeerContext) -> Response:
-        if ctx.level is PeerLevel.DENY:
-            return fail(req.id, ErrorCode.DENIED, _MSG_DENIED)
-        if ctx.level is not PeerLevel.OPERATE and req.op not in READONLY_OPS:
-            return fail(req.id, ErrorCode.READONLY, _MSG_READONLY)
+        if not _allowed(ctx.level, req.op):
+            return self._refuse(req.id, req.op, ctx)
         ctx = replace(ctx, identity_verified=False, tty_path=None)
         if req.op in ALWAYS_IDENTITY_OPS or (req.confirm is not None and req.op in CONDITIONAL_IDENTITY_OPS):
             if req.confirm is None:
@@ -439,7 +554,45 @@ class HumanServer:
             and resp.error.code == ErrorCode.IDENTITY_REQUIRED
         ):
             return self._challenge(req, ctx)
+        if ctx.level is PeerLevel.STOP_ONLY and resp.ok and req.op in (Op.STATUS, Op.TOP):
+            # P1a-DEFAULT: the board says up front why the other keys will be refused.
+            note = refusal_ko(ctx.level, ctx.reasons, ctx.agent)
+            resp = replace(resp, result={**(resp.result or {}), LIMIT_NOTE_KEY: note})
         return resp
+
+    # -- refusals
+
+    def _refuse(self, req_id: str, op: Op | None, ctx: PeerContext) -> Response:
+        """The answer to an op the peer's level does not allow, with the reason; noted once."""
+        self._note_refusal(ctx, op)
+        code = _REFUSAL_CODES.get(ctx.level, ErrorCode.DENIED)
+        return fail(req_id, code, refusal_ko(ctx.level, ctx.reasons, ctx.agent))
+
+    def _note_refusal(self, ctx: PeerContext, op: Op | None) -> None:
+        if self._on_refusal is None:
+            return
+        rec = Refusal(
+            reason=primary_reason(ctx.level, ctx.reasons) or ctx.level.value,
+            level=ctx.level,
+            op=None if op is None else op.value,
+            name=ctx.agent,
+        )
+        key = (rec.reason, rec.op, rec.name)
+        now = self._clock()
+        with self._refusal_lock:
+            last = self._refusals.get(key)
+            if last is not None and now - last < REFUSAL_EVENT_INTERVAL_S:
+                return
+            if len(self._refusals) >= _REFUSAL_KEYS_MAX:
+                for k in [k for k, t in self._refusals.items() if now - t >= REFUSAL_EVENT_INTERVAL_S]:
+                    del self._refusals[k]
+                if len(self._refusals) >= _REFUSAL_KEYS_MAX:
+                    return  # P1a-DEFAULT: too many distinct refusals at once; drop, do not grow
+            self._refusals[key] = now
+        try:
+            self._on_refusal(rec)
+        except Exception:  # recording must never break the answer to the peer
+            pass
 
     def _tty(self, ctx: PeerContext) -> str | None:
         if ctx.pid is None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import shutil
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
@@ -15,6 +16,7 @@ from orch.cli.context import Context
 from orch.human.client import HumanError, ManagerUnavailable
 from orch.human.protocol import Op, ProtocolError, validate_args
 from orch.paths import Paths
+from orch.peercheck import ProcRow
 
 T0 = 2_000_000.0
 FAKE_TOKEN = "sk-ant-oat01-" + "Zq9x" * 10  # token-shaped, not a real token
@@ -197,9 +199,46 @@ def short_paths() -> Iterator[Paths]:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def terminal_table(*above: tuple[str, str]) -> dict[int, ProcRow]:
+    """A process table where this process runs in a terminal's foreground:
+    launchd -> ``above`` (comm, args; outermost first) -> zsh -> this process.
+
+    Default (nothing above): a terminal the person opened, so the CLI's checks of its
+    own terminal (owner decision 2) pass whoever runs the tests (an agent CLI included).
+    """
+    me, uid = os.getpid(), os.geteuid()
+    rows = [ProcRow(pid=1, ppid=0, pgid=1, uid=0, tty=None, comm="launchd", args="/sbin/launchd")]
+    parent = 1
+    for n, (comm, args) in enumerate(above, start=2):
+        assert n != me
+        rows.append(ProcRow(pid=n, ppid=parent, pgid=n, uid=uid, tty=None, comm=comm, args=args))
+        parent = n
+    shell = len(above) + 2
+    assert shell != me
+    rows.append(
+        ProcRow(pid=shell, ppid=parent, pgid=shell, uid=uid, tty="ttys001", comm="zsh", args="-zsh", tpgid=me)
+    )
+    rows.append(
+        ProcRow(
+            pid=me, ppid=shell, pgid=me, uid=uid, tty="ttys001", comm="Python", args="python3 orch", tpgid=me
+        )
+    )
+    return {r.pid: r for r in rows}
+
+
+def no_agent() -> None:
+    """``Backend(own_agent=...)``: no agent CLI above this process."""
+    return None
+
+
+CLAUDE_APP_PANEL = (("Claude", "/Applications/Claude.app/Contents/MacOS/Claude"),)
+CLAUDE_CLI_ABOVE = (("claude", "/Users/dev/.local/bin/claude"),)
+
+
 def make_ctx(
     paths: Paths, *, interactive: bool = False, client: FakeClient | None = None, **kw: Any
 ) -> Context:
+    kw.setdefault("process_table", terminal_table)
     ctx = Context(
         paths=paths,
         out=io.StringIO(),

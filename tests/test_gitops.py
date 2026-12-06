@@ -18,11 +18,15 @@ import pytest
 
 from orch.envbuild import MANAGER_GITCONFIG
 from orch.gitops import (
+    DEFAULT_IDENTITY,
     EXEC_MODE,
     FILE_MODE,
+    MANAGER_EMAIL,
+    MANAGER_NAME,
     SYMLINK_MODE,
     Canonical,
     CollectError,
+    CommitIdentity,
     Git,
     GitError,
     GitTimeout,
@@ -868,3 +872,48 @@ def test_repo_lock_serializes_and_times_out(repo: Canonical) -> None:
         pass
     lock_file = repo.path.with_name(repo.path.name + ".lock")
     assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
+
+
+# ---------------------------------------------------------------------------
+# commit identity (owner decision 4, 2026-12-06)
+
+
+def _people(repo: Canonical, commit: str) -> list[str]:
+    raw = repo.run(["cat-file", "commit", commit]).stdout.decode()
+    return [line.rsplit(" ", 2)[0] for line in raw.splitlines() if line.startswith(("author ", "committer "))]
+
+
+def test_commits_use_the_identity_given_to_git(git_cfg: Path, source: Path, tmp_path: Path) -> None:
+    me = CommitIdentity("octo", "octo@users.noreply.github.com")
+    git = Git(git_cfg, identity=me)
+    (tmp_path / "s").mkdir()
+    repo = git.ensure_canonical(source, tmp_path / "s" / "R1.git", "main")
+    main = repo.rev_parse("refs/heads/main")
+    tree = with_files(repo, repo.tree_of(main), {"x": b"x\n"})
+    commit = repo.commit_tree(tree, [main], "m", date="1700000000 +0000")
+    assert _people(repo, commit) == [
+        "author octo <octo@users.noreply.github.com>",
+        "committer octo <octo@users.noreply.github.com>",
+    ]
+    other = repo.commit_tree(
+        tree, [main], "m", date="1700000000 +0000", identity=CommitIdentity("a", "a@b.c")
+    )
+    assert _people(repo, other) == ["author a <a@b.c>", "committer a <a@b.c>"]
+
+
+def test_default_identity_and_wrapper_commits_stay_deterministic(
+    git: Git, git_cfg: Path, repo: Canonical, main: str
+) -> None:
+    assert git.identity == DEFAULT_IDENTITY == CommitIdentity(MANAGER_NAME, MANAGER_EMAIL)
+    tree = with_files(repo, repo.tree_of(main), {"x": b"x\n"})
+    plain = repo.commit_tree(tree, [main], "m", date="1700000000 +0000")
+    assert _people(repo, plain) == [
+        f"author {MANAGER_NAME} <{MANAGER_EMAIL}>",
+        f"committer {MANAGER_NAME} <{MANAGER_EMAIL}>",
+    ]
+    wrapped = repo.commit_for_tree(tree, main)
+    mine = Canonical(
+        Git(git_cfg, identity=CommitIdentity("octo", "octo@users.noreply.github.com")), repo.path
+    )
+    assert mine.commit_for_tree(tree, main) == wrapped  # names do not change wrapper commits
+    assert _people(repo, wrapped)[0] == f"author {MANAGER_NAME} <{MANAGER_EMAIL}>"

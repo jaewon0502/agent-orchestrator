@@ -39,9 +39,10 @@ from orch.model import Card, CardKind, CardState, GoalState, MergeStatus, Size
 from orch.runners.base import StoppableBackend
 from orch.store import repo as store
 
-#: P1a-DEFAULT: a candidate build or recheck that fails for manager-side reasons this many
-#: times in a row holds the card (like INFRA_HOLD_AFTER for attempts).
-MERGE_INFRA_HOLD_AFTER = 3
+#: OWNER-OK 2026-12-06: a candidate build or recheck that fails for manager-side reasons this
+#: many times in a row holds the card (like INFRA_HOLD_AFTER for attempts); before that the
+#: card waits a backoff in the queue, as on the attempt path (``infra_backoff``).
+MERGE_INFRA_HOLD_AFTER = 5
 #: P1a-DEFAULT: a repo whose merge queue stopped on an integrity problem is checked
 #: again this often; the queue moves again only once the problem is gone.
 INTEGRITY_RECHECK_S = 30.0
@@ -108,6 +109,11 @@ class MergeMixin:
                     store.set_merge_status(self.conn, row.id, MergeStatus.FAILED, reason=STALE_ROW_KO)
                 continue
             if self.card_stopped(card.id, stops):
+                continue
+            wait = self.backoff_left(card.id, self.now())
+            if wait > 0:
+                # §5 "백오프" after a manager-side merge failure; the cards behind it go on.
+                self.waiting_reason[card.id] = f"병합을 다시 하기 전에 기다립니다({int(wait) + 1}초)"
                 continue
             blockers = mergeq.merge_blockers(card, cards_by_id)
             if blockers:
@@ -698,7 +704,8 @@ class MergeMixin:
                 self.set_card_state(card, CardState.READY, reason=reason)
 
     def _merge_infra(self, card: Card, row: store.MergeRecord, reason: str) -> None:
-        """Not the card's fault: back to QUEUED; MERGE_INFRA_HOLD_AFTER in a row hold it."""
+        """Not the card's fault: back to QUEUED after a backoff (``infra_backoff``, the
+        attempt path's); MERGE_INFRA_HOLD_AFTER in a row hold it."""
         self._release(card)
         with self.conn:
             n = int(store.kv_get(self.conn, kv_infra(card.id), 0) or 0) + 1
@@ -710,6 +717,7 @@ class MergeMixin:
             self.set_card_state(
                 card, CardState.QUEUED, expect=CardState.MERGING, reason=reason, level=events.Level.WARN
             )
+        self.infra_backoff(card.id, n)
 
     def _after_merged(self, card: Card) -> None:
         """Strikes reset; a test card whose build cards all merged is MERGED too; goal DONE."""

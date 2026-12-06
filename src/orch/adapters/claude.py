@@ -29,8 +29,7 @@ from orch.adapters.base import (
     LaunchSpec,
     Role,
     home_toolchain_paths,
-    parse_version,
-    version_in_range,
+    version_allowed,
 )
 from orch.types import (
     ApiRetry,
@@ -516,6 +515,7 @@ class ClaudeAdapter:
             expected_auth_sources=AUTH_SOURCES[spec.credential.kind],
             watched_files=(settings_path, mcp_path),
             role=role,
+            allowed_cli_versions=frozenset(spec.allowed_cli_versions),
         )
 
     @staticmethod
@@ -783,9 +783,11 @@ class ClaudeAdapter:
                 Problem(code=pc.CWD_MISMATCH, detail=f"init={init.cwd!r} launch={str(launch.cwd)!r}")
             )
 
+        # A version orch followed after its free checks (``orch.cliver``, owner decision 3)
+        # arrives in ``launch.allowed_cli_versions`` and passes too.
         if not init.cli_version:
             problems.append(Problem(code=pc.CLI_VERSION_MISSING))
-        elif not version_in_range(parse_version(init.cli_version), CAPABILITY.tested_versions):
+        elif not version_allowed(init.cli_version, CAPABILITY.tested_versions, launch.allowed_cli_versions):
             problems.append(Problem(code=pc.CLI_VERSION_UNTESTED, detail=init.cli_version))
         return problems
 

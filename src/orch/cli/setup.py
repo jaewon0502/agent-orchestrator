@@ -6,33 +6,42 @@ Steps, in order (P1a):
 2. ``claude_token``: ``security add-generic-password ... -w`` runs on the person's
    terminal so ``security`` itself asks for the token; orch never sees it (§6.3).
    The manager is told with op ``cred_add`` when it runs.
-3. ``agy_login``: the person logs in to agy on the worker OS user themselves (a
-   checklist item; orch never runs agy).
+3. ``agy_login``: the free ``agy usage --output-format json`` (no model turn) checks
+   that the worker OS user is logged in to agy (OWNER-OK 2026-12-06). On failure the
+   guide says why (redacted) and how to log in; when the check cannot tell (as the
+   manager's check: exit 0 without quota information, a timeout) it says so and
+   suggests checking again. Either way it retries or skips; a skipped step stays
+   unverified and the manager checks the login again later.
 4. ``control_files``: aliases.toml ``[harness.agy.default] model`` filled and an R2
-   runner enabled in hosts.toml (docker_local or a docker_remote VM), checked by
-   validating the control files (:func:`check_control`).
-5. ``resident``: LaunchAgents (launchd.install) unless the person says n (§18.1 "처음이면
-   launchd 상주·감시 작업을 등록한다"); otherwise an offer to start the manager now in the
-   background, which leaves the step "skipped": it has no watchdog.
+   runner enabled in hosts.toml, checked by validating the control files
+   (:func:`check_control`). The Mac's Docker (docker_local) is recommended; remote
+   hosts (a cloud VM or a personal server) are optional (owner decision 5).
+5. ``resident``: the names are detected (``orch.owner_names``: GitHub login, else the
+   computer name) and stored; the step shows the launchd labels they give, what the
+   two agents do and how to remove them, and lets the person change the prefix. Then
+   LaunchAgents (launchd.install with that prefix) unless the person says n (§18.1
+   "처음이면 launchd 상주·감시 작업을 등록한다"); otherwise an offer to start the manager
+   now in the background, which leaves the step "skipped": it has no watchdog.
 6. ``policy``: `policy diff` then `policy apply` through the socket (identity code).
 
-Progress is kept in ``<state_root>/setup.json`` (0600), so leaving in the middle
-resumes at the first open step on the next `orch`. P1a-DEFAULT: a step the person
-puts off ("n 나중에") counts as handled for the guide; the home screen's '지금 할 일'
-keeps showing what is still missing (R2 runner, agy model, unapplied files).
+Progress and the names are kept in ``<state_root>/setup.json`` (0600), so leaving in
+the middle resumes at the first open step on the next `orch`. P1a-DEFAULT: a step the
+person puts off ("n 나중에") counts as handled for the guide; the home screen's
+'지금 할 일' keeps showing what is still missing (R2 runner, agy model, unapplied files).
 """
 
 from __future__ import annotations
 
-import json
 import os
-import stat
+import signal
+import subprocess
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
-from orch import redact
+from orch import owner_names, redact
 from orch.control.init import TEMPLATE_FILES, InitReport
 from orch.control.schema import (
     ALIASES,
@@ -48,31 +57,37 @@ from orch.creds import CLAUDE_TOKEN_ACCOUNT, keychain_add_argv
 from orch.human.client import HumanError, ManagerUnavailable, TtyIO, confirm_enter
 from orch.human.protocol import Op
 from orch.human.server import SocketPathTooLong, check_socket_path
+from orch.launchd import LABEL_PREFIX_HINT_KO, WATCHDOG_INTERVAL_S, LaunchdError, check_label_prefix, labels
+from orch.owner_names import LocalNames, OwnerNames
 from orch.paths import Paths
 
 from .backend import ClientLike
 from .fmt import clean_block, clean_line
 
 __all__ = [
+    "AGY_CHECK_TIMEOUT_S",
     "STATE_FILE",
     "STEPS",
+    "AgyLoginCheck",
     "ControlCheck",
     "SetupDeps",
     "SetupGuide",
+    "check_agy_login",
     "check_control",
     "load_state",
     "needs_setup",
+    "popen_runner",
     "save_state",
     "store_claude_token",
 ]
 
-STATE_FILE = "setup.json"
-STATE_MODE = 0o600
+STATE_FILE = owner_names.SETUP_FILE
+STATE_MODE = owner_names.SETUP_MODE
 STEPS = ("init", "claude_token", "agy_login", "control_files", "resident", "policy")
 _TITLES = {
     "init": "기본 폴더와 파일 만들기",
     "claude_token": "Claude 토큰 넣기",
-    "agy_login": "agy 로그인 (직접 하는 일)",
+    "agy_login": "agy 로그인 확인",
     "control_files": "제어 파일 확인",
     "resident": "관리 프로그램 상주",
     "policy": "제어 파일 반영",
@@ -84,6 +99,8 @@ _MAX_ANSWERS = 30
 _MAX_ROUNDS = 10
 #: P1a-DEFAULT: how long the policy step waits for a manager started a moment ago.
 MANAGER_WAIT_S = 10.0
+#: P1a-DEFAULT: how long `agy usage` may take in the setup check.
+AGY_CHECK_TIMEOUT_S = 30.0
 _DIFF_LINES = 60
 _RESUME_KO = "다음에 orch를 치면 남은 단계부터 이어 갑니다."
 _PASTED_HERE_KO = (
@@ -132,6 +149,15 @@ def check_control(paths: Paths) -> ControlCheck:
     return ControlCheck(agy_model_ok=agy_ok, r2_ok=r2_ok, errors=tuple(dict.fromkeys(errors)))
 
 
+#: Owner decision 5 (2026-12-06): R2 on the Mac until P1c; remote hosts are optional.
+R2_ADVICE_KO = (
+    "      R2 장소는 이 맥의 Docker(docker_local)를 먼저 켜기를 권합니다.",
+    "      원격 장소(클라우드 VM이나 개인 서버처럼 SSH와 docker가 되는 리눅스)는 "
+    "있는 사람만 켜는 선택입니다.",
+    "      P1c 전까지는 rootful docker인 원격 장소의 ssh 계정이 그 서버의 root와 같은 권한을 가집니다.",
+)
+
+
 def control_checklist(paths: Paths, check: ControlCheck) -> list[str]:
     """Checklist lines with the exact file paths (§18.1)."""
 
@@ -142,9 +168,10 @@ def control_checklist(paths: Paths, check: ControlCheck) -> list[str]:
         f"{box(check.agy_model_ok)} agy 모델 이름: {paths.control_file(ALIASES)}",
         "      [harness.agy.default] 의 model 칸에 agy가 보여 주는 Gemini 모델 이름을 적으세요",
         f"{box(check.r2_ok)} R2 실행 장소: {paths.control_file(HOSTS)}",
-        "      [hosts.docker_local] enabled = true 와 r2_image, "
-        '또는 원격 VM(kind = "docker_remote")을 켜세요',
+        "      [hosts.docker_local] 의 enabled = true 와 r2_image 를 적으세요 (이 맥의 Docker)",
     ]
+    if not check.r2_ok:
+        lines += R2_ADVICE_KO
     if check.errors:
         lines.append("검사 결과:")
         lines += ["  - " + clean_line(e, 240) for e in check.errors[:20]]
@@ -162,43 +189,20 @@ def state_path(paths: Paths) -> os.PathLike[str]:
 
 def load_state(paths: Paths) -> dict[str, str]:
     """step -> "done" | "skipped". A missing, unreadable or odd file is empty."""
-    try:
-        fd = os.open(state_path(paths), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return {}
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return {}
-        data = os.read(fd, 65536)
-    finally:
-        os.close(fd)
-    try:
-        obj = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return {}
-    steps = obj.get("steps") if isinstance(obj, dict) and obj.get("v") == 1 else None
+    obj = owner_names.read_setup_file(paths)
+    steps = obj.get("steps") if obj.get("v") == 1 else None
     if not isinstance(steps, dict):
         return {}
     return {k: v for k, v in steps.items() if k in STEPS and v in _HANDLED}
 
 
 def save_state(paths: Paths, steps: Mapping[str, str]) -> None:
-    """Write the state file atomically, 0600, never through a symlink."""
-    final = paths.state_root / STATE_FILE
-    tmp = paths.state_root / f".{STATE_FILE}.{os.getpid()}.tmp"
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    data = json.dumps({"v": 1, "steps": {k: steps[k] for k in STEPS if k in steps}}, sort_keys=True)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, STATE_MODE)
-    try:
-        os.fchmod(fd, STATE_MODE)
-        os.write(fd, (data + "\n").encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, final)
+    """Write the state file atomically, 0600, never through a symlink; stored names stay."""
+    old = owner_names.read_setup_file(paths)
+    obj: dict[str, Any] = {"v": 1, "steps": {k: steps[k] for k in STEPS if k in steps}}
+    if old.get("v") == 1 and isinstance(old.get("names"), dict):
+        obj["names"] = old["names"]
+    owner_names.write_setup_file(paths, obj)
 
 
 def base_ready(paths: Paths) -> bool:
@@ -256,6 +260,130 @@ def store_claude_token(
     return True
 
 
+# --------------------------------------------------------------------------- agy login check
+
+Runner = Callable[..., Any]  # subprocess.run calling convention
+
+
+@dataclass(frozen=True, slots=True)
+class AgyLoginCheck:
+    """``state``: "ok"; "failed" (agy ran and exited non-zero: maybe not logged in);
+    "unknown" (cannot tell: agy exited 0 without quota information, its output could not
+    be read, it timed out or could not start; as the manager's "error", nothing is
+    concluded about the login); or "missing" (no agy on PATH). ``reason_ko``: short,
+    redacted, for the person."""
+
+    state: str
+    reason_ko: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.state == "ok"
+
+
+def _reason(text: str) -> str:
+    return clean_line(redact.redact(text), 160)
+
+
+def check_agy_login(
+    run: Runner,
+    *,
+    environ: Mapping[str, str],
+    timeout: float = AGY_CHECK_TIMEOUT_S,
+) -> AgyLoginCheck:
+    """Run ``agy usage --output-format json`` (the adapter's argv; no model turn) as this
+    OS user, with its own HOME where the agy login lives (§6.3).
+
+    ok: exit 0 and the output parses with at least one quota bucket. The manager's rule
+    (``orch.adapters.agy.classify_usage_run``) decides the rest: "failed" (the guide shows
+    how to log in) only when agy's output reads as not logged in. Exit 0 without a bucket
+    or with output it cannot read, any other non-zero exit (a network error), a timeout
+    and a start failure are "unknown", never "not logged in": the guide suggests checking
+    again or skipping (unverified).
+    """
+    from orch import problem_codes as pc
+    from orch.adapters import agy as agy_mod
+    from orch.adapters.detect import resolve_exe
+
+    env_path = environ.get("PATH") or "/usr/bin:/bin"
+    exe, problem = resolve_exe(agy_mod.HARNESS, env_path=env_path)
+    if exe is None:
+        if problem is not None and problem.code == pc.EXE_MISSING:
+            return AgyLoginCheck("missing", "PATH에 agy가 없습니다")
+        return AgyLoginCheck("failed", _reason(problem.detail if problem else "agy를 찾지 못했습니다"))
+    home = environ.get("HOME") or str(Path.home())
+    env = {
+        "PATH": env_path,
+        "HOME": home,
+        "LANG": environ.get("LANG") or "en_US.UTF-8",
+        **agy_mod.AUTOUPDATE_ENV,
+    }
+    try:
+        cp = run(
+            list(agy_mod.AgyAdapter.usage_argv(exe)),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=env,
+            cwd=home if os.path.isdir(home) else "/",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return AgyLoginCheck("unknown", f"{int(timeout)}초 안에 답하지 않았습니다")
+    except (OSError, subprocess.SubprocessError) as e:
+        detail = getattr(e, "strerror", None) or type(e).__name__
+        return AgyLoginCheck("unknown", _reason(f"실행하지 못했습니다 ({detail})"))
+    stdout, stderr = (
+        v.decode("utf-8", "replace") if isinstance(v, bytes) else (v or "") for v in (cp.stdout, cp.stderr)
+    )
+    if cp.returncode != 0:
+        state, why = agy_mod.classify_usage_run(cp.returncode, stdout, stderr)
+        return AgyLoginCheck("failed" if state == "auth" else "unknown", _reason(why))
+    try:
+        buckets = agy_mod.parse_usage(stdout)
+    except ValueError:
+        return AgyLoginCheck("unknown", "agy usage 출력을 읽지 못했습니다")
+    if not buckets:
+        return AgyLoginCheck("unknown", "agy usage가 사용량 정보를 돌려주지 않았습니다")
+    return AgyLoginCheck("ok")
+
+
+def popen_runner(popen: Callable[..., Any]) -> Runner:
+    """``subprocess.run`` look-alike on an injected ``popen`` (the CLI context's), for the
+    guide's free checks: own session, so no controlling terminal; the whole group is
+    killed on timeout. Tests that refuse process starts refuse these too."""
+
+    def run(
+        argv: Sequence[str], *, timeout: float | None = None, **kw: Any
+    ) -> subprocess.CompletedProcess[Any]:
+        kw.pop("check", None)
+        if kw.pop("capture_output", False):
+            kw["stdout"] = kw["stderr"] = subprocess.PIPE
+        with popen(list(argv), start_new_session=True, close_fds=True, **kw) as proc:
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                proc.wait()
+                raise
+        return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
+
+    return run
+
+
+def _hostname_names() -> OwnerNames:
+    """Default of ``SetupDeps.detect_names``: the host name alone; runs nothing."""
+    name, via = owner_names.computer_name(platform="none")
+    return OwnerNames(kind="computer", name=name, via=via)
+
+
+def _agy_check_unavailable() -> AgyLoginCheck:
+    return AgyLoginCheck("unknown", "이 실행에서는 agy를 확인할 수 없습니다")
+
+
 # --------------------------------------------------------------------------- the guide
 
 
@@ -263,12 +391,17 @@ def store_claude_token(
 class SetupDeps:
     init: Callable[[Paths], InitReport]
     run_attached: Callable[[Sequence[str]], int]
-    install_launchd: Callable[[Paths], Any]  # -> launchd.InstallReport
+    install_launchd: Callable[..., Any]  # (paths, *, label_prefix) -> launchd.InstallReport
     start_manager: Callable[[Paths], int]  # -> pid
     client: Callable[[], ClientLike]  # a client whose identity prompt uses the guide's terminal
     clock: Callable[[], float]
     sleep: Callable[[float], None]
     manager_wait_s: float = MANAGER_WAIT_S
+    #: GitHub login or computer name (owner_names.detect with the CLI's runner).
+    detect_names: Callable[[], OwnerNames] = _hostname_names
+    #: check_agy_login with the CLI's runner.
+    check_agy: Callable[[], AgyLoginCheck] = _agy_check_unavailable
+    uid: int = field(default_factory=os.getuid)
     started_manager: bool = field(default=False, init=False)
 
 
@@ -301,6 +434,17 @@ class SetupGuide:
                     raise _Quit()
                 return ans
             self._w("다시 골라 주세요.\n")
+        raise _Quit()
+
+    def _read_text(self, prompt: str) -> str:
+        """One free-text answer, stripped; a secret-looking one is dropped and asked again."""
+        for _ in range(_MAX_ANSWERS):
+            self._w(prompt)
+            raw = self.io.readline()
+            if redact.find(raw):
+                self._w(_PASTED_HERE_KO + "\n")
+                continue
+            return raw.strip()
         raise _Quit()
 
     def run(self) -> bool:
@@ -362,14 +506,34 @@ class SetupGuide:
         return "pending"
 
     def _step_agy_login(self) -> str:
-        # P1a-DEFAULT: the person's word only. orch never runs agy (§6.3), so the login is
-        # not checked here; a logged-out agy shows up as an auth failure on its first attempt.
-        self._w(
-            "작업자가 쓰는 이 맥 사용자 계정의 터미널에서 agy를 한 번 실행해 Google 계정으로 로그인하세요.\n"
-            "orch는 agy를 실행하지 않습니다. 로그인이 끊기면 관리 프로그램이 알려 줍니다.\n"
-        )
-        ans = self._ask("y 했음 · n 나중에 · q 나가기 > ", ("y", "n", "q"))
-        return "done" if ans == "y" else "skipped"
+        # OWNER-OK 2026-12-06: checked with the free `agy usage` instead of the person's
+        # word; the manager checks it again, so a skipped step is only "not verified".
+        self._w("agy usage로 agy 로그인을 확인합니다. 모델을 부르지 않아 사용량이 들지 않습니다.\n")
+        for _ in range(_MAX_ROUNDS):
+            result = self.deps.check_agy()
+            if result.ok:
+                self._w("agy 로그인을 확인했습니다.\n")
+                return "done"
+            if result.state == "missing":
+                self._w("agy를 찾지 못했습니다 (PATH에 없음). agy를 설치한 뒤 다시 확인하세요.\n")
+            elif result.state == "unknown":
+                # Cannot tell (owner decision 5, as the manager): not "not logged in".
+                self._w(
+                    f"agy 로그인 여부를 알 수 없습니다: {clean_line(result.reason_ko, 200)}\n"
+                    "잠시 뒤 다시 확인해 보세요. 건너뛰면 확인하지 않은 것으로 적어 두고 "
+                    "관리 프로그램이 나중에 다시 확인합니다.\n"
+                )
+            else:
+                self._w(
+                    f"agy 로그인을 확인하지 못했습니다: {clean_line(result.reason_ko, 200)}\n"
+                    "작업자가 쓰는 이 맥 사용자 계정(지금 이 계정)의 터미널에서 agy를 실행해 "
+                    "Google 계정으로 로그인한 뒤 다시 확인하세요.\n"
+                )
+            ans = self._ask("r 다시 확인 · s 건너뛰기 · q 나가기 > ", ("r", "s", "q"))
+            if ans == "s":
+                self._w("확인하지 않은 채로 넘어갑니다. 관리 프로그램이 나중에 다시 확인합니다.\n")
+                return "skipped"
+        return "pending"
 
     def _step_control_files(self) -> str:
         for _ in range(_MAX_ROUNDS):
@@ -385,16 +549,66 @@ class SetupGuide:
                 return "skipped"
         return "pending"
 
-    def _step_resident(self) -> str:
+    def _names(self) -> LocalNames:
+        """The stored names, or detect and store them (commit identity and label prefix)."""
+        local = owner_names.load_local(self.paths)
+        if local is None:
+            self._w("이름을 찾습니다 (GitHub 로그인, 없으면 이 컴퓨터 이름).\n")
+            local = owner_names.local_names_for(self.deps.detect_names())
+            owner_names.save_local(self.paths, local)
+        return local
+
+    def _show_resident(self, local: LocalNames) -> None:
+        mgr, wd = labels(local.label_prefix)
+        detected = OwnerNames(kind=local.kind, name=local.name, via="")
+        if local.label_prefix != detected.label_prefix:
+            origin = "직접 정함"
+        elif local.kind == "github":
+            origin = f"GitHub 로그인 {local.name}에서 정함"
+        else:
+            origin = f"이 컴퓨터 이름 {local.name}에서 정함"
         self._w(
-            "로그인할 때 관리 프로그램과 감시 작업이 저절로 뜨도록 "
-            "launchd(LaunchAgents)에 등록할 수 있습니다.\n"
+            "로그인할 때 저절로 뜨도록 launchd(LaunchAgents)에 두 작업을 등록할 수 있습니다:\n"
+            f"  {mgr}\n  {wd}\n"
+            "관리 프로그램은 로그인하면 뜨고 죽으면 다시 뜹니다. "
+            f"감시 작업은 {WATCHDOG_INTERVAL_S}초마다 관리 프로그램이 멈췄는지 봅니다.\n"
+            f"지울 때는 launchctl bootout gui/{self.deps.uid}/<라벨> 로 둘 다 내리고 "
+            "~/Library/LaunchAgents/<라벨>.plist 를 지웁니다.\n"
+            f"라벨 앞부분 {local.label_prefix} ({origin})은 e 로 바꿀 수 있습니다.\n"
+            f"orch가 만드는 커밋의 작성자: {local.identity.name} <{local.identity.email}>\n"
         )
+
+    def _edit_prefix(self, local: LocalNames) -> LocalNames:
+        for _ in range(_MAX_ROUNDS):
+            text = self._read_text(f"새 앞부분 (지금 {local.label_prefix}, Enter 그대로 둠) > ")
+            if not text:
+                return local
+            try:
+                check_label_prefix(text)
+            except LaunchdError:
+                self._w(f"쓸 수 없는 앞부분입니다. {LABEL_PREFIX_HINT_KO}.\n")
+                continue
+            local = replace(local, label_prefix=text)
+            owner_names.save_local(self.paths, local)
+            return local
+        return local
+
+    def _step_resident(self) -> str:
+        local = self._names()
         # P1a-DEFAULT: Enter registers (§18.1, §19.4); the watchdog exists only with launchd.
-        ans = self._ask("등록할까요? Y 등록 · n 안 함 · q 나가기 > ", ("y", "n", "", "q"))
+        for _ in range(_MAX_ROUNDS):
+            self._show_resident(local)
+            ans = self._ask(
+                "등록할까요? Y 등록 · e 앞부분 바꾸기 · n 안 함 · q 나가기 > ", ("y", "e", "n", "", "q")
+            )
+            if ans != "e":
+                break
+            local = self._edit_prefix(local)
+        else:
+            return "pending"
         if ans in ("y", ""):
             try:
-                report = self.deps.install_launchd(self.paths)
+                report = self.deps.install_launchd(self.paths, label_prefix=local.label_prefix)
             except Exception as e:  # LaunchdError, OSError: report and let the person decide
                 msg = getattr(e, "message_ko", None) or type(e).__name__
                 self._w(f"등록하지 못했습니다: {clean_line(msg, 200)}\n")

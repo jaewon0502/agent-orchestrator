@@ -409,6 +409,13 @@ _DISABLE_KO = {
 }
 
 
+def disable_reason_ko(outcome: Outcome) -> str | None:
+    """The ``offerings.disabled_reason`` that ``apply_classification`` gives ``outcome``
+    (None: the outcome turns nothing off). The manager reads it to turn back on what a
+    rolled-back CLI version turned off (owner decision 3)."""
+    return _DISABLE_KO.get(outcome)
+
+
 def apply_classification(
     bundles: Bundles,
     offering: Offering,

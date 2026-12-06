@@ -23,6 +23,13 @@ its environment; it reads the keychain when it needs one). ``start_detached`` al
 each login, so it is never written into a plist). Logs go to ``paths.logs`` with
 ``Umask`` 077, so launchd creates them 0600.
 
+Label prefix (OWNER-OK 2026-12-06): ``io.github.<GitHub login>`` or ``local.<computer
+name>``, detected by the setup guide, shown to the person (who may change it) and stored
+in the local setup file (``orch.owner_names``). ``install``, ``uninstall`` and ``status``
+use the prefix they are given, else the stored one; :data:`DEFAULT_LABEL_PREFIX` only
+when neither exists (library callers and tests). The setup guide always passes the
+stored prefix, so a person's install never gets the library default.
+
 Labels do not depend on the state root, so an agent already registered under the same
 label by another install (another ``ORCH_STATE_HOME``) is never replaced or booted out:
 ``install`` and ``uninstall`` refuse (its plist's ``WorkingDirectory`` is that root),
@@ -54,18 +61,21 @@ from orch.paths import Paths
 
 __all__ = [
     "DEFAULT_LABEL_PREFIX",
+    "LABEL_PREFIX_HINT_KO",
     "LAUNCHCTL",
     "MANAGER_MODULE",
     "WATCHDOG_INTERVAL_S",
     "WATCHDOG_MODULE",
     "InstallReport",
     "LaunchdError",
+    "check_label_prefix",
     "default_agents_dir",
     "install",
     "labels",
     "launch_env",
     "manager_log",
     "manager_plist",
+    "resolve_label_prefix",
     "start_detached",
     "status",
     "uninstall",
@@ -77,7 +87,8 @@ LAUNCHCTL = "/bin/launchctl"
 #: Module names the manager package provides (wave 3, W3-A).
 MANAGER_MODULE = "orch.manager"
 WATCHDOG_MODULE = "orch.manager.watch"
-#: P1a-DEFAULT: reverse-domain prefix without a personal name (§19.4 lets the installer choose).
+#: OWNER-OK 2026-12-06: library default only, used when no prefix is given and none is
+#: stored (tests). People get ``io.github.<login>`` or ``local.<computer name>`` from setup.
 DEFAULT_LABEL_PREFIX = "dev"
 #: §19.4: the watchdog runs every 60 s.
 WATCHDOG_INTERVAL_S = 60
@@ -98,6 +109,7 @@ _ORCH_ENV_RE = re.compile(r"^ORCH_[A-Z0-9_]{1,64}$")
 #: P1a-DEFAULT: PATH when the installer's environment has none.
 _FALLBACK_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 _LABEL_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$")
+LABEL_PREFIX_HINT_KO = "영문·숫자로 시작하고 영문·숫자·점(.)·하이픈(-)만 64자까지 씁니다"
 
 Runner = Callable[..., "subprocess.CompletedProcess[Any]"]
 
@@ -125,11 +137,31 @@ class InstallReport:
 # --------------------------------------------------------------------------- plist content
 
 
+def check_label_prefix(prefix: str) -> str:
+    """``prefix`` when launchd labels can start with it; LaunchdError otherwise."""
+    # fullmatch: with match, "$" would also accept a trailing newline.
+    if not isinstance(prefix, str) or not _LABEL_PREFIX_RE.fullmatch(prefix):
+        raise LaunchdError(f"launchd 라벨 앞부분이 올바르지 않습니다: {prefix!r} ({LABEL_PREFIX_HINT_KO})")
+    return prefix
+
+
 def labels(prefix: str = DEFAULT_LABEL_PREFIX) -> tuple[str, str]:
     """(manager label, watchdog label)."""
-    if not _LABEL_PREFIX_RE.match(prefix):
-        raise LaunchdError(f"launchd 라벨 앞부분이 올바르지 않습니다: {prefix!r}")
+    check_label_prefix(prefix)
     return f"{prefix}.agent-orchestrator.manager", f"{prefix}.agent-orchestrator.watchdog"
+
+
+def resolve_label_prefix(paths: Paths | None, label_prefix: str | None = None) -> str:
+    """The prefix given, else the one setup stored for ``paths``, else the library default."""
+    if label_prefix is not None:
+        return check_label_prefix(label_prefix)
+    if paths is not None:
+        from orch.owner_names import load_label_prefix  # owner_names imports this module
+
+        stored = load_label_prefix(paths)
+        if stored is not None:
+            return stored
+    return DEFAULT_LABEL_PREFIX
 
 
 def default_agents_dir(home: str | os.PathLike[str] | None = None) -> Path:
@@ -348,16 +380,18 @@ def install(
     agents_dir: str | os.PathLike[str] | None = None,
     environ: Mapping[str, str] | None = None,
     uid: int | None = None,
-    label_prefix: str = DEFAULT_LABEL_PREFIX,
+    label_prefix: str | None = None,
 ) -> InstallReport:
     """Write both plists (0644) and load them with ``launchctl bootstrap gui/<uid> <plist>``.
+
+    ``label_prefix``: None is the stored prefix (:func:`resolve_label_prefix`).
 
     P1a-DEFAULT: an agent of this install already loaded under the same label is booted
     out first, so a second install picks up the new plist (``bootstrap`` refuses a loaded
     label). Raises LaunchdError before writing anything when the inputs are unusable, the
     state root cannot hold the socket, or another install owns the labels.
     """
-    mgr_label, wd_label = labels(label_prefix)
+    mgr_label, wd_label = labels(resolve_label_prefix(paths, label_prefix))
     env = launch_env(environ)
     plists = {
         mgr_label: manager_plist(paths, python=python, env=env, label=mgr_label),
@@ -404,19 +438,21 @@ def uninstall(
     run: Runner = subprocess.run,
     agents_dir: str | os.PathLike[str] | None = None,
     uid: int | None = None,
-    label_prefix: str = DEFAULT_LABEL_PREFIX,
+    label_prefix: str | None = None,
 ) -> InstallReport:
     """``launchctl bootout`` both agents and remove their plists. The manager stops with it.
 
-    Raises LaunchdError, before touching anything, when another install registered them.
+    ``label_prefix``: None is the stored prefix. Raises LaunchdError, before touching
+    anything, when another install registered them.
     """
     adir = Path(agents_dir) if agents_dir is not None else default_agents_dir()
-    for label in labels(label_prefix):
+    names = labels(resolve_label_prefix(paths, label_prefix))
+    for label in names:
         _check_label_owner(adir / f"{label}.plist", label, paths, uid)
     domain = f"gui/{_uid(uid)}"
     commands: list[tuple[str, ...]] = []
     removed: list[Path] = []
-    for label in labels(label_prefix):
+    for label in names:
         argv = (LAUNCHCTL, "bootout", f"{domain}/{label}")
         commands.append(argv)
         try:
@@ -436,12 +472,15 @@ def status(
     *,
     run: Runner = subprocess.run,
     uid: int | None = None,
-    label_prefix: str = DEFAULT_LABEL_PREFIX,
+    label_prefix: str | None = None,
+    paths: Paths | None = None,
 ) -> dict[str, bool]:
-    """label -> loaded, by ``launchctl print gui/<uid>/<label>`` exit status."""
+    """label -> loaded, by ``launchctl print gui/<uid>/<label>`` exit status.
+
+    ``label_prefix``: None is the prefix stored for ``paths``."""
     domain = f"gui/{_uid(uid)}"
     out: dict[str, bool] = {}
-    for label in labels(label_prefix):
+    for label in labels(resolve_label_prefix(paths, label_prefix)):
         try:
             cp = _run(run, (LAUNCHCTL, "print", f"{domain}/{label}"))
             out[label] = cp.returncode == 0

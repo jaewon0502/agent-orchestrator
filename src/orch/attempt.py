@@ -933,6 +933,8 @@ def run_attempt(
             source_env=plan.source_env,
             allow_google_ai_credits=plan.allow_google_ai_credits,
         )
+        # allowed_cli_versions (versions orch.cliver followed) is added by the manager's
+        # adapter wrapper (manager.__main__.follow_allowed_versions), not here.
         launch = adapter.build_launch(spec)
         deadline_epoch = time.time() + plan.timeout_s + plan.self_deadline_margin_s
         report_path = adir / SELF_DEADLINE_REPORT

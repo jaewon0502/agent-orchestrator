@@ -61,6 +61,10 @@ class LaunchSpec:
     #: Per-launch policy value of policy.toml ``[credits] allow_google_ai_credits``
     #: (§19.2). Only agy uses it (``useG1Credits``); its adapter has a second gate.
     allow_google_ai_credits: bool = False
+    #: CLI versions outside ``Capability.tested_versions`` that orch followed after its
+    #: free checks (``orch.cliver.CliVersions.allowed_versions``). Adapters copy it to
+    #: ``Launch.allowed_cli_versions`` so ``check_init`` accepts the reported version.
+    allowed_cli_versions: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -83,6 +87,9 @@ class Launch:
     #: expected locks from it (§7.1, §7.2, §16.8), never from argv. None only for a
     #: hand-built Launch; adapters then fall back to inferring the role.
     role: Role | None = None
+    #: Versions ``check_init`` accepts besides ``Capability.tested_versions``: the
+    #: spec's ``allowed_cli_versions`` (see ``version_allowed``).
+    allowed_cli_versions: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -115,6 +122,9 @@ class Detection:
     missing_flags: tuple[str, ...]
     in_tested_range: bool
     problems: tuple[Problem, ...] = ()
+    #: The version is outside ``tested_versions`` but in the caller's allowed set
+    #: (a version ``orch.cliver`` followed after free checks), so it was accepted.
+    in_allowed_set: bool = False
 
     @property
     def ok(self) -> bool:
@@ -297,6 +307,31 @@ def parse_version(text: str | None) -> tuple[int, int, int] | None:
     return (int(m[1]), int(m[2]), int(m[3])) if m else None
 
 
+def version_text(version: tuple[int, int, int] | str | None) -> str | None:
+    """Canonical ``X.Y.Z`` of a parsed version or of the first one in a text."""
+    parsed = parse_version(version) if isinstance(version, str) else version
+    return ".".join(map(str, parsed)) if parsed else None
+
+
+def version_allowed(
+    version: tuple[int, int, int] | str | None, spec: str, allowed: Iterable[str] = ()
+) -> bool:
+    """True when ``version`` is inside ``spec`` (``tested_versions``) or in ``allowed``.
+
+    ``allowed`` holds versions orch followed after its free checks (``orch.cliver``),
+    compared as canonical ``X.Y.Z``. Raises ValueError on a bad ``spec`` like
+    ``version_in_range``. Adapters use it in ``check_init`` with
+    ``Launch.allowed_cli_versions``.
+    """
+    parsed = parse_version(version) if isinstance(version, str) else version
+    if parsed is None:
+        return False
+    if version_in_range(parsed, spec):
+        return True
+    text = version_text(parsed)
+    return any(version_text(a) == text for a in allowed)
+
+
 def _pad(v: str) -> tuple[int, int, int]:
     parts = [int(p) for p in v.split(".")] + [0, 0]
     return (parts[0], parts[1], parts[2])
@@ -372,4 +407,42 @@ def flags_from_help(help_text: str, *, loose: bool = False) -> frozenset[str]:
             continue
         column = _COLUMN_GAP_RE.split(line.strip(), maxsplit=1)[0]
         found.update(_FLAG_RE.findall(column))
+    return frozenset(found)
+
+
+#: Section headers that open a sub-command list: commander/yargs ("Commands:") and Go
+#: style ("Available subcommands:").
+_COMMANDS_HEADER_RE = re.compile(r"^(?:commands|available (?:sub-?)?commands|subcommands)\s*:\s*$", re.I)
+_COMMAND_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+
+
+def commands_from_help(help_text: str) -> frozenset[str]:
+    """Sub-command names a ``--help`` lists under a "Commands:" style header.
+
+    Only lines at the section's least indent count (wrapped descriptions sit further
+    right); ``plugin|plugins`` yields both names. Used to list commands a new CLI
+    version added or dropped (``orch.cliver``); detection does not require any.
+    """
+    found: set[str] = set()
+    lines = [ln.expandtabs(8).rstrip() for ln in help_text.splitlines()]
+    i = 0
+    while i < len(lines):
+        if not _COMMANDS_HEADER_RE.match(lines[i].strip()) or lines[i][:1].isspace():
+            i += 1
+            continue
+        block: list[tuple[int, str]] = []
+        i += 1
+        while i < len(lines) and (not lines[i] or lines[i][:1].isspace()):
+            if lines[i].strip():
+                block.append((len(lines[i]) - len(lines[i].lstrip()), lines[i].strip()))
+            i += 1
+        if not block:
+            continue
+        indent = min(n for n, _ in block)
+        for n, text in block:
+            if n != indent:
+                continue
+            for name in text.split()[0].split("|"):
+                if _COMMAND_NAME_RE.match(name):
+                    found.add(name)
     return frozenset(found)

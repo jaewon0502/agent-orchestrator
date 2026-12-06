@@ -2,7 +2,7 @@
 
 ## provision-remote-vm.sh
 
-원격 Linux VM을 P0 측정용으로 한 번 준비하는 스크립트다(DESIGN §19.4 3번 "P0 1대, P1c 확장", §17.1, §17.2). P0 완료 기준 중 "원격 Linux VM의 MemAvailable·PSI·작업자별 cgroup 값을 작업자와 다른 계정으로 24시간 기록한다"(§14)에 필요한 것만 만든다.
+원격 Linux 호스트를 P0 측정용으로 한 번 준비하는 스크립트다(DESIGN §19.4 3번, §17.1, §17.2). 원격 호스트는 있는 사람만 쓰는 선택이고, 클라우드 VM이든 개인 서버든 SSH와 docker가 되는 Linux면 된다(사용자 결정 2026-12-06). 원격 호스트가 없으면 이 스크립트는 쓰지 않는다. P0 완료 기준 중 "원격 Linux 호스트가 있으면 MemAvailable·PSI 값을 작업자와 다른 계정으로 24시간 기록한다"(§14)에 필요한 것만 만든다. 작업자별 cgroup 값은 P1c 전에 본다(§14 P1c '시작 전 확인').
 
 만드는 것은 넷이다.
 
@@ -17,7 +17,7 @@ SSH 설정, 방화벽, 기존 계정, docker, agy·claude 로그인은 건드리
 
 ## 쓰는 순서
 
-사람이 스크립트를 읽고 승인한 뒤 VM에서 저장소 루트를 기준으로 실행한다(§19.4).
+사람이 스크립트를 읽고 승인한 뒤 원격 호스트에서 저장소 루트를 기준으로 실행한다(§19.4).
 
 ```sh
 bash scripts/provision-remote-vm.sh --probe > probe.txt   # root 필요 없음, 아무것도 바꾸지 않음
@@ -39,7 +39,7 @@ sudo bash scripts/provision-remote-vm.sh --stop           # 기록 중지
 OS와 커널, cgroup v2, PSI 파일(cpu의 `full` 줄 포함), MemAvailable, 스왑, python3 버전(3.12 이상), systemd 버전, 사용자 네임스페이스와 AppArmor 제한, bubblewrap·socat 유무와 실제 동작, peercheck가 쓰는 `ps` 인자 그대로의 실행 결과, 계정별 D-Bus 세션 버스 경로, 설치된 agy·claude 버전이다.
 
 - bwrap과 user namespace 시험은 일반 계정으로 돌릴 때만 뜻이 있다. root로 돌리면 건너뛴다.
-- agy 토큰 저장 위치(§19.4 P0 확인 항목)를 보려면 agy에 로그인할 계정을 `--probe-user <계정>`으로 준다. 토큰 파일은 읽지 않고 `/run/user/<uid>/bus` 같은 경로만 본다.
+- agy 토큰 저장 위치(원격에서 agy를 돌릴 때 P1c 전에 확인할 항목, §14 P1c '시작 전 확인')를 보려면 agy에 로그인할 계정을 `--probe-user <계정>`으로 준다. 토큰 파일은 읽지 않고 `/run/user/<uid>/bus` 같은 경로만 본다.
 
 ## 종료 코드
 

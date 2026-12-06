@@ -22,6 +22,11 @@ carries one is refused and the text is never echoed back.
 ``confirm`` answers an identity challenge (interpretation H, §0 H). The code is
 never sent by the manager over the socket; it is written to the peer's
 controlling terminal (see orch.human.identity).
+
+The peer check (orch.peercheck) can refuse or limit a connection; the error
+codes in :data:`PEER_REFUSAL_CODES` then carry a short Korean reason. A terminal
+limited to :data:`STOP_ONLY_OPS` also gets that reason in its ``status``/``top``
+result under :data:`LIMIT_NOTE_KEY`, so the board can show it.
 """
 
 from __future__ import annotations
@@ -44,9 +49,12 @@ __all__ = [
     "CONDITIONAL_IDENTITY_OPS",
     "CRED_KINDS",
     "IDENTITY_OPS",
+    "LIMIT_NOTE_KEY",
     "MAX_MESSAGE_BYTES",
+    "PEER_REFUSAL_CODES",
     "PROTOCOL_VERSION",
     "READONLY_OPS",
+    "STOP_ONLY_OPS",
     "STOP_SCOPES",
     "Challenge",
     "Confirm",
@@ -109,6 +117,11 @@ CONDITIONAL_IDENTITY_OPS = frozenset({Op.RESUME, Op.OFFERING_ENABLE})
 IDENTITY_OPS = ALWAYS_IDENTITY_OPS | CONDITIONAL_IDENTITY_OPS
 #: What a peer without a controlling terminal may call (§2.1, §18.1).
 READONLY_OPS = frozenset({Op.STATUS})
+#: What a terminal inside an agent host app may call: the status summary, the home
+#: board and `orch stop` (owner decision 2, 2026-12-06).
+STOP_ONLY_OPS = frozenset({Op.STATUS, Op.TOP, Op.STOP})
+#: Result key of ``status``/``top`` for a limited terminal: why the other commands are off.
+LIMIT_NOTE_KEY = "limit_ko"
 
 STOP_SCOPES = ("all", "card", "offering", "vendor")
 #: `orch cred add <kind>` kinds (§19.3). The manager refuses the ones of later phases.
@@ -130,6 +143,7 @@ class ErrorCode(StrEnum):
     SECRET_DETECTED = "secret_detected"
     DENIED = "denied"  # peer check deny (§2.1)
     READONLY = "readonly"  # no controlling terminal: status only
+    STOP_ONLY = "stop_only"  # terminal inside an agent host app: status, board and stop only
     NO_TTY = "no_tty"  # identity needs a controlling terminal
     IDENTITY_REQUIRED = "identity_required"  # handler: this request needs interpretation H
     IDENTITY_UNAVAILABLE = "identity_unavailable"  # no gate, or the code could not be shown
@@ -143,6 +157,10 @@ class ErrorCode(StrEnum):
     REFUSED = "refused"
     BUSY = "busy"
     INTERNAL = "internal"
+
+
+#: Error codes of a peer check refusal or limit (§2.1); their message_ko says why.
+PEER_REFUSAL_CODES = frozenset({ErrorCode.DENIED, ErrorCode.READONLY, ErrorCode.STOP_ONLY})
 
 
 class ProtocolError(ValueError):

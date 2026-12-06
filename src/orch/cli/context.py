@@ -18,11 +18,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from orch import launchd
+from orch import launchd, peercheck
 from orch.human.client import DevTty, HumanClient, TtyIO, open_tty
 from orch.paths import Paths
+from orch.peercheck import PeerIdentity, PeerLevel, PeerVerdict, ProcRow
 
-from .backend import CALL_TIMEOUT_S, Backend, ClientLike
+from .backend import CALL_TIMEOUT_S, Backend, ClientLike, own_agent_cli
 
 __all__ = ["Context", "default_interactive", "run_attached"]
 
@@ -74,6 +75,9 @@ class Context:
     python: str = sys.executable
     environ: Mapping[str, str] = field(default_factory=lambda: dict(os.environ))
     agents_dir: Path | None = None
+    #: The process table for the CLI's checks of its own terminal (owner decision 2).
+    #: None: one ``ps`` (:func:`orch.peercheck.process_table`).
+    process_table: Callable[[], Mapping[int, ProcRow]] | None = None
 
     @classmethod
     def default(cls) -> Context:
@@ -84,13 +88,43 @@ class Context:
             return self.client_factory(timeout, tty)
         return HumanClient(self.paths.human_socket, tty=tty, timeout=timeout)
 
+    def own_table(self) -> Mapping[int, ProcRow]:
+        """Raises :class:`orch.peercheck.ProcessTableError` when ``ps`` fails."""
+        return self.process_table() if self.process_table is not None else peercheck.process_table()
+
     def backend(self, tty: TtyIO | None = None) -> Backend:
-        return Backend(self.paths, lambda t: self.client(t, tty), clock=self.clock)
+        return Backend(
+            self.paths,
+            lambda t: self.client(t, tty),
+            clock=self.clock,
+            own_agent=lambda: own_agent_cli(self.own_table),
+        )
+
+    def own_verdict(self) -> PeerVerdict:
+        """This process as the manager's human-socket check would see it (§2.1, owner
+        decision 2), for steps the CLI runs on its own (the setup guide, the Claude token,
+        starting the manager). Fails closed: deny when the process table cannot be read."""
+        try:
+            table = self.own_table()
+        except Exception as e:
+            return PeerVerdict(PeerLevel.DENY, (f"process_table_unavailable:{type(e).__name__}",))
+        uid = os.geteuid()
+        # manager_pid -1: no manager is above a CLI the person typed.
+        return peercheck.check_human_peer(
+            PeerIdentity(pid=os.getpid(), uid=uid), table=table, my_uid=uid, manager_pid=-1
+        )
 
     def start_manager(self, paths: Paths) -> int:
         return launchd.start_detached(paths, python=self.python, popen=self.popen, environ=self.environ)
 
-    def install_launchd(self, paths: Paths) -> launchd.InstallReport:
+    def install_launchd(self, paths: Paths, *, label_prefix: str) -> launchd.InstallReport:
+        """LaunchAgents with ``label_prefix`` (owner decision 4): always the prefix the setup
+        guide showed and stored, never the stored-or-library default."""
         return launchd.install(
-            paths, python=self.python, run=self.launchd_run, agents_dir=self.agents_dir, environ=self.environ
+            paths,
+            python=self.python,
+            run=self.launchd_run,
+            agents_dir=self.agents_dir,
+            environ=self.environ,
+            label_prefix=label_prefix,
         )

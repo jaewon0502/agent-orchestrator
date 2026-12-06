@@ -202,3 +202,57 @@ def test_start_detached(paths):
     assert kw["env"] == {**launchd.launch_env(ENV), "SSH_AUTH_SOCK": "/tmp/agent.sock"}
     assert kw["cwd"] == str(paths.state_root)
     assert stat.S_IMODE(os.lstat(launchd.manager_log(paths)).st_mode) == 0o600
+
+
+# --------------------------------------------------------------------------- stored prefix (owner decision 4)
+
+
+def _store_prefix(paths, prefix: str) -> None:
+    from orch import owner_names
+
+    paths.state_root.mkdir(parents=True, exist_ok=True)
+    names = owner_names.OwnerNames(kind="github", name="octo", via="gh")
+    owner_names.save_local(paths, owner_names.local_names_for(names, label_prefix=prefix))
+
+
+def test_check_label_prefix():
+    assert launchd.check_label_prefix("io.github.octo") == "io.github.octo"
+    for bad in ("", "-x", ".x", "a b", "a/b", "x" * 65, "io.github.x\n"):
+        with pytest.raises(LaunchdError) as ei:
+            launchd.check_label_prefix(bad)
+        assert launchd.LABEL_PREFIX_HINT_KO in ei.value.message_ko
+
+
+def test_resolve_label_prefix_order(paths):
+    assert launchd.resolve_label_prefix(paths) == launchd.DEFAULT_LABEL_PREFIX  # nothing stored
+    _store_prefix(paths, "io.github.octo")
+    assert launchd.resolve_label_prefix(paths) == "io.github.octo"
+    assert launchd.resolve_label_prefix(paths, "com.example") == "com.example"
+    assert launchd.resolve_label_prefix(None) == launchd.DEFAULT_LABEL_PREFIX
+    with pytest.raises(LaunchdError):
+        launchd.resolve_label_prefix(paths, "../evil")
+
+
+def test_install_uninstall_and_status_use_the_stored_prefix(paths, tmp_path):
+    _store_prefix(paths, "io.github.octo")
+    agents = tmp_path / "la"
+    run = Runner()
+    rep = launchd.install(paths, python=PY, run=run, agents_dir=agents, environ=ENV, uid=501)
+    mgr = agents / "io.github.octo.agent-orchestrator.manager.plist"
+    wd = agents / "io.github.octo.agent-orchestrator.watchdog.plist"
+    assert rep.ok and rep.plists == (mgr, wd)
+    assert plistlib.loads(mgr.read_bytes())["Label"] == "io.github.octo.agent-orchestrator.manager"
+    assert not any("dev." in " ".join(a) for a in run.argvs())
+
+    run = Runner(rc={"print": 113})
+    assert launchd.status(run=run, uid=501, paths=paths) == {
+        "io.github.octo.agent-orchestrator.manager": False,
+        "io.github.octo.agent-orchestrator.watchdog": False,
+    }
+    run = Runner()
+    rep = launchd.uninstall(paths, run=run, agents_dir=agents, uid=501)
+    assert run.argvs() == [
+        [LAUNCHCTL, "bootout", "gui/501/io.github.octo.agent-orchestrator.manager"],
+        [LAUNCHCTL, "bootout", "gui/501/io.github.octo.agent-orchestrator.watchdog"],
+    ]
+    assert rep.plists == (mgr, wd) and not list(agents.glob("*.plist"))
