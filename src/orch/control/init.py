@@ -3,8 +3,9 @@
 Creates the config and state directories (0700), copies the control file
 templates when missing, writes the manager's git config, and creates and
 migrates the DB. Never overwrites a file and never loosens an existing
-directory: running it again changes nothing. Existing directories open to
-group or others are reported, not changed.
+directory: running it again changes nothing. Existing private directories open to
+group or others are set back to 0700 and reported (DN-37); one that is not this
+user's own directory (another owner, a symlink) is only reported.
 
 Not here: the Touch ID key pair (P1b) and launchd agents (wave 3).
 """
@@ -32,6 +33,7 @@ class InitReport:
     written_files: tuple[Path, ...]
     kept_files: tuple[Path, ...]  # already there, left untouched
     loose_dirs: tuple[Path, ...]  # existing directories readable or writable by others
+    tightened_dirs: tuple[Path, ...] = ()  # of those, set back to 0700 here (DN-37)
     db: Path
     schema_version: int
 
@@ -60,9 +62,10 @@ def init(paths: Paths) -> InitReport:
     paths.ensure()
     created: list[Path] = []
     loose: list[Path] = []
+    tightened = [d for d, _ in paths.tighten_private_dirs()[0]]
     for d in paths.private_dirs():
         if d in existing:
-            if os.lstat(d).st_mode & 0o077:
+            if d in tightened or os.lstat(d).st_mode & 0o077:
                 loose.append(d)
         else:
             os.chmod(d, DIR_MODE)  # exact mode whatever the umask
@@ -88,6 +91,7 @@ def init(paths: Paths) -> InitReport:
         written_files=tuple(written),
         kept_files=tuple(kept),
         loose_dirs=tuple(loose),
+        tightened_dirs=tuple(tightened),
         db=paths.db,
         schema_version=version,
     )

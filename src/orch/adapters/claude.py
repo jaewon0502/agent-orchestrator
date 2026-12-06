@@ -239,11 +239,20 @@ FORBIDDEN_SETTINGS_KEYS = frozenset(
 RESUME_FLAGS = frozenset({"--resume", "-r", "--continue", "-c", "--fork-session", "--from-pr", "--teleport"})
 BYPASS_FLAGS = frozenset({"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"})
 
-#: Env added for the commander (§16.8). Names from env-vars.md.
-COMMANDER_ENV: Mapping[str, str] = MappingProxyType(
+#: Env of every role (DN-06 a, INS-12): no CLAUDE.md from the workdir or its parents and
+#: no auto memory, for workers and judges as for the commander. Names from env-vars.md;
+#: precheck refuses a launch without them (``ENV_INSTRUCTIONS_ON``).
+INSTRUCTIONS_OFF_ENV: Mapping[str, str] = MappingProxyType(
     {
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    }
+)
+
+#: Env added for the commander (§16.8). Names from env-vars.md.
+COMMANDER_ENV: Mapping[str, str] = MappingProxyType(
+    {
+        **INSTRUCTIONS_OFF_ENV,
         "ENABLE_TOOL_SEARCH": "false",  # orch tools load upfront, in the cached prefix
         "CLAUDE_CODE_ENABLE_AWAY_SUMMARY": "0",  # session recap off
         # 1-hour cache for the main conversation (prompt-caching.md "Choose the TTL yourself").
@@ -495,6 +504,7 @@ class ClaudeAdapter:
             }
         )
         env.update(CAPABILITY.autoupdate_env)
+        env.update(INSTRUCTIONS_OFF_ENV)
         if commander:
             env.update(COMMANDER_ENV)
         env = envbuild.finalize(env)
@@ -639,6 +649,9 @@ class ClaudeAdapter:
         for key, value in CAPABILITY.autoupdate_env.items():
             if env.get(key) != value:
                 problems.append(Problem(code=pc.AUTOUPDATER_ENABLED, detail=key))
+        for key, value in INSTRUCTIONS_OFF_ENV.items():
+            if env.get(key) != value:
+                problems.append(Problem(code=pc.ENV_INSTRUCTIONS_ON, detail=key))
         config_dir = env.get("CLAUDE_CONFIG_DIR")
         if not config_dir:
             problems.append(Problem(code=pc.CONFIG_DIR_MISSING))

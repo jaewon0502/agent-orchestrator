@@ -387,9 +387,11 @@ esac
 """
 
 
-def test_a_broken_r2_place_rechecks_the_same_result_instead_of_new_worker_runs(world):
-    """S33: an R2 problem keeps the worker's result; the same attempt is checked again
-    after a backoff, and INFRA_HOLD_AFTER in a row hold the card after one paid run."""
+def test_a_broken_r2_place_starts_no_paid_run_and_holds_nothing(world):
+    """S33, now DN-19/DN-21: the free readiness check finds the image missing before any
+    paid attempt; the cards wait with the reason (no worker run, no check, no hold), the
+    place is down with a backoff and one setup to-do names the failing step."""
+    from orch.model import NoticeKind
     from orch.runners.docker import DockerLocalBackend
 
     docker = world.root / "docker-no-image"
@@ -397,12 +399,21 @@ def test_a_broken_r2_place_rechecks_the_same_result_instead_of_new_worker_runs(w
     docker.chmod(0o700)
     m = world.start(r2_factory=lambda host: DockerLocalBackend(docker=(str(docker),)))
     _, ids = world.ready(m, "CH1")
-    world.drive(m, lambda: all(world.state(m, c) is CardState.HELD for c in ids), timeout=180)
+    world.drive(
+        m, lambda: all("준비 확인 실패(image)" in m.waiting_reason.get(c, "") for c in ids), timeout=60
+    )
+
+    def probed_again() -> bool:
+        place = store.get_r2_place(m.conn, "docker_local")
+        return place is not None and place.probe_n >= 1
+
+    world.drive(m, probed_again, timeout=60, step=61)  # checked again with a backoff
     for cid in ids:
-        atts = world.attempts(m, cid)
-        assert len(atts) == 1 and world.attempts_by(cid) == 1, (cid, atts)
-        assert atts[0].outcome is Outcome.SUCCEEDED
-        card = world.card(m, cid)
-        assert card.hold_reason.startswith(sched.INFRA_HOLD_PREFIX) and "No such image" in card.hold_reason
-        fails = [e for e in world.events(m, "check_failed") if e["subjects"].get("card") == cid]
-        assert len(fails) == sched.INFRA_HOLD_AFTER and all(e["payload"]["infra"] for e in fails)
+        assert world.state(m, cid) is CardState.READY
+        assert world.attempts(m, cid) == [] and world.attempts_by(cid) == 0
+    assert not world.events(m, "check_failed") and not world.events(m, "held")
+    place = store.get_r2_place(m.conn, "docker_local")
+    assert place is not None and place.down and place.preflight_stage is not None
+    (notice,) = [n for n in store.list_notices(m.conn) if n.kind is NoticeKind.R2_PREFLIGHT]
+    assert "orch-r2:local" in notice.text_ko and notice.level == "high"
+    assert [e["payload"]["state"] for e in world.events(m, "r2_place")] == ["down"]

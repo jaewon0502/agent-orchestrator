@@ -114,6 +114,10 @@ COVERAGE_NOTE_KO = "커버리지 검사(§8.1 5번)는 P1a에서 하지 않습�
 NO_FULL_TEST_NOTE_KO = "전체 테스트 명령이 정해지지 않아 §8.1 4번을 건너뛰었습니다"
 NO_CRITERIA_NOTE_KO = "done_criteria가 없어 §8.1 3번을 건너뛰었습니다"
 UNRUN_NEW_TESTS_KO = "카드가 새로 추가한 테스트 파일은 §8.1 3·4번 실행에서 뺐습니다"
+#: DN-25: head of the judge summary line naming the rules code already proved on this change.
+PROVED_KO = "관리 프로그램이 증명함"
+#: DN-25: a plan card's changes to protected, hijack or test-config files are not proved.
+PLAN_SENSITIVE_KO = "plan 카드가 바꾼 보호·임포트·테스트 설정 파일 (증명하지 않음, 직접 검토)"
 CRITERION_TEST_PATH_KO = (
     "카드의 done_criteria가 build 카드가 만들 수 없는 테스트 경로를 가리킵니다. 카드를 고쳐야 합니다"
 )
@@ -208,6 +212,7 @@ def nonexec_stage(
     base_symlinks: Mapping[str, str] | None = None,
     test_ids: Sequence[str] = (),
     collect: PytestCollect | None = None,
+    shadow_names: Sequence[str] | None = None,
 ) -> NonExecResult:
     """§8.1 items 1-2 on the change ``from_tree`` -> ``to_tree``. Runs no repository code.
 
@@ -226,7 +231,8 @@ def nonexec_stage(
     ``collect``: what pytest collects as tests besides ``checks.is_test_file``
     (default ``pytest_collect`` of ``from_tree`` with the card's criteria; the
     card cannot change that test config). A doctest text file counts when
-    either side holds an example.
+    either side holds an example. ``shadow_names``: import-shadow names measured on
+    the R2 image (``R2Plan.shadow_names``, DN-32).
     """
     spec = _spec(card)
     acc = tuple(acceptance_paths)
@@ -273,6 +279,7 @@ def nonexec_stage(
         extra_test_paths=doctest_files,
         plugin_modules=collect.plugins,
         test_roots=collect.test_roots,
+        shadow_names=shadow_names,
     )
 
     added = parse_added(canonical.diff_text(from_tree, to_tree))
@@ -347,6 +354,39 @@ def nonexec_stage(
         changes=tuple(changes),
         changed_lines=changed_lines,
         numstat=numstat,
+    )
+
+
+def scope_violations(
+    canonical: Canonical,
+    *,
+    card: Card | CardSpec,
+    from_tree: str,
+    to_tree: str,
+    acceptance_paths: Sequence[str],
+    collect: PytestCollect,
+) -> tuple[tuple[str, str], ...]:
+    """§8.1 item 1 path rules on ``from_tree`` -> ``to_tree`` (DN-03): the (rule, path)
+    pairs of ``nonexec.path_rule_violations``. Reads the diff only, no blob, so it is
+    cheap enough for every collector snapshot; ``collect`` is the start tree's
+    ``pytest_collect`` (one per attempt). ``nonexec_stage`` after the run stays the
+    canonical check."""
+    changes = [
+        nonexec.PathChange(
+            path=c.path,
+            status=c.status,
+            new_mode=None if c.status == "D" else c.new_mode,
+            old_mode=None if c.status == "A" else c.old_mode,
+        )
+        for c in canonical.changes(from_tree, to_tree)
+    ]
+    return nonexec.path_rule_violations(
+        changes,
+        _spec(card),
+        acceptance_paths=acceptance_paths,
+        extra_test_globs=collect.test_globs,
+        plugin_modules=collect.plugins,
+        test_roots=collect.test_roots,
     )
 
 
@@ -984,6 +1024,12 @@ class R2Plan:
     timeout_s: float  # per job
     workdir: str = "/work"
     junit_dir: str = crit.DEFAULT_JUNIT_DIR
+    #: hosts.toml key of the place and the image id its readiness check saw (DN-19); a
+    #: check result is only reused for the same place and image (DN-13).
+    host_id: str = ""
+    image_id: str | None = None
+    #: Import-shadow names measured on that image (DN-32); None: the built-in lists only.
+    shadow_names: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2148,6 +2194,54 @@ class CheckReport:
                 lines.append(f"- {_clean(tid, 200)}: {_clean(msg, _MESSAGE_CHARS)}")
         return "\n".join(lines)
 
+    def proved_rules(self) -> tuple[str, ...]:
+        """DN-25: the rules the deterministic checks proved on this change (Korean names),
+        so the judge does not spend its reads on them. Only stages that ran and passed."""
+        out: list[str] = []
+        ne = self.nonexec
+        if ne is not None and ne.ok:
+            out.append("owns_paths 범위")
+            # Plan cards may change protected, hijack and test-config files (§9.3): for them
+            # the checks prove only the control files (see ``plan_sensitive_paths``).
+            out.append("제어 파일 그대로" if self.kind is CardKind.PLAN else "제어·보호 파일 그대로")
+            if self.kind is not CardKind.PLAN:
+                out.append("임포트 가로채기 파일 없음")
+            out.append("심볼릭 링크·하위 모듈 없음")
+            if self.kind in (CardKind.BUILD, CardKind.CHORE):
+                out.append("수락 테스트 경로 그대로")
+            if self.kind is CardKind.BUILD:
+                out.append("테스트 파일 추가·수정 없음")
+            out.append("알려진 형식의 비밀값 없음")
+        ran_past_pin = self.acceptance is not None or self.full is not None
+        if self.kind in (CardKind.BUILD, CardKind.TEST) and ran_past_pin:
+            out.append("수락 테스트 고정 해시 일치")
+        if self.acceptance is not None and self.acceptance.ok and not self.acceptance.infra:
+            out.append("수락 기준 통과")
+        full = self.full
+        if full is not None and full.ok and not full.skipped and not full.infra:
+            out.append("기준에서 통과하던 테스트 그대로 통과, 건너뜀 늘지 않음")
+        return tuple(out)
+
+    def plan_sensitive_paths(self) -> tuple[str, ...]:
+        """DN-25: protected, import-hijack and test-config paths a plan card changed.
+
+        Plan cards may change them (§9.3), so the checks proved nothing about them: the
+        judge is shown them to review on purpose. Empty for other kinds (their checks
+        refuse such changes).
+        """
+        ne = self.nonexec
+        if self.kind is not CardKind.PLAN or ne is None:
+            return ()
+        hits = {
+            c.path
+            for c in ne.changes
+            if prot.is_protected(c.path) is not None
+            or prot.is_import_hijack(c.path, shadow=c.status != "D")
+            or prot.is_pyproject(c.path)
+            or prot.is_package_json(c.path)
+        }
+        return tuple(sorted(hits))
+
     def summary_for_judge(self) -> str:
         """Short deterministic summary for the judge (§8.2 "결정적 검사 결과 요약").
 
@@ -2200,6 +2294,12 @@ class CheckReport:
             lines.append(f"- {COVERAGE_NOTE_KO}")
         if self.unrun_new_tests:
             lines.append(f"- {UNRUN_NEW_TESTS_KO}: {_ids(list(self.unrun_new_tests))}")
+        proved = self.proved_rules()
+        if proved:
+            lines.append(f"- {PROVED_KO}: {', '.join(proved)}")
+        sensitive = self.plan_sensitive_paths()
+        if sensitive:
+            lines.append(f"- {PLAN_SENSITIVE_KO}: {_ids(list(sensitive), 10)}")
         if self.failures:
             lines.append("실패 항목:")
             for f in self.failures[:_SUMMARY_FAILURES]:
@@ -2260,6 +2360,50 @@ def _counts(
             "flaky": len(full.flaky),
         }
     return out
+
+
+def nonexec_only(
+    canonical: Canonical,
+    *,
+    card: Card | CardSpec,
+    from_tree: str,
+    candidate_tree: str,
+    acceptance_paths: Sequence[str] = (),
+    goal_test_ids: Sequence[str] = (),
+    full_test: DoneCriterion | None = None,
+) -> CheckReport | None:
+    """§8.1 items 1-2 alone, the way ``run_checks`` runs them, for an attempt whose R2
+    place is not ready yet (DN-19): a failure is applied at once (no R2 needed), a pass
+    proves nothing about items 3-4 and gives None (the full checks run once R2 is ready).
+    Runs no repository code; the built-in shadow lists only (a measured list only adds)."""
+    spec = _spec(card)
+    collect = pytest_collect(
+        canonical, from_tree, criteria=(*spec.done_criteria, *((full_test,) if full_test else ()))
+    )
+    ne = nonexec_stage(
+        canonical,
+        card=spec,
+        from_tree=from_tree,
+        to_tree=candidate_tree,
+        acceptance_paths=acceptance_paths,
+        build_diff=True,
+        test_ids=goal_test_ids,
+        collect=collect,
+    )
+    if ne.ok:
+        return None
+    fails = tuple(
+        Failure(stage=Stage.NONEXEC, code=f.code, detail_ko=f.detail_ko, path=f.path, line=f.line)
+        for f in ne.failures
+    )
+    return CheckReport(
+        ok=False,
+        stage=Stage.NONEXEC,
+        kind=spec.kind,
+        failures=fails,
+        counts=_counts(ne, None, None, None),
+        nonexec=ne,
+    )
 
 
 def run_checks(
@@ -2402,6 +2546,7 @@ def run_checks(
         build_diff=True,
         test_ids=goal_test_ids,
         collect=collect,
+        shadow_names=r2.shadow_names,
     )
     if not ne.ok:
         fails = [

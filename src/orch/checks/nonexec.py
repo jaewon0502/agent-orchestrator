@@ -110,6 +110,7 @@ def check(
     extra_test_paths: Collection[str] = (),
     plugin_modules: Iterable[str] = (),
     test_roots: Sequence[str] = (),
+    shadow_names: Iterable[str] | None = None,
 ) -> list[CheckFailure]:
     """Run §8.1 item 1 on one card's change set. Empty list means pass.
 
@@ -128,8 +129,11 @@ def check(
     config collects; the paths are doctest text files holding an example).
     ``plugin_modules``: dotted modules the base test config loads with ``-p``.
     ``test_roots``: where the base's pytest config searches (``checks.is_test_file``).
+    ``shadow_names``: import-shadow names measured on the R2 image in use (DN-32,
+    ``protected.parse_shadow_probe``); None: the built-in lists only.
     """
     owns = tuple(owns_paths)
+    shadows = None if shadow_names is None else frozenset(shadow_names)
     roots = tuple(test_roots)
     plugins = tuple(plugin_modules)
     extra = tuple(extra_test_globs)
@@ -165,7 +169,9 @@ def check(
             fail("control_file", path, "오케스트레이터 제어 파일은 어떤 카드도 바꿀 수 없습니다")
         elif kind is not CardKind.PLAN:
             # Deleting a module that shadows one the runner imports lets the runner's own load.
-            if prot.is_import_hijack(path, shadow=c.status != "D", plugin_modules=plugins):
+            if prot.is_import_hijack(
+                path, shadow=c.status != "D", plugin_modules=plugins, shadow_names=shadows
+            ):
                 msg = (
                     "임포트 가로채기 파일(conftest, .pth, .pyc, 네이티브 모듈 .so·.node, "
                     "패키지 메타데이터 .dist-info·.egg-info, "
@@ -212,7 +218,7 @@ def check(
             if not allow_symlinks:
                 fail("symlink", path, "심볼릭 링크는 쓸 수 없습니다")
             else:
-                detail = _symlink_problem(path, links, owns)
+                detail = _symlink_problem(path, links, owns, shadows)
                 if detail:
                     fail("symlink", path, detail)
     return out
@@ -231,6 +237,7 @@ def check_card(
     extra_test_paths: Collection[str] = (),
     plugin_modules: Iterable[str] = (),
     test_roots: Sequence[str] = (),
+    shadow_names: Iterable[str] | None = None,
 ) -> list[CheckFailure]:
     """``check`` with kind and owns_paths taken from the card."""
     return check(
@@ -246,7 +253,37 @@ def check_card(
         extra_test_paths=extra_test_paths,
         plugin_modules=plugin_modules,
         test_roots=test_roots,
+        shadow_names=shadow_names,
     )
+
+
+#: Rules that need file contents (DN-03): the snapshot scope facts leave them to the
+#: full check after the run, which stays the canonical one.
+CONTENT_RULES = frozenset({"pyproject_test_config", "package_json_test_config"})
+
+
+def path_rule_violations(
+    changes: Iterable[PathChange],
+    spec: CardSpec,
+    *,
+    acceptance_paths: Iterable[str],
+    extra_test_globs: Iterable[str] = (),
+    plugin_modules: Iterable[str] = (),
+    test_roots: Sequence[str] = (),
+) -> tuple[tuple[str, str], ...]:
+    """(rule, path) pairs of the path rules above on a build diff, for a collector
+    snapshot (DN-03, §5 '범위 이탈'). The same code as ``check_card``, without the
+    rules that read file contents (``CONTENT_RULES``) and without symlink targets or
+    doctest files, which also need contents. Sorted, each pair once."""
+    failures = check_card(
+        changes,
+        spec,
+        acceptance_paths=acceptance_paths,
+        extra_test_globs=extra_test_globs,
+        plugin_modules=plugin_modules,
+        test_roots=test_roots,
+    )
+    return tuple(sorted({(f.code, f.path or "") for f in failures if f.code not in CONTENT_RULES}))
 
 
 def _is_test(path: str, extra: tuple[str, ...], roots: tuple[str, ...] = ()) -> bool:
@@ -289,7 +326,9 @@ def _resolve(path: str, links: Mapping[str, str | None]) -> tuple[str | None, st
     return "/".join(done), None
 
 
-def _symlink_problem(path: str, links: Mapping[str, str | None], owns: tuple[str, ...]) -> str | None:
+def _symlink_problem(
+    path: str, links: Mapping[str, str | None], owns: tuple[str, ...], shadows: frozenset[str] | None = None
+) -> str | None:
     """Judge an allowed symlink by where it really points (§8.1 item 1)."""
     resolved, problem = _resolve(path, links)
     if problem or resolved is None:
@@ -298,6 +337,6 @@ def _symlink_problem(path: str, links: Mapping[str, str | None], owns: tuple[str
         return "링크 대상 경로가 올바르지 않습니다"
     if not prot.matches_any(resolved, owns):
         return "링크 대상이 owns_paths 밖입니다"
-    if prot.is_protected(resolved) or prot.is_import_hijack(resolved):
+    if prot.is_protected(resolved) or prot.is_import_hijack(resolved, shadow_names=shadows):
         return "링크가 보호 파일을 가리킵니다"
     return None

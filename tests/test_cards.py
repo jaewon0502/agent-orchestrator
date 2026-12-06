@@ -21,6 +21,7 @@ from orch.model import (
     Effect,
     Goal,
     GoalState,
+    Runner,
     Size,
 )
 
@@ -798,8 +799,8 @@ def _plan(owns: list[str], size: str = "small") -> dict[str, Any]:
         (["docs/**"], True),  # overlaps docs/contracts/**
         (["tests/acceptance/search/helpers.py"], True),
         (["pyproject.toml"], True),
-        (["docs/decisions/**"], False),
-        (["docs/decisions/0001-search.md"], False),
+        (["docs/decisions/**"], True),  # DN-36: decision records are plan-only
+        (["docs/decisions/0001-search.md"], True),
     ],
 )
 def test_plan_touching_protected_is_raised_to_standard(owns: list[str], raised: bool) -> None:
@@ -904,23 +905,207 @@ def test_se4_refused_even_if_goal_allows_it() -> None:
 
 
 def test_effect_above_goal_permission() -> None:
-    goal = replace(GOAL, allowed_effects=(Effect.SE0, Effect.SE1))
+    goal = replace(GOAL, allowed_effects=(Effect.SE0,))
     data = base_file()
-    data[1]["effect_request"] = "SE2"
-    assert codes(run(data, goal=goal)) == {cards.E_EFFECT}
     data[1]["effect_request"] = "SE1"
-    assert run(data, goal=goal).ok
+    errs = run(data, goal=goal).errors
+    assert {(e.code, e.slug) for e in errs if e.slug == "B1"} == {(cards.E_EFFECT, "B1")}
+    assert run(data, goal=replace(GOAL, allowed_effects=(Effect.SE0, Effect.SE1))).ok
 
 
-def test_untrusted_inputs_flagged() -> None:
+def test_se2_on_a_default_goal_names_r2_placement_not_the_goal_permission_dn05() -> None:
+    """A default goal allows SE0-SE1 only: an SE2 card still gets the DN-05 reason (P1c)."""
     data = base_file()
-    data[1]["untrusted_inputs"] = True
     data[1]["effect_request"] = "SE2"
-    result = run(data)
+    result = run(data)  # default GOAL
+    assert codes(result) == {cards.E_PLACEMENT}
+    (err,) = result.errors
+    assert "P1c" in err.message_ko and "SE2 카드" in err.message_ko
+
+
+@pytest.mark.parametrize(
+    ("change", "needle"),
+    [
+        ({"untrusted_inputs": True}, "untrusted_inputs"),
+        ({"untrusted_inputs": True, "effect_request": "SE1"}, "untrusted_inputs"),
+        ({"effect_request": "SE2"}, "SE2 카드"),
+    ],
+)
+def test_cards_needing_an_r2_worker_are_refused_until_p1c_dn05(change: dict, needle: str) -> None:
+    """§6.1: never on the Mac R1; R2 worker placement is P1c (owner decision 2026-12-07)."""
+    goal = replace(GOAL, allowed_effects=(Effect.SE0, Effect.SE1, Effect.SE2))
+    data = base_file()
+    data[1].update(change)
+    result = run(data, goal=goal)
+    assert codes(result) == {cards.E_PLACEMENT}
+    (err,) = result.errors
+    assert err.slug == "B1" and needle in err.message_ko and "P1c" in err.message_ko
+    assert cards.runner_for(parse_cards(text([data[1]]))[0]) is Runner.R2
+
+
+def test_runner_for_and_placement_table_dn05() -> None:
+    spec = parse_cards(text([base_file()[1]]))[0]
+    assert cards.runner_for(spec) is Runner.R1 and cards.placement_problem(spec) is None
+    r2 = replace(spec, untrusted_inputs=True)
+    assert cards.placement_problem(r2) is not None
+    # Once P1c adds R2 workers, intake takes the card and flags it for R2 placement.
+    assert cards.placement_problem(r2, frozenset({Runner.R1, Runner.R2})) is None
+    assert GOAL.allowed_effects == (Effect.SE0, Effect.SE1)  # P1a-DEFAULT: no SE2 by default
+
+
+# ---------------------------------------------------------------------------
+# Base tree (DN-14): what intake reads from main's files
+
+BASE = frozenset(
+    {
+        "README.md",
+        "docs/contracts/search.schema.json",
+        "src/search/rank.py",
+        "src/statistics.py",
+        "tests/test_util.py",
+    }
+)
+
+
+def run_base(data: list[dict[str, Any]], *, base: frozenset[str] = BASE, **kw: Any) -> IntakeResult:
+    return intake(
+        parse_cards(text(data)),
+        goal=GOAL,
+        existing_cards=kw.get("existing") or [],
+        issue_id=Issuer(),
+        lineages=[],
+        base_paths=base,
+    )
+
+
+def chore_card(slug: str, owns: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "slug": slug,
+        "kind": "chore",
+        "title": slug,
+        "instructions": "do it",
+        "owns_paths": [owns],
+        **extra,
+    }
+
+
+@pytest.mark.parametrize(
+    "context", ["docs/contracts/search.schema.json", "docs/contracts", "docs/contracts/", "docs/**/*.json"]
+)
+def test_context_files_in_main_are_fine_dn14(context: str) -> None:
+    data = base_file()
+    data[1]["context_files"] = [context]
+    assert run_base(data).ok
+
+
+def test_context_file_nobody_provides_is_refused_dn14() -> None:
+    data = base_file()
+    data[1]["context_files"] = ["docs/contracts/serch.schema.json"]  # a typo
+    result = run_base(data)
+    assert codes(result) == {cards.E_CONTEXT_MISSING}
+    assert "docs/contracts/serch.schema.json" in result.errors[0].message_ko
+    assert run(data).ok  # without the base tree nothing is checked
+
+
+def test_context_file_a_prior_card_makes_is_fine_dn14() -> None:
+    data = base_file()
+    # In the card's own owns, in its test card's (the pin it starts from) ...
+    data[1]["context_files"] = ["src/search/new.py", "tests/acceptance/search/test_rank.py"]
+    assert run_base(data).ok
+    # ... and in a card it waits for, through another one.
+    data = base_file() + [chore_card("C1", "docs/new/**"), chore_card("C2", "notes/**", depends_on=["C1"])]
+    data[1]["depends_on"] = ["C2"]
+    data[1]["context_files"] = ["docs/new/api.md"]
+    assert run_base(data).ok
+    # A card it does not wait for does not count.
+    data[1]["depends_on"] = []
+    assert codes(run_base(data)) == {cards.E_CONTEXT_MISSING}
+
+
+def test_context_from_a_stored_dependency_dn14() -> None:
+    old = stored(parse_cards(text([chore_card("OLD", "docs/new/**")]))[0], "C00009")
+    data = base_file()
+    data[1]["depends_on"] = ["C00009"]
+    data[1]["context_files"] = ["docs/new/api.md"]
+    assert run_base(data, existing=[old]).ok
+
+
+@pytest.mark.parametrize(
+    ("owns", "ok"),
+    [
+        ("src/queue.py", False),  # new standard-library name under src/
+        ("statistics.py", False),  # at the root
+        ("asyncio/__init__.py", False),
+        ("src/statistics.py", True),  # main has it: change or delete is allowed
+        ("src/statistics_extra.py", True),
+        ("src/search/queue.py", True),  # not a top-level module
+        ("src/queue*.py", True),  # a glob: the checks after the run decide
+    ],
+)
+def test_new_stdlib_named_module_is_refused_dn14(owns: str, ok: bool) -> None:
+    data = base_file()
+    data[1]["owns_paths"] = ["src/search/**", owns]
+    result = run_base(data)
+    if ok:
+        assert result.ok, result.errors
+    else:
+        assert codes(result) == {cards.E_NEW_STDLIB}
+        assert owns in result.errors[0].message_ko and "표준 라이브러리" in result.errors[0].message_ko
+
+
+def test_new_stdlib_module_plan_cards_and_runner_names_dn14() -> None:
+    data = base_file()
+    data.append({"slug": "P1", "kind": "plan", "title": "p", "instructions": "x", "owns_paths": ["queue.py"]})
+    assert run_base(data).ok  # plan cards may add one
+    data[1]["owns_paths"] = ["src/search/**", "queue.py"]
+    data[1]["depends_on"] = ["P1"]
+    assert run_base(data).ok  # the plan card before it makes the module
+    data = base_file()
+    data[1]["owns_paths"] = ["src/search/**", "src/pdb.py"]  # a runner shadow: refused once
+    assert codes(run_base(data)) == {cards.E_PROTECTED}
+
+
+def test_instruction_paths_outside_the_card_are_noted_dn14() -> None:
+    data = base_file()
+    data[1]["instructions"] = (
+        "src/search/rank.py를 고치고 README.md에 적는다. tests/test_util.py도 맞춘다. "
+        "docs/contracts/search.schema.json을 본다. new/file.py는 아직 없다."
+    )
+    result = run_base(data)
     assert result.ok
-    assert result.untrusted == (by_slug(result)["B1"].id,)
-    flagged = [a for a in result.cards if a.needs_r2]
-    assert len(flagged) == 1 and flagged[0].notes_ko
+    notes = by_note(result, "B1")
+    assert len(notes) == 3, notes
+    assert any("'README.md'" in n and "owns_paths" in n for n in notes)
+    assert any("'docs/contracts/search.schema.json'" in n for n in notes)
+    assert any("'tests/test_util.py'" in n and "테스트 파일" in n for n in notes)
+    # Named in context_files, the file is the card's own business.
+    data[1]["context_files"] = ["docs/contracts/search.schema.json", "README.md"]
+    assert len(by_note(run_base(data), "B1")) == 1
+
+
+def by_note(result: IntakeResult, slug: str) -> list[str]:
+    return [n for a in result.cards if a.card.spec.slug == slug for n in a.notes_ko]
+
+
+def test_base_tree_problems_on_a_start_tree_dn14() -> None:
+    spec = parse_cards(text([chore_card("C1", "src/queue.py", context_files=["docs/a.md", "README.md"])]))[0]
+    probs = cards.base_tree_problems(spec, BASE)
+    assert len(probs) == 2
+    assert "docs/a.md" in probs[0] and "README.md" not in probs[0]
+    assert "src/queue.py" in probs[1]
+    assert cards.base_tree_problems(spec, BASE | {"docs/a.md", "src/queue.py"}) == []
+    # A context file the card makes itself is not looked for in the start tree.
+    own = parse_cards(text([chore_card("C2", "docs/**", context_files=["docs/new.md"])]))[0]
+    assert cards.base_tree_problems(own, BASE) == []
+
+
+def test_provided_paths_follow_stored_dependencies_dn18() -> None:
+    (a,) = parse_cards(text([chore_card("A", "docs/a/**")]))
+    (b,) = parse_cards(text([chore_card("B", "src/b.py")]))
+    stored_cards = [stored(a, "C00001"), stored(replace(b, depends_on=("C00001",)), "C00002")]
+    (c,) = parse_cards(text([chore_card("C", "src/c/")]))
+    spec = replace(c, depends_on=("C00002",))
+    assert cards.provided_paths(spec, stored_cards) == ["src/c/**", "src/b.py", "docs/a/**"]
 
 
 # ---------------------------------------------------------------------------

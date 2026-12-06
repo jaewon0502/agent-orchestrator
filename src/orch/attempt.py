@@ -24,7 +24,9 @@ Steps of ``run_attempt``:
    snapshots the worktree to ``refs/orch/wip/<A>`` every ``collect_interval_s``
    under the lock (§7.3), reports it through ``on_snapshot``, samples CPU and runs
    the watchdog's time rules; a hit stops the attempt (``watchdog_rule_hit``).
-5. A final snapshot gives ``result_tree`` (the wip ref keeps it), then
+5. A final snapshot gives ``result_tree`` (the wip ref keeps it) and the files it
+   left out (``uncollected``: ignored files and nested repositories under the card's
+   ``owns_paths``, DN-22), then
    ``classify`` (§5), the worker's structured status (§10), a leak scan (§6.4),
    usage for the ledger (§12), and cleanup: the worktree, HOME and TMPDIR are
    removed (P1a-DEFAULT; the wip ref keeps the work). The final snapshot retries
@@ -69,10 +71,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from orch import ids, proc, redact, selfdeadline
+from orch import ids, proc, protected, redact, selfdeadline
 from orch import problem_codes as pc
 from orch.adapters.base import Credential, Launch, LaunchSpec, Role, WorkerAdapter
-from orch.classify import Classification, classify
+from orch.classify import Classification, agy_usage_needed, classify
 from orch.dev.facts import NOT_SPAWNED, LeakSignals, events_for_classify, leak_signals, run_facts
 from orch.gitops import (
     WIP_PREFIX,
@@ -81,6 +83,7 @@ from orch.gitops import (
     CollectError,
     GitError,
     RepoLockTimeout,
+    Uncollected,
     WipSnapshot,
     WorkTreeRefused,
 )
@@ -115,6 +118,9 @@ SELF_STOP_REASONS = frozenset({"deadline", "parent_gone"})
 SELF_DEADLINE_REPORT = "selfdeadline.json"
 #: §10 / P1a-DEFAULT: a clean exit without a valid structured status is task_fail.
 NO_STATUS_REASON = "정형 보고 없음"
+#: DN-17 (a), P1a-DEFAULT: one that left a change is not counted here: the manager checks
+#: it like a success (a failed check is the strike, a pass goes to the judge).
+NO_STATUS_CHECK_REASON = "정형 보고 없음: 바뀐 내용을 결정적 검사로 확인"
 #: P1a-DEFAULT: caps on what goes into events.jsonl per event.
 LOG_TEXT_MAX = 20_000
 LOG_VALUE_MAX = 4_000
@@ -195,6 +201,9 @@ class AttemptPlan:
     #: §11.2 "스냅샷과 인계로 이어서": the worktree starts from this tree (a stopped
     #: attempt's snapshot taken from the same ``start_tree``), not from ``start_tree``.
     seed_tree: str | None = None
+    #: DN-12: earlier agy attempts and judge runs of this card that ended on a 429 with
+    #: quota left (``store.agy_429_quota_left_count``), for §4.4 rule 9.
+    prior_content_blocks: int = 0
 
     @property
     def tool_call_limit(self) -> int | None:
@@ -246,9 +255,11 @@ class AttemptResult:
 
     ``outcome``/``reason``/``counts_as_failure`` are final. They equal
     ``classification`` except: a clean finish without a valid status is task_fail
-    (``NO_STATUS_REASON``), a finish with status ``blocked`` stays ``succeeded`` but
-    is not a success (``worker_status == "blocked"``: hold the card, not a strike,
-    §10), and a watchdog stop carries the watchdog's Korean detail as reason.
+    (``NO_STATUS_REASON``), or ``succeeded`` with ``worker_status`` None when it left a
+    change (``NO_STATUS_CHECK_REASON``: the checks decide, DN-17), a finish with status
+    ``blocked`` stays ``succeeded`` but is not a success (``worker_status ==
+    "blocked"``: not a strike; the manager checks a change first, then holds the card,
+    §10, DN-17), and a watchdog stop carries the watchdog's Korean detail as reason.
     """
 
     attempt_id: str
@@ -290,6 +301,12 @@ class AttemptResult:
     #: The worktree left on disk because the final snapshot failed (the only copy of
     #: the work); the manager records it and removes it later. None otherwise.
     kept_worktree: Path | None = None
+    #: Files under the card's owns_paths the final snapshot left out (ignored files,
+    #: nested repositories; DN-22). None: no final snapshot, or the listing failed.
+    uncollected: Uncollected | None = None
+    #: DN-12: the run ended on an agy 429 and ``agy usage`` answered: True when quota was
+    #: left (a content-block suspect, §4.4), False when spent. None otherwise.
+    agy_quota_left: bool | None = None
 
 
 # --------------------------------------------------------------------------- wrapping
@@ -875,6 +892,7 @@ def run_attempt(
     init_timeout_s: float | None = DEFAULT_INIT_TIMEOUT_S,
     manager_pid: int | None = None,
     keep_worktree: bool = False,
+    agy_usage: Callable[[str], bool | None] | None = None,
 ) -> AttemptResult:
     """Run one R1 attempt (see the module docstring). Never touches the DB.
 
@@ -891,6 +909,8 @@ def run_attempt(
     module docstring); event-log timestamps, ``classify`` and the self-deadline use
     the wall clock. ``cpu_busy_fn(pgid)``: default samples ``ps`` (§7.3).
     ``pressure_fraction_fn()``: share of the attempt the place was under pressure (§17.3).
+    ``agy_usage(model)``: the free ``agy usage`` check (DN-12), asked once when an agy run
+    ended on a 429 that §4.4 rule 9 decides; True: quota left, False: spent, None: unknown.
     """
     _validate(plan, adapter)
     if shed_flag is not None and shed_flag.is_set():
@@ -1031,6 +1051,7 @@ def run_attempt(
     spawned = run is not None and run.spawned and run.stop_reason not in NOT_SPAWNED
     if spawned or error is not None:
         snap, collect_error = _final_snapshot(canonical, worktree, plan)
+    uncollected = _uncollected(canonical, worktree, plan) if snap is not None and error is None else None
     # The work tree itself was refused (gitops.WorkTreeRefused), see WORK_TREE_REFUSED_REASON.
     tree_refused = snap is None and (collect_error or "").startswith(f"{WorkTreeRefused.__name__}:")
     # P1a-DEFAULT: without a final snapshot the change set is unknown; the worktree
@@ -1062,6 +1083,7 @@ def run_attempt(
             pressure=pressure_fraction_fn() if pressure_fraction_fn is not None else 0.0,
             now=time.time(),
             collector_errors=tuple(collector.errors),
+            agy_usage=agy_usage,
         )
         log.write(
             {
@@ -1084,6 +1106,8 @@ def run_attempt(
                 cleanup_errors.append(err)
     if kept and worktree.exists():
         result = dataclasses.replace(result, kept_worktree=worktree)
+    if uncollected is not None:
+        result = dataclasses.replace(result, uncollected=uncollected)
     if result.leak_stop or any(f.registered for f in result.leak_findings):
         result = _quarantine_leak(
             result, canonical=canonical, plan=plan, dirs=(worktree, state), errors=cleanup_errors
@@ -1143,7 +1167,40 @@ def _quarantine_leak(
         err = _remove_tree(d)
         if err is not None:
             errors.append(f"leak: {err}")
-    return dataclasses.replace(result, result_tree=None, result_commit=None, changed=(), kept_worktree=None)
+    return dataclasses.replace(
+        result, result_tree=None, result_commit=None, changed=(), kept_worktree=None, uncollected=None
+    )
+
+
+def _uncollected(canonical: Canonical, worktree: Path, plan: AttemptPlan) -> Uncollected | None:
+    """What the final snapshot left out under the card's ``owns_paths`` (DN-22). Best
+    effort: None when the listing fails (the result does not depend on it)."""
+    owns = tuple(plan.card.spec.owns_paths)
+
+    def in_owns(path: str) -> bool:
+        if path.endswith("/"):
+            return any(protected.globs_may_overlap(path + "**", g, casefold=False) for g in owns)
+        return protected.matches_any(path, owns)
+
+    try:
+        return canonical.uncollected(worktree, base_tree=plan.start_tree, keep=in_owns)
+    except Exception:  # git trouble, a racing tree: the handoff just lacks the note
+        return None
+
+
+def snapshot_leaks(canonical: Canonical, start_tree: str, tree: str) -> list[LeakFinding]:
+    """§6.4 pattern findings in the files ``tree`` changed from ``start_tree`` that the
+    start tree does not already hold (the same rule as an attempt's own file scan). For
+    a snapshot read back without its attempt (DN-15, recovery). Raises GitError."""
+    found: list[_Match] = []
+    redactor = redact.Redactor()
+    for ch in canonical.changes(start_tree, tree):
+        if ch.new_blob is None or ch.is_symlink or ch.status == "D":
+            continue
+        blob = canonical.blob_text(ch.new_blob)
+        if not blob.binary:
+            found += _file_matches(redactor, ch.path, blob.text)
+    return _new_leaks(canonical, start_tree, found)
 
 
 def _finish(
@@ -1165,6 +1222,7 @@ def _finish(
     pressure: float,
     now: float,
     collector_errors: tuple[str, ...],
+    agy_usage: Callable[[str], bool | None] | None = None,
 ) -> AttemptResult:
     harness = adapter.harness
     events = list(run.events)
@@ -1174,6 +1232,7 @@ def _finish(
     # Classification (§5).
     exit_code, term_signal = run.exit_code, run.term_signal
     self_stopped = report is not None and report.reason in SELF_STOP_REASONS
+    agy_quota_left: bool | None = None
     if not spawned:
         codes = ", ".join(p.code for p in run.problems) or "none"
         stage = run.stop_reason.value if run.stop_reason is not None else "not spawned"
@@ -1214,7 +1273,22 @@ def _finish(
             # The CLI's own ending, not the wrapper's (they differ only after a self stop).
             exit_code, term_signal = report.child_exit, report.signal
             facts = dataclasses.replace(facts, exit_code=exit_code, term_signal=term_signal)
-        cls = classify(events_for_classify(run, harness), facts, now=now)
+        evs = events_for_classify(run, harness)
+        cls = classify(evs, facts, now=now)
+        if agy_usage is not None and agy_usage_needed(evs, facts, now=now):
+            # DN-12 (§4.4 rule 9): the free `agy usage` once, then classify with both facts.
+            try:
+                answer = agy_usage(plan.offering.model)
+            except Exception:  # the check failed: the 429 stays a transient refusal
+                answer = None
+            if isinstance(answer, bool):
+                agy_quota_left = answer
+                facts = dataclasses.replace(
+                    facts,
+                    agy_quota_remaining=answer,
+                    prior_content_blocks_same_card=max(0, plan.prior_content_blocks),
+                )
+                cls = classify(evs, facts, now=now)
 
     # Worker status (§10).
     results = [e for e in events if isinstance(e, Result)]
@@ -1231,6 +1305,7 @@ def _finish(
         reason = f"감시 규칙으로 멈춤: 도구 호출 상한({plan.tool_call_limit}회)을 넘음"
     if leak_stop and stop.detail == LEAK_STOP_DETAIL and outcome is Outcome.SUPERSEDED:
         reason = LEAK_STOP_REASON
+    no_status = outcome is Outcome.SUCCEEDED and status is None
     if outcome is Outcome.SUCCEEDED:
         if status is None:
             # P1a-DEFAULT: a clean exit without a valid structured status is task_fail.
@@ -1274,6 +1349,10 @@ def _finish(
     elif finished and not changes_known:
         # A finished worker whose change set is unknown: not its fault, not usable (§5 infra).
         outcome, reason, counts = Outcome.TRANSIENT, SNAPSHOT_FAILED_REASON, False
+    elif no_status and changes_known and changed:
+        # DN-17 (a): a status-less clean exit that left a change goes to the checks like
+        # a success; they, not the missing report, decide (NO_STATUS_CHECK_REASON).
+        outcome, reason, counts = Outcome.SUCCEEDED, NO_STATUS_CHECK_REASON, False
     unique: dict[tuple[str, str], LeakFinding] = {}
     for f in leaks:
         key = (f.kind, f.location)
@@ -1329,4 +1408,5 @@ def _finish(
         self_deadline=report,
         collect_error=collect_error,
         leak_signals=leak_signals(run),
+        agy_quota_left=agy_quota_left,
     )

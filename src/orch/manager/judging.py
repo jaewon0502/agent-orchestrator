@@ -33,9 +33,10 @@ from orch.acceptance import PinError
 from orch.admission import Reservation
 from orch.control.schema import parse_control
 from orch.gitops import Canonical, GitError, RepoLockTimeout
-from orch.handoff import strip_controls
+from orch.handoff import HANDOFF_FIX_LIST, fix_list, strip_controls
 from orch.manager.repos import (
     WIP_REF_PREFIX,
+    goal_acceptance,
     kv_checks,
     kv_judge_target,
     kv_pc_streak,
@@ -43,7 +44,8 @@ from orch.manager.repos import (
     load_card_pin,
     test_card_paths,
 )
-from orch.model import CardKind, CardState, Offering, RoleName, VerdictValue
+from orch.manager.schedule import kv_resume
+from orch.model import CardKind, CardState, Diversity, HoldKind, Offering, RoleName, VerdictValue
 from orch.router import NoSelection, ReleasePacer
 from orch.store import repo as store
 from orch.types import Outcome
@@ -60,6 +62,11 @@ JUDGE_BUILDER_HOLD_S = 10 * 60.0
 #: a judge run or pinning a passed test card, try again after this long, without blaming
 #: the verify offering and, for the pin, without a new judge run.
 JUDGE_INFRA_RETRY_S = 60.0
+#: P1a-DEFAULT (DN-08): this many ERROR verdicts with the same rule code (a PASS with a high
+#: finding, a fix list wholly outside owns_paths) on one candidate hold the card instead of
+#: paying for yet another judge run every JUDGE_EXCLUDE_S.
+JUDGE_RULE_ERRORS_HOLD = 2
+JUDGE_RULE_REPEAT_KO = "판정자가 같은 규칙 위반으로 {n}번 판정 오류를 냈습니다"
 WAIT_KO = "교차 판정자 대기"
 SAME_MODEL_KO = "판정한 모델이 구현 모델과 같습니다"
 RELEASE_WAIT_KO = "판정 대기: 한도가 풀린 뒤 차례를 기다립니다"
@@ -241,6 +248,8 @@ class JudgeMixin:
         if same is not None and same[0] != cand_key:
             del js.same_model[card.id]
             same = None
+        if same is None and cand_key[1] is None and att.content_id:
+            same = self._same_model_from_rows(card.id, att, cand_key)
         if same is not None:
             # A policy apply keeps an offering's id when only its model changes: the
             # renamed offering is another model and may judge this candidate again.
@@ -262,7 +271,14 @@ class JudgeMixin:
             build_identity=(build_vendor, build_model),
             build_aliases=build_aliases,
             size=card.spec.size_planned,
+            login_busy=self.login_busy(),
         )
+        if isinstance(sel, NoSelection) and sel.login_wait:
+            # DN-20: the chosen judge waits for its login home (a worker or judge of that
+            # CLI runs); it frees itself, so nobody needs to act.
+            self.judge_waiting.pop(card.id, None)
+            self.waiting_reason[card.id] = f"판정 대기: {sel.reasons_ko[0]}"
+            return False
         if isinstance(sel, NoSelection):
             js.pacer.wait(card.id, sel.earliest_reset)
             reasons = [SAME_MODEL_KO] if same_ids else []
@@ -291,9 +307,19 @@ class JudgeMixin:
             try:
                 pin = load_card_pin(canonical, tcard, repo_cards) if tcard is not None else None
             except PinError as e:
-                self.hold_one(card, f"고정된 수락 테스트가 기록과 다릅니다: {e}", level=events.Level.HIGH)
+                self.hold_one(
+                    card,
+                    f"고정된 수락 테스트가 기록과 다릅니다: {e}",
+                    level=events.Level.HIGH,
+                    kind=HoldKind.INFRA,
+                )
                 return False
             acc_globs = pin.paths if pin is not None else tuple(card.spec.acceptance.paths)
+        # DN-08: the acceptance paths this card's worker may not change (nonexec's rule).
+        fixed_globs: tuple[str, ...] = ()
+        if card.spec.kind in (CardKind.BUILD, CardKind.CHORE):
+            goal_cards = [c for c in repo_cards if c.goal_id == card.goal_id]
+            fixed_globs = tuple(dict.fromkeys((*goal_acceptance(goal_cards)[0], *acc_globs)))
         goal = store.get_goal(self.conn, card.goal_id)
         policy = self.config.policy
         job = {
@@ -311,6 +337,9 @@ class JudgeMixin:
             "check_summary": str(store.kv_get(self.conn, kv_checks(card.id), "") or ""),
             "target": target,
             "acc_globs": acc_globs,
+            "fixed_globs": fixed_globs,
+            # DN-12: §4.4 rule 9 counts this card's earlier agy 429 endings with quota left.
+            "agy_429_prior": store.agy_429_quota_left_count(self.conn, card.id),
             "test_paths": test_card_paths(card, repo_cards) if card.spec.kind is CardKind.TEST else (),
             "conditional_fix": _conditional_fix(self.conn, card.id, att),
             "model_vendors": {
@@ -391,8 +420,36 @@ class JudgeMixin:
                     payload={"state": CardState.JUDGING.value, "reason": why[:300]},
                 )
 
+    def _same_model_from_rows(
+        self, card_id: str, att: Any, cand_key: CandidateKey
+    ) -> tuple[CandidateKey, dict[str, Identity]] | None:
+        """DN-01: the same-model skips of an attempt's own candidate come back from its
+        verdict rows after a restart (same content id and attempt, a PASS that did not meet
+        decision 3), so the offering that was served the build's model is not paid again.
+        P1a-DEFAULT: an offering gone from routes.toml, or a verdict older than the applied
+        control snapshot (the offering's model may have changed, as the runtime rule
+        below allows), is not skipped. Main thread."""
+        cur = {o.id: (o.model_vendor, o.model) for o in self.config.routes.get(RoleName.VERIFY, ())}
+        snap = store.latest_policy_snapshot(self.conn)
+        found: dict[str, Identity] = {}
+        for r in store.verdicts_by_patch_id(self.conn, card_id, "", content_id=att.content_id):
+            v = r.verdict
+            if v.attempt_id != att.id or v.verdict is not VerdictValue.PASS:
+                continue
+            ident = cur.get(v.verifier_offering)
+            if v.diversity is not Diversity.SAME_MODEL_FRESH or ident is None:
+                continue
+            if snap is not None and snap.applied_at > r.created_at:
+                continue
+            found[v.verifier_offering] = ident
+        if not found:
+            return None
+        st = self.judge_state.same_model[card_id] = (cand_key, found)
+        return st
+
     def _exclude_judge(self, card_id: str, offering_id: str) -> None:
         self.judge_excluded.setdefault(card_id, {})[offering_id] = self.now() + JUDGE_EXCLUDE_S
+        self._persist_retry(card_id)  # kept across a restart until it expires (DN-07)
 
     def _retry_later(self, card_id: str, delay_s: float, why: str) -> None:
         self.judge_state.retry_at[card_id] = self.now() + delay_s
@@ -529,6 +586,8 @@ class JudgeMixin:
                 source_env=self.source_env,
                 model_vendors=job["model_vendors"],
                 conditional_fix=job["conditional_fix"],
+                acceptance_globs=tuple(job.get("fixed_globs", ())),
+                prior_content_blocks=int(job.get("agy_429_prior") or 0),
                 allow_google_ai_credits=job["credits"],
                 # §2.1: the judge ends by itself when the manager is gone (no orphan judge
                 # keeps spending after a crash) and on a stop (§11.2).
@@ -539,6 +598,8 @@ class JudgeMixin:
                 stop_event=stop,
             )
             kw: dict[str, Any] = {"run": self.judge_run} if self.judge_run is not None else {}
+            if harness == "agy" and getattr(self, "agy_usage", None) is not None:
+                kw["agy_usage"] = self.agy_usage  # DN-12: asked once, on this thread
 
             def on_spawn(pgid: int) -> None:
                 self.post(lambda: self._on_judge_spawn(card.id, side, pgid, jdir))
@@ -816,11 +877,17 @@ class JudgeMixin:
     ) -> None:
         subjects = self.card_subjects(card, attempt=attempt_id, offering=offering.id)
         if jr.verdict is None:
+            codes = self._record_judge_problems(card, attempt_id, offering, jr, None, cand_key)
             self.emit(
                 events.Kind.VERDICT,
                 events.Level.INFO,
                 subjects=subjects,
-                payload={"verdict": None, "outcome": jr.outcome.value, "reason": jr.reason_ko},
+                payload={
+                    "verdict": None,
+                    "outcome": jr.outcome.value,
+                    "reason": jr.reason_ko,
+                    **({"problems": codes} if codes else {}),
+                },
             )
             self._exclude_judge(card.id, offering.id)
             return
@@ -833,6 +900,9 @@ class JudgeMixin:
             "diversity": jr.diversity.value,
             "findings": len(jr.verdict.findings),
         }
+        codes = self._record_judge_problems(card, attempt_id, offering, jr, vid, cand_key)
+        if codes:
+            payload["problems"] = codes  # DN-08 / DN-26 (§8.6), recorded in judge_problems
         if size_note:
             payload["size"] = size_note  # §8.3: a raised size goes on the verdict record
         self.emit(
@@ -842,6 +912,8 @@ class JudgeMixin:
             payload=payload,
         )
         if value is VerdictValue.ERROR:
+            if self._hold_repeated_rule_error(card, attempt_id, jr, cand_key, vid):
+                return
             self._exclude_judge(card.id, offering.id)
             return
         if value is VerdictValue.PASS:
@@ -871,12 +943,37 @@ class JudgeMixin:
             self.strike(card, "판정 FAIL", attempt_id=attempt_id, verdict_id=vid)
             return
         # PASS_CONDITIONAL. run_judge counts it (verifier_fail) only on the one fix (§5).
-        self.save_handoff(card, verdict=jr.verdict, outcome="pass_conditional", reason="조건부 통과")
+        fixes = {HANDOFF_FIX_LIST: fix_list(jr.verdict.findings)}
+        fixed = next((p for p in jr.problems if p.code == judge.JUDGE_FIX_ON_FIXED_PATHS), None)
+        if fixed is not None:
+            # DN-08: no worker of this card may change those paths: a card problem.
+            self._clear_judge_state(card.id)
+            self.save_handoff(card, verdict=jr.verdict, outcome="pass_conditional", reason="조건부 통과")
+            self.hold_one(
+                card,
+                f"{judge.FIX_ON_FIXED_PATHS_KO}: {fixed.detail or ''}",
+                level=events.Level.HIGH,
+                kind=HoldKind.CARD_PROBLEM,
+                facts={"code": fixed.code, "paths": fixed.detail or "", "verdict": vid},
+                attempt=attempt_id,
+                verdict=vid,
+            )
+            return
         if jr.counts_as_failure:
+            self.save_handoff(card, verdict=jr.verdict, outcome="pass_conditional", reason="조건부 통과")
             self._clear_judge_state(card.id)
             self.strike(card, "조건부 통과가 두 번 이어짐", attempt_id=attempt_id, verdict_id=vid)
             return
+        # DN-16: the fix starts from the judged tree when its start tree is the one that tree
+        # was built on (``_resume_seed``), with the numbered fix list in its handoff.
+        trees = self._judged_trees(card.id, attempt_id, cand_key)
+        self.save_handoff(
+            card, verdict=jr.verdict, outcome="pass_conditional", reason="조건부 통과", extra=fixes
+        )
         store.kv_set(self.conn, kv_pc_streak(card.id), {"attempt": attempt_id}, now=self.now())
+        if trees is not None:
+            seed = {"attempt": attempt_id, "start_tree": trees[0], "tree": trees[1]}
+            store.kv_set(self.conn, kv_resume(card.id), seed, now=self.now())
         store.kv_set(self.conn, kv_judge_target(card.id), None, now=self.now())
         self.set_card_state(
             card,
@@ -884,6 +981,98 @@ class JudgeMixin:
             expect=CardState.JUDGING,
             reason="조건부 통과: 지적 사항을 고쳐 다시 시도합니다",
         )
+
+    def _hold_repeated_rule_error(
+        self,
+        card: Any,
+        attempt_id: str,
+        jr: judge.JudgeResult,
+        cand_key: CandidateKey | None,
+        verdict_id: str,
+    ) -> bool:
+        """DN-08: the JUDGE_RULE_ERRORS_HOLD-th ERROR verdict with one rule code on this
+        candidate holds the card (in the caller's transaction): a fix list wholly outside
+        owns_paths is a card problem (its owns cannot satisfy the judges), a PASS with a
+        high finding goes to a person as an infra hold. True when held."""
+        for problem in jr.problems:
+            if problem.code == judge.JUDGE_FIX_OUTSIDE_OWNS:
+                kind, what = HoldKind.CARD_PROBLEM, judge.FIX_OUTSIDE_OWNS_KO
+            elif problem.code == judge.JUDGE_PASS_WITH_HIGH:
+                kind, what = HoldKind.INFRA, judge.PASS_WITH_HIGH_KO
+            else:
+                continue
+            n = store.count_judge_problems(
+                self.conn,
+                card_id=card.id,
+                attempt_id=attempt_id,
+                code=problem.code,
+                candidate_sha=cand_key[1] if cand_key is not None else None,
+            )
+            if n < JUDGE_RULE_ERRORS_HOLD:
+                continue
+            self._clear_judge_state(card.id)
+            why = f"{JUDGE_RULE_REPEAT_KO.format(n=n)} ({what}): {problem.detail or ''}"
+            self.hold_one(
+                card,
+                why,
+                level=events.Level.HIGH,
+                kind=kind,
+                facts={
+                    "code": problem.code,
+                    "count": n,
+                    "detail": problem.detail or "",
+                    "verdict": verdict_id,
+                },
+                attempt=attempt_id,
+                verdict=verdict_id,
+            )
+            return True
+        return False
+
+    def _record_judge_problems(
+        self,
+        card: Any,
+        attempt_id: str,
+        offering: Offering,
+        jr: judge.JudgeResult,
+        verdict_id: str | None,
+        cand_key: CandidateKey | None,
+    ) -> list[str]:
+        """§8.6: the run's DN-08 / DN-12 / DN-26 problem codes, per verdict and offering
+        (``judge.RECORDED_CODES``), in the caller's transaction. Returns the codes."""
+        out: list[str] = []
+        for p in jr.problems:
+            if p.code not in judge.RECORDED_CODES:
+                continue
+            store.record_judge_problem(
+                self.conn,
+                card_id=card.id,
+                attempt_id=attempt_id,
+                offering_id=offering.id,
+                code=p.code,
+                verdict_id=verdict_id,
+                candidate_sha=cand_key[1] if cand_key is not None else None,
+                detail=p.detail,
+                now=self.now(),
+            )
+            out.append(p.code)
+        return out
+
+    def _judged_trees(
+        self, card_id: str, attempt_id: str, cand_key: CandidateKey | None
+    ) -> tuple[str, str] | None:
+        """(start tree, judged tree) of the candidate this verdict judged: the merge
+        candidate's (``kv_judge_target``) when it was the one judged, else the attempt's."""
+        target = store.kv_get(self.conn, kv_judge_target(card_id))
+        head = cand_key[1] if cand_key is not None else None
+        if head is not None:
+            if not isinstance(target, dict) or target.get("head") != head:
+                return None
+            pair = (target.get("from_tree"), target.get("tree"))
+        else:
+            att = store.get_attempt(self.conn, attempt_id)
+            pair = (att.start_tree, att.result_tree) if att is not None else (None, None)
+        return (str(pair[0]), str(pair[1])) if pair[0] and pair[1] else None
 
     def _on_pin_done(
         self,
@@ -975,6 +1164,7 @@ class JudgeMixin:
             store.kv_set(self.conn, kv_pc_streak(card_id), None, now=self.now())
             store.kv_set(self.conn, kv_judge_target(card_id), None, now=self.now())
             store.kv_set(self.conn, kv_judge_pass(card_id), None, now=self.now())
+            self._persist_retry(card_id)  # the exclusions went; vendor blocks stay (DN-07)
 
     def _fail_pinned(self, card: Any, attempt_id: str, patch_id: str, verdict_id: str | None) -> bool:
         """§8.5: a FAIL stays with its patch-id; another verdict does not overturn it.
@@ -1018,12 +1208,15 @@ class JudgeMixin:
                     self.strike(card, why, attempt_id=attempt_id, verdict_id=verdict_id)
                     return
                 store.set_acceptance(self.conn, card.id, pin.ref, pin.hashes_record, now=self.now())
-                store.reset_strikes(self.conn, card.lineage_id, now=self.now())
+                self.reset_strikes_for(card)  # only strikes this pin answers (DN-30)
+                self.drop_stale_handoff(card.id)
                 self.set_card_state(
                     card, CardState.PINNED, expect=CardState.JUDGING, payload={"files": len(pin.file_hashes)}
                 )
                 return
             # Strikes are reset only on merge: a PASS on a change that can still not merge
             # (a FAIL pinned to the same patch-id, §8.5) must keep counting toward the hold.
+            # The handoff's earlier FAIL and check report are stale now (DN-31).
+            self.drop_stale_handoff(card.id)
             mid = store.enqueue_merge(self.conn, card.repo_id, card.id, patch_id=patch_id, now=self.now())
             self.set_card_state(card, CardState.QUEUED, expect=CardState.JUDGING, payload={"merge": mid})

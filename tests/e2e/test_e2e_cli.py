@@ -36,7 +36,7 @@ from orch import owner_names
 from orch.cli import commands
 from orch.cli.context import Context
 from orch.cli.home import HomeScreen
-from orch.cli.setup import AgyLoginCheck, SetupGuide, load_state, needs_setup
+from orch.cli.setup import AgyLoginCheck, CliCheck, SetupGuide, load_state, needs_setup
 from orch.human.identity import IdentityGate
 from orch.human.render import todo_items
 from orch.human.server import HumanServer
@@ -191,8 +191,9 @@ def test_setup_guide_then_a_goal_and_its_card_file_from_the_home_screen(short_wo
     m, writer = start_live(world, monkeypatch)
     assert needs_setup(world.paths) and m.config is None
 
-    # token Enter; agy login checked (no answer); launchd n (the manager is up); policy Enter, code
-    answers: list[Any] = ["", "n", ENTER, Line(writer.code)]
+    # token Enter, issue date Enter (today); agy login and CLI versions checked (no answer);
+    # launchd n (the manager is up); policy Enter, code
+    answers: list[Any] = ["", "", "n", ENTER, Line(writer.code)]
     guide_io = FakeIO(answers)
     ctx = cli_ctx(world, Clock(), run_attached=keychain.run_attached)
     deps = commands._setup_deps(ctx, guide_io)
@@ -200,6 +201,7 @@ def test_setup_guide_then_a_goal_and_its_card_file_from_the_home_screen(short_wo
     # refuses here: they get fakes, and the refusing popen stays as the guard.
     agy_checks: list[int] = []
     deps.check_agy = lambda: agy_checks.append(1) or AgyLoginCheck("ok")
+    deps.check_cli = lambda h: CliCheck(h, "ok", "1.0.0", f"{h} 1.0.0")  # DN-27, no process
     deps.detect_names = lambda: OwnerNames(kind="github", name="example-owner", via="gh")
     guide = SetupGuide(world.paths, guide_io, deps)
     bg = Bg(guide.run)

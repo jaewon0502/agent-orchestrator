@@ -26,7 +26,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from orch.control.schema import RUBRIC_DIR, TOML_FILES, ControlConfig, ControlError, parse_control
+from orch.control.schema import (
+    RUBRIC_DIR,
+    TOML_FILES,
+    ControlConfig,
+    ControlError,
+    apply_problems,
+    parse_control,
+)
 from orch.store.repo import PolicySnapshot
 
 #: P1a-DEFAULT: a control file larger than this is refused.
@@ -186,6 +193,9 @@ def prepare_apply(control_dir: Path, last_snapshot: PolicySnapshot | Mapping[str
     if bundle.errors:
         raise ControlError(bundle.errors)
     config = parse_control(bundle.files)
+    problems = apply_problems(config)  # DN-04, DN-24: refused at apply, not on load
+    if problems:
+        raise ControlError(problems)
     last = last_snapshot.files if isinstance(last_snapshot, PolicySnapshot) else last_snapshot
     digest = bundle_hash(bundle.files)
     return ApplyPlan(

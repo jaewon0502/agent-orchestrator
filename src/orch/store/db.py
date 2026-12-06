@@ -407,6 +407,135 @@ ALTER TABLE verdicts ADD COLUMN content_id TEXT;
 CREATE INDEX verdicts_card_content ON verdicts(card_id, content_id);
 """
 
+#: Version 3 (code-enforcement round, 2026-12-07): the shared foundation of the do-now
+#: items. New columns are NULL on old rows, which keeps the behaviour from before them.
+#:
+#: - cards: why a card is held, and for a card problem what was true then (DN-02, DN-17).
+#: - attempts: content id (DN-01), actual size (DN-40), scope-rule facts of the latest
+#:   snapshot (DN-03), an agy 429 that ended with quota left (DN-12), end mark (DN-15).
+#: - card_retry: retry and judge-exclusion state across a restart (DN-07).
+#: - lineage_strikes: which card (and test ids) got each strike (DN-30). Existing strike
+#:   counts get one row each with card_id NULL, so a lineage's ``strikes`` always equals
+#:   its open rows.
+#: - judge_problems: problem codes per judge run and offering (§8.6; DN-08, DN-12, DN-26).
+#: - check_results: clean R2 results keyed by tree and check config (DN-13, DN-18).
+#: - r2_places / r2_images: readiness check, per-place breaker, image facts (DN-19,
+#:   DN-21, DN-32).
+#: - cred_meta: when a credential was added and issued, never the secret (DN-11).
+#: - notices: manager-written '지금 할 일' rows (DN-06, 09, 10, 11, 13, 19, 21, 24).
+_V3 = """
+ALTER TABLE cards ADD COLUMN hold_kind TEXT;
+ALTER TABLE cards ADD COLUMN hold_fingerprint TEXT;
+ALTER TABLE cards ADD COLUMN hold_facts TEXT;
+
+ALTER TABLE attempts ADD COLUMN content_id TEXT;
+ALTER TABLE attempts ADD COLUMN size_actual TEXT;
+ALTER TABLE attempts ADD COLUMN scope_facts TEXT;
+ALTER TABLE attempts ADD COLUMN agy_429_quota_left INTEGER;
+ALTER TABLE attempts ADD COLUMN end_mark TEXT;
+
+CREATE TABLE card_retry (
+    card_id TEXT PRIMARY KEY REFERENCES cards(id),
+    blocked_vendors TEXT NOT NULL DEFAULT '[]',
+    avoid TEXT NOT NULL DEFAULT '[]',
+    not_before REAL NOT NULL DEFAULT 0,
+    judge_excluded TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE lineage_strikes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lineage_id TEXT NOT NULL REFERENCES lineages(id),
+    card_id TEXT REFERENCES cards(id),
+    test_ids TEXT NOT NULL DEFAULT '[]',
+    attempt_id TEXT,
+    verdict_id TEXT,
+    reason TEXT,
+    created_at REAL NOT NULL,
+    cleared_at REAL
+);
+CREATE INDEX lineage_strikes_open ON lineage_strikes(lineage_id) WHERE cleared_at IS NULL;
+INSERT INTO lineage_strikes(lineage_id, created_at)
+WITH RECURSIVE n(i) AS (
+    SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < (SELECT MAX(strikes) FROM lineages)
+)
+SELECT l.id, l.updated_at FROM lineages l JOIN n ON n.i <= l.strikes ORDER BY l.rowid, n.i;
+
+CREATE TABLE judge_problems (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    card_id TEXT NOT NULL REFERENCES cards(id),
+    attempt_id TEXT NOT NULL,
+    candidate_sha TEXT,
+    offering_id TEXT NOT NULL,
+    verdict_id TEXT,
+    code TEXT NOT NULL,
+    detail TEXT,
+    created_at REAL NOT NULL
+);
+CREATE INDEX judge_problems_card ON judge_problems(card_id, code);
+CREATE INDEX judge_problems_offering ON judge_problems(offering_id, code);
+
+CREATE TABLE check_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL REFERENCES repos(id),
+    purpose TEXT NOT NULL,
+    from_tree TEXT NOT NULL DEFAULT '',
+    tree TEXT NOT NULL,
+    config_key TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    report TEXT NOT NULL DEFAULT '{}',
+    card_id TEXT,
+    attempt_id TEXT,
+    checked_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX check_results_key ON check_results(repo_id, purpose, from_tree, tree, config_key);
+CREATE INDEX check_results_age ON check_results(checked_at);
+
+CREATE TABLE r2_places (
+    host_id TEXT PRIMARY KEY,
+    image_id TEXT,
+    preflight_ok INTEGER,
+    preflight_stage TEXT,
+    preflight_detail TEXT,
+    preflight_at REAL,
+    down INTEGER NOT NULL DEFAULT 0,
+    down_reason TEXT,
+    down_since REAL,
+    probe_n INTEGER NOT NULL DEFAULT 0,
+    next_probe_at REAL,
+    failures TEXT NOT NULL DEFAULT '[]',
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE r2_images (
+    image_id TEXT PRIMARY KEY,
+    shadow_names TEXT,
+    shadow_probed_at REAL,
+    tools TEXT,
+    tools_checked_at REAL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE cred_meta (
+    kind TEXT PRIMARY KEY,
+    added_at REAL,
+    issued_at REAL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE notices (
+    key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    level TEXT NOT NULL,
+    target_id TEXT,
+    text_ko TEXT NOT NULL,
+    op TEXT,
+    args TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+"""
+
 #: ``MIGRATIONS[i]`` upgrades version ``i`` to ``i + 1``. Append only.
-MIGRATIONS: tuple[str, ...] = (_V1, _V2)
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3)
 SCHEMA_VERSION = len(MIGRATIONS)

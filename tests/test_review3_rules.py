@@ -131,7 +131,8 @@ def test_root_tomllib_is_an_import_hijack_with_a_toml_config(repo, path):
 
 
 def test_shadow_names_do_not_come_from_the_manager_python():
-    assert "stdlib_module_names" not in inspect.getsource(prot)
+    # DN-32: only the probe script names it, and that script runs in the R2 image.
+    assert "stdlib_module_names" not in inspect.getsource(prot).replace(prot.SHADOW_PROBE_SCRIPT, "")
 
 
 def test_deleting_a_shadow_module_is_fine_but_adding_one_is_not():

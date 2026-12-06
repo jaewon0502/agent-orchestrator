@@ -198,6 +198,8 @@ ALLOWED_ENV = {
         "ENABLE_CLAUDEAI_MCP_SERVERS",
         "CLAUDE_CODE_STARTUP_FAILURE_RESULTS",
         "DISABLE_AUTOUPDATER",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",  # DN-06 (a)
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
     },
     "agy": {"AGY_CLI_DISABLE_AUTO_UPDATE"},  # no credential: agy uses its own login (§6.3)
 }
@@ -475,12 +477,14 @@ exit 1
 
 
 @pytest.mark.slow
-def test_a_dead_r2_place_holds_the_card_instead_of_rerunning_workers_forever(world: E2EWorld) -> None:
-    """§5: an R2 place that never answers is not the card's fault (not counted), but
-    INFRA_HOLD_AFTER infra failures in a row hold the card (owner decision 5: 5) with a HIGH
-    event. Real DockerLocalBackend; only the docker binary is a stand-in whose daemon is down.
-    An infra check failure keeps the worker's result and re-checks the same attempt (no new
-    paid worker run); the cap still holds."""
+def test_a_dead_r2_place_starts_no_paid_run_and_waits_without_a_hold(world: E2EWorld) -> None:
+    """DN-19/DN-21 (was §5 INFRA_HOLD_AFTER): a docker daemon that does not answer fails
+    the free readiness check before any paid attempt. The card waits with the reason (no
+    worker run, no infra count, no hold), the place is down and checked again with a
+    backoff, and the setup to-do is a warning (docker may just be off). Real
+    DockerLocalBackend; only the docker binary is a stand-in whose daemon is down."""
+    from orch.model import NoticeKind
+
     docker = world.root / "docker-down"
     docker.write_text(DOCKER_DOWN, encoding="utf-8")
     docker.chmod(0o700)
@@ -492,16 +496,15 @@ def test_a_dead_r2_place_holds_the_card_instead_of_rerunning_workers_forever(wor
     world.apply(m)
     gid = world.goal(m)
     cid, _eid = world.add_cards(m, gid, cards)
-    world.drive(m, lambda: world.state(m, cid) is CardState.HELD, timeout=120)
-    atts = world.attempts(m, cid)
-    assert len(atts) == 1 and atts[0].outcome is Outcome.SUCCEEDED
-    assert not atts[0].counts_as_failure
+    world.drive(m, lambda: "준비 확인 실패(docker)" in m.waiting_reason.get(cid, ""), timeout=120)
+    assert world.state(m, cid) is CardState.READY
+    assert world.attempts(m, cid) == []
     assert lineage(world, m, cid).strikes == 0
-    fails = [e for e in world.events(m, "check_failed") if e["subjects"].get("card") == cid]
-    assert len(fails) == schedule.INFRA_HOLD_AFTER and all(e["payload"]["infra"] for e in fails)
-    assert {e["subjects"].get("attempt") for e in fails} == {atts[0].id}
-    held = [e for e in world.events(m, "held") if e["subjects"].get("card") == cid]
-    assert held and held[-1]["level"] == "high" and "인프라" in held[-1]["payload"]["reason"]
+    assert not world.events(m, "check_failed") and not world.events(m, "held")
+    place = store.get_r2_place(m.conn, "docker_local")
+    assert place is not None and place.down and place.next_probe_at is not None
+    (notice,) = [n for n in store.list_notices(m.conn) if n.kind is NoticeKind.R2_PREFLIGHT]
+    assert notice.level == "warn" and "Docker daemon" in notice.text_ko
 
 
 # --------------------------------------------------------------------------- control files

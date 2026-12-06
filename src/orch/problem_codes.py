@@ -50,6 +50,7 @@ ENV_FORBIDDEN_KEY = "env_forbidden_key"  # moves the CLI to another route or pro
 VENDOR_ENV = "vendor_env"  # agy: any GEMINI_/GOOGLE_/AGY_/... key
 ENV_RETRY_WATCHDOG = "env_retry_watchdog"  # the manager waits for resets itself
 ENV_SCRUB_OFF = "env_scrub_off"  # claude CLAUDE_CODE_SUBPROCESS_ENV_SCRUB != 1
+ENV_INSTRUCTIONS_ON = "env_instructions_on"  # claude CLAUDE.md or auto memory not turned off (DN-06)
 AUTOUPDATER_ENABLED = "autoupdater_enabled"
 HOME_MISSING = "home_missing"
 CONFIG_DIR_MISSING = "config_dir_missing"  # claude CLAUDE_CONFIG_DIR
@@ -130,6 +131,15 @@ JUDGE_FORBIDDEN_TOOL_REFUSED = "judge_forbidden_tool_refused"  # tried, refused 
 JUDGE_READ_OUTSIDE_SNAPSHOT = "judge_read_outside_snapshot"  # blindness (§8.2) not guaranteed
 JUDGE_OUTPUT_INVALID = "judge_output_invalid"  # structured output fails the verdict schema
 JUDGE_SERVED_MODEL_DIFFERS = "judge_served_model_differs"  # informational (§4.6, §8.4)
+# Verdict-against-findings and reading rules (code-enforcement round, 2026-12-07). Each is
+# recorded per verdict and offering first (§8.6, store.record_judge_problem), then enforced.
+JUDGE_PASS_WITH_HIGH = "judge_pass_with_high"  # a PASS that lists a high finding (DN-08 a)
+#: PASS_CONDITIONAL whose findings all name paths outside owns_paths (DN-08 b) ...
+JUDGE_FIX_OUTSIDE_OWNS = "judge_fix_outside_owns"
+#: ... and those paths are acceptance or protected paths: a card problem (DN-08 b).
+JUDGE_FIX_ON_FIXED_PATHS = "judge_fix_on_fixed_paths"
+JUDGE_DIFF_UNREAD = "judge_diff_unread"  # a file cut from the diff was not read (DN-26)
+JUDGE_AGY_429_QUOTA_LEFT = "judge_agy_429_quota_left"  # agy judge ended 429 with quota left (DN-12)
 
 
 PRECHECK = frozenset(
@@ -160,6 +170,7 @@ PRECHECK = frozenset(
         VENDOR_ENV,
         ENV_RETRY_WATCHDOG,
         ENV_SCRUB_OFF,
+        ENV_INSTRUCTIONS_ON,
         AUTOUPDATER_ENABLED,
         HOME_MISSING,
         CONFIG_DIR_MISSING,
@@ -231,6 +242,11 @@ JUDGE = frozenset(
         JUDGE_READ_OUTSIDE_SNAPSHOT,
         JUDGE_OUTPUT_INVALID,
         JUDGE_SERVED_MODEL_DIFFERS,
+        JUDGE_PASS_WITH_HIGH,
+        JUDGE_FIX_OUTSIDE_OWNS,
+        JUDGE_FIX_ON_FIXED_PATHS,
+        JUDGE_DIFF_UNREAD,
+        JUDGE_AGY_429_QUOTA_LEFT,
     }
 )
 

@@ -23,7 +23,11 @@ from orch.types import Init, Result, Usage
 from test_manager_fakes import PASS_OUT, JudgeFake, World, chore, chores_goal
 from test_proc import spawned  # noqa: F401  (autouse: no stray process groups)
 
-PC_OUT = {"verdict": "PASS_CONDITIONAL", "findings": [{"text": "rename x"}], "repro_tests": []}
+PC_OUT = {
+    "verdict": "PASS_CONDITIONAL",
+    "findings": [{"text": "rename x", "severity": "low"}],
+    "repro_tests": [],
+}
 FULL = {"sonnet": "claude-sonnet-5", "opus": "claude-opus-5-5"}
 
 
@@ -51,15 +55,6 @@ def tick_for(world: World, m: Any, seconds: float, step: float) -> None:
         m.tick()
         world.clock.advance(step)
         time.sleep(0.01)
-
-
-def remove_agy_verify(world: World) -> None:
-    p = world.paths.control_file("routes.toml")
-    text = p.read_text(encoding="utf-8")
-    lines = text.splitlines(keepends=True)
-    agy = [ln for ln in lines if ln.lstrip().startswith('{ harness = "agy"') and "다른 회사 우선" in ln]
-    assert len(agy) == 1
-    p.write_text(text.replace(agy[0], ""), encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- R7: aliases end to end
@@ -90,8 +85,9 @@ def test_helper_first_build_is_not_judged_by_its_own_model_r7(world: World) -> N
     text = text.replace(old_model, f'model = {FULL!r}.get(flag("--model") or "m", "m")')
     helper = '"claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 1, "costUSD": 0.0}, '
     exe.write_text(text.replace(old_usage, '"modelUsage": {' + helper + "model: {"), encoding="utf-8")
-    remove_agy_verify(world)
     m = world.start()
+    # The agy judge is spent (DN-24: a routes.toml without it is refused at apply).
+    m.bundles[("google:subscription", None)] = BundleState(exhausted_until=world.clock() + 10 * 86400)
     _, (cid, _e) = world.ready(m, "CH1")
     world.drive(m, lambda: cid in m.judge_waiting, timeout=90)
     tick_for(world, m, 3600, 60.0)
@@ -127,7 +123,7 @@ offerings = [{ harness = "claude", route = "claude_plan", model = "default", eff
 [roles.test]
 offerings = [{ harness = "agy", route = "google_plan", model = "default", effort = "high" }]
 [roles.build]
-offerings = [{ harness = "claude", route = "claude_plan", model = "default", effort = "high" }]
+offerings = [{ harness = "claude", route = "claude_plan", model = "alt_tier", effort = "high" }]
 [roles.verify]
 offerings = [{ harness = "claude", route = "claude_plan", model = "default", effort = "high" }]
 [roles.chore]

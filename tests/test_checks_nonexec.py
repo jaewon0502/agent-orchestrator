@@ -88,6 +88,7 @@ def test_bad_status() -> None:
         (".claude/settings.json", "protected"),
         (".github/workflows/ci.yml", "protected"),
         ("docs/contracts/search.json", "protected"),
+        ("docs/decisions/0002-retry.md", "protected"),
         ("src/__snapshots__/a.snap", "protected"),
         (".gitattributes", "protected"),
         ("pytest.ini", "protected"),
@@ -106,7 +107,14 @@ def test_protected_for_build(path: str, code: str) -> None:
 
 @pytest.mark.parametrize(
     "path",
-    ["CLAUDE.md", ".github/workflows/ci.yml", "conftest.py", "tests/acceptance/search/conftest.py", "x.pyc"],
+    [
+        "CLAUDE.md",
+        ".github/workflows/ci.yml",
+        "conftest.py",
+        "tests/acceptance/search/conftest.py",
+        "x.pyc",
+        "docs/decisions/0002-retry.md",
+    ],
 )
 def test_plan_may_change_protected_files(path: str) -> None:
     assert run([mod(path)], kind=CardKind.PLAN, owns=("**",)) == []

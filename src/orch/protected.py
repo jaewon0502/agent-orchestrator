@@ -230,6 +230,7 @@ ACCEPTANCE = "acceptance"
 TEST_CONFIG = "test_config"
 SNAPSHOT = "snapshot"
 CONTRACT = "contract_schema"
+DECISIONS = "decision_records"
 CI = "ci_config"
 GIT_META = "git_meta"
 AGENT_CONFIG = "agent_config"
@@ -244,6 +245,7 @@ REASON_KO: dict[str, str] = {
     TEST_CONFIG: "테스트 설정 파일",
     SNAPSHOT: "스냅샷·녹화 fixture",
     CONTRACT: "계약 스키마",
+    DECISIONS: "결정 기록",
     CI: "CI·훅 설정",
     GIT_META: "git 속성 파일",
     AGENT_CONFIG: "에이전트 설정 파일",
@@ -305,6 +307,11 @@ SNAPSHOT_GLOBS: tuple[str, ...] = (
 
 CONTRACT_GLOBS: tuple[str, ...] = ("docs/contracts/**",)
 
+#: Decision records (§10 "결정 기록"): only plan cards write them, and from P2 the manager
+#: puts the ones that overlap a card's owns_paths into its worker prompt as constraints.
+#: P1a-DEFAULT (DR-13): protected like contracts, so only a plan card changes them.
+DECISION_GLOBS: tuple[str, ...] = ("docs/decisions/**",)
+
 #: CI config (§9.3). P1a-DEFAULT: also other CI systems and commit-hook managers, which run
 #: code on the person's machine at their next commit.
 CI_GLOBS: tuple[str, ...] = (
@@ -360,6 +367,7 @@ PROTECTED: tuple[tuple[str, str], ...] = (
     *((g, TEST_CONFIG) for g in TEST_CONFIG_GLOBS),
     *((g, SNAPSHOT) for g in SNAPSHOT_GLOBS),
     *((g, CONTRACT) for g in CONTRACT_GLOBS),
+    *((g, DECISIONS) for g in DECISION_GLOBS),
     *((g, CI) for g in CI_GLOBS),
     *((g, GIT_META) for g in GIT_META_GLOBS),
     *((g, RUNNER) for g in RUNNER_GLOBS),
@@ -405,7 +413,8 @@ _RUNNER_MODULES = frozenset({"pytest", "_pytest", "pluggy", "iniconfig", "packag
 #: a pyproject.toml (``[tool.pytest.ini_options]``) and a pytest.toml config added tomllib at
 #: the root, which pytest imports to read a TOML config, before any test. Not measured:
 #: --pastebin (needs the network R2 does not have). A new image (Python or pytest version,
-#: plugins) must be measured again before it is used (tests/test_review3_rules_image.py).
+#: plugins) is measured again before it is used: the manager runs ``SHADOW_PROBE_SCRIPT``
+#: once per image id and nonexec adds what it found to these lists (DN-32).
 _ROOT_STDLIB_SHADOWS = frozenset(
     {
         "__future__", "_bz2", "_compression", "_decimal", "_hashlib", "_json", "_lzma", "_uuid",
@@ -508,13 +517,28 @@ def _top_level_module(parts: list[str]) -> tuple[bool, str] | None:
     return None
 
 
-def is_shadow_module(path: str, *, plugin_modules: Iterable[str] = ()) -> bool:
+@lru_cache(maxsize=16)
+def _shadow_sets(names: frozenset[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """(root, src) shadow names: the built-in lists plus measured ``names`` (DN-32)."""
+    root = {n.casefold() for n in names if "/" not in n}
+    src = {n.casefold()[len(SRC_SHADOW_PREFIX) :] for n in names if n.startswith(SRC_SHADOW_PREFIX)}
+    return _ROOT_SHADOWS | root, _SRC_SHADOWS | src
+
+
+def is_shadow_module(
+    path: str, *, plugin_modules: Iterable[str] = (), shadow_names: Iterable[str] | None = None
+) -> bool:
     """A root or ``src/`` module the R2 runner would import in place of its own (see
     ``_ROOT_STDLIB_SHADOWS``), or a file on the import path of a plugin the base test
-    config names with ``-p`` (``plugin_modules``, dotted): pytest imports those at startup."""
+    config names with ``-p`` (``plugin_modules``, dotted): pytest imports those at startup.
+    ``shadow_names``: names measured on the R2 image in use (``parse_shadow_probe``); they
+    only add to the built-in lists."""
     parts = path.casefold().split("/")
     top = _top_level_module(parts)
-    if top is not None and top[1] in (_SRC_SHADOWS if top[0] else _ROOT_SHADOWS):
+    root, src = (
+        (_ROOT_SHADOWS, _SRC_SHADOWS) if shadow_names is None else _shadow_sets(frozenset(shadow_names))
+    )
+    if top is not None and top[1] in (src if top[0] else root):
         return True
     rel = parts[1:] if len(parts) > 1 and parts[0] == "src" else parts
     for dotted in plugin_modules:
@@ -532,7 +556,13 @@ def is_stdlib_module(path: str) -> bool:
     return top is not None and top[1] in _STDLIB_312_FOLDED
 
 
-def is_import_hijack(path: str, *, shadow: bool = True, plugin_modules: Iterable[str] = ()) -> bool:
+def is_import_hijack(
+    path: str,
+    *,
+    shadow: bool = True,
+    plugin_modules: Iterable[str] = (),
+    shadow_names: Iterable[str] | None = None,
+) -> bool:
     """§8.1 item 1: conftest, sitecustomize, usercustomize, ``*.pth``, bytecode and native
     modules, package metadata (``*.dist-info``, ``*.egg-info``), and (``shadow``) top-level
     modules that would replace one the runner imports (``is_shadow_module``)."""
@@ -542,7 +572,91 @@ def is_import_hijack(path: str, *, shadow: bool = True, plugin_modules: Iterable
         return True
     if any(p.endswith(_HIJACK_DIR_SUFFIXES) for p in parts):
         return True
-    return shadow and is_shadow_module(path, plugin_modules=plugin_modules)
+    return shadow and is_shadow_module(path, plugin_modules=plugin_modules, shadow_names=shadow_names)
+
+
+# ---------------------------------------------------------------------------
+# Measuring the shadow names on an R2 image (DN-32, code enforcement 2026-12-06)
+
+#: Measured names are stored as ``name`` (a module at the tree root) or ``src/name``
+#: (directly under ``src/``) in one list per image id (``store.merge_image_shadow_names``).
+SRC_SHADOW_PREFIX = "src/"
+#: The built-in lists in that form; the manager stores them with every measurement, so a
+#: stored list is never smaller than the built-in one.
+BUILTIN_SHADOW_NAMES: tuple[str, ...] = tuple(
+    sorted(_ROOT_SHADOWS | {SRC_SHADOW_PREFIX + n for n in _SRC_SHADOWS})
+)
+#: Last line the probe writes when it ran to the end.
+SHADOW_PROBE_DONE = "DONE"
+#: The measurement the review round 3 lists came from (T1/T15), run by the manager as one
+#: free R2 job (``--network=none``, no tree) the first time an image id is used: for every
+#: standard library name of the image's Python, a ``<name>.py`` that writes a marker sits at
+#: the tree root, then under ``src/``, with a pytest.ini, a pyproject.toml and a pytest.toml
+#: config (a TOML config makes pytest import tomllib), and the R2 pytest form runs once.
+#: P1a-DEFAULT: ``python3 -m pytest`` (the root is on sys.path from the start, so it finds
+#: at least what the ``pytest`` script finds). ``sh -c <script> sh <out file>``: the result
+#: lines go to the out file (the R2 job reads it back like a JUnit file), never to stdout.
+SHADOW_PROBE_SCRIPT = r"""set -u
+out=$1
+: > "$out" || exit 3
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+names=$(python3 -c 'import sys; b = set(sys.builtin_module_names)
+print(" ".join(sorted(n for n in sys.stdlib_module_names if n.isidentifier() and n not in b)))') || exit 3
+w=$(mktemp -d /tmp/orch-shadow.XXXXXX) || exit 3
+for cfg in ini pyproject pytesttoml; do
+for layout in root src; do
+  for n in $names; do
+    r=$w/$cfg-$layout-$n
+    mkdir -p "$r/tests"
+    if [ $layout = root ]; then mod=$r/$n.py; pp=.; else mkdir -p "$r/src"; mod=$r/src/$n.py; pp=src; fi
+    case $cfg in
+      ini) printf '[pytest]\npythonpath = %s\n' $pp > "$r/pytest.ini" ;;
+      pyproject) printf '[project]\nname = "x"\n\n[tool.pytest.ini_options]\npythonpath = ["%s"]\n' $pp \
+        > "$r/pyproject.toml" ;;
+      pytesttoml) printf '[pytest]\npythonpath = ["%s"]\n' $pp > "$r/pytest.toml" ;;
+    esac
+    printf 'import os\nopen(os.environ["MARK"], "a").write("x")\n' > "$mod"
+    printf 'def test_ok():\n    assert 1\n\n\ndef test_fail():\n    assert {"a": 1} == {"a": 2}\n' \
+      > "$r/tests/test_x.py"
+    (cd "$r" && MARK="$r.mark" timeout 60 python3 -m pytest -q -o junit_family=xunit1 -p no:cacheprovider \
+      --junitxml="$r.xml" >/dev/null 2>&1 </dev/null)
+    [ -f "$r.mark" ] && echo "IMPORTED $cfg $layout $n" >> "$out"
+    rm -rf "$r" "$r.mark" "$r.xml"
+  done
+done
+done
+echo DONE >> "$out"
+"""
+_PROBE_CONFIGS = ("ini", "pyproject", "pytesttoml")
+_PROBE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,99}")
+
+
+def parse_shadow_probe(text: str) -> tuple[str, ...]:
+    """The names ``SHADOW_PROBE_SCRIPT`` measured (``name`` / ``src/name``, sorted).
+
+    Raises ValueError when the probe did not run to the end or saw no import at all for a
+    config (a broken image or runner): such a run proves nothing and is not stored."""
+    lines = text.splitlines()
+    if SHADOW_PROBE_DONE not in (line.strip() for line in lines):
+        raise ValueError("the probe did not finish")
+    names: set[str] = set()
+    seen_root: set[str] = set()
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 4 or parts[0] != "IMPORTED":
+            continue
+        _, cfg, layout, name = parts
+        if cfg not in _PROBE_CONFIGS or layout not in ("root", "src") or not _PROBE_NAME.fullmatch(name):
+            continue
+        if layout == "root":
+            seen_root.add(cfg)
+            names.add(name)
+        else:
+            names.add(SRC_SHADOW_PREFIX + name)
+    missing = [cfg for cfg in _PROBE_CONFIGS if cfg not in seen_root]
+    if missing:
+        raise ValueError(f"the probe saw no import at all ({', '.join(missing)})")
+    return tuple(sorted(names))
 
 
 def is_pyproject(path: str) -> bool:

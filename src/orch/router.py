@@ -174,6 +174,9 @@ class NoSelection:
 
     reasons_ko: tuple[str, ...]
     earliest_reset: float | None
+    #: The pick waits for its login home (§4.3 item 2): the seat frees itself when that
+    #: process ends, so nobody needs to act (DN-20).
+    login_wait: bool = False
 
 
 def _norm(s: str | None) -> str:
@@ -219,14 +222,18 @@ _DIVERSITY_RANK = {
 def diversity(build_identity: Identity, verifier_identity: Identity) -> Diversity:
     """§8.4 diversity of a verdict, from (model_vendor, served-or-requested model) pairs (§4.1 v4).
 
-    An empty vendor on either side is never cross_vendor (unknown is not different).
+    The model is compared first: the same model is same_model_fresh even when the two
+    sides name different vendors (DN-04). An empty vendor on either side is never
+    cross_vendor (unknown is not different).
     """
     bv, bm = build_identity
     vv, vm = verifier_identity
-    if _norm(bv) and _norm(vv) and _norm(bv) != _norm(vv):
-        return Diversity.CROSS_VENDOR
+    # DN-04: the same model is same_model_fresh whatever vendor each side names, so a
+    # wrong vendor in aliases.toml cannot make a model judge its own work (decision 3).
     if same_model(bm, vm):
         return Diversity.SAME_MODEL_FRESH
+    if _norm(bv) and _norm(vv) and _norm(bv) != _norm(vv):
+        return Diversity.CROSS_VENDOR
     return Diversity.SAME_VENDOR_DIFF_MODEL
 
 
@@ -254,14 +261,18 @@ def _efforts(offering: Offering, *, start_lower: bool) -> list[str | None]:
 def effort_ladder(available: Sequence[Offering], size: Size) -> list[tuple[Offering, str | None]]:
     """Escalation steps for one card, step k used after k counted task failures (§4.3 item 4).
 
-    Order: effort, then model, then vendor ("effort → 모델 → 회사").
+    Order: effort, then model, then vendor ("effort → 모델 → 회사"), shaped so that another
+    model sees the card within the three strikes of §5 (owner decision 2026-12-07, DN-23).
     P1a-DEFAULT (the design gives the order, not the steps):
-    - trivial/small start one effort step below the first offering's effort (never
-      below ``low``); other sizes start at the offering's effort;
-    - effort climbs to the top of ``EFFORT_LADDER`` (xhigh), not only to the effort
-      written in routes.toml;
-    - then the next offering of the same vendor (another model), at its own effort,
-      then the other vendors' offerings, vendors in order of first appearance;
+    - step 0: the first offering at its start effort: trivial/small one effort step below
+      its effort (never below ``low``), other sizes its own effort;
+    - step 1: the same offering one effort step up (at most one step on the first offering);
+    - then the first offering of the same vendor with another model (``same_model`` says
+      no), at its own effort, then the first offering of another vendor, at its own
+      effort; with no other model of the vendor the other vendor comes right after step 1;
+    - after those, the rest in the old order: each offering from its start effort up to
+      the top of ``EFFORT_LADDER`` (xhigh, not only the effort written in routes.toml),
+      same vendor first, vendors in order of first appearance;
     - an offering whose effort is off the ladder (or None) is one step;
     - a (harness, route, model, effort) already on the ladder is not repeated.
     """
@@ -274,12 +285,28 @@ def effort_ladder(available: Sequence[Offering], size: Size) -> list[tuple[Offer
     ordered = [o for v in vendors for o in available if o.model_vendor == v]
     steps: list[tuple[Offering, str | None]] = []
     seen: set[tuple[str, str, str, str | None]] = set()
+
+    def add(o: Offering, effort: str | None) -> None:
+        key = (o.harness, o.route, o.model, effort)
+        if key not in seen:
+            seen.add(key)
+            steps.append((o, effort))
+
+    first = ordered[0]
+    low_start = size in LOW_START_SIZES
+    for effort in _efforts(first, start_lower=low_start)[:2]:
+        add(first, effort)
+    other_model = next(
+        (o for o in ordered if o.model_vendor == first.model_vendor and not same_model(o.model, first.model)),
+        None,
+    )
+    other_vendor = next((o for o in ordered if o.model_vendor != first.model_vendor), None)
+    for o in (other_model, other_vendor):
+        if o is not None:
+            add(o, _efforts(o, start_lower=False)[0])
     for idx, o in enumerate(ordered):
-        for effort in _efforts(o, start_lower=idx == 0 and size in LOW_START_SIZES):
-            key = (o.harness, o.route, o.model, effort)
-            if key not in seen:
-                seen.add(key)
-                steps.append((o, effort))
+        for effort in _efforts(o, start_lower=idx == 0 and low_start):
+            add(o, effort)
     return steps
 
 
@@ -295,13 +322,16 @@ def select(
     build_aliases: Iterable[Identity] = (),
     size: Size = Size.SMALL,
     prior_failures: int = 0,
+    login_busy: Iterable[str] = (),
 ) -> Selection | NoSelection:
     """Pick the offering for the next attempt of ``role`` (§4.3).
 
     ``offerings`` is the role's list in routes.toml order (P1a order: list order,
     §4.3 item 3). ``exclude_ids`` drops offerings for this pick only (e.g. the
     verify offering that just gave verifier_error, §5). ``prior_failures`` is the
-    number of counted task failures in the lineage so far (§5).
+    number of counted task failures in the lineage so far (§5). ``login_busy``:
+    harnesses whose login home at the place is taken (§4.3 item 2,
+    ``login_seat_limit``): a pick of one of them waits for its seat (``_seat_wait``).
 
     verify follows §8.4 before list order (§4.1): a different ``model_vendor`` than
     ``build_identity`` first, then the same vendor with another model; the same model
@@ -336,16 +366,48 @@ def select(
         if build_identity is None:
             raise ValueError("verify selection needs the build identity (§8.4)")
         builds = (build_identity, *build_aliases)
-        return _select_verify(available, builds, tuple(skipped), earliest)
+        return _seat_wait(_select_verify(available, builds, tuple(skipped), earliest), login_busy)
 
     steps = effort_ladder(available, size)
     # P1a-DEFAULT: past the end of the ladder the last step is reused; the
     # three-in-a-row hold (§5) normally stops the lineage before that.
     step = min(prior_failures, len(steps) - 1)
     offering, effort = steps[step]
-    return Selection(
+    sel = Selection(
         offering=offering, effort=effort, step=step, skipped_ko=tuple(skipped), earliest_reset=earliest
     )
+    return _seat_wait(sel, login_busy)
+
+
+def _seat_wait(sel: Selection, login_busy: Iterable[str]) -> Selection | NoSelection:
+    """DN-20: a taken login home delays the pick, it never reroutes it. The offering the
+    router chose (its ladder step, its §8.4 diversity) waits for the seat, which frees
+    itself when that CLI's process ends: no person is needed (``login_wait``)."""
+    o = sel.offering
+    if o.harness not in set(login_busy):
+        return sel
+    why = f"{o.id}: {LOGIN_BUSY_KO.format(harness=o.harness)}"
+    return NoSelection(reasons_ko=(why, *sel.skipped_ko), earliest_reset=sel.earliest_reset, login_wait=True)
+
+
+#: §4.3 item 2: why an offering was skipped while its login home is taken (DN-20).
+LOGIN_BUSY_KO = "{harness} 로그인 홈이 사용 중"
+#: Capability-table values of ``auth_concurrency`` (adapters.base.Capability).
+AUTH_PER_HOME = "per_home"
+
+
+def login_seat_limit(auth_mode: str) -> int | None:
+    """How many processes of a harness may share one login home (one OS user on one
+    place) at a time (§4.3 item 2, DN-20): 1 for a CLI whose login cannot be shared
+    (``per_home``; agy until P0 measures it, §6.3, #2098), None (no limit) otherwise.
+    P1a-DEFAULT: ``unknown`` is not limited; only a declared ``per_home`` is."""
+    return 1 if auth_mode == AUTH_PER_HOME else None
+
+
+def lacks_cross_verifier(worker: Offering, verifiers: Iterable[Offering]) -> bool:
+    """No offering in ``verifiers`` is another model than ``worker`` (§8.4, decision 3):
+    a verdict on that worker's output could never be a merging PASS (DN-24)."""
+    return all(same_model(worker.model, v.model) for v in verifiers)
 
 
 def _select_verify(

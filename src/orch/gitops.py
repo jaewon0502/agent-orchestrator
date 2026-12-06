@@ -104,6 +104,15 @@ LIST_TIMEOUT = 60.0
 #: How often a path that changes type while it is read (a race with the
 #: worker) is read again before collection gives up.
 TYPE_CHANGE_TRIES = 3
+#: P1a-DEFAULT (DN-22): ``Canonical.uncollected`` names this many paths and walks at most
+#: this many entries in all to add up their bytes.
+UNCOLLECTED_MAX_PATHS = 20
+UNCOLLECTED_WALK_MAX = 10_000
+#: Tool caches a worker's test run leaves (never source): not reported as uncollected.
+UNCOLLECTED_SKIP_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+#: P1a-DEFAULT (DN-22): ``Canonical.wholly_ignored`` checks nothing (answers "none") in a
+#: tree with more .gitignore files than this, so an attempt's start stays quick.
+IGNORE_CHECK_MAX_FILES = 1000
 #: Default byte limit of ``blob_text``.
 DEFAULT_TEXT_LIMIT = 256 * 1024
 
@@ -289,6 +298,20 @@ class WipSnapshot:
     #: The tree differs from the previous snapshot (or from the start tree on
     #: the first one). Stall detection (§7.3) watches this.
     changed: bool
+
+
+@dataclass(frozen=True)
+class Uncollected:
+    """Work-tree paths a snapshot leaves out (DN-22): untracked ignored files and
+    directories (``dir/``) and nested repositories (``dir/`` holding a ``.git``)."""
+
+    paths: tuple[str, ...]  # the first ``max_paths`` of them, sorted
+    more: int  # how many more were found
+    bytes: int  # regular files among all of them (directories walked up to a cap)
+
+    @property
+    def count(self) -> int:
+        return len(self.paths) + self.more
 
 
 @dataclass(frozen=True)
@@ -1208,6 +1231,69 @@ def _under_any(path: str, dirs: Iterable[str]) -> bool:
     return any(path.startswith(d + "/") for d in dirs)
 
 
+def _open_dir(root_fd: int, path: str) -> int | None:
+    """A new fd of directory ``path`` under ``root_fd`` ("" is the root itself), each
+    component opened with ``O_NOFOLLOW``; None when it cannot be opened."""
+    fd = os.dup(root_fd)
+    for comp in path.split("/") if path else ():
+        try:
+            nxt = os.open(comp, _O_DIR, dir_fd=fd)
+        except OSError:
+            os.close(fd)
+            return None
+        os.close(fd)
+        fd = nxt
+    return fd
+
+
+def _path_bytes(root_fd: int, path: str, budget: list[int]) -> int:
+    """Bytes of the regular files at ``path`` (a file, or everything under a directory;
+    no link is followed) while ``budget[0]`` entries are left. What cannot be read
+    counts 0: the number is a fact for the handoff, not a limit (DN-22)."""
+    total = 0
+    todo = [path.rstrip("/")]
+    while todo and budget[0] > 0:
+        rel = todo.pop()
+        parent, _, leaf = rel.rpartition("/")
+        pfd = _open_dir(root_fd, parent)
+        if pfd is None:
+            continue
+        try:
+            st = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
+            budget[0] -= 1
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+            elif stat.S_ISDIR(st.st_mode):
+                dfd = os.open(leaf, _O_DIR, dir_fd=pfd)
+                try:
+                    names = os.listdir(dfd)
+                finally:
+                    os.close(dfd)
+                todo += [f"{rel}/{n}" for n in names[: max(0, budget[0])]]
+        except OSError:
+            continue
+        finally:
+            os.close(pfd)
+    return total
+
+
+def _glob_root(glob: str) -> str | None:
+    """The literal start of a repo-relative glob for ``check-ignore``: ``src/gen/`` (a
+    directory) for ``src/gen/**`` or ``src/gen/*.py``, the path itself for a literal
+    glob (one file), None when the first segment has a wildcard (``**/*.py``)."""
+    if glob.endswith("/"):
+        glob += "**"
+    parts = glob.split("/")
+    lit: list[str] = []
+    for part in parts:
+        if any(ch in part for ch in "*?["):
+            break
+        lit.append(part)
+    if not lit:
+        return None
+    return "/".join(lit) if len(lit) == len(parts) else "/".join(lit) + "/"
+
+
 #: Prefix of ``Canonical._temp_index`` dirs; the full prefix adds the pid and
 #: ``_PROCESS_TOKEN`` of the process that made the dir. P1a-DEFAULT: a dir whose
 #: maker is gone is removed by the next ``_temp_index`` (``_sweep_temp_indexes``).
@@ -1733,6 +1819,102 @@ class Canonical:
         finally:
             os.close(root_fd)
         return self.write_tree(entries)
+
+    def uncollected(
+        self,
+        workdir: Path | str,
+        *,
+        base_tree: str,
+        keep: Callable[[str], bool] | None = None,
+        max_paths: int = UNCOLLECTED_MAX_PATHS,
+    ) -> Uncollected:
+        """What ``collect_tree`` leaves out of ``workdir`` (DN-22): untracked ignored files
+        and directories (``dir/``, not entered) and nested repositories (``dir/``), as
+        listed with ``base_tree`` as the tracked set. Tool caches
+        (``UNCOLLECTED_SKIP_DIRS``) are left out; ``keep`` (a path, ``dir/`` for a
+        directory) narrows the rest, e.g. to the card's ``owns_paths``. Reads names and
+        sizes only, never contents."""
+        root = Path(workdir).absolute()
+        found: set[str] = set()
+        with self._temp_index() as index:
+            self.run(["read-tree", _check_rev(base_tree)], index_file=index)
+            # Ignored paths (a whole ignored directory as one "dir/"), then the untracked
+            # listing, where a nested repository is the one "dir/" entry git gives.
+            for extra, dirs_only in ((("--ignored", "--directory"), False), ((), True)):
+                out = self.run(
+                    ["ls-files", "-z", "--others", "--exclude-standard", *extra],
+                    work_tree=root,
+                    index_file=index,
+                    timeout=LIST_TIMEOUT,
+                ).stdout
+                for raw in out.split(b"\0"):
+                    path = os.fsdecode(raw)
+                    if not path or (dirs_only and not path.endswith("/")):
+                        continue
+                    comps = path.rstrip("/").split("/")
+                    if any(c in UNCOLLECTED_SKIP_DIRS or _is_git_component(c) for c in comps):
+                        continue
+                    if keep is None or keep(path):
+                        found.add(path)
+        paths = sorted(found)
+        size = 0
+        try:
+            root_fd = os.open(root, _O_DIR)
+        except OSError:
+            root_fd = -1
+        if root_fd >= 0:
+            budget = [UNCOLLECTED_WALK_MAX]
+            try:
+                for p in paths:
+                    if budget[0] <= 0:
+                        break
+                    size += _path_bytes(root_fd, p, budget)
+            finally:
+                os.close(root_fd)
+        return Uncollected(paths=tuple(paths[:max_paths]), more=max(0, len(paths) - max_paths), bytes=size)
+
+    def wholly_ignored(self, tree: str, globs: Sequence[str]) -> list[str]:
+        """The ``globs`` (a card's ``owns_paths``) under which a snapshot can never collect
+        a file (DN-22): the glob's literal root (``src/gen/`` of ``src/gen/**``) is ignored
+        by ``tree``'s .gitignore files or this repository's ``info/exclude`` (what
+        collection reads) and ``tree`` tracks nothing there. A glob without a literal
+        root (``**/*.py``) never is. P1a-DEFAULT: a tree with more than
+        IGNORE_CHECK_MAX_FILES .gitignore files is not checked (empty list)."""
+        roots = {g: r for g in globs if (r := _glob_root(g)) is not None}
+        if not roots:
+            return []
+        entries = self.ls_tree(tree)
+
+        def tracked(root: str) -> bool:
+            return any(p.startswith(root) for p in entries) if root.endswith("/") else root in entries
+
+        roots = {g: r for g, r in roots.items() if not tracked(r)}
+        # A symlinked .gitignore is not read by git (nor written here).
+        ignores = [
+            p
+            for p, e in entries.items()
+            if p.rsplit("/", 1)[-1] == ".gitignore" and e.mode in (FILE_MODE, EXEC_MODE)
+        ]
+        if not roots or len(ignores) > IGNORE_CHECK_MAX_FILES:
+            return []
+        with self._temp_index() as index:
+            # check-ignore reads .gitignore files from a work tree: only they are written.
+            wt = index.parent / "wt"
+            wt.mkdir(mode=0o700)
+            with self._cat_file() as cat:
+                for p in ignores:
+                    parts = _tree_path_parts(p)
+                    d = wt.joinpath(*parts[:-1])
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / parts[-1]).write_bytes(cat.read(entries[p].oid))
+            res = self.run(
+                ["check-ignore", "--no-index", "--stdin", "-z"],
+                work_tree=wt,
+                input=b"".join(os.fsencode(r) + b"\0" for r in dict.fromkeys(roots.values())),
+                ok=(0, 1),
+            )
+        hit = {os.fsdecode(x) for x in res.stdout.split(b"\0") if x}
+        return [g for g, r in roots.items() if r in hit]
 
     def snapshot_wip(
         self,

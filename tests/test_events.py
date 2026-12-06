@@ -146,6 +146,8 @@ def test_all_p1a_kinds_exist():
         "merge_conflict held unheld paused resumed stopped offering_disabled offering_exhausted "
         "admission_blocked shed policy_applied leak_detected manager_started "
         "goal_state cred_added offering_enabled integrity r2_unavailable r2_cleanup "
-        "peer_refused cli_version agy_login"
+        "peer_refused cli_version agy_login "
+        "scope_violation uncollected_files recheck_reused baseline r2_preflight r2_place "
+        "r2_image_probe source_repo cred_expiring permissions"
     )
     assert {k.value for k in Kind} == set(expected.split())

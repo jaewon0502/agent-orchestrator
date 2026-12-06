@@ -50,7 +50,7 @@ from __future__ import annotations
 import math
 import signal
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from orch.types import (
     COUNTS_AS_TASK_FAILURE,
@@ -369,3 +369,18 @@ def classify(events: Iterable[Event], facts: RunFacts, *, now: float) -> Classif
         Outcome.TRANSIENT,
         f"unclassified ending (exit {facts.exit_code}, result {res}, error kinds: {shown})",
     )
+
+
+def agy_usage_needed(events: Iterable[Event], facts: RunFacts, *, now: float) -> bool:
+    """Rule 9 decides this run once `agy usage` answers (§4.4, DN-12): an agy run that
+    ended on a 429 which rules 1-8 do not classify, with ``agy_quota_remaining`` not known
+    yet. The caller then runs the free ``agy usage`` once and classifies again with
+    ``agy_quota_remaining`` and ``prior_content_blocks_same_card`` filled in.
+
+    Only rule 9 sets ``retry_same_content``, so a classification with "quota left, first
+    time" tells whether rule 9 would be reached.
+    """
+    if facts.harness != AGY or facts.agy_quota_remaining is not None:
+        return False
+    known = replace(facts, agy_quota_remaining=True, prior_content_blocks_same_card=0)
+    return classify(events, known, now=now).retry_same_content
