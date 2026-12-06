@@ -38,7 +38,7 @@ from orch.manager.repos import (
     source_repo_path,
 )
 from orch.manager.schedule import LEAK_DISABLED_REASON
-from orch.model import CardState, Goal, GoalState, MergeStatus, Repo
+from orch.model import CardState, Goal, GoalState, HoldKind, MergeStatus, Repo
 from orch.store import repo as store
 
 #: P1a-DEFAULT: `orch log attempt` shows this many last lines of the attempt's event log.
@@ -444,7 +444,7 @@ class OpsMixin:
             for acc in result.cards:
                 if acc.blocked_by_hold:
                     why = "보류된 계보와 겹침: " + ", ".join(acc.held_lineages)
-                    store.hold_card(self.conn, acc.card.id, why, now=now)
+                    store.hold_card(self.conn, acc.card.id, why, kind=HoldKind.OVERLAP, now=now)
                     # The card may have joined another lineage: unholding a lineage listed
                     # here releases it too (_op_unhold).
                     store.kv_set(self.conn, _kv_hold_lineages(acc.card.id), list(acc.held_lineages), now=now)

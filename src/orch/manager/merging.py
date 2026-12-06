@@ -35,7 +35,7 @@ from orch.manager.repos import (
 )
 from orch.manager.schedule import build_card_pin
 from orch.mergeq import Candidate, OutcomeKind, RecoveryKind, ReuseCode
-from orch.model import Card, CardKind, CardState, GoalState, MergeStatus, Size
+from orch.model import Card, CardKind, CardState, GoalState, HoldKind, MergeStatus, Size
 from orch.runners.base import StoppableBackend
 from orch.store import repo as store
 
@@ -264,7 +264,9 @@ class MergeMixin:
                 if pin is None:
                     raise PinError("종단 수락 테스트 고정 기록이 없습니다")
         except PinError as e:
-            self._merge_failed(card, row, f"고정된 수락 테스트가 기록과 다릅니다: {e}", hold=True)
+            self._merge_failed(
+                card, row, f"고정된 수락 테스트가 기록과 다릅니다: {e}", hold=True, hold_kind=HoldKind.INFRA
+            )
             return False
         passed = store.find_pass_by_patch_id(self.conn, card.id, row.patch_id) if row.patch_id else None
         acc_paths, goal_ids = goal_acceptance([c for c in repo_cards if c.goal_id == card.goal_id])
@@ -493,7 +495,8 @@ class MergeMixin:
             if isinstance(err, RepoLockTimeout):
                 self._merge_lock_busy(card)
             elif isinstance(err, ValueError | PinError):
-                self._merge_failed(card, row, f"병합 후보를 만들 수 없습니다: {err}"[:300], hold=True)
+                why = f"병합 후보를 만들 수 없습니다: {err}"[:300]
+                self._merge_failed(card, row, why, hold=True, hold_kind=HoldKind.INFRA)
             else:
                 self._merge_infra(card, row, "병합 후보를 만드는 중 오류가 났습니다")
             return
@@ -515,7 +518,7 @@ class MergeMixin:
         reuse = mergeq.reuse_decision(self.conn, card=card, candidate=cand, effective_size=size)
         if reuse.code is ReuseCode.EMPTY:
             # P1a-DEFAULT: nothing to merge needs a person (the work may already be on main).
-            self._merge_failed(card, row, reuse.reason_ko, hold=True)
+            self._merge_failed(card, row, reuse.reason_ko, hold=True, hold_kind=HoldKind.CARD_PROBLEM)
             return
         if reuse.code is ReuseCode.BLOCKED_FAIL:
             self._merge_failed(card, row, reuse.reason_ko, strike=True, verdict_id=reuse.prior_verdict_id)
@@ -579,7 +582,9 @@ class MergeMixin:
         if report.card_problem:
             # The card, not the check place, is at fault (U0/U1/U7: a pinned test it brings
             # fails on main): requeueing repeats it. Held at once with its own text, no strike.
-            self._merge_failed(card, row, report.infra_error or "", hold=True)
+            self._merge_failed(
+                card, row, report.infra_error or "", hold=True, hold_kind=HoldKind.CARD_PROBLEM
+            )
             return
         if report.infra:
             self._merge_infra(card, row, f"병합 전 검사 장소 문제: {report.infra_error or '시간 초과'}")
@@ -683,20 +688,23 @@ class MergeMixin:
         hold: bool = False,
         strike: bool = False,
         verdict_id: str | None = None,
+        hold_kind: HoldKind | None = None,
     ) -> None:
+        """The merge row fails; the card is held, struck or sent back to READY. ``hold_kind``
+        is stored with a hold (``hold_one``, DB schema 3)."""
         self._release(card)
         if strike and card.spec.end_to_end:
             # P1a-DEFAULT: the goal's end-to-end card cannot be reworked: its pin is immutable
             # and main already holds every build, so a new test attempt fails its red check.
             # Hold it for the person (like record_conflict) instead of a strike back to READY.
-            hold, strike = True, False
+            hold, strike, hold_kind = True, False, HoldKind.CARD_PROBLEM
             reason = f"{reason}. {E2E_HOLD_KO}"
         # One transaction: the FAILED row and the card's hold / strike land together, so a
         # crash in between never sends the card back to READY without them (§2.1).
         with self.conn:
             store.set_merge_status(self.conn, row.id, MergeStatus.FAILED, reason=reason_short(reason))
             if hold:
-                self.hold_one(card, reason, level=events.Level.HIGH)
+                self.hold_one(card, reason, level=events.Level.HIGH, kind=hold_kind)
             elif strike:
                 self._clear_judge_state(card.id)
                 self.strike(card, reason, verdict_id=verdict_id)
@@ -711,7 +719,9 @@ class MergeMixin:
             n = int(store.kv_get(self.conn, kv_infra(card.id), 0) or 0) + 1
             if n >= MERGE_INFRA_HOLD_AFTER:
                 self.reset_infra(card.id)
-                self._merge_failed(card, row, f"인프라 반복 실패: {reason}", hold=True)
+                self._merge_failed(
+                    card, row, f"인프라 반복 실패: {reason}", hold=True, hold_kind=HoldKind.INFRA
+                )
                 return
             store.kv_set(self.conn, kv_infra(card.id), n, now=self.now())
             self.set_card_state(

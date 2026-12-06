@@ -31,7 +31,7 @@ from orch.manager.repos import (
     test_card_ids,
 )
 from orch.manager.schedule import INFRA_BACKOFF_S, INFRA_HOLD_AFTER, INFRA_HOLD_PREFIX, build_card_pin
-from orch.model import Card, CardKind, CardState
+from orch.model import Card, CardKind, CardState, HoldKind
 from orch.runners.base import StoppableBackend
 from orch.store import repo as store
 
@@ -132,7 +132,12 @@ class CheckMixin:
             try:
                 pin = load_card_pin(canonical, tcard, repo_cards) if tcard is not None else None
             except PinError as e:
-                self.hold_one(card, f"고정된 수락 테스트가 기록과 다릅니다: {e}", level=events.Level.HIGH)
+                self.hold_one(
+                    card,
+                    f"고정된 수락 테스트가 기록과 다릅니다: {e}",
+                    level=events.Level.HIGH,
+                    kind=HoldKind.INFRA,
+                )
                 return
             if pin is None:
                 self.set_card_state(card, CardState.WAITING, reason="수락 테스트가 고정되지 않았습니다")
@@ -261,7 +266,13 @@ class CheckMixin:
             # Held at once with its own text (no retries, no infra counter, no strike).
             self.reset_infra(card.id)
             self._reset_check_infra(card.id)
-            self.hold_one(card, report.infra_error or "", level=events.Level.HIGH, attempt=attempt_id)
+            self.hold_one(
+                card,
+                report.infra_error or "",
+                level=events.Level.HIGH,
+                kind=HoldKind.CARD_PROBLEM,
+                attempt=attempt_id,
+            )
             return
         if report.infra:
             self._retry_checks(card, f"검사 장소 문제: {report.infra_error or '시간 초과'}", attempt_id)
@@ -293,7 +304,11 @@ class CheckMixin:
             if n >= INFRA_HOLD_AFTER:
                 store.kv_set(self.conn, key, None, now=now)
                 self.hold_one(
-                    card, f"{INFRA_HOLD_PREFIX}: {reason}", level=events.Level.HIGH, attempt=attempt_id
+                    card,
+                    f"{INFRA_HOLD_PREFIX}: {reason}",
+                    level=events.Level.HIGH,
+                    kind=HoldKind.INFRA,
+                    attempt=attempt_id,
                 )
                 return
             store.kv_set(self.conn, key, {"attempt": attempt_id, "n": n}, now=now)

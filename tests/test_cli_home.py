@@ -538,6 +538,28 @@ def test_settings_cred_runs_security_in_cooked_mode(paths):
     assert "키체인에 넣었습니다" in screen.message
 
 
+def test_todo_notice_with_cred_add_opens_the_token_step(paths):
+    """A manager notice offering op cred_add (DB schema 3, the setup-token to-dos) runs the
+    same token step as settings."""
+    from orch.creds import keychain_add_argv
+    from orch.human.render import NoticeView
+
+    notice = NoticeView(
+        key="token_missing",
+        kind="token_missing",
+        level="warn",
+        text_ko="Claude 토큰이 없습니다",
+        op="cred_add",
+    )
+    seen: list = []
+    w = World(paths, make_view(decisions=(), notices=(notice,)))
+    screen, term = w.screen([b"1", b"q"], run_attached=lambda argv: seen.append(list(argv)) or 0)
+    run_screen(screen, term)
+    assert seen == [keychain_add_argv("claude-setup-token")]
+    assert w.actions() == [("cred_add", validate_args(Op.CRED_ADD, {"kind": "claude-setup-token"}))]
+    assert "키체인에 넣었습니다" in screen.message
+
+
 def test_policy_apply_from_settings(paths):
     plan = "cd" * 32
     w = World(paths, policy_diff={"plan_hash": plan, "changed": True, "diff": "--- a/x\n+++ b/x\n+y"})

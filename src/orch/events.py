@@ -76,6 +76,17 @@ class Kind(StrEnum):
     PEER_REFUSED = "peer_refused"  # the human socket refused or limited a request (decision 2)
     CLI_VERSION = "cli_version"  # a CLI version followed, not followed or rolled back (decision 3)
     AGY_LOGIN = "agy_login"  # the manager's free `agy usage` login check (decision 5)
+    # Code-enforcement round (2026-12-07, DB schema 3).
+    SCOPE_VIOLATION = "scope_violation"  # a new (rule, path) at a collector snapshot (HIGH, DN-03)
+    UNCOLLECTED_FILES = "uncollected_files"  # ignored files or nested .git left behind (DN-22)
+    RECHECK_REUSED = "recheck_reused"  # a merge recheck reused the CHECKING report (DN-13)
+    BASELINE = "baseline"  # main's full_test baseline stored; WARN when it blocks the repo (DN-13)
+    R2_PREFLIGHT = "r2_preflight"  # an R2 place's readiness check result changed (DN-19)
+    R2_PLACE = "r2_place"  # a place's breaker opened or closed; payload "state" down|up (DN-21)
+    R2_IMAGE_PROBE = "r2_image_probe"  # import-shadow names measured on an R2 image (DN-32)
+    SOURCE_REPO = "source_repo"  # the person's repo and the canonical main differ (DN-09)
+    CRED_EXPIRING = "cred_expiring"  # the setup-token nears its one-year end (HIGH, DN-11)
+    PERMISSIONS = "permissions"  # a private dir's mode was tightened or a root refused (DN-37)
 
 
 #: P1a-DEFAULT: the fixed set of subject keys below; anything else is a ValueError.

@@ -42,6 +42,8 @@ from orch.model import (
     CardKind,
     CardState,
     GoalState,
+    HoldFingerprint,
+    HoldKind,
     Offering,
 )
 from orch.proc import StopReason
@@ -193,17 +195,33 @@ class ScheduleMixin:
         return ok
 
     def hold_one(
-        self, card: Card, why: str, *, level: events.Level = events.Level.WARN, **subjects: str | None
+        self,
+        card: Card,
+        why: str,
+        *,
+        level: events.Level = events.Level.WARN,
+        kind: HoldKind | None = None,
+        fingerprint: HoldFingerprint | None = None,
+        facts: Mapping[str, Any] | None = None,
+        **subjects: str | None,
     ) -> bool:
+        """Hold one card with a HELD event. ``kind``, ``fingerprint`` and ``facts`` are
+        stored with the hold (DB schema 3, ``store.hold_card``); the event names the kind."""
         with self.conn:
-            ok = store.hold_card(self.conn, card.id, why[:300], now=self.now())
+            ok = store.hold_card(
+                self.conn, card.id, why[:300], kind=kind, fingerprint=fingerprint, facts=facts, now=self.now()
+            )
             if ok:
+                payload: dict[str, Any] = {"reason": why[:300]}
+                if kind is not None:
+                    payload["kind"] = HoldKind(kind).value
                 self.emit(
                     events.Kind.HELD,
                     level,
                     subjects=self.card_subjects(card, **subjects),
-                    payload={"reason": why[:300]},
+                    payload=payload,
                 )
+                store.clear_card_retry(self.conn, card.id)  # its persisted copy (schema 3)
         if ok:
             # After an unhold the person's decision starts the card afresh.
             self._retry_states().pop(card.id, None)
@@ -215,15 +233,25 @@ class ScheduleMixin:
         """A counted failure (§5): the card goes back to READY, or at three in a row the
         lineage and its waiting cards are held with a HIGH event."""
         now = self.now()
+        acc = card.spec.acceptance
         with self.conn:
-            n = store.add_strike(self.conn, card.lineage_id, now=now)
+            n = store.add_strike(
+                self.conn,
+                card.lineage_id,
+                card_id=card.id,
+                test_ids=acc.test_ids if acc is not None else (),
+                attempt_id=attempt_id,
+                verdict_id=verdict_id,
+                reason=reason[:300],
+                now=now,
+            )
             if n >= STRIKES_TO_HOLD:
                 why = f"3연속 실패: {reason}"[:300]
                 store.hold_lineage(self.conn, card.lineage_id, why, now=now)
                 held: list[str] = []
                 for c in store.list_cards(self.conn, lineage_id=card.lineage_id):
                     if c.id == card.id or c.state in (CardState.WAITING, CardState.READY):
-                        if store.hold_card(self.conn, c.id, why, now=now):
+                        if store.hold_card(self.conn, c.id, why, kind=HoldKind.STRIKES, now=now):
                             held.append(c.id)
                 self.emit(
                     events.Kind.HELD,
@@ -260,7 +288,13 @@ class ScheduleMixin:
             store.kv_set(self.conn, kv_infra(card.id), n, now=self.now())
             if n >= INFRA_HOLD_AFTER:
                 store.kv_set(self.conn, kv_infra(card.id), 0, now=self.now())
-                self.hold_one(card, f"{hold_prefix}: {reason}", level=events.Level.HIGH, attempt=attempt_id)
+                self.hold_one(
+                    card,
+                    f"{hold_prefix}: {reason}",
+                    level=events.Level.HIGH,
+                    kind=HoldKind.INFRA,
+                    attempt=attempt_id,
+                )
                 return
             self.set_card_state(card, CardState.READY, reason=reason, level=events.Level.WARN)
         rs = self._retry_for(card.id)
@@ -740,7 +774,12 @@ class ScheduleMixin:
             try:
                 pin = load_card_pin(canonical, tcard, repo_cards) if tcard is not None else None
             except PinError as e:
-                self.hold_one(card, f"고정된 수락 테스트가 기록과 다릅니다: {e}", level=events.Level.HIGH)
+                self.hold_one(
+                    card,
+                    f"고정된 수락 테스트가 기록과 다릅니다: {e}",
+                    level=events.Level.HIGH,
+                    kind=HoldKind.INFRA,
+                )
                 return False
             if pin is None:
                 self.waiting_reason[card.id] = "수락 테스트가 아직 고정되지 않았습니다"
@@ -768,7 +807,7 @@ class ScheduleMixin:
                 # S15: no build attempt can supply these test files (nonexec test_added), so
                 # the card is held before a paid run; the check after a run stays the backstop.
                 why = f"{pipeline.CRITERION_TEST_PATH_KO}: {', '.join(missing[:5])}"
-                self.hold_one(card, why, level=events.Level.HIGH)
+                self.hold_one(card, why, level=events.Level.HIGH, kind=HoldKind.CARD_PROBLEM)
                 return False
         role = KIND_ROLE[card.spec.kind]
         with self.conn:
@@ -1112,7 +1151,9 @@ class ScheduleMixin:
             return
         if blocked:
             self.reset_infra(card.id)
-            self.hold_one(card, f"blocked: {result.blocked_reason}", attempt=ra.attempt_id)
+            self.hold_one(
+                card, f"blocked: {result.blocked_reason}", kind=HoldKind.BLOCKED, attempt=ra.attempt_id
+            )
             return
         if outcome is Outcome.SUCCEEDED:
             # No reset_infra here: a finished worker says nothing about the R2 place, and
@@ -1169,7 +1210,11 @@ class ScheduleMixin:
         offerings = self.config.routes.get(role, ()) if self.config is not None else ()
         if not any(o.model_vendor not in rs.blocked_vendors for o in offerings):
             self.hold_one(
-                card, f"{POLICY_BLOCK_HOLD}: {reason}", level=events.Level.HIGH, attempt=ra.attempt_id
+                card,
+                f"{POLICY_BLOCK_HOLD}: {reason}",
+                level=events.Level.HIGH,
+                kind=HoldKind.INFRA,
+                attempt=ra.attempt_id,
             )
             return
         self.infra_retry(

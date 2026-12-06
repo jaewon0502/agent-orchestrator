@@ -36,6 +36,7 @@ __all__ = [
     "CliRefusedView",
     "DecisionView",
     "LimitView",
+    "NoticeView",
     "OfferingOffView",
     "PlaceView",
     "QuotaView",
@@ -65,6 +66,9 @@ CLI_REFUSED_KV = "cli:refused"
 QUOTA_STALE_S = 15 * 60
 #: Cut for one reason string on the board (characters, before width fitting).
 REASON_MAX = 80
+#: P1a-DEFAULT: cut for a manager notice's text in its '지금 할 일' row (characters). The
+#: board fits the row to the screen width; the item's details page shows these 500.
+NOTICE_TEXT_MAX = 500
 
 _GRAY, _GREEN, _YELLOW, _RED, _BOLD, _RESET = (
     "\x1b[90m",
@@ -153,6 +157,19 @@ class CliRefusedView:
 
 
 @dataclass(frozen=True, slots=True)
+class NoticeView:
+    """A manager-written '지금 할 일' row (DB schema 3, ``repo.list_notices``)."""
+
+    key: str
+    kind: str  # NoticeKind value; it becomes the TodoItem kind
+    level: str
+    target_id: str | None = None
+    text_ko: str = ""
+    op: str | None = None
+    args: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class TopView:
     now: float
     merged: int
@@ -182,6 +199,8 @@ class TopView:
     #: §12 "덜어내기 낭비": attempts shed for memory and the tokens they had spent.
     shed_waste_attempts: int = 0
     shed_waste_tokens: int = 0
+    #: Manager notices, highest level first (``repo.list_notices``).
+    notices: tuple[NoticeView, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -206,6 +225,7 @@ class TopView:
             goals_needing_cards=tuple(d.get("goals_needing_cards") or ()),
             offerings_off=many("offerings_off", OfferingOffView),
             cli_refused=many("cli_refused", CliRefusedView),
+            notices=many("notices", NoticeView),
         )
         return cls(**base)
 
@@ -369,6 +389,18 @@ def load_top_view(
         agy_login_needed=isinstance(login, Mapping),
         agy_login_reason=login_reason if isinstance(login_reason, str) and login_reason else None,
         cli_refused=_cli_refused(repo.kv_get(conn_ro, CLI_REFUSED_KV)),
+        notices=tuple(
+            NoticeView(
+                key=n.key,
+                kind=n.kind.value,
+                level=n.level,
+                target_id=n.target_id,
+                text_ko=n.text_ko,
+                op=n.op,
+                args=dict(n.args),
+            )
+            for n in repo.list_notices(conn_ro)
+        ),
     )
 
 
@@ -500,11 +532,14 @@ def _pause_text(view: TopView) -> str:
 
 # --------------------------------------------------------------------------- 지금 할 일
 
+_OP_VALUES = frozenset(o.value for o in Op)
+
 
 def todo_items(view: TopView) -> list[TodoItem]:
     """The numbered '지금 할 일' list for P1a (§18.1 table, P1a rows), in that order:
     stops and pause, holds, goals needing a card file, control files to apply, the agy
-    login, offerings to turn back on, CLI versions not followed, then setup steps
+    login, offerings to turn back on, CLI versions not followed, manager notices (highest
+    level first), then setup steps
     (P1a-DEFAULT order: the login comes before the offerings it turned off). A full stop
     and a pause are one item, since `resume` with scope all lifts both."""
     rows: list[tuple[str, str | None, str, str | None, dict[str, Any]]] = []
@@ -601,6 +636,10 @@ def todo_items(view: TopView) -> list[TodoItem]:
                 {},
             )
         )
+    for n in view.notices:
+        # Manager notices (DB schema 3): the manager clears a row once it no longer holds.
+        op = n.op if n.op in _OP_VALUES else None
+        rows.append((n.kind, n.target_id, _c(n.text_ko, NOTICE_TEXT_MAX), op, dict(n.args) if op else {}))
     if view.r2_runner_missing:
         rows.append(
             (

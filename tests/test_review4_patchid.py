@@ -169,7 +169,7 @@ def test_schema_1_db_migrates_and_its_verdicts_still_pin(tmp_path: Path) -> None
     )
     # A read-only reader before the manager migrated does not trip over the missing column.
     assert store.get_verdict(conn, "V1").content_id is None
-    assert dbmod.migrate(conn) == dbmod.SCHEMA_VERSION == 2
+    assert dbmod.migrate(conn) == dbmod.SCHEMA_VERSION == 3
     assert [v.id for v in store.lineage_fails_by_patch_id(conn, "C1", "p-old", content_id="c1:a")] == ["V1"]
     conn.close()
 

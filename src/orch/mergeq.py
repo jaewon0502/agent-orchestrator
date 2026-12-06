@@ -61,7 +61,7 @@ from orch.gitops import (
     content_id,
     matches_any,
 )
-from orch.model import Card, CardKind, CardState, MergeStatus, Size
+from orch.model import Card, CardKind, CardState, HoldKind, MergeStatus, Size
 from orch.session import clean_text
 from orch.store import repo as store
 from orch.store.db import Connection
@@ -906,7 +906,7 @@ def record_conflict(
     with conn:
         if candidate.end_to_end:
             reason = f"종단 수락 테스트가 main과 겹칩니다. 계획을 고쳐야 합니다: {paths}"
-            store.hold_card(conn, row.card_id, reason, now=now)
+            store.hold_card(conn, row.card_id, reason, kind=HoldKind.CARD_PROBLEM, now=now)
         else:
             reason = f"main과 겹치는 변경이 있어 새 main에서 다시 작업합니다(실패로 세지 않음): {paths}"
             store.set_card_state(

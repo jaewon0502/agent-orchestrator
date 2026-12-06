@@ -41,6 +41,15 @@ BLOCKED_REASONS: tuple[str, ...] = (
 #: Mark of the worker's own words in a handoff (§10).
 UNVERIFIED = "미확인"
 
+#: Keys the manager adds to a handoff next to ``build_handoff``'s own, through
+#: ``save_handoff(extra=...)``. Manager facts only; text a worker or judge wrote stays
+#: inside the untrusted block of the prompt like the rest of the handoff (§10, §16.7).
+HANDOFF_CHECK_REPORT = "check_report"  # CheckReport.handoff_ko() text
+HANDOFF_SCOPE_VIOLATIONS = "scope_violations"  # [[rule, path], ...] at the last snapshot (DN-03)
+HANDOFF_FIX_LIST = "fix_list"  # [{"id", "path", "severity", "text"}] of a PASS_CONDITIONAL (DN-16)
+HANDOFF_UNCOLLECTED = "uncollected_files"  # {"paths", "more", "bytes"} not collected (DN-22)
+HANDOFF_MERGE_CONFLICT = "merge_conflict"  # {"paths", "judged_tree", "diff"} (DN-31)
+
 #: P1a-DEFAULT: length caps for the worker's claims (characters / items).
 CLAIM_MAX_CHARS = 2000
 RULED_OUT_MAX_ITEMS = 20

@@ -900,6 +900,9 @@ class HomeScreen:
             self.card_file_flow(str(item.args["goal_id"]))
         elif op is Op.POLICY_APPLY:
             self.policy_flow()
+        elif op is Op.CRED_ADD:
+            # The token step, e.g. a manager notice about the setup-token (DB schema 3).
+            self.cred_flow()
         elif item.kind.startswith("setup_"):
             self.setup_item_flow(item)
         else:

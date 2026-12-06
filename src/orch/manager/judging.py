@@ -43,7 +43,7 @@ from orch.manager.repos import (
     load_card_pin,
     test_card_paths,
 )
-from orch.model import CardKind, CardState, Offering, RoleName, VerdictValue
+from orch.model import CardKind, CardState, HoldKind, Offering, RoleName, VerdictValue
 from orch.router import NoSelection, ReleasePacer
 from orch.store import repo as store
 from orch.types import Outcome
@@ -291,7 +291,12 @@ class JudgeMixin:
             try:
                 pin = load_card_pin(canonical, tcard, repo_cards) if tcard is not None else None
             except PinError as e:
-                self.hold_one(card, f"고정된 수락 테스트가 기록과 다릅니다: {e}", level=events.Level.HIGH)
+                self.hold_one(
+                    card,
+                    f"고정된 수락 테스트가 기록과 다릅니다: {e}",
+                    level=events.Level.HIGH,
+                    kind=HoldKind.INFRA,
+                )
                 return False
             acc_globs = pin.paths if pin is not None else tuple(card.spec.acceptance.paths)
         goal = store.get_goal(self.conn, card.goal_id)
