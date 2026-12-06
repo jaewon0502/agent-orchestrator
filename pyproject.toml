@@ -1,14 +1,16 @@
 [project]
 name = "agent-orchestrator"
 version = "0.0.1"
-description = "Multi-agent development orchestrator. P0: CLI adapters and measurement."
+description = "Multi-agent development orchestrator."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
-# P0 has no human `orch` command (DESIGN §19.4). This is a developer tool for P0 checks.
+# The person types only `orch` and `orch stop` (DESIGN §18.1, §19.3).
+orch = "orch.cli:main"
+# Developer tool for the P0 checks.
 orch-p0 = "orch.dev.cli:main"
 
 [build-system]
@@ -26,6 +28,7 @@ markers = [
   "macos: needs macOS",
   "linux: needs Linux",
   "slow: takes more than a few seconds",
+  "docker: needs a real Docker daemon; skipped unless ORCH_DOCKER_TESTS=1",
 ]
 
 [tool.ruff]

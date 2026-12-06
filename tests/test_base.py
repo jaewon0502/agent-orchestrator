@@ -195,8 +195,8 @@ def test_problem_code_values_are_unique_and_grouped():
     consts = _constants()
     assert len(set(consts.values())) == len(consts), "two constants share a value"
     assert set(consts.values()) == pc.ALL
-    assert pc.ALL == pc.PRECHECK | pc.INIT_CHECK | pc.PROC | pc.DETECT
-    groups = [pc.PRECHECK, pc.INIT_CHECK, pc.PROC, pc.DETECT]
+    assert pc.ALL == pc.PRECHECK | pc.INIT_CHECK | pc.PROC | pc.DETECT | pc.JUDGE | pc.ATTEMPT
+    groups = [pc.PRECHECK, pc.INIT_CHECK, pc.PROC, pc.DETECT, pc.JUDGE, pc.ATTEMPT]
     assert sum(len(g) for g in groups) == len(pc.ALL), "a code sits in two groups"
     assert pc.HARNESS_DRIFT <= pc.ALL and pc.INIT_CHECK <= pc.HARNESS_DRIFT
 

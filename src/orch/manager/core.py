@@ -1,0 +1,1052 @@
+"""The manager: the only DB writer, one main thread (DESIGN §2.1, §2.2, §14 P1a).
+
+Threading model (P1a wave 2/3): ONE main thread owns the read-write connection
+and does every DB write; each state change is one ``with conn:`` plus
+``events.emit``. Long work (worker CLI runs, R2 checks, judge runs, candidate
+builds) runs on worker threads that never open the DB: they post a callback
+onto a queue that the main loop drains. Human requests arriving on socket
+threads are handed to the main thread the same way and answered within a few
+seconds (``handle``).
+
+``tick()`` is one deterministic iteration (heartbeat, stop-request file, thread
+results, human requests, measurement and shedding, scheduling, dispatch of
+checks, judges and merges). ``run_forever()`` repeats it every ``tick_s`` or
+when a thread posts a result. Tests drive ``tick()`` themselves with an
+injected clock.
+
+No fixed concurrency count exists: admission (§17.3) decides how many workers
+run; checks, judges and merges are bounded only by the cards in those states.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import os
+import queue
+import stat
+import statistics
+import sys
+import threading
+import time
+import traceback
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from orch import events, proc
+from orch.adapters.base import WorkerAdapter
+from orch.admission import GiB, MacPoint, Mode, Reservation, ShedCandidate, pick_victim
+from orch.control.schema import DOCKER_KINDS, ControlConfig, ControlError, HostConfig, parse_control
+from orch.creds import CredentialSource
+from orch.human import protocol, render
+from orch.human.identity import IdentityGate
+from orch.human.protocol import ErrorCode, Request, Response, fail
+from orch.human.render import PAUSE_KV_KEY
+from orch.human.server import HumanServer, PeerCheck, PeerContext, check_socket_path, make_peer_check
+from orch.manager.checking import CheckMixin
+from orch.manager.judging import JudgeMixin
+from orch.manager.merging import MergeMixin
+from orch.manager.ops import OpsMixin
+from orch.manager.places import Places
+from orch.manager.recovery import RecoveryMixin
+from orch.manager.repos import Canonicals
+from orch.manager.schedule import ScheduleMixin
+from orch.model import Card, MergeStatus, Offering
+from orch.pipeline import Baseline, R2Plan
+from orch.router import BundleKey, BundleState
+from orch.runners.base import R2Backend
+from orch.store import db as storedb
+from orch.store import repo as store
+from orch.store.db import Connection
+
+__all__ = ["Manager", "ManagerLocked", "RunningAttempt", "SideJob"]
+
+#: P1a-DEFAULT: a human request waits this long for the main thread (§19.3 "answer < ~5 s");
+#: shorter than the CLI's own 5 s wait, so the person reads the manager's answer.
+HUMAN_TIMEOUT_S = 4.0
+#: P1a-DEFAULT: `orch stop` waits at most this long for the main thread to record the stop.
+#: The running attempts are told to stop before that wait; a full stop not yet recorded
+#: by then is made durable with the stop-request file (§11.2, the CLI's 3 s budget).
+STOP_ANSWER_S = 2.0
+#: P1a-DEFAULT: judge run deadline (§8.2); the judge reads only a snapshot.
+JUDGE_TIMEOUT_S = 20 * 60.0
+#: P1a-DEFAULT: one R2 job (all commands of one check stage) may take this long.
+R2_TIMEOUT_S = 30 * 60.0
+#: P1a-DEFAULT: R2 container limits (§7.1 R2); hosts.toml has no per-job limits yet.
+R2_MEMORY_MB = 2048
+R2_CPUS = 2.0
+R2_PIDS = 512
+#: P1a-DEFAULT: a Mac-hosted VM host without memory_gib_hint counts as 2 GiB (§14 P1a,
+#: docker_local "Docker 메모리 2GiB 정도", §17.4).
+MAC_VM_DEFAULT_GIB = 2.0
+#: P1a-DEFAULT: an R2 backend that could not be built is tried again after this long.
+R2_RETRY_S = 60.0
+#: P1a-DEFAULT: merge back-pressure (§12) uses the median of this many recent merges ...
+MERGE_TIME_SAMPLES = 10
+#: ... and this per-merge time until 3 merges of the repo were measured.
+MERGE_TIME_PRIOR_S = 5 * 60.0
+MERGE_TIME_MIN_SAMPLES = 3
+#: Environment keys the manager passes to workers as their source environment; the
+#: adapters' allowlists pick from these (§7.2). The manager holds no secret in it.
+SOURCE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+
+# Why a running attempt was asked to stop (decides the card's next state).
+STOP_ALL = "stop_all"  # orch stop (all) or the stop-request file: card STOPPED
+STOP_CARD = "stop_card"  # orch stop --card: card STOPPED
+STOP_ROUTE = "stop_route"  # orch stop --offering/--vendor: card READY, other offering next
+SHED = "shed"  # §17.5 stage 3: card READY, not counted
+CANCEL = "cancel"  # goal cancelled: card CANCELLED
+SHUTDOWN = "shutdown"  # manager exit: card READY
+
+MSG_LOCKED = "관리 프로그램이 이미 실행 중입니다"
+MSG_BUSY = "관리 프로그램이 바쁩니다. 잠시 뒤 다시 하세요"
+MSG_STILL_RUNNING = (
+    "요청을 아직 처리하고 있습니다. 끝나면 그대로 반영되니 다시 하지 말고 잠시 뒤 orch events로 확인하세요"
+)
+MSG_INTERNAL = "관리 프로그램 내부 오류입니다. orch events를 확인하세요"
+MSG_NO_POLICY = "제어 파일이 아직 반영되지 않아 작업을 시작하지 않습니다 (orch policy diff → apply)"
+
+
+class ManagerLocked(RuntimeError):
+    """Another manager holds the manager lock (§2.1: one manager per user)."""
+
+
+@dataclass
+class RunningAttempt:
+    """An attempt whose worker thread is still running (main-thread state)."""
+
+    attempt_id: str
+    card_id: str
+    lineage_id: str
+    repo_id: str
+    offering: Offering
+    place: str
+    started_at: float
+    peak: int
+    #: Read by ``run_attempt`` as an external stop (StopReason.EXTERNAL).
+    stop: threading.Event = field(default_factory=threading.Event)
+    shed_flag: threading.Event = field(default_factory=threading.Event)
+    stop_kind: str | None = None
+    pgid: int | None = None
+    #: Measured phys_footprint of the attempt's process tree (§17.2); 0 until measured.
+    current: int = 0
+    samples: int = 0
+    pressured: int = 0
+    stop_detail: str = ""
+
+    def pressure_fraction(self) -> float:
+        """Share of the attempt's samples with the place under pressure (§5 timeout rule)."""
+        return self.pressured / self.samples if self.samples else 0.0
+
+    def request_stop(self, kind: str, detail: str) -> None:
+        if self.stop_kind is None:
+            self.stop_kind = kind
+        if kind == SHED:
+            self.shed_flag.set()  # set BEFORE the stop request (W2-A contract)
+        self.stop_detail = self.stop_detail or detail
+        self.stop.set()
+
+
+@dataclass
+class SideJob:
+    """A judge run, an R2 check job or a merge (candidate and recheck) running for a
+    card on a worker thread (main-thread state; read by any thread through
+    ``_retry_copy``).
+
+    §11.2: a full stop ends every worker process group and cancels running remote
+    jobs, and a judge is a worker (§0 작업자). ``stop`` reaches the judge's
+    ``proc.run`` (immediately: an R0 judge has no work to keep) and the job's R2
+    backend (``runners.base.StoppableBackend``); a result that comes back after a
+    stop is not applied (``Manager.side_dropped``).
+    """
+
+    card_id: str
+    kind: str  # "judge" | "checks" | "merge"
+    offering: Offering | None = None
+    stop: proc.StopRequest = field(default_factory=proc.StopRequest)
+    stop_kind: str | None = None
+    #: Process group of a running judge CLI (its self-deadline wrapper), once spawned.
+    pgid: int | None = None
+
+    def request_stop(self, kind: str, detail: str) -> bool:
+        if self.stop_kind is not None:
+            return False
+        self.stop_kind = kind
+        self.stop.request(proc.StopReason.EXTERNAL, detail, immediate=True)
+        return True
+
+    def matches(self, scope: str, target: str | None) -> bool:
+        """Is this job covered by a stop of ``scope``/``target``? An offering or vendor
+        stop reaches only judges, the jobs that run an offering."""
+        if scope == "all":
+            return True
+        if scope == "card":
+            return self.card_id == target
+        if self.offering is None:
+            return False
+        if scope == "offering":
+            return self.offering.id == target
+        return scope == "vendor" and self.offering.model_vendor == target
+
+
+class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, RecoveryMixin):
+    """The P1a manager. See the module docstring.
+
+    Injection points (production wiring in ``orch.manager.__main__``):
+
+    - ``clock``: epoch seconds for every DB time, the router and admission.
+      Worker deadlines use real time (the self-deadline wrapper is a separate process).
+    - ``adapters``: harness -> WorkerAdapter; ``exe_for``: harness -> pinned CLI path
+      (called on a worker thread, may run detection); ``credential_source``: the
+      keychain (read on a worker thread only).
+    - ``r2_factory``: HostConfig -> R2Backend for the first enabled docker host.
+    - ``measure``: one Mac measurement point, or None when it could not be read.
+    - ``footprint``: process-group ids of running attempts -> their measured memory
+      (phys_footprint of each process tree, §17.2); None: not measured (current 0).
+    - ``judge_run``: replaces ``proc.run`` inside ``judge.run_judge`` (tests).
+    - ``attempt_kwargs``: extra keyword arguments for ``attempt.run_attempt``
+      (tests shorten graces and ticks); ``attempt_timeout_s``: override of the
+      card's ``timeout_min`` (tests); ``judge_timeout_s``, ``r2_timeout_s``.
+    - ``identity`` / ``peer_check``: for the human socket (``serve_socket``).
+    """
+
+    def __init__(
+        self,
+        paths: Any,
+        *,
+        clock: Callable[[], float] = time.time,
+        adapters: Mapping[str, WorkerAdapter],
+        exe_for: Callable[[str], str],
+        credential_source: CredentialSource,
+        r2_factory: Callable[[HostConfig], R2Backend],
+        measure: Callable[[], MacPoint | None],
+        footprint: Callable[[Sequence[int]], Mapping[int, int]] | None = None,
+        tick_s: float = 1.0,
+        serve_socket: bool = True,
+        manager_pid: int | None = None,
+        identity: IdentityGate | None = None,
+        peer_check: PeerCheck | None = None,
+        judge_run: Callable[..., proc.RunResult] | None = None,
+        attempt_kwargs: Mapping[str, Any] | None = None,
+        attempt_timeout_s: float | None = None,
+        judge_timeout_s: float = JUDGE_TIMEOUT_S,
+        r2_timeout_s: float = R2_TIMEOUT_S,
+        source_env: Mapping[str, str] | None = None,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        self.paths = paths
+        self.clock = clock
+        self.adapters = dict(adapters)
+        self.exe_for = exe_for
+        self.credential_source = credential_source
+        self.r2_factory = r2_factory
+        self.footprint = footprint
+        self.tick_s = float(tick_s)
+        self.serve_socket = serve_socket
+        self.manager_pid = manager_pid if manager_pid is not None else os.getpid()
+        self.identity = identity
+        self.peer_check = peer_check
+        self.judge_run = judge_run
+        self.attempt_kwargs = dict(attempt_kwargs or {})
+        self.attempt_timeout_s = attempt_timeout_s
+        self.judge_timeout_s = float(judge_timeout_s)
+        self.r2_timeout_s = float(r2_timeout_s)
+        if source_env is None:
+            source_env = {k: os.environ[k] for k in SOURCE_ENV_KEYS if k in os.environ}
+        self.source_env = dict(source_env)
+        self._log = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
+
+        self.places = Places(measure)
+        self.canonicals = Canonicals(paths)
+        self.config: ControlConfig | None = None
+        self.config_error: str | None = MSG_NO_POLICY
+        self.bundles: dict[BundleKey, BundleState] = {}
+        self.running: dict[str, RunningAttempt] = {}
+        #: card id -> the job running for it on a worker thread ("checks", "judge", "merge").
+        self.busy: dict[str, str] = {}
+        #: card id -> its judge, check or merge job, for stops (§11.2); see SideJob.
+        self.side_jobs: dict[str, SideJob] = {}
+        #: card id -> why it waits for a cross-vendor judge (shown as 결정 필요).
+        self.judge_waiting: dict[str, str] = {}
+        #: card id -> {verify offering id: until} skipped after it gave no usable verdict.
+        self.judge_excluded: dict[str, dict[str, float]] = {}
+        #: card id -> why a READY card did not start this tick.
+        self.waiting_reason: dict[str, str] = {}
+        #: repo id -> why its merge queue is stopped (integrity problem, §7.1).
+        self.merge_stopped: dict[str, str] = {}
+        #: repo id -> card id being merged.
+        self.merging: dict[str, str] = {}
+        self.baselines: dict[str, dict[object, Baseline]] = {}
+        #: The docker host the baselines were measured on (see r2_plan).
+        self._baseline_place: HostConfig | None = None
+        self._r2_backends: dict[str, R2Backend] = {}
+        #: host id -> (why its R2 backend could not be built, when); retried after R2_RETRY_S.
+        self.r2_errors: dict[str, tuple[str, float]] = {}
+
+        self.conn: Connection | None = None  # type: ignore[assignment]
+        self._q: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._human_q: queue.Queue[tuple[Request, PeerContext, Future[Response]]] = queue.Queue()
+        self._wake = threading.Event()
+        self._threads: set[threading.Thread] = set()
+        self._threads_lock = threading.Lock()
+        self._lock_fd: int | None = None
+        self._server: HumanServer | None = None
+        self._main_thread: threading.Thread | None = None
+        self._stopping = threading.Event()
+        self._closed = False
+        self._started = False
+
+    # ------------------------------------------------------------------ lifecycle
+
+    def now(self) -> float:
+        return float(self.clock())
+
+    def start(self) -> None:
+        """Lock, open and migrate the DB, load the applied config, recover, serve the socket."""
+        if self._started:
+            raise RuntimeError("manager already started")
+        if self.serve_socket:
+            # Before the lock and the DB: a socket path the OS cannot bind would fail
+            # only after recovery ran (SocketPathTooLong, S36).
+            check_socket_path(self.paths.human_socket)
+        self.paths.ensure()
+        self._acquire_lock()
+        # The heartbeat file may still hold the previous manager's time; the watchdog
+        # prefers it to the lock time, so a fresh one is written before recovery (§2.1).
+        self._heartbeat()
+        try:
+            self.conn = storedb.open_db(self.paths.db)
+            storedb.migrate(self.conn)
+            self._main_thread = threading.current_thread()
+            self._ensure_dirs()
+            self._load_config()
+            self._load_bundles()
+            self._recover()
+            self._heartbeat()
+            with self.conn:
+                self.emit(events.Kind.MANAGER_STARTED, events.Level.INFO, payload={"pid": self.manager_pid})
+            if self.serve_socket:
+                self._server = HumanServer(
+                    self.paths.human_socket,
+                    self.handle,
+                    peer_check=self.peer_check
+                    or make_peer_check(manager_pid=self.manager_pid, spawned_pgids=self._spawned_pgids),
+                    identity=self.identity,
+                )
+                self._server.start()
+        except BaseException:
+            self._close_resources()
+            raise
+        self._started = True
+
+    def run_forever(self) -> None:
+        """Tick until ``request_shutdown`` (or a signal handler) asks to stop, then shut down."""
+        try:
+            while not self._stopping.is_set():
+                try:
+                    self.tick()
+                except Exception:  # one broken tick must not end the manager
+                    self._log("manager tick failed:\n" + traceback.format_exc())
+                self._wake.wait(self.tick_s)
+                self._wake.clear()
+        finally:
+            self.shutdown()
+
+    def request_shutdown(self) -> None:
+        """Thread- and signal-safe: the loop ends after the current tick."""
+        self._stopping.set()
+        self._wake.set()
+
+    def shutdown(self, timeout: float = 30.0) -> None:
+        """Stop the running attempts (not counted), wait a bounded time for threads, close."""
+        if self._closed:
+            return
+        self._stopping.set()
+        if self._started and self.conn is not None:
+            for ra in list(self.running.values()):
+                ra.request_stop(SHUTDOWN, "관리 프로그램 종료")
+            # Judges and R2 jobs end too (their results are not applied); the cards keep
+            # their state and are dispatched again after the restart (§2.1, §11.2).
+            self.stop_side_jobs("all", None, SHUTDOWN, "관리 프로그램 종료")
+            deadline = time.monotonic() + timeout
+            while self.live_threads() and time.monotonic() < deadline:
+                self._drain_results()
+                time.sleep(0.02)
+            self._drain_results()
+            if self.live_threads() or self.running:
+                # Start-up recovery ends these attempts (superseded, not counted) and
+                # removes their worktrees; their wip refs keep the work (§2.1).
+                self._log(
+                    f"shutdown: {self.live_threads()} worker threads still busy; attempts left "
+                    f"to start-up recovery: {sorted(self.running)[:20]}"
+                )
+        self._close_resources()
+
+    def _close_resources(self) -> None:
+        self._closed = True
+        if self._server is not None:
+            with contextlib.suppress(Exception):
+                self._server.close()
+            self._server = None
+        if self.conn is not None:
+            with contextlib.suppress(Exception):
+                self.conn.close()
+        self.conn = None
+        if self._lock_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self._lock_fd)  # closing releases the flock
+            self._lock_fd = None
+
+    def _acquire_lock(self) -> None:
+        flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW
+        fd = os.open(self.paths.manager_lock, flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            raise ManagerLocked(MSG_LOCKED) from None
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{self.manager_pid}\n".encode())
+        self._lock_fd = fd
+
+    def _ensure_dirs(self) -> None:
+        for d in (self.tmp_dir, self.paths.state_root / "repos"):
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not self.paths.git_config.exists():
+            # P1a-DEFAULT: `orch init` writes it; a manager started without init writes the same file.
+            from orch.envbuild import MANAGER_GITCONFIG
+
+            fd = os.open(self.paths.git_config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(MANAGER_GITCONFIG)
+
+    @property
+    def tmp_dir(self) -> Path:
+        return self.paths.state_root / "tmp"
+
+    # ------------------------------------------------------------------ the loop
+
+    def tick(self) -> None:
+        """One iteration of the main loop (deterministic for a given clock and queue).
+
+        Each phase runs on its own: one that raises does not keep the later phases from
+        running (a broken check dispatch must not stall judges and merges for every
+        repo). The first error is raised again at the end of the tick, the others are
+        logged. Fail-closed exceptions: without a stop-file check nothing is dispatched,
+        and without measurement no new attempt starts.
+
+        P1a-DEFAULT reading of `orch pause` ("새 작업을 내보내지 않음", §11.2, §18): no new
+        attempt, judge run or merge starts; the checks of finished attempts go on (no
+        LLM run, nothing lands on main) and running jobs end normally.
+        """
+        if self.conn is None:
+            raise RuntimeError("manager not started")
+        now = self.now()
+        errors: list[tuple[str, BaseException]] = []
+
+        def phase(fn: Callable[..., None], *args: Any) -> bool:
+            try:
+                fn(*args)
+                return True
+            except Exception as e:
+                errors.append((getattr(fn, "__name__", "phase"), e))
+                if self.conn is not None and self.conn.in_transaction:
+                    with contextlib.suppress(Exception):
+                        self.conn.rollback()
+                return False
+
+        self._heartbeat()
+        stop_ok = phase(self._check_stop_file)
+        phase(self._drain_results)
+        phase(self._drain_human)
+        measured = phase(self._measure_and_shed, now)
+        if self.config is not None and stop_ok:
+            phase(self._expire_judge_exclusions, now)
+            phase(self._promote_waiting)
+            try:
+                paused = self.paused()
+            except Exception as e:  # cannot tell: hold new judge runs and merges
+                errors.append(("paused", e))
+                paused = True
+            # Finishing work first: a JUDGING card takes the Mac admission gate before a
+            # new attempt does, so a READY backlog cannot keep its judge waiting (§17.3).
+            if not paused:
+                phase(self._dispatch_judges)
+            if measured:
+                phase(self._schedule)
+            phase(self._dispatch_checks)
+            if not paused:
+                phase(self._dispatch_merges)
+        if errors:
+            for name, e in errors[1:]:
+                self._log(f"manager tick phase {name} failed:\n" + "".join(traceback.format_exception(e)))
+            raise errors[0][1]
+
+    def post(self, callback: Callable[[], None]) -> None:
+        """Worker threads hand their result to the main thread (never touch the DB themselves)."""
+        self._q.put(callback)
+        self._wake.set()
+
+    def _drain_results(self) -> None:
+        while True:
+            try:
+                cb = self._q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                cb()
+            except Exception:
+                self._log("manager callback failed:\n" + traceback.format_exc())
+                if "pytest" in sys.modules:
+                    raise
+
+    def _drain_human(self) -> None:
+        while True:
+            try:
+                req, ctx, fut = self._human_q.get_nowait()
+            except queue.Empty:
+                return
+            if not fut.set_running_or_notify_cancel():
+                continue
+            fut.set_result(self._dispatch_op(req, ctx))
+
+    def spawn(self, name: str, fn: Callable[..., None], *args: Any) -> None:
+        """Run ``fn(*args)`` on a worker thread; ``fn`` posts its own result callback."""
+
+        def main() -> None:
+            try:
+                fn(*args)
+            except Exception:
+                self._log(f"manager thread {name} failed:\n" + traceback.format_exc())
+            finally:
+                with self._threads_lock:
+                    self._threads.discard(threading.current_thread())
+                self._wake.set()
+
+        t = threading.Thread(target=main, name=f"orch-{name}", daemon=True)
+        with self._threads_lock:
+            self._threads.add(t)
+        t.start()
+
+    def live_threads(self) -> int:
+        with self._threads_lock:
+            return sum(1 for t in self._threads if t.is_alive())
+
+    def idle(self) -> bool:
+        """No worker thread running and no result waiting (tests poll this)."""
+        return self.live_threads() == 0 and self._q.empty()
+
+    def _heartbeat(self) -> None:
+        """Touch the heartbeat file; ``orch.manager.watch`` reads its age (§2.1)."""
+        try:
+            fd = os.open(self.paths.heartbeat, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(f"{self.manager_pid} {time.time():.0f}\n")
+        except OSError as e:
+            self._log(f"heartbeat write failed: {e}")
+
+    # ------------------------------------------------------------------ human requests
+
+    def handle(self, request: Request, peer_ctx: PeerContext) -> Response:
+        """Handler for the human socket (and tests). Runs the op on the main thread.
+
+        Off the main thread two ops do not wait for a busy main loop: ``status``/``top``
+        read the board on their own read-only connection, and ``stop`` tells the
+        running attempts to stop at once, then waits at most ``STOP_ANSWER_S`` for the
+        main thread to record the stop (a full stop not recorded by then is kept
+        durable with the stop-request file, which the main loop records and removes).
+        """
+        if self._main_thread is None or threading.current_thread() is self._main_thread:
+            return self._dispatch_op(request, peer_ctx)
+        if request.op in (protocol.Op.STATUS, protocol.Op.TOP):
+            return self._view_off_main(request)
+        if request.op is protocol.Op.STOP:
+            return self._stop_off_main(request, peer_ctx)
+        fut = self._submit(request, peer_ctx)
+        try:
+            return fut.result(timeout=HUMAN_TIMEOUT_S)
+        except FutureTimeout:
+            if fut.cancel():  # never started: it will not run, a retry is safe
+                return fail(request.id, ErrorCode.BUSY, MSG_BUSY)
+            # The main thread already runs it and it will complete: a retry would run
+            # it twice (e.g. a second goal), so the answer says so.
+            return fail(request.id, ErrorCode.BUSY, MSG_STILL_RUNNING)
+
+    def _submit(self, request: Request, peer_ctx: PeerContext) -> Future[Response]:
+        fut: Future[Response] = Future()
+        self._human_q.put((request, peer_ctx, fut))
+        self._wake.set()
+        return fut
+
+    def _view_off_main(self, request: Request) -> Response:
+        try:
+            conn = storedb.open_db(self.paths.db, readonly=True)
+        except Exception:
+            return fail(request.id, ErrorCode.BUSY, MSG_BUSY)
+        try:
+            view = render.load_top_view(
+                conn,
+                now=self.now(),
+                places=_retry_copy(self.places.views),
+                unapplied_control=self._unapplied_control_from(conn),
+                judge_waiting=_retry_copy(lambda: dict(self.judge_waiting)),
+            )
+            return protocol.ok(request.id, {"view": view.to_dict()})
+        except Exception:
+            self._log("status view failed:\n" + traceback.format_exc())
+            return fail(request.id, ErrorCode.INTERNAL, MSG_INTERNAL)
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def _stop_off_main(self, request: Request, peer_ctx: PeerContext) -> Response:
+        scope, target = request.args.get("scope", "all"), request.args.get("target")
+        told = self.stop_running(scope, target)
+        fut = self._submit(request, peer_ctx)
+        try:
+            resp = fut.result(timeout=STOP_ANSWER_S)
+        except FutureTimeout:
+            if scope != "all":
+                # The attempts were told; the record follows when the main loop drains.
+                return protocol.ok(request.id, {"attempts": told, "pending": True})
+            try:
+                self._write_stop_file()
+            except OSError:
+                return fail(request.id, ErrorCode.BUSY, MSG_BUSY)
+            return protocol.ok(request.id, {"attempts": told, "pending": True})
+        if resp.ok and isinstance(resp.result, Mapping):
+            n = resp.result.get("attempts")
+            result = {**resp.result, "attempts": max(told, n if isinstance(n, int) else 0)}
+            return protocol.ok(request.id, result)
+        return resp
+
+    def stop_running(self, scope: str, target: str | None) -> int:
+        """Tell the matching running attempts to stop (any thread; only sets events)."""
+        kind = {"all": STOP_ALL, "card": STOP_CARD}.get(scope, STOP_ROUTE)
+        detail = {"all": "사람이 멈춤", "card": "사람이 카드를 멈춤"}.get(scope, "사람이 offering을 멈춤")
+        n = 0
+        for ra in _retry_copy(lambda: list(self.running.values())):
+            if ra.stop_kind is not None:
+                continue
+            if (
+                scope == "all"
+                or (scope == "card" and ra.card_id == target)
+                or (scope == "offering" and ra.offering.id == target)
+                or (scope == "vendor" and ra.offering.model_vendor == target)
+            ):
+                ra.request_stop(kind, detail)
+                n += 1
+        self.stop_side_jobs(scope, target, kind, detail)
+        return n
+
+    def stop_side_jobs(self, scope: str, target: str | None, kind: str, detail: str) -> int:
+        """Stop the judge, check and merge jobs a stop covers (any thread; only sets
+        their stop requests: the judge CLI's group is ended by its own ``proc.run`` and
+        an R2 job's container by its backend's cancel)."""
+        n = 0
+        for job in _retry_copy(lambda: list(self.side_jobs.values())):
+            if job.matches(scope, target) and job.request_stop(kind, detail):
+                n += 1
+        return n
+
+    def side_job(self, card_id: str, kind: str, offering: Offering | None = None) -> SideJob:
+        """Register the job about to start for ``card_id`` (main thread). A stop that is
+        already in force reaches it at once."""
+        job = SideJob(card_id=card_id, kind=kind, offering=offering)
+        self.side_jobs[card_id] = job
+        if self._stopping.is_set():
+            job.request_stop(SHUTDOWN, "관리 프로그램 종료")
+        return job
+
+    def side_dropped(self, card_id: str, job: SideJob | None) -> bool:
+        """The result of ``job`` must not move the card: the job was stopped, or a full
+        stop, a stop of the card or the manager's shutdown is in force (§11.2). The card
+        keeps its state and is dispatched again once the stop is lifted.
+
+        P1a-DEFAULT: a result that was complete before the stop arrived is dropped too
+        (a judge's verdict is asked again after the resume), so nothing moves under a stop.
+        """
+        if job is not None and job.stop_kind is not None:
+            return True
+        return self._stopping.is_set() or self.full_stop() or self.card_stopped(card_id)
+
+    def _write_stop_file(self) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fd = os.open(self.paths.stop_request, flags, 0o600)
+        except FileExistsError:
+            return
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"stop {time.time():.0f}\n")
+
+    def _dispatch_op(self, req: Request, ctx: PeerContext) -> Response:
+        if self.conn is None:
+            return fail(req.id, ErrorCode.BUSY, MSG_BUSY)
+        if req.op in protocol.ALWAYS_IDENTITY_OPS and not ctx.identity_verified:
+            return fail(req.id, ErrorCode.IDENTITY_REQUIRED, "본인 확인이 필요합니다")
+        try:
+            return self.run_op(req, ctx)
+        except Exception:
+            self._log(f"op {req.op.value} failed:\n" + traceback.format_exc())
+            if self.conn is not None and self.conn.in_transaction:
+                with contextlib.suppress(Exception):
+                    self.conn.rollback()
+            return fail(req.id, ErrorCode.INTERNAL, MSG_INTERNAL)
+
+    def _spawned_pgids(self) -> frozenset[int]:
+        """Process groups of the workers the manager started: attempts and judge CLIs
+        (both are workers, never a person at the human socket)."""
+        attempts = {ra.pgid for ra in _retry_copy(lambda: list(self.running.values())) if ra.pgid}
+        judges = {j.pgid for j in _retry_copy(lambda: list(self.side_jobs.values())) if j.pgid}
+        return frozenset(attempts | judges)
+
+    # ------------------------------------------------------------------ config and state
+
+    def _load_config(self) -> None:
+        """The latest APPLIED snapshot, never the files on disk (§19.2). Adapters that keep
+        their own copy of the policy follow every load (``apply_policy_to_adapters``)."""
+        try:
+            self._load_config_inner()
+        finally:
+            self.apply_policy_to_adapters()
+
+    def _load_config_inner(self) -> None:
+        snap = store.latest_policy_snapshot(self.conn)
+        if snap is None:
+            self.config, self.config_error = None, MSG_NO_POLICY
+            return
+        try:
+            self.config = parse_control(snap.files)
+        except ControlError as e:
+            self.config = None
+            self.config_error = "반영된 제어 파일을 읽지 못했습니다: " + "; ".join(e.errors)[:300]
+            return
+        self.config_error = None
+        self._r2_backends.clear()
+        self.r2_errors.clear()
+        try:
+            self.places.set_mode(Mode(self.config.policy.memory.mode))
+        except ValueError:
+            self.places.set_mode(Mode.MAX)
+        hosts = list(self.config.hosts.values())
+        # hosts.toml `[hosts.mac] enabled = false` closes Mac admission (no mac table: on).
+        self.places.mac_enabled = all(h.enabled for h in hosts if h.kind == "mac")
+        mac_ids = {h.id for h in hosts if h.kind == "mac"}
+        on_mac = [h for h in hosts if h.enabled and (h.kind == "docker_local" or h.parent in mac_ids)]
+        self.places.vm_size = int(sum((h.memory_gib_hint or MAC_VM_DEFAULT_GIB) * GiB for h in on_mac))
+
+    def _load_bundles(self) -> None:
+        """Exhausted limit bundles from the DB. The models of a per-model window are
+        kept in kv (``kv_window_models``); without them an entry applies to the whole
+        bundle (the safe side)."""
+        now = self.now()
+        self.bundles.clear()
+        for r in self.conn.execute("SELECT limit_owner, window_name, exhausted_until FROM limit_state"):
+            until = r["exhausted_until"]
+            if until is None or until <= now:
+                continue
+            key: BundleKey = (r["limit_owner"], r["window_name"] or None)
+            models: frozenset[str] = frozenset()
+            if key[1] is not None:
+                saved = store.kv_get(self.conn, kv_window_models(*key))
+                # Only models saved with this very exhaustion (same until) are trusted.
+                if isinstance(saved, dict) and saved.get("until") == float(until):
+                    models = frozenset(m for m in saved.get("models") or () if isinstance(m, str))
+            self.bundles[key] = BundleState(exhausted_until=float(until), models=models)
+
+    def apply_router_actions(
+        self,
+        offering: Offering,
+        classification: Any,
+        harness_version: str | None,
+        *,
+        started_at: float | None = None,
+    ) -> None:
+        """``ScheduleMixin.apply_router_actions``, then the models of the owner's windowed
+        entries are saved, so a per-model window (§4.4 v3) still blocks only that model
+        after a restart. Inside ``with conn``."""
+        super().apply_router_actions(offering, classification, harness_version, started_at=started_at)
+        for (owner, window), st in self.bundles.items():
+            if window is None or owner != offering.limit_owner:
+                continue
+            value = {"until": st.exhausted_until, "models": sorted(st.models)}
+            if store.kv_get(self.conn, kv_window_models(owner, window)) != value:
+                store.kv_set(self.conn, kv_window_models(owner, window), value, now=self.now())
+
+    def r2_plan(self) -> R2Plan | None:
+        """R2 on an enabled docker host of the applied config (§7.1 R2, §17.1).
+
+        The remote VM is the default and docker_local the fallback (§14 P1a, §17.7):
+        an enabled docker_remote host wins over file order. A backend that cannot be
+        built (bad target, unsafe ssh control dir) gives None, an event and a log line;
+        it is tried again after ``R2_RETRY_S``.
+        """
+        if self.config is None:
+            return None
+        hosts = sorted(self.config.hosts.values(), key=lambda h: h.kind != "docker_remote")
+        for host in hosts:
+            if not (host.enabled and host.kind in DOCKER_KINDS):
+                continue
+            backend = self._r2_backends.get(host.id)
+            if backend is None:
+                failed = self.r2_errors.get(host.id)
+                if failed is not None and self.now() - failed[1] < R2_RETRY_S:
+                    continue
+                try:
+                    backend = self.r2_factory(host)
+                except Exception as e:
+                    self._r2_failed(host, e)
+                    continue
+                self.r2_errors.pop(host.id, None)
+                self._r2_backends[host.id] = backend
+            if host != self._baseline_place:
+                # §8.1 item 4 compares a candidate with the base run in the same place:
+                # another host, kind, target or r2_image (policy apply, or the fallback to
+                # docker_local) drops every full-test baseline measured on the old one.
+                # Jobs still running keep their own (now detached) cache.
+                self.baselines.clear()
+                self._baseline_place = host
+            return R2Plan(
+                backend=backend,
+                image=host.r2_image or "",
+                memory_mb=R2_MEMORY_MB,
+                cpus=R2_CPUS,
+                pids_limit=R2_PIDS,
+                timeout_s=self.r2_timeout_s,
+            )
+        return None
+
+    def _r2_failed(self, host: HostConfig, e: Exception) -> None:
+        why = f"{type(e).__name__}: {e}"[:300]
+        old = self.r2_errors.get(host.id)
+        self.r2_errors[host.id] = (why, self.now())
+        if old is not None and old[0] == why:
+            return  # same problem again: one event per problem, not per retry
+        self._log(f"R2 backend for host {host.id} not built: {why}")
+        if self.conn is not None:
+            with self.conn:
+                self.emit(
+                    events.Kind.R2_UNAVAILABLE,
+                    events.Level.WARN,
+                    subjects={"host": host.id},
+                    payload={"reason": why},
+                )
+
+    def paused(self) -> bool:
+        value = store.kv_get(self.conn, PAUSE_KV_KEY)
+        return bool(value)
+
+    def stops(self) -> list[store.Stop]:
+        return store.active_stops(self.conn)
+
+    def full_stop(self) -> bool:
+        """A full stop is recorded in the DB; only an identity-verified resume lifts it.
+        The stop-request file is turned into that record at the start of every tick."""
+        return any(s.scope is store.StopScope.ALL for s in self.stops())
+
+    def stop_file_present(self) -> bool:
+        """The stop-request file exists as a regular file (never follows a symlink)."""
+        try:
+            st = os.lstat(self.paths.stop_request)
+        except OSError:
+            return False
+        return stat.S_ISREG(st.st_mode)
+
+    def card_stopped(self, card_id: str, stops: list[store.Stop] | None = None) -> bool:
+        stops = self.stops() if stops is None else stops
+        return any(s.scope is store.StopScope.CARD and s.target == card_id for s in stops)
+
+    def reservations(self) -> list[Reservation]:
+        """§17.3 reservations: H already holds what a worker grew into, so only
+        (peak - measured current) stays reserved. Running judges are workers on the
+        Mac too: their expected peaks (``judge:<card>``) count for attempt admission
+        and §17.5 shedding, not only for the next judge."""
+        res = [
+            Reservation(attempt_id=ra.attempt_id, expected_peak=ra.peak, current=ra.current)
+            for ra in self.running.values()
+        ]
+        have = {r.attempt_id for r in res}
+        return res + [r for r in self.judge_reservations() if r.attempt_id not in have]
+
+    def merge_backpressure_ko(self, repo_id: str) -> str | None:
+        """§12 merge-queue back-pressure for one repo: queued merges x merge time over
+        ``policy.merge_queue.backpressure_threshold_min`` -> why new build attempts wait
+        (None: no pressure, or turned off with ``backpressure_enabled = false``).
+
+        P1a-DEFAULT: the merge time is the median service time of the repo's last
+        ``MERGE_TIME_SAMPLES`` merges (merged_at minus the later of its enqueue time
+        and the previous merge), ``MERGE_TIME_PRIOR_S`` until 3 were measured.
+        """
+        if self.config is None:
+            return None
+        mq = self.config.policy.merge_queue
+        if not mq.backpressure_enabled:
+            return None
+        queued = self.conn.execute(
+            "SELECT COUNT(*) FROM merges WHERE repo_id = ? AND status IN (?, ?)",
+            (repo_id, MergeStatus.QUEUED.value, MergeStatus.COMMITTING.value),
+        ).fetchone()[0]
+        if not queued:
+            return None
+        rows = self.conn.execute(
+            "SELECT enqueued_at, merged_at FROM merges WHERE repo_id = ? AND status = ? "
+            "AND merged_at IS NOT NULL ORDER BY merged_at DESC LIMIT ?",
+            (repo_id, MergeStatus.MERGED.value, MERGE_TIME_SAMPLES + 1),
+        ).fetchall()
+        rows = list(reversed(rows))
+        times = [
+            max(0.0, cur["merged_at"] - max(cur["enqueued_at"], prev["merged_at"]))
+            for prev, cur in zip(rows, rows[1:], strict=False)
+        ]
+        if rows and len(times) < MERGE_TIME_SAMPLES:
+            times.insert(0, max(0.0, rows[0]["merged_at"] - rows[0]["enqueued_at"]))
+        per = statistics.median(times) if len(times) >= MERGE_TIME_MIN_SAMPLES else MERGE_TIME_PRIOR_S
+        wait_s = queued * per
+        if wait_s <= mq.backpressure_threshold_min * 60.0:
+            return None
+        return (
+            f"병합 대기열이 밀려 새 build를 잠시 멈춥니다: 대기 {queued}개 × 약 {per / 60:.0f}분 "
+            f"> {mq.backpressure_threshold_min}분"
+        )
+
+    def canonical(self, repo_id: str) -> Any:
+        return self.canonicals.get(self.conn, repo_id)
+
+    # ------------------------------------------------------------------ events
+
+    def emit(
+        self,
+        kind: events.Kind,
+        level: events.Level,
+        *,
+        subjects: Mapping[str, str | None] | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> str:
+        subj = {k: v for k, v in (subjects or {}).items() if v}
+        return events.emit(self.conn, kind, level, subject_ids=subj, payload=payload, now=self.now())
+
+    @staticmethod
+    def card_subjects(card: Card, **more: str | None) -> dict[str, str | None]:
+        return {
+            "card": card.id,
+            "goal": card.goal_id,
+            "repo": card.repo_id,
+            "lineage": card.lineage_id,
+            **more,
+        }
+
+    # ------------------------------------------------------------------ stops, measurement
+
+    def _check_stop_file(self) -> None:
+        """The CLI writes the stop-request file when the socket does not answer (§11.2).
+
+        Seen as a regular file (lstat; a symlink is ignored): the full stop is recorded
+        in the DB (add_stop ALL, attempts stopped, an event), then the file is removed.
+        From then on only an identity-verified resume lifts the stop; deleting the
+        file by hand lifts nothing.
+        """
+        if not self.stop_file_present():
+            return
+        if not self.full_stop():
+            self.apply_stop_all("정지 요청 파일")
+        else:
+            self.stop_running("all", None)
+        try:
+            os.unlink(self.paths.stop_request)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self._log(f"stop-request file not removed: {e}")
+
+    def apply_stop_all(self, why: str) -> int:
+        with self.conn:
+            store.add_stop(self.conn, store.StopScope.ALL, now=self.now())
+            self.emit(
+                events.Kind.STOPPED,
+                events.Level.WARN,
+                subjects={"scope": "all"},
+                payload={"reason": why, "attempts": len(self.running)},
+            )
+        n = 0
+        for ra in list(self.running.values()):
+            if ra.stop_kind is None:
+                ra.request_stop(STOP_ALL, why)
+                n += 1
+        self.stop_side_jobs("all", None, STOP_ALL, why)
+        return n
+
+    def _measure_footprints(self) -> None:
+        """Measured memory of each running attempt's process tree (§17.2, §17.3 current)."""
+        if self.footprint is None:
+            return
+        by_pgid = {ra.pgid: ra for ra in self.running.values() if ra.pgid}
+        if not by_pgid:
+            return
+        try:
+            measured = self.footprint(sorted(by_pgid))
+        except Exception as e:  # keep the last values; no value means 0 (all reserved)
+            self._log(f"attempt footprint not measured: {e}")
+            return
+        for pgid, value in measured.items():
+            ra = by_pgid.get(pgid)
+            if ra is not None and isinstance(value, int) and value >= 0:
+                ra.current = value
+
+    def _measure_and_shed(self, now: float) -> None:
+        before = self.places.mac.sampled_at
+        if self.places.due(now):
+            self._measure_footprints()
+        state = self.places.sample(now, self.reservations())
+        if self.places.mac.sampled_at != before:
+            # §5: pressure or overload of the place, not a Mac merely full by reservations.
+            under = state is None or state.pressured
+            for ra in self.running.values():
+                ra.samples += 1
+                ra.pressured += int(under)
+        if state is None or not state.shed_now:
+            return
+        cands = [
+            ShedCandidate(attempt_id=ra.attempt_id, started_at=ra.started_at)
+            for ra in self.running.values()
+            if ra.stop_kind is None
+        ]
+        victim = pick_victim(cands)
+        if victim is None:
+            return
+        ra = self.running[victim.attempt_id]
+        ra.request_stop(SHED, "메모리 압박으로 덜어냄")
+        self.places.record_shed(now)
+        with self.conn:
+            self.emit(
+                events.Kind.SHED,
+                events.Level.WARN,
+                subjects={"attempt": ra.attempt_id, "card": ra.card_id, "host": ra.place},
+                payload={"stage": state.stage, "reasons": list(state.reasons_ko)[:5]},
+            )
+
+    def _expire_judge_exclusions(self, now: float) -> None:
+        for card_id in list(self.judge_excluded):
+            left = {o: t for o, t in self.judge_excluded[card_id].items() if t > now}
+            if left:
+                self.judge_excluded[card_id] = left
+            else:
+                del self.judge_excluded[card_id]
+
+
+def kv_window_models(limit_owner: str, window: str) -> str:
+    """kv key: the models of a per-model limit window and the exhaustion they belong to."""
+    return f"limit_models:{limit_owner}:{window}"
+
+
+def _retry_copy[T](fn: Callable[[], T]) -> T:
+    """Copy main-thread state from another thread; a dict resized mid-copy is retried."""
+    for _ in range(20):
+        try:
+            return fn()
+        except RuntimeError:
+            continue
+    return fn()

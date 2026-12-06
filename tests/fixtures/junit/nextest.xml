@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="4" failures="2" errors="0" uuid="00000000-0000-4000-8000-000000000000" timestamp="2026-01-01T00:00:00.000+00:00" time="0.250">
+    <testsuite name="search" tests="3" disabled="0" errors="0" failures="2">
+        <testcase name="tests::rank_order" classname="search" timestamp="2026-01-01T00:00:00.000+00:00" time="0.002">
+        </testcase>
+        <testcase name="tests::empty" classname="search" timestamp="2026-01-01T00:00:00.000+00:00" time="0.003">
+            <failure type="test failure">thread &apos;tests::empty&apos; panicked at src/lib.rs:20:9:
+assertion failed: results.is_empty()</failure>
+        </testcase>
+        <testcase name="tests::sometimes" classname="search" timestamp="2026-01-01T00:00:00.000+00:00" time="0.004">
+            <flakyFailure type="test failure" timestamp="2026-01-01T00:00:00.000+00:00" time="0.001">thread &apos;tests::sometimes&apos; panicked</flakyFailure>
+        </testcase>
+    </testsuite>
+    <testsuite name="search::integration" tests="1" disabled="0" errors="0" failures="0">
+        <testcase name="end_to_end" classname="search::integration" timestamp="2026-01-01T00:00:00.000+00:00" time="0.010">
+        </testcase>
+    </testsuite>
+</testsuites>

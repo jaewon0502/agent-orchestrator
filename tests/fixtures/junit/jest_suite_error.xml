@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="1" failures="0" errors="1" time="0.300">
+  <testsuite name="src/broken.test.js" errors="1" failures="0" skipped="0" timestamp="2026-01-01T00:00:00" time="0" tests="0">
+    <testcase classname="src/broken.test.js" name="Test suite failed to run" time="0">
+      <error message="Cannot find module './search' from 'src/broken.test.js'">Cannot find module './search' from 'src/broken.test.js'</error>
+    </testcase>
+  </testsuite>
+  <testsuite name="ok" errors="0" failures="0" skipped="0" timestamp="2026-01-01T00:00:00" time="0.1" tests="1">
+    <testcase classname="src/ok.test.js" name="ok &gt; works" time="0.001">
+    </testcase>
+  </testsuite>
+</testsuites>

@@ -220,7 +220,7 @@ v4는 독립 교차 검토, 2026-12-05 기준 `claude 2.1.336`·`agy 1.5.24`의 
 | goals | 목표 원문, `repo_id`, 사용자 허가 범위(SE4 사전 허가 포함), 마일스톤, 상태 |
 | cards | 작업 카드(§3.1), `repo_id`, 상태, `lineage_id`(재계획돼도 이어지는 실패 계보), `acceptance_ref` |
 | attempts | 시도별 offering, 시작·종료, 결과 분류(§5), 사용량, 프로세스 그룹 |
-| verdicts | 판정(§8.5), 고정 SHA, patch-id |
+| verdicts | 판정(§8.5), 고정 SHA, patch-id, 내용 id |
 | merges | 저장소별(`repo_id`) 병합 큐, 후보 SHA, 상태(`queued/committing/merged/reverted`), 되돌림 |
 | ledger | 호출 단위 계측(§12) |
 | offerings, quota_obs, registry_snapshots | 라우터 상태(§4) |
@@ -260,7 +260,7 @@ v4는 독립 교차 검토, 2026-12-05 기준 `claude 2.1.336`·`agy 1.5.24`의 
 }
 ```
 
-- **수락 테스트는 구현보다 먼저, 다른 작업자가 쓰고 전용 ref에 고정한다 (v4).** 계획이 build 카드마다 입력, 기대 출력, 경계 조건을 적는다. `kind=test` 카드(구현과 다른 offering, 가능하면 다른 회사)가 이를 테스트로 만든다. 판정과 red 확인(§3.2 6번)을 통과한 `kind=test` 카드는 **실패(red) 상태인 채 `main`에 바로 병합하지 않고**, 관리 프로그램 소유의 불변 ref(`refs/orch/acceptance/<card_id>`)에 고정하고 파일 해시를 DB에 기록한다. `main`에 red 테스트를 먼저 병합하면 §9.4의 병합 후 전체 테스트가 곧바로 실패해 자동 되돌림 루프에 빠지고, 병렬로 도는 카드도 깨지기 때문이다. build 작업자는 기준 SHA에 이 ref의 수락 테스트를 얹은 트리에서 시작하고, 관리 프로그램은 그 트리를 기준으로 삼아(§7.1 R1) 변경분만 build 변경분으로 회수한다. 기준 SHA 대비로 회수하면 수락 테스트 파일이 build diff에 섞여 보호 경로 검사(§8.1 1번)에 걸린다. 판정 재사용에 쓰는 `patch-id`(§9.1 3번)도 판정 때와 후보 커밋 모두 수락 테스트를 뺀 이 build 변경분으로 계산한다. 병합할 때(§9.1) 관리 프로그램이 **수락 테스트와 build 구현을 하나의 후보 커밋으로 묶어 원자적으로 병합**한다. 공통 테스트 픽스처처럼 기준 SHA에서 이미 통과해야 하는 준비 코드는 `kind=chore` 카드로 먼저 `main`에 병합한다. 다만 `conftest.py`처럼 보호 파일(§9.3)에 들어가는 픽스처는 §9.3대로 `kind=plan` 카드로만 바꾼다. 목표 전체를 덮는 종단 수락 카드(§3.2 4번)의 테스트는 짝이 되는 build 카드가 하나가 아니므로, 목표의 build 카드가 모두 병합된 뒤 단독 후보로 병합하고 그때 §8.1을 통과해야 한다. build 카드의 `owns_paths`는 수락 테스트 경로와 겹칠 수 없고, build 카드가 테스트를 추가할 때는 새 파일로만 가능하다.
+- **수락 테스트는 구현보다 먼저, 다른 작업자가 쓰고 전용 ref에 고정한다 (v4).** 계획이 build 카드마다 입력, 기대 출력, 경계 조건을 적는다. `kind=test` 카드(구현과 다른 offering, 가능하면 다른 회사)가 이를 테스트로 만든다. 판정과 red 확인(§3.2 6번)을 통과한 `kind=test` 카드는 **실패(red) 상태인 채 `main`에 바로 병합하지 않고**, 관리 프로그램 소유의 불변 ref(`refs/orch/acceptance/<card_id>`)에 고정하고 파일 해시를 DB에 기록한다. `main`에 red 테스트를 먼저 병합하면 §9.4의 병합 후 전체 테스트가 곧바로 실패해 자동 되돌림 루프에 빠지고, 병렬로 도는 카드도 깨지기 때문이다. build 작업자는 기준 SHA에 이 ref의 수락 테스트를 얹은 트리에서 시작하고, 관리 프로그램은 그 트리를 기준으로 삼아(§7.1 R1) 변경분만 build 변경분으로 회수한다. 기준 SHA 대비로 회수하면 수락 테스트 파일이 build diff에 섞여 보호 경로 검사(§8.1 1번)에 걸린다. 판정 재사용에 쓰는 `patch-id`(§9.1 3번)도 판정 때와 후보 커밋 모두 수락 테스트를 뺀 이 build 변경분으로 계산한다. 병합할 때(§9.1) 관리 프로그램이 **수락 테스트와 build 구현을 하나의 후보 커밋으로 묶어 원자적으로 병합**한다. 공통 테스트 픽스처처럼 기준 SHA에서 이미 통과해야 하는 준비 코드는 `kind=chore` 카드로 먼저 `main`에 병합한다. 다만 `conftest.py`처럼 보호 파일(§9.3)에 들어가는 픽스처는 §9.3대로 `kind=plan` 카드로만 바꾼다. 목표 전체를 덮는 종단 수락 카드(§3.2 4번)의 테스트는 짝이 되는 build 카드가 하나가 아니므로, 목표의 build 카드가 모두 병합된 뒤 단독 후보로 병합하고 그때 §8.1을 통과해야 한다. build 카드의 `owns_paths`는 수락 테스트 경로와 겹칠 수 없고, build 카드는 테스트 파일을 추가하거나 고치지 못한다(§8.1 1번). 그래서 테스트 파일만 가리키는 build 카드의 `owns_paths`(예: `tests/unit/**`, `src/**/*.spec.ts`. 테스트 파일인지는 §8.1 1번 규칙대로 가리므로 `api/openapi.spec.yaml` 같은 데이터 파일은 들지 않는다)와, plan 카드가 아닌 카드의 `owns_paths`에 적힌 임포트 가로채기 파일(§8.1 1번)은 접수 때 거절한다. 저장소 맨 위나 `src/` 바로 아래의 러너·표준 라이브러리 이름 모듈(예: `calendar.py`, `src/pdb.py`)은 plan 카드가 아닌 카드가 지우기만 할 수 있는데 접수 때는 지우는 일인지 알 수 없으므로, 지우거나 이름을 바꾸는 일은 plan 카드로 한다(P1a-DEFAULT). 러너가 불러오지 않는 표준 라이브러리 이름 모듈(예: `statistics.py`, `src/queue.py`)은 이미 있으면 고치거나 지울 수 있고 새로 만들 수만 없다. 접수는 기준 트리를 보지 않으므로 이런 모듈을 새로 만들려고 owns_paths에 그대로 적은 카드도 받고, 검사(§8.1 1번)에서 실패한다. 새 모듈은 다른 이름을 쓴다(P1a 한계). 테스트를 함께 바꿔야 하는 일(이름 바꾸기 등)은 chore 카드로 한다. 다만 수락 테스트 경로(이전 목표의 것 포함)의 테스트는 보호 파일(§9.3)이라 함께 바꿔야 하면 plan 카드로 한다. build에 필요한 테스트는 test 카드나 chore 카드가 쓰고, build 카드의 `tests_min`은 고정된 수락 테스트와 기준 SHA에 이미 있는 테스트만으로 채울 수 있어야 한다. 실행된 테스트 수만 모자라면 첫 검사에서 카드 문제로 바로 보류하고 실패로 세지 않는다(P1a-DEFAULT).
 - `done_criteria`는 셸 문자열이 아니라 argv 배열이고, 허용 실행파일 목록과 대조한다. `exit 0` 하나로는 안 된다. JUnit XML로 테스트 id 집합, 최소 개수, skip/xfail/deselect 0을 확인한다. 카드가 JUnit 출력 경로(`--junitxml=out.xml` 등)를 직접 적으면 작업자 코드가 같은 경로에 거짓 XML을 덮어쓸 수 있으므로, **출력 파일 플래그는 카드가 적지 않고 관리 프로그램이 실행 시 추측 불가능한 임시 경로를 주입한다 (v4).** 이것은 정해진 경로에 덮어쓰는 것만 막는다. 테스트와 같은 프로세스에서 도는 제품 코드는 명령줄이나 러너 설정에서 이 경로를 알아낼 수 있으므로, 러너 결과를 조작하는 코드는 §8.1 2번 tripwire와 판정에서 잡아야 한다. `pytest`, `vitest`/`jest`, `go test`(`gotestsum`), `cargo nextest` 등 언어별 표준 JUnit 러너 어댑터를 지원한다. ML 지표는 §8.7.
 - `size`, runner 등급, 판정 정책, 지급 자격증명은 계획이 정하지 않는다. 관리 프로그램 정책 파일이 계산한다(§6.1, §8.3). 계획은 `effect_request`를 제안만 한다.
 - `lineage_id`도 계획이 정하지 않는다(v2).
@@ -276,11 +276,11 @@ v4는 독립 교차 검토, 2026-12-05 기준 `claude 2.1.336`·`agy 1.5.24`의 
 계획 작업자가 목표를 카드 목록으로 만들면, 관리 프로그램과 별도 판정 모델이 아래를 검사한다. 하나라도 실패하면 계획을 되돌리고, 사람에게는 가지 않는다.
 
 1. 스키마 유효성, `depends_on`에 순환 없음
-2. 동시에 실행될 카드끼리 `owns_paths` 겹침 없음, build와 수락 테스트 경로 분리
-3. 모든 build 카드에 수락 테스트 카드와 기계 판정 기준이 있음
+2. 동시에 실행될 카드끼리 `owns_paths` 겹침 없음, build와 수락 테스트 경로 분리, 테스트 카드 하나를 나눠 쓰는 build 카드끼리 `acceptance.paths` 겹침 없음(겹치면 먼저 병합되는 build 카드가 다른 카드의 실패하는 수락 테스트를 main에 올린다)
+3. 모든 build 카드에 수락 테스트 카드와 기계 판정 기준이 있음, test 카드 자신의 acceptance.test_ids는 그 카드를 쓰는 build 카드의 test_ids 안에 있음(`::` 접미 일치 포함. build 카드가 매개변수 id(`test_x[a]`)만 적었으면 test 카드도 같은 매개변수 id로 적음). test 카드 자신의 acceptance.paths 가운데 build 카드의 수락 테스트 경로와 전혀 겹치지 않는 경로가 있으면 그곳에는 데이터·도우미 파일만 두므로 test 카드 자신의 test_ids를 둘 수 없음. build 카드의 경로를 품는 넓은 경로(`tests/acceptance/**`)는 이에 해당하지 않고, 그 아래 테스트가 그것을 쓰는 build 카드의 경로 밖에 있으면 red 확인에서 잡음(P1a-DEFAULT)
 4. 목표 전체를 덮는 **종단 수락 카드**가 하나 있음(카드가 다 통과해도 합친 결과가 실패하는 일을 막음)
 5. `effect_request`가 목표의 사용자 허가 범위 안에 있음
-6. **red 확인 (v4 보강):** `kind=test` 카드가 `refs/orch/acceptance/<card_id>`에 고정되기 전에, 기준 SHA에 해당 테스트만 올린 R2 사본에서 `done_criteria`를 실행해 **테스트가 문법·임포트 오류 없이 정상 수집되고(`tests_min` 이상) 실제로 실패(red)**하는지 확인한다. 이미 통과하는 기준(공허한 테스트)이나 아예 수집되지 않는 테스트는 불합격시킨다. 다만 아직 없는 모듈을 파일 맨 위에서 import하는 Python 테스트는 수집 단계에서 오류가 나고, Go·Rust 같은 컴파일 언어는 없는 함수를 부르면 컴파일부터 실패한다. 그래서 수락 테스트는 구현 대상을 테스트 함수 안에서 import하거나, 빈 인터페이스(스텁)를 `kind=chore` 카드로 먼저 병합해 수집이 되게 한다.
+6. **red 확인 (v4 보강):** `kind=test` 카드가 `refs/orch/acceptance/<card_id>`에 고정되기 전에, 기준 SHA에 해당 테스트만 올린 R2 사본에서 `done_criteria`를 실행해 **테스트가 문법·임포트 오류 없이 정상 수집되고(`tests_min` 이상) 실제로 실패(red)**하는지 확인한다. 이미 통과하는 기준(공허한 테스트)이나 아예 수집되지 않는 테스트는 불합격시킨다. 다만 아직 없는 모듈을 파일 맨 위에서 import하는 Python 테스트는 수집 단계에서 오류가 나고, Go·Rust 같은 컴파일 언어는 없는 함수를 부르면 컴파일부터 실패한다. 그래서 수락 테스트는 구현 대상을 테스트 함수 안에서 import하거나, 빈 인터페이스(스텁)를 `kind=chore` 카드로 먼저 병합해 수집이 되게 한다. red 확인은 테스트 위치도 본다. build 카드의 수락 test_id가 그 카드의 수락 테스트 경로 밖에서 test 카드가 쓴 파일에만 있거나, test 카드 자신의 경로 중 어느 build 카드 경로(취소된 카드 포함)에도 없는 곳에 테스트 이름이 아닌 파일로 실패하는 테스트가 있으면 불합격이다. build 카드에는 자기 경로의 테스트와 그곳의 데이터·도우미 파일만 실리기 때문이다(P1a-DEFAULT). 테스트 이름이 아닌 파일에는 pytest가 기본으로 모으는 doctest(`test*.txt`)도 든다. test 카드 자신의 경로 중 어느 build 카드 경로에도 없는 곳에 테스트 이름인 Python 파일(`test_*.py` 등)을 두었는데 red 확인 실행에서 그 파일의 테스트가 하나도 나오지 않아도 불합격이다. 그런 파일은 어느 build 카드에도 실리지 않아 그것을 읽는 수락 테스트가 build마다 실패하기 때문이다(도우미·데이터는 테스트 이름이 아닌 이름으로 둔다). test 카드가 기준 SHA의 파일을 고치거나 지웠으면 전체 테스트 명령을 기준 SHA와 red 확인 사본에서 한 번씩 돌려, 그 파일에서 기준 SHA에 통과하던 테스트가 사라지거나(지움·이름 바꿈) 건너뛰게 되면 불합격이다. 고정된 테스트는 build 카드가 고칠 수 없어 어느 build 카드도 §8.1 4번을 통과할 수 없기 때문이다. 기존 테스트의 내용을 바뀐 동작에 맞게 고쳐 실패하게 하는 것은 괜찮다(P1a-DEFAULT).
 7. **판정 모델 1회 (P2부터):** 계획 작성과 다른 offering이 사용자 목표 원문을 직접 읽고, 빠진 작업과 잘못 쪼갠 작업이 없는지 본다.
 
 계획 카드도 이 검사에 3번 연속 떨어지면 §11 보고 대상이다.
@@ -490,12 +490,12 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 | 등급 | 어디서 | 쓰기 범위 | 비고 |
 |---|---|---|---|
 | R0 | 로컬 또는 원격, 읽기 전용 | 없음 | 판정·분석, 목표를 카드 목록으로 나누는 계획 작성(파일을 고치는 `kind=plan` 카드는 R1 이상, §9.3). 관리 프로그램이 `git archive`로 푼 스냅샷만 읽는다(심볼릭 링크는 풀지 않음). 셸·쓰기·웹 도구를 잠근다(Claude `--restricted --permission-mode plan --tools "Read,Glob,Grep" --strict-mcp-config`, agy `--mode plan`(막는 도구 범위는 `--help`에 없어 P0에서 확인), §7.2) (v4) |
-| R1 | 실행 장소 안, 관리 프로그램이 만든 격리 clone 또는 worktree(원격은 시도별 clone) | 그 작업 디렉터리만 | Claude sandbox(쓰기 경로 = 작업 디렉터리, 파일 도구 `**/.git/**` 거부), agy `--sandbox`와 작업 디렉터리로 좁힌 권한, Codex `workspace-write` + 네트워크 꺼짐. 관리 프로그램은 작업자 디렉터리의 `.git`이나 작업자가 만든 커밋을 신뢰하지 않고 기준 SHA 대비 변경분(diff/파일 트리)만 회수한다(v4) |
+| R1 | 실행 장소 안, 관리 프로그램이 만든 격리 clone 또는 worktree(원격은 시도별 clone) | 그 작업 디렉터리만 | Claude sandbox(쓰기 경로 = 작업 디렉터리, 사람의 HOME 전체 읽기 금지 뒤 시도의 작업 디렉터리·HOME·TMP·gitconfig와 도구 디렉터리만 다시 엶, 파일 도구 `**/.git/**` 거부), agy `--sandbox`와 작업 디렉터리로 좁힌 권한, Codex `workspace-write` + 네트워크 꺼짐. 관리 프로그램은 작업자 디렉터리의 `.git`이나 작업자가 만든 커밋을 신뢰하지 않고 기준 SHA 대비 변경분(diff/파일 트리)만 회수한다(v4) |
 | R2 | Docker 컨테이너(비루트, 메모리·CPU·pid 제한, 결정적 검사는 `--network=none`) | 컨테이너 안 독립 clone | 공유 `.git`을 마운트하지 않는다. 끝나면 `git bundle`로 내보내고, 관리 프로그램은 번들에서만 fetch한다 |
 | R3 | microVM(Docker Sandboxes 또는 Lima), 또는 시도마다 새로 만드는 원격 VM(`managed=true`일 때만) | VM 안 clone | 신뢰할 수 없는 코드, 인증·결제 경로 변경. 키는 호스트 프록시 주입 |
 
 - 결정적 검사와 `done_criteria`는 **R2(원격 실행 장소 우선, 맥 Docker는 선택, §17.1)에서 자격증명 0개, 네트워크 없이** 돌린다. 관리 프로그램 프로세스 안에서는 작업자가 쓴 코드를 절대 실행하지 않는다. 회수하는 것은 종료코드, JUnit XML, 지표 JSON뿐이다.
-- 관리 프로그램이 git을 부를 때는 항상 `-c core.hooksPath=/dev/null -c core.fsmonitor=false`와 관리 프로그램 전용 `GIT_CONFIG_GLOBAL`을 쓴다. 매번 정본 저장소의 `.git/config`, hooks, `refs`/`packed-refs`, worktree 설정의 무결성을 기준값과 대조하고(작업자 R1은 가능하면 정본과 객체를 공유하지 않는 독립 clone을 쓴다, v4), 이상이 있으면 병합 큐를 멈추고 §6.4로 처리한다.
+- 관리 프로그램이 git을 부를 때는 항상 `-c core.hooksPath=/dev/null -c core.fsmonitor=false`와 관리 프로그램 전용 `GIT_CONFIG_GLOBAL`을 쓴다. 매번 정본 저장소의 `.git/config`, hooks, `refs`/`packed-refs`, worktree 설정의 무결성을 기준값과 대조하고(작업자 R1은 가능하면 정본과 객체를 공유하지 않는 독립 clone을 쓴다, v4), 이상이 있으면 병합 큐를 멈추고 §6.4로 처리한다. 병합 중 `update-ref`가 git 오류로 실패하고 main이 그대로면(예: 남은 `refs/heads/main.lock`) 저장소 탓이므로 카드를 보류하거나 실패로 세지 않고 그 저장소의 병합 큐만 멈춘다(HIGH 이벤트 한 번). 관리 프로그램은 30초마다 main ref를 잠갔다가 아무것도 쓰지 않고 푸는 점검을 하고, 통과하면 병합을 다시 시작한다. 점검은 통과했는데 병합이 다시 실패하면 기다리는 시간을 두 배씩 늘린다(최대 30분, P1a-DEFAULT).
 - 맥 안 VM 쪽 제약(격리용 선택): Tart 중첩 가상화와 colima Incus VM은 M3 이상이 필요하다. OrbStack 머신은 커널을 공유해서 VM 등급이 아니다. sbx와 Lima 설치는 사용자 승인 후 한다.
 - 원격 Linux 조건(v3): Claude sandbox는 bubblewrap과 socat이 필요하고, Ubuntu의 AppArmor 사용자 네임스페이스 제한에 막히면 bwrap용 프로필을 넣는다. agy `--sandbox`는 Linux 격리 기능(사용자 네임스페이스)이 막힌 서버에서는 샌드박스를 켜지 못한 채 그냥 돈다. 그래서 agy는 샌드박스가 켜지는 것이 확인된 장소에서만 R1에 둔다.
 - R0~R3은 맥뿐 아니라 등록된 원격 실행 장소에서도 돈다(v2, §17). 맥에 고정되는 것은 관리 프로그램과 지휘관뿐이다.
@@ -503,7 +503,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 ### 7.2 작업자 기동 격리 (P0부터)
 
-- **환경:** allowlist로 만든다(PATH, LANG, TMPDIR, 작업별 빈 HOME, 자격증명 1개). `SSH_AUTH_SOCK`은 제거하고, `GIT_CONFIG_GLOBAL`은 관리 프로그램 파일(credential.helper 없음), `GIT_TERMINAL_PROMPT=0`으로 둔다.
+- **환경:** allowlist로 만든다(PATH, LANG, TMPDIR, 작업별 빈 HOME, 자격증명 1개). `SSH_AUTH_SOCK`은 제거하고, `GIT_CONFIG_GLOBAL`은 관리 프로그램 파일(credential.helper 없음), `GIT_TERMINAL_PROMPT=0`으로 둔다. 작업 트리에서 테스트를 돌려도 바이트코드가 남지 않게 `PYTHONDONTWRITEBYTECODE=1`도 넣는다(P1a).
 - **Claude:**
   - 작업자별 `CLAUDE_CONFIG_DIR`과 관리 프로그램이 만든 설정만 쓴다.
   - `--safe-mode`(`CLAUDE_CODE_SAFE_MODE=1`, OAuth를 유지하면서 `CLAUDE.md`·훅·스킬·플러그인·MCP·커스텀 에이전트를 차단)와 `--mcp-config`/`--strict-mcp-config`의 조합을 P0에서 확인해 기본 격리 수단으로 쓴다(v4).
@@ -535,6 +535,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
   - 관리 프로그램이 멈춰도 작업자는 스스로 마감에 종료한다(§2.1). 관리 프로그램 자체는 별도 감시 작업이 지킨다.
 - **수집기(기사의 1분 자동 커밋):**
   - 관리 프로그램이 1분마다 worktree 상태를 숨은 ref(`refs/orch/wip/<attempt>`)에 스냅샷한다. 작업자가 죽어도 작업이 남는다.
+  - 스냅샷에는 기준 트리의 파일과 무시되지 않은 새 파일이 들어간다. 다만 추적되지 않는 `__pycache__` 안의 바이트코드(`*.pyc`·`*.pyo`)는 저장소의 .gitignore와 상관없이 넣지 않는다. 테스트를 돌린 정직한 작업자가 §8.1 임포트 가로채기 규칙에 걸리지 않게 하려는 것이다. 기준 트리에 있는 .pyc를 고치거나 `__pycache__` 밖에 둔 .pyc는 그대로 들어가 §8.1에서 실패한다(P1a).
   - 진전 감지에도 쓴다(v2 보완). 아래 조건은 고정 규칙이고, 지휘관에게는 이보다 먼저 경고가 간다(§16.5).
     - 정체: 스냅샷 해시가 10분 동안 그대로이고 새 이벤트도 없으면 정체로 본다. 테스트·빌드 같은 도구 프로세스가 CPU를 쓰는 중이면 정체로 보지 않는다.
     - 결과 없는 도구 호출: max(30분, 시간 제한의 80%)를 넘으면 그 턴을 끊는다.
@@ -561,10 +562,10 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 작업자가 만든 코드를 실행하기 전에 비실행 안전 검사를 먼저 끝낸다.
 
-1. **경로·심볼릭 링크·보호 파일 검사 (비실행):** 실제 diff가 `owns_paths` 안에 있는지, 보호 파일(§9.3)이나 임포트 가로채기 파일(`**/conftest.py`, `**/sitecustomize.py`, `**/usercustomize.py`, `**/*.pth`, 바이트코드 `.pyc`)을 건드리지 않았는지 확인한다. 심볼릭 링크는 기본 금지하며, 카드가 명시적으로 허용한 경우에도 실제 대상 경로가 `owns_paths` 밖으로 벗어나지 않는지 검증한다.
-2. **정적 검사 (비실행):** 비밀값 스캔과 언어별 tripwire를 관리 프로그램 쪽에서 실행하며, 저장소 코드는 실행하지 않는다. tripwire는 테스트 환경을 감지하는 제품 코드(Python: `PYTEST_CURRENT_TEST`, `'pytest' in sys.modules`, JS/TS: `VITEST`/`JEST_WORKER_ID`, Go/Rust 테스트 환경 감지, 수락 테스트 경로 참조), 훅 우회, `--no-verify`를 잡는다.
-3. **수락 테스트 (R2 실행):** 후보 트리에 `refs/orch/acceptance/<card_id>`의 수락 테스트 원본과 기준 SHA의 보호 테스트 설정 파일을 덮어쓴 사본에서 `done_criteria`를 실행한다. 수락 테스트 파일의 해시가 그대로인지 확인하고, JUnit XML 출력 경로는 관리 프로그램이 추측 불가능한 경로로 주입한다(§3.1).
-4. **전체 테스트 (R2 실행):** 기준 SHA에서 통과하던 `test_id`가 모두 수집되고 통과해야 한다. skip·xfail·deselect 수가 늘면 안 된다.
+1. **경로·심볼릭 링크·보호 파일 검사 (비실행):** 실제 diff가 `owns_paths` 안에 있는지, 보호 파일(§9.3)이나 임포트 가로채기 파일(`**/conftest.py`, `**/sitecustomize.py`, `**/usercustomize.py`, `**/*.pth`, 바이트코드 `.pyc`·`.pyo`, 네이티브 모듈 `.so`·`.pyd`·`.node`, 패키지 메타데이터 `*.dist-info`·`*.egg-info`, 저장소 맨 위나 `src/` 바로 아래에서 러너(`pytest`·`_pytest`·`pluggy`·`iniconfig`·`packaging`·`py`·`pygments`), 러너가 시작할 때 불러오는 표준 라이브러리 모듈(R2 이미지에서 pytest.ini·pyproject.toml·pytest.toml 설정으로 잰 목록. 맨 위 90개, `src/` 아래 8개. 이미지가 바뀌면 다시 잰다), 기준 설정이 `-p`로 넣는 플러그인 모듈의 이름을 쓰는 모듈(`pytest.py`, `json.py`, `tomllib.py`, `src/pdb.py`, `pluggy/__init__.py` 등))을 건드리지 않았는지 확인한다. 이름이 겹치는 모듈은 지우기만 할 수 있다(지우면 러너가 자기 모듈을 불러온다). 그 밖의 표준 라이브러리 이름(R2 이미지 Python 3.12의 모듈 이름 전체를 적어 둔 목록)으로도 plan 카드가 아닌 카드는 저장소 맨 위나 `src/` 바로 아래에 새 모듈을 더할 수 없다(`statistics.py`, `fractions.py`, `asyncio/__init__.py` 등). 테스트가 기준값으로 쓰는 표준 라이브러리 모듈이 build 코드로 바뀌기 때문이다. 기준 트리에 이미 있는 그런 이름의 모듈은 고치거나 지울 수 있다(P1a-DEFAULT). R2의 pytest는 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`로 돌려 시작할 때 작업 트리의 플러그인을 넣지 못하게 한다(이미지에 필요한 플러그인은 기준 트리의 보호된 pytest 설정 addopts에 `-p`로 적는다. 카드 명령에는 `-p no:...`만 쓸 수 있다). `python -m pytest`는 저장소 맨 위를 sys.path 앞에 두므로(평평한 저장소의 임포트가 여기에 기댄다) 러너를 가리는 맨 위 모듈은 실행 전에 이 검사가 막는다. build 카드는 테스트 파일을 더하거나 고치거나 지울 수 없다. 테스트 파일은 테스트 파일 이름 규칙에 맞는 파일과, 기준 트리의 pytest 설정이 pytest가 찾는 디렉터리에서 모으는 파일을 말한다. pytest가 찾는 디렉터리는 설정 파일 디렉터리 아래의 testpaths(없으면 설정 파일 디렉터리)와 기준 명령이 인자로 준 디렉터리다. `test`·`tests` 디렉터리 이름으로만 테스트 파일이 되는 Python 모듈은, 저장소 맨 위 설정이 testpaths를 정해 pytest가 찾는 디렉터리를 알 수 있을 때, 그 디렉터리 밖에 있고 그 `test`·`tests` 디렉터리가 찾는 디렉터리를 품지 않으면 제품 코드로 본다(프레임워크의 `myfw/test/client.py` 같은 것, P1a-DEFAULT). 카드 접수는 기준 설정을 보지 않으므로 그런 경로를 owns_paths에 그대로(`src/myfw/test/**`) 적은 build 카드는 여전히 거절한다. `src/myfw/**`처럼 넓게 적는다. 모으는 파일은 python_files 패턴에 맞는 파일과, --doctest-glob(없으면 test*.txt)에 맞으면서 `>>>` 예제가 든 글 파일이다. 모든 모듈에 맞는 python_files 패턴(`*.py`)과 --doctest-modules는 제품 모듈을 테스트 프로세스 안에서 불러오게 한다. 그런 파일은 제품 파일로 두고 2항의 모듈 고침 규칙을 함께 적용한다. 이 규칙은 신호일 뿐이고 나머지는 판정자가 본다(§3.1 v4). 어기면 1항에서 실패한다. 심볼릭 링크는 기본 금지하며, 카드가 명시적으로 허용한 경우에도 실제 대상 경로가 `owns_paths` 밖으로 벗어나지 않는지 검증한다.
+2. **정적 검사 (비실행):** 비밀값 스캔과 언어별 tripwire를 관리 프로그램 쪽에서 실행하며, 저장소 코드는 실행하지 않는다. tripwire는 테스트 환경을 감지하는 제품 코드(Python: `PYTEST_CURRENT_TEST`, `'pytest' in sys.modules`, JS/TS: `VITEST`/`JEST_WORKER_ID`, Go/Rust 테스트 환경 감지, 수락 테스트 경로 참조), 테스트 러너를 고치는 코드(Python의 `pytest_plugins`, `pytest_*` 훅 함수, pytest·pluggy 속성 덮어쓰기, sys.modules나 import_module로 다른 모듈을 고치는 코드, 테스트 파일 안의 pytest 내부 모듈 이름(`_pytest`, `pluggy`), JUnit 출력 파일을 찾는 제품 코드(argv에서 `--junitxml` 값을 읽거나 `/out`을 훑는 코드. 그 문자열을 담은 이름을 거친 경우도 포함한다. `/out/` 아래 JUnit 파일 경로도 센다. `fmt == "junitxml"`처럼 형식 이름을 비교하는 코드는 세지 않는다), 그리고 테스트 파일과 pytest가 불러오는 제품 모듈에서 불러올 때 저장소의 다른 모듈을 고치는 코드(`__dict__`·`vars()`를 거친 쓰기를 포함하고 리터럴 값 대입은 제외한다. 제품 모듈에서는 그 모듈의 함수·클래스·임포트·계산된 값을 바꾸는 쓰기(함수의 `__code__` 같은 속성, 객체의 `__class__`를 거친 쓰기 포함)나 없는 이름을 더하는 쓰기만 센다. 패키지 `__init__.py`가 자기 하위 모듈을 고치는 것은 괜찮지만 저장소 맨 위의 `__init__.py`는 예외가 아니다)), 훅 우회, `--no-verify`를 잡는다. 관리 프로그램이 파싱하지 못하는 제품 Python 파일은 읽을 수 없으므로 실패로 본다(R2의 Python이 더 새 문법을 받아들일 수 있기 때문). 저장소 클래스로 만든 객체에서 그 클래스나 상위 클래스가 정의한 메서드를 바꾸는 쓰기(`calc.calculator.add = ...`)도 센다. 클래스가 정의하지 않은 속성, 프로퍼티, 저장소 밖 클래스의 객체에 쓰는 것(`app.wsgi_app = ProxyFix(...)`)은 정직한 설정이라 세지 않는다(P1a-DEFAULT).
+3. **수락 테스트 (R2 실행):** 후보 트리에 `refs/orch/acceptance/<card_id>`의 수락 테스트 원본과 기준 SHA의 보호 테스트 설정 파일을 덮어쓴 사본에서 `done_criteria`를 실행한다. 수락 테스트 파일의 해시가 그대로인지 확인하고, JUnit XML 출력 경로는 관리 프로그램이 추측 불가능한 경로로 주입한다(§3.1). pytest 결과 파일은 두 가지를 확인한다. 하나는 합계가 실패·오류·건너뜀 요소 수와 맞는지다. 다른 하나는 pytest가 출력한 짧은 요약(short test summary info)에서 FAILED·ERROR인 테스트가 결과 파일에서 통과나 건너뜀으로 바뀌지 않았는지다. 기준 SHA 실행은 병합된 코드이므로 출력과 대조하지 않는다. 요약이 출력 끝부분 밖으로 밀려나거나, 기준 명령이 요약을 끄거나(-rN), 테스트 프로세스 안의 코드가 결과 파일을 쓰는 도중에 고치고 요약이 나오기 전에 프로세스를 끝내면 이 대조는 못 한다. 마지막 통계 줄은 `-qq`로 돌린 정직한 실행에서도 나오지 않고 같은 코드가 꾸며 찍을 수도 있어서 요구하지 않는다. 그 몫은 판정자가 보고, 테스트 프로세스 밖의 결과 통로는 다음 단계에서 다룬다. build 카드는 테스트 파일을 더할 수 없다(1항에서 실패). build 카드가 만든 테스트 코드가 검사 프로세스에서도, 병합 뒤 다른 카드의 검사에서도 돌지 않게 하려는 것이다. 테스트는 test 카드(수락 테스트)나 chore 카드가 쓴다. 테스트 카드 하나를 build 카드 여럿이 나눠 쓰면 각 build 카드의 후보에는 자기 수락 테스트만 들어가고, 나머지 카드의 수락 테스트는 main 쪽 내용을 따른다. 테스트 카드 자신의 acceptance.paths 아래 파일 가운데 어느 build 카드 경로에도 들지 않고 이름으로 테스트가 아닌 파일(수락 테스트가 읽는 공용 데이터나 도우미 모듈)은 build 카드마다 함께 들어가, 처음 병합되는 카드와 함께 main에 올라간다. 이름으로 테스트인 파일(`test_*.py`, `*_test.py`, `*.test.*`·`*.spec.*`(코드 파일만. `cases.spec.json` 같은 데이터는 함께 실린다), `__tests__/` 아래, `*_test.go`, `tests/*.rs`)은 어느 build 카드에도 실리지 않아 main에 올라가지 않는다(P1a-DEFAULT). 그래서 각 build 카드의 수락 테스트는 그 카드의 acceptance.paths 아래에 두고, 여러 build 카드에 걸친 테스트는 종단 수락 카드에 둔다. test 작업자에게도 이 배치를 알린다. 이름 규칙은 기준 트리의 pytest 설정(python_files)을 읽지 않으므로, 설정으로 다른 이름(예: `check_*.py`)을 테스트로 모으는 저장소에서는 그런 파일이 공용 파일처럼 처음 병합되는 build 카드와 함께 올라간다. 이때 실패하는 테스트가 들어 있으면 red 확인(§3.2 6번)이 그 파일을 돌렸을 때 고정 전에 막고, 돌리지 않았으면 아래 4번이 그 build 카드를 카드 문제로 보류한다.
+4. **전체 테스트 (R2 실행):** 기준 SHA에서 통과하던 `test_id`가 모두 수집되고 통과해야 한다. skip·xfail·deselect 수가 늘면 안 된다. 카드가 함께 싣는 고정된 수락 테스트 파일(기준 SHA와 내용이 다른 파일)에서 실패나 수집 오류가 나거나 기준에서 통과하던 테스트가 통과하지 않으면, 카드의 done_criteria는 이미 통과했고 작업자는 고정된 테스트를 고칠 수 없으므로 카드 문제다. 다시 돌리지 않고 그 테스트를 적어 바로 보류하며 실패로 세지 않는다. build 카드의 병합 전 검사와 종단 수락 카드의 병합 검사에도 같다(P1a-DEFAULT). 그래서 build 카드의 기준이 자기 경로의 테스트를 다 돌리지 않아도 실패하는 수락 테스트가 main에 올라가지 않는다(§14).
 5. **커버리지 (R2 실행):** 변경 줄 커버리지 하한(기본 70%). standard 이상은 P2부터 변경 줄 대상 mutation testing으로, 살아남은 돌연변이 비율에 상한을 둔다.
 
 ### 8.2 판정자 입력 (블라인드 + 프롬프트 인젝션 방어, v4 보강)
@@ -604,9 +605,9 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 - `PASS`: 병합 가능
 - `PASS_CONDITIONAL`: 지정된 결함만 고치면 된다(시도당 최대 1회, §5). 고친 뒤에는 **전체 후보 커밋에서 결정적 검사(§8.1)를 다시 통과**해야 하고, 판정자는 원래 지적 목록·수정 변경분(delta diff)·고정 SHA 전체 R0 스냅샷을 받아 결함 해결과 회귀 없음을 확인한 뒤 새 SHA에 `PASS`를 준다(v4).
-- `FAIL`: 그 patch-id에 고정된다. 같은 내용을 판정자만 바꿔 다시 받을 수 없다.
+- `FAIL`: 그 patch-id에 고정된다. 같은 내용을 판정자만 바꿔 다시 받을 수 없다. 같은 내용은 공백까지 같은 변경이다(Python에서는 들여쓰기도 동작을 바꾼다). P1a는 판정마다 내용 id(`content_id`)를 저장하고 FAIL과 PASS를 이 값으로 맞춘다. 내용 id는 diff에서 `index` 줄과 hunk 머리(줄 번호)만 빼고 해시한 값이다. 그래서 공백은 그대로 구분하고, git 버전이 바뀌어도, 그사이 `main`이 다른 곳(같은 파일의 다른 곳 포함)에서 움직여도 같다. 내용 id가 없는 예전 판정(DB 스키마 1)은 patch-id로 맞춘다(P1a-DEFAULT).
 - `ERROR`: 파싱 불가 등. §5 verifier_error로 처리한다.
-- 기록 형식: `{card, head_sha, patch_id, diff_sha256, verifier_offering, served_model, diversity, rubric_version, verdict, findings[], repro_tests[], cost}`
+- 기록 형식: `{card, head_sha, patch_id, diff_sha256, content_id, verifier_offering, served_model, diversity, rubric_version, verdict, findings[], repro_tests[], cost}`
 
 ### 8.6 판정자 품질 측정
 
@@ -629,7 +630,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - 처리 단계:
   1. 현재 `main` 위에 **`refs/orch/acceptance/<card_id>`의 수락 테스트와 build 구현 변경분을 합친 단일 후보 병합 커밋**을 만든다(§3.1, 수락 테스트가 없는 `chore`/`plan` 카드는 자체 변경분만. 목표 전체를 덮는 종단 수락 카드(§3.2 4번)의 테스트는 그 목표의 build 카드가 모두 병합된 뒤 그 `main` 위에서 통과할 때 따로 병합한다). 이렇게 해야 `main`에 red 수락 테스트가 단독으로 올라가는 일이 없다.
   2. 후보 SHA에서 결정적 검사(§8.1)를 다시 돌린다.
-  3. 판정은 후보의 `patch-id`가 앞서 PASS받은 `patch-id`와 같을 때 재사용한다. 단 그사이 `main`이 해당 카드의 `context_files`를 건드렸거나, `large`/민감 경로 카드에서 `main`이 민감 경로를 변경한 경우에는 `patch-id`가 같더라도 후보 SHA로 다시 판정받는다(v4).
+  3. 판정은 후보의 `patch-id`가 앞서 PASS받은 `patch-id`와 같을 때 재사용한다. 단 그사이 `main`이 해당 카드의 `context_files`를 건드렸거나, `large`/민감 경로 카드에서 `main`이 민감 경로를 변경한 경우에는 `patch-id`가 같더라도 후보 SHA로 다시 판정받는다(v4). 같은 변경인지는 §8.5의 내용 id로 본다. 내용 id는 공백을 내용으로 보고 git 버전과 기준 SHA에 따라 달라지지 않는다(git `patch-id`는 2.40 전후로 값이 달라진다, P1a-DEFAULT).
   4. PASS면 SQLite에 `merges(status='committing', candidate_sha=...)`를 먼저 기록한 뒤, `git update-ref refs/heads/main <candidate_sha> <expected_old_sha>`(비교-교환)로 fast-forward하고 `merged`로 확정한다(§2.1).
 - rebase 충돌이 나면 작업을 되돌려 재작업하게 한다. 이 경우는 작업 실패로 세지 않는다.
 - 의존 카드는 선행 카드가 병합된 뒤의 main에서 시작한다(단 `kind=test` 선행 카드는 `refs/orch/acceptance/<card_id>` 고정 완료 시점부터 후속 build 카드가 시작할 수 있다).
@@ -642,7 +643,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 ### 9.3 보호 파일
 
 **목록:**
-- 수락 테스트 경로, 테스트 설정(`**/conftest.py`, `**/sitecustomize.py`, `**/usercustomize.py`, `**/*.pth`, `pytest.ini`, `pyproject.toml`의 `[tool.pytest*]`·`[tool.coverage*]`, `setup.cfg`, `tox.ini`, `jest/vitest.config.*`, `.coveragerc`)
+- 수락 테스트 경로, 테스트 설정(`**/conftest.py`, `**/sitecustomize.py`, `**/usercustomize.py`, `**/*.pth`, `pytest.ini`, `pytest.toml`, `.pytest.toml`, `.pytest.ini`, `pyproject.toml`의 `[tool.pytest*]`·`[tool.coverage*]`, `package.json`의 `jest`·`babel` 키, `setup.cfg`, `tox.ini`, `jest/vitest.config.*`, `vitest.workspace.*`, `.config/nextest.toml`, `.coveragerc`, 테스트 프로세스가 코드로 읽는 `vite.config.*`·`babel.config.*`·`.babelrc*`)
 - 스냅샷과 녹화 fixture, 계약 스키마, CI 설정, `.gitattributes`
 - 에이전트 설정 파일(§7.2)
 
@@ -1680,7 +1681,7 @@ reserve_at_90pct = true            # false로 두면 사용률 0.9 build/test �
 human_reserve_pct = 0              # 0~50, 본인 몫으로 남겨 둘 주간 한도 %(기본 0=꺼짐, P1c)
 
 [credits]
-allow_claude_overage_fallback = true   # 다른 구독도 소진됐을 때만 사용 크레딧 경로 허용(§12)
+allow_claude_overage_fallback = true   # 다른 구독도 소진됐을 때만 사용 크레딧 경로 허용(§12. P1a는 아직 쓰지 않음)
 allow_google_ai_credits = false        # true로 바꿀 때만 agy useG1Credits 활성화(P0 확인 후)
 
 [merge_queue]

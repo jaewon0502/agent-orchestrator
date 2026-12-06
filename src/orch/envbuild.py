@@ -31,6 +31,11 @@ def base_worker_env(
     ``GIT_CONFIG_NOSYSTEM=1`` is added on top of the design's list: Apple's git
     ships a system config with ``credential.helper=osxkeychain``, which would
     hand the user's git credentials to a worker.
+
+    P1a-DEFAULT: ``PYTHONDONTWRITEBYTECODE=1`` too. A worker that runs the
+    tests in its work tree would otherwise leave ``__pycache__/*.pyc`` there,
+    which the §8.1 hijack rule fails. A worker can unset it; the collector
+    also leaves untracked ``__pycache__`` bytecode out (gitops.collect_tree).
     """
     env = {k: source_env[k] for k in PASSTHROUGH_KEYS if source_env.get(k)}
     env.setdefault("PATH", DEFAULT_PATH)
@@ -41,6 +46,7 @@ def base_worker_env(
             "GIT_CONFIG_GLOBAL": str(git_config_global),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
+            "PYTHONDONTWRITEBYTECODE": "1",
         }
     )
     return env

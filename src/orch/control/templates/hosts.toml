@@ -1,0 +1,25 @@
+# 실행 장소 (DESIGN §17.1, §19.2). kind: "mac" | "docker_local" | "ssh_vm" | "docker_remote"
+# mac 말고는 enabled = true로 직접 켜야만 씁니다. 동시 실행 개수를 고정하는 키는 두지 않습니다.
+
+[hosts.mac]
+kind = "mac"
+enabled = true
+
+[hosts.docker_local]
+kind = "docker_local"
+enabled = false                    # 명시적으로 true로 켜야만 사용(Docker VM 메모리 2GiB 권장, §17.4)
+memory_gib_hint = 2
+r2_image = "orch-r2:local"         # 테스트 도구를 넣어 직접 만든 이미지 이름으로 바꾸세요
+
+# 미리 준비한 원격 VM 1대 (P1a 최소 docker_remote). 쓰려면 주석을 풀고 값을 고치세요.
+# [hosts.vm1]
+# kind = "docker_remote"             # "ssh_vm" | "docker_remote"
+# enabled = true
+# ssh_target = "orch-mgr@vm.example"
+# r2_image = "orch-r2:local"
+# provider = ""
+# usd_per_hour = 0.0
+# spot = false
+# managed = false                    # true일 때만 관리 프로그램이 VM을 만들고 켜고 끔(P1c)
+# parent = ""                        # 하이퍼바이저가 맥이면 "mac"
+# agy_worker_users = []

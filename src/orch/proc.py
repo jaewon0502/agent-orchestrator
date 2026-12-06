@@ -57,6 +57,41 @@ class StopReason(StrEnum):
     INIT_TIMEOUT = "init_timeout"
     MAX_TOOL_CALLS = "max_tool_calls"  # the manager's own turn cap (§7.2)
     DEADLINE = "deadline"  # wall-clock limit (§1.5, §7.3)
+    EXTERNAL = "external"  # the caller asked to stop: orch stop, shedding (§11.2, §17.5)
+    WATCHDOG = "watchdog"  # a fixed watchdog rule the caller evaluates (§7.3, §10)
+
+
+class StopRequest:
+    """A one-shot stop request with a reason, set from any thread (``run(stop_event=...)``).
+
+    The first request wins; later ones are ignored. ``run`` also accepts a plain
+    ``threading.Event``, read as ``StopReason.EXTERNAL``.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self.reason: StopReason | None = None
+        self.detail = ""
+        #: Skip the SIGINT step: the group gets SIGTERM at once (§6.4 "즉시" for a leak).
+        self.immediate = False
+
+    def request(
+        self, reason: StopReason = StopReason.EXTERNAL, detail: str = "", *, immediate: bool = False
+    ) -> bool:
+        """Ask for a stop. False when a stop was already requested."""
+        with self._lock:
+            if self._event.is_set():
+                return False
+            self.reason, self.detail, self.immediate = StopReason(reason), detail, immediate
+            self._event.set()
+            return True
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return self._event.wait(timeout)
 
 
 class UnsafePathError(Exception):
@@ -566,6 +601,8 @@ class _Supervisor:
         self.seen_init = False
         self.lines_seen = 0
         self.stop: StopReason | None = None
+        #: The caller's stop asked to skip the SIGINT step (``StopRequest.immediate``).
+        self.stop_immediate = False
 
     def emit(self, events: list[Event], *, enforce: bool) -> None:
         r = self.result
@@ -604,6 +641,7 @@ def run(
     on_event: Callable[[Event], None] | None = None,
     on_spawn: Callable[[Running], None] | None = None,
     stderr_tail_bytes: int = STDERR_TAIL_BYTES,
+    stop_event: threading.Event | StopRequest | None = None,
 ) -> RunResult:
     """Run one worker launch to the end and report what happened.
 
@@ -611,8 +649,15 @@ def run(
     (problems: never spawn), spawn, supervise stdout, stop on the first
     failed init check (immediately, no SIGINT, §7.2), on more than
     ``max_tool_calls`` tool calls, on ``init_timeout_s`` without an init
-    event, or at ``deadline_s`` (§7.3). Then clean up the group, parse
-    stderr, and report watched files that changed as ``settings_changed``.
+    event, at ``deadline_s`` (§7.3), or when ``stop_event`` is set while the
+    leader runs. Then clean up the group, parse stderr, and report watched
+    files that changed as ``settings_changed``.
+
+    ``stop_event`` is polled about every 0.2 s from the supervising thread. A
+    ``StopRequest`` gives its reason (e.g. ``WATCHDOG``); a plain Event means
+    ``EXTERNAL``. The stop uses the deadline's sequence (SIGINT, ``sigint_grace``,
+    SIGTERM, ``term_grace``, SIGKILL; a ``StopRequest`` with ``immediate`` skips the
+    SIGINT step) and sets ``killed_by_manager``.
 
     ``on_spawn`` runs right after spawn: record the pgid for orphan cleanup
     (§7.3) or send stream-json input with ``send_line``. If a callback or the
@@ -658,7 +703,7 @@ def run(
     try:
         if on_spawn is not None:
             on_spawn(running)
-        _supervise(running, sup, deadline_s, init_timeout_s)
+        _supervise(running, sup, deadline_s, init_timeout_s, stop_event)
         result.stop_reason = sup.stop
         if sup.stop is StopReason.INIT_TIMEOUT and sup.lines_seen:
             # Output arrived but none of it parsed as init: likely a format change.
@@ -668,7 +713,7 @@ def run(
                     detail=f"no init event within {init_timeout_s}s; {sup.lines_seen} stdout lines seen",
                 )
             )
-        immediate = sup.stop is StopReason.INIT_CHECK
+        immediate = sup.stop is StopReason.INIT_CHECK or sup.stop_immediate
         term = terminate(running, sigint_grace=0 if immediate else sigint_grace, term_grace=term_grace)
         result.killed_by_manager = sup.stop is not None and term.ended_by != "already_exited"
         result.timed_out = sup.stop is StopReason.DEADLINE
@@ -706,7 +751,13 @@ def run(
     return finish()
 
 
-def _supervise(running: Running, sup: _Supervisor, deadline_s: float, init_timeout_s: float | None) -> None:
+def _supervise(
+    running: Running,
+    sup: _Supervisor,
+    deadline_s: float,
+    init_timeout_s: float | None,
+    stop_event: threading.Event | StopRequest | None = None,
+) -> None:
     """Read stdout until the worker is done or a stop reason is set."""
     deadline_at = running.started_at + deadline_s
     init_at = running.started_at + init_timeout_s if init_timeout_s is not None else None
@@ -721,6 +772,11 @@ def _supervise(running: Running, sup: _Supervisor, deadline_s: float, init_timeo
         # exited is not timed out while we wait for a leftover to release stdout.
         if exited_at is None and now >= deadline_at:
             sup.stop = StopReason.DEADLINE
+            return
+        # Same for an external stop: a leader that already exited is not stopped.
+        if exited_at is None and stop_event is not None and stop_event.is_set():
+            sup.stop = getattr(stop_event, "reason", None) or StopReason.EXTERNAL
+            sup.stop_immediate = bool(getattr(stop_event, "immediate", False))
             return
         if init_at is not None and not sup.seen_init and now >= init_at:
             sup.stop = StopReason.INIT_TIMEOUT

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="5" failures="2" errors="0" time="0.120000">
+	<testsuite tests="4" failures="1" time="0.050000" name="example.com/search" timestamp="2026-01-01T00:00:00Z">
+		<properties>
+			<property name="go.version" value="go1.24.0 linux/amd64"></property>
+		</properties>
+		<testcase classname="example.com/search" name="TestRank" time="0.000000"></testcase>
+		<testcase classname="example.com/search" name="TestRank/ties" time="0.000000"></testcase>
+		<testcase classname="example.com/search" name="TestEmpty" time="0.000000">
+			<failure message="Failed" type="">=== RUN   TestEmpty&#xA;    search_test.go:20: got 1, want 0&#xA;--- FAIL: TestEmpty (0.00s)&#xA;</failure>
+		</testcase>
+		<testcase classname="example.com/search" name="TestSlow" time="0.000000">
+			<skipped message="=== RUN   TestSlow&#xA;    search_test.go:30: slow&#xA;--- SKIP: TestSlow (0.00s)&#xA;"></skipped>
+		</testcase>
+	</testsuite>
+	<testsuite tests="1" failures="1" time="0.000000" name="example.com/index" timestamp="2026-01-01T00:00:00Z">
+		<properties>
+			<property name="go.version" value="go1.24.0 linux/amd64"></property>
+		</properties>
+		<testcase classname="example.com/index" name="TestMain" time="0.000000">
+			<failure message="Failed" type="">FAIL	example.com/index [build failed]&#xA;</failure>
+		</testcase>
+	</testsuite>
+</testsuites>

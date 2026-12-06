@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="1" failures="0" skipped="0" tests="1" time="0.120" timestamp="2026-01-01T00:00:00.000000+00:00" hostname="example-host"><testcase classname="" name="tests.acceptance.test_search" file="tests/acceptance/test_search.py" time="0.000"><error message="collection failure">ImportError while importing test module 'tests/acceptance/test_search.py'.
+E   ModuleNotFoundError: No module named 'search'</error></testcase></testsuite></testsuites>

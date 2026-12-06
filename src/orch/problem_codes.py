@@ -117,6 +117,21 @@ MISSING_FLAGS = "missing_flags"
 
 # -------------------- groups
 
+# Attempt runner (orch.attempt)
+WRAPPED_MISMATCH = "wrapped_launch_mismatch"  # spawned launch is not the wrap of the checked one
+
+# Judge post-checks (§8.2, §8.5; orch.judge)
+JUDGE_BUILDER_ALIVE = "judge_builder_alive"  # §8.2: the build worker group must be gone first
+JUDGE_LAUNCH_INVALID = "judge_launch_invalid"  # the adapter refused to build the R0 launch
+JUDGE_NOT_STARTED = "judge_not_started"  # launch files, precheck or spawn failed
+JUDGE_SNAPSHOT_CHANGED = "judge_snapshot_changed"  # §8.2 '파일 변경 0건' broken: lock breach
+JUDGE_FORBIDDEN_TOOL = "judge_forbidden_tool"  # a tool outside the R0 allowlist ran: lock breach
+JUDGE_FORBIDDEN_TOOL_REFUSED = "judge_forbidden_tool_refused"  # tried, refused by the CLI
+JUDGE_READ_OUTSIDE_SNAPSHOT = "judge_read_outside_snapshot"  # blindness (§8.2) not guaranteed
+JUDGE_OUTPUT_INVALID = "judge_output_invalid"  # structured output fails the verdict schema
+JUDGE_SERVED_MODEL_DIFFERS = "judge_served_model_differs"  # informational (§4.6, §8.4)
+
+
 PRECHECK = frozenset(
     {
         FLAG_BARE,
@@ -205,9 +220,25 @@ DETECT = frozenset(
     }
 )
 
+JUDGE = frozenset(
+    {
+        JUDGE_BUILDER_ALIVE,
+        JUDGE_LAUNCH_INVALID,
+        JUDGE_NOT_STARTED,
+        JUDGE_SNAPSHOT_CHANGED,
+        JUDGE_FORBIDDEN_TOOL,
+        JUDGE_FORBIDDEN_TOOL_REFUSED,
+        JUDGE_READ_OUTSIDE_SNAPSHOT,
+        JUDGE_OUTPUT_INVALID,
+        JUDGE_SERVED_MODEL_DIFFERS,
+    }
+)
+
+ATTEMPT = frozenset({WRAPPED_MISMATCH})
+
 #: Run problems that make the attempt harness_drift (§5, §7.2, §14 P0). Precheck and
 #: detection problems are not here: nothing ran, so there is no attempt outcome.
 HARNESS_DRIFT = INIT_CHECK | {SETTINGS_CHANGED, INIT_TIMEOUT}
 
 #: Every known code.
-ALL = PRECHECK | INIT_CHECK | PROC | DETECT
+ALL = PRECHECK | INIT_CHECK | PROC | DETECT | JUDGE | ATTEMPT

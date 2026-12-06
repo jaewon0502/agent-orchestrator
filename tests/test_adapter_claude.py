@@ -55,6 +55,8 @@ TMP = Path("/orch-test/attempt-1/tmp")
 STATE = Path("/orch-test/state/attempt-1")
 GITCFG = Path("/orch-test/state/gitconfig")
 PROTECTED = (Path("/Users/u/.config/agent-orchestrator"), Path("/Users/u/.local/state/agent-orchestrator"))
+#: The person's real home: R1's sandbox denies it (no tool dir exists under this fake path).
+USER_HOME = Path("/Users/u")
 TOKEN = "test-oauth-value-123"
 MANAGER_KEY = "manager-env-key-should-not-leak"
 MODEL = "claude-opus-5-5"
@@ -74,6 +76,7 @@ MCP = STATE / "claude-mcp.json"
 
 def adapter(**kw) -> ClaudeAdapter:
     kw.setdefault("protected_dirs", PROTECTED)
+    kw.setdefault("user_home", USER_HOME)
     return ClaudeAdapter(**kw)
 
 
@@ -237,6 +240,7 @@ def test_r1_env():
         "GIT_CONFIG_GLOBAL": str(GITCFG),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "CLAUDE_CONFIG_DIR": str(STATE / "claude-config"),
         "CLAUDE_CODE_OAUTH_TOKEN": TOKEN,
         "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
@@ -273,7 +277,7 @@ def test_r1_files_and_expectations():
         "allowUnsandboxedCommands": False,
         "filesystem": {
             "allowWrite": [str(WORK), str(TMP)],
-            "denyRead": [*(str(p) for p in PROTECTED), str(STATE)],
+            "denyRead": [*(str(p) for p in PROTECTED), str(STATE), str(USER_HOME)],
             "allowRead": [str(WORK), str(TMP), str(HOME), str(GITCFG)],
         },
     }

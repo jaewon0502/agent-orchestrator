@@ -68,6 +68,11 @@ _TOKEN = r"[A-Za-z0-9_\-]"
 # Characters of an opaque header or field value (RFC 6750 b64token plus "_").
 _VALUE = r"[A-Za-z0-9\-._~+/]"
 
+_PEM_HEAD = r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
+_PEM_END = r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----"
+#: Longest PEM block looked for (an RSA-8192 key is about 6.5 KB of text).
+PEM_MAX_CHARS = 16_384
+
 PATTERNS: tuple[Pattern, ...] = (
     # Anthropic. oat/ort are OAuth (setup-token) tokens; api/admin are API keys.
     # The split matters for §6.4 step 3: API keys rotate, subscription tokens need manual reissue.
@@ -89,6 +94,25 @@ PATTERNS: tuple[Pattern, ...] = (
     Pattern("github_pat", re.compile(_L + r"github_pat_[A-Za-z0-9]{20,}_[A-Za-z0-9]{40,}")),
     # AWS access key id (long-term AKIA, temporary ASIA): 20 characters.
     Pattern("aws_access_key_id", re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])")),
+    # AWS secret access key in a credentials file, env line or JSON (as checks.static finds it).
+    Pattern(
+        "aws_secret_access_key",
+        re.compile(r"(?i)aws_secret_access_key[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])"),
+        group=1,
+        rank=1,
+    ),
+    # PEM private key (any key type): the whole block. Inside JSON text (a dumped stream
+    # event) its line breaks are the two characters "\n". Without an END line within
+    # PEM_MAX_CHARS, the header and the base64 lines after it.
+    Pattern(
+        "private_key",
+        re.compile(
+            _PEM_HEAD
+            + rf"(?:[\s\S]{{0,{PEM_MAX_CHARS}}}?"
+            + _PEM_END
+            + r"|(?:(?:\s|\\[rn])*[A-Za-z0-9+/=:,\- ]{16,})*)"
+        ),
+    ),
     # Google / Gemini API key: AIza + 35 characters.
     Pattern("google_api_key", re.compile(_L + r"AIza" + _TOKEN + r"{35}(?!" + _TOKEN + ")")),
     # Google OAuth access token. Dots may appear inside, never at the end.

@@ -28,6 +28,8 @@ from orch.adapters.base import (
     Launch,
     LaunchSpec,
     Role,
+    parse_version,
+    version_in_range,
 )
 from orch.envbuild import base_worker_env, finalize
 from orch.types import (
@@ -203,6 +205,12 @@ class AgyAdapter:
     ``protected_dirs``: control and state dirs the file tools must not read (§19.1).
     Default: ``~/.config/agent-orchestrator`` and ``~/.local/state/agent-orchestrator``
     under the manager's own home. Each launch's ``state_dir`` is added to them.
+
+    ``secret_paths``: the person's credential files and dirs (absolute,
+    ``base.home_secret_paths(skip=(".gemini",))``: agy's own login stays usable),
+    denied to the file tools like the protected dirs.
+    P0-CONFIRM: whether agy's terminal sandbox can deny reads; these rules cover
+    its file tools only.
     """
 
     harness: ClassVar[str] = HARNESS
@@ -215,6 +223,7 @@ class AgyAdapter:
         user_home: Path | None = None,
         allow_google_ai_credits: bool = False,
         protected_dirs: Sequence[Path] | None = None,
+        secret_paths: Sequence[Path] = (),
     ) -> None:
         if home_mode not in ("empty", "user"):
             raise ValueError(f"home_mode must be 'empty' or 'user', not {home_mode!r}")
@@ -228,6 +237,7 @@ class AgyAdapter:
                 home / ".local" / "state" / "agent-orchestrator",
             )
         self.protected_dirs = tuple(_abs(p) for p in protected_dirs)
+        self.secret_paths = tuple(_abs(p) for p in secret_paths)
 
     # ------------------------------------------------------------------ launch
 
@@ -363,7 +373,7 @@ class AgyAdapter:
 
     def _protected_for(self, state_dir: str | os.PathLike[str]) -> list[Path]:
         out: list[Path] = []
-        for d in (*self.protected_dirs, _abs(state_dir)):
+        for d in (*self.protected_dirs, _abs(state_dir), *self.secret_paths):
             if d not in out:
                 out.append(d)
         return out
@@ -553,6 +563,14 @@ class AgyAdapter:
             problems.append(Problem(code=pc.SANDBOX_UNAVAILABLE, detail=f"init sandbox={init.sandbox}"))
         if init.cwd and _real(_strip_file_uri(init.cwd)) != _real(launch.cwd):
             problems.append(Problem(code=pc.CWD_MISMATCH, detail=init.cwd))
+        # §4.7: the binary pinned at detection can be updated in place (the person's own agy
+        # runs auto-update), so the version the session reports is checked every launch.
+        # P0-CONFIRM: that init always carries "version" and that it is the CLI's X.Y.Z (the
+        # field name is a guess, tests/fixtures/agy/SOURCES.md). Until then a missing value or
+        # one without X.Y.Z (a protocol number) is not refused, only an X.Y.Z out of range.
+        reported = parse_version(init.cli_version)
+        if reported is not None and not version_in_range(reported, TESTED_VERSIONS):
+            problems.append(Problem(code=pc.CLI_VERSION_UNTESTED, detail=(init.cli_version or "")[:80]))
         return problems
 
     def encode_user_message(self, text: str) -> str:
