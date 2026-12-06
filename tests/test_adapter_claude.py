@@ -1188,6 +1188,29 @@ def test_check_init_detects_ignored_settings_file():
     ]
 
 
+@pytest.mark.parametrize("role", [Role.R1, Role.R0, Role.COMMANDER])
+def test_launch_carries_the_versions_orch_followed(role):
+    """Owner decision 3: an auto-promoted version (orch.cliver) reaches check_init via the launch."""
+    followed = frozenset({"2.1.338"})
+    assert build(role, allowed_cli_versions=followed).allowed_cli_versions == followed
+    assert build(role).allowed_cli_versions == frozenset()
+
+
+def test_check_init_accepts_a_version_orch_followed():
+    launch = build(Role.R1, allowed_cli_versions=frozenset({"2.1.338"}))
+    a = adapter()
+    assert a.check_init(_init(cli_version="2.1.338"), launch) == []
+    assert a.check_init(_init(cli_version="2.1.338 (Claude Code)"), launch) == []
+    assert a.check_init(_init(cli_version="2.1.336"), launch) == []  # the tested range still holds
+    assert codes(a.check_init(_init(cli_version="2.1.339"), launch)) == ["cli_version_untested"]
+    assert codes(a.check_init(_init(cli_version=None), launch)) == ["cli_version_missing"]
+    # Without the set (a hand-built launch, or the version was rolled back) it is refused.
+    assert codes(a.check_init(_init(cli_version="2.1.338"), build(Role.R1))) == ["cli_version_untested"]
+    # Every other drift check stays.
+    drift = _init(cli_version="2.1.338", permission_mode="default", cwd="/elsewhere")
+    assert codes(a.check_init(drift, launch)) == ["permission_mode_mismatch", "cwd_mismatch"]
+
+
 # --------------------------------------------------------------------------- role drives the checks
 
 

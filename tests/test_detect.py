@@ -74,6 +74,26 @@ def test_out_of_range_refuses(bindir: Path):
     assert "refuse to start" in det.problems[0].detail
 
 
+def test_allowed_set_accepts_a_followed_version(bindir: Path):
+    """A version orch followed after its free checks (orch.cliver) passes; nothing else changes."""
+    exe = str(bindir / "synthetic_claude")
+    c = cap(tested_versions=">=2.2,<2.3")
+    det = d.detect(c, exe, allowed_versions={"2.1.336"})
+    assert det.ok, det.problems
+    assert det.in_allowed_set and not det.in_tested_range
+    # Not in the set: still refused.
+    det = d.detect(c, exe, allowed_versions={"2.1.337"})
+    assert codes(det) == [d.VERSION_OUT_OF_RANGE] and not det.in_allowed_set
+    # Other refusals stay.
+    det = d.detect(replace(c, required_flags=("--print", "--nope")), exe, allowed_versions={"2.1.336"})
+    assert codes(det) == [d.MISSING_FLAGS] and det.in_allowed_set
+    det = d.detect(replace(c, tested_versions="~2"), exe, allowed_versions={"2.1.336"})
+    assert codes(det) == [d.TESTED_VERSIONS_INVALID] and not det.in_allowed_set
+    # Inside the tested range the set plays no part.
+    det = d.detect(cap(), exe, allowed_versions={"2.1.336"})
+    assert det.ok and det.in_tested_range and not det.in_allowed_set
+
+
 def test_missing_required_flag(bindir: Path):
     det = d.detect(cap(required_flags=("--print", "--no-such-flag")), str(bindir / "synthetic_claude"))
     assert det.missing_flags == ("--no-such-flag",)

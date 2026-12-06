@@ -41,6 +41,7 @@ from typing import Any
 from orch import events as events_mod
 from orch import ids
 from orch.cards import CardFileError, parse_cards
+from orch.cliver import CAPABILITIES
 from orch.control.schema import REMOTE_KINDS, VENDORS
 from orch.human.client import HumanError, ManagerUnavailable, confirm_enter
 from orch.human.protocol import (
@@ -85,6 +86,35 @@ MAX_INPUT = 20_000
 _GOAL_FILE_MAX = 256 * 1024
 _CARD_FILE_MAX = MAX_MESSAGE_BYTES - 4096
 _CANCELLED_KO = "그만뒀습니다."
+_LIMITED_KO = "이 터미널에서는 할 수 없습니다. 직접 연 터미널에서 하세요."
+#: P1a-DEFAULT: what the person does about a '지금 할 일' item with nothing to choose here.
+_TODO_STEPS_KO: dict[str, tuple[str, ...]] = {
+    "agy_login": (
+        "할 일:",
+        "1. 작업자가 쓰는 이 맥 사용자 계정의 터미널에서 agy를 실행합니다.",
+        "2. Google 계정으로 로그인합니다.",
+        "3. 따로 알리지 않아도 됩니다. 관리 프로그램이 agy usage로 다시 확인하고(사용량이 들지 않음)",
+        "   로그인되어 있으면 이 항목을 지우고 꺼 둔 agy offering을 다시 켭니다.",
+    ),
+    "cli_refused": (
+        "할 일: 따로 없어도 됩니다. orch는 지금 쓰던 버전의 자기 사본으로 계속 일합니다.",
+        "그 CLI가 다시 업데이트되면 관리 프로그램이 무료 검사(버전, --help의 플래그)를 다시 합니다.",
+        "쓰는 CLI를 orch가 쓰는 버전으로 되돌려도 이 항목은 사라집니다.",
+    ),
+}
+#: P1a-DEFAULT: a refused CLI with no copy of orch's own to fall back on (DESIGN §4.7: with
+#: nothing pinned, a version outside tested_versions is not followed). {tested}: the range.
+_CLI_UNPINNED_STEPS_KO = (
+    "orch에는 이 CLI의 쓸 수 있는 자기 사본이 없어, 이 CLI의 offering이 돌지 못합니다.",
+    "다음 업데이트도 비교할 버전이 없어 같은 이유로 받지 않습니다.",
+    "할 일:",
+    "1. 이 맥에 orch가 시험한 버전을 설치합니다: {tested}",
+    "2. 관리 프로그램이 다음 점검(시작할 때, 그 뒤 6시간마다)에서 그 버전을 고정합니다.",
+    "   바로 하려면 관리 프로그램을 다시 띄웁니다.",
+    "3. 고정되면 'CLI를 쓸 수 없어' 꺼 둔 이 CLI의 offering을 관리 프로그램이 다시 켭니다.",
+    "   다른 이유로 꺼진 offering은 o 설정에서 직접 켭니다.",
+    "그 뒤로는 자동 업데이트를 켜 둬도 됩니다.",
+)
 _HELP_KO = [
     "사람이 치는 명령은 orch 와 orch stop 둘뿐입니다. 나머지는 이 화면에서 합니다.",
     "",
@@ -114,6 +144,7 @@ class HomeScreen:
         cwd: Callable[[], str] = os.getcwd,
         run_attached: Callable[[Sequence[str]], int] | None = None,
         start_manager: Callable[[Paths], int] | None = None,
+        local_refusal: Callable[[], str | None] | None = None,
         color: bool = True,
         fullscreen: bool = True,
         refresh_s: float = REFRESH_S,
@@ -125,6 +156,9 @@ class HomeScreen:
         self.cwd = cwd
         self.run_attached = run_attached
         self.start_manager = start_manager
+        #: Why this terminal may not run the steps the CLI does on its own (the token,
+        #: starting the manager), else None (owner decision 2; commands.local_refusal).
+        self.local_refusal = local_refusal
         self.color = color
         self.fullscreen = fullscreen
         self.refresh_s = float(refresh_s)
@@ -139,6 +173,10 @@ class HomeScreen:
         self.view: TopView | None = None
         self.live = False
         self.note: str | None = None
+        #: What the manager said this terminal may call, and why (owner decision 2;
+        #: ``ViewState.allowed_ops``). None: no limit named.
+        self.allowed_ops: frozenset[Op] | None = None
+        self.limit_ko: str | None = None
         self.next_refresh = 0.0
         self.done = False
         self.want_menu = False
@@ -167,6 +205,7 @@ class HomeScreen:
     def refresh(self) -> None:
         state = self.backend.view()
         self.view, self.live, self.note = state.view, state.live, state.note_ko
+        self.allowed_ops, self.limit_ko = state.allowed_ops, state.limit_ko
         self.next_refresh = self.clock() + self.refresh_s
         self.dirty = True
 
@@ -229,6 +268,24 @@ class HomeScreen:
         if len(lines) > 1:
             self.show_page(title, lines)
         self._fail(lines[0] if lines else title)
+
+    def _refused(self, *ops: Op) -> bool:
+        """True, with the manager's reason as the message, when the last board said this
+        terminal may call none of ``ops`` (a stop_only terminal: owner decision 2). Then
+        nothing is asked or confirmed for an op the socket would refuse."""
+        if self.allowed_ops is None or any(op in self.allowed_ops for op in ops):
+            return False
+        self._fail(self.limit_ko or _LIMITED_KO)
+        return True
+
+    def _locally_refused(self) -> bool:
+        """True, with the reason as the message, when this terminal may not run a step the
+        CLI does without the manager (owner decision 2): no manager may be there to refuse."""
+        why = self.local_refusal() if self.local_refusal is not None else None
+        if why is None:
+            return False
+        self._fail(why)
+        return True
 
     # ------------------------------------------------------------------ modal input
 
@@ -342,6 +399,8 @@ class HomeScreen:
 
     def act(self, op: Op, args: Mapping[str, Any], *, summary: str | None = None) -> dict[str, Any] | None:
         """Confirm with Enter, then call. ``summary`` defaults to :meth:`summary_for`."""
+        if self._refused(op):
+            return None
         try:
             args = validate_args(op, args)
         except ProtocolError as e:
@@ -357,6 +416,8 @@ class HomeScreen:
         return res
 
     def do_stop(self, scope: str, target: str | None) -> None:
+        if self._refused(Op.STOP):
+            return
         args: dict[str, Any] = {"scope": scope}
         if target is not None:
             args["target"] = target
@@ -766,6 +827,8 @@ class HomeScreen:
     # ------------------------------------------------------------------ flows
 
     def stop_flow(self) -> None:
+        if self._refused(Op.STOP):
+            return
         n = str(len(self.view.attempts)) if self.view is not None else "n/a"
         k = self.choose(
             "멈추기",
@@ -795,6 +858,8 @@ class HomeScreen:
                 self.do_stop("vendor", vendor)
 
     def pause_flow(self) -> None:
+        if self._refused(Op.PAUSE, Op.RESUME):
+            return
         if self.view is None:
             k = self.choose("일시정지·재개", ["지금 상태를 모릅니다."], {"1": "큐 일시정지", "2": "재개"})
             if k is None:
@@ -810,6 +875,8 @@ class HomeScreen:
 
     def todo_flow(self, item: TodoItem) -> None:
         op = Op(item.op) if item.op else None
+        if op is not None and self._refused(Op.POLICY_DIFF if op is Op.POLICY_APPLY else op):
+            return  # the manager's reason right away: no details page, no Enter
         if op in (Op.RESUME, Op.UNHOLD, Op.OFFERING_ENABLE):
             assert op is not None
             details = self.summary_for(op, item.args).split("\n")[1:]
@@ -836,7 +903,30 @@ class HomeScreen:
         elif item.kind.startswith("setup_"):
             self.setup_item_flow(item)
         else:
-            self._fail("이 항목에는 아직 고를 동작이 없습니다.")
+            self.todo_info_flow(item)
+
+    def todo_info_flow(self, item: TodoItem) -> None:
+        """An item with nothing to choose here (the agy login, a CLI version not followed):
+        its full text, the full reason the board shortened, and what the person does."""
+        lines = [*clean_block(item.label_ko, width=1000)]
+        view = self.view
+        reason: str | None = None
+        if item.kind == "agy_login" and view is not None:
+            reason = view.agy_login_reason
+        steps: Sequence[str] | None = _TODO_STEPS_KO.get(item.kind)
+        if item.kind == "cli_refused" and view is not None:
+            rec = next((r for r in view.cli_refused if r.harness == item.target_id), None)
+            reason = rec.reason if rec is not None else None
+            if rec is not None and rec.current is None:
+                cap = CAPABILITIES.get(rec.harness)
+                tested = cap.tested_versions if cap is not None else "?"
+                steps = [line.format(tested=tested) for line in _CLI_UNPINNED_STEPS_KO]
+        if reason and clean_line(reason, 1000) not in lines[0]:
+            lines.append(f"자세한 이유: {clean_line(reason, 1000)}")
+        if steps:
+            lines += ["", *steps]
+        self.show_page(f"지금 할 일 {item.number}", lines)
+        self.message = ""
 
     def setup_item_flow(self, item: TodoItem) -> None:
         paths = self.backend.paths
@@ -851,6 +941,8 @@ class HomeScreen:
                 return
 
     def policy_flow(self) -> None:
+        if self._refused(Op.POLICY_DIFF):
+            return
         res = self.call(Op.POLICY_DIFF)
         if res is None:
             return
@@ -877,6 +969,8 @@ class HomeScreen:
         )
 
     def card_file_flow(self, goal_id: str) -> None:
+        if self._refused(Op.CARD_ADD):
+            return
         path = self.ask_line(f"목표 {goal_id}의 카드 파일(JSON) 경로")
         if path is None:
             self._cancelled()
@@ -905,6 +999,8 @@ class HomeScreen:
         self.act(Op.CARD_ADD, {"goal_id": goal_id, "cards_json": text}, summary=summary)
 
     def new_goal_flow(self, text: str | None = None) -> None:
+        if self._refused(Op.GOAL_ADD):
+            return
         repo_in = self.ask_line("목표를 넣을 저장소 폴더 (또는 R1 같은 저장소 id)", default=self.cwd())
         if repo_in is None:
             self._cancelled()
@@ -945,6 +1041,8 @@ class HomeScreen:
             goals = self._goals()
             self.show_page("목표 목록", [goal_line(g) for g in goals] or ["목표가 없습니다."])
         else:
+            if self._refused(Op.GOAL_SHOW if k == "3" else Op.GOAL_CANCEL):
+                return
             goals = self._goals()
             gid = self.pick_from("목표 고르기", [(goal_line(g), g["id"]) for g in goals])
             if gid is None:
@@ -976,6 +1074,8 @@ class HomeScreen:
                 return []
 
     def events_flow(self) -> None:
+        if self._refused(Op.EVENTS):
+            return
         _, rows = self.term.size()
         evs = self._events(max(5, rows - 8))
         lines = [event_line(e) for e in evs] or ["이벤트가 없습니다."]
@@ -1013,6 +1113,8 @@ class HomeScreen:
             self.policy_flow()
 
     def offering_flow(self) -> None:
+        if self._refused(Op.OFFERING_ENABLE, Op.OFFERING_DISABLE):
+            return
         rows: list[tuple[str, tuple[str, bool]]] = []
         with self.backend.ro() as conn:
             if conn is not None:
@@ -1033,6 +1135,8 @@ class HomeScreen:
             self.act(Op.OFFERING_DISABLE, {"offering_id": oid})
 
     def cred_flow(self) -> None:
+        if self._refused(Op.CRED_ADD) or self._locally_refused():
+            return  # the token goes in from a terminal the manager takes commands from
         if self.run_attached is None:
             self._fail("여기서는 토큰을 넣을 수 없습니다.")
             return
@@ -1047,7 +1151,7 @@ class HomeScreen:
             self._fail("Claude 토큰을 넣지 못했습니다.")
 
     def start_manager_flow(self) -> None:
-        if self.start_manager is None:
+        if self.start_manager is None or self._locally_refused():
             return
         k = self.choose(
             "관리 프로그램", ["관리 프로그램이 답하지 않습니다. 지금 백그라운드로 띄울까요?"], {"1": "띄우기"}

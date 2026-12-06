@@ -6,7 +6,8 @@ This module answers two questions about a connected peer:
 * who it is: pid, effective uid and, on macOS, the audit-token pid version
   (``LOCAL_PEERTOKEN``), or on Linux ``SO_PEERCRED``;
 * where it sits in the process tree: one ``ps`` snapshot, the peer's
-  ancestry, and whether an agent CLI or a manager-spawned process group is
+  ancestry, and whether an agent CLI, an agent host app (a desktop app whose
+  terminal panel an AI can type into) or a manager-spawned process group is
   above it.
 
 Every check here is an aid. A process can escape its ancestry by double-forking
@@ -17,6 +18,8 @@ identity check (§0 H, §11, §18.1). Every failure to read the peer fails close
 from __future__ import annotations
 
 import os
+import posixpath
+import pwd
 import re
 import socket
 import struct
@@ -37,17 +40,22 @@ __all__ = [
     "PeerVerdict",
     "ProcRow",
     "ProcessTableError",
+    "HOST_APP_NAMES",
+    "agent_cli_above",
     "agent_cli_name",
+    "agent_host_app",
     "ancestry",
     "check_commander_peer",
     "check_human_peer",
     "is_agent_cli",
+    "more_restrictive",
     "parse_ps",
     "peer_audit_token",
     "peer_cred_linux",
     "peer_identity",
     "peer_pid",
     "peer_uid",
+    "primary_reason",
     "process_table",
     "same_process",
 ]
@@ -301,9 +309,10 @@ def _reaches_root(chain: list[ProcRow]) -> bool:
     return bool(chain) and (chain[-1].pid <= 1 or chain[-1].ppid <= 0)
 
 
-# --- agent CLI detection -------------------------------------------------------
+# --- agent CLI and agent host app detection ------------------------------------
 
-#: Agent CLIs whose descendants may not use the human socket (§2.1).
+#: Agent names (§2.1). A CLI of these names above the peer denies the human socket; an
+#: installed desktop app of these names (:func:`agent_host_app`) limits it to status and stop.
 #: P0-CONFIRM: record the process tree of a real claude 2.1.336 and agy 1.5.24 run and
 #: check that tool subprocesses descend from the CLI. agy has a remote-control daemon
 #: and a language server; tools run under a detached daemon would not show agy above them.
@@ -322,6 +331,40 @@ _OPTS_WITH_VALUE = frozenset({"-r", "--require", "--import", "--loader", "--expe
 #: Interpreter options that run inline code, so there is no script path.
 _INLINE_CODE_OPTS = frozenset({"-e", "--eval", "-p", "--print", "-c"})
 _MAX_PATH_WORDS = 12
+#: Agent host apps (owner decision 2 names only the Claude desktop app). P1a-DEFAULT:
+#: {"Claude"}. Any other agent-named app, its main executable included, stays an agent CLI.
+HOST_APP_NAMES = frozenset({"Claude"})
+#: Where an installed app lives; the manager user's own ``~/Applications`` is added at
+#: check time (:func:`_own_home`). P1a-DEFAULT: only these roots count. An app bundle
+#: anywhere else (the desktop app's own copy of the claude CLI lives in
+#: ``~/Library/Application Support/Claude/claude-code/<v>/claude.app``) stays an agent CLI.
+#: Location is no trust signal: ``~/Applications`` is writable by the user and argv[0] is
+#: chosen by the caller. Only "no agent CLI in the chain" carries weight; a host row can
+#: only lower the level a terminal gets, never raise it.
+_HOST_APP_ROOTS = ("/Applications/", "/System/Applications/")
+#: Below an Applications root: folders, then ``<App>.app`` and its main executable
+#: ``Contents/MacOS/<App>`` or a helper ``Contents/Frameworks/<App> Helper[ (<kind>)].app/
+#: Contents/MacOS/<App> Helper[ (<kind>)]``. Any other file in the bundle (a sidecar in
+#: ``Contents/MacOS``, a CLI under ``Contents/Frameworks/<dir>/`` or ``Contents/Resources``)
+#: stays an agent CLI.
+#: P0-CONFIRM: record the process tree of a shell in the desktop app's terminal panel;
+#: the tests assume its parent is the app's main process or a helper (STOP_ONLY). A panel
+#: shell started through the app's claude CLI stays DENY.
+_HOST_APP_EXEC_RE = re.compile(
+    r"(?:[^/]+(?<!\.app)/)*(?P<app>[^/]+)\.app/Contents/"
+    r"(?:MacOS/(?P=app)"
+    r"|Frameworks/(?P=app) Helper(?: \([^/()]+\))?\.app/Contents/MacOS/(?P=app) Helper(?: \([^/()]+\))?)"
+)
+
+
+def _own_home() -> str | None:
+    """The home folder of the user this process runs as (from the password database, not
+    $HOME), for ``~/Applications``. None when it cannot be read. Tests replace it."""
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except (KeyError, OSError):
+        return None
+    return home.rstrip("/") or None
 
 
 def _base(word: str) -> str:
@@ -368,15 +411,15 @@ def _script_index(words: list[str]) -> int | None:
     return None
 
 
-def agent_cli_name(row: ProcRow) -> str | None:
-    """The agent CLI name ``row`` matches, or None (§2.1).
+def _agent_name(row: ProcRow) -> str | None:
+    """The agent name ``row`` matches, CLI or host app alike, or None (§2.1).
 
     Matches, case-insensitively: the basename of ``comm``; the basename of the first
     ``args`` word (paths with spaces included); for node/bun/deno/python, the script
     path's basename or an agent npm package path. Case-insensitive on purpose: it also
-    matches the Claude desktop app ("Claude"), whose terminal panel an agent can drive.
-    A native claude install can show its version as ``comm`` (``.../versions/2.1.336``),
-    so ``args`` is always checked as well.
+    matches the Claude desktop app ("Claude"); :func:`agent_host_app` then tells the
+    app apart from a CLI. A native claude install can show its version as ``comm``
+    (``.../versions/2.1.336``), so ``args`` is always checked as well.
     """
     names = AGENT_CLI_NAMES
     if _base(row.comm) in names:
@@ -402,9 +445,117 @@ def agent_cli_name(row: ProcRow) -> str | None:
     return None
 
 
+def _runs_agent_script(words: list[str], start: int) -> bool:
+    """True when ``words[start:]`` (an app's arguments) name a script or an agent CLI path.
+
+    An app binary can run a script as an interpreter (Electron's ELECTRON_RUN_AS_NODE),
+    so such a process counts as a CLI. Flag words are skipped; a flag value with spaces
+    (``--user-data-dir=/Users/x/Library/Application Support/Claude``) leaves words that
+    start with neither ``-`` nor ``/``, and only their script suffix is checked.
+    """
+    for i in range(start, len(words)):
+        w = words[i]
+        if w.startswith("-"):
+            continue
+        if _SCRIPT_SUFFIX_RE.search(w.lower()):
+            return True
+        if not w.startswith(("/", "~")):
+            continue
+        for cand in _path_candidates(words, i):
+            if _base(cand) in AGENT_CLI_NAMES or _SCRIPT_SUFFIX_RE.search(cand.lower()):
+                return True
+    return False
+
+
+def _installed_rest(cand: str) -> str | None:
+    """``cand`` below an Applications root (:data:`_HOST_APP_ROOTS` or the user's own
+    ``~/Applications``), else None. A path with ``.``/``..`` segments or doubled slashes
+    is not taken apart: it is no installed app."""
+    if posixpath.normpath(cand) != cand:
+        return None
+    for root in _HOST_APP_ROOTS:
+        if cand.startswith(root):
+            return cand[len(root) :]
+    home = _own_home()
+    if home is not None and cand.startswith(home + "/Applications/"):
+        return cand[len(home) + len("/Applications/") :]
+    return None
+
+
+def _host_app_bundle(row: ProcRow) -> str | None:
+    """Name of the host app whose main or helper executable ``row`` runs, else None.
+
+    The executable is the shortest join of the first ``args`` words that is an
+    installed :data:`HOST_APP_NAMES` app's main executable or ``<App> Helper*`` (see
+    :data:`_HOST_APP_EXEC_RE`) and whose basename cut at 16 characters is ``comm`` (the
+    kernel's name of the executable). Not an app: an interpreter ``comm``, an agent npm
+    package anywhere in ``args``, or arguments after the executable that name a script or
+    an agent CLI path.
+    """
+    if not row.comm or _INTERPRETER_RE.match(_base(row.comm)):
+        return None
+    if any(marker in row.args.lower() for marker in _AGENT_PACKAGE_MARKERS):
+        return None
+    words = row.args.split()
+    for k, cand in enumerate(_path_candidates(words, 0)):
+        rest = _installed_rest(cand)
+        m = _HOST_APP_EXEC_RE.fullmatch(rest) if rest is not None else None
+        if m is None or m["app"] not in HOST_APP_NAMES or cand.rsplit("/", 1)[-1][:16] != row.comm:
+            continue
+        if any(_SCRIPT_SUFFIX_RE.search(w.lower()) for w in words[1 : k + 1]):
+            return None
+        if _runs_agent_script(words, k + 1):
+            return None
+        return m["app"]
+    return None
+
+
+def agent_host_app(row: ProcRow) -> str | None:
+    """The app name when ``row`` is an agent host app, else None (§2.1, owner decision 2).
+
+    An agent host app is a process that matches an agent name (the same list as for
+    CLIs) and runs the main or a helper executable of an installed app named in
+    :data:`HOST_APP_NAMES` (only the Claude desktop app), e.g.
+    ``/Applications/Claude.app/Contents/MacOS/Claude`` or ``.../Contents/Frameworks/Claude
+    Helper (Plugin).app/Contents/MacOS/Claude Helper (Plugin)``. Its terminal panel is
+    typed into by a person and by the app's AI alike, so a shell under it gets status and
+    stop only. Every other file in that bundle, and every other agent-named app, is a CLI.
+    """
+    if _agent_name(row) is None:
+        return None
+    return _host_app_bundle(row)
+
+
+def agent_cli_name(row: ProcRow) -> str | None:
+    """The agent CLI name ``row`` matches, or None (§2.1).
+
+    A row that matches an agent name but is an agent host app (:func:`agent_host_app`)
+    is not a CLI. A CLI binary anywhere else, including inside an app bundle's
+    ``Contents/Resources`` or an ``.app`` outside the Applications folders, is a CLI.
+    """
+    name = _agent_name(row)
+    if name is None or _host_app_bundle(row) is not None:
+        return None
+    return name
+
+
 def is_agent_cli(row: ProcRow) -> bool:
     """True when ``row`` is an agent CLI process (claude, agy, gemini, codex, opencode)."""
     return agent_cli_name(row) is not None
+
+
+def agent_cli_above(pid: int, table: Mapping[int, ProcRow]) -> str | None:
+    """The agent CLI nearest ``pid`` in its ancestry (``pid`` itself included), else None.
+
+    For a CLI that checks its own process before acting alone (`orch stop` leaving the
+    stop-request file when no manager answers). No uid, process group or manager rule:
+    only whether an agent CLI is above.
+    """
+    for r in ancestry(pid, table):
+        name = agent_cli_name(r)
+        if name is not None:
+            return name
+    return None
 
 
 # --- verdicts -------------------------------------------------------------------
@@ -412,18 +563,51 @@ def is_agent_cli(row: ProcRow) -> bool:
 
 class PeerLevel(StrEnum):
     OPERATE = "operate"  # any command the socket offers (identity check H still applies)
+    #: Status summary, home board and `orch stop` only: a terminal inside an agent host
+    #: app (owner decision 2, 2026-12-06).
+    STOP_ONLY = "stop_only"
     READONLY = "readonly"  # `orch status` summary only (§18.1, §19.3)
     DENY = "deny"
+
+
+#: Most restrictive first.
+_LEVEL_ORDER = (PeerLevel.DENY, PeerLevel.READONLY, PeerLevel.STOP_ONLY, PeerLevel.OPERATE)
+
+
+def more_restrictive(*levels: PeerLevel) -> PeerLevel:
+    """The most restrictive of ``levels``: DENY < READONLY < STOP_ONLY < OPERATE."""
+    return min(levels, key=_LEVEL_ORDER.index, default=PeerLevel.DENY)
+
+
+def primary_reason(level: PeerLevel, reasons: tuple[str, ...]) -> str:
+    """Short code of the reason behind ``level`` ("agent_cli_ancestor", "no_controlling_tty", ...).
+
+    An agent CLI is named first under DENY; otherwise the first reason's code. "" when
+    there is no reason (OPERATE).
+    """
+    codes = [r.split(":", 1)[0] for r in reasons]
+    if level is PeerLevel.DENY and "agent_cli_ancestor" in codes:
+        return "agent_cli_ancestor"
+    if level is PeerLevel.STOP_ONLY and "agent_host_app" in codes:
+        return "agent_host_app"
+    return codes[0] if codes else ""
 
 
 @dataclass(frozen=True, slots=True)
 class PeerVerdict:
     level: PeerLevel
     reasons: tuple[str, ...] = ()
+    #: The agent CLI (under DENY) or agent host app (otherwise) nearest the peer, for
+    #: the person's message. None when none is in the chain.
+    agent: str | None = None
 
     @property
     def can_operate(self) -> bool:
         return self.level is PeerLevel.OPERATE
+
+    @property
+    def code(self) -> str:
+        return primary_reason(self.level, self.reasons)
 
 
 def _identity_of(peer: socket.socket | PeerIdentity) -> PeerIdentity:
@@ -446,7 +630,12 @@ def check_human_peer(
     default this process); the identity cannot be read.
     readonly: no controlling terminal; not the terminal's foreground group
     (``require_foreground``); ancestry cut before pid 1. Only `orch status` then.
+    stop_only: an agent host app (the Claude desktop app, its helpers) is in the
+    chain but no agent CLI: its terminal panel can be typed into by the app's AI,
+    so the status summary, the home board and `orch stop` only.
     operate: none of the above.
+    Several rules at once: the more restrictive level wins (DENY < READONLY <
+    STOP_ONLY < OPERATE); every reason is kept.
 
     This is an aid, not a gate. A process can reparent itself to pid 1 and drop
     every agent ancestor, so high-impact commands (resume, unhold, approve, policy
@@ -463,6 +652,9 @@ def check_human_peer(
 
     deny: list[str] = []
     readonly: list[str] = []
+    stop_only: list[str] = []
+    cli: str | None = None
+    host: str | None = None
     if ident.uid != my_uid:
         deny.append(f"uid_mismatch:peer={ident.uid},manager={my_uid}")
     row = table.get(ident.pid)
@@ -475,15 +667,21 @@ def check_human_peer(
 
     chain = ancestry(ident.pid, table)
     for r in chain:
-        name = agent_cli_name(r)
+        name = _agent_name(r)
         if name is not None:
-            deny.append(f"agent_cli_ancestor:pid={r.pid},name={name}")
+            app = _host_app_bundle(r)
+            if app is None:
+                deny.append(f"agent_cli_ancestor:pid={r.pid},name={name}")
+                cli = cli or name
+            else:
+                stop_only.append(f"agent_host_app:pid={r.pid},name={app}")
+                host = host or app
         if r.pgid in manager_spawned_pgids:
             deny.append(f"manager_spawned_pgid:pid={r.pid},pgid={r.pgid}")
         if r.pid == manager_pid:
             deny.append(f"manager_descendant:pid={r.pid}")
     if deny:
-        return PeerVerdict(PeerLevel.DENY, tuple(deny))
+        return PeerVerdict(PeerLevel.DENY, tuple(deny), cli)
 
     if row.tty is None:
         readonly.append("no_controlling_tty")
@@ -492,9 +690,11 @@ def check_human_peer(
     if not _reaches_root(chain):
         last = chain[-1]
         readonly.append(f"ancestry_incomplete:stopped_at={last.pid},ppid={last.ppid}")
-    if readonly:
-        return PeerVerdict(PeerLevel.READONLY, tuple(readonly))
-    return PeerVerdict(PeerLevel.OPERATE)
+    level = more_restrictive(
+        PeerLevel.READONLY if readonly else PeerLevel.OPERATE,
+        PeerLevel.STOP_ONLY if stop_only else PeerLevel.OPERATE,
+    )
+    return PeerVerdict(level, tuple(readonly + stop_only), host)
 
 
 def check_commander_peer(

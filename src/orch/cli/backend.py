@@ -7,7 +7,11 @@ and choice lists (§18.1 "DB에서 읽은 대상·범위").
 
 ``request_stop`` is the one stop path for `orch stop` and the home screen ``s``:
 a short timeout, and for a full stop that does not reach the manager, the
-stop-request file of §11.2 (:func:`write_stop_request`).
+stop-request file of §11.2 (:func:`write_stop_request`). A manager that answers
+"not from this terminal" (the peer check, §2.1) was reached: that reason is
+shown and no stop-request file is left (owner decision 2, 2026-12-06). Before
+leaving the file on its own, the CLI checks its own ancestry the same way: under
+an agent CLI it leaves no file either (:func:`own_agent_cli`).
 """
 
 from __future__ import annotations
@@ -21,11 +25,19 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from orch import ids
-from orch.human.client import HumanError, ManagerUnavailable
-from orch.human.protocol import ErrorCode, Op, describe_ko, validate_args
+from orch import ids, peercheck
+from orch.human.client import HumanError, ManagerUnavailable, PeerRefused
+from orch.human.protocol import (
+    LIMIT_NOTE_KEY,
+    READONLY_OPS,
+    STOP_ONLY_OPS,
+    ErrorCode,
+    Op,
+    describe_ko,
+    validate_args,
+)
 from orch.human.render import TopView, load_top_view
-from orch.human.server import SocketPathTooLong, check_socket_path
+from orch.human.server import SocketPathTooLong, check_socket_path, refusal_ko
 from orch.paths import Paths
 from orch.store.db import Connection, open_db
 
@@ -43,6 +55,7 @@ __all__ = [
     "StopFileError",
     "StopOutcome",
     "ViewState",
+    "own_agent_cli",
     "write_stop_request",
 ]
 
@@ -62,6 +75,11 @@ STOP_FILE_MODE = 0o600
 _NOTE_DOWN = "관리 프로그램이 답하지 않습니다. DB에서 읽은 값이라 일부는 n/a입니다"
 _NOTE_BAD = "관리 프로그램 응답을 읽지 못했습니다. DB에서 읽은 값입니다"
 _NOTE_NONE = "상태를 읽을 수 없습니다. 아직 설정하지 않았거나 DB가 없습니다"
+#: What a terminal may still call after the manager refused its board, by error code.
+_REFUSED_ALLOWS: dict[str, frozenset[Op]] = {
+    ErrorCode.READONLY.value: READONLY_OPS,
+    ErrorCode.STOP_ONLY.value: STOP_ONLY_OPS,
+}
 
 
 class ClientLike(Protocol):
@@ -81,8 +99,15 @@ class StopFileError(Exception):
 @dataclass(frozen=True, slots=True)
 class ViewState:
     view: TopView | None
-    live: bool  # True: the manager answered
+    #: True: the manager answered, with its board or with a refusal (the board then
+    #: comes from the DB and ``note_ko`` says why).
+    live: bool
     note_ko: str | None = None
+    #: The ops the manager said this terminal may call (owner decision 2): None when it
+    #: named no limit. A screen asks for nothing before an op outside it; it shows
+    #: ``limit_ko`` (the manager's reason) instead.
+    allowed_ops: frozenset[Op] | None = None
+    limit_ko: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +163,16 @@ def write_stop_request(paths: Paths, *, now: float) -> str:
     return "written"
 
 
+def own_agent_cli(table: Callable[[], Mapping[int, peercheck.ProcRow]] | None = None) -> str | None:
+    """The agent CLI this process runs under, else None (§2.1, owner decision 2).
+
+    ``table`` gives the process table (default: one ``ps``). Raises what it raises
+    (:class:`orch.peercheck.ProcessTableError`); the caller decides how to fail.
+    """
+    rows = table() if table is not None else peercheck.process_table()
+    return peercheck.agent_cli_above(os.getpid(), rows)
+
+
 # --------------------------------------------------------------------------- backend
 
 
@@ -148,10 +183,14 @@ class Backend:
         client_factory: ClientFactory,
         *,
         clock: Callable[[], float],
+        own_agent: Callable[[], str | None] | None = None,
     ) -> None:
         self.paths = paths
         self._factory = client_factory
         self.clock = clock
+        #: The agent CLI above this process, checked before a stop-request file is left
+        #: without the manager (:meth:`_unreached`). Default: :func:`own_agent_cli`.
+        self._own_agent = own_agent if own_agent is not None else own_agent_cli
 
     # -- socket
     def call(
@@ -187,11 +226,24 @@ class Backend:
                 return None
 
     def view(self, op: Op = Op.TOP) -> ViewState:
-        """The board from the manager (op top/status), else from the DB."""
+        """The board from the manager (op top/status), else from the DB.
+
+        A terminal the manager limits gets its board with the limit as ``note_ko``; one
+        it refuses gets the DB board with the refusal reason instead of the generic note.
+        Either way ``allowed_ops`` and ``limit_ko`` say what is left and why (stop_only:
+        status, board and stop; a refused board: per refusal code, denied leaves nothing).
+        """
+        refused: str | None = None
+        allowed: frozenset[Op] = frozenset()
         try:
             res = self.call(op, timeout=VIEW_TIMEOUT_S)
             view = res.get("view")
             if isinstance(view, Mapping):
+                limit = res.get(LIMIT_NOTE_KEY)
+                if isinstance(limit, str) and limit.strip():
+                    # Only a stop_only terminal gets this note with its board.
+                    note = clean_line(limit, 300)
+                    return ViewState(TopView.from_dict(view), True, note, STOP_ONLY_OPS, note)
                 return ViewState(TopView.from_dict(view), True)
             note = _NOTE_BAD
         except ManagerUnavailable:
@@ -200,9 +252,17 @@ class Backend:
                 check_socket_path(self.paths.human_socket)
             except SocketPathTooLong as e:  # no manager can listen there: say why
                 note = f"{e.message_ko} DB에서 읽은 값이라 일부는 n/a입니다"
+        except PeerRefused as e:
+            refused = clean_line(e.message_ko, 300).rstrip(". ")
+            allowed = _REFUSED_ALLOWS.get(e.code, frozenset())
+            note = f"{refused}. DB에서 읽은 값이라 일부는 n/a입니다"
         except (HumanError, TypeError, ValueError, KeyError):
             note = _NOTE_BAD
         v = self.db_view()
+        if refused is not None:
+            # P1a-DEFAULT: a refusal is an answer (live), so the screen does not offer to
+            # start a manager that is already running.
+            return ViewState(v, True, note if v is not None else refused, allowed, refused)
         return ViewState(v, False, note if v is not None else _NOTE_NONE)
 
     # -- stop (§11.2)
@@ -216,6 +276,10 @@ class Backend:
             res = self.call(Op.STOP, args, timeout=STOP_TIMEOUT_S)
         except ManagerUnavailable:
             return self._unreached(args, label)
+        except PeerRefused as e:
+            # The manager answered that this terminal may not stop (an agent CLI above it,
+            # §2.1): show why and leave no stop-request file, or the refusal would not hold.
+            return StopOutcome(False, EXIT_FAILED, clean_line(e.message_ko, 300))
         except HumanError as e:
             # P1a-DEFAULT: a busy or failing manager may not have stopped; a full stop then
             # also leaves the file (stopping twice is harmless, missing a stop is not).
@@ -232,6 +296,17 @@ class Backend:
                 f"관리 프로그램이 답하지 않아 {label}를 하지 못했습니다. "
                 "관리 프로그램을 띄운 뒤 다시 하세요.",
             )
+        # The manager would refuse a stop from under an agent CLI (§2.1), so the file, which
+        # it applies unchecked on its next tick, is not left from there either.
+        try:
+            agent = self._own_agent()
+        except Exception:
+            # P1a-DEFAULT: a self-check that cannot run (ps failed) still leaves the file:
+            # missing a stop is worse than an unchecked one.
+            agent = None
+        if agent is not None:
+            reason = f"agent_cli_ancestor:pid={os.getpid()},name={agent}"
+            return StopOutcome(False, EXIT_FAILED, refusal_ko(peercheck.PeerLevel.DENY, (reason,), agent))
         try:
             state = write_stop_request(self.paths, now=self.clock())
         except StopFileError as e:

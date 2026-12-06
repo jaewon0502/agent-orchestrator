@@ -24,29 +24,40 @@ import contextlib
 import fcntl
 import os
 import queue
+import re
 import stat
 import statistics
 import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
-from orch import events, proc
+from orch import events, owner_names, proc
+from orch import problem_codes as pc
+from orch.adapters.agy import HARNESS as AGY_HARNESS
 from orch.adapters.base import WorkerAdapter
 from orch.admission import GiB, MacPoint, Mode, Reservation, ShedCandidate, pick_victim
 from orch.control.schema import DOCKER_KINDS, ControlConfig, ControlError, HostConfig, parse_control
 from orch.creds import CredentialSource
+from orch.gitops import CommitIdentity
 from orch.human import protocol, render
 from orch.human.identity import IdentityGate
 from orch.human.protocol import ErrorCode, Request, Response, fail
-from orch.human.render import PAUSE_KV_KEY
-from orch.human.server import HumanServer, PeerCheck, PeerContext, check_socket_path, make_peer_check
+from orch.human.render import AGY_LOGIN_KV, CLI_REFUSED_KV, PAUSE_KV_KEY
+from orch.human.server import (
+    HumanServer,
+    PeerCheck,
+    PeerContext,
+    Refusal,
+    check_socket_path,
+    make_peer_check,
+)
 from orch.manager.checking import CheckMixin
 from orch.manager.judging import JudgeMixin
 from orch.manager.merging import MergeMixin
@@ -54,16 +65,18 @@ from orch.manager.ops import OpsMixin
 from orch.manager.places import Places
 from orch.manager.recovery import RecoveryMixin
 from orch.manager.repos import Canonicals
-from orch.manager.schedule import ScheduleMixin
-from orch.model import Card, MergeStatus, Offering
+from orch.manager.schedule import HARNESS_OFF_KO, ScheduleMixin
+from orch.model import Card, CardState, MergeStatus, Offering
 from orch.pipeline import Baseline, R2Plan
-from orch.router import BundleKey, BundleState
+from orch.router import BundleKey, BundleState, disable_reason_ko
 from orch.runners.base import R2Backend
+from orch.session import clean_text
 from orch.store import db as storedb
 from orch.store import repo as store
 from orch.store.db import Connection
+from orch.types import Outcome
 
-__all__ = ["Manager", "ManagerLocked", "RunningAttempt", "SideJob"]
+__all__ = ["AgyLoginResult", "CliPins", "Manager", "ManagerLocked", "RunningAttempt", "SideJob"]
 
 #: P1a-DEFAULT: a human request waits this long for the main thread (§19.3 "answer < ~5 s");
 #: shorter than the CLI's own 5 s wait, so the person reads the manager's answer.
@@ -94,6 +107,42 @@ MERGE_TIME_MIN_SAMPLES = 3
 #: adapters' allowlists pick from these (§7.2). The manager holds no secret in it.
 SOURCE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
 
+#: P1a-DEFAULT (owner decision 3): the CLIs on PATH are judged for following (``orch.cliver``,
+#: free: ``--version`` and ``--help`` only) at manager start and then this often.
+CLI_FOLLOW_EVERY_S = 6 * 3600.0
+#: P1a-DEFAULT (owner decision 5): the free ``agy usage`` login check runs at manager start,
+#: when an agy offering is turned on, and this often while one is on ...
+AGY_LOGIN_EVERY_S = 6 * 3600.0
+#: P1a-DEFAULT: ... and this often while the login is needed: the agy offerings it turned
+#: off come back on once a check passes.
+AGY_LOGIN_RECHECK_S = 15 * 60.0
+#: ``offerings.disabled_reason`` prefix of an agy offering the login check turned off.
+AGY_LOGIN_OFF_KO = "agy 로그인 필요"
+AGY_LOGIN_OK_KO = "agy 로그인을 확인해 다시 켬"
+#: P1a-DEFAULT reading of owner decision 5: card states that move without the person while
+#: nothing stops them (``awake_needed`` lists the waits on the person).
+AWAKE_STATES = (
+    CardState.READY,
+    CardState.RUNNING,
+    CardState.CHECKING,
+    CardState.RED_CHECK,
+    CardState.JUDGING,
+    CardState.QUEUED,
+    CardState.MERGING,
+)
+#: ... of those, the ones that need an R2 place (§7.1 R2): they wait on the person when no
+#: docker host is on.
+R2_STATES = frozenset({CardState.CHECKING, CardState.RED_CHECK, CardState.QUEUED, CardState.MERGING})
+
+
+#: A CLI version followed, not followed or rolled back (owner decision 3); the payload's
+#: "about" is "cli_version" or "cli_rollback".
+KIND_CLI_VERSION = events.Kind.CLI_VERSION
+#: The result of the manager's agy login check (owner decision 5).
+KIND_AGY_LOGIN = events.Kind.AGY_LOGIN
+#: A human request the peer check refused or limited (owner decision 2).
+KIND_PEER_REFUSED = events.Kind.PEER_REFUSED
+
 # Why a running attempt was asked to stop (decides the card's next state).
 STOP_ALL = "stop_all"  # orch stop (all) or the stop-request file: card STOPPED
 STOP_CARD = "stop_card"  # orch stop --card: card STOPPED
@@ -113,6 +162,34 @@ MSG_NO_POLICY = "제어 파일이 아직 반영되지 않아 작업을 시작하
 
 class ManagerLocked(RuntimeError):
     """Another manager holds the manager lock (§2.1: one manager per user)."""
+
+
+class CliPins(Protocol):
+    """orch's pinned CLI copies as the manager uses them (owner decision 3; production:
+    ``orch.manager.__main__.PinnedExe`` over ``orch.cliver``). Both methods are called on
+    worker threads and never touch the DB."""
+
+    def follow_up(self) -> Sequence[Any]:
+        """Judge each harness's CLI on PATH; ``cliver.FollowUp`` per harness (slow)."""
+        ...
+
+    def note_attempt(self, harness: str, exe: str, *, drift: bool) -> Any | None:
+        """One finished run of ``exe``; a ``cliver.Rollback`` when probation rolled the
+        version back, else None."""
+        ...
+
+
+@dataclass(frozen=True)
+class AgyLoginResult:
+    """One free ``agy usage`` check of the agy login (owner decision 5).
+
+    ``state``: "ok" (logged in), "auth" (not logged in: the agy offerings go off) or
+    "error" (could not tell: a network error, a timeout, an unknown answer; nothing
+    changes). ``reason_ko``: short, redacted, for the person.
+    """
+
+    state: str
+    reason_ko: str = ""
 
 
 @dataclass
@@ -212,6 +289,14 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
       (tests shorten graces and ticks); ``attempt_timeout_s``: override of the
       card's ``timeout_min`` (tests); ``judge_timeout_s``, ``r2_timeout_s``.
     - ``identity`` / ``peer_check``: for the human socket (``serve_socket``).
+    - ``cli``: orch's pinned CLI copies (``CliPins``, owner decision 3): followed at start
+      and every CLI_FOLLOW_EVERY_S, probation after each run. None: not followed.
+    - ``agy_login``: one ``agy usage`` login check (``AgyLoginResult``, owner decision 5),
+      called on a worker thread. None: not checked.
+    - ``awake``: told every tick whether the Mac must stay awake (owner decision 5;
+      production: ``caffeinate``). None: not managed.
+    - ``commit_identity``: author of the manager's commits on main; None: the one setup
+      stored (``owner_names.load_commit_identity``), read at start (owner decision 4).
     """
 
     def __init__(
@@ -237,6 +322,10 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         r2_timeout_s: float = R2_TIMEOUT_S,
         source_env: Mapping[str, str] | None = None,
         log: Callable[[str], None] | None = None,
+        cli: CliPins | None = None,
+        agy_login: Callable[[], AgyLoginResult] | None = None,
+        awake: Callable[[bool], None] | None = None,
+        commit_identity: CommitIdentity | None = None,
     ) -> None:
         self.paths = paths
         self.clock = clock
@@ -259,6 +348,24 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             source_env = {k: os.environ[k] for k in SOURCE_ENV_KEYS if k in os.environ}
         self.source_env = dict(source_env)
         self._log = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
+        self.cli = cli
+        self.agy_login = agy_login
+        self.awake = awake
+        self.commit_identity = commit_identity
+        #: Manager time of the next CLI follow-up / agy login check (None: not before start).
+        self._cli_follow_at: float | None = None
+        self._cli_follow_running = False
+        self._agy_login_at: float | None = None
+        self._agy_login_running = False
+        #: An agy run ended in auth_invalid: the next check runs even when no agy offering
+        #: is left on (that run turned the last one off). Main thread.
+        self._agy_login_forced = False
+        #: harness -> (run id, offerings that run's harness_drift turned off), the latest
+        #: drift only (``apply_router_actions``); ``on_cli_rollback`` takes it. Main thread.
+        self.drift_off: dict[str, tuple[str | None, frozenset[str]]] = {}
+        self._agy_login_error: str | None = None
+        #: What ``awake`` was last told (None: nothing yet).
+        self._awake: bool | None = None
 
         self.places = Places(measure)
         self.canonicals = Canonicals(paths)
@@ -323,12 +430,19 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             storedb.migrate(self.conn)
             self._main_thread = threading.current_thread()
             self._ensure_dirs()
+            # Owner decision 4: commits on main carry the name setup stored; read once here,
+            # before recovery can settle a merge commit.
+            if self.commit_identity is None:
+                self.commit_identity = owner_names.load_commit_identity(self.paths)
+            self.canonicals.set_identity(self.commit_identity)
             self._load_config()
             self._load_bundles()
             self._recover()
             self._heartbeat()
             with self.conn:
                 self.emit(events.Kind.MANAGER_STARTED, events.Level.INFO, payload={"pid": self.manager_pid})
+            # The first tick follows the CLIs and checks the agy login (on worker threads).
+            self._cli_follow_at = self._agy_login_at = self.now()
             if self.serve_socket:
                 self._server = HumanServer(
                     self.paths.human_socket,
@@ -336,6 +450,7 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
                     peer_check=self.peer_check
                     or make_peer_check(manager_pid=self.manager_pid, spawned_pgids=self._spawned_pgids),
                     identity=self.identity,
+                    on_refusal=self.note_refusal,
                 )
                 self._server.start()
         except BaseException:
@@ -366,6 +481,12 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         if self._closed:
             return
         self._stopping.set()
+        if self.awake is not None and self._awake:
+            try:
+                self.awake(False)
+            except Exception as e:  # the caffeinate helper ends with the manager anyway
+                self._log(f"keep-awake release failed: {e!r}")
+            self._awake = False
         if self._started and self.conn is not None:
             for ra in list(self.running.values()):
                 ra.request_stop(SHUTDOWN, "관리 프로그램 종료")
@@ -481,6 +602,8 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             phase(self._dispatch_checks)
             if not paused:
                 phase(self._dispatch_merges)
+        phase(self._cli_tick, now)
+        phase(self._keep_awake_tick)
         if errors:
             for name, e in errors[1:]:
                 self._log(f"manager tick phase {name} failed:\n" + "".join(traceback.format_exception(e)))
@@ -765,11 +888,21 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         harness_version: str | None,
         *,
         started_at: float | None = None,
+        run_id: str | None = None,
     ) -> None:
         """``ScheduleMixin.apply_router_actions``, then the models of the owner's windowed
         entries are saved, so a per-model window (§4.4 v3) still blocks only that model
         after a restart. Inside ``with conn``."""
-        super().apply_router_actions(offering, classification, harness_version, started_at=started_at)
+        super().apply_router_actions(
+            offering, classification, harness_version, started_at=started_at, run_id=run_id
+        )
+        if (
+            offering.harness == AGY_HARNESS
+            and getattr(classification, "outcome", None) is Outcome.AUTH_INVALID
+        ):
+            # The agy login itself may be gone: check it now (it turns every agy offering off),
+            # also when this run turned the last agy offering off.
+            self.request_agy_login_check(force=True)
         for (owner, window), st in self.bundles.items():
             if window is None or owner != offering.limit_owner:
                 continue
@@ -780,8 +913,10 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
     def r2_plan(self) -> R2Plan | None:
         """R2 on an enabled docker host of the applied config (§7.1 R2, §17.1).
 
-        The remote VM is the default and docker_local the fallback (§14 P1a, §17.7):
-        an enabled docker_remote host wins over file order. A backend that cannot be
+        Remote hosts (a cloud VM or a personal server) are optional and docker_local on
+        the Mac is recommended until P1c (owner decisions 1 and 5, 2026-12-06). When both
+        are enabled, an enabled docker_remote host still wins over file order (§17.7);
+        the person picks the place by which hosts they enable. A backend that cannot be
         built (bad target, unsafe ssh control dir) gives None, an event and a log line;
         it is tried again after ``R2_RETRY_S``.
         """
@@ -1035,6 +1170,379 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
                 self.judge_excluded[card_id] = left
             else:
                 del self.judge_excluded[card_id]
+
+    # ------------------------------------------------------------------ CLI pins, agy login (owner 3, 5)
+
+    def _cli_tick(self, now: float) -> None:
+        """Start the CLI follow-up and the agy login check when due (worker threads)."""
+        if self._stopping.is_set():
+            return
+        if (
+            self.cli is not None
+            and not self._cli_follow_running
+            and self._cli_follow_at is not None
+            and now >= self._cli_follow_at
+        ):
+            self._cli_follow_running = True
+            try:
+                self.spawn("cli-follow", self._cli_follow_job)
+            except BaseException:
+                self._cli_follow_running = False
+                raise
+        if (
+            self.agy_login is not None
+            and not self._agy_login_running
+            and self._agy_login_at is not None
+            and now >= self._agy_login_at
+        ):
+            if not self._agy_login_forced and not self._agy_login_wanted():
+                self._agy_login_at = now + AGY_LOGIN_EVERY_S
+                return
+            self._agy_login_running = True
+            self._agy_login_forced = False
+            try:
+                self.spawn("agy-login", self._agy_login_job)
+            except BaseException:
+                self._agy_login_running = False
+                raise
+
+    def _cli_follow_job(self) -> None:
+        """Worker thread: ``cli.follow_up()``; never touches the DB."""
+        assert self.cli is not None
+        try:
+            results = list(self.cli.follow_up())
+        except Exception as e:
+            err = e
+            self.post(lambda: self._on_cli_follow([], err))
+            return
+        self.post(lambda: self._on_cli_follow(results, None))
+
+    def _on_cli_follow(self, results: Sequence[Any], err: BaseException | None) -> None:
+        """Main thread: a followed version is an event (running attempts keep their own
+        copy); one not followed is an event and a '지금 할 일' item until that CLI is
+        followed again. Nothing else changes (the old copy stays current)."""
+        self._cli_follow_running = False
+        self._cli_follow_at = self.now() + CLI_FOLLOW_EVERY_S
+        if err is not None:
+            self._log(f"CLI follow-up failed: {err!r}")
+            return
+        for r in results:
+            try:
+                self._apply_follow_up(r)
+            except Exception:
+                self._log("CLI follow-up result not applied:\n" + traceback.format_exc())
+                if self.conn is not None and self.conn.in_transaction:
+                    self.conn.rollback()
+
+    def _apply_follow_up(self, r: Any) -> None:
+        harness, action = str(r.harness), str(r.action)
+        payload = {"about": "cli_version", **r.as_dict()}
+        if action == "promoted":
+            back: list[str] = []
+            with self.conn:
+                if r.from_version is None:
+                    # The first copy of this CLI: the offerings turned off because it could not
+                    # be used come back on (a leaked one stays off). P1a-DEFAULT.
+                    back = self.offerings_back_on(
+                        harness,
+                        lambda why: why.startswith(HARNESS_OFF_KO),
+                        r.message_ko or f"{harness} {r.to_version} 고정",
+                    )
+                self.emit(KIND_CLI_VERSION, events.Level.INFO, payload={**payload, "offerings": back})
+                self._set_cli_refused(harness, None)
+            if back and harness == AGY_HARNESS:
+                self.request_agy_login_check()  # owner decision 5: agy offerings back on
+            self._log(r.message_ko or f"{harness} {r.to_version} followed")
+        elif action == "refused":
+            # Each PATH file is refused once (orch.cliver), so the person is asked now even
+            # when its version could not be read (version None).
+            rec = {
+                "version": str(r.to_version) if r.to_version else None,
+                "current": r.from_version,
+                "reason": _problems_ko(r.problems, r.message_ko),
+                "since": self.now(),
+            }
+            with self.conn:
+                self.emit(KIND_CLI_VERSION, events.Level.WARN, payload=payload)
+                self._set_cli_refused(harness, rec)
+        else:
+            if r.to_version is not None and r.to_version == r.from_version:
+                with self.conn:  # PATH is back on the pinned version: nothing left to ask
+                    self._set_cli_refused(harness, None)
+            if r.message_ko:
+                self._log(r.message_ko)
+
+    def _set_cli_refused(self, harness: str, rec: dict[str, Any] | None) -> None:
+        """Inside ``with conn``: the '지금 할 일' record of a CLI version not followed."""
+        cur = store.kv_get(self.conn, CLI_REFUSED_KV)
+        cur = dict(cur) if isinstance(cur, dict) else {}
+        if rec is None and harness not in cur:
+            return
+        if rec is None:
+            del cur[harness]
+        else:
+            cur[harness] = rec
+        store.kv_set(self.conn, CLI_REFUSED_KV, cur, now=self.now())
+
+    def note_cli_run(self, harness: str, exe: str, *, launched: bool, stopped: bool, drift: bool) -> Any:
+        """Worker thread: one finished run of the pinned ``exe`` for probation (owner
+        decision 3). Only a run that launched the CLI and was not stopped counts. Returns
+        the rollback to apply on the main thread (``on_cli_rollback``), else None."""
+        if self.cli is None or not launched or stopped:
+            return None
+        try:
+            return self.cli.note_attempt(harness, exe, drift=drift)
+        except Exception as e:  # probation bookkeeping never fails the run
+            self._log(f"CLI probation of {harness} not recorded: {e!r}")
+            return None
+
+    def on_cli_rollback(self, rb: Any, *, run_id: str | None = None) -> None:
+        """Main thread: an auto-promoted CLI version drifted in its first runs and was rolled
+        back. An event; the offerings that drifting run (``run_id``) turned off come back on
+        with the previous version (a leaked one stays off). One that was already off before
+        that run (an earlier drift, the person) stays off. With nothing left to roll back to
+        they all stay off."""
+        harness = str(rb.harness)
+        drift_ko = disable_reason_ko(Outcome.HARNESS_DRIFT)
+        entry = self.drift_off.pop(harness, None)
+        only = entry[1] if entry is not None and run_id is not None and entry[0] == run_id else frozenset()
+        with self.conn:
+            back: list[str] = []
+            if rb.rolled_back and rb.to_version is not None and drift_ko is not None and only:
+                back = self.offerings_back_on(harness, lambda r: r == drift_ko, str(rb.message_ko), only=only)
+            level = events.Level.WARN if rb.to_version is not None else events.Level.HIGH
+            self.emit(
+                KIND_CLI_VERSION,
+                level,
+                payload={"about": "cli_rollback", **rb.as_dict(), "offerings": back},
+            )
+        if back and harness == AGY_HARNESS:
+            self.request_agy_login_check()  # owner decision 5: agy offerings back on
+        self._log(str(rb.message_ko) or f"{harness} {rb.from_version} rolled back")
+
+    def offerings_back_on(
+        self,
+        harness: str,
+        why_off: Callable[[str], bool],
+        reason: str,
+        *,
+        only: Collection[str] | None = None,
+    ) -> list[str]:
+        """Inside ``with conn``: turn on the offerings of ``harness`` (among ``only`` when
+        given) that are off for a reason ``why_off`` accepts. One turned off after a
+        credential leak stays off: only the person turns it on, with identity (§0 H)."""
+        back: list[str] = []
+        for st in store.list_offerings(self.conn):
+            o = st.offering
+            if o.harness != harness or not st.disabled or not why_off(st.disabled_reason or ""):
+                continue
+            if only is not None and o.id not in only:
+                continue
+            if self._leak_disabled(o.id, st):
+                continue
+            store.enable_offering(self.conn, o.id, now=self.now())
+            self.emit(
+                events.Kind.OFFERING_ENABLED,
+                events.Level.INFO,
+                subjects={"offering": o.id},
+                payload={"reason": reason[:300]},
+            )
+            back.append(o.id)
+        return back
+
+    def request_agy_login_check(self, *, force: bool = False) -> None:
+        """Check the agy login on the next tick (an agy offering was turned on, or an agy
+        run ended in auth_invalid: ``force``, checked even with no agy offering on). A
+        request that arrives while a check runs is kept for the next tick. Main thread."""
+        self._agy_login_forced = self._agy_login_forced or force
+        if self._agy_login_at is not None:
+            self._agy_login_at = min(self._agy_login_at, self.now())
+
+    def _agy_login_wanted(self) -> bool:
+        """An agy offering is on, one is off for the login, or the login is known missing."""
+        for st in store.list_offerings(self.conn):
+            if st.offering.harness != AGY_HARNESS:
+                continue
+            if not st.disabled or (st.disabled_reason or "").startswith(AGY_LOGIN_OFF_KO):
+                return True
+        return isinstance(store.kv_get(self.conn, AGY_LOGIN_KV), dict)
+
+    def _agy_login_job(self) -> None:
+        """Worker thread: ``agy_login()``; never touches the DB."""
+        assert self.agy_login is not None
+        try:
+            res = self.agy_login()
+        except Exception as e:
+            res = AgyLoginResult("error", f"확인 중 오류({type(e).__name__})")
+        self.post(lambda: self._on_agy_login(res))
+
+    def _on_agy_login(self, res: AgyLoginResult) -> None:
+        """Main thread (owner decision 5). Not logged in: every agy offering goes off like
+        after auth_invalid, with a HIGH event and a '지금 할 일' item; checked again every
+        AGY_LOGIN_RECHECK_S. Logged in: the item goes and the offerings the check turned
+        off come back on. Could not tell: an INFO event, nothing turned off."""
+        self._agy_login_running = False
+        now = self.now()
+        reason = " ".join(clean_text(res.reason_ko or "").split())[:160]
+        needed = isinstance(store.kv_get(self.conn, AGY_LOGIN_KV), dict)
+        about = {"about": "agy_login", "state": res.state}
+        if res.state == "auth":
+            self._agy_login_error = None
+            why = f"{AGY_LOGIN_OFF_KO}: {reason}" if reason else AGY_LOGIN_OFF_KO
+            with self.conn:
+                off = self._agy_offerings_off(why[:300])
+                self._agy_auth_invalid_relabel(why[:300])
+                if not needed:
+                    store.kv_set(self.conn, AGY_LOGIN_KV, {"reason": reason, "since": now}, now=now)
+                    self.emit(
+                        KIND_AGY_LOGIN,
+                        events.Level.HIGH,
+                        payload={**about, "reason": reason, "offerings": off},
+                    )
+            self._agy_login_at = now + AGY_LOGIN_RECHECK_S
+        elif res.state == "ok":
+            self._agy_login_error = None
+            with self.conn:
+                back = self.offerings_back_on(
+                    AGY_HARNESS, lambda r: r.startswith(AGY_LOGIN_OFF_KO), AGY_LOGIN_OK_KO
+                )
+                if needed:
+                    store.kv_set(self.conn, AGY_LOGIN_KV, None, now=now)
+                if needed or back:
+                    self.emit(KIND_AGY_LOGIN, events.Level.INFO, payload={**about, "offerings": back})
+            self._agy_login_at = now + AGY_LOGIN_EVERY_S
+        else:
+            if reason != self._agy_login_error:  # one event per new problem, not per retry
+                self._agy_login_error = reason
+                with self.conn:
+                    self.emit(KIND_AGY_LOGIN, events.Level.INFO, payload={**about, "reason": reason})
+            self._agy_login_at = now + (AGY_LOGIN_RECHECK_S if needed else AGY_LOGIN_EVERY_S)
+        if self._agy_login_forced:  # an auth_invalid arrived while this check ran
+            self._agy_login_at = now
+
+    def _agy_auth_invalid_relabel(self, why: str) -> None:
+        """Inside ``with conn``: agy offerings an auth_invalid run turned off now carry the
+        login reason, so a later check that finds the login fine turns them back on with
+        the rest. A leaked one is left alone (it stays off until the person turns it on).
+        The 'ok' branch never accepts the auth_invalid reason itself: an auth_invalid with
+        another cause while the login is fine would turn on, fail and turn off again."""
+        auth_ko = disable_reason_ko(Outcome.AUTH_INVALID)
+        if auth_ko is None:
+            return
+        for st in store.list_offerings(self.conn):
+            o = st.offering
+            if o.harness != AGY_HARNESS or not st.disabled or st.disabled_reason != auth_ko:
+                continue
+            if self._leak_disabled(o.id, st):
+                continue
+            store.disable_offering(self.conn, o.id, why, now=self.now())
+
+    def _agy_offerings_off(self, reason: str) -> list[str]:
+        """Inside ``with conn``: turn off every agy offering that is on (as auth_invalid
+        does for one), each with a HIGH event."""
+        off: list[str] = []
+        for st in store.list_offerings(self.conn):
+            if st.offering.harness != AGY_HARNESS or st.disabled:
+                continue
+            store.disable_offering(self.conn, st.offering.id, reason, now=self.now())
+            self.emit(
+                events.Kind.OFFERING_DISABLED,
+                events.Level.HIGH,
+                subjects={"offering": st.offering.id},
+                payload={"reason": reason},
+            )
+            off.append(st.offering.id)
+        return off
+
+    # ------------------------------------------------------------------ refusals, keeping awake (owner 2, 5)
+
+    def note_refusal(self, rec: Refusal) -> None:
+        """The human socket refused or limited a request (owner decision 2; any thread):
+        recorded as an event on the main thread. The server already rate-limits these."""
+        self.post(lambda: self._record_refusal(rec))
+
+    def _record_refusal(self, rec: Refusal) -> None:
+        if self.conn is None:
+            return
+        level = events.Level.WARN if rec.denied else events.Level.INFO
+        with self.conn:
+            self.emit(KIND_PEER_REFUSED, level, payload={"about": "peer_refused", **rec.payload()})
+
+    def awake_needed(self) -> bool:
+        """Owner decision 5: the Mac stays awake while any card is unfinished and not
+        waiting on the person.
+
+        Running attempts and judge, check and merge jobs count, and so do cards that move
+        by themselves: ready ones (a backoff or a limit reset ahead too), checking,
+        judging and queued ones. Held, stopped and finished cards do not, and neither do
+        cards waiting on the person: everything under a full stop, ready, queued and
+        judging cards under a pause, a judge waiting for the person's decision, a ready
+        card no offering can run without the person (``person_waits``) and R2 work with
+        no docker host on.
+        """
+        if self.running or self.side_jobs:
+            return True
+        if self.config is None or self.full_stop() or self.stop_file_present():
+            return False
+        paused = self.paused()
+        no_r2 = not any(h.enabled and h.kind in DOCKER_KINDS for h in self.config.hosts.values())
+        stopped_cards = {s.target for s in self.stops() if s.scope is store.StopScope.CARD}
+        person = self.person_waits()
+        marks = ", ".join("?" for _ in AWAKE_STATES)
+        rows = self.conn.execute(
+            f"SELECT id, state FROM cards WHERE state IN ({marks})", [s.value for s in AWAKE_STATES]
+        )
+        for r in rows:
+            cid, state = r["id"], CardState(r["state"])
+            if cid in stopped_cards:
+                continue
+            if paused and state in (CardState.READY, CardState.QUEUED, CardState.JUDGING):
+                continue
+            if state is CardState.JUDGING and cid in self.judge_waiting:
+                continue
+            if state is CardState.READY and cid in person:
+                continue
+            if no_r2 and state in R2_STATES:
+                continue
+            return True
+        return False
+
+    def _keep_awake_tick(self) -> None:
+        if self.awake is None:
+            return
+        want = False if self._stopping.is_set() else self.awake_needed()
+        if want != self._awake:
+            self._log("keep the Mac awake" if want else "the Mac may sleep: no card moves without the person")
+        self._awake = want
+        self.awake(want)
+
+
+#: ``orch.cliver`` puts the case of a refusal in the detail of a detection code.
+_REMOVED_SINCE = re.compile(r"^removed since (\S+): (.+)$")
+
+
+def _cli_problem_ko(p: Any) -> str:
+    """One problem of a CLI version not followed, for the person (the code when unknown)."""
+    code, detail = str(getattr(p, "code", p)), str(getattr(p, "detail", "") or "")
+    if code == pc.MISSING_FLAGS:
+        m = _REMOVED_SINCE.match(detail)
+        if m:
+            return f"{m[1]}에 있던 플래그가 없음: {m[2]}"
+        return f"필요한 플래그가 없음: {detail}" if detail else "필요한 플래그가 없음"
+    if code == pc.VERSION_OUT_OF_RANGE:
+        if " rejected: " in detail:
+            return f"전에 거부한 버전({detail.split(' rejected: ', 1)[1]})"
+        return "시험한 범위 밖이고 비교할 고정 버전이 없음"
+    if code == pc.VERSION_UNPARSABLE:
+        return "버전을 읽지 못함"
+    return f"{code}: {detail}" if detail else code
+
+
+def _problems_ko(problems: Sequence[Any], fallback: str) -> str:
+    """Short reason of a CLI version not followed (owner decision 3): what the free checks
+    found, in Korean where orch knows the case."""
+    text = "; ".join(_cli_problem_ko(p) for p in problems[:3]) or fallback
+    return " ".join(clean_text(text).split())[:300]
 
 
 def kv_window_models(limit_owner: str, window: str) -> str:

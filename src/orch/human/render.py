@@ -28,9 +28,12 @@ from orch.store import repo
 from orch.store.db import Connection
 
 __all__ = [
+    "AGY_LOGIN_KV",
+    "CLI_REFUSED_KV",
     "PAUSE_KV_KEY",
     "QUOTA_STALE_S",
     "AttemptView",
+    "CliRefusedView",
     "DecisionView",
     "LimitView",
     "OfferingOffView",
@@ -51,6 +54,13 @@ PAUSE_KV_KEY = "paused"
 #: kv key of the shed waste so far (§12 "덜어내기 낭비", §17.5), written by the manager:
 #: {"attempts": int, "tokens": int, "usd_est": float}.
 SHED_WASTE_KV = "ledger:shed_waste"
+#: kv key of the agy login the manager found missing (owner decision 5), written by the
+#: manager: {"reason": str, "since": epoch s}; missing or null: not known to be needed.
+AGY_LOGIN_KV = "agy:login_needed"
+#: kv key of the CLI versions on PATH the manager did not follow (owner decision 3), written
+#: by the manager: {harness: {"version": str, "current": str | None, "reason": str,
+#: "since": epoch s}}; an entry goes once that harness's CLI is followed again.
+CLI_REFUSED_KV = "cli:refused"
 #: P1a-DEFAULT: an account limit reading older than this shows '한도 상태 오래됨'.
 QUOTA_STALE_S = 15 * 60
 #: Cut for one reason string on the board (characters, before width fitting).
@@ -132,6 +142,17 @@ class OfferingOffView:
 
 
 @dataclass(frozen=True, slots=True)
+class CliRefusedView:
+    """A newer CLI on PATH that orch did not follow; ``current`` stays in use.
+    ``version`` None: its version could not be read."""
+
+    harness: str
+    version: str | None = None
+    current: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TopView:
     now: float
     merged: int
@@ -153,6 +174,11 @@ class TopView:
     policy_applied: bool = False
     r2_runner_missing: bool | None = None  # None: no applied hosts yet
     agy_model_missing: bool | None = None  # None: unknown
+    #: The manager's ``agy usage`` check found agy not logged in (owner decision 5).
+    agy_login_needed: bool = False
+    agy_login_reason: str | None = None
+    #: Newer CLIs on PATH the manager did not follow (owner decision 3).
+    cli_refused: tuple[CliRefusedView, ...] = ()
     #: §12 "덜어내기 낭비": attempts shed for memory and the tokens they had spent.
     shed_waste_attempts: int = 0
     shed_waste_tokens: int = 0
@@ -179,6 +205,7 @@ class TopView:
             stops=many("stops", StopView),
             goals_needing_cards=tuple(d.get("goals_needing_cards") or ()),
             offerings_off=many("offerings_off", OfferingOffView),
+            cli_refused=many("cli_refused", CliRefusedView),
         )
         return cls(**base)
 
@@ -315,6 +342,8 @@ def load_top_view(
     r2_missing = None if not applied else not any(h.enabled and h.kind in DOCKER_KINDS for h in hosts)
     waste = repo.kv_get(conn_ro, SHED_WASTE_KV)
     waste = waste if isinstance(waste, Mapping) else {}
+    login = repo.kv_get(conn_ro, AGY_LOGIN_KV)
+    login_reason = login.get("reason") if isinstance(login, Mapping) else None
     return TopView(
         now=now,
         merged=merged,
@@ -337,11 +366,34 @@ def load_top_view(
         agy_model_missing=agy_model_missing,
         shed_waste_attempts=_int(waste.get("attempts")),
         shed_waste_tokens=_int(waste.get("tokens")),
+        agy_login_needed=isinstance(login, Mapping),
+        agy_login_reason=login_reason if isinstance(login_reason, str) and login_reason else None,
+        cli_refused=_cli_refused(repo.kv_get(conn_ro, CLI_REFUSED_KV)),
     )
 
 
 def _int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _cli_refused(value: Any) -> tuple[CliRefusedView, ...]:
+    """The manager's CLI_REFUSED_KV record; malformed entries are skipped."""
+    if not isinstance(value, Mapping):
+        return ()
+    out: list[CliRefusedView] = []
+    for harness, rec in sorted(value.items()):
+        if not isinstance(harness, str) or not isinstance(rec, Mapping):
+            continue
+        version, current, reason = rec.get("version"), rec.get("current"), rec.get("reason")
+        out.append(
+            CliRefusedView(
+                harness=harness,
+                version=version if isinstance(version, str) and version else None,
+                current=current if isinstance(current, str) and current else None,
+                reason=reason if isinstance(reason, str) and reason else None,
+            )
+        )
+    return tuple(out)
 
 
 # --------------------------------------------------------------------------- text helpers
@@ -451,9 +503,10 @@ def _pause_text(view: TopView) -> str:
 
 def todo_items(view: TopView) -> list[TodoItem]:
     """The numbered '지금 할 일' list for P1a (§18.1 table, P1a rows), in that order:
-    stops and pause, holds, goals needing a card file, control files to apply,
-    offerings to turn back on, then setup steps (P1a-DEFAULT order). A full stop and
-    a pause are one item, since `resume` with scope all lifts both."""
+    stops and pause, holds, goals needing a card file, control files to apply, the agy
+    login, offerings to turn back on, CLI versions not followed, then setup steps
+    (P1a-DEFAULT order: the login comes before the offerings it turned off). A full stop
+    and a pause are one item, since `resume` with scope all lifts both."""
     rows: list[tuple[str, str | None, str, str | None, dict[str, Any]]] = []
     full = any(s.scope == "all" for s in view.stops)
     if full:
@@ -511,6 +564,18 @@ def todo_items(view: TopView) -> list[TodoItem]:
                 {},
             )
         )
+    if view.agy_login_needed:
+        why = f": {_c(view.agy_login_reason, 60)}" if view.agy_login_reason else ""
+        rows.append(
+            (
+                "agy_login",
+                None,
+                f"agy 로그인 필요{why}. 이 맥 사용자 계정의 터미널에서 agy를 실행해 Google 계정으로 "
+                "로그인하세요. 관리 프로그램이 다시 확인한 뒤 꺼 둔 agy offering을 켭니다",
+                None,
+                {},
+            )
+        )
     for o in view.offerings_off:
         reason = f": {_c(o.reason, 60)}" if o.reason else ""
         rows.append(
@@ -520,6 +585,20 @@ def todo_items(view: TopView) -> list[TodoItem]:
                 f"offering {_c(o.offering_id, 80)} 꺼짐{reason}. 다시 켜기",
                 Op.OFFERING_ENABLE.value,
                 {"offering_id": o.offering_id},
+            )
+        )
+    for r in view.cli_refused:
+        # Worded so no particle follows a version number (은/는 would depend on how it reads).
+        what = f"새 {_c(r.version, 20)} 버전은" if r.version else "버전을 읽지 못한 새 실행 파일은"
+        why = f": {_c(r.reason, 60)}" if r.reason else ""
+        keep = f". 지금 {_c(r.current, 20)} 버전을 계속 씁니다" if r.current else ""
+        rows.append(
+            (
+                "cli_refused",
+                r.harness,
+                f"{_c(r.harness, 20)} {what} 쓰지 않습니다{why}{keep}",
+                None,
+                {},
             )
         )
     if view.r2_runner_missing:

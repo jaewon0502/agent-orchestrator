@@ -7,7 +7,10 @@ auto-update switches), no stdin, a time limit, and its own process group that
 is killed afterwards.
 
 A version outside ``Capability.tested_versions`` or a missing required flag is
-a Problem: the adapter refuses to start (§4.7).
+a Problem: the adapter refuses to start (§4.7). The caller may pass an
+``allowed_versions`` set: versions orch followed after its free checks
+(``orch.cliver``, owner decision 2026-12-06). Detection stays pure; it reads no
+state of its own.
 
 Flag names: flags from the top-level ``--help`` are plain (``--json-schema``).
 Flags from extra help commands are prefixed with the sub-command words, e.g.
@@ -32,7 +35,14 @@ from pathlib import Path
 from typing import Any
 
 from orch import problem_codes as pc
-from orch.adapters.base import Capability, Detection, flags_from_help, parse_version, version_in_range
+from orch.adapters.base import (
+    Capability,
+    Detection,
+    flags_from_help,
+    parse_version,
+    version_in_range,
+    version_text,
+)
 from orch.envbuild import DEFAULT_PATH
 from orch.redact import redact
 from orch.types import Problem
@@ -192,6 +202,7 @@ def probe(
     timeout_s: float = 15,
     extra_help: Iterable[Sequence[str]] = (),
     env_path: str | None = None,
+    allowed_versions: Iterable[str] = (),
 ) -> Probe:
     """Run the detection commands and keep their output (see detect())."""
     required = tuple(capability.required_flags)
@@ -240,12 +251,15 @@ def probe(
         flags |= {f"{prefix} {f}" for f in found} if prefix else found
 
     in_range = False
+    allowed = {version_text(v) for v in allowed_versions} - {None}
+    in_allowed = False
     try:
         in_range = version_in_range(parsed, capability.tested_versions)
     except ValueError as e:
         problems.append(Problem(code=pc.TESTED_VERSIONS_INVALID, detail=str(e)))
     else:
-        if parsed is not None and not in_range:
+        in_allowed = parsed is not None and not in_range and version in allowed
+        if parsed is not None and not in_range and not in_allowed:
             problems.append(
                 Problem(
                     code=pc.VERSION_OUT_OF_RANGE,
@@ -265,6 +279,7 @@ def probe(
         missing_flags=missing,
         in_tested_range=in_range,
         problems=tuple(problems),
+        in_allowed_set=in_allowed,
     )
     return Probe(detection=det, runs=tuple(runs))
 
@@ -277,16 +292,56 @@ def detect(
     timeout_s: float = 15,
     extra_help: Iterable[Sequence[str]] = (),
     env_path: str | None = None,
+    allowed_versions: Iterable[str] = (),
 ) -> Detection:
     """Detect the version and flags of one CLI binary (§4.7, §14 P0).
 
     ``run`` has the ``subprocess.run`` calling convention; the default also
     kills the process group. ``env_path`` is the PATH given to the CLI and used
-    to resolve a bare name (default: the manager's PATH).
+    to resolve a bare name (default: the manager's PATH). ``allowed_versions``:
+    versions accepted besides ``tested_versions`` (``Detection.in_allowed_set``);
+    every other refusal stays.
     """
     return probe(
-        capability, exe, run=run, timeout_s=timeout_s, extra_help=extra_help, env_path=env_path
+        capability,
+        exe,
+        run=run,
+        timeout_s=timeout_s,
+        extra_help=extra_help,
+        env_path=env_path,
+        allowed_versions=allowed_versions,
     ).detection
+
+
+def read_version(
+    capability: Capability,
+    exe: str,
+    *,
+    run: Runner = run_in_new_group,
+    timeout_s: float = 15,
+    env_path: str | None = None,
+) -> tuple[str | None, tuple[Problem, ...]]:
+    """``<exe> --version`` alone, in detection's minimal environment.
+
+    Returns the canonical ``X.Y.Z`` (None when it cannot be read) and the problems.
+    ``orch.cliver`` uses it to check that a copied binary still runs.
+    """
+    resolved, problem = resolve_exe(exe, env_path=env_path)
+    if resolved is None:
+        return None, (problem or Problem(code=pc.EXE_MISSING, detail=exe),)
+    path_value = env_path if env_path is not None else os.environ.get("PATH") or DEFAULT_PATH
+    with tempfile.TemporaryDirectory(prefix="orch-detect-home-", ignore_cleanup_errors=True) as home:
+        out, problem = _run_one(
+            run, resolved, VERSION_ARGS, _minimal_env(capability, home, path_value), home, timeout_s
+        )
+    if problem is not None:
+        return None, (problem,)
+    version = version_text(parse_version(out.stdout) or parse_version(out.stderr))
+    if version is None:
+        first = out.text.strip().splitlines()[:1]
+        detail = redact(first[0])[:200] if first else "empty"
+        return None, (Problem(code=pc.VERSION_UNPARSABLE, detail=detail),)
+    return version, ()
 
 
 def _normalize_help(text: str) -> str:

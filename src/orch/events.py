@@ -72,6 +72,10 @@ class Kind(StrEnum):
     INTEGRITY = "integrity"  # canonical repo integrity problem or recovery (§7.1)
     R2_UNAVAILABLE = "r2_unavailable"  # an enabled docker host's R2 backend could not be built
     R2_CLEANUP = "r2_cleanup"  # an R2 container or remote temp dir was not removed (WARN)
+    # Owner decisions 2026-12-06; the payload's "about" names the case.
+    PEER_REFUSED = "peer_refused"  # the human socket refused or limited a request (decision 2)
+    CLI_VERSION = "cli_version"  # a CLI version followed, not followed or rolled back (decision 3)
+    AGY_LOGIN = "agy_login"  # the manager's free `agy usage` login check (decision 5)
 
 
 #: P1a-DEFAULT: the fixed set of subject keys below; anything else is a ValueError.

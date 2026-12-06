@@ -84,6 +84,12 @@ CandidateKey = tuple[str, str | None]
 Identity = tuple[str, str]
 
 
+def judge_run_id(attempt_id: str) -> str:
+    """The run id of a judge run of ``attempt_id`` for probation rollbacks
+    (``apply_router_actions``, ``on_cli_rollback``): never an attempt's own id."""
+    return f"judge:{attempt_id}"
+
+
 def kv_judge_pass(card_id: str) -> str:
     """A stored PASS of a test card waiting for its acceptance pin: {"verdict", "attempt"}."""
     return f"card:{card_id}:judge_pass_pending"
@@ -465,7 +471,7 @@ class JudgeMixin:
         # worker's event log (§8.2).
         jdir = self.tmp_dir / f"{JUDGE_DIR_PREFIX}{att.id}-{secrets.token_hex(4)}"
         snap = None
-        jr = pin = pin_error = pin_infra = size_note = cid = None
+        jr = pin = pin_error = pin_infra = size_note = cid = rollback = None
         stage = _OFFERING
         try:
             harness = offering.harness
@@ -541,6 +547,14 @@ class JudgeMixin:
             jr = judge.run_judge(plan, adapter=adapter, on_spawn=on_spawn, **kw)
             passed = jr.verdict is not None and jr.verdict.verdict is VerdictValue.PASS
             stopped = stop is not None and stop.is_set()  # the verdict is dropped: no pin
+            # A judge run is a run of the pinned CLI too (owner decision 3, probation).
+            rollback = self.note_cli_run(
+                harness,
+                exe,
+                launched=bool(jr.started),
+                stopped=stopped,
+                drift=Outcome.HARNESS_DRIFT in (jr.outcome, getattr(jr.classification, "outcome", None)),
+            )
             if card.spec.kind is CardKind.TEST and passed and jr.satisfies_decision3 and not stopped:
                 pin, pin_error, pin_infra = self._pin(canonical, card, att, job["test_paths"])
         except Exception as e:
@@ -558,6 +572,9 @@ class JudgeMixin:
                     started_at=job.get("started_at"),
                 )
             )
+            if rollback is not None:  # the store already rolled back: apply it all the same
+                rb_err = rollback
+                self.post(lambda: self.on_cli_rollback(rb_err, run_id=judge_run_id(att.id)))
             return
         finally:
             if snap is not None:
@@ -582,6 +599,9 @@ class JudgeMixin:
                 content_id=cid,
             )
         )
+        if rollback is not None:
+            rb = rollback
+            self.post(lambda: self.on_cli_rollback(rb, run_id=judge_run_id(att.id)))
 
     @staticmethod
     def _pin(
@@ -655,6 +675,7 @@ class JudgeMixin:
         *,
         router: bool = True,
         started_at: float | None = None,
+        run_id: str | None = None,
     ) -> None:
         """Ledger row and router signal of one judge run, whatever happened to the card meanwhile.
         A run the manager stopped (``router`` False) says nothing about the offering."""
@@ -679,7 +700,9 @@ class JudgeMixin:
             # version (harness_drift, §7.2, §8.2), so the router hears it in both branches.
             drift = jr.verdict is not None and jr.outcome is Outcome.HARNESS_DRIFT
             if router and jr.started and jr.classification is not None and (jr.verdict is None or drift):
-                self.apply_router_actions(offering, jr.classification, jr.cli_version, started_at=started_at)
+                self.apply_router_actions(
+                    offering, jr.classification, jr.cli_version, started_at=started_at, run_id=run_id
+                )
 
     def _on_judge_done(
         self,
@@ -707,7 +730,9 @@ class JudgeMixin:
         dropped = card is not None and card.state is CardState.JUDGING and self.side_dropped(card_id, side)
         stopped = dropped or (side is not None and side.stop_kind is not None)
         if jr is not None:
-            self._record_judge_run(offering, jr, router=not stopped, started_at=started_at)
+            self._record_judge_run(
+                offering, jr, router=not stopped, started_at=started_at, run_id=judge_run_id(attempt_id)
+            )
             js.prep_failed.discard(card_id)
             if jr.started:
                 js.builder_since.pop(card_id, None)

@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# provision-remote-vm.sh - one-time root preparation of a remote Linux VM for
-# agent-orchestrator, P0 scope only (DESIGN §19.4 item 3 "P0 1대, P1c 확장").
+# provision-remote-vm.sh - one-time root preparation of an optional remote Linux host
+# (a cloud VM or a personal server) for agent-orchestrator, P0 scope only (DESIGN
+# §19.4 item 3 "원격 Linux 호스트 1회 root 준비 계약 (선택. P0는 측정 준비만, 1~5는 P1c)").
 #
-# A human reviews this file, then runs it once as root on the target VM (§19.4).
+# Remote hosts are optional (owner decision 2026-12-06): without one, orch runs on the
+# Mac alone and this script is not used. A human reviews this file, then runs it once
+# as root on the target host (§19.4).
 #
-# What P0 sets up, and nothing else (§14 P0: a 24 h record of MemAvailable, PSI and
-# per-worker cgroup values on the remote VM, taken by an account that is not a worker):
+# What P0 sets up, and nothing else (§14 P0, only when a remote host exists: a 24 h
+# record of the host's MemAvailable and PSI, taken by an account that is not a worker):
 #   - system account orch-metrics: measuring only, never a worker (§17.1: workers must
 #     not be able to forge measurements). No login shell, no home, locked password,
 #     no group but its own, no sudo.
@@ -16,6 +19,8 @@
 #   - orch-metrics-record.service: a hardened unit that runs
 #     `python3 -m orch.measure.record linux` every 5 s for 24 h (§17.2 "원격 5초").
 #     It is not enabled at boot; --start starts it, --stop stops it.
+# The recorder can also take per-worker cgroup values (--cgroup), but P0 starts no
+# workers, so those values are a P1c entry check (below).
 #
 # Modes:
 #   (default)  apply, as root, idempotent. Add --start to start the recorder after.
@@ -28,12 +33,8 @@
 # Never touched: SSH config, firewall, existing accounts, docker, agy/claude logins.
 # The only agy/claude call is `--version` in --probe.
 #
-# P1c extends this script; none of this is implemented here (§17.1, §19.4 item 3).
-# DESIGN §19.4 item 3 calls these P0; moving them to P1c is a declared deviation,
-# see "declared deviation" in nano-scope.md. Until then the P0 manual checks
-# manual-linux-agy-token-location and manual-linux-r2-token-mount, and the per-worker
-# cgroup part of the 24 h record, need a hand-made agy-w account, rootless docker
-# and a systemd-run worker unit:
+# P1c extends this script with items 1-5 of DESIGN §19.4 item 3; none of this is
+# implemented here (§17.1, §19.4 item 3):
 #   - worker account pools orch-w1..N and agy-w1..K
 #   - AuthorizedKeysFile /etc/ssh/authorized_keys/%u (root-owned, outside HOME) for all
 #     accounts, and the rest of the SSH hardening of §17.1
@@ -46,6 +47,13 @@
 #   - AppArmor bwrap user-namespace profile (Ubuntu)
 #   - worker egress policy IPAddressDeny=169.254.0.0/16 100.64.0.0/10 RFC1918 ... and
 #     the network isolation checks (§19.4 item 3.5)
+#
+# The P1c entry checks run only when a remote host exists (§14 P1c "시작 전 확인"):
+# the manual checks manual-linux-agy-token-location, manual-linux-r2-token-mount,
+# manual-linux-claude-sandbox-halt and manual-linux-footprint, and the per-worker
+# cgroup part of manual-linux-24h-record. Until P1c grows this script they need, made
+# by hand, an agy-w account, rootless docker and a systemd-run worker unit named
+# orch-*.service.
 #
 # Exit codes: 0 ok, 1 failure or FAIL in --check, 2 usage, 3 not Linux,
 # 4 not Ubuntu/Debian (see --force-distro), 5 needs root.
@@ -102,7 +110,9 @@ usage() {
   cat <<'EOF'
 Usage: provision-remote-vm.sh [mode] [options]
 
-P0 remote VM preparation for agent-orchestrator (DESIGN §19.4 item 3, §17.1, §17.2).
+P0 preparation of an optional remote Linux host (a cloud VM or a personal server)
+for agent-orchestrator: the MemAvailable/PSI recorder only (DESIGN §19.4 item 3,
+§17.1, §17.2). Per-worker cgroup values (--cgroup) are a P1c entry check (§14 P1c).
 
 Modes (default: apply, as root):
   --probe            read-only host report as key=value lines (no root, no changes)
@@ -117,7 +127,8 @@ Options:
   --record-name NAME record file /var/lib/orch-metrics/NAME.jsonl (default: p0-linux)
   --hours N          recording length in hours (default: 24)
   --interval N       seconds between samples (default: 5)
-  --cgroup GLOB      worker cgroup glob under /sys/fs/cgroup, repeatable
+  --cgroup GLOB      worker cgroup glob under /sys/fs/cgroup, repeatable (P1c entry
+                     check: needs worker units)
   --force-distro     go on although the host is not Ubuntu or Debian
   --root DIR         with --dry-run: also render files under DIR; with --check:
                      check the files rendered there (user and service checks skipped)

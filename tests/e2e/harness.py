@@ -381,9 +381,18 @@ def orch_cli_env(world: World) -> dict[str, str]:
     }
 
 
+#: Run in the `orch` child before main: its own-terminal checks (owner decision 2) see a
+#: terminal the person opened, not the test runner's ancestry (which may hold an agent CLI).
+_NO_AGENT_ABOVE = (
+    "from orch import peercheck; "
+    "peercheck.process_table = lambda *a, **k: {}; "
+    "peercheck.agent_cli_above = lambda pid, table: None; "
+)
+
+
 def orch_process(world: World, *args: str) -> subprocess.Popen[str]:
     """`orch <args>` as its own process (no terminal), like a person typing it."""
-    code = "import sys; from orch.cli import main; sys.exit(main(sys.argv[1:]))"
+    code = _NO_AGENT_ABOVE + "import sys; from orch.cli import main; sys.exit(main(sys.argv[1:]))"
     return subprocess.Popen(
         [sys.executable, "-c", code, *args],
         env=orch_cli_env(world),

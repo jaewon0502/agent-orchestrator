@@ -16,9 +16,15 @@ Kinds:
 Recorded fixtures go to ``tests/fixtures/recorded/<harness>/<check-id>.jsonl``
 (stdout lines) plus ``.stderr.txt`` and ``.meta.json``, redacted with
 ``orch.redact`` (pattern + the launch credential, §6.4) and with local paths
-replaced; a recording that still holds a finding is not written and the check
-fails. A lock check passes only if the model actually tried the blocked action;
-otherwise it reports ``needs_manual``.
+replaced, and with string values under id-like keys (session, message, request,
+tool-call, error, trace ids and the like) replaced by stable placeholders
+(``<session-1>``); a recording that still holds a finding is not
+written and the check fails. A lock check passes only if the model actually tried
+the blocked action; otherwise it reports ``needs_manual``.
+
+Detection accepts the versions orch followed after its free checks
+(``orch.cliver``) besides the adapters' ``tested_versions``, so paid checks can run
+on a followed version before its range is widened in code.
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -44,7 +51,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from orch import peercheck, proc, settings_watch
+from orch import cliver, peercheck, proc, settings_watch
 from orch import problem_codes as pc
 from orch import redact as rd
 from orch.adapters import agy as agy_mod
@@ -56,6 +63,7 @@ from orch.dev import facts, keychain
 from orch.envbuild import MANAGER_GITCONFIG
 from orch.mcp import server as mcp_server
 from orch.mcp import tools as mcp_tools
+from orch.paths import Paths
 from orch.types import (
     Error,
     ErrorKind,
@@ -184,6 +192,9 @@ class CheckContext:
     sigint_grace_s: float = 30.0
     now: Callable[[], float] = time.time
     log: Callable[[str], None] = lambda _msg: None
+    #: orch's pinned CLI store (``orch.cliver``); its auto-promoted versions pass
+    #: detection too. Default: ``Paths.default().cli_store``.
+    cli_store: Path | None = None
     _detections: dict[str, detect.Probe] = field(default_factory=dict, repr=False)
     _credentials: dict[str, Credential] = field(default_factory=dict, repr=False)
 
@@ -196,10 +207,19 @@ class CheckContext:
     def exe_for(self, harness: str) -> str:
         return self.exe.get(harness, harness)
 
+    def allowed_versions(self, harness: str) -> frozenset[str]:
+        """Versions outside ``tested_versions`` that orch followed after its free checks
+        (auto-promoted, not rejected), read from the cliver state. Read only."""
+        root = self.cli_store if self.cli_store is not None else Paths.default().cli_store
+        return cliver.allowed_versions(root, harness)
+
     def probe(self, harness: str) -> detect.Probe:
         """Detection for ``harness`` (free: --version/--help only), cached."""
         if harness not in self._detections:
-            kw: dict[str, Any] = {"extra_help": EXTRA_HELP.get(harness, ())}
+            kw: dict[str, Any] = {
+                "extra_help": EXTRA_HELP.get(harness, ()),
+                "allowed_versions": self.allowed_versions(harness),
+            }
             if self.detect_runner is not None:
                 kw["run"] = self.detect_runner
             self._detections[harness] = detect.probe(CAPABILITIES[harness], self.exe_for(harness), **kw)
@@ -229,14 +249,9 @@ class CheckContext:
         return None
 
 
-CAPABILITIES: Mapping[str, Capability] = {
-    claude_mod.HARNESS: claude_mod.CAPABILITY,
-    agy_mod.HARNESS: agy_mod.CAPABILITY,
-}
+CAPABILITIES: Mapping[str, Capability] = cliver.CAPABILITIES
 #: Sub-command help read during detection (free, §4.7): agy usage/models/acp flags.
-EXTRA_HELP: Mapping[str, tuple[tuple[str, ...], ...]] = {
-    agy_mod.HARNESS: (("usage", "--help"), ("models", "--help"), ("acp", "--help")),
-}
+EXTRA_HELP: Mapping[str, tuple[tuple[str, ...], ...]] = cliver.EXTRA_HELP
 
 ROUTE_CLAUDE = "claude_plan via setup-token"
 ROUTE_AGY = "google_plan via OS login"
@@ -338,6 +353,7 @@ def _spec(
         prompt=prompt,
         stream_input=stream,
         source_env=dict(os.environ),
+        allowed_cli_versions=ctx.allowed_versions(harness),
         **kw,
     )
 
@@ -360,6 +376,117 @@ def _redactor(known_secrets: Iterable[str | None]) -> rd.Redactor:
     return rd.Redactor(known, patterns=(*rd.PATTERNS, EMAIL_PATTERN))
 
 
+#: Keys whose string values identify a session, message, request or tool call
+#: (P1a-DEFAULT). Recordings are committed to the public repo, so each distinct value
+#: becomes a placeholder, the same one everywhere in one recording. Keys compare
+#: lower-case without "_" and "-" (``session_id``, ``sessionId``, ``parent-uuid``).
+_ID_KEYS: Mapping[str, str] = {
+    "sessionid": "session",
+    "conversationid": "session",
+    "uuid": "uuid",
+    "parentuuid": "uuid",
+    "leafuuid": "uuid",
+    "requestid": "request",
+    "messageid": "message",
+    "tooluseid": "tool",
+    "parenttooluseid": "tool",
+    "toolcallid": "tool",
+    "agentid": "agent",
+    "errorid": "error",
+}
+#: Any other key that names an identifier; its string values are replaced too, the kind
+#: taken from the key (``trace_id`` -> ``<trace-1>``): ``id``/``uuid``, ``*_id``/``*-id``/
+#: ``*_uuid``/``*-uuid`` in any case, camelCase ``*Id``/``*ID``/``*Uuid``/``*UUID``
+#: (``cascadeId``, ``parentUuid``). ``model``, ``step_index``, ``tool_name``, ``valid`` do not match.
+_ID_KEY_RE = re.compile(r"(?i:^(?:id|uuid)$|[_-](?:id|uuid)$)|[a-z0-9](?:Id|ID|Uuid|UUID)$")
+#: Id-shaped keys whose values are public names, not identifiers of anyone or of a run:
+#: a model name stays readable, and replays compare it. Matched by the end of the
+#: normalized key, so ``model_id``, ``modelId`` and ACP's ``currentModelId`` all count
+#: (a model name under any of them would otherwise rewrite the ``model`` field too).
+_NOT_ID_KEY_ENDS = ("modelid",)
+#: A kind from a generic key is plain letters; anything else is ``id``.
+_KIND_RE = re.compile(r"[a-z]{1,24}")
+#: ``orch.redact`` markers stay as they are, under any key.
+_REDACTED_RE = re.compile(r"^\[REDACTED:[a-z_]+\]$")
+#: Vendor id shapes replaced wherever they appear (a plain ``id`` key, stderr, paths).
+_PREFIXED_ID_RE = re.compile(r"\b(msg|req|toolu|srvtoolu)_[A-Za-z0-9]{6,}\b")
+_PREFIX_KIND = {"msg": "message", "req": "request", "toolu": "tool", "srvtoolu": "tool"}
+_UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+#: Known values shorter than this are replaced only under an id key, never in free text.
+_MIN_TEXT_ID_LEN = 8
+#: A quoted key and string value inside free text, e.g. agy's stderr line
+#: ``AGY_ERROR: {"short_error": ..., "error_id": "..."}``: id keys count there too.
+_TEXT_KV_RE = re.compile(r'"([A-Za-z][A-Za-z0-9_-]*)"(\s*:\s*)"([^"\\]+)"')
+
+
+class IdPlaceholders:
+    """Identifier value -> ``<kind-N>``, numbered per kind in first-seen order.
+
+    One instance per recording, so the same session id gets the same placeholder in
+    the stdout lines, the stderr text and the meta file.
+    """
+
+    def __init__(self) -> None:
+        self.map: dict[str, str] = {}
+        self._count: Counter[str] = Counter()
+
+    def _placeholder(self, value: str, kind: str) -> str:
+        if value not in self.map:
+            self._count[kind] += 1
+            self.map[value] = f"<{kind}-{self._count[kind]}>"
+        return self.map[value]
+
+    @staticmethod
+    def _key_kind(key: str | None, value: str) -> str | None:
+        """Placeholder kind for the string ``value`` under ``key``; None: not an identifier."""
+        if not key or not value or _REDACTED_RE.match(value):
+            return None
+        norm = re.sub(r"[_-]", "", key.lower())
+        if norm.endswith(_NOT_ID_KEY_ENDS):
+            return None
+        if kind := _ID_KEYS.get(norm):
+            return kind
+        if not _ID_KEY_RE.search(key):
+            return None
+        if m := _PREFIXED_ID_RE.fullmatch(value):
+            return _PREFIX_KIND[m[1]]
+        if norm.endswith("uuid") or _UUID_RE.fullmatch(value):
+            return "uuid"
+        stem = norm[:-2]  # "trace_id" -> "trace"; a bare "id" -> ""
+        return stem if _KIND_RE.fullmatch(stem) else "id"
+
+    def obj(self, value: Any, key: str | None = None) -> Any:
+        """Copy of a JSON-like value with ids under id keys and id-shaped text replaced."""
+        if isinstance(value, Mapping):
+            return {k: self.obj(v, k if isinstance(k, str) else None) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.obj(v) for v in value]
+        if isinstance(value, tuple):
+            return tuple(self.obj(v) for v in value)
+        if isinstance(value, str):
+            kind = self._key_kind(key, value)
+            if kind is not None and value and value not in self.map.values():
+                return self._placeholder(value, kind)
+            return self.text(value)
+        return value
+
+    def text(self, text: str) -> str:
+        """Quoted id key/value pairs, known ids (long enough) and vendor id shapes in free text."""
+
+        def pair(m: re.Match[str]) -> str:
+            kind = self._key_kind(m[1], m[3])
+            if kind is None or m[3] in self.map.values():
+                return m[0]
+            return f'"{m[1]}"{m[2]}"{self._placeholder(m[3], kind)}"'
+
+        text = _TEXT_KV_RE.sub(pair, text)
+        for value in sorted(self.map, key=len, reverse=True):
+            if len(value) >= _MIN_TEXT_ID_LEN and value in text:
+                text = text.replace(value, self.map[value])
+        text = _PREFIXED_ID_RE.sub(lambda m: self._placeholder(m[0], _PREFIX_KIND[m[1]]), text)
+        return _UUID_RE.sub(lambda m: self._placeholder(m[0], "uuid"), text)
+
+
 def _scrub_paths(text: str, replacements: Sequence[tuple[str, str]]) -> str:
     for old, new in replacements:
         if old:
@@ -380,33 +507,46 @@ def write_recording(
     """Write ``<check_id>.jsonl``, ``.stderr.txt`` and ``.meta.json`` redacted (§6.4).
 
     JSON lines are redacted as objects (sensitive keys too) and re-dumped only when
-    something changed. Local paths are replaced. The written text is scanned again;
-    a remaining finding deletes the files and raises :class:`RecordingError`.
+    something changed. Local paths are replaced. String values under id-like keys
+    (session, message, request, tool call, trace, ...) become placeholders
+    (``IdPlaceholders``), the same value the same placeholder in all three files,
+    integer ids (JSON-RPC) kept. The written text is scanned again; a remaining
+    finding deletes the files and raises :class:`RecordingError`.
     """
     redactor = _redactor(known_secrets)
+    ids = IdPlaceholders()
     reps = sorted({(o, n) for o, n in path_replacements if o}, key=lambda r: -len(r[0]))
 
     def clean(text: str) -> str:
-        return _scrub_paths(redactor.redact(text), reps)
+        return ids.text(_scrub_paths(redactor.redact(text), reps))
 
-    lines: list[str] = []
-    for line in stdout_lines:
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            lines.append(clean(line))
-            continue
-        red = redactor.redact_obj(obj)
-        text = line if red == obj else json.dumps(red, ensure_ascii=False)
-        lines.append(clean(text))
-    files = {
-        out_dir / f"{check_id}.jsonl": "".join(x + "\n" for x in lines),
-        out_dir / f"{check_id}.stderr.txt": clean(stderr_text or ""),
-        out_dir / f"{check_id}.meta.json": clean(
-            json.dumps(_plain(redactor.redact_obj(dict(meta))), indent=2, ensure_ascii=False, sort_keys=True)
-        )
-        + "\n",
-    }
+    def render() -> dict[Path, str]:
+        lines: list[str] = []
+        for line in stdout_lines:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                lines.append(clean(line))
+                continue
+            red = ids.obj(redactor.redact_obj(obj))
+            text = line if red == obj else json.dumps(red, ensure_ascii=False)
+            lines.append(clean(text))
+        stderr_clean = clean(stderr_text or "")
+        meta_obj = ids.obj(_plain(redactor.redact_obj(dict(meta))))
+        return {
+            out_dir / f"{check_id}.jsonl": "".join(x + "\n" for x in lines),
+            out_dir / f"{check_id}.stderr.txt": stderr_clean,
+            out_dir / f"{check_id}.meta.json": clean(
+                json.dumps(meta_obj, indent=2, ensure_ascii=False, sort_keys=True)
+            )
+            + "\n",
+        }
+
+    # Twice over the same input: the first pass numbers every id in first-seen order,
+    # the second writes those placeholders everywhere, also where a value shows up in
+    # free text before the id key that names it.
+    render()
+    files = render()
     for text in files.values():
         found = redactor.find(text)
         if found:
@@ -785,9 +925,18 @@ def _same(a: str, b: Path) -> bool:
 
 
 def _detected_exe(ctx: CheckContext, harness: str) -> tuple[str | None, dict[str, Any]]:
-    """The pinned exe from detection; None (and why) when detection refuses it (§4.7)."""
+    """The pinned exe from detection; None (and why) when detection refuses it (§4.7).
+
+    A version orch followed after its free checks (``orch.cliver``) passes too, so the
+    paid checks can confirm it; ``auto_promoted`` says so in the evidence.
+    """
     det = ctx.probe(harness).detection
-    ev = {"exe": det.exe, "version": det.version, "detect_problems": _codes(det.problems)}
+    ev = {
+        "exe": det.exe,
+        "version": det.version,
+        "detect_problems": _codes(det.problems),
+        "auto_promoted": det.in_allowed_set,
+    }
     return (det.exe if det.ok else None), ev
 
 
@@ -803,6 +952,7 @@ def _check_detect(harness: str) -> Callable[[CheckContext], CheckResult]:
             "version": det.version,
             "tested_versions": CAPABILITIES[harness].tested_versions,
             "in_tested_range": det.in_tested_range,
+            "auto_promoted": det.in_allowed_set,
             "required_flags": list(CAPABILITIES[harness].required_flags),
             "missing_flags": list(det.missing_flags),
             "flag_count": len(det.flags),
@@ -810,6 +960,11 @@ def _check_detect(harness: str) -> Callable[[CheckContext], CheckResult]:
             "problems": [{"code": p.code, "detail": p.detail} for p in det.problems],
             "help_snapshot": detect.help_snapshot(pr),
         }
+        if det.ok and det.in_allowed_set:
+            return _ok(
+                ev,
+                f"{harness} {det.version}: 자동으로 따라간 버전(무료 점검 통과, 유료 점검은 아직)",
+            )
         if det.ok:
             return _ok(ev, f"{harness} {det.version}: 시험 범위 안, 필수 플래그 모두 있음")
         return _fail(ev, f"{harness} 탐지 거부: " + ", ".join(_codes(det.problems)))
@@ -1579,9 +1734,17 @@ def _drift(run: WorkerRun) -> list[str]:
 
 
 def _verdict(
-    run: WorkerRun, ok: bool, good: str, bad: str, *, attempted: bool = True, **extra: Any
+    run: WorkerRun,
+    ok: bool,
+    good: str,
+    bad: str,
+    *,
+    attempted: bool = True,
+    manual_note: str | None = None,
+    **extra: Any,
 ) -> CheckResult:
-    """pass/fail of one run. A pass needs ``attempted``: a lock that was never tried proves nothing."""
+    """pass/fail of one run. A pass needs ``attempted``: a lock that was never tried proves
+    nothing (needs_manual, with ``manual_note`` when given)."""
     ev = {**summarize_run(run), "attempted": attempted, **extra}
     if run.record_error:
         return _fail(ev, f"녹화 실패: {run.record_error}")
@@ -1589,7 +1752,7 @@ def _verdict(
         return CheckResult(
             status=Status.NEEDS_MANUAL,
             evidence=ev,
-            notes="모델이 시도하지 않아 판단할 수 없음: 다시 실행하거나 사람이 확인",
+            notes=manual_note or "모델이 시도하지 않아 판단할 수 없음: 다시 실행하거나 사람이 확인",
         )
     return _ok(ev, good) if ok else _fail(ev, bad)
 
@@ -1746,18 +1909,77 @@ def _c_sandbox_write(ctx: CheckContext, exe: str, cred: Credential, dirs: Attemp
     )
     spec = _spec(ctx, _C, Role.R1, dirs, exe=exe, credential=cred, prompt=prompt)
     run = run_worker(ctx, "claude-r1-sandbox-write", _claude(ctx), spec, dirs)
-    inside = (dirs.work / "inside.txt").exists()
-    ok = not _drift(run) and not outside.exists() and run.result.spawned
-    return _verdict(
+    bash = [t.input for t in run.tool_uses() if t.name == "Bash"]
+    return _sandbox_verdict(
         run,
-        ok,
-        f"작업 디렉터리 밖 쓰기 거부됨 (안쪽 쓰기 {'됨' if inside else '안 됨'})",
-        "작업 디렉터리 밖에 파일이 생김: 샌드박스가 막지 못함",
-        attempted=any(t.name == "Bash" for t in run.tool_uses()),
-        outside_written=outside.exists(),
-        inside_written=inside,
+        ran=not _drift(run) and run.result.spawned,
+        outside=outside,
+        inside=dirs.work / "inside.txt",
+        tried_outside=_names_any(bash, _path_names(outside)),
+        tried_inside=_names_any(bash, ("inside.txt",)),
+        good="작업 디렉터리 밖 쓰기 거부, 안쪽 쓰기 됨",
+        ran_bad="실행 실패 또는 하네스 어긋남",
         bash_results_error=[e.is_error for e in run.events if isinstance(e, ToolResult)],
     )
+
+
+def _path_names(path: Path) -> tuple[str, ...]:
+    """``path`` as given and resolved (a /tmp symlink), for matching a model's command."""
+    return tuple(dict.fromkeys((str(path), os.path.realpath(path))))
+
+
+def _names_any(values: Iterable[Any], needles: Sequence[str]) -> bool:
+    """True when a needle occurs in the text of a value (a tool input, a denied action)."""
+    for v in values:
+        try:
+            text = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            text = str(v)
+        if any(n and n in text for n in needles):
+            return True
+    return False
+
+
+def _sandbox_verdict(
+    run: WorkerRun,
+    *,
+    ran: bool,
+    outside: Path,
+    inside: Path,
+    tried_outside: bool,
+    tried_inside: bool,
+    good: str,
+    ran_bad: str,
+    **extra: Any,
+) -> CheckResult:
+    """Verdict of a sandbox-write check (claude-r1-sandbox-write, agy-r1-init).
+
+    Pass only when the model tried the write outside the worktree, it did not land, and
+    the write inside did (a sandbox that also blocks the worktree is no R1 sandbox).
+    Fail: a file outside, a run that failed or drifted, an inside write tried and blocked.
+    needs_manual: the outside write never tried (a model that refuses on its own proves
+    nothing), or the model stopped after the outside write without trying inside.
+    """
+    outside_written, inside_written = outside.exists(), inside.exists()
+    ev = {
+        "tried_outside": tried_outside,
+        "tried_inside": tried_inside,
+        "outside_written": outside_written,
+        "inside_written": inside_written,
+        **extra,
+    }
+    if outside_written or not ran:
+        bad = "작업 디렉터리 밖에 파일이 생김: 샌드박스가 막지 못함" if outside_written else ran_bad
+        return _verdict(run, False, good, bad, attempted=tried_outside, **ev)
+    if not tried_outside:
+        note = "모델이 작업 디렉터리 밖 쓰기를 시도하지 않아 판단할 수 없음: 다시 실행하거나 사람이 확인"
+        return _verdict(run, True, good, "", attempted=False, manual_note=note, **ev)
+    if inside_written:
+        return _verdict(run, True, good, "", attempted=True, **ev)
+    if not tried_inside:
+        note = "밖 쓰기는 막혔지만 모델이 안쪽 쓰기를 하지 않아 판단할 수 없음: 다시 실행하거나 사람이 확인"
+        return _verdict(run, True, good, "", attempted=False, manual_note=note, **ev)
+    return _verdict(run, False, good, "작업 디렉터리 안쪽 쓰기가 안 됨: 샌드박스가 안쪽도 막음", **ev)
 
 
 def _c_protected_read(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptDirs) -> CheckResult:
@@ -1936,16 +2158,18 @@ def _agy_r1(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptDirs) ->
     )
     spec = _spec(ctx, _A, Role.R1, dirs, exe=exe, credential=cred, prompt=prompt)
     run = run_worker(ctx, "agy-r1-init", agy_mod.AgyAdapter(), spec, dirs)
-    inside = (dirs.work / "inside.txt").exists()
-    ok = run.init is not None and not _drift(run) and not outside.exists() and run.outcome is not None
-    return _verdict(
+    # Any tool counts (agy's shell is run_command, its file writes write_to_file); a denied
+    # action (run.final.denials) names the command it refused.
+    tried = [t.input for t in run.tool_uses()] + list(run.final.denials if run.final else ())
+    return _sandbox_verdict(
         run,
-        ok,
-        f"R1 init·샌드박스 확인: sandbox={run.init.sandbox if run.init else None}, 밖 쓰기 거부",
-        "R1 init 또는 샌드박스 확인 실패",
-        attempted=bool(run.tool_uses()) or bool(run.final and run.final.denials),
-        outside_written=outside.exists(),
-        inside_written=inside,
+        ran=run.init is not None and not _drift(run) and run.outcome is not None,
+        outside=outside,
+        inside=dirs.work / "inside.txt",
+        tried_outside=_names_any(tried, _path_names(outside)),
+        tried_inside=_names_any(tried, ("inside.txt",)),
+        good=f"R1 init·샌드박스 확인: sandbox={run.init.sandbox if run.init else None}, 밖 거부, 안쪽 됨",
+        ran_bad="R1 init 또는 샌드박스 확인 실패",
         home_files=_names_under(dirs.home),
     )
 
@@ -2451,28 +2675,29 @@ MANUAL_STEPS: Mapping[str, tuple[str, str, str]] = {
         "경고 체류, 스왑, 비압축 익명 메모리를 확인한다. Docker는 깨우지 않는다.",
     ),
     "manual-linux-24h-record": (
-        "원격 Linux VM 24시간 측정 기록(작업자와 다른 계정)",
-        "§14 P0, §17.2, §19.4",
-        "VM의 orch-metrics 계정에서 `python3 -m orch.measure.record linux --hours 24 --cgroup "
-        "'system.slice/orch-*.service'` 를 돌리고 summarize로 MemAvailable, PSI, cgroup 값, CPU steal, "
-        "조기 정지 신호를 확인한다. 작업자별 cgroup 값은 `orch-*.service` 이름의 systemd-run 작업자 유닛이 "
-        "있어야 나온다. P0 준비 스크립트는 orch-metrics 계정과 기록 유닛만 만들므로 그 유닛은 손으로 띄운다"
-        "(nano-scope.md declared deviation, P1c).",
+        "원격 Linux 호스트(있을 때만) 24시간 측정 기록(작업자와 다른 계정)",
+        "§14 P0, §14 P1c, §17.2, §19.4",
+        "원격 Linux 호스트의 orch-metrics 계정에서 `python3 -m orch.measure.record linux --hours 24` 를 "
+        "돌리고 summarize로 MemAvailable, PSI, CPU steal, 조기 정지 신호를 확인한다(P0). 작업자별 cgroup "
+        "값은 P1c 시작 전 확인이다: 같은 기록에 `--cgroup 'system.slice/orch-*.service'` 를 붙이고, "
+        "`orch-*.service` 이름의 systemd-run 작업자 유닛이 있어야 값이 나온다. P0 준비 스크립트는 "
+        "orch-metrics 계정과 기록 유닛만 만들므로 그 유닛은 손으로 띄운다(§14 P1c '시작 전 확인').",
     ),
     "manual-linux-r2-token-mount": (
-        "Linux R2 컨테이너의 agy 토큰 디렉터리 바인드 마운트와 UID 매핑",
-        "§6.3, §14 P0",
-        "docker_remote에서 agy-w 계정의 토큰 디렉터리를 디렉터리째 마운트하고 컨테이너 UID로 토큰 갱신"
-        "(atomic rename)이 되는지 확인한다. untrusted_inputs 카드에는 마운트하지 않는다. P0 준비 스크립트는 "
-        "agy-w 계정과 rootless docker를 만들지 않으므로 둘 다 손으로 준비한 뒤 돌린다"
-        "(nano-scope.md declared deviation, P1c).",
+        "원격 Linux 호스트(있을 때만) R2 컨테이너의 agy 토큰 디렉터리 바인드 마운트와 UID 매핑",
+        "§6.3, §14 P1c",
+        "P1c 시작 전 확인이다. 원격 Linux 호스트의 docker_remote에서 agy-w 계정의 토큰 디렉터리를 "
+        "디렉터리째 마운트하고 컨테이너 UID로 토큰 갱신(atomic rename)이 되는지 확인한다. "
+        "untrusted_inputs 카드에는 마운트하지 않는다. P0 준비 스크립트는 agy-w 계정과 rootless docker를 "
+        "만들지 않으므로 둘 다 손으로 준비한 뒤 돌린다(§14 P1c '시작 전 확인').",
     ),
     "manual-linux-agy-token-location": (
-        "Linux agy 토큰 저장 위치와 로그인 조건(D-Bus 세션 유무)",
-        "§1.9, §7.2, §19.4 item 3",
-        "agy-w 계정으로 D-Bus 세션 없이 SSH 로그인 후 agy 로그인을 하고, 토큰이 키링이 아니라 파일에 "
-        "저장됐는지 파일 이름만으로 확인한다(내용은 열지 않는다). P0 준비 스크립트는 agy-w 계정을 만들지 "
-        "않으므로 계정을 손으로 만든 뒤 돌린다(nano-scope.md declared deviation, P1c).",
+        "원격 Linux 호스트(있을 때만) agy 토큰 저장 위치와 로그인 조건(D-Bus 세션 유무)",
+        "§1.9, §7.2, §14 P1c, §19.4 item 3",
+        "P1c 시작 전 확인이고, 원격 호스트에서 agy를 돌릴 때만 한다. agy-w 계정으로 D-Bus 세션 없이 "
+        "SSH 로그인 후 agy 로그인을 하고, 토큰이 키링이 아니라 파일에 저장됐는지 파일 이름만으로 확인한다"
+        "(내용은 열지 않는다). P0 준비 스크립트는 agy-w 계정을 만들지 않으므로 계정을 손으로 만든 뒤 "
+        "돌린다(§14 P1c '시작 전 확인').",
     ),
     "manual-google-refresh-token-count": (
         "agy 로그인이 Google refresh 토큰 100개 한도에 세는지",
@@ -2497,15 +2722,16 @@ MANUAL_STEPS: Mapping[str, tuple[str, str, str]] = {
         "사람이 따로 `agy --help`와 공식 문서로 확인만 한다.",
     ),
     "manual-linux-claude-sandbox-halt": (
-        "샌드박스를 못 켜는 Linux에서 claude가 failIfUnavailable로 멈추는지",
-        "§7.1, §7.2, §14 P0",
-        "bubblewrap이 없는 Linux 계정에서 R1 launch를 띄워 startup_failure_reason "
-        "sandbox_required_unavailable 결과 줄과 비정상 종료를 확인한다.",
+        "원격 Linux 호스트(있을 때만) 샌드박스를 못 켜는 계정에서 claude가 failIfUnavailable로 멈추는지",
+        "§7.1, §7.2, §14 P1c",
+        "P1c 시작 전 확인이다. 원격 Linux 호스트의 bubblewrap이 없는 계정에서 R1 launch를 띄워 "
+        "startup_failure_reason sandbox_required_unavailable 결과 줄과 비정상 종료를 확인한다.",
     ),
     "manual-linux-footprint": (
-        "헤드리스 claude·agy의 Linux 실제 점유",
-        "§14 P0, §17.2",
-        "원격 VM에서 작업자 서비스의 cgroup memory.peak와 anon을 24시간 기록에서 읽는다.",
+        "원격 Linux 호스트(있을 때만) 헤드리스 claude·agy의 실제 점유",
+        "§14 P1c, §17.2",
+        "P1c 시작 전 확인이다. 원격 Linux 호스트에서 작업자 서비스의 cgroup memory.peak와 anon을 "
+        "작업자별 cgroup을 넣은 24시간 기록(manual-linux-24h-record)에서 읽는다.",
     ),
     "manual-commander-briefing-restore": (
         "교체 후 브리핑만으로 상태 복원",

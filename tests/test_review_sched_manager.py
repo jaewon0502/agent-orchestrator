@@ -88,7 +88,7 @@ def test_transient_everywhere_holds_the_card_after_three(world, monkeypatch):
     m = world.start()
     _, cids = world.ready(m, "CH1")
     c1 = cids[0]
-    world.drive(m, held_or(world, m, c1, 5), timeout=90)
+    world.drive(m, held_or(world, m, c1, sched.INFRA_HOLD_AFTER + 2), timeout=120)
     atts = world.attempts(m, c1)
     assert world.state(m, c1) is CardState.HELD and len(atts) == sched.INFRA_HOLD_AFTER
     assert world.card(m, c1).hold_reason.startswith(sched.INFRA_HOLD_PREFIX)
@@ -197,7 +197,7 @@ def test_repeated_leak_drops_hold_the_card(world):
         m, "CH1", behave={"C00001": [{"do": "done", "files": {"notes/CH1/a.txt": f"key {EXAMPLE_KEY}\n"}}]}
     )
     c1 = cids[0]
-    world.drive(m, held_or(world, m, c1, 5), timeout=90)
+    world.drive(m, held_or(world, m, c1, sched.INFRA_HOLD_AFTER + 2), timeout=120)
     assert world.state(m, c1) is CardState.HELD and len(world.attempts(m, c1)) == sched.INFRA_HOLD_AFTER
     assert world.card(m, c1).hold_reason.startswith(sched.LEAK_HOLD_PREFIX)
     ho = store.kv_get(m.conn, kv_handoff(c1))

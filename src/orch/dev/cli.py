@@ -3,6 +3,8 @@
 Subcommands:
 
 - ``detect``: version and flags of claude and agy (``--version``/``--help`` only, §4.7).
+  A version outside ``tested_versions`` that ``orch.cliver`` followed after its free
+  checks passes too and is marked as such (``auto_promoted``, owner decision 3).
 - ``checks list [--kind ...]``: the P0 check registry.
 - ``checks run [--only ID ...] [--kind free|paid|manual|all] [--confirm-paid-tests]
   [--include-dangerous] [--record-fixtures] [--json]``: free checks by default.
@@ -160,6 +162,8 @@ def _detect(ctx: ck.CheckContext, *, as_json: bool, out: TextIO) -> int:
                 "version": det.version,
                 "tested_versions": ck.CAPABILITIES[harness].tested_versions,
                 "in_tested_range": det.in_tested_range,
+                # Passed only because orch followed it after the free checks (orch.cliver).
+                "auto_promoted": det.in_allowed_set,
                 "missing_flags": list(det.missing_flags),
                 "problems": [{"code": p.code, "detail": p.detail} for p in det.problems],
                 "ok": det.ok,
@@ -171,7 +175,13 @@ def _detect(ctx: ck.CheckContext, *, as_json: bool, out: TextIO) -> int:
         for r in rows:
             mark = "사용 가능" if r["ok"] else "거부"
             out.write(f"{r['harness']}: {mark} — {r['exe']} 버전 {r['version'] or '모름'}")
-            out.write(f" (시험 범위 {r['tested_versions']})\n")
+            if r["auto_promoted"]:
+                out.write(
+                    f" (시험 범위 {r['tested_versions']} 밖, 자동으로 따라간 버전:"
+                    " 무료 점검 통과, 유료 점검은 아직)\n"
+                )
+            else:
+                out.write(f" (시험 범위 {r['tested_versions']})\n")
             if r["missing_flags"]:
                 out.write(f"  없는 필수 플래그: {', '.join(r['missing_flags'])}\n")
             for p in r["problems"]:

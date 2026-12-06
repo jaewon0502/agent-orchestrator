@@ -54,6 +54,22 @@ def norm(op: Op, args: dict) -> dict:
     return validate_args(op, args)
 
 
+# --------------------------------------------------------------------------- isolation (conftest)
+
+
+def test_default_paths_never_reach_the_real_orch_state():
+    """tests/conftest.py: Paths.default() (the CLI context, the manager, the P0 checks'
+    cliver store) resolves under a per-test directory, never the person's real roots."""
+    from orch.cli.context import Context
+
+    real = Path.home()
+    ctx_paths = Context.default().paths
+    for root in (ctx_paths.state_root, ctx_paths.config_root, ctx_paths.cli_store):
+        assert not root.is_relative_to(real / ".local" / "state")
+        assert not root.is_relative_to(real / ".config")
+    assert os.environ["ORCH_STATE_HOME"] == str(ctx_paths.state_root)
+
+
 # --------------------------------------------------------------------------- help
 
 

@@ -192,12 +192,25 @@ def test_header_lists_p1c_extensions():
         "IPAddressDeny",
         "§19.4",
         "§17.1",
-        "declared deviation",
-        "nano-scope.md",
+        "optional",
+        "§14 P1c",
+        "P1c entry checks",
         "manual-linux-agy-token-location",
         "manual-linux-r2-token-mount",
+        "manual-linux-24h-record",
     ):
         assert item in text, item
+    # Remote hosts became optional and the P1c move is the design now (owner decision
+    # 2026-12-06), so the header no longer calls it a deviation from DESIGN.
+    assert "declared deviation" not in text
+    assert "P0 1대" not in text
+
+
+def test_help_says_remote_host_is_optional_and_cgroups_are_p1c(bash, tmp_path):
+    out = run(bash, tmp_path, "--help").stdout
+    assert "optional remote Linux host" in out
+    assert "MemAvailable/PSI" in out
+    assert "P1c entry check" in out
 
 
 @pytest.mark.parametrize(

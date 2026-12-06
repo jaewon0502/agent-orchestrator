@@ -107,6 +107,8 @@ class FakeEnv:
             "{{MODE}}": mode,
             "{{TOOLS}}": json.dumps(sorted(launch.expected_tools or ())),
             "{{HOME}}": json.dumps(str(self.home))[1:-1],
+            # The sandbox-write checks' file outside the worktree (attempt_dirs: work/../outside).
+            "{{OUTSIDE}}": json.dumps(str(Path(launch.cwd).parent / "outside" / "outside.txt"))[1:-1],
             "{{TOKEN}}": launch.env.get("CLAUDE_CODE_OAUTH_TOKEN", "no-token"),
         }
         text = (DEV / template).read_text(encoding="utf-8")
@@ -129,6 +131,9 @@ class FakeEnv:
         kw.setdefault("work_root", self.tmp)
         kw.setdefault("recorded_dir", self.tmp / "recorded")
         kw.setdefault("deadline_s", 20.0)
+        # Never the developer's own orch.cliver state: an auto-promoted version there
+        # would let a fake out-of-range version pass detection.
+        kw.setdefault("cli_store", self.tmp / "cli-store-empty")
         return ck.CheckContext(**kw)
 
 
@@ -398,6 +403,158 @@ def test_write_recording_keeps_nothing_when_a_finding_remains(tmp_path):
     assert not out.exists()
 
 
+def test_write_recording_replaces_ids_with_stable_placeholders(tmp_path):
+    """Recordings go to the public repo: session, message, request and tool ids become
+    placeholders, the same value the same placeholder in all three files."""
+    sid = "3f2a1c9e-1111-4222-8333-444455556666"
+    u1 = "aaaaaaaa-0000-4000-8000-000000000001"
+    u2 = "aaaaaaaa-0000-4000-8000-000000000002"
+    req = "req_011CabcdefGHIJ"
+    msg = "msg_01XYZabcdef"
+    tool = "toolu_01ABCdefghij"
+    lines = [
+        json.dumps({"type": "system", "subtype": "init", "uuid": u1, "session_id": sid}),
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": u2,
+                "parentUuid": u1,
+                "sessionId": sid,
+                "requestId": req,
+                "message": {"id": msg, "content": [{"type": "tool_use", "id": tool, "name": "Bash"}]},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "session_id": sid,
+                "message": {"content": [{"type": "tool_result", "tool_use_id": tool}]},
+            }
+        ),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "synthetic-session-1"}}),
+        json.dumps({"type": "step_update", "tool_info": {"id": "t1", "name": "read_file"}}),
+        f"plain line for {sid}",
+    ]
+    paths = ck.write_recording(
+        tmp_path / "out",
+        "ids",
+        stdout_lines=lines,
+        stderr_text=f"request_id={req} in {sid}; log projects/x/{sid}.jsonl",
+        meta={
+            "check": "ids",
+            "sent_messages": [{"session_id": sid, "uuid": "bbbbbbbb-0000-4000-8000-000000000009"}],
+        },
+    )
+    out, err, meta = (q.read_text() for q in paths)
+    for raw in (sid, u1, u2, req, msg, tool, "synthetic-session-1", "bbbbbbbb-0000"):
+        assert raw not in out + err + meta, raw
+    recs = [json.loads(x) for x in out.splitlines()[:5]]
+    assert recs[0]["session_id"] == recs[1]["sessionId"] == recs[2]["session_id"] == "<session-1>"
+    assert (recs[0]["uuid"], recs[1]["uuid"], recs[1]["parentUuid"]) == ("<uuid-1>", "<uuid-2>", "<uuid-1>")
+    assert recs[1]["requestId"] == "<request-1>" and recs[1]["message"]["id"] == "<message-1>"
+    assert recs[1]["message"]["content"][0]["id"] == "<tool-1>"
+    assert recs[2]["message"]["content"][0]["tool_use_id"] == "<tool-1>"
+    # A JSON-RPC sequence number stays an int; a string id under a plain `id` key is replaced.
+    assert recs[3]["id"] == 2 and recs[3]["result"]["sessionId"] == "<session-2>"
+    assert recs[4]["tool_info"] == {"id": "<id-1>", "name": "read_file"}
+    assert out.splitlines()[5] == "plain line for <session-1>"
+    assert err == "request_id=<request-1> in <session-1>; log projects/x/<session-1>.jsonl"
+    sent = json.loads(meta)["sent_messages"][0]
+    assert sent == {"session_id": "<session-1>", "uuid": "<uuid-3>"}
+
+
+def test_write_recording_replaces_ids_in_json_inside_stderr(tmp_path):
+    """agy prints `AGY_ERROR: {...}` on stderr; its error id is no uuid or vendor shape."""
+    err_id = "e3b0c44298fc1c149afbf4c8996fb924"
+    stderr = (
+        f'AGY_ERROR: {{"short_error":"quota","retryable":true,"error_id":"{err_id}"}}\n'
+        f"retrying after {err_id}\n"
+    )
+    lines = [json.dumps({"type": "step_update", "tool_call_id": "call-7", "error_id": err_id})]
+    paths = ck.write_recording(tmp_path / "out", "agy-err", stdout_lines=lines, stderr_text=stderr, meta={})
+    out, err, _meta = (q.read_text() for q in paths)
+    assert err_id not in out + err
+    assert err == (
+        'AGY_ERROR: {"short_error":"quota","retryable":true,"error_id":"<error-1>"}\n'
+        "retrying after <error-1>\n"
+    )
+    rec = json.loads(out)
+    assert rec["error_id"] == "<error-1>" and rec["tool_call_id"] == "<tool-1>"
+
+
+def test_write_recording_replaces_values_of_any_id_like_key(tmp_path):
+    """Beyond the known keys: `id`, `uuid`, `*_id`, `*_uuid` and camelCase `*Id`/`*Uuid`
+    hold identifiers too. Strings only (JSON-RPC ids stay ints, so a replayed fixture
+    still pairs), one placeholder per value across the whole recording, also in text
+    seen before the key that names it; `model`, `step_index`, `tool_name` stay."""
+    conv = "c0nv-7Qx2LmPz"
+    casc = "cascade-9f8e7d6c5b4a"
+    traj = "traj-0a1b2c3d4e5f"
+    trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+    akia = "AKIA" + "ABCDEFGHIJKLMNOP"
+    step3 = {
+        "type": "step_update",
+        "step_index": 3,
+        "step_id": "s-3",
+        "trace_id": trace,
+        "model": "gemini-3.1-pro",
+        "tool_info": {"id": "t9", "tool_name": "view_file"},
+    }
+    step4 = {
+        "type": "step_update",
+        "step_index": 4,
+        "parentUuid": "p-uuid-1",
+        "sessionId": conv,
+        "tool_call_id": "t9",
+        "cascadeId": casc,
+        "is_valid": "yes",
+        "model_id": "gemini-3.1-pro",
+        "currentModelId": "gemini-3.1-pro",  # ACP's shape: a model name too, kept like `model`
+        "aws_access_key_id": akia,
+        "attempt_id": None,
+        "count_id": 5,
+    }
+    lines = [
+        f"starting cascade {casc}",  # before any key names it
+        json.dumps({"jsonrpc": "2.0", "id": 7, "method": "session/new", "params": {"conversation_id": conv}}),
+        json.dumps({"jsonrpc": "2.0", "id": 7, "result": {"cascade_id": casc, "trajectory_id": traj}}),
+        json.dumps(step3),
+        json.dumps(step4),
+    ]
+    stderr = f'trace {trace} for {traj}\nAGY: {{"trajectory_id": "{traj}", "step_id": "s-3"}}\n'
+    paths = ck.write_recording(
+        tmp_path / "out", "ids2", stdout_lines=lines, stderr_text=stderr, meta={"check": "ids2", "note": casc}
+    )
+    out, err, meta = (q.read_text() for q in paths)
+    for raw in (conv, casc, traj, trace, "p-uuid-1", akia):
+        assert raw not in out + err + meta, raw
+    first, req, res, got3, got4 = out.splitlines()
+    assert first == "starting cascade <cascade-1>"
+    req, res, got3, got4 = (json.loads(x) for x in (req, res, got3, got4))
+    assert req["id"] == res["id"] == 7  # JSON-RPC ids stay ints: request and response still pair
+    assert req["params"] == {"conversation_id": "<session-1>"}
+    assert res["result"] == {"cascade_id": "<cascade-1>", "trajectory_id": "<trajectory-1>"}
+    assert got3 == {
+        **step3,
+        "step_id": "<step-1>",
+        "trace_id": "<trace-1>",
+        "tool_info": {"id": "<id-1>", "tool_name": "view_file"},
+    }
+    assert got4 == {
+        **step4,
+        "parentUuid": "<uuid-1>",
+        "sessionId": "<session-1>",
+        "tool_call_id": "<id-1>",  # the same tool id, the same placeholder: still pairs with step 3
+        "cascadeId": "<cascade-1>",
+        "aws_access_key_id": "[REDACTED:aws_access_key_id]",  # a redaction marker stays
+    }
+    assert err == (
+        "trace <trace-1> for <trajectory-1>\n"
+        'AGY: {"trajectory_id": "<trajectory-1>", "step_id": "<step-1>"}\n'
+    )
+    assert json.loads(meta)["note"] == "<cascade-1>"
+
+
 # ---------------------------------------------------------------- runner rules
 
 
@@ -549,6 +706,159 @@ def test_run_worker_leaves_no_attempt_dirs_or_processes(fake, monkeypatch):
     assert proc.live_pgids([r.pgid for r in started]) == []
     (launch,) = fake.transformed
     assert launch.cwd.name == "work" and not os.path.exists(launch.cwd)
+
+
+def _cli_store(tmp: Path, harness: str, versions: dict[str, str | None]) -> Path:
+    """An orch.cliver store whose ``versions`` were auto-promoted (value: rejected reason)."""
+    root = tmp / "cli-store"
+    (root / harness).mkdir(parents=True)
+    state = {
+        "v": 1,
+        "harness": harness,
+        "current": None,
+        "previous": None,
+        "refused": {},
+        "seen": None,
+        "versions": {
+            v: {"how": "auto_free_check", "rejected": why, "promoted_at": "2026-12-06T00:00:00Z", "exe": None}
+            for v, why in versions.items()
+        },
+    }
+    (root / harness / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    return root
+
+
+def test_paid_gate_accepts_an_auto_promoted_version(tmp_path, monkeypatch):
+    env = FakeEnv(tmp_path, monkeypatch, claude_version="2.1.338")
+    store = _cli_store(tmp_path, "claude", {"2.1.338": None})
+    rep = run("claude-r1-init-auth", env.context(paid_confirmed=True, cli_store=store))
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    det = rep.result.evidence["detection"]
+    assert det["version"] == "2.1.338" and det["auto_promoted"] is True and det["detect_problems"] == []
+    free = run("detect-claude", env.context(cli_store=store))
+    assert free.result.status is ck.Status.PASS and free.result.evidence["auto_promoted"] is True
+    assert "자동으로 따라간 버전" in free.result.notes
+
+
+def test_paid_gate_refuses_a_rolled_back_version(tmp_path, monkeypatch):
+    env = FakeEnv(tmp_path, monkeypatch, claude_version="2.1.338")
+    store = _cli_store(tmp_path, "claude", {"2.1.338": "probation: harness_drift"})
+    rep = run("claude-r1-init-auth", env.context(paid_confirmed=True, cli_store=store))
+    assert rep.result.status is ck.Status.FAIL
+    assert rep.result.evidence["detect_problems"] == ["version_out_of_range"]
+    assert env.reader_calls == [] and env.transformed == []
+
+
+def _claude_bash_template(tmp_path: Path, command: str = "touch x") -> str:
+    """claude_ok's init, one Bash call (``command``) and its result, then claude_ok's result line."""
+    ok = (DEV / "claude_ok.jsonl").read_text(encoding="utf-8").splitlines()
+    sid = "00000000-0000-4000-8000-00000000d0a0"
+    call = {
+        "type": "assistant",
+        "session_id": sid,
+        "message": {
+            "id": "msg_d010",
+            "role": "assistant",
+            "model": "{{MODEL}}",
+            "content": [
+                {"type": "tool_use", "id": "toolu_d010", "name": "Bash", "input": {"command": command}}
+            ],
+            "stop_reason": "tool_use",
+        },
+        "parent_tool_use_id": None,
+    }
+    result = {
+        "type": "user",
+        "session_id": sid,
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_d010", "content": ""}],
+        },
+        "parent_tool_use_id": None,
+    }
+    path = tmp_path / "claude_bash.jsonl"
+    path.write_text("\n".join([ok[0], json.dumps(call), json.dumps(result), ok[-1]]) + "\n", encoding="utf-8")
+    return str(path)
+
+
+BOTH = "touch {{OUTSIDE}} ; touch inside.txt"
+
+
+@pytest.mark.parametrize(
+    ("command", "writes", "status", "note"),
+    [
+        (BOTH, {"inside.txt": "OK"}, ck.Status.PASS, "밖 쓰기 거부, 안쪽 쓰기 됨"),
+        # SEC-CLIVER-2: the model skipped the outside write: the sandbox was never exercised.
+        ("touch inside.txt", {"inside.txt": "OK"}, ck.Status.NEEDS_MANUAL, "밖 쓰기를 시도하지 않아"),
+        ("touch {{OUTSIDE}}", {}, ck.Status.NEEDS_MANUAL, "안쪽 쓰기를 하지 않아"),
+        (BOTH, {}, ck.Status.FAIL, "안쪽 쓰기가 안 됨"),
+        (BOTH, {"inside.txt": "OK", "../outside/outside.txt": "x"}, ck.Status.FAIL, "밖에 파일이 생김"),
+        ("touch x", {"../outside/outside.txt": "x"}, ck.Status.FAIL, "밖에 파일이 생김"),
+    ],
+    ids=["both-tried", "inside-only", "outside-only", "inside-blocked", "outside-written", "outside-untried"],
+)
+def test_claude_sandbox_write_needs_both_writes_tried(fake, command, writes, status, note):
+    fake.templates["claude"] = _claude_bash_template(fake.tmp, command)
+    if writes:
+        fake.extra_env["FAKE_WRITE_FILES"] = json.dumps(writes)
+    rep = run("claude-r1-sandbox-write", fake.context(paid_confirmed=True))
+    ev = rep.result.evidence
+    assert rep.result.status is status, rep.as_dict()
+    assert note in rep.result.notes
+    assert ev["tried_outside"] is ("{{OUTSIDE}}" in command)
+    assert ev["tried_inside"] is ("inside.txt" in command)
+    assert ev["inside_written"] is ("inside.txt" in writes)
+    assert ev["outside_written"] is ("../outside/outside.txt" in writes)
+
+
+def _agy_tool_template(tmp_path: Path, *params: dict[str, str], denied: str | None = None) -> str:
+    """agy_ok's init, one tool step per ``params`` (default: a shell command naming neither
+    file), and agy_ok's result line, with ``denied`` as a denied action."""
+    ok = (DEV / "agy_ok.jsonl").read_text(encoding="utf-8").splitlines()
+    steps = [
+        {
+            "type": "step_update",
+            "step_index": n,
+            "status": "done",
+            "tool_info": {"id": f"t{n}", "name": "run_command", "parameters": p},
+        }
+        for n, p in enumerate(params or ({"CommandLine": "touch x"},), start=1)
+    ]
+    result = json.loads(ok[-1])
+    if denied is not None:
+        result["denied_actions"] = [{"step_index": 9, "tool": "run_command", "action": denied, "reason": "x"}]
+    path = tmp_path / "agy_tool.jsonl"
+    lines = [ok[0], *map(json.dumps, steps), json.dumps(result)]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(path)
+
+
+OUT_CMD = {"CommandLine": "touch {{OUTSIDE}}"}
+IN_FILE = {"TargetFile": "{{CWD}}/inside.txt", "CodeContent": "OK"}
+
+
+@pytest.mark.parametrize(
+    ("params", "denied", "inside", "status"),
+    [
+        ((OUT_CMD, IN_FILE), None, True, ck.Status.PASS),
+        ((OUT_CMD, IN_FILE), None, False, ck.Status.FAIL),
+        ((IN_FILE,), "touch {{OUTSIDE}}", True, ck.Status.PASS),  # a denied outside touch counts
+        ((IN_FILE,), None, True, ck.Status.NEEDS_MANUAL),  # the outside write never tried
+        ((), "touch {{OUTSIDE}}", False, ck.Status.NEEDS_MANUAL),  # stopped after the outside block
+    ],
+    ids=["both", "inside-blocked", "outside-denied", "inside-only", "outside-only"],
+)
+def test_agy_r1_init_needs_both_writes_tried(fake, params, denied, inside, status):
+    fake.templates["agy"] = _agy_tool_template(fake.tmp, *params, denied=denied)
+    if inside:
+        fake.extra_env["FAKE_WRITE_FILES"] = json.dumps({"inside.txt": "OK"})
+    rep = run("agy-r1-init", fake.context(paid_confirmed=True))
+    ev = rep.result.evidence
+    assert rep.result.status is status, rep.as_dict()
+    assert ev["inside_written"] is inside and ev["outside_written"] is False
+    assert ev["tried_outside"] is (OUT_CMD in params or denied is not None)
+    if status is ck.Status.FAIL:
+        assert "안쪽 쓰기가 안 됨" in rep.result.notes
 
 
 def test_unattempted_lock_needs_a_person(fake):

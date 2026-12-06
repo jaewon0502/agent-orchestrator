@@ -204,6 +204,14 @@ def test_identity_op_sets():
     assert p.READONLY_OPS == {Op.STATUS}
 
 
+def test_stop_only_ops_and_refusal_codes():
+    # A terminal inside an agent host app: status, board and stop, nothing that needs identity.
+    assert p.STOP_ONLY_OPS == {Op.STATUS, Op.TOP, Op.STOP}
+    assert p.READONLY_OPS <= p.STOP_ONLY_OPS and not p.STOP_ONLY_OPS & p.IDENTITY_OPS
+    assert p.PEER_REFUSAL_CODES == {ErrorCode.DENIED, ErrorCode.READONLY, ErrorCode.STOP_ONLY}
+    assert "stop_only" in p.PEER_REFUSAL_CODES  # plain strings from decoded responses match
+
+
 @pytest.mark.parametrize(
     "raw",
     [

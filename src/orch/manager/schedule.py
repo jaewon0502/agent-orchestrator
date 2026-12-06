@@ -51,12 +51,14 @@ from orch.types import Init, Outcome
 
 #: §5: three counted failures in a row hold the lineage.
 STRIKES_TO_HOLD = 3
-#: P1a-DEFAULT: this many uncounted retries in a row on one card hold the card
+#: OWNER-OK 2026-12-06: this many uncounted retries in a row on one card hold the card
 #: (transient / timeout_infra / policy_block attempts, R2 infra errors, setup errors,
-#: results dropped for a leak).
-INFRA_HOLD_AFTER = 3
+#: results dropped for a leak). The merge path holds after as many
+#: (``merging.MERGE_INFRA_HOLD_AFTER``).
+INFRA_HOLD_AFTER = 5
 #: P1a-DEFAULT: §5 "백오프": after the n-th uncounted infra retry in a row the card
-#: waits INFRA_BACKOFF_S * 2**(n-1) before it starts again (30 s, then 60 s).
+#: waits INFRA_BACKOFF_S * 2**(n-1) before it starts again (30, 60, 120, then 240 s).
+#: The merge path waits the same way.
 INFRA_BACKOFF_S = 30.0
 #: P1a-DEFAULT: the main thread waits this long for the repository lock when it
 #: computes an attempt's start tree; on timeout the repo's cards wait for the next tick.
@@ -263,7 +265,7 @@ class ScheduleMixin:
             self.set_card_state(card, CardState.READY, reason=reason, level=events.Level.WARN)
         rs = self._retry_for(card.id)
         if backoff:
-            rs.not_before = max(rs.not_before, self.now() + INFRA_BACKOFF_S * 2 ** (n - 1))
+            self.infra_backoff(card.id, n)
         if avoid_offering is not None:
             rs.avoid.add(avoid_offering)
 
@@ -273,6 +275,18 @@ class ScheduleMixin:
         rs = self._retry_states().get(card_id)
         if rs is not None:
             rs.not_before, rs.avoid = 0.0, set()
+
+    def infra_backoff(self, card_id: str, n: int) -> float:
+        """Wait the card out after its n-th uncounted infra retry in a row (§5 "백오프");
+        the attempt and merge paths both use it. Returns the manager time it waits until."""
+        rs = self._retry_for(card_id)
+        rs.not_before = max(rs.not_before, self.now() + INFRA_BACKOFF_S * 2 ** (max(1, n) - 1))
+        return rs.not_before
+
+    def backoff_left(self, card_id: str, now: float) -> float:
+        """Seconds the card still waits after an infra retry (0: none)."""
+        rs = self._retry_states().get(card_id)
+        return max(0.0, rs.not_before - now) if rs is not None else 0.0
 
     # Main-thread state the Manager does not declare (the mixin creates it on first use).
 
@@ -284,6 +298,28 @@ class ScheduleMixin:
 
     def _retry_for(self, card_id: str) -> _RetryState:
         return self._retry_states().setdefault(card_id, _RetryState())
+
+    def person_waits(self) -> set[str]:
+        """READY cards the last scheduling pass found waiting on the person: their lineage
+        is held, or no offering of their role can run without one (turned off, stopped,
+        none in routes.toml) and no limit resets by itself. The Mac may sleep for these
+        (owner decision 5)."""
+        waits = getattr(self, "_person_wait", None)
+        if waits is None:
+            waits = self._person_wait = set()
+        return waits
+
+    def _needs_person(self, card: Card, sel: NoSelection, statuses: Mapping[str, OfferingStatus]) -> bool:
+        """``sel`` (nothing usable for ``card``) lasts until the person acts: no limit
+        reset ahead and no offering only paused for a while (breaker, keychain)."""
+        if sel.earliest_reset is not None:
+            return False
+        role = KIND_ROLE[card.spec.kind]
+        offerings = self.config.routes.get(role, ()) if self.config is not None else ()
+        passing = (BREAKER_REASON, KEYCHAIN_WAIT_REASON)
+        return not any(
+            (st := statuses.get(o.id)) is not None and st.disabled_reason in passing for o in offerings
+        )
 
     def _infra_breaker(self) -> router.InfraBreaker:
         """§5 인프라 차단기 (P1a-DEFAULT: in memory; a restart closes every breaker)."""
@@ -436,11 +472,17 @@ class ScheduleMixin:
         harness_version: str | None,
         *,
         started_at: float | None = None,
+        run_id: str | None = None,
     ) -> None:
         """Persist the router's reaction to an account/CLI outcome (§4.4, §5). Inside ``with conn``.
 
         ``offering`` is the launch snapshot and ``started_at`` when the run began: a
-        disable that the stored offering has outgrown is skipped (``_stale_disable``)."""
+        disable that the stored offering has outgrown is skipped (``_stale_disable``).
+        For a harness_drift, the offerings this run turned off (on until now) are kept
+        under the harness with ``run_id`` (the attempt id, or ``judge:<attempt id>``): a
+        probation rollback of that run turns back on only those (``on_cli_rollback``)."""
+        drift = getattr(classification, "outcome", None) is Outcome.HARNESS_DRIFT
+        newly_off: list[str] = []
         all_offerings = self.config.offerings() if self.config is not None else ()
         actions = router.apply_classification(
             self.bundles,
@@ -465,6 +507,10 @@ class ScheduleMixin:
                 if stale is not None:
                     self._log(f"offering {act.offering_id} not disabled ({act.reason_ko}): {stale}")
                     continue
+                if drift:
+                    st = store.get_offering(self.conn, act.offering_id)
+                    if st is not None and not st.disabled:
+                        newly_off.append(act.offering_id)
                 store.disable_offering(self.conn, act.offering_id, act.reason_ko, now=self.now())
                 self.emit(
                     events.Kind.OFFERING_DISABLED,
@@ -473,6 +519,9 @@ class ScheduleMixin:
                     payload={"reason": act.reason_ko},
                 )
             # DisableHarnessVersion comes with a DisableOffering for each offering of the harness.
+        if drift:
+            # Only the latest drift per harness is kept (bounded); a rollback names its run.
+            self.drift_off[offering.harness] = (run_id, frozenset(newly_off))
 
     def _stale_disable(self, offering_id: str, launched: Offering, started_at: float | None) -> str | None:
         """Why a DisableOffering from a run launched as ``launched`` at ``started_at`` no
@@ -545,7 +594,10 @@ class ScheduleMixin:
         locked_repos: set[str] = set()
         #: §12 merge-queue back-pressure, read once per repo per tick.
         pressure: dict[str, str | None] = {}
+        person = self.person_waits()
+        person &= {c.id for c in ready}
         for card in sorted(ready, key=_card_key):
+            person.discard(card.id)
             if self.card_stopped(card.id, stops):
                 continue
             if card.lineage_id in busy_lineages:
@@ -565,6 +617,7 @@ class ScheduleMixin:
                 continue
             lin = store.get_lineage(self.conn, card.lineage_id)
             if lin is None or lin.held:
+                person.add(card.id)  # a held lineage moves only after the person unholds it
                 continue
             if card.spec.kind is CardKind.BUILD:
                 # §12, §19.2: queued merges x merge time over the threshold: new build
@@ -582,6 +635,8 @@ class ScheduleMixin:
             if isinstance(sel, NoSelection):
                 # §4.4: cards that waited on an exhausted limit start at a pace after it resets.
                 pacer.wait(card.id, sel.earliest_reset)
+                if self._needs_person(card, sel, statuses):
+                    person.add(card.id)
                 self.waiting_reason[card.id] = "쓸 수 있는 offering이 없습니다: " + "; ".join(
                     sel.reasons_ko[:3]
                 )
@@ -837,7 +892,19 @@ class ScheduleMixin:
             err = e
             self.post(lambda: self._on_attempt_done(ra, None, err))
             return
+        cls = result.classification
+        # Probation of an auto-promoted CLI version (owner decision 3): a stopped run
+        # says nothing about the CLI.
+        rollback = self.note_cli_run(
+            harness,
+            exe,
+            launched=bool(result.spawned),
+            stopped=ra.stop.is_set() or result.stop_reason is StopReason.EXTERNAL,
+            drift=Outcome.HARNESS_DRIFT in (result.outcome, cls.outcome if cls is not None else None),
+        )
         self.post(lambda: self._on_attempt_done(ra, result, None))
+        if rollback is not None:
+            self.post(lambda: self.on_cli_rollback(rollback, run_id=ra.attempt_id))
 
     # ------------------------------------------------------------------ results (main thread)
 
@@ -967,7 +1034,11 @@ class ScheduleMixin:
             )
             if not stopped and result.classification is not None:
                 self.apply_router_actions(
-                    ra.offering, result.classification, result.cli_version, started_at=ra.started_at
+                    ra.offering,
+                    result.classification,
+                    result.cli_version,
+                    started_at=ra.started_at,
+                    run_id=ra.attempt_id,
                 )
                 if result.spawned:
                     self._record_breaker(ra, card, result)
@@ -1490,8 +1561,13 @@ def _helper_globs(g: str, under: Sequence[str], others: Sequence[str]) -> list[s
     return list(dict.fromkeys(out))
 
 
+#: Start of the reason of an offering turned off because its CLI could not be used
+#: (detection or pinning failed). A first pin of that CLI turns these back on (core).
+HARNESS_OFF_KO = "CLI를 쓸 수 없어 껐습니다"
+
+
 def harness_off_reason(detail: str) -> str:
-    return f"CLI를 쓸 수 없어 껐습니다: {strip_controls(detail)[:200]}"[:300]
+    return f"{HARNESS_OFF_KO}: {strip_controls(detail)[:200]}"[:300]
 
 
 def kv_resume(card_id: str) -> str:

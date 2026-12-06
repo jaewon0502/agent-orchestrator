@@ -29,7 +29,7 @@ from orch.adapters.base import (
     LaunchSpec,
     Role,
     parse_version,
-    version_in_range,
+    version_allowed,
 )
 from orch.envbuild import base_worker_env, finalize
 from orch.types import (
@@ -330,6 +330,7 @@ class AgyAdapter:
             expected_auth_sources=None,  # agy init has no auth info (§6.3)
             watched_files=tuple(home / rel for rel in WATCHED_REL),
             role=role,
+            allowed_cli_versions=frozenset(spec.allowed_cli_versions),
         )
 
     def _user_home(self, spec: LaunchSpec) -> Path:
@@ -568,8 +569,12 @@ class AgyAdapter:
         # P0-CONFIRM: that init always carries "version" and that it is the CLI's X.Y.Z (the
         # field name is a guess, tests/fixtures/agy/SOURCES.md). Until then a missing value or
         # one without X.Y.Z (a protocol number) is not refused, only an X.Y.Z out of range.
+        # A version orch followed after its free checks (``orch.cliver``, owner decision 3)
+        # arrives in ``launch.allowed_cli_versions`` and passes too.
         reported = parse_version(init.cli_version)
-        if reported is not None and not version_in_range(reported, TESTED_VERSIONS):
+        if reported is not None and not version_allowed(
+            reported, CAPABILITY.tested_versions, launch.allowed_cli_versions
+        ):
             problems.append(Problem(code=pc.CLI_VERSION_UNTESTED, detail=(init.cli_version or "")[:80]))
         return problems
 
@@ -1207,3 +1212,39 @@ def parse_usage(text: str) -> list[QuotaBucket]:
                 )
             )
     return out
+
+
+#: A plain output line must say "login" in words to count as not logged in.
+_AUTH_WORDS = re.compile(
+    r"log(?:ged)?[ -]?in|sign(?:ed)?[ -]?in|unauthenticated|unauthori[sz]ed|authenticat", re.I
+)
+
+
+def classify_usage_run(code: int, stdout: str, stderr: str) -> tuple[str, str]:
+    """One ``agy usage --output-format json`` run -> (state, reason) (§6.3, owner decision 5).
+
+    state "ok": exit 0 with at least one quota bucket. "auth" (not logged in): a failed run
+    whose output agy's own error rules read as an authentication error (an ``AGY_ERROR``
+    line, the "not logged in" notice, or a plain line that says so in words). "error"
+    (cannot tell): anything else, a network error or a bare status number included.
+    ``reason`` is raw text (Korean where orch wrote it); callers redact and shorten it.
+    One rule for the manager's check and the setup guide's.
+    """
+    if code == 0:
+        try:
+            buckets = parse_usage(stdout)
+        except ValueError:
+            return "error", "agy usage 출력을 읽지 못함"
+        if not buckets:
+            return "error", "agy usage가 사용량 정보를 주지 않음"
+        return "ok", ""
+    text = "\n".join(t for t in (stderr, stdout) if t)
+    for e in AgyAdapter(protected_dirs=(), secret_paths=()).parse_stderr(text):
+        if getattr(e, "kind", None) is ErrorKind.AUTH:
+            return "auth", getattr(e, "message", "") or "로그인되어 있지 않음"
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for ln in lines:
+        if _AUTH_WORDS.search(ln) and classify_agy_error(ln)[0] is ErrorKind.AUTH:
+            return "auth", ln
+    first = lines[0] if lines else ""
+    return "error", f"종료 코드 {code}" + (f": {first}" if first else "")

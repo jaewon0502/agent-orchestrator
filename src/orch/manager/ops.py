@@ -521,6 +521,8 @@ class OpsMixin:
             )
         self._load_config()
         self.apply_policy_to_adapters()
+        if any(o.harness == AGY_HARNESS for o in plan.config.offerings()):
+            self.request_agy_login_check()  # owner decision 5: agy offerings may be new or back
         return ok(req.id, {"snapshot_id": sid, "plan_hash": plan.hash, "changed": True})
 
     def apply_policy_to_adapters(self) -> None:
@@ -702,6 +704,8 @@ class OpsMixin:
         with self.conn:
             store.enable_offering(self.conn, oid, now=self.now())
             self.emit(events.Kind.OFFERING_ENABLED, events.Level.INFO, subjects={"offering": oid})
+        if st.offering.harness == AGY_HARNESS:
+            self.request_agy_login_check()  # owner decision 5: an agy offering turned on
         return ok(req.id, {"offering_id": oid})
 
     def _op_offering_disable(self, req: Request, ctx: PeerContext) -> Response:

@@ -103,6 +103,15 @@ class Paths:
         return Path("/tmp") / f"orch-{os.getuid()}-ssh"
 
     @property
+    def cli_store(self) -> Path:
+        """orch's own copies of the agent CLIs, one dir per harness (``orch.cliver``)."""
+        return self.state_root / "cli"
+
+    def cli_dir(self, harness: str) -> Path:
+        """``<version>/<exe>`` copies and ``state.json`` of one harness (``orch.cliver``)."""
+        return self.cli_store / harness
+
+    @property
     def git_config(self) -> Path:
         """Manager-owned GIT_CONFIG_GLOBAL without credential.helper (§7.1, §7.2)."""
         return self.state_root / "gitconfig"
@@ -120,6 +129,7 @@ class Paths:
             self.state_root / "repos",
             self.state_root / "worktrees",
             self.state_root / "attempts",
+            self.cli_store,
             self.artifacts,
             self.exports,
             self.logs,

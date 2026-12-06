@@ -19,8 +19,9 @@ from pathlib import Path
 
 from orch.paths import Paths
 
-#: P1a-DEFAULT: a heartbeat older than this means the manager hangs (it ticks every second).
-STALE_S = 120.0
+#: OWNER-OK 2026-12-06: a heartbeat older than this means the manager hangs (it ticks
+#: every second); the design value (§19.4 watchdog plist).
+STALE_S = 180.0
 #: P1a-DEFAULT: wait this long after SIGTERM before SIGKILL.
 GRACE_S = 15.0
 #: The manager's command line has this as one argument (``python -m orch.manager``);

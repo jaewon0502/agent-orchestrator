@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from cli_fakes import Clock, FakeIO, FakeTerm, Line
+from cli_fakes import Clock, FakeIO, FakeTerm, Line, terminal_table
 from e2e.harness import (
     FAKE_TTY,
     Bg,
@@ -32,15 +32,17 @@ from e2e.harness import (
     permissive_peer,
     pid_gone,
 )
+from orch import owner_names
 from orch.cli import commands
 from orch.cli.context import Context
 from orch.cli.home import HomeScreen
-from orch.cli.setup import SetupGuide, needs_setup
+from orch.cli.setup import AgyLoginCheck, SetupGuide, load_state, needs_setup
 from orch.human.identity import IdentityGate
 from orch.human.render import todo_items
 from orch.human.server import HumanServer
 from orch.manager import core
 from orch.model import CardState, GoalState
+from orch.owner_names import OwnerNames
 from orch.store import repo as store
 from test_manager_fakes import FakeSource, chores_goal
 
@@ -105,6 +107,7 @@ def cli_ctx(world: E2EWorld, clock: Callable[[], float], **kw: Any) -> Context:
         popen=refuse,
         python=sys.executable,
         environ={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(world.root)},
+        process_table=kw.pop("process_table", terminal_table),
         **kw,
     )
 
@@ -188,15 +191,25 @@ def test_setup_guide_then_a_goal_and_its_card_file_from_the_home_screen(short_wo
     m, writer = start_live(world, monkeypatch)
     assert needs_setup(world.paths) and m.config is None
 
-    answers: list[Any] = ["", "y", "n", ENTER, Line(writer.code)]
+    # token Enter; agy login checked (no answer); launchd n (the manager is up); policy Enter, code
+    answers: list[Any] = ["", "n", ENTER, Line(writer.code)]
     guide_io = FakeIO(answers)
     ctx = cli_ctx(world, Clock(), run_attached=keychain.run_attached)
-    guide = SetupGuide(world.paths, guide_io, commands._setup_deps(ctx, guide_io))
+    deps = commands._setup_deps(ctx, guide_io)
+    # The free checks (agy usage; gh, git config, scutil) start through ctx.popen, which
+    # refuses here: they get fakes, and the refusing popen stays as the guard.
+    agy_checks: list[int] = []
+    deps.check_agy = lambda: agy_checks.append(1) or AgyLoginCheck("ok")
+    deps.detect_names = lambda: OwnerNames(kind="github", name="example-owner", via="gh")
+    guide = SetupGuide(world.paths, guide_io, deps)
     bg = Bg(guide.run)
     world.drive(m, bg.done, timeout=60, step=0.0)
     assert bg.result() is True, guide_io.text()
     assert guide_io.answers == []
     assert not needs_setup(world.paths)
+    assert agy_checks == [1] and load_state(world.paths)["agy_login"] == "done"
+    local = owner_names.load_local(world.paths)
+    assert local is not None and local.label_prefix == "io.github.example-owner"
     (argv,) = keychain.security
     assert os.path.basename(argv[0]) == "security" and "add-generic-password" in argv
     assert keychain.token and keychain.token not in " ".join(argv)  # the token never was an argument

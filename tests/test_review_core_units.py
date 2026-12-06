@@ -12,7 +12,6 @@ import re
 import subprocess
 import tomllib
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -88,45 +87,46 @@ def test_production_build_has_an_identity_gate_that_completes_an_unhold(tmp_path
 # ---------------------------------------------------------------- R25
 
 
-def _exe(path: Path) -> str:
-    path.write_text("#!/bin/sh\n", encoding="utf-8")
-    os.chmod(path, 0o700)
-    return str(path)
+class _FakeStore:
+    """``cliver.CliVersions`` stand-in: hands out what the test sets (owner decision 3)."""
+
+    def __init__(self, pinned) -> None:
+        self.pinned = pinned
+        self.calls: list[str] = []
+
+    def ensure_pinned(self, capability):
+        self.calls.append(capability.harness)
+        if isinstance(self.pinned, BaseException):
+            raise self.pinned
+        return self.pinned
 
 
-def test_pinned_exe_detects_again_when_the_pinned_file_is_gone_or_replaced(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    v1, v2 = _exe(tmp_path / "v1"), _exe(tmp_path / "v2")
-    current = {"exe": v1}
-    calls: list[str] = []
+def test_pinned_exe_asks_the_store_each_time_so_a_replaced_copy_is_followed() -> None:
+    from orch import cliver
 
-    def fake_detect(capability, harness, extra_help=()):
-        calls.append(harness)
-        return SimpleNamespace(ok=True, exe=current["exe"], problems=())
-
-    monkeypatch.setattr(main_mod.detect, "detect", fake_detect)
-    pinned = main_mod.PinnedExe()
-    assert pinned("claude") == v1
-    assert pinned("claude") == v1
-    assert calls == ["claude"]  # pinned while it is the same file
-
-    os.unlink(v1)  # an outside update removed the pinned version
-    current["exe"] = v2
-    assert pinned("claude") == v2
-    assert calls == ["claude", "claude"]
-
-    os.unlink(v2)  # replaced in place: a different file at the same path
-    _exe(tmp_path / "v2")
-    assert pinned("claude") == v2
-    assert len(calls) == 3
+    store = _FakeStore(cliver.Pinned(harness="claude", action="kept", exe="/store/claude/2.1.336/claude"))
+    pinned = main_mod.PinnedExe(store)
+    assert pinned("claude") == "/store/claude/2.1.336/claude"
+    # The store keeps its copy while it is unchanged, pins the PATH CLI or goes back to
+    # the previous copy otherwise (orch.cliver); the resolver never caches a dead path.
+    store.pinned = cliver.Pinned(harness="claude", action="pinned", exe="/store/claude/2.1.337/claude")
+    assert pinned("claude") == "/store/claude/2.1.337/claude"
+    assert store.calls == ["claude", "claude"]
 
 
-def test_pinned_exe_raises_when_detection_finds_problems(monkeypatch: pytest.MonkeyPatch) -> None:
-    bad = SimpleNamespace(ok=False, exe="", problems=(SimpleNamespace(code="version_untested"),))
-    monkeypatch.setattr(main_mod.detect, "detect", lambda *a, **k: bad)
+def test_pinned_exe_raises_with_the_store_codes_when_nothing_is_usable() -> None:
+    from orch import cliver
+    from orch.types import Problem
+
+    bad = cliver.Pinned(
+        harness="agy", action="refused", problems=(Problem(code="version_untested", detail="x"),)
+    )
     with pytest.raises(RuntimeError, match="version_untested"):
-        main_mod.PinnedExe()("agy")
+        main_mod.PinnedExe(_FakeStore(bad))("agy")
+    # A store that cannot be written is a passing problem, never a broken CLI.
+    with pytest.raises(main_mod.DetectionFailed) as ei:
+        main_mod.PinnedExe(_FakeStore(PermissionError("read-only")))("agy")
+    assert [p.code for p in ei.value.problems] == ["exe_launch_failed"]
 
 
 # ---------------------------------------------------------------- R44

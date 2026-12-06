@@ -11,6 +11,17 @@ them. Field names and values that are guesses are marked `P0-CONFIRM` in
 No fixture holds a secret, a token, an account name or a real session ID. All
 IDs are `00000000-0000-4000-8000-...` placeholders, paths are under `/orch-test`.
 
+Real runs recorded by the paid checks (`orch-p0 checks run --kind paid
+--confirm-paid-tests --record-fixtures`) go to
+`tests/fixtures/recorded/claude/<check-id>.jsonl` with `.stderr.txt` and
+`.meta.json`, not to this directory. They are redacted with `orch.redact`, local
+paths become `/orch-p0/...`, and session, message, request and tool-call IDs
+become stable placeholders such as `<session-1>` (the same ID gets the same
+placeholder in all three files; owner decision 2026-12-06). A recording that still
+holds a finding is not written. Paid checks also run on a CLI version orch followed
+after its free checks (DESIGN §4.7), so a recording can come from a version
+outside the adapter's `tested_versions`; `cli_version` in `.meta.json` names it.
+
 ## Reference material (read-only, local copies of the Claude Code docs)
 
 - `agent-sdk_typescript.md`: Agent SDK TypeScript reference, message types.
