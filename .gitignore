@@ -9,3 +9,6 @@ dist/
 build/
 # measurement records stay local (they describe the owner's machine)
 records/
+# per-file test times of scripts/test_parallel.py (local, machine-specific)
+.test-timings.json
+.test-timings.json.tmp

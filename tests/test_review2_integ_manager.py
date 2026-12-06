@@ -46,19 +46,29 @@ def test_a_ready_backlog_does_not_delay_a_waiting_judge_s38(world: World) -> Non
     cards2, plan2 = chores_goal(*slugs, where="tests/e2e2", first=len(c1) + 1)
     world.behave({**plan1, **plan2})
     g2 = world.goal(m, "다른 목표")
-    world.add_cards(m, g2, cards2)
+    c2 = world.add_cards(m, g2, cards2)
     m.tick()
     assert len(store.list_cards(m.conn, states=[CardState.READY])) >= 4
+
+    def backlog_attempts() -> int:
+        return sum(len(store.list_attempts_for_card(m.conn, cid)) for cid in c2)
+
+    # Counted in backlog attempts, not ticks: the gate opens 30 s (manager clock) after
+    # the newest worker's init, and on a busy machine that init comes later in real time.
+    held = backlog_attempts()
     del m._dispatch_judges
-    started_at = None
-    for i in range(8):
+    before_judge = None
+    end = time.monotonic() + 60
+    while time.monotonic() < end:
+        before = backlog_attempts()
         m.tick()
         if m.judge_state.running or world.judge.calls or world.state(m, j1) is not CardState.JUDGING:
-            started_at = i
+            before_judge = before
             break
         world.clock.advance(31.0)
         time.sleep(0.3)
-    assert started_at is not None and started_at <= 2, (started_at, m.waiting_reason.get(j1))
+    # The judge took the first gate opening: no backlog attempt started ahead of it.
+    assert before_judge == held, (held, before_judge, m.waiting_reason.get(j1))
 
 
 # --------------------------------------------------------------------------- S10 (merge side)
