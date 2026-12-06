@@ -30,11 +30,23 @@ Item map (codes in parentheses):
    (``unclaimed_test_ids``: test files there ride with no build card);
 4. exactly one end-to-end acceptance card per goal;
 5. ``effect_request`` within the goal's allowed effects; SE4 always refused
-   before the P3 broker (§6.1); SE3 refused for worker cards (§9.2).
+   before the P3 broker (§6.1); SE3 refused for worker cards (§9.2); a card that
+   needs a worker runner the manager cannot place it in yet (``runner_for``:
+   ``untrusted_inputs`` and SE2 need R2, which comes with P1c) refused
+   (``no_runner_for_card``, owner decision 2026-12-07, DN-05).
 
 Overlap with cards already stored is not an error: it is how a re-planned
 card joins the lineage of earlier work (§3.1). Keeping two overlapping cards
 from running at once is the scheduler's job.
+
+With ``base_paths`` (the files of the repo's main tree, DN-14) intake also reads the
+base tree while the card's author is there to fix it: a ``context_files`` entry that
+neither main nor any card the card waits for provides (``context_missing``), and a
+literal owns path that would add a module named like a standard library module at
+the tree root or right under ``src/`` (``new_stdlib_module``, the §8.1 item 1 check
+would fail every attempt) are refused; a path in the instructions that exists in main
+but lies outside the card's paths, or a test file named to a build card, only adds a
+note. The scheduler checks the first two again on the start tree (``base_tree_problems``).
 """
 
 from __future__ import annotations
@@ -62,6 +74,7 @@ from orch.model import (
     Expect,
     Goal,
     GoalState,
+    Runner,
     Size,
 )
 
@@ -123,6 +136,38 @@ E_E2E_DUP = "end_to_end_duplicate"
 E_EFFECT = "effect_not_allowed"
 E_SE3 = "effect_se3"
 E_SE4 = "effect_se4"
+E_PLACEMENT = "no_runner_for_card"
+E_CONTEXT_MISSING = "context_missing"
+E_NEW_STDLIB = "new_stdlib_module"
+
+#: Worker runner classes the manager can place a card in now (§7.1). P1a-DEFAULT (owner
+#: decision 2026-12-07, DN-05): the Mac R1 only; R2 worker placement comes with P1c.
+WORKER_RUNNERS: frozenset[Runner] = frozenset({Runner.R1})
+
+
+def runner_for(spec: CardSpec) -> Runner:
+    """The lowest runner class a worker card may run in (§6.1, §7.1): R2 for
+    ``untrusted_inputs`` (never an R1 with the host's agy login or open egress) and for
+    SE2 (package installs, tests that need the network); R1 otherwise. P1a-DEFAULT: SE0
+    worker cards run in R1 like SE1 (R0 is for judges and planners)."""
+    if spec.untrusted_inputs or spec.effect_request.rank >= Effect.SE2.rank:
+        return Runner.R2
+    return Runner.R1
+
+
+def placement_problem(spec: CardSpec, runners: frozenset[Runner] = WORKER_RUNNERS) -> str | None:
+    """Why no worker runner the manager has can take the card (Korean), or None (DN-05).
+    Intake refuses such a card; ``_start_attempt`` holds one stored before this rule."""
+    need = runner_for(spec)
+    if need in runners:
+        return None
+    what = f"{spec.effect_request.value} 카드"
+    if spec.untrusted_inputs:
+        what = "외부 입력을 읽는 카드(untrusted_inputs)"
+    return (
+        f"{what}는 {need.value} 이상 작업자에서만 돌 수 있는데 {need.value} 작업자 배치는 "
+        "P1c부터 있습니다(§6.1). 지금은 받지 않으니 외부 입력이나 네트워크 없이 할 수 있게 나누세요"
+    )
 
 
 @dataclass(frozen=True)
@@ -761,7 +806,8 @@ class AcceptedCard:
     held_lineages: tuple[str, ...] = ()
     #: Other lineages the card overlapped but did not join (it joined the oldest).
     also_overlapped: tuple[str, ...] = ()
-    #: untrusted_inputs=true: must be placed in R2 at least, no SE3+ (§6.1).
+    #: ``runner_for`` is R2: must be placed in R2 at least, no SE3+ (§6.1). Never True
+    #: before P1c (intake refuses such cards, DN-05).
     needs_r2: bool = False
     notes_ko: tuple[str, ...] = ()
 
@@ -778,7 +824,7 @@ class IntakeResult:
 
     @property
     def untrusted(self) -> tuple[str, ...]:
-        """Card ids flagged ``untrusted_inputs`` (need R2 placement, §6.1)."""
+        """Card ids that need R2 placement (§6.1, ``runner_for``); empty before P1c."""
         return tuple(a.card.id for a in self.cards if a.needs_r2)
 
 
@@ -803,6 +849,7 @@ def intake(
     issue_id: Callable[[ids.Kind], str],
     lineages: Iterable[LineageInfo],
     now: float = 0.0,
+    base_paths: Iterable[str] | None = None,
 ) -> IntakeResult:
     """§3.2 items 1-5 plus lineage attachment. All-or-nothing.
 
@@ -811,7 +858,8 @@ def intake(
     stored cards of the same goal, by slug or id. Acceptance paths of every
     non-cancelled stored card of the repo stay off-limits to build and chore
     cards. ``issue_id`` is called only when every check passed: card ids in
-    file order, then one lineage id per new lineage.
+    file order, then one lineage id per new lineage. ``base_paths``: every file
+    of the repo's main tree (None: not read, the base-tree checks are skipped).
     """
     specs = list(specs)
     errors: list[IntakeError] = []
@@ -925,6 +973,8 @@ def intake(
     raised: set[str] = set()
     _check_paths(specs, nodes, edges, all_acceptance, resolve, errors, notes, raised)
     _check_shared_test_card(specs, repo_cards, resolve, errors)
+    if base_paths is not None:
+        _check_base_tree(specs, resolve, frozenset(base_paths), errors, notes)
 
     # Item 4: exactly one end-to-end acceptance card per goal.
     e2e_old = [c for c in goal_cards if c.spec.end_to_end and c.state is not CardState.CANCELLED]
@@ -947,12 +997,144 @@ def intake(
             _err(errors, E_SE4, s.slug, msg)
         elif eff is Effect.SE3:
             _err(errors, E_SE3, s.slug, "SE3(병합·push)는 작업자 카드가 아니라 관리 프로그램이 합니다")
+        elif (why := placement_problem(s)) is not None:
+            # DN-05 first: an SE2 card waits for P1c R2 placement whatever the goal allows,
+            # so the person is not sent to widen a goal permission that would not help.
+            _err(errors, E_PLACEMENT, s.slug, why)
         elif eff.rank > ceiling:
             _err(errors, E_EFFECT, s.slug, f"effect_request {eff.value}가 목표의 허가 범위를 넘습니다")
     if errors:
         return IntakeResult(errors=tuple(errors))
 
     return _accept(specs, nodes, old_by_ref, goal, lineages, issue_id, notes, raised, now)
+
+
+def _waits_for(spec: CardSpec) -> list[str]:
+    """Cards ``spec`` starts after: its depends_on and, for a build card, its test card."""
+    refs = list(spec.depends_on)
+    if spec.kind is CardKind.BUILD and spec.acceptance is not None:
+        refs.append(spec.acceptance.card)
+    return refs
+
+
+def _prior_specs(spec: CardSpec, resolve: Callable[[str], _Node | Card | None]) -> list[CardSpec]:
+    """Every card ``spec`` waits for, transitively (submitted or stored, same goal)."""
+    out: list[CardSpec] = []
+    seen: set[int] = set()
+    stack = _waits_for(spec)
+    while stack:
+        target = resolve(stack.pop())
+        if target is None or id(target) in seen:
+            continue
+        seen.add(id(target))
+        out.append(target.spec)
+        stack.extend(_waits_for(target.spec))
+    return out
+
+
+def _in_tree(entry: str, paths: frozenset[str]) -> bool:
+    """A context_files entry (a path, a directory or a glob) names something in ``paths``."""
+    if entry in paths:
+        return True
+    glob = _norm_glob(entry)
+    if prot.is_literal(glob):
+        return any(p.startswith(entry + "/") for p in paths)
+    return any(prot.glob_match(p, glob) for p in paths)
+
+
+def _new_stdlib_paths(spec: CardSpec, paths: frozenset[str]) -> list[str]:
+    """Literal owns paths of a non-plan card that would add a root or ``src/`` module with
+    a standard library name (``protected.is_stdlib_module``) the tree does not have yet.
+    Runner-imported names are refused whatever the tree (``_check_paths``)."""
+    if spec.kind is CardKind.PLAN:
+        return []
+    return [
+        g
+        for g in spec.owns_paths
+        if prot.is_literal(g) and prot.is_stdlib_module(g) and not prot.is_import_hijack(g) and g not in paths
+    ]
+
+
+def provided_paths(spec: CardSpec, stored: Iterable[Card]) -> list[str]:
+    """Owns globs of ``spec`` and of every stored card it waits for, transitively: what
+    may exist once its run ends (DN-14, DN-18)."""
+    by_id = {c.id: c for c in stored}
+    return [_norm_glob(g) for s in (spec, *_prior_specs(spec, by_id.get)) for g in s.owns_paths]
+
+
+def base_tree_problems(spec: CardSpec, paths: Iterable[str]) -> list[str]:
+    """DN-14 on a card's start tree (Korean, empty when fine): context_files neither the
+    tree nor the card's own owns_paths have, and owns paths that would add a
+    standard-library-named module."""
+    tree = frozenset(paths)
+    out = []
+    own = [_norm_glob(g) for g in spec.owns_paths]
+    missing = [
+        c
+        for c in spec.context_files
+        if not _in_tree(c, tree) and not any(prot.globs_may_overlap(_norm_glob(c), g) for g in own)
+    ]
+    if missing:
+        out.append(f"context_files가 시작 트리에 없습니다: {', '.join(missing[:5])}")
+    stdlib = _new_stdlib_paths(spec, tree)
+    if stdlib:
+        out.append(f"{prot.NEW_STDLIB_MODULE_KO} ({', '.join(stdlib[:5])})")
+    return out
+
+
+#: Path-like tokens of instructions (``calc.py에`` gives ``calc.py``).
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
+#: P1a-DEFAULT: at most this many instruction notes per card.
+INSTRUCTION_NOTES_MAX = 5
+
+
+def _check_base_tree(
+    specs: Sequence[CardSpec],
+    resolve: Callable[[str], _Node | Card | None],
+    base: frozenset[str],
+    errors: list[IntakeError],
+    notes: dict[str, list[str]],
+) -> None:
+    """DN-14: what intake can tell from main's files (module docstring)."""
+    for s in specs:
+        prior = _prior_specs(s, resolve)
+        provided = [_norm_glob(g) for spec in (s, *prior) for g in spec.owns_paths]
+        for c in s.context_files:
+            if _in_tree(c, base) or any(prot.globs_may_overlap(_norm_glob(c), g) for g in provided):
+                continue
+            msg = (
+                f"context_files '{c}'가 기준 트리(main)에 없고, 이 카드나 먼저 끝나는 카드(depends_on)의 "
+                "owns_paths에도 없습니다. 경로를 고치거나 그 파일을 만드는 카드를 depends_on에 넣으세요"
+            )
+            _err(errors, E_CONTEXT_MISSING, s.slug, msg)
+        plan_owns = [g for spec in prior if spec.kind is CardKind.PLAN for g in spec.owns_paths]
+        for g in _new_stdlib_paths(s, base):
+            if any(prot.glob_covers(pg, g) for pg in plan_owns):
+                continue  # a plan card before it makes the module (plan cards may)
+            _err(errors, E_NEW_STDLIB, s.slug, f"owns_paths '{g}': {prot.NEW_STDLIB_MODULE_KO}")
+        # Instructions: paths main has that the card does not name (notes only; the
+        # checks after the run stay the authority, wide globs are theirs).
+        acc = s.acceptance.paths if s.acceptance is not None else ()
+        mine = [_norm_glob(g) for g in (*s.owns_paths, *s.context_files, *acc)]
+        found = 0
+        for tok in dict.fromkeys(t.rstrip(".") for t in _PATH_TOKEN_RE.findall(s.instructions)):
+            if found >= INSTRUCTION_NOTES_MAX:
+                break
+            path = tok.removeprefix("./")
+            if path not in base:
+                continue
+            if s.kind is CardKind.BUILD and is_test_file(path):
+                found += 1
+                notes[s.slug].append(
+                    f"지시문의 '{path}'는 테스트 파일입니다. build 카드는 테스트 파일을 바꿀 수 없습니다"
+                    "(§8.1 1번). 고쳐야 하면 chore나 test 카드로 나누세요"
+                )
+            elif not prot.matches_any(path, mine):
+                found += 1
+                notes[s.slug].append(
+                    f"지시문의 '{path}'가 owns_paths·context_files·수락 테스트 경로 밖입니다. "
+                    "고칠 파일이면 owns_paths에, 읽을 파일이면 context_files에 넣으세요"
+                )
 
 
 def _find_cycle(edges: Mapping[str, list[str]]) -> list[str] | None:
@@ -1390,8 +1572,6 @@ def _accept(
         if held:
             names = ", ".join(lid(h) for h in held)
             card_notes.append(f"보류된 계보({names})와 겹쳐 보류가 풀릴 때까지 시작하지 않습니다")
-        if s.untrusted_inputs:
-            card_notes.append("외부 입력을 읽는 카드라 R2 이상에서만 돌립니다(§6.1)")
         card = Card(
             id=card_ids[s.slug],
             goal_id=goal.id,
@@ -1408,7 +1588,7 @@ def _accept(
                 blocked_by_hold=bool(held),
                 held_lineages=tuple(lid(h) for h in held),
                 also_overlapped=tuple(lid(o) for o in others),
-                needs_r2=s.untrusted_inputs,
+                needs_r2=runner_for(s) is Runner.R2,
                 notes_ko=tuple(card_notes),
             )
         )

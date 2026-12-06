@@ -593,6 +593,63 @@ def test_check_with_other_options_fails_on_unit(bash, tmp_path):
     assert res.returncode == 1 and "FAIL unit content" in res.stdout
 
 
+OPTIONS = Path("opt/agent-orchestrator/apply-options")
+CUSTOM = ("--python", "/usr/local/bin/python3.12", "--record-name", "vm1-day2", "--hours", "0.5")
+
+
+def test_apply_stores_its_options_without_secrets(bash, tmp_path):
+    """HP-19 (DN-29): apply keeps its unit options next to MANIFEST.sha256, root 0644."""
+    root, res = render(bash, tmp_path, *CUSTOM, "--cgroup", "system.slice/orch-w*.service")
+    assert res.returncode == 0, res.stderr
+    assert "DRY-RUN: write /opt/agent-orchestrator/apply-options (mode 0644, owner root:root" in res.stdout
+    lines = [ln for ln in (root / OPTIONS).read_text().splitlines() if not ln.startswith("#")]
+    assert lines == [
+        "python=/usr/local/bin/python3.12",
+        "record_name=vm1-day2",
+        "hours=0.5",
+        "interval=5",
+        "cgroup=system.slice/orch-w*.service",
+    ]
+    assert stat.S_IMODE((root / OPTIONS).stat().st_mode) == 0o644
+    assert "option --record-name=vm1-day2 (from command line)" in res.stdout
+    assert "option --interval=5 (from default)" in res.stdout
+
+
+def test_check_and_a_later_apply_reuse_the_stored_options(bash, tmp_path):
+    root, res = render(bash, tmp_path, *CUSTOM)
+    assert res.returncode == 0, res.stderr
+    res = check(bash, tmp_path, root)  # no options given: apply's are used
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "PASS unit content matches the rendered unit" in res.stdout
+    assert "INFO option --record-name=vm1-day2 (from /opt/agent-orchestrator/apply-options)" in res.stdout
+    assert "PASS /opt/agent-orchestrator/apply-options (644)" in res.stdout
+    # apply (with --start) again without the options: nothing changes, the unit stays.
+    before = tree_digest(root)
+    _, res = render(bash, tmp_path, "--start")
+    assert res.returncode == 0, res.stderr
+    assert tree_digest(root) == before
+    assert "unchanged: /etc/systemd/system/orch-metrics-record.service" in res.stdout
+    assert "DRY-RUN: systemctl start orch-metrics-record.service" in res.stdout
+
+
+def test_check_names_an_option_given_with_another_value(bash, tmp_path):
+    root, res = render(bash, tmp_path, *CUSTOM)
+    assert res.returncode == 0, res.stderr
+    res = check(bash, tmp_path, root, "--record-name", "vm1-day2", "--hours", "24")
+    assert res.returncode == 1
+    fails = [ln for ln in res.stdout.splitlines() if ln.startswith("FAIL")]
+    assert any("option --hours 24 (apply used: 0.5)" in ln for ln in fails), fails
+    assert not any("--record-name" in ln for ln in fails)  # the same value is no mismatch
+
+
+def test_a_stored_value_is_validated_again(bash, tmp_path):
+    root, res = render(bash, tmp_path)
+    assert res.returncode == 0, res.stderr
+    (root / OPTIONS).write_text("python=/usr/bin/python3; rm -rf /\n")
+    res = check(bash, tmp_path, root)
+    assert res.returncode == 2 and "--python must be an absolute path" in res.stderr
+
+
 def test_check_reports_code_out_of_date_with_src(bash, tmp_path):
     root, res = render(bash, tmp_path)
     assert res.returncode == 0, res.stderr
@@ -760,6 +817,7 @@ def test_probe_cli_versions_use_fakes_only(bash, tmp_path):
 def test_readme():
     text = README.read_text()
     words = ("provision-remote-vm.sh", "--probe", "--check", "--dry-run", "--start", "--stop", "orch-metrics")
+    words += ("apply-options",)  # HP-19: the stored apply options
     for word in words:
         assert word in text, word
     assert "측정" in text and "P1c" in text

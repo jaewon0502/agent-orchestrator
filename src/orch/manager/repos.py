@@ -170,6 +170,38 @@ def source_repo_path(raw: str) -> Path | None:
     return p
 
 
+def _dir_id(p: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _ids_up(p: Path) -> set[tuple[int, int]]:
+    """(st_dev, st_ino) of ``p`` and of each of its ancestors that exists."""
+    return {i for i in (_dir_id(q) for q in (p, *p.parents)) if i is not None}
+
+
+def private_root_clash(source: Path, paths: Paths) -> bool:
+    """DN-37 (§9.3, §19.1): the source repo is one of orch's private roots, holds one, or
+    sits inside one. Workers would then see orch's state through the repository.
+
+    Compared by path and by directory identity: realpath keeps the typed case, so on a
+    case-insensitive volume (the macOS default) ``/users/x`` and ``/Users/x`` are one
+    directory under two strings."""
+    src = Path(os.path.realpath(source))
+    src_id, src_up = _dir_id(src), _ids_up(src)
+    for root in (paths.config_root, paths.state_root):
+        r = Path(os.path.realpath(root))
+        if src.is_relative_to(r) or r.is_relative_to(src):
+            return True
+        r_id = _dir_id(r)
+        if (r_id is not None and r_id in src_up) or (src_id is not None and src_id in _ids_up(r)):
+            return True
+    return False
+
+
 # --------------------------------------------------------------------------- card facts
 
 

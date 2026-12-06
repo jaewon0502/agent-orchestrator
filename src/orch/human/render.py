@@ -22,7 +22,7 @@ from typing import Any
 
 from orch.control.schema import DOCKER_KINDS
 from orch.human.protocol import Op
-from orch.model import CardState, GoalState, MergeStatus
+from orch.model import CardState, GoalState, HoldKind, MergeStatus
 from orch.session import clean_text
 from orch.store import repo
 from orch.store.db import Connection
@@ -64,6 +64,11 @@ AGY_LOGIN_KV = "agy:login_needed"
 CLI_REFUSED_KV = "cli:refused"
 #: P1a-DEFAULT: an account limit reading older than this shows '한도 상태 오래됨'.
 QUOTA_STALE_S = 15 * 60
+#: Disable reasons the token step (op ``cred_add``) fixes, so their '지금 할 일' row opens
+#: it (DN-10 c, DN-11): the manager's ``ops.CRED_READ_FAILED``, and the prefix it gives a
+#: claude_plan offering an auth_invalid run turned off. ``cred_add`` turns both back on.
+CRED_READ_FAILED_KO = "자격증명을 읽지 못했습니다"
+TOKEN_REINSERT_KO = "Claude 토큰을 다시 넣어야 함"
 #: Cut for one reason string on the board (characters, before width fitting).
 REASON_MAX = 80
 #: P1a-DEFAULT: cut for a manager notice's text in its '지금 할 일' row (characters). The
@@ -130,6 +135,10 @@ class DecisionView:
     target_id: str
     reason: str | None = None
     since: float | None = None
+    #: card_held: the HoldKind value (None: held before DB schema 3) and the card's goal,
+    #: so a card problem offers goal_cancel next to unhold (DN-02).
+    hold_kind: str | None = None
+    goal_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +210,9 @@ class TopView:
     shed_waste_tokens: int = 0
     #: Manager notices, highest level first (``repo.list_notices``).
     notices: tuple[NoticeView, ...] = ()
+    #: DN-28: the launchd agents are not loaded and the person did not say "하지 않음".
+    #: Set by the CLI (``HomeScreen``), never by the manager.
+    launchd_missing: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -341,12 +353,14 @@ def load_top_view(
     ):
         held_lineages.add(r["id"])
         decisions.append(DecisionView("lineage_held", r["id"], r["hold_reason"], r["updated_at"]))
-    for r in conn_ro.execute(
-        "SELECT id, lineage_id, hold_reason, updated_at FROM cards WHERE state = ? ORDER BY rowid",
-        [CardState.HELD.value],
-    ):
+    # SELECT *: a schema-2 DB (the CLI may read it before the manager migrated) has no
+    # hold_kind column.
+    for r in conn_ro.execute("SELECT * FROM cards WHERE state = ? ORDER BY rowid", [CardState.HELD.value]):
         if r["lineage_id"] not in held_lineages:
-            decisions.append(DecisionView("card_held", r["id"], r["hold_reason"], r["updated_at"]))
+            hk = r["hold_kind"] if "hold_kind" in r.keys() else None
+            decisions.append(
+                DecisionView("card_held", r["id"], r["hold_reason"], r["updated_at"], hk, r["goal_id"])
+            )
     for card_id, reason in (judge_waiting or {}).items():
         decisions.append(DecisionView("judge_waiting", card_id, reason, None))
 
@@ -579,6 +593,18 @@ def todo_items(view: TopView) -> list[TodoItem]:
                 {"target": d.target_id},
             )
         )
+        if d.hold_kind == HoldKind.CARD_PROBLEM.value and d.goal_id:
+            # DN-02: with nothing changed the unhold is refused; the card is fixed by
+            # cancelling the goal and adding the fixed card (P1a has no card edit).
+            rows.append(
+                (
+                    "goal_cancel",
+                    d.goal_id,
+                    f"{d.target_id} 카드 문제: 카드를 고쳐야 하면 목표 {d.goal_id} 취소",
+                    Op.GOAL_CANCEL.value,
+                    {"goal_id": d.goal_id},
+                )
+            )
     for g in view.goals_needing_cards:
         rows.append(
             (
@@ -613,6 +639,11 @@ def todo_items(view: TopView) -> list[TodoItem]:
         )
     for o in view.offerings_off:
         reason = f": {_c(o.reason, 60)}" if o.reason else ""
+        if o.reason == CRED_READ_FAILED_KO or (o.reason or "").startswith(TOKEN_REINSERT_KO):
+            # The token step turns it back on (cred_add); turning it on alone would fail again.
+            label = f"offering {_c(o.offering_id, 80)} 꺼짐{reason}. Claude 토큰 넣기"
+            rows.append(("offering_token", o.offering_id, label, Op.CRED_ADD.value, {}))
+            continue
         rows.append(
             (
                 "offering_enable",
@@ -640,6 +671,9 @@ def todo_items(view: TopView) -> list[TodoItem]:
         # Manager notices (DB schema 3): the manager clears a row once it no longer holds.
         op = n.op if n.op in _OP_VALUES else None
         rows.append((n.kind, n.target_id, _c(n.text_ko, NOTICE_TEXT_MAX), op, dict(n.args) if op else {}))
+    if view.launchd_missing:
+        label = "관리 프로그램 상주·감시 작업(launchd)이 등록되어 있지 않습니다. "
+        rows.append(("launchd", None, label + "등록하거나 '하지 않음'을 고르세요", None, {}))
     if view.r2_runner_missing:
         rows.append(
             (

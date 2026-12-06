@@ -144,9 +144,11 @@ class HoldKind(StrEnum):
 
     P1a-DEFAULT: the kind each hold site passes. CARD_PROBLEM: a check's card_problem,
     S15 unreachable criteria, an EMPTY merge candidate, the end-to-end card at merge
-    (strike turned into a hold, ``record_conflict``). INFRA: infra retries ran out, no
-    vendor left after policy_block, ``PinError``, a merge candidate that cannot be built.
-    BLOCKED: worker status blocked. STRIKES: three strikes. OVERLAP: intake overlap.
+    (strike turned into a hold, ``record_conflict``), owns_paths all ignored (DN-22).
+    INFRA: infra retries ran out, no vendor left after policy_block, ``PinError``, a
+    merge candidate that cannot be built. BLOCKED: worker status blocked, at once
+    without a change, after the checks with one (their report in the facts, DN-17).
+    STRIKES: three strikes. OVERLAP: intake overlap.
     """
 
     #: The card itself must change (a path it names, its criteria, its pinned tests). An
@@ -315,7 +317,8 @@ class Goal:
     state: GoalState
     milestone: str | None = None
     #: SE4 pre-approvals. Always empty in P1a: SE4 cards are refused at intake (§6.1).
-    allowed_effects: tuple[Effect, ...] = (Effect.SE0, Effect.SE1, Effect.SE2)
+    #: P1a-DEFAULT (DN-05): no SE2 until P1c places workers in R2 (intake refuses SE2 anyway).
+    allowed_effects: tuple[Effect, ...] = (Effect.SE0, Effect.SE1)
     created_at: float = 0.0
 
 

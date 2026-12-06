@@ -65,6 +65,7 @@ SAMPLES: tuple[tuple[str, str], ...] = (
     ("tests/cassettes/x.yaml", prot.SNAPSHOT),
     ("testdata/out.golden", prot.SNAPSHOT),
     ("docs/contracts/search.schema.json", prot.CONTRACT),
+    ("docs/decisions/0001-search.md", prot.DECISIONS),
     # CI and commit hooks
     (".github/workflows/ci.yml", prot.CI),
     (".github/actions/setup/action.yml", prot.CI),

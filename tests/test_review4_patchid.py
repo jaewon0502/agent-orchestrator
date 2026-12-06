@@ -228,7 +228,8 @@ def _assert_refused(world: tmf.World, m: Any, t1: str) -> None:
     verdicts = [
         r[0] for r in m.conn.execute("SELECT verdict FROM verdicts WHERE card_id = ? ORDER BY rowid", (t1,))
     ]
-    assert verdicts[:2] == ["FAIL", "PASS"], verdicts
+    # DN-01: the same tests come back and are counted before a second judge run.
+    assert verdicts[0] == "FAIL" and "PASS" not in verdicts, verdicts
     assert store.get_card(m.conn, t1).acceptance_ref is None, world.describe(m)
     refused = [
         e
@@ -240,7 +241,8 @@ def _assert_refused(world: tmf.World, m: Any, t1: str) -> None:
         r[0]
         for r in m.conn.execute("SELECT content_id FROM verdicts WHERE card_id = ? ORDER BY rowid", (t1,))
     ]
-    assert cids[0] and cids[0] == cids[1]
+    atts = world.attempts(m, t1)
+    assert len(atts) >= 2 and cids[0] and all(a.content_id == cids[0] for a in atts)
 
 
 def test_fail_of_test_card_survives_a_git_upgrade_u10(
@@ -307,10 +309,9 @@ def test_fail_of_test_card_survives_a_moved_main_u11(world: tmf.World) -> None:
     world.drive(m, lambda: _settled(world, m, gid, t1), timeout=240)
     atts = world.attempts(m, t1)
     assert atts[0].base_sha != atts[1].base_sha
-    raw = m.conn.execute(
-        "SELECT diff_sha256 FROM verdicts WHERE card_id = ? ORDER BY rowid", (t1,)
-    ).fetchall()
-    assert raw[0][0] != raw[1][0]  # the raw diff bytes differ (index line)
+    c = m.canonical("R1")
+    raw = [c.diff_text(a.start_tree, a.result_tree) for a in atts[:2]]
+    assert raw[0] != raw[1]  # the raw diff bytes differ (index line)
     _assert_refused(world, m, t1)
 
 

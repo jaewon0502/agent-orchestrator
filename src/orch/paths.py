@@ -22,6 +22,19 @@ STATE_ENV = "ORCH_STATE_HOME"
 CONTROL_FILES = ("policy.toml", "routes.toml", "hosts.toml", "aliases.toml")
 
 
+class RootNotOwned(PermissionError):
+    """A config or state root exists but belongs to another user (DN-37): the manager does
+    not start on it. ``message_ko`` is for the person."""
+
+    def __init__(self, root: Path, which: str) -> None:
+        super().__init__(f"{which} root is owned by another user: {root}")
+        self.root = root
+        self.message_ko = (
+            f"{'설정' if which == 'config' else '상태'} 폴더 {root} 의 주인이 이 사용자가 아닙니다. "
+            "orch는 다른 사용자의 폴더로 시작하지 않습니다. 폴더를 지우거나 주인을 바꾸세요."
+        )
+
+
 @dataclass(frozen=True)
 class Paths:
     config_root: Path  # ~/.config/agent-orchestrator
@@ -134,6 +147,55 @@ class Paths:
             self.exports,
             self.logs,
         )
+
+    def private_dir_kind(self, d: Path) -> str:
+        """``d`` named relative to its root ("state_root/worktrees"), for events that must
+        not carry the full path of a private directory (DN-37)."""
+        for name, root in (("config_root", self.config_root), ("state_root", self.state_root)):
+            if d == root:
+                return name
+            if d.is_relative_to(root):
+                return f"{name}/{d.relative_to(root).as_posix()}"
+        return "other"
+
+    def check_root_owner(self, uid: int | None = None) -> None:
+        """Raise ``RootNotOwned`` when an existing root (or what a symlink root points to)
+        belongs to another user than ``uid`` (default: this process's)."""
+        uid = os.getuid() if uid is None else uid
+        for which, root in (("config", self.config_root), ("state", self.state_root)):
+            try:
+                owners = {os.lstat(root).st_uid, os.stat(root).st_uid}
+            except FileNotFoundError:
+                continue
+            if owners != {uid}:
+                raise RootNotOwned(root, which)
+
+    def tighten_private_dirs(self, uid: int | None = None) -> tuple[list[tuple[Path, int]], list[Path]]:
+        """Set every existing ``private_dirs`` entry open to group or others back to 0700
+        (DN-37). Returns ((dir, old mode) tightened, dirs left alone): a symlink, a
+        non-directory, another user's directory or a failed chmod is never changed."""
+        uid = os.getuid() if uid is None else uid
+        tightened: list[tuple[Path, int]] = []
+        refused: list[Path] = []
+        for d in self.private_dirs():
+            try:
+                st = os.lstat(d)
+            except FileNotFoundError:
+                continue
+            mode = stat.S_IMODE(st.st_mode)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+                refused.append(d)
+            elif mode & 0o077:
+                try:
+                    os.chmod(d, 0o700, follow_symlinks=False)
+                except (NotImplementedError, OSError):
+                    try:
+                        os.chmod(d, 0o700)  # platforms without lchmod; lstat said it is a dir
+                    except OSError:
+                        refused.append(d)
+                        continue
+                tightened.append((d, mode))
+        return tightened, refused
 
     def ensure_ssh_control_dir(self) -> Path:
         """Create ``ssh_control_dir`` (0700) and refuse one we do not own.

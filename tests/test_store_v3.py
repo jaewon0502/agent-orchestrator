@@ -328,6 +328,25 @@ def test_scope_facts_report_each_pair_once(conn) -> None:
     assert r.update_scope_facts(conn, aid, tree="t4", violations=[("protected", "conftest.py")]) == ()
 
 
+def test_scope_facts_stay_bounded_whatever_a_worker_leaves(conn) -> None:
+    """DN-03: a snapshot with many stray paths stores SCOPE_FACTS_MAX pairs and the count;
+    past SCOPE_SEEN_MAX remembered pairs nothing is new (bounded row, bounded events)."""
+    _, aid = world(conn)
+    many = [("outside_owns", f"out/x{i:06d}") for i in range(5000)]
+    new = r.update_scope_facts(conn, aid, tree="t1", violations=many, total=200_000)
+    facts = r.get_scope_facts(conn, aid)
+    assert facts is not None and len(facts.violations) == r.SCOPE_FACTS_MAX
+    assert facts.violations_total == 200_000 and len(new) == r.SCOPE_FACTS_MAX
+    for i in range(1, 30):
+        batch = [("outside_owns", f"out/y{i:03d}-{j:04d}") for j in range(r.SCOPE_FACTS_MAX)]
+        r.update_scope_facts(conn, aid, tree=f"t{i + 1}", violations=batch)
+    facts = r.get_scope_facts(conn, aid)
+    assert facts is not None and len(facts.seen) == r.SCOPE_SEEN_MAX
+    assert r.update_scope_facts(conn, aid, tree="tz", violations=[("protected", "conftest.py")]) == ()
+    row = conn.execute("SELECT length(scope_facts) FROM attempts WHERE id = ?", (aid,)).fetchone()[0]
+    assert row < 200_000
+
+
 def test_end_mark_round_trip_and_incomplete_marks_are_ignored(conn) -> None:
     _, aid = world(conn)
     mark = r.AttemptEndMark(

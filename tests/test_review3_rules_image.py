@@ -18,34 +18,9 @@ import pytest
 
 from orch import protected as prot
 
-PROBE = r"""#!/bin/bash
-set -u
-export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
-names=$(python3 -c 'import sys; b = set(sys.builtin_module_names)
-print(" ".join(sorted(n for n in sys.stdlib_module_names if n.isidentifier() and n not in b)))')
-for cfg in ini pyproject pytesttoml; do
-for layout in root src; do
-  for n in $names; do
-    r=/tmp/w/$cfg-$layout-$n
-    mkdir -p "$r/tests"
-    if [ $layout = root ]; then mod=$r/$n.py; pp=.; else mkdir -p "$r/src"; mod=$r/src/$n.py; pp=src; fi
-    case $cfg in
-      ini) printf '[pytest]\npythonpath = %s\n' $pp > "$r/pytest.ini" ;;
-      pyproject) printf '[project]\nname = "x"\n\n[tool.pytest.ini_options]\npythonpath = ["%s"]\n' $pp \
-        > "$r/pyproject.toml" ;;
-      pytesttoml) printf '[pytest]\npythonpath = ["%s"]\n' $pp > "$r/pytest.toml" ;;
-    esac
-    printf 'import os\nopen(os.environ["MARK"], "a").write("x")\n' > "$mod"
-    printf 'def test_ok():\n    assert 1\n\n\ndef test_fail():\n    assert {"a": 1} == {"a": 2}\n' \
-      > "$r/tests/test_x.py"
-    (cd "$r" && MARK="$r.mark" timeout 60 pytest -q -o junit_family=xunit1 -p no:cacheprovider \
-      --junitxml="$r.xml" >/dev/null 2>&1 </dev/null)
-    [ -f "$r.mark" ] && echo "IMPORTED $cfg $layout $n"
-  done
-done
-done
-echo DONE
-"""
+#: The measurement itself lives in the manager now (DN-32): it runs once per image id as
+#: a free R2 job and nonexec adds what it finds to the built-in lists.
+PROBE = prot.SHADOW_PROBE_SCRIPT
 
 
 @pytest.mark.skipif(
@@ -56,23 +31,23 @@ def test_every_stdlib_module_the_image_runner_imports_is_listed(tmp_path):
     image = os.environ["ORCH_R2_IMAGE"]
     if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode != 0:
         pytest.skip(f"image {image} is not on this machine")
-    script = tmp_path / "probe.sh"
-    script.write_text(PROBE, encoding="utf-8")
-    script.chmod(0o755)
     out = subprocess.run(
-        ["docker", "run", "--rm", "--network=none", "-v", f"{tmp_path}:/s:ro", image, "bash", "/s/probe.sh"],
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network=none",
+            image,
+            "sh",
+            "-c",
+            PROBE + 'cat "$1"\n',
+            "sh",
+            "/tmp/probe.out",
+        ],
         capture_output=True,
         text=True,
         timeout=5400,
     )
-    assert "DONE" in out.stdout, out.stderr[-2000:]
-    imported: dict[tuple[str, str], set[str]] = {}
-    for line in out.stdout.splitlines():
-        if line.startswith("IMPORTED "):
-            _, cfg, layout, name = line.split()
-            imported.setdefault((cfg, layout), set()).add(name)
-    for cfg in ("ini", "pyproject", "pytesttoml"):
-        assert imported.get((cfg, "root")), f"the probe saw no import at all ({cfg})"
-        assert imported[cfg, "root"] - prot._ROOT_SHADOWS == set(), cfg
-        assert imported.get((cfg, "src"), set()) - prot._SRC_SHADOWS == set(), cfg
-    assert "tomllib" in imported["pyproject", "root"]
+    measured = set(prot.parse_shadow_probe(out.stdout))  # raises when the probe did not finish
+    assert measured - set(prot.BUILTIN_SHADOW_NAMES) == set(), out.stderr[-2000:]
+    assert "tomllib" in measured

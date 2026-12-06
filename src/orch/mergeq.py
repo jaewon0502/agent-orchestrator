@@ -61,7 +61,7 @@ from orch.gitops import (
     content_id,
     matches_any,
 )
-from orch.model import Card, CardKind, CardState, HoldKind, MergeStatus, Size
+from orch.model import Card, CardKind, CardState, HoldFingerprint, HoldKind, MergeStatus, Size
 from orch.session import clean_text
 from orch.store import repo as store
 from orch.store.db import Connection
@@ -122,6 +122,9 @@ class Candidate:
     #: head_sha of the PASS whose main the "moved" paths were measured from (a fresh
     #: judge on an earlier candidate, §9.1 item 3); None: measured from B.
     judged_head: str | None = None
+    #: The merged tree is main's own tree: everything, acceptance files included, is
+    #: already on main (an EMPTY candidate ``close_in_main`` may close, DN-35).
+    in_main: bool = False
 
     @property
     def ok(self) -> bool:
@@ -606,6 +609,7 @@ def _finish(
         diff_sha256=digest,
         content_id=cid,
         card_sensitive=bool(_sensitive_hits(canonical, own)),
+        in_main=merged.tree == main_tree,
         **common,
     )
 
@@ -886,14 +890,21 @@ def _subjects(repo_id: str, card_id: str, merge_id: str) -> dict[str, str]:
 
 
 def record_conflict(
-    conn: Connection, *, merge_id: str, candidate: Candidate, now: float | None = None
+    conn: Connection,
+    *,
+    merge_id: str,
+    candidate: Candidate,
+    now: float | None = None,
+    fingerprint: HoldFingerprint | None = None,
 ) -> str:
     """Record a merge-tree conflict: the card is reworked from the new main, not failed (§9.1).
 
     In one transaction (nests in a caller's): merge row CONFLICT with the
     reason, card READY for a new attempt (no lineage strike), and a
     ``merge_conflict`` event. P1a-DEFAULT: an end-to-end card is held instead,
-    since its tests would have to be re-planned. Returns the Korean reason.
+    since its tests would have to be re-planned; ``fingerprint`` (the manager's
+    ``hold_fingerprint``) goes with that card-problem hold (DN-02). Returns the
+    Korean reason.
     """
     if candidate.ok:
         raise ValueError("candidate has no conflict")
@@ -906,7 +917,9 @@ def record_conflict(
     with conn:
         if candidate.end_to_end:
             reason = f"종단 수락 테스트가 main과 겹칩니다. 계획을 고쳐야 합니다: {paths}"
-            store.hold_card(conn, row.card_id, reason, kind=HoldKind.CARD_PROBLEM, now=now)
+            store.hold_card(
+                conn, row.card_id, reason, kind=HoldKind.CARD_PROBLEM, fingerprint=fingerprint, now=now
+            )
         else:
             reason = f"main과 겹치는 변경이 있어 새 main에서 다시 작업합니다(실패로 세지 않음): {paths}"
             store.set_card_state(
@@ -954,6 +967,7 @@ def _mark_merged(
     main_old: str | None,
     recovered: bool,
     now: float | None,
+    already_in_main: bool = False,
 ) -> None:
     with conn:
         store.set_merge_status(conn, row.id, MergeStatus.MERGED, now=now)
@@ -961,6 +975,8 @@ def _mark_merged(
         payload: dict[str, object] = {"commit": commit, "main_old": main_old}
         if recovered:
             payload["recovered"] = True
+        if already_in_main:
+            payload["already_in_main"] = True
         events.emit(
             conn,
             events.Kind.MERGED,
@@ -1009,6 +1025,62 @@ def commit_merge(
             return _commit_locked(conn, canonical, row, candidate, now)
     except RepoLockTimeout:
         # Nothing inside takes the lock again, so this can only be the wait above.
+        return _outcome(
+            row,
+            OutcomeKind.BUSY,
+            row.status,
+            None,
+            "저장소가 다른 작업으로 잠겨 있어 잠시 뒤 다시 병합합니다",
+        )
+
+
+def close_in_main(
+    conn: Connection,
+    canonical: Canonical,
+    *,
+    merge_id: str,
+    candidate: Candidate,
+    now: float | None = None,
+    lock_timeout: float = COMMIT_LOCK_TIMEOUT,
+) -> MergeOutcome:
+    """Close a merge whose candidate is main's own tree: no commit, main does not move
+    (DN-35, owner 2026-12-07). Under ``canonical.lock()``: when main is still
+    ``main_old`` the row and the card become MERGED with a ``merged`` event carrying
+    ``already_in_main`` (its ``commit`` is main itself); when main moved the row goes
+    back to QUEUED so the candidate is rebuilt. BUSY on a lock timeout. Only for a
+    candidate with ``in_main``: an EMPTY one that would land only acceptance files is
+    never closed (it is held). Main thread, outside ``with conn:``.
+    """
+    if conn.in_transaction:
+        raise RuntimeError("close_in_main must not run inside a transaction")
+    if not (candidate.empty and candidate.in_main):
+        raise ValueError("only a candidate whose tree is main's own closes without a commit")
+    row = store.get_merge(conn, merge_id)
+    if row is None:
+        raise KeyError(f"merge {merge_id} not found")
+    if row.card_id != candidate.card_id:
+        raise ValueError("candidate belongs to another card")
+    if row.status is not MergeStatus.QUEUED:
+        raise ValueError(f"merge {merge_id} is {row.status.value}, not queued (run recover first)")
+    try:
+        with canonical.lock(timeout=lock_timeout):
+            current = canonical.ref_value(candidate.main_ref)
+            if current != candidate.main_old:
+                reason = "후보를 만든 뒤 main이 바뀌어 후보를 다시 만듭니다"
+                _requeue(conn, row, reason, now=now)
+                return _outcome(row, OutcomeKind.REQUEUED, MergeStatus.QUEUED, current, reason)
+            _mark_merged(
+                conn,
+                row,
+                commit=candidate.main_old,
+                main_old=candidate.main_old,
+                recovered=False,
+                now=now,
+                already_in_main=True,
+            )
+            _drop_wip(conn, canonical, row.card_id)
+            return _outcome(row, OutcomeKind.MERGED, MergeStatus.MERGED, candidate.main_old, None)
+    except RepoLockTimeout:
         return _outcome(
             row,
             OutcomeKind.BUSY,

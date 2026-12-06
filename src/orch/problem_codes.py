@@ -50,6 +50,7 @@ ENV_FORBIDDEN_KEY = "env_forbidden_key"  # moves the CLI to another route or pro
 VENDOR_ENV = "vendor_env"  # agy: any GEMINI_/GOOGLE_/AGY_/... key
 ENV_RETRY_WATCHDOG = "env_retry_watchdog"  # the manager waits for resets itself
 ENV_SCRUB_OFF = "env_scrub_off"  # claude CLAUDE_CODE_SUBPROCESS_ENV_SCRUB != 1
+ENV_INSTRUCTIONS_ON = "env_instructions_on"  # claude CLAUDE.md or auto memory not turned off (DN-06)
 AUTOUPDATER_ENABLED = "autoupdater_enabled"
 HOME_MISSING = "home_missing"
 CONFIG_DIR_MISSING = "config_dir_missing"  # claude CLAUDE_CONFIG_DIR
@@ -169,6 +170,7 @@ PRECHECK = frozenset(
         VENDOR_ENV,
         ENV_RETRY_WATCHDOG,
         ENV_SCRUB_OFF,
+        ENV_INSTRUCTIONS_ON,
         AUTOUPDATER_ENABLED,
         HOME_MISSING,
         CONFIG_DIR_MISSING,

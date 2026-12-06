@@ -244,6 +244,7 @@ def test_real_entry_refuses_paid_run_from_a_pipe(tmp_path):
         **{n: "yes" for n in ("ORCH_CONFIRM_PAID_TESTS", "CONFIRM_PAID_TESTS", "ORCH_P0_YES", "CI", "YES")},
     }
     argv = ["checks", "run", "--only", "claude-r1-init-auth", "--confirm-paid-tests"]
+    argv += ["--model", "claude=m-test"]  # DR-16: a paid run names its model
     cp = subprocess.run(
         [sys.executable, "-m", "orch.dev", *argv],
         env=env,

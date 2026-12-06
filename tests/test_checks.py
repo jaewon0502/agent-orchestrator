@@ -134,6 +134,9 @@ class FakeEnv:
         # Never the developer's own orch.cliver state: an auto-promoted version there
         # would let a fake out-of-range version pass detection.
         kw.setdefault("cli_store", self.tmp / "cli-store-empty")
+        # DR-16: the paid checks take their model from the caller; these are test ids.
+        kw.setdefault("models", {"claude": "claude-opus-5-5", "agy": "gemini-3.1-pro"})
+        kw.setdefault("aliases_file", self.tmp / "no-aliases.toml")
         return ck.CheckContext(**kw)
 
 

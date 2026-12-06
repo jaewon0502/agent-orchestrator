@@ -543,6 +543,54 @@ def test_prepare_apply_and_record(control_dir, tmp_path):
     conn.close()
 
 
+def test_templates_pass_the_apply_checks():
+    assert schema.apply_problems(parse_control(templates())) == []
+
+
+def test_same_model_aliases_with_different_vendors_are_refused_at_apply_dn04(control_dir):
+    # A mislabeled agy alias for the build's Claude model would judge it as cross_vendor.
+    aliases = control_dir / "aliases.toml"
+    aliases.write_text(
+        aliases.read_text() + '\n[harness.agy.opus_via_agy]\nmodel = "claude-opus-9"\nvendor = "google"\n'
+    )
+    files = snapshot.read_bundle(control_dir).files
+    parse_control(files)  # the schema alone accepts it: an older applied snapshot still loads
+    with pytest.raises(ControlError) as exc:
+        snapshot.prepare_apply(control_dir, None)
+    (err,) = exc.value.errors
+    assert "harness.claude.default / harness.agy.opus_via_agy" in err and "vendor" in err
+    # Named with the vendor that made it, the alias is fine (agy may call Claude models).
+    aliases.write_text(
+        aliases.read_text().replace(
+            '"claude-opus-9"\nvendor = "google"', '"claude-opus-9"\nvendor = "anthropic"'
+        )
+    )
+    assert snapshot.prepare_apply(control_dir, None).changed
+
+
+def test_a_worker_offering_without_a_verifier_of_another_model_is_refused_dn24(control_dir):
+    routes = control_dir / "routes.toml"
+    # verify on opus only: the build and test offerings on opus have no other-model judge.
+    routes.write_text(
+        ROUTES_MIN.replace(
+            '[roles.verify]\nofferings = [{ harness = "claude", route = "claude_plan", model = "alt_tier"',
+            '[roles.verify]\nofferings = [{ harness = "claude", route = "claude_plan", model = "default"',
+        ).replace(
+            "OFFERING", '{ harness = "claude", route = "claude_plan", model = "alt_tier", effort = "medium" }'
+        )
+    )
+    with pytest.raises(ControlError) as exc:
+        snapshot.prepare_apply(control_dir, None)
+    roles = sorted(e.split(":", 1)[0] for e in exc.value.errors)
+    assert roles == ["routes.toml roles.build", "routes.toml roles.test"]  # plan is not judged here
+    assert all("claude.claude_plan.default.high(opus)" in e and "결정 3" in e for e in exc.value.errors)
+    # Any verify offering of another model is enough.
+    agy = '{ harness = "agy", route = "google_plan", model = "default", effort = "high" }'
+    end = 'model = "default", effort = "high" }'
+    routes.write_text(routes.read_text().replace(f"{end}]\n[roles.chore]", f"{end}, {agy}]\n[roles.chore]"))
+    assert snapshot.prepare_apply(control_dir, None).changed
+
+
 # ---------------------------------------------------------------------------
 # init
 
@@ -599,14 +647,28 @@ def test_init_is_idempotent_and_never_overwrites(tmp_path):
     assert tree_modes(paths) == before
 
 
-def test_init_reports_loose_dirs_without_changing_them(tmp_path):
+def test_init_tightens_loose_private_dirs(tmp_path):
+    """DN-37: an existing private dir open to group or others goes back to 0700."""
     paths = Paths(tmp_path / "cfg", tmp_path / "state")
     paths.config_root.mkdir()
     os.chmod(paths.config_root, 0o755)
     rep = init(paths)
-    assert rep.loose_dirs == (paths.config_root,)
-    assert stat.S_IMODE(os.stat(paths.config_root).st_mode) == 0o755
+    assert rep.loose_dirs == (paths.config_root,) == rep.tightened_dirs
+    assert stat.S_IMODE(os.stat(paths.config_root).st_mode) == 0o700
     assert paths.config_root not in rep.created_dirs
+
+
+def test_init_reports_a_loose_dir_it_cannot_own(tmp_path):
+    """A symlink in place of a private dir is reported, never chmod-ed through."""
+    paths = Paths(tmp_path / "cfg", tmp_path / "state")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    os.chmod(elsewhere, 0o755)
+    paths.config_root.mkdir(mode=0o700)
+    paths.control.symlink_to(elsewhere, target_is_directory=True)
+    tightened, refused = paths.tighten_private_dirs()
+    assert tightened == [] and refused == [paths.control]
+    assert stat.S_IMODE(os.stat(elsewhere).st_mode) == 0o755
 
 
 def test_init_does_not_follow_a_planted_symlink(tmp_path):

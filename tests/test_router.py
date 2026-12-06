@@ -22,6 +22,8 @@ from orch.router import (
     diversity,
     effort_ladder,
     is_available,
+    lacks_cross_verifier,
+    login_seat_limit,
     release_plan,
     same_model,
     select,
@@ -311,12 +313,27 @@ def test_verify_is_not_laddered():
 
 
 def test_diversity_function():
-    assert diversity(("anthropic", "a"), ("google", "a")) is Diversity.CROSS_VENDOR
+    assert diversity(("anthropic", "a"), ("google", "b")) is Diversity.CROSS_VENDOR
     assert diversity(("Anthropic", "a"), ("anthropic ", "b")) is Diversity.SAME_VENDOR_DIFF_MODEL
     assert diversity(("anthropic", "a-1"), ("anthropic", "A-1")) is Diversity.SAME_MODEL_FRESH
     assert diversity(("anthropic", "a-1-20990101"), ("anthropic", "a-1")) is Diversity.SAME_MODEL_FRESH
     # Unknown vendor never claims cross_vendor.
     assert diversity(("", "a"), ("google", "a")) is Diversity.SAME_MODEL_FRESH
+
+
+def test_same_model_is_same_model_fresh_whatever_the_vendors_dn04():
+    # A wrong vendor in aliases.toml must not turn a model judging its own work into
+    # cross_vendor (decision 3): the model is compared first.
+    assert diversity(("anthropic", "a"), ("google", "a")) is Diversity.SAME_MODEL_FRESH
+    assert diversity(("anthropic", "opus"), ("google", "claude-opus-9-2099")) is Diversity.SAME_MODEL_FRESH
+    assert diversity(("anthropic", "a-1"), ("google", "g-1")) is Diversity.CROSS_VENDOR
+    # The verify pick follows it: the "google" offering serving the build's model is not
+    # a cross-vendor judge, so the other Claude model is picked.
+    mislabeled = off("agy", "google_plan", "opus_alias", CLAUDE.model, "high", "google", G_OWNER)
+    s = pick(RoleName.VERIFY, (mislabeled, CLAUDE_ALT), build_identity=("anthropic", CLAUDE.model))
+    assert s.offering is CLAUDE_ALT and s.diversity is Diversity.SAME_VENDOR_DIFF_MODEL
+    s = pick(RoleName.VERIFY, (mislabeled,), build_identity=("anthropic", CLAUDE.model))
+    assert s.diversity is Diversity.SAME_MODEL_FRESH and not s.satisfies_decision3
 
 
 def test_same_model_prefix_rule():
@@ -342,10 +359,43 @@ def test_small_starts_one_below_then_effort_then_vendor():
     assert got == [
         (CLAUDE.id, "medium"),
         (CLAUDE.id, "high"),
+        (AGY.id, "high"),  # DN-23: another model by the third attempt
         (CLAUDE.id, "xhigh"),
-        (AGY.id, "high"),
         (AGY.id, "xhigh"),
         (AGY.id, "xhigh"),  # past the end: last step again
+    ]
+
+
+def test_another_model_within_three_strikes_dn23():
+    """Owner decision 2026-12-07: effort one step up, then another model, then another
+    company. Three strikes hold the lineage (§5), so steps 0-2 are all a card gets."""
+    for size in Size:
+        for offerings in ((CLAUDE, AGY), (CLAUDE, CLAUDE_ALT, AGY), (AGY, CLAUDE)):
+            got = [pick(offerings=offerings, size=size, prior_failures=k).offering for k in range(3)]
+            assert got[0] is got[1] and got[2].model != got[0].model, (size, got)
+    # The first offering's effort rises one step at most before the model changes.
+    steps = effort_ladder([CLAUDE, CLAUDE_ALT, AGY], Size.TRIVIAL)
+    assert [(o.id, e) for o, e in steps[:4]] == [
+        (CLAUDE.id, "medium"),
+        (CLAUDE.id, "high"),
+        (CLAUDE_ALT.id, "high"),  # another model of the vendor ...
+        (AGY.id, "high"),  # ... then another company
+    ]
+
+
+def test_same_model_on_another_route_is_not_another_model_dn23():
+    # agy calling the build's Claude model is the same model: the third step skips it.
+    agy_opus = off("agy", "google_plan", "opus", CLAUDE.model, "high", "anthropic", G_OWNER)
+    steps = effort_ladder([CLAUDE, agy_opus, AGY], Size.STANDARD)
+    assert [(o.id, e) for o, e in steps[:3]] == [(CLAUDE.id, "high"), (CLAUDE.id, "xhigh"), (AGY.id, "high")]
+
+
+def test_one_offering_only_climbs_effort():
+    assert efforts(Size.SMALL, (CLAUDE,), 4) == [
+        (CLAUDE.id, "medium"),
+        (CLAUDE.id, "high"),
+        (CLAUDE.id, "xhigh"),
+        (CLAUDE.id, "xhigh"),
     ]
 
 
@@ -356,13 +406,14 @@ def test_trivial_also_starts_lower_standard_does_not():
 
 
 def test_model_before_vendor():
-    got = efforts(Size.STANDARD, (CLAUDE, AGY, CLAUDE_ALT), 5)
+    got = efforts(Size.STANDARD, (CLAUDE, AGY, CLAUDE_ALT), 6)
     assert got == [
         (CLAUDE.id, "high"),
         (CLAUDE.id, "xhigh"),
         (CLAUDE_ALT.id, "high"),
-        (CLAUDE_ALT.id, "xhigh"),
         (AGY.id, "high"),
+        (CLAUDE_ALT.id, "xhigh"),
+        (AGY.id, "xhigh"),
     ]
 
 
@@ -373,9 +424,9 @@ def test_never_below_low_and_off_ladder_efforts():
     assert [(o.id, e) for o, e in steps] == [
         (low.id, "low"),
         (low.id, "medium"),
+        (other.id, None),
         (low.id, "high"),
         (low.id, "xhigh"),
-        (other.id, None),
     ]
 
 
@@ -383,6 +434,45 @@ def test_duplicate_steps_are_not_repeated():
     xhigh = off("claude", "claude_plan", "default", CLAUDE.model, "xhigh", "anthropic", A_OWNER)
     steps = effort_ladder([CLAUDE, xhigh], Size.STANDARD)
     assert [e for _, e in steps] == ["high", "xhigh"]
+
+
+# ------------------------------------------------------------------ login seats (DN-20)
+
+
+def test_login_seat_limit_per_home_only():
+    assert login_seat_limit("per_home") == 1
+    assert login_seat_limit("shared") is None and login_seat_limit("unknown") is None
+
+
+def test_busy_login_home_delays_the_pick_without_a_person_dn20():
+    # The router's own pick waits for its seat; it does not move to another offering.
+    s = pick(offerings=(AGY, CLAUDE), size=Size.STANDARD, login_busy={"agy"})
+    assert isinstance(s, NoSelection) and s.login_wait and s.earliest_reset is None
+    assert s.reasons_ko == (f"{AGY.id}: agy 로그인 홈이 사용 중",)
+    s = pick(offerings=(CLAUDE, AGY), size=Size.STANDARD, login_busy={"agy"})
+    assert isinstance(s, Selection) and s.offering is CLAUDE  # agy is not the pick
+    s = pick(offerings=(CLAUDE, AGY), size=Size.STANDARD, prior_failures=2, login_busy={"agy"})
+    assert isinstance(s, NoSelection) and s.login_wait  # the ladder's step 2 is agy
+    # A judge keeps its §8.4 choice: the cross-vendor agy waits, Claude alt_tier is not used.
+    s = pick(
+        RoleName.VERIFY, (CLAUDE_ALT, AGY), build_identity=("anthropic", CLAUDE.model), login_busy={"agy"}
+    )
+    assert isinstance(s, NoSelection) and s.login_wait
+    # A disabled offering is not a login wait.
+    st = {AGY.id: OfferingStatus(offering_id=AGY.id, disabled=True)}
+    s = pick(offerings=(AGY,), statuses=st, login_busy={"agy"})
+    assert isinstance(s, NoSelection) and not s.login_wait
+
+
+# ------------------------------------------------------------------ cross verifier (DN-24)
+
+
+def test_lacks_cross_verifier():
+    assert lacks_cross_verifier(CLAUDE, [CLAUDE])
+    assert lacks_cross_verifier(CLAUDE, [])
+    assert not lacks_cross_verifier(CLAUDE, [CLAUDE, AGY])
+    mislabeled = off("agy", "google_plan", "x", CLAUDE.model, "high", "google", G_OWNER)
+    assert lacks_cross_verifier(CLAUDE, [mislabeled])
 
 
 def test_negative_prior_failures_rejected():

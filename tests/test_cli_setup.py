@@ -148,8 +148,8 @@ def test_guide_resumes_across_runs(paths):
     rig = Rig(paths, agy=[AgyLoginCheck("failed", "종료 코드 1: not logged in"), OK_AGY])
     assert needs_setup(paths)
 
-    # run 1: init, token, then leave at the agy step (its check failed)
-    guide, io = rig.guide(["", "q"])
+    # run 1: init, token (issue date: Enter is today), then leave at the agy step (its check failed)
+    guide, io = rig.guide(["", "", "q"])
     assert guide.run() is False
     assert rig.inits == 1
     assert rig.attached == [keychain_add_argv("claude-setup-token")]
@@ -205,6 +205,7 @@ def test_put_off_steps_count_as_handled(paths):
         "claude_token": "skipped",
         "agy_login": "skipped",
         "control_files": "skipped",
+        "cli": "skipped",  # DN-27: no CLI check in this rig
         "resident": "skipped",
         "policy": "skipped",
     }
@@ -213,7 +214,7 @@ def test_put_off_steps_count_as_handled(paths):
 
 def test_token_step_tells_running_manager(paths):
     rig = Rig(paths, up=True)
-    guide, io = rig.guide(["", "q"])
+    guide, io = rig.guide(["", "", "q"])
     assert guide.run() is False
     assert ("cred_add", validate_args(Op.CRED_ADD, {"kind": "claude-setup-token"})) in rig.client.calls
 

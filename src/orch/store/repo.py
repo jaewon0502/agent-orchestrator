@@ -722,6 +722,30 @@ def reset_strikes(conn: Connection, lineage_id: str, *, now: float | None = None
         _clear_strike_rows(conn, lineage_id, t)
 
 
+def clear_strikes(
+    conn: Connection, lineage_id: str, strike_ids: Iterable[int], *, now: float | None = None
+) -> int:
+    """Clear the given open strike rows of a lineage (DN-30: the ones a merge or pin
+    answered) and set ``lineages.strikes`` to the rows still open, in one transaction.
+    Returns the rows cleared."""
+    t = _now(now)
+    ids = sorted({int(i) for i in strike_ids})
+    if not ids:
+        return 0
+    with conn:
+        marks = ",".join("?" * len(ids))
+        cur = conn.execute(
+            f"UPDATE lineage_strikes SET cleared_at = ? WHERE lineage_id = ? AND cleared_at IS NULL "
+            f"AND id IN ({marks})",
+            (t, lineage_id, *ids),
+        )
+        left = conn.execute(
+            "SELECT count(*) FROM lineage_strikes WHERE lineage_id = ? AND cleared_at IS NULL", (lineage_id,)
+        ).fetchone()[0]
+        conn.execute("UPDATE lineages SET strikes = ?, updated_at = ? WHERE id = ?", (left, t, lineage_id))
+    return cur.rowcount
+
+
 def open_strikes(conn: Connection, lineage_id: str) -> list[StrikeRecord]:
     """The strikes of the current streak, oldest first (DN-30 decides from these whether
     a merge or pin resets the streak)."""
@@ -952,14 +976,24 @@ def agy_429_quota_left_count(conn: Connection, card_id: str, *, before_attempt: 
     return n
 
 
+#: P1a-DEFAULT (DN-03): at most this many (rule, path) pairs of one snapshot are stored
+#: (the first ones in sort order; ``violations_total`` keeps the count) ...
+SCOPE_FACTS_MAX = 200
+#: ... and at most this many are remembered as seen in one attempt: past that no pair is
+#: new any more, so a worker making 200k stray files costs a bounded row and few events.
+SCOPE_SEEN_MAX = 2000
+
+
 @dataclass(frozen=True, kw_only=True)
 class ScopeFacts:
     """Scope-rule facts of an attempt's latest snapshot (DN-03, attempts.scope_facts)."""
 
     tree: str  # the snapshot tree the rules ran on
-    violations: tuple[tuple[str, str], ...]  # (rule, path) true at that snapshot, sorted
-    seen: tuple[tuple[str, str], ...]  # every (rule, path) seen in this attempt, sorted
+    #: (rule, path) true at that snapshot, sorted; at most SCOPE_FACTS_MAX of them.
+    violations: tuple[tuple[str, str], ...]
+    seen: tuple[tuple[str, str], ...]  # (rule, path) seen in this attempt, sorted, capped
     at: float
+    violations_total: int = 0  # how many pairs that snapshot had in all
 
 
 def _pairs(items: Iterable[Sequence[str]]) -> tuple[tuple[str, str], ...]:
@@ -971,11 +1005,13 @@ def get_scope_facts(conn: Connection, attempt_id: str) -> ScopeFacts | None:
     d = _json_or_none(row["scope_facts"]) if row is not None else None
     if not isinstance(d, dict) or not isinstance(d.get("tree"), str):
         return None
+    violations = _pairs(d.get("violations") or ())
     return ScopeFacts(
         tree=d["tree"],
-        violations=_pairs(d.get("violations") or ()),
+        violations=violations,
         seen=_pairs(d.get("seen") or ()),
         at=float(d.get("at") or 0.0),
+        violations_total=int(d.get("violations_total") or len(violations)),
     )
 
 
@@ -985,20 +1021,26 @@ def update_scope_facts(
     *,
     tree: str,
     violations: Iterable[Sequence[str]],
+    total: int | None = None,
     now: float | None = None,
 ) -> tuple[tuple[str, str], ...]:
     """Store the (rule, path) violations of a new snapshot; returns the pairs never seen
-    before in this attempt (one HIGH ``scope_violation`` event each, DN-03)."""
+    before in this attempt (one HIGH ``scope_violation`` event each, DN-03). Bounded:
+    SCOPE_FACTS_MAX pairs stored (``total``: how many the snapshot had, when the caller
+    cut them), SCOPE_SEEN_MAX remembered."""
     t = _now(now)
     with conn:
         prev = get_scope_facts(conn, attempt_id)
-        current = _pairs(violations)
+        everything = _pairs(violations)
+        current = everything[:SCOPE_FACTS_MAX]
         seen_before = set(prev.seen) if prev is not None else set()
-        new = tuple(p for p in current if p not in seen_before)
-        seen = _pairs([*seen_before, *current])
+        room = max(0, SCOPE_SEEN_MAX - len(seen_before))
+        new = tuple(p for p in current if p not in seen_before)[:room]
+        seen = _pairs([*seen_before, *new])
         value = {
             "tree": tree,
             "violations": [list(p) for p in current],
+            "violations_total": max(total or 0, len(everything)),
             "seen": [list(p) for p in seen],
             "at": t,
         }
@@ -2026,6 +2068,24 @@ def latest_check_result(
         args.append(config_key)
     row = conn.execute(sql + " ORDER BY checked_at DESC, id DESC LIMIT 1", args).fetchone()
     return _check_result(row) if row else None
+
+
+def drop_check_results(
+    conn: Connection, *, purpose: CheckPurpose, outcomes: Iterable[CheckOutcome], repo_id: str | None = None
+) -> int:
+    """Drop stored results of ``purpose`` with one of ``outcomes`` (DN-13: a policy apply
+    measures main's blocking baselines again); returns how many."""
+    vals = [CheckOutcome(o).value for o in outcomes]
+    if not vals:
+        return 0
+    sql = f"DELETE FROM check_results WHERE purpose = ? AND outcome IN ({','.join('?' * len(vals))})"
+    args: list[Any] = [CheckPurpose(purpose).value, *vals]
+    if repo_id is not None:
+        sql += " AND repo_id = ?"
+        args.append(repo_id)
+    with conn:
+        cur = conn.execute(sql, args)
+    return cur.rowcount
 
 
 def prune_check_results(conn: Connection, *, older_than: float) -> int:

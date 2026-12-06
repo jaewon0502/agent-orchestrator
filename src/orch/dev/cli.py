@@ -7,8 +7,10 @@ Subcommands:
   checks passes too and is marked as such (``auto_promoted``, owner decision 3).
 - ``checks list [--kind ...]``: the P0 check registry.
 - ``checks run [--only ID ...] [--kind free|paid|manual|all] [--confirm-paid-tests]
-  [--include-dangerous] [--record-fixtures] [--json]``: free checks by default.
-  Paid checks run only after the paid-test gate (``orch.dev.paidgate``).
+  [--include-dangerous] [--record-fixtures] [--model HARNESS=ID ...] [--json]``: free
+  checks by default. Paid checks run only after the paid-test gate (``orch.dev.paidgate``)
+  and only with a model for each harness that spends turns: ``--model`` or the
+  ``default`` alias in aliases.toml (§4.1: the code holds no model ids, DR-16).
 - ``measure mac|linux|summarize ...``: ``orch.measure.record``.
 - ``mcp-stub [--record FILE]``: the orch MCP stdio stub (``orch.mcp.server``).
 
@@ -82,6 +84,13 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--include-dangerous", action="store_true", help="위험 점검 포함 (agy 로그아웃 가능)")
     run.add_argument("--record-fixtures", action="store_true", help="유료 실행 출력을 가려서 fixture로 저장")
     run.add_argument("--keep-workdirs", action="store_true", help="점검용 임시 폴더를 지우지 않음")
+    run.add_argument(
+        "--model",
+        action="append",
+        default=[],
+        metavar="HARNESS=ID",
+        help="유료 점검이 쓸 모델 (예: claude=<모델 id>). 없으면 aliases.toml의 default 별칭",
+    )
     run.add_argument("--json", action="store_true")
     _exe_options(run)
 
@@ -259,6 +268,11 @@ def _run(
         err.write("orch-p0: 실행할 점검이 없습니다\n")
         return EXIT_USAGE
     paid = [c for c in selected if c.kind is ck.Kind.PAID]
+    try:
+        _paid_models(args, ctx, paid)
+    except _UsageError as e:
+        err.write(f"orch-p0: {e}\n")
+        return EXIT_USAGE
     if paid:
         gate_out = err if args.json else out
         if not paidgate.confirm_paid(
@@ -289,6 +303,36 @@ def _run(
         parts = [f"{STATUS_KO[s]} {counts[s.value]}" for s in ck.Status if counts[s.value]]
         out.write(f"합계 {len(reports)}개: " + ", ".join(parts) + "\n")
     return code
+
+
+def _paid_models(args: argparse.Namespace, ctx: ck.CheckContext, paid: Sequence[ck.Check]) -> None:
+    """Fill ``ctx.models`` from ``--model`` and aliases.toml, before the gate asks anything:
+    every harness whose selected paid checks spend model turns needs one (DR-16)."""
+    for item in args.model:
+        harness, sep, model = item.partition("=")
+        if not sep or harness not in ck.CAPABILITIES or not model.strip() or not model.isprintable():
+            names = ", ".join(ck.CAPABILITIES)
+            raise _UsageError(f"--model은 하네스=모델 꼴입니다 (하네스: {names}): {item!r}")
+        ctx.models[harness] = model.strip()
+    need = sorted({c.harness for c in paid if c.harness and c.expected_calls > 0} - set(ctx.models))
+    if not need:
+        return
+    path = ctx.aliases_file
+    if path is None:
+        from orch.paths import Paths
+
+        path = Paths.default().control_file("aliases.toml")
+    found = ck.aliases_models(path)
+    for harness in need:
+        if harness in found:
+            ctx.models[harness] = found[harness]
+    missing = [h for h in need if h not in ctx.models]
+    if missing:
+        raise _UsageError(
+            "유료 점검에 쓸 모델이 없습니다: "
+            + ", ".join(f"--model {h}=<모델 id>" for h in missing)
+            + f"를 주거나 aliases.toml({path})의 [harness.<하네스>.default] model을 채우세요"
+        )
 
 
 def _print_result(rep: ck.CheckReport, out: TextIO) -> None:

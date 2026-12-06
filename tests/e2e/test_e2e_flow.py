@@ -134,7 +134,11 @@ def five_card_flow(
     merge_ids = {r["id"] for r in m.conn.execute("SELECT id FROM merges")}
     jobs = job_ids()
     assert jobs and {j.split("-", 1)[0] for j in jobs} <= attempt_ids | merge_ids, jobs
-    assert merge_ids <= {j.split("-", 1)[0] for j in jobs}  # every merge was re-tested in R2
+    # Every merge was re-tested in R2, or reused a stored PASS of the same inputs (DN-13:
+    # main had not moved since the attempt's checks) without an R2 job.
+    reused = {e["subjects"]["merge"] for e in world.events(m, "recheck_reused")}
+    rechecked = {j.split("-", 1)[0] for j in jobs} & merge_ids
+    assert merge_ids == rechecked | reused and not rechecked & reused, (rechecked, reused)
 
     # No worker or judge saw another credential (§6.3).
     envs = world.envs()
@@ -184,7 +188,10 @@ offerings = [{ harness = "agy", route = "google_plan", model = "default", effort
 [roles.build]
 offerings = [{ harness = "claude", route = "claude_plan", model = "default", effort = "high" }]
 [roles.verify]
-offerings = [{ harness = "agy", route = "google_plan", model = "default", effort = "high" }]
+offerings = [
+  { harness = "agy", route = "google_plan", model = "default", effort = "high" },
+  { harness = "claude", route = "claude_plan", model = "alt_tier", effort = "high" },  # DN-24: test role
+]
 [roles.chore]
 offerings = [{ harness = "claude", route = "claude_plan", model = "alt_tier", effort = "medium" }]
 """

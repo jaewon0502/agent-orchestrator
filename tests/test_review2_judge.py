@@ -89,8 +89,9 @@ def test_tests_failed_once_are_not_pinned_when_they_come_back_unchanged_s8(world
         "SELECT id, verdict, patch_id FROM verdicts WHERE card_id = ? ORDER BY rowid", (t1,)
     ).fetchall()
     verdicts = [(r["verdict"], r["patch_id"]) for r in rows]
-    assert [v for v, _ in verdicts] == ["FAIL", "PASS", "PASS"], verdicts
-    assert verdicts[1][1] == verdicts[0][1] != verdicts[2][1]
+    # DN-01: the unchanged tests are counted at the check stage, before a second judge run.
+    assert [v for v, _ in verdicts] == ["FAIL", "PASS"], verdicts
+    assert verdicts[0][1] != verdicts[1][1]
     # Pinned and merged: the changed tests, never the FAILed ones.
     assert world.state(m, t1) is CardState.MERGED
     assert world.main_files(m)["tests/acceptance/test_mul.py"] == RED_TEST_FIXED

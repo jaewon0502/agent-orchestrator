@@ -18,9 +18,13 @@ import traceback
 from collections.abc import Iterable
 from typing import Any
 
-from orch import events, pipeline
+from orch import events, gitops, pipeline, sizing
 from orch.acceptance import PinError
+from orch.control.schema import DOCKER_KINDS
 from orch.gitops import Canonical, RepoLockTimeout
+from orch.handoff import HANDOFF_BLOCKED_REASON, STATUS_BLOCKED, UNVERIFIED, WorkerClaims
+from orch.manager.merging import _whole_text  # the size note's reader (DN-40)
+from orch.manager.r2places import R2PlaceMixin, check_key
 from orch.manager.repos import (
     criterion_from_json,
     goal_acceptance,
@@ -30,10 +34,17 @@ from orch.manager.repos import (
     load_card_pin,
     test_card_ids,
 )
-from orch.manager.schedule import INFRA_BACKOFF_S, INFRA_HOLD_AFTER, INFRA_HOLD_PREFIX, build_card_pin
-from orch.model import Card, CardKind, CardState, HoldKind
+from orch.manager.schedule import (
+    INFRA_BACKOFF_S,
+    INFRA_HOLD_AFTER,
+    INFRA_HOLD_PREFIX,
+    build_card_pin,
+    kv_resume,
+)
+from orch.model import Card, CardKind, CardState, CheckPurpose, HoldKind, Size, VerdictValue
 from orch.runners.base import StoppableBackend
 from orch.store import repo as store
+from orch.types import Outcome
 
 #: P1a-DEFAULT: a card may wait for R2 with this note in `orch top`.
 NO_R2_KO = "검사 장소(R2)가 없습니다: hosts.toml에서 docker 장소를 켜고 반영하세요"
@@ -46,6 +57,10 @@ DISPATCH_FAILED_KO = "검사를 시작하지 못했습니다: 관리 프로그�
 CHECK_LOCK_RETRY_S = 10.0
 #: An R2 problem: the same attempt's result waits for its checks again.
 CHECK_R2_RETRY_KO = "검사 장소 문제로 같은 작업 결과를 잠시 뒤 다시 검사합니다"
+#: DN-01: the change is one a judge FAILed in this lineage (§8.5): counted without checks.
+SAME_AS_FAIL_KO = "FAIL 판정을 받은 내용과 같아 검사·판정 없이 실패로 셉니다"
+#: DN-17 (a): told to the judge when the checked attempt ended without a structured report.
+NO_STATUS_JUDGE_KO = f"- 작업자 정형 보고 없음: 작업자 주장 {UNVERIFIED}, 위 결정적 검사로만 확인함"
 
 
 def kv_check_infra(card_id: str) -> str:
@@ -75,7 +90,23 @@ def red_check_builds(test_card: Card, repo_cards: Iterable[Card]) -> tuple[pipel
     )
 
 
-class CheckMixin:
+class CheckMixin(R2PlaceMixin):
+    def _check_jobs(self) -> dict[str, dict[str, Any]]:
+        """card id -> where and on what its running checks run (DN-13, DN-21). Main thread."""
+        return self.__dict__.setdefault("_check_job_ctx", {})
+
+    def r2_wait_ko(self) -> str:
+        """Why R2 work waits: the first enabled docker host's reason (DN-19, DN-21)."""
+        if self.config is not None:
+            hosts = sorted(self.config.hosts.values(), key=lambda h: h.kind != "docker_remote")
+            for host in hosts:
+                backend = self._r2_backends.get(host.id)
+                if host.enabled and host.kind in DOCKER_KINDS and backend is not None:
+                    why = self.r2_place_ready(host, backend).why_ko
+                    if why:
+                        return why
+        return R2_BROKEN_KO if self.r2_errors else NO_R2_KO
+
     def _check_retry_at(self) -> dict[str, float]:
         """card id -> no checks before this time (a busy repository lock). Main thread."""
         return self.__dict__.setdefault("_check_retry", {})
@@ -114,7 +145,8 @@ class CheckMixin:
     def _dispatch_check(self, card: Card) -> None:
         r2 = self.r2_plan()
         if r2 is None:
-            self.waiting_reason[card.id] = R2_BROKEN_KO if self.r2_errors else NO_R2_KO
+            self.waiting_reason[card.id] = self.r2_wait_ko()
+            self._nonexec_first(card)
             return
         att = last_success(self.conn, card.id)
         if att is None:
@@ -127,6 +159,7 @@ class CheckMixin:
         pin = None
         required = None
         build_tests: tuple[pipeline.BuildTests, ...] = ()
+        cid_globs: tuple[str, ...] = ()  # the judge's exclusions (DN-01, _dispatch_judge)
         if card.spec.kind is CardKind.BUILD and card.spec.acceptance is not None:
             tcard = next((c for c in repo_cards if c.id == card.spec.acceptance.card), None)
             try:
@@ -144,6 +177,7 @@ class CheckMixin:
                 return
             # The attempt started with only this card's part of AP(T) (§3.1, _start_attempt).
             assert tcard is not None  # a pin comes from its test card
+            cid_globs = pin.paths
             pin = build_card_pin(pin, card, tcard, repo_cards)
         elif card.spec.kind is CardKind.TEST:
             required = test_card_ids(card, repo_cards)
@@ -151,10 +185,24 @@ class CheckMixin:
             if card.state is CardState.CHECKING:
                 self.set_card_state(card, CardState.RED_CHECK, expect=CardState.CHECKING)
         full_test = criterion_from_json(store.kv_get(self.conn, kv_full_test(card.repo_id)))
+        base_tree = canonical.tree_of(att.base_sha)
+        cache = self.baselines.setdefault(card.repo_id, {})
+        self.load_baseline(card.repo_id, cache, base_tree, full_test, r2)  # DN-13
+        key = check_key(
+            card,
+            phase="attempt",
+            base_tree=base_tree,
+            pin=pin,
+            full_test=full_test,
+            acc_paths=acc_paths,
+            goal_ids=goal_ids,
+            r2=r2,
+        )
+        ctx = {"host": r2.host_id, "key": key, "from_tree": att.start_tree, "tree": att.result_tree}
         job = {
             "card": card,
             "attempt_id": att.id,
-            "base_tree": canonical.tree_of(att.base_sha),
+            "base_tree": base_tree,
             "from_tree": att.start_tree,
             "candidate_tree": att.result_tree,
             "acceptance_paths": acc_paths,
@@ -164,23 +212,61 @@ class CheckMixin:
             "pin": pin,
             "full_test": full_test,
             "r2": r2,
-            "baseline_cache": self.baselines.setdefault(card.repo_id, {}),
+            "baseline_cache": cache,
+            "cid_globs": cid_globs,
+            # DN-17 (b), owner: a blocked attempt is held with its check report, so the
+            # DN-01 shortcut (a strike without checks) is not taken for it.
+            "fail_cids": frozenset() if self._ended_blocked(att.id) else self._lineage_fail_cids(card),
         }
         side = self.side_job(card.id, "checks")
         # §11.2: a stop cancels the running R2 job (docker kill) through its backend.
         job["r2"] = dataclasses.replace(r2, backend=StoppableBackend(r2.backend, side.stop))
         self.busy[card.id] = "checks"
+        self._check_jobs()[card.id] = ctx
         try:
             self.spawn(f"checks-{att.id}", self._checks_job, canonical, job)
         except BaseException:
             self.busy.pop(card.id, None)
             self.side_jobs.pop(card.id, None)
+            self._check_jobs().pop(card.id, None)
             raise
         self.waiting_reason.pop(card.id, None)  # a lock or R2 wait is over
 
+    def _ended_blocked(self, attempt_id: str) -> bool:
+        """The attempt's end mark says the worker reported blocked (DN-17 b)."""
+        mark = store.get_attempt_end_mark(self.conn, attempt_id)
+        return mark is not None and mark.worker_status == STATUS_BLOCKED
+
+    def _lineage_fail_cids(self, card: Card) -> frozenset[str]:
+        """Content ids a judge FAILed on this card or any card of its lineage (§8.5, §3.1)."""
+        rows = self.conn.execute(
+            "SELECT DISTINCT v.content_id FROM verdicts v JOIN cards c ON c.id = v.card_id "
+            "WHERE v.verdict = ? AND v.content_id IS NOT NULL AND v.content_id != '' AND c.lineage_id = ?",
+            (VerdictValue.FAIL.value, card.lineage_id),
+        )
+        return frozenset(r[0] for r in rows)
+
     def _checks_job(self, canonical: Canonical, job: dict[str, Any]) -> None:
-        """Worker thread: run the §8.1 checks; never touches the DB."""
+        """Worker thread: the change's content id (DN-01), then the §8.1 checks; never
+        touches the DB. A change a judge already FAILed in the lineage is not checked:
+        no R2 job, no judge (``_on_same_as_fail``)."""
         card: Card = job["card"]
+        aid = job["attempt_id"]
+        try:
+            diff = canonical.diff_text(
+                job["from_tree"], job["candidate_tree"], exclude_globs=job["cid_globs"]
+            )
+            cid = gitops.content_id(diff) or None
+        except Exception as e:  # the checks still run; the merge-time match stays (§8.5)
+            self._log(f"content id of {aid} not computed: {e!r}")
+            cid = None
+        if cid is not None and cid in job["fail_cids"]:
+            size = self._attempt_size(canonical, card, job)
+            self.post(lambda: self._after_checks_job(card, job, size))  # DN-40: still recorded
+            self.post(lambda: self._on_same_as_fail(card.id, aid, cid))
+            return
+        if cid is not None:
+            self.post(lambda: self._record_content_id(aid, cid))
         try:
             report = pipeline.run_checks(
                 canonical,
@@ -204,13 +290,91 @@ class CheckMixin:
             err = e
             self.post(lambda: self._on_checks_done(card.id, job["attempt_id"], None, err))
             return
+        size = self._attempt_size(canonical, card, job)
+        self.post(lambda: self._after_checks_job(card, job, size))  # DN-13, DN-40
         self.post(lambda: self._on_checks_done(card.id, job["attempt_id"], report, None))
+
+    def _attempt_size(self, canonical: Canonical, card: Card, job: dict[str, Any]) -> Size | None:
+        """Worker thread: ``sizing.actual_size`` of the attempt's change (start tree ->
+        result tree, the acceptance overlay left out), as the judge's size note sees it."""
+        pin = job["pin"]
+        acc = card.spec.acceptance
+        globs = tuple(pin.paths) if pin is not None else (tuple(acc.paths) if acc is not None else ())
+        try:
+            from_tree, tree = job["from_tree"], job["candidate_tree"]
+            changes = canonical.changes(from_tree, tree, exclude_globs=globs)
+            stats = canonical.numstat(from_tree, tree, exclude_globs=globs)
+            texts = sizing.pyproject_texts(changes, lambda blob: _whole_text(canonical, blob))
+            actual = sizing.actual_size(
+                stats, [c.path for c in changes], acceptance_paths=globs, pyproject_texts=texts
+            )
+            return actual.size
+        except Exception as e:  # a record only: the checks' result stands
+            self._log(f"size of {job['attempt_id']} not computed: {e!r}")
+            return None
+
+    def _after_checks_job(self, card: Card, job: dict[str, Any], size: Size | None) -> None:
+        """Main thread: the attempt's actual size (DN-40) and the baselines the checks
+        measured (DN-13), whatever the checks' outcome."""
+        if size is not None:
+            with self.conn:
+                store.set_attempt_size(self.conn, job["attempt_id"], size)
+        self.save_baselines(card.repo_id, job["baseline_cache"], job["r2"])
+
+    def _nonexec_first(self, card: Card) -> None:
+        """DN-19: no R2 place is ready, but §8.1 items 1-2 need none. Run them once per
+        attempt; a failure is applied at once, a pass leaves the card waiting for R2."""
+        done: set[str] = self.__dict__.setdefault("_nonexec_first_done", set())
+        if card.id in self.busy:
+            return
+        att = last_success(self.conn, card.id)
+        if att is None or att.id in done or not att.start_tree or not att.result_tree:
+            return
+        done.add(att.id)
+        canonical = self.canonical(card.repo_id)
+        repo_cards = store.list_cards(self.conn, repo_id=card.repo_id)
+        acc_paths, goal_ids = goal_acceptance([c for c in repo_cards if c.goal_id == card.goal_id])
+        full_test = criterion_from_json(store.kv_get(self.conn, kv_full_test(card.repo_id)))
+
+        def job() -> None:
+            report: pipeline.CheckReport | None = None
+            try:
+                report = pipeline.nonexec_only(
+                    canonical,
+                    card=card,
+                    from_tree=att.start_tree,
+                    candidate_tree=att.result_tree,
+                    acceptance_paths=acc_paths,
+                    goal_test_ids=goal_ids,
+                    full_test=full_test,
+                )
+            except Exception as e:  # the full checks run them again once R2 is ready
+                self._log(f"nonexec of {att.id} before R2 not run: {e!r}")
+            self.post(lambda: self._on_nonexec_first(card.id, att.id, report))
+
+        self.busy[card.id] = "nonexec"
+        try:
+            self.spawn(f"nonexec-{att.id}", job)
+        except BaseException:
+            self.busy.pop(card.id, None)
+            raise
+
+    def _on_nonexec_first(self, card_id: str, attempt_id: str, report: pipeline.CheckReport | None) -> None:
+        if self.busy.get(card_id) == "nonexec":
+            del self.busy[card_id]
+        if report is None:
+            return
+        att = last_success(self.conn, card_id)
+        if att is None or att.id != attempt_id or card_id in self.busy:
+            return
+        self._on_checks_done(card_id, attempt_id, report, None)
 
     def _on_checks_done(
         self, card_id: str, attempt_id: str, report: pipeline.CheckReport | None, err: BaseException | None
     ) -> None:
         self.busy.pop(card_id, None)
         side = self.side_jobs.pop(card_id, None)
+        ctx = self._check_jobs().pop(card_id, {})
         if report is not None:
             self.report_r2_cleanup(report.cleanup_errors, card=card_id, attempt=attempt_id)
         card = store.get_card(self.conn, card_id)
@@ -228,6 +392,9 @@ class CheckMixin:
             self._check_retry_at()[card_id] = self.now() + CHECK_LOCK_RETRY_S
             self.waiting_reason[card_id] = LOCK_WAIT_KO
             return
+        # DN-15/DN-17: what the attempt's own classification said (worker status).
+        mark = store.get_attempt_end_mark(self.conn, attempt_id)
+        blocked = mark is not None and mark.worker_status == STATUS_BLOCKED
         if err is not None:
             self._log(f"checks of {attempt_id} failed: {err!r}")
             with self.conn:
@@ -237,14 +404,35 @@ class CheckMixin:
                     subjects=self.card_subjects(card, attempt=attempt_id),
                     payload={"stage": "manager", "reason": "검사 실행 중 관리 프로그램 오류"},
                 )
+            if mark is not None and blocked:
+                # DN-17 (b): a blocked attempt is held, never run again from scratch.
+                self._hold_blocked(card, attempt_id, None, mark, checks="error")
+                return
             self.infra_retry(card, "검사 실행 중 관리 프로그램 오류", attempt_id=attempt_id)
             return
         assert report is not None
+        if not report.infra:  # DN-21: the place answered; DN-13: a clean result is kept
+            self.r2_job_ok(ctx.get("host"))
+            self.remember_check(
+                card,
+                purpose=CheckPurpose.ATTEMPT,
+                key=ctx.get("key"),
+                from_tree=ctx.get("from_tree"),
+                tree=ctx.get("tree"),
+                report=report,
+                attempt_id=attempt_id,
+            )
+        if report.ok and mark is not None and blocked:
+            self._hold_blocked(card, attempt_id, report, mark, checks="pass")
+            return
         if report.ok:
             self.reset_infra(card.id)
             self._reset_check_infra(card.id)
+            summary = report.summary_for_judge()
+            if mark is not None and mark.worker_status is None and mark.outcome is Outcome.SUCCEEDED:
+                summary += "\n" + NO_STATUS_JUDGE_KO  # DN-17 (a)
             with self.conn:
-                store.kv_set(self.conn, kv_checks(card.id), report.summary_for_judge(), now=self.now())
+                store.kv_set(self.conn, kv_checks(card.id), summary, now=self.now())
                 self.set_card_state(card, CardState.JUDGING, expect=card.state)
             return
         with self.conn:
@@ -266,6 +454,12 @@ class CheckMixin:
             # Held at once with its own text (no retries, no infra counter, no strike).
             self.reset_infra(card.id)
             self._reset_check_infra(card.id)
+            if mark is not None and blocked:
+                # DN-17 (b): still a card problem (DN-02), with the blocked work kept.
+                self._hold_blocked(
+                    card, attempt_id, report, mark, checks="card_problem", kind=HoldKind.CARD_PROBLEM
+                )
+                return
             self.hold_one(
                 card,
                 report.infra_error or "",
@@ -274,21 +468,139 @@ class CheckMixin:
                 attempt=attempt_id,
             )
             return
+        if report.infra and (why := self.card_runner_missing(report.infra_error)) is not None:
+            # DN-21: only this card's command lacks its runner in the image: the card is
+            # held (DN-02: until the card or the image changes); the place stays up.
+            self.reset_infra(card.id)
+            self._reset_check_infra(card.id)
+            if mark is not None and blocked:
+                self._hold_blocked(
+                    card, attempt_id, report, mark, checks="card_problem", kind=HoldKind.CARD_PROBLEM, why=why
+                )
+                return
+            self.hold_one(card, why, level=events.Level.HIGH, kind=HoldKind.CARD_PROBLEM, attempt=attempt_id)
+            return
         if report.infra:
-            self._retry_checks(card, f"검사 장소 문제: {report.infra_error or '시간 초과'}", attempt_id)
+            if self.r2_job_failed(ctx.get("host"), card.id, report.infra_error):
+                # DN-21: the place is down: the card waits for it, nothing is counted.
+                self.waiting_reason[card.id] = self.r2_wait_ko()
+                return
+            self._retry_checks(
+                card,
+                f"검사 장소 문제: {report.infra_error or '시간 초과'}",
+                attempt_id,
+                blocked=mark if blocked else None,
+            )
+            return
+        if mark is not None and blocked:
+            self._hold_blocked(card, attempt_id, report, mark, checks="fail")
             return
         self.reset_infra(card.id)  # R2 answered: the infra failures are no longer in a row
+        self._reset_check_infra(card.id)
+        no_status = mark is not None and mark.worker_status is None
+        self.save_handoff(
+            card,
+            head_sha=self.wip_head(self.canonical(card.repo_id), attempt_id),
+            # DN-17 (a): no report: the worker's (empty) claims are marked unverified.
+            claims=WorkerClaims() if no_status else None,
+            outcome="task_fail",
+            reason=reason,
+            extra={"check_report": report.handoff_ko()[:4000], **self._attempt_facts(card.id, attempt_id)},
+        )
+        self.strike(card, reason, attempt_id=attempt_id)
+
+    def _record_content_id(self, attempt_id: str, cid: str) -> None:
+        with self.conn:
+            store.set_attempt_content_id(self.conn, attempt_id, cid)
+
+    def _on_same_as_fail(self, card_id: str, attempt_id: str, cid: str) -> None:
+        """DN-01: the attempt made a change a judge FAILed in this lineage. It is counted as
+        that FAIL (verifier_fail) with its findings handed over, before any R2 job or judge
+        run; the merge-time BLOCKED_FAIL and ``_fail_pinned`` stay as safety nets."""
+        self.busy.pop(card_id, None)
+        side = self.side_jobs.pop(card_id, None)
+        self._check_jobs().pop(card_id, None)  # no R2 job ran (DN-13 context)
+        card = store.get_card(self.conn, card_id)
+        if card is None or card.state not in (CardState.CHECKING, CardState.RED_CHECK):
+            return
+        if self.side_dropped(card_id, side):
+            return
+        self._record_content_id(attempt_id, cid)
+        fails = store.lineage_fails_by_patch_id(self.conn, card.id, "", content_id=cid)
+        if not fails:  # cannot happen (FAILs stay); the next tick checks it as usual
+            return
+        why = f"{SAME_AS_FAIL_KO} ({fails[-1].id})"
+        self.reset_infra(card.id)
         self._reset_check_infra(card.id)
         self.save_handoff(
             card,
             head_sha=self.wip_head(self.canonical(card.repo_id), attempt_id),
-            outcome="task_fail",
-            reason=reason,
-            extra={"check_report": report.handoff_ko()[:4000]},
+            verdict=fails[-1].verdict,
+            outcome="verifier_fail",
+            reason=why,
         )
-        self.strike(card, reason, attempt_id=attempt_id)
+        self.strike(card, why, attempt_id=attempt_id, verdict_id=fails[-1].id)
 
-    def _retry_checks(self, card: Card, reason: str, attempt_id: str) -> None:
+    def _hold_blocked(
+        self,
+        card: Card,
+        attempt_id: str,
+        report: pipeline.CheckReport | None,
+        mark: store.AttemptEndMark,
+        *,
+        checks: str,
+        kind: HoldKind = HoldKind.BLOCKED,
+        why: str | None = None,
+    ) -> None:
+        """DN-17 (b, c), owner 2026-12-07: a blocked attempt with a change. Whatever its
+        checks gave (``checks``: pass, fail, card_problem, or error / infra when they could
+        not finish), the card is held (never judged, no strike, never run again from
+        scratch) with the check report as hold facts, plus the card's pinned test ids on a
+        fail. Its snapshot becomes the resume seed, so the attempt after an unhold goes on
+        from it (``_resume_seed``). A card problem keeps its kind (DN-02)."""
+        self.reset_infra(card.id)
+        self._reset_check_infra(card.id)
+        text = report.handoff_ko()[:4000] if report is not None else ""
+        facts: dict[str, Any] = {"checks": checks, "check_report": text}
+        if checks == "fail":
+            acc = card.spec.acceptance
+            facts["test_ids"] = list(acc.test_ids) if acc is not None else []
+        if why is None and kind is HoldKind.CARD_PROBLEM and report is not None:
+            why = report.infra_error or ""
+        if why is not None:
+            facts["blocked_reason"] = mark.blocked_reason or ""
+        else:
+            why = f"blocked: {mark.blocked_reason}"
+        said = mark.claims or {}
+        claims = WorkerClaims(
+            done=str(said.get("done") or ""),
+            remaining=str(said.get("remaining") or ""),
+            caution=str(said.get("caution") or ""),
+            ruled_out=tuple(str(x) for x in said.get("ruled_out") or ()),
+        )
+        att = store.get_attempt(self.conn, attempt_id)
+        with self.conn:
+            if att is not None and att.result_tree:
+                seed = {"attempt": attempt_id, "start_tree": att.start_tree, "tree": att.result_tree}
+                store.kv_set(self.conn, kv_resume(card.id), seed, now=self.now())
+        self.save_handoff(
+            card,
+            head_sha=self.wip_head(self.canonical(card.repo_id), attempt_id),
+            claims=claims,
+            outcome=Outcome.SUCCEEDED.value,
+            reason=why,
+            extra={
+                "check_report": text,
+                HANDOFF_BLOCKED_REASON: mark.blocked_reason or "",
+                **self._attempt_facts(card.id, attempt_id),
+            },
+        )
+        level = events.Level.HIGH if kind is HoldKind.CARD_PROBLEM else events.Level.WARN
+        self.hold_one(card, why, level=level, kind=kind, facts=facts, attempt=attempt_id)
+
+    def _retry_checks(
+        self, card: Card, reason: str, attempt_id: str, *, blocked: store.AttemptEndMark | None = None
+    ) -> None:
         """An R2 problem (§5 infra, not counted). P1a-DEFAULT: the worker's result is
         kept and the same attempt is checked again after INFRA_BACKOFF_S * 2**(n-1);
         a new paid worker run would not help a broken R2 place (a missing r2_image).
@@ -301,6 +613,10 @@ class CheckMixin:
             prev = store.kv_get(self.conn, key)
             same = isinstance(prev, dict) and prev.get("attempt") == attempt_id
             n = (int(prev.get("n", 0) or 0) if same else 0) + 1
+            if n >= INFRA_HOLD_AFTER and blocked is not None:
+                store.kv_set(self.conn, key, None, now=now)
+                self._hold_blocked(card, attempt_id, None, blocked, checks="infra")  # DN-17 (b)
+                return
             if n >= INFRA_HOLD_AFTER:
                 store.kv_set(self.conn, key, None, now=now)
                 self.hold_one(

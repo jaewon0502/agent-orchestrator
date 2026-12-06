@@ -14,6 +14,9 @@ into ``main`` (its tests are red there). Its tests are pinned instead:
   build changes.
 - ``verify_hashes``: the pinned files are byte-for-byte what was pinned (§8.1
   item 3), and, given the acceptance globs, nothing else sits under them.
+- ``missing_package_modules``: the pre-filter of a build card's pinned Python
+  acceptance files before its paid run (DN-18): a module they import that no
+  build of that card can make.
 
 Git writes (objects, the ref) happen under ``canonical.lock()``. That lock is
 not re-entrant: a caller that already holds it passes ``lock_held=True``.
@@ -22,11 +25,13 @@ Nothing here opens the DB; the manager stores what these functions return.
 
 from __future__ import annotations
 
+import ast
 import contextlib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from orch import ids
+from orch import protected as prot
 from orch.gitops import EXEC_MODE, FILE_MODE, GITLINK_MODE, Canonical, matches_any
 
 ACCEPTANCE_REF_PREFIX = "refs/orch/acceptance/"
@@ -216,3 +221,96 @@ def verify_hashes(
         }
         problems += [f"고정되지 않은 파일이 수락 테스트 경로에 있습니다: {p}" for p in sorted(extra)]
     return problems
+
+
+#: DN-18: package roots a first-party import resolves from (the repo root, ``src/``).
+IMPORT_ROOTS = ("", "src/")
+#: Exceptions whose ``except`` makes the imports of its ``try`` optional.
+_OPTIONAL_IMPORT = frozenset({"ImportError", "ModuleNotFoundError", "Exception", "BaseException"})
+
+
+def _optional_try(node: ast.Try) -> bool:
+    for h in node.handlers:
+        names = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
+        for n in names:
+            if n is None or (isinstance(n, ast.Name) and n.id in _OPTIONAL_IMPORT):
+                return True
+            if isinstance(n, ast.Attribute) and n.attr in _OPTIONAL_IMPORT:
+                return True
+    return False
+
+
+def _type_checking(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _imported_modules(tree: ast.AST) -> list[str]:
+    """Absolute module names imported anywhere (functions too), minus optional ones:
+    under ``try`` with an ImportError handler, or under ``if TYPE_CHECKING``."""
+    out: list[str] = []
+
+    def walk(node: ast.AST) -> None:
+        if isinstance(node, ast.Import):
+            out.extend(a.name for a in node.names)
+            return
+        if isinstance(node, ast.ImportFrom):
+            if not node.level and node.module:
+                out.append(node.module)
+            return
+        if isinstance(node, ast.Try | ast.TryStar) and _optional_try(node):
+            for child in (*node.handlers, *node.orelse, *node.finalbody):
+                walk(child)
+            return
+        if isinstance(node, ast.If) and _type_checking(node.test):
+            for child in node.orelse:
+                walk(child)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk(child)
+
+    walk(tree)
+    return out
+
+
+def missing_package_modules(
+    sources: Mapping[str, str], tree_paths: Collection[str], provided: Sequence[str]
+) -> list[tuple[str, str]]:
+    """(file, module) for each module a Python acceptance file imports (inside functions
+    too) that is a submodule of a package the start tree has, is not in that tree and is
+    not under ``provided`` (owns globs of the build card and the cards it waits for): no
+    build of the card can make it, so its criteria cannot pass (DN-18).
+
+    Left alone: a top-level name the tree has no package for (third party, or a module
+    a card adds), relative imports, and optional imports (``_imported_modules``). The
+    checks after the build stay the backstop. A file that does not parse is skipped."""
+    if not sources:
+        return []
+    dirs = {p[: i + 1] for p in tree_paths for i, ch in enumerate(p) if ch == "/"}
+
+    def exists(base: str) -> bool:
+        return f"{base}.py" in tree_paths or f"{base}/__init__.py" in tree_paths or f"{base}/" in dirs
+
+    def made(base: str) -> bool:
+        return any(prot.globs_may_overlap(g, t) for g in provided for t in (f"{base}.py", f"{base}/**"))
+
+    out: list[tuple[str, str]] = []
+    for path in sorted(sources):
+        try:
+            tree = ast.parse(sources[path], filename=path)
+        except (SyntaxError, ValueError):
+            continue
+        for module in dict.fromkeys(_imported_modules(tree)):
+            parts = module.split(".")
+            roots = [r for r in IMPORT_ROOTS if f"{r}{parts[0]}/" in dirs]
+            if not roots or len(parts) < 2:
+                continue
+            for i in range(2, len(parts) + 1):
+                bases = [r + "/".join(parts[:i]) for r in roots]
+                if any(exists(b) for b in bases):
+                    continue
+                if not any(made(b) for b in bases):
+                    out.append((path, ".".join(parts[:i])))
+                break
+    return out

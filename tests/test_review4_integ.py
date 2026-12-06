@@ -16,6 +16,7 @@ import pytest
 
 from orch import pipeline
 from orch.handoff import render_worker_prompt
+from orch.manager.core import Manager
 from orch.model import CardKind, CardState
 from orch.store import repo as store
 from test_handoff import GOAL, card
@@ -47,6 +48,8 @@ def _card_problem_at(monkeypatch: pytest.MonkeyPatch, phase: str) -> Counter[str
         return real(canonical, card=card, **kw)
 
     monkeypatch.setattr(pipeline, "run_checks", fake)
+    if phase == "merge":  # DN-13 would reuse the attempt's PASS (main did not move)
+        monkeypatch.setattr(Manager, "reusable_check", lambda self, card, job, cand: None)
     return calls
 
 

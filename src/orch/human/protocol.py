@@ -434,6 +434,12 @@ def _enum_check(values: tuple[str, ...]) -> Check:
     return check
 
 
+def _bool_check(name: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise _bad(f"{name}: true 또는 false여야 합니다")
+    return value
+
+
 def _int_check(lo: int, hi: int) -> Check:
     def check(name: str, value: Any) -> int:
         if type(value) is not int or not lo <= value <= hi:
@@ -572,12 +578,18 @@ _SPECS: dict[Op, dict[str, _F]] = {
     Op.UNHOLD: {
         "target": _F(_id_check(ids.Kind.LINEAGE, ids.Kind.CARD), required=True),
         "note": _F(_text_check(500, multiline=False)),
+        # DN-02: release a card-problem hold although nothing changed (needs a note).
+        "force": _F(_bool_check),
     },
     # Metadata only: the token never crosses the socket (§19.3 `orch cred add`).
     Op.CRED_ADD: {
         "kind": _F(_enum_check(CRED_KINDS), required=True),
         "name": _F(_name_check),
         "vm": _F(_name_check),
+        # DN-11: when the token was issued (epoch s; default: now), and "only": "issued_at"
+        # for a token of unknown age (just that date, no new token).
+        "issued_at": _F(_int_check(0, 2**33)),
+        "only": _F(_enum_check(("issued_at",))),
     },
     Op.OFFERING_ENABLE: {"offering_id": _F(_offering_check, required=True)},
     Op.OFFERING_DISABLE: {
@@ -628,7 +640,8 @@ def describe_ko(op: Op | str, args: Mapping[str, Any]) -> str:
     if op is Op.POLICY_APPLY:
         return "제어 파일 반영"
     if op is Op.UNHOLD:
-        return f"보류 해제 {args.get('target', '')}".strip()
+        forced = " (바뀐 것 없이 강제)" if args.get("force") is True else ""
+        return f"보류 해제 {args.get('target', '')}{forced}".strip()
     if op is Op.OFFERING_ENABLE:
         return f"offering 다시 켜기 {args.get('offering_id', '')}".strip()
     if op in (Op.STOP, Op.RESUME):

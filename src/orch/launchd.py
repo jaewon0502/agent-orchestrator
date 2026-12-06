@@ -128,6 +128,8 @@ class InstallReport:
     commands: tuple[tuple[str, ...], ...]  # every launchctl argv that ran, in order
     errors: tuple[str, ...] = ()  # Korean, one per failed bootstrap
     loaded: Mapping[str, bool] = field(default_factory=dict)
+    #: Plists of this install under an older label prefix, booted out and removed (DN-28).
+    removed: tuple[Path, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -369,6 +371,26 @@ def _check_label_owner(path: Path, label: str, paths: Paths, uid: int | None) ->
     )
 
 
+def _same_state_root(wd: str | None, paths: Paths) -> bool:
+    if wd is None:
+        return False
+    return wd == str(paths.state_root) or os.path.realpath(wd) == os.path.realpath(paths.state_root)
+
+
+def stale_labels(paths: Paths, keep: Sequence[str], agents_dir: Path) -> list[str]:
+    """Labels of this install (its plist's WorkingDirectory is this state root) under
+    another prefix than ``keep``: left behind when the person changed the prefix (DN-28)."""
+    suffixes = tuple(label.split(".agent-orchestrator.", 1)[1] for label in labels())
+    out: list[str] = []
+    for path in sorted(agents_dir.glob("*.agent-orchestrator.*.plist")):
+        label = path.name.removesuffix(".plist")
+        if label in keep or label.rsplit(".", 1)[-1] not in suffixes or path.is_symlink():
+            continue
+        if _same_state_root(_plist_state_root(path), paths):
+            out.append(label)
+    return out
+
+
 # --------------------------------------------------------------------------- launchctl
 
 
@@ -388,8 +410,10 @@ def install(
 
     P1a-DEFAULT: an agent of this install already loaded under the same label is booted
     out first, so a second install picks up the new plist (``bootstrap`` refuses a loaded
-    label). Raises LaunchdError before writing anything when the inputs are unusable, the
-    state root cannot hold the socket, or another install owns the labels.
+    label). Agents of this install under an older prefix are booted out and their plists
+    removed first (DN-28), so two managers never watch one state root. Raises LaunchdError
+    before writing anything when the inputs are unusable, the state root cannot hold the
+    socket, or another install owns the labels.
     """
     mgr_label, wd_label = labels(resolve_label_prefix(paths, label_prefix))
     env = launch_env(environ)
@@ -410,6 +434,19 @@ def install(
     commands: list[tuple[str, ...]] = []
     errors: list[str] = []
     loaded: dict[str, bool] = {}
+    removed: list[Path] = []
+    for old in stale_labels(paths, tuple(plists), adir):
+        argv = (LAUNCHCTL, "bootout", f"{domain}/{old}")
+        commands.append(argv)
+        try:
+            _run(run, argv)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            os.unlink(adir / f"{old}.plist")
+            removed.append(adir / f"{old}.plist")
+        except FileNotFoundError:
+            pass
     for label, data in plists.items():
         path = adir / f"{label}.plist"
         _write_atomic(path, data, PLIST_MODE)
@@ -429,7 +466,13 @@ def install(
         if not ok:
             rc = "?" if cp is None else cp.returncode
             errors.append(f"{label}: launchctl bootstrap 실패 (종료 코드 {rc})")
-    return InstallReport(plists=tuple(written), commands=tuple(commands), errors=tuple(errors), loaded=loaded)
+    return InstallReport(
+        plists=tuple(written),
+        commands=tuple(commands),
+        errors=tuple(errors),
+        loaded=loaded,
+        removed=tuple(removed),
+    )
 
 
 def uninstall(

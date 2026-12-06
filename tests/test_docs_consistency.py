@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from orch import cards, cliver
+from orch import protected as prot
 from orch.adapters import agy
 from orch.cli import setup
 from orch.dev import checks
@@ -123,6 +124,15 @@ def test_usage_card_rules_state_skip_and_test_only_rules() -> None:
     assert "build 카드는 테스트 파일을 더하거나 고치거나 지울 수 없습니다" in rules
 
 
+def test_design_protected_list_names_the_decision_records() -> None:
+    """DN-36: §9.3 lists the decision records, which only plan cards change (§10)."""
+    section = _design_section("### 9.3 ")
+    for glob in (*prot.DECISION_GLOBS, *prot.CONTRACT_GLOBS):
+        assert prot.is_protected(glob.replace("**", "x.md")) is not None, glob
+    assert all(f"`{g}`" in section for g in prot.DECISION_GLOBS)
+    assert "plan 카드만" in section
+
+
 # ------------------------------------------------------------- agy commander
 
 
@@ -142,6 +152,7 @@ _SETUP_STEP_WORDS = {
     "claude_token": "setup-token",
     "agy_login": "agy 로그인 확인",
     "control_files": "제어 파일 확인",
+    "cli": "CLI 버전 확인",
     "resident": "관리 프로그램 상주",
     "policy": "제어 파일 반영",
 }
@@ -176,6 +187,7 @@ def test_usage_first_run_names_the_steps_in_code_order() -> None:
         "setup-token 붙여 넣기",
         "agy 로그인 확인",
         "제어 파일 채우기",
+        "`agy` 버전 확인",
         "`launchd` 상주",
         "제어 파일 반영",
     )

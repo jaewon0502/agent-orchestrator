@@ -29,6 +29,7 @@ from orch import redact
 from orch.adapters.agy import EFFORTS as AGY_EFFORTS
 from orch.adapters.claude import EFFORT_LEVELS as CLAUDE_EFFORTS
 from orch.model import Offering, RoleName
+from orch.router import lacks_cross_verifier, same_model
 
 POLICY = "policy.toml"
 ROUTES = "routes.toml"
@@ -743,6 +744,43 @@ class ControlConfig:
         """``<name>@<sha256 prefix>`` of the rubric text, for Verdict.rubric_version (§8.5)."""
         digest = hashlib.sha256(self.rubrics[name].encode("utf-8")).hexdigest()[:12]
         return f"{name}@{digest}"
+
+
+#: Worker roles whose output a verify offering must be able to judge with another model
+#: (§8.4 decision 3, DN-24).
+JUDGED_ROLES = (RoleName.BUILD, RoleName.TEST, RoleName.CHORE)
+
+
+def apply_problems(config: ControlConfig) -> list[str]:
+    """Problems `orch policy diff|apply` and setup step 4 refuse on top of the schema (Korean).
+
+    Not part of ``parse_control``: an applied snapshot from before these checks still loads.
+    - DN-04: two aliases naming the same model (``router.same_model``) with different
+      vendors. No model-name prefix table (§4.1); an agy alias that names another Claude
+      model and calls it "google" is a label error the code accepts.
+    - DN-24: a build, test or chore offering with no verify offering of another model
+      (aliases resolved): no verdict on its output could merge (decision 3), which the
+      manager would otherwise learn only after a paid attempt and its R2 checks.
+    """
+    errors: list[str] = []
+    named = [(f"harness.{h}.{n}", a) for h, per in config.aliases.items() for n, a in per.items() if a.model]
+    for i, (where_a, a) in enumerate(named):
+        for where_b, b in named[i + 1 :]:
+            if a.vendor != b.vendor and same_model(a.model, b.model):
+                errors.append(
+                    f"{ALIASES} {where_a} / {where_b}: 같은 모델({a.model} / {b.model})인데 vendor가 "
+                    f"다릅니다({a.vendor} / {b.vendor}). 모델을 만든 회사 하나로 맞추세요(§8.4)"
+                )
+    verifiers = config.routes.get(RoleName.VERIFY, ())
+    for role in JUDGED_ROLES:
+        for o in config.routes.get(role, ()):
+            if lacks_cross_verifier(o, verifiers):
+                errors.append(
+                    f"{ROUTES} roles.{role.value}: {o.id}({o.model})와 모델이 다른 verify offering이 "
+                    "없습니다. 같은 모델의 판정은 병합 조건(다른 모델의 PASS, 결정 3)을 채우지 못하니 "
+                    "roles.verify에 다른 모델을 더하세요"
+                )
+    return errors
 
 
 def rubric_file(name: str) -> str:

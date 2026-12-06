@@ -62,13 +62,14 @@ from orch.manager.checking import CheckMixin
 from orch.manager.judging import JudgeMixin
 from orch.manager.merging import MergeMixin
 from orch.manager.ops import OpsMixin
-from orch.manager.places import Places
+from orch.manager.places import MAC_PLACE, Places
 from orch.manager.recovery import RecoveryMixin
 from orch.manager.repos import Canonicals
 from orch.manager.schedule import HARNESS_OFF_KO, ScheduleMixin
+from orch.manager.setup_checks import SetupChecksMixin
 from orch.model import Card, CardState, MergeStatus, Offering
 from orch.pipeline import Baseline, R2Plan
-from orch.router import BundleKey, BundleState, disable_reason_ko
+from orch.router import BundleKey, BundleState, disable_reason_ko, login_seat_limit
 from orch.runners.base import R2Backend
 from orch.session import clean_text
 from orch.store import db as storedb
@@ -270,7 +271,7 @@ class SideJob:
         return scope == "vendor" and self.offering.model_vendor == target
 
 
-class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, RecoveryMixin):
+class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, RecoveryMixin, SetupChecksMixin):
     """The P1a manager. See the module docstring.
 
     Injection points (production wiring in ``orch.manager.__main__``):
@@ -293,6 +294,9 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
       and every CLI_FOLLOW_EVERY_S, probation after each run. None: not followed.
     - ``agy_login``: one ``agy usage`` login check (``AgyLoginResult``, owner decision 5),
       called on a worker thread. None: not checked.
+    - ``agy_usage``: model -> whether ``agy usage`` shows quota left for it (DN-12, §4.4
+      rule 9), called once on the attempt or judge thread after an agy run ended on a 429.
+      None: not asked (such a 429 stays a transient refusal).
     - ``awake``: told every tick whether the Mac must stay awake (owner decision 5;
       production: ``caffeinate``). None: not managed.
     - ``commit_identity``: author of the manager's commits on main; None: the one setup
@@ -324,6 +328,7 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         log: Callable[[str], None] | None = None,
         cli: CliPins | None = None,
         agy_login: Callable[[], AgyLoginResult] | None = None,
+        agy_usage: Callable[[str], bool | None] | None = None,
         awake: Callable[[bool], None] | None = None,
         commit_identity: CommitIdentity | None = None,
     ) -> None:
@@ -350,6 +355,7 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         self._log = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
         self.cli = cli
         self.agy_login = agy_login
+        self.agy_usage = agy_usage
         self.awake = awake
         self.commit_identity = commit_identity
         #: Manager time of the next CLI follow-up / agy login check (None: not before start).
@@ -377,6 +383,9 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         self.busy: dict[str, str] = {}
         #: card id -> its judge, check or merge job, for stops (§11.2); see SideJob.
         self.side_jobs: dict[str, SideJob] = {}
+        #: Login-home seats taken by runs that are neither attempts nor judges (owner ->
+        #: (harness, place)), e.g. a free ``agy usage`` call (DN-20, ``login_busy``).
+        self.login_seats: dict[str, tuple[str, str]] = {}
         #: card id -> why it waits for a cross-vendor judge (shown as 결정 필요).
         self.judge_waiting: dict[str, str] = {}
         #: card id -> {verify offering id: until} skipped after it gave no usable verdict.
@@ -388,8 +397,8 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         #: repo id -> card id being merged.
         self.merging: dict[str, str] = {}
         self.baselines: dict[str, dict[object, Baseline]] = {}
-        #: The docker host the baselines were measured on (see r2_plan).
-        self._baseline_place: HostConfig | None = None
+        #: The docker host and image id the baselines were measured on (see r2_plan).
+        self._baseline_place: tuple[HostConfig, str | None] | None = None
         self._r2_backends: dict[str, R2Backend] = {}
         #: host id -> (why its R2 backend could not be built, when); retried after R2_RETRY_S.
         self.r2_errors: dict[str, tuple[str, float]] = {}
@@ -438,6 +447,7 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             self._load_config()
             self._load_bundles()
             self._recover()
+            self.setup_checks_start()  # DN-06 c, DN-10, DN-11, DN-37 (setup_checks.py)
             self._heartbeat()
             with self.conn:
                 self.emit(events.Kind.MANAGER_STARTED, events.Level.INFO, payload={"pid": self.manager_pid})
@@ -588,6 +598,7 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         if self.config is not None and stop_ok:
             phase(self._expire_judge_exclusions, now)
             phase(self._promote_waiting)
+            phase(self._r2_places_tick, now)  # DN-19/21/32/13: free R2 checks, under a pause too
             try:
                 paused = self.paused()
             except Exception as e:  # cannot tell: hold new judge runs and merges
@@ -603,6 +614,7 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             if not paused:
                 phase(self._dispatch_merges)
         phase(self._cli_tick, now)
+        phase(self._setup_tick, now)
         phase(self._keep_awake_tick)
         if errors:
             for name, e in errors[1:]:
@@ -851,6 +863,7 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         self.config_error = None
         self._r2_backends.clear()
         self.r2_errors.clear()
+        self._r2_states().clear()  # DN-19: every place is checked again after an apply
         try:
             self.places.set_mode(Mode(self.config.policy.memory.mode))
         except ValueError:
@@ -896,6 +909,7 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         super().apply_router_actions(
             offering, classification, harness_version, started_at=started_at, run_id=run_id
         )
+        self.claude_auth_invalid_relabel(offering, classification)  # DN-11: the token step turns it on
         if (
             offering.harness == AGY_HARNESS
             and getattr(classification, "outcome", None) is Outcome.AUTH_INVALID
@@ -926,25 +940,22 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         for host in hosts:
             if not (host.enabled and host.kind in DOCKER_KINDS):
                 continue
-            backend = self._r2_backends.get(host.id)
+            backend = self._r2_backend(host)
             if backend is None:
-                failed = self.r2_errors.get(host.id)
-                if failed is not None and self.now() - failed[1] < R2_RETRY_S:
-                    continue
-                try:
-                    backend = self.r2_factory(host)
-                except Exception as e:
-                    self._r2_failed(host, e)
-                    continue
-                self.r2_errors.pop(host.id, None)
-                self._r2_backends[host.id] = backend
-            if host != self._baseline_place:
+                continue
+            # DN-19/DN-21/DN-32: only a place that passed its readiness check, is not
+            # down and has its image's shadow names measured takes R2 jobs.
+            place = self.r2_place_ready(host, backend)
+            if not place.ready:
+                continue
+            if (host, place.image_id) != self._baseline_place:
                 # §8.1 item 4 compares a candidate with the base run in the same place:
-                # another host, kind, target or r2_image (policy apply, or the fallback to
-                # docker_local) drops every full-test baseline measured on the old one.
-                # Jobs still running keep their own (now detached) cache.
+                # another host, kind, target, r2_image or image id (policy apply, a rebuilt
+                # image, or the fallback to docker_local) drops every full-test baseline
+                # measured on the old one. Jobs still running keep their own (now
+                # detached) cache.
                 self.baselines.clear()
-                self._baseline_place = host
+                self._baseline_place = (host, place.image_id)
             return R2Plan(
                 backend=backend,
                 image=host.r2_image or "",
@@ -952,8 +963,27 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
                 cpus=R2_CPUS,
                 pids_limit=R2_PIDS,
                 timeout_s=self.r2_timeout_s,
+                host_id=host.id,
+                image_id=place.image_id,
+                shadow_names=place.shadow_names,
             )
         return None
+
+    def _r2_backend(self, host: HostConfig) -> R2Backend | None:
+        """The host's R2 backend, built once per applied config (None: not buildable now)."""
+        backend = self._r2_backends.get(host.id)
+        if backend is None:
+            failed = self.r2_errors.get(host.id)
+            if failed is not None and self.now() - failed[1] < R2_RETRY_S:
+                return None
+            try:
+                backend = self.r2_factory(host)
+            except Exception as e:
+                self._r2_failed(host, e)
+                return None
+            self.r2_errors.pop(host.id, None)
+            self._r2_backends[host.id] = backend
+        return backend
 
     def _r2_failed(self, host: HostConfig, e: Exception) -> None:
         why = f"{type(e).__name__}: {e}"[:300]
@@ -1198,6 +1228,8 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             if not self._agy_login_forced and not self._agy_login_wanted():
                 self._agy_login_at = now + AGY_LOGIN_EVERY_S
                 return
+            if AGY_HARNESS in self.login_busy():
+                return  # DN-20: `agy usage` shares the login home; it runs once the seat frees
             self._agy_login_running = True
             self._agy_login_forced = False
             try:
@@ -1349,6 +1381,50 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             )
             back.append(o.id)
         return back
+
+    # ------------------------------------------------------------------ login seats (DN-20)
+
+    def login_busy(self, place: str = MAC_PLACE) -> set[str]:
+        """Harnesses whose login home at ``place`` is taken (§4.3 item 2): a CLI whose
+        capability says ``per_home`` runs one process per login home (one OS user) at a time
+        (``router.login_seat_limit``). Counted from what runs now: attempts, judges (on the
+        Mac in P1a), the agy login check and ``login_seats``, so every end path, a setup
+        failure or a restart included, frees the seat with the run. Main thread."""
+        users: dict[str, int] = {}
+
+        def add(harness: str) -> None:
+            users[harness] = users.get(harness, 0) + 1
+
+        for ra in self.running.values():
+            if ra.place == place:
+                add(ra.offering.harness)
+        for job in self.side_jobs.values():
+            if job.kind == "judge" and job.offering is not None and place == MAC_PLACE:
+                add(job.offering.harness)
+        if self._agy_login_running and place == MAC_PLACE:
+            add(AGY_HARNESS)
+        for harness, where in self.login_seats.values():
+            if where == place:
+                add(harness)
+        busy = set()
+        for harness, n in users.items():
+            cap = getattr(self.adapters.get(harness), "capability", None)
+            limit = login_seat_limit(getattr(cap, "auth_concurrency", ""))
+            if limit is not None and n >= limit:
+                busy.add(harness)
+        return busy
+
+    def take_login_seat(self, owner: str, harness: str, place: str = MAC_PLACE) -> bool:
+        """Take a seat for a run that is neither an attempt nor a judge (e.g. a free
+        ``agy usage`` call); False when the home is taken. ``release_login_seat`` on every
+        end path. Main thread."""
+        if harness in self.login_busy(place):
+            return False
+        self.login_seats[owner] = (harness, place)
+        return True
+
+    def release_login_seat(self, owner: str) -> None:
+        self.login_seats.pop(owner, None)
 
     def request_agy_login_check(self, *, force: bool = False) -> None:
         """Check the agy login on the next tick (an agy offering was turned on, or an agy
@@ -1502,8 +1578,8 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
                 continue
             if state is CardState.READY and cid in person:
                 continue
-            if no_r2 and state in R2_STATES:
-                continue
+            if no_r2 and (state in R2_STATES or state is CardState.READY):
+                continue  # DN-19: a ready card waits for a docker host too
             return True
         return False
 

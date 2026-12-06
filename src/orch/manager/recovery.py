@@ -6,7 +6,12 @@ Runs once in ``Manager.start`` before the first tick, on the main thread:
    still alive and still ours (the self-deadline wrapper's command line names
    the attempt's directory), the attempt ends ``superseded`` "관리 프로그램 재시작"
    (not counted, §5), the card goes back to READY (STOPPED under a stop), and
-   the leftover worktree is removed. The wip ref keeps the work.
+   the leftover worktree is removed. The wip ref keeps the work, and its last
+   snapshot is the next attempt's resume seed and handoff (DN-15 part 1) when it
+   holds a change and no §6.4 pattern finding. An attempt whose end mark was
+   committed but not its end (DN-15 part 2) takes the done path from the mark:
+   a change goes to CHECKING, a blocked one without a change is held, a counted
+   failure is a strike; any other mark restarts as above.
    Judge CLIs recorded as running (``judging.KV_JUDGE_RUNS``) are killed the same
    way (their self-deadline wrapper names the judge's directory) and the judges'
    leftover directories are removed, before JUDGING cards are dispatched again, so
@@ -33,8 +38,12 @@ from pathlib import Path
 from typing import Any
 
 from orch import acceptance, events, mergeq, peercheck, proc
+from orch.attempt import snapshot_leaks
 from orch.gitops import GitError, RepoLockTimeout
-from orch.model import CardKind, CardState
+from orch.handoff import STATUS_BLOCKED
+from orch.manager.repos import WIP_REF_PREFIX, kv_handoff
+from orch.manager.schedule import kv_resume
+from orch.model import TERMINAL_CARD_STATES, AttemptRecord, Card, CardKind, CardState, HoldKind
 from orch.store import repo as store
 from orch.types import Outcome
 
@@ -49,6 +58,7 @@ class RecoveryMixin:
 
     def _recover(self) -> None:
         now = self.now()
+        self._recover_retries(now)
         killed = self._recover_attempts(now)
         judges = self._recover_judges()
         actions = mergeq.recover(self.conn, self.canonicals.all(self.conn), now=now)
@@ -73,6 +83,27 @@ class RecoveryMixin:
                 )
         self._check_stop_file()
 
+    def _recover_retries(self, now: float) -> None:
+        """DN-07: the retry memory and judge exclusions the last run wrote to ``card_retry``
+        come back, cut to ``now`` (a backoff or an exclusion that ended is gone). A vendor
+        that refused a card's content stays blocked for it (§5 policy_block). Rows of a
+        missing, merged or cancelled card, and rows with nothing left, go."""
+        for rec in store.list_card_retries(self.conn):
+            card = store.get_card(self.conn, rec.card_id)
+            live = rec.live(now)
+            if card is None or card.state in TERMINAL_CARD_STATES or live.empty:
+                with self.conn:
+                    store.clear_card_retry(self.conn, rec.card_id)
+                continue
+            rs = self._retry_for(card.id)
+            rs.blocked_vendors |= live.blocked_vendors
+            rs.avoid |= live.avoid
+            rs.not_before = max(rs.not_before, live.not_before)
+            if live.judge_excluded:
+                self.judge_excluded.setdefault(card.id, {}).update(live.judge_excluded)
+            if live != rec:
+                self._persist_retry(card.id)
+
     def _recover_attempts(self, now: float) -> list[str]:
         running = store.list_running_attempts(self.conn)
         if not running:
@@ -93,6 +124,16 @@ class RecoveryMixin:
         for att in running:
             if att.pgid in alive:
                 self._kill_orphan(att.id, att.pgid, table)
+            card = store.get_card(self.conn, att.card_id)
+            live = card is not None and card.state is CardState.RUNNING
+            stopped = stopped_all or self.card_stopped(att.card_id, stops)
+            mark = store.get_attempt_end_mark(self.conn, att.id) if live and not stopped else None
+            if card is not None and mark is not None and self._recover_marked(card, att, mark, now):
+                _remove_tree(self.paths.worktree(att.id))
+                out.append(att.id)
+                continue
+            # Git reads before the transaction (DN-15 part 1).
+            seed = self._restart_seed(card, att) if card is not None and live else None
             with self.conn:
                 store.finish_attempt(
                     self.conn, att.id, outcome=Outcome.SUPERSEDED, reason=RESTART_REASON, ended_at=now
@@ -105,15 +146,112 @@ class RecoveryMixin:
                 )
                 card = store.get_card(self.conn, att.card_id)
                 if card is not None and card.state is CardState.RUNNING:
-                    target = (
-                        CardState.STOPPED
-                        if stopped_all or self.card_stopped(card.id, stops)
-                        else CardState.READY
-                    )
+                    if seed is not None:
+                        self._save_restart_seed(card, att, seed, now)
+                    target = CardState.STOPPED if stopped else CardState.READY
                     self.set_card_state(card, target, expect=CardState.RUNNING, reason=RESTART_REASON)
             _remove_tree(self.paths.worktree(att.id))
             out.append(att.id)
         return out
+
+    def _restart_seed(self, card: Card, att: AttemptRecord) -> tuple[str, str] | None:
+        """DN-15 part 1: (wip commit, tree) of the attempt's last collector snapshot when it
+        holds a change from the attempt's start tree and no new §6.4 pattern finding (a
+        snapshot taken while running was never scanned); None otherwise, also when git
+        cannot tell (the restart then starts over, as before)."""
+        try:
+            canonical = self.canonical(card.repo_id)
+            head = canonical.ref_value(WIP_REF_PREFIX + att.id)
+            if head is None or not att.start_tree:
+                return None
+            tree = canonical.tree_of(head)
+            if tree == canonical.tree_of(att.start_tree):
+                return None
+            leaks = snapshot_leaks(canonical, att.start_tree, tree)
+        except Exception as e:
+            self._log(f"wip snapshot of {att.id} not resumed after the restart: {e!r}")
+            return None
+        if leaks:
+            # The excluded result is not carried on; the count only, never the text (§6.4).
+            self._log(f"wip snapshot of {att.id} not resumed: {len(leaks)} leak finding(s)")
+            return None
+        return head, tree
+
+    def _save_restart_seed(self, card: Card, att: AttemptRecord, seed: tuple[str, str], now: float) -> None:
+        """Inside ``with conn``: the stop path's handoff and resume seed (§11.2), for a
+        restart (DN-15 part 1). The next attempt starts from the snapshot while main has
+        not moved (``_resume_seed``); the handoff names it either way."""
+        head, tree = seed
+        self.save_handoff(
+            card,
+            head_sha=head,
+            outcome=Outcome.SUPERSEDED.value,
+            reason=RESTART_REASON,
+            extra={**self._carry_handoff(card), **self._attempt_facts(card.id, att.id)},
+        )
+        resume = {"attempt": att.id, "start_tree": att.start_tree, "tree": tree}
+        store.kv_set(self.conn, kv_resume(card.id), resume, now=now)
+
+    def _recover_marked(self, card: Card, att: AttemptRecord, mark: store.AttemptEndMark, now: float) -> bool:
+        """DN-15 part 2: the attempt's end mark was committed, its end was not (a crash
+        between the two transactions of ``_on_attempt_done``). P1a-DEFAULT: the done path
+        is taken from the mark for a change to check (CHECKING; a blocked one is held after
+        its checks, DN-17), a blocked attempt without a change (held) and a counted failure
+        (a strike). False for any other mark (a leak, a stop, an infra outcome): the
+        restart path then runs. The usage, router and breaker records of that attempt are
+        lost with the crash."""
+        if mark.leaked:
+            return False
+        check = mark.outcome is Outcome.SUCCEEDED and bool(mark.result_tree) and mark.changed
+        blocked = mark.outcome is Outcome.SUCCEEDED and mark.worker_status == STATUS_BLOCKED
+        if not (check or blocked or mark.counts_as_failure):
+            return False
+        try:
+            head = self.wip_head(self.canonical(card.repo_id), att.id) if mark.result_tree else None
+        except Exception:  # the handoff then names the earlier snapshot
+            head = None
+        reason = mark.reason or ""
+        with self.conn:
+            store.finish_attempt(
+                self.conn,
+                att.id,
+                outcome=mark.outcome,
+                reason=reason[:500],
+                result_tree=mark.result_tree,
+                counts_as_failure=mark.counts_as_failure,
+                ended_at=now,
+            )
+            if mark.result_tree and store.kv_get(self.conn, kv_resume(card.id)) is not None:
+                store.kv_set(self.conn, kv_resume(card.id), None, now=now)  # as _on_attempt_done
+            self.emit(
+                events.Kind.ATTEMPT_FINISHED,
+                events.Level.WARN,
+                subjects={"attempt": att.id, "card": att.card_id, "lineage": att.lineage_id},
+                payload={
+                    "outcome": mark.outcome.value,
+                    "reason": reason[:300],
+                    "counts": mark.counts_as_failure,
+                    "recovered": True,
+                },
+            )
+            if check:
+                self.set_card_state(card, CardState.CHECKING, expect=CardState.RUNNING, reason=reason)
+                return True
+            if blocked:
+                self.reset_infra(card.id)
+                self.hold_one(card, f"blocked: {mark.blocked_reason}", kind=HoldKind.BLOCKED, attempt=att.id)
+                return True
+            prev = store.kv_get(self.conn, kv_handoff(card.id))
+            self.save_handoff(
+                card,
+                head_sha=head or (prev.get("head_sha") if isinstance(prev, dict) else None),
+                outcome=mark.outcome.value,
+                reason=reason,
+                extra=self._attempt_facts(card.id, att.id),
+            )
+            self.reset_infra(card.id)
+            self.strike(card, reason, attempt_id=att.id)
+        return True
 
     def _recover_judges(self) -> list[str]:
         """Judge CLIs of the previous run (§2.1): a group still alive and still ours is

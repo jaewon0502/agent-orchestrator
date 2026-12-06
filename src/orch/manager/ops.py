@@ -30,14 +30,17 @@ from orch.human.server import PeerContext
 from orch.manager.repos import (
     DEFAULT_FULL_TEST,
     MAIN_BRANCH,
+    MAIN_REF,
     criterion_to_json,
     insert_lineage,
     kv_full_test,
     kv_infra,
     kv_integrity,
+    private_root_clash,
     source_repo_path,
 )
 from orch.manager.schedule import LEAK_DISABLED_REASON
+from orch.manager.setup_checks import TOKEN_KIND
 from orch.model import CardState, Goal, GoalState, HoldKind, MergeStatus, Repo
 from orch.store import repo as store
 
@@ -46,7 +49,26 @@ LOG_LINES = 200
 #: P1a-DEFAULT: `orch policy diff` text is cut here (the CLI prints it whole).
 DIFF_MAX = 100_000
 CRED_READ_FAILED = "자격증명을 읽지 못했습니다"
+#: DN-37: a repository may neither hold nor sit inside orch's private roots (§9.3).
+PRIVATE_ROOT_REPO_KO = "orch의 설정·상태 폴더를 품거나 그 안에 있는 저장소는 등록하지 않습니다"
 TERMINAL = (CardState.MERGED, CardState.CANCELLED)
+FORCE_NOTE_KO = "바뀐 것 없이 강제로 풀려면 왜 그런지 --note로 적어 주세요"
+
+
+def _unchanged_ko(unchanged: list[tuple[Any, str | None]]) -> str:
+    """DN-02: why an unhold of an unchanged card-problem hold is refused, and what to do."""
+    card, reason = unchanged[0]
+    more = f" 외 {len(unchanged) - 1}장" if len(unchanged) > 1 else ""
+    why = f"({reason[:120]})" if reason else ""
+    return (
+        f"{card.id}{more}은 카드 문제로 보류됐고{why} 그 뒤 카드, main, 제어 설정, 수락 테스트 고정, "
+        "R2 이미지 가운데 바뀐 것이 없어 다시 해도 같은 이유로 보류됩니다. 카드를 고쳐야 하면 "
+        f"목표를 취소하고(orch goal cancel {card.goal_id}) 고친 카드로 다시 넣거나, 원인이 된 설정이나 "
+        "main을 고친 뒤 푸세요. R2 이미지를 다시 만들었다면 지금 준비 확인을 다시 하니 잠시 뒤 다시 푸세요. "
+        "그래도 그대로 다시 하려면 --force와 --note를 함께 주세요"
+    )
+
+
 #: P1a-DEFAULT: goal_add waits this long for a new repository's import, which runs on a
 #: worker thread (§2.1: git calls stay off the command thread), then answers "pending"
 #: so the answer stays inside the ~5 s budget (§19.3) and the main loop keeps ticking.
@@ -184,6 +206,8 @@ class OpsMixin:
             source = source_repo_path(a["repo"])
             if source is None:
                 return fail(req.id, ErrorCode.BAD_REQUEST, "git 작업 폴더가 아닙니다")
+            if private_root_clash(source, self.paths):
+                return fail(req.id, ErrorCode.REFUSED, PRIVATE_ROOT_REPO_KO)
             repo = store.repo_by_source_path(self.conn, str(source))
             if repo is None:
                 imp = imports.get(str(source)) or self._start_import(source)
@@ -205,6 +229,8 @@ class OpsMixin:
         # canonical's own (§2.1) and refs/remotes/source/* is read only at registration.
         with self.conn:
             gid = self._insert_goal(repo.id, a["prompt"], a.get("milestone"))
+        if imp is None:  # DN-09: a registered repo's source may have moved on since
+            self.request_source_compare(repo.id)
         return ok(req.id, {"goal_id": gid, "repo_id": repo.id, "state": GoalState.NEEDS_CARDS.value})
 
     def _insert_goal(self, repo_id: str, prompt: str, milestone: str | None, gid: str | None = None) -> str:
@@ -397,6 +423,7 @@ class OpsMixin:
         for cid in cancelled:
             self.judge_waiting.pop(cid, None)
             self.waiting_reason.pop(cid, None)
+            self.forget_retry(cid)  # DN-07: its stored retry state goes with it
             # A running judge or R2 check of a cancelled card would only spend (§11.2).
             self.stop_side_jobs("card", cid, CANCEL, "목표 취소")
         return ok(req.id, {"goal_id": goal.id, "cards": len(cancelled), "attempts": n})
@@ -418,6 +445,14 @@ class OpsMixin:
             cards_mod.LineageInfo(id=lin.id, owns_paths=lin.owns_paths, test_ids=lin.test_ids, held=lin.held)
             for lin in store.list_lineages(self.conn, goal.repo_id)
         ]
+        # DN-14: main's files, so a card that names a missing file is fixed while its
+        # author is here. Unreadable: not checked (the check at start stays).
+        try:
+            canonical = self.canonical(goal.repo_id)
+            base_paths: list[str] | None = list(canonical.ls_tree(canonical.tree_of(MAIN_REF)))
+        except Exception as e:
+            self._log(f"main tree of {goal.repo_id} not read at card add: {e!r}")
+            base_paths = None
         with self.conn:
             result = cards_mod.intake(
                 specs,
@@ -426,6 +461,7 @@ class OpsMixin:
                 issue_id=lambda kind: store.next_id(self.conn, kind),
                 lineages=lineages,
                 now=now,
+                base_paths=base_paths,
             )
             if not result.ok:
                 return fail(req.id, ErrorCode.BAD_REQUEST, _errors_ko(result.errors))
@@ -463,6 +499,7 @@ class OpsMixin:
                     payload={"state": GoalState.ACTIVE.value},
                 )
         notes = [f"{acc.card.id}: {n}" for acc in result.cards for n in acc.notes_ko]
+        notes += self.r2_runner_notes([acc.card for acc in result.cards])  # DN-19
         return ok(
             req.id,
             {
@@ -491,6 +528,7 @@ class OpsMixin:
                 "changed": plan.changed,
                 "diff": plan.diff_text[:DIFF_MAX],
                 "ignored": list(plan.ignored),
+                "r2_preflight": self.r2_preflight_lines(),  # DN-19
             },
         )
 
@@ -506,6 +544,9 @@ class OpsMixin:
                 req.id, ErrorCode.CONFLICT, "본 뒤에 제어 파일이 바뀌었습니다. orch policy diff를 다시 보세요"
             )
         if not plan.changed:
+            # The to-dos say "policy apply" after a fix outside the control files (an image
+            # rebuilt under the same tag, a plugin added): look at R2 again in any case.
+            self.r2_apply_recheck()
             return ok(req.id, {"snapshot_id": None, "plan_hash": plan.hash, "changed": False})
         now = self.now()
         with self.conn:
@@ -520,9 +561,11 @@ class OpsMixin:
                 payload={"snapshot": sid, "hash": plan.hash[:16]},
             )
         self._load_config()
+        self.r2_apply_recheck()  # DN-13: main's blocking baselines are measured again
         self.apply_policy_to_adapters()
         if any(o.harness == AGY_HARNESS for o in plan.config.offerings()):
             self.request_agy_login_check()  # owner decision 5: agy offerings may be new or back
+        self.setup_after_policy_apply()  # DN-10, DN-11: claude_plan offerings may be new
         return ok(req.id, {"snapshot_id": sid, "plan_hash": plan.hash, "changed": True})
 
     def apply_policy_to_adapters(self) -> None:
@@ -633,6 +676,16 @@ class OpsMixin:
                     return fail(req.id, ErrorCode.NOT_FOUND, "그런 카드가 없습니다")
                 lineage_id = card.lineage_id
                 held = [card] if card.state is CardState.HELD else []
+            force = req.args.get("force") is True
+            if force and not req.args.get("note"):
+                return fail(req.id, ErrorCode.BAD_REQUEST, FORCE_NOTE_KO)
+            unchanged = [] if force else self._unchanged_card_problems(held)
+            if unchanged:
+                # DN-02: an image rebuilt under the same tag shows only in a readiness
+                # check's image id: check every place again now, so a retry sees it.
+                for st in self._r2_states().values():
+                    st.recheck = True
+                return fail(req.id, ErrorCode.CONFLICT, _unchanged_ko(unchanged))
             lin = store.get_lineage(self.conn, lineage_id)
             if lin is not None and lin.held:
                 # P1a-DEFAULT: unholding a card also lifts its lineage's hold (strikes restart).
@@ -646,13 +699,32 @@ class OpsMixin:
                     if store.kv_get(self.conn, _kv_hold_lineages(c.id)) is not None:
                         store.kv_set(self.conn, _kv_hold_lineages(c.id), None, now=now)
                     released.append(c.id)
+            payload: dict[str, Any] = {"cards": released, "note": req.args.get("note")}
+            if force:
+                payload["force"] = True
             self.emit(
                 events.Kind.UNHELD,
-                events.Level.INFO,
+                events.Level.WARN if force else events.Level.INFO,
                 subjects={"lineage": lineage_id, "card": target if kind is ids.Kind.CARD else None},
-                payload={"cards": released, "note": req.args.get("note")},
+                payload=payload,
             )
         return ok(req.id, {"target": target, "cards": released})
+
+    def _unchanged_card_problems(self, held: list[Any]) -> list[tuple[Any, str | None]]:
+        """DN-02 (owner 2026-12-07): held cards whose card-problem hold would come back as
+        it was: the card file, main, the applied control snapshot, the acceptance pin and
+        the R2 images are what they were at the hold. A hold of another kind, or one
+        recorded without a fingerprint (before DN-02), is never refused. A main that
+        cannot be read counts as unchanged."""
+        out: list[tuple[Any, str | None]] = []
+        for c in held:
+            h = store.card_hold(self.conn, c.id)
+            if h is None or h.kind is not HoldKind.CARD_PROBLEM or h.fingerprint is None:
+                continue
+            now_fp = self.hold_fingerprint(c, base_tree=h.fingerprint.base_tree)
+            if not h.fingerprint.changed(now_fp):
+                out.append((c, h.reason))
+        return out
 
     def _held_by_overlap(self, lineage_id: str, repo_id: str) -> list[Any]:
         """HELD cards of other lineages that were held at intake for overlapping this one
@@ -675,14 +747,30 @@ class OpsMixin:
 
     def _op_cred_add(self, req: Request, ctx: PeerContext) -> Response:
         """The token went to the keychain on the CLI side; offerings that could not read
-        their credential are turned back on (P1a-DEFAULT)."""
+        their credential are turned back on (P1a-DEFAULT), and so are claude_plan offerings
+        an auth_invalid run turned off (DN-11). The time is kept in ``cred_meta`` with the
+        issue date the person gave (default: now). ``only: issued_at``: just that date, for
+        a token of unknown age (no token was added, nothing is turned on)."""
         now = self.now()
+        kind = req.args["kind"]
+        issued = req.args.get("issued_at")
+        if issued is not None and issued > now + 86400:
+            return fail(req.id, ErrorCode.BAD_REQUEST, "발급일이 앞날입니다")
+        if req.args.get("only") == "issued_at":
+            if issued is None:
+                return fail(req.id, ErrorCode.BAD_REQUEST, "issued_at이 없습니다")
+            store.set_cred_issued(self.conn, kind, float(issued), now=now)
+            self._token_age_check()
+            return ok(req.id, {"enabled": [], "issued_at": issued})
+        token = kind == TOKEN_KIND
         enabled = []
         with self.conn:
+            store.record_cred_added(self.conn, kind, issued_at=issued, now=now)
             for st in store.list_offerings(self.conn):
+                reinsert = token and (st.disabled_reason or "").startswith(render.TOKEN_REINSERT_KO)
                 if (
                     st.disabled
-                    and st.disabled_reason == CRED_READ_FAILED
+                    and (st.disabled_reason == CRED_READ_FAILED or reinsert)
                     and not self._leak_disabled(st.offering.id, st)
                 ):
                     store.enable_offering(self.conn, st.offering.id, now=now)
@@ -692,6 +780,9 @@ class OpsMixin:
                 events.Level.INFO,
                 payload={"kind": req.args["kind"], "name": req.args.get("name"), "enabled": enabled},
             )
+        if token:  # DN-10: the item is there now; its value's shape is read once
+            self.request_token_check(read_value=True)
+            self._token_age_check()
         return ok(req.id, {"enabled": enabled})
 
     def _op_offering_enable(self, req: Request, ctx: PeerContext) -> Response:
@@ -701,6 +792,9 @@ class OpsMixin:
             return fail(req.id, ErrorCode.NOT_FOUND, "그런 offering이 없습니다")
         if self._leak_disabled(oid, st) and not ctx.identity_verified:
             return fail(req.id, ErrorCode.IDENTITY_REQUIRED, "유출로 꺼진 offering은 본인 확인 뒤 켭니다")
+        refusal = self.token_enable_refusal_ko(st.offering)  # DN-10 (c)
+        if refusal is not None:
+            return fail(req.id, ErrorCode.REFUSED, refusal)
         with self.conn:
             store.enable_offering(self.conn, oid, now=self.now())
             self.emit(events.Kind.OFFERING_ENABLED, events.Level.INFO, subjects={"offering": oid})

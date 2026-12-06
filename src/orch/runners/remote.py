@@ -51,9 +51,11 @@ from orch.runners.base import TAIL_BYTES, ExecFn
 from orch.runners.docker import (
     CONTROL_TIMEOUT_S,
     LOAD_TIMEOUT_S,
+    STAGE_SSH,
     DockerFlow,
     InfraError,
     JobContext,
+    Preflight,
     load_args,
     read_tree,
 )
@@ -116,6 +118,22 @@ class RemoteDockerBackend(DockerFlow):
 
     def describe(self) -> dict[str, object]:
         return {"kind": self.kind, "target": self.target, "docker": list(self.docker)}
+
+    def preflight(
+        self, image: str, *, heads: Sequence[str] = (), tmp_dir: Path | str | None = None
+    ) -> Preflight:
+        """``DockerFlow.preflight`` over ssh (``BatchMode``, the same options as a job): an
+        ssh failure is the ``ssh`` step, and ``rootless`` says whether the VM's docker
+        makes the ssh account root there (§17.1)."""
+        try:
+            self.control_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as e:
+            return Preflight(
+                ok=False,
+                stage=STAGE_SSH,
+                detail_ko=f"ssh 제어 디렉터리를 만들지 못했습니다 ({type(e).__name__})",
+            )
+        return super().preflight(image, heads=heads, tmp_dir=tmp_dir)
 
     def ssh_argv(self, command: str) -> list[str]:
         argv = [
