@@ -1,0 +1,21 @@
+    1     0     0 /sbin/launchd
+  400     1     0 /usr/libexec/logd
+  410     1     0 /usr/sbin/syslogd
+  600     1     0 /Library/PrivilegedHelperTools/com.docker.vmnetd
+ 3000     1   501 /Applications/Docker.app/Contents/MacOS/com.docker.backend
+ 3010  3000   501 /Applications/Docker.app/Contents/MacOS/com.docker.backend
+ 3011  3000   501 /Applications/Docker.app/Contents/MacOS/com.docker.backend
+ 3020  3011   501 /Applications/Docker.app/Contents/MacOS/com.docker.build
+ 3021  3011   501 /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/MacOS/Docker Desktop
+ 3030     1   501 /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Electron Framework.framework/Helpers/chrome_crashpad_handler
+ 3040  3021   501 /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper.app/Contents/MacOS/Docker Desktop Helper
+ 3041  3021   501 /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper.app/Contents/MacOS/Docker Desktop Helper
+ 3042  3021   501 /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/Frameworks/Docker Desktop Helper (Renderer).app/Contents/MacOS/Docker Desktop Helper (Renderer)
+  420     1    88 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  430     1     0 /usr/sbin/cfprefsd
+  700     1   501 /usr/sbin/cfprefsd
+  800     1   501 /System/Library/CoreServices/Dock.app/Contents/MacOS/Dock
+  810     1   501 /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+ 5000  4900   501 /bin/zsh
+ 5010  5000   501 /bin/zsh
+ 5020  5000   501 /bin/zsh

@@ -1,0 +1,42 @@
+#!/bin/sh
+# Synthetic stand-in for `agy` 1.5.24 (see SOURCES.md). Help goes to stderr, as agy does.
+case "$1 $2" in
+  "--version ") echo "1.5.24" ;;
+  "--help " | "-h ")
+    cat >&2 <<'HELP'
+Usage of agy:
+  --disable-slash-commands        Disable slash command and skill expansion in print mode
+  --input-format                  Input format for print mode (text, stream-json) (default text)
+  --json-schema                   Optional JSON schema string or path to a schema file
+  --mode                          Set the agent execution mode for this session (accept-edits, auto, plan)
+  --model                         Model for the current CLI session
+  --output-format                 Output format for print mode (text, json, stream-json) (default text)
+  -p                              Short alias for --print
+  --print                         Run a single prompt non-interactively and print the response
+  --print-timeout                 Optional time limit for print mode (default 0s)
+  --sandbox                       Run in a sandbox with terminal restrictions enabled
+  --settings                      Settings for this session only, never saved
+
+Available subcommands:
+  models          List available models
+  usage           Show account quota usage
+HELP
+    ;;
+  "usage --help")
+    cat >&2 <<'HELP'
+Usage: agy usage [flags]
+
+Show account quota usage
+
+Flags:
+  -h               Show help
+  --help           Show help
+  --json           Shorthand for --output-format json
+  --output-format  Output format (text, json, stream-json)
+HELP
+    ;;
+  *)
+    echo "flag provided but not defined: $1" >&2
+    exit 2
+    ;;
+esac

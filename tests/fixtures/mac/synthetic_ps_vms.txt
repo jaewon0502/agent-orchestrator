@@ -1,0 +1,16 @@
+    1     0     0 /sbin/launchd
+  600     1     0 /Library/PrivilegedHelperTools/com.docker.vmnetd
+ 3000     1   501 /Applications/Docker.app/Contents/MacOS/com.docker.backend
+ 3021  3000   501 /Applications/Docker.app/Contents/MacOS/Docker Desktop.app/Contents/MacOS/Docker Desktop
+50001  3000   501 /Applications/Docker.app/Contents/MacOS/com.docker.virtualization
+50002     1   501 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine
+50003  3000   501 /Applications/Docker.app/Contents/MacOS/com.docker.krun
+50004     1   501 /opt/homebrew/bin/krunkit
+50005     1   501 /opt/homebrew/bin/qemu-system-aarch64
+50006     1   501 /opt/homebrew/bin/vfkit
+50007     1   501 /Applications/Docker.app/Contents/Resources/bin/com.docker.hyperkit
+50008     1   501 /Applications/OrbStack.app/Contents/Frameworks/OrbStack Helper.app/Contents/MacOS/OrbStack Helper
+50009     1   501 /opt/homebrew/bin/limactl
+50010     1   501 /opt/homebrew/bin/colima
+50011     1   501 /opt/homebrew/bin/qemu-img
+50012     1   501 /usr/local/bin/docker

@@ -1,0 +1,9 @@
+hw.memsize: 34359738368
+hw.pagesize: 16384
+hw.ncpu: 10
+kern.memorystatus_vm_pressure_level: 2
+vm.swapusage: total = 8192.00M  used = 6144.00M  free = 2048.00M  (encrypted)
+kern.maxprocperuid: 4000
+vm.compressor.segment.total: 400000
+vm.compressor.segment.limit: 800000
+vm.loadavg: { 6.00 5.00 4.00 }
