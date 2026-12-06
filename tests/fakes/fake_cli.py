@@ -19,6 +19,10 @@ Behaviour is driven only by these environment variables (all optional):
   FAKE_CHILD_KEEPS_STDOUT=1  the grandchild inherits stdout (holds the pipe open)
   FAKE_MAX_LIFETIME     hard cap in seconds via SIGALRM; the grandchild sleeps this long
                         (default 30), so nothing outlives a broken test for long
+  FAKE_DUMP_ENV         path: write the whole environment there as JSON, first thing
+  FAKE_WRITE_FILES      JSON object {path: text}, written before the fixture; a relative path
+                        is relative to the working directory (the worktree), an absolute one
+                        is written as given (a worker writing outside its worktree)
 
 Signal dispositions are set before the grandchild starts, so an ignored signal
 is inherited by it (as with a real CLI and its tool processes).
@@ -55,6 +59,20 @@ def main() -> int:
     signal.signal(signal.SIGINT, signal.SIG_IGN if env("FAKE_IGNORE_SIGINT") == "1" else _on_sigint)
     if env("FAKE_IGNORE_SIGTERM") == "1":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+    dump = env("FAKE_DUMP_ENV")
+    if dump:
+        with open(dump, "w", encoding="utf-8") as f:
+            json.dump(dict(os.environ), f)
+
+    writes = env("FAKE_WRITE_FILES")
+    if writes:
+        for path, text in json.loads(writes).items():
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
 
     if env("FAKE_SPAWN_CHILD") == "1":
         import subprocess

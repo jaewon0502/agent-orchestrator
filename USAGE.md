@@ -1,6 +1,6 @@
-# 사용법 (설계 기준, P0 구현 중)
+# 사용법 (P1a까지 구현, 나머지는 설계 기준)
 
-지금은 P0의 어댑터·측정 코드와 개발자용 `orch-p0` 명령만 있고, 사람이 쓰는 `orch`는 아직 없습니다. 이 글은 DESIGN.md(v4)대로 다 만들어졌을 때 쓰는 방법이고, 기능마다 들어오는 단계(P0~P5)를 붙였습니다. 처음 준비가 몇 가지 있지만, 돌아가기 시작하면 사람이 칠 명령은 `orch`와 `orch stop` 둘뿐입니다. 나머지는 `orch`를 치면 뜨는 홈 화면에서 고르거나 문장으로 씁니다. 사람에게 오는 보고는 네 가지이고, 그중 사람이 본인 확인을 거쳐 풀어 줘야 하는 것은 SE4 승인·결과 확정과 3연속 보류 해제입니다(아래 4절).
+지금은 P0(어댑터·측정)와 P1a(단일 흐름과 메모리)가 들어와 `orch`와 `orch stop`을 쓸 수 있습니다. 다만 claude·agy를 흉내 내는 가짜 CLI로만 검증했고, 실제 CLI로 목표를 끝까지 돌려 본 적은 아직 없습니다. 이 글은 DESIGN.md(v4)대로 다 만들어졌을 때 쓰는 방법이고, 기능마다 들어오는 단계(P0~P5)를 붙였습니다. P1b 이후로 적힌 기능은 아직 없습니다. 처음 준비가 몇 가지 있지만, 돌아가기 시작하면 사람이 칠 명령은 `orch`와 `orch stop` 둘뿐입니다. 나머지는 `orch`를 치면 뜨는 홈 화면에서 고르거나 문장으로 씁니다. 사람에게 오는 보고는 네 가지이고, 그중 사람이 본인 확인을 거쳐 풀어 줘야 하는 것은 SE4 승인·결과 확정과 3연속 보류 해제입니다(아래 4절).
 
 ## 용어
 
@@ -60,6 +60,15 @@
 
 P1a에서는 미리 준비한 원격 VM 1대를 `hosts.toml`에 직접 적어 `docker_remote`로 씁니다. 원격 VM을 아직 못 쓰면 `hosts.toml`의 `[hosts.docker_local]`에 `enabled = true`를 직접 적어 켜고 맥 Docker로 대신합니다. 쓰는 순간 Docker VM(기본 8GiB)이 켜지므로 Docker 메모리는 2GiB 정도로 낮추기를 권합니다(DESIGN.md §17.4, §19.2). 다만 맥 `docker_local`은 Linux VM 안에서 돌아 macOS 키체인에 있는 `agy` 로그인을 쓰지 못합니다. 그래서 R2에서 `agy`를 구독 로그인으로 돌리는 일은 Linux `docker_remote`에서만 됩니다(DESIGN.md §6.3). 맥 안 격리 VM(sbx, Lima) 설치는 사용자 승인 뒤에 합니다(`lima_local`은 P2, R3 microVM은 P5).
 
+**R2 검사 이미지 (P1a).** R2 결정적 검사는 `hosts.toml`의 `r2_image`에 적은 Docker 이미지 안에서 돕니다. 관리 프로그램은 이미지를 내려받지 않으므로(`--pull=never`) 검사를 돌릴 곳(맥 Docker나 원격 VM)에 미리 만들어 둡니다. 컨테이너는 망이 끊긴 채 읽기 전용 루트와 일반 사용자로 돌아서 검사 중에는 아무것도 설치할 수 없습니다. 그래서 카드의 `done_criteria`가 부르는 도구와 저장소의 테스트가 쓰는 라이브러리를 모두 이미지에 넣어 둡니다. Python 저장소라면 `python3`와 `pytest` 명령이 있어야 합니다. pytest는 플러그인 자동 로드를 끈 채(`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`) 돌기 때문에, 이미지에 넣은 플러그인을 쓰려면 저장소의 pytest 설정 `addopts`에 `-p 플러그인이름`을 적습니다.
+
+```dockerfile
+FROM python:3.12-slim
+RUN pip install --no-cache-dir pytest
+```
+
+`docker build -t orch-r2:local .`로 만든 뒤 `hosts.toml`의 `r2_image`를 그 이름으로 맞춥니다. 인터넷이 막힌 VM에서는 이미 있는 Python과 pytest 파일을 이미지 안으로 복사해 `docker build --network=none`으로 만들 수도 있습니다. 이때 패키지 메타데이터(`*.dist-info`)도 함께 복사해야 pytest가 머리말을 찍다 멈추지 않습니다.
+
 **원격 VM (P0부터 1대, 등록 메뉴는 P1c).** 저장소의 프로비저닝 스크립트(`scripts/provision-remote-vm.sh`)를 사람이 검토·승인한 뒤 VM마다 root 권한으로 한 번 실행합니다(DESIGN.md §17.1, §19.4). 연결은 Tailscale이나 WireGuard 위의 보통 sshd이고, Tailscale SSH는 켜지 않습니다. 스크립트가 준비하고 `--check`로 검증하는 항목은 다음과 같습니다.
 - 컨테이너를 돌리는 계정: lingering(`loginctl enable-linger`), `/etc/subuid`·`subgid`, `user@.service`의 `Delegate=memory pids cpu cpuset`
 - bubblewrap, socat, git, 고정 버전 `claude`·`agy >= 1.5.24`. Ubuntu의 AppArmor 사용자 네임스페이스 제한에 막히면 bwrap용 프로필
@@ -88,6 +97,13 @@ P1c부터는 홈 화면 설정(`o`)의 '원격 VM 추가'에서 VM을 등록합�
 P1a의 흐름은 목표 → 계획(수동 카드) → 수락 테스트 카드(`refs/orch/acceptance/<card_id>`에 고정) → build → 코드를 돌리지 않는 경로·정적 검사와 R2 결정적 검사 → R0 판정 1회(agy로 다른 회사 모델 판정) → 직렬 병합 큐(수락 테스트와 구현을 한 커밋으로 묶어 병합) → 로컬 `main`입니다. 아직 실패(red)하는 수락 테스트가 `main`에 혼자 먼저 들어가지 않으므로, 이 테스트 때문에 `main`이 깨지는 일은 없습니다.
 
 P1a에서는 계획 단계의 카드를 사람이 직접 써서 넣습니다. 목표를 넣으면 '지금 할 일'에 계획 카드 필요 항목이 뜨고, 고르면 카드 파일(JSON) 경로를 묻습니다. 모양은 DESIGN.md §3.1의 JSON입니다. `id`와 `lineage_id`는 관리 프로그램이 붙입니다. `depends_on`과 `acceptance.card`에는 그 목표 안에서 겹치지 않는 `slug`를 적고, 관리 프로그램이 카드를 받을 때 이를 바뀌지 않는 `id`로 바꿔 저장합니다. `size_planned`는 카드에 적지만 실제 size, runner 등급, 판정 정책은 관리 프로그램이 계산합니다. 수동 카드도 접수할 때 DESIGN.md §3.2의 1~5번 결정적 심사(스키마와 순환 없음, `owns_paths`·수락 테스트 분리, 수락 테스트 카드와 기계 판정 기준, 목표 전체를 덮는 종단 수락 카드, 허가 범위)를 통과해야 하고, 수락 테스트는 ref에 고정하기 전에 6번 red 확인을 받습니다. `done_criteria`는 셸 문자열이 아니라 argv 배열과 JUnit 기대값으로 적고, JUnit 출력 파일 경로는 작업자 변조를 막기 위해 관리 프로그램이 주입합니다. P2부터는 계획 작업자가 카드를 만들고 7번 LLM 계획 심사까지 자동으로 받습니다. 떨어져도 사람에게 오지 않고, 3번 연속 떨어질 때만 보고가 옵니다.
+
+**카드를 쓸 때 지킬 것 (P1a).** 아래 규칙에 어긋나는 카드는 대부분 접수에서 바로 거절되고, 거절 메시지에 고칠 방법이 나옵니다(DESIGN.md §3.1, §3.2, §8.1).
+- build 카드는 테스트 파일을 더하거나 고치거나 지울 수 없습니다. 테스트는 test 카드(수락 테스트)나 chore 카드가 쓰고, build 카드의 `owns_paths`에는 제품 코드만 적습니다. 테스트 파일만 가리키는 `owns_paths`(예: `tests/unit/**`)는 거절됩니다. 이미 고정된 수락 테스트를 함께 고쳐야 하는 일은 `kind: plan` 카드로 합니다.
+- 각 build 카드의 수락 테스트는 그 build 카드의 `acceptance.paths` 아래에 둡니다. 테스트 카드 하나를 여러 build 카드가 나눠 쓰면 build 카드끼리 `acceptance.paths`가 겹치면 안 되고, 여러 build 카드에 걸친 테스트는 목표 전체를 덮는 종단 수락 카드에 둡니다. 수락 테스트가 읽는 데이터나 도우미 모듈은 테스트 이름이 아닌 이름(`test_*.py`가 아닌 이름)으로 둡니다.
+- 저장소 맨 위나 `src/` 바로 아래에 표준 라이브러리와 이름이 같은 모듈(`statistics.py`, `asyncio/` 등)을 새로 만들 수 없습니다. pytest가 시작할 때 불러오는 모듈과 이름이 같은 것(`json.py`, `src/pdb.py` 등)은 고칠 수도 없고, 지우거나 이름을 바꾸려면 `kind: plan` 카드로 합니다.
+- `done_criteria`의 `tests_min`은 고정된 수락 테스트와 이미 main에 있는 테스트로 채울 수 있어야 합니다. 모자라면 실패로 세지 않고 카드를 바로 보류합니다.
+- build가 싣고 가는 수락 테스트에 build 기준이 돌리지 않는 실패 테스트가 있으면, 그 build는 병합되지 않고 바로 보류됩니다. 보류 사유에 그 테스트 파일이 적힙니다. 다시 시도해도 결과가 같으므로 목표를 취소하고 카드를 고쳐 다시 넣습니다(P1a에는 넣은 카드를 고치는 기능이 없습니다). `tests_min`이 모자라 보류된 경우도 같습니다.
 
 카드가 들어간 뒤로는 사람 손이 거의 필요 없습니다. 판정을 통과하면 로컬 `main`에 자동으로 병합됩니다(P1a). 비공개 원격 push는 P3 브로커가 들어온 뒤부터 병합 후 자동(SE3)이며, 그 전(P1a~P2)에는 로컬 `main` 병합까지만 합니다. `main`이 깨지면 자동 revert 커밋이 생기고 원래 카드가 다시 열립니다(P2). 작업자가 `status: blocked`로 막히면, P1a~P1c에서는 그 시도를 자동으로 보류하고 '지금 할 일'에 보여 줍니다. P1c에서 지휘관이 다른 offering으로 재배정한 시도는 보류하지 않습니다. 쪼개기·재계획(P2)이 들어온 뒤에는 지휘관이 재배정·쪼개기·재계획 가운데 하나를 고르고, 지휘관이 없으면 관리 프로그램이 재계획 카드로 넘깁니다. 지휘관(P1b)은 진행 중인 목표나 사람 메시지가 있으면 뜨고, 목표도 할 일도 없는 상태가 30분 이어지면 내려갑니다.
 
@@ -168,6 +184,7 @@ SE4는 배포, 공개(공개 GitHub·HF 저장소 push, push하면 바로 배포
 v4에서 경로, 설정 스키마, 전체 `orch` CLI, 설치와 VM 준비 명세를 DESIGN.md §19에 채웠고, 단계마다 이후 단계 기능 없이도 돌아가게 빈틈을 메웠습니다. 아래 항목은 아직 남아 있어 P0 실측 결과를 보거나 구현을 시작할 때 정합니다.
 
 - **P0 실측에 달린 어댑터 세부**: `claude 2.1.336`의 `--safe-mode`+`--mcp-config`/`--strict-mcp-config` 조합과 `--max-turns` 동작, `agy 1.5.24`의 로그인 동시 사용(`shared`/`per_home`)·Linux R2 컨테이너 토큰 디렉터리 바인드 마운트·`agy models` 출력 형식·`agy acp --stdio` 격리 비교·`useG1Credits: false` 실제 차단 여부, 맥 `H = min(compressor_headroom, reclaimable_headroom)`의 24시간 실측 계수.
-- **선택·후속 기능 스키마**: Codex를 ChatGPT 구독 로그인으로 켤 때 `routes.toml`에 넣을 `route` 이름(지금은 Codex가 꺼져 있어 `openai_api` 주석 예시만 있음), `aliases.toml`과 `rubrics/`의 구체적 파일 형식(P1a 구현 시 스키마 고정), 목표 수정과 SE4 사전 허가 사후 확대의 세부 동작(P3 브로커 설계 시 고정).
-- **홈 화면 세부**: 화면 배치와 입력 칸 낱말표의 구체적 목록은 P1a 구현 때 정하고, 모델 해석의 정확도는 P1b에서 잽니다.
-- **구현 산출물 자체**: `scripts/provision-remote-vm.sh`는 P0에서 들어왔습니다. `/usr/local/libexec/orch-agent-ctl`과 `launchd` plist 템플릿은 아직 설계 계약만 있습니다.
+- **선택·후속 기능 스키마**: Codex를 ChatGPT 구독 로그인으로 켤 때 `routes.toml`에 넣을 `route` 이름(지금은 Codex가 꺼져 있어 `openai_api` 주석 예시만 있음), 목표 수정과 SE4 사전 허가 사후 확대의 세부 동작(P3 브로커 설계 시 고정). `aliases.toml`과 `rubrics/` 형식은 P1a에서 제어 파일 템플릿으로 정했습니다.
+- **홈 화면 세부**: 화면 배치와 입력 칸 낱말표는 P1a에서 최소판으로 정했고, 모델 해석의 정확도는 P1b에서 잽니다.
+- **구현 산출물 자체**: `scripts/provision-remote-vm.sh`는 P0에서, 관리 프로그램 상주와 감시 작업의 `launchd` 등록은 P1a에서 들어왔습니다. `/usr/local/libexec/orch-agent-ctl`은 아직 설계 계약만 있습니다(P1c).
+- **P1a에서 실제로 확인하지 못한 것**: 실제 claude·agy의 출력 스트림과 agy 도구 이름, 실제 터미널에서의 본인 확인 검사(제어 터미널과 에이전트 자손 프로세스 거부), `launchd` 등록, 키체인 저장, macOS 메모리 압박 수치는 가짜 CLI와 가짜 측정값으로만 시험했습니다. 유료 시험과 맥 24시간 측정을 돌린 뒤 맞춥니다.

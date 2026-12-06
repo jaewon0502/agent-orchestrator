@@ -7,9 +7,10 @@ Spawning and killing processes lives in ``orch.proc``.
 
 from __future__ import annotations
 
+import os
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -152,6 +153,136 @@ class WorkerAdapter(Protocol):
         adds the newline and refuses a value that still contains one.
         """
         ...
+
+
+#: Credential files and dirs under the manager's own home (P1a-DEFAULT). Mac R1 workers run
+#: as the same OS user, and a sandboxed command may read the whole disk unless told
+#: otherwise, so the adapters deny these to the file tools and to the sandbox (§6, §7.2).
+SECRET_HOME_PATHS: tuple[str, ...] = (
+    ".ssh",
+    ".aws",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/git/credentials",
+    ".git-credentials",
+    ".netrc",
+    ".docker",
+    ".gnupg",
+    ".kube",
+    ".azure",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".codex",
+    ".gemini",
+    ".claude",
+    ".claude.json",
+    # Token files of other common tools.
+    ".cache/huggingface/token",
+    ".huggingface/token",
+    ".config/op",
+    ".config/.wrangler",
+    ".wrangler",
+    ".terraform.d/credentials.tfrc.json",
+    ".vault-token",
+    ".config/hub",
+    ".config/glab-cli",
+    # Cloud CLI keys and build-tool credential files.
+    ".oci",
+    ".config/github-copilot",
+    ".config/doctl",
+    ".m2/settings.xml",
+    ".m2/settings-security.xml",
+    ".gradle/gradle.properties",
+    ".yarnrc.yml",
+    ".local/share/uv/credentials",
+    # Shell and REPL histories hold tokens typed on a command line.
+    ".zsh_history",
+    ".bash_history",
+    ".python_history",
+    ".node_repl_history",
+    ".psql_history",
+    ".mysql_history",
+)
+
+
+def home_secret_paths(
+    home: Path | None = None, *, skip: Iterable[str] = (), extra: Iterable[Path] = ()
+) -> tuple[Path, ...]:
+    """Absolute credential paths for ``secret_paths`` of the adapters.
+
+    ``home``: the manager's real home (default ``Path.home()``). ``skip``:
+    entries of ``SECRET_HOME_PATHS`` an adapter needs itself. ``extra``: more
+    paths, such as the ssh identity files hosts.toml names. A path that is a
+    symlink adds its target too, since a sandbox rule on the link does not
+    cover the target. Missing paths stay listed: they may appear later.
+    P0-CONFIRM: that a missing path in the sandbox's denyRead does not stop it.
+    """
+    base = Path(os.path.abspath(home or Path.home()))
+    skipped = set(skip)
+    out: list[Path] = []
+    for p in [base / rel for rel in SECRET_HOME_PATHS if rel not in skipped] + [Path(e) for e in extra]:
+        for q in (Path(os.path.abspath(p)), Path(os.path.realpath(p))):
+            if q not in out:
+                out.append(q)
+    return tuple(out)
+
+
+#: Tool install trees under the person's home that R1's sandboxed commands may still read
+#: once the home itself is denied (P1a-DEFAULT). Workers get their own HOME, so only tools
+#: reached by absolute path matter: PATH entries (``home_toolchain_paths`` adds those) and
+#: the trees their links and shebangs point into, e.g. ``~/.local/bin/pytest`` ->
+#: ``~/.local/share/uv/tools/pytest`` -> ``~/.local/share/uv/python``. uv is re-opened by
+#: its python and tools dirs only, so ``uv auth``'s credentials dir stays closed.
+#: Limit: only these dirs and the PATH dirs themselves are re-opened, so a toolchain whose
+#: PATH dir sits in a prefix under the home (``~/miniforge3/bin`` needs ``~/miniforge3/lib``)
+#: cannot start in R1's sandboxed commands.
+TOOLCHAIN_HOME_PATHS: tuple[str, ...] = (
+    ".local/bin",
+    ".local/share/uv/python",
+    ".local/share/uv/tools",
+    ".local/pipx",
+    ".local/share/pipx",
+    ".local/share/mise/installs",
+    ".pyenv/versions",
+    ".nvm/versions",
+    ".volta/tools",
+    ".bun/bin",
+    ".deno/bin",
+    ".cargo/bin",
+    ".rustup/toolchains",
+    "go/bin",
+    "sdk",
+)
+
+
+def _holds(parent: Path, child: Path) -> bool:
+    """True when ``child`` is ``parent`` or below it, literally or after resolving links."""
+    pairs = ((parent, child), (Path(os.path.realpath(parent)), Path(os.path.realpath(child))))
+    return any(c == p or c.is_relative_to(p) for p, c in pairs)
+
+
+def home_toolchain_paths(home: Path, path_env: str, *, denied: Iterable[Path] = ()) -> tuple[Path, ...]:
+    """Existing tool dirs under ``home`` to re-open for reading inside a home-wide deny.
+
+    The ``TOOLCHAIN_HOME_PATHS`` entries and the absolute ``path_env`` (PATH) entries
+    below ``home``. A candidate that is the home itself, or that holds or lies in a
+    ``denied`` path (credentials, the manager's own dirs), is left out, so a re-open
+    never reaches what the deny list keeps closed.
+    """
+    base = Path(os.path.abspath(home))
+    denied = [Path(os.path.abspath(d)) for d in denied]
+    cands = [base / rel for rel in TOOLCHAIN_HOME_PATHS]
+    cands += [Path(e) for e in path_env.split(os.pathsep) if e and os.path.isabs(e)]
+    out: list[Path] = []
+    for c in (Path(os.path.abspath(c)) for c in cands):
+        if c in out or not _holds(base, c) or _holds(c, base) or not os.path.isdir(c):
+            continue
+        if any(_holds(d, c) or _holds(c, d) for d in denied):
+            continue
+        out.append(c)
+    return tuple(out)
 
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")

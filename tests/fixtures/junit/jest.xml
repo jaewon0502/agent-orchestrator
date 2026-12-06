@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="4" failures="1" errors="0" time="0.812">
+  <testsuite name="search" errors="0" failures="1" skipped="1" timestamp="2026-01-01T00:00:00" time="0.4" tests="3">
+    <testcase classname="src/search.test.js" name="search &gt; ranks by score" time="0.002">
+    </testcase>
+    <testcase classname="src/search.test.js" name="search &gt; empty query" time="0.001">
+      <failure>Error: expect(received).toEqual(expected) // deep equality
+
+Expected: []
+Received: [1]</failure>
+    </testcase>
+    <testcase classname="src/search.test.js" name="search &gt; todo later" time="0">
+      <skipped/>
+    </testcase>
+  </testsuite>
+  <testsuite name="util" errors="0" failures="0" skipped="0" timestamp="2026-01-01T00:00:00" time="0.1" tests="1">
+    <testcase classname="src/util.test.js" name="util &gt; trims" time="0.001">
+    </testcase>
+  </testsuite>
+</testsuites>

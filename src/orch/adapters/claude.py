@@ -23,7 +23,15 @@ from typing import Any, ClassVar
 
 from orch import envbuild
 from orch import problem_codes as pc
-from orch.adapters.base import Capability, Launch, LaunchSpec, Role, parse_version, version_in_range
+from orch.adapters.base import (
+    Capability,
+    Launch,
+    LaunchSpec,
+    Role,
+    home_toolchain_paths,
+    parse_version,
+    version_in_range,
+)
 from orch.types import (
     ApiRetry,
     Compaction,
@@ -369,11 +377,21 @@ class ClaudeAdapter:
         *,
         safe_mode_roles: Iterable[Role] = DEFAULT_SAFE_MODE_ROLES,
         protected_dirs: Sequence[Path] | None = None,
+        secret_paths: Sequence[Path] = (),
+        user_home: Path | None = None,
     ) -> None:
         """``protected_dirs``: control and state dirs workers must not read (§19.1).
 
         Default: ``~/.config/agent-orchestrator`` and ``~/.local/state/agent-orchestrator``
         under the manager's own home. Each launch's ``state_dir`` is added to them.
+
+        ``secret_paths``: the person's credential files and dirs (absolute,
+        ``base.home_secret_paths()``), denied to the file tools of R0/R1 and to
+        R1's sandboxed commands, which can otherwise read the whole disk.
+
+        ``user_home``: the person's real home (default ``Path.home()``). R1's sandboxed
+        commands may not read it, apart from the attempt's own paths and the tool dirs of
+        ``base.home_toolchain_paths`` (P1a-DEFAULT, §6.3: a worker holds one credential).
         """
         self.safe_mode_roles = frozenset(Role(r) for r in safe_mode_roles)
         if protected_dirs is None:
@@ -383,6 +401,8 @@ class ClaudeAdapter:
                 home / ".local" / "state" / "agent-orchestrator",
             )
         self.protected_dirs = tuple(Path(os.path.abspath(p)) for p in protected_dirs)
+        self.secret_paths = tuple(Path(os.path.abspath(p)) for p in secret_paths)
+        self.user_home = Path(os.path.abspath(user_home or Path.home()))
 
     # ----------------------------------------------------------------------- build
 
@@ -524,6 +544,9 @@ class ClaudeAdapter:
         # §7.1: file tools never touch .git. A Read deny also blocks Edit/Write there
         # (tools-reference.md); Edit rules are listed too to make the intent explicit.
         deny += ["Read(**/.git)", "Read(**/.git/**)", "Edit(**/.git)", "Edit(**/.git/**)"]
+        for p in self.secret_paths:
+            if not _inside(workdir, p):
+                deny += [f"Read(/{p})", f"Read(/{p}/**)"]
         perms["deny"] = deny
 
         if role is Role.R1:
@@ -533,13 +556,23 @@ class ClaudeAdapter:
             perms["allow"] = ["Bash"]
             perms["blockWritesOutsideWorkingDirectories"] = True
             reopen = [str(workdir), str(spec.tmpdir), str(spec.home), str(spec.git_config_global)]
+            denied = [*protected, *(p for p in self.secret_paths if not _inside(workdir, p))]
+            # The person's whole home is closed too (P1a-DEFAULT): no fixed secret list is
+            # complete. The narrower path wins in the sandbox (sandboxing.md overlap table),
+            # so reopen still opens the attempt's paths and the secret paths stay denied.
+            homes = [] if _inside(self.user_home, workdir) else [self.user_home]
+            if homes and (real := Path(os.path.realpath(self.user_home))) != self.user_home:
+                homes.append(real)
+            if homes:
+                path_env = spec.source_env.get("PATH", "")
+                reopen += [str(p) for p in home_toolchain_paths(self.user_home, path_env, denied=denied)]
             settings["sandbox"] = {
                 "enabled": True,
                 "failIfUnavailable": True,
                 "allowUnsandboxedCommands": False,
                 "filesystem": {
                     "allowWrite": [str(workdir), str(spec.tmpdir)],
-                    "denyRead": [str(d) for d in protected],
+                    "denyRead": [str(d) for d in [*denied, *homes]],
                     # Re-opens the attempt's own paths inside a denied dir (§19.1 exception).
                     "allowRead": reopen,
                 },
