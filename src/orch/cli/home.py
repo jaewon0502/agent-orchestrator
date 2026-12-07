@@ -34,8 +34,9 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from orch import events as events_mod
@@ -54,8 +55,9 @@ from orch.human.protocol import (
 )
 from orch.human.render import TodoItem, TopView, render_top, todo_items
 from orch.human.wordtable import SECRET_HINT_KO, Action, Ambiguous, NewGoal, SecretDetected, interpret
-from orch.launchd import manager_log
-from orch.model import TERMINAL_CARD_STATES, CardState
+from orch.launchd import labels, manager_log
+from orch.model import TERMINAL_CARD_STATES, CardState, NoticeKind
+from orch.owner_names import load_label_prefix
 from orch.paths import Paths
 from orch.session import clean_text
 from orch.store import repo
@@ -73,13 +75,26 @@ from .fmt import (
     result_ko,
 )
 from .inputs import InputError, read_text_file, resolve_repo
-from .setup import check_control, control_checklist, store_claude_token
+from .setup import (
+    CliCheck,
+    check_control,
+    cli_warning_lines,
+    control_checklist,
+    launchd_declined,
+    load_state,
+    parse_issue_date,
+    save_state,
+    set_launchd_declined,
+    store_claude_token,
+)
 from .term import CLEAR, PASTE_ON, Key, Terminal, decode
 
 __all__ = ["KEYS_LINE_KO", "REFRESH_S", "HomeScreen"]
 
 #: §18: the board refreshes every 2 seconds.
 REFRESH_S = 2.0
+#: DN-28, P1a-DEFAULT: how long the launchd status read (``launchctl print``) is reused.
+LAUNCHD_CHECK_S = 60.0
 KEYS_LINE_KO = "s 멈추기 · p 일시정지·재개 · g 목표 · e 이벤트·로그 · o 설정 · ? 도움말 · q 나가기"
 #: P1a-DEFAULT: the input box holds at most this many characters (the goal prompt cap).
 MAX_INPUT = 20_000
@@ -149,6 +164,10 @@ class HomeScreen:
         fullscreen: bool = True,
         refresh_s: float = REFRESH_S,
         fingerprints: Collection[str] = (),
+        check_cli: Callable[[str], CliCheck] | None = None,
+        launchd_check: Callable[[], bool | None] | None = None,
+        install_launchd: Callable[..., Any] | None = None,
+        uninstall_launchd: Callable[[Paths], Any] | None = None,
     ) -> None:
         self.term = term
         self.backend = backend
@@ -165,6 +184,13 @@ class HomeScreen:
         # P1a-DEFAULT: no registered-key fingerprints on the CLI side (that would mean
         # reading the keychain); the §6.4 patterns still apply.
         self.fingerprints = frozenset(fingerprints)
+        #: DN-27: the free CLI version check (``setup.check_cli_version``); None: not here.
+        self.check_cli = check_cli
+        #: DN-28: both launchd agents loaded? (None: cannot tell); install and uninstall.
+        self.launchd_check = launchd_check
+        self.install_launchd = install_launchd
+        self.uninstall_launchd = uninstall_launchd
+        self._launchd_cache: tuple[float, bool] | None = None
         self.mode = "main"
         self.buffer = ""
         self.pick = ""
@@ -205,11 +231,27 @@ class HomeScreen:
     def refresh(self) -> None:
         state = self.backend.view()
         self.view, self.live, self.note = state.view, state.live, state.note_ko
+        if self.view is not None and self._launchd_missing():
+            self.view = replace(self.view, launchd_missing=True)
         self.allowed_ops, self.limit_ko = state.allowed_ops, state.limit_ko
         self.next_refresh = self.clock() + self.refresh_s
         self.dirty = True
 
     # ------------------------------------------------------------------ drawing
+
+    def _launchd_missing(self) -> bool:
+        """DN-28: the agents are not loaded and the person did not say "하지 않음". The
+        launchd read is kept LAUNCHD_CHECK_S; a check that cannot tell shows nothing."""
+        if self.launchd_check is None or launchd_declined(self.backend.paths):
+            return False
+        now = self.clock()
+        if self._launchd_cache is None or now - self._launchd_cache[0] >= LAUNCHD_CHECK_S:
+            try:
+                loaded = self.launchd_check()
+            except Exception:  # a failed read must not break the board
+                loaded = None
+            self._launchd_cache = (now, loaded is False)
+        return self._launchd_cache[1]
 
     def _write_page(self, lines: Sequence[str]) -> None:
         text = "\n".join(lines) + "\n"
@@ -896,10 +938,18 @@ class HomeScreen:
                     return
                 args["note"] = " ".join(note.split())
             self.act(op, args)
+        elif op is Op.GOAL_CANCEL:
+            # DN-02: a card-problem hold's other way out (confirm with Enter, as in goal_flow).
+            self.act(op, dict(item.args))
         elif op is Op.CARD_ADD:
             self.card_file_flow(str(item.args["goal_id"]))
         elif op is Op.POLICY_APPLY:
             self.policy_flow()
+        elif op is Op.CRED_ADD:
+            # The token step, e.g. a manager notice about the setup-token (DB schema 3).
+            self.cred_flow(item)
+        elif item.kind == "launchd":
+            self.launchd_flow()
         elif item.kind.startswith("setup_"):
             self.setup_item_flow(item)
         else:
@@ -925,8 +975,67 @@ class HomeScreen:
             lines.append(f"자세한 이유: {clean_line(reason, 1000)}")
         if steps:
             lines += ["", *steps]
+        if item.kind == "cli_refused" and self.check_cli is not None and item.target_id:
+            # DN-27: the free --version/--help check right now (no model turn).
+            if self.choose(f"지금 할 일 {item.number}", lines, {"1": "지금 다시 확인"}) == "1":
+                self.cli_recheck_flow(item.target_id)
+            return
         self.show_page(f"지금 할 일 {item.number}", lines)
         self.message = ""
+
+    def cli_recheck_flow(self, harness: str) -> None:
+        assert self.check_cli is not None
+        res = self.check_cli(harness)
+        if res.state == "ok":
+            self._ok(f"{clean_line(res.message_ko, 200)}. 관리 프로그램이 다음 점검에서 이 항목을 지웁니다.")
+        else:
+            self.show_page("CLI 버전", [s.strip() for s in cli_warning_lines(res)])
+            self.message = ""
+
+    def launchd_flow(self) -> None:
+        """DN-28: register the launchd agents now, or "하지 않음" (not asked again)."""
+        if self._locally_refused():
+            return
+        paths = self.backend.paths
+        lines = [
+            "관리 프로그램을 로그인할 때 띄우고 죽으면 다시 띄우는 launchd 작업과 감시 작업이 없습니다.",
+            "없으면 관리 프로그램이 멈춰도 저절로 다시 뜨지 않습니다.",
+        ]
+        # Owner decision 4: only the prefix the setup guide showed and stored, never a default.
+        prefix = load_label_prefix(paths)
+        options = {"2": "하지 않음 (다시 묻지 않음)"}
+        if self.install_launchd is not None and prefix is not None:
+            lines += ["", "등록할 작업:", *(f"  {label}" for label in labels(prefix))]
+            options = {"1": "지금 등록", **options}
+        elif prefix is None:
+            lines += ["", "launchd 라벨 이름이 아직 없습니다. 설정 안내의 상주 단계에서 정합니다."]
+        k = self.choose("상주 작업", lines, options)
+        if k is None:
+            self._cancelled()
+        elif k == "2":
+            set_launchd_declined(paths, True)
+            self._launchd_cache = None
+            self._ok("상주 작업을 등록하지 않습니다. o 설정에서 언제든 바꿀 수 있습니다.")
+            self.next_refresh = 0.0
+        elif k == "1":
+            assert self.install_launchd is not None
+            try:
+                report = self.install_launchd(paths, label_prefix=prefix)
+            except Exception as e:  # LaunchdError, OSError
+                why = getattr(e, "message_ko", None) or type(e).__name__
+                self._fail(f"등록하지 못했습니다: {clean_line(why, 200)}")
+                return
+            errors = tuple(getattr(report, "errors", ()))
+            if errors:
+                self._fail(f"등록하지 못했습니다: {clean_line(errors[0], 200)}")
+                return
+            state = load_state(paths)
+            state["resident"] = "done"
+            save_state(paths, state)
+            set_launchd_declined(paths, False)
+            self._launchd_cache = None
+            self._ok("상주 작업을 등록했습니다.")
+            self.next_refresh = 0.0
 
     def setup_item_flow(self, item: TodoItem) -> None:
         paths = self.backend.paths
@@ -1103,7 +1212,12 @@ class HomeScreen:
                 f"지금은 {paths.control_file('hosts.toml')} 에 직접 적습니다.",
                 "지휘관 끄기·켜기: P1b부터입니다.",
             ],
-            {"1": "offering 끄기·켜기", "2": "Claude 토큰 넣기·바꾸기", "3": "제어 파일 반영"},
+            {
+                "1": "offering 끄기·켜기",
+                "2": "Claude 토큰 넣기·바꾸기",
+                "3": "제어 파일 반영",
+                **({"4": "상주 작업 지우기"} if self.uninstall_launchd is not None else {}),
+            },
         )
         if k == "1":
             self.offering_flow()
@@ -1111,6 +1225,30 @@ class HomeScreen:
             self.cred_flow()
         elif k == "3":
             self.policy_flow()
+        elif k == "4":
+            self.launchd_remove_flow()
+
+    def launchd_remove_flow(self) -> None:
+        """DN-28: boot out both launchd agents and remove their plists, after Enter."""
+        if self.uninstall_launchd is None or self._locally_refused():
+            return
+        paths = self.backend.paths
+        if not self.confirm(
+            "상주 작업 지우기\nlaunchd의 관리 프로그램·감시 작업을 내리고 plist를 지웁니다. "
+            "관리 프로그램도 함께 멈춥니다."
+        ):
+            self._cancelled()
+            return
+        try:
+            self.uninstall_launchd(paths)
+        except Exception as e:  # LaunchdError: another install owns the labels
+            why = getattr(e, "message_ko", None) or type(e).__name__
+            self._fail(f"지우지 못했습니다: {clean_line(why, 200)}")
+            return
+        set_launchd_declined(paths, True)
+        self._launchd_cache = None
+        self._ok("상주 작업을 지웠습니다. 다시 등록하려면 '지금 할 일'이나 설정 안내를 쓰세요.")
+        self.next_refresh = 0.0
 
     def offering_flow(self) -> None:
         if self._refused(Op.OFFERING_ENABLE, Op.OFFERING_DISABLE):
@@ -1134,9 +1272,20 @@ class HomeScreen:
         else:
             self.act(Op.OFFERING_DISABLE, {"offering_id": oid})
 
-    def cred_flow(self) -> None:
+    def cred_flow(self, item: TodoItem | None = None) -> None:
         if self._refused(Op.CRED_ADD) or self._locally_refused():
             return  # the token goes in from a terminal the manager takes commands from
+        if item is not None and item.kind == NoticeKind.TOKEN_AGE.value:
+            # DN-11: a token of unknown age or near its end: the date alone, or a new token.
+            k = self.choose(
+                "Claude 토큰", [clean_line(item.label_ko, 500)], {"1": "발급일만 적기", "2": "토큰 다시 넣기"}
+            )
+            if k is None:
+                self._cancelled()
+                return
+            if k == "1":
+                self.issued_date_flow()
+                return
         if self.run_attached is None:
             self._fail("여기서는 토큰을 넣을 수 없습니다.")
             return
@@ -1149,6 +1298,24 @@ class HomeScreen:
             self._ok("Claude 토큰을 키체인에 넣었습니다.")
         else:
             self._fail("Claude 토큰을 넣지 못했습니다.")
+
+    def issued_date_flow(self) -> None:
+        today = time.strftime("%Y-%m-%d", time.localtime(self.clock()))
+        text = self.ask_line("토큰 발급일 (YYYY-MM-DD)", default=today)
+        if text is None:
+            self._cancelled()
+            return
+        try:
+            issued = parse_issue_date(text, self.clock())
+        except ValueError:
+            self._fail("날짜를 읽지 못했습니다. 2026-12-07 처럼 오늘이나 지난 날짜를 적으세요.")
+            return
+        when = self.clock() if issued is None else issued
+        self.act(
+            Op.CRED_ADD,
+            {"kind": "claude-setup-token", "only": "issued_at", "issued_at": int(when)},
+            summary=f"Claude 토큰 발급일 적기\n발급일 {time.strftime('%Y-%m-%d', time.localtime(when))}",
+        )
 
     def start_manager_flow(self) -> None:
         if self.start_manager is None or self._locally_refused():

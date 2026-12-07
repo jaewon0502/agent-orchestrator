@@ -247,6 +247,9 @@ def test_r1_env():
         "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
         "CLAUDE_CODE_STARTUP_FAILURE_RESULTS": "1",
         "DISABLE_AUTOUPDATER": "1",
+        # DN-06 (a): no CLAUDE.md and no auto memory for workers and judges either.
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
     }
 
 
@@ -466,7 +469,15 @@ def test_commander_refuses(kw, match):
 
 def test_worker_env_has_no_commander_keys():
     env = build(Role.R1).env
-    assert not set(cl.COMMANDER_ENV) & set(env)
+    assert not (set(cl.COMMANDER_ENV) - set(cl.INSTRUCTIONS_OFF_ENV)) & set(env)
+
+
+@pytest.mark.parametrize("role", [Role.R0, Role.R1])
+def test_every_role_turns_off_instruction_files(role):
+    """DN-06 (a): workers and judges never read CLAUDE.md or auto memory (as the commander)."""
+    env = dict(build(role).env)
+    assert {k: env.get(k) for k in cl.INSTRUCTIONS_OFF_ENV} == dict(cl.INSTRUCTIONS_OFF_ENV)
+    assert set(cl.INSTRUCTIONS_OFF_ENV) <= set(cl.COMMANDER_ENV)
 
 
 # --------------------------------------------------------------------------- build_launch: errors
@@ -603,6 +614,8 @@ def _env_edit(launch: Launch, *, set_: dict | None = None, drop: tuple[str, ...]
         ({"CLAUDE_CODE_SIMPLE": "1"}, (), ["env_forbidden_key"]),
         ({"CLAUDE_CODE_RETRY_WATCHDOG": "1"}, (), ["env_retry_watchdog"]),
         ({"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0"}, (), ["env_scrub_off"]),
+        ({}, ("CLAUDE_CODE_DISABLE_CLAUDE_MDS",), ["env_instructions_on"]),
+        ({"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0"}, (), ["env_instructions_on"]),
         ({}, ("DISABLE_AUTOUPDATER",), ["autoupdater_enabled"]),
         ({}, ("CLAUDE_CONFIG_DIR",), ["config_dir_missing"]),
         ({"CLAUDE_CONFIG_DIR": str(WORK / ".claude")}, (), ["config_dir_inside_workdir"]),

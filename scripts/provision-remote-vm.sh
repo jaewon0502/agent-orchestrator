@@ -14,7 +14,11 @@
 #     no group but its own, no sudo.
 #   - /opt/agent-orchestrator/src: the measurement code (orch/__init__.py and
 #     orch/measure/*.py) copied from --src. root:root, dirs 0755, files 0644, no
-#     symlinks, listed in /opt/agent-orchestrator/MANIFEST.sha256.
+#     symlinks, listed in /opt/agent-orchestrator/MANIFEST.sha256. Next to it,
+#     /opt/agent-orchestrator/apply-options (root 0644, no secrets) keeps the --python,
+#     --record-name, --hours, --interval and --cgroup values apply used: a later apply,
+#     --start and --check take them unless given again (each value's source is printed;
+#     --check gives a FAIL line naming an option given with another value).
 #   - /var/lib/orch-metrics (0700 orch-metrics): the record files.
 #   - orch-metrics-record.service: a hardened unit that runs
 #     `python3 -m orch.measure.record linux` every 5 s for 24 h (§17.2 "원격 5초").
@@ -79,6 +83,7 @@ readonly NO_HOME=/nonexistent
 readonly CODE_ROOT=/opt/agent-orchestrator
 readonly CODE_DIR=$CODE_ROOT/src
 readonly MANIFEST=$CODE_ROOT/MANIFEST.sha256
+readonly OPTIONS_FILE=$CODE_ROOT/apply-options
 readonly STATE_DIR=/var/lib/orch-metrics
 readonly UNIT_NAME=orch-metrics-record.service
 readonly UNIT_PATH=/etc/systemd/system/$UNIT_NAME
@@ -102,6 +107,12 @@ INTERVAL=5
 CGROUPS=()
 PROBE_USERS=()
 SRC_FILES=()
+# Options given on the command line (python, record_name, hours, interval, cgroup).
+declare -A GIVEN=()
+# Where each unit option's value came from: "command line", the options file, "default".
+declare -A OPTION_SOURCE=()
+# Options given with another value than the one apply stored ("--flag value (apply: old)").
+OPTION_MISMATCH=()
 # Test hook: which os-release file the distro gate reads. Faking it only does what
 # --force-distro does anyway.
 OS_RELEASE=${ORCH_OS_RELEASE:-/etc/os-release}
@@ -137,8 +148,10 @@ Options:
   --no-cli           with --probe: do not run `claude --version` / `agy --version`
   -h, --help         this help
 
---check renders the expected unit from the same options, so pass the --python,
---record-name, --hours, --interval and --cgroup values that apply used.
+apply stores its --python, --record-name, --hours, --interval and --cgroup values in
+/opt/agent-orchestrator/apply-options; a later apply, --start and --check use them
+unless given again, and print where each value came from. --check renders the expected
+unit from them and gives a FAIL line for an option given with another value.
 
 Exit codes: 0 ok, 1 failure, 2 usage, 3 not Linux, 4 not Ubuntu/Debian, 5 needs root.
 EOF
@@ -168,11 +181,11 @@ set_opt() {
   case $1 in
     --root) STAGE_ROOT=$2 ;;
     --src) SRC=$2 SRC_GIVEN=1 ;;
-    --python) PYTHON=$2 ;;
-    --record-name) RECORD_NAME=$2 ;;
-    --hours) HOURS=$2 ;;
-    --interval) INTERVAL=$2 ;;
-    --cgroup) CGROUPS+=("$2") ;;
+    --python) PYTHON=$2 GIVEN[python]=1 ;;
+    --record-name) RECORD_NAME=$2 GIVEN[record_name]=1 ;;
+    --hours) HOURS=$2 GIVEN[hours]=1 ;;
+    --interval) INTERVAL=$2 GIVEN[interval]=1 ;;
+    --cgroup) CGROUPS+=("$2") GIVEN[cgroup]=1 ;;
     --probe-user) PROBE_USERS+=("$2") ;;
     *) usage_error "unknown option: $1" ;;
   esac
@@ -228,10 +241,15 @@ validate_args() {
   if [ "$NO_CLI" = 1 ] && [ "$MODE" != probe ]; then
     usage_error "--no-cli goes with --probe"
   fi
-  local u g
+  local u
   for u in "${PROBE_USERS[@]}"; do
     [[ $u =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || usage_error "bad --probe-user name: $u"
   done
+  validate_values
+}
+
+validate_values() {
+  local g
   # These values end up in ExecStart, so allow no spaces, quotes, % or $.
   [[ $PYTHON =~ ^/[A-Za-z0-9._/+@-]+$ ]] || usage_error "--python must be an absolute path without special characters"
   [[ $RECORD_NAME =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || usage_error "bad --record-name: $RECORD_NAME"
@@ -241,6 +259,98 @@ validate_args() {
     [[ $g =~ ^[A-Za-z0-9_.@*?-][A-Za-z0-9_.@*?/-]*$ ]] || usage_error "bad --cgroup glob: $g"
     [[ $g != *..* ]] || usage_error "--cgroup must not contain '..': $g"
   done
+}
+
+# ------------------------------------------------- options apply used (HP-19)
+
+opt_get() {
+  case $1 in
+    python) printf '%s' "$PYTHON" ;;
+    record_name) printf '%s' "$RECORD_NAME" ;;
+    hours) printf '%s' "$HOURS" ;;
+    interval) printf '%s' "$INTERVAL" ;;
+    cgroup) printf '%s' "${CGROUPS[*]}" ;;
+  esac
+}
+
+opt_flag() { printf -- '--%s' "${1//_/-}"; }
+
+declare -A STORED=()
+STORED_CGROUPS=()
+STORED_FROM=""
+
+# Read the options file apply wrote (under --root when given). Values are checked again by
+# validate_values before they reach ExecStart; nothing in the file is run.
+load_stored_options() {
+  local f line key value
+  f=$(p "$OPTIONS_FILE")
+  if [ ! -f "$f" ] || [ -L "$f" ]; then return 0; fi
+  STORED_FROM=$OPTIONS_FILE
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in '' | '#'*) continue ;; esac
+    key=${line%%=*}
+    value=${line#*=}
+    if [ "$key" = "$line" ]; then
+      warn "$OPTIONS_FILE: line not understood (ignored): $line"
+      continue
+    fi
+    case $key in
+      python | record_name | hours | interval) STORED[$key]=$value ;;
+      cgroup) STORED_CGROUPS+=("$value") ;;
+      *) warn "$OPTIONS_FILE: unknown option $key (ignored)" ;;
+    esac
+  done <"$f"
+}
+
+# apply and --check: a value not given on the command line is the one apply stored.
+merge_stored_options() {
+  local key have stored has
+  if [ "$MODE" != apply ] && [ "$MODE" != check ]; then return 0; fi
+  load_stored_options
+  for key in python record_name hours interval cgroup; do
+    has=0
+    if [ "$key" = cgroup ]; then
+      stored="${STORED_CGROUPS[*]}"
+      if [ -n "$STORED_FROM" ]; then has=1; fi
+    else
+      stored=${STORED[$key]-}
+      if [ -n "${STORED[$key]+x}" ]; then has=1; fi
+    fi
+    have=$(opt_get "$key")
+    if [ -n "${GIVEN[$key]:-}" ]; then
+      OPTION_SOURCE[$key]="command line"
+      if [ "$has" = 1 ] && [ "$have" != "$stored" ]; then
+        OPTION_MISMATCH+=("$(opt_flag "$key") ${have:-(none)} (apply used: ${stored:-(none)})")
+      fi
+    elif [ "$has" = 1 ]; then
+      case $key in
+        python) PYTHON=$stored ;;
+        record_name) RECORD_NAME=$stored ;;
+        hours) HOURS=$stored ;;
+        interval) INTERVAL=$stored ;;
+        cgroup) CGROUPS=("${STORED_CGROUPS[@]}") ;;
+      esac
+      OPTION_SOURCE[$key]=$STORED_FROM
+    else
+      OPTION_SOURCE[$key]=default
+    fi
+  done
+  validate_values
+}
+
+option_lines() {
+  local key
+  for key in python record_name hours interval cgroup; do
+    printf 'option %s=%s (from %s)\n' "$(opt_flag "$key")" "$(opt_get "$key")" "${OPTION_SOURCE[$key]:-default}"
+  done
+}
+
+options_text() {
+  local g
+  printf '# provision-remote-vm.sh: the unit options of the last apply (no secrets).\n'
+  printf '# A later apply, --start and --check use them unless given again.\n'
+  printf 'python=%s\nrecord_name=%s\nhours=%s\ninterval=%s\n' "$PYTHON" "$RECORD_NAME" "$HOURS" "$INTERVAL"
+  for g in "${CGROUPS[@]}"; do printf 'cgroup=%s\n' "$g"; done
 }
 
 # -------------------------------------------------------------------- helpers
@@ -666,10 +776,16 @@ do_apply() {
     say "NOTE: interpreter $PYTHON is not checked off Linux."
   fi
   say "== agent-orchestrator P0 remote VM preparation (DESIGN 19.4 item 3) =="
+  option_lines
+  local m
+  for m in "${OPTION_MISMATCH[@]}"; do
+    say "NOTE: option $m; the unit and $OPTIONS_FILE change to the given value."
+  done
   ensure_user
   install_code
   ensure_dir "$STATE_DIR" 0700 "$METRICS_USER:$METRICS_USER"
   install_unit
+  write_text "$OPTIONS_FILE" 0644 root:root "$(options_text)"
   if { [ "$CODE_CHANGED" = 1 ] || [ "$UNIT_CHANGED" = 1 ]; } && service_active; then
     say "NOTICE: $UNIT_NAME is running the old code or unit; it was not restarted."
     say "        Run --stop, then --start, when the current record may end."
@@ -919,7 +1035,13 @@ do_check() {
       report FAIL "$problem"
     fi
   fi
+  local line m
+  while IFS= read -r line; do report INFO "$line"; done < <(option_lines)
   check_code
+  check_node f "$OPTIONS_FILE" 0644 root:root
+  for m in "${OPTION_MISMATCH[@]}"; do
+    report FAIL "option $m: give apply's value, or apply again with the new one"
+  done
   check_node d "$STATE_DIR" 0700 "$METRICS_USER:$METRICS_USER"
   check_unit
   if [ -n "$STAGE_ROOT" ]; then
@@ -1222,6 +1344,7 @@ do_probe() {
 main() {
   parse_args "$@"
   validate_args
+  merge_stored_options
   case $MODE in
     probe) do_probe ;;
     check) do_check ;;

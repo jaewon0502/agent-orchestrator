@@ -160,7 +160,10 @@ def test_stale_main_lock_stops_the_repo_queue_not_the_cards_t12(world: World) ->
     m = world.start()
     _gid, (c1, c2, _e1) = world.ready(m, "CH1", "CH2")
     queued = (CardState.QUEUED, CardState.MERGING)
-    world.drive(m, lambda: world.state(m, c1) in queued and world.state(m, c2) in queued, timeout=120)
+    # The lock goes in as soon as the first card is queued, before its merge can commit:
+    # the two cards need not sit in the queue together (an unchanged merge recheck reuses
+    # the attempt's PASS, DN-13, and agy judges take turns on their login home, DN-20).
+    world.drive(m, lambda: world.state(m, c1) in queued or world.state(m, c2) in queued, timeout=120)
     lock = m.canonical("R1").path / "refs" / "heads" / "main.lock"
     lock.write_text("")
     before = len(r2_jobs)
@@ -168,7 +171,11 @@ def test_stale_main_lock_stops_the_repo_queue_not_the_cards_t12(world: World) ->
     def stops() -> list[dict[str, Any]]:
         return [e for e in world.events(m, "integrity") if e["payload"].get("ok") is False]
 
-    world.drive(m, lambda: bool(stops()), timeout=120)
+    world.drive(
+        m,
+        lambda: bool(stops()) and world.state(m, c1) in queued and world.state(m, c2) in queued,
+        timeout=120,
+    )
     t0 = m.now()
     world.drive(m, lambda: m.now() - t0 > 20 * INTEGRITY_RECHECK_S, timeout=120)
     # Nobody's card is held or counted; the queue waits, and the probe costs no R2 run.

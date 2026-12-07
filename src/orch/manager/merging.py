@@ -19,7 +19,7 @@ import secrets
 import traceback
 from typing import Any
 
-from orch import acceptance, events, mergeq, pipeline, sizing
+from orch import acceptance, events, handoff, mergeq, pipeline, sizing
 from orch.acceptance import PinError
 from orch.gitops import Canonical, GitError, RepoLockTimeout
 from orch.manager.repos import (
@@ -27,6 +27,7 @@ from orch.manager.repos import (
     criterion_from_json,
     goal_acceptance,
     kv_full_test,
+    kv_handoff,
     kv_infra,
     kv_integrity,
     kv_judge_target,
@@ -35,7 +36,7 @@ from orch.manager.repos import (
 )
 from orch.manager.schedule import build_card_pin
 from orch.mergeq import Candidate, OutcomeKind, RecoveryKind, ReuseCode
-from orch.model import Card, CardKind, CardState, GoalState, MergeStatus, Size
+from orch.model import Card, CardKind, CardState, CheckPurpose, GoalState, HoldKind, MergeStatus, Size
 from orch.runners.base import StoppableBackend
 from orch.store import repo as store
 
@@ -67,7 +68,19 @@ INTEGRITY_KO = "정본 저장소의 설정이나 훅이 바뀌어 이 저장소�
 GIT_STOP_KO = "git 오류로 이 저장소의 병합을 멈췄습니다. 원인이 없어지면 저절로 다시 병합합니다"
 LOCK_BUSY_KO = "저장소가 잠겨 있어 잠시 뒤 다시 병합합니다"
 STOP_DEFER_KO = "정지 중이라 병합을 미룸"
-E2E_HOLD_KO = "종단 수락 테스트는 다시 작업할 수 없어 보류합니다. 계획을 고치거나 보류를 풀어 다시 검사하세요"
+E2E_HOLD_KO = (
+    "종단 수락 테스트는 다시 작업할 수 없어 보류합니다. 계획을 고치거나, 바뀐 것 없이 "
+    "다시 검사하려면 --force와 --note로 보류를 푸세요"
+)
+#: DN-35: an EMPTY candidate whose tree is not main's (owner 2026-12-07: never land alone).
+EMPTY_HOLD_KO = (
+    "합칠 변경이 이 카드의 수락 테스트 파일뿐이라 병합하지 않습니다(수락 테스트만 main에 올리지 않음)"
+)
+EMPTY_IN_MAIN_FAILED_KO = "main에 이미 같은 내용이 있지만 병합 전 검사에 떨어졌습니다"
+#: P1a-DEFAULT (DN-31): a merge conflict's handoff names this many paths and carries at most
+#: this many characters of the attempt's own diff of them.
+CONFLICT_PATHS_MAX = 50
+CONFLICT_DIFF_MAX = 6000
 
 
 class MergeMixin:
@@ -264,7 +277,9 @@ class MergeMixin:
                 if pin is None:
                     raise PinError("종단 수락 테스트 고정 기록이 없습니다")
         except PinError as e:
-            self._merge_failed(card, row, f"고정된 수락 테스트가 기록과 다릅니다: {e}", hold=True)
+            self._merge_failed(
+                card, row, f"고정된 수락 테스트가 기록과 다릅니다: {e}", hold=True, hold_kind=HoldKind.INFRA
+            )
             return False
         passed = store.find_pass_by_patch_id(self.conn, card.id, row.patch_id) if row.patch_id else None
         acc_paths, goal_ids = goal_acceptance([c for c in repo_cards if c.goal_id == card.goal_id])
@@ -369,11 +384,35 @@ class MergeMixin:
                 job["size_note"] = sizing.raise_note_ko(
                     card.spec.size_planned, actual, untrusted_inputs=untrusted
                 )
+            if not cand.ok and not card.spec.end_to_end:
+                job["conflict"] = self._conflict_facts(canonical, att, cand, job["judged_head"])
         except Exception as e:
             err = e
             self.post(lambda: self._on_candidate(job, None, None, err))
             return
         self.post(lambda: self._on_candidate(job, cand, size, None))
+
+    def _conflict_facts(
+        self, canonical: Canonical, att: Any, cand: Candidate, judged_head: str | None
+    ) -> dict[str, Any]:
+        """Worker thread: the handoff facts of a merge conflict (DN-31): the conflicting
+        paths, the tree the PASS judged and the attempt's own diff of those paths, cut at
+        CONFLICT_DIFF_MAX characters (the prompt wraps it as untrusted text). Git only;
+        what cannot be read is left out."""
+        paths = list(cand.conflicts[:CONFLICT_PATHS_MAX])
+        judged_tree = att.result_tree
+        diff = ""
+        try:
+            if judged_head:
+                judged_tree = canonical.tree_of(judged_head)
+            if paths:
+                own = canonical.overlay(att.start_tree, att.result_tree, paths)
+                diff = canonical.diff_text(att.start_tree, own).decode("utf-8", "replace")
+        except Exception as e:  # the handoff goes without them
+            self._log(f"conflict diff of {cand.card_id} not read: {e!r}")
+        if len(diff) > CONFLICT_DIFF_MAX:
+            diff = diff[:CONFLICT_DIFF_MAX] + f"\n… ({len(diff) - CONFLICT_DIFF_MAX}자 생략)"
+        return {"paths": paths, "judged_tree": judged_tree, "diff": diff}
 
     def _recheck_job(
         self, canonical: Canonical, job: dict[str, Any], cand: Candidate, reuse_vid: str | None
@@ -389,6 +428,12 @@ class MergeMixin:
                 from_tree = acceptance.build_start_tree(canonical, base_commit=cand.main_old, pins=[pin])
             else:
                 from_tree = main_tree
+            job["recheck_from_tree"] = from_tree
+            done = job.get("reuse_check")
+            if done is not None and done.from_tree == from_tree and done.tree == cand.tree:
+                # DN-13: these exact inputs passed already (main did not move): no R2 run.
+                self.post(lambda: self._on_recheck_reused(job, cand, done))
+                return
             report = pipeline.run_checks(
                 canonical,
                 card=card,
@@ -409,6 +454,7 @@ class MergeMixin:
             err = e
             self.post(lambda: self._on_recheck(job, cand, None, err))
             return
+        self.post(lambda: self.save_baselines(card.repo_id, job["baseline_cache"], job["r2"]))
         self.post(lambda: self._on_recheck(job, cand, report, None))
 
     # ------------------------------------------------------------------ results (main thread)
@@ -493,15 +539,21 @@ class MergeMixin:
             if isinstance(err, RepoLockTimeout):
                 self._merge_lock_busy(card)
             elif isinstance(err, ValueError | PinError):
-                self._merge_failed(card, row, f"병합 후보를 만들 수 없습니다: {err}"[:300], hold=True)
+                why = f"병합 후보를 만들 수 없습니다: {err}"[:300]
+                self._merge_failed(card, row, why, hold=True, hold_kind=HoldKind.INFRA)
             else:
                 self._merge_infra(card, row, "병합 후보를 만드는 중 오류가 났습니다")
             return
         assert cand is not None and size is not None
         if not cand.ok:
             self._release(card)
-            mergeq.record_conflict(self.conn, merge_id=row.id, candidate=cand, now=self.now())
+            fp = self.hold_fingerprint(card) if cand.end_to_end else None  # held as a card problem
+            why = mergeq.record_conflict(
+                self.conn, merge_id=row.id, candidate=cand, now=self.now(), fingerprint=fp
+            )
             self._clear_judge_state(card.id)
+            if not cand.end_to_end:
+                self._conflict_handoff(card, job, why)
             return
         if job.get("size_note"):
             # §8.3: a size raised at merge time is recorded with the card.
@@ -513,9 +565,16 @@ class MergeMixin:
                     payload={"state": CardState.MERGING.value, "size": job["size_note"][:300]},
                 )
         reuse = mergeq.reuse_decision(self.conn, card=card, candidate=cand, effective_size=size)
+        if reuse.code is ReuseCode.EMPTY and cand.in_main:
+            # DN-35 (owner 2026-12-07): main already holds this very tree. The merge recheck
+            # runs on it, and a pass closes the card as merged without a commit
+            # (``_commit_step``, "already_in_main").
+            self.spawn(f"recheck-{row.id}", self._recheck_job, self.canonical(card.repo_id), job, cand, None)
+            return
         if reuse.code is ReuseCode.EMPTY:
-            # P1a-DEFAULT: nothing to merge needs a person (the work may already be on main).
-            self._merge_failed(card, row, reuse.reason_ko, hold=True)
+            # P1a-DEFAULT (owner 2026-12-07): only this card's pinned acceptance files would
+            # reach main, and acceptance tests never land alone: a person decides.
+            self._merge_failed(card, row, EMPTY_HOLD_KO, hold=True, hold_kind=HoldKind.CARD_PROBLEM)
             return
         if reuse.code is ReuseCode.BLOCKED_FAIL:
             self._merge_failed(card, row, reuse.reason_ko, strike=True, verdict_id=reuse.prior_verdict_id)
@@ -535,6 +594,7 @@ class MergeMixin:
                 store.kv_set(self.conn, kv_judge_target(card.id), target, now=self.now())
                 self.set_card_state(card, CardState.JUDGING, expect=CardState.MERGING, reason=reuse.reason_ko)
             return
+        job["reuse_check"] = self.reusable_check(card, job, cand)  # DN-13
         self.spawn(
             f"recheck-{row.id}", self._recheck_job, self.canonical(card.repo_id), job, cand, reuse.verdict_id
         )
@@ -553,6 +613,26 @@ class MergeMixin:
             return
         try:
             self._recheck_result(card, job, cand, report, err)
+        except Exception:
+            self._merge_aborted(card, job["row"])
+            raise
+
+    def _on_recheck_reused(self, job: dict[str, Any], cand: Candidate, done: Any) -> None:
+        """Main thread: the merge recheck reuses a stored PASS of the same inputs (DN-13)."""
+        card = self._merge_current(job)
+        if card is None:
+            return
+        try:
+            if self._merge_stopped(card):
+                return
+            with self.conn:
+                self.emit(
+                    events.Kind.RECHECK_REUSED,
+                    events.Level.INFO,
+                    subjects=self.card_subjects(card, merge=job["row"].id),
+                    payload={"from_attempt": done.attempt_id},
+                )
+            self._commit_step(card, job, cand)
         except Exception:
             self._merge_aborted(card, job["row"])
             raise
@@ -576,12 +656,37 @@ class MergeMixin:
                 self._merge_infra(card, row, "병합 전 검사 중 관리 프로그램 오류")
             return
         assert report is not None
+        r2 = job.get("r2")
+        if not report.infra:  # DN-21: the place answered; DN-13: a clean result is kept
+            self.r2_job_ok(r2.host_id if r2 is not None else None)
+            self.remember_check(
+                card,
+                purpose=CheckPurpose.RECHECK,
+                key=job.get("check_key"),
+                from_tree=job.get("recheck_from_tree"),
+                tree=cand.tree,
+                report=report,
+                attempt_id=job["att"].id,
+            )
         if report.card_problem:
             # The card, not the check place, is at fault (U0/U1/U7: a pinned test it brings
             # fails on main): requeueing repeats it. Held at once with its own text, no strike.
-            self._merge_failed(card, row, report.infra_error or "", hold=True)
+            self._merge_failed(
+                card, row, report.infra_error or "", hold=True, hold_kind=HoldKind.CARD_PROBLEM
+            )
+            return
+        if report.infra and (why := self.card_runner_missing(report.infra_error)) is not None:
+            # DN-21: only this card's command lacks its runner in the image: held, place up.
+            self._merge_failed(card, row, why, hold=True, hold_kind=HoldKind.CARD_PROBLEM)
             return
         if report.infra:
+            if self.r2_job_failed(r2.host_id if r2 is not None else None, card.id, report.infra_error):
+                # DN-21: the place is down: back to the queue, nothing counted.
+                self._release(card)
+                self.set_card_state(
+                    card, CardState.QUEUED, expect=CardState.MERGING, reason=self.r2_wait_ko()
+                )
+                return
             self._merge_infra(card, row, f"병합 전 검사 장소 문제: {report.infra_error or '시간 초과'}")
             return
         if not report.ok:
@@ -592,6 +697,12 @@ class MergeMixin:
                     subjects=self.card_subjects(card, merge=row.id),
                     payload={"stage": report.stage.value, "phase": "merge", "failures": len(report.failures)},
                 )
+            if cand.empty:
+                # DN-35: main itself fails the card's checks; another attempt cannot change
+                # that (its work is already there), so a person decides, as for any EMPTY.
+                why = f"{EMPTY_IN_MAIN_FAILED_KO}({report.stage.value})"
+                self._merge_failed(card, row, why, hold=True, hold_kind=HoldKind.CARD_PROBLEM)
+                return
             self.save_handoff(
                 card,
                 outcome="task_fail",
@@ -644,9 +755,15 @@ class MergeMixin:
                 )
                 self.set_card_state(card, CardState.QUEUED, expect=CardState.MERGING, reason=INTEGRITY_KO)
             return
-        out = mergeq.commit_merge(
-            self.conn, self.canonical(card.repo_id), merge_id=row.id, candidate=cand, now=self.now()
-        )
+        if cand.empty:
+            # DN-35: nothing to commit; the row and the card close as already in main.
+            out = mergeq.close_in_main(
+                self.conn, self.canonical(card.repo_id), merge_id=row.id, candidate=cand, now=self.now()
+            )
+        else:
+            out = mergeq.commit_merge(
+                self.conn, self.canonical(card.repo_id), merge_id=row.id, candidate=cand, now=self.now()
+            )
         if out.kind is OutcomeKind.BUSY:
             # Nothing was written: keep the slot and the checked candidate and only retry the
             # commit; _commit_locked still requeues the card if main moved meanwhile.
@@ -683,20 +800,23 @@ class MergeMixin:
         hold: bool = False,
         strike: bool = False,
         verdict_id: str | None = None,
+        hold_kind: HoldKind | None = None,
     ) -> None:
+        """The merge row fails; the card is held, struck or sent back to READY. ``hold_kind``
+        is stored with a hold (``hold_one``, DB schema 3)."""
         self._release(card)
         if strike and card.spec.end_to_end:
             # P1a-DEFAULT: the goal's end-to-end card cannot be reworked: its pin is immutable
             # and main already holds every build, so a new test attempt fails its red check.
             # Hold it for the person (like record_conflict) instead of a strike back to READY.
-            hold, strike = True, False
+            hold, strike, hold_kind = True, False, HoldKind.CARD_PROBLEM
             reason = f"{reason}. {E2E_HOLD_KO}"
         # One transaction: the FAILED row and the card's hold / strike land together, so a
         # crash in between never sends the card back to READY without them (§2.1).
         with self.conn:
             store.set_merge_status(self.conn, row.id, MergeStatus.FAILED, reason=reason_short(reason))
             if hold:
-                self.hold_one(card, reason, level=events.Level.HIGH)
+                self.hold_one(card, reason, level=events.Level.HIGH, kind=hold_kind)
             elif strike:
                 self._clear_judge_state(card.id)
                 self.strike(card, reason, verdict_id=verdict_id)
@@ -711,7 +831,9 @@ class MergeMixin:
             n = int(store.kv_get(self.conn, kv_infra(card.id), 0) or 0) + 1
             if n >= MERGE_INFRA_HOLD_AFTER:
                 self.reset_infra(card.id)
-                self._merge_failed(card, row, f"인프라 반복 실패: {reason}", hold=True)
+                self._merge_failed(
+                    card, row, f"인프라 반복 실패: {reason}", hold=True, hold_kind=HoldKind.INFRA
+                )
                 return
             store.kv_set(self.conn, kv_infra(card.id), n, now=self.now())
             self.set_card_state(
@@ -719,13 +841,37 @@ class MergeMixin:
             )
         self.infra_backoff(card.id, n)
 
+    def _conflict_handoff(self, card: Card, job: dict[str, Any], reason: str) -> None:
+        """The handoff of a card sent back to rework by a merge conflict (DN-31): what
+        conflicted, the tree the PASS judged and the attempt's own diff of those paths. An
+        earlier verdict or check report does not ride along; a live conditional fix list
+        does."""
+        prev = store.kv_get(self.conn, kv_handoff(card.id))
+        extra: dict[str, Any] = {}
+        if isinstance(prev, dict) and prev.get(handoff.HANDOFF_FIX_LIST):
+            extra[handoff.HANDOFF_FIX_LIST] = prev[handoff.HANDOFF_FIX_LIST]
+        att = job["att"]
+        facts = job.get("conflict") or {"paths": [], "judged_tree": att.result_tree, "diff": ""}
+        extra[handoff.HANDOFF_MERGE_CONFLICT] = facts
+        self.save_handoff(
+            card,
+            head_sha=self.wip_head(self.canonical(card.repo_id), att.id),
+            outcome="merge_conflict",
+            reason=reason,
+            extra=extra,
+        )
+
     def _after_merged(self, card: Card) -> None:
-        """Strikes reset; a test card whose build cards all merged is MERGED too; goal DONE."""
+        """Strikes reset when this card answers them (``reset_strikes_for``, DN-30); retry
+        state and stale handoff facts go; a test card whose build cards all merged is
+        MERGED too; goal DONE."""
         now = self.now()
         self._git_stops().pop(card.repo_id, None)  # main moved: git works again
         with self.conn:
-            store.reset_strikes(self.conn, card.lineage_id, now=now)
+            self.reset_strikes_for(card)
             store.kv_set(self.conn, kv_infra(card.id), 0, now=now)
+        self.forget_retry(card.id)
+        self.drop_stale_handoff(card.id)
         self._clear_judge_state(card.id)
         repo_cards = store.list_cards(self.conn, repo_id=card.repo_id)
         if card.spec.kind is CardKind.BUILD and card.spec.acceptance is not None:
@@ -764,6 +910,7 @@ class MergeMixin:
                 subjects={"goal": goal_id, "repo": goal.repo_id},
                 payload={"state": GoalState.DONE.value, "cards": len(cards)},
             )
+        self.request_source_compare(goal.repo_id)  # DN-09: show how to fetch the result
 
 
 def reason_short(text: str) -> str:

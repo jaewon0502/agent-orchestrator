@@ -5,7 +5,9 @@ Steps, in order (P1a):
 1. ``init``: `orch init` (control templates, 0700 directories, DB).
 2. ``claude_token``: ``security add-generic-password ... -w`` runs on the person's
    terminal so ``security`` itself asks for the token; orch never sees it (§6.3).
-   The manager is told with op ``cred_add`` when it runs.
+   Then the issue date is asked (Enter: today; DN-11). The manager is told with op
+   ``cred_add`` when it runs; otherwise the time and the date go to setup.json and the
+   manager takes them at start.
 3. ``agy_login``: the free ``agy usage --output-format json`` (no model turn) checks
    that the worker OS user is logged in to agy (OWNER-OK 2026-12-06). On failure the
    guide says why (redacted) and how to log in; when the check cannot tell (as the
@@ -16,13 +18,16 @@ Steps, in order (P1a):
    runner enabled in hosts.toml, checked by validating the control files
    (:func:`check_control`). The Mac's Docker (docker_local) is recommended; remote
    hosts (a cloud VM or a personal server) are optional (owner decision 5).
-5. ``resident``: the names are detected (``orch.owner_names``: GitHub login, else the
+5. ``cli`` (DN-27): the free ``--version``/``--help`` check of claude and agy
+   (``cliver.ensure_pinned``, no model turn). A CLI outside the tested range gets the
+   range and an install hint; it only warns and the guide goes on.
+6. ``resident``: the names are detected (``orch.owner_names``: GitHub login, else the
    computer name) and stored; the step shows the launchd labels they give, what the
    two agents do and how to remove them, and lets the person change the prefix. Then
    LaunchAgents (launchd.install with that prefix) unless the person says n (§18.1
    "처음이면 launchd 상주·감시 작업을 등록한다"); otherwise an offer to start the manager
    now in the background, which leaves the step "skipped": it has no watchdog.
-6. ``policy``: `policy diff` then `policy apply` through the socket (identity code).
+7. ``policy``: `policy diff` then `policy apply` through the socket (identity code).
 
 Progress and the names are kept in ``<state_root>/setup.json`` (0600), so leaving in
 the middle resumes at the first open step on the next `orch`. P1a-DEFAULT: a step the
@@ -35,19 +40,21 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from orch import owner_names, redact
+from orch import cliver, owner_names, redact
 from orch.control.init import TEMPLATE_FILES, InitReport
 from orch.control.schema import (
     ALIASES,
     DOCKER_KINDS,
     HOSTS,
     ControlError,
+    apply_problems,
     parse_aliases,
     parse_control,
     parse_hosts,
@@ -69,26 +76,31 @@ __all__ = [
     "STATE_FILE",
     "STEPS",
     "AgyLoginCheck",
+    "CliCheck",
     "ControlCheck",
     "SetupDeps",
     "SetupGuide",
     "check_agy_login",
+    "check_cli_version",
     "check_control",
     "load_state",
     "needs_setup",
     "popen_runner",
+    "parse_issue_date",
     "save_state",
+    "save_token_meta",
     "store_claude_token",
 ]
 
 STATE_FILE = owner_names.SETUP_FILE
 STATE_MODE = owner_names.SETUP_MODE
-STEPS = ("init", "claude_token", "agy_login", "control_files", "resident", "policy")
+STEPS = ("init", "claude_token", "agy_login", "control_files", "cli", "resident", "policy")
 _TITLES = {
     "init": "기본 폴더와 파일 만들기",
     "claude_token": "Claude 토큰 넣기",
     "agy_login": "agy 로그인 확인",
     "control_files": "제어 파일 확인",
+    "cli": "CLI 버전 확인",
     "resident": "관리 프로그램 상주",
     "policy": "제어 파일 반영",
 }
@@ -143,7 +155,7 @@ def check_control(paths: Paths) -> ControlCheck:
             pass
     if not bundle.errors:
         try:
-            parse_control(bundle.files)
+            errors += apply_problems(parse_control(bundle.files))  # DN-04, DN-24 as at apply
         except ControlError as e:
             errors += e.errors
     return ControlCheck(agy_model_ok=agy_ok, r2_ok=r2_ok, errors=tuple(dict.fromkeys(errors)))
@@ -197,12 +209,63 @@ def load_state(paths: Paths) -> dict[str, str]:
 
 
 def save_state(paths: Paths, steps: Mapping[str, str]) -> None:
-    """Write the state file atomically, 0600, never through a symlink; stored names stay."""
+    """Write the state file atomically, 0600, never through a symlink; stored names, the
+    token time (DN-11) and the launchd answer (DN-28) stay."""
     old = owner_names.read_setup_file(paths)
     obj: dict[str, Any] = {"v": 1, "steps": {k: steps[k] for k in STEPS if k in steps}}
-    if old.get("v") == 1 and isinstance(old.get("names"), dict):
-        obj["names"] = old["names"]
+    if old.get("v") == 1:
+        for key in ("names", "claude_token"):
+            if isinstance(old.get(key), dict):
+                obj[key] = old[key]
+        if old.get(LAUNCHD_DECLINED_KEY) is True:
+            obj[LAUNCHD_DECLINED_KEY] = True
     owner_names.write_setup_file(paths, obj)
+
+
+#: DN-28: the person said "하지 않음" to the launchd agents; the home screen stops asking.
+LAUNCHD_DECLINED_KEY = "launchd_declined"
+
+
+def _update_setup_file(paths: Paths, **values: Any) -> None:
+    obj = owner_names.read_setup_file(paths)
+    if obj.get("v") != 1:
+        obj = {"v": 1, "steps": {}}
+    obj.update(values)
+    owner_names.write_setup_file(paths, obj)
+
+
+def save_token_meta(paths: Paths, *, added_at: float, issued_at: float | None) -> None:
+    """DN-11: when the token went in and was issued, for a manager that was not running
+    (it takes them at start). Never the token."""
+    issued = added_at if issued_at is None else issued_at
+    _update_setup_file(paths, claude_token={"added_at": float(added_at), "issued_at": float(issued)})
+
+
+def launchd_declined(paths: Paths) -> bool:
+    obj = owner_names.read_setup_file(paths)
+    return obj.get("v") == 1 and obj.get(LAUNCHD_DECLINED_KEY) is True
+
+
+def set_launchd_declined(paths: Paths, declined: bool) -> None:
+    obj = owner_names.read_setup_file(paths)
+    if obj.get("v") != 1:
+        obj = {"v": 1, "steps": {}}
+    obj.pop(LAUNCHD_DECLINED_KEY, None)
+    if declined:
+        obj[LAUNCHD_DECLINED_KEY] = True
+    owner_names.write_setup_file(paths, obj)
+
+
+def parse_issue_date(text: str, now: float) -> float | None:
+    """``YYYY-MM-DD`` (local midnight) -> epoch seconds; "" -> None (today). Raises
+    ValueError for another shape or a day after today."""
+    text = text.strip()
+    if not text:
+        return None
+    t = time.mktime(time.strptime(text, "%Y-%m-%d"))
+    if t > now:
+        raise ValueError("future")
+    return t
 
 
 def base_ready(paths: Paths) -> bool:
@@ -228,11 +291,15 @@ def store_claude_token(
     client: ClientLike | None,
     *,
     name: str | None = None,
+    ask_issued: Callable[[], float | None] | None = None,
+    remember: Callable[[float | None], None] | None = None,
 ) -> bool:
     """Run ``security`` on the person's terminal, then tell the manager (op cred_add).
 
     The token goes from the terminal to ``security`` to the keychain; orch only sees
-    the exit status. Returns True when the keychain took it.
+    the exit status. Returns True when the keychain took it. DN-11: ``ask_issued`` asks
+    the issue date (None: today); without a manager, ``remember`` keeps it for the
+    manager's next start (setup.json).
     """
     argv = keychain_add_argv(CLAUDE_TOKEN_ACCOUNT)
     write("security가 토큰을 두 번 묻습니다. 붙여 넣어도 화면에 보이지 않습니다.\n")
@@ -245,16 +312,23 @@ def store_claude_token(
         write(f"키체인에 넣지 못했습니다 (security 종료 코드 {rc}).\n")
         return False
     write("키체인에 넣었습니다.\n")
+    issued = ask_issued() if ask_issued is not None else None
     if client is None:
+        if remember is not None:
+            remember(issued)
         return True
     args: dict[str, Any] = {"kind": "claude-setup-token"}
     if name:
         args["name"] = name
+    if issued is not None:
+        args["issued_at"] = int(issued)
     try:
         client.call(Op.CRED_ADD, args)
         write("관리 프로그램에 알렸습니다.\n")
     except ManagerUnavailable:
         write("관리 프로그램이 떠 있지 않습니다. 뜨면 키체인에서 읽습니다.\n")
+        if remember is not None:
+            remember(issued)
     except HumanError as e:
         write(f"관리 프로그램에 알리지 못했습니다: {clean_line(e.message_ko, 200)}\n")
     return True
@@ -374,6 +448,52 @@ def popen_runner(popen: Callable[..., Any]) -> Runner:
     return run
 
 
+# --------------------------------------------------------------------------- CLI versions (DN-27)
+
+#: The CLIs the setup guide checks, in this order.
+CLI_HARNESSES = ("claude", "agy")
+
+
+@dataclass(frozen=True, slots=True)
+class CliCheck:
+    """``state``: "ok" (a usable pinned copy), "warn" (none: outside the tested range or
+    not usable) or "unknown" (not checked here). ``message_ko``: cliver's own words."""
+
+    harness: str
+    state: str
+    version: str | None = None
+    message_ko: str = ""
+
+
+def check_cli_version(paths: Paths, harness: str, *, run: Runner, env_path: str | None) -> CliCheck:
+    """``cliver.ensure_pinned`` for ``harness`` with the CLI's runner (``--version`` and
+    ``--help`` only, no model turn): the copy the manager would launch."""
+    cap = cliver.CAPABILITIES[harness]
+    try:
+        pinned = cliver.CliVersions.for_paths(paths, run=run, env_path=env_path).ensure_pinned(cap)
+    except Exception as e:  # OSError, a lock: say so, never stop the guide
+        return CliCheck(harness, "warn", None, f"확인하지 못했습니다 ({type(e).__name__})")
+    state = "ok" if pinned.ok else "warn"
+    msg = pinned.message_ko or (f"{harness} {pinned.version}" if pinned.version else harness)
+    return CliCheck(harness, state, pinned.version, clean_line(redact.redact(msg), 200))
+
+
+def cli_warning_lines(check: CliCheck) -> list[str]:
+    """What the person does about a CLI with no usable pinned copy (warn only)."""
+    cap = cliver.CAPABILITIES.get(check.harness)
+    tested = cap.tested_versions if cap is not None else "?"
+    return [
+        f"  {check.harness}: {check.message_ko}",
+        f"    orch가 시험한 범위: {tested}",
+        f"    그 범위의 {check.harness}를 공식 설치 안내대로 설치하면(PATH의 {check.harness}) "
+        "관리 프로그램이 다음 점검에서 그 버전을 고정합니다.",
+    ]
+
+
+def _cli_check_unavailable(harness: str) -> CliCheck:
+    return CliCheck(harness, "unknown", None, "이 실행에서는 확인할 수 없습니다")
+
+
 def _hostname_names() -> OwnerNames:
     """Default of ``SetupDeps.detect_names``: the host name alone; runs nothing."""
     name, via = owner_names.computer_name(platform="none")
@@ -401,6 +521,8 @@ class SetupDeps:
     detect_names: Callable[[], OwnerNames] = _hostname_names
     #: check_agy_login with the CLI's runner.
     check_agy: Callable[[], AgyLoginCheck] = _agy_check_unavailable
+    #: check_cli_version with the CLI's runner (DN-27).
+    check_cli: Callable[[str], CliCheck] = _cli_check_unavailable
     uid: int = field(default_factory=os.getuid)
     started_manager: bool = field(default=False, init=False)
 
@@ -488,7 +610,10 @@ class SetupGuide:
             f"제어 파일: {self.paths.control}\n"
         )
         for d in report.loose_dirs:
-            self._w(f"주의: {d} 는 다른 사용자도 읽거나 쓸 수 있습니다. chmod 700 으로 고치세요.\n")
+            if d in report.tightened_dirs:
+                self._w(f"주의: {d} 는 다른 사용자도 읽거나 쓸 수 있어 0700으로 바꿨습니다.\n")
+            else:
+                self._w(f"주의: {d} 는 다른 사용자도 읽거나 쓸 수 있습니다. 이 사용자의 폴더로 바꾸세요.\n")
         return "done"
 
     def _step_claude_token(self) -> str:
@@ -501,7 +626,48 @@ class SetupGuide:
             if ans == "n":
                 return "skipped"
             client = self._client_or_none()
-            if store_claude_token(self._w, self.deps.run_attached, client):
+            if store_claude_token(
+                self._w,
+                self.deps.run_attached,
+                client,
+                ask_issued=self._ask_issued,
+                remember=lambda issued: save_token_meta(
+                    self.paths, added_at=self.deps.clock(), issued_at=issued
+                ),
+            ):
+                return "done"
+        return "pending"
+
+    def _ask_issued(self) -> float | None:
+        """DN-11: the token's issue date, asked once; Enter is today."""
+        for _ in range(_MAX_ROUNDS):
+            text = self._read_text("토큰 발급일 (YYYY-MM-DD, Enter 오늘) > ")
+            try:
+                return parse_issue_date(text, self.deps.clock())
+            except ValueError:
+                self._w("날짜를 읽지 못했습니다. 2026-12-07 처럼 오늘이나 지난 날짜를 적으세요.\n")
+        return None
+
+    def _step_cli(self) -> str:
+        self._w("claude와 agy 버전을 확인합니다(--version, --help). 모델을 부르지 않습니다.\n")
+        for _ in range(_MAX_ROUNDS):
+            checks = [self.deps.check_cli(h) for h in CLI_HARNESSES]
+            if all(c.state == "unknown" for c in checks):
+                self._w("여기서는 확인할 수 없습니다. 관리 프로그램이 시작할 때 다시 확인합니다.\n")
+                return "skipped"
+            for c in checks:
+                if c.state == "ok":
+                    self._w(f"  {c.harness}: {c.message_ko}\n")
+                elif c.state == "unknown":
+                    self._w(f"  {c.harness}: {c.message_ko}\n")
+                else:
+                    for line in cli_warning_lines(c):
+                        self._w(line + "\n")
+            if all(c.state != "warn" for c in checks):
+                return "done"
+            self._w("경고만 합니다. 이 CLI의 offering은 쓸 수 있는 버전이 고정될 때까지 돌지 않습니다.\n")
+            ans = self._ask("Enter 계속 · r 다시 확인 · q 나가기 > ", ("", "r", "q"))
+            if ans == "":
                 return "done"
         return "pending"
 

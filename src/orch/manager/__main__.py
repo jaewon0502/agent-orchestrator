@@ -39,14 +39,15 @@ from orch.human.identity import IdentityGate, TtyWriter, write_to_tty
 from orch.human.server import SocketPathTooLong, check_socket_path
 from orch.manager.core import AgyLoginResult, Manager, ManagerLocked
 from orch.measure import mac as mac_mod
-from orch.paths import Paths
+from orch.paths import Paths, RootNotOwned
 from orch.redact import redact
 from orch.runners.base import R2Backend
 from orch.session import clean_text
 from orch.types import Problem
 
 EXIT_LOCKED = 3
-#: The state root cannot hold the human socket (path too long for sun_path).
+#: The state root cannot hold the human socket (path too long for sun_path), or a root
+#: belongs to another user (DN-37).
 EXIT_BAD_STATE_ROOT = 4
 #: Fixed environment for ``ps`` (as ``orch.measure.mac`` runs it).
 PS_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
@@ -171,6 +172,17 @@ class AgyLoginProbe:
         self.timeout_s = timeout_s
 
     def __call__(self) -> AgyLoginResult:
+        out = self._usage()
+        return out if isinstance(out, AgyLoginResult) else classify_agy_usage(*out)
+
+    def quota_left(self, model: str) -> bool | None:
+        """DN-12 (§4.4 rule 9): after an agy run ended on a 429, whether ``agy usage`` shows
+        quota left for ``model``; None when the check fails or does not tell."""
+        out = self._usage()
+        return None if isinstance(out, AgyLoginResult) else agy_mod.usage_quota_left(*out, model)
+
+    def _usage(self) -> tuple[int, str, str] | AgyLoginResult:
+        """One ``agy usage`` run: (exit code, stdout, stderr), or why it did not run."""
         try:
             exe = self.exe_for(agy_mod.HARNESS)
         except Exception as e:
@@ -196,7 +208,7 @@ class AgyLoginProbe:
             return AgyLoginResult("error", f"agy usage가 {int(self.timeout_s)}초 안에 답하지 않음")
         except (OSError, subprocess.SubprocessError) as e:
             return AgyLoginResult("error", _short(f"agy usage를 실행하지 못함({type(e).__name__})"))
-        return classify_agy_usage(cp.returncode, _text(cp.stdout), _text(cp.stderr))
+        return cp.returncode, _text(cp.stdout), _text(cp.stderr)
 
 
 def classify_agy_usage(code: int, stdout: str, stderr: str) -> AgyLoginResult:
@@ -390,6 +402,7 @@ def build(paths: Paths, *, tty_writer: TtyWriter = write_to_tty) -> Manager:
     }
     for adapter in adapters.values():
         follow_allowed_versions(adapter, store.allowed_versions)
+    agy_probe = AgyLoginProbe(pins)
     return Manager(
         paths,
         adapters=adapters,
@@ -402,7 +415,8 @@ def build(paths: Paths, *, tty_writer: TtyWriter = write_to_tty) -> Manager:
         # full stop need the terminal check plus the short code shown on that terminal.
         identity=IdentityGate(time.time, tty_writer),
         cli=pins,
-        agy_login=AgyLoginProbe(pins),
+        agy_login=agy_probe,
+        agy_usage=agy_probe.quota_left,
         awake=KeepAwake(),
     )
 
@@ -412,8 +426,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # Before the lock, the DB, recovery or any event: under launchd KeepAlive a manager
         # that cannot open its socket would otherwise repeat them on every restart.
+        # DN-37: nor does it start on a config or state root of another user.
+        paths.check_root_owner()
         check_socket_path(paths.human_socket)
-    except SocketPathTooLong as e:
+    except (SocketPathTooLong, RootNotOwned) as e:
         print(e.message_ko, file=sys.stderr)
         return EXIT_BAD_STATE_ROOT
     manager = build(paths)

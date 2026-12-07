@@ -30,7 +30,7 @@ sudo bash scripts/provision-remote-vm.sh --stop           # 기록 중지
 
 - `--src`를 주지 않으면 스크립트 옆의 `../src`를 쓴다.
 - 기록은 `/var/lib/orch-metrics/p0-linux.jsonl`에 쌓인다. 맥으로 가져와 `python -m orch.measure.record summarize <파일>`로 요약한다.
-- 작업자 서비스의 cgroup은 `--cgroup 'system.slice/<패턴>'`으로 넘긴다. 적용 때 준 `--python`, `--record-name`, `--hours`, `--interval`, `--cgroup`은 `--check`에도 똑같이 줘야 유닛 해시가 맞는다.
+- 작업자 서비스의 cgroup은 `--cgroup 'system.slice/<패턴>'`으로 넘긴다. 적용 때 준 `--python`, `--record-name`, `--hours`, `--interval`, `--cgroup`은 `MANIFEST.sha256` 옆의 `/opt/agent-orchestrator/apply-options`(root 0644, 비밀값 없음)에 남는다. 다음 적용, `--start`, `--check`는 다시 주지 않은 값을 이 파일에서 읽고, 값마다 어디서 왔는지 찍는다. `--check`에 적용 때와 다른 값을 주면 그 옵션 이름을 적은 FAIL 줄이 나온다.
 - 기록 중에 코드나 유닛이 바뀌어도 서비스를 다시 띄우지 않는다. 안내가 나오면 기록을 끝내도 될 때 `--stop` 뒤 `--start`를 한다.
 - 서비스는 죽어도 저절로 다시 뜨지 않는다. 다시 뜨면 같은 파일에 두 번째 기록이 몰래 이어 붙기 때문이다. `--check`에 `failed`로 나오면 사람이 `--start`로 다시 시작한다.
 

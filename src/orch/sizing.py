@@ -11,9 +11,13 @@ Pure functions, no I/O: the caller passes ``gitops.Canonical.numstat`` output fo
 the build change (start tree -> result tree, acceptance overlay excluded, §3.1)
 and, when it has them, the old and new texts of changed ``pyproject.toml`` files.
 
-What the size drives in P1a: the rubric (trivial gets the short one) and the
-record. The P2 judge policy (breaker, per-perspective review) reads the same
-value, so the thresholds below are P1a-DEFAULTs to be tuned from measurements.
+What the size drives in P1a: only the record and notes (code enforcement DN-40,
+2026-12-06). The check stage stores the actual size on the attempt once
+(``store.set_attempt_size``), the judge prompt gets a note when it is above the
+planned size, and the merge's reuse decision reads ``effective_size``. Choosing
+the rubric or the verify depth by size is P2 (§8.3 note), and so is the P2 judge
+policy (breaker, per-perspective review); the thresholds below are P1a-DEFAULTs
+to be tuned from measurements.
 """
 
 from __future__ import annotations

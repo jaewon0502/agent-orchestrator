@@ -33,7 +33,15 @@ from .context import Context
 from .fmt import clean_block, clean_line, event_line, goal_line, goal_show_lines, result_ko
 from .home import REFRESH_S, HomeScreen
 from .inputs import InputError, read_text_file, resolve_repo
-from .setup import SetupDeps, SetupGuide, check_agy_login, needs_setup, popen_runner, store_claude_token
+from .setup import (
+    SetupDeps,
+    SetupGuide,
+    check_agy_login,
+    check_cli_version,
+    needs_setup,
+    popen_runner,
+    store_claude_token,
+)
 from .term import CLEAR, AnsiTerminal
 
 __all__ = ["HELP_KO", "INTERNAL_COMMANDS", "STOP_HELP_KO", "build_parser", "run"]
@@ -142,6 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
     uh = sub.add_parser("unhold")
     uh.add_argument("target")
     uh.add_argument("--note")
+    # DN-02: a card-problem hold with nothing changed is refused unless forced (with --note).
+    uh.add_argument("--force", action="store_true")
 
     cred = sub.add_parser("cred").add_subparsers(dest="cred_cmd", required=True)
     cadd = cred.add_parser("add")
@@ -309,7 +319,10 @@ def cmd_init(ctx: Context) -> int:
     )
     _out(ctx, f"제어 파일: {ctx.paths.control}")
     for d in report.loose_dirs:
-        _err(ctx, f"주의: {d} 는 다른 사용자도 읽거나 쓸 수 있습니다. chmod 700 으로 고치세요.")
+        if d in report.tightened_dirs:
+            _err(ctx, f"주의: {d} 는 다른 사용자도 읽거나 쓸 수 있어 0700으로 바꿨습니다.")
+        else:
+            _err(ctx, f"주의: {d} 는 다른 사용자도 읽거나 쓸 수 있습니다. 이 사용자의 폴더로 바꾸세요.")
     return EXIT_OK
 
 
@@ -400,6 +413,8 @@ def cmd_policy_diff(ctx: Context) -> tuple[int, dict[str, Any] | None]:
     code, res = _op(ctx, Op.POLICY_DIFF)
     if res is None:
         return code, None
+    for line in res.get("r2_preflight") or []:  # DN-19: each docker host's readiness check
+        _out(ctx, clean_line(str(line), 300))
     if res.get("changed") is False:
         _out(ctx, "반영한 것과 바뀐 것이 없습니다.")
         return code, res
@@ -496,7 +511,8 @@ def dispatch(ns: argparse.Namespace, ctx: Context) -> int:
         scope, target = _scope(ns)
         return _simple(ctx, Op.RESUME, {"scope": scope, "target": target})
     if cmd == "unhold":
-        return _simple(ctx, Op.UNHOLD, {"target": ns.target, "note": ns.note})
+        forced = {"force": True} if ns.force else {}
+        return _simple(ctx, Op.UNHOLD, {"target": ns.target, "note": ns.note, **forced})
     if cmd == "cred":
         return cmd_cred_add(ctx, ns.kind, ns.name, ns.vm)
     if cmd == "offering":
@@ -523,6 +539,7 @@ def _setup_deps(ctx: Context, tty: Any) -> SetupDeps:
         sleep=ctx.sleep,
         detect_names=lambda: owner_names.detect(run=probe, environ=ctx.environ),
         check_agy=lambda: check_agy_login(probe, environ=ctx.environ),
+        check_cli=lambda h: check_cli_version(ctx.paths, h, run=probe, env_path=ctx.environ.get("PATH")),
     )
 
 
@@ -558,6 +575,13 @@ def run_home(ctx: Context, text: str | None = None) -> int:
             start_manager=ctx.start_manager,
             local_refusal=lambda: local_refusal(ctx),
             fullscreen=text is None,
+            # DN-27, DN-28: free CLI re-check and the launchd agents, through the context.
+            check_cli=lambda h: check_cli_version(
+                ctx.paths, h, run=popen_runner(ctx.popen), env_path=ctx.environ.get("PATH")
+            ),
+            launchd_check=lambda: ctx.launchd_loaded(ctx.paths),
+            install_launchd=ctx.install_launchd,
+            uninstall_launchd=ctx.uninstall_launchd,
         )
         if text is not None:
             try:

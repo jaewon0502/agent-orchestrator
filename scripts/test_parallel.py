@@ -6,8 +6,9 @@ group, with its own ``--basetemp`` and a per-job timeout. A few long files are s
 chunks of test ids. Jobs start longest first, using the wall times of earlier full runs
 (``.test-timings.json`` at the repo root, gitignored; file size stands in for files never
 timed). At the end one summary: totals, each failing test id with the tail of its output,
-and the slowest jobs. Exit code 0 when everything passed, 1 on any failure, error or
-timeout, 5 when nothing ran.
+the skipped tests grouped by their skip reason (so a green run still shows which optional
+suites, such as the Docker R2 tests, never ran), and the slowest jobs. Exit code 0 when
+everything passed, 1 on any failure, error or timeout, 5 when nothing ran.
 
     python3 scripts/test_parallel.py                      # all of tests/
     python3 scripts/test_parallel.py -n 16                # 16 worker processes
@@ -44,6 +45,8 @@ SPLIT_SHARE = 0.5
 SPLIT_MIN_SECONDS = 20.0
 TAIL_LINES = 15
 SLOWEST = 8
+#: Skip reasons longer than this are cut in the summary.
+REASON_MAX = 160
 
 
 @dataclass
@@ -61,6 +64,7 @@ class Result:
     rc: int | None  # None: timed out
     passed: int = 0
     skipped: int = 0
+    skip_reasons: list[str] = field(default_factory=list)  # one per skipped test (JUnit message)
     failed: list[tuple[str, str]] = field(default_factory=list)  # (node id, short output)
     errors: list[tuple[str, str]] = field(default_factory=list)
     problem: str = ""  # set when the job itself broke (timeout, crash, no report)
@@ -74,6 +78,10 @@ def default_pytest() -> list[str]:
     return ["pytest"] if shutil.which("pytest") else [sys.executable, "-m", "pytest"]
 
 
+def _hidden(rel: Path) -> bool:
+    return any(part.startswith(".") for part in rel.parts)
+
+
 def find_test_files(paths: list[str]) -> list[str]:
     """Test files under ``paths`` (default ``tests``), as repo-relative posix paths."""
     found: set[str] = set()
@@ -81,7 +89,8 @@ def find_test_files(paths: list[str]) -> list[str]:
         p = Path(raw)
         p = p if p.is_absolute() else Path.cwd() / p
         if p.is_dir():
-            hits = [f for f in p.rglob("test_*.py") if not any(part.startswith(".") for part in f.parts)]
+            # Hidden dirs below p only: the checkout itself may sit under one (a .claude worktree).
+            hits = [f for f in p.rglob("test_*.py") if not _hidden(f.relative_to(p))]
         elif p.is_file():
             hits = [p]
         else:
@@ -175,6 +184,31 @@ def short_output(text: str, message: str = "") -> str:
     return "\n".join(tail)
 
 
+def skip_reason(message: str, text: str) -> str:
+    """One line per skip reason: pytest's JUnit ``message`` ("opt-in: set X=1"), else the
+    text after the ``file:line:`` prefix of the element's text."""
+    reason = " ".join(message.split())
+    if not reason:
+        first = (text.strip().splitlines() or [""])[0]
+        reason = first.split(": ", 1)[1] if first.count(":") >= 2 and ": " in first else first
+        reason = " ".join(reason.split())
+    reason = reason.removeprefix("Skipped: ")
+    reason = reason or "(no reason given)"
+    return reason if len(reason) <= REASON_MAX else reason[: REASON_MAX - 1] + "…"
+
+
+def skip_lines(results: list[Result]) -> list[str]:
+    """``skipped by reason:`` and one ``<count>  <reason>`` line per reason, most first."""
+    counts: dict[str, int] = {}
+    for r in results:
+        for reason in r.skip_reasons:
+            counts[reason] = counts.get(reason, 0) + 1
+    if not counts:
+        return []
+    rows = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return ["skipped by reason:", *(f"  {n:4d}  {reason}" for reason, n in rows)]
+
+
 def read_junit(path: Path, res: Result) -> bool:
     try:
         root = ET.parse(path).getroot()
@@ -187,8 +221,9 @@ def read_junit(path: Path, res: Result) -> bool:
             res.failed.append((nid, short_output(failure.text or "", failure.get("message", ""))))
         elif error is not None:
             res.errors.append((nid, short_output(error.text or "", error.get("message", ""))))
-        elif case.find("skipped") is not None:
+        elif (skipped := case.find("skipped")) is not None:
             res.skipped += 1
+            res.skip_reasons.append(skip_reason(skipped.get("message", ""), skipped.text or ""))
         else:
             res.passed += 1
     return True
@@ -312,6 +347,7 @@ def summarize(results: list[Result], wall: float, workers: int, interrupted: boo
     for r in broken:
         head, _, rest = r.problem.partition("\n")
         out += [f"BROKEN {r.job.key}: {head}"] + ([indent(rest)] if rest else [])
+    out += skip_lines(results)
     slow = sorted(results, key=lambda r: -r.seconds)[:SLOWEST]
     if slow:
         out.append("slowest: " + ", ".join(f"{r.job.key} {r.seconds:.0f}s" for r in slow))

@@ -1248,3 +1248,31 @@ def classify_usage_run(code: int, stdout: str, stderr: str) -> tuple[str, str]:
             return "auth", ln
     first = lines[0] if lines else ""
     return "error", f"종료 코드 {code}" + (f": {first}" if first else "")
+
+
+_WORD_RE = re.compile(r"[a-z]+")
+
+
+def quota_left(buckets: Sequence[QuotaBucket], model: str) -> bool | None:
+    """DN-12 (§4.4 rule 9): does ``agy usage`` show quota left for ``model``?
+
+    P0-CONFIRM: how groups map to models. P1a-DEFAULT: the groups whose name shares a
+    word with the model name ("Gemini models" for gemini-3.1-pro). False when one of
+    their buckets is spent (remaining 0), True when each of them with a known
+    remaining has some left, None when no group matches or none says.
+    """
+    words = set(_WORD_RE.findall(model.lower()))
+    mine = [b for b in buckets if words & set(_WORD_RE.findall(b.group.lower()))]
+    known = [b.remaining for b in mine if b.remaining is not None]
+    if not known:
+        return None
+    return all(r > 0.0 for r in known)
+
+
+def usage_quota_left(code: int, stdout: str, stderr: str, model: str) -> bool | None:
+    """``quota_left`` from one ``agy usage --output-format json`` run; None unless the run
+    is "ok" (``classify_usage_run``)."""
+    state, _ = classify_usage_run(code, stdout, stderr)
+    if state != "ok":
+        return None
+    return quota_left(parse_usage(stdout), model)

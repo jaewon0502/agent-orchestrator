@@ -52,7 +52,7 @@ FAST = {"sigint_grace": 0.5, "term_grace": 0.5, "tick_s": 0.05, "cpu_busy_fn": l
 HUMAN = PeerContext(pid=None, uid=None, level=PeerLevel.OPERATE)
 VERIFIED = replace(HUMAN, identity_verified=True)
 PASS_OUT = {"verdict": "PASS", "findings": [], "repro_tests": []}
-FAIL_OUT = {"verdict": "FAIL", "findings": [{"text": "wrong result"}], "repro_tests": []}
+FAIL_OUT = {"verdict": "FAIL", "findings": [{"text": "wrong result", "severity": "high"}], "repro_tests": []}
 AGY_MODEL = "gemini-test"
 
 BASE_FILES = {
@@ -138,7 +138,12 @@ if do == "done":
 elif do == "nochange":
     lines.append(result(done))
 elif do == "blocked":
+    if b.get("files"):
+        env["FAKE_WRITE_FILES"] = json.dumps(b["files"])
     lines.append(result(blocked))
+elif do == "nostatus":
+    env["FAKE_WRITE_FILES"] = json.dumps(b.get("files") or {{"notes/" + card + ".txt": "work\n"}})
+    lines.append(result(None))
 elif do == "quota":
     lines.append({{"type": "rate_limit_event", "session_id": "s1", "rate_limit_info": {{
         "status": "rejected", "resetsAt": b["reset"], "utilization": 1.0, "rateLimitType": "five_hour"}}}})

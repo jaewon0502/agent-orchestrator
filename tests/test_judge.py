@@ -254,7 +254,7 @@ def test_schema_is_the_8_5_shape() -> None:
     assert schema["additionalProperties"] is False
     assert schema["properties"]["verdict"]["enum"] == ["PASS", "PASS_CONDITIONAL", "FAIL"]  # never ERROR
     item = schema["properties"]["findings"]["items"]
-    assert item["required"] == ["text"]
+    assert item["required"] == ["text", "severity"]  # DN-08
     assert set(item["properties"]) == {"text", "path", "severity"}
     assert schema["properties"]["repro_tests"]["items"]["type"] == "string"
 
@@ -286,15 +286,15 @@ def test_parse_valid_outputs() -> None:
         {**PASS_OUT, "verdict": "pass"},  # strict case
         {**PASS_OUT, "verdict": "ERROR"},  # the judge never gives ERROR
         {**PASS_OUT, "findings": "none"},
-        {**PASS_OUT, "findings": [{"text": ""}]},
-        {**PASS_OUT, "findings": [{"text": "x", "path": None}]},
+        {**PASS_OUT, "findings": [{"text": "", "severity": "low"}]},
+        {**PASS_OUT, "findings": [{"text": "x", "path": None, "severity": "low"}]},
         {**PASS_OUT, "findings": [{"text": "x", "severity": "critical"}]},
-        {**PASS_OUT, "findings": [{"text": "x", "line": 3}]},
+        {**PASS_OUT, "findings": [{"text": "x", "line": 3, "severity": "low"}]},
         {**PASS_OUT, "repro_tests": [1]},
         {**PASS_OUT, "repro_tests": "test"},
         {"verdict": "FAIL", "findings": [], "repro_tests": []},  # FAIL needs a finding
         {"verdict": "PASS_CONDITIONAL", "findings": [], "repro_tests": []},
-        {**PASS_OUT, "findings": [{"text": "x"}] * 101},
+        {**PASS_OUT, "findings": [{"text": "x", "severity": "low"}] * 101},
     ],
 )
 def test_parse_refuses_anything_off_schema(bad: object) -> None:
@@ -351,7 +351,7 @@ def test_fail_counts_and_keeps_findings(tmp_path: Path) -> None:
         "verdict": "FAIL",
         "findings": [
             {"text": "empty input raises", "path": f"{snap_dir}/src/search/rank.py", "severity": "high"},
-            {"text": "no tie order"},
+            {"text": "no tie order", "severity": "medium"},
         ],
         "repro_tests": ["def test_empty():\n    assert rank([]) == []\n"],
     }
@@ -361,7 +361,7 @@ def test_fail_counts_and_keeps_findings(tmp_path: Path) -> None:
     assert res.verdict is not None and res.verdict.verdict is VerdictValue.FAIL
     # The snapshot's absolute path becomes repository-relative.
     assert res.verdict.findings[0].path == "src/search/rank.py"
-    assert res.verdict.findings[1] == Finding(text="no tie order")
+    assert res.verdict.findings[1] == Finding(text="no tie order", severity="medium")
     assert res.verdict.repro_tests == ("def test_empty():\n    assert rank([]) == []\n",)
 
 
@@ -378,7 +378,8 @@ def test_pass_conditional_is_returned_not_counted(tmp_path: Path) -> None:
 
 
 def test_pass_conditional_after_the_one_fix_counts(tmp_path: Path) -> None:
-    out = {"verdict": "PASS_CONDITIONAL", "findings": [{"text": "still a typo"}], "repro_tests": []}
+    finding = {"text": "still a typo", "severity": "low"}
+    out = {"verdict": "PASS_CONDITIONAL", "findings": [finding], "repro_tests": []}
     res, _ = judge_once(tmp_path, claude_events(out), plan_kw={"conditional_fix": True})
     assert res.outcome is Outcome.VERIFIER_FAIL
     assert res.counts_as_failure

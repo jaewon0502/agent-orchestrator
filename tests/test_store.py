@@ -121,7 +121,7 @@ def base(conn):
 def test_migrate_creates_schema_and_is_idempotent(tmp_path):
     c = open_db(tmp_path / "orch.db")
     assert dbmod.user_version(c) == 0
-    assert migrate(c) == SCHEMA_VERSION == 2
+    assert migrate(c) == SCHEMA_VERSION == 3
     tables = {row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     for t in (
         "repos goals cards card_deps lineages attempts verdicts merges ledger offerings limit_state "

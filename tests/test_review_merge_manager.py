@@ -186,6 +186,7 @@ def test_fresh_judge_on_the_candidate_is_reused_for_the_merge(world: World) -> N
     )
     world.apply(m)
     gid = world.goal(m)
+    _move_main(m, "docs/ctx.md", "old context\n")  # DN-14: a context file main has
     cid, _eid = world.add_cards(m, gid, [card, e2e(notes_e2e_test("CH1"))])
     world.drive(m, lambda: bool(world.attempts(m, cid)), timeout=60)
     _move_main(m, "docs/ctx.md", "new context\n")
@@ -265,6 +266,8 @@ def test_repo_lock_timeouts_do_not_hold_the_card(
 
     monkeypatch.setattr(mergeq, "build_candidate", build)
     monkeypatch.setattr(merging.pipeline, "run_checks", checks)
+    # DN-13 would reuse the attempt's PASS (main did not move): make the recheck run.
+    monkeypatch.setattr(core.Manager, "reusable_check", lambda self, card, job, cand: None)
     m = world.start()
     gid, (cid, _eid) = world.ready(m, "CH1")
     world.drive(m, lambda: world.state(m, cid) in (CardState.MERGED, CardState.HELD), timeout=150)
@@ -309,9 +312,14 @@ def test_e2e_merge_failure_holds_and_unhold_merges(
     assert fired["n"] == 1 and card.state is CardState.HELD
     assert world.state(m, cid) is CardState.MERGED
     assert len(world.attempts(m, eid)) == 1  # no rework attempt that could never pass its red check
+    args: dict[str, Any] = {"target": eid}
     if how == "recheck":
         assert merging.E2E_HOLD_KO in (card.hold_reason or "")
-    world.ok(m, "unhold", {"target": eid}, verified=True)
+        # DN-02: a card-problem hold with nothing changed is released only when forced.
+        refused = world.op(m, "unhold", args, verified=True)
+        assert not refused.ok and refused.error.code == "conflict"
+        args = {**args, "force": True, "note": "flaky full test"}
+    world.ok(m, "unhold", args, verified=True)
     assert world.state(m, eid) in (CardState.PINNED, CardState.QUEUED)
     world.drive(m, lambda: goal_done(m, gid), timeout=120)
     assert world.state(m, eid) is CardState.MERGED and len(world.attempts(m, eid)) == 1
@@ -394,7 +402,7 @@ def test_unrecorded_pin_ref_is_dropped_at_restart(world: World, monkeypatch: pyt
     )
     conditional = {
         "verdict": "PASS_CONDITIONAL",
-        "findings": [{"text": "add a docstring"}],
+        "findings": [{"text": "add a docstring", "severity": "low"}],
         "repro_tests": [],
     }
     world.judge.verdicts["mul 수락 테스트"] = [PASS_OUT, conditional, PASS_OUT]
@@ -448,7 +456,10 @@ def test_busy_commit_keeps_the_checked_candidate(world: World, monkeypatch: pyte
     m = world.start()
     gid, (cid, _eid) = world.ready(m, "CH1")
     world.drive(m, lambda: world.state(m, cid) is CardState.MERGED, timeout=150)
-    assert counts == {"build": 1, "recheck": 1, "busy": 2}
+    # DN-13: main did not move, so the attempt's PASS is reused instead of an R2 recheck;
+    # the busy commits retried the same checked candidate either way.
+    assert counts == {"build": 1, "recheck": 0, "busy": 2}
+    assert [e["subjects"]["card"] for e in world.events(m, "recheck_reused")].count(cid) == 1
     world.drive(m, lambda: goal_done(m, gid), timeout=120)
 
 

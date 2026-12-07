@@ -154,6 +154,39 @@ def _repo_root() -> Path:
 
 CredentialReader = Callable[[str, str], Credential]
 
+#: The model of a fixture replay or a free check's launch (no model runs; the name only
+#: fills the launch). DR-16.
+REPLAY_MODEL = "default"
+
+
+class ModelNotGiven(RuntimeError):
+    """A paid check needs a model for a harness that ``--model``/aliases.toml did not give."""
+
+    def __init__(self, harness: str) -> None:
+        super().__init__(
+            f"{harness} 모델이 없습니다: --model {harness}=<id>를 주거나 aliases.toml을 채우세요"
+        )
+        self.harness = harness
+
+
+def aliases_models(path: Path) -> dict[str, str]:
+    """harness -> model of its ``default`` alias in ``path`` (aliases.toml); {} when the file
+    is missing or does not parse. Empty model fields are left out."""
+    import tomllib
+
+    from orch.control.schema import parse_aliases
+
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+    out: dict[str, str] = {}
+    for harness, table in parse_aliases(doc, []).items():
+        alias = table.get("default")
+        if alias is not None and alias.model:
+            out[harness] = alias.model
+    return out
+
 
 @dataclass(kw_only=True)
 class CheckContext:
@@ -178,10 +211,12 @@ class CheckContext:
     #: pid -> bytes of the worker's process tree. Default: macOS phys_footprint tree.
     footprint: Callable[[int], int | None] | None = None
     footprint_interval_s: float = 1.0
-    #: Explicit model per harness (§7.2). P0-CONFIRM: the agy id against `agy models` output.
-    models: dict[str, str] = field(
-        default_factory=lambda: {"claude": "claude-opus-5-5", "agy": "gemini-3.1-pro"}
-    )
+    #: Explicit model per harness (§7.2) for the paid checks. Code holds no model ids
+    #: (§4.1, DR-16): ``orch-p0`` fills this from ``--model harness=id`` or, for a harness
+    #: not given, the ``default`` alias of ``aliases_file`` (:func:`aliases_models`).
+    models: dict[str, str] = field(default_factory=dict)
+    #: aliases.toml the paid checks take a model from. Default: the control dir's.
+    aliases_file: Path | None = None
     #: Parent of the per-check temporary attempt dirs (default: the system temp dir).
     work_root: Path | None = None
     keep_workdirs: bool = False
@@ -206,6 +241,16 @@ class CheckContext:
 
     def exe_for(self, harness: str) -> str:
         return self.exe.get(harness, harness)
+
+    def model_for(self, harness: str) -> str:
+        """The model a paid check launches ``harness`` with (``models``), never a code default.
+        A free check builds launches it never runs: those get :data:`REPLAY_MODEL`."""
+        model = self.models.get(harness)
+        if model:
+            return model
+        if not self.paid_confirmed:
+            return REPLAY_MODEL
+        raise ModelNotGiven(harness)
 
     def allowed_versions(self, harness: str) -> frozenset[str]:
         """Versions outside ``tested_versions`` that orch followed after its free checks
@@ -348,7 +393,7 @@ def _spec(
         state_dir=dirs.state,
         tmpdir=dirs.tmp,
         git_config_global=dirs.gitconfig,
-        model=ctx.models[harness],
+        model=ctx.model_for(harness),
         credential=credential,
         prompt=prompt,
         stream_input=stream,
@@ -1622,7 +1667,8 @@ def simulate_fixture(
         state_dir=dirs.state,
         tmpdir=dirs.tmp,
         git_config_global=dirs.gitconfig,
-        model="claude-opus-5-5" if case.harness == claude_mod.HARNESS else "gemini-3.1-pro",
+        # The fixture's own model, so the init check compares like with like (DR-16).
+        model=(init.model if init is not None and init.model else REPLAY_MODEL),
         credential=cred,
         prompt=None if stream else "p0",
         stream_input=stream,
@@ -3079,6 +3125,8 @@ def run_check(check: Check, ctx: CheckContext) -> CheckReport:
             res = check.run(ctx)
         except keychain.KeychainError as e:
             res = _fail({"error": str(e)}, "키체인에서 자격증명을 읽지 못함")
+        except ModelNotGiven as e:
+            res = _fail({"error": str(e)}, "모델이 정해지지 않음")
         except Exception as e:  # one broken check must not hide the others
             res = _fail({"error": f"{type(e).__name__}: {_red(e)}"}, "점검 중 예외")
     return CheckReport(check=check, result=res, duration_s=time.monotonic() - t0)

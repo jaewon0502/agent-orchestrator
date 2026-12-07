@@ -78,10 +78,13 @@ class Context:
     #: The process table for the CLI's checks of its own terminal (owner decision 2).
     #: None: one ``ps`` (:func:`orch.peercheck.process_table`).
     process_table: Callable[[], Mapping[int, ProcRow]] | None = None
+    #: DN-28: the home screen asks launchd (``launchctl print``) whether the agents are
+    #: loaded. Off unless set (``default`` sets it on macOS), so tests never run launchctl.
+    check_launchd: bool = False
 
     @classmethod
     def default(cls) -> Context:
-        return cls(paths=Paths.default())
+        return cls(paths=Paths.default(), check_launchd=sys.platform == "darwin")
 
     def client(self, timeout: float = CALL_TIMEOUT_S, tty: TtyIO | None = None) -> ClientLike:
         if self.client_factory is not None:
@@ -116,6 +119,19 @@ class Context:
 
     def start_manager(self, paths: Paths) -> int:
         return launchd.start_detached(paths, python=self.python, popen=self.popen, environ=self.environ)
+
+    def launchd_loaded(self, paths: Paths) -> bool | None:
+        """Both agents loaded (DN-28); None when not checked here or it cannot tell."""
+        if not self.check_launchd:
+            return None
+        try:
+            return all(launchd.status(run=self.launchd_run, paths=paths).values())
+        except launchd.LaunchdError:
+            return None
+
+    def uninstall_launchd(self, paths: Paths) -> launchd.InstallReport:
+        """Boot out both agents and remove their plists (the settings' 상주 작업 지우기)."""
+        return launchd.uninstall(paths, run=self.launchd_run, agents_dir=self.agents_dir)
 
     def install_launchd(self, paths: Paths, *, label_prefix: str) -> launchd.InstallReport:
         """LaunchAgents with ``label_prefix`` (owner decision 4): always the prefix the setup

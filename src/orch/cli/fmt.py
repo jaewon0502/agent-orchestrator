@@ -199,5 +199,7 @@ def result_ko(op: Op | str, args: Mapping[str, Any], result: Mapping[str, Any] |
     if op is Op.OFFERING_DISABLE:
         return f"offering {args.get('offering_id', '')}: 껐습니다."
     if op is Op.CRED_ADD:
+        if args.get("only") == "issued_at":  # DN-11: the date alone
+            return "Claude 토큰 발급일을 적었습니다."
         return "관리 프로그램에 자격증명 등록을 알렸습니다."
     return f"{describe_ko(op, args)}: 됐습니다."

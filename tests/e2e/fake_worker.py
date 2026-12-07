@@ -72,7 +72,11 @@ DONE = {"status": "done", "claims": CLAIMS}
 BLOCKED = {"status": "blocked", "blocked_reason": "missing_env", "claims": CLAIMS}
 VERDICTS = {
     "PASS": {"verdict": "PASS", "findings": [], "repro_tests": []},
-    "FAIL": {"verdict": "FAIL", "findings": [{"text": "wrong result"}], "repro_tests": []},
+    "FAIL": {
+        "verdict": "FAIL",
+        "findings": [{"text": "wrong result", "severity": "high"}],
+        "repro_tests": [],
+    },
 }
 
 

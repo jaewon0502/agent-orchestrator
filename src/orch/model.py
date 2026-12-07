@@ -138,6 +138,110 @@ class MergeStatus(StrEnum):
     REVERTED = "reverted"
 
 
+class HoldKind(StrEnum):
+    """Why a card is HELD (DB schema 3, cards.hold_kind). Set when the card is held;
+    NULL on rows held before schema 3 (they keep the old unhold behaviour).
+
+    P1a-DEFAULT: the kind each hold site passes. CARD_PROBLEM: a check's card_problem,
+    S15 unreachable criteria, an EMPTY merge candidate, the end-to-end card at merge
+    (strike turned into a hold, ``record_conflict``), owns_paths all ignored (DN-22).
+    INFRA: infra retries ran out, no vendor left after policy_block, ``PinError``, a
+    merge candidate that cannot be built. BLOCKED: worker status blocked, at once
+    without a change, after the checks with one (their report in the facts, DN-17).
+    STRIKES: three strikes. OVERLAP: intake overlap.
+    """
+
+    #: The card itself must change (a path it names, its criteria, its pinned tests). An
+    #: unhold with an unchanged ``HoldFingerprint`` is refused unless forced (owner 2026-12-07).
+    CARD_PROBLEM = "card_problem"
+    STRIKES = "strikes"  # three counted failures in a row (§5)
+    BLOCKED = "blocked"  # the worker reported status blocked (§10, §11.1)
+    #: Not the card's or the work's fault: uncounted retries ran out (INFRA_HOLD_AFTER),
+    #: no other vendor is left after a policy_block, or a pinned acceptance ref no longer
+    #: matches its record (integrity).
+    INFRA = "infra"
+    OVERLAP = "overlap"  # held at intake for overlapping a held lineage (§3.1)
+
+
+@dataclass(frozen=True, kw_only=True)
+class HoldFingerprint:
+    """What was true when a card was held for a card problem (cards.hold_fingerprint).
+
+    Owner decision 2026-12-07: unholding a ``CARD_PROBLEM`` hold is refused while
+    nothing changed (card file, base tree, control snapshot), unless forced. The two
+    optional fields are compared too; a writer that does not fill them leaves them equal.
+    """
+
+    spec_sha256: str  # repo.card_spec_sha256 of the stored card (the card file)
+    base_tree: str | None  # tree of the canonical main at hold time
+    policy_hash: str | None  # hash of the applied control snapshot (policy_snapshots.hash)
+    acceptance_ref: str | None = None  # pinned acceptance commit the card runs with, if any
+    #: (host id, image id) of the applied R2 places, sorted; () when not recorded.
+    r2_images: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        # Sorted and deduplicated here, so a fingerprint read back from the DB equals the
+        # one a writer built in any order (``changed`` compares tuples).
+        pairs = tuple(sorted({(str(h), str(i)) for h, i in self.r2_images}))
+        object.__setattr__(self, "r2_images", pairs)
+
+    def changed(self, now: HoldFingerprint) -> tuple[str, ...]:
+        """Names of the fields that differ in ``now`` (empty: nothing changed)."""
+        return tuple(f for f in _FINGERPRINT_FIELDS if getattr(self, f) != getattr(now, f))
+
+
+_FINGERPRINT_FIELDS = ("spec_sha256", "base_tree", "policy_hash", "acceptance_ref", "r2_images")
+
+
+class CheckPurpose(StrEnum):
+    """What a stored R2 check result was for (DB schema 3, check_results.purpose)."""
+
+    ATTEMPT = "attempt"  # §8.1 checks of an attempt's result tree (from its start tree)
+    RECHECK = "recheck"  # §9.1 item 2 recheck of a merge candidate
+    BASELINE = "baseline"  # the repo's full_test on main (§8.1 item 4 base run)
+    BUILD_PREVIEW = "build_preview"  # a build card's done_criteria run at its test card's pin
+
+
+class CheckOutcome(StrEnum):
+    """Result of a stored check. Only clean results are stored: never an R2 infra error
+    or a timeout (those say nothing about the tree)."""
+
+    PASS = "pass"  # every stage passed (a PASS that a rerun overturned is not stored)
+    FAIL = "fail"  # a stage failed on the tree itself (red baseline included)
+    FLAKY = "flaky"  # the same tests passed and failed across reruns
+    COLLECT_ERROR = "collect_error"  # the runner could not collect the tests
+    NO_RUNNER = "no_runner"  # the R2 image has no runner for the criterion
+
+
+class R2PreflightStage(StrEnum):
+    """First failing step of an R2 place's free readiness check (r2_places.preflight_stage)."""
+
+    SSH = "ssh"  # docker_remote: BatchMode ssh to the host
+    DOCKER = "docker"  # `docker version` on the place
+    IMAGE = "image"  # `docker image inspect <r2_image>`
+    CONTAINER = "container"  # the throwaway container with the real R2 flags did not run
+    TOOLS = "tools"  # python3, pytest or a runner head is missing in the image
+
+
+class NoticeKind(StrEnum):
+    """Kinds of manager-written '지금 할 일' rows (DB schema 3, notices.kind; §18.1).
+
+    The board lists every stored notice; the writer clears it once it no longer holds.
+    A kind starting with ``setup_`` opens the setup checklist on the home screen.
+    """
+
+    STATE_ROOT_INSTRUCTIONS = "state_root_instructions"  # instruction files above the state root
+    SOURCE_AHEAD = "source_ahead"  # the person's repo has commits the canonical main lacks
+    RESULT_FETCH = "result_fetch"  # canonical main has merged work the person's repo lacks
+    TOKEN_MISSING = "token_missing"  # the setup-token keychain item is not there
+    TOKEN_AGE = "token_age"  # the setup-token nears its one-year end, or its age is unknown
+    BASELINE_BLOCKED = "baseline_blocked"  # main's full_test cannot collect or has no runner
+    R2_PREFLIGHT = "setup_r2_preflight"  # no R2 place passed the readiness check
+    R2_PLACE_DOWN = "r2_place_down"  # the per-place breaker is open
+    R2_EXE_MISSING = "setup_r2_exe_missing"  # the R2 image lacks a test executable
+    NO_CROSS_VERIFIER = "no_cross_verifier"  # no verify offering can meet decision 3
+
+
 # ---------------------------------------------------------------------------
 # Card as submitted (§3.1)
 
@@ -213,7 +317,8 @@ class Goal:
     state: GoalState
     milestone: str | None = None
     #: SE4 pre-approvals. Always empty in P1a: SE4 cards are refused at intake (§6.1).
-    allowed_effects: tuple[Effect, ...] = (Effect.SE0, Effect.SE1, Effect.SE2)
+    #: P1a-DEFAULT (DN-05): no SE2 until P1c places workers in R2 (intake refuses SE2 anyway).
+    allowed_effects: tuple[Effect, ...] = (Effect.SE0, Effect.SE1)
     created_at: float = 0.0
 
 
@@ -231,6 +336,9 @@ class Card:
     acceptance_hashes: tuple[tuple[str, str], ...] = ()
     hold_reason: str | None = None
     created_at: float = 0.0
+    #: Why the card is held (meaningful while state is HELD); None: unknown or held before
+    #: DB schema 3. Fingerprint and facts: ``repo.card_hold``.
+    hold_kind: HoldKind | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -272,6 +380,10 @@ class AttemptRecord:
     result_tree: str | None = None  # collected work tree (§7.1 R1: never the worker's own .git)
     pgid: int | None = None
     counts_as_failure: bool = False
+    #: ``gitops.content_id`` of start_tree -> result_tree, judge exclusions applied (schema 3).
+    content_id: str | None = None
+    #: ``sizing.actual_size`` of the change, computed once at the check stage (schema 3).
+    size_actual: Size | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

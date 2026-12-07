@@ -206,3 +206,51 @@ def test_pin_takes_the_repo_lock(repo, base):
     t.join()
     assert errors == []
     assert repo.ref_value("refs/orch/acceptance/C00001") is not None
+
+
+# --------------------------------------------------------------------------- DN-18 pre-filter
+
+PKG_TREE = frozenset(
+    {
+        "pkg/__init__.py",
+        "pkg/core.py",
+        "pkg/sub/__init__.py",
+        "src/lib/__init__.py",
+        "nspkg/mod.py",  # a namespace package (no __init__.py)
+        "calc.py",
+        "tests/acceptance/test_a.py",
+    }
+)
+
+
+def _missing(body: str, provided: tuple[str, ...] = ()) -> list[str]:
+    srcs = {"tests/acceptance/test_a.py": body}
+    return [m for _f, m in acceptance.missing_package_modules(srcs, PKG_TREE, list(provided))]
+
+
+@pytest.mark.parametrize(
+    ("body", "missing"),
+    [
+        ("import pkg.core\n", []),
+        ("from pkg.sub import thing\n", []),
+        ("import pkg.extra\n", ["pkg.extra"]),
+        ("def test_x():\n    from pkg.extra.deep import f\n", ["pkg.extra"]),  # inside a function
+        ("from pkg.sub.gone import f\n", ["pkg.sub.gone"]),
+        ("import lib.gone\n", ["lib.gone"]),  # under src/
+        ("import nspkg.mod\nimport nspkg.other\n", ["nspkg.other"]),
+        ("import requests.adapters\nimport mul\nimport calc.sub\n", []),  # third party, new, module
+        ("from . import helper\nfrom .pkg import extra\n", []),  # relative
+        ("try:\n    import pkg.extra\nexcept ImportError:\n    pass\n", []),  # optional
+        ("if TYPE_CHECKING:\n    import pkg.extra\n", []),
+        ("def broken(:\n", []),  # does not parse: the checks after the run decide
+    ],
+)
+def test_missing_package_modules_dn18(body: str, missing: list[str]) -> None:
+    assert _missing(body) == missing
+
+
+def test_missing_package_module_a_card_may_make_is_fine_dn18() -> None:
+    body = "import pkg.extra.deep\nimport lib.gone\n"
+    assert _missing(body, ("pkg/extra.py",)) == ["lib.gone"]
+    assert _missing(body, ("pkg/**", "src/lib/gone/**")) == []
+    assert _missing(body, ("pkg/ext*.py", "src/**/*.py")) == []

@@ -184,6 +184,7 @@ def test_literal_prefix() -> None:
         ("testdata/out.golden", prot.SNAPSHOT),
         # contracts, CI, git metadata
         ("docs/contracts/search.schema.json", prot.CONTRACT),
+        ("docs/decisions/0001-cache-layer.md", prot.DECISIONS),  # DN-36: plan cards only
         (".github/workflows/ci.yml", prot.CI),
         (".gitlab-ci.yml", prot.CI),
         (".circleci/config.yml", prot.CI),

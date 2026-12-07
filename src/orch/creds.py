@@ -16,6 +16,7 @@ through orch, its argv or its logs. Values are never logged or put in errors.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Callable, Sequence
 from typing import Protocol
@@ -45,6 +46,27 @@ ROUTES: dict[str, tuple[str, str, str | None]] = {
     "claude_plan": ("claude", CLAUDE_OAUTH_KIND, CLAUDE_TOKEN_ACCOUNT),
     "google_plan": ("agy", AGY_LOGIN_KIND, None),
 }
+
+
+#: DN-10 (a): shapes of what sits in the setup-token's keychain item, from ``orch.redact``'s
+#: ``anthropic_oauth_token`` and ``anthropic_api_key`` patterns (whole value, no context).
+SETUP_TOKEN_SHAPE = re.compile(r"sk-ant-o(?:at|rt)\d{2}-[A-Za-z0-9_\-]{20,}")
+API_KEY_SHAPE = re.compile(r"sk-ant-(?:api|admin)\d{2}-[A-Za-z0-9_\-]{20,}")
+API_KEY_REFUSED_KO = (
+    "키체인의 Claude 토큰 자리에 API 키(sk-ant-api·sk-ant-admin)가 있습니다. "
+    "claude_plan은 `claude setup-token`이 만든 토큰만 씁니다. 다시 넣으세요 (orch cred add)."
+)
+
+
+def token_shape(value: str) -> str:
+    """``setup_token`` (``claude setup-token``'s OAuth token), ``api_key`` (an Anthropic API
+    or admin key, refused for claude_plan) or ``unknown`` (accepted with a warning: the
+    token format may change). Never put the value itself anywhere."""
+    if SETUP_TOKEN_SHAPE.fullmatch(value):
+        return "setup_token"
+    if API_KEY_SHAPE.fullmatch(value):
+        return "api_key"
+    return "unknown"
 
 
 class CredentialError(Exception):
@@ -93,6 +115,22 @@ class KeychainSource:
 
     def read_argv(self, account: str) -> list[str]:
         return [SECURITY, "find-generic-password", "-s", self.service, "-a", _account(account), "-w"]
+
+    def exists_argv(self, account: str) -> list[str]:
+        """Without ``-w``: the item's attributes only, never the secret (DN-10 b)."""
+        return [SECURITY, "find-generic-password", "-s", self.service, "-a", _account(account)]
+
+    def exists(self, account: str) -> bool:
+        """Whether the keychain item is there; ``CredentialReadError`` when it cannot tell."""
+        try:
+            res = self._runner(self.exists_argv(account))
+        except (OSError, subprocess.SubprocessError) as e:
+            raise CredentialReadError(f"키체인을 읽지 못했습니다: {type(e).__name__}") from None
+        if res.returncode == SECURITY_NOT_FOUND:
+            return False
+        if res.returncode != 0:
+            raise CredentialReadError(f"키체인을 읽지 못했습니다 (security 종료 코드 {res.returncode})")
+        return True
 
     def read(self, account: str) -> str | None:
         try:
@@ -144,4 +182,6 @@ def credential_for(offering: Offering, source: CredentialSource) -> Credential:
         raise CredentialError("Claude 토큰이 키체인에 없습니다. 홈 화면에서 토큰을 넣으세요 (orch cred add).")
     if any(c in value for c in "\0\n\r") or value != value.strip():
         raise CredentialError("키체인의 Claude 토큰 형식이 이상합니다. 다시 넣으세요 (orch cred add).")
+    if token_shape(value) == "api_key":  # DN-10 (a); an unknown shape passes (the manager warns)
+        raise CredentialError(API_KEY_REFUSED_KO)
     return Credential(kind=kind, value=value)

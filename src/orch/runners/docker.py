@@ -33,14 +33,21 @@ Desktop and on rootless docker (§17.1 checks limits at registration in P1c).
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
+import secrets
+import tarfile
+import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
-from orch.checks.criteria import CommandPlan
+from orch.checks.criteria import DEFAULT_JUNIT_DIR, CommandPlan
 from orch.checks.junit import MAX_JUNIT_BYTES
 from orch.runners.base import (
     STOPPED_KO,
@@ -166,6 +173,11 @@ _JUNIT_READ_SCRIPT = (
 )
 #: Exit code of the image probe when the executable is not found.
 EXE_MISSING = 3
+#: Starts of the infra errors of a job whose image lacks what a command needs; the
+#: manager turns them into a to-do for the person instead of retries (DN-21).
+EXE_MISSING_KO = "R2 이미지에 테스트 실행 파일이 없습니다"
+MODULE_MISSING_KO = "테스트 러너 모듈이 없습니다"
+READER_MISSING_KO = "R2 이미지에서 timeout·head를 쓸 수 없어 JUnit 파일을 읽지 못합니다"
 _PROBE_SCRIPT = f'command -v "$1" >/dev/null 2>&1 || exit {EXE_MISSING}'
 #: The JUnit read's own tools (``timeout`` and ``head``, called as the read calls them).
 READER_PROBE_SCRIPT = f"timeout 5 head -c 1 -- /dev/null >/dev/null 2>&1 || exit {EXE_MISSING}"
@@ -230,6 +242,86 @@ def reader_probe_args(job: R2Job) -> list[str]:
 
 def _short(err: bytes) -> str:
     return " ".join(tail_text(err, 400).split())[-300:]
+
+
+# ---------------------------------------------------------------------------
+# Readiness check (DN-19, code enforcement 2026-12-06)
+
+#: Steps of the readiness check, in order (the values of ``orch.model.R2PreflightStage``).
+STAGE_SSH = "ssh"
+STAGE_DOCKER = "docker"
+STAGE_IMAGE = "image"
+STAGE_CONTAINER = "container"
+STAGE_TOOLS = "tools"
+#: P1a-DEFAULT: one docker (or ssh) call of the readiness check may take this long ...
+PREFLIGHT_CALL_S = 60.0
+#: ... and its throwaway R2 job this long; the job gets small limits of its own.
+PREFLIGHT_JOB_S = 120.0
+PREFLIGHT_MEMORY_MB = 256
+PREFLIGHT_CPUS = 1.0
+PREFLIGHT_PIDS = 64
+#: Tools every R2 job needs in the image: the tree load (tar), the JUnit read (timeout, head).
+JOB_TOOLS = ("tar", "timeout", "head")
+#: Looked up in every readiness check besides the runners the cards name (recorded per
+#: image, not required: a JS-only image has no pytest).
+RUNNER_TOOLS = ("python3", "pytest")
+#: A tool name the readiness check may look up (a bare name or an absolute path).
+TOOL_NAME = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9_.+-]{0,63}|/[A-Za-z0-9_./+-]{1,200})$")
+_IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
+#: ``sh -c <script> sh <out file> <name>...``: one "<name> 1|0" line per name into the out file.
+_TOOLS_SCRIPT = (
+    'out=$1; shift; for n in "$@"; do if command -v "$n" >/dev/null 2>&1; '
+    'then echo "$n 1"; else echo "$n 0"; fi; done > "$out"'
+)
+#: ``docker info`` template: the security options say whether the daemon is rootless.
+_INFO_FORMAT = "{{json .SecurityOptions}}"
+#: No job: the readiness check's docker calls run outside any container flow.
+_NO_JOB: Any = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Preflight:
+    """Result of ``DockerFlow.preflight``. Free: no worker code and no LLM run."""
+
+    ok: bool
+    #: First failing step (``STAGE_*``), None when ok.
+    stage: str | None = None
+    #: Why it failed, Korean, without secrets (docker's own message cut short).
+    detail_ko: str | None = None
+    #: ``docker image inspect`` id of ``r2_image`` (None before that step passed).
+    image_id: str | None = None
+    #: name -> found by ``command -v`` in the throwaway container (as the test user).
+    tools: Mapping[str, bool] = field(default_factory=dict)
+    #: The daemon runs rootless (None: unknown). A rootful daemon makes its ssh account
+    #: root on the VM (§17.1); the manager warns, nothing is refused.
+    rootless: bool | None = None
+
+
+def empty_tar(tmp_dir: Path | str | None) -> Path:
+    fd, name = tempfile.mkstemp(prefix="orch-preflight-", suffix=".tar", dir=tmp_dir)
+    with os.fdopen(fd, "wb") as f, tarfile.open(fileobj=f, mode="w"):
+        pass
+    return Path(name)
+
+
+def tools_from(data: bytes | None) -> dict[str, bool]:
+    """Parse the "<name> 1|0" lines ``_TOOLS_SCRIPT`` wrote."""
+    out: dict[str, bool] = {}
+    for line in (data or b"").decode("utf-8", errors="replace").splitlines():
+        name, _, found = line.strip().rpartition(" ")
+        if TOOL_NAME.match(name) and found in ("0", "1"):
+            out[name] = found == "1"
+    return out
+
+
+def _rootless(info: bytes) -> bool | None:
+    try:
+        opts = json.loads(info.decode("utf-8", errors="replace") or "null")
+    except ValueError:
+        return None
+    if not isinstance(opts, list):
+        return None
+    return any("rootless" in str(o) for o in opts)
 
 
 class InfraError(Exception):
@@ -301,6 +393,89 @@ class DockerFlow(Runner):
 
     def describe(self) -> dict[str, object]:
         return {"kind": self.kind, "docker": list(self.docker)}
+
+    def preflight(
+        self, image: str, *, heads: Sequence[str] = (), tmp_dir: Path | str | None = None
+    ) -> Preflight:
+        """The free readiness check of this place (DN-19): docker answers, ``image`` is
+        there (``--pull=never``), a throwaway R2 job with the real container recipe runs
+        (``--network=none``, ``--read-only``, user 65534, limits), and ``command -v``
+        finds the job's own tools in it. ``heads`` (runner executables the cards name),
+        python3 and pytest are looked up and recorded; only the job tools are required.
+        Never raises for docker or ssh problems: they come back as the failing stage."""
+        names: list[str] = []
+        for n in (*JOB_TOOLS, *RUNNER_TOOLS, *heads):
+            if TOOL_NAME.match(n) and n not in names:
+                names.append(n)
+        stage = STAGE_DOCKER
+        rootless: bool | None = None
+        try:
+            rc, out, err = self._docker(_NO_JOB, ["info", "--format", _INFO_FORMAT], timeout=PREFLIGHT_CALL_S)
+            if rc != 0:
+                return Preflight(
+                    ok=False, stage=stage, detail_ko=f"docker가 응답하지 않습니다: {_short(err)}"
+                )
+            rootless = _rootless(out)
+            stage = STAGE_IMAGE
+            rc, out, err = self._docker(
+                _NO_JOB, ["image", "inspect", "--format", "{{.Id}}", image], timeout=PREFLIGHT_CALL_S
+            )
+            image_id = out.decode("ascii", errors="replace").strip()
+            if rc != 0 or not _IMAGE_ID.match(image_id):
+                why = f"R2 이미지({image[:80]})가 이 장소에 없습니다 (hosts.toml r2_image, docker build 확인)"
+                if err.strip():
+                    why += f": {_short(err)}"
+                return Preflight(ok=False, stage=stage, detail_ko=why, rootless=rootless)
+        except InfraError as e:  # docker_remote: ssh itself failed
+            return Preflight(ok=False, stage=STAGE_SSH, detail_ko=str(e))
+        except TimeoutError:
+            return Preflight(
+                ok=False, stage=stage, detail_ko="R2 장소가 제때 응답하지 않았습니다", rootless=rootless
+            )
+        except OSError as e:
+            why = f"docker를 실행하지 못했습니다 ({type(e).__name__})"
+            return Preflight(ok=False, stage=stage, detail_ko=why, rootless=rootless)
+        out_path = f"{DEFAULT_JUNIT_DIR}/preflight-{secrets.token_hex(8)}.txt"
+        plan = CommandPlan(argv=("sh", "-c", _TOOLS_SCRIPT, "sh", out_path, *names), junit_path=out_path)
+        tar = empty_tar(tmp_dir)
+        try:
+            result = self.run(
+                R2Job(
+                    job_id=f"preflight-{secrets.token_hex(6)}",
+                    tree_tar=tar,
+                    commands=(plan,),
+                    timeout_s=PREFLIGHT_JOB_S,
+                    memory_mb=PREFLIGHT_MEMORY_MB,
+                    cpus=PREFLIGHT_CPUS,
+                    pids_limit=PREFLIGHT_PIDS,
+                    image=image,
+                )
+            )
+        finally:
+            tar.unlink(missing_ok=True)
+        if result.infra_error is not None:
+            stage = STAGE_TOOLS if READER_MISSING_KO in result.infra_error else STAGE_CONTAINER
+            return Preflight(
+                ok=False,
+                stage=stage,
+                detail_ko=result.infra_error[:300],
+                image_id=image_id,
+                rootless=rootless,
+            )
+        cr = result.results[0] if result.results else None
+        tools = tools_from(cr.junit if cr is not None else None)
+        missing = [n for n in JOB_TOOLS if not tools.get(n)]
+        if cr is None or cr.exit_code != 0 or not tools or missing:
+            what = ", ".join(missing) if missing and tools else "도구 확인 결과를 읽지 못함"
+            return Preflight(
+                ok=False,
+                stage=STAGE_TOOLS,
+                detail_ko=f"R2 이미지에 검사에 필요한 도구가 없습니다: {what} (r2_image 확인 필요)",
+                image_id=image_id,
+                tools=tools,
+                rootless=rootless,
+            )
+        return Preflight(ok=True, image_id=image_id, tools=tools, rootless=rootless)
 
     def run(self, job: R2Job) -> R2Result:
         ctx = JobContext(job=job, name=container_name(job.job_id))
@@ -418,20 +593,17 @@ class DockerFlow(Runner):
             seen.add(key)
             rc, _, _ = self._docker(ctx, probe_args(ctx.job, plan), timeout=CONTROL_TIMEOUT_S)
             if rc == EXE_MISSING:
-                raise InfraError(f"R2 이미지에 테스트 실행 파일이 없습니다: {exe[:80]} (r2_image 확인 필요)")
+                raise InfraError(f"{EXE_MISSING_KO}: {exe[:80]} (r2_image 확인 필요)")
             if module is not None:
                 args = module_probe_args(ctx.job, plan, module)
                 rc, _, _ = self._docker(ctx, args, timeout=CONTROL_TIMEOUT_S)
                 if rc == EXE_MISSING:
                     raise InfraError(
-                        f"R2 이미지의 {exe[:40]}에 테스트 러너 모듈이 없습니다: {module[:80]} "
-                        "(r2_image 확인 필요)"
+                        f"R2 이미지의 {exe[:40]}에 {MODULE_MISSING_KO}: {module[:80]} (r2_image 확인 필요)"
                     )
         rc, _, _ = self._docker(ctx, reader_probe_args(ctx.job), timeout=CONTROL_TIMEOUT_S)
         if rc == EXE_MISSING:
-            raise InfraError(
-                "R2 이미지에서 timeout·head를 쓸 수 없어 JUnit 파일을 읽지 못합니다 (r2_image 확인 필요)"
-            )
+            raise InfraError(f"{READER_MISSING_KO} (r2_image 확인 필요)")
 
     def _read_junit(self, ctx: JobContext, plan: CommandPlan) -> tuple[bytes | None, str | None]:
         # The read is bounded inside the container (JUNIT_READ_INNER_S), so a timeout

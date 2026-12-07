@@ -11,14 +11,17 @@ clock; ``None`` means ``time.time()``.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
 from orch import ids
+from orch import problem_codes as pc
 from orch.model import (
     TERMINAL_CARD_STATES,
     Acceptance,
@@ -27,6 +30,8 @@ from orch.model import (
     CardKind,
     CardSpec,
     CardState,
+    CheckOutcome,
+    CheckPurpose,
     Diversity,
     DoneCriterion,
     Effect,
@@ -34,8 +39,12 @@ from orch.model import (
     Finding,
     Goal,
     GoalState,
+    HoldFingerprint,
+    HoldKind,
     MergeStatus,
+    NoticeKind,
     Offering,
+    R2PreflightStage,
     Repo,
     RoleName,
     Size,
@@ -63,6 +72,26 @@ def _in(values: Iterable[str]) -> tuple[str, list[str]]:
 def _require_row(cur_rowcount: int, what: str, key: str) -> None:
     if cur_rowcount == 0:
         raise KeyError(f"{what} {key} not found")
+
+
+def _col(row: Any, name: str) -> Any:
+    """A column added by a later schema, None on a row read from an older DB: a read-only
+    reader (the CLI) may open a DB the manager has not migrated yet."""
+    return row[name] if name in row.keys() else None
+
+
+def _no_table(e: sqlite3.OperationalError) -> bool:
+    """The table does not exist yet: a read-only reader on a DB from before schema 3."""
+    return "no such table" in str(e)
+
+
+def _json_or_none(text: Any) -> Any:
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -262,7 +291,15 @@ def _card(row: Any) -> Card:
         acceptance_hashes=tuple((p, h) for p, h in json.loads(row["acceptance_hashes"])),
         hold_reason=row["hold_reason"],
         created_at=row["created_at"],
+        hold_kind=_hold_kind(_col(row, "hold_kind")),
     )
+
+
+def _hold_kind(value: Any) -> HoldKind | None:
+    try:
+        return HoldKind(value) if value is not None else None
+    except ValueError:  # a kind from a newer program: shown as unknown, not an error
+        return None
 
 
 def insert_cards(conn: Connection, cards: Sequence[Card], *, now: float | None = None) -> None:
@@ -277,8 +314,8 @@ def insert_cards(conn: Connection, cards: Sequence[Card], *, now: float | None =
         for c in cards:
             conn.execute(
                 "INSERT INTO cards(id, goal_id, repo_id, lineage_id, slug, kind, spec, state, "
-                "acceptance_ref, acceptance_hashes, hold_reason, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "acceptance_ref, acceptance_hashes, hold_reason, created_at, updated_at, hold_kind) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     c.id,
                     c.goal_id,
@@ -293,6 +330,7 @@ def insert_cards(conn: Connection, cards: Sequence[Card], *, now: float | None =
                     c.hold_reason,
                     c.created_at or t,
                     t,
+                    None if c.hold_kind is None else HoldKind(c.hold_kind).value,
                 ),
             )
         for c in cards:
@@ -377,15 +415,93 @@ def set_acceptance(
         _require_row(cur.rowcount, "card", card_id)
 
 
-def hold_card(conn: Connection, card_id: str, reason: str, *, now: float | None = None) -> bool:
-    """Hold a card (§5 three strikes, §11.1 blocked attempt). Terminal cards stay as they are."""
+def hold_card(
+    conn: Connection,
+    card_id: str,
+    reason: str,
+    *,
+    kind: HoldKind | None = None,
+    fingerprint: HoldFingerprint | None = None,
+    facts: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> bool:
+    """Hold a card (§5 three strikes, §11.1 blocked attempt). Terminal cards stay as they are.
+
+    ``kind``: why (schema 3); None keeps the behaviour from before hold kinds.
+    ``fingerprint``: what was true for a ``CARD_PROBLEM`` hold (owner decision 2026-12-07).
+    ``facts``: manager facts shown with the hold, e.g. the check report of a blocked
+    attempt whose checks passed (DN-17). A new hold replaces all three.
+    """
     ph, vals = _in(s.value for s in TERMINAL_CARD_STATES)
     with conn:
         cur = conn.execute(
-            f"UPDATE cards SET state = ?, hold_reason = ?, updated_at = ? WHERE id = ? AND state NOT IN {ph}",
-            [CardState.HELD.value, reason, _now(now), card_id, *vals],
+            "UPDATE cards SET state = ?, hold_reason = ?, hold_kind = ?, hold_fingerprint = ?, "
+            f"hold_facts = ?, updated_at = ? WHERE id = ? AND state NOT IN {ph}",
+            [
+                CardState.HELD.value,
+                reason,
+                None if kind is None else HoldKind(kind).value,
+                None if fingerprint is None else dumps(_fingerprint_to_dict(fingerprint)),
+                None if facts is None else dumps(dict(facts)),
+                _now(now),
+                card_id,
+                *vals,
+            ],
         )
     return cur.rowcount == 1
+
+
+def card_spec_sha256(spec: CardSpec) -> str:
+    """sha256 of the stored card spec JSON: the 'card file' part of a ``HoldFingerprint``."""
+    return hashlib.sha256(spec_to_json(spec).encode("utf-8")).hexdigest()
+
+
+def _fingerprint_to_dict(fp: HoldFingerprint) -> dict[str, Any]:
+    d = asdict(fp)
+    d["r2_images"] = [list(p) for p in fp.r2_images]
+    return d
+
+
+def fingerprint_from_dict(d: Any) -> HoldFingerprint | None:
+    """Inverse of the stored fingerprint JSON; None when missing or malformed."""
+    if not isinstance(d, Mapping) or not isinstance(d.get("spec_sha256"), str):
+        return None
+    try:
+        return HoldFingerprint(
+            spec_sha256=d["spec_sha256"],
+            base_tree=d.get("base_tree"),
+            policy_hash=d.get("policy_hash"),
+            acceptance_ref=d.get("acceptance_ref"),
+            r2_images=tuple(sorted((str(h), str(i)) for h, i in d.get("r2_images") or ())),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass(frozen=True, kw_only=True)
+class CardHold:
+    """The hold of a HELD card (schema 3 columns; all None on a row held before them)."""
+
+    card_id: str
+    reason: str | None
+    kind: HoldKind | None
+    fingerprint: HoldFingerprint | None
+    facts: dict[str, Any] | None
+
+
+def card_hold(conn: Connection, card_id: str) -> CardHold | None:
+    """The hold of ``card_id``, or None when the card is missing or not HELD."""
+    row = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+    if row is None or row["state"] != CardState.HELD.value:
+        return None
+    facts = _json_or_none(_col(row, "hold_facts"))
+    return CardHold(
+        card_id=row["id"],
+        reason=row["hold_reason"],
+        kind=_hold_kind(_col(row, "hold_kind")),
+        fingerprint=fingerprint_from_dict(_json_or_none(_col(row, "hold_fingerprint"))),
+        facts=facts if isinstance(facts, dict) else None,
+    )
 
 
 def unhold_card(
@@ -400,12 +516,13 @@ def unhold_card(
     acceptance tests are already pinned (``acceptance_ref`` set: the goal's
     end-to-end card held at merge time) goes back to PINNED instead: its pin is
     immutable, so a new test attempt could never pin again, and from PINNED the
-    merge queue takes it up again (§3.1)."""
+    merge queue takes it up again (§3.1). The hold kind, fingerprint and facts go too."""
+    cleared = "hold_reason = NULL, hold_kind = NULL, hold_fingerprint = NULL, hold_facts = NULL"
     with conn:
         if to_state is None:
             cur = conn.execute(
                 "UPDATE cards SET state = CASE WHEN acceptance_ref IS NOT NULL THEN ? ELSE ? END, "
-                "hold_reason = NULL, updated_at = ? WHERE id = ? AND state = ?",
+                f"{cleared}, updated_at = ? WHERE id = ? AND state = ?",
                 (
                     CardState.PINNED.value,
                     CardState.WAITING.value,
@@ -416,7 +533,7 @@ def unhold_card(
             )
         else:
             cur = conn.execute(
-                "UPDATE cards SET state = ?, hold_reason = NULL, updated_at = ? WHERE id = ? AND state = ?",
+                f"UPDATE cards SET state = ?, {cleared}, updated_at = ? WHERE id = ? AND state = ?",
                 (CardState(to_state).value, _now(now), card_id, CardState.HELD.value),
             )
     return cur.rowcount == 1
@@ -532,13 +649,111 @@ def _zero(conn: Connection, lineage_id: str, column: str, now: float | None) -> 
         _require_row(cur.rowcount, "lineage", lineage_id)
 
 
-def add_strike(conn: Connection, lineage_id: str, *, now: float | None = None) -> int:
-    """Count one failure that counts (§5); returns the new streak."""
-    return _bump(conn, lineage_id, "strikes", now)
+@dataclass(frozen=True, kw_only=True)
+class StrikeRecord:
+    """One counted failure of a lineage (schema 3, lineage_strikes; DN-30)."""
+
+    id: int
+    lineage_id: str
+    #: Card that got the strike; None on a strike counted before schema 3 (who got it is
+    #: unknown: P1a-DEFAULT, any merge or pin in the lineage may reset it, as before).
+    card_id: str | None
+    test_ids: tuple[str, ...]  # that card's acceptance test ids when it got the strike
+    attempt_id: str | None
+    verdict_id: str | None
+    reason: str | None
+    created_at: float
+    cleared_at: float | None
+
+
+def _strike(row: Any) -> StrikeRecord:
+    return StrikeRecord(
+        id=row["id"],
+        lineage_id=row["lineage_id"],
+        card_id=row["card_id"],
+        test_ids=tuple(json.loads(row["test_ids"])),
+        attempt_id=row["attempt_id"],
+        verdict_id=row["verdict_id"],
+        reason=row["reason"],
+        created_at=row["created_at"],
+        cleared_at=row["cleared_at"],
+    )
+
+
+def add_strike(
+    conn: Connection,
+    lineage_id: str,
+    *,
+    card_id: str | None = None,
+    test_ids: Iterable[str] = (),
+    attempt_id: str | None = None,
+    verdict_id: str | None = None,
+    reason: str | None = None,
+    now: float | None = None,
+) -> int:
+    """Count one failure that counts (§5); returns the new streak.
+
+    Schema 3 also records who got it (DN-30). ``lineages.strikes`` always equals the
+    lineage's open ``lineage_strikes`` rows.
+    """
+    t = _now(now)
+    with conn:
+        n = _bump(conn, lineage_id, "strikes", t)  # KeyError for a missing lineage, as before
+        conn.execute(
+            "INSERT INTO lineage_strikes(lineage_id, card_id, test_ids, attempt_id, verdict_id, reason, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (lineage_id, card_id, dumps(list(test_ids)), attempt_id, verdict_id, reason, t),
+        )
+    return n
+
+
+def _clear_strike_rows(conn: Connection, lineage_id: str, t: float) -> None:
+    conn.execute(
+        "UPDATE lineage_strikes SET cleared_at = ? WHERE lineage_id = ? AND cleared_at IS NULL",
+        (t, lineage_id),
+    )
 
 
 def reset_strikes(conn: Connection, lineage_id: str, *, now: float | None = None) -> None:
-    _zero(conn, lineage_id, "strikes", now)
+    """Restart the streak: the counter goes to 0 and every open strike row is cleared."""
+    t = _now(now)
+    with conn:
+        _zero(conn, lineage_id, "strikes", t)
+        _clear_strike_rows(conn, lineage_id, t)
+
+
+def clear_strikes(
+    conn: Connection, lineage_id: str, strike_ids: Iterable[int], *, now: float | None = None
+) -> int:
+    """Clear the given open strike rows of a lineage (DN-30: the ones a merge or pin
+    answered) and set ``lineages.strikes`` to the rows still open, in one transaction.
+    Returns the rows cleared."""
+    t = _now(now)
+    ids = sorted({int(i) for i in strike_ids})
+    if not ids:
+        return 0
+    with conn:
+        marks = ",".join("?" * len(ids))
+        cur = conn.execute(
+            f"UPDATE lineage_strikes SET cleared_at = ? WHERE lineage_id = ? AND cleared_at IS NULL "
+            f"AND id IN ({marks})",
+            (t, lineage_id, *ids),
+        )
+        left = conn.execute(
+            "SELECT count(*) FROM lineage_strikes WHERE lineage_id = ? AND cleared_at IS NULL", (lineage_id,)
+        ).fetchone()[0]
+        conn.execute("UPDATE lineages SET strikes = ?, updated_at = ? WHERE id = ?", (left, t, lineage_id))
+    return cur.rowcount
+
+
+def open_strikes(conn: Connection, lineage_id: str) -> list[StrikeRecord]:
+    """The strikes of the current streak, oldest first (DN-30 decides from these whether
+    a merge or pin resets the streak)."""
+    rows = conn.execute(
+        "SELECT * FROM lineage_strikes WHERE lineage_id = ? AND cleared_at IS NULL ORDER BY id",
+        (lineage_id,),
+    )
+    return [_strike(r) for r in rows]
 
 
 def add_superseded(conn: Connection, lineage_id: str, *, now: float | None = None) -> int:
@@ -563,13 +778,15 @@ def unhold_lineage(conn: Connection, lineage_id: str, *, now: float | None = Non
 
     P1a-DEFAULT: the superseded streak restarts too.
     """
+    t = _now(now)
     with conn:
         cur = conn.execute(
             "UPDATE lineages SET held = 0, hold_reason = NULL, strikes = 0, superseded_streak = 0, "
             "updated_at = ? WHERE id = ?",
-            (_now(now), lineage_id),
+            (t, lineage_id),
         )
         _require_row(cur.rowcount, "lineage", lineage_id)
+        _clear_strike_rows(conn, lineage_id, t)
 
 
 # ---------------------------------------------------------------------------
@@ -605,15 +822,24 @@ def _attempt(row: Any) -> AttemptRecord:
         result_tree=row["result_tree"],
         pgid=row["pgid"],
         counts_as_failure=bool(row["counts_as_failure"]),
+        content_id=_col(row, "content_id"),
+        size_actual=_size(_col(row, "size_actual")),
     )
+
+
+def _size(value: Any) -> Size | None:
+    try:
+        return Size(value) if value is not None else None
+    except ValueError:
+        return None
 
 
 def insert_attempt(conn: Connection, rec: AttemptRecord) -> None:
     with conn:
         conn.execute(
             "INSERT INTO attempts(id, card_id, lineage_id, role, offering_id, host_id, base_sha, "
-            "start_tree, started_at, ended_at, outcome, reason, result_tree, pgid, counts_as_failure) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "start_tree, started_at, ended_at, outcome, reason, result_tree, pgid, counts_as_failure, "
+            "content_id, size_actual) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 rec.id,
                 rec.card_id,
@@ -630,6 +856,8 @@ def insert_attempt(conn: Connection, rec: AttemptRecord) -> None:
                 rec.result_tree,
                 rec.pgid,
                 int(rec.counts_as_failure),
+                rec.content_id or None,
+                None if rec.size_actual is None else Size(rec.size_actual).value,
             ),
         )
 
@@ -708,6 +936,164 @@ def list_running_attempts(conn: Connection) -> list[AttemptRecord]:
 def list_attempts_for_card(conn: Connection, card_id: str) -> list[AttemptRecord]:
     rows = conn.execute("SELECT * FROM attempts WHERE card_id = ? ORDER BY started_at, rowid", (card_id,))
     return [_attempt(r) for r in rows]
+
+
+def _set_attempt_column(conn: Connection, attempt_id: str, column: str, value: Any) -> None:
+    with conn:
+        cur = conn.execute(f"UPDATE attempts SET {column} = ? WHERE id = ?", (value, attempt_id))
+        _require_row(cur.rowcount, "attempt", attempt_id)
+
+
+def set_attempt_content_id(conn: Connection, attempt_id: str, content_id: str | None) -> None:
+    """Record ``gitops.content_id`` of the attempt's change (DN-01), computed with the same
+    exclusions as the judge (build card: its test card's pinned paths)."""
+    _set_attempt_column(conn, attempt_id, "content_id", content_id or None)
+
+
+def set_attempt_size(conn: Connection, attempt_id: str, size: Size | None) -> None:
+    """Record ``sizing.actual_size`` of the attempt's change, computed once (DN-40)."""
+    _set_attempt_column(conn, attempt_id, "size_actual", None if size is None else Size(size).value)
+
+
+def set_attempt_agy_429(conn: Connection, attempt_id: str, quota_left: bool | None) -> None:
+    """An agy attempt that ended with 429 (DN-12): True when `agy usage` showed quota left
+    (a content-block suspect), False when the quota was spent, None when not known."""
+    value = None if quota_left is None else int(quota_left)
+    _set_attempt_column(conn, attempt_id, "agy_429_quota_left", value)
+
+
+def agy_429_quota_left_count(conn: Connection, card_id: str, *, before_attempt: str | None = None) -> int:
+    """``classify.Facts.prior_content_blocks_same_card`` (DN-12): this card's agy attempts
+    and judge runs that ended with 429 while quota was left. ``before_attempt``: leave
+    out that attempt's own row (the attempt being classified)."""
+    sql = "SELECT COUNT(*) FROM attempts WHERE card_id = ? AND agy_429_quota_left = 1"
+    args: list[Any] = [card_id]
+    if before_attempt is not None:
+        sql += " AND id != ?"
+        args.append(before_attempt)
+    n = int(conn.execute(sql, args).fetchone()[0])
+    n += count_judge_problems(conn, card_id=card_id, code=pc.JUDGE_AGY_429_QUOTA_LEFT)
+    return n
+
+
+#: P1a-DEFAULT (DN-03): at most this many (rule, path) pairs of one snapshot are stored
+#: (the first ones in sort order; ``violations_total`` keeps the count) ...
+SCOPE_FACTS_MAX = 200
+#: ... and at most this many are remembered as seen in one attempt: past that no pair is
+#: new any more, so a worker making 200k stray files costs a bounded row and few events.
+SCOPE_SEEN_MAX = 2000
+
+
+@dataclass(frozen=True, kw_only=True)
+class ScopeFacts:
+    """Scope-rule facts of an attempt's latest snapshot (DN-03, attempts.scope_facts)."""
+
+    tree: str  # the snapshot tree the rules ran on
+    #: (rule, path) true at that snapshot, sorted; at most SCOPE_FACTS_MAX of them.
+    violations: tuple[tuple[str, str], ...]
+    seen: tuple[tuple[str, str], ...]  # (rule, path) seen in this attempt, sorted, capped
+    at: float
+    violations_total: int = 0  # how many pairs that snapshot had in all
+
+
+def _pairs(items: Iterable[Sequence[str]]) -> tuple[tuple[str, str], ...]:
+    return tuple(sorted({(str(a), str(b)) for a, b in items}))
+
+
+def get_scope_facts(conn: Connection, attempt_id: str) -> ScopeFacts | None:
+    row = conn.execute("SELECT scope_facts FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    d = _json_or_none(row["scope_facts"]) if row is not None else None
+    if not isinstance(d, dict) or not isinstance(d.get("tree"), str):
+        return None
+    violations = _pairs(d.get("violations") or ())
+    return ScopeFacts(
+        tree=d["tree"],
+        violations=violations,
+        seen=_pairs(d.get("seen") or ()),
+        at=float(d.get("at") or 0.0),
+        violations_total=int(d.get("violations_total") or len(violations)),
+    )
+
+
+def update_scope_facts(
+    conn: Connection,
+    attempt_id: str,
+    *,
+    tree: str,
+    violations: Iterable[Sequence[str]],
+    total: int | None = None,
+    now: float | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Store the (rule, path) violations of a new snapshot; returns the pairs never seen
+    before in this attempt (one HIGH ``scope_violation`` event each, DN-03). Bounded:
+    SCOPE_FACTS_MAX pairs stored (``total``: how many the snapshot had, when the caller
+    cut them), SCOPE_SEEN_MAX remembered."""
+    t = _now(now)
+    with conn:
+        prev = get_scope_facts(conn, attempt_id)
+        everything = _pairs(violations)
+        current = everything[:SCOPE_FACTS_MAX]
+        seen_before = set(prev.seen) if prev is not None else set()
+        room = max(0, SCOPE_SEEN_MAX - len(seen_before))
+        new = tuple(p for p in current if p not in seen_before)[:room]
+        seen = _pairs([*seen_before, *new])
+        value = {
+            "tree": tree,
+            "violations": [list(p) for p in current],
+            "violations_total": max(total or 0, len(everything)),
+            "seen": [list(p) for p in seen],
+            "at": t,
+        }
+        _set_attempt_column(conn, attempt_id, "scope_facts", dumps(value))
+    return new
+
+
+@dataclass(frozen=True, kw_only=True)
+class AttemptEndMark:
+    """What an attempt's classification decided, written before the card moves on (DN-15
+    part 2, attempts.end_mark). After a crash an attempt with a complete mark and a tree
+    goes to the done path instead of running again; an incomplete mark is ignored."""
+
+    outcome: Outcome
+    reason: str | None
+    counts_as_failure: bool
+    worker_status: str | None  # handoff.STATUS_DONE | STATUS_BLOCKED | None (no valid status)
+    blocked_reason: str | None
+    leaked: bool  # §6.4: the result is excluded
+    result_tree: str | None
+    changed: bool  # the result tree differs from the start (or resume seed) tree
+    claims: dict[str, Any] | None  # the worker's own words (UNVERIFIED); None when leaked
+    at: float
+
+
+def set_attempt_end_mark(conn: Connection, attempt_id: str, mark: AttemptEndMark) -> None:
+    d = asdict(mark)
+    d["outcome"] = Outcome(mark.outcome).value
+    _set_attempt_column(conn, attempt_id, "end_mark", dumps(d))
+
+
+def get_attempt_end_mark(conn: Connection, attempt_id: str) -> AttemptEndMark | None:
+    """The stored mark, or None when there is none or it is incomplete or malformed."""
+    row = conn.execute("SELECT end_mark FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    d = _json_or_none(row["end_mark"]) if row is not None else None
+    if not isinstance(d, dict):
+        return None
+    try:
+        claims = d["claims"]
+        return AttemptEndMark(
+            outcome=Outcome(d["outcome"]),
+            reason=d["reason"],
+            counts_as_failure=bool(d["counts_as_failure"]),
+            worker_status=d["worker_status"],
+            blocked_reason=d["blocked_reason"],
+            leaked=bool(d["leaked"]),
+            result_tree=d["result_tree"],
+            changed=bool(d["changed"]),
+            claims=claims if isinstance(claims, dict) else None,
+            at=float(d["at"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1336,3 +1722,808 @@ def latest_host_sample(conn: Connection, host_id: str) -> tuple[float, dict[str,
         "SELECT ts, data FROM host_samples WHERE host_id = ? ORDER BY ts DESC, id DESC LIMIT 1", (host_id,)
     ).fetchone()
     return None if row is None else (row["ts"], json.loads(row["data"]))
+
+
+# ---------------------------------------------------------------------------
+# Retry and judge-exclusion state across a restart (schema 3, card_retry; DN-07)
+
+
+@dataclass(frozen=True, kw_only=True)
+class CardRetry:
+    """The persisted part of a card's uncounted-retry memory. Times are epoch seconds
+    (the manager clock), so they mean the same after a restart."""
+
+    card_id: str
+    #: Vendors that refused the card's content (§5 policy_block): never sent again.
+    blocked_vendors: frozenset[str] = frozenset()
+    #: Offerings that just failed with an infra outcome: skipped while another is left.
+    avoid: frozenset[str] = frozenset()
+    not_before: float = 0.0  # the card does not start before this (§5 backoff)
+    judge_excluded: dict[str, float] = field(default_factory=dict)  # offering id -> until
+    updated_at: float = 0.0
+
+    def live(self, now: float) -> CardRetry:
+        """A copy without what expired by ``now`` (recovery trims with the current time)."""
+        return replace(
+            self,
+            not_before=self.not_before if self.not_before > now else 0.0,
+            judge_excluded={o: t for o, t in self.judge_excluded.items() if t > now},
+        )
+
+    @property
+    def empty(self) -> bool:
+        return not (self.blocked_vendors or self.avoid or self.not_before or self.judge_excluded)
+
+
+def _card_retry(row: Any) -> CardRetry:
+    return CardRetry(
+        card_id=row["card_id"],
+        blocked_vendors=frozenset(json.loads(row["blocked_vendors"])),
+        avoid=frozenset(json.loads(row["avoid"])),
+        not_before=float(row["not_before"]),
+        judge_excluded={str(k): float(v) for k, v in json.loads(row["judge_excluded"]).items()},
+        updated_at=row["updated_at"],
+    )
+
+
+def save_card_retry(
+    conn: Connection,
+    card_id: str,
+    *,
+    blocked_vendors: Iterable[str] = (),
+    avoid: Iterable[str] = (),
+    not_before: float = 0.0,
+    judge_excluded: Mapping[str, float] | None = None,
+    now: float | None = None,
+) -> None:
+    """Replace the card's stored retry state. All empty: the row goes."""
+    rec = CardRetry(
+        card_id=card_id,
+        blocked_vendors=frozenset(blocked_vendors),
+        avoid=frozenset(avoid),
+        not_before=float(not_before or 0.0),
+        judge_excluded={str(k): float(v) for k, v in (judge_excluded or {}).items()},
+    )
+    with conn:
+        if rec.empty:
+            conn.execute("DELETE FROM card_retry WHERE card_id = ?", (card_id,))
+            return
+        conn.execute(
+            "INSERT INTO card_retry(card_id, blocked_vendors, avoid, not_before, judge_excluded, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(card_id) DO UPDATE SET "
+            "blocked_vendors = excluded.blocked_vendors, avoid = excluded.avoid, "
+            "not_before = excluded.not_before, judge_excluded = excluded.judge_excluded, "
+            "updated_at = excluded.updated_at",
+            (
+                card_id,
+                dumps(sorted(rec.blocked_vendors)),
+                dumps(sorted(rec.avoid)),
+                rec.not_before,
+                dumps(rec.judge_excluded),
+                _now(now),
+            ),
+        )
+
+
+def get_card_retry(conn: Connection, card_id: str) -> CardRetry | None:
+    row = conn.execute("SELECT * FROM card_retry WHERE card_id = ?", (card_id,)).fetchone()
+    return _card_retry(row) if row else None
+
+
+def list_card_retries(conn: Connection) -> list[CardRetry]:
+    return [_card_retry(r) for r in conn.execute("SELECT * FROM card_retry ORDER BY rowid")]
+
+
+def clear_card_retry(conn: Connection, card_id: str) -> bool:
+    """Forget the card's retry state (the card changed, merged, or a person unheld it)."""
+    with conn:
+        cur = conn.execute("DELETE FROM card_retry WHERE card_id = ?", (card_id,))
+    return cur.rowcount == 1
+
+
+# ---------------------------------------------------------------------------
+# Judge problem codes per run and offering (schema 3, judge_problems; §8.6)
+
+
+@dataclass(frozen=True, kw_only=True)
+class JudgeProblem:
+    id: int
+    card_id: str
+    attempt_id: str  # the build attempt judged
+    candidate_sha: str | None  # merge candidate head when re-judged at merge (CandidateKey[1])
+    offering_id: str  # the verify offering
+    verdict_id: str | None  # None: the run left no verdict row
+    code: str  # orch.problem_codes JUDGE group
+    detail: str | None
+    created_at: float
+
+
+def _judge_problem(row: Any) -> JudgeProblem:
+    return JudgeProblem(
+        id=row["id"],
+        card_id=row["card_id"],
+        attempt_id=row["attempt_id"],
+        candidate_sha=row["candidate_sha"],
+        offering_id=row["offering_id"],
+        verdict_id=row["verdict_id"],
+        code=row["code"],
+        detail=row["detail"],
+        created_at=row["created_at"],
+    )
+
+
+def record_judge_problem(
+    conn: Connection,
+    *,
+    card_id: str,
+    attempt_id: str,
+    offering_id: str,
+    code: str,
+    verdict_id: str | None = None,
+    candidate_sha: str | None = None,
+    detail: str | None = None,
+    now: float | None = None,
+) -> int:
+    """Record one problem code of a judge run (§8.6: per verdict and offering). A rule is
+    recorded first and enforced later (DN-08, DN-26). ``code`` must be a known code.
+    P1a-DEFAULT: ``detail`` is cut at 500 characters."""
+    if code not in pc.ALL:
+        raise ValueError(f"unknown problem code {code!r}")
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO judge_problems(card_id, attempt_id, candidate_sha, offering_id, verdict_id, code, "
+            "detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                card_id,
+                attempt_id,
+                candidate_sha,
+                offering_id,
+                verdict_id,
+                code,
+                None if detail is None else detail[:500],
+                _now(now),
+            ),
+        )
+    return int(cur.lastrowid or 0)
+
+
+_ANY: Any = object()
+
+
+def _judge_problem_where(
+    card_id: str | None,
+    attempt_id: str | None,
+    offering_id: str | None,
+    code: str | None,
+    verdict_id: str | None,
+    candidate_sha: Any,
+) -> tuple[str, list[Any]]:
+    where, args = ["1=1"], []
+    for col, val in (
+        ("card_id", card_id),
+        ("attempt_id", attempt_id),
+        ("offering_id", offering_id),
+        ("code", code),
+        ("verdict_id", verdict_id),
+    ):
+        if val is not None:
+            where.append(f"{col} = ?")
+            args.append(val)
+    if candidate_sha is not _ANY:
+        where.append("candidate_sha IS ?")
+        args.append(candidate_sha)
+    return " AND ".join(where), args
+
+
+def list_judge_problems(
+    conn: Connection,
+    *,
+    card_id: str | None = None,
+    attempt_id: str | None = None,
+    offering_id: str | None = None,
+    code: str | None = None,
+    verdict_id: str | None = None,
+    candidate_sha: Any = _ANY,
+) -> list[JudgeProblem]:
+    """Rows matching every filter given. ``candidate_sha``: leave out for any; pass None
+    for runs before merge (no candidate) or a SHA for one merge candidate."""
+    cond, args = _judge_problem_where(card_id, attempt_id, offering_id, code, verdict_id, candidate_sha)
+    rows = conn.execute(f"SELECT * FROM judge_problems WHERE {cond} ORDER BY id", args)
+    return [_judge_problem(r) for r in rows]
+
+
+def count_judge_problems(
+    conn: Connection,
+    *,
+    card_id: str | None = None,
+    attempt_id: str | None = None,
+    offering_id: str | None = None,
+    code: str | None = None,
+    verdict_id: str | None = None,
+    candidate_sha: Any = _ANY,
+) -> int:
+    """How many rows match (same filters as ``list_judge_problems``)."""
+    cond, args = _judge_problem_where(card_id, attempt_id, offering_id, code, verdict_id, candidate_sha)
+    return int(conn.execute(f"SELECT COUNT(*) FROM judge_problems WHERE {cond}", args).fetchone()[0])
+
+
+# ---------------------------------------------------------------------------
+# R2 check results by tree and check config (schema 3, check_results; DN-13, DN-18)
+
+
+def check_config_key(parts: Mapping[str, Any]) -> str:
+    """Key of everything a check result depends on besides the trees (pin hashes, criteria,
+    acceptance paths, image id, R2 limits, ...): equal inputs give equal keys."""
+    return "ck1:" + hashlib.sha256(dumps(dict(parts)).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, kw_only=True)
+class CheckResultRecord:
+    id: int
+    repo_id: str
+    purpose: CheckPurpose
+    from_tree: str  # "" when the check has no base tree (a baseline)
+    tree: str
+    config_key: str  # check_config_key(...)
+    outcome: CheckOutcome
+    report: dict[str, Any]  # the writer's summary (JSON object)
+    card_id: str | None
+    attempt_id: str | None
+    checked_at: float  # last time this result was stored or confirmed
+
+
+def _check_result(row: Any) -> CheckResultRecord:
+    report = _json_or_none(row["report"])
+    return CheckResultRecord(
+        id=row["id"],
+        repo_id=row["repo_id"],
+        purpose=CheckPurpose(row["purpose"]),
+        from_tree=row["from_tree"],
+        tree=row["tree"],
+        config_key=row["config_key"],
+        outcome=CheckOutcome(row["outcome"]),
+        report=report if isinstance(report, dict) else {},
+        card_id=row["card_id"],
+        attempt_id=row["attempt_id"],
+        checked_at=row["checked_at"],
+    )
+
+
+def put_check_result(
+    conn: Connection,
+    *,
+    repo_id: str,
+    purpose: CheckPurpose,
+    tree: str,
+    config_key: str,
+    outcome: CheckOutcome,
+    report: Mapping[str, Any] | None = None,
+    from_tree: str = "",
+    card_id: str | None = None,
+    attempt_id: str | None = None,
+    now: float | None = None,
+) -> int:
+    """Store a clean result (never an R2 infra error or timeout); the same key is replaced."""
+    with conn:
+        conn.execute(
+            "INSERT INTO check_results(repo_id, purpose, from_tree, tree, config_key, outcome, report, "
+            "card_id, attempt_id, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(repo_id, purpose, from_tree, tree, config_key) DO UPDATE SET "
+            "outcome = excluded.outcome, report = excluded.report, card_id = excluded.card_id, "
+            "attempt_id = excluded.attempt_id, checked_at = excluded.checked_at",
+            (
+                repo_id,
+                CheckPurpose(purpose).value,
+                from_tree or "",
+                tree,
+                config_key,
+                CheckOutcome(outcome).value,
+                dumps(dict(report or {})),
+                card_id,
+                attempt_id,
+                _now(now),
+            ),
+        )
+        row = conn.execute(
+            "SELECT id FROM check_results WHERE repo_id = ? AND purpose = ? AND from_tree = ? AND tree = ? "
+            "AND config_key = ?",
+            (repo_id, CheckPurpose(purpose).value, from_tree or "", tree, config_key),
+        ).fetchone()
+    return int(row[0])
+
+
+def get_check_result(
+    conn: Connection,
+    *,
+    repo_id: str,
+    purpose: CheckPurpose,
+    tree: str,
+    config_key: str,
+    from_tree: str = "",
+) -> CheckResultRecord | None:
+    row = conn.execute(
+        "SELECT * FROM check_results WHERE repo_id = ? AND purpose = ? AND from_tree = ? AND tree = ? "
+        "AND config_key = ?",
+        (repo_id, CheckPurpose(purpose).value, from_tree or "", tree, config_key),
+    ).fetchone()
+    return _check_result(row) if row else None
+
+
+def latest_check_result(
+    conn: Connection,
+    repo_id: str,
+    purpose: CheckPurpose,
+    *,
+    tree: str | None = None,
+    config_key: str | None = None,
+) -> CheckResultRecord | None:
+    """Newest result of the repo for this purpose (e.g. the main baseline at start-up)."""
+    sql = "SELECT * FROM check_results WHERE repo_id = ? AND purpose = ?"
+    args: list[Any] = [repo_id, CheckPurpose(purpose).value]
+    if tree is not None:
+        sql += " AND tree = ?"
+        args.append(tree)
+    if config_key is not None:
+        sql += " AND config_key = ?"
+        args.append(config_key)
+    row = conn.execute(sql + " ORDER BY checked_at DESC, id DESC LIMIT 1", args).fetchone()
+    return _check_result(row) if row else None
+
+
+def drop_check_results(
+    conn: Connection, *, purpose: CheckPurpose, outcomes: Iterable[CheckOutcome], repo_id: str | None = None
+) -> int:
+    """Drop stored results of ``purpose`` with one of ``outcomes`` (DN-13: a policy apply
+    measures main's blocking baselines again); returns how many."""
+    vals = [CheckOutcome(o).value for o in outcomes]
+    if not vals:
+        return 0
+    sql = f"DELETE FROM check_results WHERE purpose = ? AND outcome IN ({','.join('?' * len(vals))})"
+    args: list[Any] = [CheckPurpose(purpose).value, *vals]
+    if repo_id is not None:
+        sql += " AND repo_id = ?"
+        args.append(repo_id)
+    with conn:
+        cur = conn.execute(sql, args)
+    return cur.rowcount
+
+
+def prune_check_results(conn: Connection, *, older_than: float) -> int:
+    """Drop results last stored or confirmed before ``older_than``; returns how many."""
+    with conn:
+        cur = conn.execute("DELETE FROM check_results WHERE checked_at < ?", (older_than,))
+    return cur.rowcount
+
+
+# ---------------------------------------------------------------------------
+# R2 places: readiness check and per-place breaker (schema 3, r2_places; DN-19, DN-21)
+
+
+@dataclass(frozen=True, kw_only=True)
+class R2PlaceRecord:
+    host_id: str  # hosts.toml key of a docker host
+    image_id: str | None  # image id the last readiness check saw
+    preflight_ok: bool | None  # None: never checked
+    preflight_stage: R2PreflightStage | None  # first failing step (None when ok)
+    preflight_detail: str | None
+    preflight_at: float | None
+    down: bool  # the breaker is open: no R2 job goes there
+    down_reason: str | None
+    down_since: float | None
+    probe_n: int  # readiness checks failed while down (backoff step)
+    next_probe_at: float | None
+    failures: tuple[tuple[str, float], ...]  # recent (card id, time) infra failures
+    updated_at: float
+
+
+def _r2_place(row: Any) -> R2PlaceRecord:
+    stage = row["preflight_stage"]
+    try:
+        stage_v = R2PreflightStage(stage) if stage is not None else None
+    except ValueError:
+        stage_v = None
+    return R2PlaceRecord(
+        host_id=row["host_id"],
+        image_id=row["image_id"],
+        preflight_ok=None if row["preflight_ok"] is None else bool(row["preflight_ok"]),
+        preflight_stage=stage_v,
+        preflight_detail=row["preflight_detail"],
+        preflight_at=row["preflight_at"],
+        down=bool(row["down"]),
+        down_reason=row["down_reason"],
+        down_since=row["down_since"],
+        probe_n=int(row["probe_n"]),
+        next_probe_at=row["next_probe_at"],
+        failures=tuple((str(c), float(t)) for c, t in json.loads(row["failures"])),
+        updated_at=row["updated_at"],
+    )
+
+
+def _ensure_r2_place(conn: Connection, host_id: str, t: float) -> None:
+    conn.execute(
+        "INSERT INTO r2_places(host_id, updated_at) VALUES (?, ?) ON CONFLICT(host_id) DO NOTHING",
+        (host_id, t),
+    )
+
+
+def get_r2_place(conn: Connection, host_id: str) -> R2PlaceRecord | None:
+    try:
+        row = conn.execute("SELECT * FROM r2_places WHERE host_id = ?", (host_id,)).fetchone()
+    except sqlite3.OperationalError as e:
+        if _no_table(e):
+            return None
+        raise
+    return _r2_place(row) if row else None
+
+
+def list_r2_places(conn: Connection) -> list[R2PlaceRecord]:
+    try:
+        rows = conn.execute("SELECT * FROM r2_places ORDER BY host_id").fetchall()
+    except sqlite3.OperationalError as e:
+        if _no_table(e):
+            return []
+        raise
+    return [_r2_place(r) for r in rows]
+
+
+def record_r2_preflight(
+    conn: Connection,
+    host_id: str,
+    *,
+    ok: bool,
+    image_id: str | None = None,
+    stage: R2PreflightStage | None = None,
+    detail: str | None = None,
+    now: float | None = None,
+) -> R2PlaceRecord:
+    """Store the result of a place's free readiness check (DN-19). The breaker is not
+    touched: opening or closing it is ``set_r2_down`` / ``set_r2_up`` (DN-21).
+    P1a-DEFAULT: ``detail`` is cut at 300 characters."""
+    t = _now(now)
+    with conn:
+        _ensure_r2_place(conn, host_id, t)
+        conn.execute(
+            "UPDATE r2_places SET image_id = COALESCE(?, image_id), preflight_ok = ?, preflight_stage = ?, "
+            "preflight_detail = ?, preflight_at = ?, updated_at = ? WHERE host_id = ?",
+            (
+                image_id,
+                int(bool(ok)),
+                None if ok or stage is None else R2PreflightStage(stage).value,
+                None if detail is None else detail[:300],
+                t,
+                t,
+                host_id,
+            ),
+        )
+        out = get_r2_place(conn, host_id)
+    assert out is not None
+    return out
+
+
+def note_r2_failure(
+    conn: Connection, host_id: str, card_id: str, *, window_s: float, now: float | None = None
+) -> int:
+    """Record an R2 infra failure of ``card_id`` at the place; failures older than
+    ``window_s`` are dropped. Returns how many distinct cards failed there in the window
+    (DN-21 opens the breaker at two or more)."""
+    t = _now(now)
+    with conn:
+        _ensure_r2_place(conn, host_id, t)
+        cur = get_r2_place(conn, host_id)
+        assert cur is not None
+        kept = [(c, at) for c, at in cur.failures if at > t - window_s]
+        kept.append((card_id, t))
+        conn.execute(
+            "UPDATE r2_places SET failures = ?, updated_at = ? WHERE host_id = ?",
+            (dumps([list(f) for f in kept]), t, host_id),
+        )
+    return len({c for c, _ in kept})
+
+
+def set_r2_down(
+    conn: Connection, host_id: str, reason: str, *, next_probe_at: float, now: float | None = None
+) -> bool:
+    """Open the place's breaker, or keep it open after another failed check (the backoff
+    step ``probe_n`` goes up). Returns True only when the place was up before.
+    P1a-DEFAULT: ``reason`` is cut at 300 characters."""
+    t = _now(now)
+    with conn:
+        _ensure_r2_place(conn, host_id, t)
+        cur = get_r2_place(conn, host_id)
+        assert cur is not None
+        conn.execute(
+            "UPDATE r2_places SET down = 1, down_reason = ?, down_since = ?, probe_n = ?, next_probe_at = ?, "
+            "updated_at = ? WHERE host_id = ?",
+            (
+                reason[:300],
+                cur.down_since if cur.down else t,
+                cur.probe_n + 1 if cur.down else 0,
+                next_probe_at,
+                t,
+                host_id,
+            ),
+        )
+    return not cur.down
+
+
+def set_r2_up(conn: Connection, host_id: str, *, now: float | None = None) -> bool:
+    """Close the breaker and forget the failures. Returns True when the place was down."""
+    t = _now(now)
+    with conn:
+        _ensure_r2_place(conn, host_id, t)
+        cur = get_r2_place(conn, host_id)
+        assert cur is not None
+        conn.execute(
+            "UPDATE r2_places SET down = 0, down_reason = NULL, down_since = NULL, probe_n = 0, "
+            "next_probe_at = NULL, failures = '[]', updated_at = ? WHERE host_id = ?",
+            (t, host_id),
+        )
+    return cur.down
+
+
+# ---------------------------------------------------------------------------
+# R2 image facts (schema 3, r2_images; DN-19 tools, DN-32 import-shadow names)
+
+
+@dataclass(frozen=True, kw_only=True)
+class R2ImageRecord:
+    image_id: str
+    #: Import-shadowing names measured on this image together with the built-in list
+    #: (DN-32); only ever grows. None: not measured yet.
+    shadow_names: tuple[str, ...] | None
+    shadow_probed_at: float | None
+    #: Tools the readiness check looked for: name -> found (DN-19). None: not checked.
+    tools: dict[str, bool] | None
+    tools_checked_at: float | None
+    updated_at: float
+
+
+def _r2_image(row: Any) -> R2ImageRecord:
+    names = _json_or_none(row["shadow_names"])
+    tools = _json_or_none(row["tools"])
+    return R2ImageRecord(
+        image_id=row["image_id"],
+        shadow_names=tuple(names) if isinstance(names, list) else None,
+        shadow_probed_at=row["shadow_probed_at"],
+        tools={str(k): bool(v) for k, v in tools.items()} if isinstance(tools, dict) else None,
+        tools_checked_at=row["tools_checked_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _ensure_r2_image(conn: Connection, image_id: str, t: float) -> None:
+    conn.execute(
+        "INSERT INTO r2_images(image_id, updated_at) VALUES (?, ?) ON CONFLICT(image_id) DO NOTHING",
+        (image_id, t),
+    )
+
+
+def get_r2_image(conn: Connection, image_id: str) -> R2ImageRecord | None:
+    row = conn.execute("SELECT * FROM r2_images WHERE image_id = ?", (image_id,)).fetchone()
+    return _r2_image(row) if row else None
+
+
+def merge_image_shadow_names(
+    conn: Connection, image_id: str, names: Iterable[str], *, now: float | None = None
+) -> tuple[str, ...]:
+    """Add measured import-shadowing names for the image (DN-32: never shrinks). Returns
+    the stored list, sorted."""
+    t = _now(now)
+    with conn:
+        _ensure_r2_image(conn, image_id, t)
+        cur = get_r2_image(conn, image_id)
+        assert cur is not None
+        merged = tuple(sorted({*(cur.shadow_names or ()), *(str(n) for n in names)}))
+        conn.execute(
+            "UPDATE r2_images SET shadow_names = ?, shadow_probed_at = ?, updated_at = ? WHERE image_id = ?",
+            (dumps(list(merged)), t, t, image_id),
+        )
+    return merged
+
+
+def set_image_tools(
+    conn: Connection, image_id: str, tools: Mapping[str, bool], *, now: float | None = None
+) -> None:
+    """Store which tools the readiness check found in the image (DN-19)."""
+    t = _now(now)
+    with conn:
+        _ensure_r2_image(conn, image_id, t)
+        conn.execute(
+            "UPDATE r2_images SET tools = ?, tools_checked_at = ?, updated_at = ? WHERE image_id = ?",
+            (dumps({str(k): bool(v) for k, v in tools.items()}), t, t, image_id),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Credential metadata, never the secret (schema 3, cred_meta; DN-11)
+
+
+@dataclass(frozen=True, kw_only=True)
+class CredMeta:
+    kind: str  # protocol CRED_KINDS value, e.g. "claude-setup-token"
+    added_at: float | None  # last time the person stored it; None: before this was recorded
+    issued_at: float | None  # when the person says it was issued; None: unknown
+    updated_at: float
+
+
+def _cred_meta(row: Any) -> CredMeta:
+    return CredMeta(
+        kind=row["kind"], added_at=row["added_at"], issued_at=row["issued_at"], updated_at=row["updated_at"]
+    )
+
+
+def get_cred_meta(conn: Connection, kind: str) -> CredMeta | None:
+    try:
+        row = conn.execute("SELECT * FROM cred_meta WHERE kind = ?", (kind,)).fetchone()
+    except sqlite3.OperationalError as e:
+        if _no_table(e):
+            return None
+        raise
+    return _cred_meta(row) if row else None
+
+
+def record_cred_added(
+    conn: Connection,
+    kind: str,
+    *,
+    added_at: float | None = None,
+    issued_at: float | None = None,
+    now: float | None = None,
+) -> CredMeta:
+    """A new credential was stored (op cred_add, or setup step 2 read back from setup.json).
+    ``added_at`` defaults to now. P1a-DEFAULT: ``issued_at`` defaults to ``added_at`` (a
+    new token; DN-11's default issue date is today)."""
+    t = _now(now)
+    added = t if added_at is None else float(added_at)
+    issued = added if issued_at is None else float(issued_at)
+    with conn:
+        conn.execute(
+            "INSERT INTO cred_meta(kind, added_at, issued_at, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(kind) DO UPDATE SET added_at = excluded.added_at, issued_at = excluded.issued_at, "
+            "updated_at = excluded.updated_at",
+            (kind, added, issued, t),
+        )
+        out = get_cred_meta(conn, kind)
+    assert out is not None
+    return out
+
+
+def set_cred_issued(conn: Connection, kind: str, issued_at: float, *, now: float | None = None) -> CredMeta:
+    """The person told when a credential of unknown age was issued (asked once, DN-11)."""
+    t = _now(now)
+    with conn:
+        conn.execute(
+            "INSERT INTO cred_meta(kind, issued_at, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(kind) DO UPDATE SET issued_at = excluded.issued_at, "
+            "updated_at = excluded.updated_at",
+            (kind, float(issued_at), t),
+        )
+        out = get_cred_meta(conn, kind)
+    assert out is not None
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Manager notices: '지금 할 일' rows the manager writes (schema 3, notices; §18.1)
+
+#: events.Level values, lowest first (orch.events imports this module, so not imported).
+NOTICE_LEVELS = ("info", "warn", "high")
+#: P1a-DEFAULT: cut for a stored notice text (characters). Every notice rides in the
+#: board view, which has to fit one human-protocol message (MAX_MESSAGE_BYTES).
+NOTICE_TEXT_STORE_MAX = 1000
+
+
+@dataclass(frozen=True, kw_only=True)
+class Notice:
+    key: str  # stable writer-chosen key, ``notice_key(kind, target_id)``
+    kind: NoticeKind
+    level: str  # one of NOTICE_LEVELS
+    target_id: str | None  # manager id or config name the row is about
+    text_ko: str  # the row's label (Korean, manager-written, no worker text)
+    op: str | None  # human protocol op the row offers; None: a step done by hand
+    args: dict[str, Any]
+    created_at: float
+    updated_at: float
+
+
+def notice_key(kind: NoticeKind, target_id: str | None = None) -> str:
+    """The conventional key: one row per kind and target."""
+    k = NoticeKind(kind).value
+    return k if target_id is None else f"{k}:{target_id}"
+
+
+def _notice(row: Any) -> Notice | None:
+    try:
+        kind = NoticeKind(row["kind"])
+    except ValueError:  # a kind from a newer program
+        return None
+    args = _json_or_none(row["args"])
+    return Notice(
+        key=row["key"],
+        kind=kind,
+        level=row["level"] if row["level"] in NOTICE_LEVELS else "warn",
+        target_id=row["target_id"],
+        text_ko=row["text_ko"],
+        op=row["op"],
+        args=args if isinstance(args, dict) else {},
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def set_notice(
+    conn: Connection,
+    key: str,
+    *,
+    kind: NoticeKind,
+    text_ko: str,
+    level: str = "warn",
+    target_id: str | None = None,
+    op: str | None = None,
+    args: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> bool:
+    """Show a '지금 할 일' row until ``clear_notice``. Returns True when it is new or its
+    content changed (the caller emits an event then, not on every tick). ``text_ko`` is
+    cut at ``NOTICE_TEXT_STORE_MAX``."""
+    level = str(level)
+    if level not in NOTICE_LEVELS:
+        raise ValueError(f"notice level must be one of {NOTICE_LEVELS}")
+    t = _now(now)
+    text = str(text_ko)[:NOTICE_TEXT_STORE_MAX]
+    values = (NoticeKind(kind).value, level, target_id, text, op, dumps(dict(args or {})))
+    with conn:
+        row = conn.execute(
+            "SELECT kind, level, target_id, text_ko, op, args FROM notices WHERE key = ?", (key,)
+        ).fetchone()
+        if row is not None and tuple(row) == values:
+            return False
+        conn.execute(
+            "INSERT INTO notices(key, kind, level, target_id, text_ko, op, args, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET kind = excluded.kind, "
+            "level = excluded.level, target_id = excluded.target_id, text_ko = excluded.text_ko, "
+            "op = excluded.op, args = excluded.args, updated_at = excluded.updated_at",
+            (key, *values, t, t),
+        )
+    return True
+
+
+def clear_notice(conn: Connection, key: str) -> bool:
+    with conn:
+        cur = conn.execute("DELETE FROM notices WHERE key = ?", (key,))
+    return cur.rowcount == 1
+
+
+def clear_notices(conn: Connection, *, kind: NoticeKind | None = None, prefix: str | None = None) -> int:
+    """Remove every notice of ``kind`` and/or whose key starts with ``prefix`` (one is needed)."""
+    if kind is None and prefix is None:
+        raise ValueError("clear_notices needs a kind or a key prefix")
+    sql, args = "DELETE FROM notices WHERE 1=1", []
+    if kind is not None:
+        sql += " AND kind = ?"
+        args.append(NoticeKind(kind).value)
+    if prefix is not None:
+        sql += " AND substr(key, 1, ?) = ?"
+        args += [len(prefix), prefix]
+    with conn:
+        cur = conn.execute(sql, args)
+    return cur.rowcount
+
+
+def get_notice(conn: Connection, key: str) -> Notice | None:
+    row = conn.execute("SELECT * FROM notices WHERE key = ?", (key,)).fetchone()
+    return _notice(row) if row else None
+
+
+def list_notices(conn: Connection) -> list[Notice]:
+    """Every notice, highest level first, then oldest first. [] on a DB from before
+    schema 3 (a read-only reader before the manager migrated)."""
+    try:
+        rows = conn.execute("SELECT * FROM notices ORDER BY created_at, key").fetchall()
+    except sqlite3.OperationalError as e:
+        if _no_table(e):
+            return []
+        raise
+    out = [n for n in (_notice(r) for r in rows) if n is not None]
+    out.sort(key=lambda n: -NOTICE_LEVELS.index(n.level))
+    return out
