@@ -117,14 +117,20 @@ class FakePins:
         self.rounds = list(rounds)
         self.follow_calls = 0
         self.notes: list[tuple[str, str, bool]] = []
+        self.reasons: list[str] = []
+        self.kws: list[dict[str, Any]] = []
         self.rollback: cliver.Rollback | None = None
 
     def follow_up(self) -> list[cliver.FollowUp]:
         self.follow_calls += 1
         return self.rounds.pop(0) if self.rounds else []
 
-    def note_attempt(self, harness: str, exe: str, *, drift: bool) -> cliver.Rollback | None:
+    def note_attempt(
+        self, harness: str, exe: str, *, drift: bool, reason: str = "harness_drift", **kw: Any
+    ) -> cliver.Rollback | None:
         self.notes.append((harness, exe, drift))
+        self.reasons.append(reason)
+        self.kws.append(kw)
         rb, self.rollback = self.rollback, None
         return rb
 
@@ -369,18 +375,149 @@ def test_rollback_leaves_off_what_an_earlier_drift_or_the_person_turned_off(worl
     assert x in ev["payload"]["offerings"] and y not in ev["payload"]["offerings"]
 
 
-def test_rollback_of_another_run_turns_nothing_back_on(world: World) -> None:
-    """A rollback names its run: one whose router actions never ran (a judge error) or a
-    run other than the latest drift turns nothing on."""
+def test_rollback_turns_back_on_what_drifts_of_that_version_turned_off(world: World) -> None:
+    """runtime-3: two runs of the rejected version drift at once; whichever run the rollback
+    names, what both drifts turned off comes back on. A drift of another version, or a
+    rollback naming no run of that version, turns nothing on."""
+    m = world.start()
+    world.apply(m)
+    drift_run(m, "claude", "A1")  # turns every claude offering off
+    drift_run(m, "claude", "A2")  # the same version: nothing left to turn off
+    assert all(st.disabled for st in offerings_of(m, "claude"))
+    m.on_cli_rollback(claude_rollback(), run_id="A2")
+    assert not any(st.disabled for st in offerings_of(m, "claude"))
+    assert m.drift_off == {}
+    drift_run(m, "claude", "A3", version="2.1.336")
+    m.on_cli_rollback(claude_rollback(), run_id="judge:A9")  # rolls back 2.1.401, not 2.1.336
+    assert all(st.disabled for st in offerings_of(m, "claude"))
+    assert set(m.drift_off["claude"]) == {"A3"}
+
+
+def test_a_late_drift_of_a_version_no_longer_launched_turns_its_offerings_back_on(world: World) -> None:
+    """runtime-3 (b): a run of the rolled-back version drifts after the rollback was applied
+    (``Rollback.again``): what it turned off comes back on, with no second event."""
     m = world.start()
     world.apply(m)
     drift_run(m, "claude", "A1")
-    m.on_cli_rollback(claude_rollback(), run_id="judge:A9")
+    m.on_cli_rollback(claude_rollback(), run_id="A1")
+    drift_run(m, "claude", "A2", version="")  # no init event: version unknown
     assert all(st.disabled for st in offerings_of(m, "claude"))
-    drift_run(m, "claude", "A2")
-    m.on_cli_rollback(claude_rollback())  # no run named
-    assert all(st.disabled for st in offerings_of(m, "claude"))
+    again = cliver.Rollback(
+        harness="claude",
+        rolled_back=False,
+        from_version="2.1.401",
+        to_version="2.1.336",
+        exe="/store/claude/2.1.336/claude",
+        reason="again",
+        again=True,
+    )
+    m.on_cli_rollback(again, run_id="A2")
+    assert not any(st.disabled for st in offerings_of(m, "claude"))
+    assert len(about(world, m, core_mod.KIND_CLI_VERSION, "cli_rollback")) == 1
+
+
+def test_a_newer_version_followed_turns_back_on_what_the_cli_turned_off(world: World) -> None:
+    """runtime-7: offerings off because of a drift, or because no copy could be pinned, come
+    back on with any version followed, not only the first one. The person's own stop and a
+    leak stay."""
+    pins = FakePins()
+    m = world.start(cli=pins)
+    world.apply(m)
+    claude = [st.offering.id for st in offerings_of(m, "claude")]
+    drift_run(m, "claude", "A1", version="2.1.336")
+    with m.conn:
+        store.disable_offering(m.conn, claude[0], schedule.harness_off_reason("exe_missing"), now=m.now())
+    if len(claude) > 2:
+        world.ok(m, "offering_enable", {"offering_id": claude[2]}, verified=True)
+        world.ok(m, "offering_disable", {"offering_id": claude[2]})
+    pins.rounds = [[promoted()]]
+    world.clock.advance(core_mod.CLI_FOLLOW_EVERY_S + 1)
+    world.settle(m)
+    off = {st.offering.id for st in offerings_of(m, "claude") if st.disabled}
+    assert off == ({claude[2]} if len(claude) > 2 else set())
+    (ev,) = about(world, m, core_mod.KIND_CLI_VERSION, "cli_version")
+    assert set(ev["payload"]["offerings"]) == set(claude) - off
     assert m.drift_off == {}
+
+
+def test_a_cli_stopped_with_nothing_to_go_back_to_comes_back_when_the_owner_accepts(world: World) -> None:
+    """A drift with nothing to roll back to: the offerings stay off and a '지금 할 일' item
+    asks for an update or ``orch-p0 cli accept``. Accepting that very version pins it again
+    (another ``promoted_at``): the next follow-up turns them back on."""
+    pins = FakePins()
+    m = world.start(cli=pins)
+    world.apply(m)
+    drift_run(m, "claude", "A1", version="2.1.336")
+    stopped = cliver.Rollback(
+        harness="claude",
+        rolled_back=False,
+        from_version="2.1.336",
+        to_version=None,
+        exe=None,
+        reason="harness_drift",
+        message_ko="claude 2.1.336: 멈춤",
+        pinned_at="2026-12-01T00:00:00Z",
+    )
+    m.on_cli_rollback(stopped, run_id="A1")
+    world.settle(m)
+    (item,) = [t for t in todo(world, m) if t.kind == "cli_stopped"]
+    assert "되돌아갈 버전이 없어" in item.label_ko
+    assert all(st.disabled for st in offerings_of(m, "claude"))
+    assert not any(st.disabled for st in offerings_of(m, "agy"))
+    same = cliver.FollowUp(
+        harness="claude", action="none", current="2.1.336", current_at="2026-12-01T00:00:00Z"
+    )
+    pins.rounds = [[same]]
+    world.clock.advance(core_mod.CLI_STOPPED_RECHECK_S + 1)  # looked at more often while stopped
+    world.settle(m)
+    assert pins.follow_calls >= 2 and [t for t in todo(world, m) if t.kind == "cli_stopped"]
+    accepted = dataclasses.replace(same, current_at="2026-12-08T00:00:00Z")
+    pins.rounds = [[accepted]]
+    world.clock.advance(core_mod.CLI_STOPPED_RECHECK_S + 1)
+    world.settle(m)
+    assert not [t for t in todo(world, m) if t.kind == "cli_stopped"]
+    assert not any(st.disabled for st in offerings_of(m, "claude"))
+
+
+def test_a_drift_of_the_previous_version_is_said_and_its_run_comes_back_on(world: World) -> None:
+    """Review behaviour-3 (a): a run of the previous version drifted after the newer one was
+    followed: the store no longer keeps it to go back to, the run's offerings come back on
+    with the current version and a WARN event says so."""
+    m = world.start()
+    world.apply(m)
+    drift_run(m, "claude", "A1", version="2.1.336")
+    dropped = cliver.Rollback(
+        harness="claude",
+        rolled_back=False,
+        from_version="2.1.336",
+        to_version="2.1.401",
+        exe="/store/claude/2.1.401/claude",
+        reason="harness_drift",
+        again=True,
+        previous_dropped=True,
+        message_ko="claude 2.1.336: 이전 버전에도 이상",
+    )
+    m.on_cli_rollback(dropped, run_id="A1")
+    assert not any(st.disabled for st in offerings_of(m, "claude"))
+    (ev,) = about(world, m, core_mod.KIND_CLI_VERSION, "cli_previous_dropped")
+    assert ev["level"] == "warn" and ev["payload"]["from_version"] == "2.1.336"
+
+
+def test_the_runs_codes_card_and_forced_update_reach_the_store(world: World) -> None:
+    """Review safety-1 / behaviour-4: the store hears what showed a drift and on which card,
+    and that the vendor refused the version (its run has no init event to say which)."""
+    pins = FakePins()
+    m = world.start(cli=pins)
+    m.note_cli_run(
+        "claude",
+        "/x",
+        launched=True,
+        stopped=False,
+        drift=True,
+        codes=("permission_mode_mismatch",),
+        card="C9",
+    )
+    assert pins.kws[-1] == {"codes": ("permission_mode_mismatch",), "card": "C9", "upgrade": False}
 
 
 def test_pinned_exe_counts_probation_against_the_version_it_handed_out() -> None:
@@ -397,7 +534,7 @@ def test_pinned_exe_counts_probation_against_the_version_it_handed_out() -> None
                 raise OSError("disk full")
             return promoted()
 
-        def note_attempt(self, harness, version, *, drift):
+        def note_attempt(self, harness, version, *, drift, reason="harness_drift"):
             seen.append((harness, version, drift))
 
     pins = main_mod.PinnedExe(Store())

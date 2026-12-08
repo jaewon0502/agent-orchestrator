@@ -15,6 +15,8 @@ from orch import problem_codes as pc
 from orch.classify import (
     AGY,
     DEFAULT_EXHAUSTION_S,
+    DRIFT_CLI_REFUSED,
+    DRIFT_NO_INIT,
     Classification,
     RunFacts,
     classify,
@@ -884,3 +886,64 @@ def test_runfacts_defaults_are_not_success() -> None:
     # Forgetting exit_code must never read as a clean finish.
     c = classify([init(), ok()], RunFacts(harness=CLAUDE), now=NOW)
     assert c.outcome is not OC.SUCCEEDED
+
+
+# --------------------------------------------------------------------------- forced update (§4.7)
+
+
+def test_a_vendor_forced_update_is_transient_and_flagged_not_drift() -> None:
+    """The CLI says the vendor wants a newer version: not drift (an older copy cannot help),
+    not counted; ``cli_upgrade`` tells the manager to follow a newer CLI."""
+    err = Error(
+        harness=CLAUDE,
+        kind=ErrorKind.UPGRADE_REQUIRED,
+        source="stderr",
+        message="Claude Code 2.1.337 is no longer supported. Please update to continue.",
+    )
+    c = classify([err], facts(exit_code=1), now=NOW)
+    assert c.outcome is Outcome.TRANSIENT and c.cli_upgrade and not c.counts_as_failure
+    assert "asks for an update" in c.reason
+    # Drift found by the init check still wins (the CLI got far enough to start).
+    drift = classify([err], facts(exit_code=1, drift_problems=(Problem(code=pc.SETTINGS_CHANGED),)), now=NOW)
+    assert drift.outcome is Outcome.HARNESS_DRIFT and not drift.cli_upgrade
+    assert not classify([], facts(exit_code=1), now=NOW).cli_upgrade
+
+
+def test_a_finished_run_with_an_update_line_on_stderr_stays_a_success() -> None:
+    """safety-2 / behaviour-1: a clean finish wins over an update line (the module rule: an
+    error the CLI recovered from never throws finished work away). Only a run without an
+    ok result is a forced update."""
+    line = Error(
+        harness=CLAUDE,
+        kind=ErrorKind.UPGRADE_REQUIRED,
+        source="stderr",
+        message="Claude Code 2.1.337 is no longer supported. Please update to continue.",
+    )
+    done = classify([init(), line, ok()], facts(exit_code=0), now=NOW)
+    assert done.outcome is Outcome.SUCCEEDED and not done.cli_upgrade
+    failed = classify([init(), line, bad()], facts(exit_code=1), now=NOW)
+    assert failed.outcome is Outcome.TRANSIENT and failed.cli_upgrade
+    stopped = classify([init(), line], facts(exit_code=None, killed_by_manager=True), now=NOW)
+    assert not stopped.cli_upgrade
+
+
+@pytest.mark.parametrize(
+    ("ending", "codes"),
+    [
+        ((Problem(code=pc.PERMISSION_MODE_MISMATCH),), (pc.PERMISSION_MODE_MISMATCH,)),
+        (
+            (Problem(code=pc.INIT_TIMEOUT), Problem(code=pc.SETTINGS_CHANGED)),
+            (pc.INIT_TIMEOUT, pc.SETTINGS_CHANGED),
+        ),
+    ],
+)
+def test_drift_names_its_signal_codes(ending: tuple[Problem, ...], codes: tuple[str, ...]) -> None:
+    """safety-1: the manager tells a drift that points at the CLI version (an init event that
+    contradicts the launch, the CLI refusing it) from one the Mac or the run may cause."""
+    c = classify([init()], facts(exit_code=1, drift_problems=ending), now=NOW)
+    assert c.outcome is Outcome.HARNESS_DRIFT and c.drift_codes == codes
+    refused = classify([err(ErrorKind.HARNESS)], facts(exit_code=1), now=NOW)
+    assert refused.outcome is Outcome.HARNESS_DRIFT and refused.drift_codes == (DRIFT_CLI_REFUSED,)
+    no_init = classify([], facts(exit_code=1), now=NOW)
+    assert no_init.outcome is Outcome.HARNESS_DRIFT and no_init.drift_codes == (DRIFT_NO_INIT,)
+    assert classify([init(), ok()], facts(exit_code=0), now=NOW).drift_codes == ()

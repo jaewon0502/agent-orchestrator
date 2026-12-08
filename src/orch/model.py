@@ -240,6 +240,7 @@ class NoticeKind(StrEnum):
     R2_PLACE_DOWN = "r2_place_down"  # the per-place breaker is open
     R2_EXE_MISSING = "setup_r2_exe_missing"  # the R2 image lacks a test executable
     NO_CROSS_VERIFIER = "no_cross_verifier"  # no verify offering can meet decision 3
+    CLI_STOPPED = "cli_stopped"  # a CLI orch cannot run now: drift with no fallback, forced update
 
 
 # ---------------------------------------------------------------------------

@@ -28,6 +28,7 @@ from typing import Any, ClassVar
 from orch import envbuild
 from orch import problem_codes as pc
 from orch.adapters.base import (
+    UPGRADE_REQUIRED_RE,
     Capability,
     Launch,
     LaunchSpec,
@@ -361,6 +362,8 @@ _HIT_LIMIT_RE = re.compile(r"you've hit your [^\n]*?limit")
 
 #: Known stderr lines (errors.md). Checked in order; the first match wins per line.
 _STDERR_RULES: tuple[tuple[re.Pattern[str], ErrorKind, int | None], ...] = (
+    # First: an "update required" line may also name the login or the API (§4.7).
+    (UPGRADE_REQUIRED_RE, ErrorKind.UPGRADE_REQUIRED, None),
     (
         re.compile(
             r"failed to authenticate|oauth token revoked|oauth access token has expired|not logged in"

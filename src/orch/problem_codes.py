@@ -127,6 +127,9 @@ VERSION_UNPARSABLE = "version_unparsable"
 VERSION_OUT_OF_RANGE = "version_out_of_range"  # §4.7: refuse to start
 TESTED_VERSIONS_INVALID = "tested_versions_invalid"
 MISSING_FLAGS = "missing_flags"
+#: The CLI refused to run because the vendor no longer accepts this version (§4.7). Not a
+#: drift: going back to an older copy cannot help; a newer CLI on PATH is followed instead.
+CLI_UPGRADE_REQUIRED = "cli_upgrade_required"
 
 # -------------------- groups
 
@@ -252,6 +255,7 @@ DETECT = frozenset(
         VERSION_OUT_OF_RANGE,
         TESTED_VERSIONS_INVALID,
         MISSING_FLAGS,
+        CLI_UPGRADE_REQUIRED,
     }
 )
 

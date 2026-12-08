@@ -489,8 +489,10 @@ def cli_warning_lines(check: CliCheck) -> list[str]:
     return [
         f"  {check.harness}: {check.message_ko}",
         f"    orch가 시험한 범위: {tested}",
-        f"    그 범위의 {check.harness}를 공식 설치 안내대로 설치하면(PATH의 {check.harness}) "
-        "관리 프로그램이 다음 점검에서 그 버전을 고정합니다.",
+        f"    {check.harness}를 업데이트하거나 그 범위의 버전을 공식 설치 안내대로 설치하면(PATH의 "
+        f"{check.harness}) 관리 프로그램이 다음 점검에서 고정합니다.",
+        f"    지금 버전을 그대로 쓰려면: orch-p0 cli accept {check.harness} <버전> "
+        "(유료 점검, yes를 쳐야 시작)",
     ]
 
 

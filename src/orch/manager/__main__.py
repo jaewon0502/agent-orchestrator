@@ -84,8 +84,8 @@ class PinnedExe:
     problem (``EXE_LAUNCH_FAILED``), never a reason to turn the harness off.
 
     It is also the manager's ``cli`` hook (``core.CliPins``): ``follow_up`` judges the CLIs
-    on PATH and ``note_attempt`` keeps probation of an auto-promoted version, both on
-    worker threads. The version each handed-out path was pinned as is remembered, so a
+    on PATH and ``note_attempt`` keeps probation and rolls a drifting version back, both
+    on worker threads. The version each handed-out path was pinned as is remembered, so a
     run's probation counts against the version it really launched.
     """
 
@@ -123,10 +123,10 @@ class PinnedExe:
                 )
         return out
 
-    def note_attempt(self, harness: str, exe: str, *, drift: bool) -> cliver.Rollback | None:
+    def note_attempt(self, harness: str, exe: str, *, drift: bool, **kw: Any) -> cliver.Rollback | None:
         with self._lock:
             version = self._version_of.get(exe)
-        return self.store.note_attempt(harness, version, drift=drift)
+        return self.store.note_attempt(harness, version, drift=drift, **kw)
 
 
 def follow_allowed_versions(

@@ -233,6 +233,10 @@ class CheckContext:
     #: orch's pinned CLI store (``orch.cliver``); its auto-promoted versions pass
     #: detection too. Default: ``Paths.default().cli_store``.
     cli_store: Path | None = None
+    #: harness -> versions outside tested_versions the person asked these checks to run
+    #: on anyway (``orch-p0 checks run --cli``, ``orch-p0 cli accept``); detection and the
+    #: launches accept them for this run only.
+    extra_allowed: dict[str, frozenset[str]] = field(default_factory=dict)
     #: orch's paths, for the agy login homes (``Paths.agy_home``, owner decision
     #: 2026-12-07). Default: ``Paths.default()``.
     paths: Paths | None = None
@@ -268,8 +272,11 @@ class CheckContext:
 
     def allowed_versions(self, harness: str) -> frozenset[str]:
         """Versions outside ``tested_versions`` that orch followed after its free checks
-        (auto-promoted, not rejected), read from the cliver state. Read only."""
-        return cliver.allowed_versions(self._cli_root(), harness)
+        or the person accepted (not rejected), read from the cliver state, and the ones
+        named for this run (``extra_allowed``). Read only."""
+        return cliver.allowed_versions(self._cli_root(), harness) | self.extra_allowed.get(
+            harness, frozenset()
+        )
 
     def cli_versions(self) -> cliver.CliVersions:
         """orch's pinned CLI store, run with the detection runner when one is given

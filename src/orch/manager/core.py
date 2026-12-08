@@ -53,6 +53,7 @@ from orch.control.schema import (
 )
 from orch.creds import CredentialSource
 from orch.gitops import CommitIdentity
+from orch.handoff import strip_controls
 from orch.human import protocol, render
 from orch.human.identity import IdentityGate
 from orch.human.protocol import ErrorCode, Request, Response, fail
@@ -72,9 +73,9 @@ from orch.manager.ops import OpsMixin
 from orch.manager.places import MAC_PLACE, Places
 from orch.manager.recovery import RecoveryMixin
 from orch.manager.repos import Canonicals
-from orch.manager.schedule import HARNESS_OFF_KO, ScheduleMixin
+from orch.manager.schedule import CLI_UPGRADE_KO, HARNESS_OFF_KO, ScheduleMixin
 from orch.manager.setup_checks import SetupChecksMixin
-from orch.model import Card, CardState, MergeStatus, Offering
+from orch.model import Card, CardState, MergeStatus, NoticeKind, Offering
 from orch.pipeline import Baseline, R2Plan
 from orch.router import BundleKey, BundleState, disable_reason_ko, login_seat_limit
 from orch.runners.base import R2Backend
@@ -118,6 +119,13 @@ SOURCE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
 #: P1a-DEFAULT (owner decision 3): the CLIs on PATH are judged for following (``orch.cliver``,
 #: free: ``--version`` and ``--help`` only) at manager start and then this often.
 CLI_FOLLOW_EVERY_S = 6 * 3600.0
+#: P1a-DEFAULT: while a CLI has nothing orch can run (offerings off because no copy could
+#: be pinned, a drift with nothing to go back to, a vendor-forced update), the CLI on PATH
+#: is looked at this often instead (cheap: nothing runs while the PATH file is unchanged).
+CLI_STOPPED_RECHECK_S = 600.0
+#: Follow-ups run again at once after one that pinned another copy first
+#: (``FollowUp.judge_again``), at most this many times in a row.
+CLI_JUDGE_AGAIN_MAX = 3
 #: P1a-DEFAULT (owner decision 5): the free ``agy usage`` login check runs at manager start,
 #: when an agy offering is turned on, and this often while one is on ...
 AGY_LOGIN_EVERY_S = 6 * 3600.0
@@ -181,9 +189,21 @@ class CliPins(Protocol):
         """Judge each harness's CLI on PATH; ``cliver.FollowUp`` per harness (slow)."""
         ...
 
-    def note_attempt(self, harness: str, exe: str, *, drift: bool) -> Any | None:
-        """One finished run of ``exe``; a ``cliver.Rollback`` when probation rolled the
-        version back, else None."""
+    def note_attempt(
+        self,
+        harness: str,
+        exe: str,
+        *,
+        drift: bool,
+        reason: str = "harness_drift",
+        codes: Sequence[str] = (),
+        card: str | None = None,
+        upgrade: bool = False,
+    ) -> Any | None:
+        """One finished run of ``exe`` on ``card``; a ``cliver.Rollback`` when its drift
+        (shown by ``codes``, ``Classification.drift_codes``) rolled the version back, left
+        the CLI with nothing to run, or changed nothing yet (``again``), or when the vendor
+        refused it (``upgrade``), else None."""
         ...
 
 
@@ -398,9 +418,11 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         #: An agy run ended in auth_invalid: the next check runs even when no agy offering
         #: is left on (that run turned the last one off). Main thread.
         self._agy_login_forced = False
-        #: harness -> (run id, offerings that run's harness_drift turned off), the latest
-        #: drift only (``apply_router_actions``); ``on_cli_rollback`` takes it. Main thread.
-        self.drift_off: dict[str, tuple[str | None, frozenset[str]]] = {}
+        #: harness -> run id -> (CLI version, offerings that run's harness_drift turned
+        #: off), the latest DRIFT_OFF_KEEP drifts (``apply_router_actions``);
+        #: ``on_cli_rollback`` takes them. Main thread.
+        self.drift_off: dict[str, dict[str, tuple[str | None, frozenset[str]]]] = {}
+        self._cli_judge_again = 0
         self._agy_login_error: str | None = None
         #: What ``awake`` was last told (None: nothing yet).
         self._awake: bool | None = None
@@ -1289,58 +1311,129 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
 
     def _on_cli_follow(self, results: Sequence[Any], err: BaseException | None) -> None:
         """Main thread: a followed version is an event (running attempts keep their own
-        copy); one not followed is an event and a '지금 할 일' item until that CLI is
-        followed again. Nothing else changes (the old copy stays current)."""
+        copy) and turns that CLI's offerings back on that were off because it could not run
+        (``_cli_back_on``); one not followed is an event and a '지금 할 일' item until that
+        CLI is followed again. Nothing else changes (the old copy stays current)."""
         self._cli_follow_running = False
         self._cli_follow_at = self.now() + CLI_FOLLOW_EVERY_S
         if err is not None:
             self._log(f"CLI follow-up failed: {err!r}")
             return
+        again = False
         for r in results:
             try:
                 self._apply_follow_up(r)
+                again = again or bool(getattr(r, "judge_again", False))
             except Exception:
                 self._log("CLI follow-up result not applied:\n" + traceback.format_exc())
                 if self.conn is not None and self.conn.in_transaction:
                     self.conn.rollback()
+        if again and self._cli_judge_again < CLI_JUDGE_AGAIN_MAX:
+            self._cli_judge_again += 1
+            self._cli_follow_at = self.now()  # the PATH file was not judged yet
+            return
+        self._cli_judge_again = 0
+        if self._cli_waiting():
+            self._cli_follow_at = self.now() + CLI_STOPPED_RECHECK_S
+
+    def request_cli_follow(self) -> None:
+        """Main thread: look at the CLIs on PATH now (next tick)."""
+        if self.cli is not None:
+            self._cli_follow_at = self.now()
+
+    def _cli_off_reason(self, reason: str) -> bool:
+        """Offerings off because their CLI could not run: no copy could be pinned, a
+        harness_drift, or the vendor asked for an update. A newer copy pinned answers them."""
+        drift_ko = disable_reason_ko(Outcome.HARNESS_DRIFT)
+        return reason.startswith((HARNESS_OFF_KO, CLI_UPGRADE_KO)) or (bool(drift_ko) and reason == drift_ko)
+
+    def _cli_waiting(self) -> bool:
+        """A CLI that has nothing orch can run: one of its offerings is off for that, or a
+        '지금 할 일' item says so."""
+        if any(n.kind is NoticeKind.CLI_STOPPED for n in store.list_notices(self.conn)):
+            return True
+        return any(
+            st.disabled and (st.disabled_reason or "").startswith((HARNESS_OFF_KO, CLI_UPGRADE_KO))
+            for st in store.list_offerings(self.conn)
+        )
+
+    def _cli_stopped(self, harness: str) -> Any | None:
+        return store.get_notice(self.conn, store.notice_key(NoticeKind.CLI_STOPPED, harness))
+
+    def _set_cli_stopped(self, harness: str, text_ko: str, args: dict[str, Any]) -> None:
+        """Inside ``with conn``: the '지금 할 일' item of a CLI orch cannot run now (§4.7)."""
+        key = store.notice_key(NoticeKind.CLI_STOPPED, harness)
+        store.set_notice(
+            self.conn,
+            key,
+            kind=NoticeKind.CLI_STOPPED,
+            text_ko=text_ko,
+            level="high",
+            target_id=harness,
+            args=args,
+            now=self.now(),
+        )
+
+    def _cli_recovered(self, r: Any) -> bool:
+        """A follow-up result that answers the CLI_STOPPED item of its harness: another
+        version was pinned, or the one stopped was pinned again (``accept``)."""
+        if str(r.action) == "promoted":
+            return True
+        notice = self._cli_stopped(str(r.harness))
+        if notice is None:
+            return False
+        version, at = notice.args.get("version"), notice.args.get("pinned_at")
+        cur, cur_at = getattr(r, "current", None), getattr(r, "current_at", None)
+        if cur is None or version is None:
+            return False
+        return cur != version or (at is not None and cur_at is not None and cur_at != at)
+
+    def _cli_back_on(self, harness: str, reason: str) -> list[str]:
+        """Inside ``with conn``: another copy of ``harness``'s CLI is pinned. Its offerings
+        that were off because the CLI could not run come back on (a leaked one stays off),
+        the CLI_STOPPED item goes, and the drifts kept for a rollback are dropped."""
+        back = self.offerings_back_on(harness, self._cli_off_reason, reason)
+        store.clear_notice(self.conn, store.notice_key(NoticeKind.CLI_STOPPED, harness))
+        self.drift_off.pop(harness, None)
+        return back
 
     def _apply_follow_up(self, r: Any) -> None:
         harness, action = str(r.harness), str(r.action)
         payload = {"about": "cli_version", **r.as_dict()}
-        if action == "promoted":
-            back: list[str] = []
-            with self.conn:
-                if r.from_version is None:
-                    # The first copy of this CLI: the offerings turned off because it could not
-                    # be used come back on (a leaked one stays off). P1a-DEFAULT.
-                    back = self.offerings_back_on(
-                        harness,
-                        lambda why: why.startswith(HARNESS_OFF_KO),
-                        r.message_ko or f"{harness} {r.to_version} 고정",
-                    )
+        back: list[str] = []
+        with self.conn:
+            if self._cli_recovered(r):
+                why = r.message_ko or f"{harness} {r.current or r.to_version} 고정"
+                back = self._cli_back_on(harness, why)
+            if action == "promoted":
                 self.emit(KIND_CLI_VERSION, events.Level.INFO, payload={**payload, "offerings": back})
                 self._set_cli_refused(harness, None)
-            if back and harness == AGY_HARNESS:
-                self.request_agy_login_check()  # owner decision 5: agy offerings back on
-            self._log(r.message_ko or f"{harness} {r.to_version} followed")
-        elif action == "refused":
-            # Each PATH file is refused once (orch.cliver), so the person is asked now even
-            # when its version could not be read (version None).
-            rec = {
-                "version": str(r.to_version) if r.to_version else None,
-                "current": r.from_version,
-                "reason": _problems_ko(r.problems, r.message_ko),
-                "since": self.now(),
-            }
-            with self.conn:
-                self.emit(KIND_CLI_VERSION, events.Level.WARN, payload=payload)
+            elif action == "refused":
+                # Each PATH file is refused once (orch.cliver), so the person is asked now even
+                # when its version could not be read (version None).
+                rec = {
+                    "version": str(r.to_version) if r.to_version else None,
+                    "current": r.from_version,
+                    "reason": _problems_ko(r.problems, r.message_ko),
+                    "since": self.now(),
+                }
+                self.emit(KIND_CLI_VERSION, events.Level.WARN, payload={**payload, "offerings": back})
                 self._set_cli_refused(harness, rec)
-        else:
-            if r.to_version is not None and r.to_version == r.from_version:
-                with self.conn:  # PATH is back on the pinned version: nothing left to ask
+            else:
+                if back:
+                    self.emit(KIND_CLI_VERSION, events.Level.INFO, payload={**payload, "offerings": back})
+                rec = store.kv_get(self.conn, CLI_REFUSED_KV)
+                asked = rec.get(harness) if isinstance(rec, dict) else None
+                now_used = isinstance(asked, dict) and asked.get("version") is not None
+                now_used = now_used and asked.get("version") == getattr(r, "current", None)
+                if (r.to_version is not None and r.to_version == r.from_version) or now_used:
+                    # PATH is back on the pinned version, or the version not followed is the
+                    # one pinned now (the person accepted it): nothing left to ask
                     self._set_cli_refused(harness, None)
-            if r.message_ko:
-                self._log(r.message_ko)
+        if back and harness == AGY_HARNESS:
+            self.request_agy_login_check()  # owner decision 5: agy offerings back on
+        if action == "promoted" or r.message_ko:
+            self._log(r.message_ko or f"{harness} {r.to_version} followed")
 
     def _set_cli_refused(self, harness: str, rec: dict[str, Any] | None) -> None:
         """Inside ``with conn``: the '지금 할 일' record of a CLI version not followed."""
@@ -1354,41 +1447,147 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             cur[harness] = rec
         store.kv_set(self.conn, CLI_REFUSED_KV, cur, now=self.now())
 
-    def note_cli_run(self, harness: str, exe: str, *, launched: bool, stopped: bool, drift: bool) -> Any:
-        """Worker thread: one finished run of the pinned ``exe`` for probation (owner
-        decision 3). Only a run that launched the CLI and was not stopped counts. Returns
-        the rollback to apply on the main thread (``on_cli_rollback``), else None."""
+    def note_cli_run(
+        self,
+        harness: str,
+        exe: str,
+        *,
+        launched: bool,
+        stopped: bool,
+        drift: bool,
+        reason: str = "harness_drift",
+        codes: Sequence[str] = (),
+        card: str | None = None,
+        upgrade: bool = False,
+    ) -> Any:
+        """Worker thread: one finished run of the pinned ``exe`` (owner decision 3). Only a
+        run that launched the CLI and was not stopped counts. Returns the rollback to apply
+        on the main thread (``on_cli_rollback``), else None."""
         if self.cli is None or not launched or stopped:
             return None
         try:
-            return self.cli.note_attempt(harness, exe, drift=drift)
+            return self.cli.note_attempt(
+                harness, exe, drift=drift, reason=reason, codes=tuple(codes), card=card, upgrade=upgrade
+            )
         except Exception as e:  # probation bookkeeping never fails the run
             self._log(f"CLI probation of {harness} not recorded: {e!r}")
             return None
 
     def on_cli_rollback(self, rb: Any, *, run_id: str | None = None) -> None:
-        """Main thread: an auto-promoted CLI version drifted in its first runs and was rolled
-        back. An event; the offerings that drifting run (``run_id``) turned off come back on
-        with the previous version (a leaked one stays off). One that was already off before
-        that run (an earlier drift, the person) stays off. With nothing left to roll back to
-        they all stay off."""
+        """Main thread: a CLI version drifted (§4.7, owner decision 2026-12-08).
+
+        - Rolled back: the offerings that the drifts of that version turned off (this run,
+          named by ``run_id``, and other runs of the same version) come back on with the
+          working version; the card of the run went back to READY (harness_drift is not
+          a strike) and runs again. One event.
+        - ``again``: the version was no longer the one launched; what this run's drift
+          turned off comes back on, quietly.
+        - Nothing to go back to: the offerings stay off, a HIGH event and a '지금 할 일'
+          item (CLI_STOPPED); the next version followed answers it.
+
+        An offering already off before those drifts (an earlier drift, the person) stays
+        off; a leaked one stays off. ``upgrade``: the pinned version the vendor refused (its
+        run had no init event to say it) goes into the CLI_STOPPED item, so pinning that
+        version again (``accept``) answers it too."""
         harness = str(rb.harness)
+        if getattr(rb, "upgrade", False):
+            self._cli_upgrade_pinned(harness, rb)
+            return
         drift_ko = disable_reason_ko(Outcome.HARNESS_DRIFT)
-        entry = self.drift_off.pop(harness, None)
-        only = entry[1] if entry is not None and run_id is not None and entry[0] == run_id else frozenset()
+        again = bool(getattr(rb, "again", False))
+        runs = self.drift_off.get(harness, {})
+        only: set[str] = set()
+        if run_id is not None and run_id in runs:
+            only |= runs.pop(run_id)[1]
+        if rb.rolled_back and rb.from_version is not None:
+            for rid in [k for k, (v, _) in runs.items() if v == rb.from_version]:
+                only |= runs.pop(rid)[1]
+        if not runs:
+            self.drift_off.pop(harness, None)
+        stopped = self._cli_stopped(harness)
+        if again and stopped is not None and stopped.args.get("version") == rb.to_version:
+            only = set()  # the version that runs next drifted with nothing to go back to
+        back: list[str] = []
         with self.conn:
-            back: list[str] = []
-            if rb.rolled_back and rb.to_version is not None and drift_ko is not None and only:
+            if (rb.rolled_back or again) and rb.to_version is not None and drift_ko is not None and only:
                 back = self.offerings_back_on(harness, lambda r: r == drift_ko, str(rb.message_ko), only=only)
-            level = events.Level.WARN if rb.to_version is not None else events.Level.HIGH
-            self.emit(
-                KIND_CLI_VERSION,
-                level,
-                payload={"about": "cli_rollback", **rb.as_dict(), "offerings": back},
-            )
+            if again and getattr(rb, "previous_dropped", False):
+                self.emit(
+                    KIND_CLI_VERSION,
+                    events.Level.WARN,
+                    payload={"about": "cli_previous_dropped", **rb.as_dict(), "offerings": back},
+                )
+            elif again:
+                pass
+            elif rb.to_version is None:
+                text = (
+                    f"{harness} {rb.from_version or ''} 버전에 이상이 생겼는데(harness_drift) 되돌아갈 "
+                    "버전이 없어 이 CLI를 멈췄습니다. 다른 CLI는 계속 돕니다"
+                )
+                at = getattr(rb, "pinned_at", None)
+                args = {"version": rb.from_version, "pinned_at": at, "why": "drift"}
+                self._set_cli_stopped(harness, text, args)
+                self.request_cli_follow()
+            else:
+                store.clear_notice(self.conn, store.notice_key(NoticeKind.CLI_STOPPED, harness))
+            if not again:
+                level = events.Level.WARN if rb.to_version is not None else events.Level.HIGH
+                self.emit(
+                    KIND_CLI_VERSION,
+                    level,
+                    payload={"about": "cli_rollback", **rb.as_dict(), "offerings": back},
+                )
         if back and harness == AGY_HARNESS:
             self.request_agy_login_check()  # owner decision 5: agy offerings back on
-        self._log(str(rb.message_ko) or f"{harness} {rb.from_version} rolled back")
+        if not again or back or rb.message_ko:
+            self._log(str(rb.message_ko) or f"{harness} {rb.from_version} rolled back")
+
+    def _cli_upgrade_pinned(self, harness: str, rb: Any) -> None:
+        """Main thread: the store named the pinned version a forced update refused
+        (``on_cli_rollback`` with ``upgrade``); the CLI_STOPPED item of that run gets it."""
+        notice = self._cli_stopped(harness)
+        if notice is None or notice.args.get("why") != "upgrade" or rb.from_version is None:
+            return
+        version = str(rb.from_version)
+        if notice.args.get("version") not in (None, version):
+            return  # the item is about another run's version
+        text = f"{harness} 제조사가 새 버전을 요구해 이 CLI를 멈췄습니다({version}). 다른 CLI는 계속 돕니다"
+        args = {**notice.args, "version": version, "pinned_at": getattr(rb, "pinned_at", None)}
+        with self.conn:
+            self._set_cli_stopped(harness, text, args)
+        self._log(str(rb.message_ko) or f"{harness} {version}: upgrade required")
+
+    def on_cli_upgrade(self, offering: Offering, version: str | None, reason: str) -> None:
+        """Inside ``with conn``: the vendor no longer accepts this CLI version (§4.7; the
+        CLI asked for an update, ``Classification.cli_upgrade``). A run of any offering of
+        that harness would fail the same way, so they all go off (other CLIs keep running;
+        a leaked one keeps its reason), the CLI on PATH is looked at now and every
+        CLI_STOPPED_RECHECK_S, and the person sees a '지금 할 일' item until a newer
+        version is followed (``_cli_back_on``). Not a drift: no rollback."""
+        harness = offering.harness
+        why = f"{CLI_UPGRADE_KO}: {strip_controls(reason)[:200]}"[:300]
+        for st in store.list_offerings(self.conn):
+            if st.offering.harness != harness or st.disabled:
+                continue
+            store.disable_offering(self.conn, st.offering.id, why, now=self.now())
+            self.emit(
+                events.Kind.OFFERING_DISABLED,
+                events.Level.WARN,
+                subjects={"offering": st.offering.id},
+                payload={"reason": why, "code": pc.CLI_UPGRADE_REQUIRED},
+            )
+        text = (
+            f"{harness} 제조사가 새 버전을 요구해 이 CLI를 멈췄습니다({version or '버전 모름'}). "
+            "다른 CLI는 계속 돕니다"
+        )
+        args = {"version": version, "pinned_at": None, "why": "upgrade", "code": pc.CLI_UPGRADE_REQUIRED}
+        self._set_cli_stopped(harness, text, args)
+        self.emit(
+            KIND_CLI_VERSION,
+            events.Level.HIGH,
+            payload={"about": "cli_upgrade", "harness": harness, "version": version, "reason": why},
+        )
+        self.request_cli_follow()
 
     def offerings_back_on(
         self,
@@ -1733,7 +1932,7 @@ def _cli_problem_ko(p: Any) -> str:
     if code == pc.VERSION_OUT_OF_RANGE:
         if " rejected: " in detail:
             return f"전에 거부한 버전({detail.split(' rejected: ', 1)[1]})"
-        return "시험한 범위 밖이고 비교할 고정 버전이 없음"
+        return "시험한 범위 밖의 버전"
     if code == pc.VERSION_UNPARSABLE:
         return "버전을 읽지 못함"
     return f"{code}: {detail}" if detail else code
