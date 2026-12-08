@@ -18,6 +18,7 @@ import pytest
 from orch import cards, router
 from orch.gitops import TreeEntry
 from orch.manager.core import AgyLoginResult
+from orch.manager.schedule import UNBUILDABLE_IMPORT_KO
 from orch.model import CardState, HoldKind, NoticeKind
 from orch.router import BundleState
 from orch.store import repo as store
@@ -134,10 +135,15 @@ PKG_RED = (
 MUL_E2E = "def test_flow():\n    from calc import add, mul\n\n    assert mul(add(1, 1), 3) == 6\n"
 
 
-def test_pinned_tests_importing_what_the_build_cannot_make_hold_it_dn18(world: World) -> None:
+@pytest.mark.parametrize("preview", [True, False], ids=["preview", "start-check"])
+def test_pinned_tests_importing_what_the_build_cannot_make_hold_it_dn18(world: World, preview: bool) -> None:
     """main has package ``pkg``; the pinned tests import ``pkg.extra``, but the build card
-    owns only calc.py: held as a card problem before its paid run."""
+    owns only calc.py: held as a card problem before its paid run. The build preview at
+    the test card's red check holds it at the pin; without it, the static check before
+    the run does (``UNBUILDABLE_IMPORT_KO``)."""
     m = world.start()
+    if not preview:
+        m._preview_builds = lambda *a, **kw: []  # type: ignore[method-assign]
     world.apply(m)
     gid = world.goal(m)
     set_main_file(m, "pkg/__init__.py", "")
@@ -154,6 +160,8 @@ def test_pinned_tests_importing_what_the_build_cannot_make_hold_it_dn18(world: W
     hold = store.card_hold(m.conn, b1)
     assert hold is not None and hold.kind is HoldKind.CARD_PROBLEM
     assert "pkg.extra (tests/acceptance/test_mul.py)" in (hold.reason or "")
+    assert ((hold.facts or {}).get("check") == "build_preview") is preview
+    assert (hold.reason or "").startswith(UNBUILDABLE_IMPORT_KO) is not preview
 
 
 # --------------------------------------------------------------------------- DN-20

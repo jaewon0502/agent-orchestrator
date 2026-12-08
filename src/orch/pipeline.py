@@ -9,7 +9,10 @@ non-executing checks pass.
    added lines of the changed text files.
 2. ``red_check_stage`` (§3.2 item 6, test cards before the pin): the base
    tree plus only the test card's files, run in R2; every acceptance test
-   must be collected and fail.
+   must be collected and fail. Once it passed, ``build_preview`` (DN-18)
+   runs each build card's criteria on the start tree the pin would give it:
+   placement problems fail the red check, the build card's own problems hold
+   it at the pin (the manager decides, ``preview_findings`` reads the runs).
 3. Acceptance criteria (§8.1 item 3): the candidate with the pinned
    acceptance originals and the base's protected test-config files laid over
    it (``acceptance_check_tree``), pinned hashes verified, then the card's
@@ -62,10 +65,15 @@ from orch import protected as prot
 from orch.checks import CheckFailure, is_test_file, language, nonexec, runs_as_test, static
 from orch.checks import criteria as crit
 from orch.checks.junit import (
+    GOTESTSUM,
+    JEST,
+    NEXTEST,
     PYTEST,
+    VITEST,
     CaseStatus,
     JUnitError,
     JUnitReport,
+    import_error,
     parse_junit,
     pytest_deselected,
     pytest_output_problem,
@@ -570,7 +578,8 @@ class PytestCollect:
     criterion loads with ``-p`` (pytest imports them at startup, §8.1 item 1).
     ``test_roots``: the directories pytest searches as globs, when the tree's root
     config sets ``testpaths`` and every search stays below a directory (else empty:
-    the whole tree; ``checks.is_test_file``).
+    the whole tree; ``checks.is_test_file``). ``stops_early``: some config's
+    ``addopts`` stops the run at a failure (``-x``, ``--maxfail``; ``stops_early``).
     """
 
     test_globs: tuple[str, ...] = ()
@@ -578,6 +587,7 @@ class PytestCollect:
     imports_product: tuple[str, ...] = ()
     plugins: tuple[str, ...] = ()
     test_roots: tuple[str, ...] = ()
+    stops_early: bool = False
 
     @property
     def globs(self) -> tuple[str, ...]:
@@ -592,6 +602,7 @@ class _PytestConfig:
     doctest_modules: bool
     doctest_off: bool
     plugins: tuple[str, ...] = ()
+    stops_early: bool = False
 
 
 def pytest_collect(
@@ -666,6 +677,7 @@ def pytest_collect(
         tuple(sorted(imports_product)),
         tuple(sorted(plugins)),
         tuple(f"{r}/**" for r in sorted(searched)) if known else (),
+        stops_early=any(c.stops_early for c in configs),
     )
 
 
@@ -816,12 +828,13 @@ def _pytest_config(name: str, text: str) -> _PytestConfig | None:
         doctest_globs: list[str] = []
         testpaths: list[str] = []
         plugins: list[str] = []
-        modules = off = False
+        modules = off = stops = False
         for t in tables:
             python_files += _as_list(t.get("python_files"), args=False)
             testpaths += _as_list(t.get("testpaths"), args=False)
             opts = _as_list(t.get("addopts"), args=True)
             plugins += _plugin_args(opts)
+            stops = stops_early(PYTEST, opts, stops)
             for i, opt in enumerate(opts):
                 nxt = opts[i + 1] if i + 1 < len(opts) else ""
                 modules = modules or opt == "--doctest-modules"
@@ -846,6 +859,7 @@ def _pytest_config(name: str, text: str) -> _PytestConfig | None:
             doctest_modules=modules,
             doctest_off=off,
             plugins=tuple(plugins),
+            stops_early=stops,
         )
     except (configparser.Error, tomllib.TOMLDecodeError, ValueError, AttributeError):
         return None
@@ -1779,6 +1793,528 @@ def _removed_base_tests(
     if cand is None:
         return (), None
     return tuple(t for t in wanted if _status(cand, t) in (None, CaseStatus.SKIPPED)), None
+
+
+# ---------------------------------------------------------------------------
+# DN-18: the build preview at the test card's red check
+
+#: Failure code of a placement problem the build preview found (the test card's red check).
+PREVIEW_CODE = "build_preview"
+#: P1a-DEFAULT (DN-18): what the preview holds a build card for, once its test card is
+#: pinned and before any paid build. The checks after a build stay the backstop.
+PREVIEW_UNMAKEABLE_KO = (
+    "카드 문제: 이 카드의 수락 테스트가 가져오는 모듈이 시작 트리에 없고, 이 카드나 먼저 끝나는 "
+    "카드의 owns_paths로도 만들 수 없습니다. owns_paths나 depends_on을 고치거나, 서드파티 모듈이면 "
+    "R2 이미지에 넣어야 합니다"
+)
+PREVIEW_UNRUN_LISTED_KO = (
+    "카드 문제: 이 카드의 done_criteria가 시작 트리에 있는 이 카드의 수락 테스트를 돌리지 않습니다. "
+    "카드의 done_criteria를 고쳐야 합니다"
+)
+PREVIEW_MAIN_COLLECT_KO = (
+    "카드 문제: 이 카드의 done_criteria가 시작 트리에서 불러오지 못하는 main의 테스트 파일을 모읍니다. "
+    "카드의 done_criteria를 고쳐야 합니다"
+)
+#: Why a preview concluded nothing, or only part (stored with the result).
+PREVIEW_NO_CRITERIA_KO = "done_criteria가 없어 미리 돌리지 않았습니다"
+PREVIEW_UNREACHABLE_KO = "done_criteria가 시작 트리에 없는 테스트 경로를 가리켜 시작 전 검사에 맡겼습니다"
+PREVIEW_STOPPED_KO = (
+    "이 build가 만들 모듈을 아직 불러오지 못해 수집이 멈췄습니다. "
+    "테스트 수와 수집 규칙은 build 뒤 검사에 맡깁니다"
+)
+PREVIEW_NO_JUNIT_KO = "JUnit 결과가 없는 기준이 있어 그 기준은 build 뒤 검사에 맡깁니다"
+PREVIEW_EARLY_STOP_KO = (
+    "첫 실패에서 멈추는 기준(-x, --maxfail, --bail, -failfast 등)이 있어 "
+    "테스트 수와 수집 규칙은 build 뒤 검사에 맡깁니다"
+)
+PREVIEW_DEPS_PENDING_KO = (
+    "이 카드가 기다리는 카드 중 시험 시도의 기준 SHA에 아직 없는 것이 있어 "
+    "tests_min은 build 뒤 검사에 맡깁니다"
+)
+PREVIEW_UNKNOWN_MODULE_KO = (
+    "가져오기 루트에 없는 새 최상위 모듈이 있어(다른 가져오기 경로나 이 build가 만들 수도 있음) "
+    "그 테스트는 build 뒤 검사에 맡깁니다"
+)
+
+
+def stops_early(kind: str, argv: Sequence[str], stop: bool = False) -> bool:
+    """DN-18: a test command of runner ``kind`` (``JUnitReport.format``) that stops at its
+    first failure (or first few), so tests it collects may never run; ``stop``: the state
+    before ``argv`` (a pytest config's ``addopts``). The last option wins.
+
+    pytest ``-x`` / ``--exitfirst`` / ``--maxfail N`` (0: no limit), ``x`` in a group of
+    short options before one that takes a value; jest ``-b`` / ``--bail``, vitest
+    ``--bail N`` (0: no limit); go ``-failfast`` (gotestsum passes it after ``--``);
+    nextest stops at the first failure unless ``--no-fail-fast`` / ``--max-fail all``.
+    P1a-DEFAULT: options only; a runner's own config file (nextest's, jest's) is not read.
+    """
+    args = list(argv)
+    if kind == GOTESTSUM:
+        for a in args:
+            name, eq, value = a.lstrip("-").partition("=")
+            if a.startswith("-") and name == "failfast":
+                stop = not eq or value.lower() in ("true", "t", "1")
+        return stop
+    if "--" in args:
+        args = args[: args.index("--")]
+    stop = stop or kind == NEXTEST
+    for i, a in enumerate(args):
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        if kind == PYTEST:
+            if a in ("-x", "--exitfirst"):
+                stop = True
+            elif a == "--maxfail" or a.startswith("--maxfail="):
+                stop = (a.split("=", 1)[1] if "=" in a else nxt).strip() != "0"
+            elif a.startswith("-") and not a.startswith("--") and a not in _PYTEST_VALUE_OPTIONS:
+                for ch in a[1:]:
+                    if ch == "x":
+                        stop = True
+                    if ch == "x" or ch in "kmrnWwpco":  # the rest is that option's value
+                        break
+        elif kind in (JEST, VITEST):
+            if a == "-b" and kind == JEST:
+                stop = True
+            elif a == "--bail":
+                stop = not nxt.isdigit() or nxt != "0"
+            elif a.startswith("--bail="):
+                stop = a.split("=", 1)[1] not in ("0", "false")
+        elif kind == NEXTEST:
+            if a in ("--no-fail-fast", "--nff"):
+                stop = False
+            elif a == "--fail-fast":
+                stop = True
+            elif a == "--max-fail" or a.startswith("--max-fail="):
+                stop = not (a.split("=", 1)[1] if "=" in a else nxt).startswith("all")
+    return stop
+
+
+@dataclass(frozen=True, kw_only=True)
+class PreviewOutcome:
+    """DN-18: one build card's ``done_criteria`` on the start tree its test card's pin would
+    give it, run in R2 before the pin (``build_preview``)."""
+
+    build_id: str
+    start_tree: str | None = None
+    #: Something the test worker put where this build does not carry it (or a test that is
+    #: not this build's to pass): the test card's red check fails with these, so its worker
+    #: fixes them. Korean, manager-written with paths and test ids.
+    placement_ko: tuple[str, ...] = ()
+    #: The build card itself is wrong (criteria, owns, dependencies): held as a card problem
+    #: once the test card is pinned, before any paid build.
+    card_problems_ko: tuple[str, ...] = ()
+    #: Modules a test could not import yet that this build, or a card it waits for, makes:
+    #: expected red.
+    expected_red: tuple[str, ...] = ()
+    #: Why a rule was left to the checks after the build (None: every rule applied).
+    unknown_ko: str | None = None
+    counts: Mapping[str, int] = field(default_factory=dict)
+    infra_error: str | None = None
+    timed_out: bool = False
+    cleanup_error: str | None = None
+
+    @property
+    def infra(self) -> bool:
+        return self.infra_error is not None or self.timed_out
+
+    @property
+    def ok(self) -> bool:
+        return not self.infra and not self.placement_ko and not self.card_problems_ko
+
+    @property
+    def card_problem_ko(self) -> str | None:
+        """The hold text: every card problem, most specific first."""
+        return "; ".join(self.card_problems_ko) or None
+
+
+class _Files:
+    """A tree's file paths and the directories they make, for module lookups."""
+
+    def __init__(self, files: Iterable[str]) -> None:
+        self.files = frozenset(files)
+        self.dirs = frozenset(p[: i + 1] for p in self.files for i, ch in enumerate(p) if ch == "/")
+
+    def has_module(self, base: str) -> bool:
+        return f"{base}.py" in self.files or f"{base}/__init__.py" in self.files or f"{base}/" in self.dirs
+
+
+def _uniq(items: Iterable[str]) -> list[str]:
+    return list(dict.fromkeys(items))
+
+
+def _module_roots(case_file: str | None) -> tuple[str, ...]:
+    """Roots a test's import may resolve from: the repo root, ``src/``, and the test file's
+    own directories (pytest puts a test's rootless base directory on ``sys.path``)."""
+    roots = list(acceptance.IMPORT_ROOTS)
+    if case_file:
+        parts = case_file.split("/")[:-1]
+        roots += ["/".join(parts[:i]) + "/" for i in range(len(parts), 0, -1)]
+    return tuple(dict.fromkeys(roots))
+
+
+def preview_findings(
+    runs: Sequence[CommandRun],
+    *,
+    build_id: str,
+    listed: Sequence[str],
+    own_paths: Sequence[str],
+    carried_paths: Sequence[str],
+    start_files: Iterable[str],
+    pin_files: Iterable[str],
+    written: Iterable[str],
+    provided: Sequence[str],
+    red_runs: Sequence[CommandRun],
+    test_paths: Sequence[str] = (),
+    config_stops_early: bool = False,
+    deps_pending: bool = False,
+) -> PreviewOutcome:
+    """DN-18: what a build card's criteria runs on its start tree say, before any build.
+
+    ``runs``: the build card's ``done_criteria`` on its start tree (the base with the
+    pinned files it carries, ``carried_paths``). ``listed``: its acceptance test ids.
+    ``pin_files``: every file of the whole pinned tree; ``written``: the files of it the
+    test card wrote (changed against the base); ``provided``: owns globs of the build card
+    and the cards it waits for; ``red_runs``: the test card's red check runs on the whole
+    pinned tree (passed: everything collected, every required test failed in its body).
+    ``test_paths``: AP(T), where only the test card writes; ``config_stops_early``: the
+    base's pytest config stops a run at a failure; ``deps_pending``: a card the build
+    waits for (not its test card) may still add tests the base lacks.
+
+    A module a Python import error names (``junit.import_error``) is *expected* when
+    ``provided`` (without the test card's own paths) may make it under a root the test
+    may import it from (red until the build; P1a-DEFAULT: "cannot import name 'n' from
+    'x'" too), *misplaced* when the whole pinned tree has it and this start tree does
+    not (the test card put a helper where this build does not carry it), *unloadable* when
+    the start tree has it and still "No module named" it, the *test card's* when it lies
+    under ``test_paths`` below a top-level package a root has (a helper the test card left
+    out or misnamed), *unknown* when no root has its top-level name but the trees have it
+    elsewhere or ``provided`` may make it elsewhere (another import root such as pytest's
+    ``pythonpath``, as the start check leaves such names alone), else *unmakeable* (third
+    party missing from the image, or nothing makes it).
+
+    Placement (the test worker fixes it; the test card's red check fails): a misplaced
+    module or the test card's own; an unloadable module, a test file that does not load
+    here, or a test (not listed) importing an unmakeable module, in a file the test card
+    wrote; a listed test in a file this build does not carry, or one in a file the test
+    card wrote that passes, skips or errors outside an import error here (red on the
+    whole tree, not on what this build carries; a short id's match in main's files is the
+    checks' after the build); a failing file the test card wrote that this build carries,
+    its criteria never run and that holds none of its listed tests (it would ride to main
+    red, §14).
+
+    Card problem (the build card is held at the pin): a listed test importing an
+    unmakeable module; a listed test in a file this build carries (or main has) that its
+    criteria do not run; fewer collected tests than a criterion's ``tests_min``
+    (P1a-DEFAULT: any status counts, as some may run only once the build exists); a main
+    test file the criteria collect that does not load.
+
+    A collection error stops pytest's whole session, so after one the missing-test,
+    ``tests_min`` (of that run) and carried-file rules are left to the checks after the
+    build; so is a run without a JUnit report, and a run that stops at its first failure
+    (``stops_early``: before the build every listed test is red). ``deps_pending`` leaves
+    ``tests_min`` to them too. Non-pytest reports get only the test-id and ``tests_min``
+    rules. Import error texts are worker-written: a wrong reading only moves the finding
+    between the test worker and the checks after the build.
+    """
+    start = _Files(start_files)
+    pinned = _Files(pin_files)
+    written_set = frozenset(written)
+
+    def present(f: str) -> bool:
+        """The file is in this start tree as the red runs saw it."""
+        return f in start.files and (f not in written_set or path_in(f, carried_paths))
+
+    # The owns that may make a module: the build's and its other dependencies'. The test
+    # card's own (in ``provided`` as the build waits for it) make none: what it wrote is
+    # pinned, so a module missing there is ``misplaced`` or its own (``test_card``). Build
+    # and chore cards stay off every acceptance path (intake), so overlap tells them apart.
+    builders = [g for g in provided if not any(prot.globs_may_overlap(g, t) for t in test_paths)]
+
+    def elsewhere(top: str) -> bool:
+        """A top-level name the trees have, or ``builders`` may make, below some directory."""
+        if any(prot.globs_may_overlap(g, t) for g in builders for t in (f"**/{top}.py", f"**/{top}/**")):
+            return True
+        ends = (f"/{top}/", f"/{top}.py")
+        return any(p.endswith(ends) for tree in (start, pinned) for p in (*tree.dirs, *tree.files))
+
+    def kind(module: str, name: str, case_file: str | None) -> str:
+        roots = _module_roots(case_file)
+        if acceptance.module_makeable(module, builders, roots):
+            return "expected"
+        bases = acceptance.module_bases(module, roots)
+        in_start = any(start.has_module(b) for b in bases)
+        if not in_start and any(pinned.has_module(b) for b in bases):
+            return "misplaced"
+        if in_start and not name:
+            return "unloadable"
+        top = module.split(".", 1)[0]
+        found = [r for r in roots if start.has_module(f"{r}{top}") or pinned.has_module(f"{r}{top}")]
+        if test_paths and bases:
+            rel = module.replace(".", "/")
+            mine = (f"{r}{rel}{tail}" for r in found for tail in (".py", "/__init__.py"))
+            if any(path_in(f, test_paths) for f in mine):
+                return "test_card"
+        if not found and bases and elsewhere(top):
+            return "unknown"
+        return "unmakeable"
+
+    usable = [r.report for r in runs if r.report is not None and not r.timed_out]
+    no_junit = len(usable) < len(runs)
+    early = {
+        id(r)
+        for r in runs
+        if r.report is not None
+        and stops_early(r.report.format, r.criterion.argv, config_stops_early and r.report.format == PYTEST)
+    }
+    stopped = any(rep.collection_errors for rep in usable) or bool(early)
+    listed_cases = {c.id for rep in usable for tid in listed for c in crit.match_test_ids(tid, rep)}
+    expected: list[str] = []
+    expected_stop = False
+    misplaced: list[str] = []
+    test_cards: list[str] = []
+    unknown_mods: list[str] = []
+    unloadable: list[str] = []
+    bad_written: list[str] = []
+    bad_main: list[str] = []
+    unmakeable_listed: list[str] = []
+    unmakeable_other: list[str] = []
+    for rep in usable:
+        python = rep.format == PYTEST
+        named = {err: (module, name) for err, module, name in rep.collection_missing} if python else {}
+        for err in rep.collection_errors:
+            f = _case_file(err)
+            module, name = named.get(err, ("", ""))
+            k = kind(module, name, f) if module else None
+            if k == "expected":
+                expected.append(module)
+                expected_stop = True
+            elif k == "misplaced":
+                misplaced.append(f"{module} ({f})")
+            elif k == "test_card":
+                test_cards.append(f"{module} ({f})")
+            elif k == "unknown" and f in written_set:
+                unknown_mods.append(module)
+            elif f in written_set:
+                bad_written.append(f)
+            else:
+                bad_main.append(err)
+        if not python:
+            continue
+        for c in rep.cases:
+            found = import_error(c.message) if c.status is not CaseStatus.PASSED else None
+            if found is None:
+                continue
+            module, name = found
+            f = _case_file(c.id)
+            where = f"{module} ({f})"
+            k = kind(module, name, f)
+            if k == "expected":
+                expected.append(module)
+            elif k == "misplaced":
+                misplaced.append(where)
+            elif k == "unknown":
+                unknown_mods.append(module)
+            elif k == "test_card" and (c.id in listed_cases or f in written_set):
+                test_cards.append(where)
+            elif c.id in listed_cases and k == "unmakeable":
+                unmakeable_listed.append(where)  # the start check's shape (UNBUILDABLE_IMPORT_KO)
+            elif f not in written_set:
+                continue  # main's own test: main's checks answer for it
+            elif k == "unloadable":
+                unloadable.append(where)
+            else:
+                unmakeable_other.append(f"{module} ({c.id})")
+
+    not_carried: list[str] = []
+    not_red: list[str] = []
+    unrun_listed: list[str] = []
+    for tid in listed:
+        matches = [c for rep in usable for c in crit.match_test_ids(tid, rep)]
+        for c in matches:
+            if _case_file(c.id) not in written_set:
+                continue  # a short id's match in main's tests: the checks after the build
+            if c.status is CaseStatus.PASSED or c.xpass_strict:
+                not_red.append(c.id)
+            elif c.status in (CaseStatus.SKIPPED, CaseStatus.ERROR) and import_error(c.message) is None:
+                not_red.append(c.id)
+        if matches or stopped or no_junit:
+            continue
+        where = {
+            _case_file(c.id)
+            for r in red_runs
+            if r.report is not None
+            for c in crit.match_test_ids(tid, r.report)
+        }
+        if any(present(f) for f in where):
+            unrun_listed.append(tid)
+        elif any(f in pinned.files for f in where):
+            not_carried.append(tid)
+
+    short: list[str] = []
+    for run in runs:
+        rep = run.report
+        want = run.criterion.expect.tests_min
+        if rep is None or run.timed_out or rep.collection_errors or id(run) in early or deps_pending:
+            continue
+        if rep.collected < want:
+            short.append(f"{shlex.join(run.criterion.argv)} {rep.collected}/{want}")
+    unrun_files: list[str] = []
+    if not stopped and not no_junit and any(rep.format == PYTEST for rep in usable):
+        seen = {_case_file(c.id) for rep in usable for c in rep.cases}
+        red_files: dict[str, bool] = {}  # failing file this build carries -> holds a listed test
+        for r in red_runs:
+            if r.report is None:
+                continue
+            mine = {c.id for tid in listed for c in crit.match_test_ids(tid, r.report)}
+            for c in r.report.cases:
+                f = _case_file(c.id)
+                if c.status in _RED and f in written_set and path_in(f, carried_paths):
+                    red_files[f] = red_files.get(f, False) or c.id in mine
+        unrun_files = [f for f in sorted(set(red_files) - seen) if not red_files[f]]
+
+    placement: list[str] = []
+    if misplaced:
+        placement.append(
+            f"build 카드 {build_id}의 테스트가 가져오는 모듈이 그 카드의 시작 트리에 없습니다: "
+            f"{_ids(_uniq(misplaced))}. 이 카드가 그 모듈을 그 build 카드에 실리지 않는 곳에 썼습니다. "
+            "build 카드에는 그 카드의 수락 테스트 경로와 이 카드 자신의 경로의 테스트 아닌 파일만 "
+            "실리므로, 테스트가 읽는 도우미는 그곳에 두세요"
+        )
+    if test_cards:
+        placement.append(
+            f"build 카드 {build_id}의 테스트가 가져오는 모듈이 이 카드의 경로에 있어야 하는데 없거나 "
+            f"그 이름이 없습니다: {_ids(_uniq(test_cards))}. 그 경로에는 이 카드만 쓸 수 있으니, "
+            "테스트가 읽는 도우미를 그 이름으로 쓰세요"
+        )
+    if unloadable:
+        placement.append(
+            f"build 카드 {build_id}의 시작 트리에 있는 모듈을 이 카드가 쓴 테스트가 불러오지 못합니다: "
+            f"{_ids(_uniq(unloadable))}. 테스트가 그 모듈을 어떤 이름과 경로로 가져오는지 보세요"
+        )
+    if bad_written:
+        placement.append(
+            f"build 카드 {build_id}의 시작 트리에서 이 카드가 쓴 테스트 파일을 불러오지 못합니다: "
+            f"{_ids(sorted(set(bad_written)))}. 그 파일이 읽는 것이 그 build 카드에 실리지 않는 곳에 "
+            "있는지 보세요"
+        )
+    if not_carried:
+        placement.append(
+            f"build 카드 {build_id}의 수락 테스트가 그 카드에 실리는 파일에 없습니다: {_ids(not_carried)}. "
+            f"그 카드의 수락 테스트 경로({', '.join(own_paths)}) 아래로 옮기세요"
+        )
+    if not_red:
+        placement.append(
+            f"build 카드 {build_id}의 수락 테스트가 그 카드의 시작 트리에서는 본문에서 실패하지 않습니다"
+            f"(통과, 건너뜀, 준비 단계 오류): {_ids(sorted(set(not_red)))}. 그 테스트가 그 build 카드에 "
+            "실리지 않는 파일에 기대는지 보세요"
+        )
+    if unmakeable_other:
+        placement.append(
+            f"build 카드 {build_id}의 기준이 돌리는 테스트 중 그 카드의 수락 테스트가 아닌 것이 "
+            f"그 카드가 만들 수 없는 모듈을 가져옵니다: {_ids(_uniq(unmakeable_other))}. 그 카드가 "
+            "통과시킬 수 없는 테스트는 그 경로에 두지 말고, 여러 build 카드에 걸친 테스트는 종단 수락 "
+            "카드에 맡기세요"
+        )
+    if unrun_files:
+        placement.append(
+            f"build 카드 {build_id}에 실려 main에 함께 올라갈 실패하는 테스트 파일을 그 카드의 기준이 "
+            f"돌리지 않고, 그 안에 그 카드의 수락 테스트도 없습니다: {_ids(unrun_files)}. 그 카드의 "
+            "수락 테스트가 아닌 테스트는 그 경로에 두지 말고, 여러 build 카드에 걸친 테스트는 종단 수락 "
+            "카드에 맡기세요"
+        )
+    problems: list[str] = []
+    if short:
+        problems.append(f"{CRITERION_TESTS_MIN_KO}: {'; '.join(short)}")
+    if unmakeable_listed:
+        problems.append(f"{PREVIEW_UNMAKEABLE_KO}: {_ids(_uniq(unmakeable_listed))}")
+    if unrun_listed:
+        problems.append(f"{PREVIEW_UNRUN_LISTED_KO}: {_ids(_uniq(unrun_listed))}")
+    if bad_main:
+        problems.append(f"{PREVIEW_MAIN_COLLECT_KO}: {_ids(sorted(set(bad_main)))}")
+    unknown = [
+        text
+        for text, why in (
+            (PREVIEW_STOPPED_KO, expected_stop),
+            (PREVIEW_NO_JUNIT_KO, no_junit),
+            (PREVIEW_EARLY_STOP_KO, bool(early)),
+            (PREVIEW_DEPS_PENDING_KO, deps_pending),
+            (f"{PREVIEW_UNKNOWN_MODULE_KO}: {_ids(_uniq(unknown_mods))}", bool(unknown_mods)),
+        )
+        if why
+    ]
+    return PreviewOutcome(
+        build_id=build_id,
+        placement_ko=tuple(placement),
+        card_problems_ko=tuple(problems),
+        expected_red=tuple(dict.fromkeys(expected)),
+        unknown_ko="; ".join(unknown) or None,
+        counts=_sum_counts(usable),
+    )
+
+
+def build_preview(
+    r2: R2Plan,
+    canonical: Canonical,
+    *,
+    card: Card | CardSpec,
+    build_id: str,
+    base_tree: str,
+    start_tree: str,
+    pin: acceptance.Pin,
+    full_pin: acceptance.Pin,
+    red_runs: Sequence[CommandRun],
+    provided: Sequence[str],
+    job_id: str,
+    tmp_dir: Path | str,
+    deps_pending: bool = False,
+) -> PreviewOutcome:
+    """DN-18: a build card's ``done_criteria`` in one R2 job on ``start_tree`` (the base
+    with ``pin``, its part of ``full_pin``: ``acceptance.build_start_tree``), after its test
+    card's red check passed and before the pin; ``preview_findings`` reads the runs
+    (``deps_pending``: see there).
+
+    The runs see the tree the build's acceptance stage would see before any change: the
+    start tree with the pinned originals and the base's test config
+    (``acceptance_check_tree``). A criterion naming a test path the start tree lacks is
+    left to the start check (S15, held before a paid run). R2 problems come back as
+    ``infra_error`` / ``timed_out``: the caller checks again, nothing is concluded.
+    """
+    spec = _spec(card)
+    if spec.kind is not CardKind.BUILD or spec.acceptance is None or not spec.done_criteria:
+        return PreviewOutcome(build_id=build_id, start_tree=start_tree, unknown_ko=PREVIEW_NO_CRITERIA_KO)
+    collect = pytest_collect(canonical, start_tree, criteria=spec.done_criteria)
+    unreachable = unreachable_criterion_paths(
+        canonical, spec, tree=start_tree, keep=pin.paths, test_globs=collect.globs
+    )
+    if unreachable:
+        return PreviewOutcome(build_id=build_id, start_tree=start_tree, unknown_ko=PREVIEW_UNREACHABLE_KO)
+    check_tree = acceptance_check_tree(
+        canonical, start_tree, pin_commit=pin.commit, acceptance_paths=pin.paths, base_tree=base_tree
+    )
+    job = run_job(r2, canonical, tree=check_tree, criteria=spec.done_criteria, job_id=job_id, tmp_dir=tmp_dir)
+    if job.infra:
+        return PreviewOutcome(
+            build_id=build_id,
+            start_tree=start_tree,
+            infra_error=job.infra_error,
+            timed_out=job.timed_out,
+            cleanup_error=job.cleanup_error,
+        )
+    out = preview_findings(
+        job.runs,
+        build_id=build_id,
+        listed=spec.acceptance.test_ids,
+        own_paths=spec.acceptance.paths,
+        carried_paths=pin.paths,
+        start_files=canonical.ls_tree(check_tree),
+        pin_files=canonical.ls_tree(full_pin.tree),
+        written=changed_files(canonical, base_tree, full_pin.tree, full_pin.paths),
+        provided=provided,
+        red_runs=red_runs,
+        test_paths=full_pin.paths,
+        config_stops_early=collect.stops_early,
+        deps_pending=deps_pending,
+    )
+    return replace(out, start_tree=start_tree, cleanup_error=job.cleanup_error)
 
 
 # ---------------------------------------------------------------------------

@@ -22,13 +22,18 @@ def world(tmp_path: Path):
     w.close()
 
 
+@pytest.mark.parametrize("preview", [True, False], ids=["preview", "backstop"])
 @pytest.mark.parametrize("tmin", [2, 3])
 def test_tests_min_above_the_pinned_count_holds_the_build_card_without_a_strike(
-    world: World, tmin: int
+    world: World, tmin: int, preview: bool
 ) -> None:
     """T14: the pin holds 2 tests; tests_min 3 can never pass (a build cannot add tests).
-    One paid run, then held with the card-problem text, no strike. tests_min 2 merges."""
+    DN-18: the build preview at the test card's red check holds it as the test card is
+    pinned, before any paid run. Without the preview (the backstop): one paid run, then
+    held with the card-problem text. No strike either way. tests_min 2 merges."""
     m = world.start()
+    if not preview:
+        m._preview_builds = lambda *a, **kw: []  # type: ignore[method-assign]
     world.apply(m)
     gid = world.goal(m)
     cards = mul_cards()
@@ -52,7 +57,7 @@ def test_tests_min_above_the_pinned_count_holds_the_build_card_without_a_strike(
     assert (card.hold_reason or "").startswith(pipeline.CRITERION_TESTS_MIN_KO)
     assert "2/3" in (card.hold_reason or "")
     assert lin.strikes == 0
-    assert len(world.attempts(m, b1)) == 1
+    assert len(world.attempts(m, b1)) == (0 if preview else 1)
 
 
 # The judge's finding: the sign fix sits inside the loop, so a negative b gives a wrong product.

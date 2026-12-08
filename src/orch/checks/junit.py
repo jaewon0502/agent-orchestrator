@@ -97,6 +97,9 @@ class JUnitReport:
     collection_errors: tuple[str, ...] = ()
     #: Not in JUnit at all; the caller fills it from runner output (``pytest_deselected``).
     deselected: int = 0
+    #: DN-18: (collection error id, module, name) of the Python import error each names
+    #: (``import_error``), sorted. Worker-writable text: a hint for the build preview only.
+    collection_missing: tuple[tuple[str, str, str], ...] = ()
 
     @cached_property
     def by_id(self) -> dict[str, CaseResult]:
@@ -326,10 +329,14 @@ def parse_junit(data: bytes, *, runner: str | None = None, max_bytes: int = MAX_
 
     merged: dict[str, CaseResult] = {}
     collection_errors: list[str] = []
+    missing: dict[str, tuple[str, str]] = {}
     for tc in root.iter("testcase"):
         case, collection = _case(fmt, tc)
         if collection:
             collection_errors.append(case.id)
+            found = _collection_import_error(tc)
+            if found is not None:
+                missing.setdefault(case.id, found)
             continue
         prev = merged.get(case.id)
         if prev is None or _RANK[case.status] > _RANK[prev.status]:
@@ -338,7 +345,39 @@ def parse_junit(data: bytes, *, runner: str | None = None, max_bytes: int = MAX_
         format=fmt,
         cases=tuple(merged[k] for k in sorted(merged)),
         collection_errors=tuple(sorted(set(collection_errors))),
+        collection_missing=tuple(sorted((k, *v) for k, v in missing.items())),
     )
+
+
+#: DN-18: a Python import error as pytest writes it in a failure, a setup error, an
+#: ``importorskip`` skip or a collection error ("No module named 'x'", "cannot import
+#: name 'n' from 'x'").
+_IMPORT_ERROR = re.compile(
+    r"No module named '([A-Za-z_][A-Za-z0-9_.]{0,200})'"
+    r"|cannot import name '([^'\n]{1,200})' from '([A-Za-z_][A-Za-z0-9_.]{0,200})'"
+)
+
+
+def import_error(text: str | None) -> tuple[str, str] | None:
+    """(module, name) of the last Python import error in ``text``, else None (DN-18). The
+    name is "" for "No module named 'module'", the missing name for "cannot import name
+    'name' from 'module'". The last one: a collection error's traceback quotes source
+    lines before the error line."""
+    found = _IMPORT_ERROR.findall(text or "")
+    if not found:
+        return None
+    missing, name, source = found[-1]
+    module = (missing or source).rstrip(".")
+    return (module, name if not missing else "") if module else None
+
+
+def _collection_import_error(tc: ET.Element) -> tuple[str, str] | None:
+    el = tc.find("error")
+    if el is None:
+        el = tc.find("failure")
+    if el is None:
+        return None
+    return import_error(f"{el.get('message') or ''}\n{el.text or ''}")
 
 
 #: (testsuite attribute, element) pairs pytest's junitxml counts one for one: every

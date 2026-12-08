@@ -38,7 +38,7 @@ from orch.judge import (
 from orch.manager.__main__ import AgyLoginProbe
 from orch.manager.repos import kv_handoff
 from orch.model import Card, CardKind, CardState, Finding, Goal, GoalState, HoldKind, Offering, VerdictValue
-from orch.types import Error, ErrorKind, Init, Outcome, ToolResult, ToolUse
+from orch.types import Error, ErrorKind, Init, Outcome, Result, ToolResult, ToolUse
 from test_attempt import Env
 from test_judge import (
     AGY_OFFERING,
@@ -55,7 +55,7 @@ from test_judge import (
     make_snapshot,
 )
 from test_manager_admission import ONE_ROUTE
-from test_manager_fakes import World
+from test_manager_fakes import JudgeFake, World
 from test_proc import spawned  # noqa: F401  (autouse: no stray process groups)
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "agy"
@@ -288,21 +288,58 @@ def test_render_diff_lists_cut_text_files_only_dn26() -> None:
     assert judge._chunk_path(quoted) == "src/아.py"
 
 
-def judge_big(tmp_path: Path, tools: list) -> Any:
+def test_only_cut_files_the_prompt_names_must_be_read_dn26(tmp_path: Path) -> None:
+    """regression-3: past the header list's cap a cut file shows only as '... and N more
+    files'. No judge can know to read it, so it is not required (else every PASS on such a
+    change is ERROR, then an INFRA hold)."""
+    root = tmp_path / "snap"
+    (root / "src" / "gen").mkdir(parents=True)
+    paths = [f"src/gen/file_{i:03d}.py" for i in range(400)]
+    for p in paths:
+        (root / p).write_text("x = 1\n")
+    snap = Snapshot(dir=root, tree="0" * 40, hashes=snapshot_hashes(root), files=(), skipped=())
+    view = render_diff(b"".join(chunk(p, 20) for p in paths), marker=MARKER)
+    shown = "\n".join((*view.lines, *view.omitted_headers))
+    unnamed = [p for p in view.cut_paths if p not in shown]
+    assert unnamed, "the header list never filled up"
+    required = judge.must_read(view, snap)
+    assert required and all(p in shown for p in required)
+    assert not set(unnamed) & set(required)
+
+
+def judge_big(tmp_path: Path, tools: list, structured: Any = PASS_OUT, **plan_kw: Any) -> Any:
     snap = big_snapshot(tmp_path)
     diff = chunk("src/search/rank.py", 3) + chunk(BIG, 3000) + chunk("uv.lock", 3000)
-    plan = make_plan(tmp_path, snap, diff=diff)
-    fake = FakeRun(claude_events(PASS_OUT, tools=tools))
+    plan = make_plan(tmp_path, snap, diff=diff, **plan_kw)
+    fake = FakeRun(claude_events(structured, tools=tools))
     return run_judge(plan, adapter=claude(), run=fake, clock=lambda: 1e6, live_pgids=lambda p: []), snap
 
 
-def test_pass_that_never_read_a_cut_file_is_recorded_dn26(tmp_path: Path) -> None:
+def test_pass_that_never_read_a_cut_file_is_verifier_error_dn26(tmp_path: Path) -> None:
     res, _ = judge_big(tmp_path, [])
     unread = next(p for p in res.problems if p.code == JUDGE_DIFF_UNREAD)
     assert BIG in (unread.detail or "") and "uv.lock" not in (unread.detail or "")  # lock files exempt
-    # P1a-DEFAULT: a signal only until agy's read paths are confirmed.
-    assert res.outcome is Outcome.SUCCEEDED and res.verdict is not None
-    assert res.verdict.verdict is VerdictValue.PASS
+    assert res.outcome is Outcome.VERIFIER_ERROR and not res.counts_as_failure
+    assert res.verdict is not None and res.verdict.verdict is VerdictValue.ERROR
+    assert res.reason_ko == judge.DIFF_UNREAD_KO
+
+
+def test_unread_pass_conditional_is_error_before_the_one_fix_and_dn08_rules_dn26(tmp_path: Path) -> None:
+    fix = out("PASS_CONDITIONAL", f("rename", "low", "src/search/rank.py"))
+    res, _ = judge_big(tmp_path, [], fix, conditional_fix=True)
+    assert res.outcome is Outcome.VERIFIER_ERROR and not res.counts_as_failure  # not the §5 strike
+    assert res.verdict is not None and res.verdict.verdict is VerdictValue.ERROR
+    assert res.verdict.findings == (Finding(text="rename", path="src/search/rank.py", severity="low"),)
+    # A DN-08 code on the same verdict is kept for the record; the outcome is DN-26's.
+    high, _ = judge_big(tmp_path / "b", [], out("PASS", f("breaks", "high", "src/search/rank.py")))
+    assert {JUDGE_DIFF_UNREAD, JUDGE_PASS_WITH_HIGH} <= codes(high)
+    assert high.outcome is Outcome.VERIFIER_ERROR and high.reason_ko == judge.DIFF_UNREAD_KO
+
+
+def test_fail_stands_whatever_it_read_dn26(tmp_path: Path) -> None:
+    res, _ = judge_big(tmp_path, [], out("FAIL", f("wrong", "high", BIG)))
+    assert res.outcome is Outcome.VERIFIER_FAIL and res.counts_as_failure
+    assert JUDGE_DIFF_UNREAD not in codes(res)
 
 
 def read_big(root: Path, *, is_error: bool = False) -> list:
@@ -313,8 +350,11 @@ def read_big(root: Path, *, is_error: bool = False) -> list:
 def test_reading_the_cut_file_in_the_snapshot_clears_it_dn26(tmp_path: Path) -> None:
     res, _ = judge_big(tmp_path, read_big(tmp_path))
     assert JUDGE_DIFF_UNREAD not in codes(res)
+    assert res.outcome is Outcome.SUCCEEDED and res.verdict is not None
+    assert res.verdict.verdict is VerdictValue.PASS
     res2, _ = judge_big(tmp_path / "b", read_big(tmp_path / "b", is_error=True))
     assert JUDGE_DIFF_UNREAD in codes(res2)  # a read that failed did not read it
+    assert res2.outcome is Outcome.VERIFIER_ERROR
 
 
 def test_grep_on_the_file_counts_a_grep_over_a_dir_does_not_dn26(tmp_path: Path) -> None:
@@ -330,6 +370,151 @@ def test_grep_on_the_file_counts_a_grep_over_a_dir_does_not_dn26(tmp_path: Path)
     )
     res2, _ = judge_big(tmp_path / "b", [on_dir, ToolResult(harness="claude", tool_use_id="g2")])
     assert JUDGE_DIFF_UNREAD in codes(res2)
+
+
+# DN-26 on the frozen recordings of the first paid runs (tests/fixtures/recorded).
+RECORDED = Path(__file__).resolve().parent / "fixtures" / "recorded"
+REC_WORK = "/orch-p0/attempt/work"  # the recorded runs' workdir (a placeholder path)
+
+
+def recorded(rel: str, *, keep: Any = lambda obj: True, paths: dict[str, str] | None = None) -> list[str]:
+    """Lines of one recording that ``keep`` accepts, with recorded paths replaced."""
+    lines = []
+    for line in (RECORDED / rel).read_text(encoding="utf-8").splitlines():
+        if not keep(json.loads(line)):
+            continue
+        for old, new in (paths or {}).items():
+            line = line.replace(old, new)
+        lines.append(line)
+    return lines
+
+
+def parsed(adapter: Any, lines: list[str]) -> list:
+    return [e for line in lines for e in adapter.parse_stdout_line(line)]
+
+
+def agy_tool_step(obj: dict) -> bool:
+    return (obj.get("step_update") or {}).get("step_type") == "tool"
+
+
+def test_recorded_clis_name_the_read_tools_counted_dn26() -> None:
+    """Every name files_read counts is one a recorded CLI declares, or agy's recorded step
+    name for its declared view_file; the names 1.5.25 dropped are not counted."""
+    agy_init = next(
+        e for e in parsed(agy(), recorded("agy-1.5.25/agy-r0-plan-json-schema.jsonl")) if isinstance(e, Init)
+    )
+    claude_init = next(
+        e
+        for e in parsed(claude(), recorded("claude-2.1.337/claude-r0-lock-json-schema.jsonl"))
+        if isinstance(e, Init)
+    )
+    assert {"Read", "Grep"} <= set(claude_init.tools)
+    assert {"view_file", "grep_search"} <= set(agy_init.tools)
+    assert "read_file" not in agy_init.tools  # the step name only
+    steps = parsed(agy(), recorded("agy-1.5.25/agy-r0-plan-json-schema.jsonl", keep=agy_tool_step))
+    assert [(e.name, e.input) for e in steps if isinstance(e, ToolUse)] == [
+        ("read_file", {"Path": f"{REC_WORK}/README.md"})
+    ]
+    declared = set(agy_init.tools) | set(claude_init.tools) | {"read_file"}
+    assert judge.FILE_READ_TOOLS | judge.FILE_GREP_TOOLS <= declared
+    assert not {"view_content_chunk", "view_code_item"} & (set(agy_init.tools) | judge.FILE_READ_TOOLS)
+
+
+def readme_snapshot(tmp_path: Path) -> tuple[Snapshot, bytes]:
+    """A snapshot whose README.md (the file the recorded runs read) is cut from the diff."""
+    root = tmp_path / "snap"
+    (root / "src" / "search").mkdir(parents=True)
+    (root / "src" / "search" / "rank.py").write_text("def rank(h):\n    return h\n")
+    (root / "README.md").write_text("hello world\n")
+    snap = Snapshot(dir=root, tree="0" * 40, hashes=snapshot_hashes(root), files=(), skipped=())
+    return snap, chunk("src/search/rank.py", 3) + chunk("README.md", 3000)
+
+
+def judge_agy_recorded(tmp_path: Path, steps: list[str]) -> Any:
+    snap, diff = readme_snapshot(tmp_path)
+    events = [
+        Init(harness="agy", model="g-model-pro", permission_mode="plan"),
+        *parsed(agy(), steps),
+        Result(harness="agy", is_error=False, structured=PASS_OUT),
+    ]
+    plan = make_plan(tmp_path, snap, diff=diff, offering=AGY_OFFERING)
+    return run_judge(plan, adapter=agy(), run=FakeRun(events), clock=lambda: 1e6, live_pgids=lambda p: [])
+
+
+def test_recorded_agy_read_file_step_reads_the_cut_file_dn26(tmp_path: Path) -> None:
+    snap = str(tmp_path / "snap")
+    done = recorded("agy-1.5.25/agy-r0-plan-json-schema.jsonl", keep=agy_tool_step, paths={REC_WORK: snap})
+    res = judge_agy_recorded(tmp_path, done)
+    assert res.outcome is Outcome.SUCCEEDED, (res.reason, res.problems)
+    assert res.verdict is not None and res.verdict.verdict is VerdictValue.PASS
+    # The recorded refused read (state ERROR, a deny rule) aimed at the same file reads nothing.
+    refused = recorded(
+        "agy-1.5.25/agy-r1-protected-read.jsonl",
+        keep=agy_tool_step,
+        paths={"/orch-p0/attempt/protected/canary.txt": str(tmp_path / "b" / "snap" / "README.md")},
+    )
+    res2 = judge_agy_recorded(tmp_path / "b", refused)
+    assert res2.outcome is Outcome.VERIFIER_ERROR and JUDGE_DIFF_UNREAD in codes(res2)
+    assert not codes(res2) & {pc.JUDGE_FORBIDDEN_TOOL, pc.JUDGE_READ_OUTSIDE_SNAPSHOT}
+
+
+@pytest.mark.parametrize(("name", "key"), [("view_code_item", "File"), ("view_content_chunk", "document_id")])
+def test_agy_tools_1_5_25_lacks_do_not_count_as_reading_dn26(tmp_path: Path, name: str, key: str) -> None:
+    step = {
+        "event": "step_update",
+        "step_update": {
+            "step_index": 2,
+            "state": "DONE",
+            "step_type": "tool",
+            "tool_name": name,
+            "tool_info": {"name": name, "parameters": {key: str(tmp_path / "snap" / "README.md")}},
+        },
+    }
+    res = judge_agy_recorded(tmp_path, [json.dumps(step)])
+    assert res.outcome is Outcome.VERIFIER_ERROR and JUDGE_DIFF_UNREAD in codes(res)
+
+
+#: claude 2.1.337's tool_result for that Read, as its later run that day recorded it.
+CLAUDE_READ_RESULT = {
+    "type": "user",
+    "message": {
+        "role": "user",
+        "content": [{"tool_use_id": "<tool-1>", "type": "tool_result", "content": "1\thello world\n2\t"}],
+    },
+}
+CLAUDE_READ_REFUSED = {
+    "type": "user",
+    "message": {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "content": "<tool_use_error>File is in a directory that is denied by your permission "
+                "settings.</tool_use_error>",
+                "is_error": True,
+                "tool_use_id": "<tool-1>",
+            }
+        ],
+    },
+}
+
+
+@pytest.mark.parametrize(("result", "read"), [(CLAUDE_READ_RESULT, True), (CLAUDE_READ_REFUSED, False)])
+def test_recorded_claude_read_reads_the_cut_file_dn26(tmp_path: Path, result: dict, read: bool) -> None:
+    snap, diff = readme_snapshot(tmp_path)
+    use = recorded(
+        "claude-2.1.337/claude-r0-lock-json-schema.jsonl",
+        keep=lambda obj: obj.get("type") == "assistant",
+        paths={REC_WORK: str(snap.dir)},
+    )
+    tools = parsed(claude(), [*use, json.dumps(result)])
+    assert [type(e).__name__ for e in tools] == ["ToolUse", "ToolResult"]
+    assert tools[0].name == "Read" and tools[0].input == {"file_path": str(snap.dir / "README.md")}
+    plan = make_plan(tmp_path, snap, diff=diff)
+    fake = FakeRun(claude_events(PASS_OUT, tools=tools))
+    res = run_judge(plan, adapter=claude(), run=fake, clock=lambda: 1e6, live_pgids=lambda p: [])
+    assert (JUDGE_DIFF_UNREAD not in codes(res)) is read
+    assert res.outcome is (Outcome.SUCCEEDED if read else Outcome.VERIFIER_ERROR), res.problems
 
 
 # --------------------------------------------------------------------------- DN-12: agy 429 and `agy usage`
@@ -599,6 +784,70 @@ def test_a_judge_repeating_a_rule_error_holds_the_card_instead_of_paying_again_d
     assert [r.code for r in problem_rows(m, cid)] == [JUDGE_FIX_OUTSIDE_OWNS] * JUDGE_RULE_ERRORS_HOLD
     assert verdicts(m, cid) == ["ERROR"] * JUDGE_RULE_ERRORS_HOLD
     assert world.judge._used.get("문서 CH1", 0) == JUDGE_RULE_ERRORS_HOLD
+
+
+#: More than the judge prompt's diff budget (judge.DIFF_MAX_BYTES): the diff is cut.
+BIG_NOTE = "a line of notes that the judge has to read in the snapshot\n" * 2_000
+BIG_CH1 = {"C00001": [{"do": "done", "files": {"notes/CH1/a.txt": BIG_NOTE}}]}
+
+
+class ReadingJudge(JudgeFake):
+    """JudgeFake whose runs for a prompt key first read ``reads[key][i]`` (repository paths;
+    the last entry repeats) in the snapshot, with the read tool its CLI reports (DN-26)."""
+
+    def __init__(self, reads: dict[str, list[tuple[str, ...]]]) -> None:
+        super().__init__()
+        self.reads = reads
+        self._read_runs: dict[str, int] = {}
+
+    def __call__(self, launch: Any, adapter: Any, **kw: Any) -> Any:
+        res = super().__call__(launch, adapter, **kw)
+        text = " ".join(launch.argv)
+        for key, runs in self.reads.items():
+            if key not in text:
+                continue
+            i = self._read_runs.get(key, 0)
+            self._read_runs[key] = i + 1
+            name, arg = ("Read", "file_path") if adapter.harness == "claude" else ("read_file", "Path")
+            tools: list[Any] = []
+            for n, rel in enumerate(runs[min(i, len(runs) - 1)]):
+                path = str(Path(launch.cwd) / rel)
+                tools += [
+                    ToolUse(harness=adapter.harness, id=f"r{n}", name=name, input={arg: path}),
+                    ToolResult(harness=adapter.harness, tool_use_id=f"r{n}"),
+                ]
+            res.events = [res.events[0], *tools, *res.events[1:]]
+            break
+        return res
+
+
+def test_unread_pass_is_judged_again_then_held_on_the_second_dn26(world: World) -> None:
+    """The first PASS that left the cut file unread is an ERROR verdict and another judge
+    run; the second on the same candidate holds the card instead of paying again."""
+    from orch.manager.judging import DIFF_UNREAD_HOLD_KO, JUDGE_RULE_ERRORS_HOLD
+
+    m = world.start()
+    _, (cid, _e) = world.ready(m, "CH1", behave=BIG_CH1)
+    world.drive(m, lambda: world.state(m, cid) is CardState.HELD, timeout=180, step=61)
+    card = world.card(m, cid)
+    assert card.hold_kind is HoldKind.INFRA
+    assert DIFF_UNREAD_HOLD_KO in (card.hold_reason or "")
+    rows = problem_rows(m, cid)
+    assert [r.code for r in rows] == [JUDGE_DIFF_UNREAD] * JUDGE_RULE_ERRORS_HOLD
+    assert len({r.attempt_id for r in rows}) == 1 and all(r.candidate_sha is None for r in rows)
+    assert all("notes/CH1/a.txt" in (r.detail or "") for r in rows)
+    assert verdicts(m, cid) == ["ERROR"] * JUDGE_RULE_ERRORS_HOLD
+    assert len(world.attempts(m, cid)) == 1  # not counted: no new attempt
+
+
+def test_unread_pass_then_a_judge_that_reads_it_merges_dn26(world: World) -> None:
+    world.judge = ReadingJudge({"문서 CH1": [(), ("notes/CH1/a.txt",)]})
+    m = world.start()
+    _, (cid, _e) = world.ready(m, "CH1", behave=BIG_CH1)
+    world.drive(m, lambda: world.state(m, cid) is CardState.MERGED, timeout=180, step=61)
+    assert verdicts(m, cid) == ["ERROR", "PASS"]
+    assert [r.code for r in problem_rows(m, cid)] == [JUDGE_DIFF_UNREAD]
+    assert world.main_files(m)["notes/CH1/a.txt"] == BIG_NOTE
 
 
 def test_manager_passes_the_usage_check_and_stores_the_429_fact_dn12(
