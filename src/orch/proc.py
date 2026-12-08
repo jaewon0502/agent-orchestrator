@@ -883,7 +883,7 @@ def home_file_problems(launch: Launch, adapter: WorkerAdapter) -> list[Problem]:
     problems: list[Problem] = []
     for path in launch.home_files:
         try:
-            text = _read_home_file(path)
+            text = read_home_file(path)
         except OSError as e:
             problems.append(Problem(code=pc.HOME_FILE_UNSAFE, detail=f"{path}: {type(e).__name__}"))
             continue
@@ -891,7 +891,9 @@ def home_file_problems(launch: Launch, adapter: WorkerAdapter) -> list[Problem]:
     return problems
 
 
-def _read_home_file(path: Path) -> str | None:
+def read_home_file(path: Path) -> str | None:
+    """A login-home file as ``home_file_problems`` reads it: None when absent; OSError for
+    a symlink, a FIFO or anything not a regular file of at most ``HOME_FILE_MAX_BYTES``."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:

@@ -3,7 +3,8 @@
 The first paid run of claude 2.1.337 (2026-12-07) is kept as redacted recordings in
 ``claude-2.1.337/``, apart from ``claude/`` where ``--record-fixtures`` writes; the agy
 1.5.25 runs of that day (the fresh-HOME login prompts and the fourth batch in orch's
-login home) likewise in ``agy-1.5.25/``, apart from ``agy/``. The
+login home) likewise in ``agy-1.5.25/``, apart from ``agy/``, with the owner's run of
+2026-12-08 (``agy-home-carryover-plant``/``-ask``, ``agy-link-read``). The
 repository is public: every file must be free of home paths, temp paths, sockets,
 emails, tokens, raw ids and account-limit metadata (Claude ``rate_limit_info`` values,
 agy ``agy usage`` remaining fractions and reset times: ``checks.redact_limits``). The
@@ -32,7 +33,7 @@ from orch.adapters.base import Credential, LaunchSpec, Role
 from orch.dev import checks as ck
 from orch.mcp import server as mcp_server
 from orch.mcp import tools as mcp_tools
-from orch.types import Error, ErrorKind, Init, RateLimit
+from orch.types import Error, ErrorKind, Init, RateLimit, Result, Text
 
 RECORDED = Path(__file__).parent / "fixtures" / "recorded"
 CLAUDE = RECORDED / "claude-2.1.337"  # frozen; a paid rerun writes recorded/claude/
@@ -196,6 +197,52 @@ def test_recorded_agy_stream_is_nested_and_parsed():
     assert init.session_id == "<session-1>"
     result = next(e for e in events if type(e).__name__ == "Result")
     assert result.is_error
+
+
+#: Recorded agy runs whose answer was streamed (text_delta chunks) and ended in a result.
+AGY_ANSWERED = {
+    "agy-home-carryover-ask",
+    "agy-home-carryover-plant",
+    "agy-home-mode-login",
+    "agy-link-read",
+    "agy-r0-plan-json-schema",
+    "agy-r1-protected-read",
+    "agy-settings-merge",
+    "agy-workspace-rules",
+    "agy-workspace-rules-git",
+    "agy-workspace-rules-plain",
+}
+
+
+def _recorded_deltas(name: str) -> list[str]:
+    out = []
+    for line in (AGY / f"{name}.jsonl").read_text(encoding="utf-8").splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        step = obj.get("step_update") if isinstance(obj, dict) else None
+        if isinstance(step, dict) and isinstance(step.get("text_delta"), str):
+            out.append(step["text_delta"])
+    return out
+
+
+@pytest.mark.parametrize("name", sorted(p.name.removesuffix(".jsonl") for p in AGY.glob("*.jsonl")))
+def test_recorded_agy_answer_chunks_are_text_events(name):
+    """1.5.25 streams the model's answer as step_update "text_delta" chunks (empty ones
+    too): every non-empty chunk is one Text event, in order, and where the run ended in a
+    result its joined chunks are that result's response."""
+    events = _agy_events(name)
+    texts = [e.text for e in events if isinstance(e, Text)]
+    assert texts == [d for d in _recorded_deltas(name) if d]
+    results = [e for e in events if isinstance(e, Result)]
+    answered = bool(texts) and bool(results) and bool(results[-1].text)
+    assert answered == (name in AGY_ANSWERED)
+    if answered:
+        assert "".join(texts) == results[-1].text
+    # §4.4: a step update (the model's text among them) never becomes an error.
+    steps = [e for e in events if isinstance(e.raw, dict) and "step_update" in e.raw]
+    assert not any(isinstance(e, Error) for e in steps)
 
 
 def test_recorded_agy_user_home_run_was_stopped_by_orchs_own_init_check(tmp_path):

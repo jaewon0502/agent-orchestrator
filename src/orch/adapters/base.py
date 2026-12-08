@@ -70,6 +70,14 @@ class LaunchSpec:
     #: decision 2026-12-07, §6.3): ``Paths.agy_home(n)``, chosen by the manager with the
     #: per_home seat. None: the adapter's own default; agy refuses a launch with neither.
     login_home: Path | None = None
+    #: R1 only (DN-33): repo-relative globs in the ``orch.protected`` dialect that the run's
+    #: file tools may not write, by card kind (``attempt.write_deny_globs``: control files,
+    #: protected files, acceptance and test paths). An adapter that can bind them to the
+    #: workdir as deny rules (claude) does so and copies them to ``Launch.write_deny``; one
+    #: that cannot, or whose CLI ends the run on a refused action (agy: ``denied_actions`` is
+    #: task_fail), leaves them out. The post-run path checks (§8.1 item 1) enforce the same
+    #: rules for every CLI either way: they stay the real enforcement.
+    write_deny: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -112,6 +120,10 @@ class Launch:
     #: Versions ``check_init`` accepts besides ``Capability.tested_versions``: the
     #: spec's ``allowed_cli_versions`` (see ``version_allowed``).
     allowed_cli_versions: frozenset[str] = frozenset()
+    #: The ``LaunchSpec.write_deny`` globs this launch carries as deny rules (DN-33).
+    #: ``precheck`` refuses the launch when a rule of one of them is missing from the
+    #: launch's settings (``write_deny_missing``). Empty: the adapter attached none.
+    write_deny: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -141,6 +153,9 @@ class Capability:
     #: top (precheck ``workspace_rules_present``).
     workspace_rule_names: tuple[str, ...] = ()
     workspace_rule_root_names: tuple[str, ...] = ()
+    #: Text events are pieces of one streamed answer, joined with no separator (agy 1.5.25
+    #: ``text_delta`` chunks split words): logs join consecutive ones before redacting.
+    text_chunks: bool = False
 
 
 def is_workspace_rule_path(cap: Capability, path: str) -> bool:

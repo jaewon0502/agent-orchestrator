@@ -77,6 +77,7 @@ from typing import Any, Literal
 from orch import ids, proc, protected, redact, selfdeadline
 from orch import problem_codes as pc
 from orch.adapters.base import Credential, Launch, LaunchSpec, Role, WorkerAdapter, workspace_rule_hider
+from orch.checks import CODE_SUFFIXES
 from orch.classify import Classification, agy_usage_needed, classify
 from orch.dev.facts import NOT_SPAWNED, LeakSignals, events_for_classify, leak_signals, run_facts
 from orch.gitops import (
@@ -97,7 +98,7 @@ from orch.handoff import (
     parse_worker_status,
     strip_controls,
 )
-from orch.model import Card, Goal, Offering
+from orch.model import Card, CardKind, Goal, Offering
 from orch.paths import Paths
 from orch.proc import StopReason, StopRequest
 from orch.router import same_model
@@ -127,6 +128,10 @@ NO_STATUS_CHECK_REASON = "정형 보고 없음: 바뀐 내용을 결정적 검�
 #: P1a-DEFAULT: caps on what goes into events.jsonl per event.
 LOG_TEXT_MAX = 20_000
 LOG_VALUE_MAX = 4_000
+#: Streamed text kept past LOG_TEXT_MAX before it is redacted and cut (``_JoinedText``):
+#: longer than any secret a pattern matches, so a token cut at the end of what is kept
+#: lies wholly in this stretch, which is dropped.
+LOG_TEXT_MARGIN = 1_024
 WRAPPED_MISMATCH = pc.WRAPPED_MISMATCH  # re-exported for callers
 #: Keys the wrapper's interpreter sets in its own environment at start: PEP 538
 #: C-locale coercion (``-I`` does not turn it off) and macOS CoreFoundation.
@@ -211,6 +216,14 @@ class AttemptPlan:
     #: agy's login home for this run (``Paths.agy_home(n)``, §6.3), held with the per_home
     #: seat by the manager. None for a CLI that logs in otherwise.
     login_home: Path | None = None
+    #: DN-33: every acceptance glob of the goal (``manager.repos.goal_acceptance``), the
+    #: list the post-run path checks read: a build or chore card may not write them.
+    acceptance_paths: tuple[str, ...] = ()
+    #: DN-33: the start tree's pytest config as the post-run checks read it
+    #: (``pipeline.PytestCollect``): ``python_files`` globs under the searched directories,
+    #: and the test roots. ``test_roots`` None: not read.
+    test_globs: tuple[str, ...] = ()
+    test_roots: tuple[str, ...] | None = None
 
     @property
     def tool_call_limit(self) -> int | None:
@@ -219,11 +232,84 @@ class AttemptPlan:
             return tool_call_cap(self.timeout_s)
         return self.max_tool_calls
 
+    @property
+    def write_deny(self) -> tuple[str, ...]:
+        """``LaunchSpec.write_deny`` of this attempt (``write_deny_globs``, DN-33)."""
+        return write_deny_globs(
+            self.card.spec.kind,
+            acceptance_paths=self.acceptance_paths,
+            test_globs=self.test_globs,
+            test_roots=self.test_roots,
+        )
+
 
 def tool_call_cap(timeout_s: float) -> int:
     """P1a-DEFAULT: the tool-call cap for an attempt with this deadline."""
     minutes = math.ceil(max(timeout_s, 0.0) / 60.0)
     return max(ATTEMPT_MAX_TOOL_CALLS, minutes * ATTEMPT_TOOL_CALLS_PER_MIN)
+
+
+#: DN-33: names that make a file a test file wherever it lies, whatever the test roots
+#: (``checks.is_test_file``): the Python and Go names, ``__tests__/`` and ``testdata/``, and
+#: the JS/TS ``*.test.*``·``*.spec.*`` names of code files only (T8: ``openapi.spec.yaml``
+#: is product data). ``*.snap`` is a protected file for every non-plan card anyway.
+BUILD_TEST_NAME_GLOBS: tuple[str, ...] = (
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/__tests__/**",
+    "**/*_test.go",
+    "**/testdata/**",
+    *(f"**/*.{word}{mid}{ext}" for word in ("test", "spec") for ext in CODE_SUFFIXES for mid in ("", ".*")),
+)
+#: DN-33: a file anywhere under these folders is a test file only when the pytest config
+#: names no test roots (``checks.is_test_file``; with roots, a framework's
+#: ``myfw/test/client.py`` outside them is product code, T8).
+BUILD_TEST_DIR_GLOBS: tuple[str, ...] = ("**/tests/**", "**/test/**")
+
+
+def write_deny_globs(
+    kind: CardKind,
+    *,
+    acceptance_paths: Sequence[str] = (),
+    test_globs: Sequence[str] = (),
+    test_roots: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """The repo-relative globs a card of ``kind`` may not write (``LaunchSpec.write_deny``,
+    DN-33), each a rule the post-run path checks (§8.1 item 1, ``checks.nonexec``) already
+    enforce, so a deny rule never refuses a write those checks would accept:
+
+    - every card: the orchestrator control files (``protected.CONTROL_GLOBS``);
+    - every card but plan: the protected files (``protected.PROTECTED``, §9.3);
+    - build and chore: the goal's ``acceptance_paths``;
+    - build: test files (§3.1, §8.1 item 1): ``BUILD_TEST_NAME_GLOBS``, the pytest config's
+      ``test_globs``, and ``BUILD_TEST_DIR_GLOBS`` when ``test_roots`` is known to be empty
+      (None: not read, so left out).
+
+    The rules are an early refusal, not the enforcement: they cover file names as typed
+    (not a case variant), a folder glob ``x/**`` covers what lies in ``x`` (not a file
+    named ``x``), and only CLIs that take deny rules get them (claude R1; agy ends a run
+    on a refused action as task_fail).
+    """
+    out = list(protected.CONTROL_GLOBS)
+    if kind is not CardKind.PLAN:
+        out += [glob for glob, _ in protected.PROTECTED]
+    if kind in (CardKind.BUILD, CardKind.CHORE):
+        out += acceptance_paths
+    if kind is CardKind.BUILD:
+        out += [*BUILD_TEST_NAME_GLOBS, *test_globs]
+        if test_roots is not None and not test_roots:
+            out += BUILD_TEST_DIR_GLOBS
+    return tuple(g for g in dict.fromkeys(out) if _deny_glob_ok(g))
+
+
+def _deny_glob_ok(glob: str) -> bool:
+    """Whether a deny rule can be made of ``glob`` (the claude adapter raises on any other,
+    which failed the attempt's setup): repo-relative, no control character, no empty, "."
+    or ".." segment. Leaving one out loses only the early refusal; the post-run checks
+    still apply it (one with such a segment matches no repo path at all)."""
+    if not glob or glob.startswith(("/", "~")) or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in glob):
+        return False
+    return not any(seg in ("", ".", "..") for seg in glob.removesuffix("/").split("/"))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -653,34 +739,96 @@ def _event_record(index: int, ev: Event, t: float, redactor: redact.Redactor) ->
     return _clean_obj(rec, redactor)
 
 
-class _EventLog:
-    """``attempt_dir/events.jsonl`` (0600): cleaned, redacted events for `orch log attempt`."""
+@dataclass
+class _JoinedText:
+    """Consecutive Text events of a CLI that streams one answer in pieces (agy 1.5.25
+    ``text_delta`` chunks, ``Capability.text_chunks``), logged as one Text record: redacted
+    whole, so a secret split across chunks never lands in events.jsonl as two halves no
+    pattern matches. Keeps LOG_TEXT_MAX + LOG_TEXT_MARGIN characters; the rest is counted."""
 
-    def __init__(self, path: Path, redactor: redact.Redactor) -> None:
+    index: int
+    t: float
+    harness: str
+    parts: list[str] = field(default_factory=list)
+    kept: int = 0
+    dropped: int = 0
+    chunks: int = 0
+
+    def add(self, text: str) -> None:
+        self.chunks += 1
+        keep = text[: max(0, LOG_TEXT_MAX + LOG_TEXT_MARGIN - self.kept)]
+        if keep:
+            self.parts.append(keep)
+            self.kept += len(keep)
+        self.dropped += len(text) - len(keep)
+
+    def record(self, redactor: redact.Redactor) -> dict[str, Any]:
+        text = redactor.redact(strip_controls("".join(self.parts)))
+        if self.dropped:
+            # What was kept ends inside the text that came next; its last stretch may hold
+            # a token cut in two, which no pattern matches, so that stretch goes too.
+            text = text[: max(0, len(text) - LOG_TEXT_MARGIN)] + f" … ({self.dropped}+ more chars)"
+        rec = {
+            "i": self.index,
+            "t": round(self.t, 3),
+            "type": Text.__name__,
+            "harness": self.harness,
+            "text": _cut(text, LOG_TEXT_MAX),
+            "chunks": self.chunks,
+        }
+        return _clean_obj(rec, redactor)
+
+
+class _EventLog:
+    """``attempt_dir/events.jsonl`` (0600): cleaned, redacted events for `orch log attempt`.
+
+    ``join_text``: consecutive Text events become one record (``_JoinedText``), written
+    when another event or record comes or the log closes."""
+
+    def __init__(self, path: Path, redactor: redact.Redactor, *, join_text: bool = False) -> None:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_APPEND | os.O_CLOEXEC
         fd = os.open(path, flags, 0o600)
         self.path = path
         self._f = os.fdopen(fd, "w", encoding="utf-8")
         self._redactor = redactor
         self._lock = threading.Lock()
+        self._join_text = join_text
+        self._text: _JoinedText | None = None
 
     def write(self, record: Mapping[str, Any]) -> None:
         line = json.dumps(_clean_obj(_jsonable(record), self._redactor), ensure_ascii=False, sort_keys=True)
+        self._write(line)
+
+    def event(self, index: int, ev: Event, t: float) -> None:
+        if self._join_text and isinstance(ev, Text):
+            with self._lock:
+                if self._text is not None and self._text.harness != ev.harness:
+                    self._flush_text()
+                if self._text is None:
+                    self._text = _JoinedText(index=index, t=t, harness=ev.harness)
+                self._text.add(ev.text)
+            return
+        record = _event_record(index, ev, t, self._redactor)
+        self._write(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str))
+
+    def _write(self, line: str) -> None:
         with self._lock:
+            self._flush_text()
             if not self._f.closed:
                 self._f.write(line + "\n")
                 self._f.flush()
 
-    def event(self, index: int, ev: Event, t: float) -> None:
-        record = _event_record(index, ev, t, self._redactor)
-        line = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
-        with self._lock:
-            if not self._f.closed:
-                self._f.write(line + "\n")
-                self._f.flush()
+    def _flush_text(self) -> None:
+        """Write the joined text so far (the lock held)."""
+        joined, self._text = self._text, None
+        if joined is None or self._f.closed:
+            return
+        self._f.write(json.dumps(joined.record(self._redactor), ensure_ascii=False, sort_keys=True) + "\n")
+        self._f.flush()
 
     def close(self) -> None:
         with self._lock:
+            self._flush_text()
             self._f.close()
 
 
@@ -978,6 +1126,7 @@ def run_attempt(
             source_env=plan.source_env,
             allow_google_ai_credits=plan.allow_google_ai_credits,
             login_home=plan.login_home,
+            write_deny=plan.write_deny,
         )
         # allowed_cli_versions (versions orch.cliver followed) is added by the manager's
         # adapter wrapper (manager.__main__.follow_allowed_versions), not here.
@@ -991,7 +1140,10 @@ def run_attempt(
             report_path=report_path,
             grace_s=self_deadline_grace_s,
         )
-        log = _EventLog(adir / EVENTS_LOG, redactor)
+        capability = getattr(adapter, "capability", None)
+        log = _EventLog(
+            adir / EVENTS_LOG, redactor, join_text=bool(getattr(capability, "text_chunks", False))
+        )
     except Exception as e:
         for d in (worktree, adir):
             if d in created:

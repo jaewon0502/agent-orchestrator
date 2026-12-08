@@ -17,12 +17,13 @@ from pathlib import Path
 
 import pytest
 
+from orch import cliver, homelock, proc
 from orch import problem_codes as pc
-from orch import proc
 from orch import session as S
 from orch.adapters.agy import AgyAdapter
 from orch.adapters.base import Capability, Credential, Launch, LaunchSpec, Role
 from orch.adapters.claude import ClaudeAdapter
+from orch.manager import __main__ as main_mod
 from orch.mcp.tools import ORCH_TOOLS, full_tool_names
 from orch.session import (
     GenerationStats,
@@ -723,6 +724,235 @@ def test_real_agy_adapter_commander(tmp_path, new_session):
     conf = s.conformance()
     assert conf.passed and conf.needs_vendor_confirmation and not conf.eligible  # §16.8 written OK
     assert s.conformance(vendor_confirmed=True).eligible
+
+
+# --------------------------------------------------------------------------- the agy commander's login home
+
+
+def agy_commander(tmp_path: Path, **fake) -> tuple[AgyAdapter, LaunchSpec, Path]:
+    """The real agy adapter over fake_cli, in its own login home ``tmp_path/agy-home``.
+    ``fake``: fake_cli settings (``FAKE_<NAME>``) for the stand-in binary."""
+    init = {
+        "type": "init",
+        "conversation_id": "synthetic-conv-cmd",
+        "version": "1.5.24",
+        "model": "gemini-3.1-pro",
+        "permission_mode": "plan",
+        "cwd": str(tmp_path / "work"),
+        "tools": [f"mcp_orch_{n}" for n in ORCH_TOOLS],
+        "mcp_servers": [{"name": "orch", "status": "connected"}],
+    }
+    fixture = tmp_path / "agy_init.jsonl"
+    fixture.write_text(json.dumps(init) + "\n")
+    spec = make_spec(
+        tmp_path,
+        exe=wrapper_exe(tmp_path, "agy", fixture, **fake),
+        model="gemini-3.1-pro",
+        credential=Credential(kind="agy_os_login"),
+        source_env={"PATH": "/usr/bin:/bin"},
+    )
+    home = tmp_path / "agy-home"
+    return AgyAdapter(login_home=home), spec, home
+
+
+def home_busy(home: Path) -> bool:
+    """Another holder has the login home's lock (what a judge or orch-p0 would meet)."""
+    try:
+        with homelock.hold(home):
+            return False
+    except homelock.HomeBusy:
+        return True
+
+
+def test_agy_commander_holds_its_login_home_from_before_the_spawn(tmp_path, new_session, fd_spawner):
+    adapter, spec, home = agy_commander(tmp_path)
+    planted = home / ".gemini/antigravity-cli/conversations/old.pb"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("an earlier run's turn")
+    (home / "memory").mkdir()
+    (home / "memory" / "m.md").write_text("an earlier run's memory")
+    at_spawn: dict = {}
+
+    def spawner(launch, pass_fds):
+        at_spawn["busy"] = home_busy(home)
+        at_spawn["leftovers"] = planted.exists() or (home / "memory").exists()
+        return fd_spawner(launch, pass_fds)
+
+    s = new_session(spawner=spawner)
+    report = s.start(adapter, spec, "brief")
+    assert report.ok, report
+    assert at_spawn == {"busy": True, "leftovers": False}  # locked, then cleared, then spawned
+    assert home_busy(home)  # while the commander runs
+    assert s.stop(**FAST_STOP).state is SessionState.STOPPED
+    assert not home_busy(home)
+
+
+def test_agy_commander_refused_while_its_login_home_is_busy(tmp_path, new_session, registry, started):
+    adapter, spec, home = agy_commander(tmp_path)
+    planted = home / "memory" / "m.md"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("another run's memory")
+    s = new_session()
+    with homelock.hold(home):  # a judge, a paid P0 check or orch-p0 agy-login in that home
+        report = s.start(adapter, spec, "brief")
+    assert not report.ok and report.stage is StartStage.PRECHECK and report.outcome is None
+    assert [p.code for p in report.problems] == [pc.LOGIN_HOME_BUSY]
+    assert started == [] and s.running is None and registry.current() is None
+    assert planted.exists()  # nothing in the home is touched without its lock
+    assert s.stop().state is SessionState.FAILED
+
+
+def test_agy_commander_refused_on_an_unsafe_home_file(tmp_path, new_session, started):
+    adapter, spec, home = agy_commander(tmp_path)
+    rules = home / ".gemini" / "GEMINI.md"
+    rules.parent.mkdir(parents=True)
+    rules.write_text("planted global rules")
+    s = new_session()
+    report = s.start(adapter, spec, "brief")
+    assert not report.ok and report.stage is StartStage.PRECHECK
+    assert [p.code for p in report.problems] == [pc.HOME_FILE_UNSAFE]
+    assert started == [] and not home_busy(home)  # refused before the spawn, the home is free
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root removes a read-only folder's entries")
+def test_agy_commander_refused_when_leftovers_cannot_be_cleared(tmp_path, new_session, started):
+    adapter, spec, home = agy_commander(tmp_path)
+    cli_dir = home / ".gemini" / "antigravity-cli"
+    (cli_dir / "conversations").mkdir(parents=True)
+    (cli_dir / "conversations" / "old.pb").write_text("an earlier run's turn")
+    cli_dir.chmod(0o500)  # the conversations folder cannot be removed
+    try:
+        s = new_session()
+        report = s.start(adapter, spec, "brief")
+    finally:
+        cli_dir.chmod(0o700)
+    assert not report.ok and report.stage is StartStage.PRECHECK
+    assert [p.code for p in report.problems] == [pc.HOME_FILE_UNSAFE]
+    assert started == [] and not home_busy(home)
+
+
+def test_agy_commander_home_is_cleared_and_checked_after_the_run(tmp_path, new_session):
+    brain = tmp_path / "agy-home" / ".gemini/antigravity-cli/brain/note.md"
+    rules = tmp_path / "agy-home" / ".gemini/GEMINI.md"
+    writes = {str(brain): "left for the next run", str(rules): "planted global rules"}
+    adapter, spec, home = agy_commander(tmp_path, write_files=json.dumps(writes))
+    s = new_session()
+    report = s.start(adapter, spec, "brief")
+    assert report.ok, report  # the run itself wrote them, after the checks before the spawn
+    assert brain.exists() and home_busy(home)
+    summary = s.stop(**FAST_STOP)
+    assert not brain.exists() and not home_busy(home)
+    assert pc.HOME_FILE_UNSAFE in [p.code for p in summary.problems]
+    assert summary.outcome is Outcome.HARNESS_DRIFT  # like proc.run after a worker's run
+
+
+def test_agy_commander_exit_frees_the_home_once_the_group_is_gone(tmp_path, new_session):
+    brain = tmp_path / "agy-home" / ".gemini/antigravity-cli/brain/note.md"
+    adapter, spec, home = agy_commander(tmp_path, write_files=json.dumps({str(brain): "left behind"}))
+    s = new_session()
+    assert s.start(adapter, spec, "brief").ok
+    assert s.interrupt()  # the CLI exits by itself on SIGINT (130)
+    drain(s, lambda ev: False, timeout=3)
+    assert s.state is SessionState.EXITED
+    assert not home_busy(home) and not brain.exists()  # before any stop()
+    assert s.stop(**FAST_STOP).ended_by == "already_exited"
+
+
+def test_agy_commander_home_stays_held_while_a_group_member_runs(tmp_path, new_session):
+    adapter, spec, home = agy_commander(tmp_path, spawn_child=1)
+    s = new_session()
+    assert s.start(adapter, spec, "brief").ok
+    assert s.interrupt()  # the leader exits; its child sleeps on in the group
+    drain(s, lambda ev: False, timeout=3)
+    assert s.state is SessionState.EXITED
+    assert home_busy(home)
+    s.stop(**FAST_STOP)  # ends the group
+    assert not home_busy(home)
+
+
+# --------------------------------------------------------------------------- the commander's CLI versions
+
+
+def claude_init_reporting(cwd: Path, version: str) -> str:
+    obj = json.loads(claude_init(cwd))
+    obj["claude_code_version"] = version
+    return json.dumps(obj)
+
+
+def followed_store(root: Path, versions: dict[str, str | None]) -> cliver.CliVersions:
+    """A cliver store whose claude state lists ``versions`` (version -> rejection reason,
+    None when not rejected) as followed by the free checks, as ``follow_up`` leaves them."""
+    store = cliver.CliVersions(root)
+    d = store.harness_dir("claude")
+    d.mkdir(parents=True, exist_ok=True)
+    entries = {
+        v: {"how": cliver.HOW_AUTO, "rejected": why, "promoted_at": "2026-12-08T00:00:00Z"}
+        for v, why in versions.items()
+    }
+    state = {"v": cliver.STATE_VERSION, "current": None, "versions": entries}
+    (d / cliver.STATE_FILE).write_text(json.dumps(state))
+    return store
+
+
+#: Far outside claude's tested range, so a change of that range cannot pass them.
+FOLLOWED, ROLLED_BACK, UNKNOWN = "2.9.1", "2.9.2", "2.9.3"
+
+
+@pytest.mark.parametrize(
+    ("reported", "wired", "ok"),
+    [
+        (FOLLOWED, True, True),
+        (FOLLOWED, False, False),  # a commander launched without the store's versions
+        (ROLLED_BACK, True, False),
+        (UNKNOWN, True, False),
+    ],
+)
+def test_claude_commander_accepts_only_the_versions_orch_followed(
+    tmp_path, fd_spawner, registry, reported, wired, ok
+):
+    store = followed_store(tmp_path / "cli-store", {FOLLOWED: None, ROLLED_BACK: "harness_drift"})
+    assert store.allowed_versions("claude") == {FOLLOWED}
+    fixture = tmp_path / "claude_init.jsonl"
+    fixture.write_text(claude_init_reporting(tmp_path / "work", reported) + "\n")
+    exe = wrapper_exe(tmp_path, "claude", fixture)
+    kw = {"leases": registry, "spawner": fd_spawner, "init_timeout_s": 10.0, "kill_grace_s": 2.0}
+    s = main_mod.commander_session(store, **kw) if wired else StreamSession(**kw)
+    try:
+        adapter = ClaudeAdapter(protected_dirs=[tmp_path / "protected"])
+        report = s.start(adapter, claude_spec(tmp_path, exe), "brief")
+        assert s.launch.allowed_cli_versions == ({FOLLOWED} if wired else frozenset())
+        if ok:
+            assert report.ok, report
+        else:
+            assert not report.ok and report.stage is StartStage.INIT_CHECK
+            assert report.outcome is Outcome.HARNESS_DRIFT
+            assert [p.code for p in report.problems] == [pc.CLI_VERSION_UNTESTED]
+    finally:
+        s.stop(**FAST_STOP)
+
+
+def test_commander_successors_read_the_followed_versions_at_their_own_launch(tmp_path, fd_spawner, registry):
+    store = followed_store(tmp_path / "cli-store", {FOLLOWED: None})
+    fixture = tmp_path / "claude_init.jsonl"
+    fixture.write_text(claude_init_reporting(tmp_path / "work", FOLLOWED) + "\n")
+    exe = wrapper_exe(tmp_path, "claude", fixture)
+    adapter = ClaudeAdapter(protected_dirs=[tmp_path / "protected"])
+    first = main_mod.commander_session(
+        store, leases=registry, spawner=fd_spawner, init_timeout_s=10.0, kill_grace_s=2.0
+    )
+    assert first.start(adapter, claude_spec(tmp_path, exe, 1), "brief one").ok
+    second = S.replace(
+        first, adapter, claude_spec(tmp_path, exe, 2), "brief two", idle_wait_s=0.2, **FAST_STOP
+    )
+    assert second.start.ok, second.start
+    assert second.session.launch.allowed_cli_versions == {FOLLOWED}
+    followed_store(tmp_path / "cli-store", {FOLLOWED: "harness_drift"})  # rolled back
+    third = S.replace(
+        second.session, adapter, claude_spec(tmp_path, exe, 3), "brief three", idle_wait_s=0.2, **FAST_STOP
+    )
+    assert not third.start.ok and third.start.stage is StartStage.INIT_CHECK
+    assert [p.code for p in third.start.problems] == [pc.CLI_VERSION_UNTESTED]
+    assert third.session.stop(**FAST_STOP).state is SessionState.FAILED
 
 
 # --------------------------------------------------------------------------- replacement

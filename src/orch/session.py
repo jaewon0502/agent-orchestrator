@@ -41,8 +41,8 @@ from pathlib import Path
 from typing import Any
 
 from orch import classify as classify_mod
+from orch import homelock, proc, redact, settings_watch
 from orch import problem_codes as pc
-from orch import proc, redact, settings_watch
 from orch.adapters.base import Launch, LaunchSpec, Role, WorkerAdapter
 from orch.mcp.tools import ORCH_TOOLS, SERVER_NAME
 from orch.types import (
@@ -310,6 +310,29 @@ def proc_spawner(launch: Launch, pass_fds: tuple[int, ...] = ()) -> proc.Running
     This module never calls subprocess itself.
     """
     return proc.spawn(launch, pass_fds=pass_fds)
+
+
+#: harness -> CLI versions orch followed after its free checks, read at each launch so a
+#: rollback takes effect at once (owner decision 3, ``cliver.CliVersions.allowed_versions``).
+AllowedVersions = Callable[[str], frozenset[str]]
+
+
+def launch_with_followed_versions(
+    build: Callable[[LaunchSpec], Launch], harness: str, spec: LaunchSpec, allowed: AllowedVersions
+) -> Launch:
+    """``build(spec)`` whose launch also accepts ``allowed(harness)``: the versions go into
+    the ``LaunchSpec`` and the ``Launch``, which ``check_init`` compares the reported
+    version with. The workers' wrapper (``orch.manager.__main__.follow_allowed_versions``)
+    and the commander's launches (``StreamSession(allowed_versions=...)``) both use it."""
+    more = allowed(harness)
+    launch = build(dataclasses.replace(spec, allowed_cli_versions=spec.allowed_cli_versions | more))
+    return dataclasses.replace(launch, allowed_cli_versions=launch.allowed_cli_versions | more)
+
+
+def _build_launch(adapter: WorkerAdapter, spec: LaunchSpec, allowed: AllowedVersions | None) -> Launch:
+    if allowed is None:
+        return adapter.build_launch(spec)
+    return launch_with_followed_versions(adapter.build_launch, adapter.harness, spec, allowed)
 
 
 # --------------------------------------------------------------------------- stats
@@ -616,12 +639,19 @@ class StreamSession:
         init_before_input: bool = True,
         kill_grace_s: float = 10.0,
         context_estimator: Callable[[Result], int | None] = result_context_tokens,
+        allowed_versions: AllowedVersions | None = None,
     ) -> None:
         """``init_before_input``: wait for and check Init before sending the briefing.
 
         P0-CONFIRM: whether claude/agy print init before the first stdin message in
         stream-json mode. If they wait for input, set False: the briefing goes out
         right after spawn and Init is checked when it arrives (still a hard stop).
+
+        ``allowed_versions``: the CLI versions orch followed (production:
+        ``cliver.CliVersions.allowed_versions``); every launch of this generation and of
+        its successors (``replace``) accepts them, as the workers' launches do
+        (``launch_with_followed_versions``). None: only the adapter's tested range and
+        the spec's own ``allowed_cli_versions``.
         """
         self.leases = leases if leases is not None else LeaseRegistry()
         self.scope = scope
@@ -632,6 +662,7 @@ class StreamSession:
         self._init_before_input = init_before_input
         self._kill_grace_s = kill_grace_s
         self._estimator = context_estimator
+        self._allowed_versions = allowed_versions
 
         self.state = SessionState.NEW
         self.stage: StartStage | None = None
@@ -665,6 +696,10 @@ class StreamSession:
         self._pipe_leak = False
         self._next_sample_at = 0.0
         self._ended_wall: float | None = None
+        #: The login home's lock (``Launch.home_lock``, ``orch.homelock``), held from before
+        #: the leftovers are cleared and the launch files written until the process group
+        #: is gone, as ``proc.run`` holds it for a worker. None: not held.
+        self._home_hold: contextlib.ExitStack | None = None
 
     # ------------------------------------------------------------------ config for a successor
 
@@ -679,6 +714,7 @@ class StreamSession:
             "init_before_input": self._init_before_input,
             "kill_grace_s": self._kill_grace_s,
             "context_estimator": self._estimator,
+            "allowed_versions": self._allowed_versions,
         }
 
     # ------------------------------------------------------------------ properties
@@ -725,8 +761,12 @@ class StreamSession:
 
         Order (§16.8, §16.9): issue the lease (revoking the scope's old one), build
         the launch (role commander, stream input), hand the token over through an
-        inherited fd, write launch files, ``adapter.precheck``, spawn, check the
-        first Init (problems: stop at once, harness_drift), deliver the briefing.
+        inherited fd, take the login home's lock (``Launch.home_lock``; held elsewhere:
+        ``login_home_busy``, never spawn) and clear its leftovers (``Launch.home_scrub``),
+        write launch files, ``adapter.precheck`` and the home-file check, spawn, check
+        the first Init (problems: stop at once, harness_drift), deliver the briefing.
+        The lock is held until the process group is gone (``_release_home``), as
+        ``proc.run`` holds it for a worker.
         """
         if self.state is not SessionState.NEW:
             raise SessionError(f"start() needs a new session, not {self.state}")
@@ -793,12 +833,67 @@ class StreamSession:
         spec = self.spec
         if lease_fd is not None:
             spec = _with_lease_fd_in_mcp(spec, lease_fd)
-        launch = self.adapter.build_launch(spec)
+        launch = _build_launch(self.adapter, spec, self._allowed_versions)
         if launch.role is not Role.COMMANDER or launch.stdin != "pipe":
             raise ValueError("the adapter did not build a stream-input commander launch")
         if lease_fd is not None:
             launch = dataclasses.replace(launch, env={**launch.env, LEASE_FD_ENV: str(lease_fd)})
         self.launch = launch
+        refused = self._hold_home(launch)
+        if refused:
+            self._problems.extend(refused)
+            return StartStage.PRECHECK
+        try:
+            stage = self._prepare_and_spawn(launch, lease_fd)
+        except BaseException:
+            self._release_home(scrub=False)
+            raise
+        if stage is not None:  # nothing was spawned: the home is free again at once
+            self._release_home(scrub=False)
+        return stage
+
+    def _hold_home(self, launch: Launch) -> list[Problem]:
+        """``proc.run``'s first steps: take ``launch.home_lock`` (one process per login
+        home across orch's processes, DN-20), then clear what earlier runs left in the
+        home (``proc.scrub_home``, §6.3). Problems: nothing may spawn, the lock is free."""
+        held = contextlib.ExitStack()
+        try:
+            held.enter_context(homelock.hold(launch.home_lock))
+        except homelock.HomeBusy as e:
+            return [Problem(code=pc.LOGIN_HOME_BUSY, detail=str(e)[:300])]
+        except OSError as e:
+            return [Problem(code=pc.HOME_FILE_UNSAFE, detail=f"home lock: {type(e).__name__}")]
+        self._home_hold = held
+        scrubbed = proc.scrub_home(launch)
+        if scrubbed:
+            self._release_home(scrub=False)
+        return scrubbed
+
+    def _release_home(self, *, scrub: bool) -> None:
+        """Free the login home's lock once; ``scrub``: after a run, clear its leftovers
+        first (best effort, like ``proc.run``: the next launch clears them again before
+        it starts and refuses to start when it cannot)."""
+        held, self._home_hold = self._home_hold, None
+        if held is None:
+            return
+        try:
+            if scrub and self.launch is not None:
+                proc.scrub_home(self.launch)
+        finally:
+            held.close()
+
+    def _group_gone(self) -> bool:
+        r = self.running
+        if r is None:
+            return True
+        try:
+            return not proc.live_pgids([r.pgid])
+        except ValueError:  # never the manager's own group; keep the home held
+            return False
+
+    def _prepare_and_spawn(self, launch: Launch, lease_fd: int | None) -> StartStage | None:
+        """With the home held: launch files, precheck and home-file check, spawn."""
+        assert self.adapter is not None
         try:
             proc.write_launch_files(launch)
         except proc.UnsafePathError as e:
@@ -1150,13 +1245,23 @@ class StreamSession:
                 assert self.adapter is not None
                 for ev in self.adapter.parse_stdout_line(line):
                     self._handle(ev, now, enforce=False)
-        self._on_exit()
+        try:
+            self._on_exit()
+        finally:
+            # terminate() has ended the group (or found it unkillable, where proc.run
+            # lets the home go too): clear the leftovers and free the login home.
+            self._release_home(scrub=True)
         if self.state is not SessionState.FAILED:
             self.state = SessionState.STOPPED
         self._summary = self._make_summary()
 
     def _on_exit(self) -> None:
-        """The leader ended (or stdout closed): collect exit status, stderr and drift once."""
+        """The leader ended (or stdout closed): collect exit status, stderr and drift once.
+
+        The login-home checks of ``proc.run`` after a run: the home files are checked
+        again (a problem is harness drift), and once no process of the group is left the
+        home's leftovers are cleared and its lock freed. A group member still running
+        keeps the home held until ``stop()`` ends the group."""
         if self._finalized:
             return
         r = self.running
@@ -1179,6 +1284,8 @@ class StreamSession:
         changed = settings_watch.diff(self._watch_before, settings_watch.snapshot(self.launch.watched_files))
         self._problems.extend(Problem(code=pc.SETTINGS_CHANGED, detail=path) for path in changed)
         self._problems.extend(proc.home_file_problems(self.launch, self.adapter))
+        if self._group_gone():
+            self._release_home(scrub=True)
         self.stats.alive = False
         self.stats.in_turn = False
         if self.state is SessionState.RUNNING:
@@ -1378,7 +1485,7 @@ def replace(
         raise SessionError("the old generation was never started")
     spec = dataclasses.replace(new_spec, stream_input=True)
     # Validate the new generation before touching the old one.
-    check_fresh_generation(old.spec, spec, adapter.build_launch(spec))
+    check_fresh_generation(old.spec, spec, _build_launch(adapter, spec, old._allowed_versions))
 
     t0 = time.monotonic()
     old.pause_delivery()  # step 1

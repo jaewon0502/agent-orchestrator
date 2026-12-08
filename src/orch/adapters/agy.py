@@ -21,14 +21,19 @@ before each launch and after each run (``CARRYOVER_REL``, ``Launch.home_scrub``)
 the home's lock for the run (``Launch.home_lock``, one process per home across orch's
 processes), and checks the home's own config files by content (``check_home_file``),
 not hashed, because agy rewrites its settings.json at every start (it did so even in
-runs that ended at the login prompt).
+runs that ended at the login prompt). agy's PATH shim ``bin/agentapi``, also rewritten at
+every start, is removed with the stores and checked by content after the run: it must
+name the agy that ran (``AGENTAPI_REL``).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -118,6 +123,19 @@ CUSTOMIZATION_REL = (
     Path(".gemini/antigravity-cli/skills"),
     Path(".agents"),
 )
+#: agy's PATH shim in a login home (1.5.25 strings: "the PATH shim (agentapi /
+#: agentapi.bat)"; commands of a run call ``agentapi new-conversation`` and the like
+#: through it). agy writes it at every start from ``AGENTAPI_FORMAT`` with the path of the
+#: agy that ran: measured 2026-12-08 in the owner's login home, a 0755 file of exactly
+#: those two lines, rewritten by each paid run. A run's commands exec what it names, so
+#: after each run it must be absent or exactly that wrapper naming the launch's own agy
+#: (``check_home_file``, ``agentapi_kind``), and the runner removes it before each launch
+#: and after each run (``HOME_SCRUB_REL``): what another agy left there (``orch-p0
+#: agy-login`` or a paid check with the PATH agy, an older pinned copy) never blocks a
+#: launch and never runs inside one.
+AGENTAPI_REL = Path(".gemini/antigravity-cli/bin/agentapi")
+#: agy 1.5.25's own format string for the shim (binary strings), ``{exe}`` for its ``%s``.
+AGENTAPI_FORMAT = '#!/bin/sh\nexec "{exe}" agentapi "$@"\n'
 #: Files of the login home that carry state from one run into the next. Checked by
 #: content before each launch and after each run (``check_home_file``), never hashed:
 #: agy 1.5.25 rewrote settings.json in every paid P0 run, also in runs that stopped at the
@@ -132,6 +150,7 @@ HOME_FILES_REL = (
     CLI_HOOKS_REL,
     *GLOBAL_RULES_REL,
     *CUSTOMIZATION_REL,
+    AGENTAPI_REL,
 )
 #: What agy 1.5.25 keeps in a login home from one conversation for the next: the
 #: conversation store and its summaries ("cascade-conversation-history-config" is on,
@@ -144,7 +163,13 @@ HOME_FILES_REL = (
 #: launch and after each run (``Launch.home_scrub``, ``orch.proc.scrub_home``): every run
 #: starts from the login, settings and agy's own installed files only. Names from the
 #: 1.5.25 sandbox profile and the owner's login home after the paid P0 runs (names only).
-#: P0-CONFIRM: a paid canary that a planted item never reaches a later run.
+#: The summary store ``jetbox_summaries_proto.pb`` (a protobuf file, no -wal/-shm): in the
+#: owner's paid agy-home-carryover run of 2026-12-08 it held run 1's whole prompt with the
+#: codeword and its workdir URIs, and a later run rewrote it, so it gathers conversations
+#: across runs; its siblings by the 1.5.25 strings ("jetbox_summaries.pb", the legacy file
+#: agy still reads, and "agyhub_summaries[_proto].pb") go with it. No temporary sibling
+#: shows in the strings. P0-CONFIRM: a paid canary that a planted item never reaches a
+#: later run (agy-home-carryover, which also fails on a codeword left outside this list).
 CARRYOVER_REL = tuple(
     Path(".gemini/antigravity-cli") / name
     for name in (
@@ -152,6 +177,10 @@ CARRYOVER_REL = tuple(
         "conversation_summaries.db",
         "conversation_summaries.db-wal",
         "conversation_summaries.db-shm",
+        "jetbox_summaries_proto.pb",
+        "jetbox_summaries.pb",
+        "agyhub_summaries_proto.pb",
+        "agyhub_summaries.pb",
         "cache/last_conversations.json",
         "cache/conversation_metadata.json",
         "brain",
@@ -165,6 +194,10 @@ CARRYOVER_REL = tuple(
         "browser_recordings",
     )
 ) + (Path("memory"),)
+#: Everything the runner removes from a login home before each launch and after each run
+#: (``Launch.home_scrub``): the carryover stores and agy's PATH shim, which agy writes
+#: again at start.
+HOME_SCRUB_REL = (*CARRYOVER_REL, AGENTAPI_REL)
 #: Keys of agy's home and session JSON files whose spelling matters, by their case-folded
 #: form. agy is a Go binary: encoding/json matches object keys to its struct tags without
 #: regard to case and keeps the first map's entries when a key repeats, where Python's
@@ -326,6 +359,7 @@ CAPABILITY = Capability(
     autoupdate_env=AUTOUPDATE_ENV,
     workspace_rule_names=WORKSPACE_RULE_NAMES,
     workspace_rule_root_names=WORKSPACE_RULE_ROOT_NAMES,
+    text_chunks=True,  # 1.5.25: one Text per non-empty text_delta chunk (_step)
 )
 
 
@@ -508,7 +542,7 @@ class AgyAdapter:
             expected_auth_sources=None,  # agy init has no auth info (§6.3)
             watched_files=(settings_path,),
             home_files=tuple(home / rel for rel in HOME_FILES_REL),
-            home_scrub=tuple(home / rel for rel in CARRYOVER_REL),
+            home_scrub=tuple(home / rel for rel in HOME_SCRUB_REL),
             home_lock=home,
             link_guard=tuple(self._protected_for(spec.state_dir, home)),
             role=role,
@@ -663,7 +697,10 @@ class AgyAdapter:
         servers (none for a worker; the commander's own file is written by orch).
         config.json (shared permission rules): no allow rules. hooks.json: no hooks.
         GEMINI.md / AGENTS.md (``GLOBAL_RULES_REL``) and the global customizations
-        (``CUSTOMIZATION_REL``): blank only. JSON is read as agy's Go decoder would see it:
+        (``CUSTOMIZATION_REL``): blank only. bin/agentapi (``AGENTAPI_REL``): agy's
+        two-line wrapper naming the launch's own agy (``agentapi_kind``; the only case
+        that reads a file itself: the two binaries, when it names the PATH agy). JSON is
+        read as agy's Go decoder would see it:
         a repeated key or a key that differs from agy's only in case is refused (``_loads``).
         P0-CONFIRM: the config.json and hooks.json shapes (1.5.24 strings only); a file
         that does not parse as a JSON object is refused. Each problem is
@@ -672,7 +709,9 @@ class AgyAdapter:
         if text is None:
             return []
         rel = _home_rel(launch, path)
-        if path.suffix.lower() == ".md":
+        if rel == AGENTAPI_REL:
+            inner = _check_agentapi(launch, text)
+        elif path.suffix.lower() == ".md":
             # Global rules: never the file's text in the detail (it is not ours).
             inner = (
                 [Problem(code=pc.HOME_FILE_UNSAFE, detail="global rules file is not empty")]
@@ -1026,6 +1065,101 @@ def _home_rel(launch: Launch, path: Path) -> Path:
         return path
 
 
+_AGENTAPI_RE = re.compile(r'#!/bin/sh\nexec "(/[^"\\$`\x00-\x1f\x7f]*)" agentapi "\$@"\n')
+
+
+#: ``agentapi_kind``: what bin/agentapi names, without the path itself. The first three
+#: are agy's own wrapper for this launch; the others are refused (``_check_agentapi``).
+AGENTAPI_OK_KINDS = frozenset({"launch_exe", "launch_exe_realpath", "path_agy_same_bytes"})
+_AGENTAPI_PROBLEMS = {
+    "not_wrapper": "not agy's two-line agentapi wrapper",
+    "no_launch_exe": "agentapi wrapper, but no absolute exe to compare",
+    "other_file": "agentapi wrapper names another file than the launched agy",
+}
+
+
+def agentapi_kind(launch: Launch, text: str | None) -> str:
+    """What bin/agentapi of the login home (``AGENTAPI_REL``) names, as a word that holds
+    no path: "absent"; "launch_exe" or "launch_exe_realpath" (``argv[0]`` as given or its
+    real path: the expected case); "path_agy_same_bytes" (``agy`` on the launch's PATH, as
+    the lookup gives it or its real path, whose bytes equal the launched file's);
+    "other_file"; "not_wrapper" (not exactly ``AGENTAPI_FORMAT`` with an absolute path the
+    shell takes as written: no quote, backslash, ``$``, backtick or control character);
+    "no_launch_exe".
+
+    P0-CONFIRM: that agy names the launched copy (Go's os.Executable). The paid runs of
+    2026-12-08 launched the PATH agy itself, so they cannot tell; a rerun with orch's
+    pinned copy (``orch-p0 checks run --agy <copy>``) records which one agy-home-carryover
+    saw. Until then the PATH agy is accepted too, but only with the same bytes as the
+    launched file (so the same version; one updated to another version is refused)."""
+    if text is None:
+        return "absent"
+    m = _AGENTAPI_RE.fullmatch(text)
+    if m is None:
+        return "not_wrapper"
+    named = m.group(1)
+    exe = launch.argv[0] if launch.argv else ""
+    if not exe or not os.path.isabs(exe):
+        return "no_launch_exe"
+    if named == exe:
+        return "launch_exe"
+    real = os.path.realpath(exe)
+    if named == real:
+        return "launch_exe_realpath"
+    # The PATH agy as a lookup gives it (a symlink, say) or its real path; bytes compared
+    # through links (``_same_bytes`` stats with them followed).
+    found = shutil.which(HARNESS, path=launch.env.get("PATH") or "")
+    path_agy = (found, os.path.realpath(found)) if found and os.path.isabs(found) else ()
+    if named in path_agy and _same_bytes(named, real):
+        return "path_agy_same_bytes"
+    return "other_file"
+
+
+def _check_agentapi(launch: Launch, text: str) -> list[Problem]:
+    """bin/agentapi after the run (or before a launch, after the scrub): absent or agy's
+    own wrapper for this launch (``agentapi_kind``). The detail never holds the file's text
+    (it may not be agy's)."""
+    kind = agentapi_kind(launch, text)
+    if kind == "absent" or kind in AGENTAPI_OK_KINDS:
+        return []
+    return [Problem(code=pc.HOME_FILE_UNSAFE, detail=_AGENTAPI_PROBLEMS[kind])]
+
+
+#: ``_same_bytes`` answers by both files' identity (path, device, inode, size, mtime).
+_SAME_BYTES: dict[tuple[Any, ...], bool] = {}
+_SAME_BYTES_MAX = 64
+
+
+def _same_bytes(a: str, b: str) -> bool:
+    """Whether the regular files ``a`` and ``b`` hold the same bytes (size, then SHA-256),
+    remembered per pair of file identities so a launch hashes an unchanged pair once."""
+    try:
+        sa, sb = os.stat(a), os.stat(b)
+    except OSError:
+        return False
+    if not (stat.S_ISREG(sa.st_mode) and stat.S_ISREG(sb.st_mode)) or sa.st_size != sb.st_size:
+        return False
+    key = tuple((p, s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns) for p, s in ((a, sa), (b, sb)))
+    hit = _SAME_BYTES.get(key)
+    if hit is None:
+        try:
+            hit = _sha256(a) == _sha256(b)
+        except OSError:
+            return False
+        if len(_SAME_BYTES) >= _SAME_BYTES_MAX:
+            _SAME_BYTES.clear()
+        _SAME_BYTES[key] = hit
+    return hit
+
+
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _check_rules_file(text: str, *, hooks: bool) -> list[Problem]:
     """config.json (shared permission rules) or hooks.json of the login home: no allow
     rules, no hooks. Shapes are P0-CONFIRM (1.5.24 strings), so anything that is not a
@@ -1244,8 +1378,10 @@ def _step(obj: dict[str, Any]) -> list[Event]:
     payload = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else obj
     state = _norm_state(payload.get("status") or payload.get("state"))
     events: list[Event] = []
-    delta = payload.get("delta")
-    if isinstance(delta, str) and delta:
+    # 1.5.25 (paid P0 recordings) streams the answer as "text_delta" chunks on
+    # agent_response steps, empty chunks included; "delta" is the 1.5.24 guess.
+    delta = _str(payload, "text_delta", "delta")
+    if delta is not None:
         events.append(Text(harness=HARNESS, raw=obj, text=delta))
     elif isinstance(payload.get("text"), str) and payload["text"]:
         # P0-CONFIRM: assumed to be a complete chunk, not the text so far.

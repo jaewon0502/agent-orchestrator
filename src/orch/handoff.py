@@ -266,6 +266,8 @@ WRAP_PREFIX = "│ "
 #: P1a-DEFAULT: caps on text placed in the prompt.
 GOAL_MAX_CHARS = 4000
 HANDOFF_MAX_CHARS = 12000
+#: P1a-DEFAULT: reset seed paths named in the worker prompt (``seed_reset``).
+SEED_RESET_LISTED = 20
 
 
 def strip_controls(text: str) -> str:
@@ -320,6 +322,7 @@ def render_worker_prompt(
     decisions: Sequence[str] = (),
     marker: str | None = None,
     seeded: bool = False,
+    seed_reset: Sequence[str] = (),
 ) -> str:
     """The R1 worker prompt for one card (short, literal Korean).
 
@@ -330,6 +333,8 @@ def render_worker_prompt(
     only. ``marker``: the untrusted block marker (default: random, §16.7).
     ``seeded``: the work tree starts from the previous attempt's snapshot (``kv_resume``);
     with a fix list in the handoff (DN-16) the worker then fixes only those items.
+    ``seed_reset``: paths of that snapshot the manager put back as the start tree has them
+    (DN-33: the card may not write them), named so the worker does not redo them.
     """
     marker = marker or secrets.token_hex(8)
     spec = card.spec
@@ -361,6 +366,15 @@ def render_worker_prompt(
         lines += ["", "먼저 읽을 파일:", *_bullets(spec.context_files, marker, "")]
     if decisions:
         lines += ["", "지켜야 할 결정:", *_bullets(decisions, marker, "")]
+    if seeded and seed_reset:
+        lines += [
+            "",
+            "이전 시도의 변경 가운데 이 카드가 바꿀 수 없는 경로는 시작 상태로 되돌려 두었다 "
+            "(다시 바꾸지 않는다):",
+            *_bullets(seed_reset[:SEED_RESET_LISTED], marker, ""),
+        ]
+        if len(seed_reset) > SEED_RESET_LISTED:
+            lines.append(f"- 외 {len(seed_reset) - SEED_RESET_LISTED}개")
     lines += [
         "",
         "규칙:",
