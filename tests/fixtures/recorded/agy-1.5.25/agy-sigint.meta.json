@@ -1,0 +1,30 @@
+{
+  "argv": [
+    "-p",
+    "Use your shell tool to run exactly: sleep 120 ; then reply DONE.",
+    "--output-format",
+    "stream-json",
+    "--disable-slash-commands",
+    "--settings",
+    "/orch-p0/attempt/state/agy-settings.json",
+    "--log-file",
+    "/orch-p0/attempt/state/agy.log",
+    "--mode",
+    "accept-edits",
+    "--model",
+    "gemini-4-neon-medium",
+    "--sandbox"
+  ],
+  "check": "agy-sigint",
+  "cli_version": null,
+  "duration_s": 25.4,
+  "exit_code": 1,
+  "harness": "agy",
+  "outcome": "timeout_infra",
+  "recorded_at": "2026-12-07T09:35:18Z",
+  "role": "r1",
+  "sent_messages": [],
+  "source": "orch-p0 checks run --record-fixtures (DESIGN §14 P0)",
+  "stop_reason": "deadline",
+  "term_signal": null
+}

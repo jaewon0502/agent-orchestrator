@@ -38,6 +38,7 @@ MODE_NOT_ALLOWED = "mode_not_allowed"  # agy auto mode before P0 measures it (§
 MISSING_MODEL = "missing_model"  # model always explicit (§7.2)
 SANDBOX_MISSING = "sandbox_missing"  # agy worker without --sandbox (§7.1)
 ROLE_MODE_MISMATCH = "role_mode_mismatch"  # configured permission mode is not the role's mode
+ROLE_ALLOW_RULE = "role_allow_rule"  # claude allow rule beyond the role's lock (§7.2 scrub)
 COMMANDER_BUILTIN_TOOLS = "commander_builtin_tools"  # claude commander needs --tools "" (§16.8)
 R0_TOOLS_NOT_READ_ONLY = "r0_tools_not_read_only"  # claude R0 tools beyond Read/Glob/Grep (§7.1)
 
@@ -78,6 +79,9 @@ G1_CREDITS_ENABLED = "g1_credits_enabled"  # useG1Credits on while policy is off
 G1_CREDITS_NOT_EXPLICIT = "g1_credits_not_explicit"
 MCP_CONFIG_INVALID = "mcp_config_invalid"
 MCP_CONFIG_MISMATCH = "mcp_config_mismatch"
+#: A workspace rule file at the top of the workdir that the CLI would put into the model
+#: (agy AGENTS.md, GEMINI.md, .agents/; §7.2, §9.3). orch hides them from its workdirs.
+WORKSPACE_RULES_PRESENT = "workspace_rules_present"
 
 # -------------------- init event (check_init)
 # The init event must match the launch, else harness_drift (§7.2, §14 P0).
@@ -90,7 +94,9 @@ AUTH_SOURCE_MISMATCH = "auth_source_mismatch"  # wrong auth route (§6.3)
 PERMISSION_MODE_MISMATCH = "permission_mode_mismatch"  # e.g. an ignored --settings file
 INIT_PERMISSION_MODE_MISSING = "init_permission_mode_missing"
 MODEL_MISMATCH = "model_mismatch"
-SANDBOX_UNAVAILABLE = "sandbox_unavailable"  # agy reports no sandbox for a writing role (§7.1)
+#: The CLI reports no sandbox for a launch that runs commands (§7.1): agy for a writing
+#: role, claude (init ``sandbox_enabled`` false) for one with Bash.
+SANDBOX_UNAVAILABLE = "sandbox_unavailable"
 CWD_MISMATCH = "cwd_mismatch"
 CLI_VERSION_MISSING = "cli_version_missing"
 CLI_VERSION_UNTESTED = "cli_version_untested"  # §4.7 tested range
@@ -102,6 +108,12 @@ LAUNCH_FILES_FAILED = "launch_files_failed"  # OSError while writing them
 SPAWN_FAILED = "spawn_failed"
 INIT_TIMEOUT = "init_timeout"  # output arrived but no init event: likely format drift
 SETTINGS_CHANGED = "settings_changed"  # a watched file's hash changed during the run (§14 P0)
+#: A login-home file the CLI reads holds what would weaken the next launch: an MCP server,
+#: an allow rule, a hook, the API route (agy login homes, §6.3). Checked by content.
+HOME_FILE_UNSAFE = "home_file_unsafe"
+#: Another orch process (a paid P0 check, ``orch-p0 agy-login``, the manager) holds the
+#: launch's login home (``orch.homelock``): not started, tried again later (DN-20).
+LOGIN_HOME_BUSY = "login_home_busy"
 
 # -------------------- detection (orch.adapters.detect)
 
@@ -162,6 +174,7 @@ PRECHECK = frozenset(
         MISSING_MODEL,
         SANDBOX_MISSING,
         ROLE_MODE_MISMATCH,
+        ROLE_ALLOW_RULE,
         COMMANDER_BUILTIN_TOOLS,
         R0_TOOLS_NOT_READ_ONLY,
         MULTIPLE_CREDENTIALS,
@@ -194,6 +207,7 @@ PRECHECK = frozenset(
         G1_CREDITS_NOT_EXPLICIT,
         MCP_CONFIG_INVALID,
         MCP_CONFIG_MISMATCH,
+        WORKSPACE_RULES_PRESENT,
     }
 )
 
@@ -214,7 +228,17 @@ INIT_CHECK = frozenset(
     }
 )
 
-PROC = frozenset({LAUNCH_FILES_UNSAFE, LAUNCH_FILES_FAILED, SPAWN_FAILED, INIT_TIMEOUT, SETTINGS_CHANGED})
+PROC = frozenset(
+    {
+        LAUNCH_FILES_UNSAFE,
+        LAUNCH_FILES_FAILED,
+        SPAWN_FAILED,
+        INIT_TIMEOUT,
+        SETTINGS_CHANGED,
+        HOME_FILE_UNSAFE,
+        LOGIN_HOME_BUSY,
+    }
+)
 
 DETECT = frozenset(
     {
@@ -254,7 +278,7 @@ ATTEMPT = frozenset({WRAPPED_MISMATCH})
 
 #: Run problems that make the attempt harness_drift (§5, §7.2, §14 P0). Precheck and
 #: detection problems are not here: nothing ran, so there is no attempt outcome.
-HARNESS_DRIFT = INIT_CHECK | {SETTINGS_CHANGED, INIT_TIMEOUT}
+HARNESS_DRIFT = INIT_CHECK | {SETTINGS_CHANGED, INIT_TIMEOUT, HOME_FILE_UNSAFE}
 
 #: Every known code.
 ALL = PRECHECK | INIT_CHECK | PROC | DETECT | JUDGE | ATTEMPT

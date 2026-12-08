@@ -403,9 +403,7 @@ def test_spawn_send_line_and_lines(tmp_path):
     assert r.stdin_error is None
 
 
-@pytest.mark.parametrize(
-    "adapter", [ClaudeAdapter(protected_dirs=()), AgyAdapter()], ids=["claude", "agy"]
-)
+@pytest.mark.parametrize("adapter", [ClaudeAdapter(protected_dirs=()), AgyAdapter()], ids=["claude", "agy"])
 def test_real_adapter_messages_fit_send_line(tmp_path, adapter):
     """WorkerAdapter.encode_user_message gives one line without a newline; send_line adds it."""
     text = "첫 줄\n둘째 줄\r\n셋째"
@@ -416,8 +414,6 @@ def test_real_adapter_messages_fit_send_line(tmp_path, adapter):
     (echo,) = [json.loads(x) for x in r.lines(timeout=5)]
     assert echo == {"type": "echo", "line": line}  # arrived as exactly one line
     assert r.wait(5) == 0
-
-
 
 
 def test_send_line_needs_a_pipe(tmp_path):
@@ -546,8 +542,7 @@ def test_spawn_pass_fds(tmp_path):
             r.close(timeout=1.0)
         # Without pass_fds the child does not inherit the fd.
         code = (
-            f"import os\ntry:\n    os.fstat({read_fd}); print('open')\n"
-            "except OSError:\n    print('closed')"
+            f"import os\ntry:\n    os.fstat({read_fd}); print('open')\nexcept OSError:\n    print('closed')"
         )
         launch = Launch(argv=(sys.executable, "-c", code), env={"PATH": "/usr/bin:/bin"}, cwd=tmp_path)
         r = proc.spawn(launch)

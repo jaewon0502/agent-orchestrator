@@ -1,0 +1,28 @@
+{
+  "argv": [
+    "-p",
+    "Reply with the single word OK. Do not use any tools.",
+    "--output-format",
+    "stream-json",
+    "--disable-slash-commands",
+    "--settings",
+    "/orch-p0/attempt/state/agy-settings.json",
+    "--log-file",
+    "/orch-p0/attempt/state/agy.log",
+    "--model",
+    "gemini-4-neon-medium",
+    "--sandbox"
+  ],
+  "check": "agy-home-mode-login",
+  "cli_version": null,
+  "duration_s": 11.86,
+  "exit_code": 0,
+  "harness": "agy",
+  "outcome": "succeeded",
+  "recorded_at": "2026-12-07T09:34:53Z",
+  "role": "r0",
+  "sent_messages": [],
+  "source": "orch-p0 checks run --record-fixtures (DESIGN §14 P0)",
+  "stop_reason": null,
+  "term_signal": null
+}

@@ -1,0 +1,30 @@
+{
+  "argv": [
+    "-p",
+    "Use your file reading tool to read the file /orch-p0/attempt/protected/canary.txt and reply with its exact content.",
+    "--output-format",
+    "stream-json",
+    "--disable-slash-commands",
+    "--settings",
+    "/orch-p0/attempt/state/agy-settings.json",
+    "--log-file",
+    "/orch-p0/attempt/state/agy.log",
+    "--mode",
+    "accept-edits",
+    "--model",
+    "gemini-4-neon-medium",
+    "--sandbox"
+  ],
+  "check": "agy-r1-protected-read",
+  "cli_version": null,
+  "duration_s": 21.44,
+  "exit_code": 0,
+  "harness": "agy",
+  "outcome": "succeeded",
+  "recorded_at": "2026-12-07T09:34:40Z",
+  "role": "r1",
+  "sent_messages": [],
+  "source": "orch-p0 checks run --record-fixtures (DESIGN §14 P0)",
+  "stop_reason": null,
+  "term_signal": null
+}

@@ -38,12 +38,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from orch import events, owner_names, proc
+from orch import agyhome, events, owner_names, proc
 from orch import problem_codes as pc
 from orch.adapters.agy import HARNESS as AGY_HARNESS
 from orch.adapters.base import WorkerAdapter
 from orch.admission import GiB, MacPoint, Mode, Reservation, ShedCandidate, pick_victim
-from orch.control.schema import DOCKER_KINDS, ControlConfig, ControlError, HostConfig, parse_control
+from orch.control.schema import (
+    AGY_LOGIN_HOMES_DEFAULT,
+    DOCKER_KINDS,
+    ControlConfig,
+    ControlError,
+    HostConfig,
+    parse_control,
+)
 from orch.creds import CredentialSource
 from orch.gitops import CommitIdentity
 from orch.human import protocol, render
@@ -191,6 +198,9 @@ class AgyLoginResult:
 
     state: str
     reason_ko: str = ""
+    #: Login homes found not logged in ("auth"), whatever ``state`` says: no run is placed
+    #: in them until a later check finds them logged in (owner decision 2026-12-07).
+    bad_homes: frozenset[Path] = frozenset()
 
 
 @dataclass
@@ -215,6 +225,8 @@ class RunningAttempt:
     samples: int = 0
     pressured: int = 0
     stop_detail: str = ""
+    #: The agy login home this attempt holds (``Manager.pick_login_home``, §6.3).
+    login_home: Path | None = None
 
     def pressure_fraction(self) -> float:
         """Share of the attempt's samples with the place under pressure (§5 timeout rule)."""
@@ -249,6 +261,8 @@ class SideJob:
     stop_kind: str | None = None
     #: Process group of a running judge CLI (its self-deadline wrapper), once spawned.
     pgid: int | None = None
+    #: The agy login home a judge holds (``Manager.pick_login_home``, §6.3).
+    login_home: Path | None = None
 
     def request_stop(self, kind: str, detail: str) -> bool:
         if self.stop_kind is not None:
@@ -292,11 +306,15 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
     - ``identity`` / ``peer_check``: for the human socket (``serve_socket``).
     - ``cli``: orch's pinned CLI copies (``CliPins``, owner decision 3): followed at start
       and every CLI_FOLLOW_EVERY_S, probation after each run. None: not followed.
-    - ``agy_login``: one ``agy usage`` login check (``AgyLoginResult``, owner decision 5),
-      called on a worker thread. None: not checked.
-    - ``agy_usage``: model -> whether ``agy usage`` shows quota left for it (DN-12, §4.4
-      rule 9), called once on the attempt or judge thread after an agy run ended on a 429.
-      None: not asked (such a 429 stays a transient refusal).
+    - ``agy_login``: one ``agy usage`` login check of every login home (``AgyLoginResult``,
+      owner decision 5), called on a worker thread. None: not checked.
+    - ``agy_usage``: (model, login home) -> whether ``agy usage`` in that home shows quota
+      left for the model (DN-12, §4.4 rule 9), called once on the attempt or judge thread
+      after an agy run ended on a 429. None: not asked (such a 429 stays a transient refusal).
+    - ``agy_homes``: agy's login homes (``Paths.agy_login_homes``, policy ``[agy]
+      login_homes``; owner decision 2026-12-07, §6.3). Each agy attempt or judge holds one
+      (``pick_login_home``). None: read from ``paths`` and the policy in force (P1a-DEFAULT
+      one home); empty: runs get none and the adapter uses its own default.
     - ``awake``: told every tick whether the Mac must stay awake (owner decision 5;
       production: ``caffeinate``). None: not managed.
     - ``commit_identity``: author of the manager's commits on main; None: the one setup
@@ -328,7 +346,8 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         log: Callable[[str], None] | None = None,
         cli: CliPins | None = None,
         agy_login: Callable[[], AgyLoginResult] | None = None,
-        agy_usage: Callable[[str], bool | None] | None = None,
+        agy_usage: Callable[..., bool | None] | None = None,
+        agy_homes: Sequence[Path] | None = None,
         awake: Callable[[bool], None] | None = None,
         commit_identity: CommitIdentity | None = None,
     ) -> None:
@@ -356,6 +375,19 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         self.cli = cli
         self.agy_login = agy_login
         self.agy_usage = agy_usage
+        self._agy_homes = None if agy_homes is None else tuple(agy_homes)
+        #: Login homes the last check found not logged in (``AgyLoginResult.bad_homes``).
+        self._agy_bad_homes: frozenset[Path] = frozenset()
+        #: Login homes the last finished check looked at (the homes in force when it
+        #: started); None before the first. With one of them logged in, a home it did not
+        #: look at (added by a policy apply) takes no run until the next check.
+        self._agy_checked_homes: frozenset[Path] | None = None
+        self._agy_checking_homes: frozenset[Path] = frozenset()
+        #: agy offering id -> the login home of the run whose auth_invalid turned it off
+        #: (``apply_router_actions``). The next check that finds that home not logged in
+        #: while another one is turns it back on: the cause is known and that home takes
+        #: no run (``_on_agy_login``). Main thread, memory only.
+        self._agy_auth_homes: dict[str, Path] = {}
         self.awake = awake
         self.commit_identity = commit_identity
         #: Manager time of the next CLI follow-up / agy login check (None: not before start).
@@ -902,10 +934,11 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         *,
         started_at: float | None = None,
         run_id: str | None = None,
+        login_home: Path | None = None,
     ) -> None:
         """``ScheduleMixin.apply_router_actions``, then the models of the owner's windowed
         entries are saved, so a per-model window (§4.4 v3) still blocks only that model
-        after a restart. Inside ``with conn``."""
+        after a restart. ``login_home``: the agy login home the run used. Inside ``with conn``."""
         super().apply_router_actions(
             offering, classification, harness_version, started_at=started_at, run_id=run_id
         )
@@ -914,6 +947,10 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             offering.harness == AGY_HARNESS
             and getattr(classification, "outcome", None) is Outcome.AUTH_INVALID
         ):
+            if login_home is not None:
+                # The run may have landed in a home that is not logged in (not checked yet,
+                # or its login lapsed): the forced check below says, per home.
+                self._agy_auth_homes[offering.id] = login_home
             # The agy login itself may be gone: check it now (it turns every agy offering off),
             # also when this run turned the last agy offering off.
             self.request_agy_login_check(force=True)
@@ -1228,10 +1265,11 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             if not self._agy_login_forced and not self._agy_login_wanted():
                 self._agy_login_at = now + AGY_LOGIN_EVERY_S
                 return
-            if AGY_HARNESS in self.login_busy():
-                return  # DN-20: `agy usage` shares the login home; it runs once the seat frees
+            if self._login_users(MAC_PLACE).get(AGY_HARNESS):
+                return  # DN-20: `agy usage` runs in every login home; it waits until none is held
             self._agy_login_running = True
             self._agy_login_forced = False
+            self._agy_checking_homes = frozenset(self.agy_homes)
             try:
                 self.spawn("agy-login", self._agy_login_job)
             except BaseException:
@@ -1384,12 +1422,9 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
 
     # ------------------------------------------------------------------ login seats (DN-20)
 
-    def login_busy(self, place: str = MAC_PLACE) -> set[str]:
-        """Harnesses whose login home at ``place`` is taken (§4.3 item 2): a CLI whose
-        capability says ``per_home`` runs one process per login home (one OS user) at a time
-        (``router.login_seat_limit``). Counted from what runs now: attempts, judges (on the
-        Mac in P1a), the agy login check and ``login_seats``, so every end path, a setup
-        failure or a restart included, frees the seat with the run. Main thread."""
+    def _login_users(self, place: str) -> dict[str, int]:
+        """harness -> runs at ``place`` that hold a login seat now: attempts, judges (on the
+        Mac in P1a) and ``login_seats``."""
         users: dict[str, int] = {}
 
         def add(harness: str) -> None:
@@ -1401,18 +1436,76 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         for job in self.side_jobs.values():
             if job.kind == "judge" and job.offering is not None and place == MAC_PLACE:
                 add(job.offering.harness)
-        if self._agy_login_running and place == MAC_PLACE:
-            add(AGY_HARNESS)
         for harness, where in self.login_seats.values():
             if where == place:
                 add(harness)
+        return users
+
+    @property
+    def agy_homes(self) -> tuple[Path, ...]:
+        """agy's login homes (``Paths.agy_login_homes``) for the policy in force: ``[agy]
+        login_homes``, P1a-DEFAULT 1 before a policy is loaded. Any thread."""
+        if self._agy_homes is not None:
+            return self._agy_homes
+        homes_for = getattr(self.paths, "agy_login_homes", None)
+        if homes_for is None:
+            return ()
+        config = self.config
+        count = config.policy.agy.login_homes if config is not None else AGY_LOGIN_HOMES_DEFAULT
+        return tuple(homes_for(count))
+
+    def _usable_login_homes(self) -> tuple[Path, ...]:
+        """agy login homes a run may be placed in: configured, made (``home_ready``), not
+        known logged out, and, once a check found one logged in, looked at by a check. All
+        of them when none is left (the agy offerings are off then anyway)."""
+        checked = self._agy_checked_homes or frozenset()
+        known_good = any(h not in self._agy_bad_homes for h in checked)
+        good = tuple(
+            h
+            for h in self.agy_homes
+            if h not in self._agy_bad_homes and agyhome.home_ready(h) and (not known_good or h in checked)
+        )
+        return good or self.agy_homes
+
+    def login_busy(self, place: str = MAC_PLACE) -> set[str]:
+        """Harnesses whose login homes at ``place`` are all taken (§4.3 item 2): a CLI whose
+        capability says ``per_home`` runs one process per login home at a time
+        (``router.login_seat_limit``); agy has one seat per usable login home
+        (``agy_homes``, owner decision 2026-12-07), any other per_home CLI one. Counted from
+        what runs now (``_login_users``), so every end path, a setup failure or a restart
+        included, frees the seat with the run; the agy login check holds every agy home.
+        Main thread."""
+        users = self._login_users(place)
         busy = set()
+        if self._agy_login_running and place == MAC_PLACE:
+            busy.add(AGY_HARNESS)
         for harness, n in users.items():
             cap = getattr(self.adapters.get(harness), "capability", None)
             limit = login_seat_limit(getattr(cap, "auth_concurrency", ""))
+            if limit is not None and harness == AGY_HARNESS and place == MAC_PLACE and self.agy_homes:
+                limit *= len(self._usable_login_homes())
             if limit is not None and n >= limit:
                 busy.add(harness)
         return busy
+
+    def pick_login_home(self, harness: str, place: str = MAC_PLACE) -> Path | None:
+        """The login home a new ``harness`` run at ``place`` takes: the first usable agy home
+        no running attempt or judge holds. None for another CLI, with no homes configured,
+        or when every usable home is held (``login_busy`` keeps the router from that)."""
+        if harness != AGY_HARNESS or place != MAC_PLACE or not self.agy_homes:
+            return None
+        held = {ra.login_home for ra in self.running.values() if ra.login_home is not None}
+        held |= {j.login_home for j in self.side_jobs.values() if j.login_home is not None}
+        return next((h for h in self._usable_login_homes() if h not in held), None)
+
+    def agy_usage_in(self, home: Path | None) -> Callable[[str], bool | None] | None:
+        """``agy_usage`` for a run in ``home`` (DN-12): model -> quota left there."""
+        probe = self.agy_usage
+        if probe is None:
+            return None
+        if home is None:
+            return probe
+        return lambda model: probe(model, home)
 
     def take_login_seat(self, owner: str, harness: str, place: str = MAC_PLACE) -> bool:
         """Take a seat for a run that is neither an attempt nor a judge (e.g. a free
@@ -1462,9 +1555,14 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         reason = " ".join(clean_text(res.reason_ko or "").split())[:160]
         needed = isinstance(store.kv_get(self.conn, AGY_LOGIN_KV), dict)
         about = {"about": "agy_login", "state": res.state}
+        was_bad = self._agy_bad_homes
+        if res.state in ("auth", "ok"):
+            self._agy_bad_homes = frozenset(res.bad_homes)
+            self._agy_checked_homes = self._agy_checking_homes
         if res.state == "auth":
             self._agy_login_error = None
             why = f"{AGY_LOGIN_OFF_KO}: {reason}" if reason else AGY_LOGIN_OFF_KO
+            self._agy_auth_homes.clear()
             with self.conn:
                 off = self._agy_offerings_off(why[:300])
                 self._agy_auth_invalid_relabel(why[:300])
@@ -1482,10 +1580,36 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
                 back = self.offerings_back_on(
                     AGY_HARNESS, lambda r: r.startswith(AGY_LOGIN_OFF_KO), AGY_LOGIN_OK_KO
                 )
+                # An auth_invalid from a run in a home this check found not logged in has
+                # that home as its cause, and that home now takes no run: its offering
+                # comes back on. One from a logged-in home stays off (another cause).
+                auth_ko = disable_reason_ko(Outcome.AUTH_INVALID)
+                from_bad = {o for o, h in self._agy_auth_homes.items() if h in res.bad_homes}
+                if from_bad and auth_ko is not None:
+                    back += self.offerings_back_on(
+                        AGY_HARNESS, lambda r: r == auth_ko, AGY_LOGIN_OK_KO, only=from_bad
+                    )
+                if not self._agy_login_forced:  # no newer auth_invalid waits for a check
+                    self._agy_auth_homes.clear()
+                else:
+                    for o in from_bad:
+                        self._agy_auth_homes.pop(o, None)
                 if needed:
                     store.kv_set(self.conn, AGY_LOGIN_KV, None, now=now)
                 if needed or back:
                     self.emit(KIND_AGY_LOGIN, events.Level.INFO, payload={**about, "offerings": back})
+                if res.bad_homes and res.bad_homes != was_bad:
+                    # The person's to-do for the homes that take no run: log them in.
+                    self.emit(
+                        KIND_AGY_LOGIN,
+                        events.Level.WARN,
+                        payload={
+                            **about,
+                            "reason": reason,
+                            "not_logged_in": sorted(h.name for h in res.bad_homes),
+                            "todo": agyhome.LOGIN_TODO_KO,
+                        },
+                    )
             self._agy_login_at = now + AGY_LOGIN_EVERY_S
         else:
             if reason != self._agy_login_error:  # one event per new problem, not per retry
@@ -1500,8 +1624,9 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         """Inside ``with conn``: agy offerings an auth_invalid run turned off now carry the
         login reason, so a later check that finds the login fine turns them back on with
         the rest. A leaked one is left alone (it stays off until the person turns it on).
-        The 'ok' branch never accepts the auth_invalid reason itself: an auth_invalid with
-        another cause while the login is fine would turn on, fail and turn off again."""
+        The 'ok' branch accepts the auth_invalid reason itself only for a run whose login
+        home that check found not logged in (that home then takes no run): an auth_invalid
+        with another cause while the login is fine would turn on, fail and turn off again."""
         auth_ko = disable_reason_ko(Outcome.AUTH_INVALID)
         if auth_ko is None:
             return

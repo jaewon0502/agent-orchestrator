@@ -16,7 +16,9 @@ when the copy could not be made or could not run and the original file is used),
 followed after the free checks below), ``rejected`` (reason or null) and
 ``attempts`` (finished attempts counted during probation). ``refused`` keeps the
 last free-check refusals; ``seen`` is the PATH file last judged, so an unchanged
-file costs one ``stat`` and is never asked about twice.
+file costs one ``stat`` and is never asked about twice. It also records whether a
+version was pinned then: a refusal for lack of a pinned version to compare with is
+judged again once one is pinned.
 
 Free checks for a newer version on PATH (``follow_up``), the owner's manual check
 of 2.1.337 made automatic. Only ``--version`` and help commands run (§19.4 item 2):
@@ -741,6 +743,7 @@ class CliVersions:
         *,
         exe: str | None = None,
         extra_help: Iterable[Sequence[str]] | None = None,
+        exe_name: str | None = None,
     ) -> Pinned:
         """The pinned binary to launch now (§4.7).
 
@@ -748,7 +751,9 @@ class CliVersions:
         (``tested_versions`` or auto-promoted). Otherwise pins the CLI found on PATH
         (``exe``, default the harness name) when detection accepts it, and failing
         that falls back to ``previous``. Does not follow a newer version that needs
-        the free checks; ``follow_up`` does.
+        the free checks; ``follow_up`` does. ``exe_name``: file name of the copy
+        (default: the base name of ``exe``), e.g. the harness name for a tested
+        version's binary that an updater left under another name.
         """
         harness = capability.harness
         st = self._load(harness)
@@ -759,7 +764,9 @@ class CliVersions:
             if self._usable(capability, st, st["current"]):
                 return self._pinned(harness, st, "kept")
             extra = EXTRA_HELP.get(harness, ()) if extra_help is None else tuple(map(tuple, extra_help))
-            version, problems, installed = self._pin_from_path(capability, st, exe=exe, extra=extra)
+            version, problems, installed = self._pin_from_path(
+                capability, st, exe=exe, extra=extra, exe_name=exe_name
+            )
             if installed is not None:
                 assert version is not None
                 old = st["current"]
@@ -799,13 +806,14 @@ class CliVersions:
         *,
         exe: str | None,
         extra: Sequence[Sequence[str]],
+        exe_name: str | None = None,
     ) -> tuple[str | None, list[Problem], dict[str, Any] | None]:
         """ensure_pinned's check of the PATH file: (version, problems, installed entry or None)."""
         harness = capability.harness
         resolved, problem = detect.resolve_exe(exe or harness, env_path=self.env_path)
         if resolved is None:
             return None, [problem or Problem(code=pc.EXE_MISSING, detail=exe or harness)], None
-        name, allowed = self._exe_name(exe, harness), self._allowed(st)
+        name, allowed = self._exe_name(exe_name or exe, harness), self._allowed(st)
         with self._checked(capability, resolved, extra=extra, exe_name=name, allowed=allowed) as chk:
             det = chk.probe.detection
             problems = [*chk.problems, *det.problems]
@@ -857,7 +865,7 @@ class CliVersions:
                 message_ko=f"{harness}: PATH에서 실행 파일을 찾지 못함",
             )
         seen = self._seen_key(capability, resolved, extra)
-        if seen is not None and st["seen"] == seen:
+        if self._seen_still(st, seen):
             return FollowUp(harness=harness, action="none", from_version=st["current"])
         # Checked outside the store lock: a hung CLI takes up to (2 + sub-commands) x
         # timeout_s (twice when the copy does not run) and must not hold up
@@ -867,7 +875,7 @@ class CliVersions:
             self._locked(harness),
         ):
             st = self._load(harness)
-            if seen is not None and st["seen"] == seen:
+            if self._seen_still(st, seen):
                 return FollowUp(harness=harness, action="none", from_version=st["current"])
             result, definitive = self._judge(capability, st, chk, extra=extra)
             if result.action == "refused" and result.to_version and definitive:
@@ -879,12 +887,27 @@ class CliVersions:
                 for v in sorted(st["refused"], key=_vkey)[:-KEEP_REFUSED]:
                     del st["refused"][v]
             if definitive:
-                st["seen"] = seen
+                st["seen"] = None if seen is None else {**seen, "pinned": st["current"] is not None}
             if result.action == "promoted":
                 st["refused"].pop(result.to_version or "", None)
             if definitive or result.action == "promoted":
                 self._save(harness, st)
             return result
+
+    @staticmethod
+    def _seen_still(st: Mapping[str, Any], seen: Mapping[str, Any] | None) -> bool:
+        """The PATH file was judged already and that judgment still holds.
+
+        ``seen`` also records whether a version was pinned then. A file refused because
+        nothing was pinned to compare its flags with is judged again once something is
+        pinned (e.g. a tested version given as ``orch-p0 detect --follow --baseline``).
+        """
+        old = st["seen"]
+        if seen is None or not isinstance(old, dict):
+            return False
+        if {k: v for k, v in old.items() if k != "pinned"} != dict(seen):
+            return False
+        return bool(old.get("pinned", True)) or st["current"] is None
 
     def _seen_key(
         self, capability: Capability, resolved: str, extra: Sequence[Sequence[str]]

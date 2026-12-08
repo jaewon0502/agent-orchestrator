@@ -235,6 +235,44 @@ def test_login_seat_bookkeeping_dn20(world: World) -> None:
     assert m.login_busy() == set()
 
 
+def test_each_agy_login_home_is_one_seat(world: World, tmp_path: Path) -> None:
+    """Owner decision 2026-12-07: agy runs one process per login home; with two homes two
+    agy runs go at once, each in its own home, and a home the login check found logged out
+    takes no run."""
+    from types import SimpleNamespace
+
+    from orch.manager.core import MAC_PLACE
+
+    h1, h2 = tmp_path / "agy-homes" / "1", tmp_path / "agy-homes" / "2"
+    for h in (h1, h2):
+        h.mkdir(parents=True, mode=0o700)  # made by `orch-p0 agy login` (home_ready)
+    results = [AgyLoginResult("ok", bad_homes=frozenset({h2}))]
+    m = world.start(agy_homes=(h1, h2), agy_login=lambda: results[0])
+    assert m.agy_homes == (h1, h2) and m.pick_login_home("agy") == h1
+    assert m.pick_login_home("claude") is None
+    assert m.take_login_seat("a", "agy") and m.login_busy() == set()  # two homes, two seats
+    assert m.take_login_seat("b", "agy") and m.login_busy() == {"agy"}
+    assert not m.take_login_seat("c", "agy")
+    m.release_login_seat("a")
+    m.release_login_seat("b")
+
+    held = SimpleNamespace(login_home=h1, place=MAC_PLACE, offering=SimpleNamespace(harness="agy"))
+    m.running["held"] = held  # no tick while this stand-in is in
+    try:
+        assert m.pick_login_home("agy") == h2 and m.login_busy() == set()
+    finally:
+        m.running.pop("held", None)
+
+    world.apply(m)  # agy offerings come on: the login check runs; home 2 is logged out
+    world.settle(m)
+    assert m.pick_login_home("agy") == h1
+    m.running["held"] = held
+    try:
+        assert m.pick_login_home("agy") is None and m.login_busy() == {"agy"}
+    finally:
+        m.running.pop("held", None)
+
+
 def test_agy_login_check_waits_for_the_seat_dn20(world: World) -> None:
     calls: list[int] = []
 

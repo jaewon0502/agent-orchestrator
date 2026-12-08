@@ -5,8 +5,23 @@ and turns stream-json stdout and stderr into ``orch.types`` events. It never
 spawns ``agy``.
 
 Formats are modeled on agy 1.5.24 from its changelog and binary strings
-(tests/fixtures/agy/SOURCES.md). Anything a paid P0 run must still confirm is
+(tests/fixtures/agy/SOURCES.md) and on the agy 1.5.25 paid P0 recordings
+(tests/fixtures/recorded/agy/). Anything a paid P0 run must still confirm is
 marked ``P0-CONFIRM`` and defaults to the safer choice.
+
+Login homes (owner decision 2026-12-07, DESIGN §6.3): agy 1.5.25 keeps its login per
+HOME. In the paid P0 run every launch with a fresh HOME printed "Authentication
+required. Please visit the URL to log in" and waited 60 s, so agy runs with HOME set to
+a persistent orch-owned login home (``LaunchSpec.login_home``, ``Paths.agy_home``),
+never the person's HOME and never a fresh one. The workdir, ``--settings`` and
+``--log-file`` are per run, but the home is not: agy keeps its conversations, their
+summaries, knowledge items and memories there, and its sandbox profile lets a run's
+commands write the knowledge, memory and scratch folders. So the runner clears those
+before each launch and after each run (``CARRYOVER_REL``, ``Launch.home_scrub``), holds
+the home's lock for the run (``Launch.home_lock``, one process per home across orch's
+processes), and checks the home's own config files by content (``check_home_file``),
+not hashed, because agy rewrites its settings.json at every start (it did so even in
+runs that ended at the login prompt).
 """
 
 from __future__ import annotations
@@ -48,32 +63,166 @@ from orch.types import (
 )
 
 HARNESS = "agy"
-TESTED_VERSIONS = "==1.5.24"
+TESTED_VERSIONS = ">=1.5.24,<=1.5.25"
 CREDENTIAL_KIND = "agy_os_login"  # the OS user's own Google login, no value (§6.3)
 AUTOUPDATE_ENV: Mapping[str, str] = MappingProxyType({"AGY_CLI_DISABLE_AUTO_UPDATE": "true"})  # §4.7
 
-# Files agy reads under HOME (1.5.24 strings, §7.2). Hashed during a run (§14 P0).
+# Files agy reads under HOME (1.5.24 strings, §7.2).
 SETTINGS_REL = Path(".gemini/antigravity-cli/settings.json")
 MCP_CONFIG_REL = Path(".gemini/config/mcp_config.json")
 SHARED_CONFIG_REL = Path(".gemini/config/config.json")  # shared permission rules
 HOOKS_REL = Path(".gemini/config/hooks.json")
-WATCHED_REL = (SETTINGS_REL, MCP_CONFIG_REL, SHARED_CONFIG_REL, HOOKS_REL)
+CLI_HOOKS_REL = Path(".gemini/antigravity-cli/hooks.json")
+#: Global rules agy adds to every conversation under that HOME (1.5.25 strings:
+#: "~/.gemini/GEMINI.md, ~/.gemini/AGENTS.md, or their ~/.gemini/config/ counterparts").
+#: orch writes none. In a login home shared by workers and judges one would carry text from
+#: one run (a build worker) into the next (its judge), so each must be absent or blank.
+GLOBAL_RULES_REL = (
+    Path(".gemini/GEMINI.md"),
+    Path(".gemini/AGENTS.md"),
+    Path(".gemini/config/GEMINI.md"),
+    Path(".gemini/config/AGENTS.md"),
+)
+#: P1a-DEFAULT (§7.2, §9.3): workspace files agy puts into the model by itself. The
+#: fourth paid P0 batch (agy 1.5.25, 2026-12-07, agy-workspace-rules) got the canary word
+#: of a workdir AGENTS.md, GEMINI.md and .agents/rules/ back with --settings and
+#: --disable-slash-commands on. Names from the 1.5.25 binary strings: the rule files,
+#: whose folder walk may go below the workdir top, at any depth; the customization
+#: folders (rules, skills, workflows, hooks, MCP, custom agents) ``.agents``/``.agent`` at
+#: any depth too (never source code), ``_agents``/``_agent`` only at the top (a source
+#: package may be called that). P0-CONFIRM: which depths agy really reads.
+WORKSPACE_RULE_NAMES = ("AGENTS.md", "GEMINI.md", ".agents", ".agent")
+WORKSPACE_RULE_ROOT_NAMES = ("_agents", "_agent")
+#: Global customizations agy 1.5.25 loads from HOME besides the rules files: the
+#: ``~/.gemini/config`` tree its binary documents (rules, skills, plugins with their own
+#: rules, hooks, MCP servers and sidecars, custom agents, workflows) and its sandbox
+#: profile lists as read paths, the user-global skills (changelog: "discovery of
+#: user-global skills in ~/.agents/skills") and the CLI's own skills folder. orch writes
+#: none of them: each must be absent (a folder, even an empty one, or a symlink is refused
+#: by the runner's read, ``orch.proc``) or a blank file. Not here: agy's own
+#: ``antigravity-cli/builtin`` (shipped skills and plugins) and ``antigravity-cli/mcp``
+#: (per-server tool lists agy caches for the commander's orch server).
+CUSTOMIZATION_REL = (
+    Path(".gemini/config/rules"),
+    Path(".gemini/config/rules.json"),
+    Path(".gemini/config/skills"),
+    Path(".gemini/config/skills.json"),
+    Path(".gemini/config/plugins"),
+    Path(".gemini/config/plugins.json"),
+    Path(".gemini/config/agents"),
+    Path(".gemini/config/agents.json"),
+    Path(".gemini/config/workflows"),
+    Path(".gemini/config/workflows.json"),
+    Path(".gemini/config/global_workflows"),
+    Path(".gemini/config/sidecars"),
+    Path(".gemini/antigravity-cli/skills"),
+    Path(".agents"),
+)
+#: Files of the login home that carry state from one run into the next. Checked by
+#: content before each launch and after each run (``check_home_file``), never hashed:
+#: agy 1.5.25 rewrote settings.json in every paid P0 run, also in runs that stopped at the
+#: login prompt before any model turn (agy-commander-lock: 1 s, no init), so a changed
+#: hash says nothing about the worker. What orch writes itself (the ``--settings`` file)
+#: is hashed (``Launch.watched_files``).
+HOME_FILES_REL = (
+    SETTINGS_REL,
+    MCP_CONFIG_REL,
+    SHARED_CONFIG_REL,
+    HOOKS_REL,
+    CLI_HOOKS_REL,
+    *GLOBAL_RULES_REL,
+    *CUSTOMIZATION_REL,
+)
+#: What agy 1.5.25 keeps in a login home from one conversation for the next: the
+#: conversation store and its summaries ("cascade-conversation-history-config" is on,
+#: max_conversations 20; the built-in prompt says past conversation logs can be
+#: retrieved), each conversation's brain folder, implicit context, and the knowledge items
+#: ("At the start of each conversation, you receive KI summaries") and memories, plus the
+#: scratch, worktree, plugin-data and artifact folders the sandbox profile opens to a
+#: run's commands for writing. A worker's planted text there would reach the next judge
+#: in the same home before it reads anything, so the runner removes them all before each
+#: launch and after each run (``Launch.home_scrub``, ``orch.proc.scrub_home``): every run
+#: starts from the login, settings and agy's own installed files only. Names from the
+#: 1.5.25 sandbox profile and the owner's login home after the paid P0 runs (names only).
+#: P0-CONFIRM: a paid canary that a planted item never reaches a later run.
+CARRYOVER_REL = tuple(
+    Path(".gemini/antigravity-cli") / name
+    for name in (
+        "conversations",
+        "conversation_summaries.db",
+        "conversation_summaries.db-wal",
+        "conversation_summaries.db-shm",
+        "cache/last_conversations.json",
+        "cache/conversation_metadata.json",
+        "brain",
+        "implicit",
+        "knowledge",
+        "memory",
+        "scratch",
+        "worktrees",
+        "plugin_data",
+        "html_artifacts",
+        "browser_recordings",
+    )
+) + (Path("memory"),)
+#: Keys of agy's home and session JSON files whose spelling matters, by their case-folded
+#: form. agy is a Go binary: encoding/json matches object keys to its struct tags without
+#: regard to case and keeps the first map's entries when a key repeats, where Python's
+#: ``json.loads`` is exact and keeps the last. ``_loads`` refuses both differences.
+_CASE_SENSITIVE_KEYS = {
+    k.casefold(): k
+    for k in (
+        "mcpServers",
+        "permissions",
+        "allow",
+        "deny",
+        "toolPermission",
+        "useG1Credits",
+        "modelProvider",
+        "agentMode",
+        "enableTerminalSandbox",
+        "hooks",
+    )
+}
 
 SETTINGS_FILE = "agy-settings.json"  # in state_dir, passed to --settings
 LOG_FILE = "agy.log"  # in state_dir, passed to --log-file
 
 MODE_PLAN = "plan"
 MODE_ACCEPT_EDITS = "accept-edits"
-#: R1 stays on accept-edits until P0 measures auto mode's quota use (§7.2).
-ALLOWED_MODES = frozenset({MODE_PLAN, MODE_ACCEPT_EDITS})
+#: R1 stays on accept-edits until P0 measures auto mode's quota use (§7.2). ``--mode plan``
+#: is not allowed: agy 1.5.25 said "warning: --mode plan has no effect while slash command
+#: expansion is disabled." (agy-home-mode-user recording) and orch always passes
+#: --disable-slash-commands; plan mode is the "/plan" prompt prefix (changelog 1.5.x).
+ALLOWED_MODES = frozenset({MODE_ACCEPT_EDITS})
 #: Modes that can write; they must run with --sandbox (§7.1).
 WRITE_MODES = frozenset({MODE_ACCEPT_EDITS, "auto"})
-# P0-CONFIRM: plan mode for the commander assumes it still allows orch MCP calls.
-# If it blocks them, switch to accept-edits; the deny rules below stay.
-COMMANDER_MODE = MODE_PLAN
-#: The ``--mode`` each role runs in (§7.2, §16.8). precheck and check_init expect it.
-ROLE_MODE: Mapping[Role, str] = MappingProxyType(
-    {Role.R0: MODE_PLAN, Role.R1: MODE_ACCEPT_EDITS, Role.COMMANDER: COMMANDER_MODE}
+#: ``agentMode`` "" is agy's Default mode ("request-review": edits and commands wait for
+#: an approval print mode never gives). R0 and the commander run in it, set through
+#: ``--settings`` because no ``--mode`` value names it; without it a session with no saved
+#: mode starts in Auto (changelog 1.5.7). P0-CONFIRM: that --settings applies agentMode.
+DEFAULT_AGENT_MODE = ""
+#: toolPermission of R0 and the commander, written explicitly so init reports it either
+#: way (see INIT_MODES).
+REVIEW_TOOL_PERMISSION = "request-review"
+#: The ``--mode`` each role runs in (§7.2, §16.8); None: no ``--mode``, ``agentMode`` ""
+#: in the session settings. precheck expects it.
+ROLE_MODE: Mapping[Role, str | None] = MappingProxyType(
+    {Role.R0: None, Role.R1: MODE_ACCEPT_EDITS, Role.COMMANDER: None}
+)
+#: What init's ``permission_mode`` may say per role (check_init). Recorded (1.5.25,
+#: agy-home-mode-user): an R0 run whose --mode plan had no effect reported
+#: "request-review", the Default mode's old name (changelog: "request-review (default)
+#: mode") and also the toolPermission default. P0-CONFIRM: whether the field is the agent
+#: mode or the toolPermission; an R1 init may say "accept-edits" or "proceed-in-sandbox",
+#: and both mean the launch is in effect. A read-only role may also say "plan" (stricter,
+#: never writes). "auto" or anything else is drift.
+INIT_MODES: Mapping[Role, frozenset[str]] = MappingProxyType(
+    {
+        Role.R0: frozenset({REVIEW_TOOL_PERMISSION, "default", MODE_PLAN}),
+        Role.COMMANDER: frozenset({REVIEW_TOOL_PERMISSION, "default", MODE_PLAN}),
+        Role.R1: frozenset({MODE_ACCEPT_EDITS, "proceed-in-sandbox"}),
+    }
 )
 #: Worker roles: launched with --sandbox and enableTerminalSandbox (§7.2 worker command line).
 SANDBOXED_ROLES = frozenset({Role.R0, Role.R1})
@@ -156,10 +305,10 @@ CAPABILITY = Capability(
     credential_delivery="os_user_login",
     serving_model_visible=False,  # §1.7
     limit_signals=("agy usage", "AGY_ERROR", "exit 3"),  # §1.6
-    commander_tool_lock="settings_permissions_deny+dedicated_home",  # §16.8, P0 lock test
+    commander_tool_lock="settings_permissions_deny+dedicated_login_home",  # §16.8, P0 lock test
     halts_without_sandbox=False,  # runs unsandboxed where user namespaces are blocked (§7.1)
     cache_ttl_s=300,  # assumed 5 min until measured (§16.8)
-    catalog_cmd=("models",),  # P0-CONFIRM: output format; 1.5.24 `models --help` has no --output-format
+    catalog_cmd=("models",),  # 1.5.25: one "<id>\t<display name>" line per model (parse_models)
     tested_versions=TESTED_VERSIONS,
     required_flags=(
         "-p",
@@ -175,6 +324,8 @@ CAPABILITY = Capability(
         "--json-schema",
     ),
     autoupdate_env=AUTOUPDATE_ENV,
+    workspace_rule_names=WORKSPACE_RULE_NAMES,
+    workspace_rule_root_names=WORKSPACE_RULE_ROOT_NAMES,
 )
 
 
@@ -183,19 +334,50 @@ class QuotaBucket:
     """One window of one quota group from ``agy usage`` (§1.6, §17.6)."""
 
     group: str
-    window: str  # "five_hour" | "weekly" | the name as reported
-    remaining: float | None  # 0.0 to 1.0
-    resets_at: float | None  # epoch seconds
+    window: str  # "five_hour" | "weekly" | the window as reported
+    #: ``remaining_fraction``, 0.0 to 1.0. None: missing or not a fraction (fail closed).
+    remaining: float | None
+    #: ``reset_time`` as epoch seconds. None: missing, unreadable, or the epoch itself,
+    #: which agy 1.5.25 writes for a window nothing has used yet.
+    resets_at: float | None
     raw: Any = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class QuotaGroup:
+    """One quota group from ``agy usage``: models that share a weekly and a 5-hour window."""
+
+    name: str
+    #: Display names read from the group description ("Gemini 4 Neon", "Orchestrator (Neon)").
+    models: tuple[str, ...]
+    buckets: tuple[QuotaBucket, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class Headroom:
+    """What one ``agy usage`` answer says about one model's quota (§4.4 rule 9, §17.6).
+
+    ``left``: True when every window of the model's group has some left, False when one
+    is spent, None when the model maps to no single group or a window cannot be read.
+    """
+
+    left: bool | None
+    group: str | None = None
+    #: The window that binds: the spent one (latest reset), else the one with least left.
+    window: str | None = None
+    remaining: float | None = None
+    resets_at: float | None = None
 
 
 class AgyAdapter:
     """``agy`` worker (R0, R1) and commander adapter.
 
-    ``home_mode`` (P0-CONFIRM, §7.2): "empty" gives each attempt its own HOME with
-    manager-written settings.json and mcp_config.json; "user" runs workers in the
-    logged-in OS user's HOME, writes nothing there and only watches its files.
-    The commander always gets a dedicated HOME (§16.8).
+    HOME is a login home (owner decision 2026-12-07, §6.3): ``LaunchSpec.login_home``,
+    else ``login_home`` here; a launch without one is refused (agy would wait 60 s on a
+    login prompt). Workers write nothing into it: their settings go through
+    ``--settings`` only, and they get no MCP servers (the home is shared by every worker
+    that uses it, one at a time). The commander gets its own login home (§16.8, §17.6),
+    where orch writes its mcp_config.json (orch only). ``LaunchSpec.home`` is not used.
 
     ``allow_google_ai_credits`` mirrors policy.toml ``[credits]`` (§19.2) and is the
     second gate: a launch writes ``useG1Credits: true`` only when its
@@ -219,16 +401,12 @@ class AgyAdapter:
     def __init__(
         self,
         *,
-        home_mode: str = "empty",
-        user_home: Path | None = None,
+        login_home: Path | None = None,
         allow_google_ai_credits: bool = False,
         protected_dirs: Sequence[Path] | None = None,
         secret_paths: Sequence[Path] = (),
     ) -> None:
-        if home_mode not in ("empty", "user"):
-            raise ValueError(f"home_mode must be 'empty' or 'user', not {home_mode!r}")
-        self.home_mode = home_mode
-        self.user_home = user_home
+        self.login_home = _abs(login_home) if login_home is not None else None
         self.allow_google_ai_credits = allow_google_ai_credits
         if protected_dirs is None:
             home = Path.home()
@@ -263,12 +441,14 @@ class AgyAdapter:
                 raise ValueError("--json-schema is not used for the commander")
 
         mode = ROLE_MODE[role]
-        dedicated_home = role is Role.COMMANDER or self.home_mode == "empty"
-        home = spec.home if dedicated_home else self._user_home(spec)
-        if not dedicated_home and spec.mcp_servers:
-            raise ValueError("home_mode 'user' cannot deliver MCP servers without touching the user's files")
+        raw_home = spec.login_home if spec.login_home is not None else self.login_home
+        if raw_home is None:
+            raise ValueError(LOGIN_HOME_MISSING)
+        home = _abs(raw_home)
+        if role is not Role.COMMANDER and spec.mcp_servers:
+            raise ValueError("agy workers get no MCP servers: their login home is shared by every worker")
 
-        settings_text = _dump(self._settings(spec))
+        settings_text = _dump(self._settings(spec, home))
         settings_path = spec.state_dir / SETTINGS_FILE
         log_path = spec.state_dir / LOG_FILE
 
@@ -287,30 +467,28 @@ class AgyAdapter:
             str(settings_path),
             "--log-file",
             str(log_path),
-            "--mode",
-            mode,
-            "--model",
-            spec.model,
         ]
+        if mode is not None:
+            argv += ["--mode", mode]
+        argv += ["--model", spec.model]
         if spec.effort:
             argv += ["--effort", spec.effort]
         if role is not Role.COMMANDER:
-            # §7.2 worker command line. P0-CONFIRM: that the sandbox really turns on
-            # and that --mode plan with --sandbox does not fall back to the default mode.
+            # §7.2 worker command line. P0-CONFIRM: that the sandbox really turns on.
             argv.append("--sandbox")
             if spec.json_schema:
                 argv += ["--json-schema", spec.json_schema]
 
         files: dict[Path, str] = {settings_path: settings_text}
-        if dedicated_home:
-            # P0-CONFIRM: whether --settings merges with or replaces the disk file.
-            # Writing the same content to disk makes the answer irrelevant here.
-            # P0-CONFIRM: that agy does not rewrite these files itself during a run,
-            # which would trip the hash watch (§14 P0).
-            files[home / SETTINGS_REL] = settings_text
+        if role is Role.COMMANDER:
+            # The commander's own login home (§16.8): orch's server only, rewritten each
+            # launch. Workers' homes get nothing: check_home_file refuses servers there.
             files[home / MCP_CONFIG_REL] = _dump(
                 {"mcpServers": {k: dict(v) for k, v in spec.mcp_servers.items()}}
             )
+        # P0-CONFIRM: whether --settings merges with or replaces the home's settings.json
+        # (agy-settings-merge). Either way check_home_file keeps that file free of keys
+        # that would weaken the session (modelProvider, credits, always-proceed, allow).
 
         env = base_worker_env(
             source_env=spec.source_env,
@@ -328,27 +506,23 @@ class AgyAdapter:
             expected_tools=None,  # P0-CONFIRM: agy tool names; commander uses a builtin check instead
             expected_mcp=frozenset(spec.mcp_servers),
             expected_auth_sources=None,  # agy init has no auth info (§6.3)
-            watched_files=tuple(home / rel for rel in WATCHED_REL),
+            watched_files=(settings_path,),
+            home_files=tuple(home / rel for rel in HOME_FILES_REL),
+            home_scrub=tuple(home / rel for rel in CARRYOVER_REL),
+            home_lock=home,
+            link_guard=tuple(self._protected_for(spec.state_dir, home)),
             role=role,
             allowed_cli_versions=frozenset(spec.allowed_cli_versions),
         )
 
-    def _user_home(self, spec: LaunchSpec) -> Path:
-        if self.user_home is not None:
-            return self.user_home
-        home = spec.source_env.get("HOME")
-        if not home:
-            raise ValueError("home_mode 'user' needs user_home or HOME in source_env")
-        return Path(home)
-
-    def _settings(self, spec: LaunchSpec) -> dict[str, Any]:
+    def _settings(self, spec: LaunchSpec, home: Path) -> dict[str, Any]:
         """Settings for this session (§7.2). Safety keys win over extra_settings."""
         s: dict[str, Any] = dict(spec.extra_settings)
-        s.pop("agentMode", None)  # --mode decides
+        s.pop("agentMode", None)  # --mode decides (R1), or Default below (R0, commander)
         # Explicit false by default (§12, §19.2); precheck checks the adapter's own gate.
         s["useG1Credits"] = spec.allow_google_ai_credits is True
         writes = spec.role in WRITE_ROLES
-        protected = self._protected_for(spec.state_dir)
+        protected = self._protected_for(spec.state_dir, home)
         deny = _protected_rules(protected, writes=writes)
         # §19.1 exception: the attempt's own paths inside a denied dir (on the Mac,
         # worktrees/<attempt_id>/ under the state dir) are re-opened, and only those.
@@ -367,14 +541,19 @@ class AgyAdapter:
         else:
             if spec.role is Role.R0:
                 s["enableTerminalSandbox"] = True
-            if s.get("toolPermission") == "always-proceed":
-                del s["toolPermission"]
+            s["agentMode"] = DEFAULT_AGENT_MODE
+            s["toolPermission"] = REVIEW_TOOL_PERMISSION
             s["permissions"] = {"allow": allow, "deny": [*LOCKDOWN_DENY, *deny]}
         return s
 
-    def _protected_for(self, state_dir: str | os.PathLike[str]) -> list[Path]:
+    def _protected_for(
+        self, state_dir: str | os.PathLike[str], home: str | os.PathLike[str] | None = None
+    ) -> list[Path]:
+        """Dirs the file tools may not read: control and state dirs, the launch's state
+        dir, the login home (it holds agy's login, §6.3) and the person's secrets."""
         out: list[Path] = []
-        for d in (*self.protected_dirs, _abs(state_dir), *self.secret_paths):
+        extra = (_abs(home),) if home else ()
+        for d in (*self.protected_dirs, _abs(state_dir), *extra, *self.secret_paths):
             if d not in out:
                 out.append(d)
         return out
@@ -414,17 +593,19 @@ class AgyAdapter:
                 problems.append(Problem(code=pc.FLAG_MISSING, detail=required))
         mode = flags.get("--mode")
         role = _launch_role(launch, mode)
-        if not mode:
-            problems.append(Problem(code=pc.MISSING_MODE, detail="1.5.7+ defaults -p to auto (§7.2)"))
-        elif mode not in ALLOWED_MODES:
-            problems.append(Problem(code=pc.MODE_NOT_ALLOWED, detail=mode))
-        if mode and launch.role is not None and mode != ROLE_MODE[launch.role]:
+        want = ROLE_MODE[role] if role is not None else None
+        if mode and mode not in ALLOWED_MODES:
+            why = "has no effect with --disable-slash-commands (1.5.25)" if mode == MODE_PLAN else ""
+            problems.append(Problem(code=pc.MODE_NOT_ALLOWED, detail=f"{mode} {why}".strip()))
+        elif mode and role is not None and mode != want:
             problems.append(
                 Problem(
                     code=pc.ROLE_MODE_MISMATCH,
-                    detail=f"{launch.role.value} needs --mode {ROLE_MODE[launch.role]}, launch sets {mode}",
+                    detail=f"{role.value} needs {_mode_words(want)}, launch sets --mode {mode}",
                 )
             )
+        elif not mode and want is not None:
+            problems.append(Problem(code=pc.MISSING_MODE, detail="1.5.7+ defaults -p to auto (§7.2)"))
         if not flags.get("--model"):
             problems.append(Problem(code=pc.MISSING_MODEL))
         if (role in SANDBOXED_ROLES or mode in WRITE_MODES) and "--sandbox" not in flags:
@@ -444,6 +625,7 @@ class AgyAdapter:
             elif path.name == "mcp_config.json":
                 problems += _check_mcp_config(content, launch.expected_mcp)
 
+        problems += _check_workspace_rules(launch.cwd)
         workdir = _real(launch.cwd)
         inside = [str(p) for p in launch.files if _is_within(_real(p), workdir)]
         inside += [
@@ -456,17 +638,79 @@ class AgyAdapter:
         return problems
 
     def check_disk_settings(self, text: str) -> list[Problem]:
-        """Check a settings.json agy will read from disk (home_mode "user", §1.1).
+        """Check the login home's settings.json, which agy reads and rewrites itself (§1.1).
 
-        The caller reads the file; this stays pure.
+        Refused: ``modelProvider`` (API route), ``useG1Credits: true`` without the policy,
+        ``toolPermission: always-proceed`` and allow rules (they would add to the session's
+        if --settings merges, P0-CONFIRM). The caller reads the file; this stays pure.
         """
-        return self._check_settings(text, role=None, written=False)
+        problems = self._check_settings(text, role=None, written=False)
+        if any(p.code == pc.SETTINGS_INVALID for p in problems):
+            return problems
+        obj = _loads(text.lstrip("\ufeff"))
+        if obj.get("toolPermission") == "always-proceed":
+            problems.append(Problem(code=pc.TOOL_PERMISSION_ALWAYS_PROCEED, detail="home settings.json"))
+        allow = _allow_rules(obj)
+        if allow:
+            problems.append(Problem(code=pc.PERMISSIONS_ALLOW_NOT_EMPTY, detail=str(allow)[:200]))
+        return problems
+
+    def check_home_file(self, launch: Launch, path: Path, text: str | None) -> list[Problem]:
+        """One file of the login home (``Launch.home_files``), read by the runner before
+        the launch and after the run (``orch.proc``); ``text`` None: the file is absent.
+
+        settings.json: ``check_disk_settings``. mcp_config.json: exactly the launch's
+        servers (none for a worker; the commander's own file is written by orch).
+        config.json (shared permission rules): no allow rules. hooks.json: no hooks.
+        GEMINI.md / AGENTS.md (``GLOBAL_RULES_REL``) and the global customizations
+        (``CUSTOMIZATION_REL``): blank only. JSON is read as agy's Go decoder would see it:
+        a repeated key or a key that differs from agy's only in case is refused (``_loads``).
+        P0-CONFIRM: the config.json and hooks.json shapes (1.5.24 strings only); a file
+        that does not parse as a JSON object is refused. Each problem is
+        ``HOME_FILE_UNSAFE`` naming the file, so it counts as harness drift after a run.
+        """
+        if text is None:
+            return []
+        rel = _home_rel(launch, path)
+        if path.suffix.lower() == ".md":
+            # Global rules: never the file's text in the detail (it is not ours).
+            inner = (
+                [Problem(code=pc.HOME_FILE_UNSAFE, detail="global rules file is not empty")]
+                if text.strip()
+                else []
+            )
+        elif rel in CUSTOMIZATION_REL:
+            inner = (
+                [Problem(code=pc.HOME_FILE_UNSAFE, detail="global customization file is not empty")]
+                if text.lstrip("\ufeff").strip()
+                else []
+            )
+        elif path.name == SETTINGS_REL.name and rel == SETTINGS_REL:
+            inner = self.check_disk_settings(text)
+        elif path.name == MCP_CONFIG_REL.name:
+            inner = _check_mcp_config(text, launch.expected_mcp)
+        else:
+            inner = _check_rules_file(text, hooks=path.name == HOOKS_REL.name)
+        out = []
+        for p in inner:
+            what = (
+                p.detail
+                if p.code == pc.HOME_FILE_UNSAFE
+                else f"{p.code}{': ' + p.detail if p.detail else ''}"
+            )
+            out.append(Problem(code=pc.HOME_FILE_UNSAFE, detail=f"{rel}: {what}"[:300]))
+        return out
+
+    def login_prompt(self, stderr_text: str) -> bool:
+        """agy asked for a login (``LOGIN_PROMPT_RE``): the runner stops the run at once
+        instead of letting agy wait 60 s for an OAuth code (``orch.proc``)."""
+        return bool(LOGIN_PROMPT_RE.search(stderr_text))
 
     def _check_settings(
         self, text: str, *, role: Role | None, written: bool, launch: Launch | None = None
     ) -> list[Problem]:
         try:
-            obj = json.loads(text.lstrip("\ufeff"))
+            obj = _loads(text.lstrip("\ufeff"))
         except ValueError as exc:
             return [Problem(code=pc.SETTINGS_INVALID, detail=str(exc)[:200])]
         if not isinstance(obj, dict):
@@ -502,15 +746,22 @@ class AgyAdapter:
             problems.append(Problem(code=pc.TERMINAL_SANDBOX_OFF))
         if role in WRITE_ROLES and obj.get("toolPermission") != "proceed-in-sandbox":
             problems.append(Problem(code=pc.TOOL_PERMISSION, detail=str(obj.get("toolPermission"))))
+        if role in LOCKDOWN_ROLES:
+            if obj.get("agentMode") != DEFAULT_AGENT_MODE:
+                detail = f'{role.value} needs agentMode "" (Default), settings have {obj.get("agentMode")!r}'
+                problems.append(Problem(code=pc.MISSING_MODE, detail=detail))
+            if obj.get("toolPermission") != REVIEW_TOOL_PERMISSION:
+                problems.append(Problem(code=pc.TOOL_PERMISSION, detail=str(obj.get("toolPermission"))))
         missing: list[str] = []
         if role in LOCKDOWN_ROLES:
             missing += [r for r in LOCKDOWN_DENY if r not in deny]
         settings_arg = _flag_value(launch.argv, "--settings") if launch is not None else None
         if settings_arg:
-            # §19.1: every role's file tools are denied the control and state dirs.
-            # write_file(*) already covers the write rules for read-only roles.
+            # §19.1: every role's file tools are denied the control and state dirs and
+            # the login home. write_file(*) already covers the write rules for read-only roles.
             writes = role in WRITE_ROLES and "write_file(*)" not in deny
-            required = _protected_rules(self._protected_for(Path(settings_arg).parent), writes=writes)
+            home = launch.env.get("HOME") if launch is not None else None
+            required = _protected_rules(self._protected_for(Path(settings_arg).parent, home), writes=writes)
             missing += [r for r in required if r not in deny]
         if missing:
             problems.append(Problem(code=pc.LOCKDOWN_DENY_MISSING, detail=", ".join(missing)[:200]))
@@ -539,13 +790,18 @@ class AgyAdapter:
         problems: list[Problem] = []
         flags = dict(_scan_argv(launch.argv[1:])[0])
         role = _launch_role(launch, flags.get("--mode"))
-        want_mode = ROLE_MODE[launch.role] if launch.role is not None else flags.get("--mode")
+        if role is not None:
+            want_modes = INIT_MODES[role]
+        else:
+            want_modes = frozenset({flags["--mode"]}) if flags.get("--mode") else frozenset()
         got_mode = _norm_mode(init.permission_mode)
-        # agy silently falls back to the default mode when the sandbox is missing (§7.1).
+        # agy silently falls back to the default mode when the sandbox is missing (§7.1),
+        # and a session without a saved mode starts in Auto (1.5.7): both are drift.
         if got_mode is None:
             problems.append(Problem(code=pc.INIT_PERMISSION_MODE_MISSING))
-        elif want_mode and got_mode != want_mode:
-            problems.append(Problem(code=pc.PERMISSION_MODE_MISMATCH, detail=f"{got_mode} != {want_mode}"))
+        elif want_modes and got_mode not in want_modes:
+            want = "|".join(sorted(want_modes))
+            problems.append(Problem(code=pc.PERMISSION_MODE_MISMATCH, detail=f"{got_mode} != {want}"))
         want_model = flags.get("--model")
         # P0-CONFIRM: init.model may be a display name; compared loosely.
         if init.model and want_model and _norm_name(init.model) != _norm_name(want_model):
@@ -555,11 +811,11 @@ class AgyAdapter:
             problems.append(Problem(code=pc.MCP_NOT_ALLOWED, detail=", ".join(extra_mcp)))
         if launch.expected_tools is not None and init.tools and set(init.tools) != launch.expected_tools:
             problems.append(Problem(code=pc.TOOLS_MISMATCH, detail=", ".join(sorted(init.tools))[:300]))
-        if role is Role.COMMANDER and init.tools:
-            # P0-CONFIRM: if init lists denied built-ins too, the §14 lock test decides instead.
-            builtin = sorted(t for t in init.tools if not _is_orch_tool(t))
-            if builtin:
-                problems.append(Problem(code=pc.COMMANDER_FORBIDDEN_TOOL, detail=", ".join(builtin)[:300]))
+        # The commander's built-in tools are not judged from init: agy 1.5.25 lists its
+        # whole tool catalog there whatever the deny rules say (recorded: the R0 run of
+        # agy-home-mode-user, with command(*) and write_file(*) denied, listed run_command
+        # and write_to_file among 59 tools). The lock is the deny rules (precheck) and the
+        # §14 lock test (agy-commander-lock), which looks at the tools actually called.
         if role in WRITE_ROLES and init.sandbox in SANDBOX_OFF_STATES:
             problems.append(Problem(code=pc.SANDBOX_UNAVAILABLE, detail=f"init sandbox={init.sandbox}"))
         if init.cwd and _real(_strip_file_uri(init.cwd)) != _real(launch.cwd):
@@ -594,6 +850,11 @@ class AgyAdapter:
     def usage_argv(exe: str) -> tuple[str, ...]:
         """``agy usage --output-format json``: quota without spending it (§1.6, 1.5.22+)."""
         return (exe, "usage", "--output-format", "json")
+
+    @staticmethod
+    def models_argv(exe: str) -> tuple[str, ...]:
+        """``agy models``: model ids and display names, no model turn (``parse_models``)."""
+        return (exe, *(CAPABILITY.catalog_cmd or ("models",)))
 
 
 # ---------------------------------------------------------------- helpers
@@ -676,6 +937,19 @@ def _strip_file_uri(value: str) -> str:
     return value[len("file://") :] if value.startswith("file://") else value
 
 
+def _check_workspace_rules(cwd: Path | str) -> list[Problem]:
+    """A workspace rule file or folder at the top of the workdir (``WORKSPACE_RULE_NAMES``,
+    any case, a symlink too): agy would put it into the model (§7.2, §9.3). orch's own
+    workdirs and judge snapshots never hold one (``base.workspace_rule_hider``); this is
+    the last check before spawn. Deeper ones are left to that hiding: no tree walk here."""
+    names = {n.casefold() for n in (*WORKSPACE_RULE_NAMES, *WORKSPACE_RULE_ROOT_NAMES)}
+    try:
+        found = sorted(n for n in os.listdir(cwd) if n.casefold() in names)
+    except OSError:
+        return []  # a missing workdir is proc's and the init check's to report
+    return [Problem(code=pc.WORKSPACE_RULES_PRESENT, detail=n) for n in found]
+
+
 def _check_env(env: Mapping[str, str]) -> list[Problem]:
     problems: list[Problem] = []
     for key in sorted(env):
@@ -693,9 +967,32 @@ def _check_env(env: Mapping[str, str]) -> list[Problem]:
     return problems
 
 
+def _strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    seen: set[str] = set()
+    for key, _ in pairs:
+        folded = key.casefold()
+        if folded in seen:
+            raise ValueError(f"key {key!r} appears twice (agy keeps the first, Python the last)")
+        seen.add(folded)
+        canonical = _CASE_SENSITIVE_KEYS.get(folded)
+        if canonical is not None and key != canonical:
+            raise ValueError(f"key {key!r} differs from {canonical!r} only in case (agy reads it as that)")
+    return dict(pairs)
+
+
+def _loads(text: str) -> Any:
+    """``json.loads`` for agy's JSON files: a ValueError for a repeated key (any case) or
+    a key that case-folds to one of ``_CASE_SENSITIVE_KEYS`` but is spelled otherwise."""
+    return json.loads(text, object_pairs_hook=_strict_object)
+
+
 def _check_mcp_config(text: str, expected: frozenset[str]) -> list[Problem]:
+    # agy 1.5.25 creates an empty mcp_config.json in a login home by itself (seen in the
+    # owner's login home on 2026-12-07): an empty or blank file has no servers.
+    if not text.lstrip("\ufeff").strip():
+        text = "{}"
     try:
-        obj = json.loads(text.lstrip("\ufeff"))
+        obj = _loads(text.lstrip("\ufeff"))
         servers = obj.get("mcpServers", {})
         names = set(servers) if isinstance(servers, dict) else None
     except (ValueError, AttributeError):
@@ -705,6 +1002,52 @@ def _check_mcp_config(text: str, expected: frozenset[str]) -> list[Problem]:
     if names != expected:
         return [Problem(code=pc.MCP_CONFIG_MISMATCH, detail=", ".join(sorted(names ^ expected)))]
     return []
+
+
+#: Message of the ValueError for a launch without a login home (owner decision 2026-12-07).
+LOGIN_HOME_MISSING = "agy needs a login home (LaunchSpec.login_home): a fresh HOME is never logged in"
+
+
+def _mode_words(mode: str | None) -> str:
+    return f"--mode {mode}" if mode else 'no --mode (agentMode "" in --settings)'
+
+
+def _allow_rules(obj: Mapping[str, Any]) -> list[Any]:
+    perms = obj.get("permissions")
+    allow = perms.get("allow") if isinstance(perms, dict) else None
+    return list(allow) if isinstance(allow, list) else ([allow] if allow else [])
+
+
+def _home_rel(launch: Launch, path: Path) -> Path:
+    home = launch.env.get("HOME")
+    try:
+        return path.relative_to(home) if home else path
+    except ValueError:
+        return path
+
+
+def _check_rules_file(text: str, *, hooks: bool) -> list[Problem]:
+    """config.json (shared permission rules) or hooks.json of the login home: no allow
+    rules, no hooks. Shapes are P0-CONFIRM (1.5.24 strings), so anything that is not a
+    JSON object is refused and hooks count as present when any value is non-empty.
+    An empty or blank file holds no rules (agy creates such files itself)."""
+    if not text.lstrip("\ufeff").strip():
+        return []
+    try:
+        obj = _loads(text.lstrip("\ufeff"))
+    except ValueError as exc:
+        return [Problem(code=pc.SETTINGS_INVALID, detail=str(exc)[:200])]
+    if not isinstance(obj, dict):
+        return [Problem(code=pc.SETTINGS_INVALID, detail="not a JSON object")]
+    if hooks:
+        present = sorted(k for k, v in obj.items() if v not in (None, "", [], {}))
+        return (
+            [Problem(code=pc.HOME_FILE_UNSAFE, detail=f"hooks: {', '.join(present)}"[:200])]
+            if present
+            else []
+        )
+    allow = _allow_rules(obj)
+    return [Problem(code=pc.PERMISSIONS_ALLOW_NOT_EMPTY, detail=str(allow)[:200])] if allow else []
 
 
 def _launch_role(launch: Launch, mode: str | None) -> Role | None:
@@ -719,7 +1062,7 @@ def _launch_role(launch: Launch, mode: str | None) -> Role | None:
         return Role.COMMANDER
     if mode in WRITE_MODES:
         return Role.R1
-    if mode == MODE_PLAN:
+    if mode in (None, MODE_PLAN):
         return Role.R0
     return None
 
@@ -813,14 +1156,19 @@ def _parse_stdout(line: str) -> list[Event]:
         return [Unknown(harness=HARNESS, raw=line)]
     if not isinstance(obj, dict):
         return [Unknown(harness=HARNESS, raw=obj)]
-    # P0-CONFIRM: output discriminator key. Input uses "event"; "type" is tried first.
+    # 1.5.25 (paid P0 recordings): {"event": "init", "conversation_id": ..., "init": {...}}
+    # and {"event": "result", "result": {...}}: the payload sits under the event's name.
+    # A flat line (the 1.5.24 guess, the synthetic fixtures) is read too.
     kind = obj.get("type") if isinstance(obj.get("type"), str) else obj.get("event")
+    nested = obj.get(kind) if isinstance(kind, str) else None
+    body = {**obj, **nested} if isinstance(nested, dict) else obj
     if kind == "init":
-        return [_init(obj)]
+        return [_init(body, raw=obj)]
     if kind == "step_update":
         return _step(obj)
     if kind == "result":
-        return [_result(obj)]
+        result = _result(body, raw=obj)
+        return [result, *_result_auth_error(body, obj)]
     return [Unknown(harness=HARNESS, raw=obj)]
 
 
@@ -870,10 +1218,10 @@ def _mcp_servers(value: Any) -> tuple[McpServer, ...]:
     return tuple(out)
 
 
-def _init(obj: dict[str, Any]) -> Init:
+def _init(obj: dict[str, Any], *, raw: Any = None) -> Init:
     return Init(
         harness=HARNESS,
-        raw=obj,
+        raw=obj if raw is None else raw,
         session_id=_str(obj, "conversation_id", "session_id"),
         cli_version=_str(obj, "version", "cli_version"),
         model=_str(obj, "model"),
@@ -929,7 +1277,20 @@ def _step(obj: dict[str, Any]) -> list[Event]:
     return [Unknown(harness=HARNESS, raw=obj)]
 
 
-def _result(obj: dict[str, Any]) -> Result:
+def _result_auth_error(body: Mapping[str, Any], raw: Any) -> list[Event]:
+    """An ERROR result whose ``error`` says the login failed (1.5.25: "authentication failed
+    or timed out", recorded with a fresh HOME): an AUTH error even when stderr is lost.
+    Other result errors are left to stderr (AGY_ERROR) and the exit code: their text alone
+    ("not_found: trajectory not found") would be misread as a missing model."""
+    error = body.get("error")
+    if (str(body.get("status") or "")).upper() != "ERROR" or not isinstance(error, str):
+        return []
+    if not _NOT_LOGGED_IN.search(error):
+        return []
+    return [Error(harness=HARNESS, raw=raw, kind=ErrorKind.AUTH, source="stream", message=error[:300])]
+
+
+def _result(obj: dict[str, Any], *, raw: Any = None) -> Result:
     finished = _str(obj, "finished_reason")  # omitted when the turn finished normally
     status = (_str(obj, "status") or "").upper()
     usage_obj = obj.get("usage")
@@ -952,7 +1313,7 @@ def _result(obj: dict[str, Any]) -> Result:
             pass
     return Result(
         harness=HARNESS,
-        raw=obj,
+        raw=obj if raw is None else raw,
         is_error=status == "ERROR" or finished is not None,
         subtype=finished,
         num_turns=_int(obj.get("num_turns")),
@@ -969,7 +1330,22 @@ def _result(obj: dict[str, Any]) -> Result:
 
 _AGY_ERROR = "AGY_ERROR:"
 _TIMEOUT_LINE = re.compile(r"\[agy\] print timeout after")
-_NOT_LOGGED_IN = re.compile(r"not logged in and no controlling terminal|not signed in", re.IGNORECASE)
+#: Not logged in. 1.5.25 with a fresh HOME (paid P0 recordings): "Authentication required.
+#: Please visit the URL to log in:" (print mode, then a 60 s wait for an OAuth code),
+#: "Error: authentication required. Run 'agy' to log in, then retry." (stream-json input),
+#: then "Error: authentication timed out." / "authentication interrupted." and
+#: "error: authentication failed or timed out".
+_NOT_LOGGED_IN = re.compile(
+    r"not logged in and no controlling terminal|not signed in|authentication required"
+    r"|run 'agy' to log in|authentication (?:failed or )?timed out|authentication interrupted",
+    re.IGNORECASE,
+)
+#: The login prompt itself: seen on stderr, the run is stopped at once (``login_prompt``).
+LOGIN_PROMPT_RE = re.compile(
+    r"authentication required|please visit the url to log in|run 'agy' to log in"
+    r"|waiting for authentication|accounts\.google\.com/o/oauth2",
+    re.IGNORECASE,
+)
 #: agy keeps running in another mode when the terminal sandbox is missing (1.5.24 strings:
 #: "--mode %s is unavailable (terminal sandbox unavailable), continuing in the default
 #: mode", "'auto' mode unavailable: terminal sandbox is not available"). Our launch is not
@@ -1032,7 +1408,7 @@ def _parse_stderr(text: str) -> list[Event]:
                 )
             )
         elif _NOT_LOGGED_IN.search(line):
-            # P0-CONFIRM: exact headless not-logged-in wording and exit code.
+            # 1.5.25 wording recorded (see _NOT_LOGGED_IN); the URL line after it is not kept.
             events.append(
                 Error(harness=HARNESS, raw=line, kind=ErrorKind.AUTH, source="stderr", message=line.strip())
             )
@@ -1145,6 +1521,21 @@ def exit_code_events(code: int, saw_result: bool, *, saw_agy_error: bool = False
 # ---------------------------------------------------------------- agy usage
 
 
+#: ``agy usage --output-format json``, agy 1.5.25 (paid P0 run 2026-12-07, recorded in
+#: tests/fixtures/recorded/agy/agy-usage-shape.jsonl): one result envelope
+#: ``{conversation_id, status: "SUCCESS", response: <text table>, duration_seconds,
+#: num_turns, usage, command: {name: "usage", data: {description, groups: [{name,
+#: description: "Models within this group: A, B", buckets: [{id, name, description,
+#: window: "weekly" | "5h", remaining_fraction: 0..1, reset_time: ISO-8601 UTC}]}]}}}``.
+#: The guessed 1.5.24 shape (top-level ``groups``, ``remaining_percentage``) is no longer
+#: read: an answer without the envelope is unreadable.
+USAGE_COMMAND = "usage"
+USAGE_OK_STATUS = "SUCCESS"
+#: P0-CONFIRM (1.5.25 wording): the group description is display text; its list of
+#: model display names is what maps models to groups.
+_GROUP_MODELS_RE = re.compile(r"models within this group\s*:\s*(.+)", re.I | re.S)
+
+
 def _window_name(name: str) -> str:
     n = name.strip().lower().replace("_", "-").replace(" ", "-")
     if n in ("5-hour", "5h", "five-hour", "5-hours", "five-hours", "5-hr"):
@@ -1154,22 +1545,63 @@ def _window_name(name: str) -> str:
     return name
 
 
-def _epoch(value: Any) -> float | None:
-    if _int(value) is not None or isinstance(value, float):
-        return float(value)
-    if isinstance(value, str) and value:
-        try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            return None
-    return None
+def _reset_epoch(value: Any) -> float | None:
+    """``reset_time`` (ISO-8601, or epoch seconds) -> epoch seconds; the epoch itself
+    (1970-01-01T00:00:00Z, an unused window in 1.5.25) and anything unreadable -> None."""
+    out: float | None = None
+    try:
+        if _int(value) is not None or isinstance(value, float):
+            out = float(value)  # an int too large for a float raises OverflowError
+        elif isinstance(value, str) and value:
+            out = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    if out is None or out != out or out <= 0:  # NaN, unset or before the epoch
+        return None
+    return out
 
 
-def parse_usage(text: str) -> list[QuotaBucket]:
-    """Parse ``agy usage --output-format json`` (or the first stream-json line with groups).
+def _fraction(value: Any) -> float | None:
+    """``remaining_fraction`` -> 0.0..1.0; anything else (a string, a bool, a percentage,
+    NaN) -> None, so no headroom is assumed from it."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    # Compared before float(): an int too large for a float would raise OverflowError.
+    return float(value) if 0 <= value <= 1 else None
 
-    P0-CONFIRM: field names past groups/buckets/remaining_percentage/reset_time, and
-    that remaining_percentage runs 0 to 100. Raises ValueError on anything else.
+
+def _group_models(description: Any) -> tuple[str, ...]:
+    if not isinstance(description, str):
+        return ()
+    m = _GROUP_MODELS_RE.search(description)
+    if m is None:
+        return ()
+    names = (part.strip().rstrip(".").strip() for part in m[1].split(","))
+    return tuple(n for n in names if n)
+
+
+def _usage_envelope(obj: Any) -> Mapping[str, Any] | None:
+    """The ``command.data`` of a successful ``agy usage`` envelope, else None."""
+    if not isinstance(obj, dict):
+        return None
+    command = obj.get("command")
+    if not isinstance(command, dict) or command.get("name") != USAGE_COMMAND:
+        return None
+    data = command.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
+        return None
+    return data
+
+
+def parse_usage_groups(text: str) -> list[QuotaGroup]:
+    """Parse ``agy usage --output-format json`` (``USAGE_COMMAND``'s envelope above).
+
+    The whole text, or else its first line that holds the envelope. Raises ValueError
+    when there is none or its ``status`` is present and not ``SUCCESS``. Inside, nothing
+    raises: a group that is not an object is skipped; a bucket that is not an object is
+    kept as an unreadable window ("unknown", remaining None), so its group gives no
+    headroom; a missing or out-of-range ``remaining_fraction`` is None and a missing
+    ``reset_time`` is None (fail closed: ``headroom`` assumes nothing from them).
     """
     obj: Any = None
     try:
@@ -1180,38 +1612,124 @@ def parse_usage(text: str) -> list[QuotaBucket]:
                 cand = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(cand, dict) and "groups" in cand:
+            if _usage_envelope(cand) is not None:
                 obj = cand
                 break
-    if not isinstance(obj, dict) or not isinstance(obj.get("groups"), list):
+    data = _usage_envelope(obj)
+    if data is None:
         raise ValueError("unrecognized agy usage output")
-    out: list[QuotaBucket] = []
-    for group in obj["groups"]:
+    status = obj.get("status")
+    if status is not None and status != USAGE_OK_STATUS:
+        raise ValueError(f"agy usage status {str(status)[:40]!r}")
+    out: list[QuotaGroup] = []
+    for group in data["groups"]:
         if not isinstance(group, dict):
             continue
-        gname = _str(group, "name", "group", "display_name", "label", "id") or "unknown"
-        for bucket in group.get("buckets") or []:
-            if not isinstance(bucket, dict):
-                continue
-            remaining: float | None = None
-            pct = bucket.get("remaining_percentage")
-            used = bucket.get("used_percentage")
-            if isinstance(pct, int | float) and not isinstance(pct, bool):
-                remaining = max(0.0, min(1.0, float(pct) / 100.0))
-            elif isinstance(used, int | float) and not isinstance(used, bool):
-                remaining = max(0.0, min(1.0, 1.0 - float(used) / 100.0))
-            out.append(
-                QuotaBucket(
-                    group=gname,
-                    window=_window_name(
-                        _str(bucket, "name", "window", "bucket_name", "label", "id") or "unknown"
-                    ),
-                    remaining=remaining,
-                    resets_at=_epoch(bucket.get("reset_time", bucket.get("resets_at"))),
-                    raw=bucket,
-                )
+        gname = _str(group, "name") or ""
+        raw_buckets = group.get("buckets")
+        buckets = tuple(
+            QuotaBucket(
+                group=gname,
+                window=_window_name(_str(b, "window", "name") or "unknown"),
+                remaining=_fraction(b.get("remaining_fraction")),
+                resets_at=_reset_epoch(b.get("reset_time")),
+                raw=b,
             )
+            if isinstance(b, dict)
+            else QuotaBucket(group=gname, window="unknown", remaining=None, resets_at=None, raw=b)
+            for b in (raw_buckets if isinstance(raw_buckets, list) else ())
+        )
+        out.append(QuotaGroup(name=gname, models=_group_models(group.get("description")), buckets=buckets))
     return out
+
+
+def parse_usage(text: str) -> list[QuotaBucket]:
+    """Every window of every group of ``agy usage --output-format json``
+    (``parse_usage_groups``); ValueError when the answer is unreadable."""
+    return [b for g in parse_usage_groups(text) for b in g.buckets]
+
+
+#: ``agy models`` id: letters, digits, dots, dashes, underscores.
+_MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def parse_models(text: str) -> dict[str, str]:
+    """``agy models`` (1.5.25, recorded in tests/fixtures/recorded/agy/agy-models.jsonl):
+    one model per line, its id and display name ("Gemini 4 Neon (High)") separated by a
+    tab; lines without a tab (a heading, a blank) are skipped. Returns id -> display name."""
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        mid, sep, label = line.partition("\t")
+        mid, label = mid.strip(), label.strip()
+        if sep and label and _MODEL_ID_RE.fullmatch(mid):
+            out.setdefault(mid, label)
+    return out
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+_LABEL_EFFORT_RE = re.compile(r"\s*\((?:" + "|".join(sorted(EFFORTS)) + r")\)\s*$", re.I)
+
+
+def _model_keys(model: str, catalog: Mapping[str, str] | None) -> set[str]:
+    """Slugs that name ``model`` in a group's model list: the id with and without a
+    trailing effort ("-high"), and its ``agy models`` display name with and without one
+    ("Gemini 4 Neon (High)" -> "gemini-4-neon")."""
+    base = _slug(model)
+    keys = {base}
+    head, _, tail = base.rpartition("-")
+    if head and tail in EFFORTS:
+        keys.add(head)
+    label = (catalog or {}).get(model.strip())
+    if label:
+        keys |= {_slug(label), _slug(_LABEL_EFFORT_RE.sub("", label))}
+    keys.discard("")
+    return keys
+
+
+def group_for_model(
+    groups: Sequence[QuotaGroup], model: str, catalog: Mapping[str, str] | None = None
+) -> QuotaGroup | None:
+    """The one group whose description lists ``model`` (§4.4 rule 9, §17.6).
+
+    P1a-DEFAULT: names compare as slugs (lower case, other characters to "-"), the model
+    by its id with or without a trailing effort, and by its ``agy models`` display name
+    when ``catalog`` (``parse_models``) is given; the orchestrator models' ids do not
+    spell their display names, so only the catalog maps them. No group or more than one:
+    None (fail closed).
+    """
+    keys = _model_keys(model, catalog)
+    hits = [g for g in groups if keys & {_slug(n) for n in g.models}]
+    return hits[0] if len(hits) == 1 else None
+
+
+def headroom(groups: Sequence[QuotaGroup], model: str, catalog: Mapping[str, str] | None = None) -> Headroom:
+    """``model``'s quota from one ``agy usage`` answer (DN-12, §4.4 rule 9, §17.6).
+
+    False when a window of its group is spent (remaining 0), with the latest reset among
+    the spent ones. True only when every window of the group has a readable remaining
+    above 0, with the window that has least left. None (no headroom assumed) when the
+    model maps to no single group, the group has no window, or a window cannot be read.
+    """
+    group = group_for_model(groups, model, catalog)
+    if group is None:
+        return Headroom(left=None)
+    if not group.buckets:
+        return Headroom(left=None, group=group.name)
+    spent = [b for b in group.buckets if b.remaining is not None and b.remaining <= 0.0]
+    if spent:
+        last = max(spent, key=lambda b: b.resets_at if b.resets_at is not None else float("-inf"))
+        return Headroom(
+            left=False, group=group.name, window=last.window, remaining=0.0, resets_at=last.resets_at
+        )
+    if any(b.remaining is None for b in group.buckets):
+        return Headroom(left=None, group=group.name)
+    low = min(group.buckets, key=lambda b: b.remaining if b.remaining is not None else 0.0)
+    return Headroom(
+        left=True, group=group.name, window=low.window, remaining=low.remaining, resets_at=low.resets_at
+    )
 
 
 #: A plain output line must say "login" in words to count as not logged in.
@@ -1250,29 +1768,21 @@ def classify_usage_run(code: int, stdout: str, stderr: str) -> tuple[str, str]:
     return "error", f"종료 코드 {code}" + (f": {first}" if first else "")
 
 
-_WORD_RE = re.compile(r"[a-z]+")
-
-
-def quota_left(buckets: Sequence[QuotaBucket], model: str) -> bool | None:
+def quota_left(
+    groups: Sequence[QuotaGroup], model: str, catalog: Mapping[str, str] | None = None
+) -> bool | None:
     """DN-12 (§4.4 rule 9): does ``agy usage`` show quota left for ``model``?
-
-    P0-CONFIRM: how groups map to models. P1a-DEFAULT: the groups whose name shares a
-    word with the model name ("Gemini models" for gemini-3.1-pro). False when one of
-    their buckets is spent (remaining 0), True when each of them with a known
-    remaining has some left, None when no group matches or none says.
-    """
-    words = set(_WORD_RE.findall(model.lower()))
-    mine = [b for b in buckets if words & set(_WORD_RE.findall(b.group.lower()))]
-    known = [b.remaining for b in mine if b.remaining is not None]
-    if not known:
-        return None
-    return all(r > 0.0 for r in known)
+    ``headroom(...).left``: True, False (a window of its group is spent) or None
+    (cannot tell; no headroom assumed)."""
+    return headroom(groups, model, catalog).left
 
 
-def usage_quota_left(code: int, stdout: str, stderr: str, model: str) -> bool | None:
+def usage_quota_left(
+    code: int, stdout: str, stderr: str, model: str, catalog: Mapping[str, str] | None = None
+) -> bool | None:
     """``quota_left`` from one ``agy usage --output-format json`` run; None unless the run
     is "ok" (``classify_usage_run``)."""
     state, _ = classify_usage_run(code, stdout, stderr)
     if state != "ok":
         return None
-    return quota_left(parse_usage(stdout), model)
+    return quota_left(parse_usage_groups(stdout), model, catalog)

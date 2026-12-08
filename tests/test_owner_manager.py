@@ -599,6 +599,78 @@ def test_auth_invalid_with_the_login_fine_leaves_that_offering_and_a_leaked_one_
     assert store.get_offering(m.conn, medium.id).disabled
 
 
+def test_auth_invalid_from_a_logged_out_login_home_is_not_held_against_the_offering(
+    world: World, tmp_path: Path
+) -> None:
+    """Two login homes, home 2 logged out. A run there ends in auth_invalid and turns its
+    offering off; the forced check finds home 1 logged in and home 2 not: home 2 takes no
+    run, the person is told to log it in, and the offering comes back on. One whose run
+    was in home 1 stays off (another cause)."""
+    h1, h2 = tmp_path / "agy-homes" / "1", tmp_path / "agy-homes" / "2"
+    for h in (h1, h2):
+        h.mkdir(parents=True, mode=0o700)
+    checks = LoginChecks(AgyLoginResult("ok"))
+    m = world.start(agy_homes=(h1, h2), agy_login=checks)
+    world.apply(m)
+    world.settle(m)
+    assert checks.calls == 1 and m.pick_login_home("agy") == h1
+    high, medium = (st.offering for st in offerings_of(m, "agy"))
+    checks.results = [AgyLoginResult("ok", "home 2: not signed in", bad_homes=frozenset({h2}))]
+    with m.conn:
+        m.apply_router_actions(high, AUTH_INVALID, "1.6.0", login_home=h2)
+        m.apply_router_actions(medium, AUTH_INVALID, "1.6.0", login_home=h1)
+    world.settle(m)
+    assert checks.calls == 2
+    assert not store.get_offering(m.conn, high.id).disabled
+    assert store.get_offering(m.conn, medium.id).disabled_reason == disable_reason_ko(Outcome.AUTH_INVALID)
+
+    def warnings() -> list[dict[str, Any]]:
+        return [e for e in about(world, m, core_mod.KIND_AGY_LOGIN, "agy_login") if e["level"] == "warn"]
+
+    (warn,) = warnings()
+    assert warn["payload"]["not_logged_in"] == ["2"]
+    agy = SimpleNamespace(harness="agy")
+    m.running["held"] = SimpleNamespace(login_home=h1, place=core_mod.MAC_PLACE, offering=agy)
+    try:
+        assert m.pick_login_home("agy") is None  # never home 2
+    finally:
+        m.running.pop("held", None)
+    # the same answer again: no new warning
+    world.clock.advance(core_mod.AGY_LOGIN_EVERY_S + 1)
+    world.settle(m)
+    assert checks.calls == 3
+    assert len(warnings()) == 1
+
+
+def test_a_login_home_no_check_has_seen_takes_no_run(world: World, tmp_path: Path) -> None:
+    """A home that is not made yet, or that a policy apply added after the last check,
+    takes no run while a checked home is logged in."""
+    h1, h2, h3 = (tmp_path / "agy-homes" / str(n) for n in (1, 2, 3))
+    h1.mkdir(parents=True, mode=0o700)
+    checks = LoginChecks(AgyLoginResult("ok"))
+    m = world.start(agy_homes=(h1, h2), agy_login=checks)
+    world.apply(m)
+    world.settle(m)
+    held = SimpleNamespace(login_home=h1, place=core_mod.MAC_PLACE, offering=SimpleNamespace(harness="agy"))
+    m.running["held"] = held
+    try:
+        assert m.pick_login_home("agy") is None  # home 2 was never made
+        h2.mkdir(mode=0o700)
+        assert m.pick_login_home("agy") == h2  # made, and the check saw it
+        h3.mkdir(mode=0o700)
+        m._agy_homes = (h1, h3)  # a policy apply swapped home 2 for home 3
+        assert m.pick_login_home("agy") is None  # not checked yet
+    finally:
+        m.running.pop("held", None)
+    m.request_agy_login_check()
+    world.settle(m)
+    m.running["held"] = held
+    try:
+        assert m.pick_login_home("agy") == h3
+    finally:
+        m.running.pop("held", None)
+
+
 def test_agy_login_check_that_cannot_tell_turns_nothing_off(world: World) -> None:
     checks = LoginChecks(AgyLoginResult("error", "agy usage가 30초 안에 답하지 않음"))
     m = world.start(agy_login=checks)
@@ -628,7 +700,7 @@ def test_agy_usage_answers_are_classified() -> None:
     assert c(2, "", "").reason_ko == "종료 코드 2"
 
 
-def test_agy_login_probe_runs_only_the_free_usage_command() -> None:
+def test_agy_login_probe_runs_only_the_free_usage_command(tmp_path: Path) -> None:
     usage = (FIXTURES / "agy" / "synthetic_usage.json").read_text(encoding="utf-8")
     calls: list[tuple[list[str], dict[str, Any]]] = []
 
@@ -637,15 +709,18 @@ def test_agy_login_probe_runs_only_the_free_usage_command() -> None:
         return SimpleNamespace(returncode=0, stdout=usage.encode(), stderr=b"")
 
     env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent-home", "LANG": "C", "SECRET_TOKEN": "x"}
-    probe = main_mod.AgyLoginProbe(lambda h: f"/pinned/{h}", run=run, environ=env)
+    home = tmp_path / "agy-homes" / "1"
+    home.mkdir(parents=True)
+    # In orch's login home (owner decision 2026-12-07), never the HOME of the environment.
+    probe = main_mod.AgyLoginProbe(lambda h: f"/pinned/{h}", homes=(home,), run=run, environ=env)
     assert probe() == AgyLoginResult("ok")
     ((argv, kw),) = calls
     assert argv == ["/pinned/agy", "usage", "--output-format", "json"]
     assert kw["timeout"] == main_mod.AGY_USAGE_TIMEOUT_S == 30.0
-    assert kw["stdin"] is subprocess.DEVNULL and kw["cwd"] == "/"
+    assert kw["stdin"] is subprocess.DEVNULL and kw["cwd"] == str(home)
     assert kw["env"] == {
         "PATH": "/usr/bin:/bin",
-        "HOME": "/nonexistent-home",
+        "HOME": str(home),
         "LANG": "C",
         **agy_mod.AUTOUPDATE_ENV,
     }
@@ -653,14 +728,56 @@ def test_agy_login_probe_runs_only_the_free_usage_command() -> None:
     def slow(argv, **kw):
         raise subprocess.TimeoutExpired(argv, kw["timeout"])
 
-    r = main_mod.AgyLoginProbe(lambda h: "/pinned/agy", run=slow, environ=env)()
+    r = main_mod.AgyLoginProbe(lambda h: "/pinned/agy", homes=(home,), run=slow, environ=env)()
     assert r.state == "error" and "30초" in r.reason_ko
 
     def no_agy(h: str) -> str:
         raise main_mod.DetectionFailed(h, (Problem(code="exe_missing"),))
 
-    assert main_mod.AgyLoginProbe(no_agy, run=run, environ=env)().state == "error"
+    assert main_mod.AgyLoginProbe(no_agy, homes=(home,), run=run, environ=env)().state == "error"
     assert len(calls) == 1
+    # a login home that does not exist yet: not logged in, agy is not run
+    missing = main_mod.AgyLoginProbe(
+        lambda h: "/pinned/agy", homes=(tmp_path / "none",), run=run, environ=env
+    )()
+    assert missing.state == "auth" and "orch-p0 agy-login" in missing.reason_ko
+    assert len(calls) == 1
+    # No usable agy: "error" (nothing turned off) also for a home that does not exist, so
+    # the to-do is the CLI's, not a login that would fail the same way.
+    for homes in ((tmp_path / "none",), (home, tmp_path / "none"), ()):
+        r = main_mod.AgyLoginProbe(no_agy, homes=homes, run=run, environ=env)()
+        assert r.state == "error" and "agy를 쓸 수 없어" in r.reason_ko, homes
+    assert len(calls) == 1
+
+
+def test_agy_login_probe_checks_every_login_home(tmp_path: Path) -> None:
+    """Owner decision 2026-12-07: one ``agy usage`` per login home, HOME set to that home.
+    Any home logged in: "ok", the others are bad homes (no run goes there). None: "auth"
+    with the login command."""
+    usage = (FIXTURES / "agy" / "synthetic_usage.json").read_text(encoding="utf-8")
+    prompt = "Authentication required. Please visit the URL to log in:\n  <oauth-url>\n"
+    h1, h2 = tmp_path / "1", tmp_path / "2"
+    h1.mkdir()
+    h2.mkdir()
+    logged_in = {h1}
+    homes_seen: list[str] = []
+
+    def run(argv, **kw):
+        homes_seen.append(kw["env"]["HOME"])
+        if Path(kw["env"]["HOME"]) in logged_in:
+            return SimpleNamespace(returncode=0, stdout=usage.encode(), stderr=b"")
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=prompt.encode())
+
+    probe = main_mod.AgyLoginProbe(lambda h: "/pinned/agy", homes=lambda: (h1, h2), run=run, environ={})
+    r = probe()
+    assert r.state == "ok" and r.bad_homes == frozenset({h2}) and "1/2" in r.reason_ko
+    assert homes_seen == [str(h1), str(h2)]
+    logged_in.clear()
+    r = probe()
+    assert r.state == "auth" and r.bad_homes == frozenset({h1, h2})
+    assert r.reason_ko.startswith("orch-p0 agy-login")
+    assert probe.quota_left("gemini-3.1-pro", h2) is None  # not logged in there: cannot tell
+    assert main_mod.AgyLoginProbe(lambda h: "/pinned/agy", homes=(), run=run, environ={})().state == "auth"
 
 
 # ---------------------------------------------------------------- keeping awake (decision 5)

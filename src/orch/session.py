@@ -808,7 +808,7 @@ class StreamSession:
             self._problems.append(Problem(code=pc.LAUNCH_FILES_FAILED, detail=str(e)))
             return StartStage.LAUNCH_FILES
         self._watch_before = settings_watch.snapshot(launch.watched_files)
-        refused = self.adapter.precheck(launch)
+        refused = self.adapter.precheck(launch) + proc.home_file_problems(launch, self.adapter)
         if refused:
             self._problems.extend(refused)
             return StartStage.PRECHECK
@@ -1178,6 +1178,7 @@ class StreamSession:
             self._handle(ev, now, enforce=False)
         changed = settings_watch.diff(self._watch_before, settings_watch.snapshot(self.launch.watched_files))
         self._problems.extend(Problem(code=pc.SETTINGS_CHANGED, detail=path) for path in changed)
+        self._problems.extend(proc.home_file_problems(self.launch, self.adapter))
         self.stats.alive = False
         self.stats.in_turn = False
         if self.state is SessionState.RUNNING:

@@ -12,7 +12,10 @@ Steps of ``run_attempt``:
    the start tree's files (or, after a stop, the stopped attempt's snapshot of the same
    start tree, §11.2) plus a fresh untrusted ``.git`` (§7.1 R1). The change set is
    always taken from ``start_tree``, so checks, the judge and the merge see the whole
-   change, the stopped attempt's part included.
+   change, the stopped attempt's part included. Workspace rule files the CLI would put
+   into the model (``Capability.workspace_rule_names``: agy AGENTS.md, GEMINI.md,
+   .agents/) are left out and collected as the tree they were left out of had them
+   (the seed or the start tree, §7.2, §9.3).
 3. ``adapter.build_launch`` for role R1, then ``wrap_launch``: the CLI runs under
    ``orch/selfdeadline.py`` (§2.1), whose deadline is the manager's plus a margin,
    so the manager normally stops the worker first and the wrapper only acts when
@@ -73,7 +76,7 @@ from typing import Any, Literal
 
 from orch import ids, proc, protected, redact, selfdeadline
 from orch import problem_codes as pc
-from orch.adapters.base import Credential, Launch, LaunchSpec, Role, WorkerAdapter
+from orch.adapters.base import Credential, Launch, LaunchSpec, Role, WorkerAdapter, workspace_rule_hider
 from orch.classify import Classification, agy_usage_needed, classify
 from orch.dev.facts import NOT_SPAWNED, LeakSignals, events_for_classify, leak_signals, run_facts
 from orch.gitops import (
@@ -155,9 +158,10 @@ WORK_TREE_REFUSED_REASON = "작업 트리를 모을 수 없어 결과를 쓸 수
 #: P1a-DEFAULT: an OSError while writing the launch files or starting the process
 #: (EAGAIN/ENOMEM/EMFILE on fork, ENOSPC) is a passing condition of the machine, not
 #: harness_drift (§5: unexpected events, flag refusal, config mismatch): transient,
-#: not counted, and no offering is turned off. Precheck refusals and unsafe launch
+#: not counted, and no offering is turned off. So is a login home another orch process
+#: holds (``login_home_busy``, ``orch.homelock``). Precheck refusals and unsafe launch
 #: paths stay harness_drift.
-TRANSIENT_START_CODES = frozenset({pc.SPAWN_FAILED, pc.LAUNCH_FILES_FAILED})
+TRANSIENT_START_CODES = frozenset({pc.SPAWN_FAILED, pc.LAUNCH_FILES_FAILED, pc.LOGIN_HOME_BUSY})
 START_FAILED_REASON = "작업자를 시작하지 못함(잠시 뒤 다시 시도)"
 #: P1a-DEFAULT: a launch planned with Google AI credits on that the adapter refuses
 #: because a policy apply turned them off meanwhile. The refusal is right, but it is
@@ -204,6 +208,9 @@ class AttemptPlan:
     #: DN-12: earlier agy attempts and judge runs of this card that ended on a 429 with
     #: quota left (``store.agy_429_quota_left_count``), for §4.4 rule 9.
     prior_content_blocks: int = 0
+    #: agy's login home for this run (``Paths.agy_home(n)``, §6.3), held with the per_home
+    #: seat by the manager. None for a CLI that logs in otherwise.
+    login_home: Path | None = None
 
     @property
     def tool_call_limit(self) -> int | None:
@@ -384,6 +391,10 @@ class PrecheckedAdapter:
     def check_init(self, init: Init, launch: Launch) -> list[Problem]:
         return self._adapter.check_init(init, self._original)
 
+    def check_home_file(self, launch: Launch, path: Path, text: str | None) -> list[Problem]:
+        # Called by orch.proc only for a launch with home_files (agy login homes, §6.3).
+        return self._adapter.check_home_file(self._original, path, text)  # type: ignore[attr-defined]
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._adapter, name)
 
@@ -500,8 +511,12 @@ class _Collector:
         tick_s: float,
         on_snapshot: Callable[[WipSnapshot], None] | None,
         cpu_busy_fn: Callable[[int], bool | None],
+        hidden: Callable[[str], bool] | None = None,
+        link_guard: Sequence[Path] = (),
     ) -> None:
         self.plan = plan
+        self.hidden = hidden
+        self.link_guard = tuple(link_guard)
         self.canonical = canonical
         self.worktree = worktree
         self.watch = watch
@@ -562,7 +577,13 @@ class _Collector:
         try:
             # The work tree is read outside the repository lock (it can be large); the
             # lock covers only the commit and the ref (§7.3, see snapshot_wip).
-            tree = self.canonical.collect_tree(self.worktree, base_tree=self.plan.start_tree)
+            tree = self.canonical.collect_tree(
+                self.worktree,
+                base_tree=self.plan.start_tree,
+                keep_hidden=self.hidden,
+                hidden_tree=self.plan.seed_tree,
+                refuse_links_into=self.link_guard,
+            )
             with self.canonical.lock():
                 snap = self.canonical.snapshot_wip(
                     self.worktree,
@@ -921,6 +942,10 @@ def run_attempt(
     worktree = paths.worktree(plan.attempt_id)
     adir = paths.attempt_dir(plan.attempt_id)
     home, tmp, state = adir / "home", adir / "tmp", adir / "state"
+    # P1a-DEFAULT (§7.2, §9.3): workspace rule files the CLI would put into the model
+    # (agy AGENTS.md, GEMINI.md, .agents/) are left out of the worktree and kept from the
+    # seed or start tree at collection; one the worker writes is a protected-file change.
+    hidden = workspace_rule_hider(getattr(adapter, "capability", None))
     redactor = _redactor(plan.credential)
     started_at = clock()
 
@@ -936,7 +961,7 @@ def run_attempt(
             _private_dir(d)
             created.append(d)
         with canonical.lock():
-            canonical.materialize(plan.seed_tree or plan.start_tree, worktree)
+            canonical.materialize(plan.seed_tree or plan.start_tree, worktree, hide=hidden)
         spec = LaunchSpec(
             role=Role.R1,
             exe=plan.exe,
@@ -952,6 +977,7 @@ def run_attempt(
             json_schema=plan.json_schema,
             source_env=plan.source_env,
             allow_google_ai_credits=plan.allow_google_ai_credits,
+            login_home=plan.login_home,
         )
         # allowed_cli_versions (versions orch.cliver followed) is added by the manager's
         # adapter wrapper (manager.__main__.follow_allowed_versions), not here.
@@ -988,6 +1014,8 @@ def run_attempt(
         tick_s=tick_s,
         on_snapshot=on_snapshot,
         cpu_busy_fn=cpu_busy_fn or _default_cpu_busy,
+        hidden=hidden,
+        link_guard=launch.link_guard,
     )
     # P1a-DEFAULT: only the attempt's own (registered) credential stops the worker at
     # once (§6.4 "즉시"); pattern-only findings are reported after the run, since test
@@ -1050,7 +1078,7 @@ def run_attempt(
     collect_error: str | None = None
     spawned = run is not None and run.spawned and run.stop_reason not in NOT_SPAWNED
     if spawned or error is not None:
-        snap, collect_error = _final_snapshot(canonical, worktree, plan)
+        snap, collect_error = _final_snapshot(canonical, worktree, plan, hidden, launch.link_guard)
     uncollected = _uncollected(canonical, worktree, plan) if snap is not None and error is None else None
     # The work tree itself was refused (gitops.WorkTreeRefused), see WORK_TREE_REFUSED_REASON.
     tree_refused = snap is None and (collect_error or "").startswith(f"{WorkTreeRefused.__name__}:")
@@ -1116,7 +1144,11 @@ def run_attempt(
 
 
 def _final_snapshot(
-    canonical: Canonical, worktree: Path, plan: AttemptPlan
+    canonical: Canonical,
+    worktree: Path,
+    plan: AttemptPlan,
+    hidden: Callable[[str], bool] | None = None,
+    link_guard: Sequence[Path] = (),
 ) -> tuple[WipSnapshot | None, str | None]:
     """The last wip snapshot, or the error as ``"<exception type>: <message>"`` (a
     ``WorkTreeRefused`` one is the worker's doing, see WORK_TREE_REFUSED_REASON). A busy
@@ -1127,7 +1159,15 @@ def _final_snapshot(
     # takes its final snapshot at the same time, and holding the lock while each work
     # tree is hashed would make them wait for one another (and keep their cards RUNNING).
     try:
-        tree = canonical.collect_tree(worktree, base_tree=plan.start_tree)
+        # Hidden paths come back from the tree the worktree was made from: a resumed
+        # attempt's seed may hold a stopped (claude) attempt's change to them.
+        tree = canonical.collect_tree(
+            worktree,
+            base_tree=plan.start_tree,
+            keep_hidden=hidden,
+            hidden_tree=plan.seed_tree,
+            refuse_links_into=link_guard,
+        )
     except (GitError, CollectError, OSError) as e:
         return None, f"{type(e).__name__}: {e}"
     for _ in range(FINAL_SNAPSHOT_TRIES):

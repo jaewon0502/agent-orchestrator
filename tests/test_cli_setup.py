@@ -124,6 +124,8 @@ class Rig:
             sleep=self.sleep,
             detect_names=self.detect_names,
             check_agy=self.check_agy,
+            login_agy=getattr(self, "login_agy", None),
+            login_agy_plan=getattr(self, "login_agy_plan", list),
             uid=501,
         )
 
@@ -324,7 +326,23 @@ def test_agy_step_failure_says_why_and_retries(paths):
     assert guide.run() is False
     text = io.text()
     assert "확인하지 못했습니다: 종료 코드 1: please log in" in text
-    assert "Google 계정으로 로그인" in text and "다시 골라 주세요" in text
+    # orch's own login home (owner decision 2026-12-07): the command that logs it in
+    assert "orch 전용 agy 로그인 홈" in text and "orch-p0 agy-login" in text and "다시 골라 주세요" in text
+    assert rig.agy_checks == 2 and load_state(paths)["agy_login"] == "done"
+
+
+def test_agy_step_can_log_in_from_the_guide(paths):
+    """With a login runner, "l" says what it will do, runs it, then checks again."""
+    _at(paths, "agy_login")
+    rig = Rig(paths, agy=[AgyLoginCheck("failed", "로그인 필요"), OK_AGY])
+    ran: list[str] = []
+    rig.login_agy = lambda: ran.append("login") or 0
+    rig.login_agy_plan = lambda: ["agy 로그인 홈 1: /x", "실행: HOME=/x agy"]
+    guide, io = rig.guide(["l", "q"])
+    assert guide.run() is False
+    text = io.text()
+    assert ran == ["login"] and "l 지금 로그인" in text and "실행: HOME=/x agy" in text
+    assert "종료 코드 0" in text
     assert rig.agy_checks == 2 and load_state(paths)["agy_login"] == "done"
 
 
@@ -344,7 +362,7 @@ def test_agy_step_that_cannot_tell_suggests_retry_not_login(paths):
     assert guide.run() is False
     text = io.text()
     assert "로그인 여부를 알 수 없습니다: agy usage가 사용량 정보를" in text
-    assert "다시 확인해 보세요" in text and "Google 계정으로 로그인" not in text
+    assert "다시 확인해 보세요" in text and "orch-p0 agy-login" not in text
     assert rig.agy_checks == 2 and load_state(paths)["agy_login"] == "done"
 
 
@@ -478,13 +496,20 @@ class AgyRun:
 
 
 USAGE_JSON = json.dumps(
-    {"groups": [{"name": "g", "buckets": [{"name": "Weekly", "remaining_percentage": 40}]}]}
+    {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {"groups": [{"name": "g", "buckets": [{"window": "weekly", "remaining_fraction": 0.4}]}]},
+        },
+    }
 )
 
 
 @pytest.fixture
 def agy_env(tmp_path):
-    """A PATH holding a stub file named agy (never executed: the runner is fake)."""
+    """A PATH holding a stub file named agy (never executed: the runner is fake), and
+    orch's agy login home (owner decision 2026-12-07)."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
     stub = bindir / "agy"
@@ -492,21 +517,48 @@ def agy_env(tmp_path):
     stub.chmod(0o755)
     home = tmp_path / "home"
     home.mkdir()
-    return {"PATH": str(bindir), "HOME": str(home), "LANG": "C.UTF-8"}, os.path.realpath(stub)
+    login_home = tmp_path / "agy-homes" / "1"
+    login_home.mkdir(parents=True)
+    environ = {"PATH": str(bindir), "HOME": str(home), "LANG": "C.UTF-8"}
+    return environ, os.path.realpath(stub), login_home
 
 
 def test_check_agy_login_ok_runs_the_adapter_argv(agy_env):
     from orch.adapters.agy import AUTOUPDATE_ENV, AgyAdapter
     from orch.cli.setup import check_agy_login
 
-    environ, exe = agy_env
+    environ, exe, login_home = agy_env
     run = AgyRun(stdout=USAGE_JSON)
-    assert check_agy_login(run, environ=environ, timeout=7.0) == AgyLoginCheck("ok")
+    assert check_agy_login(run, environ=environ, home=login_home, timeout=7.0) == AgyLoginCheck("ok")
     ((argv, kw),) = run.calls
     assert argv == list(AgyAdapter.usage_argv(exe)) == [exe, "usage", "--output-format", "json"]
     assert kw["timeout"] == 7.0 and kw["stdin"] == subprocess.DEVNULL and kw["check"] is False
-    assert kw["env"]["HOME"] == environ["HOME"] and kw["cwd"] == environ["HOME"]
+    # in orch's login home, never the person's own HOME
+    assert kw["env"]["HOME"] == str(login_home) and kw["cwd"] == str(login_home)
     assert AUTOUPDATE_ENV.items() <= kw["env"].items()
+
+
+def test_check_agy_login_without_a_login_home_runs_nothing(agy_env, tmp_path):
+    from orch.cli.setup import check_agy_login
+
+    environ, _, _ = agy_env
+    run = AgyRun(stdout=USAGE_JSON)
+    res = check_agy_login(run, environ=environ, home=tmp_path / "agy-homes" / "9")
+    assert res.state == "failed" and "로그인 홈이 아직 없습니다" in res.reason_ko and run.calls == []
+
+
+def test_check_agy_login_in_a_home_another_orch_run_holds_runs_nothing(agy_env):
+    """One agy per login home, also against the manager's runs (DN-20): "unknown", never
+    "failed" (the home may well be logged in)."""
+    from orch import homelock
+    from orch.cli.setup import check_agy_login
+
+    environ, _, login_home = agy_env
+    run = AgyRun(stdout=USAGE_JSON)
+    with homelock.hold(login_home):
+        res = check_agy_login(run, environ=environ, home=login_home)
+    assert res.state == "unknown" and "orch" in res.reason_ko and run.calls == []
+    assert check_agy_login(run, environ=environ, home=login_home) == AgyLoginCheck("ok")
 
 
 @pytest.mark.parametrize(
@@ -530,7 +582,19 @@ def test_check_agy_login_ok_runs_the_adapter_argv(agy_env):
             "종료 코드 3: auth failed",
         ),
         (AgyRun(rc=0, stdout="not json"), "unknown", "출력을 읽지 못했습니다"),
-        (AgyRun(rc=0, stdout='{"groups": []}'), "unknown", "사용량 정보를 돌려주지 않았습니다"),
+        (
+            AgyRun(
+                rc=0, stdout='{"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": []}}}'
+            ),
+            "unknown",
+            "사용량 정보를 돌려주지 않았습니다",
+        ),
+        # The guessed 1.5.24 shape (no result envelope) is unreadable, never "logged in".
+        (
+            AgyRun(rc=0, stdout='{"groups": [{"name": "g", "buckets": [{}]}]}'),
+            "unknown",
+            "출력을 읽지 못했습니다",
+        ),
         (AgyRun(rc=0, stdout=""), "unknown", "출력을 읽지 못했습니다"),
         (AgyRun(exc=subprocess.TimeoutExpired(["agy"], 30)), "unknown", "30초 안에"),
         (
@@ -543,8 +607,8 @@ def test_check_agy_login_ok_runs_the_adapter_argv(agy_env):
 def test_check_agy_login_failures_are_short_and_redacted(agy_env, run, state, needle):
     from orch.cli.setup import check_agy_login
 
-    environ, _ = agy_env
-    res = check_agy_login(run, environ=environ, timeout=30.0)
+    environ, _, login_home = agy_env
+    res = check_agy_login(run, environ=environ, home=login_home, timeout=30.0)
     assert res.state == state and not res.ok
     assert needle in res.reason_ko and FAKE_TOKEN not in res.reason_ko
     assert len(res.reason_ko) <= 160
@@ -554,5 +618,5 @@ def test_check_agy_login_missing_agy_runs_nothing(tmp_path):
     from orch.cli.setup import check_agy_login
 
     run = AgyRun(stdout=USAGE_JSON)
-    res = check_agy_login(run, environ={"PATH": str(tmp_path), "HOME": str(tmp_path)})
+    res = check_agy_login(run, environ={"PATH": str(tmp_path), "HOME": str(tmp_path)}, home=tmp_path)
     assert res.state == "missing" and run.calls == []

@@ -26,11 +26,10 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from orch import admission, cliver
+from orch import admission, agyhome, cliver
 from orch import problem_codes as pc
 from orch.adapters import agy as agy_mod
 from orch.adapters import claude as claude_mod
-from orch.adapters import detect
 from orch.adapters.base import LaunchSpec, WorkerAdapter, home_secret_paths
 from orch.admission import MacPoint
 from orch.control.schema import HostConfig
@@ -148,67 +147,120 @@ def follow_allowed_versions(
     return adapter
 
 
+LOGIN_COMMAND = agyhome.LOGIN_COMMAND
+
+
 class AgyLoginProbe:
     """The manager's free agy login check (owner decision 5): ``agy usage --output-format
-    json`` (the adapter's argv, no model turn) with orch's pinned agy, as this OS user with
-    its own HOME, where the agy login lives. Runs on a manager worker thread.
+    json`` (the adapter's argv, no model turn) with orch's pinned agy, in each of orch's agy
+    login homes (owner decision 2026-12-07, ``orch.agyhome``): agy 1.5.25 keeps its login
+    per HOME. Runs on a manager worker thread, while no agy run holds a home.
 
-    Logged in: exit 0 with at least one quota bucket. Not logged in ("auth"): a failed run
-    whose output agy's error rules read as an authentication error. Everything else (a
-    timeout, a network error, an answer it cannot read) is "error": nothing is turned off.
+    Per home: logged in, exit 0 with at least one quota bucket; not logged in ("auth"), a
+    home that does not exist yet or a run whose output agy's error rules read as an
+    authentication error (the runner stops agy at its login prompt instead of waiting
+    60 s); anything else (a timeout, a network error, an answer it cannot read) "error".
+    The result: "ok" when any home is logged in (the others are ``bad_homes``), "auth"
+    when none is and at least one said so, else "error" (nothing is turned off). No usable
+    agy (``exe_for`` fails): "error" before any home is looked at.
     """
 
     def __init__(
         self,
         exe_for: Callable[[str], str],
         *,
-        run: Callable[..., Any] = detect.run_in_new_group,
+        homes: Sequence[Path] | Callable[[], Sequence[Path]] = (),
+        run: Callable[..., Any] = agyhome.run_account_query,
         environ: Mapping[str, str] | None = None,
         timeout_s: float = AGY_USAGE_TIMEOUT_S,
     ) -> None:
         self.exe_for = exe_for
+        self._homes = homes
         self.run = run
         self.environ = os.environ if environ is None else environ
         self.timeout_s = timeout_s
 
+    @property
+    def homes(self) -> tuple[Path, ...]:
+        """The login homes to check now (the manager's, which follow the policy)."""
+        homes = self._homes() if callable(self._homes) else self._homes
+        return tuple(homes)
+
     def __call__(self) -> AgyLoginResult:
-        out = self._usage()
+        try:
+            # First: without a usable agy no home can be checked, and a missing home's
+            # "auth" would send the person to a login that fails the same way; the
+            # harness-off path names the CLI problem instead.
+            self.exe_for(agy_mod.HARNESS)
+        except Exception as e:
+            return AgyLoginResult("error", _short(f"agy를 쓸 수 없어 확인하지 못함: {e}"))
+        homes = self.homes
+        if not homes:
+            return AgyLoginResult("auth", LOGIN_COMMAND)
+        per_home = [(home, self._home_state(home)) for home in homes]
+        ok = [h for h, r in per_home if r.state == "ok"]
+        bad = frozenset(h for h, r in per_home if r.state == "auth")
+        if ok:
+            note = f"로그인 홈 {len(ok)}/{len(homes)}개 로그인됨" if bad else ""
+            return AgyLoginResult("ok", note, bad_homes=bad)
+        errors = [r for _, r in per_home if r.state != "auth"]
+        if bad and not errors:
+            # Shown after "agy 로그인 필요: " (AGY_LOGIN_OFF_KO): the to-do names the command.
+            first = per_home[0][1].reason_ko
+            why = f"{LOGIN_COMMAND} (홈 1: {first})" if first else LOGIN_COMMAND
+            return AgyLoginResult("auth", _short(why), bad_homes=bad)
+        return AgyLoginResult("error", errors[0].reason_ko if errors else "", bad_homes=bad)
+
+    def _home_state(self, home: Path) -> AgyLoginResult:
+        if not agyhome.home_ready(home):
+            return AgyLoginResult("auth", "로그인 홈이 아직 없음")
+        out = self._usage(home)
         return out if isinstance(out, AgyLoginResult) else classify_agy_usage(*out)
 
-    def quota_left(self, model: str) -> bool | None:
-        """DN-12 (§4.4 rule 9): after an agy run ended on a 429, whether ``agy usage`` shows
-        quota left for ``model``; None when the check fails or does not tell."""
-        out = self._usage()
-        return None if isinstance(out, AgyLoginResult) else agy_mod.usage_quota_left(*out, model)
+    def quota_left(self, model: str, home: Path | None = None) -> bool | None:
+        """DN-12 (§4.4 rule 9): after an agy run ended on a 429, whether ``agy usage`` in
+        that run's login home (default: the first) shows quota left for ``model``; None
+        when the check fails or does not tell.
 
-    def _usage(self) -> tuple[int, str, str] | AgyLoginResult:
-        """One ``agy usage`` run: (exit code, stdout, stderr), or why it did not run."""
+        The group descriptions name models by display name. When they do not name this
+        model's id (the orchestrator models), ``agy models`` (free, no model turn) is asked
+        once for its display name; without one the answer stays None."""
+        if home is None:
+            homes = self.homes
+            if not homes:
+                return None
+            home = homes[0]
+        out = self._usage(home)
+        if isinstance(out, AgyLoginResult) or agy_mod.classify_usage_run(*out)[0] != "ok":
+            return None
+        groups = agy_mod.parse_usage_groups(out[1])
+        if agy_mod.group_for_model(groups, model) is not None:
+            return agy_mod.quota_left(groups, model)
+        models = self._run(agy_mod.AgyAdapter.models_argv, "agy models", home)
+        if isinstance(models, AgyLoginResult) or models[0] != 0:
+            return None
+        return agy_mod.quota_left(groups, model, agy_mod.parse_models(models[1]))
+
+    def _usage(self, home: Path) -> tuple[int, str, str] | AgyLoginResult:
+        """One ``agy usage`` run in ``home``: (exit code, stdout, stderr), or why it did not run."""
+        return self._run(agy_mod.AgyAdapter.usage_argv, "agy usage", home)
+
+    def _run(
+        self, argv_for: Callable[[str], tuple[str, ...]], what: str, home: Path
+    ) -> tuple[int, str, str] | AgyLoginResult:
+        """One account query (no model turn) with HOME = the login home ``home``."""
         try:
             exe = self.exe_for(agy_mod.HARNESS)
         except Exception as e:
             return AgyLoginResult("error", _short(f"agy를 쓸 수 없어 확인하지 못함: {e}"))
-        home = self.environ.get("HOME") or str(Path.home())
-        env = {
-            "PATH": self.environ.get("PATH") or "/usr/bin:/bin",
-            "HOME": home,
-            "LANG": self.environ.get("LANG") or "en_US.UTF-8",
-            **agy_mod.AUTOUPDATE_ENV,
-        }
         try:
-            cp = self.run(
-                list(agy_mod.AgyAdapter.usage_argv(exe)),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                env=env,
-                cwd=home if os.path.isdir(home) else "/",
-                timeout=self.timeout_s,
-                check=False,
+            return agyhome.query_home(
+                exe, home, argv_for=argv_for, environ=self.environ, run=self.run, timeout=self.timeout_s
             )
         except subprocess.TimeoutExpired:
-            return AgyLoginResult("error", f"agy usage가 {int(self.timeout_s)}초 안에 답하지 않음")
+            return AgyLoginResult("error", f"{what}가 {int(self.timeout_s)}초 안에 답하지 않음")
         except (OSError, subprocess.SubprocessError) as e:
-            return AgyLoginResult("error", _short(f"agy usage를 실행하지 못함({type(e).__name__})"))
-        return cp.returncode, _text(cp.stdout), _text(cp.stderr)
+            return AgyLoginResult("error", _short(f"{what}를 실행하지 못함({type(e).__name__})"))
 
 
 def classify_agy_usage(code: int, stdout: str, stderr: str) -> AgyLoginResult:
@@ -395,15 +447,20 @@ def build(paths: Paths, *, tty_writer: TtyWriter = write_to_tty) -> Manager:
         claude_mod.HARNESS: claude_mod.ClaudeAdapter(
             protected_dirs=protected, secret_paths=worker_secret_paths()
         ),
-        # agy keeps its own OS login under ~/.gemini.
+        # agy runs in orch's login homes (owner decision 2026-12-07, §6.3), each run in the
+        # one the manager gives it (LaunchSpec.login_home); the person's own ~/.gemini is
+        # a secret path like the rest.
         agy_mod.HARNESS: agy_mod.AgyAdapter(
-            protected_dirs=protected, secret_paths=worker_secret_paths(skip=(".gemini",))
+            login_home=paths.agy_home(1), protected_dirs=protected, secret_paths=worker_secret_paths()
         ),
     }
     for adapter in adapters.values():
         follow_allowed_versions(adapter, store.allowed_versions)
-    agy_probe = AgyLoginProbe(pins)
-    return Manager(
+    made: list[Manager] = []
+    agy_probe = AgyLoginProbe(
+        pins, homes=lambda: made[0].agy_homes if made else paths.agy_login_homes(agyhome.DEFAULT_LOGIN_HOMES)
+    )
+    manager = Manager(
         paths,
         adapters=adapters,
         exe_for=pins,
@@ -419,6 +476,8 @@ def build(paths: Paths, *, tty_writer: TtyWriter = write_to_tty) -> Manager:
         agy_usage=agy_probe.quota_left,
         awake=KeepAwake(),
     )
+    made.append(manager)
+    return manager
 
 
 def main(argv: list[str] | None = None) -> int:

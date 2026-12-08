@@ -8,6 +8,8 @@ Behaviour is driven only by these environment variables (all optional):
   FAKE_ECHO_STDIN=1     after the fixture, print {"type": "echo", "line": ...} per stdin line until EOF
   FAKE_STDERR           text written to stderr after the fixture
   FAKE_STDERR_REPEAT    write FAKE_STDERR this many times (default 1)
+  FAKE_STDERR_FIRST=1   write FAKE_STDERR before the fixture instead of after it (a CLI
+                        warning at startup, before its init line)
   FAKE_SLEEP            seconds to sleep before exiting (default 0)
   FAKE_EXIT             exit code (default 0)
   FAKE_IGNORE_SIGINT=1  ignore SIGINT
@@ -53,6 +55,15 @@ def _on_sigint(signum: int, frame: object) -> None:
     os._exit(int(env("FAKE_SIGINT_EXIT", "130")))
 
 
+def _write_stderr() -> None:
+    text = env("FAKE_STDERR")
+    if text:
+        data = text.encode("utf-8")
+        for _ in range(int(env("FAKE_STDERR_REPEAT", "1"))):
+            sys.stderr.buffer.write(data)
+        sys.stderr.buffer.flush()
+
+
 def main() -> int:
     max_lifetime = float(env("FAKE_MAX_LIFETIME", "30"))
     signal.alarm(max(1, int(max_lifetime)))  # default SIGALRM action ends the process
@@ -86,6 +97,10 @@ def main() -> int:
         )
         _write_stdout(json.dumps({"type": "child", "pid": child.pid}))
 
+    stderr_first = env("FAKE_STDERR_FIRST") == "1"
+    if stderr_first:
+        _write_stderr()
+
     delay = float(env("FAKE_LINE_DELAY", "0"))
     fixture = env("FAKE_FIXTURE")
     if fixture:
@@ -107,12 +122,8 @@ def main() -> int:
         for line in sys.stdin:
             _write_stdout(json.dumps({"type": "echo", "line": line.rstrip("\r\n")}))
 
-    text = env("FAKE_STDERR")
-    if text:
-        data = text.encode("utf-8")
-        for _ in range(int(env("FAKE_STDERR_REPEAT", "1"))):
-            sys.stderr.buffer.write(data)
-        sys.stderr.buffer.flush()
+    if not stderr_first:
+        _write_stderr()
 
     sleep = float(env("FAKE_SLEEP", "0"))
     if sleep:

@@ -125,6 +125,24 @@ class Paths:
         return self.cli_store / harness
 
     @property
+    def agy_homes(self) -> Path:
+        """Parent of agy's login homes (owner decision 2026-12-07, §6.3): agy 1.5.25 keeps
+        its login under HOME, so agy runs with HOME set to one of these, never the
+        person's HOME and never a fresh per-attempt HOME."""
+        return self.state_root / "agy-homes"
+
+    def agy_home(self, n: int) -> Path:
+        """Login home ``n`` (1, 2, ...): ``agy-homes/<n>``. The person logs in once per home
+        (``orch-p0 agy-login --home n``); one agy process uses a home at a time (per_home)."""
+        if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+            raise ValueError(f"agy login home number must be 1 or more, not {n!r}")
+        return self.agy_homes / str(n)
+
+    def agy_login_homes(self, count: int) -> tuple[Path, ...]:
+        """Login homes 1..``count`` (policy ``[agy] login_homes``, P1a-DEFAULT 1)."""
+        return tuple(self.agy_home(i) for i in range(1, max(1, count) + 1))
+
+    @property
     def git_config(self) -> Path:
         """Manager-owned GIT_CONFIG_GLOBAL without credential.helper (§7.1, §7.2)."""
         return self.state_root / "gitconfig"
@@ -143,6 +161,7 @@ class Paths:
             self.state_root / "worktrees",
             self.state_root / "attempts",
             self.cli_store,
+            self.agy_homes,
             self.artifacts,
             self.exports,
             self.logs,

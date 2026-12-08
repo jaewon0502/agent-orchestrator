@@ -180,6 +180,45 @@ def test_nothing_pinned_and_untested_version_is_refused(env):
     assert store.current("claude") is None
 
 
+def test_a_refusal_for_lack_of_a_baseline_is_judged_again_once_one_is_pinned(env, tmp_path):
+    """orch-p0 detect --follow --baseline: the CLI updated past the tested range before orch
+    pinned anything, and the updater left the tested version's binary under another name."""
+    store, bindir, rec, paths = env
+    write_cli(bindir / "claude", "2.1.338", (*BASE_FLAGS, "--new-flag"))
+    assert store.ensure_pinned(cap()).action == "refused"
+    assert store.follow_up(cap()).action == "refused"
+    assert store.follow_up(cap()).action == "none"  # asked once per file while nothing is pinned
+    old = write_cli(tmp_path / "claude.1796.old", "2.1.337")
+    base = store.ensure_pinned(cap(), exe=str(old), exe_name="claude")
+    assert base.ok and (base.action, base.version, base.how) == ("pinned", "2.1.337", cliver.HOW_CODE_RANGE)
+    assert base.exe == str(paths.cli_dir("claude") / "2.1.337" / "claude")
+    f = store.follow_up(cap())
+    assert f.action == "promoted", f
+    assert (f.from_version, f.to_version, f.how) == ("2.1.337", "2.1.338", cliver.HOW_AUTO)
+    assert f.added_flags == ("--new-flag",) and f.removed_flags == ()
+    assert store.allowed_versions("claude") == {"2.1.338"}
+    n = len(rec.calls)
+    assert store.follow_up(cap()).action == "none" and len(rec.calls) == n
+    # A baseline that is not a tested version is refused like any other file.
+    write_cli(tmp_path / "older", "2.1.335")
+    other = cliver.CliVersions(tmp_path / "other-store", run=rec, env_path=store.env_path)
+    assert other.ensure_pinned(cap(), exe=str(tmp_path / "older")).action == "refused"
+
+
+def test_a_judgment_saved_before_the_pinned_flag_still_holds(env):
+    store, bindir, rec, paths = env
+    write_cli(bindir / "claude", "2.1.336")
+    store.ensure_pinned(cap())
+    write_cli(bindir / "claude", "2.1.338", ("-p, --print", "--output-format <f>"))
+    assert store.follow_up(cap()).action == "refused"
+    sj = paths.cli_dir("claude") / cliver.STATE_FILE
+    st = json.loads(sj.read_text())
+    assert st["seen"].pop("pinned") is True
+    sj.write_text(json.dumps(st))  # a state.json written by an older orch
+    n = len(rec.calls)
+    assert store.follow_up(cap()).action == "none" and len(rec.calls) == n
+
+
 def test_a_changed_pinned_copy_is_not_used(env):
     store, bindir, _rec, paths = env
     write_cli(bindir / "claude", "2.1.336")

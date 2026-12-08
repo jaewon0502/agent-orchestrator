@@ -13,6 +13,9 @@ human_reserve_pct = 0              # 0~50, 본인 몫으로 남겨 둘 주간 �
 allow_claude_overage_fallback = true   # 다른 구독도 소진됐을 때만 사용 크레딧 경로 허용(§12. P1a는 아직 쓰지 않음)
 allow_google_ai_credits = false        # true로 바꿀 때만 agy useG1Credits 활성화(P0 확인 후)
 
+[agy]
+login_homes = 1                    # orch 전용 agy 로그인 홈 수(1~8). 홈마다 orch-p0 agy-login으로 한 번 로그인
+
 [merge_queue]
 backpressure_enabled = true        # false로 두면 병합 대기열 1시간 압력 중단 끔
 backpressure_threshold_min = 60

@@ -106,10 +106,13 @@ _LIMITED_KO = "이 터미널에서는 할 수 없습니다. 직접 연 터미널
 _TODO_STEPS_KO: dict[str, tuple[str, ...]] = {
     "agy_login": (
         "할 일:",
-        "1. 작업자가 쓰는 이 맥 사용자 계정의 터미널에서 agy를 실행합니다.",
-        "2. Google 계정으로 로그인합니다.",
-        "3. 따로 알리지 않아도 됩니다. 관리 프로그램이 agy usage로 다시 확인하고(사용량이 들지 않음)",
-        "   로그인되어 있으면 이 항목을 지우고 꺼 둔 agy offering을 다시 켭니다.",
+        # Owner decision 2026-12-07: agy runs in orch's login homes, not the person's HOME,
+        # so a plain `agy` login in the person's own terminal would not clear this item.
+        "1. 직접 연 터미널에서 orch-p0 agy-login을 실행합니다(orch 전용 agy 로그인 홈, 여럿이면 --home N).",
+        "2. agy 안내대로 브라우저에서 Google 계정으로 로그인합니다. 프롬프트는 넣지 말고 Ctrl+C로 닫습니다.",
+        "3. 따로 알리지 않아도 됩니다(확인: orch-p0 agy-status). 관리 프로그램이 agy usage로",
+        "   다시 확인하고(사용량이 들지 않음) 로그인되어 있으면 이 항목을 지우고",
+        "   꺼 둔 agy offering을 다시 켭니다.",
     ),
     "cli_refused": (
         "할 일: 따로 없어도 됩니다. orch는 지금 쓰던 버전의 자기 사본으로 계속 일합니다.",

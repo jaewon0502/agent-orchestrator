@@ -274,12 +274,12 @@ def test_kept_worktree_is_recorded_and_removed_later(world, monkeypatch):
     real = attempt_mod._final_snapshot
     failed: list[str] = []
 
-    def final_snapshot(canonical, worktree, plan):
+    def final_snapshot(canonical, worktree, plan, *rest):
         # Only this world's first attempt (a thread of an earlier test never matches).
         if not failed and str(canonical.path).startswith(str(world.root)):
             failed.append(plan.attempt_id)
             return None, "RepoLockTimeout: busy"
-        return real(canonical, worktree, plan)
+        return real(canonical, worktree, plan, *rest)
 
     monkeypatch.setattr(attempt_mod, "_final_snapshot", final_snapshot)
     m = world.start()

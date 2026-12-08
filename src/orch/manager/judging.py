@@ -26,10 +26,12 @@ import secrets
 import shutil
 import traceback
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from orch import acceptance, admission, creds, events, gitops, judge, mergeq, router, selfdeadline, sizing
 from orch.acceptance import PinError
+from orch.adapters.base import workspace_rule_hider
 from orch.admission import Reservation
 from orch.control.schema import parse_control
 from orch.gitops import Canonical, GitError, RepoLockTimeout
@@ -353,6 +355,7 @@ class JudgeMixin:
         js.running[card.id] = peak
         self.busy[card.id] = "judge"
         job["side"] = self.side_job(card.id, "judge", sel.offering)
+        job["side"].login_home = self.pick_login_home(sel.offering.harness)
         try:
             self.spawn(f"judge-{card.id}", self._judge_job, canonical, job)
         except BaseException:
@@ -557,7 +560,10 @@ class JudgeMixin:
             jdir.mkdir(mode=0o700, parents=True)
             for sub in ("home", "state", "tmp"):
                 (jdir / sub).mkdir(mode=0o700)
-            snap = judge.prepare_snapshot(canonical, tree, jdir / "snapshot")
+            # P1a-DEFAULT (§7.2, §9.3): no workspace rule file the judge's CLI would put
+            # into the model (agy AGENTS.md, GEMINI.md, .agents/); the diff still shows a change.
+            hide = workspace_rule_hider(getattr(adapter, "capability", None))
+            snap = judge.prepare_snapshot(canonical, tree, jdir / "snapshot", hide=hide)
             plan = judge.JudgePlan(
                 card_id=card.id,
                 attempt_id=att.id,
@@ -596,10 +602,12 @@ class JudgeMixin:
                     self.attempt_kwargs.get("self_deadline_grace_s", selfdeadline.DEFAULT_GRACE_S)
                 ),
                 stop_event=stop,
+                login_home=getattr(side, "login_home", None),
             )
             kw: dict[str, Any] = {"run": self.judge_run} if self.judge_run is not None else {}
             if harness == "agy" and getattr(self, "agy_usage", None) is not None:
-                kw["agy_usage"] = self.agy_usage  # DN-12: asked once, on this thread
+                # DN-12: asked once, on this thread, in the judge's own login home
+                kw["agy_usage"] = self.agy_usage_in(getattr(side, "login_home", None))
 
             def on_spawn(pgid: int) -> None:
                 self.post(lambda: self._on_judge_spawn(card.id, side, pgid, jdir))
@@ -737,6 +745,7 @@ class JudgeMixin:
         router: bool = True,
         started_at: float | None = None,
         run_id: str | None = None,
+        login_home: Path | None = None,
     ) -> None:
         """Ledger row and router signal of one judge run, whatever happened to the card meanwhile.
         A run the manager stopped (``router`` False) says nothing about the offering."""
@@ -762,7 +771,12 @@ class JudgeMixin:
             drift = jr.verdict is not None and jr.outcome is Outcome.HARNESS_DRIFT
             if router and jr.started and jr.classification is not None and (jr.verdict is None or drift):
                 self.apply_router_actions(
-                    offering, jr.classification, jr.cli_version, started_at=started_at, run_id=run_id
+                    offering,
+                    jr.classification,
+                    jr.cli_version,
+                    started_at=started_at,
+                    run_id=run_id,
+                    login_home=login_home,
                 )
 
     def _on_judge_done(
@@ -792,7 +806,12 @@ class JudgeMixin:
         stopped = dropped or (side is not None and side.stop_kind is not None)
         if jr is not None:
             self._record_judge_run(
-                offering, jr, router=not stopped, started_at=started_at, run_id=judge_run_id(attempt_id)
+                offering,
+                jr,
+                router=not stopped,
+                started_at=started_at,
+                run_id=judge_run_id(attempt_id),
+                login_home=getattr(side, "login_home", None),
             )
             js.prep_failed.discard(card_id)
             if jr.started:

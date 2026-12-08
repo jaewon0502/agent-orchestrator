@@ -298,6 +298,8 @@ def test_todo_agy_login_shows_full_text_and_steps(paths):
     assert "== 지금 할 일 1 ==" in text and "agy 로그인 필요" in text
     assert "자세한 이유: " + " ".join(LONG_REASON.split()) in text  # the board cut it at 60
     assert "Google 계정으로 로그인합니다" in text and "꺼 둔 agy offering을 다시 켭니다" in text
+    # orch's login home (owner decision 2026-12-07), not a plain `agy` in the person's HOME
+    assert "orch-p0 agy-login" in text and "agy를 실행합니다" not in text
     assert "이 항목에는 아직 고를 동작이 없습니다" not in text
     assert w.actions() == [] and screen.outcome is None and screen.message == ""
 

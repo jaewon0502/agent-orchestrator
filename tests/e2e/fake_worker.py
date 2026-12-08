@@ -7,8 +7,9 @@ model. It builds the stream-json a real CLI would print from the P0 samples in
 ``--model`` value, the ``--tools`` list, the permission mode), then execs
 ``tests/fakes/fake_cli.py`` to replay it with real signal behaviour.
 
-Role: an R0 judge (claude ``--permission-mode plan``, agy ``--mode plan``) reads
-``judge.json``; any other launch is an R1 worker and reads ``behave.json``.
+Role: an R0 judge (claude ``--tools Read,Glob,Grep``, agy without ``--mode``: its Default
+mode comes from ``--settings``, agy 1.5.25) reads ``judge.json``; any other launch is an
+R1 worker and reads ``behave.json``.
 
 ``behave.json``: ``{card_id | "*": [behaviour per attempt, ...]}`` (the last repeats):
 
@@ -226,7 +227,8 @@ def claude_judge(args: list[str], cwd: str, model: str, verdict: dict, tool: str
 
 def agy_init(sample: dict, args: list[str], cwd: str, model: str) -> dict:
     init = copy.deepcopy(sample)
-    init.update(cwd=cwd, model=model, permission_mode=flag(args, "--mode"))
+    # agy reports "request-review" for a launch without --mode (recorded, 1.5.25).
+    init.update(cwd=cwd, model=model, permission_mode=flag(args, "--mode") or "request-review")
     return init
 
 
@@ -251,8 +253,10 @@ def agy_judge(args: list[str], cwd: str, model: str, verdict: dict, tool: str, r
 
 def is_judge(harness: str, args: list[str]) -> bool:
     if harness == "claude":
-        return flag(args, "--permission-mode") == "plan"
-    return flag(args, "--mode") == "plan"
+        # claude R0 starts in "default" like every role (claude.PERMISSION_MODE): its
+        # read-only tool list marks it.
+        return flag(args, "--tools") == "Read,Glob,Grep"
+    return "--mode" not in args
 
 
 def prompt_of(harness: str, args: list[str]) -> str:

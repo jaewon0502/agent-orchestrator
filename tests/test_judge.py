@@ -219,7 +219,10 @@ def claude() -> ClaudeAdapter:
 
 
 def agy() -> AgyAdapter:
-    return AgyAdapter(protected_dirs=PROTECTED)
+    # orch's agy login home (owner decision 2026-12-07); never created here.
+    return AgyAdapter(
+        protected_dirs=PROTECTED, login_home=Path("/orch-test/state/agent-orchestrator/agy-homes/1")
+    )
 
 
 def judge_once(
@@ -712,7 +715,7 @@ def test_claude_r0_launch_has_the_read_only_locks(tmp_path: Path) -> None:
     assert launch.role is Role.R0
     assert launch.cwd == tmp_path / "snap"
     assert "--restricted" in argv
-    assert argv[argv.index("--permission-mode") + 1] == "plan"
+    assert "--permission-mode" not in argv  # the scrub starts "default" (claude.PERMISSION_MODE)
     assert argv[argv.index("--tools") + 1] == "Read,Glob,Grep"
     assert "--strict-mcp-config" in argv
     assert json.loads(argv[argv.index("--json-schema") + 1]) == json.loads(VERDICT_SCHEMA)
@@ -733,7 +736,9 @@ def test_agy_r0_launch_has_the_read_only_locks(tmp_path: Path) -> None:
     launch = fake.launch
     argv = list(launch.argv)
     assert launch.role is Role.R0
-    assert argv[argv.index("--mode") + 1] == "plan"
+    # Default mode through --settings (agentMode ""); --mode plan has no effect with
+    # --disable-slash-commands (agy 1.5.25).
+    assert "--mode" not in argv
     assert "--sandbox" in argv
     assert json.loads(argv[argv.index("--json-schema") + 1]) == json.loads(VERDICT_SCHEMA)
     settings = json.loads(launch.files[Path(argv[argv.index("--settings") + 1])])
@@ -1043,6 +1048,17 @@ def test_prepare_snapshot_is_read_only_without_symlinks(canonical: Canonical, tm
 def test_prepare_snapshot_writable_mode_is_0700_root(canonical: Canonical, tmp_path: Path) -> None:
     snap = prepare_snapshot(canonical, "refs/heads/main", tmp_path / "snap-rw", read_only=False)
     assert stat.S_IMODE(os.lstat(snap.dir).st_mode) == 0o700
+    remove_snapshot(snap)
+
+
+def test_prepare_snapshot_hides_what_the_judge_cli_would_load(canonical: Canonical, tmp_path: Path) -> None:
+    """agy puts AGENTS.md, GEMINI.md and .agents/ of its cwd into the model (§7.2, §9.3):
+    the judging manager passes ``workspace_rule_hider`` of the judge's CLI as ``hide``."""
+    snap = prepare_snapshot(
+        canonical, "refs/heads/main", tmp_path / "snap-h", hide=lambda p: p == "README.md"
+    )
+    assert not os.path.lexists(snap.dir / "README.md") and set(snap.files) == {"src/app.py"}
+    assert "README.md" not in snap.hashes
     remove_snapshot(snap)
 
 

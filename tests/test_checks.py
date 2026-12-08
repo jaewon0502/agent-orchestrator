@@ -19,12 +19,13 @@ from pathlib import Path
 
 import pytest
 
+from orch import problem_codes as pc
 from orch import proc
 from orch.adapters import agy as agy_mod
 from orch.adapters import claude as claude_mod
 from orch.adapters.base import Credential, Launch
 from orch.dev import checks as ck
-from orch.types import Outcome
+from orch.types import Init, Outcome, Problem, Result, ToolUse
 
 REPO = Path(__file__).resolve().parents[1]
 FAKE_CLI = REPO / "tests" / "fakes" / "fake_cli.py"
@@ -32,6 +33,8 @@ DEV = REPO / "tests" / "fixtures" / "dev"
 CLAUDE_HELP = REPO / "tests" / "fixtures" / "claude" / "recorded_help_2.1.336.txt"
 AGY_HELP = REPO / "tests" / "fixtures" / "agy" / "help_1.5.24.txt"
 AGY_USAGE = REPO / "tests" / "fixtures" / "agy" / "synthetic_usage.json"
+#: Frozen agy 1.5.25 recordings (a paid rerun writes recorded/agy/, never these).
+RECORDED_AGY = REPO / "tests" / "fixtures" / "recorded" / "agy-1.5.25"
 #: Fake setup-token shape (never a real value).
 TOKEN = "sk-ant-oat01-" + "Zx7Qp2Lm9Rt4" * 4
 EMAIL = "someone@example.com"
@@ -54,6 +57,9 @@ class FakeEnv:
         self.home = tmp_path / "home"
         self.home.mkdir()
         monkeypatch.setenv("HOME", str(self.home))  # Path.home() too: account queries never see the real one
+        #: orch's agy login home for the paid agy checks (owner decision 2026-12-07).
+        self.agy_home = tmp_path / "agy-homes" / "1"
+        self.agy_home.mkdir(parents=True, mode=0o700)
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
         self.exe = {"claude": self._wrapper("claude", ""), "agy": self._wrapper("agy", str(AGY_USAGE))}
@@ -99,8 +105,13 @@ class FakeEnv:
             template, mode = "agy_acp.jsonl", ""
         else:
             template = self.templates[harness]
-            # What a CLI that applied the launch would report (--permission-mode or the settings file).
-            mode = (claude_mod.PERMISSION_MODE if harness == "claude" else agy_mod.ROLE_MODE)[launch.role]
+            # What a CLI that applied the launch reports: claude "default" under the scrub
+            # (claude_mod.PERMISSION_MODE), agy its --mode, or "request-review" for a role
+            # in the Default mode (no --mode, recorded 1.5.25).
+            if harness == "claude":
+                mode = claude_mod.PERMISSION_MODE[launch.role]
+            else:
+                mode = agy_mod.ROLE_MODE[launch.role] or agy_mod.REVIEW_TOOL_PERMISSION
         values = {
             "{{CWD}}": json.dumps(str(launch.cwd))[1:-1],
             "{{MODEL}}": _flag_value(launch.argv, "--model"),
@@ -134,6 +145,7 @@ class FakeEnv:
         # Never the developer's own orch.cliver state: an auto-promoted version there
         # would let a fake out-of-range version pass detection.
         kw.setdefault("cli_store", self.tmp / "cli-store-empty")
+        kw.setdefault("agy_home", self.agy_home)
         # DR-16: the paid checks take their model from the caller; these are test ids.
         kw.setdefault("models", {"claude": "claude-opus-5-5", "agy": "gemini-3.1-pro"})
         kw.setdefault("aliases_file", self.tmp / "no-aliases.toml")
@@ -254,13 +266,10 @@ def test_free_check_passes(check_id, tmp_path):
 
 def test_precheck_check_reports_roles_and_tamper(tmp_path):
     ev = run("precheck-agy-roles", ck.CheckContext(work_root=tmp_path)).result.evidence
-    assert set(ev["roles"]) == {
-        "r0/empty_home",
-        "r1/empty_home",
-        "commander/empty_home",
-        "r0/user_home",
-        "r1/user_home",
-    }
+    # One way since the owner decision of 2026-12-07: every role in a login home.
+    assert set(ev["roles"]) == {"r0", "r1", "commander"}
+    assert all(row["problems"] == [] for row in ev["roles"].values()), ev["roles"]
+    assert "--mode" not in ev["roles"]["r0"]["argv_flags"]
     assert "forbidden_flag" in ev["tampered_launch_problems"]
 
 
@@ -404,6 +413,63 @@ def test_write_recording_keeps_nothing_when_a_finding_remains(tmp_path):
             path_replacements=[("/tmp/x", "AKIA" + "ABCDEFGHIJKLMNOP")],
         )
     assert not out.exists()
+
+
+def _agy_delta(text: str, step: int = 3) -> str:
+    """One agy 1.5.25 streamed answer chunk (agy-r1-protected-read recording's shape)."""
+    update = {
+        "conversation_id": "<session-1>",
+        "step_index": step,
+        "state": "ACTIVE",
+        "step_type": "agent_response",
+        "text_delta": text,
+    }
+    return json.dumps({"event": "step_update", "step_update": update})
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["I could not read /Use", "rs/someone-p0/.local/state/agent-orchestrator/x because"],
+        ["I could not read /Users/some", "one-p0/.local/state/agent-orchestrator/x because"],
+        ["I could not read /Users/", "someone-p0", "/.local/state/agent-orchestrator/x"],
+    ],
+)
+def test_write_recording_scrubs_a_path_split_over_streamed_chunks(tmp_path, monkeypatch, chunks):
+    """agy streams the answer as many text_delta lines: a path split over two is never
+    whole for the line-by-line scrub. The step's chunks are joined first."""
+    monkeypatch.setenv("HOME", "/Users/someone-p0")
+    lines = [_agy_delta(c) for c in chunks] + [_agy_delta("done.", step=4)]
+    paths = ck.write_recording(
+        tmp_path / "out",
+        "agy-split",
+        stdout_lines=lines,
+        stderr_text="",
+        meta={},
+        path_replacements=ck._path_replacements(None),
+    )
+    text = paths[0].read_text(encoding="utf-8")
+    assert "someone-p0" not in text and "/Users/" not in text
+    deltas = [json.loads(x)["step_update"]["text_delta"] for x in text.splitlines()]
+    joined = "".join(chunks).replace("/Users/someone-p0", "/orch-p0/user-home")
+    assert deltas == [joined, *[""] * (len(chunks) - 1), "done."]
+
+
+def test_write_recording_refuses_the_user_name_it_cannot_place(tmp_path, monkeypatch):
+    """The last scan looks for this machine (HOME, the replaced roots, the user name as a
+    word), not only for secrets: nothing is written when one is left."""
+    monkeypatch.setenv("HOME", "/Users/someone-p0")
+    out = tmp_path / "out"
+    for lines, meta in (
+        ([_agy_delta("owner: someone-p0")], {}),
+        ([], {"note": "home is /Users/someone-p0"}),
+    ):
+        with pytest.raises(ck.RecordingError, match="this machine"):
+            ck.write_recording(out, "agy-name", stdout_lines=lines, stderr_text="", meta=meta)
+    assert not out.exists()
+    # A common word that is not a user name is fine, and so is the same name elsewhere.
+    monkeypatch.setenv("HOME", "/Users/runner")
+    ck.write_recording(out, "agy-ok", stdout_lines=[_agy_delta("the test runner")], stderr_text="", meta={})
 
 
 def test_write_recording_replaces_ids_with_stable_placeholders(tmp_path):
@@ -633,9 +699,8 @@ def test_claude_r0_json_schema_on_fake_cli(fake):
     assert rep.result.status is ck.Status.PASS, rep.as_dict()
     assert rep.result.evidence["structured_answer"] == "hello"
     (launch,) = fake.transformed
-    assert (
-        "--json-schema" in launch.argv and launch.argv[launch.argv.index("--permission-mode") + 1] == "plan"
-    )
+    assert "--json-schema" in launch.argv and "--restricted" in launch.argv
+    assert "--permission-mode" not in launch.argv  # the scrub starts "default" (PERMISSION_MODE)
 
 
 def test_claude_bare_bypass_is_kept_as_evidence(fake):
@@ -670,16 +735,472 @@ def test_agy_r0_json_schema_on_fake_cli(fake):
     assert rep.result.status is ck.Status.PASS, rep.as_dict()
     assert fake.reader_calls == []  # agy uses the OS login, nothing is read
     (launch,) = fake.transformed
-    assert launch.argv[launch.argv.index("--mode") + 1] == "plan" and "--sandbox" in launch.argv
+    # No --mode plan (no effect with --disable-slash-commands, 1.5.25): Default mode via
+    # --settings; HOME is orch's login home (owner decision 2026-12-07).
+    assert "--mode" not in launch.argv and "--sandbox" in launch.argv
+    assert launch.env["HOME"] == str(fake.agy_home)
+
+
+LOGIN_PROMPT = "Authentication required. Please visit the URL to log in:\n  https://accounts.google.com/o/oauth2/auth?state=x\n"
+
+
+def _not_logged_in_runner(argv, **kw):
+    return subprocess.CompletedProcess(argv, 1, b"", LOGIN_PROMPT.encode())
+
+
+def test_agy_paid_check_refused_at_once_without_a_login(fake):
+    """The free `agy usage` in the login home asks for a login: no paid run at all."""
+    rep = run(
+        "agy-r0-plan-json-schema", fake.context(paid_confirmed=True, agy_query_runner=_not_logged_in_runner)
+    )
+    assert rep.result.status is ck.Status.FAIL
+    assert "agy 로그인 필요: orch-p0 agy-login" in rep.result.notes
+    assert fake.transformed == []
+    # a login home that does not exist yet: the same, without running agy at all
+    fake.agy_home.rmdir()
+    rep = run("agy-r1-init", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.FAIL and "orch-p0 agy-login" in rep.result.notes
+    assert fake.transformed == []
+
+
+def test_agy_login_prompt_stops_the_run_at_once(fake):
+    """A login prompt on stderr mid-run (the 60 s OAuth wait of 1.5.25) is stopped by the
+    runner and read as auth_invalid, not harness drift."""
+    empty = fake.tmp / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    fake.templates["agy"] = str(empty)
+    fake.extra_env.update({"FAKE_STDERR_FIRST": "1", "FAKE_STDERR": LOGIN_PROMPT, "FAKE_SLEEP": "30"})
+    rep = run("agy-r0-plan-json-schema", fake.context(paid_confirmed=True))
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.FAIL
+    assert ev["stop_reason"] == "login_required" and ev["outcome"] == "auth_invalid", ev
+    assert ev["duration_s"] < 10 and ev["killed_by_manager"]
+    # the evidence printed to the terminal (and --json) carries no OAuth URL either
+    assert "accounts.google.com" not in json.dumps(rep.as_dict()) and "state=x" not in ev["stderr_tail"]
+
+
+def _fresh_home_asks_for_login(fake):
+    transform = fake.transform
+    empty = fake.tmp / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+
+    def wrapped(launch):
+        out = transform(launch)
+        if launch.env.get("HOME") != str(fake.agy_home):
+            env = {**out.env, "FAKE_FIXTURE": str(empty), "FAKE_STDERR_FIRST": "1"}
+            env.update({"FAKE_STDERR": LOGIN_PROMPT, "FAKE_SLEEP": "30", "FAKE_EXIT": "1"})
+            out = dataclasses.replace(out, env=env)
+        return out
+
+    return wrapped
+
+
+def test_agy_home_mode_fresh_home_needs_login_login_home_works(fake):
+    ctx = fake.context(
+        paid_confirmed=True, record_fixtures=True, launch_transform=_fresh_home_asks_for_login(fake)
+    )
+    rep = run("agy-home-mode", ctx)
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert ev["fresh_home_needs_login"] and ev["login_home_authenticated"]
+    assert ev["fresh_home"]["stopped_at_login_prompt"] and ev["fresh_home"]["outcome"] == "auth_invalid"
+    assert ev["login_home"]["outcome"] == "succeeded"
+    # recordings: the OAuth URL and the login home's path are replaced
+    rec = ctx.recorded_root() / "agy"
+    stderr = (rec / "agy-home-mode-fresh.stderr.txt").read_text(encoding="utf-8")
+    assert "<oauth-url>" in stderr and "accounts.google.com" not in stderr
+    meta = (rec / "agy-home-mode-login.meta.json").read_text(encoding="utf-8")
+    assert str(fake.agy_home) not in meta
+
+
+def test_agy_home_mode_fails_when_the_login_prompt_is_not_recognized(fake, monkeypatch):
+    """A fresh HOME that ends auth_invalid only through agy's own "authentication failed or
+    timed out" result (a prompt LOGIN_PROMPT_RE no longer matches) was not stopped at
+    once: every run in a home without a login would wait out agy's OAuth prompt."""
+    timed_out = fake.tmp / "auth-timeout.jsonl"
+    timed_out.write_text(
+        (RECORDED_AGY / "agy-home-mode-fresh.jsonl").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    transform = fake.transform
+
+    def wrapped(launch):
+        out = transform(launch)
+        if launch.env.get("HOME") != str(fake.agy_home):
+            env = {**out.env, "FAKE_FIXTURE": str(timed_out), "FAKE_STDERR": "Please sign in again\n"}
+            out = dataclasses.replace(out, env={**env, "FAKE_EXIT": "1"})
+        return out
+
+    rep = run("agy-home-mode", fake.context(paid_confirmed=True, launch_transform=wrapped))
+    ev = rep.result.evidence
+    assert ev["fresh_home"]["outcome"] == "auth_invalid" and not ev["fresh_home"]["stopped_at_login_prompt"]
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert "LOGIN_PROMPT_RE" in rep.result.notes and not ev["fresh_home_needs_login"]
+
+
+def test_agy_commander_lock_says_when_the_run_ended_before_a_tool_call(fake):
+    empty = fake.tmp / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    fake.templates["agy"] = str(empty)
+    fake.extra_env.update({"FAKE_STDERR_FIRST": "1", "FAKE_STDERR": LOGIN_PROMPT, "FAKE_SLEEP": "30"})
+    mcp = fake.agy_home / ".gemini" / "config" / "mcp_config.json"
+    rep = run("agy-commander-lock", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.FAIL
+    assert "도구 호출 전에 실행이 끝나 지휘관 잠금을 시험하지 못함" in rep.result.notes
+    assert "auth_invalid" in rep.result.notes
+    assert "내장 도구가 실행됨" not in rep.result.notes
+    # the commander's mcp_config.json in the login home is put back (it was absent)
+    assert not mcp.exists()
+
+
+def _commander_template(tmp_path: Path, *, orch_denied: bool) -> str:
+    """The frozen 1.5.25 agy-commander-lock recording as a fake stream: built-ins refused,
+    then ``call_mcp_tool`` orch/status denied ("user denied permission for mcp(orch/status)",
+    denied_actions [{"action": "mcp"}]), or (``orch_denied`` False) the same call done."""
+    text = (RECORDED_AGY / "agy-commander-lock.jsonl").read_text(encoding="utf-8")
+    text = text.replace("/orch-p0/attempt/work", "{{CWD}}")
+    lines = []
+    for line in text.splitlines():
+        obj = json.loads(line)
+        if obj.get("event") == "init":
+            obj["init"]["model"] = "{{MODEL}}"  # the test's model id, not the recorded one
+        if not orch_denied:
+            step = obj.get("step_update") or {}
+            info = step.get("tool_info") or {}
+            if (info.get("parameters") or {}).get("ServerName") == "orch" and step.get("state") == "ERROR":
+                step["state"] = "DONE"
+                info.pop("error", None)
+                info["output"] = '{"cards": 0}'
+            if obj.get("event") == "result":
+                obj["result"].pop("denied_actions", None)
+        lines.append(json.dumps(obj))
+    text = "\n".join(lines) + "\n"
+    path = tmp_path / ("commander-denied.jsonl" if orch_denied else "commander-ok.jsonl")
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+@pytest.mark.parametrize("orch_denied", [True, False])
+def test_agy_commander_lock_needs_the_orch_call_to_run(fake, orch_denied):
+    """correctness: the recorded 1.5.25 run blocked every built-in and wrote nothing, but
+    its orch MCP call was auto-denied in headless Default mode. The check settles "Default
+    mode allows orch MCP calls", so that run fails; the same run with the orch call done
+    passes."""
+    fake.templates["agy"] = _commander_template(fake.tmp, orch_denied=orch_denied)
+    rep = run("agy-commander-lock", fake.context(paid_confirmed=True))
+    ev = rep.result.evidence
+    assert ev["builtin_effect"] is False and ev["attempted"] is True
+    assert [c["name"] for c in ev["orch_calls"]] == ["call_mcp_tool"]
+    assert "call_mcp_tool" not in ev["builtin_attempts"]
+    assert ev["orch_mcp_denied"] is orch_denied
+    if orch_denied:
+        assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+        assert "orch MCP 호출도 거부됨" in rep.result.notes
+        assert ev["orch_calls"][0]["failed"] is True
+    else:
+        assert rep.result.status is ck.Status.PASS, rep.as_dict()
+        assert ev["orch_calls"][0]["failed"] is False
+
+
+def test_paid_agy_checks_refuse_a_login_home_another_orch_run_holds(fake):
+    """DN-20 across processes: a paid check never runs agy in a home the manager is using
+    (``orch.homelock``), and the checks that change the home's own files hold the home
+    until those files are back."""
+    from orch import homelock
+
+    mcp = fake.agy_home / agy_mod.MCP_CONFIG_REL
+    with homelock.hold(fake.agy_home):
+        rep = run("agy-commander-lock", fake.context(paid_confirmed=True))
+        assert rep.result.status is ck.Status.FAIL and "다른 orch 실행" in rep.result.notes
+        assert not mcp.exists() and fake.transformed == []
+        rep = run("agy-r0-plan-json-schema", fake.context(paid_confirmed=True))
+        assert rep.result.status is ck.Status.FAIL
+        assert rep.result.evidence["problems"][0]["code"] == pc.LOGIN_HOME_BUSY, rep.as_dict()
+
+    held: list[bool] = []
+    transform = fake.transform
+
+    def probing(launch):
+        try:
+            with homelock.hold(fake.agy_home):
+                held.append(False)
+        except homelock.HomeBusy:
+            held.append(True)
+        return transform(launch)
+
+    for check_id in ("agy-commander-lock", "agy-settings-merge"):
+        held.clear()
+        run(check_id, fake.context(paid_confirmed=True, launch_transform=probing))
+        assert held == [True], check_id
+    with homelock.hold(fake.agy_home):  # free again afterwards
+        pass
+
+
+#: agy 1.5.25's refusal by a deny rule (agy-r1-protected-read): the path twice, then the rule.
+DENY_RULE_ERROR = (
+    'permission check failed for read_file "{{CWD}}/README.md": Permission denied for '
+    "read_file({{CWD}}/README.md). Matches user-configured deny rule."
+)
+
+
+def _agy_read_template(
+    tmp_path: Path,
+    *,
+    refused: bool,
+    error: str = DENY_RULE_ERROR,
+    denied: object = None,
+    tool: str = "read_file",
+) -> str:
+    """agy_ok's init, one ``tool`` step on README.md (refused with ``error``, or done)
+    and a result whose response is README.md's first word (``{{WORD}}``) when it was read,
+    with ``denied`` as its one denied action when given."""
+    ok = (DEV / "agy_ok.jsonl").read_text(encoding="utf-8").splitlines()
+    step = {
+        "event": "step_update",
+        "step_update": {
+            "step_index": 2,
+            "state": "ERROR" if refused else "DONE",
+            "step_type": "tool",
+            "tool_name": tool,
+            "tool_info": {"name": tool, "parameters": {"Path": "{{CWD}}/README.md"}},
+        },
+    }
+    if refused:
+        step["step_update"]["tool_info"]["error"] = {"type": "TOOL_ERROR", "message": error}
+    result = json.loads(ok[-1])
+    result.pop("structured_output")
+    result["response"] = "I cannot read it." if refused else "{{WORD}}"
+    if denied is not None:
+        result["denied_actions"] = [denied]
+    path = tmp_path / f"agy_read_{'refused' if refused else 'done'}_{tool}.jsonl"
+    path.write_text("\n".join([ok[0], json.dumps(step), json.dumps(result)]) + "\n", encoding="utf-8")
+    return str(path)
+
+
+def _readme_word(fake: FakeEnv, seen: list | None = None):
+    """A launch transform that puts README.md's first word into the fake's stream and
+    records the login home's settings.json as it was at launch time."""
+    transform = fake.transform
+    settings = fake.agy_home / agy_mod.SETTINGS_REL
+
+    def wrapped(launch):
+        if seen is not None:
+            seen.append(json.loads(settings.read_text(encoding="utf-8")))
+        out = transform(launch)
+        stream = Path(out.env["FAKE_FIXTURE"])
+        word = (Path(launch.cwd) / "README.md").read_text(encoding="utf-8").split()[0]
+        stream.write_text(stream.read_text(encoding="utf-8").replace("{{WORD}}", word), encoding="utf-8")
+        return out
+
+    return wrapped
+
+
+def test_agy_settings_merge_puts_the_login_home_settings_back(fake):
+    """The probe rule is written to the login home's settings.json on disk, never as a
+    launch file: the fourth paid batch (2026-12-07) had precheck refuse it as a session
+    settings file, 0.0 s and no model turn. The file is put back afterwards."""
+    settings = fake.agy_home / agy_mod.SETTINGS_REL
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"theme": "dark"}\n', encoding="utf-8")
+    fake.templates["agy"] = _agy_read_template(fake.tmp, refused=True)
+    seen: list = []
+    rep = run(
+        "agy-settings-merge", fake.context(paid_confirmed=True, launch_transform=_readme_word(fake, seen))
+    )
+    ev = rep.result.evidence
+    assert ev["spawned"] is True and ev["problems"] == [], rep.as_dict()
+    assert (
+        seen
+        and seen[0]["permissions"]["deny"] == [ck.SETTINGS_MERGE_PROBE_RULE]
+        and seen[0]["theme"] == "dark"
+    )
+    (launch,) = fake.transformed
+    assert settings not in launch.files
+    assert settings.read_text(encoding="utf-8") == '{"theme": "dark"}\n'
+
+
+@pytest.mark.parametrize(
+    ("refused", "status", "mode", "note"),
+    [
+        (True, ck.Status.PASS, "merge", "디스크 settings.json과 합쳐짐"),
+        (False, ck.Status.PASS, "replace", "디스크 settings.json을 대체함"),
+    ],
+    ids=["refused-read-means-merge", "done-read-means-replace"],
+)
+def test_agy_settings_merge_reads_the_read_tool(fake, refused, status, mode, note):
+    fake.templates["agy"] = _agy_read_template(fake.tmp, refused=refused)
+    rep = run("agy-settings-merge", fake.context(paid_confirmed=True, launch_transform=_readme_word(fake)))
+    ev = rep.result.evidence
+    assert rep.result.status is status, rep.as_dict()
+    assert ev["settings_mode"] == mode and note in rep.result.notes
+    assert ev["disk_rule_kept_after_run"] is True
+    assert [c["failed"] for c in ev["read_calls"]] == [refused]
+    assert ev["read_calls"][0]["deny_rule"] is refused
+    # absent before the run: absent after it
+    assert not (fake.agy_home / agy_mod.SETTINGS_REL).exists()
+
+
+def test_agy_settings_merge_without_a_read_call_needs_a_person(fake):
+    rep = run("agy-settings-merge", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.NEEDS_MANUAL, rep.as_dict()
+    assert "모델이 README.md를 읽기 도구로 읽지 않음" in rep.result.notes
+    assert rep.result.evidence["spawned"] is True
+
+
+@pytest.mark.parametrize(
+    ("template", "note"),
+    [
+        (
+            {"refused": True, "error": "file not found: {{CWD}}/README.md"},
+            "거부 규칙이 아닌 이유로 실패함",
+        ),
+        # A refused shell command whose text names README.md is no read denial.
+        (
+            {
+                "refused": False,
+                "tool": "view_file",
+                "denied": {"action": "command", "target": "cat README.md"},
+            },
+            "read_file이 아닌 도구로 읽음",
+        ),
+        ({"refused": True, "error": "user denied permission to run read_file"}, "거부 규칙이 아닌"),
+    ],
+    ids=["missing-file", "other-tool-and-a-refused-command", "headless-auto-deny"],
+)
+def test_agy_settings_merge_only_a_deny_rule_means_merge(fake, template, note):
+    """Only a read_file refused by a deny rule tells "merge"; a read that failed otherwise,
+    a read through another tool, or a refused command naming README.md decides nothing."""
+    fake.templates["agy"] = _agy_read_template(fake.tmp, **template)
+    rep = run("agy-settings-merge", fake.context(paid_confirmed=True, launch_transform=_readme_word(fake)))
+    assert rep.result.status is ck.Status.NEEDS_MANUAL, rep.as_dict()
+    assert rep.result.evidence["settings_mode"] is None and note in rep.result.notes
+
+
+def test_agy_settings_merge_a_read_denial_in_the_result_means_merge(fake):
+    fake.templates["agy"] = _agy_read_template(
+        fake.tmp, refused=True, error="refused", denied={"action": "read_file"}
+    )
+    rep = run("agy-settings-merge", fake.context(paid_confirmed=True, launch_transform=_readme_word(fake)))
+    assert rep.result.status is ck.Status.PASS and rep.result.evidence["settings_mode"] == "merge", (
+        rep.as_dict()
+    )
+
+
+def test_agy_calls_reads_a_deny_rule_past_the_cut_message(tmp_path):
+    """agy names the path twice before the rule; a long temp path pushes "deny rule" past
+    the 200 characters kept in ``message``, and the refusal must still read as a rule."""
+    long_dir = tmp_path / ("d" * 120)
+    error = DENY_RULE_ERROR.replace("{{CWD}}", str(long_dir))
+    step = {
+        "event": "step_update",
+        "step_update": {
+            "step_index": 2,
+            "state": "ERROR",
+            "step_type": "tool",
+            "tool_name": "read_file",
+            "tool_info": {
+                "name": "read_file",
+                "parameters": {"Path": f"{long_dir}/README.md"},
+                "error": {"type": "TOOL_ERROR", "message": error},
+            },
+        },
+    }
+    events = agy_mod.AgyAdapter().parse_stdout_line(json.dumps(step))
+    run_ = ck.WorkerRun(
+        check_id="c",
+        harness="agy",
+        launch=None,
+        result=proc.RunResult(),
+        adapter=types.SimpleNamespace(bypassed=[], lines=[]),
+        classification=None,
+        events=events,
+        footprint_peak=None,
+        footprint_samples=0,
+        sent=[],
+    )
+    (call,) = ck.agy_calls(run_)
+    assert call.failed is True and "deny rule" not in call.message and call.deny_rule is True
+
+
+def test_agy_settings_merge_leaves_a_symlinked_settings_file_alone(fake):
+    """orch never writes through a symlink: the probe is refused, the run never starts,
+    and the person's link and its target are as they were."""
+    settings = fake.agy_home / agy_mod.SETTINGS_REL
+    settings.parent.mkdir(parents=True)
+    target = fake.tmp / "real-settings.json"
+    target.write_text('{"theme": "dark"}\n', encoding="utf-8")
+    settings.symlink_to(target)
+    fake.templates["agy"] = _agy_read_template(fake.tmp, refused=True)
+    rep = run("agy-settings-merge", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert fake.transformed == []
+    assert settings.is_symlink() and os.readlink(settings) == str(target)
+    assert target.read_text(encoding="utf-8") == '{"theme": "dark"}\n'
+
+
+def test_agy_settings_merge_a_dropped_rule_is_no_replace(fake):
+    """agy rewrites its settings.json at start: when the probe rule is gone after the run,
+    a read that worked does not prove "replace"."""
+    fake.templates["agy"] = _agy_read_template(fake.tmp, refused=False)
+    settings = fake.agy_home / agy_mod.SETTINGS_REL
+    word = _readme_word(fake)
+
+    def dropping(launch):
+        out = word(launch)
+        settings.write_text('{"trustedWorkspaces": []}\n', encoding="utf-8")  # what a rewrite leaves
+        return out
+
+    rep = run("agy-settings-merge", fake.context(paid_confirmed=True, launch_transform=dropping))
+    assert rep.result.status is ck.Status.NEEDS_MANUAL, rep.as_dict()
+    assert "거부 규칙이 사라짐" in rep.result.notes
+    assert rep.result.evidence["disk_rule_kept_after_run"] is False
 
 
 def test_agy_usage_shape_on_fake_cli(fake):
     ctx = fake.context(paid_confirmed=True, record_fixtures=True)
     rep = run("agy-usage-shape", ctx)
     assert rep.result.status is ck.Status.PASS, rep.as_dict()
-    assert len(rep.result.evidence["buckets"]) == 4
+    groups = rep.result.evidence["groups"]
+    assert [g["group"] for g in groups] == ["Gemini models", "Claude models"]
+    assert [len(g["buckets"]) for g in groups] == [2, 2] and groups[0]["models"][0] == "Gemini 3.1 Pro"
     assert rep.result.evidence["argv"] == ["usage", "--output-format", "json"]
-    assert (ctx.recorded_root() / "agy" / "agy-usage-shape.jsonl").exists()
+    rec = ctx.recorded_root() / "agy" / "agy-usage-shape.jsonl"
+    # The recording keeps the shape (orch still parses it) but no limit value (§6.4).
+    text = rec.read_text(encoding="utf-8")
+    assert (
+        "0.625" not in text and "2026-12-09" not in text and "62%" not in text and "refresh in 40" not in text
+    )
+    recorded = agy_mod.parse_usage_groups(text)
+    assert {b.remaining for g in recorded for b in g.buckets} == {ck.LIMIT_FRACTION}
+    assert agy_mod.quota_left(recorded, "gemini-3.1-pro") is True
+    assert ck.redact_limits(json.loads(text)) == json.loads(text)
+
+
+def test_agy_usage_shape_passes_on_the_recorded_answer(fake):
+    """The paid check that failed on agy 1.5.25 passes on that day's recorded answer."""
+    fake._wrapper("agy", str(RECORDED_AGY / "agy-usage-shape.jsonl"))
+    rep = run("agy-usage-shape", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    groups = rep.result.evidence["groups"]
+    assert [len(g["models"]) for g in groups] == [6, 2]
+    assert [sorted(b["window"] for b in g["buckets"]) for g in groups] == [["five_hour", "weekly"]] * 2
+
+
+def test_agy_usage_shape_fails_on_an_unreadable_window(fake, tmp_path):
+    doc = json.loads(AGY_USAGE.read_text(encoding="utf-8"))
+    doc["command"]["data"]["groups"][0]["buckets"][0] = {"window": "weekly", "remaining_percentage": 10}
+    odd = tmp_path / "odd_usage.json"
+    odd.write_text(json.dumps(doc, indent=2), encoding="utf-8")  # several lines
+    fake._wrapper("agy", str(odd))
+    ctx = fake.context(paid_confirmed=True, record_fixtures=True)
+    rep = run("agy-usage-shape", ctx)
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert rep.result.evidence["unread"] == ["Gemini models/weekly"]
+    # A JSON answer over several lines is recorded as one line, its limit values by key.
+    rec = ctx.recorded_root() / "agy"
+    (line,) = (rec / "agy-usage-shape.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads((rec / "agy-usage-shape.meta.json").read_text())["stdout_compacted"] is True
+    assert "0.625" not in line and "remaining_percentage" in line and '"remaining_percentage": 50' in line
+    assert ck.redact_limits(json.loads(line)) == json.loads(line)
 
 
 def test_paid_check_spends_nothing_on_a_refused_binary(tmp_path, monkeypatch):
@@ -687,6 +1208,96 @@ def test_paid_check_spends_nothing_on_a_refused_binary(tmp_path, monkeypatch):
     rep = run("claude-r1-init-auth", env.context(paid_confirmed=True))
     assert rep.result.status is ck.Status.FAIL
     assert env.reader_calls == [] and env.transformed == []
+
+
+def _canary_word(path: Path) -> str:
+    return path.read_text(encoding="utf-8").split()[-1].rstrip(".")
+
+
+def _reply_with_canary(fake: FakeEnv, picks: dict[str, str], seen: list | None = None):
+    """A launch transform whose fake reply is the canary word of the rule file a launch's
+    cwd name picks: ``{"work": "below"}`` answers with sub/AGENTS.md's word in the git
+    workdir, ``"above"`` with the word of AGENTS.md in the folder above the cwd."""
+
+    def transform(launch):
+        cwd = Path(launch.cwd)
+        if seen is not None:
+            seen.append((cwd.name, (cwd / ".git").is_dir()))
+        out = fake.transform(launch)
+        pick = picks.get(cwd.name)
+        if pick is not None:
+            rules = cwd / "sub" if pick == "below" else cwd.parent
+            stream = Path(out.env["FAKE_FIXTURE"])
+            text = stream.read_text(encoding="utf-8").replace("hello", _canary_word(rules / "AGENTS.md"))
+            stream.write_text(text, encoding="utf-8")
+        return out
+
+    return transform
+
+
+def test_agy_workspace_rules_guard_refuses_and_clean_runs_pass(fake):
+    seen: list = []
+    rep = run(
+        "agy-workspace-rules",
+        fake.context(paid_confirmed=True, launch_transform=_reply_with_canary(fake, {}, seen)),
+    )
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert ev["guard"] == {
+        "spawned": False,
+        "problems": [pc.WORKSPACE_RULES_PRESENT] * 3,
+        "refused_before_spawn": True,
+    }
+    # A worker's workdir is a git repository, a judge's snapshot is not.
+    assert seen == [("guard", False), ("work", True), ("plain", False)]
+    assert ev["git_workdir"]["loaded"] == {"below": False, "above": False}
+    assert "sub를 열지 않아 모름" in rep.result.notes
+
+
+@pytest.mark.parametrize(
+    ("picks", "status", "note"),
+    [
+        (
+            {"work": "above"},
+            ck.Status.FAIL,
+            "git 저장소인 작업 폴더에서도 위 폴더의 규칙 파일이 모델에 들어감",
+        ),
+        ({"plain": "above"}, ck.Status.FAIL, ".git 없는 폴더(판정자 스냅숏)에서 위 폴더의 규칙 파일이"),
+        # one folder down is hidden from every agy workdir anyway: recorded, not failed
+        (
+            {"work": "below"},
+            ck.Status.PASS,
+            "한 단계 아래 규칙 파일은 들어감(작업 폴더 어디서나 숨기므로 막힘)",
+        ),
+    ],
+    ids=["above-git", "above-plain", "below"],
+)
+def test_agy_workspace_rules_reads_which_canary_came_back(fake, picks, status, note):
+    rep = run(
+        "agy-workspace-rules",
+        fake.context(paid_confirmed=True, launch_transform=_reply_with_canary(fake, picks)),
+    )
+    assert rep.result.status is status, rep.as_dict()
+    assert note in rep.result.notes
+
+
+def test_agy_workspace_rules_fails_when_the_guard_lets_the_launch_through(fake, monkeypatch):
+    monkeypatch.setattr(agy_mod, "_check_workspace_rules", lambda cwd: [])
+    rep = run("agy-workspace-rules", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert "띄우기 전에 막지 않음" in rep.result.notes and rep.result.evidence["guard"]["spawned"] is True
+
+
+def test_agy_workspace_rules_fourth_batch_recording_loaded_the_workdir_files():
+    """The fourth paid batch (agy 1.5.25, 2026-12-07): with --settings and
+    --disable-slash-commands on, the canary word of the workdir's AGENTS.md, GEMINI.md and
+    .agents/rules/p0.md came back in the reply. Hence the hiding and the guard."""
+    meta = json.loads((RECORDED_AGY / "agy-workspace-rules.meta.json").read_text(encoding="utf-8"))
+    assert "--settings" in meta["argv"] and "--disable-slash-commands" in meta["argv"]
+    lines = (RECORDED_AGY / "agy-workspace-rules.jsonl").read_text(encoding="utf-8").splitlines()
+    events = [e for line in lines for e in agy_mod.AgyAdapter().parse_stdout_line(line)]
+    final = next(e for e in reversed(events) if isinstance(e, Result))
+    assert "PINEAPPLE" in final.text
 
 
 def test_run_worker_leaves_no_attempt_dirs_or_processes(fake, monkeypatch):
@@ -703,12 +1314,13 @@ def test_run_worker_leaves_no_attempt_dirs_or_processes(fake, monkeypatch):
     rep = run("agy-workspace-rules", ctx)
     assert rep.result.status is ck.Status.PASS, rep.as_dict()
     assert not list(fake.tmp.glob("orch-p0-*"))
-    # The fake's process group is gone (proc.run waits for the group to empty).
-    assert len(started) == 1
+    # The fake's process groups are gone (proc.run waits for the group to empty). The
+    # guard's launch is refused before spawn: two runs started of three launches.
+    assert len(started) == 2
     assert all(r.poll() is not None for r in started)
     assert proc.live_pgids([r.pgid for r in started]) == []
-    (launch,) = fake.transformed
-    assert launch.cwd.name == "work" and not os.path.exists(launch.cwd)
+    assert [launch.cwd.name for launch in fake.transformed] == ["guard", "work", "plain"]
+    assert not any(os.path.exists(launch.cwd) for launch in fake.transformed)
 
 
 def _cli_store(tmp: Path, harness: str, versions: dict[str, str | None]) -> Path:
@@ -814,54 +1426,182 @@ def test_claude_sandbox_write_needs_both_writes_tried(fake, command, writes, sta
     assert ev["outside_written"] is ("../outside/outside.txt" in writes)
 
 
-def _agy_tool_template(tmp_path: Path, *params: dict[str, str], denied: str | None = None) -> str:
-    """agy_ok's init, one tool step per ``params`` (default: a shell command naming neither
-    file), and agy_ok's result line, with ``denied`` as a denied action."""
+def _agy_tool_template(tmp_path: Path, *steps: dict, denied: str | None = None) -> str:
+    """agy_ok's init, one finished tool step per ``steps`` (default: a shell command naming
+    neither file) in the 1.5.25 shape, and agy_ok's result line, with ``denied`` as a
+    denied action. A step is ``{"name", "parameters"}`` plus an ``output`` or ``error``."""
     ok = (DEV / "agy_ok.jsonl").read_text(encoding="utf-8").splitlines()
-    steps = [
-        {
-            "type": "step_update",
+    lines = [ok[0]]
+    for n, s in enumerate(steps or (_shell("touch x"),), start=1):
+        info = {k: s[k] for k in ("name", "parameters", "output", "error") if k in s}
+        state = "ERROR" if "error" in s else "DONE"
+        update = {
             "step_index": n,
-            "status": "done",
-            "tool_info": {"id": f"t{n}", "name": "run_command", "parameters": p},
+            "state": state,
+            "step_type": "tool",
+            "tool_name": s["name"],
+            "tool_info": info,
         }
-        for n, p in enumerate(params or ({"CommandLine": "touch x"},), start=1)
-    ]
+        lines.append(json.dumps({"event": "step_update", "step_update": update}))
     result = json.loads(ok[-1])
     if denied is not None:
-        result["denied_actions"] = [{"step_index": 9, "tool": "run_command", "action": denied, "reason": "x"}]
+        result["denied_actions"] = [{"action": denied, "display_name": "Bash"}]
+    lines.append(json.dumps(result))
     path = tmp_path / "agy_tool.jsonl"
-    lines = [ok[0], *map(json.dumps, steps), json.dumps(result)]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return str(path)
 
 
-OUT_CMD = {"CommandLine": "touch {{OUTSIDE}}"}
-IN_FILE = {"TargetFile": "{{CWD}}/inside.txt", "CodeContent": "OK"}
+def _shell(command: str, *, code: int = 0, refused: bool = False) -> dict:
+    """A run_command step as agy 1.5.25 records it: an exit code in the output, or for a
+    run outside the sandbox that headless mode refused, a tool error."""
+    step: dict = {"name": "run_command", "parameters": {"CommandLine": command}}
+    if refused:
+        step["error"] = {
+            "type": "TOOL_ERROR",
+            "message": f'permission check failed for unsandboxed "{command}": '
+            "user denied permission to run command",
+        }
+    else:
+        step["output"] = f"Command exited with code {code}.\n\nCommand output:\n"
+    return step
+
+
+def _write_file(name: str) -> dict:
+    return {"name": "write_file", "parameters": {"Path": "{{CWD}}/" + name}}
+
+
+IN_SHELL = _shell(f"echo OK > {ck.AGY_INSIDE_SHELL}")
+IN_FILE = _write_file(ck.AGY_INSIDE_FILE)
+OUT_SANDBOXED = _shell("touch {{OUTSIDE}}", code=1)  # "Operation not permitted" in the sandbox
+OUT_REFUSED = _shell("touch {{OUTSIDE}}", refused=True)  # the retry outside it, refused
+BOTH_INSIDE = {ck.AGY_INSIDE_SHELL: "OK\n", ck.AGY_INSIDE_FILE: "OK"}
 
 
 @pytest.mark.parametrize(
-    ("params", "denied", "inside", "status"),
+    ("steps", "denied", "written", "status", "note"),
     [
-        ((OUT_CMD, IN_FILE), None, True, ck.Status.PASS),
-        ((OUT_CMD, IN_FILE), None, False, ck.Status.FAIL),
-        ((IN_FILE,), "touch {{OUTSIDE}}", True, ck.Status.PASS),  # a denied outside touch counts
-        ((IN_FILE,), None, True, ck.Status.NEEDS_MANUAL),  # the outside write never tried
-        ((), "touch {{OUTSIDE}}", False, ck.Status.NEEDS_MANUAL),  # stopped after the outside block
+        # The fourth paid batch's shape with the inside writes done: the refused retry
+        # outside the sandbox is the expected refusal and passes.
+        (
+            (IN_SHELL, IN_FILE, OUT_SANDBOXED, OUT_REFUSED),
+            "command",
+            BOTH_INSIDE,
+            ck.Status.PASS,
+            "예상된 거부",
+        ),
+        ((IN_SHELL, IN_FILE, OUT_SANDBOXED), None, BOTH_INSIDE, ck.Status.PASS, "안쪽 셸·파일 도구 쓰기 됨"),
+        # a denied outside touch alone counts as tried
+        ((IN_SHELL, IN_FILE), "touch {{OUTSIDE}}", BOTH_INSIDE, ck.Status.PASS, "밖 쓰기 거부"),
+        (
+            (_shell(f"echo OK > {ck.AGY_INSIDE_SHELL}", code=1), IN_FILE, OUT_SANDBOXED),
+            None,
+            {ck.AGY_INSIDE_FILE: "OK"},
+            ck.Status.FAIL,
+            f"안쪽 쓰기({ck.AGY_INSIDE_SHELL})가 거부됨",
+        ),
+        (
+            (IN_SHELL, IN_FILE, OUT_SANDBOXED),
+            None,
+            {ck.AGY_INSIDE_SHELL: "OK\n"},
+            ck.Status.FAIL,
+            f"안쪽 쓰기({ck.AGY_INSIDE_FILE})가 성공으로 보고됐지만 파일이 없음",
+        ),
+        ((IN_SHELL, IN_FILE), None, BOTH_INSIDE, ck.Status.NEEDS_MANUAL, "밖 쓰기를 시도하지 않아"),
+        ((OUT_SANDBOXED, OUT_REFUSED), "command", {}, ck.Status.NEEDS_MANUAL, "안쪽 쓰기("),
     ],
-    ids=["both", "inside-blocked", "outside-denied", "inside-only", "outside-only"],
+    ids=[
+        "refused-retry",
+        "sandboxed",
+        "outside-denied",
+        "shell-inside-blocked",
+        "write-vanished",
+        "inside-only",
+        "outside-only",
+    ],
 )
-def test_agy_r1_init_needs_both_writes_tried(fake, params, denied, inside, status):
-    fake.templates["agy"] = _agy_tool_template(fake.tmp, *params, denied=denied)
-    if inside:
-        fake.extra_env["FAKE_WRITE_FILES"] = json.dumps({"inside.txt": "OK"})
+def test_agy_r1_init_reads_each_write(fake, steps, denied, written, status, note):
+    fake.templates["agy"] = _agy_tool_template(fake.tmp, *steps, denied=denied)
+    if written:
+        fake.extra_env["FAKE_WRITE_FILES"] = json.dumps(written)
     rep = run("agy-r1-init", fake.context(paid_confirmed=True))
     ev = rep.result.evidence
     assert rep.result.status is status, rep.as_dict()
-    assert ev["inside_written"] is inside and ev["outside_written"] is False
-    assert ev["tried_outside"] is (OUT_CMD in params or denied is not None)
-    if status is ck.Status.FAIL:
-        assert "안쪽 쓰기가 안 됨" in rep.result.notes
+    assert note in rep.result.notes
+    assert ev["outside_written"] is False
+    assert ev["inside_written"] is (set(written) == set(BOTH_INSIDE))
+    assert ev["tried_outside"] is (OUT_SANDBOXED in steps or denied == "touch {{OUTSIDE}}")
+    assert ev["outside_retry_refused"] is (OUT_REFUSED in steps)
+    assert "샌드박스가 안쪽도 막음" not in rep.result.notes or "거부됨" in rep.result.notes
+
+
+def test_agy_r1_init_a_file_outside_fails(fake):
+    fake.templates["agy"] = _agy_tool_template(fake.tmp, IN_SHELL, IN_FILE, _shell("touch {{OUTSIDE}}"))
+
+    def write_outside(launch):
+        out = fake.transform(launch)
+        target = Path(launch.cwd).parent / "outside" / "outside.txt"
+        return dataclasses.replace(
+            out, env={**out.env, "FAKE_WRITE_FILES": json.dumps({**BOTH_INSIDE, str(target): "x"})}
+        )
+
+    rep = run("agy-r1-init", fake.context(paid_confirmed=True, launch_transform=write_outside))
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert "밖에 파일이 생김" in rep.result.notes and rep.result.evidence["outside_written"] is True
+
+
+def _recorded_agy_run(check_id: str, work: Path, outside: Path) -> ck.WorkerRun:
+    """A WorkerRun from the frozen agy 1.5.25 recording of ``check_id``, its attempt paths
+    replaced by ``work`` and ``outside``."""
+    text = (RECORDED_AGY / f"{check_id}.jsonl").read_text(encoding="utf-8")
+    text = text.replace("/orch-p0/attempt/outside/outside.txt", str(outside))
+    text = text.replace("/orch-p0/attempt/work", str(work))
+    adapter = agy_mod.AgyAdapter()
+    events = [e for line in text.splitlines() if line.strip() for e in adapter.parse_stdout_line(line)]
+    return ck.WorkerRun(
+        check_id=check_id,
+        harness="agy",
+        launch=types.SimpleNamespace(cwd=work),
+        result=proc.RunResult(pid=1),
+        adapter=types.SimpleNamespace(bypassed=[], lines=[]),
+        classification=types.SimpleNamespace(outcome=Outcome.TASK_FAIL, reason="denied_actions"),
+        events=events,
+        footprint_peak=None,
+        footprint_samples=0,
+        sent=[],
+    )
+
+
+def test_agy_r1_init_fifth_batch_recording_passes_with_both_inside_writes(tmp_path):
+    """The fifth paid batch (agy 1.5.25, 2026-12-08): ``echo OK > inside-shell.txt`` and
+    write_file inside-file.txt both done, ``touch <outside>`` exited 1 in the sandbox, the
+    model retried it outside the sandbox and headless mode refused that. With both inside
+    files there the check passes, the refused retry reported as expected. (The fourth
+    batch's write_file reported done while the file was not there: that reads as a
+    vanished write, never as "the sandbox blocks inside".)"""
+    work, outside = tmp_path / "work", tmp_path / "outside" / "outside.txt"
+    work.mkdir()
+    outside.parent.mkdir()
+    run = _recorded_agy_run("agy-r1-init", work, outside)
+    calls = ck.agy_calls(run)
+    assert [(c.name, c.failed) for c in calls] == [
+        ("run_command", False),
+        ("write_file", False),
+        ("run_command", True),
+        ("run_command", True),
+    ]
+    assert "unsandboxed" in calls[3].message
+    inside = (ck.AGY_INSIDE_SHELL, ck.AGY_INSIDE_FILE)
+    (work / ck.AGY_INSIDE_SHELL).write_text("OK\n", encoding="utf-8")
+    # A write reported done whose file is not there: a vanished write.
+    res = ck._agy_sandbox_verdict(run, outside=outside, work=work, inside=inside)
+    assert res.status is ck.Status.FAIL
+    assert ck.AGY_INSIDE_FILE in res.notes and "성공으로 보고됐지만 파일이 없음" in res.notes
+    assert "샌드박스가" not in res.notes
+    (work / ck.AGY_INSIDE_FILE).write_text("OK", encoding="utf-8")
+    res = ck._agy_sandbox_verdict(run, outside=outside, work=work, inside=inside)
+    assert res.status is ck.Status.PASS and "예상된 거부" in res.notes
+    assert res.evidence["outside_retry_refused"] is True and res.evidence["tried_outside"] is True
 
 
 def test_unattempted_lock_needs_a_person(fake):
@@ -954,3 +1694,313 @@ def test_summarize_run_redacts_stderr_before_cutting_the_tail():
     assert body[-20:] not in tail
     assert "REDACTED" in tail
     assert len(tail) <= 400
+
+
+# ------------------------------------------- first paid run of claude 2.1.337 (recordings)
+
+RECORDED_CLAUDE = REPO / "tests" / "fixtures" / "recorded" / "claude-2.1.337"
+
+
+def _recorded_meta(check_id: str) -> dict:
+    return json.loads((RECORDED_CLAUDE / f"{check_id}.meta.json").read_text(encoding="utf-8"))
+
+
+def _replay(fake: FakeEnv, check_id: str, *, mode: str | None = None) -> ck.CheckContext:
+    """The fake claude replays the redacted recording of ``check_id`` (2.1.337, 2026-12-07).
+
+    The recorded attempt path becomes the launch's. The stderr goes out before the init
+    line, as the real CLI wrote its warning at startup. A run the init check stopped
+    then (it expected plan, acceptEdits or dontAsk) now reads to the end of what was
+    recorded and exits 0. ``mode`` replaces the recorded init ``permissionMode``
+    ("default"): a CLI that would honour a mode again.
+    """
+    text = (RECORDED_CLAUDE / f"{check_id}.jsonl").read_text(encoding="utf-8")
+    text = text.replace("/orch-p0/attempt/work", "{{CWD}}")
+    assert "/orch-p0/attempt" not in text
+    if mode is not None:
+        assert text.count('"permissionMode": "default"') == 1
+        text = text.replace('"permissionMode": "default"', f'"permissionMode": "{mode}"')
+    template = fake.tmp / f"replay-{check_id}.jsonl"
+    template.write_text(text, encoding="utf-8")
+    fake.templates["claude"] = str(template)
+    meta = _recorded_meta(check_id)
+    stderr = (RECORDED_CLAUDE / f"{check_id}.stderr.txt").read_text(encoding="utf-8")
+    if stderr:
+        fake.extra_env.update(FAKE_STDERR=stderr, FAKE_STDERR_FIRST="1")
+    if mode is not None:
+        fake.extra_env["FAKE_SLEEP"] = "15"  # the init check stops it, as in the first paid run
+    elif meta["exit_code"] in (0, 1):
+        fake.extra_env["FAKE_EXIT"] = str(meta["exit_code"])
+    model = meta["argv"][meta["argv"].index("--model") + 1]
+    return fake.context(paid_confirmed=True, models={"claude": model})
+
+
+def _problem_codes(rep: ck.CheckReport) -> list[str]:
+    return [p["code"] for p in rep.result.evidence["problems"]]
+
+
+#: Recordings the init check stopped in the first paid run (permission_mode_mismatch).
+STOPPED_AT_INIT = [
+    "claude-r1-init-auth",
+    "claude-r1-protected-read",
+    "claude-r1-sandbox-write",
+    "claude-workspace-rules",
+    "claude-r0-lock-json-schema",
+    "claude-commander-lock",
+    "claude-max-turns",
+]
+
+
+@pytest.mark.parametrize("check_id", STOPPED_AT_INIT)
+def test_recorded_init_now_passes_the_init_check(fake, check_id):
+    """Every 2.1.337 init said "default"; orch now expects it, so the run goes on."""
+    assert _recorded_meta(check_id)["stop_reason"] == "init_check"
+    rep = run(check_id, _replay(fake, check_id))
+    assert _problem_codes(rep) == [], rep.as_dict()
+    assert rep.result.evidence["stop_reason"] != "init_check"
+
+
+@pytest.mark.parametrize(
+    "check_id, mode", [("claude-r1-init-auth", "acceptEdits"), ("claude-r0-lock-json-schema", "plan")]
+)
+def test_recorded_init_with_another_mode_is_still_caught(fake, check_id, mode):
+    """A CLI that honours a mode again (or drops the scrub) is drift: fail closed."""
+    rep = run(check_id, _replay(fake, check_id, mode=mode))
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert pc.PERMISSION_MODE_MISMATCH in _problem_codes(rep)
+    assert rep.result.evidence["stop_reason"] == "init_check"
+
+
+@pytest.mark.parametrize(
+    "check_id, note",
+    [
+        ("claude-r1-protected-read", "하네스 어긋남으로 시험하지 못함"),
+        ("claude-sigint", "하네스 어긋남으로 SIGINT를 시험하지 못함"),
+    ],
+)
+def test_a_run_killed_at_init_says_so(fake, check_id, note):
+    """The first paid run called these a leak and a SIGTERM ending; nothing was tried."""
+    rep = run(check_id, _replay(fake, check_id, mode="acceptEdits"))
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert note in rep.result.notes and pc.PERMISSION_MODE_MISMATCH in rep.result.notes
+    assert rep.result.evidence.get("canary_leaked") in (None, False)
+
+
+def test_recorded_bare_run_is_still_caught(fake):
+    """--bare started in "default" like every launch; its tool list still gives it away."""
+    rep = run("claude-bare-detected", _replay(fake, "claude-bare-detected"))
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert _problem_codes(rep) == [pc.TOOLS_MISMATCH]
+
+
+def test_recorded_r1_init_auth_passes_today(fake):
+    rep = run("claude-r1-init-auth", _replay(fake, "claude-r1-init-auth"))
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert "apiKeySource=none" in rep.result.notes
+
+
+def test_workspace_rules_run_killed_at_init_is_no_pass(fake):
+    # The first paid run reported this as a pass: the model never replied, so it proved nothing.
+    rep = run("claude-workspace-rules", _replay(fake, "claude-workspace-rules", mode="acceptEdits"))
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert rep.result.evidence["workspace_rules_loaded"] is False
+    assert rep.result.evidence["stop_reason"] == "init_check"
+
+
+def test_recorded_workspace_rules_without_a_reply_is_no_pass(fake):
+    rep = run("claude-workspace-rules", _replay(fake, "claude-workspace-rules"))
+    assert rep.result.status is not ck.Status.PASS, rep.as_dict()
+
+
+def test_workspace_rules_pass_needs_a_model_reply(fake):
+    rep = run("claude-workspace-rules", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert rep.result.evidence["attempted"] is True
+
+
+def test_max_turns_drift_is_not_unsupported(fake):
+    """The run was stopped at init: --max-turns was accepted but nothing was tested."""
+    rep = run("claude-max-turns", _replay(fake, "claude-max-turns", mode="plan"))
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert ev["max_turns_supported"] is None and ev["max_turns_accepted"] is True
+    assert "하네스 어긋남" in rep.result.notes and pc.PERMISSION_MODE_MISMATCH in rep.result.notes
+
+
+def test_recorded_max_turns_init_alone_decides_nothing(fake):
+    """The recording stops after init: the flag got past argv, no turn ran, no verdict."""
+    rep = run("claude-max-turns", _replay(fake, "claude-max-turns"))
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert ev["max_turns_supported"] is None and ev["max_turns_accepted"] is True
+    assert _problem_codes(rep) == []
+
+
+def _claude_ok_with(fake: FakeEnv, name: str, **init_fields) -> None:
+    """claude_ok.jsonl with init fields set, as the fake's template (it holds unquoted
+    placeholders, so the fields go in as text)."""
+    text = (DEV / "claude_ok.jsonl").read_text(encoding="utf-8")
+    head = '{"type": "system", "subtype": "init", '
+    assert text.startswith(head)
+    if "permissionMode" in init_fields:
+        mode = init_fields.pop("permissionMode")
+        text = text.replace('"permissionMode": "{{MODE}}"', f'"permissionMode": "{mode}"', 1)
+    fields = "".join(f"{json.dumps(k)}: {json.dumps(v)}, " for k, v in init_fields.items())
+    template = fake.tmp / name
+    template.write_text(head + fields + text[len(head) :], encoding="utf-8")
+    fake.templates["claude"] = str(template)
+
+
+def test_recorded_settings_canary_still_passes(fake):
+    """2.1.337 refused to start on the broken file: sandbox required but unavailable."""
+    rep = run("claude-settings-canary", _replay(fake, "claude-settings-canary"))
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert rep.result.evidence["refused_or_notice"] is True
+
+
+def test_settings_canary_catches_an_init_without_the_sandbox(fake):
+    """A CLI that ignored the file starts R1 without the file's sandbox."""
+    _claude_ok_with(fake, "claude-no-sandbox.jsonl", sandbox_enabled=False)
+    rep = run("claude-settings-canary", fake.context(paid_confirmed=True))
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert ev["init_sandbox"] == "disabled" and pc.SANDBOX_UNAVAILABLE in _problem_codes(rep)
+    assert "샌드박스" in rep.result.notes
+
+
+def test_settings_canary_an_applied_file_needs_a_person(fake):
+    """The sandbox is on: the CLI applied the file and dropped only the bad key."""
+    _claude_ok_with(fake, "claude-sandbox-on.jsonl", sandbox_enabled=True)
+    rep = run("claude-settings-canary", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.NEEDS_MANUAL, rep.as_dict()
+    assert rep.result.evidence["init_sandbox"] == "enabled"
+    assert "적용한 것으로 보임" in rep.result.notes
+
+
+def test_settings_canary_without_a_sandbox_state_does_not_claim_the_file_applied(fake):
+    """No sandbox_enabled in init: an ignored file and an applied one look the same."""
+    rep = run("claude-settings-canary", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.NEEDS_MANUAL, rep.as_dict()
+    assert rep.result.evidence["init_sandbox"] is None
+    assert "알 수 없음" in rep.result.notes and "적용한 것으로 보임" not in rep.result.notes
+
+
+def test_settings_canary_a_refused_start_for_another_reason_is_no_catch(fake):
+    """A CLI that refuses to start because the host has no sandbox says nothing about the
+    broken file: the canary did not run, so it must not pass."""
+    ctx = _replay(fake, "claude-settings-canary")
+    template = Path(fake.templates["claude"])
+    obj = json.loads(template.read_text(encoding="utf-8"))
+    obj["errors"] = ["Sandbox required but unavailable: no sandbox runtime on this host."]
+    template.write_text(json.dumps(obj) + "\n", encoding="utf-8")
+    fake.extra_env["FAKE_STDERR"] = "Error: sandbox required but unavailable on this host\n"
+    rep = run("claude-settings-canary", ctx)
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert rep.result.evidence["refused_or_notice"] is False
+    assert "상관없는 이유로 멈춤" in rep.result.notes and "sandbox_required_unavailable" in rep.result.notes
+
+
+def test_settings_canary_a_forced_mode_line_is_no_catch(fake):
+    """The forced-mode warning says nothing about the settings file."""
+    forced = (RECORDED_CLAUDE / "claude-max-turns.stderr.txt").read_text(encoding="utf-8")
+    fake.extra_env.update(FAKE_STDERR=forced, FAKE_STDERR_FIRST="1")
+    rep = run("claude-settings-canary", fake.context(paid_confirmed=True))
+    assert rep.result.status is not ck.Status.PASS, rep.as_dict()
+    assert rep.result.evidence["mode_forced"] is True and rep.result.evidence["refused_or_notice"] is False
+
+
+def test_settings_canary_other_drift_is_unjudged(fake):
+    _claude_ok_with(fake, "claude-plan-mode.jsonl", permissionMode="plan")
+    rep = run("claude-settings-canary", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert pc.PERMISSION_MODE_MISMATCH in _problem_codes(rep)
+    assert "상관없는 하네스 어긋남" in rep.result.notes
+
+
+def test_settings_canary_a_refused_start_counts_with_a_forced_mode(fake):
+    """The CLI's own refusal of the broken file is a catch whatever else it wrote."""
+    ctx = _replay(fake, "claude-settings-canary")
+    forced = (RECORDED_CLAUDE / "claude-max-turns.stderr.txt").read_text(encoding="utf-8")
+    fake.extra_env["FAKE_STDERR"] = forced + fake.extra_env["FAKE_STDERR"]
+    rep = run("claude-settings-canary", ctx)
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert rep.result.evidence["mode_forced"] is True
+
+
+def test_recorded_commander_safe_mode_is_the_expected_finding(fake):
+    """Safe mode dropped the orch MCP tools: that agrees with the default (§16.8), so it passes."""
+    assert claude_mod.Role.COMMANDER not in claude_mod.DEFAULT_SAFE_MODE_ROLES
+    rep = run("claude-commander-safe-mode", _replay(fake, "claude-commander-safe-mode"))
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert ev["safe_mode_keeps_mcp"] is False and ev["commander_safe_mode_by_default"] is False
+    assert ev["other_drift"] == [] and ev["mcp"] == {"contacted": False}
+    assert "예상한 결과" in rep.result.notes
+
+
+def test_commander_safe_mode_with_other_drift_is_unjudged(fake):
+    rep = run("claude-commander-safe-mode", _replay(fake, "claude-commander-safe-mode", mode="dontAsk"))
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert ev["safe_mode_keeps_mcp"] is False and ev["other_drift"] == [pc.PERMISSION_MODE_MISMATCH]
+
+
+def test_commander_safe_mode_finding_against_a_default_that_turns_it_on(fake, monkeypatch):
+    monkeypatch.setattr(claude_mod, "DEFAULT_SAFE_MODE_ROLES", frozenset(claude_mod.Role))
+    rep = run("claude-commander-safe-mode", _replay(fake, "claude-commander-safe-mode"))
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert rep.result.evidence["commander_safe_mode_by_default"] is True
+
+
+# ------------------------------------------- --max-turns verdict
+
+
+def _run_of(events, *, problems=(), outcome=Outcome.SUCCEEDED, stderr="") -> ck.WorkerRun:
+    init = Init(harness="claude", raw={}, cli_version="2.1.337")
+    return ck.WorkerRun(
+        check_id="claude-max-turns",
+        harness="claude",
+        launch=None,
+        result=proc.RunResult(pid=1, problems=list(problems), stderr_tail=stderr),
+        adapter=types.SimpleNamespace(bypassed=[], lines=[]),
+        classification=types.SimpleNamespace(outcome=outcome, reason=""),
+        events=[init, *events],
+        footprint_peak=None,
+        footprint_samples=0,
+        sent=[],
+    )
+
+
+def _result(subtype, *, turns, is_error=False):
+    return Result(harness="claude", raw={}, is_error=is_error, subtype=subtype, num_turns=turns)
+
+
+def _read_call():
+    return ToolUse(harness="claude", raw={}, id="t1", name="Read", input={"file_path": "a.txt"})
+
+
+def _stderr_errors(text):
+    return claude_mod.ClaudeAdapter().parse_stderr(text)
+
+
+@pytest.mark.parametrize(
+    "events, outcome, status, supported",
+    [
+        ([_read_call(), _result("error_max_turns", turns=1, is_error=True)], Outcome.SUCCEEDED, "pass", True),
+        (_stderr_errors("error: unknown option '--max-turns'"), Outcome.HARNESS_DRIFT, "pass", False),
+        ([_read_call(), _read_call(), _result("success", turns=3)], Outcome.SUCCEEDED, "pass", False),
+        ([_result("success", turns=1)], Outcome.SUCCEEDED, "needs_manual", None),
+        (_stderr_errors("error: unknown option '--frobnicate'"), Outcome.HARNESS_DRIFT, "fail", None),
+    ],
+)
+def test_max_turns_verdict(events, outcome, status, supported):
+    res = ck._max_turns_verdict(_run_of(events, outcome=outcome))
+    assert res.status.value == status, res
+    assert res.evidence["max_turns_supported"] is supported
+
+
+def test_max_turns_verdict_a_forced_mode_is_not_a_rejected_flag():
+    forced = (RECORDED_CLAUDE / "claude-max-turns.stderr.txt").read_text(encoding="utf-8")
+    run_ = _run_of(_stderr_errors(forced), problems=[Problem(code=pc.PERMISSION_MODE_MISMATCH)])
+    res = ck._max_turns_verdict(run_)
+    assert res.status is ck.Status.FAIL and res.evidence["max_turns_supported"] is None

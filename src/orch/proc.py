@@ -18,6 +18,7 @@ import contextlib
 import os
 import queue
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -29,10 +30,10 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
+from orch import homelock, settings_watch
 from orch import problem_codes as pc
-from orch import settings_watch
 from orch.adapters.base import Launch, WorkerAdapter
-from orch.types import Event, Init, Problem, ToolUse
+from orch.types import Error, ErrorKind, Event, Init, Problem, ToolUse
 
 #: Default size of the stderr tail kept in memory per worker.
 STDERR_TAIL_BYTES = 256 * 1024
@@ -59,6 +60,9 @@ class StopReason(StrEnum):
     DEADLINE = "deadline"  # wall-clock limit (§1.5, §7.3)
     EXTERNAL = "external"  # the caller asked to stop: orch stop, shedding (§11.2, §17.5)
     WATCHDOG = "watchdog"  # a fixed watchdog rule the caller evaluates (§7.3, §10)
+    #: The CLI asked for a login on stderr (agy with a home that is not logged in, §6.3):
+    #: stopped at once instead of waiting on its OAuth prompt; classified auth_invalid.
+    LOGIN_REQUIRED = "login_required"
 
 
 class StopRequest:
@@ -603,6 +607,20 @@ class _Supervisor:
         self.stop: StopReason | None = None
         #: The caller's stop asked to skip the SIGINT step (``StopRequest.immediate``).
         self.stop_immediate = False
+        #: ``adapter.login_prompt(stderr_text)`` when the adapter has one (agy).
+        self.login_prompt: Callable[[str], bool] | None = getattr(adapter, "login_prompt", None)
+        self.stderr_seen = 0
+
+    def check_login(self, running: Running) -> None:
+        """Stop when the CLI asked for a login on stderr (``StopReason.LOGIN_REQUIRED``)."""
+        if self.login_prompt is None or self.stop is not None:
+            return
+        total = running.stderr_bytes_total
+        if total == self.stderr_seen:
+            return
+        self.stderr_seen = total
+        if self.login_prompt(running.stderr_tail):
+            self.stop = StopReason.LOGIN_REQUIRED
 
     def emit(self, events: list[Event], *, enforce: bool) -> None:
         r = self.result
@@ -645,13 +663,16 @@ def run(
 ) -> RunResult:
     """Run one worker launch to the end and report what happened.
 
-    Order: write launch files, snapshot watched files, ``adapter.precheck``
-    (problems: never spawn), spawn, supervise stdout, stop on the first
-    failed init check (immediately, no SIGINT, §7.2), on more than
-    ``max_tool_calls`` tool calls, on ``init_timeout_s`` without an init
-    event, at ``deadline_s`` (§7.3), or when ``stop_event`` is set while the
-    leader runs. Then clean up the group, parse stderr, and report watched
-    files that changed as ``settings_changed``.
+    Order: take the login home's lock (``launch.home_lock``; held elsewhere:
+    ``login_home_busy``, never spawn), clear what earlier runs left there
+    (``launch.home_scrub``), write launch files, snapshot watched files,
+    ``adapter.precheck`` and the home-file check (problems: never spawn), spawn,
+    supervise stdout, stop on the first failed init check (immediately, no SIGINT,
+    §7.2), on more than ``max_tool_calls`` tool calls, on ``init_timeout_s``
+    without an init event, at ``deadline_s`` (§7.3), or when ``stop_event`` is set
+    while the leader runs. Then clean up the group, parse stderr, report watched
+    files that changed as ``settings_changed``, check the home files again, clear
+    the home's leftovers and free the lock.
 
     ``stop_event`` is polled about every 0.2 s from the supervising thread. A
     ``StopRequest`` gives its reason (e.g. ``WATCHDOG``); a plain Event means
@@ -672,6 +693,62 @@ def run(
         result.duration_s = time.monotonic() - t0
         return result
 
+    held = contextlib.ExitStack()
+    try:
+        # One process per login home across orch's processes (DN-20): the manager, a
+        # paid P0 check and orch-p0's login commands never share a home.
+        held.enter_context(homelock.hold(launch.home_lock))
+    except homelock.HomeBusy as e:
+        result.problems.append(Problem(code=pc.LOGIN_HOME_BUSY, detail=str(e)[:300]))
+        result.stop_reason = StopReason.PRECHECK
+        return finish()
+    except OSError as e:
+        result.problems.append(Problem(code=pc.HOME_FILE_UNSAFE, detail=f"home lock: {type(e).__name__}"))
+        result.stop_reason = StopReason.PRECHECK
+        return finish()
+    with held:
+        return _run_held(
+            launch,
+            adapter,
+            result,
+            finish,
+            deadline_s=deadline_s,
+            sigint_grace=sigint_grace,
+            term_grace=term_grace,
+            max_tool_calls=max_tool_calls,
+            init_timeout_s=init_timeout_s,
+            on_event=on_event,
+            on_spawn=on_spawn,
+            stderr_tail_bytes=stderr_tail_bytes,
+            stop_event=stop_event,
+        )
+
+
+def _run_held(
+    launch: Launch,
+    adapter: WorkerAdapter,
+    result: RunResult,
+    finish: Callable[[], RunResult],
+    *,
+    deadline_s: float,
+    sigint_grace: float,
+    term_grace: float,
+    max_tool_calls: int | None,
+    init_timeout_s: float | None,
+    on_event: Callable[[Event], None] | None,
+    on_spawn: Callable[[Running], None] | None,
+    stderr_tail_bytes: int,
+    stop_event: threading.Event | StopRequest | None,
+) -> RunResult:
+    """``run`` with the launch's login home held (``Launch.home_lock``)."""
+    scrubbed = scrub_home(launch)
+    if scrubbed:
+        # What an earlier run left in the login home could not be cleared: never start
+        # a run that would read it (§6.3).
+        result.problems.extend(scrubbed)
+        result.stop_reason = StopReason.PRECHECK
+        return finish()
+
     try:
         write_launch_files(launch)
     except UnsafePathError as e:
@@ -684,7 +761,7 @@ def run(
         return finish()
 
     before = settings_watch.snapshot(launch.watched_files)
-    pre = adapter.precheck(launch)
+    pre = adapter.precheck(launch) + home_file_problems(launch, adapter)
     if pre:
         result.problems.extend(pre)
         result.stop_reason = StopReason.PRECHECK
@@ -713,8 +790,18 @@ def run(
                     detail=f"no init event within {init_timeout_s}s; {sup.lines_seen} stdout lines seen",
                 )
             )
-        immediate = sup.stop is StopReason.INIT_CHECK or sup.stop_immediate
+        immediate = sup.stop in (StopReason.INIT_CHECK, StopReason.LOGIN_REQUIRED) or sup.stop_immediate
         term = terminate(running, sigint_grace=0 if immediate else sigint_grace, term_grace=term_grace)
+        if sup.stop is StopReason.LOGIN_REQUIRED:
+            # Says why the manager stopped the run, whatever the stderr parser makes of it.
+            login = Error(
+                harness=adapter.capability.harness,
+                raw=None,
+                kind=ErrorKind.AUTH,
+                source="stop",
+                message="the CLI asked for a login: this login home is not logged in",
+            )
+            sup.emit([login], enforce=False)
         result.killed_by_manager = sup.stop is not None and term.ended_by != "already_exited"
         result.timed_out = sup.stop is StopReason.DEADLINE
         if result.killed_by_manager or term.leftovers_killed or not term.group_empty:
@@ -748,7 +835,79 @@ def run(
     after = settings_watch.snapshot(launch.watched_files)
     result.changed_files = settings_watch.diff(before, after)
     result.problems.extend(Problem(code=pc.SETTINGS_CHANGED, detail=path) for path in result.changed_files)
+    result.problems.extend(home_file_problems(launch, adapter))
+    # Best effort: the next launch clears them again before it starts, and refuses to
+    # start when it cannot.
+    scrub_home(launch)
     return finish()
+
+
+def scrub_home(launch: Launch) -> list[Problem]:
+    """Remove ``launch.home_scrub`` (what a run leaves in a login home for the next one,
+    §6.3): a folder with its contents, a file or a symlink itself, never what a link
+    points to. A path that is still there afterwards is a ``HOME_FILE_UNSAFE`` problem."""
+    problems: list[Problem] = []
+    for path in launch.home_scrub:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            problems.append(Problem(code=pc.HOME_FILE_UNSAFE, detail=f"{path}: {type(e).__name__}"))
+            continue
+        try:
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            problems.append(
+                Problem(code=pc.HOME_FILE_UNSAFE, detail=f"{path}: not cleared ({type(e).__name__})")
+            )
+    return problems
+
+
+#: Largest login-home file read for ``home_file_problems``; a bigger one is refused.
+HOME_FILE_MAX_BYTES = 1 << 20
+
+
+def home_file_problems(launch: Launch, adapter: WorkerAdapter) -> list[Problem]:
+    """``adapter.check_home_file`` on each of ``launch.home_files`` (a login home's own
+    files, checked by content because the CLI rewrites them, §6.3). Read without following
+    a symlink or blocking on a FIFO; a file that cannot be read safely is a problem."""
+    check = getattr(adapter, "check_home_file", None)
+    if check is None or not launch.home_files:
+        return []
+    problems: list[Problem] = []
+    for path in launch.home_files:
+        try:
+            text = _read_home_file(path)
+        except OSError as e:
+            problems.append(Problem(code=pc.HOME_FILE_UNSAFE, detail=f"{path}: {type(e).__name__}"))
+            continue
+        problems += check(launch, path, text)
+    return problems
+
+
+def _read_home_file(path: Path) -> str | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > HOME_FILE_MAX_BYTES:
+            raise OSError("not a regular file of reasonable size")
+        data = b""
+        while chunk := os.read(fd, 1 << 16):
+            data += chunk
+            if len(data) > HOME_FILE_MAX_BYTES:
+                raise OSError("file grew past the limit")
+        return data.decode("utf-8", "replace")
+    finally:
+        os.close(fd)
 
 
 def _supervise(
@@ -778,6 +937,10 @@ def _supervise(
             sup.stop = getattr(stop_event, "reason", None) or StopReason.EXTERNAL
             sup.stop_immediate = bool(getattr(stop_event, "immediate", False))
             return
+        if exited_at is None:
+            sup.check_login(running)
+            if sup.stop is not None:
+                return
         if init_at is not None and not sup.seen_init and now >= init_at:
             sup.stop = StopReason.INIT_TIMEOUT
             return

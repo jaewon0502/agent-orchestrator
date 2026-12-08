@@ -336,7 +336,8 @@ GIT_META_GLOBS: tuple[str, ...] = ("**/.gitattributes", ".gitmodules")
 #: Agent config files (§7.2 last bullet): the next worker reads or runs them.
 #: P1a-DEFAULT: names match anywhere (Claude Code loads nested CLAUDE.md), ``.agent/**`` is
 #: protected whole (rules and workflows), plus CLAUDE.local.md, opencode.jsonc and
-#: .devcontainer.json.
+#: .devcontainer.json. agy's top-level ``_agents/`` and ``_agent/`` folders too
+#: (``adapters.agy.WORKSPACE_RULE_ROOT_NAMES``, same customizations as ``.agents/``).
 AGENT_CONFIG_GLOBS: tuple[str, ...] = (
     "**/CLAUDE.md",
     "**/CLAUDE.local.md",
@@ -351,6 +352,8 @@ AGENT_CONFIG_GLOBS: tuple[str, ...] = (
     "**/.gemini/**",
     "**/.agents/**",
     "**/.agent/**",
+    "_agents/**",
+    "_agent/**",
     "**/.envrc",
     ".devcontainer/**",
     ".devcontainer.json",

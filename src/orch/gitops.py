@@ -1231,6 +1231,46 @@ def _under_any(path: str, dirs: Iterable[str]) -> bool:
     return any(path.startswith(d + "/") for d in dirs)
 
 
+def _link_into(root: Path, path: str, target: bytes, dirs: Sequence[Path]) -> bool:
+    """The symlink ``path`` of the work tree ``root`` (target ``target``) points into one of
+    ``dirs`` and not into ``root``: as written (lexically) or as the file system resolves
+    it now. Both sides are compared as given and resolved (/var and /private/var)."""
+    if not dirs:
+        return False
+    joined = os.path.join(root, os.path.dirname(path), os.fsdecode(target))
+    roots = {os.path.abspath(root), os.path.realpath(root)}
+    guarded = {d for g in dirs for d in (os.path.abspath(g), os.path.realpath(g))}
+
+    def inside(p: str, base: str) -> bool:
+        return p == base or p.startswith(base.rstrip(os.sep) + os.sep)
+
+    for where in {os.path.normpath(joined), os.path.realpath(joined)}:
+        if any(inside(where, r) for r in roots):
+            continue
+        if any(inside(where, g) for g in guarded):
+            return True
+    return False
+
+
+def _kept_without_collisions(
+    kept: Mapping[str, TreeEntry], entries: Mapping[str, TreeEntry]
+) -> dict[str, TreeEntry]:
+    """The hidden entries ``collect_tree`` keeps, less those the collected ``entries``
+    collide with: a path that is a folder of a collected path (the worker made a folder
+    there) or lies under a collected file, symlink or gitlink (one where its folder was).
+    Git cannot write a tree with both; the worker's own files win."""
+    if not kept:
+        return {}
+    folders = {p[:i] for p in entries for i, c in enumerate(p) if c == "/"}
+    out: dict[str, TreeEntry] = {}
+    for path, e in kept.items():
+        above = [path[:i] for i, c in enumerate(path) if c == "/"]
+        if path in entries or path in folders or any(a in entries for a in above):
+            continue
+        out[path] = e
+    return out
+
+
 def _open_dir(root_fd: int, path: str) -> int | None:
     """A new fd of directory ``path`` under ``root_fd`` ("" is the root itself), each
     component opened with ``O_NOFOLLOW``; None when it cannot be opened."""
@@ -1622,7 +1662,14 @@ class Canonical:
 
     # -- R1 work directory (§7.1)
 
-    def materialize(self, tree: str, dest: Path | str, *, branch: str = "main") -> str:
+    def materialize(
+        self,
+        tree: str,
+        dest: Path | str,
+        *,
+        branch: str = "main",
+        hide: Callable[[str], bool] | None = None,
+    ) -> str:
         """Write the files of ``tree`` into an empty ``dest`` and give it its own ``.git``.
 
         Files are written byte for byte from the blobs (no smudge or eol
@@ -1632,12 +1679,21 @@ class Canonical:
         (no alternates, no hardlinks) and one commit of exactly that tree by
         the manager identity, checked out on ``branch``. Nothing in it is ever
         read back (§7.1). Returns that commit id.
+
+        ``hide``: tree paths left out, of the files and of that commit (so ``git
+        status`` shows nothing missing): the workspace rule files a CLI would put into
+        the model (``base.workspace_rule_hider``, §7.2, §9.3). Collect with the same
+        predicate as ``keep_hidden`` so they are not read as deleted.
         """
         # P1a-DEFAULT: the worker's branch is "main"; gitlinks become empty dirs.
         tree = self.tree_of(tree)
         _check_ref(f"refs/heads/{branch}")
         root = _prepare_empty_dir(Path(dest))
         entries = self.ls_tree(tree)
+        if hide is not None:
+            shown = {p: e for p, e in entries.items() if not hide(p)}
+            if len(shown) != len(entries):
+                entries, tree = shown, self.write_tree(shown)
         with _DirWriter(root) as writer, self._cat_file() as cat:
             for path, e in entries.items():
                 parts = _tree_path_parts(path)
@@ -1738,6 +1794,9 @@ class Canonical:
         max_files: int = DEFAULT_MAX_FILES,
         max_new_bytes: int = DEFAULT_MAX_NEW_BYTES,
         max_read_bytes: int = DEFAULT_MAX_READ_BYTES,
+        keep_hidden: Callable[[str], bool] | None = None,
+        hidden_tree: str | None = None,
+        refuse_links_into: Sequence[Path] = (),
     ) -> str:
         """Tree of the files in ``workdir``, read by the manager (§7.1 R1).
 
@@ -1758,6 +1817,20 @@ class Canonical:
         tree's) are read in all. A file or directory that cannot be read raises
         CollectError (never collected as a deletion); WorkTreeRefused when
         the tree itself is the cause.
+
+        ``keep_hidden``: the ``hide`` of ``materialize``. A path it matches in
+        ``hidden_tree`` (the tree ``workdir`` was materialized from: a resumed attempt's
+        seed, the stopped attempt's snapshot; default ``base_tree``) that is missing from
+        ``workdir`` keeps that tree's entry: it was never there for the worker, so it is
+        neither a deletion nor a revert of the seed. One the worker wrote is read as
+        usual (a change to a protected path, §9.3). A kept entry the worker's own files
+        collide with (a file or symlink where its folder was, a folder in its place) is
+        dropped, so the tree can be written.
+
+        ``refuse_links_into``: dirs the worker's file tools may not read (``Launch.link_guard``).
+        A new or changed symlink whose target lies in one of them, and not in ``workdir``
+        itself, refuses the tree (WorkTreeRefused): merged, it would hand the login or a
+        secret to whoever later reads that path through the link.
         """
         # P1a-DEFAULT: untracked ignored files and nested repositories are not
         # collected; gitlinks are carried over from the base, so a worker cannot
@@ -1771,8 +1844,12 @@ class Canonical:
         try:
             base = self.tree_of(base_tree) if base_tree else None
             tracked = self.ls_tree(base) if base else {}
+            hidden: dict[str, TreeEntry] = {}
+            if keep_hidden is not None:
+                src = self.ls_tree(self.tree_of(hidden_tree)) if hidden_tree else tracked
+                hidden = {p: e for p, e in src.items() if e.mode != GITLINK_MODE and keep_hidden(p)}
             gitlinks = {p: e for p, e in tracked.items() if e.mode == GITLINK_MODE}
-            candidates = {p for p, e in tracked.items() if e.mode != GITLINK_MODE}
+            candidates = {p for p, e in tracked.items() if e.mode != GITLINK_MODE} | set(hidden)
             if len(candidates) > max_files:
                 raise WorkTreeRefused(f"too many files to collect: {len(candidates)} > {max_files}")
             fifo = _blocking_ignore_file(root_fd, candidates)
@@ -1780,6 +1857,7 @@ class Canonical:
                 raise WorkTreeRefused(f"{fifo} is not a regular file (git would block reading it)")
             candidates |= self._untracked(root, base, max_files - len(candidates))
             entries: dict[str, TreeEntry] = dict(gitlinks)
+            kept: dict[str, TreeEntry] = {}
             queued: set[str] = set()
             new_bytes = read_bytes = 0
             with contextlib.ExitStack() as stack:
@@ -1793,6 +1871,8 @@ class Canonical:
                         continue
                     got = _read_worktree_entry(root_fd, path, max_file_bytes)
                     if got is None:
+                        if path in hidden:
+                            kept[path] = hidden[path]
                         continue
                     mode, data = got
                     oid = self.blob_id(data)
@@ -1800,6 +1880,8 @@ class Canonical:
                     if start_entry is None or start_entry.oid != oid:
                         # Only what the worker wrote counts: unchanged start-tree
                         # files are bounded by the start tree (T13).
+                        if mode == SYMLINK_MODE and _link_into(root, path, data, refuse_links_into):
+                            raise WorkTreeRefused(f"symlink {path} points into a dir workers may not read")
                         read_bytes += len(data)
                         if read_bytes > max_read_bytes:
                             raise WorkTreeRefused(
@@ -1818,6 +1900,7 @@ class Canonical:
                     entries[path] = TreeEntry(mode, "blob", oid)
         finally:
             os.close(root_fd)
+        entries.update(_kept_without_collisions(kept, entries))
         return self.write_tree(entries)
 
     def uncollected(
@@ -2098,7 +2181,9 @@ class Canonical:
 
     # -- R0 snapshot (§7.1)
 
-    def archive_snapshot(self, tree_or_commit: str, dest: Path | str) -> SnapshotResult:
+    def archive_snapshot(
+        self, tree_or_commit: str, dest: Path | str, *, hide: Callable[[str], bool] | None = None
+    ) -> SnapshotResult:
         """Read-only snapshot for R0 roles: ``git archive`` extracted safely (§7.1 R0).
 
         Symlinks (and hardlinks, devices, fifos) are not extracted; files are
@@ -2107,9 +2192,16 @@ class Canonical:
         worker hide a file from the judge; so the tree is archived without its
         ``.gitattributes`` files, those are written from their blobs, and every
         file is checked against its blob id. Any mismatch raises.
+
+        ``hide``: tree paths left out, as in ``materialize`` (workspace rule files the
+        judge's CLI would put into the model, §7.2, §9.3).
         """
         tree = self.tree_of(tree_or_commit)
         entries = self.ls_tree(tree)
+        if hide is not None:
+            shown = {p: e for p, e in entries.items() if not hide(p)}
+            if len(shown) != len(entries):
+                entries, tree = shown, self.write_tree(shown)
         expected = {p: e.oid for p, e in entries.items() if e.type == "blob" and e.mode != SYMLINK_MODE}
         is_attr = {p for p in entries if p.rsplit("/", 1)[-1] == ".gitattributes"}
         archived = tree

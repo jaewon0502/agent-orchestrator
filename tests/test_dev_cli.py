@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from orch.dev import checks as ck
 from orch.dev import cli
 from test_checks import FakeEnv
 
@@ -172,11 +173,48 @@ def test_exe_override(fake):
         ["checks", "run", "--only", "no-such-check"],
         ["checks", "run", "--kind", "cheap"],
         ["checks", "run", "--bogus"],
+        ["fixtures"],
+        ["fixtures", "nope"],
     ],
 )
 def test_usage_errors_exit_2(argv):
     code, _, err = call(argv)
     assert code == 2 and err.startswith("orch-p0: ")
+
+
+# ---------------------------------------------------------------- fixtures redact
+
+
+def test_fixtures_redact_rewrites_limit_values_in_place(tmp_path):
+    rec = tmp_path / "recorded" / "agy"
+    rec.mkdir(parents=True)
+    usage = {
+        "status": "SUCCESS",
+        "response": "G\tWeekly Limit Remaining\t97%\t2026-12-14T03:27:44Z\n",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [{"name": "G", "buckets": [{"window": "weekly", "remaining_fraction": 0.97}]}]
+            },
+        },
+    }
+    (rec / "agy-usage-shape.jsonl").write_text(json.dumps(usage) + "\n", encoding="utf-8")
+    (rec / "agy-usage-shape.stderr.txt").write_text("", encoding="utf-8")
+    ctx = ck.CheckContext(recorded_dir=tmp_path / "recorded")
+    code, out, err = call(["fixtures", "redact"], context=ctx)  # default: the recorded dir
+    assert code == 0 and err == "" and "agy-usage-shape.jsonl" in out and "바꾼 파일 1개" in out
+    text = (rec / "agy-usage-shape.jsonl").read_text(encoding="utf-8")
+    assert "0.97" not in text and "97%" not in text and "2026-12-14" not in text
+    code, out, _ = call(["fixtures", "redact", str(rec / "agy-usage-shape.jsonl")])
+    assert code == 0 and "바꾼 파일 0개" in out
+    code, _, err = call(["fixtures", "redact", str(tmp_path / "missing")])
+    assert code == 2 and err.startswith("orch-p0: ")
+
+
+def test_fixtures_redact_reports_a_secret_left_behind(tmp_path):
+    (tmp_path / "c.stderr.txt").write_text("token sk-ant-oat01-" + "Zx7Qp2Lm9Rt4" * 4 + "\n")
+    code, _, err = call(["fixtures", "redact", str(tmp_path)])
+    assert code == 1 and "c.stderr.txt" in err and "sk-ant" not in err
 
 
 # ---------------------------------------------------------------- detect
@@ -255,3 +293,228 @@ def test_real_entry_refuses_paid_run_from_a_pipe(tmp_path):
     )
     assert cp.returncode == cli.EXIT_USAGE, cp.stdout + cp.stderr
     assert "터미널이 아니어서 거부합니다" in cp.stdout + cp.stderr
+
+
+# ---------------------------------------------------------------- detect --follow
+
+FIXTURES = REPO / "tests" / "fixtures"
+HELP_TEXT = {
+    "claude": (FIXTURES / "claude" / "recorded_help_2.1.337.txt")
+    .read_text(encoding="utf-8")
+    .partition("\n")[2],
+    "agy": (FIXTURES / "agy" / "help_1.5.24.txt").read_text(encoding="utf-8").partition("\n")[2],
+}
+FREE_ARGS = {("--version",), ("--help",), ("usage", "--help"), ("models", "--help"), ("acp", "--help")}
+
+
+def _fake_cli(path: Path, harness: str, version: str) -> str:
+    """A file standing for a CLI binary; only VersionedRunner reads it (it never runs)."""
+    path.write_text(f"#!/bin/sh\n# fake {harness} {version}\nexit 1\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+class VersionedRunner:
+    """Detection runner for ``_fake_cli`` files, also for orch.cliver's staged copies."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, ...]] = []
+
+    def __call__(self, argv, **kw):
+        args = tuple(argv[1:])
+        assert args in FREE_ARGS, args  # §19.4 item 2: nothing but free commands
+        self.calls.append(args)
+        harness, version = Path(argv[0]).read_text(encoding="utf-8").splitlines()[1].split()[2:4]
+        if args == ("--version",):
+            return subprocess.CompletedProcess(argv, 0, f"{version}\n".encode(), b"")
+        if args == ("--help",):
+            return subprocess.CompletedProcess(argv, 0, HELP_TEXT[harness].encode(), b"")
+        return subprocess.CompletedProcess(argv, 0, b"Usage: sub\n", b"")
+
+
+@pytest.fixture
+def follow_env(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    exe = {
+        "claude": _fake_cli(bindir / "claude", "claude", "2.1.337"),
+        "agy": _fake_cli(bindir / "agy", "agy", "1.5.26"),
+    }
+    old = _fake_cli(bindir / "agy.1796614029660099000.old", "agy", "1.5.24")
+    runner = VersionedRunner()
+
+    def context():
+        return ck.CheckContext(exe=dict(exe), detect_runner=runner, cli_store=tmp_path / "cli-store")
+
+    return context, old, runner, tmp_path / "cli-store"
+
+
+def test_detect_follow_without_a_baseline_refuses_and_says_how(follow_env):
+    context, _old, runner, store = follow_env
+    code, out, _ = call(["detect", "--follow"], context=context())
+    assert code == cli.EXIT_FAILED
+    assert "claude 2.1.337 고정" in out
+    assert "비교할 고정 버전이 없음" in out and "--baseline agy=<그 파일>" in out
+    assert "agy: 거부" in out
+    assert set(runner.calls) <= FREE_ARGS
+
+
+def test_detect_follow_with_a_baseline_follows_the_new_version(follow_env):
+    context, old, runner, store = follow_env
+    call(["detect", "--follow"], context=context())  # refused first: judged again below
+    code, out, _ = call(["detect", "--follow", "--baseline", f"agy={old}", "--json"], context=context())
+    assert code == cli.EXIT_OK, out
+    doc = json.loads(out)
+    agy = next(r for r in doc["follow"] if r["harness"] == "agy")
+    assert agy["pin"]["action"] == "pinned" and agy["pin"]["version"] == "1.5.24"
+    assert agy["follow"]["action"] == "promoted" and agy["follow"]["to_version"] == "1.5.26"
+    assert agy["follow"]["removed_flags"] == [] and agy["current"] == "1.5.26"
+    det = next(r for r in doc["detections"] if r["harness"] == "agy")
+    assert det["ok"] and det["auto_promoted"] and det["version"] == "1.5.26"
+    assert (store / "agy" / "1.5.24" / "agy").is_file()  # named after the harness, not the old file
+    assert set(runner.calls) <= FREE_ARGS
+    # The paid checks now accept it: detection of the PATH agy passes as auto-promoted.
+    rep = ck.run_check(ck.get("detect-agy"), context())
+    assert rep.result.status is ck.Status.PASS and rep.result.evidence["auto_promoted"] is True
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["detect", "--baseline", "agy=/x"],
+        ["detect", "--follow", "--baseline", "agy"],
+        ["detect", "--follow", "--baseline", "gemini=/x"],
+    ],
+)
+def test_detect_baseline_usage_errors(argv, follow_env):
+    context, _old, runner, _store = follow_env
+    code, _, err = call(argv, context=context())
+    assert code == cli.EXIT_USAGE and "--baseline" in err
+    assert runner.calls == []
+
+
+# ---------------------------------------------------------------- agy login homes (owner decision 2026-12-07)
+
+USAGE_OK = json.dumps(
+    {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {"groups": [{"name": "g", "buckets": [{"window": "weekly", "remaining_fraction": 0.4}]}]},
+        },
+    }
+)
+LOGIN_PROMPT = "Authentication required. Please visit the URL to log in:\n  <oauth-url>\n"
+
+
+class AgyAccount:
+    """Fake agy for the login homes: the interactive login marks a home logged in; the
+    free ``agy usage`` answers by the home in HOME. Never a real agy."""
+
+    def __init__(self, logged_in=()):
+        self.logged_in = {str(h) for h in logged_in}
+        self.logins: list[tuple[list[str], dict]] = []
+        self.queries: list[tuple[list[str], dict]] = []
+
+    def login(self, argv, **kw):
+        self.logins.append((list(argv), kw))
+        self.logged_in.add(kw["env"]["HOME"])
+        return subprocess.CompletedProcess(argv, 0)
+
+    def query(self, argv, **kw):
+        self.queries.append((list(argv), kw))
+        if kw["env"]["HOME"] in self.logged_in:
+            return subprocess.CompletedProcess(argv, 0, USAGE_OK.encode(), b"")
+        return subprocess.CompletedProcess(argv, 1, b"", LOGIN_PROMPT.encode())
+
+
+def _agy_ctx(fake, account):
+    from orch.paths import Paths
+
+    paths = Paths(fake.tmp / "c", fake.tmp / "s")
+    ctx = fake.context(
+        paths=paths, agy_home=None, agy_query_runner=account.query, agy_login_runner=account.login
+    )
+    return ctx, paths
+
+
+def test_agy_login_needs_a_terminal_and_a_home_number(fake):
+    account = AgyAccount()
+    ctx, _ = _agy_ctx(fake, account)
+    code, _, err = call(["agy-login"], context=ctx, isatty=False)
+    assert code == 2 and "터미널" in err
+    code, _, err = call(["agy-login", "--home", "0"], context=ctx, isatty=True)
+    assert code == 2 and "--home" in err
+    assert account.logins == account.queries == []
+
+
+def test_agy_login_runs_agy_in_the_login_home_then_checks_it(fake):
+    account = AgyAccount()
+    ctx, paths = _agy_ctx(fake, account)
+    home = paths.agy_home(1)
+    code, out, _ = call(["agy-login"], context=ctx, isatty=True)
+    assert code == 0, out
+    ((argv, kw),) = account.logins
+    assert len(argv) == 1 and os.path.basename(argv[0]) == "agy"  # agy itself, interactive
+    assert kw["env"]["HOME"] == str(home) and kw["cwd"] == str(home)
+    assert (home.stat().st_mode & 0o777) == 0o700
+    assert f"HOME={home}" in out and "토큰을 읽지 않습니다" in out
+    assert "로그인 홈 1: 로그인됨" in out
+    # the status after the login ran in the home, free (agy usage, no model turn)
+    assert account.queries[-1][0][1:] == ["usage", "--output-format", "json"]
+    assert account.queries[-1][1]["env"]["HOME"] == str(home)
+
+    code, out, _ = call(["agy-login"], context=ctx, isatty=True)
+    assert code == 0 and "이미 로그인돼" in out and len(account.logins) == 1
+    code, out, _ = call(["agy-login", "--force"], context=ctx, isatty=True)
+    assert code == 0 and len(account.logins) == 2
+
+
+def test_agy_login_and_status_use_an_untested_agy_with_a_warning(fake):
+    """A login and the free status query need no conformance: an agy detection refuses
+    for its version (an auto-updated PATH agy) is used with a warning; only a missing
+    agy is refused (the manager's to-do sends the person here)."""
+    from test_checks import AGY_HELP, _help_parts
+
+    fake.help["agy"] = _help_parts(AGY_HELP, "1.5.99")
+    account = AgyAccount()
+    ctx, paths = _agy_ctx(fake, account)
+    code, out, err = call(["agy-login"], context=ctx, isatty=True)
+    assert code == 0, (out, err)
+    assert "경고" in err and "version_out_of_range" in err
+    assert len(account.logins) == 1 and "로그인 홈 1: 로그인됨" in out
+    code, out, err = call(["agy-status"], context=_agy_ctx(fake, account)[0])
+    assert code == 0 and "로그인 홈 1: 로그인됨" in out and "경고" in err
+
+    missing = fake.context(
+        paths=paths,
+        agy_home=None,
+        agy_query_runner=account.query,
+        agy_login_runner=account.login,
+        exe={"agy": str(fake.tmp / "no-such-agy")},
+    )
+    code, _, err = call(["agy-login", "--force"], context=missing, isatty=True)
+    assert code == 1 and "agy를 쓸 수 없습니다" in err and "exe_missing" in err
+    assert len(account.logins) == 1
+
+
+def test_agy_status_reports_each_login_home(fake):
+    account = AgyAccount()
+    ctx, paths = _agy_ctx(fake, account)
+    for n in (1, 2):
+        paths.agy_home(n).mkdir(parents=True, mode=0o700)
+    account.logged_in.add(str(paths.agy_home(1)))
+    code, out, _ = call(["agy-status"], context=ctx)  # the homes that exist: 1 and 2
+    assert code == 1
+    assert "agy 로그인 홈 1: 로그인됨" in out and "agy 로그인 홈 2: 로그인 필요" in out
+    assert "할 일: agy 로그인 필요: orch-p0 agy-login" in out
+    assert [q[1]["env"]["HOME"] for q in account.queries] == [str(paths.agy_home(1)), str(paths.agy_home(2))]
+
+    account.logged_in.add(str(paths.agy_home(2)))
+    ctx, _ = _agy_ctx(fake, account)
+    code, out, _ = call(["agy-status", "--homes", "3", "--json"], context=ctx)
+    rows = json.loads(out)["homes"]
+    assert code == 1 and [r["state"] for r in rows] == ["ok", "ok", "auth"]  # home 3 does not exist
+    assert len(account.queries) == 4  # no agy run for a home that does not exist
+    code, _, err = call(["agy-status", "--homes", "0"], context=ctx)
+    assert code == 2 and "--homes" in err

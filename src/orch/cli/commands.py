@@ -16,8 +16,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from typing import Any
 
+from orch import agyhome, homelock, ids, owner_names
 from orch import events as events_mod
-from orch import ids, owner_names
 from orch.control.init import init as control_init
 from orch.human.client import HumanError, ManagerUnavailable
 from orch.human.protocol import CRED_KINDS, MAX_MESSAGE_BYTES, Op, ProtocolError
@@ -538,9 +538,28 @@ def _setup_deps(ctx: Context, tty: Any) -> SetupDeps:
         clock=ctx.clock,
         sleep=ctx.sleep,
         detect_names=lambda: owner_names.detect(run=probe, environ=ctx.environ),
-        check_agy=lambda: check_agy_login(probe, environ=ctx.environ),
+        check_agy=lambda: check_agy_login(
+            agyhome.account_query_runner(ctx.popen), environ=ctx.environ, home=ctx.paths.agy_home(1)
+        ),
+        login_agy=lambda: _agy_login_here(ctx),
+        login_agy_plan=lambda: agyhome.login_plan_ko("agy", ctx.paths.agy_home(1), 1),
         check_cli=lambda h: check_cli_version(ctx.paths, h, run=probe, env_path=ctx.environ.get("PATH")),
     )
+
+
+def _agy_login_here(ctx: Context) -> int:
+    """The setup guide's agy login: agy from PATH on this terminal in login home 1."""
+    from orch.adapters.detect import resolve_exe
+
+    exe, _problem = resolve_exe("agy", env_path=ctx.environ.get("PATH") or "/usr/bin:/bin")
+    if exe is None:
+        _err(ctx, "PATH에 agy가 없습니다.")
+        return 127
+    try:
+        return agyhome.run_login(exe, ctx.paths.agy_home(1), environ=ctx.environ)
+    except homelock.HomeBusy:
+        _err(ctx, "다른 orch 실행이 agy 로그인 홈을 쓰는 중입니다. 잠시 뒤 다시 하세요.")
+        return 1
 
 
 def cmd_home(ctx: Context) -> int:

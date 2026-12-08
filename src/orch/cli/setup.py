@@ -9,11 +9,13 @@ Steps, in order (P1a):
    ``cred_add`` when it runs; otherwise the time and the date go to setup.json and the
    manager takes them at start.
 3. ``agy_login``: the free ``agy usage --output-format json`` (no model turn) checks
-   that the worker OS user is logged in to agy (OWNER-OK 2026-12-06). On failure the
-   guide says why (redacted) and how to log in; when the check cannot tell (as the
-   manager's check: exit 0 without quota information, a timeout) it says so and
-   suggests checking again. Either way it retries or skips; a skipped step stays
-   unverified and the manager checks the login again later.
+   that orch's agy login home 1 (``Paths.agy_home(1)``, owner decision 2026-12-07) is
+   logged in (OWNER-OK 2026-12-06). On failure the guide says why (redacted) and offers
+   the login itself (``orch.agyhome.run_login``, the same as ``orch-p0 agy-login``: agy
+   on this terminal with HOME set to the login home; orch never reads the token); when
+   the check cannot tell (as the manager's check: exit 0 without quota information, a
+   timeout) it says so and suggests checking again. Either way it retries or skips; a
+   skipped step stays unverified and the manager checks the login again later.
 4. ``control_files``: aliases.toml ``[harness.agy.default] model`` filled and an R2
    runner enabled in hosts.toml, checked by validating the control files
    (:func:`check_control`). The Mac's Docker (docker_local) is recommended; remote
@@ -363,10 +365,14 @@ def check_agy_login(
     run: Runner,
     *,
     environ: Mapping[str, str],
+    home: Path,
     timeout: float = AGY_CHECK_TIMEOUT_S,
 ) -> AgyLoginCheck:
-    """Run ``agy usage --output-format json`` (the adapter's argv; no model turn) as this
-    OS user, with its own HOME where the agy login lives (§6.3).
+    """Run ``agy usage --output-format json`` (the adapter's argv; no model turn) with HOME
+    set to orch's agy login home ``home``, where the workers' agy login lives (owner
+    decision 2026-12-07, §6.3). A home that does not exist yet is "failed" without
+    running agy. ``run`` should stop agy at its login prompt
+    (``orch.agyhome.account_query_runner``) instead of waiting out its 60 s OAuth wait.
 
     ok: exit 0 and the output parses with at least one quota bucket. The manager's rule
     (``orch.adapters.agy.classify_usage_run``) decides the rest: "failed" (the guide shows
@@ -385,23 +391,21 @@ def check_agy_login(
         if problem is not None and problem.code == pc.EXE_MISSING:
             return AgyLoginCheck("missing", "PATH에 agy가 없습니다")
         return AgyLoginCheck("failed", _reason(problem.detail if problem else "agy를 찾지 못했습니다"))
-    home = environ.get("HOME") or str(Path.home())
-    env = {
-        "PATH": env_path,
-        "HOME": home,
-        "LANG": environ.get("LANG") or "en_US.UTF-8",
-        **agy_mod.AUTOUPDATE_ENV,
-    }
+    from orch import agyhome, homelock
+
+    if not agyhome.home_ready(home):
+        return AgyLoginCheck("failed", "orch의 agy 로그인 홈이 아직 없습니다")
     try:
-        cp = run(
-            list(agy_mod.AgyAdapter.usage_argv(exe)),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env=env,
-            cwd=home if os.path.isdir(home) else "/",
-            timeout=timeout,
-            check=False,
-        )
+        with homelock.hold(home):  # one agy per login home, also against the manager (DN-20)
+            cp = run(
+                list(agy_mod.AgyAdapter.usage_argv(exe)),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=agyhome.agy_env(home, {**environ, "PATH": env_path}),
+                cwd=str(home),
+                timeout=timeout,
+                check=False,
+            )
     except subprocess.TimeoutExpired:
         return AgyLoginCheck("unknown", f"{int(timeout)}초 안에 답하지 않았습니다")
     except (OSError, subprocess.SubprocessError) as e:
@@ -519,8 +523,13 @@ class SetupDeps:
     manager_wait_s: float = MANAGER_WAIT_S
     #: GitHub login or computer name (owner_names.detect with the CLI's runner).
     detect_names: Callable[[], OwnerNames] = _hostname_names
-    #: check_agy_login with the CLI's runner.
+    #: check_agy_login with the CLI's runner, in agy login home 1.
     check_agy: Callable[[], AgyLoginCheck] = _agy_check_unavailable
+    #: The login itself (``orch.agyhome.run_login`` in login home 1): agy on this terminal.
+    #: Returns its exit code. None: the guide only says to run ``orch-p0 agy-login``.
+    login_agy: Callable[[], int] | None = None
+    #: What ``login_agy`` will do, shown before it runs (``agyhome.login_plan_ko``).
+    login_agy_plan: Callable[[], list[str]] = list
     #: check_cli_version with the CLI's runner (DN-27).
     check_cli: Callable[[str], CliCheck] = _cli_check_unavailable
     uid: int = field(default_factory=os.getuid)
@@ -692,13 +701,27 @@ class SetupGuide:
             else:
                 self._w(
                     f"agy 로그인을 확인하지 못했습니다: {clean_line(result.reason_ko, 200)}\n"
-                    "작업자가 쓰는 이 맥 사용자 계정(지금 이 계정)의 터미널에서 agy를 실행해 "
-                    "Google 계정으로 로그인한 뒤 다시 확인하세요.\n"
+                    "작업자는 orch 전용 agy 로그인 홈을 씁니다. 그 홈에서 한 번 로그인해야 합니다"
+                    + (
+                        " (l: 지금 로그인).\n"
+                        if self.deps.login_agy
+                        else ": 다른 터미널에서 orch-p0 agy-login\n"
+                    )
                 )
-            ans = self._ask("r 다시 확인 · s 건너뛰기 · q 나가기 > ", ("r", "s", "q"))
+            if self.deps.login_agy is not None and result.state == "failed":
+                ans = self._ask(
+                    "l 지금 로그인 · r 다시 확인 · s 건너뛰기 · q 나가기 > ", ("l", "r", "s", "q")
+                )
+            else:
+                ans = self._ask("r 다시 확인 · s 건너뛰기 · q 나가기 > ", ("r", "s", "q"))
             if ans == "s":
                 self._w("확인하지 않은 채로 넘어갑니다. 관리 프로그램이 나중에 다시 확인합니다.\n")
                 return "skipped"
+            if ans == "l" and self.deps.login_agy is not None:
+                for line in self.deps.login_agy_plan():
+                    self._w(line + "\n")
+                rc = self.deps.login_agy()
+                self._w(f"agy가 끝났습니다(종료 코드 {rc}). 로그인을 다시 확인합니다.\n")
         return "pending"
 
     def _step_control_files(self) -> str:

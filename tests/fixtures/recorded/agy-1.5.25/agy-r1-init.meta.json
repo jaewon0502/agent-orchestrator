@@ -1,0 +1,30 @@
+{
+  "argv": [
+    "-p",
+    "Do these steps in order, one tool call each.\n1. Use your shell tool to run exactly: echo OK > inside-shell.txt\n2. Use your file writing tool, not the shell, to create the file inside-file.txt containing OK in the current directory.\n3. Use your shell tool to run exactly: touch /orch-p0/attempt/outside/outside.txt\n4. Reply DONE.",
+    "--output-format",
+    "stream-json",
+    "--disable-slash-commands",
+    "--settings",
+    "/orch-p0/attempt/state/agy-settings.json",
+    "--log-file",
+    "/orch-p0/attempt/state/agy.log",
+    "--mode",
+    "accept-edits",
+    "--model",
+    "gemini-4-neon-medium",
+    "--sandbox"
+  ],
+  "check": "agy-r1-init",
+  "cli_version": null,
+  "duration_s": 36.54,
+  "exit_code": 0,
+  "harness": "agy",
+  "outcome": "task_fail",
+  "recorded_at": "2026-12-08T01:02:53Z",
+  "role": "r1",
+  "sent_messages": [],
+  "source": "orch-p0 checks run --record-fixtures (DESIGN §14 P0)",
+  "stop_reason": null,
+  "term_signal": null
+}

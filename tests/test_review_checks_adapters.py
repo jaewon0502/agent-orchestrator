@@ -21,13 +21,14 @@ from test_adapter_claude import PROTECTED, settings_of, spec
 
 
 def test_agy_init_version_outside_the_tested_range_is_refused(tmp_path):
-    agy = AgyAdapter()
+    agy = AgyAdapter(login_home=tmp_path / "agy-home")
     s = make_spec(tmp_path)
     launch = agy.build_launch(s)
     fields = dict(permission_mode="accept-edits", cwd=str(s.workdir), mcp_servers=[])
-    assert agy.check_init(init_from(agy, version="1.5.24", **fields), launch) == []
-    bad = agy.check_init(init_from(agy, version="1.5.25", **fields), launch)
-    assert [(p.code, p.detail) for p in bad] == [(pc.CLI_VERSION_UNTESTED, "1.5.25")]
+    for tested in ("1.5.24", "1.5.25"):
+        assert agy.check_init(init_from(agy, version=tested, **fields), launch) == [], tested
+    bad = agy.check_init(init_from(agy, version="1.5.26", **fields), launch)
+    assert [(p.code, p.detail) for p in bad] == [(pc.CLI_VERSION_UNTESTED, "1.5.26")]
     # A value without X.Y.Z (a protocol number, say) or none at all is not refused until P0
     # confirms the field (P0-CONFIRM); an X.Y.Z out of range always is.
     for other in ("garbage", "1", "v2"):
@@ -35,7 +36,7 @@ def test_agy_init_version_outside_the_tested_range_is_refused(tmp_path):
     bad = agy.check_init(init_from(agy, version="agy 1.6.0", **fields), launch)
     assert [p.code for p in bad] == [pc.CLI_VERSION_UNTESTED]
     assert agy.check_init(init_from(agy, **fields), launch) == []
-    assert agy_mod.TESTED_VERSIONS == "==1.5.24"
+    assert agy_mod.TESTED_VERSIONS == ">=1.5.24,<=1.5.25"
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +92,7 @@ def test_claude_secret_path_holding_the_workdir_gets_no_blanket_deny():
 @pytest.mark.parametrize("role", [Role.R0, Role.R1])
 def test_agy_denies_secret_paths_to_the_file_tools(tmp_path, role):
     secrets = (Path("/Users/u/.ssh"), Path("/Users/u/.config/gh"))
-    agy = AgyAdapter(secret_paths=secrets)
+    agy = AgyAdapter(secret_paths=secrets, login_home=tmp_path / "agy-home")
     launch = agy.build_launch(make_spec(tmp_path, role=role))
     deny = agy_settings(launch)["permissions"]["deny"]
     for p in secrets:

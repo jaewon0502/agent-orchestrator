@@ -311,9 +311,13 @@ def test_production_adapters_get_the_secret_paths(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(main_mod, "worker_secret_paths", lambda *, skip=(): (secret, *skip))
     monkeypatch.setattr(main_mod, "Manager", lambda paths, **kw: seen.update(kw))
     monkeypatch.setattr(main_mod, "mac_measure", lambda: None)
-    main_mod.build(Paths(tmp_path / "c", tmp_path / "s"))
+    paths = Paths(tmp_path / "c", tmp_path / "s")
+    main_mod.build(paths)
     assert seen["adapters"]["claude"].secret_paths == (secret,)
-    assert seen["adapters"]["agy"].secret_paths == (secret, Path(os.path.abspath(".gemini")))
+    # agy runs in orch's login homes (owner decision 2026-12-07): the person's own ~/.gemini
+    # is a secret path like the rest, and the adapter's default home is login home 1.
+    assert seen["adapters"]["agy"].secret_paths == (secret,)
+    assert seen["adapters"]["agy"].login_home == paths.agy_home(1)
 
 
 # --------------------------------------------------------------------------- R35, detection codes

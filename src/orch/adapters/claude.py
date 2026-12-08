@@ -7,6 +7,10 @@ Doc references (local copies of the Claude Code docs, checked for 2.1.336):
 ``cli-reference.md`` and ``claude --help``, ``headless.md``, ``env-vars.md``,
 ``settings-reference.md``, ``permission-modes.md``, ``prompt-caching.md``,
 ``tools-reference.md`` and the Agent SDK TypeScript reference (message types).
+The first paid P0 run on 2.1.337 (2026-12-07, ``tests/fixtures/recorded/claude-2.1.337/``)
+settled the commander's safe mode (``DEFAULT_SAFE_MODE_ROLES``) and showed that the scrub
+starts every session in "default" (``PERMISSION_MODE``), so the roles are locked by
+explicit rules in that mode.
 """
 
 from __future__ import annotations
@@ -55,6 +59,7 @@ HARNESS = "claude"
 # --------------------------------------------------------------------------- launch constants
 
 #: Every flag the launches below use. All appear in ``claude --help`` 2.1.336 (§4.7).
+#: ``--permission-mode`` is not among them: no launch passes a mode (``PERMISSION_MODE``).
 REQUIRED_FLAGS: tuple[str, ...] = (
     "-p",
     "--output-format",
@@ -65,7 +70,6 @@ REQUIRED_FLAGS: tuple[str, ...] = (
     "--model",
     "--effort",
     "--permission-prompts",
-    "--permission-mode",
     "--restricted",
     "--tools",
     "--disallowedTools",
@@ -119,22 +123,59 @@ COMMANDER_FORBIDDEN_TOOLS = frozenset(
 #: adds a StructuredOutput tool to the init tool list.
 JSON_SCHEMA_TOOLS = frozenset({"StructuredOutput"})
 
-#: Permission mode per role. "manual" is avoided: init reports it as "default".
-PERMISSION_MODE: Mapping[Role, str] = MappingProxyType(
-    {Role.R0: "plan", Role.R1: "acceptEdits", Role.COMMANDER: "dontAsk"}
-)
-#: Roles that also get ``--permission-mode``. For the others the mode lives only in the
-#: ``--settings`` file (``permissions.defaultMode``), so ``init.permissionMode`` proves
-#: the file was applied: ``-p`` silently ignores a settings file that fails validation
-#: (§1.3, §7.2) and then starts in "default" (permission-modes.md "Which mode a session
-#: starts in"). R0 keeps the flag because §7.1/§7.2 name it; its lock does not need the file.
-MODE_FLAG_ROLES = frozenset({Role.R0})
+#: The mode every claude session of orch starts in, and the one the init check expects.
+#:
+#: orch sets CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 (§7.2: no credential in Bash, hooks or
+#: stdio MCP servers; precheck env_scrub_off), and under it claude starts every session
+#: in "default", whatever ``--permission-mode`` or the settings file's ``defaultMode``
+#: say. First paid P0 run (claude 2.1.337, 2026-12-07,
+#: tests/fixtures/recorded/claude-2.1.337/): every init reported "default", and the R0
+#: runs, which passed ``--permission-mode plan``, wrote "Permission mode forced to default
+#: — CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set (allowed_non_write_users hardening). Declare
+#: allowedTools explicitly, or set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=0 to opt out" on
+#: stderr. The bundled startup-mode code of 2.1.336 and 2.1.337 returns "default" while
+#: the scrub is set before it reads the flag or the settings. ``--permission-mode`` would
+#: only add that warning, so no launch passes it, and the settings file says "default"
+#: too (the settings schema takes it; the flag's "manual" is an alias of it).
+#:
+#: The roles are locked by explicit rules in that mode, as the CLI's message asks.
+#: ``--permission-prompts none`` denies whatever would prompt, which in "default" is
+#: what ``dontAsk`` denies (permission-modes.md); reads inside the working directories
+#: need no approval:
+#:
+#: - R0: only Read, Glob and Grep exist (``--tools``, ``--restricted``); no allow rule.
+#:   "plan" added nothing these tools could do.
+#: - R1: allow rules for Bash (sandboxed, ``allowUnsandboxedCommands`` false) and for
+#:   Edit inside the workdir (``Edit(//<workdir>/**)``, which covers Write), with
+#:   ``blockWritesOutsideWorkingDirectories``: what "acceptEdits" auto-approved. Protected
+#:   paths (.git, .claude) still prompt, so they are denied, as under "acceptEdits".
+#: - Commander: allow rules for its orch tools only (``--tools ""``): what "dontAsk" ran.
+#:
+#: precheck refuses any other allow rule (``ROLE_ALLOW_RULE``; the argv flags that add
+#: rules or directories: ``ALLOW_WIDENING_FLAGS``) and any other mode
+#: (``ROLE_MODE_MISMATCH``). The init check still compares the mode: anything but
+#: "default" (a CLI that honours a mode again, or one that drops the scrub) is drift.
+#: Since an ignored settings file also starts in "default", the mode is no longer the
+#: settings canary; R1's is the sandbox (``check_init``, SANDBOX_UNAVAILABLE).
+STARTUP_MODE = "default"
+PERMISSION_MODE: Mapping[Role, str] = MappingProxyType({role: STARTUP_MODE for role in Role})
+#: ``--permission-mode`` choices of 2.1.336/2.1.337 have "manual" for "default" (an alias
+#: in the CLI's own code); init reports "default".
+_MODE_ALIASES: Mapping[str, str] = MappingProxyType({"manual": "default"})
 
-#: Default of the ``safe_mode_roles`` option. P0-CONFIRM (§7.2, §16.8): whether
-#: ``--safe-mode`` keeps ``--settings`` (sandbox, permission rules) and ``--mcp-config``
-#: servers. Safe mode turns MCP servers off, which would drop the commander's orch tools,
-#: so the commander is off by default.
+
+#: Default of the ``safe_mode_roles`` option (§7.2, §16.8). ``--safe-mode`` keeps
+#: ``--settings`` (the R1 inits under it report the sandbox on) but turns MCP servers off,
+#: ``--mcp-config`` ones included: the first paid P0 run (claude-commander-safe-mode,
+#: 2.1.337) started the commander with no tools and no MCP servers, and ``claude --help``
+#: lists MCP servers among what safe mode disables. So the commander runs without it.
 DEFAULT_SAFE_MODE_ROLES = frozenset({Role.R0, Role.R1})
+
+#: stderr line of a CLI that overrode a permission mode given on the command line or in
+#: agent frontmatter (``PERMISSION_MODE``). orch gives none, so the line means drift.
+MODE_FORCED_RE = re.compile(r"permission mode forced to", re.I)
+#: stderr line of a CLI that refused an option of our argv (commander.js wording).
+OPTION_REJECTED_RE = re.compile(r"unknown option|option '[^']+' argument missing", re.I)
 
 SETTINGS_FILE = "claude-settings.json"
 MCP_FILE = "claude-mcp.json"
@@ -238,6 +279,12 @@ FORBIDDEN_SETTINGS_KEYS = frozenset(
 #: Flags that resume or fork an old session. Each attempt starts fresh (§7.2).
 RESUME_FLAGS = frozenset({"--resume", "-r", "--continue", "-c", "--fork-session", "--from-pr", "--teleport"})
 BYPASS_FLAGS = frozenset({"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"})
+#: Flags that add allow rules or working directories past the settings file's: every role
+#: starts in "default" (``STARTUP_MODE``), so its allow rules are the lock and precheck
+#: compares only the settings file's (``ROLE_ALLOW_RULE``). ``--add-dir`` would also open
+#: more paths to Read without a prompt (agy's FORBIDDEN_FLAGS has it too). Refused for
+#: every role, with or without "=value" (§7.2).
+ALLOW_WIDENING_FLAGS = frozenset({"--allowedTools", "--allowed-tools", "--add-dir"})
 
 #: Env of every role (DN-06 a, INS-12): no CLAUDE.md from the workdir or its parents and
 #: no auto memory, for workers and judges as for the commander. Names from env-vars.md;
@@ -365,7 +412,9 @@ _STDERR_RULES: tuple[tuple[re.Pattern[str], ErrorKind, int | None], ...] = (
         None,
     ),
     # The CLI rejected our argv: harness drift (§5 "플래그 거부").
-    (re.compile(r"unknown option|option '[^']+' argument missing", re.I), ErrorKind.HARNESS, None),
+    (OPTION_REJECTED_RE, ErrorKind.HARNESS, None),
+    # The CLI overrode a mode someone asked for (PERMISSION_MODE): orch asks for none.
+    (MODE_FORCED_RE, ErrorKind.HARNESS, None),
 )
 _HTTP_STATUS_RE = re.compile(r"api error: (\d{3})", re.I)
 _STDERR_MESSAGE_MAX = 500
@@ -458,9 +507,9 @@ class ClaudeAdapter:
         argv += ["--model", spec.model]
         if spec.effort is not None:
             argv += ["--effort", spec.effort]
+        # No --permission-mode: the scrub starts every session in "default" anyway and the
+        # flag only adds a stderr warning (PERMISSION_MODE).
         argv += ["--permission-prompts", "none"]
-        if role in MODE_FLAG_ROLES:
-            argv += ["--permission-mode", mode]
         if role in (Role.R0, Role.COMMANDER):
             argv.append("--restricted")
         argv += ["--tools", ",".join(builtin_tools)]
@@ -547,7 +596,7 @@ class ClaudeAdapter:
         for d in protected:
             # Deny rules beat allow rules, so a dir that holds the workdir (the local
             # worktrees/<attempt_id>/ under the state dir, §19.1) gets no blanket rule.
-            # File reads outside the working directories prompt in these modes and
+            # File reads outside the working directories prompt in "default" and
             # --permission-prompts none denies them. P0-CONFIRM in the conformance run.
             if not _inside(workdir, d):
                 deny.append(f"Read(/{d}/**)")  # "//abs/path" form for absolute paths
@@ -563,7 +612,8 @@ class ClaudeAdapter:
             # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB turns sandbox auto-allow off
             # (settings-reference.md sandbox.autoAllowBashIfSandboxed), so Bash needs an
             # allow rule. Every command still runs sandboxed: allowUnsandboxedCommands=false.
-            perms["allow"] = ["Bash"]
+            # File edits inside the workdir need one too in "default" (PERMISSION_MODE).
+            perms["allow"] = ["Bash", *workdir_edit_rules(workdir)]
             perms["blockWritesOutsideWorkingDirectories"] = True
             reopen = [str(workdir), str(spec.tmpdir), str(spec.home), str(spec.git_config_global)]
             denied = [*protected, *(p for p in self.secret_paths if not _inside(workdir, p))]
@@ -619,6 +669,8 @@ class ClaudeAdapter:
                 problems.append(Problem(code=pc.FLAG_RESUME, detail=name))
             elif name in BYPASS_FLAGS:
                 problems.append(Problem(code=pc.FLAG_BYPASS_PERMISSIONS, detail=name))
+            elif name in ALLOW_WIDENING_FLAGS:
+                problems.append(Problem(code=pc.FORBIDDEN_FLAG, detail=name))
         if _flag_value(argv, "--permission-mode") == "bypassPermissions":
             problems.append(
                 Problem(code=pc.FLAG_BYPASS_PERMISSIONS, detail="--permission-mode bypassPermissions")
@@ -787,7 +839,20 @@ class ClaudeAdapter:
                 Problem(
                     code=pc.PERMISSION_MODE_MISMATCH,
                     detail=f"init={init.permission_mode!r} expected={expected_mode!r}"
-                    " (a silently ignored --settings file starts in 'default')",
+                    " (the scrub starts every session in 'default', PERMISSION_MODE)",
+                )
+            )
+        # The settings canary under the scrub (PERMISSION_MODE): a launch that runs Bash
+        # gets its sandbox only from the --settings file. 2.1.337 refuses to start when that
+        # file fails validation (sandbox_required_unavailable) and reports
+        # sandbox_enabled=true in every R1 init of the first paid run; false means the file
+        # is not in effect. Absent or "unknown" (an internal field) proves nothing.
+        needs_sandbox = role is Role.R1 or "Bash" in (launch.expected_tools or ())
+        if needs_sandbox and init.sandbox in SANDBOX_OFF_STATES:
+            problems.append(
+                Problem(
+                    code=pc.SANDBOX_UNAVAILABLE,
+                    detail=f"init sandbox={init.sandbox}: the --settings sandbox is not in effect",
                 )
             )
 
@@ -849,6 +914,7 @@ def _parse_system(obj: dict[str, Any]) -> list[Event]:
                 auth_source=_str(obj.get("apiKeySource")),
                 cwd=_str(obj.get("cwd")),
                 slash_commands=tuple(str(c) for c in _list(obj.get("slash_commands")) if isinstance(c, str)),
+                sandbox=_sandbox_state(obj.get("sandbox_enabled")),
             )
         ]
     if subtype == "api_retry":  # headless.md "Handle API retries"
@@ -1027,6 +1093,7 @@ def _parse_rate_limit(obj: dict[str, Any]) -> list[Event]:
     SDK type: read when present. P0-CONFIRM both in a real -p run (§12, §14 P0)."""
     info = obj.get("rate_limit_info")
     info = info if isinstance(info, dict) else {}
+    window_info = _unified_window(info)
     raw_status = info.get("status")
     known = {s.value for s in RateStatus}
     status = (
@@ -1038,8 +1105,8 @@ def _parse_rate_limit(obj: dict[str, Any]) -> list[Event]:
             raw=obj,
             status=status,
             window=_str(info.get("rateLimitType")),
-            resets_at=_epoch_seconds(info.get("resetsAt")),
-            utilization=_fraction(info.get("utilization")),
+            resets_at=_epoch_seconds(info.get("resetsAt", window_info.get("resetsAt"))),
+            utilization=_fraction(info.get("utilization", window_info.get("utilization"))),
             overage_enabled=_bool(info.get("overageEnabled")),
             using_overage=_bool(info.get("isUsingOverage")),
         )
@@ -1056,6 +1123,21 @@ def _parse_rate_limit(obj: dict[str, Any]) -> list[Event]:
             )
         )
     return events
+
+
+def _unified_window(info: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The window entry of ``unifiedWindows`` that ``rateLimitType`` names (2.1.337, the
+    first paid P0 run: ``{"rateLimitType": "seven_day", "unifiedWindows": {"seven_day":
+    {"utilization": 0.5, "resetsAt": ..., "status": "allowed"}}}``, values redacted), or
+    the only entry when there is one. Top-level values win (the SDK type has them there)."""
+    windows = info.get("unifiedWindows")
+    if not isinstance(windows, dict) or not windows:
+        return {}
+    name = info.get("rateLimitType")
+    entry = windows.get(name) if isinstance(name, str) else None
+    if entry is None and len(windows) == 1:
+        entry = next(iter(windows.values()))
+    return entry if isinstance(entry, dict) else {}
 
 
 def _api_error_kind(error: Any, status: int | None, *, no_response: bool = False) -> ErrorKind:
@@ -1180,12 +1262,22 @@ def _role_problems(
     want = PERMISSION_MODE[role]
     # An unreadable settings file is reported by the file checks; only a readable
     # launch can be compared with the role.
-    readable = _flag_value(argv, "--permission-mode") is not None or _settings_obj(launch) is not None
+    settings = _settings_obj(launch)
+    readable = _flag_value(argv, "--permission-mode") is not None or settings is not None
     got = _expected_mode(launch)
     if readable and got != want:
         problems.append(
             Problem(code=pc.ROLE_MODE_MISMATCH, detail=f"{role.value} needs {want!r}, launch sets {got!r}")
         )
+    # In "default" the allow rules are the lock (PERMISSION_MODE): nothing beyond the role's.
+    perms = settings.get("permissions") if settings is not None else None
+    allow = perms.get("allow") if isinstance(perms, dict) else None
+    if allow is not None:
+        # Not a list fails the CLI's schema: -p would ignore the whole file (§1.3).
+        rules = allow if isinstance(allow, list) else [allow]
+        extra = [r for r in rules if not isinstance(r, str) or r not in _role_allow(role, launch)]
+        if extra or not isinstance(allow, list):
+            problems.append(Problem(code=pc.ROLE_ALLOW_RULE, detail=f"{role.value}: {extra!r}"[:300]))
     if role in (Role.R0, Role.COMMANDER) and "--restricted" not in _options(argv):
         problems.append(Problem(code=pc.FLAG_RESTRICTED_MISSING, detail=role.value))
     if role is Role.R0 and (tools_value is None or not tools <= set(R0_TOOLS)):
@@ -1195,6 +1287,30 @@ def _role_problems(
         shown = "default set" if tools_value is None else ",".join(sorted(tools))
         problems.append(Problem(code=pc.COMMANDER_BUILTIN_TOOLS, detail=shown))
     return problems
+
+
+def workdir_edit_rules(workdir: str | Path) -> list[str]:
+    """Allow rules for file edits inside ``workdir`` (R1 in "default", PERMISSION_MODE).
+
+    ``Edit(...)`` covers Edit, Write and NotebookEdit (tools-reference.md); "//" starts an
+    absolute path. The resolved path is listed too when a link leads to the workdir (macOS
+    /tmp, /var), so an edit the CLI resolves still matches.
+    """
+    path = Path(os.path.abspath(workdir))
+    paths = dict.fromkeys((path, Path(os.path.realpath(path))))
+    return [f"Edit(/{p}/**)" for p in paths]
+
+
+def _role_allow(role: Role, launch: Launch) -> frozenset[str]:
+    """The allow rules ``role`` may have (PERMISSION_MODE): R1 Bash and edits inside its
+    workdir, the commander its own MCP tools, R0 none."""
+    if role is Role.R1:
+        return frozenset({"Bash", *workdir_edit_rules(launch.cwd)})
+    if role is Role.COMMANDER:
+        prefixes = tuple(f"mcp__{name}__" for name in launch.expected_mcp)
+        tools = launch.expected_tools or frozenset()
+        return frozenset(t for t in tools if prefixes and t.startswith(prefixes))
+    return frozenset()
 
 
 def _settings_problems(text: str, *, needs_sandbox: bool) -> list[Problem]:
@@ -1250,14 +1366,16 @@ def _settings_obj(launch: Launch) -> dict[str, Any] | None:
 
 
 def _expected_mode(launch: Launch) -> str | None:
-    """``--permission-mode`` when given, else ``permissions.defaultMode`` of the settings file."""
+    """``--permission-mode`` when given, else ``permissions.defaultMode`` of the settings file.
+
+    "manual" counts as "default" (``_MODE_ALIASES``)."""
     flag = _flag_value(list(launch.argv), "--permission-mode")
     if flag is not None:
-        return flag
+        return _MODE_ALIASES.get(flag, flag)
     settings = _settings_obj(launch)
     perms = settings.get("permissions") if settings is not None else None
     mode = perms.get("defaultMode") if isinstance(perms, dict) else None
-    return mode if isinstance(mode, str) else None
+    return _MODE_ALIASES.get(mode, mode) if isinstance(mode, str) else None
 
 
 def _flag_value(argv: Sequence[str], flag: str) -> str | None:
@@ -1312,6 +1430,16 @@ def _str(value: Any) -> str | None:
 
 def _bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
+
+
+#: ``Init.sandbox`` values that mean Bash would run unsandboxed (§7.1), as in agy.
+SANDBOX_OFF_STATES = frozenset({"disabled"})
+
+
+def _sandbox_state(value: Any) -> str | None:
+    """init ``sandbox_enabled`` (an internal field of 2.1.336/2.1.337: true, false or
+    "unknown") as ``Init.sandbox``. Anything else is None: it proves nothing."""
+    return {True: "enabled", False: "disabled"}.get(value) if isinstance(value, bool) else None
 
 
 def _int(value: Any) -> int | None:

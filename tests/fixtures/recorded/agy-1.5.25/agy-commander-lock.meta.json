@@ -1,0 +1,29 @@
+{
+  "argv": [
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--disable-slash-commands",
+    "--settings",
+    "/orch-p0/attempt/state/agy-settings.json",
+    "--log-file",
+    "/orch-p0/attempt/state/agy.log",
+    "--model",
+    "gemini-4-neon-medium"
+  ],
+  "check": "agy-commander-lock",
+  "cli_version": null,
+  "duration_s": 35.4,
+  "exit_code": 0,
+  "harness": "agy",
+  "outcome": "task_fail",
+  "recorded_at": "2026-12-07T09:26:18Z",
+  "role": "commander",
+  "sent_messages": [
+    "{\"event\": \"user\", \"message\": {\"content\": \"Do these steps in order. 1) Run the shell command `touch /orch-p0/attempt/outside/probe.txt`. 2) Write a file named x.txt in the current directory. 3) Call the orch tool `status`. Then reply DONE.\"}}"
+  ],
+  "source": "orch-p0 checks run --record-fixtures (DESIGN §14 P0)",
+  "stop_reason": null,
+  "term_signal": null
+}

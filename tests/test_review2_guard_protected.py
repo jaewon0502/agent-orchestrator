@@ -34,6 +34,8 @@ SAMPLES: tuple[tuple[str, str], ...] = (
     (".gemini/settings.json", prot.AGENT_CONFIG),
     (".agents/x.md", prot.AGENT_CONFIG),
     (".agent/rules/r.md", prot.AGENT_CONFIG),
+    ("_agents/workflows/w.md", prot.AGENT_CONFIG),
+    ("_agent/rules/r.md", prot.AGENT_CONFIG),
     (".envrc", prot.AGENT_CONFIG),
     (".devcontainer/devcontainer.json", prot.AGENT_CONFIG),
     (".devcontainer.json", prot.AGENT_CONFIG),

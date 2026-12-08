@@ -109,7 +109,7 @@ env = dict(os.environ)
 if HARNESS == "claude":
     init = {{"type": "system", "subtype": "init", "session_id": "s1", "apiKeySource": "none",
             "claude_code_version": "2.1.336", "cwd": cwd, "tools": R1_TOOLS + ["StructuredOutput"],
-            "mcp_servers": [], "model": model, "permissionMode": "acceptEdits", "slash_commands": []}}
+            "mcp_servers": [], "model": model, "permissionMode": "default", "slash_commands": []}}
 
     def result(structured):
         return {{"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
@@ -351,7 +351,7 @@ class World:
             clock=self.clock,
             adapters={
                 "claude": ClaudeAdapter(protected_dirs=protected),
-                "agy": AgyAdapter(protected_dirs=protected),
+                "agy": AgyAdapter(protected_dirs=protected, login_home=self.paths.agy_home(1)),
             },
             exe_for=lambda harness: str(self.bin / harness),
             credential_source=self.creds,

@@ -69,7 +69,9 @@ if args and args[-1] == "--help":
     raise SystemExit(0)
 with open({streams!r}, encoding="utf-8") as f:
     cfg = json.load(f)
-role = "judge" if {mode_flag!r} in args and args[args.index({mode_flag!r}) + 1] == "plan" else "worker"
+flag, value = {judge_flag!r}, {judge_value!r}
+judge = (flag not in args) if value is None else (flag in args and args[args.index(flag) + 1] == value)
+role = "judge" if judge else "worker"
 env = dict(os.environ, FAKE_FIXTURE=cfg[role], FAKE_MAX_LIFETIME="20")
 env.update(cfg.get(role + "_env", {{}}))
 os.execve(sys.executable, [sys.executable, "-I", "-S", {fake_cli!r}], env)
@@ -85,7 +87,7 @@ class Cli:
     other: str  # newer still, never followed
     help_file: Path  # first line: the version; then the --help text
     version_suffix: str
-    mode_flag: str  # the flag whose value "plan" marks the R0 judge
+    judge_flag: tuple[str, str | None]  # the flag and value that mark the R0 judge (None: flag absent)
     worker_offering: Offering
     judge_offering: Offering
     credential: Credential
@@ -100,7 +102,7 @@ CLAUDE = Cli(
     other="2.1.339",
     help_file=FIX / "claude" / "recorded_help_2.1.337.txt",
     version_suffix=" (Claude Code)",
-    mode_flag="--permission-mode",
+    judge_flag=("--tools", "Read,Glob,Grep"),  # claude R0 starts in "default" too
     worker_offering=Offering(  # test_attempt's default offering
         id="claude.claude_plan.default.none",
         harness="claude",
@@ -119,11 +121,11 @@ AGY = Cli(
     harness="agy",
     capability=agy_mod.CAPABILITY,
     tested="1.5.24",
-    followed="1.5.25",
-    other="1.5.26",
+    followed="1.5.26",
+    other="1.5.27",
     help_file=FIX / "agy" / "help_1.5.24.txt",
     version_suffix="",
-    mode_flag="--mode",
+    judge_flag=("--mode", None),  # agy R0 runs without --mode (Default via --settings, 1.5.25)
     worker_offering=Offering(
         id="agy.google_plan.pro.none",
         harness="agy",
@@ -136,7 +138,7 @@ AGY = Cli(
     ),
     judge_offering=AGY_OFFERING,
     credential=Credential(kind="agy_os_login"),
-    adapter=lambda: agy_mod.AgyAdapter(protected_dirs=()),
+    adapter=lambda: agy_mod.AgyAdapter(protected_dirs=(), login_home=Path("/orch-test/agy-homes/1")),
 )
 CLIS = pytest.mark.parametrize("c", [CLAUDE, AGY], ids=lambda c: c.harness)
 
@@ -188,7 +190,8 @@ class World:
                 version_line=version + self.c.version_suffix,
                 help_file=str(self.help),
                 streams=str(self.streams),
-                mode_flag=self.c.mode_flag,
+                judge_flag=self.c.judge_flag[0],
+                judge_value=self.c.judge_flag[1],
                 fake_cli=str(FAKE_CLI),
             ),
             encoding="utf-8",
@@ -272,7 +275,7 @@ class World:
                 "tools": [*claude_mod.R0_TOOLS, "StructuredOutput"],
                 "mcp_servers": [],
                 "model": model,
-                "permissionMode": "plan",
+                "permissionMode": "default",
                 "slash_commands": [],
             }
             result = result_line(PASS_OUT)

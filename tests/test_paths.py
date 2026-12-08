@@ -38,3 +38,15 @@ def test_ssh_control_dir_is_short_and_checked(tmp_path, monkeypatch):
     os.symlink(tmp_path, target)
     with pytest.raises(PermissionError):
         p.ensure_ssh_control_dir()
+
+
+def test_agy_login_homes_are_private_numbered_dirs_under_the_state_root(tmp_path):
+    """Owner decision 2026-12-07 (§6.3, §19.1): agy-homes/<n>, n from 1."""
+    p = Paths(tmp_path / "c", tmp_path / "s")
+    assert p.agy_homes == tmp_path / "s" / "agy-homes" and p.agy_homes in p.private_dirs()
+    assert p.agy_home(2) == tmp_path / "s" / "agy-homes" / "2"
+    assert p.agy_login_homes(3) == (p.agy_home(1), p.agy_home(2), p.agy_home(3))
+    assert p.agy_login_homes(0) == (p.agy_home(1),)
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError):
+            p.agy_home(bad)

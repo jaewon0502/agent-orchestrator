@@ -7,10 +7,11 @@ Spawning and killing processes lives in ``orch.proc``.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -65,6 +66,10 @@ class LaunchSpec:
     #: free checks (``orch.cliver.CliVersions.allowed_versions``). Adapters copy it to
     #: ``Launch.allowed_cli_versions`` so ``check_init`` accepts the reported version.
     allowed_cli_versions: frozenset[str] = frozenset()
+    #: Persistent login home for a CLI that keeps its login under HOME (agy 1.5.25, owner
+    #: decision 2026-12-07, §6.3): ``Paths.agy_home(n)``, chosen by the manager with the
+    #: per_home seat. None: the adapter's own default; agy refuses a launch with neither.
+    login_home: Path | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -83,6 +88,23 @@ class Launch:
     expected_auth_sources: frozenset[str] | None = None
     #: Paths whose content hash must not change during the run (§14 P0).
     watched_files: tuple[Path, ...] = ()
+    #: Files of a persistent login home the CLI may rewrite itself: checked by content
+    #: with the adapter's ``check_home_file(launch, path, text)`` before spawning (refused
+    #: like a precheck) and after the run (harness drift), never hashed (``orch.proc``).
+    home_files: tuple[Path, ...] = ()
+    #: Paths of that login home where the CLI keeps what one run leaves for the next
+    #: (agy's conversations, summaries, knowledge items and memories, §6.3). The runner
+    #: removes them before the spawn (refused when it cannot) and after the run, so no
+    #: run, and no worker's planted text, reaches the next run in that home.
+    home_scrub: tuple[Path, ...] = ()
+    #: The login home whose lock (``orch.homelock``) the runner holds for the whole run:
+    #: one process per home across orch's processes (per_home, DN-20). None: no lock.
+    home_lock: Path | None = None
+    #: Dirs the run's file tools may not read (state, control, the login home, secrets).
+    #: A symlink the run leaves in its workdir that points into one of them refuses the
+    #: collected tree (``Canonical.collect_tree`` ``refuse_links_into``), so it is never
+    #: merged where a later reader would follow it to the login or a secret.
+    link_guard: tuple[Path, ...] = ()
     #: Role the launch was built for. ``precheck`` and ``check_init`` take the
     #: expected locks from it (§7.1, §7.2, §16.8), never from argv. None only for a
     #: hand-built Launch; adapters then fall back to inferring the role.
@@ -111,6 +133,35 @@ class Capability:
     tested_versions: str
     required_flags: tuple[str, ...]
     autoupdate_env: Mapping[str, str]
+    #: Workspace files the CLI puts into the model by itself, whatever its settings say
+    #: (§7.2, §9.3): a name in ``workspace_rule_names`` at any depth of the workdir, one in
+    #: ``workspace_rule_root_names`` only at its top, matched case-insensitively (APFS).
+    #: orch keeps them out of every workdir and judge snapshot of that CLI
+    #: (``workspace_rule_hider``) and refuses a launch whose workdir still has one at the
+    #: top (precheck ``workspace_rules_present``).
+    workspace_rule_names: tuple[str, ...] = ()
+    workspace_rule_root_names: tuple[str, ...] = ()
+
+
+def is_workspace_rule_path(cap: Capability, path: str) -> bool:
+    """True when the tree path ``path`` ("a/b/c") is, or lies under, a workspace rule
+    file or folder of ``cap`` (``Capability.workspace_rule_names``)."""
+    parts = [p.casefold() for p in path.split("/") if p]
+    if not parts:
+        return False
+    if parts[0] in {n.casefold() for n in cap.workspace_rule_root_names}:
+        return True
+    anywhere = {n.casefold() for n in cap.workspace_rule_names}
+    return any(p in anywhere for p in parts)
+
+
+def workspace_rule_hider(cap: Capability | None) -> Callable[[str], bool] | None:
+    """The tree-path predicate of what ``cap``'s CLI must not find in its workdir
+    (``gitops.Canonical.materialize``/``archive_snapshot`` ``hide``), or None when it
+    loads no workspace files by itself."""
+    if cap is None or not (cap.workspace_rule_names or cap.workspace_rule_root_names):
+        return None
+    return functools.partial(is_workspace_rule_path, cap)
 
 
 @dataclass(frozen=True, kw_only=True)

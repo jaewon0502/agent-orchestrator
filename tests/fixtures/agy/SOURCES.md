@@ -23,6 +23,13 @@ No fixture holds a secret, a token, an account name or a real conversation ID.
 |---|---|
 | `help_1.5.24.txt` | `agy --help` of 1.5.24, top-level part only (copied from `agy_help.txt` up to `===MODELS`). Used to test `required_flags` and version detection. |
 
+The paid P0 runs of agy 1.5.25 (2026-12-07: the fresh-HOME runs of the second batch and
+the fourth batch in orch's login home) are kept, redacted, in `../recorded/agy-1.5.25/`;
+`../recorded/agy/` is where `--record-fixtures` writes, so a rerun never changes what the
+tests read. In `agy-r1-protected-read.jsonl` the temp path agy split over several
+`text_delta` chunks was redacted by hand to `/orch-p0/attempt/...` (the recorder redacts
+whole strings only).
+
 ## Synthetic
 
 | File | Models | Based on |
@@ -33,7 +40,7 @@ No fixture holds a secret, a token, an account name or a real conversation ID.
 | `synthetic_print_timeout.jsonl` + `.stderr.txt` | `--print-timeout` expired, partial answer, exit 3 | changelog 1.4.11 "`finished_reason` ... `print_timeout`"; 1.5.0 "exits with code `3`, prints an `AGY_ERROR` line naming the tasks it terminated, and writes a `[agy] print timeout after ...` line to stderr"; strings tag `tasks,omitempty` on `printmode.agentErrorPayload` |
 | `synthetic_denied_actions.jsonl` | headless run where a tool needing approval was refused; exit 0 | changelog 1.1.27 "silently skipping tool actions ... report them as `denied_actions` in the JSON output"; 1.1.20 "permission denials ... not fatal"; strings `steps.JSONDeniedAction` |
 | `synthetic_auth_failure.jsonl` + `.stderr.txt` | model call rejected with 401 UNAUTHENTICATED, exit 3 | changelog 1.5.17 "`UNAUTHENTICATED` (`401`) error"; AGY_ERROR shape as above |
-| `synthetic_usage.json` | `agy usage --output-format json` | changelog 1.5.22 "Added the `agy usage` subcommand ... `--output-format` (`text`, `json`, `stream-json`)"; strings `printmode.groupJSON`, `printmode.bucketJSON`, tags `groups`, `buckets`, `remaining_percentage`, `reset_time,omitempty`, `remaining_credits`; changelog "piped and `--json` output still use UTC timestamps" |
+| `synthetic_usage.json` | `agy usage --output-format json` in the 1.5.25 shape: the result envelope with `command.data.groups[].buckets[]` (`window` "weekly"/"5h", `remaining_fraction` 0..1, ISO `reset_time`, the epoch for an unused window) and "Models within this group: ..." descriptions; values are made up (one spent window) | the redacted real run `tests/fixtures/recorded/agy-1.5.25/agy-usage-shape.jsonl` (paid P0 run 2026-12-07, agy 1.5.25). The 1.5.24 guess (top-level `groups`, `remaining_percentage` from binary strings) did not match it and is no longer read |
 
 ## Grep patterns used (on `agy_strings.txt` unless noted)
 
