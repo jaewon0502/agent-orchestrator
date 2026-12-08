@@ -1310,6 +1310,15 @@ def get_merge(conn: Connection, merge_id: str) -> MergeRecord | None:
     return _merge(row) if row else None
 
 
+def card_merged_at(conn: Connection, card_id: str) -> float | None:
+    """When the card's change reached main (its first MERGED merge), or None (DN-18)."""
+    row = conn.execute(
+        "SELECT MIN(merged_at) AS t FROM merges WHERE card_id = ? AND status = ?",
+        (card_id, MergeStatus.MERGED.value),
+    ).fetchone()
+    return row["t"] if row is not None else None
+
+
 def set_merge_status(
     conn: Connection,
     merge_id: str,
@@ -2056,16 +2065,22 @@ def latest_check_result(
     *,
     tree: str | None = None,
     config_key: str | None = None,
+    card_id: str | None = None,
+    attempt_id: str | None = None,
 ) -> CheckResultRecord | None:
-    """Newest result of the repo for this purpose (e.g. the main baseline at start-up)."""
+    """Newest result of the repo for this purpose (e.g. the main baseline at start-up, or a
+    build card's preview at its test card's attempt, DN-18)."""
     sql = "SELECT * FROM check_results WHERE repo_id = ? AND purpose = ?"
     args: list[Any] = [repo_id, CheckPurpose(purpose).value]
-    if tree is not None:
-        sql += " AND tree = ?"
-        args.append(tree)
-    if config_key is not None:
-        sql += " AND config_key = ?"
-        args.append(config_key)
+    for column, value in (
+        ("tree", tree),
+        ("config_key", config_key),
+        ("card_id", card_id),
+        ("attempt_id", attempt_id),
+    ):
+        if value is not None:
+            sql += f" AND {column} = ?"
+            args.append(value)
     row = conn.execute(sql + " ORDER BY checked_at DESC, id DESC LIMIT 1", args).fetchone()
     return _check_result(row) if row else None
 

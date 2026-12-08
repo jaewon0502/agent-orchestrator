@@ -16,7 +16,8 @@ and moves the card in one transaction:
   is skipped for this candidate and the card waits.
 - FAIL -> verifier_fail strike. ERROR / no verdict -> another verify offering, not counted.
 - PASS_CONDITIONAL: first -> READY with the findings in the handoff; on the one fix
-  attempt (§5) -> strike.
+  attempt (§5) -> strike. The fix is judged on the original findings and its own diff
+  against the judged candidate (DN-16, §8.5 v4), else on the full diff.
 """
 
 from __future__ import annotations
@@ -64,11 +65,13 @@ JUDGE_BUILDER_HOLD_S = 10 * 60.0
 #: a judge run or pinning a passed test card, try again after this long, without blaming
 #: the verify offering and, for the pin, without a new judge run.
 JUDGE_INFRA_RETRY_S = 60.0
-#: P1a-DEFAULT (DN-08): this many ERROR verdicts with the same rule code (a PASS with a high
-#: finding, a fix list wholly outside owns_paths) on one candidate hold the card instead of
-#: paying for yet another judge run every JUDGE_EXCLUDE_S.
+#: P1a-DEFAULT (DN-08, DN-26): this many ERROR verdicts with the same rule code (a PASS with
+#: a high finding, a fix list wholly outside owns_paths, a pass that left files cut from the
+#: diff unread) on one candidate hold the card instead of paying for yet another judge run
+#: every JUDGE_EXCLUDE_S.
 JUDGE_RULE_ERRORS_HOLD = 2
 JUDGE_RULE_REPEAT_KO = "판정자가 같은 규칙 위반으로 {n}번 판정 오류를 냈습니다"
+DIFF_UNREAD_HOLD_KO = "diff에서 잘린 파일을 스냅샷에서 읽지 않고 통과"
 WAIT_KO = "교차 판정자 대기"
 SAME_MODEL_KO = "판정한 모델이 구현 모델과 같습니다"
 RELEASE_WAIT_KO = "판정 대기: 한도가 풀린 뒤 차례를 기다립니다"
@@ -324,6 +327,7 @@ class JudgeMixin:
             fixed_globs = tuple(dict.fromkeys((*goal_acceptance(goal_cards)[0], *acc_globs)))
         goal = store.get_goal(self.conn, card.goal_id)
         policy = self.config.policy
+        conditional = _conditional_fix(self.conn, card.id, att)
         job = {
             "card": card,
             "att": att,
@@ -343,7 +347,9 @@ class JudgeMixin:
             # DN-12: §4.4 rule 9 counts this card's earlier agy 429 endings with quota left.
             "agy_429_prior": store.agy_429_quota_left_count(self.conn, card.id),
             "test_paths": test_card_paths(card, repo_cards) if card.spec.kind is CardKind.TEST else (),
-            "conditional_fix": _conditional_fix(self.conn, card.id, att),
+            "conditional_fix": conditional,
+            # DN-16: the judged candidate and its findings the fix is re-judged against.
+            "fix_base": self._fix_base(card.id) if conditional else None,
             "model_vendors": {
                 a.model: a.vendor for per in self.config.aliases.values() for a in per.values() if a.model
             },
@@ -556,6 +562,7 @@ class JudgeMixin:
                 )
             diff = canonical.diff_text(from_tree, tree, exclude_globs=job["acc_globs"])
             cid = gitops.content_id(diff)  # the stored identity of this verdict (§8.5)
+            fix = self._fix_delta(canonical, card.id, job.get("fix_base"), from_tree, tree, job["acc_globs"])
             size_note = self._size_note(canonical, card, from_tree, tree, job["acc_globs"])
             jdir.mkdir(mode=0o700, parents=True)
             for sub in ("home", "state", "tmp"):
@@ -592,6 +599,7 @@ class JudgeMixin:
                 source_env=self.source_env,
                 model_vendors=job["model_vendors"],
                 conditional_fix=job["conditional_fix"],
+                fix_delta=fix,
                 acceptance_globs=tuple(job.get("fixed_globs", ())),
                 prior_content_blocks=int(job.get("agy_429_prior") or 0),
                 allow_google_ai_credits=job["credits"],
@@ -671,6 +679,59 @@ class JudgeMixin:
         if rollback is not None:
             rb = rollback
             self.post(lambda: self.on_cli_rollback(rb, run_id=judge_run_id(att.id)))
+
+    def _fix_base(self, card_id: str) -> dict[str, Any] | None:
+        """DN-16 (§8.5 v4): what the one conditional fix is re-judged against, from the mark
+        ``_apply_verdict`` wrote with the PASS_CONDITIONAL: the judged candidate's start tree
+        and tree, and the verdict's numbered fix list (the one the fix's handoff had). Main
+        thread. None (the full diff is judged): a mark without them (written before this),
+        or a verdict that is not this card's PASS_CONDITIONAL with findings."""
+        mark = store.kv_get(self.conn, kv_pc_streak(card_id))
+        if not isinstance(mark, dict):
+            return None
+        start, tree, vid = mark.get("start_tree"), mark.get("tree"), mark.get("verdict")
+        if not all(isinstance(v, str) and v for v in (start, tree, vid)):
+            return None
+        rec = store.get_verdict(self.conn, str(vid))
+        if rec is None or rec.verdict.card_id != card_id:
+            return None
+        if rec.verdict.verdict is not VerdictValue.PASS_CONDITIONAL or not rec.verdict.findings:
+            return None
+        return {"start_tree": start, "tree": tree, "fix_list": fix_list(rec.verdict.findings)}
+
+    def _fix_delta(
+        self,
+        canonical: Canonical,
+        card_id: str,
+        base: dict[str, Any] | None,
+        from_tree: str,
+        tree: str,
+        globs: Any,
+    ) -> judge.FixDelta | None:
+        """Worker thread. DN-16 (§8.5 v4): the fix's own diff, from the judged candidate tree
+        to the one judged now, when both stand on the same start tree. P1a-DEFAULT: otherwise
+        the judge gets the full diff as on a first judgment: the fix started from a main that
+        moved (§8.5 "main에서 다시 시작한다"), the judged tree is gone, or nothing differs."""
+        if not base:
+            return None
+        if base["start_tree"] != from_tree:
+            why = "it does not stand on the judged candidate's start tree"
+        else:
+            try:
+                delta = canonical.diff_text(base["tree"], tree, exclude_globs=globs)
+                changed = canonical.changes(base["tree"], tree, exclude_globs=globs)
+            except GitError as e:
+                why = f"the judged tree is not readable: {e}"
+            else:
+                if delta:
+                    return judge.FixDelta(
+                        fix_list=tuple(base["fix_list"]),
+                        diff=delta,
+                        changed_paths=tuple(c.path for c in changed),
+                    )
+                why = "it changed nothing against the judged candidate"
+        self._log(f"fix of {card_id} judged on the full diff: {why}")
+        return None
 
     @staticmethod
     def _pin(
@@ -924,6 +985,8 @@ class JudgeMixin:
             payload["problems"] = codes  # DN-08 / DN-26 (§8.6), recorded in judge_problems
         if size_note:
             payload["size"] = size_note  # §8.3: a raised size goes on the verdict record
+        if jr.fix_delta:
+            payload["fix_delta"] = True  # DN-16: judged on the fix's diff and the findings
         self.emit(
             events.Kind.VERDICT,
             events.Level.WARN if value in (VerdictValue.FAIL, VerdictValue.ERROR) else events.Level.INFO,
@@ -989,7 +1052,11 @@ class JudgeMixin:
         self.save_handoff(
             card, verdict=jr.verdict, outcome="pass_conditional", reason="조건부 통과", extra=fixes
         )
-        store.kv_set(self.conn, kv_pc_streak(card.id), {"attempt": attempt_id}, now=self.now())
+        # The mark also keeps what the fix is re-judged against (``_fix_base``, §8.5 v4).
+        mark: dict[str, Any] = {"attempt": attempt_id, "verdict": vid}
+        if trees is not None:
+            mark.update(start_tree=trees[0], tree=trees[1])
+        store.kv_set(self.conn, kv_pc_streak(card.id), mark, now=self.now())
         if trees is not None:
             seed = {"attempt": attempt_id, "start_tree": trees[0], "tree": trees[1]}
             store.kv_set(self.conn, kv_resume(card.id), seed, now=self.now())
@@ -1009,15 +1076,18 @@ class JudgeMixin:
         cand_key: CandidateKey | None,
         verdict_id: str,
     ) -> bool:
-        """DN-08: the JUDGE_RULE_ERRORS_HOLD-th ERROR verdict with one rule code on this
-        candidate holds the card (in the caller's transaction): a fix list wholly outside
-        owns_paths is a card problem (its owns cannot satisfy the judges), a PASS with a
-        high finding goes to a person as an infra hold. True when held."""
+        """DN-08, DN-26: the JUDGE_RULE_ERRORS_HOLD-th ERROR verdict with one rule code on
+        this candidate holds the card (in the caller's transaction): a fix list wholly
+        outside owns_paths is a card problem (its owns cannot satisfy the judges); a PASS
+        with a high finding, or a pass that left files cut from the diff unread, goes to a
+        person as an infra hold (P1a-DEFAULT). True when held."""
         for problem in jr.problems:
             if problem.code == judge.JUDGE_FIX_OUTSIDE_OWNS:
                 kind, what = HoldKind.CARD_PROBLEM, judge.FIX_OUTSIDE_OWNS_KO
             elif problem.code == judge.JUDGE_PASS_WITH_HIGH:
                 kind, what = HoldKind.INFRA, judge.PASS_WITH_HIGH_KO
+            elif problem.code == judge.JUDGE_DIFF_UNREAD:
+                kind, what = HoldKind.INFRA, DIFF_UNREAD_HOLD_KO
             else:
                 continue
             n = store.count_judge_problems(
@@ -1229,9 +1299,13 @@ class JudgeMixin:
                 store.set_acceptance(self.conn, card.id, pin.ref, pin.hashes_record, now=self.now())
                 self.reset_strikes_for(card)  # only strikes this pin answers (DN-30)
                 self.drop_stale_handoff(card.id)
-                self.set_card_state(
+                pinned = self.set_card_state(
                     card, CardState.PINNED, expect=CardState.JUDGING, payload={"files": len(pin.file_hashes)}
                 )
+                if pinned:
+                    # DN-18: a build card whose preview at this attempt found its own problem
+                    # is held now, before its first paid run (checking.hold_previewed_builds).
+                    self.hold_previewed_builds(card, attempt_id)
                 return
             # Strikes are reset only on merge: a PASS on a change that can still not merge
             # (a FAIL pinned to the same patch-id, §8.5) must keep counting toward the hold.

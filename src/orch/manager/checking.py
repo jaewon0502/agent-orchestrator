@@ -9,23 +9,40 @@ backoff, so a dead R2 place costs no new paid run; INFRA_HOLD_AFTER in a row hol
 the card. A busy repository lock is nobody's fault: the same attempt is checked
 again shortly. A stop (§11.2) cancels the running R2 job and its result is not
 applied; the card keeps its state.
+
+DN-18: once a test card's red check passed, each build card naming it runs its
+criteria in R2 on the start tree the pin would give it (``_run_previews``). A
+test placed where that build does not carry it fails the red check; a problem of
+the build card itself holds it as the test card is pinned, before any paid build
+(``hold_previewed_builds``). The results are stored (``BUILD_PREVIEW``) and reused
+when the same attempt is checked again.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import traceback
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
-from orch import events, gitops, pipeline, sizing
+from orch import acceptance, events, gitops, pipeline, sizing
+from orch import cards as cards_mod
 from orch.acceptance import PinError
 from orch.control.schema import DOCKER_KINDS
 from orch.gitops import Canonical, RepoLockTimeout
 from orch.handoff import HANDOFF_BLOCKED_REASON, STATUS_BLOCKED, UNVERIFIED, WorkerClaims
 from orch.manager.merging import _whole_text  # the size note's reader (DN-40)
-from orch.manager.r2places import R2PlaceMixin, check_key
+from orch.manager.r2places import (
+    R2PlaceMixin,
+    check_key,
+    missing_runner,
+    preview_from_record,
+    preview_hold_reason,
+    preview_key,
+    preview_record,
+)
 from orch.manager.repos import (
+    build_cards_of,
     criterion_from_json,
     goal_acceptance,
     kv_checks,
@@ -33,6 +50,7 @@ from orch.manager.repos import (
     last_success,
     load_card_pin,
     test_card_ids,
+    test_card_paths,
 )
 from orch.manager.schedule import (
     INFRA_BACKOFF_S,
@@ -41,7 +59,17 @@ from orch.manager.schedule import (
     build_card_pin,
     kv_resume,
 )
-from orch.model import Card, CardKind, CardState, CheckPurpose, HoldKind, Size, VerdictValue
+from orch.model import (
+    AttemptRecord,
+    Card,
+    CardKind,
+    CardState,
+    CheckOutcome,
+    CheckPurpose,
+    HoldKind,
+    Size,
+    VerdictValue,
+)
 from orch.runners.base import StoppableBackend
 from orch.store import repo as store
 from orch.types import Outcome
@@ -61,6 +89,11 @@ CHECK_R2_RETRY_KO = "검사 장소 문제로 같은 작업 결과를 잠시 뒤 
 SAME_AS_FAIL_KO = "FAIL 판정을 받은 내용과 같아 검사·판정 없이 실패로 셉니다"
 #: DN-17 (a): told to the judge when the checked attempt ended without a structured report.
 NO_STATUS_JUDGE_KO = f"- 작업자 정형 보고 없음: 작업자 주장 {UNVERIFIED}, 위 결정적 검사로만 확인함"
+
+
+#: DN-18: one build card's preview as the worker returns it: (build card id, its
+#: ``preview_key``, the outcome, the stored outcome when it was reused).
+Preview = tuple[str, str, pipeline.PreviewOutcome, CheckOutcome | None]
 
 
 def kv_check_infra(card_id: str) -> str:
@@ -159,6 +192,7 @@ class CheckMixin(R2PlaceMixin):
         pin = None
         required = None
         build_tests: tuple[pipeline.BuildTests, ...] = ()
+        previews: list[dict[str, Any]] = []  # DN-18: the build cards' previews (_run_previews)
         cid_globs: tuple[str, ...] = ()  # the judge's exclusions (DN-01, _dispatch_judge)
         if card.spec.kind is CardKind.BUILD and card.spec.acceptance is not None:
             tcard = next((c for c in repo_cards if c.id == card.spec.acceptance.card), None)
@@ -182,6 +216,7 @@ class CheckMixin(R2PlaceMixin):
         elif card.spec.kind is CardKind.TEST:
             required = test_card_ids(card, repo_cards)
             build_tests = red_check_builds(card, repo_cards)
+            previews = self._preview_builds(card, att, repo_cards, r2)
             if card.state is CardState.CHECKING:
                 self.set_card_state(card, CardState.RED_CHECK, expect=CardState.CHECKING)
         full_test = criterion_from_json(store.kv_get(self.conn, kv_full_test(card.repo_id)))
@@ -217,6 +252,9 @@ class CheckMixin(R2PlaceMixin):
             # DN-17 (b), owner: a blocked attempt is held with its check report, so the
             # DN-01 shortcut (a strike without checks) is not taken for it.
             "fail_cids": frozenset() if self._ended_blocked(att.id) else self._lineage_fail_cids(card),
+            "previews": previews,
+            "repo_cards": repo_cards,
+            "base_sha": att.base_sha,
         }
         side = self.side_job(card.id, "checks")
         # §11.2: a stop cancels the running R2 job (docker kill) through its backend.
@@ -231,6 +269,214 @@ class CheckMixin(R2PlaceMixin):
             self._check_jobs().pop(card.id, None)
             raise
         self.waiting_reason.pop(card.id, None)  # a lock or R2 wait is over
+
+    def _preview_builds(
+        self, card: Card, att: AttemptRecord, repo_cards: Sequence[Card], r2: pipeline.R2Plan
+    ) -> list[dict[str, Any]]:
+        """Main thread (DN-18): the build cards naming test card ``card`` whose criteria
+        run on their would-be start trees once its red check passed (``_run_previews``),
+        each with its stored result for these inputs (``preview_key``), if any."""
+        out: list[dict[str, Any]] = []
+        if not att.result_tree:
+            return out
+        for b in build_cards_of(card, repo_cards):
+            if not b.spec.done_criteria:
+                continue
+            provided = tuple(cards_mod.provided_paths(b.spec, repo_cards))
+            pending = self._deps_pending(b, card, att, repo_cards)
+            key = preview_key(b, card, repo_cards, provided, r2, deps_pending=pending)
+            rec = store.get_check_result(
+                self.conn,
+                repo_id=card.repo_id,
+                purpose=CheckPurpose.BUILD_PREVIEW,
+                tree=att.result_tree,
+                config_key=key,
+                from_tree=att.start_tree,
+            )
+            cached = preview_from_record(b.id, rec) if rec is not None else None
+            stored = rec.outcome if rec is not None else None
+            out.append(
+                {
+                    "build": b,
+                    "provided": provided,
+                    "deps_pending": pending,
+                    "key": key,
+                    "cached": cached,
+                    "stored": stored,
+                }
+            )
+        return out
+
+    def _deps_pending(
+        self, build: Card, test_card: Card, att: AttemptRecord, repo_cards: Sequence[Card]
+    ) -> bool:
+        """Main thread (DN-18): a card ``build`` waits for, transitively, other than
+        ``test_card``, that may add tests (not a build card: those may not, nonexec
+        ``test_added``) and was not on main when the test attempt started, so its tests are
+        not on the preview's base: ``tests_min`` is left to the checks after the build."""
+        by_id = {c.id: c for c in repo_cards}
+        stack = list(build.spec.depends_on)
+        seen = {test_card.id}
+        while stack:
+            cid = stack.pop()
+            if cid in seen:
+                continue
+            seen.add(cid)
+            dep = by_id.get(cid)
+            if dep is None:
+                continue  # another repository: no tests here
+            if dep.spec.kind is not CardKind.BUILD:
+                at = store.card_merged_at(self.conn, cid) if dep.state is CardState.MERGED else None
+                if at is None or at > att.started_at:
+                    return True
+            stack += dep.spec.depends_on
+            if dep.spec.acceptance is not None:
+                stack.append(dep.spec.acceptance.card)
+        return False
+
+    def _run_previews(
+        self, canonical: Canonical, job: dict[str, Any], report: pipeline.CheckReport
+    ) -> tuple[Preview, ...]:
+        """Worker thread (DN-18), after the test card's red check passed: each build card's
+        criteria on the start tree the pin would give it (``pipeline.build_preview``), in
+        R2, unless a stored result has these inputs. (build id, key, outcome, stored
+        outcome) in order; stops at the first R2 problem that is not a missing runner (one
+        only that card's command lacks is a card problem, ``_apply_previews``; one every
+        check lacks fails the next previews too). Git trouble other than a busy lock leaves
+        the rest unpreviewed (logged): the checks after each build stay the backstop."""
+        card: Card = job["card"]
+        aid = job["attempt_id"]
+        red_runs = report.red.runs if report.red is not None else ()
+        out: list[Preview] = []
+        full: acceptance.Pin | None = None
+        for i, item in enumerate(job["previews"]):
+            build: Card = item["build"]
+            res: pipeline.PreviewOutcome | None = item["cached"]
+            if res is None:
+                try:
+                    if full is None:
+                        full = acceptance.preview_pin(
+                            canonical,
+                            card_id=card.id,
+                            base_commit=job["base_sha"],
+                            test_result_tree=job["candidate_tree"],
+                            acceptance_paths=test_card_paths(card, job["repo_cards"]),
+                        )
+                    narrowed = build_card_pin(full, build, card, job["repo_cards"])
+                    base = job["base_sha"]
+                    start = acceptance.build_start_tree(canonical, base_commit=base, pins=[narrowed])
+                    res = pipeline.build_preview(
+                        job["r2"],
+                        canonical,
+                        card=build,
+                        build_id=build.id,
+                        base_tree=job["base_tree"],
+                        start_tree=start,
+                        pin=narrowed,
+                        full_pin=full,
+                        red_runs=red_runs,
+                        provided=item["provided"],
+                        job_id=f"{aid}-pv{i}",
+                        tmp_dir=self.tmp_dir,
+                        deps_pending=item["deps_pending"],
+                    )
+                except RepoLockTimeout:
+                    raise
+                except Exception:
+                    self._log(f"build preview of {build.id} at {aid} not run:\n" + traceback.format_exc())
+                    break
+            out.append((build.id, item["key"], res, item["stored"] if res is item["cached"] else None))
+            if res.infra and not missing_runner(res.infra_error)[0]:
+                break
+        return tuple(out)
+
+    def _apply_previews(
+        self,
+        card: Card,
+        attempt_id: str,
+        report: pipeline.CheckReport,
+        previews: Sequence[Preview],
+        ctx: dict[str, Any],
+    ) -> pipeline.CheckReport:
+        """Main thread (DN-18): store each build preview (a reused one too: it now answers
+        for this attempt) and fold the findings into the test card's red check. A placement
+        problem fails it (a strike: the test worker fixes it); an R2 problem makes it an R2
+        problem (checked again, the stored previews reused). A build card's own problems
+        wait for the pin (``hold_previewed_builds``); a runner only that card's command
+        lacks in the image is one of them (DN-21)."""
+        if not previews:
+            return report
+        from_tree, tree = ctx.get("from_tree"), ctx.get("tree")
+        placement: list[pipeline.Failure] = []
+        infra: tuple[str, pipeline.PreviewOutcome] | None = None
+        for bid, key, res, stored in previews:
+            outcome = stored or (CheckOutcome.PASS if res.ok else CheckOutcome.FAIL)
+            if res.infra:
+                why = self.card_runner_missing(res.infra_error)
+                if why is None:
+                    infra = (bid, res)
+                    continue
+                res = dataclasses.replace(res, infra_error=None, timed_out=False, card_problems_ko=(why,))
+                outcome = CheckOutcome.NO_RUNNER
+            placement += [
+                pipeline.Failure(stage=pipeline.Stage.RED_CHECK, code=pipeline.PREVIEW_CODE, detail_ko=t)
+                for t in res.placement_ko
+            ]
+            build = store.get_card(self.conn, bid)
+            if build is None or not from_tree or not tree:
+                continue
+            with self.conn:
+                store.put_check_result(
+                    self.conn,
+                    repo_id=card.repo_id,
+                    purpose=CheckPurpose.BUILD_PREVIEW,
+                    tree=tree,
+                    config_key=key,
+                    outcome=outcome,
+                    report=preview_record(build, res),
+                    from_tree=from_tree,
+                    card_id=bid,
+                    attempt_id=attempt_id,
+                    now=self.now(),
+                )
+        if placement:
+            return dataclasses.replace(
+                report, ok=False, stage=pipeline.Stage.RED_CHECK, failures=(*report.failures, *placement)
+            )
+        if infra is not None:
+            bid, res = infra
+            return dataclasses.replace(
+                report,
+                ok=False,
+                stage=pipeline.Stage.RED_CHECK,
+                infra_error=f"build 카드 {bid} 미리 보기: {res.infra_error or '시간 초과'}",
+                timed_out=res.timed_out,
+            )
+        return report
+
+    def hold_previewed_builds(self, test_card: Card, attempt_id: str) -> None:
+        """Main thread, in the transaction that pins ``test_card`` at ``attempt_id`` (DN-18):
+        each waiting build card whose preview at that attempt found a problem of its own
+        is held as a card problem before any paid run. Never fails the pin (logged)."""
+        try:
+            repo_cards = store.list_cards(self.conn, repo_id=test_card.repo_id)
+            for b in build_cards_of(test_card, repo_cards):
+                if b.state not in (CardState.WAITING, CardState.READY):
+                    continue
+                rec = store.latest_check_result(
+                    self.conn,
+                    test_card.repo_id,
+                    CheckPurpose.BUILD_PREVIEW,
+                    card_id=b.id,
+                    attempt_id=attempt_id,
+                )
+                why = preview_hold_reason(rec, b)
+                if why is None:
+                    continue
+                facts = {"check": "build_preview", "test_card": test_card.id, "attempt": attempt_id}
+                self.hold_one(b, why, level=events.Level.HIGH, kind=HoldKind.CARD_PROBLEM, facts=facts)
+        except Exception:
+            self._log(f"build previews of {test_card.id} not applied at its pin:\n" + traceback.format_exc())
 
     def _ended_blocked(self, attempt_id: str) -> bool:
         """The attempt's end mark says the worker reported blocked (DN-17 b)."""
@@ -286,13 +532,14 @@ class CheckMixin(R2PlaceMixin):
                 phase="attempt",
                 build_tests=job.get("build_tests", ()),
             )
+            previews = self._run_previews(canonical, job, report) if report.ok and job.get("previews") else ()
         except Exception as e:
             err = e
             self.post(lambda: self._on_checks_done(card.id, job["attempt_id"], None, err))
             return
         size = self._attempt_size(canonical, card, job)
         self.post(lambda: self._after_checks_job(card, job, size))  # DN-13, DN-40
-        self.post(lambda: self._on_checks_done(card.id, job["attempt_id"], report, None))
+        self.post(lambda: self._on_checks_done(card.id, job["attempt_id"], report, None, previews))
 
     def _attempt_size(self, canonical: Canonical, card: Card, job: dict[str, Any]) -> Size | None:
         """Worker thread: ``sizing.actual_size`` of the attempt's change (start tree ->
@@ -370,13 +617,19 @@ class CheckMixin(R2PlaceMixin):
         self._on_checks_done(card_id, attempt_id, report, None)
 
     def _on_checks_done(
-        self, card_id: str, attempt_id: str, report: pipeline.CheckReport | None, err: BaseException | None
+        self,
+        card_id: str,
+        attempt_id: str,
+        report: pipeline.CheckReport | None,
+        err: BaseException | None,
+        previews: Sequence[Preview] = (),
     ) -> None:
         self.busy.pop(card_id, None)
         side = self.side_jobs.pop(card_id, None)
         ctx = self._check_jobs().pop(card_id, {})
         if report is not None:
-            self.report_r2_cleanup(report.cleanup_errors, card=card_id, attempt=attempt_id)
+            cleanup = [*report.cleanup_errors, *(p[2].cleanup_error or "" for p in previews)]
+            self.report_r2_cleanup(cleanup, card=card_id, attempt=attempt_id)
         card = store.get_card(self.conn, card_id)
         if card is None or card.state not in (CardState.CHECKING, CardState.RED_CHECK):
             return
@@ -411,6 +664,7 @@ class CheckMixin(R2PlaceMixin):
             self.infra_retry(card, "검사 실행 중 관리 프로그램 오류", attempt_id=attempt_id)
             return
         assert report is not None
+        report = self._apply_previews(card, attempt_id, report, previews, ctx)  # DN-18
         if not report.infra:  # DN-21: the place answered; DN-13: a clean result is kept
             self.r2_job_ok(ctx.get("host"))
             self.remember_check(

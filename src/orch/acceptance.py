@@ -17,6 +17,8 @@ into ``main`` (its tests are red there). Its tests are pinned instead:
 - ``missing_package_modules``: the pre-filter of a build card's pinned Python
   acceptance files before its paid run (DN-18): a module they import that no
   build of that card can make.
+- ``preview_pin``: the pin ``pin`` would make, without the ref, for the build
+  preview at the test card's red check (DN-18, ``pipeline.build_preview``).
 
 Git writes (objects, the ref) happen under ``canonical.lock()``. That lock is
 not re-entrant: a caller that already holds it passes ``lock_held=True``.
@@ -111,21 +113,49 @@ def pin(
     ref = pin_ref(card_id)
     paths = _paths(acceptance_paths)
     with _locked(canonical, lock_held):
-        base = canonical.rev_parse(f"{base_commit}^{{commit}}")
-        tree = canonical.overlay(canonical.tree_of(base), test_result_tree, paths)
-        entries = {p: e for p, e in canonical.ls_tree(tree).items() if matches_any(p, paths)}
-        if not entries:
-            raise PinError("고정할 수락 테스트 파일이 없습니다")
-        odd = sorted(p for p, e in entries.items() if e.mode not in REGULAR_MODES)
-        if odd:
-            raise PinError(f"수락 테스트 경로에 일반 파일이 아닌 항목이 있습니다: {odd[0]}")
-        commit = canonical.commit_for_tree(tree, base)
+        commit, tree = _pin_commit(canonical, base_commit, test_result_tree, paths)
         if not canonical.update_ref_cas(ref, commit, None):
             current = canonical.ref_value(ref)
             if current != commit:
                 raise PinExists(f"{card_id}의 수락 테스트는 이미 다른 내용으로 고정되어 있습니다")
         hashes = canonical.file_hashes(tree, paths)
     return Pin(card_id=card_id, ref=ref, commit=commit, tree=tree, paths=paths, file_hashes=hashes)
+
+
+def preview_pin(
+    canonical: Canonical,
+    *,
+    card_id: str,
+    base_commit: str,
+    test_result_tree: str,
+    acceptance_paths: Sequence[str],
+    lock_held: bool = False,
+) -> Pin:
+    """The pin ``pin`` would make from these inputs, without its ref (DN-18): the build
+    preview at the red check runs each build card's criteria on the start tree this pin
+    gives (``build_start_tree``). Same commit and tree as the later ``pin`` (deterministic);
+    the commit object stays unreferenced. Raises ``PinError`` as ``pin`` does."""
+    ref = pin_ref(card_id)
+    paths = _paths(acceptance_paths)
+    with _locked(canonical, lock_held):
+        commit, tree = _pin_commit(canonical, base_commit, test_result_tree, paths)
+        hashes = canonical.file_hashes(tree, paths)
+    return Pin(card_id=card_id, ref=ref, commit=commit, tree=tree, paths=paths, file_hashes=hashes)
+
+
+def _pin_commit(
+    canonical: Canonical, base_commit: str, test_result_tree: str, paths: tuple[str, ...]
+) -> tuple[str, str]:
+    """(commit, tree) of a pin; the caller holds the repository lock."""
+    base = canonical.rev_parse(f"{base_commit}^{{commit}}")
+    tree = canonical.overlay(canonical.tree_of(base), test_result_tree, paths)
+    entries = {p: e for p, e in canonical.ls_tree(tree).items() if matches_any(p, paths)}
+    if not entries:
+        raise PinError("고정할 수락 테스트 파일이 없습니다")
+    odd = sorted(p for p, e in entries.items() if e.mode not in REGULAR_MODES)
+    if odd:
+        raise PinError(f"수락 테스트 경로에 일반 파일이 아닌 항목이 있습니다: {odd[0]}")
+    return canonical.commit_for_tree(tree, base), tree
 
 
 def load_pin(
@@ -272,6 +302,29 @@ def _imported_modules(tree: ast.AST) -> list[str]:
 
     walk(tree)
     return out
+
+
+def module_bases(module: str, roots: Iterable[str] = IMPORT_ROOTS) -> list[str]:
+    """Where a dotted module may live under each root, without a suffix: ``<root>a/b`` is
+    ``a/b.py``, the package ``a/b/__init__.py`` or a namespace directory ``a/b/``. Empty
+    for a name that is not dotted identifiers."""
+    parts = module.split(".")
+    if not all(p.isidentifier() for p in parts):
+        return []
+    rel = "/".join(parts)
+    return [f"{r}{rel}" for r in dict.fromkeys(roots)]
+
+
+def module_makeable(module: str, provided: Sequence[str], roots: Iterable[str] = IMPORT_ROOTS) -> bool:
+    """A card whose owns globs (and its dependencies') are ``provided`` may make ``module``:
+    its file or package under a root (``IMPORT_ROOTS`` by default) overlaps one of the
+    globs (DN-18)."""
+    return any(
+        prot.globs_may_overlap(g, t)
+        for base in module_bases(module, roots)
+        for g in provided
+        for t in (f"{base}.py", f"{base}/**")
+    )
 
 
 def missing_package_modules(

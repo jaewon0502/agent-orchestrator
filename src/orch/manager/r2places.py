@@ -14,6 +14,9 @@
   unchanged PASS, full-test baselines outlive a restart, and main's baseline runs in R2
   before a paid attempt; a main whose tests cannot be collected, or whose runner is not in
   the image, blocks new attempts of that repository with a to-do for the person.
+- DN-18: a build card's preview at its test card's red check is stored there too
+  (``BUILD_PREVIEW``, ``preview_key``): a re-check of the same test attempt reuses it, and
+  the pin holds a build card whose preview found a card problem.
 
 The docker work runs on side threads; every DB write happens on the main thread.
 Backends without ``preflight`` (test fakes, wrappers) count as checked: only the breaker
@@ -34,7 +37,7 @@ from orch import events, pipeline, protected
 from orch.checks.criteria import DEFAULT_JUNIT_DIR, CommandPlan
 from orch.checks.junit import CaseResult, CaseStatus, JUnitReport
 from orch.control.schema import DOCKER_KINDS, HostConfig
-from orch.manager.repos import MAIN_REF, criterion_from_json, criterion_to_json, kv_full_test
+from orch.manager.repos import MAIN_REF, criterion_from_json, criterion_to_json, kv_full_test, test_card_paths
 from orch.model import Card, CardKind, CheckOutcome, CheckPurpose, DoneCriterion, NoticeKind, R2PreflightStage
 from orch.runners import docker as dk
 from orch.runners.base import R2Job
@@ -73,6 +76,10 @@ BASELINE_RETRY_CAP_S = 4 * 3600.0
 #: names, the §8.1 stages) in every stored result's key. Bump it when those rules
 #: change, so a result checked under older rules is never reused at a merge.
 CHECK_RULES_VERSION = 1
+#: P1a-DEFAULT (DN-18): version of the build preview's rules (``pipeline.preview_findings``)
+#: in its stored results' key. Bump it when they change. 2: early-stop runs, pending
+#: dependencies, the test card's own helpers, new top-level modules (review round).
+PREVIEW_RULES_VERSION = 2
 
 R2_CHECKING_KO = "R2 장소가 준비됐는지 확인하는 중입니다"
 R2_MEASURING_KO = "새 R2 이미지에서 가져오기 가로채기 이름을 재는 중입니다"
@@ -204,6 +211,92 @@ def check_key(
             "rules": CHECK_RULES_VERSION,
         }
     )
+
+
+def preview_key(
+    build: Card,
+    test_card: Card,
+    repo_cards: Sequence[Card],
+    provided: Sequence[str],
+    r2: pipeline.R2Plan,
+    *,
+    deps_pending: bool = False,
+) -> str:
+    """``check_results.config_key`` of a build card's preview at its test card's red check
+    (DN-18): everything besides the test attempt's (start tree, result tree), which give
+    the pin, the build's start tree and the red runs. ``others``: the sibling build cards'
+    paths ``build_card_pin`` leaves out; ``provided``: the owns that make modules expected;
+    ``deps_pending``: ``tests_min`` waits for a dependency the base lacks."""
+    others = sorted(
+        {
+            g
+            for b in repo_cards
+            if b.id != build.id
+            and b.spec.kind is CardKind.BUILD
+            and b.spec.acceptance is not None
+            and b.spec.acceptance.card == test_card.id
+            for g in b.spec.acceptance.paths
+        }
+    )
+    return store.check_config_key(
+        {
+            "purpose": CheckPurpose.BUILD_PREVIEW.value,
+            "spec": store.card_spec_sha256(build.spec),
+            "test_spec": store.card_spec_sha256(test_card.spec),
+            "test_paths": list(test_card_paths(test_card, repo_cards)),
+            "others": others,
+            "provided": list(provided),
+            "deps_pending": deps_pending,
+            "place": place_parts(r2),
+            "rules": CHECK_RULES_VERSION,
+            "preview": PREVIEW_RULES_VERSION,
+        }
+    )
+
+
+def preview_record(build: Card, res: pipeline.PreviewOutcome) -> dict[str, Any]:
+    """``check_results.report`` of a build preview (DN-18): manager-written texts only."""
+    return {
+        "spec": store.card_spec_sha256(build.spec),
+        "start_tree": res.start_tree,
+        "placement": list(res.placement_ko),
+        "card_problems": list(res.card_problems_ko),
+        "expected_red": list(res.expected_red),
+        "unknown": res.unknown_ko,
+        "counts": dict(res.counts),
+    }
+
+
+def preview_from_record(build_id: str, rec: store.CheckResultRecord) -> pipeline.PreviewOutcome:
+    """A stored build preview as the worker would have returned it (DN-18 reuse)."""
+    r = rec.report
+
+    def texts(name: str) -> tuple[str, ...]:
+        v = r.get(name)
+        return tuple(str(x) for x in v) if isinstance(v, list) else ()
+
+    counts = r.get("counts")
+    return pipeline.PreviewOutcome(
+        build_id=build_id,
+        start_tree=str(r["start_tree"]) if r.get("start_tree") else None,
+        placement_ko=texts("placement"),
+        card_problems_ko=texts("card_problems"),
+        expected_red=texts("expected_red"),
+        unknown_ko=str(r["unknown"]) if r.get("unknown") else None,
+        counts={str(k): int(v) for k, v in counts.items()} if isinstance(counts, dict) else {},
+    )
+
+
+def preview_hold_reason(rec: store.CheckResultRecord | None, build: Card) -> str | None:
+    """The card-problem text to hold ``build`` with at its test card's pin (DN-18), from its
+    stored preview; None when there is nothing to hold for, or the card changed since."""
+    if rec is None or rec.outcome not in (CheckOutcome.FAIL, CheckOutcome.NO_RUNNER):
+        return None
+    r = rec.report
+    if r.get("placement") or r.get("spec") != store.card_spec_sha256(build.spec):
+        return None
+    problems = [str(x) for x in r.get("card_problems") or () if x]
+    return "; ".join(problems) or None
 
 
 def _baseline_key(r2: pipeline.R2Plan, full_test: DoneCriterion) -> str:
