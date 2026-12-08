@@ -74,6 +74,8 @@ TOOL_PERMISSION = "tool_permission"  # agy R1 toolPermission not proceed-in-sand
 TOOL_PERMISSION_ALWAYS_PROCEED = "tool_permission_always_proceed"
 PERMISSIONS_ALLOW_NOT_EMPTY = "permissions_allow_not_empty"
 LOCKDOWN_DENY_MISSING = "lockdown_deny_missing"  # agy R0/commander deny rules (§7.1, §16.8)
+#: A claude R1 launch lacks an Edit deny rule of its ``Launch.write_deny`` globs (DN-33).
+WRITE_DENY_MISSING = "write_deny_missing"
 MODEL_PROVIDER_SET = "model_provider_set"  # agy modelProvider moves off the subscription (§1.1)
 G1_CREDITS_ENABLED = "g1_credits_enabled"  # useG1Credits on while policy is off (§19.2)
 G1_CREDITS_NOT_EXPLICIT = "g1_credits_not_explicit"
@@ -202,6 +204,7 @@ PRECHECK = frozenset(
         TOOL_PERMISSION_ALWAYS_PROCEED,
         PERMISSIONS_ALLOW_NOT_EMPTY,
         LOCKDOWN_DENY_MISSING,
+        WRITE_DENY_MISSING,
         MODEL_PROVIDER_SET,
         G1_CREDITS_ENABLED,
         G1_CREDITS_NOT_EXPLICIT,

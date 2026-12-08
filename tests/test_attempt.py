@@ -25,7 +25,7 @@ import pytest
 
 from orch import proc
 from orch.adapters.base import Credential, Launch, Role
-from orch.adapters.claude import R1_TOOLS, ClaudeAdapter
+from orch.adapters.claude import R1_TOOLS, ClaudeAdapter, write_deny_rules
 from orch.attempt import (
     EVENTS_LOG,
     INTERPRETER_ENV_KEYS,
@@ -42,6 +42,7 @@ from orch.attempt import (
     read_self_deadline_report,
     run_attempt,
     wrap_launch,
+    write_deny_globs,
 )
 from orch.envbuild import MANAGER_GITCONFIG
 from orch.gitops import Canonical, Git, TreeEntry, WipSnapshot
@@ -687,6 +688,90 @@ def test_pattern_leaks_are_reported_not_stopped(env):
     assert all(tok not in repr(f) for f in res.leak_findings)
 
 
+def _agy_chunk(text: str, state: str = "ACTIVE") -> str:
+    update = {"step_index": 2, "state": state, "step_type": "agent_response", "text_delta": text}
+    return json.dumps({"event": "step_update", "step_update": update})
+
+
+def test_streamed_text_chunks_are_logged_joined_and_redacted(tmp_path):
+    """agy 1.5.25 streams its answer in text_delta chunks that split words: a secret split
+    across two chunks is one Text record of the joined chunks in events.jsonl, redacted,
+    never two halves no pattern matches. Other events end the joined record."""
+    from orch.adapters.agy import CAPABILITY, AgyAdapter
+    from orch.attempt import _EventLog, _redactor
+
+    tok = fake_token()
+    lines = [
+        _agy_chunk(f"key: {tok[:20]}"),
+        _agy_chunk(""),
+        _agy_chunk(f"{tok[20:]} done"),
+        _agy_chunk("\n", "DONE"),
+        json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": f"key: {tok} done\n"}}),
+        _agy_chunk("after"),
+    ]
+    events = [e for line in lines for e in AgyAdapter().parse_stdout_line(line)]
+    assert [type(e).__name__ for e in events] == ["Text", "Text", "Text", "Result", "Text"]
+    path = tmp_path / EVENTS_LOG
+    log = _EventLog(path, _redactor(Credential(kind="agy_os_login")), join_text=CAPABILITY.text_chunks)
+    for i, ev in enumerate(events):
+        log.event(i, ev, 1.0)
+    log.close()
+    text = path.read_text(encoding="utf-8")
+    assert tok[:20] not in text and tok[20:] not in text
+    records = [json.loads(x) for x in text.splitlines()]
+    assert [(r["type"], r["i"], r.get("chunks")) for r in records] == [
+        ("Text", 0, 3),
+        ("Result", 3, None),
+        ("Text", 4, 1),
+    ]
+    assert records[0]["text"].startswith("key: [REDACTED:") and records[0]["text"].endswith(" done\n")
+
+
+def test_a_long_joined_text_is_cut_without_a_half_secret(tmp_path):
+    """Past LOG_TEXT_MAX + LOG_TEXT_MARGIN the chunks are only counted; a secret cut at
+    that point is dropped with the margin, never logged in part."""
+    from orch.attempt import LOG_TEXT_MARGIN, LOG_TEXT_MAX, _EventLog, _redactor
+
+    tok = fake_token()
+    keep = LOG_TEXT_MAX + LOG_TEXT_MARGIN
+    first = "a" * (keep - 30) + tok[:30]
+    log = _EventLog(tmp_path / EVENTS_LOG, _redactor(Credential(kind="agy_os_login")), join_text=True)
+    for i, chunk in enumerate([first, tok[30:] + " tail", "more"]):
+        log.event(i, Text(harness="agy", text=chunk), 1.0)
+    log.close()
+    (record,) = [json.loads(x) for x in (tmp_path / EVENTS_LOG).read_text(encoding="utf-8").splitlines()]
+    assert tok[:30] not in record["text"] and tok[30:] not in record["text"]
+    assert record["chunks"] == 3 and len(record["text"]) < LOG_TEXT_MAX + 100
+
+
+def test_a_harness_with_whole_text_events_keeps_one_record_each(env):
+    """claude's Text events are whole messages: logged one record each, as before."""
+    env.fake([init_line(env.worktree), text_line("one"), text_line("two"), result_line()])
+    res = env.run()
+    assert res.outcome is Outcome.SUCCEEDED
+    records = [json.loads(x) for x in (env.adir / EVENTS_LOG).read_text(encoding="utf-8").splitlines()]
+    assert [r["text"] for r in records if r["type"] == "Text"] == ["one", "two"]
+
+
+def test_run_attempt_joins_text_for_a_harness_that_streams_chunks(env):
+    """run_attempt reads ``Capability.text_chunks`` of the adapter it runs."""
+    import dataclasses as dc
+
+    from orch.adapters import claude as claude_mod
+
+    class Chunked(ClaudeAdapter):
+        capability = dc.replace(claude_mod.CAPABILITY, text_chunks=True)
+
+    tok = fake_token()
+    env.fake([init_line(env.worktree), text_line(f"key {tok[:25]}"), text_line(tok[25:]), result_line()])
+    res = env.run(adapter=Chunked(protected_dirs=(env.paths.config_root, env.paths.state_root)))
+    assert res.outcome is Outcome.SUCCEEDED
+    log = (env.adir / EVENTS_LOG).read_text(encoding="utf-8")
+    assert tok[:25] not in log and tok[25:] not in log
+    records = [json.loads(x) for x in log.splitlines()]
+    assert [r.get("chunks") for r in records if r["type"] == "Text"] == [2]
+
+
 # --------------------------------------------------------------------------- refusals and errors
 
 
@@ -710,6 +795,31 @@ def test_real_precheck_accepts_the_wrapped_launch(env):
     env.fake([init_line(env.worktree), result_line()])
     res = env.run()
     assert res.spawned and res.problems == ()
+
+
+def test_card_write_deny_reaches_the_worker_and_a_refusal_still_succeeds(env):
+    """DN-33: the plan's write-deny globs (by card kind) become deny rules bound to the
+    worktree and pass precheck; a write the CLI refused leaves the run 'succeeded' (the
+    denial is informational, the post-run checks decide)."""
+    acc = ("tests/acceptance/**",)
+    result = result_line()
+    result["permission_denials"] = [
+        {"tool_name": "Write", "tool_use_id": "tu9", "tool_input": {"file_path": "tests/test_x.py"}}
+    ]
+    env.fake([init_line(env.worktree), result], write_files={"src/new.py": "x = 1\n"})
+    spy = SpyAdapter(protected_dirs=(env.paths.config_root, env.paths.state_root))
+    plan = env.plan(acceptance_paths=acc, test_roots=())
+    res = env.run(plan, adapter=spy)
+    assert res.outcome is Outcome.SUCCEEDED and res.problems == (), res.reason
+    assert "permission denials (informational)" in res.classification.reason
+    (launch,) = spy.launches
+    assert launch.write_deny == plan.write_deny
+    assert plan.write_deny == write_deny_globs(CardKind.BUILD, acceptance_paths=acc, test_roots=())
+    settings = next(t for p, t in launch.files.items() if p.name == "claude-settings.json")
+    deny = json.loads(settings)["permissions"]["deny"]
+    assert set(write_deny_rules(env.worktree, plan.write_deny)) <= set(deny)
+    assert f"Edit(/{os.path.realpath(env.worktree)}/tests/acceptance/**)" in deny
+    assert f"Edit(/{os.path.realpath(env.worktree)}/**/tests/**)" in deny
 
 
 def test_callback_error_kills_cleans_and_propagates(env):

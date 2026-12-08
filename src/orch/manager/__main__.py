@@ -14,7 +14,6 @@ without the person (decision 5). The commit identity (decision 4) is read by the
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import os
 import signal
 import subprocess
@@ -41,7 +40,7 @@ from orch.measure import mac as mac_mod
 from orch.paths import Paths, RootNotOwned
 from orch.redact import redact
 from orch.runners.base import R2Backend
-from orch.session import clean_text
+from orch.session import StreamSession, clean_text, launch_with_followed_versions
 from orch.types import Problem
 
 EXIT_LOCKED = 3
@@ -135,16 +134,25 @@ def follow_allowed_versions(
     """Every launch of ``adapter`` also accepts the CLI versions orch followed by the free
     checks (owner decision 3): ``allowed(harness)`` goes into the ``LaunchSpec`` and the
     ``Launch``, which ``check_init`` compares the reported version with. Returns the same
-    adapter object (its ``build_launch`` wrapped), so policy copies still reach it."""
+    adapter object (its ``build_launch`` wrapped), so policy copies still reach it. The
+    commander's launches take the same versions through ``commander_session``."""
     build = adapter.build_launch
 
     def build_launch(spec: LaunchSpec) -> Any:
-        more = allowed(adapter.harness)
-        launch = build(dataclasses.replace(spec, allowed_cli_versions=spec.allowed_cli_versions | more))
-        return dataclasses.replace(launch, allowed_cli_versions=launch.allowed_cli_versions | more)
+        return launch_with_followed_versions(build, adapter.harness, spec, allowed)
 
     adapter.build_launch = build_launch  # type: ignore[method-assign]
     return adapter
+
+
+def commander_session(store: cliver.CliVersions, **kw: Any) -> StreamSession:
+    """A commander generation (``orch.session.StreamSession``, §16.8) wired like the
+    workers: its launches, and those of every successor ``session.replace`` starts, accept
+    the CLI versions orch followed (``store.allowed_versions``, owner decision 3). Without
+    it, once orch's pinned claude follows an update, every commander init would be
+    refused as harness_drift. ``kw``: the other ``StreamSession`` arguments."""
+    kw.setdefault("allowed_versions", store.allowed_versions)
+    return StreamSession(**kw)
 
 
 LOGIN_COMMAND = agyhome.LOGIN_COMMAND

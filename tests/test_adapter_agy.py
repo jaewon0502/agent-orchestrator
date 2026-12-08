@@ -798,10 +798,40 @@ def test_in_progress_steps_are_coalesced(agy):
     assert kinds == [ToolUse, ToolResult]
 
 
+def test_text_delta_chunks_become_text_events(agy):
+    """1.5.25 (paid P0 recordings) streams the answer as "text_delta" chunks of
+    agent_response steps, under "step_update"; the 1.5.24 guess "delta" is still read."""
+
+    def chunk(delta, state="ACTIVE"):
+        return json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 3,
+                    "state": state,
+                    "step_type": "agent_response",
+                    "text_delta": delta,
+                },
+            }
+        )
+
+    [first] = agy.parse_stdout_line(chunk("Unable to read [canary.t"))
+    assert isinstance(first, Text) and first.text == "Unable to read [canary.t"
+    assert agy.parse_stdout_line(chunk("")) == []  # an empty chunk is progress only
+    [last] = agy.parse_stdout_line(chunk("\n", "DONE"))
+    assert isinstance(last, Text) and last.text == "\n"
+    [old] = agy.parse_stdout_line(json.dumps({"type": "step_update", "step_index": 1, "delta": "x"}))
+    assert isinstance(old, Text) and old.text == "x"
+    both = {"type": "step_update", "step_index": 1, "text_delta": "new", "delta": "old"}
+    assert [e.text for e in agy.parse_stdout_line(json.dumps(both))] == ["new"]
+
+
 def test_model_text_never_becomes_an_error(agy):
     # §4.4: only CLI error events count, never response text.
     line = json.dumps({"type": "step_update", "step_index": 1, "delta": "AGY_ERROR: 429 RESOURCE_EXHAUSTED"})
     assert all(not isinstance(e, Error) for e in agy.parse_stdout_line(line))
+    nested = {"event": "step_update", "step_update": {"text_delta": "AGY_ERROR: 429 RESOURCE_EXHAUSTED"}}
+    assert [type(e) for e in agy.parse_stdout_line(json.dumps(nested))] == [Text]
     assert agy.parse_stderr("some log line mentioning 429 RESOURCE_EXHAUSTED") == []
 
 

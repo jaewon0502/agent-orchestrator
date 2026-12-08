@@ -717,15 +717,16 @@ def _add_patterns(
 
 
 def _search_root(here: str, testpath: str) -> str:
-    """``testpath`` of a config in ``here`` as a repo path ("" for the whole tree)."""
+    """``testpath`` of a config in ``here`` as a repo path ("" for the whole tree). Empty
+    and "." segments go, as in pytest's own path join: "tests/./unit" and "tests//unit"
+    are tests/unit (kept, they made test globs no repo path matches)."""
     t = testpath.strip().replace("\\", "/")
-    while t.startswith("./"):
-        t = t[2:]
-    t = t.rstrip("/")
-    if t.startswith("/") or ".." in t.split("/"):
+    parts = [p for p in t.split("/") if p not in ("", ".")]
+    if t.startswith("/") or ".." in parts:
         return ""  # leaves the config's directory: the strict side
-    if t in ("", "."):
+    if not parts:
         return here
+    t = "/".join(parts)
     return f"{here}/{t}" if here else t
 
 

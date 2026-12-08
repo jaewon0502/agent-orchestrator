@@ -17,7 +17,14 @@ from orch import acceptance, admission, creds, events, gitops, handoff, ids, pip
 from orch import cards as cards_mod
 from orch import problem_codes as pc
 from orch.acceptance import PinError
-from orch.attempt import AttemptPlan, AttemptSetupError, SpawnInfo, remove_worktree, run_attempt
+from orch.attempt import (
+    AttemptPlan,
+    AttemptSetupError,
+    SpawnInfo,
+    remove_worktree,
+    run_attempt,
+    write_deny_globs,
+)
 from orch.cards import _same_test
 from orch.checks import RUNNER_TEST_NAME_GLOBS as RUNNER_TEST_NAME_GLOBS
 from orch.checks import runs_as_test as runs_as_test
@@ -203,7 +210,9 @@ class _ScopeRules:
     """DN-03: the §8.1 item 1 path rules (``pipeline.scope_violations``) on an attempt's
     snapshots, on the collector thread and then the attempt's worker thread (they never
     overlap: the collector is joined before ``run_attempt`` returns). Git reads only,
-    never the DB. The start tree's ``pytest_collect`` runs once."""
+    never the DB. The start tree's ``pytest_collect`` runs once, on the main thread when
+    the attempt starts (``collect``; DN-33 deny rules read it too), before the object is
+    handed to the worker thread."""
 
     def __init__(
         self,
@@ -220,21 +229,32 @@ class _ScopeRules:
         self.full_test = full_test
         self._collect: pipeline.PytestCollect | None = None
 
-    def violations(self, tree: str, log: Any) -> tuple[tuple[str, str], ...] | None:
-        """(rule, path) pairs of ``tree``; None when git failed (the check after the run
-        stays the canonical one, so nothing is recorded for that snapshot)."""
-        try:
-            if self._collect is None:
+    def collect(self, log: Any) -> pipeline.PytestCollect | None:
+        """The start tree's ``pytest_collect`` (read once); None when git failed (asked
+        again next time). The attempt's write-deny globs read it too (DN-33)."""
+        if self._collect is None:
+            try:
                 extra = (self.full_test,) if self.full_test is not None else ()
                 criteria = (*self.card.spec.done_criteria, *extra)
                 self._collect = pipeline.pytest_collect(self.canonical, self.start_tree, criteria=criteria)
+            except Exception as e:
+                log(f"pytest config of {self.card.id} on {self.start_tree[:12]} not read: {e!r}")
+        return self._collect
+
+    def violations(self, tree: str, log: Any) -> tuple[tuple[str, str], ...] | None:
+        """(rule, path) pairs of ``tree``; None when git failed (the check after the run
+        stays the canonical one, so nothing is recorded for that snapshot)."""
+        collect = self.collect(log)
+        if collect is None:
+            return None
+        try:
             return pipeline.scope_violations(
                 self.canonical,
                 card=self.card,
                 from_tree=self.start_tree,
                 to_tree=tree,
                 acceptance_paths=self.acceptance_paths,
-                collect=self._collect,
+                collect=collect,
             )
         except Exception as e:
             log(f"scope rules of {self.card.id} on {tree[:12]} not run: {e!r}")
@@ -1028,6 +1048,37 @@ class ScheduleMixin:
         except Exception:  # the snapshot is gone (gc, a removed wip ref)
             return None
 
+    def _seed_without_denied(
+        self, canonical: Canonical, card: Card, start_tree: str, seed_tree: str, globs: Sequence[str]
+    ) -> tuple[str, list[str]]:
+        """DN-33: the resume seed with every path of ``globs`` (the attempt's write-deny
+        globs) put back as the start tree has it, and those paths. A seed may carry such a
+        change (an agy attempt, which gets no deny rules; a restart seed; one stored before
+        DN-33): the post-run checks diff from the start tree, so it fails them whatever the
+        worker does, and a claude worker's deny rules refuse undoing it (its .git holds only
+        the seed). Every such glob is a rule those checks enforce, so nothing they would
+        accept is reset. Git trouble keeps the seed as it is (the checks decide)."""
+        try:
+            seed = canonical.ls_tree(seed_tree)
+            start = canonical.ls_tree(start_tree)
+            reset = sorted(
+                p
+                for p in seed.keys() | start.keys()
+                if seed.get(p) != start.get(p) and protected.matches_any(p, globs)
+            )
+            if not reset:
+                return seed_tree, []
+            entries = dict(seed)
+            for p in reset:
+                if p in start:
+                    entries[p] = start[p]
+                else:
+                    entries.pop(p, None)
+            return canonical.write_tree(entries), reset
+        except Exception as e:
+            self._log(f"resume seed of {card.id} not cleared of write-denied paths: {e!r}")
+            return seed_tree, []
+
     def _unreachable_criteria(
         self, canonical: Canonical, card: Card, start_tree: str, keep: Sequence[str]
     ) -> list[str]:
@@ -1175,6 +1226,23 @@ class ScheduleMixin:
                 subjects=self.card_subjects(card, attempt=aid, offering=sel.offering.id, host=MAC_PLACE),
                 payload={"role": role.value, "effort": sel.effort, "step": sel.step},
             )
+        # DN-03: what the snapshots' path rules need, as the check after the run reads it.
+        acc_paths, _ = goal_acceptance(store.list_cards(self.conn, goal_id=card.goal_id))
+        full_test = criterion_from_json(store.kv_get(self.conn, kv_full_test(card.repo_id)))
+        running_card = dataclasses.replace(card, state=CardState.RUNNING)
+        scope = _ScopeRules(canonical, running_card, start_tree, acc_paths, full_test)
+        # DN-33: the start tree's pytest config, read here with the other start-tree reads
+        # so the worker thread goes straight to its run; the worker's deny rules need it.
+        collect = scope.collect(self._log)
+        seed_reset: list[str] = []
+        if seed_tree is not None:
+            deny = write_deny_globs(
+                card.spec.kind,
+                acceptance_paths=acc_paths,
+                test_globs=collect.test_globs if collect is not None else (),
+                test_roots=collect.test_roots if collect is not None else None,
+            )
+            seed_tree, seed_reset = self._seed_without_denied(canonical, card, start_tree, seed_tree, deny)
         placement: list[str] = []
         if card.spec.kind is CardKind.TEST and not card.spec.end_to_end:
             placement = placement_rules(card, store.list_cards(self.conn, repo_id=card.repo_id))
@@ -1185,6 +1253,7 @@ class ScheduleMixin:
             handoff=store.kv_get(self.conn, kv_handoff(card.id)),
             decisions=placement,
             seeded=seed_tree is not None,
+            seed_reset=seed_reset,
         )
         from orch.manager.core import RunningAttempt
 
@@ -1204,11 +1273,8 @@ class ScheduleMixin:
         self.waiting_reason.pop(card.id, None)
         timeout_s = self.attempt_timeout_s or card.spec.timeout_min * 60.0
         policy = self.config.policy if self.config is not None else None
-        # DN-03: what the snapshots' path rules need, as the check after the run reads it.
-        acc_paths, _ = goal_acceptance(store.list_cards(self.conn, goal_id=card.goal_id))
-        full_test = criterion_from_json(store.kv_get(self.conn, kv_full_test(card.repo_id)))
         inputs = {
-            "card": dataclasses.replace(card, state=CardState.RUNNING),
+            "card": running_card,
             "goal": goal,
             "base": base,
             "start_tree": start_tree,
@@ -1221,6 +1287,8 @@ class ScheduleMixin:
             "full_test": full_test,
             # DN-12: §4.4 rule 9 counts this card's earlier agy 429 endings with quota left.
             "agy_429_prior": store.agy_429_quota_left_count(self.conn, card.id),
+            # Handed to the worker thread, which alone uses it from here on.
+            "scope": scope,
         }
         self.spawn(f"attempt-{aid}", self._attempt_job, ra, inputs, canonical)
         return True
@@ -1251,6 +1319,11 @@ class ScheduleMixin:
             except Exception as e:  # detection failed: the harness, not this card (§4.7, §5)
                 raise HarnessUnavailable.from_error(harness, e) from e
             credential = creds.credential_for(ra.offering, self.credential_source)
+            scope: _ScopeRules = inp["scope"]
+            # DN-33: the post-run path rules as deny rules for the worker's file tools. A
+            # pytest config the main thread could not read is asked once more here; still
+            # unread, it leaves out only the rules that depend on it.
+            collect = scope.collect(self._log)
             plan = AttemptPlan(
                 attempt_id=ra.attempt_id,
                 card=inp["card"],
@@ -1268,6 +1341,9 @@ class ScheduleMixin:
                 allow_google_ai_credits=inp["credits"],
                 prior_content_blocks=int(inp.get("agy_429_prior") or 0),
                 login_home=getattr(ra, "login_home", None),
+                acceptance_paths=tuple(inp.get("acceptance_paths", ())),
+                test_globs=collect.test_globs if collect is not None else (),
+                test_roots=collect.test_roots if collect is not None else None,
             )
             seen_init: list[bool] = []
 
@@ -1278,10 +1354,6 @@ class ScheduleMixin:
 
             def on_spawn(info: SpawnInfo) -> None:
                 self.post(lambda: self._on_attempt_spawn(ra, info))
-
-            scope = _ScopeRules(
-                canonical, plan.card, plan.start_tree, inp.get("acceptance_paths", ()), inp.get("full_test")
-            )
 
             def on_snapshot(snap: Any) -> None:
                 # DN-03, collector thread: git reads here, the DB write on the main thread.

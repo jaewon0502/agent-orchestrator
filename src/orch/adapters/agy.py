@@ -326,6 +326,7 @@ CAPABILITY = Capability(
     autoupdate_env=AUTOUPDATE_ENV,
     workspace_rule_names=WORKSPACE_RULE_NAMES,
     workspace_rule_root_names=WORKSPACE_RULE_ROOT_NAMES,
+    text_chunks=True,  # 1.5.25: one Text per non-empty text_delta chunk (_step)
 )
 
 
@@ -1244,8 +1245,10 @@ def _step(obj: dict[str, Any]) -> list[Event]:
     payload = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else obj
     state = _norm_state(payload.get("status") or payload.get("state"))
     events: list[Event] = []
-    delta = payload.get("delta")
-    if isinstance(delta, str) and delta:
+    # 1.5.25 (paid P0 recordings) streams the answer as "text_delta" chunks on
+    # agent_response steps, empty chunks included; "delta" is the 1.5.24 guess.
+    delta = _str(payload, "text_delta", "delta")
+    if delta is not None:
         events.append(Text(harness=HARNESS, raw=obj, text=delta))
     elif isinstance(payload.get("text"), str) and payload["text"]:
         # P0-CONFIRM: assumed to be a complete chunk, not the text so far.

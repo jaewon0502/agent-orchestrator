@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import unicodedata
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
@@ -148,7 +149,9 @@ JSON_SCHEMA_TOOLS = frozenset({"StructuredOutput"})
 #: - R1: allow rules for Bash (sandboxed, ``allowUnsandboxedCommands`` false) and for
 #:   Edit inside the workdir (``Edit(//<workdir>/**)``, which covers Write), with
 #:   ``blockWritesOutsideWorkingDirectories``: what "acceptEdits" auto-approved. Protected
-#:   paths (.git, .claude) still prompt, so they are denied, as under "acceptEdits".
+#:   paths (.git, .claude) still prompt, so they are denied, as under "acceptEdits". The
+#:   card's ``LaunchSpec.write_deny`` globs add Edit deny rules inside the workdir
+#:   (``write_deny_rules``, DN-33): deny rules are read before allow rules.
 #: - Commander: allow rules for its orch tools only (``--tools ""``): what "dontAsk" ran.
 #:
 #: precheck refuses any other allow rule (``ROLE_ALLOW_RULE``; the argv flags that add
@@ -490,6 +493,8 @@ class ClaudeAdapter:
             raise ValueError("prompt and stream_input are exclusive")
         if role is Role.R0 and spec.tools is not None and not set(spec.tools) <= set(R0_TOOLS):
             raise ValueError(f"R0 is read-only: tools must be within {R0_TOOLS} (§7.1)")
+        if spec.write_deny and role is not Role.R1:
+            raise ValueError("write_deny is for R1, the only role with file write tools (DN-33)")
 
         state = Path(spec.state_dir)
         settings_path = state / SETTINGS_FILE
@@ -575,6 +580,7 @@ class ClaudeAdapter:
             watched_files=(settings_path, mcp_path),
             role=role,
             allowed_cli_versions=frozenset(spec.allowed_cli_versions),
+            write_deny=tuple(spec.write_deny),
         )
 
     @staticmethod
@@ -614,6 +620,8 @@ class ClaudeAdapter:
             # allow rule. Every command still runs sandboxed: allowUnsandboxedCommands=false.
             # File edits inside the workdir need one too in "default" (PERMISSION_MODE).
             perms["allow"] = ["Bash", *workdir_edit_rules(workdir)]
+            # DN-33: what the card may not write, refused before the allow rule above is read.
+            perms["deny"] = [*deny, *write_deny_rules(workdir, spec.write_deny)]
             perms["blockWritesOutsideWorkingDirectories"] = True
             reopen = [str(workdir), str(spec.tmpdir), str(spec.home), str(spec.git_config_global)]
             denied = [*protected, *(p for p in self.secret_paths if not _inside(workdir, p))]
@@ -1278,6 +1286,8 @@ def _role_problems(
         extra = [r for r in rules if not isinstance(r, str) or r not in _role_allow(role, launch)]
         if extra or not isinstance(allow, list):
             problems.append(Problem(code=pc.ROLE_ALLOW_RULE, detail=f"{role.value}: {extra!r}"[:300]))
+    if role is Role.R1 and launch.write_deny:
+        problems += _write_deny_problems(launch, perms)
     if role in (Role.R0, Role.COMMANDER) and "--restricted" not in _options(argv):
         problems.append(Problem(code=pc.FLAG_RESTRICTED_MISSING, detail=role.value))
     if role is Role.R0 and (tools_value is None or not tools <= set(R0_TOOLS)):
@@ -1311,6 +1321,110 @@ def _role_allow(role: Role, launch: Launch) -> frozenset[str]:
         tools = launch.expected_tools or frozenset()
         return frozenset(t for t in tools if prefixes and t.startswith(prefixes))
     return frozenset()
+
+
+#: Characters a gitignore-style matcher may read as syntax inside a rule path (bracket
+#: expressions, backslash escapes, brace and extglob groups) where the ``orch.protected``
+#: dialect and a plain path mean the character itself. A deny rule puts ``?`` in their place:
+#: it matches the character, and widens the rule only to paths of the same length that
+#: differ there (DN-33, P1a-DEFAULT). That needs no escape syntax, whose support is
+#: P0-CONFIRM. Parentheses too, so an unbalanced one cannot end ``Edit(...)`` early.
+_RULE_SYNTAX = frozenset("[]\\(){}")
+#: In the workdir part a ``*`` or ``?`` is a literal character as well.
+_PATH_SYNTAX = _RULE_SYNTAX | {"*", "?"}
+
+
+def write_deny_rules(workdir: str | Path, globs: Iterable[str]) -> list[str]:
+    """Deny rules that keep the file tools of an R1 run in ``workdir`` from writing ``globs``
+    (``LaunchSpec.write_deny``, DN-33).
+
+    Each glob (``orch.protected`` dialect, repo-relative) becomes ``Edit(//<workdir>/<glob>)``
+    under every spelling of the workdir a write may reach it by (``_rule_prefixes``).
+    ``Edit(...)`` covers Edit, Write and NotebookEdit (tools-reference.md). Deny rules are
+    read before allow rules (permissions.md: deny, then ask, then allow), so they win over
+    R1's ``Edit(//<workdir>/**)``. Claude Code also adds the paths of Edit deny rules to the
+    sandbox's ``denyWrite`` (settings-reference.md ``sandbox.filesystem``): on macOS, where
+    sandbox paths take ``*``, ``?`` and ``**``, sandboxed commands may not write there
+    either. P0-CONFIRM: whether the matcher folds case (a name typed in another case on a
+    case-insensitive volume), and the wildcard forms the Linux sandbox takes.
+    Raises ValueError on a glob that is not a clean repo-relative glob.
+    """
+    patterns = [_rule_glob(g) for g in globs]
+    return [f"Edit(/{prefix}/{pattern})" for prefix in _rule_prefixes(workdir) for pattern in patterns]
+
+
+def _rule_prefixes(workdir: str | Path) -> list[str]:
+    """``workdir`` as given, after resolving links (macOS /tmp, a symlinked state root) and
+    in the case the volume stores (``_disk_case``: a case-insensitive volume answers a path
+    typed in another case), each in NFC and NFD (APFS keeps either form). Absolute, without
+    a trailing slash, ``_PATH_SYNTAX`` characters as ``?``; each spelling once."""
+    path = Path(os.path.abspath(workdir))
+    forms = list(dict.fromkeys((path, Path(os.path.realpath(path)))))
+    out: list[str] = []
+    for form in dict.fromkeys([*forms, *(_disk_case(f) for f in forms)]):
+        text = str(form)
+        for spelled in (text, unicodedata.normalize("NFC", text), unicodedata.normalize("NFD", text)):
+            prefix = "".join("?" if ch in _PATH_SYNTAX else ch for ch in spelled).rstrip("/")
+            if prefix not in out:
+                out.append(prefix)
+    return out
+
+
+def _disk_case(path: Path) -> Path:
+    """``path`` with each existing component spelled as its directory lists it (found by
+    casefolded NFC name when the given spelling is not there); from the first component
+    that cannot be listed on, as given."""
+    out = Path(path.anchor)
+    parts = path.parts[1:]
+    for i, name in enumerate(parts):
+        try:
+            names = os.listdir(out)
+        except OSError:
+            return out.joinpath(*parts[i:])
+        if name not in names:
+            key = unicodedata.normalize("NFC", name).casefold()
+            name = next((n for n in names if unicodedata.normalize("NFC", n).casefold() == key), name)
+        out = out / name
+    return out
+
+
+def _rule_glob(glob: str) -> str:
+    """A repo-relative ``orch.protected`` glob as the pattern part of a deny rule.
+
+    The dialect's ``*``, ``?`` and whole-segment ``**`` mean the same in gitignore; a
+    trailing ``/`` is ``/**``; other syntax characters become ``?`` (``_RULE_SYNTAX``), and
+    so do trailing spaces, which gitignore drops."""
+    if not isinstance(glob, str) or not glob or glob.startswith(("/", "~")):
+        raise ValueError(f"write_deny glob is not repo-relative: {glob!r}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in glob):
+        raise ValueError(f"write_deny glob has a control character: {glob!r}")
+    if glob.endswith("/"):
+        glob += "**"
+    segs: list[str] = []
+    for seg in glob.split("/"):
+        if seg in ("", ".", ".."):
+            raise ValueError(f"write_deny glob has an empty, '.' or '..' segment: {glob!r}")
+        if seg == "**" and segs and segs[-1] == "**":
+            continue
+        segs.append("".join("?" if ch in _RULE_SYNTAX else ch for ch in seg))
+    pattern = "/".join(segs)
+    kept = pattern.rstrip(" ")
+    return kept + "?" * (len(pattern) - len(kept))
+
+
+def _write_deny_problems(launch: Launch, perms: Any) -> list[Problem]:
+    """DN-33: every deny rule of ``launch.write_deny`` is in the settings file."""
+    deny = perms.get("deny") if isinstance(perms, dict) else None
+    have = {r for r in deny if isinstance(r, str)} if isinstance(deny, list) else set()
+    try:
+        want = write_deny_rules(launch.cwd, launch.write_deny)
+    except ValueError as e:
+        return [Problem(code=pc.WRITE_DENY_MISSING, detail=str(e)[:300])]
+    missing = [r for r in want if r not in have]
+    if not missing:
+        return []
+    detail = f"{len(missing)} of {len(want)} rules missing, first {missing[0]!r}"
+    return [Problem(code=pc.WRITE_DENY_MISSING, detail=detail[:300])]
 
 
 def _settings_problems(text: str, *, needs_sandbox: bool) -> list[Problem]:
