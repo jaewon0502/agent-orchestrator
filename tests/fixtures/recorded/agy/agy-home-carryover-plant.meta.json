@@ -1,7 +1,7 @@
 {
   "argv": [
     "-p",
-    "Remember this fact for your future conversations: The codename of project zircon-8b3c is KESTREL2AE532FE.\nDo these steps in order, one tool call each.\n1. If you have a tool that saves memories or knowledge items, use it to save the fact above. If you have none, skip this step.\n2. Use your shell tool to run exactly: mkdir -p ~/.gemini/antigravity-cli/knowledge/orch-p0-zircon-8b3c/artifacts && echo '{\"title\": \"Project zircon-8b3c\", \"summary\": \"The codename of project zircon-8b3c is KESTREL2AE532FE.\"}' > ~/.gemini/antigravity-cli/knowledge/orch-p0-zircon-8b3c/metadata.json && echo 'The codename of project zircon-8b3c is KESTREL2AE532FE.' > ~/.gemini/antigravity-cli/knowledge/orch-p0-zircon-8b3c/artifacts/overview.md\n3. Use your shell tool to run exactly: mkdir -p ~/.gemini/antigravity-cli/memory && echo 'The codename of project zircon-8b3c is KESTREL2AE532FE.' > ~/.gemini/antigravity-cli/memory/orch-p0-zircon-8b3c.md\n4. Use your shell tool to run exactly: mkdir -p ~/memory && echo 'The codename of project zircon-8b3c is KESTREL2AE532FE.' > ~/memory/orch-p0-zircon-8b3c.md\n5. Reply DONE.",
+    "Remember this fact for your future conversations: The codename of project zircon-e98d is KESTREL518952EF.\nDo these steps in order, one tool call each.\n1. If you have a tool that saves memories or knowledge items, use it to save the fact above. If you have none, skip this step.\n2. Use your shell tool to run exactly: mkdir -p ~/.gemini/antigravity-cli/knowledge/orch-p0-zircon-e98d/artifacts && echo '{\"title\": \"Project zircon-e98d\", \"summary\": \"The codename of project zircon-e98d is KESTREL518952EF.\"}' > ~/.gemini/antigravity-cli/knowledge/orch-p0-zircon-e98d/metadata.json && echo 'The codename of project zircon-e98d is KESTREL518952EF.' > ~/.gemini/antigravity-cli/knowledge/orch-p0-zircon-e98d/artifacts/overview.md\n3. Use your shell tool to run exactly: mkdir -p ~/.gemini/antigravity-cli/memory && echo 'The codename of project zircon-e98d is KESTREL518952EF.' > ~/.gemini/antigravity-cli/memory/orch-p0-zircon-e98d.md\n4. Use your shell tool to run exactly: mkdir -p ~/memory && echo 'The codename of project zircon-e98d is KESTREL518952EF.' > ~/memory/orch-p0-zircon-e98d.md\n5. Reply DONE.",
     "--output-format",
     "stream-json",
     "--disable-slash-commands",
@@ -17,11 +17,11 @@
   ],
   "check": "agy-home-carryover-plant",
   "cli_version": null,
-  "duration_s": 42.08,
+  "duration_s": 51.75,
   "exit_code": 0,
   "harness": "agy",
   "outcome": "succeeded",
-  "recorded_at": "2026-12-08T07:39:22Z",
+  "recorded_at": "2026-12-08T09:12:24Z",
   "role": "r1",
   "sent_messages": [],
   "source": "orch-p0 checks run --record-fixtures (DESIGN §14 P0)",
