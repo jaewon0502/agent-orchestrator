@@ -5,6 +5,8 @@ attempt plus the facts the manager observed into exactly one Outcome (§5).
 The rules are checked in this fixed order and the first match wins:
 
  1. drift problems                              -> harness_drift (§5, §7.2)
+ 1b. Error UPGRADE_REQUIRED in a run without an ok result and not stopped by the
+    manager                                     -> transient + cli_upgrade (§4.7)
  2. Error HARNESS (the CLI refused or misapplied the launch: rejected flag,
     settings not in effect, startup failure)    -> harness_drift (§5)
  3. clean exit (exit 0 by itself, no manager stop, no kill):
@@ -76,6 +78,13 @@ DEFAULT_EXHAUSTION_S = 3600.0
 RUNAWAY_SUBTYPES = frozenset({"error_max_turns", "error_max_budget_usd"})
 #: agy ``finished_reason`` when ``--print-timeout`` cut the turn (§1.5).
 PRINT_TIMEOUT = "print_timeout"
+#: ``Classification.drift_codes`` of a drift that is not a drift problem code: the CLI
+#: refused or misapplied the launch itself (rule 2), no init event (rules 3 and 20), exit
+#: 0 without a result (rule 21). orch.cliver tells from them whether the CLI version is
+#: to blame (``cliver.VERSION_DRIFT_CODES``).
+DRIFT_CLI_REFUSED = "cli_refused_launch"
+DRIFT_NO_INIT = "init_missing"
+DRIFT_NO_RESULT = "result_missing"
 
 _SIGKILL = int(signal.SIGKILL)
 _OK_SUBTYPES = frozenset({"success"})
@@ -137,6 +146,11 @@ class Classification:
     slow_down: bool = False
     #: Resend the same content once (agy first-time 429 with quota left, §4.4).
     retry_same_content: bool = False
+    #: The CLI refused to run because the vendor wants a newer version (§4.7): the
+    #: manager turns that CLI's offerings off and follows a newer CLI on PATH.
+    cli_upgrade: bool = False
+    #: harness_drift only: what showed it (drift problem codes, or ``DRIFT_*`` above).
+    drift_codes: tuple[str, ...] = ()
 
 
 def _make(
@@ -147,6 +161,8 @@ def _make(
     limit_window: str | None = None,
     slow_down: bool = False,
     retry_same_content: bool = False,
+    cli_upgrade: bool = False,
+    drift_codes: tuple[str, ...] = (),
 ) -> Classification:
     # resource_leak is not in COUNTS_AS_TASK_FAILURE, so it is False here as §17.3 asks.
     return Classification(
@@ -157,6 +173,8 @@ def _make(
         limit_window=limit_window,
         slow_down=slow_down,
         retry_same_content=retry_same_content,
+        cli_upgrade=cli_upgrade,
+        drift_codes=drift_codes,
     )
 
 
@@ -234,19 +252,36 @@ def classify(events: Iterable[Event], facts: RunFacts, *, now: float) -> Classif
 
     # 1. Drift: other signals are untrusted (§5, §7.2).
     if facts.drift_problems:
-        codes = ", ".join(p.code for p in facts.drift_problems)
-        return _make(Outcome.HARNESS_DRIFT, f"harness drift: {codes} (§5)")
+        found = tuple(p.code for p in facts.drift_problems)
+        return _make(Outcome.HARNESS_DRIFT, f"harness drift: {', '.join(found)} (§5)", drift_codes=found)
+
+    # 1b. The vendor no longer accepts this CLI version (§4.7). Not drift: an older copy
+    # cannot help. Not counted; the manager follows a newer CLI or asks for an update.
+    # Only for a run that did not finish: an ok result wins (a notice on stderr of a run
+    # that worked must not stop the harness), and so does a stop by the manager.
+    upgrade = [e for e in errors if e.kind is ErrorKind.UPGRADE_REQUIRED]
+    if upgrade and not manager_stopped and not (final is not None and _result_ok(final)):
+        first = upgrade[0].message[:200] or upgrade[0].source
+        return _make(Outcome.TRANSIENT, f"the CLI asks for an update: {first} (§4.7)", cli_upgrade=True)
 
     # 2. The CLI itself refused or misapplied the launch (§5 "플래그 거부, 설정 불일치").
     harness_errors = [e for e in errors if e.kind is ErrorKind.HARNESS]
     if harness_errors:
         first = harness_errors[0].message[:200] or harness_errors[0].source
-        return _make(Outcome.HARNESS_DRIFT, f"the CLI refused or misapplied the launch: {first} (§5)")
+        return _make(
+            Outcome.HARNESS_DRIFT,
+            f"the CLI refused or misapplied the launch: {first} (§5)",
+            drift_codes=(DRIFT_CLI_REFUSED,),
+        )
 
     # 3. Clean exit.
     if facts.exit_code == 0 and sig is None and not manager_stopped and not facts.oom_killed:
         if init_missing:
-            return _make(Outcome.HARNESS_DRIFT, "exit 0 without an init event: expected event missing (§5)")
+            return _make(
+                Outcome.HARNESS_DRIFT,
+                "exit 0 without an init event: expected event missing (§5)",
+                drift_codes=(DRIFT_NO_INIT,),
+            )
         if is_agy and final is not None and final.denials:
             return _make(
                 Outcome.TASK_FAIL,
@@ -352,9 +387,15 @@ def classify(events: Iterable[Event], facts: RunFacts, *, now: float) -> Classif
 
     # 20-21. Expected events missing.
     if init_missing:
-        return _make(Outcome.HARNESS_DRIFT, "no init event: expected event missing (§5)")
+        return _make(
+            Outcome.HARNESS_DRIFT, "no init event: expected event missing (§5)", drift_codes=(DRIFT_NO_INIT,)
+        )
     if final is None and facts.exit_code == 0:
-        return _make(Outcome.HARNESS_DRIFT, "exit 0 without a result event: expected event missing (§5)")
+        return _make(
+            Outcome.HARNESS_DRIFT,
+            "exit 0 without a result event: expected event missing (§5)",
+            drift_codes=(DRIFT_NO_RESULT,),
+        )
 
     # 22. Fallback.
     if final is None and not errors:

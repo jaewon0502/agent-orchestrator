@@ -43,6 +43,7 @@ from typing import Any, ClassVar
 
 from orch import problem_codes as pc
 from orch.adapters.base import (
+    UPGRADE_REQUIRED_RE,
     Capability,
     Credential,
     Launch,
@@ -1537,6 +1538,17 @@ def _parse_stderr(text: str) -> list[Event]:
                         message=line.strip(),
                     )
                 )
+        elif UPGRADE_REQUIRED_RE.search(line):
+            # §4.7: a vendor-forced upgrade (P0-CONFIRM wording, see UPGRADE_REQUIRED_RE).
+            events.append(
+                Error(
+                    harness=HARNESS,
+                    raw=line,
+                    kind=ErrorKind.UPGRADE_REQUIRED,
+                    source="stderr",
+                    message=line.strip(),
+                )
+            )
         elif _SANDBOX_FALLBACK.search(line):
             events.append(
                 Error(

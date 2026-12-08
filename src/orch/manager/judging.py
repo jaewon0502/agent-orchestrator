@@ -631,6 +631,9 @@ class JudgeMixin:
                 launched=bool(jr.started),
                 stopped=stopped,
                 drift=Outcome.HARNESS_DRIFT in (jr.outcome, getattr(jr.classification, "outcome", None)),
+                codes=tuple(getattr(jr.classification, "drift_codes", ()) or ()),
+                card=card.id,
+                upgrade=bool(getattr(jr.classification, "cli_upgrade", False)),
             )
             if card.spec.kind is CardKind.TEST and passed and jr.satisfies_decision3 and not stopped:
                 pin, pin_error, pin_infra = self._pin(canonical, card, att, job["test_paths"])

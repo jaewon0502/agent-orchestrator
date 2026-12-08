@@ -793,8 +793,10 @@ class ScheduleMixin:
         ``offering`` is the launch snapshot and ``started_at`` when the run began: a
         disable that the stored offering has outgrown is skipped (``_stale_disable``).
         For a harness_drift, the offerings this run turned off (on until now) are kept
-        under the harness with ``run_id`` (the attempt id, or ``judge:<attempt id>``): a
-        probation rollback of that run turns back on only those (``on_cli_rollback``).
+        under the harness with ``run_id`` (the attempt id, or ``judge:<attempt id>``) and
+        the CLI version: a rollback of that version turns back on only those
+        (``on_cli_rollback``). A vendor-forced update turns the harness off
+        (``on_cli_upgrade``).
         ``login_home`` (the agy login home the run used) is for the Manager's override."""
         drift = getattr(classification, "outcome", None) is Outcome.HARNESS_DRIFT
         newly_off: list[str] = []
@@ -835,8 +837,16 @@ class ScheduleMixin:
                 )
             # DisableHarnessVersion comes with a DisableOffering for each offering of the harness.
         if drift:
-            # Only the latest drift per harness is kept (bounded); a rollback names its run.
-            self.drift_off[offering.harness] = (run_id, frozenset(newly_off))
+            # Per run, with the version it launched (bounded): a rollback of that version
+            # turns back on what its drifts turned off (Manager.on_cli_rollback).
+            runs = self.drift_off.setdefault(offering.harness, {})
+            key = run_id or ""
+            runs.pop(key, None)
+            runs[key] = (harness_version, frozenset(newly_off))
+            while len(runs) > DRIFT_OFF_KEEP:
+                runs.pop(next(iter(runs)))
+        if getattr(classification, "cli_upgrade", False):
+            self.on_cli_upgrade(offering, harness_version, str(getattr(classification, "reason", "")))
 
     def _stale_disable(self, offering_id: str, launched: Offering, started_at: float | None) -> str | None:
         """Why a DisableOffering from a run launched as ``launched`` at ``started_at`` no
@@ -1384,12 +1394,19 @@ class ScheduleMixin:
         cls = result.classification
         # Probation of an auto-promoted CLI version (owner decision 3): a stopped run
         # says nothing about the CLI.
+        drift = Outcome.HARNESS_DRIFT in (result.outcome, cls.outcome if cls is not None else None)
+        why = cls.reason if cls is not None and cls.outcome is Outcome.HARNESS_DRIFT else result.reason
+        why = why or ""
         rollback = self.note_cli_run(
             harness,
             exe,
             launched=bool(result.spawned),
             stopped=ra.stop.is_set() or result.stop_reason is StopReason.EXTERNAL,
-            drift=Outcome.HARNESS_DRIFT in (result.outcome, cls.outcome if cls is not None else None),
+            drift=drift,
+            reason=f"harness_drift: {strip_controls(why)[:160]}" if why else "harness_drift",
+            codes=tuple(getattr(cls, "drift_codes", ()) or ()),
+            card=ra.card_id,
+            upgrade=bool(getattr(cls, "cli_upgrade", False)),
         )
         final = result.result_tree
         pairs = scope.violations(final, self._log) if final is not None else None
@@ -1716,6 +1733,11 @@ class ScheduleMixin:
             self.strike(card, reason, attempt_id=ra.attempt_id)
         elif outcome is Outcome.POLICY_BLOCK:
             self._on_policy_block(ra, card, reason)
+        elif outcome is Outcome.HARNESS_DRIFT and self._drifted_before(card.id, ra.attempt_id):
+            # Review safety-1: harness_drift is not a strike, but a card that drifts again
+            # waits like an infra retry (backoff, another offering first, held after
+            # INFRA_HOLD_AFTER in a row), so one card cannot cycle through CLI copies.
+            self.infra_retry(card, reason, attempt_id=ra.attempt_id, avoid_offering=ra.offering.id)
         elif outcome in router.INFRA_OUTCOMES:
             # §5 transient / timeout_infra: not counted, backoff, then another offering;
             # INFRA_HOLD_AFTER in a row hold the card. The offering is avoided only when
@@ -1727,6 +1749,13 @@ class ScheduleMixin:
             )
         else:
             self.set_card_state(card, CardState.READY, expect=CardState.RUNNING, reason=reason)
+
+    def _drifted_before(self, card_id: str, attempt_id: str) -> bool:
+        """An earlier attempt of the card ended in harness_drift."""
+        return any(
+            a.id != attempt_id and a.outcome is Outcome.HARNESS_DRIFT
+            for a in store.list_attempts_for_card(self.conn, card_id)
+        )
 
     def _note_uncollected(self, ra: Any, card: Card, unc: gitops.Uncollected | None, now: float) -> None:
         """DN-22 (inside ``with conn``): files under owns_paths the final snapshot left out
@@ -1983,9 +2012,13 @@ class ScheduleMixin:
 
     def harness_offerings_off(self, harness: str, detail: str) -> str:
         """Turn off every enabled offering of ``harness``: its CLI failed detection (§4.7),
-        so no offering of it can run until a person fixes the CLI and turns them on.
-        Returns the reason. For the judge path too (a judge's ``exe_for`` failure)."""
+        so no offering of it can run until a CLI is pinned (the CLI on PATH is looked at
+        now, then every ``CLI_STOPPED_RECHECK_S``) or a person turns them on. Returns the
+        reason. For the judge path too (a judge's ``exe_for`` failure)."""
         reason = harness_off_reason(detail)
+        request = getattr(self, "request_cli_follow", None)
+        if request is not None:
+            request()  # review behaviour-5: the follow-up then rechecks every 10 minutes
         with self.conn:
             for st in store.list_offerings(self.conn):
                 if st.offering.harness != harness or st.disabled:
@@ -2169,8 +2202,13 @@ def _helper_globs(g: str, under: Sequence[str], others: Sequence[str]) -> list[s
 
 
 #: Start of the reason of an offering turned off because its CLI could not be used
-#: (detection or pinning failed). A first pin of that CLI turns these back on (core).
+#: (detection or pinning failed). A copy of that CLI pinned turns these back on (core).
 HARNESS_OFF_KO = "CLI를 쓸 수 없어 껐습니다"
+#: Start of the reason of an offering turned off because the vendor asked for a newer CLI
+#: (§4.7, ``Classification.cli_upgrade``). A newer version followed turns these back on.
+CLI_UPGRADE_KO = "CLI 업데이트가 필요해 껐습니다"
+#: Drifts kept per harness for a rollback to answer (``Manager.drift_off``).
+DRIFT_OFF_KEEP = 32
 
 
 def harness_off_reason(detail: str) -> str:

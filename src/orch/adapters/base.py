@@ -365,6 +365,27 @@ _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 _CLAUSE_RE = re.compile(r"^\s*(>=|<=|==|>|<)\s*(\d+(?:\.\d+){0,2})\s*$")
 
 
+#: A CLI refusing to run because the vendor no longer accepts its version (a forced
+#: upgrade, §4.7). Matched on the CLI's own stderr lines only, never on model text.
+#: P0-CONFIRM: neither claude nor agy has been seen doing this; the wording is a guess
+#: from common CLI messages and is checked against the first real one. The thing to
+#: update must be the CLI itself (no object, or the CLI named), so "please update your
+#: settings to continue" or "Node.js 18 is no longer supported" never stop a harness.
+#: It must be a refusal, not a notice: a line saying a new version is "available", or
+#: asking for an update without "to continue", a minimum version of some other tool or
+#: an update for one feature, never matches. classify.py also uses it only for a run
+#: that ended without an ok result.
+_CLI_NAME = r"(?:claude(?: code)?|agy|antigravity|the cli|the client|the app|your (?:cli|client|app))"
+UPGRADE_REQUIRED_RE = re.compile(
+    r"^(?!.*\b(?:available|new version)\b).*?"
+    rf"(?:(?:please|you must|you need to|must)\s+(?:upgrade|update)(?:\s+{_CLI_NAME})?\s+to\s+continue\b"
+    r"|\b(?:this|your|cli|client|claude code|claude|agy|antigravity)(?: (?:cli|client|app))?"
+    r"(?: version)?(?: v?\d[\w.\-]*)? (?:is )?no longer supported"
+    r"|\b(?:upgrade|update) required\b[^.]*?\brun\s+[`'\"]?(?:claude|agy) (?:update|upgrade)\b)",
+    re.IGNORECASE,
+)
+
+
 def parse_version(text: str | None) -> tuple[int, int, int] | None:
     """First ``X.Y.Z`` in ``text``, e.g. "2.1.336 (Claude Code)" -> (2, 1, 336)."""
     if not text:

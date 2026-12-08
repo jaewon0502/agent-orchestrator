@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from orch import cliver
+from orch import problem_codes as pc
 from orch.dev import checks as ck
 from orch.dev import cli
 from test_checks import FakeEnv
@@ -333,9 +335,11 @@ class VersionedRunner:
 
 
 @pytest.fixture
-def follow_env(tmp_path):
+def follow_env(tmp_path, monkeypatch):
     bindir = tmp_path / "bin"
     bindir.mkdir()
+    # The store finds builds the vendor left next to the CLI on PATH: only these fakes.
+    monkeypatch.setenv("PATH", os.pathsep.join([str(bindir), "/usr/bin", "/bin"]))
     exe = {
         "claude": _fake_cli(bindir / "claude", "claude", "2.1.337"),
         "agy": _fake_cli(bindir / "agy", "agy", "1.5.26"),
@@ -349,20 +353,40 @@ def follow_env(tmp_path):
     return context, old, runner, tmp_path / "cli-store"
 
 
-def test_detect_follow_without_a_baseline_refuses_and_says_how(follow_env):
+def test_detect_follow_finds_the_tested_build_the_updater_left(follow_env):
+    """The agy 2026-12-07 shape: agy updated itself past the tested range and kept the old
+    file as ``agy.<digits>.old``. orch finds it, pins it and follows 1.5.26 against it."""
     context, _old, runner, store = follow_env
-    code, out, _ = call(["detect", "--follow"], context=context())
-    assert code == cli.EXIT_FAILED
-    assert "claude 2.1.337 고정" in out
-    assert "비교할 고정 버전이 없음" in out and "--baseline agy=<그 파일>" in out
-    assert "agy: 거부" in out
+    code, out, _ = call(["detect", "--follow", "--json"], context=context())
+    assert code == cli.EXIT_OK, out
+    doc = json.loads(out)
+    agy = next(r for r in doc["follow"] if r["harness"] == "agy")
+    assert agy["pin"]["action"] == "pinned" and agy["pin"]["version"] == "1.5.24"
+    assert "이 맥에 남아 있던 시험한 버전" in agy["pin"]["message_ko"]
+    assert agy["follow"]["action"] == "promoted" and agy["follow"]["to_version"] == "1.5.26"
+    assert agy["current"] == "1.5.26"
+    assert (store / "agy" / "1.5.24" / "agy").is_file()  # named after the harness, not the old file
     assert set(runner.calls) <= FREE_ARGS
 
 
-def test_detect_follow_with_a_baseline_follows_the_new_version(follow_env):
+def test_detect_follow_with_nothing_tested_runs_the_new_version_on_probation(follow_env, tmp_path):
+    """No tested build anywhere: owner decision 2026-12-08 (P1a-DEFAULT), the version on
+    PATH is pinned on probation after the required-flag check, not refused."""
+    context, old, runner, _store = follow_env
+    Path(old).rename(tmp_path / "elsewhere-agy")
+    code, out, _ = call(["detect", "--follow"], context=context())
+    assert code == cli.EXIT_OK, out
+    assert "claude 2.1.337 고정" in out
+    assert "비교할 버전이 없어 필요한 플래그만 보고 고정함" in out and "지켜봄" in out
+    assert "agy: 사용 가능" in out and "자동으로 따라간 버전" in out
+    assert set(runner.calls) <= FREE_ARGS
+
+
+def test_detect_follow_with_a_baseline_follows_the_new_version(follow_env, tmp_path):
     context, old, runner, store = follow_env
-    call(["detect", "--follow"], context=context())  # refused first: judged again below
-    code, out, _ = call(["detect", "--follow", "--baseline", f"agy={old}", "--json"], context=context())
+    moved = tmp_path / "agy-old-elsewhere"
+    Path(old).rename(moved)  # not next to the PATH agy: only --baseline names it
+    code, out, _ = call(["detect", "--follow", "--baseline", f"agy={moved}", "--json"], context=context())
     assert code == cli.EXIT_OK, out
     doc = json.loads(out)
     agy = next(r for r in doc["follow"] if r["harness"] == "agy")
@@ -518,3 +542,126 @@ def test_agy_status_reports_each_login_home(fake):
     assert len(account.queries) == 4  # no agy run for a home that does not exist
     code, _, err = call(["agy-status", "--homes", "0"], context=ctx)
     assert code == 2 and "--homes" in err
+
+
+# ---------------------------------------------------------------- cli status / accept (§4.7)
+
+
+def test_cli_status_names_versions_and_the_next_command(follow_env):
+    context, _old, runner, store = follow_env
+    call(["detect", "--follow"], context=context())
+    code, out, _ = call(["cli", "status", "--json"], context=context())
+    assert code == cli.EXIT_OK
+    rows = {r["harness"]: r for r in json.loads(out)["cli"]}
+    agy = rows["agy"]
+    assert (agy["path"]["version"], agy["current"], agy["previous"]) == ("1.5.26", "1.5.26", "1.5.24")
+    assert agy["how"] == "auto_free_check" and agy["probation"] and agy["baseline"] == "1.5.24"
+    assert "지켜보는 중" in agy["next"]
+    assert rows["claude"]["current"] == "2.1.337" and rows["claude"]["next"] == "할 일 없음"
+    code, text, _ = call(["cli", "status"], context=context())
+    assert "agy (시험한 범위" in text and "지금: 1.5.26 (무료 점검으로 따라감, 시험 기간 0회째)" in text
+    assert set(runner.calls) <= FREE_ARGS
+
+
+@pytest.mark.parametrize("why", ["drift", "upgrade"])
+def test_cli_status_says_the_manager_stopped_a_cli(follow_env, why):
+    """Review behaviour-6: a CLI the manager stopped (a drift with nothing to go back to, or
+    the vendor refused the version) is shown so, with what to type, not '할 일 없음'."""
+    context, _old, runner, _store = follow_env
+    call(["detect", "--follow"], context=context())
+    cv = context().cli_versions()
+    signal = (pc.PERMISSION_MODE_MISMATCH,)
+    if why == "drift":
+        cv.note_attempt("claude", "2.1.337", drift=True, codes=signal, card="C1")
+        stop = cv.note_attempt("claude", "2.1.337", drift=True, codes=signal, card="C2")
+        assert stop is not None and stop.to_version is None
+    else:
+        assert cv.note_attempt("claude", "2.1.337", drift=False, upgrade=True, reason="update asked").upgrade
+    code, out, _ = call(["cli", "status", "--json"], context=context())
+    row = next(r for r in json.loads(out)["cli"] if r["harness"] == "claude")
+    assert row["stopped"]["why"] == why and row["next"] != "할 일 없음"
+    assert "claude update" in row["next"]
+    if why == "drift":
+        assert "orch-p0 cli accept claude 2.1.337" in row["next"]
+    code, text, _ = call(["cli", "status"], context=context())
+    assert "멈춤" in text
+    assert set(runner.calls) <= FREE_ARGS
+
+
+def _passing(monkeypatch, statuses=None):
+    ran: list[tuple[str, str]] = []
+
+    def run_check(c, ctx):
+        ran.append((c.id, ctx.exe_for(c.harness)))
+        assert ctx.paid_confirmed and ctx.probe(c.harness).detection.ok  # the candidate passes detection
+        status = (statuses or {}).get(c.id, ck.Status.PASS)
+        return ck.CheckReport(check=c, result=ck.CheckResult(status=status, notes="fake"), duration_s=0.0)
+
+    monkeypatch.setattr(cli.ck, "run_check", run_check)
+    return ran
+
+
+def test_cli_accept_runs_the_paid_checks_on_a_copy_and_pins_it(follow_env, monkeypatch):
+    """A version orch rejected (or never followed) becomes current with one command, after
+    that harness's paid checks pass on a private copy; the paid gate (typing yes) stays."""
+    context, _old, runner, store = follow_env
+    call(["detect", "--follow"], context=context())
+    versions = ck.CAPABILITIES["agy"]
+    cv = context().cli_versions()
+    cv.rollback("agy", "harness_drift")  # 1.5.26 drifted: rejected, back on 1.5.24
+    assert cv.current("agy") == "1.5.24"
+    ran = _passing(monkeypatch)
+    argv = ["cli", "accept", "agy", "1.5.26", "--model", "agy=m-test"]
+    code, out, _ = call(argv, context=context(), isatty=True)
+    assert code == cli.EXIT_USAGE and "dry run" in out and ran == []  # no flag: plan only
+    code, out, err = call(
+        [*argv, "--confirm-paid-tests"], context=context(), isatty=True, input_fn=lambda p: "yes"
+    )
+    assert code == cli.EXIT_OK, out + err
+    assert "받아들였습니다" in out and "다음 실행부터 이 버전을 씁니다" in out
+    assert "agy-auth-concurrency" in out  # dangerous: left out unless asked, and said so
+    ids = [i for i, _ in ran]
+    assert "agy-r1-init" in ids and "agy-auth-concurrency" not in ids
+    assert all("/.stage-" in exe for _, exe in ran)  # the private copy, not the PATH file
+    st = cv.state("agy")
+    entry = st["versions"]["1.5.26"]
+    assert st["current"] == "1.5.26" and entry["how"] == cliver.HOW_OWNER
+    assert entry["accepted"]["run_id"].startswith("accept-agy-1.5.26-") and entry["rejected"] is None
+    assert entry["accepted"]["checks"]["agy-r1-init"] == "pass"
+    assert "1.5.26" in cv.allowed_versions("agy")
+    assert set(runner.calls) <= FREE_ARGS
+    assert versions.tested_versions  # unchanged: no orch release needed
+
+
+def test_cli_accept_refuses_when_a_paid_check_fails(follow_env, monkeypatch):
+    context, _old, _runner, _store = follow_env
+    call(["detect", "--follow"], context=context())
+    cv = context().cli_versions()
+    cv.rollback("agy", "harness_drift")
+    _passing(monkeypatch, {"agy-sigint": ck.Status.FAIL})
+    argv = ["cli", "accept", "agy", "1.5.26", "--model", "agy=m", "--confirm-paid-tests"]
+    code, out, _ = call(argv, context=context(), isatty=True, input_fn=lambda p: "yes")
+    assert code == cli.EXIT_FAILED and "받아들이지 않았습니다" in out and "agy-sigint" in out
+    assert cv.current("agy") == "1.5.24" and cv.state("agy")["versions"]["1.5.26"]["rejected"]
+
+
+def test_cli_accept_needs_a_build_of_that_version(follow_env):
+    context, _old, runner, _store = follow_env
+    code, _, err = call(["cli", "accept", "claude", "2.1.400"], context=context())
+    assert code == cli.EXIT_USAGE and "--path" in err
+    code, _, err = call(["cli", "accept", "claude", "x.y"], context=context())
+    assert code == cli.EXIT_USAGE
+
+
+def test_checks_run_cli_lets_the_checks_run_on_an_untested_version(follow_env):
+    context, _old, runner, _store = follow_env
+    ctx = context()
+    code, out, err = call(["checks", "run", "--only", "detect-agy"], context=ctx)
+    assert code == cli.EXIT_FAILED  # 1.5.26 is outside the range and not followed
+    ctx = context()
+    code, out, err = call(["checks", "run", "--only", "detect-agy", "--cli", "agy=1.5.26"], context=ctx)
+    assert code == cli.EXIT_OK, out
+    assert "경고: agy 1.5.26" in err and "orch가 쓰는 버전은 바뀌지 않습니다" in err
+    assert context().allowed_versions("agy") == frozenset()  # nothing stored
+    code, _, err = call(["checks", "run", "--cli", "agy"], context=context())
+    assert code == cli.EXIT_USAGE and "--cli" in err

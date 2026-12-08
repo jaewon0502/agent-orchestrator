@@ -118,20 +118,30 @@ _TODO_STEPS_KO: dict[str, tuple[str, ...]] = {
         "할 일: 따로 없어도 됩니다. orch는 지금 쓰던 버전의 자기 사본으로 계속 일합니다.",
         "그 CLI가 다시 업데이트되면 관리 프로그램이 무료 검사(버전, --help의 플래그)를 다시 합니다.",
         "쓰는 CLI를 orch가 쓰는 버전으로 되돌려도 이 항목은 사라집니다.",
+        "그 버전을 바로 쓰게 하려면: orch-p0 cli accept <CLI> <버전> (유료 점검을 돌림, yes를 쳐야 시작)",
+        "지금 상태 보기: orch-p0 cli status",
+    ),
+    "cli_stopped": (
+        "할 일(하나만 하면 됩니다):",
+        "1. 그 CLI를 업데이트합니다(claude update, agy는 agy update 또는 설치 안내대로).",
+        "   관리 프로그램이 10분 안에 무료 검사(버전, --help의 플래그)를 하고 통과하면 따라갑니다.",
+        "2. 지금 버전을 그대로 쓰려면: orch-p0 cli accept <CLI> <버전>",
+        "   (그 CLI의 유료 점검을 돌림, yes를 쳐야 시작. 모두 통과하면 10분 안에 다시 켭니다)",
+        "따라가거나 받아들이면 이 CLI의 offering이 다시 켜지고 이 항목이 사라집니다.",
+        "지금 상태 보기: orch-p0 cli status",
     ),
 }
-#: P1a-DEFAULT: a refused CLI with no copy of orch's own to fall back on (DESIGN §4.7: with
-#: nothing pinned, a version outside tested_versions is not followed). {tested}: the range.
+#: P1a-DEFAULT: a refused CLI with no copy of orch's own to fall back on (DESIGN §4.7: a
+#: version above the tested range is followed on probation even then; this one failed the
+#: free checks, e.g. a required flag is missing). {tested}: the range.
 _CLI_UNPINNED_STEPS_KO = (
     "orch에는 이 CLI의 쓸 수 있는 자기 사본이 없어, 이 CLI의 offering이 돌지 못합니다.",
-    "다음 업데이트도 비교할 버전이 없어 같은 이유로 받지 않습니다.",
-    "할 일:",
-    "1. 이 맥에 orch가 시험한 버전을 설치합니다: {tested}",
-    "2. 관리 프로그램이 다음 점검(시작할 때, 그 뒤 6시간마다)에서 그 버전을 고정합니다.",
-    "   바로 하려면 관리 프로그램을 다시 띄웁니다.",
-    "3. 고정되면 'CLI를 쓸 수 없어' 꺼 둔 이 CLI의 offering을 관리 프로그램이 다시 켭니다.",
-    "   다른 이유로 꺼진 offering은 o 설정에서 직접 켭니다.",
-    "그 뒤로는 자동 업데이트를 켜 둬도 됩니다.",
+    "할 일(하나만 하면 됩니다):",
+    "1. 이 CLI를 업데이트하거나 orch가 시험한 버전({tested})을 설치합니다.",
+    "   관리 프로그램이 10분 안에 무료 검사를 하고 통과하면 고정합니다.",
+    "2. 지금 버전을 그대로 쓰려면: orch-p0 cli accept <CLI> <버전> (유료 점검, yes를 쳐야 시작)",
+    "고정되면 'CLI를 쓸 수 없어' 꺼 둔 이 CLI의 offering을 관리 프로그램이 다시 켭니다.",
+    "다른 이유로 꺼진 offering은 o 설정에서 직접 켭니다. 지금 상태 보기: orch-p0 cli status",
 )
 _HELP_KO = [
     "사람이 치는 명령은 orch 와 orch stop 둘뿐입니다. 나머지는 이 화면에서 합니다.",

@@ -1195,6 +1195,9 @@ def test_result_falls_back_to_api_usage_and_errors():
         ),
         ("There's an issue with the selected model (claude-x). It may not exist", "model_not_found", None),
         ("claude-opus-5-5 can't help with this. Start a new session to continue", "content_blocked", None),
+        # a vendor-forced update (§4.7, P0-CONFIRM wording)
+        ("Claude Code 2.1.337 is no longer supported. Please update to continue.", "upgrade_required", None),
+        ("Update required: run claude update", "upgrade_required", None),
         # the CLI rejected our argv (harness drift, §5)
         ("error: unknown option '--no-such-flag'", "harness", None),
         ("error: option '--model <model>' argument missing", "harness", None),

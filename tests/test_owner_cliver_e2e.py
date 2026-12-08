@@ -437,8 +437,9 @@ def test_a_version_outside_the_set_is_still_drift(tmp_path, c):
 
     # Probation drift rolls the followed version back: the set is empty again, detection
     # refuses the PATH file and a run that still reports it is drift.
-    rb = w.store.note_attempt(c.harness, c.followed, drift=True)
+    rb = w.store.note_attempt(c.harness, c.followed, drift=True, codes=res.classification.drift_codes)
     assert rb is not None and rb.from_version == c.followed and rb.to_version == c.tested
+    assert w.store.state(c.harness)["versions"][c.followed]["rejected"]
     assert w.store.allowed_versions(c.harness) == frozenset()
     det = detect.detect(
         c.capability,

@@ -1218,6 +1218,49 @@ def test_stderr_sandbox_fallback_is_harness(agy, line):
     assert err.kind is ErrorKind.HARNESS and err.source == "stderr" and err.message == line
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "This version of agy is no longer supported. Please update to the latest version.",
+        "Please update agy to continue",
+    ],
+)
+def test_stderr_forced_update_is_upgrade_required(agy, line):
+    """§4.7: a vendor-forced update (P0-CONFIRM wording), never model text."""
+    (err,) = agy.parse_stderr(line + "\n")
+    assert err.kind is ErrorKind.UPGRADE_REQUIRED and err.source == "stderr" and err.message == line
+    assert agy.parse_stderr("I will update the file to the newer layout\n") == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Please update your settings.json to continue",
+        "You must update your credentials to continue",
+        "Please update the file to the latest schema",
+        "Node.js version 18 is no longer supported",
+        "This model is no longer supported",
+        # safety-2 / behaviour-1: notices and other tools' minimums are not a refusal
+        "A new version of agy is available (1.5.26). Please update to the latest version with: agy update",
+        "A new version is available (2.1.340). Please update to the latest version: claude update",
+        "Please update now to get the latest features",
+        "Claude Code update required to use Opus 5 models",
+        "error: upgrade required for this flag",
+        "warning: minimum version of git recommended is 2.30",
+        "ripgrep: the minimum required version is 13",
+        "Minimum version for the new MCP format is 2.1.0",
+        "error: minimum supported version is 1.6.0",
+    ],
+)
+def test_stderr_update_of_something_else_is_not_a_forced_update(line):
+    """Only a refusal to run this CLI version stops a harness (§4.7); settings, credentials,
+    Node or a model are someone else's update, and an "update available" notice or another
+    tool's minimum version is no refusal (these come on stderr of runs that finish)."""
+    from orch.adapters.base import UPGRADE_REQUIRED_RE
+
+    assert UPGRADE_REQUIRED_RE.search(line) is None
+
+
 def test_usage_thinking_tokens(agy):
     usage = {"output_tokens": 5, "thinking_tokens": 7}
     line = json.dumps({"type": "result", "status": "SUCCESS", "usage": usage})

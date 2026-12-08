@@ -7,15 +7,24 @@ Subcommands:
   ``orch.cliver`` followed after its free checks passes too and is marked as such
   (``auto_promoted``, owner decision 3). ``--follow`` first does what the manager does at
   start: ``ensure_pinned`` then ``follow_up`` for each CLI, in orch's own CLI store (free:
-  only ``--version`` and help commands run, on staged copies). With nothing pinned yet,
-  ``--baseline agy=<file>`` pins that binary of a tested version first, so a newer
-  ``agy`` on PATH is compared with it instead of refused for lack of a baseline.
+  only ``--version`` and help commands run, on staged copies). With nothing pinned yet a
+  tested build the vendor's updater left on this Mac is found by itself; ``--baseline
+  agy=<file>`` pins a file the person names first instead.
+- ``cli status [--json]``: per CLI, the version on PATH, orch's current and previous
+  copies, probation, rejected versions with the reason, and the next command to type.
+- ``cli accept HARNESS VERSION [--path FILE] [--confirm-paid-tests] [--include-dangerous]
+  [--model HARNESS=ID ...] [--json]``: the owner's acceptance of a CLI version that orch
+  did not follow by itself (§4.7): that harness's paid checks run on a private copy of
+  the build (after the paid-test gate), and when they all pass that very copy is pinned
+  as how=paid_conformance with the run's evidence. No orch release needed.
 - ``checks list [--kind ...]``: the P0 check registry.
 - ``checks run [--only ID ...] [--kind free|paid|manual|all] [--confirm-paid-tests]
-  [--include-dangerous] [--record-fixtures] [--model HARNESS=ID ...] [--json]``: free
-  checks by default. Paid checks run only after the paid-test gate (``orch.dev.paidgate``)
-  and only with a model for each harness that spends turns: ``--model`` or the
-  ``default`` alias in aliases.toml (§4.1: the code holds no model ids, DR-16).
+  [--include-dangerous] [--record-fixtures] [--model HARNESS=ID ...] [--cli HARNESS=VERSION
+  ...] [--json]``: free checks by default. Paid checks run only after the paid-test gate
+  (``orch.dev.paidgate``) and only with a model for each harness that spends turns:
+  ``--model`` or the ``default`` alias in aliases.toml (§4.1: the code holds no model ids,
+  DR-16). ``--cli`` lets the checks run on a version outside ``tested_versions`` (with a
+  warning line); it changes nothing orch runs.
 - ``fixtures redact [PATH ...]``: apply today's account-limit redaction
   (``checks.reredact_recordings``) in place to recordings already written; default
   ``tests/fixtures/recorded``. Prints the changed files; exit 1 when a file still holds
@@ -126,8 +135,43 @@ def _parser() -> argparse.ArgumentParser:
         metavar="HARNESS=ID",
         help="유료 점검이 쓸 모델 (예: claude=<모델 id>). 없으면 aliases.toml의 default 별칭",
     )
+    run.add_argument(
+        "--cli",
+        action="append",
+        default=[],
+        metavar="HARNESS=VERSION",
+        help="시험한 범위 밖 버전에서도 점검을 돌림 (예: claude=2.1.400). orch가 쓰는 버전은 바뀌지 않음",
+    )
     run.add_argument("--json", action="store_true")
     _exe_options(run)
+
+    cl = sub.add_parser("cli", help="orch가 고정한 CLI 버전 보기와 받아들이기")
+    clsub = cl.add_subparsers(dest="cli_cmd", required=True, parser_class=_Parser)
+    cst = clsub.add_parser(
+        "status", help="CLI마다 PATH 버전, 지금·이전 사본, 시험 기간, 거부한 버전, 다음 할 일"
+    )
+    cst.add_argument("--json", action="store_true")
+    _exe_options(cst)
+    acc = clsub.add_parser(
+        "accept", help="그 CLI의 유료 점검을 그 버전의 사본에서 돌리고, 모두 통과하면 orch가 그 버전을 씀"
+    )
+    acc.add_argument("harness", choices=sorted(ck.CAPABILITIES), metavar="HARNESS")
+    acc.add_argument("version", metavar="VERSION")
+    acc.add_argument(
+        "--path", metavar="FILE", help="그 버전의 실행 파일 (기본: orch 사본, PATH, 이 맥에 남은 빌드)"
+    )
+    acc.add_argument(
+        "--confirm-paid-tests", action="store_true", help="유료 점검 실행 (터미널에서 yes 입력 필요)"
+    )
+    acc.add_argument("--include-dangerous", action="store_true", help="위험 점검 포함 (agy 로그아웃 가능)")
+    acc.add_argument(
+        "--model",
+        action="append",
+        default=[],
+        metavar="HARNESS=ID",
+        help="유료 점검이 쓸 모델 (예: claude=<모델 id>). 없으면 aliases.toml의 default 별칭",
+    )
+    acc.add_argument("--json", action="store_true")
 
     f = sub.add_parser("fixtures", help="녹화한 fixture 다루기")
     fsub = f.add_subparsers(dest="fixtures_cmd", required=True, parser_class=_Parser)
@@ -201,6 +245,11 @@ def main(
         return _agy_login(ctx, home_n=args.home, force=args.force, isatty=tty, out=out, err=err)
     if args.cmd == "agy-status":
         return _agy_status(ctx, count=args.homes, as_json=args.json, out=out, err=err)
+    if args.cmd == "cli" and args.cli_cmd == "status":
+        return _cli_status(ctx, as_json=args.json, out=out)
+    if args.cmd == "cli":
+        tty = sys.stdin.isatty() if isatty is None else isatty
+        return _cli_accept(args, ctx, isatty=tty, input_fn=input_fn, out=out, err=err)
     if args.checks_cmd == "list":
         return _list(_KINDS[args.kind], as_json=args.json, out=out)
     return _run(
@@ -374,7 +423,7 @@ def _follow(ctx: ck.CheckContext, baselines: dict[str, str]) -> list[dict[str, A
         exe = ctx.exe.get(harness)
         base = baselines.get(harness)
         if base is not None:
-            pinned = store.ensure_pinned(cap, exe=base, exe_name=harness)
+            pinned = store.ensure_pinned(cap, exe=base, exe_name=harness, fallbacks=False)
         else:
             pinned = store.ensure_pinned(cap, exe=exe)
         followed = store.follow_up(cap, exe=exe)
@@ -426,6 +475,8 @@ def _follow_lines(row: dict[str, Any]) -> list[str]:
             f"  → 시험한 버전({tested})의 {harness} 실행 파일이 있으면 "
             f"--baseline {harness}=<그 파일>로 먼저 고정한 뒤 다시 실행하세요"
         )
+    if fol["action"] == "refused" and fol["to_version"]:
+        lines.append(f"  → 그 버전을 쓰게 하려면: orch-p0 cli accept {harness} {fol['to_version']}")
     return lines
 
 
@@ -474,6 +525,208 @@ def _detect(
             for p in r["problems"]:
                 out.write(f"  - {p['code']}: {p['detail']}\n")
     return EXIT_OK if all(r["ok"] for r in rows) else EXIT_FAILED
+
+
+# ------------------------------------------------------------------ cli status / accept
+
+
+def _cli_status_row(ctx: ck.CheckContext, store: Any, harness: str) -> dict[str, Any]:
+    from orch import cliver
+
+    cap = ck.CAPABILITIES[harness]
+    det = ctx.probe(harness).detection
+    st = store.state(harness)
+    summ = store.summary(harness)
+    cur = summ["current"]
+    path_v = det.version
+    refused = st["refused"]
+    rejected = summ["rejected_why"]
+    stopped = summ.get("stopped")
+    update = "claude update" if harness == "claude" else "agy update (또는 설치 안내대로)"
+    if cur is not None and stopped and stopped.get("why") == "upgrade":
+        nxt = f"{update}: 관리 프로그램이 10분 안에 무료 검사를 하고 따라감"
+    elif cur is not None and stopped:
+        nxt = f"{update}, 또는 지금 버전을 그대로 쓰려면 orch-p0 cli accept {harness} {cur}"
+    elif cur is None:
+        if path_v and path_v in rejected:
+            nxt = f"orch-p0 cli accept {harness} {path_v}"
+        elif det.ok or path_v:
+            nxt = "orch-p0 detect --follow (또는 관리 프로그램을 띄우면 스스로 고정)"
+        else:
+            nxt = f"{harness}를 설치하세요 (시험한 범위 {cap.tested_versions})"
+    elif path_v and path_v != cur and (path_v in rejected or path_v in refused):
+        nxt = f"orch-p0 cli accept {harness} {path_v}"
+    elif summ["probation"]:
+        nxt = f"할 일 없음 (처음 시도 {summ['attempts']}/{cliver.PROBATION_ATTEMPTS} 지켜보는 중)"
+    else:
+        nxt = "할 일 없음"
+    return {
+        "harness": harness,
+        "tested_versions": cap.tested_versions,
+        "path": {"exe": det.exe, "version": path_v, "ok": det.ok},
+        "current": cur,
+        "how": summ["how"],
+        "mode": summ["mode"],
+        "previous": summ["previous"],
+        "probation": summ["probation"],
+        "attempts": summ["attempts"],
+        "baseline": summ["baseline"],
+        "accepted": summ["accepted"],
+        "stopped": stopped,
+        "rejected": rejected,
+        "refused": {
+            v: (r.get("problems") or [{}])[0].get("code") for v, r in refused.items() if isinstance(r, dict)
+        },
+        "next": nxt,
+    }
+
+
+_HOW_KO = {
+    "code_range": "시험한 범위",
+    "auto_free_check": "무료 점검으로 따라감",
+    "paid_conformance": "유료 점검으로 받아들임",
+}
+
+
+def _cli_status(ctx: ck.CheckContext, *, as_json: bool, out: TextIO) -> int:
+    """Free: the PATH CLIs run ``--version``/``--help`` only; orch's store is read."""
+    store = ctx.cli_versions()
+    rows = [_cli_status_row(ctx, store, h) for h in ("claude", "agy")]
+    if as_json:
+        out.write(json.dumps({"cli": rows}, ensure_ascii=False, indent=2) + "\n")
+        return EXIT_OK
+    for r in rows:
+        out.write(f"{r['harness']} (시험한 범위 {r['tested_versions']})\n")
+        out.write(f"  PATH: {r['path']['version'] or '버전 모름'} ({r['path']['exe']})\n")
+        if r["current"] is None:
+            out.write("  지금: 고정한 사본 없음\n")
+        else:
+            how = _HOW_KO.get(r["how"] or "", r["how"] or "?")
+            extra = f", 시험 기간 {r['attempts']}회째" if r["probation"] else ""
+            out.write(f"  지금: {r['current']} ({how}{extra})\n")
+        if r["stopped"]:
+            why = "제조사가 새 버전을 요구" if r["stopped"].get("why") == "upgrade" else "CLI 버전 이상"
+            out.write(f"  멈춤: 관리 프로그램이 이 CLI를 껐음 ({why}, {r['stopped'].get('at')})\n")
+        out.write(f"  이전: {r['previous'] or '없음'}\n")
+        for v, why in sorted(r["rejected"].items()):
+            out.write(f"  거부: {v} ({why})\n")
+        for v, code in sorted(r["refused"].items()):
+            out.write(f"  따라가지 않음: {v} ({code})\n")
+        out.write(f"  다음: {r['next']}\n")
+    return EXIT_OK
+
+
+def _cli_accept(
+    args: argparse.Namespace,
+    ctx: ck.CheckContext,
+    *,
+    isatty: bool,
+    input_fn: Callable[[str], str],
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    """The owner's acceptance of one CLI version (§4.7): the harness's paid checks on a
+    private copy of the build, then that copy pinned as how=paid_conformance."""
+    import time as _time
+
+    from orch.adapters.base import parse_version
+
+    harness, version = args.harness, args.version.strip()
+    if parse_version(version) is None:
+        err.write(f"orch-p0: 버전은 1.2.3 꼴입니다: {version!r}\n")
+        return EXIT_USAGE
+    cap = ck.CAPABILITIES[harness]
+    store = ctx.cli_versions()
+    src = os.path.abspath(os.path.expanduser(args.path)) if args.path else None
+    src = src or store.find_build(cap, version, exe=ctx.exe.get(harness))
+    if src is None:
+        err.write(
+            f"orch-p0: {harness} {version} 실행 파일을 찾지 못했습니다 (orch 사본, PATH, 이 맥에 남은 빌드). "
+            "--path로 주세요\n"
+        )
+        return EXIT_USAGE
+    paid = [
+        c
+        for c in ck.select(kinds=(ck.Kind.PAID,), include_dangerous=args.include_dangerous)
+        if c.harness == harness
+    ]
+    skipped = [
+        c.id
+        for c in ck.select(kinds=(ck.Kind.PAID,), include_dangerous=True)
+        if c.harness == harness and c.dangerous
+    ]
+    skipped = [] if args.include_dangerous else skipped
+    try:
+        _paid_models(args, ctx, paid)
+    except _UsageError as e:
+        err.write(f"orch-p0: {e}\n")
+        return EXIT_USAGE
+    gate_out = err if args.json else out
+    with store.candidate(cap, src) as cand:
+        if not cand.ok:
+            for p in cand.problems:
+                err.write(
+                    f"orch-p0: {harness} {cand.version or '?'}: 무료 점검 실패 - {p.code}: {p.detail}\n"
+                )
+            return EXIT_FAILED
+        if cand.version != version:
+            err.write(f"orch-p0: {src}는 {harness} {cand.version}입니다 ({version}이 아님)\n")
+            return EXIT_USAGE
+        gate_out.write(
+            f"{harness} {version}의 사본({cand.exe})에서 유료 점검 {len(paid)}개를 돌립니다. "
+            "모두 통과하면 orch가 이 버전을 씁니다.\n"
+        )
+        if skipped:
+            gate_out.write(f"위험 점검은 빼고 돌립니다(--include-dangerous로 포함): {', '.join(skipped)}\n")
+        if not paidgate.confirm_paid(
+            paid, flag_given=args.confirm_paid_tests, isatty=isatty, input_fn=input_fn, out=gate_out
+        ):
+            return EXIT_USAGE
+        ctx.paid_confirmed = True
+        ctx.exe[harness] = cand.exe
+        ctx.extra_allowed[harness] = ctx.extra_allowed.get(harness, frozenset()) | {version}
+        ctx._detections.clear()
+        if not args.json:
+            ctx.log = lambda msg: err.write(f"  … {msg}\n")
+        run_id = f"accept-{harness}-{version}-{int(_time.time())}"
+        reports: list[ck.CheckReport] = []
+        for c in paid:
+            if not args.json:
+                out.write(f"{c.id} (유료): {c.title}\n")
+                out.flush()
+            rep = ck.run_check(c, ctx)
+            reports.append(rep)
+            if not args.json:
+                _print_result(rep, out)
+        statuses = {r.check.id: r.result.status.value for r in reports}
+        passed = bool(reports) and all(r.result.status in (ck.Status.PASS, ck.Status.SKIP) for r in reports)
+        passed = passed and any(r.result.status is ck.Status.PASS for r in reports)
+        pinned = None
+        if passed:
+            evidence = {
+                "run_id": run_id,
+                "checks": statuses,
+                "skipped_dangerous": skipped,
+                "sha256": cand.sha256,
+                "models": {h: m for h, m in ctx.models.items() if h == harness},
+            }
+            pinned = store.accept(cap, cand, evidence=evidence)
+    doc = {"harness": harness, "version": version, "run_id": run_id, "checks": statuses, "accepted": passed}
+    if pinned is not None:
+        doc["pin"] = {"action": pinned.action, "version": pinned.version, "how": pinned.how}
+    if args.json:
+        out.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    elif passed:
+        out.write(
+            f"{harness} {version}: 받아들였습니다 (점검 {run_id}). 다음 실행부터 이 버전을 씁니다. "
+            "이 CLI 때문에 꺼 둔 offering은 관리 프로그램이 다음 검사(10분 안)에서 다시 켭니다.\n"
+        )
+    else:
+        bad = [i for i, v in statuses.items() if v not in (ck.Status.PASS.value, ck.Status.SKIP.value)]
+        out.write(
+            f"{harness} {version}: 받아들이지 않았습니다. 통과하지 못한 점검: {', '.join(bad) or '없음'}\n"
+        )
+    return EXIT_OK if passed else EXIT_FAILED
 
 
 # ------------------------------------------------------------------ list
@@ -548,6 +801,7 @@ def _run(
     paid = [c for c in selected if c.kind is ck.Kind.PAID]
     try:
         _paid_models(args, ctx, paid)
+        _extra_versions(args, ctx, err)
     except _UsageError as e:
         err.write(f"orch-p0: {e}\n")
         return EXIT_USAGE
@@ -581,6 +835,27 @@ def _run(
         parts = [f"{STATUS_KO[s]} {counts[s.value]}" for s in ck.Status if counts[s.value]]
         out.write(f"합계 {len(reports)}개: " + ", ".join(parts) + "\n")
     return code
+
+
+def _extra_versions(args: argparse.Namespace, ctx: ck.CheckContext, err: TextIO) -> None:
+    """``--cli HARNESS=VERSION``: these checks may run on that version outside
+    tested_versions (``CheckContext.extra_allowed``), with a warning line each."""
+    from orch.adapters.base import parse_version, version_in_range
+
+    for item in getattr(args, "cli", ()):
+        harness, sep, version = item.partition("=")
+        version = version.strip()
+        if not sep or harness not in ck.CAPABILITIES or parse_version(version) is None:
+            names = ", ".join(ck.CAPABILITIES)
+            raise _UsageError(f"--cli는 하네스=버전 꼴입니다 (하네스: {names}, 버전: 1.2.3): {item!r}")
+        tested = ck.CAPABILITIES[harness].tested_versions
+        ctx.extra_allowed[harness] = ctx.extra_allowed.get(harness, frozenset()) | {version}
+        if not version_in_range(parse_version(version), tested):
+            err.write(
+                f"경고: {harness} {version}은(는) 시험한 범위({tested}) 밖입니다. 이 점검만 그 버전에서 "
+                "돌고, orch가 쓰는 버전은 바뀌지 않습니다"
+                f"(쓰게 하려면 orch-p0 cli accept {harness} {version})\n"
+            )
 
 
 def _paid_models(args: argparse.Namespace, ctx: ck.CheckContext, paid: Sequence[ck.Check]) -> None:

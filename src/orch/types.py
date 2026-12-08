@@ -66,6 +66,10 @@ class ErrorKind(StrEnum):
     #: settings not in effect, a startup failure such as sandbox_required_unavailable.
     #: classify.py maps it to harness_drift (§5 "플래그 거부, 설정 불일치").
     HARNESS = "harness"
+    #: The CLI says this version may no longer be used and asks for an update (a vendor
+    #: forced upgrade). classify.py maps it to transient with ``cli_upgrade`` set; the
+    #: manager then follows a newer CLI on PATH or asks the person to update (§4.7).
+    UPGRADE_REQUIRED = "upgrade_required"
     UNKNOWN = "unknown"
 
 
