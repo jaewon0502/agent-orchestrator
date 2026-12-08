@@ -23,6 +23,19 @@ its environment; it reads the keychain when it needs one). ``start_detached`` al
 each login, so it is never written into a plist). Logs go to ``paths.logs`` with
 ``Umask`` 077, so launchd creates them 0600.
 
+``PYTHONPATH``: none of the parent's. When ``sys.executable`` would not import this
+orch without help (a source checkout run through PYTHONPATH or from its ``src``
+directory), the job gets ``PYTHONPATH`` set to the one directory that holds the imported
+``orch`` package, so the manager runs the same code as the CLI that registered it
+(:func:`child_pythonpath`). That decision is a guess from this interpreter's own settings;
+the import check decides. Before it writes the plists or starts a manager, the python
+imports ``orch.manager`` and ``orch.manager.watch`` with exactly the job's environment
+(working directory ``/``) and says which orch it got. When that is not this CLI's orch
+(none, or another copy: the job sees another user site than this process, an older
+install), the check runs once more with ``PYTHONPATH`` set to this orch's folder and the
+jobs get that environment. When neither gets this orch, nothing is written or started
+and the LaunchdError names the fix.
+
 Label prefix (OWNER-OK 2026-12-06): ``io.github.<GitHub login>`` or ``local.<computer
 name>``, detected by the setup guide, shown to the person (who may change it) and stored
 in the local setup file (``orch.owner_names``). ``install``, ``uninstall`` and ``status``
@@ -45,9 +58,12 @@ Tests build plist bytes and pass a fake ``run``; nothing here calls the real
 
 from __future__ import annotations
 
+import functools
+import importlib.machinery
 import os
 import plistlib
 import re
+import signal
 import stat
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
@@ -55,12 +71,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import orch
 from orch import redact
 from orch.human.server import SocketPathTooLong, check_socket_path
 from orch.paths import Paths
 
 __all__ = [
     "DEFAULT_LABEL_PREFIX",
+    "IMPORT_CHECK_CODE",
+    "IMPORT_CHECK_TIMEOUT_S",
     "LABEL_PREFIX_HINT_KO",
     "LAUNCHCTL",
     "MANAGER_MODULE",
@@ -69,13 +88,19 @@ __all__ = [
     "InstallReport",
     "LaunchdError",
     "check_label_prefix",
+    "child_pythonpath",
     "default_agents_dir",
+    "first_error_line",
     "install",
     "labels",
     "launch_env",
+    "log_error_line",
+    "log_size",
     "manager_log",
     "manager_plist",
+    "pth_dirs",
     "resolve_label_prefix",
+    "site_search_path",
     "start_detached",
     "status",
     "uninstall",
@@ -110,6 +135,18 @@ _ORCH_ENV_RE = re.compile(r"^ORCH_[A-Z0-9_]{1,64}$")
 _FALLBACK_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 _LABEL_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$")
 LABEL_PREFIX_HINT_KO = "영문·숫자로 시작하고 영문·숫자·점(.)·하이픈(-)만 64자까지 씁니다"
+#: What the import check runs (``python -c``): both modules the jobs start, then prints
+#: the folder of the orch it imported (compared with this CLI's, module docstring).
+IMPORT_CHECK_CODE = f"import {MANAGER_MODULE}, {WATCHDOG_MODULE}, orch; print(orch.__path__[0])"
+#: P1a-DEFAULT: how long the import check may take (a cold interpreter start on a busy Mac).
+IMPORT_CHECK_TIMEOUT_S = 30.0
+#: P1a-DEFAULT: how much of a log's end :func:`log_error_line` reads.
+_LOG_TAIL_BYTES = 16 * 1024
+_LOG_TAIL_LINES = 40
+_PTH_READ_MAX = 1 << 16
+_ERROR_LINE_RE = re.compile(
+    r"Error\b|Exception\b|Errno|Operation not permitted|Permission denied|No module named|Fatal Python error"
+)
 
 Runner = Callable[..., "subprocess.CompletedProcess[Any]"]
 
@@ -179,9 +216,115 @@ def _watchdog_log(paths: Paths) -> Path:
     return paths.logs / "watchdog.out.log"
 
 
+def _same_dir(a: str, b: Path) -> bool:
+    try:
+        return Path(a).resolve() == b
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def child_pythonpath(orch_dir: str | os.PathLike[str] | None, search_path: Sequence[str]) -> str | None:
+    """PYTHONPATH for a ``python -m orch.manager`` child so it imports the ``orch`` package
+    in ``orch_dir`` (the directory of its ``__init__.py``); None when it needs none.
+
+    ``search_path``: where that python looks without PYTHONPATH (:func:`site_search_path`;
+    the job's working directory, the state root, holds no orch). When the first ``orch``
+    there is not this one (none, or another copy, such as an older install), the parent of
+    ``orch_dir`` alone is the answer. P1a-DEFAULT: the job runs the code of the CLI that
+    set it up, never another copy that happens to be installed.
+    No process is started: this is a guess, and :func:`install` and :func:`start_detached`
+    check it with the job's own environment, correcting it when it is wrong (module
+    docstring).
+    """
+    if orch_dir is None:
+        return None
+    pkg = Path(orch_dir).resolve()
+    try:
+        spec = importlib.machinery.PathFinder.find_spec("orch", [p for p in search_path if p])
+    except (ImportError, OSError, ValueError):
+        spec = None
+    locations = list(spec.submodule_search_locations or ()) if spec is not None else []
+    if any(_same_dir(loc, pkg) for loc in locations):
+        return None
+    return str(pkg.parent)
+
+
+def pth_dirs(sitedir: str) -> list[str]:
+    """Directories the ``.pth`` files of ``sitedir`` add to ``sys.path`` at start, as
+    ``site`` reads them (sorted names; comment and blank lines skipped; only existing
+    paths). ``import`` lines are not run, so a path they would add is not seen."""
+    try:
+        names = sorted(n for n in os.listdir(sitedir) if n.endswith(".pth") and not n.startswith("."))
+    except OSError:
+        return []
+    out: list[str] = []
+    for name in names:
+        try:
+            with open(os.path.join(sitedir, name), encoding="utf-8-sig", errors="replace") as f:
+                lines = f.read(_PTH_READ_MAX).splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if not line.strip() or line.startswith("#") or line.startswith(("import ", "import\t")):
+                continue
+            path = os.path.join(sitedir, line.rstrip())
+            if os.path.exists(path):
+                out.append(path)
+    return out
+
+
+def site_search_path() -> list[str]:
+    """Where a fresh ``sys.executable`` with no PYTHONPATH finds packages: the standard
+    library, the user site when this python enables it, and the site directories with
+    what their ``.pth`` files add. Built from the interpreter's configuration, never from
+    this process's ``sys.path``, which PYTHONPATH, ``-m`` from a source directory or a
+    test runner may have changed."""
+    import site
+    import sysconfig
+
+    out: list[str] = []
+    for key in ("stdlib", "platstdlib"):
+        try:
+            out.append(sysconfig.get_path(key))
+        except KeyError:
+            pass
+    sitedirs = [site.getusersitepackages()] if site.ENABLE_USER_SITE else []
+    for d in (*sitedirs, *site.getsitepackages()):
+        if os.path.isdir(d):
+            out += [d, *pth_dirs(d)]
+    return list(dict.fromkeys(p for p in out if p))
+
+
+def _orch_dir() -> Path | None:
+    """The resolved folder of the imported orch package (None when it has no path)."""
+    locations = list(getattr(orch, "__path__", ()))
+    if not locations:
+        return None
+    try:
+        return Path(locations[0]).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+@functools.cache
+def _child_pythonpath() -> str | None:
+    """:func:`child_pythonpath` for the imported orch and ``sys.executable`` (decided once)."""
+    return child_pythonpath(_orch_dir(), site_search_path())
+
+
+def _env_value(key: str, value: str) -> str:
+    """``value`` when it may go into a job's environment; LaunchdError otherwise."""
+    if "\x00" in value or "\n" in value:
+        raise LaunchdError(f"환경변수 {key} 값에 쓸 수 없는 글자가 있습니다")
+    if redact.find(value):
+        raise LaunchdError(f"환경변수 {key} 값이 비밀값처럼 보여 launchd 설정에 넣지 않았습니다")
+    return value
+
+
 def launch_env(environ: Mapping[str, str] | None = None, *, extra_keys: Sequence[str] = ()) -> dict[str, str]:
     """PATH, HOME, LANG, the docker client settings, ``extra_keys`` and ORCH_* overrides
-    of ``environ``; nothing else.
+    of ``environ``, and PYTHONPATH when ``sys.executable`` needs it to import this orch
+    (:func:`child_pythonpath`; never ``environ``'s own); nothing else.
 
     Raises LaunchdError when a kept value looks like a secret (orch.redact).
     """
@@ -196,11 +339,12 @@ def launch_env(environ: Mapping[str, str] | None = None, *, extra_keys: Sequence
     for key in sorted(env):
         if _ORCH_ENV_RE.match(key) and env[key]:
             out[key] = env[key]
+    out.pop("PYTHONPATH", None)  # extra_keys cannot bring the parent's back
+    root = _child_pythonpath()
+    if root:
+        out["PYTHONPATH"] = root
     for key, value in out.items():
-        if "\x00" in value or "\n" in value:
-            raise LaunchdError(f"환경변수 {key} 값에 쓸 수 없는 글자가 있습니다")
-        if redact.find(value):
-            raise LaunchdError(f"환경변수 {key} 값이 비밀값처럼 보여 launchd 설정에 넣지 않았습니다")
+        _env_value(key, value)
     return out
 
 
@@ -208,6 +352,153 @@ def _check_python(python: str) -> str:
     if not python or not os.path.isabs(python):
         raise LaunchdError("관리 프로그램을 돌릴 python 경로는 절대 경로여야 합니다")
     return python
+
+
+# --------------------------------------------------------------------------- errors in output
+
+
+def first_error_line(text: str) -> str | None:
+    """The first line of ``text`` that reads as an error (an exception line, errno text,
+    'No module named'); a traceback header and its indented frame lines are skipped."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or raw[:1].isspace() or line.startswith("Traceback"):
+            continue
+        if _ERROR_LINE_RE.search(line):
+            return line
+    return None
+
+
+def _last_line(text: str) -> str | None:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines[-1] if lines else None
+
+
+def log_size(path: Path) -> int:
+    """Bytes in the log at ``path`` now (0 when missing, unreadable or not a regular file):
+    where the next run's lines start, for :func:`log_error_line`."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) else 0
+
+
+def log_error_line(path: Path, *, start: int = 0) -> str | None:
+    """Of the last lines written to the log at ``path`` after byte ``start``: the first
+    error line (:func:`first_error_line`), else the last line; redacted. None when nothing
+    was written there. A symlink is not followed; only the end of the log is read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            size = st.st_size
+            start = start if 0 <= start <= size else 0  # truncated since: read it all
+            begin = max(start, size - _LOG_TAIL_BYTES)
+            f.seek(begin)
+            data = f.read(size - begin)
+    except OSError:
+        return None
+    lines = data.decode("utf-8", "replace").splitlines()
+    if begin > start:
+        lines = lines[1:]  # the read started inside a line
+    tail = "\n".join(lines[-_LOG_TAIL_LINES:])
+    line = first_error_line(tail) or _last_line(tail)
+    return redact.redact(line) if line else None
+
+
+# --------------------------------------------------------------------------- import check
+
+
+def _import_refusal_ko(python: str, why: str) -> str:
+    # The fix first, then why and the long path: callers may cut the line (the home
+    # screen at 200 characters). A uv environment has no pip.
+    return (
+        "관리 프로그램을 돌릴 python이 이 orch를 불러오지 못합니다. 그 python 환경에 orch를 설치하고 "
+        "다시 하세요(uv 환경: uv pip install --python <그 python> -e <orch 저장소>, "
+        f"그 밖: <그 python> -m pip install -e <orch 저장소>). 까닭: {why}. python: {python}"
+    )
+
+
+def _text(data: Any) -> str:
+    return data.decode("utf-8", "replace") if isinstance(data, bytes) else (data or "")
+
+
+def _import_once(run: Runner, python: str, env: Mapping[str, str]) -> tuple[str | None, str, bool]:
+    """One import check run: (the orch folder it printed or None, why not, whether the
+    python ran at all)."""
+    try:
+        cp = run(
+            [python, "-c", IMPORT_CHECK_CODE],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=IMPORT_CHECK_TIMEOUT_S,
+            check=False,
+            env=dict(env),
+            cwd="/",
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"{int(IMPORT_CHECK_TIMEOUT_S)}초 안에 끝나지 않았습니다", False
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"실행하지 못했습니다 ({getattr(e, 'strerror', None) or type(e).__name__})", False
+    if cp.returncode != 0:
+        err = _text(cp.stderr)
+        return None, first_error_line(err) or _last_line(err) or f"종료 코드 {cp.returncode}", True
+    found = _last_line(_text(cp.stdout))
+    return found, "" if found else "어느 orch를 불러왔는지 알려 주지 않았습니다", True
+
+
+def _check_import(run: Runner, python: str, env: Mapping[str, str]) -> dict[str, str]:
+    """The environment the jobs get: ``env`` when ``python`` imports the manager and the
+    watchdog from this CLI's orch with exactly it, in ``/``, as the jobs will; else ``env``
+    with PYTHONPATH set to this orch's folder when that does (one more run). LaunchdError
+    when neither does, or the python cannot run (module docstring).
+
+    P1a-DEFAULT: the job runs the code of the CLI that set it up, never another copy;
+    a printed folder is compared resolved, so a symlinked site directory is the same orch.
+    """
+    want = _orch_dir()
+    found, why, ran = _import_once(run, python, env)
+    if found is not None and (want is None or _same_dir(found, want)):
+        return dict(env)
+    if ran and want is not None and env.get("PYTHONPATH") != str(want.parent):
+        retry = {**env, "PYTHONPATH": _env_value("PYTHONPATH", str(want.parent))}
+        found, why, _ = _import_once(run, python, retry)
+        if found is not None and _same_dir(found, want):
+            return retry
+    if found is not None:
+        why = f"다른 위치의 orch를 불러옵니다({found}). 이 orch: {want}"
+    raise LaunchdError(_import_refusal_ko(python, redact.redact(why)[:200]))
+
+
+def _popen_run(popen: Callable[..., Any]) -> Runner:
+    """``subprocess.run`` look-alike on ``popen`` (own session; the group is killed on
+    timeout): a caller whose ``popen`` refuses process starts refuses the check too."""
+
+    def run(
+        argv: Sequence[str], *, timeout: float | None = None, **kw: Any
+    ) -> subprocess.CompletedProcess[Any]:
+        kw.pop("check", None)
+        if kw.pop("capture_output", False):
+            kw["stdout"] = kw["stderr"] = subprocess.PIPE
+        proc = popen(list(argv), start_new_session=True, close_fds=True, **kw)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.communicate()
+            raise
+        return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
+
+    return run
 
 
 def _plist(d: Mapping[str, Any]) -> bytes:
@@ -413,7 +704,8 @@ def install(
     label). Agents of this install under an older prefix are booted out and their plists
     removed first (DN-28), so two managers never watch one state root. Raises LaunchdError
     before writing anything when the inputs are unusable, the state root cannot hold the
-    socket, or another install owns the labels.
+    socket, another install owns the labels, or ``python`` cannot import the manager of
+    this orch with the jobs' environment (the check runs through ``run``; module docstring).
     """
     mgr_label, wd_label = labels(resolve_label_prefix(paths, label_prefix))
     env = launch_env(environ)
@@ -425,6 +717,13 @@ def install(
     adir = Path(agents_dir) if agents_dir is not None else default_agents_dir()
     for label in plists:
         _check_label_owner(adir / f"{label}.plist", label, paths, uid)
+    checked = _check_import(run, python, env)
+    if checked != env:  # the check had to add this orch's folder (module docstring)
+        env = checked
+        plists = {
+            mgr_label: manager_plist(paths, python=python, env=env, label=mgr_label),
+            wd_label: watchdog_plist(paths, python=python, env=env, label=wd_label),
+        }
     paths.ensure()
     _ensure_log(manager_log(paths))
     _ensure_log(_watchdog_log(paths))
@@ -546,11 +845,14 @@ def start_detached(
 
     stdin is /dev/null and stdout/stderr append to :func:`manager_log` (0600), so the
     manager keeps running after the terminal closes. A second manager exits on its own
-    (the manager lock, §2.1).
+    (the manager lock, §2.1). Raises LaunchdError, starting nothing, when ``python``
+    cannot import the manager of this orch with that environment (checked through
+    ``popen``; the manager gets the environment the check settled on).
     """
     env = launch_env(environ, extra_keys=_DETACHED_ENV_KEYS)
     _check_python(python)
     _check_state_root(paths)
+    env = _check_import(_popen_run(popen), python, env)
     paths.ensure()
     log = manager_log(paths)
     _ensure_log(log)

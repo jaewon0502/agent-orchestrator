@@ -4,7 +4,8 @@ Tests build a :class:`Context` with fakes: their own Paths (short /tmp roots),
 string buffers for output, a fake ``interactive``, a fake client factory and
 fake runners. Nothing here runs claude or agy; ``run_attached`` runs only the
 ``security`` argv of ``creds.keychain_add_argv`` and ``launchd_run`` only
-``/bin/launchctl``, both after the person chose so.
+``/bin/launchctl`` plus the free import check of the job python
+(``launchd.IMPORT_CHECK_CODE``), both after the person chose so.
 """
 
 from __future__ import annotations

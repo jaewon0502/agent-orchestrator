@@ -28,7 +28,11 @@ Steps, in order (P1a):
    two agents do and how to remove them, and lets the person change the prefix. Then
    LaunchAgents (launchd.install with that prefix) unless the person says n (§18.1
    "처음이면 launchd 상주·감시 작업을 등록한다"); otherwise an offer to start the manager
-   now in the background, which leaves the step "skipped": it has no watchdog.
+   now in the background, which leaves the step "skipped": it has no watchdog. After
+   registering, the step is done only when the manager answers on its socket, waited for
+   up to :data:`MANAGER_FIRST_START_WAIT_S` (the first launchd start may wait on a macOS
+   folder-access prompt). Otherwise it shows the manager log and its first error line
+   and offers to wait again; "n" leaves the agents registered and the step "skipped".
 7. ``policy``: `policy diff` then `policy apply` through the socket (identity code).
 
 Progress and the names are kept in ``<state_root>/setup.json`` (0600), so leaving in
@@ -66,7 +70,16 @@ from orch.creds import CLAUDE_TOKEN_ACCOUNT, keychain_add_argv
 from orch.human.client import HumanError, ManagerUnavailable, TtyIO, confirm_enter
 from orch.human.protocol import Op
 from orch.human.server import SocketPathTooLong, check_socket_path
-from orch.launchd import LABEL_PREFIX_HINT_KO, WATCHDOG_INTERVAL_S, LaunchdError, check_label_prefix, labels
+from orch.launchd import (
+    LABEL_PREFIX_HINT_KO,
+    WATCHDOG_INTERVAL_S,
+    LaunchdError,
+    check_label_prefix,
+    labels,
+    log_error_line,
+    log_size,
+    manager_log,
+)
 from orch.owner_names import LocalNames, OwnerNames
 from orch.paths import Paths
 
@@ -75,6 +88,8 @@ from .fmt import clean_block, clean_line
 
 __all__ = [
     "AGY_CHECK_TIMEOUT_S",
+    "MANAGER_FIRST_START_WAIT_S",
+    "MANAGER_WAIT_S",
     "STATE_FILE",
     "STEPS",
     "AgyLoginCheck",
@@ -113,6 +128,9 @@ _MAX_ANSWERS = 30
 _MAX_ROUNDS = 10
 #: P1a-DEFAULT: how long the policy step waits for a manager started a moment ago.
 MANAGER_WAIT_S = 10.0
+#: P1a-DEFAULT: how long the resident step waits for the manager launchd starts first.
+#: Long enough to notice and answer a macOS folder-access (privacy) prompt for python.
+MANAGER_FIRST_START_WAIT_S = 120.0
 #: P1a-DEFAULT: how long `agy usage` may take in the setup check.
 AGY_CHECK_TIMEOUT_S = 30.0
 _DIFF_LINES = 60
@@ -523,6 +541,7 @@ class SetupDeps:
     clock: Callable[[], float]
     sleep: Callable[[float], None]
     manager_wait_s: float = MANAGER_WAIT_S
+    first_start_wait_s: float = MANAGER_FIRST_START_WAIT_S
     #: GitHub login or computer name (owner_names.detect with the CLI's runner).
     detect_names: Callable[[], OwnerNames] = _hostname_names
     #: check_agy_login with the CLI's runner, in agy login home 1.
@@ -798,20 +817,21 @@ class SetupGuide:
         else:
             return "pending"
         if ans in ("y", ""):
+            log = manager_log(self.paths)
+            log_start = log_size(log)  # the new manager's lines come after this
             try:
                 report = self.deps.install_launchd(self.paths, label_prefix=local.label_prefix)
             except Exception as e:  # LaunchdError, OSError: report and let the person decide
                 msg = getattr(e, "message_ko", None) or type(e).__name__
-                self._w(f"등록하지 못했습니다: {clean_line(msg, 200)}\n")
+                self._w(f"등록하지 못했습니다: {clean_line(msg, 400)}\n")
                 return "pending"
             for err in getattr(report, "errors", ()):
                 self._w(f"  {clean_line(err, 200)}\n")
             if getattr(report, "errors", ()):
                 self._w("launchd 등록이 끝나지 않았습니다.\n")
                 return "pending"
-            self._w("등록했습니다. 관리 프로그램이 곧 뜹니다.\n")
             self.deps.started_manager = True
-            return "done"
+            return self._await_first_start(log, log_start)
         if self._manager_up():
             self._w("관리 프로그램이 이미 떠 있습니다.\n")
             return "skipped"
@@ -824,17 +844,50 @@ class SetupGuide:
             pid = self.deps.start_manager(self.paths)
         except Exception as e:
             msg = getattr(e, "message_ko", None) or type(e).__name__
-            self._w(f"띄우지 못했습니다: {clean_line(msg, 200)}\n")
+            self._w(f"띄우지 못했습니다: {clean_line(msg, 400)}\n")
             return "pending"
         self.deps.started_manager = True
         self._w(f"띄웠습니다 (pid {pid}). launchd 감시 작업은 없습니다.\n")
         return "skipped"
 
+    def _await_first_start(self, log: Path, log_start: int) -> str:
+        """After launchd registration: "done" only once the manager answers; otherwise its
+        log and first error line, and another wait on Enter."""
+        wait_s = self.deps.first_start_wait_s
+        self._w(
+            f"launchd에 등록했습니다. 관리 프로그램이 답하기를 기다립니다 (최대 {int(wait_s)}초).\n"
+            "macOS가 python의 폴더 접근을 물으면 허용을 누르세요.\n"
+        )
+        for _ in range(_MAX_ROUNDS):
+            if self._wait_for_manager(wait_s) is not None:
+                self._w("관리 프로그램이 떴습니다.\n")
+                return "done"
+            self._w(f"관리 프로그램이 {int(wait_s)}초 안에 답하지 않았습니다.\n기록 파일: {log}\n")
+            line = log_error_line(log, start=log_start)
+            if line:
+                self._w(f"기록 끝부분의 첫 오류: {clean_line(line, 300)}\n")
+            else:
+                self._w("등록한 뒤로 관리 프로그램이 기록에 남긴 것이 없습니다.\n")
+            self._w(
+                "macOS 접근 허용 창이 떠 있으면 허용하세요. 'No module named'나 'Operation not permitted'가 "
+                "보이면 시스템 설정 > 개인정보 보호 및 보안 > 파일 및 폴더(없으면 전체 디스크 접근 권한)에서 "
+                "python을 허용합니다. launchd가 관리 프로그램을 다시 띄웁니다.\n"
+            )
+            ans = self._ask("Enter 다시 기다리기 · n 나중에 · q 나가기 > ", ("", "n", "q"))
+            if ans == "n":
+                # P1a-DEFAULT: the agents stay registered (launchd keeps restarting the
+                # manager); "skipped", never "done", since it was not seen answering.
+                self._w("launchd 등록은 그대로 둡니다. 관리 프로그램이 뜨면 홈 화면에 보입니다.\n")
+                return "skipped"
+        return "pending"
+
     def _step_policy(self) -> str:
         for _ in range(_MAX_ROUNDS):
-            client = self._wait_for_manager()
+            client = self._wait_for_manager(self.deps.manager_wait_s if self.deps.started_manager else 0.0)
             if client is None:
                 self._w("관리 프로그램이 떠 있지 않아 반영하지 못했습니다.\n")
+                if self.deps.started_manager:
+                    self._w(f"기록 파일: {manager_log(self.paths)}\n")
                 ans = self._ask("Enter 다시 시도 · n 나중에 · q 나가기 > ", ("", "n", "q"))
                 if ans == "n":
                     return "skipped"
@@ -886,8 +939,10 @@ class SetupGuide:
             return True  # it answered
         return True
 
-    def _wait_for_manager(self) -> ClientLike | None:
-        deadline = self.deps.clock() + (self.deps.manager_wait_s if self.deps.started_manager else 0.0)
+    def _wait_for_manager(self, wait_s: float) -> ClientLike | None:
+        """A client once the manager answers (:meth:`_manager_up`), asked every 0.5 s for up
+        to ``wait_s``; None when it never did (0: asked once)."""
+        deadline = self.deps.clock() + wait_s
         while True:
             if self._manager_up():
                 return self.deps.client()

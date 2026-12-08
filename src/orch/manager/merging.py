@@ -806,8 +806,8 @@ class MergeMixin:
         is stored with a hold (``hold_one``, DB schema 3)."""
         self._release(card)
         if strike and card.spec.end_to_end:
-            # P1a-DEFAULT: the goal's end-to-end card cannot be reworked: its pin is immutable
-            # and main already holds every build, so a new test attempt fails its red check.
+            # P1a-DEFAULT: the goal's end-to-end card cannot be reworked: its pin is immutable,
+            # so a new test attempt could not replace the pinned tests that failed here.
             # Hold it for the person (like record_conflict) instead of a strike back to READY.
             hold, strike, hold_kind = True, False, HoldKind.CARD_PROBLEM
             reason = f"{reason}. {E2E_HOLD_KO}"

@@ -9,10 +9,13 @@ non-executing checks pass.
    added lines of the changed text files.
 2. ``red_check_stage`` (§3.2 item 6, test cards before the pin): the base
    tree plus only the test card's files, run in R2; every acceptance test
-   must be collected and fail. Once it passed, ``build_preview`` (DN-18)
-   runs each build card's criteria on the start tree the pin would give it:
-   placement problems fail the red check, the build card's own problems hold
-   it at the pin (the manager decides, ``preview_findings`` reads the runs).
+   must be collected and fail. For the end-to-end card the base is the
+   attempt base with the goal's build work undone when the attempt started
+   after a build merged (``red_base_tree``, P1a-DEFAULT). Once it passed,
+   ``build_preview`` (DN-18) runs each build card's criteria on the start
+   tree the pin would give it: placement problems fail the red check, the
+   build card's own problems hold it at the pin (the manager decides,
+   ``preview_findings`` reads the runs).
 3. Acceptance criteria (§8.1 item 3): the candidate with the pinned
    acceptance originals and the base's protected test-config files laid over
    it (``acceptance_check_tree``), pinned hashes verified, then the card's
@@ -122,6 +125,14 @@ COVERAGE_NOTE_KO = "커버리지 검사(§8.1 5번)는 P1a에서 하지 않습�
 NO_FULL_TEST_NOTE_KO = "전체 테스트 명령이 정해지지 않아 §8.1 4번을 건너뛰었습니다"
 NO_CRITERIA_NOTE_KO = "done_criteria가 없어 §8.1 3번을 건너뛰었습니다"
 UNRUN_NEW_TESTS_KO = "카드가 새로 추가한 테스트 파일은 §8.1 3·4번 실행에서 뺐습니다"
+#: P1a-DEFAULT (§3.2 item 6, 2026-12-08): the end-to-end card's red check ran on its attempt
+#: base with the goal's build work undone (``run_checks`` ``red_base_tree``), not on the
+#: attempt base itself, which already holds that build. Told to the judge and to the next worker.
+E2E_RED_BASE_NOTE_KO = (
+    "종단 수락 카드라 red 확인은 작업을 시작한 main에서 이 목표 build 카드들의 owns_paths만 "
+    "병합 전으로 되돌린 트리에서 했습니다. 작업을 시작한 main에는 build가 병합되어 있어 "
+    "테스트가 통과할 수 있습니다"
+)
 #: DN-25: head of the judge summary line naming the rules code already proved on this change.
 PROVED_KO = "관리 프로그램이 증명함"
 #: DN-25: a plan card's changes to protected, hijack or test-config files are not proved.
@@ -1617,7 +1628,14 @@ def red_check_stage(
     acceptance paths taken from ``test_result_tree`` (``acceptance_paths``:
     AP(T), every acceptance glob of the test card; default the card's
     ``owns_paths``, which intake keeps inside AP(T) and nonexec keeps the
-    changes inside). ``base_tree`` is the test attempt's start tree.
+    changes inside). ``base_tree`` is the test attempt's start tree, except for
+    the goal-wide end-to-end card whose attempt started after a build card of the
+    goal merged: then it is that start tree with the owns_paths of the goal's
+    merged build cards as they were just before each merge (P1a-DEFAULT,
+    2026-12-08; ``repos.e2e_red_base``). With the build on the attempt base its
+    tests already pass there, so every retry would be refused as vacuous and the
+    lineage held after three paid runs. Every other file stays, so other goals'
+    tests under a shared directory still collect and U7 below still sees them.
     ``required_test_ids``: the build cards' acceptance ids for this test card
     (plus its own); they are split over the card's criteria.
 
@@ -2721,6 +2739,8 @@ class CheckReport:
         for f in self.failures:
             where = f.path + (f":{f.line}" if f.line else "") if f.path else ""
             lines.append(f"- {where + ': ' if where else ''}{f.detail_ko}")
+        if E2E_RED_BASE_NOTE_KO in self.notes_ko and self.stage is Stage.RED_CHECK:
+            lines.append(f"- {E2E_RED_BASE_NOTE_KO}")
         if self.flaky:
             lines.append(f"- 기준에서도 결과가 엇갈리는 기존 테스트(격리): {_ids(list(self.flaky))}")
         if self.unrun_new_tests:
@@ -2807,6 +2827,8 @@ class CheckReport:
                 f"- red 확인(§3.2 6번): {state}, 수집 {c.get('red_collected', 0)}개 중 "
                 f"실패 {c.get('red_failed', 0)}개, 통과 {c.get('red_passed', 0)}개"
             )
+            if E2E_RED_BASE_NOTE_KO in self.notes_ko:
+                lines.append(f"  {E2E_RED_BASE_NOTE_KO}")
         if self.acceptance is not None and not self.acceptance.infra:
             state = "통과" if self.acceptance.ok else "실패"
             lines.append(
@@ -2961,6 +2983,7 @@ def run_checks(
     full_test: DoneCriterion | None = None,
     phase: Phase = "attempt",
     build_tests: Sequence[BuildTests] = (),
+    red_base_tree: str | None = None,
     lock_held: bool = False,
 ) -> CheckReport:
     """Every deterministic check of §8.1 on one candidate tree; stops at the first failing stage.
@@ -2986,6 +3009,11 @@ def run_checks(
       (§3.2 item 6) instead of items 3-4; ``merge`` requires them to pass.
     - ``build_tests``: a test card's build cards for the red check's placement
       rule (``placement_problems``).
+    - ``red_base_tree``: the tree the red check measures against in place of
+      ``base_tree`` (P1a-DEFAULT, §3.2 item 6): the end-to-end card's attempt
+      base with the goal's build work undone (``repos.e2e_red_base``); the report then carries
+      ``E2E_RED_BASE_NOTE_KO`` for the judge and the next worker. Only read for
+      a test card at ``phase="attempt"``.
     - ``job_id``: prefix of every R2 job id (``-red``, ``-acc``, ``-fb``,
       ``-fc``...); unique among concurrent checks (the attempt id), at most
       55 characters.
@@ -3094,10 +3122,12 @@ def run_checks(
 
     # §3.2 item 6: a test card before its pin.
     if spec.kind is CardKind.TEST and phase == "attempt":
+        if red_base_tree is not None:
+            notes.append(E2E_RED_BASE_NOTE_KO)
         red = red_check_stage(
             r2,
             canonical,
-            base_tree=base_tree,
+            base_tree=red_base_tree if red_base_tree is not None else base_tree,
             test_result_tree=candidate_tree,
             card=spec,
             required_test_ids=required,

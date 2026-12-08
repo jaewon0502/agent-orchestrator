@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from cli_fakes import FakeIO, make_ctx, short_paths
+from cli_fakes import FakeIO, import_check_stdout, make_ctx, short_paths
 from orch import owner_names
 from orch.cli import commands
 from orch.cli.setup import STATE_FILE, load_state, popen_runner, save_state
@@ -257,12 +257,14 @@ def _stub_bin(tmp_path: Path, *names: str) -> str:
 
 
 class LaunchctlRun:
+    """launchctl fake; the import check before an install answers as a python with this orch."""
+
     def __init__(self) -> None:
         self.argvs: list[list[str]] = []
 
     def __call__(self, argv, **kw):
         self.argvs.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0, b"", b"")
+        return subprocess.CompletedProcess(argv, 0, import_check_stdout(argv), b"")
 
 
 def test_setup_deps_run_the_free_checks_through_ctx_popen(paths, tmp_path):

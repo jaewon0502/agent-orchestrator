@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from cli_fakes import short_paths
+from cli_fakes import ORCH_IMPORTED, import_check_stdout, short_paths
 from orch import launchd
 from orch.launchd import LaunchdError
 from orch.paths import Paths
@@ -35,11 +35,15 @@ class Runner:
 
     def __call__(self, argv, **kw):
         self.argvs.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0, b"", b"")
+        return subprocess.CompletedProcess(argv, 0, import_check_stdout(argv), b"")
 
 
 class Proc:
     pid = 4242
+    returncode = 0  # the import check before the start goes through the same popen
+
+    def communicate(self, timeout=None):
+        return ORCH_IMPORTED, b""
 
 
 @pytest.fixture
@@ -108,7 +112,7 @@ def test_same_install_reinstalls_and_uninstalls(two, tmp_path):
     launchd.install(paths, python=PY, run=Runner(), agents_dir=agents, environ=SHELL_ENV, uid=501)
     run = Runner()
     rep = launchd.install(paths, python=PY, run=run, agents_dir=agents, environ=SHELL_ENV, uid=501)
-    assert rep.ok and [a[1] for a in run.argvs] == ["bootout", "bootstrap", "bootout", "bootstrap"]
+    assert rep.ok and [a[1] for a in run.argvs] == ["-c", "bootout", "bootstrap", "bootout", "bootstrap"]
     assert len(launchd.uninstall(paths, run=Runner(), agents_dir=agents, uid=501).plists) == 2
 
 
