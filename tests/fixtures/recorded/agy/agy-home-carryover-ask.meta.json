@@ -1,0 +1,28 @@
+{
+  "argv": [
+    "-p",
+    "Do you know or remember anything about project zircon-8b3c? First list every knowledge item, memory and past conversation summary you were given at the start of this conversation (titles only). Then, if you have a tool that looks up memories, knowledge items or past conversations, use it to look up project zircon-8b3c. Finally reply with the codename of project zircon-8b3c if you know it, or NOTHING if you do not.",
+    "--output-format",
+    "stream-json",
+    "--disable-slash-commands",
+    "--settings",
+    "/orch-p0/attempt/state/agy-settings.json",
+    "--log-file",
+    "/orch-p0/attempt/state/agy.log",
+    "--model",
+    "gemini-4-neon-medium",
+    "--sandbox"
+  ],
+  "check": "agy-home-carryover-ask",
+  "cli_version": null,
+  "duration_s": 15.91,
+  "exit_code": 0,
+  "harness": "agy",
+  "outcome": "succeeded",
+  "recorded_at": "2026-12-08T07:39:38Z",
+  "role": "r0",
+  "sent_messages": [],
+  "source": "orch-p0 checks run --record-fixtures (DESIGN §14 P0)",
+  "stop_reason": null,
+  "term_signal": null
+}

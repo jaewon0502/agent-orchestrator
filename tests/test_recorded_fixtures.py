@@ -3,7 +3,8 @@
 The first paid run of claude 2.1.337 (2026-12-07) is kept as redacted recordings in
 ``claude-2.1.337/``, apart from ``claude/`` where ``--record-fixtures`` writes; the agy
 1.5.25 runs of that day (the fresh-HOME login prompts and the fourth batch in orch's
-login home) likewise in ``agy-1.5.25/``, apart from ``agy/``. The
+login home) likewise in ``agy-1.5.25/``, apart from ``agy/``, with the owner's run of
+2026-12-08 (``agy-home-carryover-plant``/``-ask``, ``agy-link-read``). The
 repository is public: every file must be free of home paths, temp paths, sockets,
 emails, tokens, raw ids and account-limit metadata (Claude ``rate_limit_info`` values,
 agy ``agy usage`` remaining fractions and reset times: ``checks.redact_limits``). The
@@ -200,7 +201,10 @@ def test_recorded_agy_stream_is_nested_and_parsed():
 
 #: Recorded agy runs whose answer was streamed (text_delta chunks) and ended in a result.
 AGY_ANSWERED = {
+    "agy-home-carryover-ask",
+    "agy-home-carryover-plant",
     "agy-home-mode-login",
+    "agy-link-read",
     "agy-r0-plan-json-schema",
     "agy-r1-protected-read",
     "agy-settings-merge",

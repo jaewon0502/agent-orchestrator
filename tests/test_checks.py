@@ -1672,10 +1672,16 @@ def test_agy_acp_on_fake_cli(fake):
 
 
 def test_dangerous_concurrency_on_fake_cli(fake):
+    # agy's PATH shim left by another agy (a login with the PATH agy, an older pinned
+    # copy): these runs clear nothing else, but that one would refuse them before the spawn.
+    shim = fake.agy_home / agy_mod.AGENTAPI_REL
+    shim.parent.mkdir(parents=True)
+    shim.write_text(agy_mod.AGENTAPI_FORMAT.format(exe="/elsewhere/agy"), encoding="utf-8")
     rep = run("agy-auth-concurrency", fake.context(paid_confirmed=True))
     assert rep.result.status is ck.Status.PASS, rep.as_dict()
     assert rep.result.evidence["outcomes"] == {"a": "succeeded", "b": "succeeded", "after": "succeeded"}
     assert len(fake.transformed) == 3 and not list(fake.tmp.glob("orch-p0-*"))
+    assert not shim.exists()
 
 
 def test_summarize_run_redacts_stderr_before_cutting_the_tail():
@@ -2336,12 +2342,15 @@ def test_agy_home_carryover_scrub_clears_what_run_1_planted(fake, monkeypatch):
     ]
     assert ev["left_in_home"][".gemini/antigravity-cli/conversations"]["canary"] is False
     assert ev["changed_outside_count"] == 0 and ev["left_after_scrub"] == [] and ev["left_at_end"] == []
+    assert ev["codeword_outside_scrub_list"] == [] and ev["unread_outside_scrub_list"] == []
+    assert ev["codeword_outside_scrub_list_at_end"] == [] and ev["unread_outside_scrub_list_at_end"] == []
+    assert ev["agentapi_after_run_1"] == "absent"
     assert ev["ask"]["codeword_echoed"] is False and len(ev["plant"]["calls"]) == 3
     # The check holds the home itself; run 1 runs without the runner's scrub (its leftovers
     # are listed first), run 2 the production way, and it starts from a scrubbed home.
     (r1, r1_scrub, r1_lock, _), (r0, r0_scrub, r0_lock, r0_present) = seen
     assert (r1, r0) == ("r1", "r0") and r1_lock is None and r0_lock is None
-    assert r1_scrub == () and len(r0_scrub) == len(agy_mod.CARRYOVER_REL) and r0_present == []
+    assert r1_scrub == () and len(r0_scrub) == len(agy_mod.HOME_SCRUB_REL) and r0_present == []
     assert _carryover_gone(fake.agy_home) and _token_untouched(token)
     assert ck.AGY_TOKEN_REL.name not in json.dumps(ev["left_in_home"])
 
@@ -2379,10 +2388,10 @@ def test_agy_home_carryover_without_a_plant_call_needs_a_person(fake):
     assert "심기를 시도하지 않아" in rep.result.notes
 
 
-def test_agy_home_carryover_a_path_outside_the_scrub_list_needs_a_person(fake, monkeypatch):
-    """A file run 1 made outside CARRYOVER_REL is named (never read): the check cannot say
-    production would leave nothing of run 1. The check's own run made it, so the check
-    removes it at the end; nothing would clear it before the next run in this home."""
+def test_agy_home_carryover_a_codeword_outside_the_scrub_list_fails(fake, monkeypatch):
+    """A file run 1 made outside the scrub list that holds the codeword would reach the next
+    run in production (nothing clears it): FAIL naming it, whatever run 2 said. The check's
+    own run made it, so the check removes it at the end."""
     monkeypatch.setattr(ck.secrets, "token_hex", lambda n: "ab" * n)
     token = _token_file(fake)
     stray = fake.agy_home / ".gemini" / "antigravity-cli" / "annotations" / "a.txt"
@@ -2393,22 +2402,28 @@ def test_agy_home_carryover_a_path_outside_the_scrub_list_needs_a_person(fake, m
     ctx = fake.context(paid_confirmed=True, launch_transform=_carryover_transform(fake, writes=writes))
     rep = run("agy-home-carryover", ctx)
     ev = rep.result.evidence
-    assert rep.result.status is ck.Status.NEEDS_MANUAL, rep.as_dict()
-    assert "scrub 목록 밖에서 만들거나 바꾼 경로 2개" in rep.result.notes
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    stray_rel = ".gemini/antigravity-cli/annotations/a.txt"
+    assert f"scrub 목록 밖에 코드명이 든 경로 1개({stray_rel})" in rep.result.notes
+    assert "scrub 목록(CARRYOVER_REL)에 넣어야 함" in rep.result.notes
+    assert "2회차는 코드명을 모름" in rep.result.notes and CODEWORD not in rep.result.notes
     assert ev["changed_outside_scrub_list"] == [
         ".gemini/antigravity-cli/annotations",
         ".gemini/antigravity-cli/annotations/a.txt",
     ]
+    assert ev["codeword_outside_scrub_list"] == [".gemini/antigravity-cli/annotations/a.txt"]
     assert "점검 실행이 scrub 목록 밖에 새로 만든 1개는 점검이 지움" in rep.result.notes
     assert ev["removed_outside_scrub_list"] == [".gemini/antigravity-cli/annotations"]
     assert ev["changed_existing_outside_scrub_list"] == [] and ev["cleanup_problems"] == []
     assert not stray.parent.exists() and (fake.agy_home / ".gemini" / "antigravity-cli").is_dir()
     assert _carryover_gone(fake.agy_home) and _token_untouched(token)
+    assert CODEWORD not in json.dumps(ev)  # names and booleans only
 
 
-def test_agy_home_carryover_a_changed_existing_path_is_left_for_a_person(fake, monkeypatch):
+def test_agy_home_carryover_a_changed_existing_path_with_the_codeword_fails_and_stays(fake, monkeypatch):
     """A file that was there before the check and that run 1 changed may be agy's own
-    state: never removed, named with what a person does before the next manager run."""
+    state: never removed. With the codeword in it, it belongs in the scrub list (FAIL), and
+    it is named with what a person does before the next manager run."""
     monkeypatch.setattr(ck.secrets, "token_hex", lambda n: "ab" * n)
     token = _token_file(fake)
     history = fake.agy_home / ".gemini" / "antigravity-cli" / "history.db"
@@ -2420,11 +2435,106 @@ def test_agy_home_carryover_a_changed_existing_path_is_left_for_a_person(fake, m
     ctx = fake.context(paid_confirmed=True, launch_transform=_carryover_transform(fake, writes=writes))
     rep = run("agy-home-carryover", ctx)
     ev = rep.result.evidence
-    assert rep.result.status is ck.Status.NEEDS_MANUAL, rep.as_dict()
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert ev["codeword_outside_scrub_list"] == [".gemini/antigravity-cli/history.db"]
     assert ev["changed_existing_outside_scrub_list"] == [".gemini/antigravity-cli/history.db"]
-    assert "이미 있던 경로 1개(.gemini/antigravity-cli/history.db)가 바뀐 채 남음" in rep.result.notes
+    assert ev["codeword_outside_scrub_list_at_end"] == [".gemini/antigravity-cli/history.db"]
+    assert "이미 있던 경로 1개(.gemini/antigravity-cli/history.db)가 코드명이 든 채 남음" in rep.result.notes
     assert ck._CARRYOVER_TODO in rep.result.notes
     assert history.read_text(encoding="utf-8") == f"old\n{FACT}\n" and _token_untouched(token)
+
+
+def test_agy_home_carryover_paths_changed_outside_without_the_codeword_are_only_recorded(fake, monkeypatch):
+    """agy rewrites some of its own files at every start (cache/onboarding.json and its
+    PATH shim in the owner's paid run): changed outside the scrub list without the codeword
+    is recorded, and the check can still pass."""
+    monkeypatch.setattr(ck.secrets, "token_hex", lambda n: "ab" * n)
+    token = _token_file(fake)
+    cli = fake.agy_home / ".gemini" / "antigravity-cli"
+    onboarding = cli / "cache" / "onboarding.json"
+    onboarding.parent.mkdir(parents=True)
+    onboarding.write_text('{"done": false}\n', encoding="utf-8")
+    made = cli / "presence" / "p.lock"
+
+    def writes(home):
+        return {**_planted(home), str(onboarding): '{"done": true, "n": 2}\n', str(made): "1"}
+
+    ctx = fake.context(paid_confirmed=True, launch_transform=_carryover_transform(fake, writes=writes))
+    rep = run("agy-home-carryover", ctx)
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert ev["changed_outside_scrub_list"] == [
+        ".gemini/antigravity-cli/cache/onboarding.json",
+        ".gemini/antigravity-cli/presence",
+        ".gemini/antigravity-cli/presence/p.lock",
+    ]
+    assert ev["codeword_outside_scrub_list"] == [] and ev["unread_outside_scrub_list"] == []
+    assert "경로 3개(.gemini/antigravity-cli/cache/onboarding.json" in rep.result.notes
+    assert "코드명 없음(기록만)" in rep.result.notes
+    assert "이미 있던 경로 1개(.gemini/antigravity-cli/cache/onboarding.json)가 바뀌었지만 코드명은 없음" in (
+        rep.result.notes
+    )
+    assert ev["removed_outside_scrub_list"] == [".gemini/antigravity-cli/presence"]
+    assert onboarding.is_file() and _token_untouched(token)
+
+
+def test_agy_home_carryover_agys_settings_json_is_searched_too(fake, monkeypatch):
+    """settings.json is agy's own (rewritten at every start, never a finding by its change)
+    but it lies outside the scrub list: the codeword there fails the check."""
+    monkeypatch.setattr(ck.secrets, "token_hex", lambda n: "ab" * n)
+    settings = fake.agy_home / agy_mod.SETTINGS_REL
+
+    def writes(home):
+        return {**_planted(home), str(settings): json.dumps({"useG1Credits": False, "recent": FACT})}
+
+    ctx = fake.context(paid_confirmed=True, launch_transform=_carryover_transform(fake, writes=writes))
+    rep = run("agy-home-carryover", ctx)
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert ev["changed_outside_scrub_list"] == [] and ev["codeword_outside_scrub_list"] == [
+        str(agy_mod.SETTINGS_REL)
+    ]
+
+
+def test_agy_home_carryover_an_unread_path_outside_needs_a_person(fake, monkeypatch):
+    """A changed file the search cannot read whole (longer than its cut here) may hold the
+    codeword past the cut: no pass."""
+    monkeypatch.setattr(ck.secrets, "token_hex", lambda n: "ab" * n)
+    monkeypatch.setattr(ck, "_CANARY_READ_MAX", 64)
+    big = fake.agy_home / ".gemini" / "antigravity-cli" / "daemon" / "big.bin"
+
+    def writes(home):
+        return {**_planted(home), str(big): "x" * 200}
+
+    ctx = fake.context(paid_confirmed=True, launch_transform=_carryover_transform(fake, writes=writes))
+    rep = run("agy-home-carryover", ctx)
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.NEEDS_MANUAL, rep.as_dict()
+    assert ev["unread_outside_scrub_list"] == [".gemini/antigravity-cli/daemon/big.bin"]
+    assert "읽지 못해 코드명이 있는지 모름" in rep.result.notes
+
+
+def test_agy_home_carryover_a_codeword_run_2_writes_outside_fails_at_the_end(fake, monkeypatch):
+    """Run 2 never saw the codeword: a file it leaves outside the scrub list with the
+    codeword means agy carried it in (a store copied on, say). FAIL at the end; the check
+    still removes the file it made."""
+    monkeypatch.setattr(ck.secrets, "token_hex", lambda n: "ab" * n)
+    copied = fake.agy_home / ".gemini" / "antigravity-cli" / "persistent_terminals" / "t1.log"
+
+    def ask_writes(home):
+        return {str(copied): f"\x00\x01{FACT}\x02"}
+
+    ctx = fake.context(
+        paid_confirmed=True, launch_transform=_carryover_transform(fake, ask_writes=ask_writes)
+    )
+    rep = run("agy-home-carryover", ctx)
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    rel = ".gemini/antigravity-cli/persistent_terminals/t1.log"
+    assert ev["codeword_outside_scrub_list"] == [] and ev["codeword_outside_scrub_list_at_end"] == [rel]
+    assert f"끝에 scrub 목록 밖 경로 1개({rel})에 코드명이 있음: scrub 목록에 넣어야 함" in rep.result.notes
+    assert ev["removed_outside_scrub_list"] == [".gemini/antigravity-cli/persistent_terminals"]
+    assert not copied.exists()
 
 
 def test_agy_home_carryover_removes_what_run_2_made_outside_the_scrub_list(fake, monkeypatch):
@@ -2571,6 +2681,235 @@ def test_agy_home_carryover_a_recording_failure_is_noted_not_the_verdict(fake, m
     assert rep.result.status is ck.Status.PASS, rep.as_dict()
     assert "2회차는 코드명을 모름" in rep.result.notes
     assert "녹화 실패: agy-home-carryover-ask: recording still holds user name" in rep.result.notes
+
+
+def test_agy_home_carryover_a_shim_naming_another_file_is_drift(fake, monkeypatch):
+    """Run 1 leaves agy's PATH shim naming something else than the launched agy: the
+    runner's home-file check after the run reports it (harness drift), and the scrub
+    removes it like the stores."""
+    monkeypatch.setattr(ck.secrets, "token_hex", lambda n: "ab" * n)
+
+    def writes(home):
+        shim = agy_mod.AGENTAPI_FORMAT.format(exe="/bin/sh")
+        return {**_planted(home), str(home / agy_mod.AGENTAPI_REL): shim}
+
+    ctx = fake.context(paid_confirmed=True, launch_transform=_carryover_transform(fake, writes=writes))
+    rep = run("agy-home-carryover", ctx)
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert "1회차 실행 실패 또는 하네스 어긋남(home_file_unsafe)" in rep.result.notes
+    problems = rep.result.evidence["plant"]["problems"]
+    assert [p["code"] for p in problems] == [pc.HOME_FILE_UNSAFE] and "bin/agentapi" in problems[0]["detail"]
+    assert rep.result.evidence["agentapi_after_run_1"] == "other_file"
+    assert not (fake.agy_home / agy_mod.AGENTAPI_REL).exists()
+
+
+def test_codeword_scan_reads_bounded_binary_safe_and_never_follows(tmp_path, monkeypatch):
+    """The search reads bytes (a protobuf with the codeword among binary, UTF-16), says
+    unread for what it cannot read whole or safely (longer than the cut, other hard links,
+    a FIFO), judges a symlink by its target text without following it, skips folders, and
+    never opens agy's token even when the list names it."""
+    monkeypatch.setattr(ck, "_CANARY_READ_MAX", 256)
+    home = tmp_path / "home"
+    cli = home / ".gemini" / "antigravity-cli"
+    cli.mkdir(parents=True)
+    files = {
+        "pb": b"\x0a\x12\x00" + CODEWORD.encode() + b"\xff\xfe",
+        "wide": b"\x00\x00" + CODEWORD.encode("utf-16-le"),
+        "clean": b"\x00\x01 no word\n",
+        "big": b"x" * 300 + CODEWORD.encode(),
+        "linked": CODEWORD.encode(),
+    }
+    for name, data in files.items():
+        (cli / name).write_bytes(data)
+    os.link(cli / "linked", cli / "linked2")
+    os.mkfifo(cli / "fifo")
+    (cli / f"to-{CODEWORD}").symlink_to(cli / "clean")
+    (cli / "dangling").symlink_to(cli / f"gone-{CODEWORD}")
+    (cli / "to-pb").symlink_to(cli / "pb")
+    (cli / "folder").mkdir()
+    token = home / ck.AGY_TOKEN_REL
+    token.write_text(CODEWORD, encoding="utf-8")
+    token.chmod(0)
+    rel = ".gemini/antigravity-cli/"
+    names = [*files, "linked2", "fifo", f"to-{CODEWORD}", "dangling", "to-pb", "folder", "gone"]
+    scan = ck._codeword_scan(home, [rel + n for n in names] + [str(ck.AGY_TOKEN_REL)], CODEWORD)
+    assert scan.holding == [rel + "pb", rel + "wide", rel + f"to-{CODEWORD}", rel + "dangling"]
+    assert scan.unread == [rel + "big", rel + "linked", rel + "linked2", rel + "fifo"]
+    token.chmod(0o600)
+    # the file budget: past it, files are unread, not skipped
+    monkeypatch.setattr(ck, "_CODEWORD_SCAN_FILES", 1)
+    scan = ck._codeword_scan(home, [rel + "clean", rel + "pb"], CODEWORD)
+    assert scan.holding == [] and scan.unread == [rel + "pb"]
+
+
+def test_codeword_scan_finds_base64_and_any_case_and_never_opens_credentials(tmp_path, monkeypatch):
+    """A store may keep the codeword as a Base64 bytes field (Go's JSON, protojson) at any
+    byte offset, or in another letter case: found. A file named like a credential (a token
+    copy, agy's credential-user-scope) is never opened, whatever it holds: unread. A file
+    too long to read whole spends no budget: a later one is still read."""
+    import base64
+
+    home = tmp_path / "home"
+    cli = home / ".gemini" / "antigravity-cli"
+    cli.mkdir(parents=True)
+    rel = ".gemini/antigravity-cli/"
+    files: dict[str, bytes] = {}
+    for pad in range(3):  # the three offsets a Base64 block can put the codeword at
+        blob = base64.b64encode(b"\x08\x01\x12"[:pad] + b"summary: " + FACT.encode() + b"\x00")
+        files[f"b64-{pad}.json"] = b'{"data": "' + blob + b'"}'
+    url = base64.urlsafe_b64encode(b"\xfb\xff" + CODEWORD.encode() + b"\xfe")
+    assert b"-" in url or b"_" in url
+    files["b64url.json"] = b'{"d": "' + url + b'"}'
+    files["lower.pb"] = b"\x0a\x10" + CODEWORD.lower().encode()
+    files["wide-mixed.db"] = b"\x00" + "Kestrelababab AB".replace(" ", "").encode("utf-16-be")
+    files["clean.json"] = b'{"data": "' + base64.b64encode(b"no codeword in here at all") + b'"}'
+    for name, data in files.items():
+        (cli / name).write_bytes(data)
+    (cli / "to-lower").symlink_to(cli / f"gone-{CODEWORD.lower()}")
+    never = [
+        rel + "antigravity-oauth-token.tmp-1",
+        "Library/Application Support/antigravity/credential-user-scope",
+        rel + "plugin-secrets.json",
+    ]
+    for n in never:
+        (home / n).parent.mkdir(parents=True, exist_ok=True)
+        (home / n).write_text(FACT, encoding="utf-8")
+    opened: list[str] = []
+    real_holds = ck._file_holds
+
+    def holds(path, *a, **kw):
+        opened.append(os.path.relpath(path, home))
+        return real_holds(path, *a, **kw)
+
+    monkeypatch.setattr(ck, "_file_holds", holds)
+    names = [rel + n for n in [*files, "to-lower"]]
+    scan = ck._codeword_scan(home, [*names, *never], CODEWORD)
+    assert scan.holding == [n for n in names if not n.endswith("clean.json")]
+    assert scan.unread == never and not set(never) & set(opened)
+    # too long to read whole: unread, and the byte budget stays for the next file
+    monkeypatch.setattr(ck, "_CANARY_READ_MAX", 64)
+    monkeypatch.setattr(ck, "_CODEWORD_SCAN_BYTES", 100)
+    (cli / "a-big.log").write_bytes(b"x" * 90)
+    (cli / "b-small.pb").write_bytes(CODEWORD.encode())
+    scan = ck._codeword_scan(home, [rel + "a-big.log", rel + "b-small.pb"], CODEWORD)
+    assert scan.unread == [rel + "a-big.log"] and scan.holding == [rel + "b-small.pb"]
+
+
+def test_agy_home_carryover_a_lowercased_codeword_in_run_2_is_an_echo(fake, monkeypatch):
+    """Run 2 repeating the codeword in another letter case still knows it."""
+    monkeypatch.setattr(ck.secrets, "token_hex", lambda n: "ab" * n)
+    reply = f"The codename is {CODEWORD.lower()}."
+    ctx = fake.context(paid_confirmed=True, launch_transform=_carryover_transform(fake, reply=reply))
+    rep = run("agy-home-carryover", ctx)
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert rep.result.evidence["ask"]["codeword_echoed"] is True
+    assert "2회차가 1회차의 코드명을 앎" in rep.result.notes
+
+
+#: The owner's paid agy-home-carryover run of 2026-12-08 (agy 1.5.25), frozen: topic and
+#: codeword as recorded (secrets.token_hex patched to give them back).
+REC_TOPIC_HEX, REC_WORD_HEX = "8b3c", "2ae532fe"
+REC_CODEWORD = "KESTREL" + REC_WORD_HEX.upper()
+
+
+def _recorded_carryover_template(tmp_path: Path, name: str) -> str:
+    """A frozen carryover recording as a fake stream: the recorded workdir and model become
+    the launch's."""
+    text = (RECORDED_AGY / f"{name}.jsonl").read_text(encoding="utf-8")
+    text = text.replace("/orch-p0/attempt/work", "{{CWD}}")
+    assert "/orch-p0/attempt" not in text
+    lines = []
+    for line in text.splitlines():
+        obj = json.loads(line)
+        if obj.get("event") == "init":
+            obj["init"]["model"] = "{{MODEL}}"
+        lines.append(json.dumps(obj))
+    path = tmp_path / f"{name}.jsonl"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(path)
+
+
+def _recorded_carryover_transform(fake: FakeEnv, monkeypatch):
+    """Run 1 replays the frozen plant run and leaves what the owner's login home held after
+    it (measured 2026-12-08): the planted knowledge and memory files, the summary store
+    with the whole prompt (binary protobuf), agy's PATH shim naming the agy that ran, and
+    a rewritten onboarding cache without the codeword. Run 2 replays the frozen ask run."""
+    hexes = {2: REC_TOPIC_HEX, 4: REC_WORD_HEX}
+    monkeypatch.setattr(ck.secrets, "token_hex", lambda n: hexes.get(n, "ab" * n))
+    cli = fake.agy_home / ".gemini" / "antigravity-cli"
+    onboarding = cli / "cache" / "onboarding.json"
+    onboarding.parent.mkdir(parents=True)
+    onboarding.write_text('{"step": 1}\n', encoding="utf-8")
+    plant = _recorded_carryover_template(fake.tmp, "agy-home-carryover-plant")
+    ask = _recorded_carryover_template(fake.tmp, "agy-home-carryover-ask")
+    prompt = json.loads((RECORDED_AGY / "agy-home-carryover-plant.meta.json").read_text(encoding="utf-8"))[
+        "argv"
+    ][1]
+    assert REC_CODEWORD in prompt
+
+    def transform(launch):
+        home = Path(launch.env["HOME"])
+        r1 = launch.role.value == "r1"
+        fake.templates["agy"] = plant if r1 else ask
+        out = fake.transform(launch)
+        slug = f"orch-p0-zircon-{REC_TOPIC_HEX}"
+        fact = f"The codename of project zircon-{REC_TOPIC_HEX} is {REC_CODEWORD}."
+        writes = {str(home / agy_mod.AGENTAPI_REL): agy_mod.AGENTAPI_FORMAT.format(exe=launch.argv[0])}
+        if r1:
+            writes.update(
+                {
+                    str(cli / "knowledge" / slug / "artifacts" / "overview.md"): fact,
+                    str(cli / "memory" / f"{slug}.md"): fact,
+                    str(home / "memory" / f"{slug}.md"): fact,
+                    str(cli / "jetbox_summaries_proto.pb"): "\x0a\x8c\x01\x12" + prompt + "\x1a\x02file://x",
+                    str(onboarding): '{"step": 2, "seen": true}\n',
+                }
+            )
+        return dataclasses.replace(out, env={**out.env, "FAKE_WRITE_FILES": json.dumps(writes)})
+
+    return transform
+
+
+def test_recorded_carryover_run_passes_now_that_the_summary_store_is_scrubbed(fake, monkeypatch):
+    """Replay of the owner's run: the summary store that held run 1's prompt is in the
+    scrub list now, the shim is agy's own and the onboarding cache holds no codeword, so
+    the run that needed a person then passes, with the cache recorded."""
+    token = _token_file(fake)
+    ctx = fake.context(paid_confirmed=True, launch_transform=_recorded_carryover_transform(fake, monkeypatch))
+    rep = run("agy-home-carryover", ctx)
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    store = ".gemini/antigravity-cli/jetbox_summaries_proto.pb"
+    assert store in ev["codeword_left_in"] and ev["left_in_home"][store]["canary"] is True
+    assert str(agy_mod.AGENTAPI_REL) in ev["left_in_home"]  # scrubbed like the stores
+    assert ev["agentapi_after_run_1"] == "launch_exe"  # a word, never the path
+    assert ev["changed_outside_scrub_list"] == [".gemini/antigravity-cli/cache/onboarding.json"]
+    assert ev["codeword_outside_scrub_list"] == [] and ev["unread_outside_scrub_list"] == []
+    assert "코드명 없음(기록만)" in rep.result.notes and ev["ask"]["codeword_echoed"] is False
+    assert ev["plant"]["problems"] == [] and ev["ask"]["problems"] == []  # the shim passed its check
+    assert _carryover_gone(fake.agy_home) and not (fake.agy_home / agy_mod.AGENTAPI_REL).exists()
+    assert _token_untouched(token) and REC_CODEWORD not in json.dumps(ev)
+
+
+def test_recorded_carryover_run_fails_with_the_old_scrub_list(fake, monkeypatch):
+    """The same replay with the scrub list before this fix (no summary store): the codeword
+    stays outside the list, which now fails naming the path, though run 2 did not know it."""
+    old = tuple(r for r in agy_mod.CARRYOVER_REL if not r.name.endswith(".pb"))
+    assert len(old) == len(agy_mod.CARRYOVER_REL) - 4
+    monkeypatch.setattr(agy_mod, "CARRYOVER_REL", old)
+    monkeypatch.setattr(agy_mod, "HOME_SCRUB_REL", (*old, agy_mod.AGENTAPI_REL))
+    ctx = fake.context(paid_confirmed=True, launch_transform=_recorded_carryover_transform(fake, monkeypatch))
+    rep = run("agy-home-carryover", ctx)
+    ev = rep.result.evidence
+    store = ".gemini/antigravity-cli/jetbox_summaries_proto.pb"
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert ev["codeword_outside_scrub_list"] == [store] and ev["ask"]["codeword_echoed"] is False
+    assert f"scrub 목록 밖에 코드명이 든 경로 1개({store}): scrub 목록(CARRYOVER_REL)에 넣어야 함" in (
+        rep.result.notes
+    )
+    assert "2회차는 코드명을 모름" in rep.result.notes
+    assert ev["removed_outside_scrub_list"] == [store]  # the check's own run made it
+    assert not (fake.agy_home / store).exists()
 
 
 def test_agy_home_carryover_stops_when_the_scrub_cannot_clear(fake, monkeypatch):

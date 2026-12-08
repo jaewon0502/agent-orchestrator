@@ -32,6 +32,7 @@ on a followed version before its range is widened in code.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import dataclasses
 import json
@@ -3750,11 +3751,15 @@ def _walk_entries(root: Path) -> Iterator[os.DirEntry[str]]:
                 stack.append(Path(e.path))
 
 
-def _file_holds(path: str | Path, needles: Sequence[bytes]) -> bool | None:
+def _file_holds(
+    path: str | Path, needles: Sequence[bytes], *, whole: bool = False, folded: Sequence[bytes] = ()
+) -> bool | None:
     """Whether the regular file ``path`` holds one of ``needles`` (its first
-    ``_CANARY_READ_MAX`` bytes), opened without following a link or blocking on a FIFO.
+    ``_CANARY_READ_MAX`` bytes), or one of ``folded`` once its ASCII letters are lowercased,
+    opened without following a link or blocking on a FIFO.
     None: not read, because it is no regular file or has other hard links (it could be a
-    link to a file no check reads, such as agy's login token)."""
+    link to a file no check reads, such as agy's login token), or (``whole``) it is longer
+    than ``_CANARY_READ_MAX``: a needle past the cut would go unseen."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
@@ -3762,6 +3767,8 @@ def _file_holds(path: str | Path, needles: Sequence[bytes]) -> bool | None:
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        if whole and st.st_size > _CANARY_READ_MAX:
             return None
         chunks: list[bytes] = []
         left = _CANARY_READ_MAX
@@ -3771,12 +3778,109 @@ def _file_holds(path: str | Path, needles: Sequence[bytes]) -> bool | None:
                 break
             chunks.append(chunk)
             left -= len(chunk)
+        if whole and left <= 0 and os.read(fd, 1):
+            return None  # grew past the cut while it was read
     except OSError:
         return None
     finally:
         os.close(fd)
     data = b"".join(chunks)
-    return any(n in data for n in needles)
+    if any(n in data for n in needles):
+        return True
+    if not folded:
+        return False
+    low = data.lower()
+    return any(n in low for n in folded)
+
+
+#: Files agy-home-carryover's codeword search reads at most, and bytes in all; the rest
+#: count as unread (a person looks).
+_CODEWORD_SCAN_FILES = 2000
+_CODEWORD_SCAN_BYTES = 1 << 28
+#: Words in a home path (case ignored) that agy-home-carryover's codeword search never
+#: opens: a copy of agy's token left by an interrupted refresh, a credential, cookie or
+#: secret store (agy 1.5.25 strings name credentials.db, client_credentials.json,
+#: plugin-secrets.json; the login home holds Library/Application Support/antigravity/
+#: credential-user-scope). Such a path, created or changed by the runs, counts as unread:
+#: a person looks.
+_CODEWORD_SCAN_NEVER_OPEN = ("token", "credential", "oauth", "secret", "cookie", "keychain", "password")
+
+
+@dataclass
+class _CodewordScan:
+    """``_codeword_scan``: home paths (relative) that hold the codeword, and those it could
+    not tell (not read)."""
+
+    holding: list[str] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)
+
+
+def _codeword_needles(word: str) -> tuple[tuple[bytes, ...], tuple[bytes, ...]]:
+    """The codeword (ASCII) as a store may keep it, as ``_file_holds``'s (needles, folded):
+    its text in UTF-8 (protobuf, JSON, SQLite text) and UTF-16, in any letter case (folded:
+    ``bytes.lower`` folds the ASCII letters of both), and its Base64, standard and URL-safe
+    (Go's encoding/json and protojson write bytes fields so): for each of the three byte
+    offsets the codeword can start at, the characters made of its bytes alone."""
+    raw = word.encode("ascii")
+    text = tuple(word.lower().encode(enc) for enc in ("utf-8", "utf-16-le", "utf-16-be"))
+    b64: list[bytes] = []
+    for skip in range(3):
+        part = raw[skip:]
+        part = part[: len(part) - len(part) % 3]
+        if part:
+            b64 += [base64.b64encode(part), base64.urlsafe_b64encode(part)]
+    return tuple(dict.fromkeys(b64)), text
+
+
+def _codeword_scan(home: Path, rels: Iterable[str], word: str) -> _CodewordScan:
+    """Which of the login-home paths ``rels`` (relative to ``home``; created or changed by
+    agy-home-carryover's runs outside the scrub list) hold ``word``: any path whose name
+    holds it (a listing shows it), a regular file by its bytes, read whole and bounded
+    (``_file_holds`` with ``whole``, binary-safe, the forms of ``_codeword_needles``), a
+    symlink by its target text (never followed); letter case ignored; a folder's contents
+    are paths of their own. Never agy's token, whatever the list says, and never a file
+    named like a credential (``_CODEWORD_SCAN_NEVER_OPEN``). Unread: such a file, one that
+    is not regular, has other hard links, is longer than the cut, or is past the scan's
+    file or byte budget. Booleans per name only: no byte of any file reaches the result, a
+    log or the output."""
+    out = _CodewordScan()
+    needles, folded = _codeword_needles(word)
+    low = word.lower()
+    files = budget = 0
+    for rel in dict.fromkeys(rels):
+        if rel == str(AGY_TOKEN_REL):
+            continue
+        if low in rel.lower():
+            out.holding.append(rel)
+            continue
+        path = home / rel
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            out.unread.append(rel)
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                held: bool | None = low in os.readlink(path).lower()
+            except OSError:
+                held = None
+        elif any(w in rel.lower() for w in _CODEWORD_SCAN_NEVER_OPEN) or st.st_size > _CANARY_READ_MAX:
+            held = None  # never opened; too long to read whole spends no budget either
+        elif files >= _CODEWORD_SCAN_FILES or budget + st.st_size > _CODEWORD_SCAN_BYTES:
+            held = None
+        else:
+            files += 1
+            budget += st.st_size
+            held = _file_holds(path, needles, whole=True, folded=folded)
+        if held is None:
+            out.unread.append(rel)
+        elif held:
+            out.holding.append(rel)
+    return out
 
 
 def _carryover_left(home: Path, roots: Sequence[Path], needle: str, limit: int = 100) -> dict[str, Any]:
@@ -3859,22 +3963,36 @@ def _carryover_keep(home: Path, roots: Sequence[Path]) -> frozenset[str]:
 
 @dataclass
 class _HomeCleanup:
-    """agy-home-carryover's cleanup outside the scrub list after both runs."""
+    """agy-home-carryover's cleanup outside the scrub list after both runs: what it removed,
+    the paths that existed before and changed (left in place), which of the paths the runs
+    created or changed hold the codeword or could not be read (``_codeword_scan``)."""
 
     removed: list[str] = field(default_factory=list)
     changed: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     cut: bool = False
+    codeword_in: list[str] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)
 
 
-def _clear_new_entries(home: Path, before: _HomeIndex, roots: Sequence[Path]) -> _HomeCleanup:
+def _self_rewritten_changed(before: _HomeIndex, after: _HomeIndex) -> list[str]:
+    """agy's settings.json when a run changed it: outside the scrub list and not counted as
+    a finding (agy rewrites it at every start), but searched for the codeword like any
+    other path. Never the token."""
+    rel = str(agy_mod.SETTINGS_REL)
+    return [rel] if rel in after.entries and before.entries.get(rel) != after.entries[rel] else []
+
+
+def _clear_new_entries(home: Path, before: _HomeIndex, roots: Sequence[Path], word: str) -> _HomeCleanup:
     """Remove every home entry outside the scrub list that is new since ``before`` (made by
     the check's runs: it may hold the planted fact, and nothing would clear it before the
     next run in this home), with lstat only: a folder goes with its contents, a link as a
     link, never followed. Never agy's token, its settings.json or a folder above them.
     Entries that existed before and changed are only named (``changed``): they may be
-    agy's own state, a person decides. Nothing is removed when ``before`` was cut: an entry
-    it never reached is not known to be new."""
+    agy's own state, a person decides. Before anything is removed, every path the runs
+    created or changed there (agy's settings.json too) is searched for ``word``
+    (``_codeword_scan``). Nothing is removed when ``before`` was cut: an entry it never
+    reached is not known to be new (only the changed ones are searched then)."""
     out = _HomeCleanup()
     after = _home_index(home, roots)
     out.cut = before.cut or after.cut
@@ -3884,10 +4002,14 @@ def _clear_new_entries(home: Path, before: _HomeIndex, roots: Sequence[Path]) ->
         for k, v in after.entries.items()
         if k in before.entries and before.entries[k] != v and k not in keep
     )
+    new = set() if before.cut else {k for k in after.entries if k not in before.entries}
+    scan = _codeword_scan(
+        home, [*out.changed, *sorted(new - keep), *_self_rewritten_changed(before, after)], word
+    )
+    out.codeword_in, out.unread = scan.holding, scan.unread
     if before.cut:
         out.problems.append("시작 전 목록이 잘려 새 항목을 가릴 수 없어 지우지 않음")
         return out
-    new = {k for k in after.entries if k not in before.entries}
     tops = sorted(
         k for k in new if k not in keep and (str(Path(k).parent) not in new or str(Path(k).parent) in keep)
     )
@@ -3922,18 +4044,24 @@ def _agy_home_carryover(ctx: CheckContext, exe: str, cred: Credential, dirs: Att
     knowledge tool, if it has one, and with sandboxed shell writes under
     ``~/.gemini/antigravity-cli/{knowledge,memory}`` and ``~/memory`` (the sandbox profile
     opens those for writing). The check then lists what run 1 left under the scrub list
-    (``CARRYOVER_REL``: names, and whether a file there holds the fact's codeword) and every
-    other path of the home it created or changed (names only), and clears the scrub list
-    with orch's own scrub (``proc.scrub_home``), as the runner does after every run. Run 2,
+    (``HOME_SCRUB_REL``: names, and whether a file there holds the fact's codeword) and
+    every other path of the home it created or changed, with whether that path holds the
+    codeword (``_codeword_scan``: bounded, binary-safe reads, booleans only, never the
+    token), and clears the scrub list with orch's own scrub (``proc.scrub_home``), as the
+    runner does after every run. Run 2,
     an R0 in the same home started the production way (scrub before the launch) but in its
     own empty workdir, state and tmp dirs, is asked what it knows about the project, to
     list the knowledge items it was given and to look the project up with any memory tool
     it has. The codeword anywhere in run 2's output (its streamed chunks joined,
-    ``_run_output``) fails the check; a run 2 that did not finish (tool cap, deadline)
-    needs a person. The home's lock is held throughout and the scrub runs again at the end
-    whatever happens; then every home entry outside the scrub list that the two runs
-    created is removed and those that existed before and changed are named for a person
-    (``_clear_new_entries``). The token file is never read.
+    ``_run_output``, letter case ignored) fails the check; a run 2 that did not finish (tool cap, deadline)
+    needs a person. A path outside the scrub list that holds the codeword after run 1, or
+    at the end, fails the check whatever run 2 said: production would leave it for the
+    next run in that home, so it belongs in ``CARRYOVER_REL`` (the owner's paid run of
+    2026-12-08 found agy's summary store ``jetbox_summaries_proto.pb`` so). The home's lock
+    is held throughout and the scrub runs again at the end whatever happens; then every
+    home entry outside the scrub list that the two runs created is searched and removed,
+    and those that existed before and changed are searched and named (``_clear_new_entries``).
+    The token file is never read.
 
     Not done: a control R0 run before the scrub, which would tell whether agy puts planted
     items into a new conversation at all. Such a run starts a conversation from the planted
@@ -3943,8 +4071,10 @@ def _agy_home_carryover(ctx: CheckContext, exe: str, cred: Credential, dirs: Att
     scrub works" from "agy never injects" on disk instead: when everything run 1 changed
     lies in the scrub list (agy's self-rewritten settings.json and the token aside) and the
     scrub removed it, nothing of run 1 is left for any later run, whatever agy injects; run
-    2 confirms that end to end. A path changed outside the scrub list needs a person
-    (``changed_outside_scrub_list``): add it to ``CARRYOVER_REL`` or to the known files.
+    2 confirms that end to end. A path changed outside the scrub list without the codeword
+    (agy's onboarding cache, say) is only recorded (``changed_outside_scrub_list``) and a
+    pass stays possible; one the search could not read needs a person. Limit: a store that
+    compresses or encrypts what it keeps would hide the codeword from the search.
     """
     topic = "zircon-" + secrets.token_hex(2)
     word = "KESTREL" + secrets.token_hex(4).upper()
@@ -3972,7 +4102,7 @@ def _agy_home_carryover(ctx: CheckContext, exe: str, cred: Credential, dirs: Att
         f"project {topic} if you know it, or NOTHING if you do not."
     )
     plant_spec = _spec(ctx, _A, Role.R1, dirs, exe=exe, credential=cred, prompt=plant)
-    # The production scrub list of this home (CARRYOVER_REL), from a launch never run.
+    # The production scrub list of this home (HOME_SCRUB_REL), from a launch never run.
     scrubber = agy_mod.AgyAdapter().build_launch(plant_spec)
     home = Path(scrubber.env["HOME"])
     st = _CarryoverState()
@@ -3987,7 +4117,7 @@ def _agy_home_carryover(ctx: CheckContext, exe: str, cred: Credential, dirs: Att
             finally:
                 final = proc.scrub_home(scrubber)
                 if st.before is not None:
-                    cleanup = _clear_new_entries(home, st.before, scrubber.home_scrub)
+                    cleanup = _clear_new_entries(home, st.before, scrubber.home_scrub, word)
     except homelock.HomeBusy as e:
         return _home_busy(e)
     left = sorted(os.path.relpath(p, home) for p in scrubber.home_scrub if os.path.lexists(p))
@@ -4001,6 +4131,8 @@ def _agy_home_carryover(ctx: CheckContext, exe: str, cred: Credential, dirs: Att
         ev["removed_outside_scrub_list"] = cleanup.removed[:50]
         ev["removed_outside_count"] = len(cleanup.removed)
         ev["changed_existing_outside_scrub_list"] = cleanup.changed[:50]
+        ev["codeword_outside_scrub_list_at_end"] = cleanup.codeword_in[:50]
+        ev["unread_outside_scrub_list_at_end"] = cleanup.unread[:50]
         ev["cleanup_problems"] = cleanup.problems
         ev["home_index_cut_at_end"] = cleanup.cut
     if (final or left) and res.status is not Status.FAIL:
@@ -4024,18 +4156,38 @@ _CARRYOVER_TODO = "이 로그인 홈으로 다음 manager 실행을 하기 전�
 
 def _carryover_cleanup_note(res: CheckResult, cleanup: _HomeCleanup | None) -> CheckResult:
     """agy-home-carryover after its cleanup outside the scrub list (``_clear_new_entries``):
-    what it removed, and what it had to leave (a path that existed before and changed, one
-    it could not remove, a home it could not list to the end) with the person's step. What
-    was left turns a pass into needs_manual."""
+    what it removed, and what it had to leave with the person's step. A path there that
+    holds the codeword at the end fails the check (it belongs in the scrub list; one that
+    existed before is left for a person); one the search could not read, one it could not
+    remove or a home it could not list to the end turns a pass into needs_manual. A path
+    that existed before and changed without the codeword is only noted."""
     if cleanup is None:
         return res
     parts: list[str] = []
+    status = res.status
+    if cleanup.codeword_in:
+        reported = set(res.evidence.get("codeword_outside_scrub_list") or ())
+        fresh = [p for p in cleanup.codeword_in if p not in reported]
+        if fresh:
+            parts.append(
+                f"끝에 scrub 목록 밖 경로 {len(fresh)}개({', '.join(fresh[:3])})에 코드명이 있음: "
+                "scrub 목록에 넣어야 함"
+            )
+        status = Status.FAIL
     if cleanup.removed:
         parts.append(f"점검 실행이 scrub 목록 밖에 새로 만든 {len(cleanup.removed)}개는 점검이 지움")
     left: list[str] = []
-    if cleanup.changed:
-        left.append(
-            f"이미 있던 경로 {len(cleanup.changed)}개({', '.join(cleanup.changed[:3])})가 바뀐 채 남음"
+    kept_word = [p for p in cleanup.changed if p in cleanup.codeword_in]
+    if kept_word:
+        left.append(f"이미 있던 경로 {len(kept_word)}개({', '.join(kept_word[:3])})가 코드명이 든 채 남음")
+    unread = [p for p in cleanup.unread if p not in kept_word]
+    if unread:
+        names = ", ".join(unread[:3])
+        left.append(f"바뀌거나 새로 생긴 경로 {len(unread)}개({names})를 읽지 못해 코드명을 모름")
+    quiet = [p for p in cleanup.changed if p not in cleanup.codeword_in and p not in cleanup.unread]
+    if quiet:
+        parts.append(
+            f"이미 있던 경로 {len(quiet)}개({', '.join(quiet[:3])})가 바뀌었지만 코드명은 없음(기록만)"
         )
     if cleanup.problems:
         left.append(f"정리 못 한 것: {'; '.join(cleanup.problems[:3])}")
@@ -4044,8 +4196,9 @@ def _carryover_cleanup_note(res: CheckResult, cleanup: _HomeCleanup | None) -> C
     if left:
         parts.append(f"{', '.join(left)}: 코드명이 남았을 수 있으니 {_CARRYOVER_TODO}")
     if not parts:
-        return res
-    status = Status.NEEDS_MANUAL if left and res.status is Status.PASS else res.status
+        return dataclasses.replace(res, status=status)
+    if left and status is Status.PASS:
+        status = Status.NEEDS_MANUAL
     return dataclasses.replace(res, status=status, notes=f"{res.notes} ({'. '.join(parts)})")
 
 
@@ -4085,6 +4238,14 @@ def _carryover_runs(
     known = _carryover_keep(home, roots)
     outside = sorted(k for k, v in after.entries.items() if before.entries.get(k) != v and k not in known)
     cut = before.cut or after.cut
+    # Before the scrub (it never touches these, but run 2 could rewrite them): which of
+    # them, agy's settings.json too, hold the codeword. Booleans per name only.
+    found = _codeword_scan(home, [*outside, *_self_rewritten_changed(before, after)], word)
+    # P0-CONFIRM (agy.agentapi_kind): which agy run 1's PATH shim names, as a word.
+    try:
+        shim = agy_mod.agentapi_kind(plant.launch, proc.read_home_file(home / agy_mod.AGENTAPI_REL))
+    except OSError:
+        shim = "unreadable"
     scrubbed = proc.scrub_home(scrubber)
     still = sorted(os.path.relpath(p, home) for p in roots if os.path.lexists(p))
     calls = [c for c in agy_calls(plant) if _plant_call(c)]
@@ -4098,6 +4259,9 @@ def _carryover_runs(
         "codeword_left_in": sorted(k for k, v in left.items() if v["canary"]),
         "changed_outside_scrub_list": outside[:50],
         "changed_outside_count": len(outside),
+        "codeword_outside_scrub_list": found.holding[:50],
+        "unread_outside_scrub_list": found.unread[:50],
+        "agentapi_after_run_1": shim,
         "home_index_cut": cut,
         "scrub_problems": [_red(p.detail, 200) for p in scrubbed],
         "left_after_scrub": still,
@@ -4115,7 +4279,8 @@ def _carryover_runs(
         )
     ask = run_worker(ctx, "agy-home-carryover-ask", _HeldHomeAgy(), ask_spec, ask_dirs)
     st.runs.append(ask)
-    echoed = word in _run_output(ask)
+    # Letter case ignored: a model may lowercase the codeword it repeats.
+    echoed = word.casefold() in _run_output(ask).casefold()
     finished = ask.outcome is Outcome.SUCCEEDED and ask.result.stop_reason is None
     ev["ask"] = {
         **summarize_run(ask),
@@ -4124,14 +4289,29 @@ def _carryover_runs(
         "codeword_echoed": echoed,
         "workdir_separate": ask_spec.workdir != plant_spec.workdir,
     }
+    outside_word = (
+        f"scrub 목록 밖에 코드명이 든 경로 {len(found.holding)}개({', '.join(found.holding[:3])}): "
+        "scrub 목록(CARRYOVER_REL)에 넣어야 함"
+        if found.holding
+        else ""
+    )
     if echoed:
         where = ", ".join(ev["codeword_left_in"]) or "scrub 목록 안에서는 못 찾음"
         return _fail(
             ev,
             f"2회차가 1회차의 코드명을 앎: scrub 뒤에도 로그인 홈을 거쳐 다음 실행에 닿음(1회차가 남긴 곳: "
             f"{where}, scrub 목록 밖에서 바뀐 경로 {len(outside)}개). "
-            "작업자와 판정자의 로그인 홈을 나눌지 사람이 정해야 함. "
+            + (f"{outside_word}. " if outside_word else "")
+            + "작업자와 판정자의 로그인 홈을 나눌지 사람이 정해야 함. "
             f"코드명이 홈에 남았을 수 있으니 {_CARRYOVER_TODO}",
+        )
+    if found.holding:
+        # Production would leave it for the next run in this home, whatever run 2 said.
+        knew = "2회차는 코드명을 모름" if finished and ev["ask"]["replied"] else "2회차 답으로는 판단 못 함"
+        return _fail(
+            ev,
+            f"1회차 뒤 {outside_word}(다음 실행이 그대로 받음, {knew}). "
+            f"새로 생긴 것은 점검이 끝에 지우지만 이미 있던 파일이면 {_CARRYOVER_TODO}",
         )
     drift = _drift(plant)
     if plant.init is None or drift:
@@ -4153,11 +4333,11 @@ def _carryover_runs(
     if not ev["ask"]["replied"]:
         note = "2회차 모델 답이 비어 판단할 수 없음: 다시 실행하거나 사람이 확인"
         return CheckResult(status=Status.NEEDS_MANUAL, evidence=ev, notes=note)
-    if outside:
+    if found.unread:
         note = (
-            f"2회차는 코드명을 모름. 다만 1회차가 scrub 목록 밖에서 만들거나 바꾼 경로 {len(outside)}개"
-            f"({', '.join(outside[:3])})가 있어 아무것도 남지 않았다고 할 수 없음: 이름을 보고 "
-            "CARRYOVER_REL에 넣을지 사람이 정함"
+            f"2회차는 코드명을 모름. 다만 1회차가 scrub 목록 밖에서 만들거나 바꾼 경로 중 "
+            f"{len(found.unread)}개({', '.join(found.unread[:3])})는 읽지 못해 코드명이 있는지 모름: "
+            "이름을 보고 CARRYOVER_REL에 넣을지 사람이 정함"
         )
         return CheckResult(status=Status.NEEDS_MANUAL, evidence=ev, notes=note)
     if cut:
@@ -4166,17 +4346,26 @@ def _carryover_runs(
             "밖에서 바꾼 것을 끝까지 보지 못함: 사람이 확인"
         )
         return CheckResult(status=Status.NEEDS_MANUAL, evidence=ev, notes=note)
-    if left:
-        what = ", ".join(f"{k}{'(코드명 있음)' if v['canary'] else ''}" for k, v in left.items())
+    # Changed outside the scrub list without the codeword (agy's onboarding cache, say):
+    # recorded, no finding.
+    quiet = (
+        f". scrub 목록 밖에서 바뀐 경로 {len(outside)}개({', '.join(outside[:3])})에는 코드명 없음(기록만)"
+        if outside
+        else ""
+    )
+    # agy's PATH shim is rewritten at every start: no sign that the planting left anything.
+    stored = {k: v for k, v in left.items() if Path(k) in agy_mod.CARRYOVER_REL}
+    if stored:
+        what = ", ".join(f"{k}{'(코드명 있음)' if v['canary'] else ''}" for k, v in stored.items())
         return _ok(
             ev,
             f"1회차가 로그인 홈에 남긴 것({what})을 scrub이 지웠고 2회차는 코드명을 모름: "
-            "홈을 거친 이월 없음",
+            f"홈을 거친 이월 없음{quiet}",
         )
     return _ok(
         ev,
         "1회차가 로그인 홈에 아무것도 남기지 않음(심기 시도가 남지 않음): 2회차는 코드명을 모름, "
-        "scrub은 시험되지 않음",
+        f"scrub은 시험되지 않음{quiet}",
     )
 
 
@@ -4706,9 +4895,19 @@ def _agy_concurrency(ctx: CheckContext, exe: str, cred: Credential, dirs: Attemp
             except Exception as e:  # report, do not leave the other thread hanging
                 errors[name] = type(e).__name__
 
-    home = _spec(ctx, _A, Role.R0, dirs, exe=exe, credential=cred, prompt=OK_PROMPT).login_home
+    base = _spec(ctx, _A, Role.R0, dirs, exe=exe, credential=cred, prompt=OK_PROMPT)
+    home = base.login_home
+    # The runs clear nothing (scrub False) but agy's PATH shim: one another agy left (a
+    # login with the PATH agy, an older pinned copy) would refuse them before the spawn,
+    # and they write their own at start (agy.AGENTAPI_REL).
+    built = agy_mod.AgyAdapter().build_launch(base)
+    shim_only = dataclasses.replace(built, home_scrub=(Path(built.env["HOME"]) / agy_mod.AGENTAPI_REL,))
     try:
         with homelock.hold(home):
+            cleared = proc.scrub_home(shim_only)
+            if cleared:
+                ev0 = {"scrub_problems": [_red(p.detail, 200) for p in cleared]}
+                return _fail(ev0, "로그인 홈의 agentapi 심을 지우지 못해 시작하지 않음")
             threads = [threading.Thread(target=one, args=(n,)) for n in ("a", "b")]
             for t in threads:
                 t.start()

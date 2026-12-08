@@ -193,13 +193,14 @@ def test_a_leftover_that_cannot_be_cleared_refuses_the_launch(tmp_path, monkeypa
 
 
 def test_agy_launches_clear_the_conversation_and_knowledge_stores(tmp_path):
-    from orch.adapters.agy import CARRYOVER_REL, AgyAdapter
+    from orch.adapters.agy import AGENTAPI_REL, CARRYOVER_REL, HOME_SCRUB_REL, AgyAdapter
     from test_adapter_agy import make_spec
 
     home = tmp_path / "agy-homes" / "1"
     launch = AgyAdapter().build_launch(dataclasses.replace(make_spec(tmp_path), login_home=home))
     assert launch.home_lock == home
-    assert launch.home_scrub == tuple(home / rel for rel in CARRYOVER_REL)
+    assert launch.home_scrub == tuple(home / rel for rel in HOME_SCRUB_REL)
+    assert HOME_SCRUB_REL == (*CARRYOVER_REL, AGENTAPI_REL)
     # a symlink the run leaves may not point at the login or the state dir (collect_tree)
     assert home in launch.link_guard and Path(os.path.abspath(launch.cwd)) not in launch.link_guard
     names = {str(rel) for rel in CARRYOVER_REL}
@@ -211,6 +212,9 @@ def test_agy_launches_clear_the_conversation_and_knowledge_stores(tmp_path):
         ".gemini/antigravity-cli/brain",
         ".gemini/antigravity-cli/conversations",
         ".gemini/antigravity-cli/conversation_summaries.db",
+        # the summary store that held run 1's prompt in the owner's paid run (2026-12-08)
+        ".gemini/antigravity-cli/jetbox_summaries_proto.pb",
+        ".gemini/antigravity-cli/jetbox_summaries.pb",
         ".gemini/antigravity-cli/scratch",
         ".gemini/antigravity-cli/worktrees",
         ".gemini/antigravity-cli/plugin_data",
@@ -221,6 +225,16 @@ def test_agy_launches_clear_the_conversation_and_knowledge_stores(tmp_path):
     # the login itself, agy's settings and its installed files stay
     for kept in ("antigravity-oauth-token", "settings.json", "installation_id", "bin", "builtin"):
         assert f".gemini/antigravity-cli/{kept}" not in names, kept
+    # nothing the runner removes (the PATH shim included) is one of them or a folder above
+    for kept in (
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        ".gemini/antigravity-cli/settings.json",
+        ".gemini/antigravity-cli/installation_id",
+        ".gemini/antigravity-cli/builtin",
+        "Library/Application Support/antigravity/credential-user-scope",
+    ):
+        for rel in HOME_SCRUB_REL:
+            assert rel != Path(kept) and rel not in Path(kept).parents, (kept, rel)
 
 
 # ------------------------------------------------ one process per login home (DN-20)
