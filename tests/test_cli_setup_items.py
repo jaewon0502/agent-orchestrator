@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from cli_fakes import FakeIO, make_ctx, short_paths
+from cli_fakes import FakeIO, import_check_stdout, make_ctx, short_paths
 from orch import launchd, owner_names
 from orch.cli import setup
 from orch.cli.setup import (
@@ -65,7 +65,7 @@ class Launchctl:
     def __call__(self, argv, **kw):
         self.argvs.append(list(argv))
         rc = self.print_rc if argv[1] == "print" else 0
-        return subprocess.CompletedProcess(argv, rc, b"", b"")
+        return subprocess.CompletedProcess(argv, rc, import_check_stdout(argv), b"")
 
 
 # --------------------------------------------------------------------------- DN-11 issue date
@@ -301,7 +301,7 @@ def test_install_removes_this_installs_agents_under_an_old_prefix(paths, tmp_pat
         "local.old-mac.agent-orchestrator.manager.plist",
         "local.old-mac.agent-orchestrator.watchdog.plist",
     ]
-    assert run.argvs[:2] == [
+    assert [a for a in run.argvs if a[0] == launchd.LAUNCHCTL][:2] == [
         [launchd.LAUNCHCTL, "bootout", "gui/501/local.old-mac.agent-orchestrator.manager"],
         [launchd.LAUNCHCTL, "bootout", "gui/501/local.old-mac.agent-orchestrator.watchdog"],
     ]

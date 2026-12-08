@@ -44,6 +44,7 @@ from orch.manager.r2places import (
 from orch.manager.repos import (
     build_cards_of,
     criterion_from_json,
+    e2e_red_base,
     goal_acceptance,
     kv_checks,
     kv_full_test,
@@ -221,12 +222,20 @@ class CheckMixin(R2PlaceMixin):
                 self.set_card_state(card, CardState.RED_CHECK, expect=CardState.CHECKING)
         full_test = criterion_from_json(store.kv_get(self.conn, kv_full_test(card.repo_id)))
         base_tree = canonical.tree_of(att.base_sha)
+        # P1a-DEFAULT (§3.2 item 6, 2026-12-08): when the end-to-end card's attempt started
+        # after a build of its goal merged, its red check measures against the attempt base
+        # with the goal's build work undone; on the attempt base itself the build already
+        # makes its tests pass.
+        red_base_tree: str | None = None
+        if card.spec.kind is CardKind.TEST and card.spec.end_to_end:
+            red_base_tree = e2e_red_base(self.conn, canonical, card, att.base_sha, repo_cards)
+        measured = red_base_tree or base_tree  # what the R2 runs compare against
         cache = self.baselines.setdefault(card.repo_id, {})
-        self.load_baseline(card.repo_id, cache, base_tree, full_test, r2)  # DN-13
+        self.load_baseline(card.repo_id, cache, measured, full_test, r2)  # DN-13
         key = check_key(
             card,
             phase="attempt",
-            base_tree=base_tree,
+            base_tree=measured,
             pin=pin,
             full_test=full_test,
             acc_paths=acc_paths,
@@ -244,6 +253,7 @@ class CheckMixin(R2PlaceMixin):
             "goal_test_ids": goal_ids,
             "required": required,
             "build_tests": build_tests,
+            "red_base_tree": red_base_tree,
             "pin": pin,
             "full_test": full_test,
             "r2": r2,
@@ -531,6 +541,7 @@ class CheckMixin(R2PlaceMixin):
                 full_test=job["full_test"],
                 phase="attempt",
                 build_tests=job.get("build_tests", ()),
+                red_base_tree=job.get("red_base_tree"),
             )
             previews = self._run_previews(canonical, job, report) if report.ok and job.get("previews") else ()
         except Exception as e:

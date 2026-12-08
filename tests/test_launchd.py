@@ -9,7 +9,7 @@ import subprocess
 
 import pytest
 
-from cli_fakes import short_paths
+from cli_fakes import ORCH_IMPORTED, import_check_stdout, short_paths
 from orch import launchd
 from orch.launchd import LAUNCHCTL, LaunchdError
 
@@ -33,6 +33,16 @@ def paths():
         yield pp
 
 
+@pytest.fixture(autouse=True)
+def installed_orch(monkeypatch):
+    """As if orch were installed for sys.executable: no PYTHONPATH in the jobs' env.
+    tests/test_launch_import.py covers a source checkout."""
+    monkeypatch.setattr(launchd, "_child_pythonpath", lambda: None)
+
+
+IMPORT_CHECK = [PY, "-c", launchd.IMPORT_CHECK_CODE]
+
+
 class Runner:
     def __init__(self, rc: dict[str, int] | None = None) -> None:
         self.calls: list[tuple[list[str], dict]] = []
@@ -40,7 +50,7 @@ class Runner:
 
     def __call__(self, argv, **kw):
         self.calls.append((list(argv), kw))
-        return subprocess.CompletedProcess(argv, self.rc.get(argv[1], 0), b"", b"")
+        return subprocess.CompletedProcess(argv, self.rc.get(argv[1], 0), import_check_stdout(argv), b"")
 
     def argvs(self) -> list[list[str]]:
         return [a for a, _ in self.calls]
@@ -120,12 +130,15 @@ def test_install_writes_plists_and_bootstraps(paths, tmp_path):
             "dev.agent-orchestrator.watchdog",
         )
     assert run.argvs() == [
+        IMPORT_CHECK,  # with the jobs' environment, before anything is written
         [LAUNCHCTL, "bootout", "gui/501/dev.agent-orchestrator.manager"],
         [LAUNCHCTL, "bootstrap", "gui/501", str(mgr)],
         [LAUNCHCTL, "bootout", "gui/501/dev.agent-orchestrator.watchdog"],
         [LAUNCHCTL, "bootstrap", "gui/501", str(wd)],
     ]
-    for _, kw in run.calls:
+    check_kw = run.calls[0][1]
+    assert check_kw["env"] == launchd.launch_env(ENV) and check_kw["cwd"] == "/"
+    for _, kw in run.calls[1:]:
         assert kw["check"] is False and kw["env"]["PATH"].startswith("/usr/bin")
     for log in ("manager.out.log", "watchdog.out.log"):
         assert stat.S_IMODE(os.lstat(paths.logs / log).st_mode) == 0o600
@@ -189,12 +202,18 @@ def test_start_detached(paths):
 
     class Proc:
         pid = 4242
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ORCH_IMPORTED, b""
 
     def popen(argv, **kw):
+        seen.setdefault("calls", []).append(argv)
         seen["argv"], seen["kw"] = argv, kw
         return Proc()
 
     assert launchd.start_detached(paths, python=PY, popen=popen, environ=ENV) == 4242
+    assert seen["calls"][0] == IMPORT_CHECK  # through the same popen, before the start
     assert seen["argv"] == [PY, "-m", "orch.manager"]
     kw = seen["kw"]
     assert kw["start_new_session"] is True and kw["stdin"] == subprocess.DEVNULL

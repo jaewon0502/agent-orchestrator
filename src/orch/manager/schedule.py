@@ -41,6 +41,7 @@ from orch.manager.repos import (
     criterion_from_json,
     deps_ready,
     goal_acceptance,
+    goal_pre_build_base,
     kv_full_test,
     kv_handoff,
     kv_infra,
@@ -117,6 +118,15 @@ UNBUILDABLE_IMPORT_KO = (
 )
 #: P1a-DEFAULT: at most this many pinned Python files are read for that check.
 IMPORT_SCAN_FILES_MAX = 50
+#: P1a-DEFAULT (§3.2 item 6, 2026-12-08): told to the end-to-end card's worker when a build
+#: card of its goal is already on the attempt base; the checks then red-check its tests on
+#: that base with the goal's build work undone (``repos.e2e_red_base``), whatever the worker does.
+E2E_RED_BASE_KO = (
+    "이 목표의 build 카드가 이미 main에 병합되어 있다. red 확인은 이 작업이 시작한 main에서 "
+    "이 목표 build 카드들의 owns_paths만 병합 전으로 되돌린 트리에서 돌리므로, 테스트는 그 트리에서 "
+    "문법·임포트 오류 없이 수집되고 실패해야 한다. build가 만든 모듈·함수는 파일 맨 위가 아니라 "
+    "테스트 함수 안에서 import한다."
+)
 #: Detection problems that may pass by themselves (a slow ``--version``, EAGAIN on
 #: spawn): the card retries elsewhere and the harness stays on (§4.7, §5).
 TRANSIENT_DETECT_CODES = frozenset({pc.DETECT_TIMEOUT, pc.EXE_LAUNCH_FAILED})
@@ -1210,6 +1220,14 @@ class ScheduleMixin:
             why = f"{OWNS_IGNORED_KO}: {', '.join(ignored[:5])}"
             self.hold_one(card, why, level=events.Level.HIGH, kind=HoldKind.CARD_PROBLEM)
             return False
+        e2e_after_build = False
+        if card.spec.end_to_end:
+            # Read before the attempt row exists. Only the prompt's hint depends on it: the
+            # checks work out the red base again themselves (_dispatch_check).
+            try:
+                e2e_after_build = goal_pre_build_base(self.conn, canonical, card, base) is not None
+            except Exception as e:
+                self._log(f"pre-build base of {card.id} not read for its prompt: {e!r}")
         role = KIND_ROLE[card.spec.kind]
         with self.conn:
             aid = store.next_id(self.conn, ids.Kind.ATTEMPT)
@@ -1256,6 +1274,8 @@ class ScheduleMixin:
         placement: list[str] = []
         if card.spec.kind is CardKind.TEST and not card.spec.end_to_end:
             placement = placement_rules(card, store.list_cards(self.conn, repo_id=card.repo_id))
+        elif card.spec.end_to_end and e2e_after_build:
+            placement = [E2E_RED_BASE_KO]
         prompt = handoff.render_worker_prompt(
             goal,
             card,

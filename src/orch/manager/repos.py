@@ -13,7 +13,7 @@ from typing import Any
 
 from orch import acceptance, ids
 from orch.gitops import Canonical, CommitIdentity, Git
-from orch.model import AttemptRecord, Card, CardKind, CardState, DoneCriterion, Expect
+from orch.model import AttemptRecord, Card, CardKind, CardState, DoneCriterion, Expect, MergeStatus
 from orch.paths import Paths
 from orch.store import repo as store
 from orch.store.db import Connection
@@ -270,6 +270,78 @@ def load_card_pin(canonical: Canonical, card: Card, repo_cards: Sequence[Card]) 
         acceptance_paths=test_card_paths(card, repo_cards),
         file_hashes=dict(card.acceptance_hashes),
     )
+
+
+def goal_build_merges(
+    conn: Connection, canonical: Canonical, card: Card, attempt_base: str
+) -> tuple[tuple[str, str], ...]:
+    """(build card id, main just before its merge) for each build card of ``card``'s goal
+    whose merge is in ``attempt_base``'s history, in merge order; empty when none is.
+
+    Read from the MERGED merge rows (§2.1): ``expected_old_sha`` is main before the
+    merge, ``candidate_sha`` the commit main moved to. A row without both (closed as
+    already in main, DN-35: main did not move) or whose commit main never reached (a
+    stale candidate) is skipped. Read-only git; the caller needs no lock.
+    """
+    rows = conn.execute(
+        "SELECT m.card_id, m.candidate_sha, m.expected_old_sha FROM merges m "
+        "JOIN cards c ON c.id = m.card_id "
+        "WHERE c.goal_id = ? AND c.kind = ? AND m.status = ? "
+        "AND m.candidate_sha IS NOT NULL AND m.expected_old_sha IS NOT NULL "
+        "ORDER BY m.merged_at, m.rowid",
+        (card.goal_id, CardKind.BUILD.value, MergeStatus.MERGED.value),
+    ).fetchall()
+    out: list[tuple[str, str]] = []
+    for r in rows:
+        res = canonical.run(["merge-base", "--is-ancestor", r["candidate_sha"], attempt_base], ok=(0, 1, 128))
+        if res.returncode == 0:
+            out.append((r["card_id"], r["expected_old_sha"]))
+    return tuple(out)
+
+
+def goal_pre_build_base(conn: Connection, canonical: Canonical, card: Card, attempt_base: str) -> str | None:
+    """The main commit just before the first build card of ``card``'s goal reached main,
+    when that merge is in ``attempt_base``'s history; None when no build of the goal had
+    merged by then (the attempt base itself has none of the goal's build work).
+    :func:`goal_build_merges`."""
+    merges = goal_build_merges(conn, canonical, card, attempt_base)
+    return merges[0][1] if merges else None
+
+
+def undo_builds(canonical: Canonical, attempt_base: str, undo: Sequence[tuple[Sequence[str], str]]) -> str:
+    """The tree of ``attempt_base`` with, for each ``(owns_paths, before)`` of ``undo`` (in
+    merge order), the paths under ``owns_paths`` taken from ``before``, the main just
+    before that build merged. Applied latest merge first, so where two builds own the
+    same paths the earlier build's ``before`` wins. Every other path stays as on the
+    attempt base: other goals' work and the goal's own chore and plan cards."""
+    tree = canonical.tree_of(attempt_base)
+    for globs, before in reversed(list(undo)):
+        if globs:
+            tree = canonical.overlay(tree, canonical.tree_of(before), globs)
+    return tree
+
+
+def e2e_red_base(
+    conn: Connection, canonical: Canonical, card: Card, attempt_base: str, repo_cards: Sequence[Card]
+) -> str | None:
+    """The tree the end-to-end ``card``'s red check runs on (§3.2 item 6) when a build card
+    of its goal is already in ``attempt_base``: that base with the goal's build work
+    undone (:func:`undo_builds` over :func:`goal_build_merges`, each build's
+    ``owns_paths``); None when no build of the goal is in it (the attempt base is used).
+
+    P1a-DEFAULT (§3.2 item 6, 2026-12-08): on the attempt base the build already makes the
+    end-to-end tests pass, so every retry that starts after a build merged would be
+    refused as vacuous. Only the builds' ``owns_paths`` go back: the pinned acceptance
+    tests stay (their own red check showed they collect without the build), and so does
+    every file another goal or a chore of this goal merged, so other goals' tests under
+    a shared end-to-end directory still collect and the U7 rule still sees them. A later
+    change by another goal to a file a build owns is undone too.
+    """
+    merges = goal_build_merges(conn, canonical, card, attempt_base)
+    if not merges:
+        return None
+    owns = {c.id: tuple(c.spec.owns_paths) for c in repo_cards}
+    return undo_builds(canonical, attempt_base, [(owns.get(cid, ()), before) for cid, before in merges])
 
 
 def deps_ready(card: Card, by_id: Mapping[str, Card]) -> bool:

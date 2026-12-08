@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from cli_fakes import short_paths
+from cli_fakes import import_check_stdout, short_paths
 from orch import launchd
 from orch.launchd import LaunchdError
 
@@ -22,7 +22,7 @@ class Runner:
 
     def __call__(self, argv, **kw):
         self.argvs.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0, b"", b"")
+        return subprocess.CompletedProcess(argv, 0, import_check_stdout(argv), b"")
 
 
 @pytest.fixture
@@ -39,7 +39,7 @@ def test_plist_of_a_deleted_install_is_replaced(two, tmp_path):
 
     run = Runner()
     rep = launchd.install(new, python=PY, run=run, agents_dir=agents, environ=ENV, uid=501)
-    assert rep.ok and [a[1] for a in run.argvs] == ["bootout", "bootstrap", "bootout", "bootstrap"]
+    assert rep.ok and [a[1] for a in run.argvs] == ["-c", "bootout", "bootstrap", "bootout", "bootstrap"]
     for plist in agents.glob("*.plist"):
         assert plistlib.loads(plist.read_bytes())["WorkingDirectory"] == str(new.state_root)
     assert len(launchd.uninstall(new, run=Runner(), agents_dir=agents, uid=501).plists) == 2

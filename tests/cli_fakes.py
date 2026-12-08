@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import orch
+from orch import launchd
 from orch.cli.context import Context
 from orch.human.client import HumanError, ManagerUnavailable
 from orch.human.protocol import Op, ProtocolError, validate_args
@@ -20,6 +22,13 @@ from orch.peercheck import ProcRow
 
 T0 = 2_000_000.0
 FAKE_TOKEN = "sk-ant-oat01-" + "Zq9x" * 10  # token-shaped, not a real token
+#: What launchd's import check prints when the python imports this orch (the folder it got).
+ORCH_IMPORTED = (str(Path(orch.__path__[0]).resolve()) + "\n").encode()
+
+
+def import_check_stdout(argv: Any) -> bytes:
+    """A fake runner's stdout: :data:`ORCH_IMPORTED` for launchd's import check, else none."""
+    return ORCH_IMPORTED if list(argv[1:3]) == ["-c", launchd.IMPORT_CHECK_CODE] else b""
 
 
 class Clock:
