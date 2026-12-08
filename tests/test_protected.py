@@ -205,6 +205,8 @@ def test_literal_prefix() -> None:
         (".gemini/settings.json", prot.AGENT_CONFIG),
         (".agents/x.md", prot.AGENT_CONFIG),
         (".agent/rules/r.md", prot.AGENT_CONFIG),
+        ("_agents/workflows/w.md", prot.AGENT_CONFIG),
+        ("_agent/rules/r.md", prot.AGENT_CONFIG),
         (".envrc", prot.AGENT_CONFIG),
         (".devcontainer/devcontainer.json", prot.AGENT_CONFIG),
         (".vscode/tasks.json", prot.AGENT_CONFIG),
@@ -228,6 +230,7 @@ def test_literal_prefix() -> None:
         (".vscode/settings.json", None),
         ("tests/test_app.py", None),
         ("src/claude.md.bak", None),
+        ("src/_agents/x.py", None),  # agy reads _agents/ at the top only: a package may be called that
     ],
 )
 def test_is_protected(path: str, reason: str | None) -> None:

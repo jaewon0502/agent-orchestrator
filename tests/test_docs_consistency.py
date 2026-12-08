@@ -226,6 +226,34 @@ def test_docs_state_the_agy_login_check_schedule() -> None:
     assert f"`{core.AGY_LOGIN_OFF_KO}`" in section
 
 
+def _tested_range_words(spec: str) -> str:
+    """Turn ">=1.5.24,<=1.5.25" into "1.5.24~1.5.25" and "==1.5.24" into "1.5.24"."""
+    parts = [p.strip().lstrip("<>=") for p in spec.split(",")]
+    return "~".join(parts)
+
+
+def test_usage_names_the_tested_cli_versions_of_the_code() -> None:
+    """The first manager start needs a tested version (§4.7): USAGE names the ranges the
+    adapters hold, so a widened or narrowed range cannot leave the install note stale."""
+    from orch.adapters import claude
+
+    usage = _text(USAGE)
+    assert f"`claude` {_tested_range_words(claude.CAPABILITY.tested_versions)}" in usage
+    assert f"`agy` {_tested_range_words(agy.TESTED_VERSIONS)}" in usage
+
+
+def test_design_judge_lock_names_the_agy_r0_launch_the_code_builds() -> None:
+    """§8.2: the agy judge runs without --mode, Default through --settings (§7.2); --mode
+    plan is refused by precheck (no effect with --disable-slash-commands, 1.5.25)."""
+    from orch.adapters.base import Role
+
+    section = _design_section("### 8.2 ")
+    assert agy.ROLE_MODE[Role.R0] is None and agy.MODE_PLAN not in agy.ALLOWED_MODES
+    assert "agy `--mode plan`(" not in section
+    assert '`agentMode: ""`' in section and f"`toolPermission: {agy.REVIEW_TOOL_PERMISSION}`" in section
+    assert "`mode_not_allowed`" in section
+
+
 def test_docs_state_the_watchdog_time() -> None:
     stale = f"{int(watch.STALE_S)}초"
     assert stale in _design_section("### 19.4 ")

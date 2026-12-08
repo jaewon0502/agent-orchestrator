@@ -243,6 +243,10 @@ def test_all_errors_are_reported_together():
         ("[remote_control]\nenabled = 1", ("remote_control.enabled", "참/거짓")),
         ("[telemetry]\nenabled = true", ("policy.toml telemetry", "모르는 키")),
         ('memory = "max"', ("policy.toml [memory]", "표")),
+        ("[agy]\nlogin_homes = 0", ("agy.login_homes", "1~8")),
+        ("[agy]\nlogin_homes = 9", ("agy.login_homes", "1~8")),
+        ('[agy]\nlogin_homes = "2"', ("agy.login_homes", "정수")),
+        ("[agy]\nhomes = 2", ("agy.homes", "모르는 키")),
     ],
 )
 def test_policy_validation(text, needles):
@@ -258,6 +262,17 @@ def test_policy_missing_keys_take_defaults():
     assert cfg.policy.alerts.cost_usd_thresholds == (20.0, 50.0, 100.0)
     cfg = parse_control(with_file("policy.toml", "[placement]\ntransfer_time_to_gib_per_min = 1\n"))
     assert cfg.policy.placement.transfer_time_to_gib_per_min == 1.0
+
+
+def test_policy_agy_login_homes_default_and_value():
+    """Owner decision 2026-12-07: the number of agy login homes, P1a-DEFAULT 1."""
+    assert (
+        parse_control(with_file("policy.toml", "")).policy.agy.login_homes
+        == schema.AGY_LOGIN_HOMES_DEFAULT
+        == 1
+    )
+    cfg = parse_control(with_file("policy.toml", "[agy]\nlogin_homes = 3\n"))
+    assert cfg.policy.agy.login_homes == 3
 
 
 # ---------------------------------------------------------------------------

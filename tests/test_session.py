@@ -653,7 +653,7 @@ def claude_init(cwd: Path, tools=ORCH_NAMES) -> str:
             "tools": list(tools),
             "mcp_servers": [{"name": "orch", "status": "connected"}],
             "model": "claude-opus-5-5",
-            "permissionMode": "dontAsk",
+            "permissionMode": "default",
             "slash_commands": [],
         }
     )
@@ -717,7 +717,7 @@ def test_real_agy_adapter_commander(tmp_path, new_session):
         source_env={"PATH": "/usr/bin:/bin"},
     )
     s = new_session()
-    report = s.start(AgyAdapter(), spec, "brief")
+    report = s.start(AgyAdapter(login_home=tmp_path / "agy-home"), spec, "brief")
     assert report.ok, report
     assert s.stats.cache_ttl_s == 300  # agy: 5 min until measured (§16.8)
     conf = s.conformance()

@@ -351,15 +351,15 @@ def test_agy_usage_needed_only_for_an_agy_429_rule_9_decides_dn12() -> None:
 
 def test_usage_quota_left_reads_the_model_group_dn12() -> None:
     text = (FIX / "synthetic_usage.json").read_text()
-    buckets = agy_mod.parse_usage(text)
-    assert agy_mod.quota_left(buckets, "gemini-3.1-pro") is True
-    assert agy_mod.quota_left(buckets, "claude-sonnet-4-6") is False  # its weekly bucket is spent
-    assert agy_mod.quota_left(buckets, "other") is None
+    groups = agy_mod.parse_usage_groups(text)
+    assert agy_mod.quota_left(groups, "gemini-3.1-pro") is True
+    assert agy_mod.quota_left(groups, "claude-sonnet-4-6") is False  # its weekly window is spent
+    assert agy_mod.quota_left(groups, "other") is None
     assert agy_mod.usage_quota_left(0, text, "", "gemini-3.1-pro") is True
     assert agy_mod.usage_quota_left(1, "", "boom", "gemini-3.1-pro") is None
 
 
-def test_login_probe_answers_the_quota_question_dn12() -> None:
+def test_login_probe_answers_the_quota_question_dn12(tmp_path: Path) -> None:
     text = (FIX / "synthetic_usage.json").read_text()
     seen: list[list[str]] = []
 
@@ -367,7 +367,10 @@ def test_login_probe_answers_the_quota_question_dn12() -> None:
         seen.append(list(argv))
         return subprocess.CompletedProcess(argv, 0, stdout=text, stderr="")
 
-    probe = AgyLoginProbe(lambda h: "/orch-test/bin/agy", run=run, environ={"HOME": "/nonexistent-home"})
+    # In orch's login home (owner decision 2026-12-07), not the HOME of the environment.
+    probe = AgyLoginProbe(
+        lambda h: "/orch-test/bin/agy", homes=(tmp_path,), run=run, environ={"HOME": "/nonexistent-home"}
+    )
     assert probe.quota_left("gemini-3.1-pro") is True
     assert probe().state == "ok"  # the login check reads the same run
     assert seen[0] == list(agy_mod.AgyAdapter.usage_argv("/orch-test/bin/agy"))
@@ -375,7 +378,35 @@ def test_login_probe_answers_the_quota_question_dn12() -> None:
     def timeout(argv, **kw):
         raise subprocess.TimeoutExpired(argv, 1)
 
-    assert AgyLoginProbe(lambda h: "/x", run=timeout, environ={}).quota_left("gemini-3.1-pro") is None
+    assert (
+        AgyLoginProbe(lambda h: "/x", homes=(tmp_path,), run=timeout, environ={}).quota_left("gemini-3.1-pro")
+        is None
+    )
+
+
+def test_login_probe_asks_agy_models_only_for_a_model_the_groups_do_not_name_dn12(tmp_path: Path) -> None:
+    """The orchestrator models' ids do not spell their display names: the probe asks the
+    free ``agy models`` once and maps by display name; no catalog answer -> None."""
+    usage = (FIX / "synthetic_usage.json").read_text()
+    seen: list[list[str]] = []
+    models_out = {"text": "gemini-pro-x\tGemini 3 Flash\n", "code": 0}
+
+    def run(argv, **kw):
+        seen.append(list(argv))
+        if argv[1] == "models":
+            return subprocess.CompletedProcess(argv, models_out["code"], stdout=models_out["text"], stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout=usage, stderr="")
+
+    probe = AgyLoginProbe(lambda h: "/orch-test/bin/agy", homes=(tmp_path,), run=run, environ={})
+    assert probe.quota_left("gemini-3.1-pro") is True
+    assert [a[1] for a in seen] == ["usage"]  # named by the description: no catalog query
+    assert probe.quota_left("gemini-pro-x") is True
+    assert [a[1] for a in seen[1:]] == ["usage", "models"]
+    assert seen[-1] == list(agy_mod.AgyAdapter.models_argv("/orch-test/bin/agy"))
+    models_out["code"] = 1
+    assert probe.quota_left("gemini-pro-x") is None
+    models_out.update(code=0, text="")
+    assert probe.quota_left("gemini-pro-x") is None
 
 
 def agy_judge(tmp_path: Path, answer: Any, prior: int = 0) -> Any:
@@ -425,7 +456,9 @@ def test_attempt_429_with_quota_left_is_classified_by_rule_9_dn12(tmp_path: Path
         model_vendor="google",
         limit_owner="google:subscription",
     )
-    adapter = AgyAdapter(protected_dirs=(env.paths.config_root, env.paths.state_root))
+    adapter = AgyAdapter(
+        protected_dirs=(env.paths.config_root, env.paths.state_root), login_home=env.paths.agy_home(1)
+    )
     asked: list[str] = []
 
     def usage(model: str) -> bool:
@@ -583,7 +616,7 @@ def test_manager_passes_the_usage_check_and_stores_the_429_fact_dn12(
 
     monkeypatch.setattr(sched, "run_attempt", fake_run)
     world.write_routes(ONE_ROUTE)  # the e2e test card runs on agy
-    m = world.start(agy_usage=lambda model: True)
+    m = world.start(agy_usage=lambda model, home=None: True)  # (model, login home)
     _, (cid, eid) = world.ready(m, "CH1")
     world.drive(m, lambda: any(h == "agy" for h, _, _ in seen) and m.idle(), timeout=120)
     assert ("agy", 0, True) in seen and all(not given for h, _, given in seen if h != "agy")

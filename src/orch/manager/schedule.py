@@ -10,6 +10,7 @@ import dataclasses
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from orch import acceptance, admission, creds, events, gitops, handoff, ids, pipeline, protected, router
@@ -765,6 +766,7 @@ class ScheduleMixin:
         *,
         started_at: float | None = None,
         run_id: str | None = None,
+        login_home: Path | None = None,
     ) -> None:
         """Persist the router's reaction to an account/CLI outcome (§4.4, §5). Inside ``with conn``.
 
@@ -772,7 +774,8 @@ class ScheduleMixin:
         disable that the stored offering has outgrown is skipped (``_stale_disable``).
         For a harness_drift, the offerings this run turned off (on until now) are kept
         under the harness with ``run_id`` (the attempt id, or ``judge:<attempt id>``): a
-        probation rollback of that run turns back on only those (``on_cli_rollback``)."""
+        probation rollback of that run turns back on only those (``on_cli_rollback``).
+        ``login_home`` (the agy login home the run used) is for the Manager's override."""
         drift = getattr(classification, "outcome", None) is Outcome.HARNESS_DRIFT
         newly_off: list[str] = []
         all_offerings = self.config.offerings() if self.config is not None else ()
@@ -1194,6 +1197,7 @@ class ScheduleMixin:
             place=MAC_PLACE,
             started_at=now,
             peak=peak,
+            login_home=self.pick_login_home(sel.offering.harness),
         )
         self.running[aid] = ra
         self.places.mac.gate.record_admit(aid, now)
@@ -1263,6 +1267,7 @@ class ScheduleMixin:
                 source_env=self.source_env,
                 allow_google_ai_credits=inp["credits"],
                 prior_content_blocks=int(inp.get("agy_429_prior") or 0),
+                login_home=getattr(ra, "login_home", None),
             )
             seen_init: list[bool] = []
 
@@ -1297,7 +1302,7 @@ class ScheduleMixin:
                 shed_flag=ra.shed_flag,
                 pressure_fraction_fn=ra.pressure_fraction,
                 manager_pid=self.manager_pid,
-                agy_usage=getattr(self, "agy_usage", None) if harness == "agy" else None,
+                agy_usage=self.agy_usage_in(getattr(ra, "login_home", None)) if harness == "agy" else None,
                 **self.attempt_kwargs,
             )
         except Exception as e:
@@ -1522,6 +1527,7 @@ class ScheduleMixin:
                     result.cli_version,
                     started_at=ra.started_at,
                     run_id=ra.attempt_id,
+                    login_home=getattr(ra, "login_home", None),
                 )
                 if result.spawned:
                     self._record_breaker(ra, card, result)

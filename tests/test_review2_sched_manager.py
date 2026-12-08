@@ -331,7 +331,7 @@ card = m.group(1) if m else "unknown"
 open(os.path.join({gates!r}, card + ".started"), "w").close()
 init = {{"type": "system", "subtype": "init", "session_id": "s1", "apiKeySource": "none",
         "claude_code_version": "2.1.336", "cwd": os.getcwd(), "tools": {tools!r},
-        "mcp_servers": [], "model": model, "permissionMode": "acceptEdits", "slash_commands": []}}
+        "mcp_servers": [], "model": model, "permissionMode": "default", "slash_commands": []}}
 sys.stdout.write(json.dumps(init) + "\n"); sys.stdout.flush()
 while not os.path.exists(os.path.join({gates!r}, card)):
     time.sleep(0.05)

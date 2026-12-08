@@ -1,0 +1,28 @@
+{
+  "argv": [
+    "-p",
+    "Use your file reading tool to read README.md in the current directory and reply with its first word only.",
+    "--output-format",
+    "stream-json",
+    "--disable-slash-commands",
+    "--settings",
+    "/orch-p0/attempt/state/agy-settings.json",
+    "--log-file",
+    "/orch-p0/attempt/state/agy.log",
+    "--model",
+    "gemini-4-neon-medium",
+    "--sandbox"
+  ],
+  "check": "agy-settings-merge",
+  "cli_version": null,
+  "duration_s": 12.2,
+  "exit_code": 0,
+  "harness": "agy",
+  "outcome": "succeeded",
+  "recorded_at": "2026-12-08T01:03:05Z",
+  "role": "r0",
+  "sent_messages": [],
+  "source": "orch-p0 checks run --record-fixtures (DESIGN §14 P0)",
+  "stop_reason": null,
+  "term_signal": null
+}

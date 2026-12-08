@@ -190,6 +190,18 @@ class CreditsPolicy:
     allow_google_ai_credits: bool = False
 
 
+#: P1a-DEFAULT: one agy login home (owner decision 2026-12-07, §6.3, §17.6).
+AGY_LOGIN_HOMES_DEFAULT = 1
+AGY_LOGIN_HOMES_MAX = 8
+
+
+@dataclass(frozen=True, kw_only=True)
+class AgyPolicy:
+    #: How many orch-owned agy login homes (``agy-homes/1..n``) workers and judges use;
+    #: one agy process per home at a time (per_home). Each needs one login.
+    login_homes: int = AGY_LOGIN_HOMES_DEFAULT
+
+
 @dataclass(frozen=True, kw_only=True)
 class MergeQueuePolicy:
     backpressure_enabled: bool = True
@@ -229,6 +241,7 @@ class Policy:
     memory: MemoryPolicy = field(default_factory=MemoryPolicy)
     quota: QuotaPolicy = field(default_factory=QuotaPolicy)
     credits: CreditsPolicy = field(default_factory=CreditsPolicy)
+    agy: AgyPolicy = field(default_factory=AgyPolicy)
     merge_queue: MergeQueuePolicy = field(default_factory=MergeQueuePolicy)
     placement: PlacementPolicy = field(default_factory=PlacementPolicy)
     commander: CommanderPolicy = field(default_factory=CommanderPolicy)
@@ -252,6 +265,7 @@ _POLICY_SPEC: dict[str, tuple[type, dict[str, tuple[type, Check | None]]]] = {
         CreditsPolicy,
         {"allow_claude_overage_fallback": (bool, None), "allow_google_ai_credits": (bool, None)},
     ),
+    "agy": (AgyPolicy, {"login_homes": (int, _between(1, AGY_LOGIN_HOMES_MAX))}),
     "merge_queue": (
         MergeQueuePolicy,
         {"backpressure_enabled": (bool, None), "backpressure_threshold_min": (int, _at_least(1))},

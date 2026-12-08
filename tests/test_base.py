@@ -165,7 +165,7 @@ def _spec(tmp_path: Path, harness: str) -> LaunchSpec:
 
 ADAPTERS = [
     pytest.param(lambda: claude.ClaudeAdapter(protected_dirs=()), "claude", id="claude"),
-    pytest.param(lambda: agy.AgyAdapter(), "agy", id="agy"),
+    pytest.param(lambda: agy.AgyAdapter(login_home=Path("/orch-test/agy-homes/1")), "agy", id="agy"),
 ]
 
 

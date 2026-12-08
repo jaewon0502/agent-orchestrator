@@ -225,7 +225,7 @@ def test_r1_argv():
         "fix the failing test",
     )
     assert "--restricted" not in launch.argv
-    assert "--permission-mode" not in launch.argv  # mode only via settings: a canary (§7.2)
+    assert "--permission-mode" not in launch.argv  # the scrub starts "default" anyway (§7.2)
     assert launch.cwd == WORK
     assert launch.stdin == "devnull"
 
@@ -261,9 +261,10 @@ def test_r1_files_and_expectations():
     s = settings_of(launch)
     assert s["disableClaudeAiConnectors"] is True
     perms = s["permissions"]
-    assert perms["defaultMode"] == "acceptEdits"
+    assert perms["defaultMode"] == "default"
     assert perms["disableBypassPermissionsMode"] == "disable"
-    assert perms["allow"] == ["Bash"]
+    # In "default" the allow rules are R1's lock: sandboxed Bash and edits in the workdir.
+    assert perms["allow"] == ["Bash", f"Edit(/{WORK}/**)"]
     assert perms["blockWritesOutsideWorkingDirectories"] is True
     assert perms["deny"] == [
         "Read(//Users/u/.config/agent-orchestrator/**)",
@@ -356,7 +357,7 @@ def test_extra_settings_are_merged_and_rechecked():
         )
     )
     assert sorted(codes(a.precheck(bad))) == [
-        "role_mode_mismatch",  # R1 needs acceptEdits; the merged file says bypassPermissions
+        "role_mode_mismatch",  # R1 needs "default"; the merged file says bypassPermissions
         "sandbox_not_enforced",
         "settings_api_key_helper",
         "settings_bypass_mode",
@@ -373,7 +374,7 @@ def test_r0_argv_and_settings(tmp_path):
     schema_file.write_text('{\n  "type": "object",\n  "properties": {"verdict": {"type": "string"}}\n}\n')
     launch = build(Role.R0, json_schema=str(schema_file), workdir=Path("/orch-test/attempt-2/snapshot"))
     argv = launch.argv
-    assert argv[argv.index("--permission-mode") + 1] == "plan"
+    assert "--permission-mode" not in argv  # the scrub starts "default" (cl.PERMISSION_MODE)
     assert "--restricted" in argv
     assert argv[argv.index("--tools") + 1] == "Read,Glob,Grep"
     assert "--safe-mode" in argv
@@ -381,7 +382,8 @@ def test_r0_argv_and_settings(tmp_path):
     assert schema == '{"properties":{"verdict":{"type":"string"}},"type":"object"}'
     assert argv[-2:] == ("--", "fix the failing test")
     s = settings_of(launch)
-    assert s["permissions"]["defaultMode"] == "plan"
+    assert s["permissions"]["defaultMode"] == "default"
+    # Read, Glob and Grep inside the snapshot run in "default" without a rule.
     assert "sandbox" not in s and "allow" not in s["permissions"]
     assert launch.expected_tools == frozenset(cl.R0_TOOLS)
     assert adapter().precheck(launch) == []
@@ -438,7 +440,7 @@ def test_commander_launch():
     assert launch.expected_mcp == frozenset({"orch"})
     assert json.loads(launch.files[MCP]) == {"mcpServers": ORCH_MCP}
     s = settings_of(launch)
-    assert s["permissions"]["defaultMode"] == "dontAsk"
+    assert s["permissions"]["defaultMode"] == "default"
     assert s["permissions"]["allow"] == sorted(ORCH_TOOLS)
     deny = s["permissions"]["deny"]
     assert {"Bash", "Write", "Edit", "Agent", "WebFetch", "Skill"} <= set(deny)
@@ -557,8 +559,11 @@ def _argv_edit(launch: Launch, *, add: tuple[str, ...] = (), drop: tuple[str, ..
         (("--continue",), (), [pc.FLAG_RESUME]),
         (("--fork-session",), (), [pc.FLAG_RESUME]),
         (("--dangerously-skip-permissions",), (), [pc.FLAG_BYPASS_PERMISSIONS]),
-        # The flag also overrides R1's acceptEdits from the settings file.
+        # The flag also overrides R1's "default" from the settings file.
         (("--permission-mode", "bypassPermissions"), (), [pc.FLAG_BYPASS_PERMISSIONS, pc.ROLE_MODE_MISMATCH]),
+        # "manual" is the flag's name for "default" (2.1.336/2.1.337 --help).
+        (("--permission-mode", "manual"), (), []),
+        (("--permission-mode", "acceptEdits"), (), [pc.ROLE_MODE_MISMATCH]),
         ((), ("-p",), [pc.FLAG_PRINT_MISSING]),
         ((), ("--strict-mcp-config",), [pc.FLAG_STRICT_MCP_MISSING]),
     ],
@@ -566,6 +571,97 @@ def _argv_edit(launch: Launch, *, add: tuple[str, ...] = (), drop: tuple[str, ..
 def test_precheck_argv(add, drop, expected):
     launch = _argv_edit(build(Role.R1), add=add, drop=drop)
     assert codes(adapter().precheck(launch)) == expected
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_every_role_expects_the_mode_the_scrub_starts(role):
+    """The scrub stays on and claude starts every role in "default" (paid P0, 2.1.337):
+    the init check expects exactly that, and any other mode is drift."""
+    launch = build(role)
+    assert launch.env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+    assert cl.PERMISSION_MODE[role] == "default"
+    assert settings_of(launch)["permissions"]["defaultMode"] == "default"
+    assert "--permission-mode" not in launch.argv
+    init = Init(
+        harness="claude",
+        raw={},
+        permission_mode="default",
+        tools=tuple(sorted(launch.expected_tools)),
+        cwd=str(launch.cwd),
+        cli_version="2.1.337",
+        auth_source="none",
+        mcp_servers=tuple(McpServer(name=n, status="connected") for n in launch.expected_mcp),
+    )
+    assert adapter().check_init(init, launch) == []
+    for other in ("plan", "acceptEdits", "dontAsk", "bypassPermissions", "auto", None):
+        drift = dataclasses.replace(init, permission_mode=other)
+        assert pc.PERMISSION_MODE_MISMATCH in codes(adapter().check_init(drift, launch)), other
+
+
+def test_r1_edit_rules_cover_the_resolved_workdir(tmp_path):
+    real = tmp_path / "real-work"
+    real.mkdir()
+    link = tmp_path / "work-link"
+    link.symlink_to(real)
+    rules = cl.workdir_edit_rules(link)
+    assert rules == [f"Edit(/{link}/**)", f"Edit(/{real.resolve()}/**)"]
+    assert cl.workdir_edit_rules(real.resolve()) == [f"Edit(/{real.resolve()}/**)"]
+    launch = build(Role.R1, workdir=link)
+    assert settings_of(launch)["permissions"]["allow"] == ["Bash", *rules]
+    assert adapter().precheck(launch) == []
+
+
+@pytest.mark.parametrize(
+    "role, allow",
+    [
+        (Role.R0, ["Read"]),
+        (Role.R0, ["Bash"]),
+        (Role.R1, ["Bash", "Edit"]),  # edits anywhere: blockWritesOutside... is the only fence
+        (Role.R1, ["Bash", "Edit(//orch-test/**)"]),  # a parent of the workdir
+        (Role.R1, ["Bash", f"Edit(/{WORK}/**)", "WebFetch"]),
+        (Role.R1, ["Bash(*)", f"Edit(/{WORK}/**)"]),
+        (Role.R1, "Bash"),  # not a list
+        (Role.COMMANDER, [*ORCH_TOOLS, "Bash"]),
+        (Role.COMMANDER, [*ORCH_TOOLS, "mcp__github__create_issue"]),
+        (Role.COMMANDER, [*ORCH_TOOLS, "mcp__orch"]),
+    ],
+)
+def test_precheck_refuses_allow_rules_beyond_the_role(role, allow):
+    """In "default" the allow rules are the lock (cl.PERMISSION_MODE)."""
+    launch = _set_settings(build(role), allow=allow)
+    assert codes(adapter().precheck(launch)) == [pc.ROLE_ALLOW_RULE]
+
+
+@pytest.mark.parametrize(
+    "role, allow",
+    [
+        (Role.R0, []),
+        (Role.R1, ["Bash"]),
+        (Role.R1, [f"Edit(/{WORK}/**)"]),
+        (Role.COMMANDER, list(ORCH_TOOLS[:1])),
+    ],
+)
+def test_precheck_accepts_fewer_allow_rules(role, allow):
+    """Fewer rules only deny more; that fails closed."""
+    assert adapter().precheck(_set_settings(build(role), allow=allow)) == []
+
+
+@pytest.mark.parametrize("role", list(Role))
+@pytest.mark.parametrize(
+    "add",
+    [
+        ("--allowedTools", "WebFetch,Bash(curl:*)"),
+        ("--allowed-tools", "Edit"),
+        ("--allowedTools=Read",),
+        ("--add-dir", "/"),
+        ("--add-dir=/",),
+    ],
+)
+def test_precheck_refuses_argv_flags_that_widen_the_allow_rules(role, add):
+    """Every role starts in "default", so the settings file's allow rules are the lock;
+    argv flags that add rules or directories would pass the settings comparison."""
+    launch = _argv_edit(build(role), add=add)
+    assert codes(adapter().precheck(launch)) == [pc.FORBIDDEN_FLAG]
 
 
 def test_precheck_ignores_prompt_text_after_terminator():
@@ -673,7 +769,7 @@ def test_r1_normal():
     init = events[0]
     assert init.cli_version == "2.1.336"
     assert init.model == MODEL
-    assert init.permission_mode == "acceptEdits"
+    assert init.permission_mode == "default"
     assert init.tools == cl.R1_TOOLS
     assert init.auth_source == "none"
     assert init.cwd == str(WORK)
@@ -806,6 +902,19 @@ def test_r0_structured():
     without = build(Role.R0, workdir=Path("/orch-test/attempt-2/snapshot"))
     assert codes(adapter().check_init(init, without)) == ["tools_mismatch"]
     assert events[-1].structured == {"verdict": "pass", "notes": []}
+
+
+@pytest.mark.parametrize(
+    "value, state",
+    [(True, "enabled"), (False, "disabled"), ("unknown", None), (None, None), (1, None), ("true", None)],
+)
+def test_init_sandbox_enabled(value, state):
+    """Internal init field of 2.1.336/2.1.337; only a real bool counts."""
+    obj = {"type": "system", "subtype": "init", "session_id": "s", "permissionMode": "default"}
+    if value is not None:
+        obj["sandbox_enabled"] = value
+    (init,) = adapter().parse_stdout_line(json.dumps(obj))
+    assert init.sandbox == state
 
 
 def test_startup_sandbox_unavailable():
@@ -1119,7 +1228,7 @@ def _init(**kw) -> Init:
         session_id="s",
         cli_version="2.1.336",
         model=MODEL,
-        permission_mode="acceptEdits",
+        permission_mode="default",
         tools=cl.R1_TOOLS,
         mcp_servers=(),
         auth_source="none",
@@ -1136,7 +1245,10 @@ def _init(**kw) -> Init:
         ({"auth_source": "oauth"}, []),
         ({"auth_source": "apiKeyHelper"}, ["auth_source_mismatch"]),
         ({"auth_source": None}, ["auth_source_mismatch"]),
-        ({"permission_mode": "default"}, ["permission_mode_mismatch"]),
+        ({"permission_mode": "acceptEdits"}, ["permission_mode_mismatch"]),
+        ({"permission_mode": None}, ["permission_mode_mismatch"]),
+        ({"sandbox": "enabled"}, []),
+        ({"sandbox": "disabled"}, ["sandbox_unavailable"]),
         ({"cwd": "/orch-test/attempt-1/other"}, ["cwd_mismatch"]),
         ({"cwd": "/orch-test/attempt-1/work/"}, []),
         ({"cwd": None}, ["cwd_mismatch"]),
@@ -1151,13 +1263,15 @@ def test_check_init_r1(kw, expected):
     assert codes(adapter().check_init(_init(**kw), build(Role.R1))) == expected
 
 
-def test_check_init_r0_mode_from_flag():
+def test_check_init_r0_mode_and_sandbox():
     launch = build(Role.R0)
-    init = _init(tools=cl.R0_TOOLS, permission_mode="plan")
+    init = _init(tools=cl.R0_TOOLS)
     assert adapter().check_init(init, launch) == []
-    assert codes(adapter().check_init(dataclasses.replace(init, permission_mode="default"), launch)) == [
+    assert codes(adapter().check_init(dataclasses.replace(init, permission_mode="plan"), launch)) == [
         "permission_mode_mismatch"
     ]
+    # R0 runs no command: its settings file configures no sandbox, so init says false.
+    assert adapter().check_init(dataclasses.replace(init, sandbox="disabled"), launch) == []
 
 
 @pytest.mark.parametrize(
@@ -1179,13 +1293,14 @@ def test_check_init_r0_mode_from_flag():
         ({"tools": (*ORCH_TOOLS, "mcp__x__y")}, ["tools_mismatch", "commander_forbidden_tool"]),
         ({"tools": (*ORCH_TOOLS, "Read")}, ["tools_mismatch", "commander_forbidden_tool"]),
         ({"tools": ORCH_TOOLS[:2]}, ["tools_mismatch"]),
-        ({"permission_mode": "default"}, ["permission_mode_mismatch"]),
+        ({"permission_mode": "dontAsk"}, ["permission_mode_mismatch"]),
+        ({"sandbox": "disabled"}, []),
     ],
 )
 def test_check_init_commander(kw, expected):
     base = dict(
         tools=ORCH_TOOLS,
-        permission_mode="dontAsk",
+        permission_mode="default",
         cwd=str(CMD_WORK),
         mcp_servers=(McpServer(name="orch", status="connected"),),
     )
@@ -1194,11 +1309,16 @@ def test_check_init_commander(kw, expected):
 
 
 def test_check_init_detects_ignored_settings_file():
-    """-p ignores a settings file that fails validation and starts in 'default' (§1.3, §7.2)."""
+    """-p ignores a settings file that fails validation (§1.3, §7.2). Under the scrub the
+    mode cannot show it (every session starts in "default"); R1's sandbox, which only the
+    file turns on, can: init sandbox_enabled false."""
     launch = build(Role.R1)
-    assert codes(adapter().check_init(_init(permission_mode="default"), launch)) == [
-        "permission_mode_mismatch"
-    ]
+    assert codes(adapter().check_init(_init(sandbox="disabled"), launch)) == ["sandbox_unavailable"]
+    # Any launch that runs Bash needs it, with or without a role.
+    bash_r0 = dataclasses.replace(launch, role=None)
+    assert codes(adapter().check_init(_init(sandbox="disabled"), bash_r0)) == ["sandbox_unavailable"]
+    # An absent or "unknown" field proves nothing either way.
+    assert adapter().check_init(_init(sandbox=None), launch) == []
 
 
 @pytest.mark.parametrize("role", [Role.R1, Role.R0, Role.COMMANDER])
@@ -1220,7 +1340,7 @@ def test_check_init_accepts_a_version_orch_followed():
     # Without the set (a hand-built launch, or the version was rolled back) it is refused.
     assert codes(a.check_init(_init(cli_version="2.1.338"), build(Role.R1))) == ["cli_version_untested"]
     # Every other drift check stays.
-    drift = _init(cli_version="2.1.338", permission_mode="default", cwd="/elsewhere")
+    drift = _init(cli_version="2.1.338", permission_mode="acceptEdits", cwd="/elsewhere")
     assert codes(a.check_init(drift, launch)) == ["permission_mode_mismatch", "cwd_mismatch"]
 
 
@@ -1241,7 +1361,7 @@ def _set_settings(launch: Launch, **perms) -> Launch:
 def _commander_init(**kw) -> Init:
     base = dict(
         tools=ORCH_TOOLS,
-        permission_mode="dontAsk",
+        permission_mode="default",
         cwd=str(CMD_WORK),
         mcp_servers=(McpServer(name="orch", status="connected"),),
     )
@@ -1262,14 +1382,11 @@ def test_check_init_commander_lock_follows_role_not_argv():
 
 
 def test_check_init_mode_comes_from_role():
-    # Settings tampered to plan: init reports plan, but R1 must run in acceptEdits.
+    # Settings tampered to plan: init reports plan, but R1 must run in "default".
     launch = _set_settings(build(Role.R1), defaultMode="plan")
     assert codes(adapter().check_init(_init(permission_mode="plan"), launch)) == ["permission_mode_mismatch"]
-    # R0 flag changed to acceptEdits: init agrees with argv, the role does not.
-    r0 = build(Role.R0)
-    argv = list(r0.argv)
-    argv[argv.index("--permission-mode") + 1] = "acceptEdits"
-    r0 = dataclasses.replace(r0, argv=tuple(argv))
+    # R0 given --permission-mode acceptEdits: init agrees with argv, the role does not.
+    r0 = _argv_edit(build(Role.R0), add=("--permission-mode", "acceptEdits"))
     init = _init(tools=cl.R0_TOOLS, permission_mode="acceptEdits")
     assert codes(adapter().check_init(init, r0)) == ["permission_mode_mismatch"]
 
@@ -1304,7 +1421,7 @@ def _replace_flag(launch: Launch, flag: str, value: str) -> Launch:
         ),
         (
             Role.R0,
-            lambda x: _replace_flag(x, "--permission-mode", "acceptEdits"),
+            lambda x: _argv_edit(x, add=("--permission-mode", "plan")),
             [pc.ROLE_MODE_MISMATCH],
         ),
         (
@@ -1318,6 +1435,9 @@ def _replace_flag(launch: Launch, flag: str, value: str) -> Launch:
             [pc.ROLE_MODE_MISMATCH],
         ),
         (Role.R1, lambda x: _set_settings(x, defaultMode="dontAsk"), [pc.ROLE_MODE_MISMATCH]),
+        (Role.R1, lambda x: _set_settings(x, defaultMode="acceptEdits"), [pc.ROLE_MODE_MISMATCH]),
+        (Role.R1, lambda x: _set_settings(x, allow=["Bash", "Edit"]), [pc.ROLE_ALLOW_RULE]),
+        (Role.R0, lambda x: _set_settings(x, allow=["Read"]), [pc.ROLE_ALLOW_RULE]),
     ],
 )
 def test_precheck_role_locks(role, edit, expected):
@@ -1342,7 +1462,7 @@ def test_precheck_relabelled_launch_is_refused():
     """A worker launch labelled as the commander fails the commander's locks."""
     launch = dataclasses.replace(build(Role.R1), role=Role.COMMANDER)
     assert codes(adapter().precheck(launch)) == [
-        pc.ROLE_MODE_MISMATCH,
+        pc.ROLE_ALLOW_RULE,  # Bash and workdir edits are R1's rules; every role starts in "default"
         pc.FLAG_RESTRICTED_MISSING,
         pc.COMMANDER_BUILTIN_TOOLS,
     ]

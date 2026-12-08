@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "usage",
+    "--output-format",
+    "json"
+  ],
+  "check": "agy-usage-shape",
+  "exit_code": 0,
+  "recorded_at": "2026-12-07T07:32:06Z"
+}

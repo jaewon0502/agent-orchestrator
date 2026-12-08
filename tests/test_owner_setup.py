@@ -4,6 +4,7 @@ and agy never run."""
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import plistlib
@@ -211,6 +212,12 @@ def test_commit_identity_refuses_header_breaking_values():
 class FakeProc:
     def __init__(self, argv, out: bytes, rc: int = 0) -> None:
         self.argv, self.out, self.returncode, self.pid = argv, out, rc, 999_999
+        # Streams and poll for the agy account-query runner (orch.agyhome), which reads
+        # stderr while agy runs to stop it at a login prompt.
+        self.stdout, self.stderr = io.BytesIO(out), io.BytesIO(b"")
+
+    def poll(self):
+        return self.returncode
 
     def __enter__(self):
         return self
@@ -221,7 +228,7 @@ class FakeProc:
     def communicate(self, timeout=None):
         return self.out, b""
 
-    def wait(self):
+    def wait(self, timeout=None):
         return self.returncode
 
 
@@ -261,12 +268,21 @@ class LaunchctlRun:
 def test_setup_deps_run_the_free_checks_through_ctx_popen(paths, tmp_path):
     bindir = _stub_bin(tmp_path, "gh", "git", "agy")
     usage = json.dumps(
-        {"groups": [{"name": "g", "buckets": [{"name": "weekly", "remaining_percentage": 10}]}]}
+        {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{"name": "g", "buckets": [{"window": "weekly", "remaining_fraction": 0.1}]}]
+                },
+            },
+        }
     )
     popen = Popen({"gh": (0, "Octo-Cat\n"), "agy": (0, usage)})
     launchctl = LaunchctlRun()
     ctx = make_ctx(paths, popen=popen, launchd_run=launchctl, agents_dir=tmp_path / "la")
     ctx.environ = {"PATH": bindir, "HOME": str(tmp_path), "LANG": "C.UTF-8"}
+    paths.agy_home(1).mkdir(parents=True)  # orch's agy login home (owner decision 2026-12-07)
     deps = commands._setup_deps(ctx, FakeIO([]))
 
     assert deps.detect_names() == OwnerNames(kind="github", name="Octo-Cat", via="gh")
@@ -275,6 +291,7 @@ def test_setup_deps_run_the_free_checks_through_ctx_popen(paths, tmp_path):
     assert progs == ["gh", "agy"]
     for _, kw in popen.calls:
         assert kw["start_new_session"] is True and kw["stdin"] == subprocess.DEVNULL
+    assert popen.calls[-1][1]["env"]["HOME"] == str(paths.agy_home(1))
 
     deps.install_launchd(paths, label_prefix="io.github.octo-cat")
     plists = sorted(p.name for p in (tmp_path / "la").glob("*.plist"))

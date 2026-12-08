@@ -12,7 +12,7 @@ the init event matches what the adapter's `check_init` expects:
 |---|---|
 | `{{CWD}}` | `Launch.cwd` |
 | `{{MODEL}}` | the `--model` argument |
-| `{{MODE}}` | `--permission-mode` (claude) or `--mode` (agy) |
+| `{{MODE}}` | the mode the init check expects: `claude.PERMISSION_MODE` ("default" for every role) or agy `--mode` |
 | `{{TOOLS}}` | `Launch.expected_tools` as a JSON list (`[]` when unset) |
 | `{{HOME}}` | the test's HOME, to check that recordings replace local paths |
 | `{{TOKEN}}` | the launch credential, to check that recordings redact it |

@@ -631,8 +631,9 @@ def todo_items(view: TopView) -> list[TodoItem]:
             (
                 "agy_login",
                 None,
-                f"agy 로그인 필요{why}. 이 맥 사용자 계정의 터미널에서 agy를 실행해 Google 계정으로 "
-                "로그인하세요. 관리 프로그램이 다시 확인한 뒤 꺼 둔 agy offering을 켭니다",
+                f"agy 로그인 필요{why}. 터미널에서 orch-p0 agy-login을 실행해 orch 전용 agy 로그인 홈에서 "
+                "Google 계정으로 로그인하세요(orch-p0 agy-status로 확인). 관리 프로그램이 다시 확인한 뒤 "
+                "꺼 둔 agy offering을 켭니다",
                 None,
                 {},
             )

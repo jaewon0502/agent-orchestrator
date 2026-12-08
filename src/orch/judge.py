@@ -19,8 +19,9 @@ Flow of one judge run (§8.2, §7.1 R0):
    line prefixed with "│ ". Huge diffs are cut and the judge is told.
 3. ``run_judge``: refuses while the build worker's process group is alive, then
    launches through the real adapter as Role.R0 (Claude ``--restricted
-   --permission-mode plan --tools Read,Glob,Grep --strict-mcp-config``, agy
-   ``--mode plan`` with its lockdown deny rules) with ``--json-schema
+   --tools Read,Glob,Grep --strict-mcp-config`` in "default" mode, agy
+   without ``--mode`` (Default mode through ``--settings``) in its login home, with
+   its lockdown deny rules) with ``--json-schema
    VERDICT_SCHEMA``, classifies the run (§5), parses the structured output
    strictly, and runs the post-checks: snapshot unchanged, no tool outside the
    R0 allowlist, no read outside the snapshot. Diversity is recomputed on the
@@ -297,7 +298,12 @@ def _chmod_tree(root: Path, *, file_mode: int, dir_mode: int, root_mode: int) ->
 
 
 def prepare_snapshot(
-    canonical: Canonical, tree: str, dest: Path | str, *, read_only: bool = True
+    canonical: Canonical,
+    tree: str,
+    dest: Path | str,
+    *,
+    read_only: bool = True,
+    hide: Callable[[str], bool] | None = None,
 ) -> Snapshot:
     """``git archive`` of ``tree`` into a fresh 0700 ``dest`` (§7.1 R0, §8.2).
 
@@ -306,7 +312,8 @@ def prepare_snapshot(
     become 0444, dirs 0555 and the root 0500, so an accidental write fails even
     before the post-check sees it. P0-CONFIRM: neither CLI writes into its cwd
     in R0 (it would then fail here, which the run reports). Remove the snapshot
-    with ``remove_snapshot``.
+    with ``remove_snapshot``. ``hide``: paths left out, the workspace rule files the
+    judge's CLI would put into the model (``base.workspace_rule_hider``, §7.2, §9.3).
     """
     dest = Path(dest).absolute()
     try:
@@ -315,7 +322,7 @@ def prepare_snapshot(
         raise SnapshotError(f"snapshot destination already exists: {dest}") from e
     try:
         os.chmod(dest, 0o700)  # umask may have removed bits
-        result = canonical.archive_snapshot(tree, dest)
+        result = canonical.archive_snapshot(tree, dest, hide=hide)
         if read_only:
             _chmod_tree(dest, file_mode=0o444, dir_mode=0o555, root_mode=0o500)
         hashes = snapshot_hashes(dest)
@@ -1274,6 +1281,9 @@ class JudgePlan:
     #: Set from another thread to end the run (§11.2 orch stop, the manager's
     #: shutdown): ``proc.run``'s ``stop_event``. Read-only judges end at once.
     stop_event: Any = field(default=None, repr=False, compare=False)
+    #: agy's login home for this run (``Paths.agy_home(n)``, §6.3), held with the per_home
+    #: seat by the manager. None for a CLI that logs in otherwise.
+    login_home: Path | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1486,6 +1496,7 @@ def run_judge(
         json_schema=VERDICT_SCHEMA,
         source_env=plan.source_env,
         allow_google_ai_credits=plan.allow_google_ai_credits,
+        login_home=plan.login_home,
     )
     # allowed_cli_versions (versions orch.cliver followed) is added by the manager's
     # adapter wrapper (manager.__main__.follow_allowed_versions), not here.
