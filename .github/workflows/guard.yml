@@ -1,0 +1,56 @@
+# Lane guard for the two-team split (CONTRIBUTING.md). Required status check: lane-guard.
+#
+# Runs on pull_request_target only: GitHub takes this workflow file and the checked-out code
+# from the BASE branch, so a PR cannot edit the guard or the lane map it is judged by. The job
+# reads the PR's commits with git and the GitHub API as data; it never checks out, imports or
+# runs PR code, and it holds no secrets (read-only token).
+#
+# The job does not read the PR body for its verdict (the cross-vendor review section is a
+# note), so it does not run on `edited`, and no event of this workflow posts a skipped
+# 'lane-guard' check.
+
+name: guard
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  lane-guard:
+    name: lane-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the base branch (trusted lane map and guard)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Fetch the PR head as data (not checked out, not run)
+        run: git fetch --no-tags origin "+refs/pull/${{ github.event.pull_request.number }}/head:refs/remotes/pr/head"
+      - name: git can split merge commits (merge-tree --write-tree, git >= 2.38)
+        run: git --version
+      - name: Every commit stays inside its author's lanes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/lane_guard.py check-pr --event "$GITHUB_EVENT_PATH" --head refs/remotes/pr/head
+      - name: CODEOWNERS matches the PR's lane map
+        run: python3 scripts/lane_guard.py codeowners --check --rev refs/remotes/pr/head
+      - name: Tests import only their own team's code; the grandfather list only shrinks
+        run: >-
+          python3 scripts/lane_guard.py cross-imports --rev refs/remotes/pr/head
+          --base-rev ${{ github.event.pull_request.base.sha }}

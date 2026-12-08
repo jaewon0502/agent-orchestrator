@@ -1,0 +1,126 @@
+# CI for the two-team split (CONTRIBUTING.md). Free checks only: no paid CLI turn ever runs
+# here (paid checks need `--confirm-paid-tests` typed by a person on their own account).
+#
+# Required status checks on main (ruleset; the lane guard is in guard.yml):
+#   lint
+#   test (ubuntu-latest, py3.12)
+#   test (ubuntu-latest, py3.x)
+#   test (macos-latest, py3.x)
+#
+# No required job here is switched by the event name, so no event posts a skipped check
+# under a required name. The advisory jobs (docker, ux) never become required in this file
+# without a c/ PR.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  # Every main commit keeps its own result; superseded PR pushes are cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUFF_VERSION: "0.17.6"
+  PYTEST_VERSION: "9.2.0"
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "ruff==${RUFF_VERSION}"
+      - run: ruff check src tests scripts
+
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux: macos-marked tests skip (peercheck darwin path, keychain, launchd, Mac
+          # measurement); the Linux-only SO_PEERCRED and cgroup paths run here.
+          - { os: ubuntu-latest, python: "3.12" }
+          - { os: ubuntu-latest, python: "3.x" }
+          # macOS: the full suite, including the macos-marked tests (fakes only: no real
+          # keychain prompt, Touch ID or launchctl registration).
+          - { os: macos-latest, python: "3.x" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install "pytest==${PYTEST_VERSION}"
+      - name: Git identity for the throwaway test repositories
+        run: |
+          git config --global user.name "orch-ci"
+          git config --global user.email "orch-ci@example.invalid"
+          git config --global init.defaultBranch main
+      - name: Free suite on parallel pytest processes
+        run: python scripts/test_parallel.py --pytest "python -m pytest"
+
+  ux:
+    # Scripted walkthroughs of the human surfaces (tests/ux, lane b3) on a real pty.
+    # Advisory until baton U4; the U4 c/ PR moves them into the required test job.
+    name: ux (advisory)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    env:
+      ORCH_UX_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "pytest==${PYTEST_VERSION}"
+      - name: Walkthroughs (ux-marked tests)
+        if: hashFiles('tests/ux/**/*.py') != ''
+        run: python scripts/test_parallel.py --pytest "python -m pytest" tests/ux -m ux
+
+  docker:
+    # R2 on the runner's Docker. Runs only when the repository variable ORCH_R2_IMAGE names
+    # a pullable check image (README "검증"). Advisory until it has been green for a week.
+    if: github.event_name != 'pull_request' && vars.ORCH_R2_IMAGE != ''
+    name: docker (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      ORCH_DOCKER_TESTS: "1"
+      ORCH_R2_IMAGE: ${{ vars.ORCH_R2_IMAGE }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "pytest==${PYTEST_VERSION}"
+      - name: Git identity for the throwaway test repositories
+        run: |
+          git config --global user.name "orch-ci"
+          git config --global user.email "orch-ci@example.invalid"
+          git config --global init.defaultBranch main
+      - name: Docker-marked tests (R2 on the runner's Docker)
+        run: python scripts/test_parallel.py --pytest "python -m pytest" -m docker

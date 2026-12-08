@@ -1,0 +1,8 @@
+# Test files that import the other team's code (grandfathered at C0). Only shrink this list:
+# the guard reads it from the base branch and the PR, and fails when an entry is added.
+# New cross-team tests belong in tests/contract/ or tests/e2e/ and use the frozen interface.
+# These three a2 tests of the input box go away as their files move to b3 (baton U4) or
+# switch to the contract interface (contract/intent.py).
+tests/test_cli.py -> src/orch/human/wordtable.py
+tests/test_cli_home.py -> src/orch/human/wordtable.py
+tests/test_review_human_cli.py -> src/orch/human/wordtable.py
