@@ -1,0 +1,11 @@
+[package]
+name = "orch-model"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Exhaustive model of the merge queue's two-phase commit and crash recovery"
+
+# No dependencies: std only, so the model builds offline and cannot rot with a crate.
+
+[profile.test]
+opt-level = 2
