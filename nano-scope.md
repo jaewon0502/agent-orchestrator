@@ -53,8 +53,12 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-09: 병합 커밋과 재시작 복구의 Rust 모델. 브랜치 `a/a2/rust-merge-model`(공용 파일은 먼저 `c/rust-model-infra`). DeepMind의 AlphaProof Code 논문(2026-11-10)에서 돈이 들지 않는 방법만 가져왔다. 불변식마다 실제로 도달하는 예를 요구하고, 과거형 버그를 다시 넣어 검사가 실패하는지 확인한다. `model/`은 의존성 없는 Rust 크레이트이고, `mergeq.py`의 2단계 기록(COMMITTING → CAS → MERGED)과 `recover`·`_settle`을 그대로 옮겨 카드 2개, 멈춤 2번, 바깥 잠금, 사람 커밋 1개의 모든 순서를 훑는다(상태 31,464개, 0.1초 미만). 불변식은 main은 앞으로만 간다, 카드는 main에 한 번만 들어간다, MERGED 행은 main에 있다, main에 든 카드는 COMMITTING이나 MERGED 기록이 있다, 네 가지다. 도달 확인 7개와 일부러 넣은 버그 4개(기록을 CAS 뒤에, 조상 검사 빼기, main==old를 병합으로, CAS 없이 ref 쓰기)가 시험이다. 사람 커밋 없이도 '잠금 때문에 복구가 건너뛴 행을 두고 큐가 움직이는' 순서만으로 조상 검사가 꼭 필요하다는 것을 따로 확인했다. `./verify.sh`와 CI의 test 작업이 `cargo test`로 돌리고, cargo가 없으면 이유를 출력하고 실패한다. PR #14·#15 뒤에도 `_commit_locked`·`recover`·`_settle`과 `manager/merging.py`의 `_dispatch_merges`는 바뀌지 않아 모델은 그대로 들였다. 모델은 손으로 옮긴 것이라 `mergeq.py`의 해당 단계를 바꾸면 같은 커밋에서 모델도 바꿔야 한다.
 
+2026-12-09(소유자 결정): 앞으로 새로 짜는 코드는 전부 Rust로 한다. 브랜치 `c/rust-docs`. `src/orch/`(Python P0~P1a)는 동작의 정답지로 얼리고, Rust 판이 같은 e2e 시나리오를 통과하면 별도 PR로 지운다. 크레이트 경계와 담당은 `docs/RUST_ARCHITECTURE.md`, 그날 정한 것 전체(보안 격리는 빼고 품질 격리만 남기기, v5 미결정 질문 다섯 가지의 답, Rust 첫 판 범위)는 `docs/DECISIONS_2026-12-09.md`에 적었다. 이 PR은 설계 문서에서 orch 자체 구현에 관한 Python 전제(Textual, dataclass 계약, import 경계 시험)를 걷어냈고, 격리 결정과 문서 통합은 다음 PR에서 본문에 반영한다. 코드는 바꾸지 않았다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
+
+구현 언어(2026-12-09, 소유자 결정): DESIGN.md는 관리 프로그램을 Python으로 적었지만 다음 판부터는 Rust로 짠다. 동작(병합 조건, 판정 규칙, 카드 흐름)은 바꾸지 않고 언어만 바꾸며, 지금 Python 코드는 그 동작의 정답지로 남긴다. 설계 문서 본문의 Python 표기는 참조 구현을 가리키는 이름표로 읽는다.
 
 v3(2026-12-04, 사용자 답): 구독이 Claude Ultra와 Gemini Pro라서 Antigravity CLI(agy) 어댑터를 P5에서 P0로 당기고, Codex를 P1 주 경로에서 뺐다. 용량은 원격 VM으로 늘린다. 같은 날 사용자가 agy는 원격 VM에서도 구독 로그인으로 쓰고 Codex는 꺼 두기로 정했다.
 

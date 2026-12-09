@@ -1,6 +1,6 @@
 # 기여 안내: 두 팀이 겹치지 않게 개발하는 규칙
 
-두 팀이 서로 다른 파일만 고치고, 서로의 작업을 시험으로 검증합니다. 누가 어떤 파일을 고칠 수 있는지는 `.github/lanes.toml`이 정하고, CI의 `lane-guard` 작업이 PR마다 커밋 단위로 검사합니다. 모든 PR은 다른 팀의 승인을 받아야 병합됩니다. 우선순위는 지휘관(DESIGN.md §14 P1b)이 먼저이고, 쉽게 설치하고 쓰는 일은 그다음입니다. 목표는 Claude(setup-token), Codex(ChatGPT 로그인 홈), Gemini(agy 로그인) 셋 모두에 로그인해서 쓰는 프로그램이고, 사람이 보는 화면과 문구는 별도 레인(b3)에서 설계하고 시험합니다.
+두 팀이 서로 다른 파일만 고치고, 서로의 작업을 시험으로 검증합니다. 누가 어떤 파일을 고칠 수 있는지는 `.github/lanes.toml`이 정하고, CI의 `lane-guard` 작업이 PR마다 커밋 단위로 검사합니다. 모든 PR은 다른 팀의 승인을 받아야 병합됩니다. 우선순위는 목표 하나가 실제 CLI로 계획부터 `main` 병합까지 끝나는 Rust 첫 판이 먼저이고, 지휘관(DESIGN.md §14 P1b)과 쉽게 설치하고 쓰는 일은 그다음입니다(2026-12-09 소유자 결정, [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 4절). 목표는 Claude(setup-token), Codex(ChatGPT 로그인 홈), Gemini(agy 로그인) 셋 모두에 로그인해서 쓰는 프로그램이고, 사람이 보는 화면과 문구는 별도 레인(b3)에서 설계하고 시험합니다.
 
 ## 두 팀
 
@@ -10,6 +10,13 @@
 | 팀 B | 맥, Codex(ChatGPT 구독), Gemini, VM 없음 | C2 계약 PR, 지휘관 경계(MCP 프록시·링크 소켓·보기 도구·외부 글 감싸기)와 팀 A 지휘관의 수락 시험, Codex 하네스, 사람 화면과 UX(지휘관 화면·문구 목록·키 배치·입력 칸 해석·화면 시험·Touch ID 서명) |
 
 유료 시험은 각자 자기 계정으로만 돌립니다. Claude 유료 시험은 팀 A, Codex 유료 시험은 팀 B가 돌립니다. agy 유료 시험은 팀 A가 돌리고, 팀 B의 Gemini가 Google AI Pro 개인 요금제라면 팀 B도 두 번째 계정 확인으로 돌릴 수 있습니다. VM이 필요한 일(P1c, 원격 측정)은 팀 A가 합니다.
+
+## 구현 언어와 크레이트
+
+- 앞으로 새로 짜는 코드는 전부 Rust입니다. 엔진, TUI, CI와 저장소 도구가 모두 들어갑니다(2026-12-09 소유자 결정, [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절).
+- `src/orch/`의 Python 코드는 P0~P1a 참조 구현으로 얼립니다. 새 기능을 넣지 않고, `./verify.sh`를 초록으로 지키는 수정만 합니다. Rust 판이 같은 e2e 시나리오를 통과하면 별도 PR로 지웁니다.
+- 지금 있는 Python 도구(`scripts/lane_guard.py`, `verify.sh`가 부르는 검사)는 그대로 씁니다. 고칠 일이 생기면 그때 Rust(`xtask`)로 옮깁니다.
+- 크레이트 경계, 담당, 의존 방향 규칙은 [docs/RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md)에 있습니다. 담당 열은 지금 레인대로 적었고 두 팀이 협의한 뒤 바뀔 수 있습니다. Cargo workspace와 크레이트의 레인 등록은 0-B PR이 한꺼번에 합니다.
 
 ## 레인
 
@@ -68,6 +75,7 @@ python3 scripts/lane_guard.py owner src/orch/mcp/server.py DESIGN.md:1170
 
 ## 시험
 
+- 지금 있는 시험은 Python 참조 구현의 시험입니다. Rust 시험(`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `xtask` 의존 방향 검사)은 0-B가 workspace를 만들 때 CI에 더하고, 그 뒤로는 둘 다 통과해야 병합됩니다.
 - 로컬에서는 `./verify.sh`를 돌립니다. Python 3.12 미만이면 바로 멈추고, ruff·pytest 버전이 CI와 다르면 경고합니다. 소켓·ps·프로세스 그룹을 쓰는 시험이 있어 일반 터미널(또는 전체 권한의 에이전트 세션)에서 돌립니다. 샌드박스에서만 실패하는 시험은 고치지 말고 알려 주세요.
 - CI는 ubuntu(Python 3.12와 최신)와 macOS(최신)에서 같은 무료 시험을 돌립니다. `macos` 시험은 리눅스에서 건너뜁니다. `ux` 화면 시험(pty)은 U4 전까지 참고용 작업에서만 돌고, U4부터 필수가 됩니다. Docker 시험은 `ORCH_DOCKER_TESTS=1`일 때만 돕니다.
 - 다른 팀 코드는 `tests/contract/team_a/`(팀 A가 씀), `tests/contract/team_b/`(팀 B가 씀), `tests/e2e/`에서만 고정 인터페이스로 시험합니다. 레인 시험이 다른 팀 모듈이나 시험 도우미를 import하면 guard가 막습니다. 예외는 `lanes.toml`의 `cross_import_ok`(작업자 어댑터 공용 모듈 등)와 `.github/lane-cross-imports.txt`의 3건이고, 이 목록은 줄기만 합니다.

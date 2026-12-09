@@ -1,0 +1,126 @@
+# Rust 구조: 크레이트 경계와 계약 표기
+
+2026-12-09 소유자 결정([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절)으로 앞으로 새로 짜는 코드는 전부 Rust다. 이 문서는 Cargo workspace를 어떤 크레이트로 나누는지, 누가 어느 크레이트를 맡는지, 설계 문서의 계약 스케치를 Rust로 어떻게 옮기는지 정한다. workspace는 0-B([UX_ARCHITECTURE_V5.md](UX_ARCHITECTURE_V5.md) [13장])에서 이 문서대로 만든다.
+
+## 1. 원칙
+
+1. 크레이트는 셋 중 하나에 해당할 때만 따로 뗀다. 이 기준이 없으면 크레이트가 끝없이 잘게 쪼개진다.
+   - 담당이 다를 때
+   - 의존을 막아야 할 때(예: 화면이 엔진 내부를 쓰지 못하게)
+   - 입출력 없는 순수 로직을 따로 검사하고 싶을 때
+2. 설계 문서는 "무엇을 하는가"(병합 조건, 판정 규칙, 카드 흐름, 화면에 보일 것)를 정한다. 크레이트 안의 모듈 구성, 비동기 구조, 에러 타입 같은 "어떻게 짜는가"는 그 크레이트 담당이 구현하면서 정한다.
+3. 경계는 사람의 기억이 아니라 코드로 지킨다(DESIGN §0 '코드로 강제하는 원칙'). 의존 금지는 Cargo와 `xtask`의 의존 방향 검사가, 레인은 `lanes.toml`이 지킨다(5절, 8절).
+
+## 2. 배치
+
+```
+Cargo.toml                (workspace)
+crates/
+  orch-contract/          화면 ↔ 엔진 계약
+  orch-client/            사람용 소켓 클라이언트, orch stop·status
+  orch-mock/              가짜 엔진과 화면별 시나리오
+  orch-tui/               Ratatui 화면
+  orch-engine/            관리 프로그램
+  orch-store/             SQLite 스키마·이전·질의
+  orch-mergeq/            병합 큐 순수 상태 기계
+  orch-mergeq-model/      병합 큐 전수 탐색 시험 (지금의 model/을 옮김)
+  orch-harness/           CLI 어댑터 공통 trait
+  orch-adapter-claude/
+  orch-adapter-agy/
+  orch-adapter-codex/
+  orch/                   실행 파일
+xtask/                    저장소 도구
+```
+
+지휘관(P1b)은 Rust 첫 판 범위 밖이라 지금은 크레이트를 만들지 않는다. P1b를 시작할 때 `orch-commander`를 더하고 이 문서를 고친다.
+
+## 3. 크레이트
+
+담당 열의 "엔진 담당"과 "화면 담당"은 지금 레인(엔진 팀 A, 화면 팀 B)대로 적었고, 두 팀이 협의한 뒤 바뀔 수 있다. 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙(CONTRIBUTING.md '유료 시험과 녹화') 때문에 계정을 따르며 고정이다. 레인 열은 0-B가 `lanes.toml`에 더할 값이다.
+
+| 크레이트 | 하는 일 | 담당 | 레인 |
+|---|---|---|---|
+| `orch-contract` | 화면과 엔진이 주고받는 타입(`Snapshot`, `UxEvent`, `ActionRequest`, `TodoKind`, `DisplayText` 등, v5 [7장]), 순수 리듀서 `reduce`, 순수 도우미 `derive_limit_row`, `orch status --json`의 모양과 JSON Schema | 공유 | contract |
+| `orch-client` | 사람용 소켓 프로토콜의 클라이언트, `EngineClient` trait, `orch stop`·`orch status` 경로 | 공유 | infra |
+| `orch-mock` | `EngineClient`를 구현한 가짜 엔진과 시나리오 JSON(v5 [7.13]) | 공유 | infra |
+| `orch-tui` | Ratatui 화면 전부: 온보딩, 설정, 화면 0~5, 홈, 모달, 입력 칸, 로케일 | 화면 담당(팀 B) | b3 |
+| `orch-engine` | 관리 프로그램: 카드 접수, 라우터, 입장 심사와 측정, 감시, 결정적 검사, 판정, 병합 실행(git), 착지, 사람용 소켓 서버, 플랫폼 경계(데몬, 알림, 비밀값) | 엔진 담당(팀 A) | a2 |
+| `orch-store` | SQLite 스키마, 덧붙이기만 하는 이전, 질의. 엔진만 쓰고 `orch status`는 읽기 전용으로 연다 | 엔진 담당(팀 A). 이전(`migrations/`)은 공유 | a2, 이전은 contract |
+| `orch-mergeq` | 병합 큐의 2단계 기록(COMMITTING → CAS → MERGED)과 복구를 입출력 없는 상태 기계로 | 엔진 담당(팀 A) | a2 |
+| `orch-mergeq-model` | `orch-mergeq`를 직접 불러 멈춤·바깥 잠금·사람 커밋의 모든 순서를 훑는 시험 | 엔진 담당(팀 A) | a2 |
+| `orch-harness` | CLI 어댑터가 구현하는 trait, 결과 분류, 한도 신호와 정규화한 이벤트 타입, 하네스 등록표 | 공유 | contract |
+| `orch-adapter-claude`, `orch-adapter-agy` | 각 CLI 띄우기, 출력 해석, 버전 따라가기 | 팀 A | a2 |
+| `orch-adapter-codex` | Codex 띄우기, 출력 해석, ChatGPT 로그인 홈 | 팀 B | b2 |
+| `orch` | 실행 파일. 서브명령을 나누고 어댑터를 엔진에 꽂는다 | 공유(얇게 유지) | infra |
+| `xtask` | 저장소 도구: 의존 방향 검사, `status --json` 스키마 생성, 녹화 가리기, 레인 검사(옮길 때) | 공유 | infra |
+
+## 4. 실행 파일과 프로세스
+
+- 실행 파일은 `orch` 하나다. `orch`(TUI), `orch stop`, `orch status [--json]`, `orch doctor`, 입력 칸과 같은 `orch "문장"`, 관리 프로그램을 띄우는 숨은 서브명령을 가진다.
+- TUI와 관리 프로그램은 늘 다른 프로세스다(v5 [2.3] 그대로). TUI가 죽어도 일은 이어지고, DB를 쓰는 것은 관리 프로그램 하나뿐이다.
+- `orch stop`과 `orch status`는 `orch-client`만 부르고 TUI도 엔진도 초기화하지 않는다. 터미널을 raw 모드로 바꾸지 않고 모델도 부르지 않는다(v5 [11장] I3). Python 판에서 "import하지 않는지" 시험하던 것을 Rust에서는 "그 경로가 무엇을 부르는가"로 시험한다.
+
+## 5. 의존 방향
+
+```
+orch (실행 파일)
+ ├─> orch-tui ─────> orch-client ─> orch-contract
+ │       └─────────────────────────> orch-contract
+ ├─> orch-client
+ ├─> orch-engine ─┬> orch-contract
+ │                ├> orch-store
+ │                ├> orch-mergeq
+ │                └> orch-harness
+ └─> orch-adapter-{claude,agy,codex} ─> orch-harness
+
+orch-client ─> orch-store (관리 프로그램이 없을 때 status를 읽기 전용 DB로 만든다)
+orch-mock ──> orch-client, orch-contract
+orch-mergeq-model ─> orch-mergeq
+```
+
+어댑터는 엔진이 아니라 실행 파일이 엔진에 꽂는다. 그래서 엔진 시험은 가짜 어댑터로 돌고, 팀 B가 Codex 크레이트를 고쳐도 엔진 코드는 바뀌지 않는다.
+
+**금지 규칙**
+
+1. `orch-tui`는 `orch-contract`와 `orch-client`만 의존한다(`orch-mock`은 시험 의존으로만). 엔진, DB, 어댑터는 쓸 수 없다.
+2. `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 비동기 런타임이나 DB 크레이트도 쓰지 않는다. 직렬화(serde)만 쓴다.
+3. `orch-mergeq`는 표준 라이브러리만 쓴다. 파일, 프로세스, 시계, git을 부르지 않는다.
+4. 어댑터 크레이트는 `orch-engine`과 `orch-store`에 의존하지 않는다.
+5. `orch-engine`은 `orch-tui`에 의존하지 않는다.
+
+**강제:** Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패한다. 누가 의존성 한 줄을 더해 이 규칙을 뚫는 것은 `xtask`가 `cargo metadata`로 의존 그래프를 읽어 위 표와 맞는지 CI에서 확인해 막는다. v5 [9장]의 Python import 경계 시험 1~3을 이 검사가 대신한다.
+
+## 6. 계약 표기 번역 규칙
+
+v5 [7장]의 계약 스케치는 Python 문법을 빌린 필드 수준 표기다. 0-B는 이 표기를 아래 규칙으로 `orch-contract`의 Rust 타입으로 옮긴다. 스케치를 Rust로 다시 쓰지는 않는다. 필드 이름, 의미, 열거형 값이 정본이고 표기는 그릇이다.
+
+| 스케치 | Rust |
+|---|---|
+| `class X:`(설명에 `frozen=True, kw_only=True`) | 공개 필드를 가진 `struct`. `#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]`, `#[serde(deny_unknown_fields)]` |
+| `class X(StrEnum)` | `enum`. 값은 `#[serde(rename_all = "snake_case")]`나 `#[serde(rename = "...")]`로 스케치의 문자열 값과 같게. 계약 열거형은 `#[non_exhaustive]` |
+| `X \| None` | `Option<X>`(JSON `null`) |
+| `tuple[X, ...]` | `Vec<X>`(JSON 배열) |
+| `dict[str, X]` | `BTreeMap<String, X>`(직렬화 순서 고정) |
+| 태그 유니언(변형마다 `kind`) | `#[serde(tag = "kind")]`을 단 `enum` |
+| `Protocol` | `trait` |
+| 시각 `*_at: float`(epoch 초) | `f64` |
+| 길이 `*_s: int`(초) | `u64` |
+| 비동기 반복자(`events(since_seq)`) | `orch-client`의 스트림. 계약 크레이트에는 비동기 런타임을 두지 않는다 |
+
+- 계약 열거형의 `#[non_exhaustive]` 덕분에 멤버를 더해도 다른 쪽 `match`가 깨지지 않는다. "레인 브랜치에서는 열거형 멤버 추가만" 규칙(CONTRIBUTING.md '계약과 공유 목록')이 언어 차원에서 자연스럽게 지켜진다.
+- JSON 규칙(모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류)은 v5 [7.1] 그대로이고, 0-B의 왕복 시험이 serde 설정으로 실제로 그렇게 되는지 확인한다.
+- `CONTRACT_VERSION`은 지금처럼 변경 메모(`kind: additive` 또는 `kind: breaking`)에서 계산한다. 메모 폴더는 `crates/orch-contract/changes/`다.
+
+## 7. Python 참조 구현과의 관계
+
+- `src/orch/`와 Python 시험은 동작의 정답지다. 새 기능을 넣지 않고 고치지도 않는다.
+- Rust 판은 같은 e2e 시나리오(`tests/e2e/`의 흐름)와 녹화 fixture(`tests/fixtures/recorded/`)로 시험한다. 녹화는 CLI가 실제로 낸 출력이라 언어와 상관없이 그대로 쓴다.
+- 병합 큐: 지금 `model/`은 `mergeq.py`를 손으로 옮긴 것이라 둘을 같은 커밋에서 함께 고쳐야 했다. Rust에서는 `orch-mergeq`의 상태 기계를 엔진과 `orch-mergeq-model`이 함께 쓰므로, 모델이 실제 코드를 직접 훑고 둘이 어긋날 수 없다.
+- 지우는 때: Rust 판이 P1a 완료 기준(DESIGN §14 P1a)과 같은 e2e 시나리오를 통과하면 `src/orch/`, Python 시험, `pyproject.toml`을 별도 PR로 지운다. 그 PR이 `verify.sh`와 CI도 Rust 기준으로 바꾼다.
+- 문서 읽는 법: 설계 문서에 남은 `*.py` 이름은 그 기능이 참조 구현의 어디에 있는지 가리키는 이름표다. 사용자 저장소를 다루는 Python 이야기(pytest, `conftest.py`, ruff 가드레일, `pyproject.toml` 감지 등)는 orch가 지원하는 대상 프로젝트의 기능이라 언어 전환과 상관없다.
+
+## 8. 레인 규칙 옮기기
+
+- 0-B PR이 `lanes.toml`에 3절 표의 크레이트 경로와 레인을 더하고 CODEOWNERS를 다시 만든다. 그 전에 크레이트를 만들면 새 경로가 기본 레인(a2)에 떨어지므로, 크레이트는 0-B에서 한꺼번에 만든다.
+- 지금 레인 검사(`scripts/lane_guard.py`)의 "계약 파일은 열거형 멤버 추가만" 검사는 Python 문법을 읽는다. `xtask`로 옮기기 전까지 Rust 계약 크레이트(`orch-contract`, `orch-harness`, `orch-store`의 이전)는 `c/` 브랜치에서만 바꾼다.
+- 레인 사이 import 검사(`lane-cross-imports.txt`)는 Python 시험에만 해당한다. Rust 크레이트 사이의 경계는 5절의 의존 방향 검사가 맡는다.

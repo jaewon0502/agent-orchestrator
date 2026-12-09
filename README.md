@@ -4,6 +4,8 @@ Claude Code 같은 코딩 에이전트 CLI 여러 개를 한꺼번에 돌리면�
 
 > **상태: P1a(단일 흐름과 메모리)까지 구현했어요.** 사람이 치는 `orch`(설정 안내와 홈 화면)와 `orch stop`이 생겼어요. 목표 하나가 손으로 쓴 카드에서 출발해 수락 테스트 고정, build, 코드를 돌리지 않는 검사, 컨테이너 안 결정적 검사, 다른 회사 모델 판정을 거쳐 로컬 main 병합까지 가요. 다만 지금까지는 claude·agy를 흉내 내는 가짜 CLI로만 검증했고, 실제 CLI로 목표를 끝까지 돌려 본 적은 아직 없어요. 지휘관(P1b)과 원격 호스트 등록·한도 조절(P1c)은 다음 단계예요. 중심 문서는 설계서 [DESIGN.md](DESIGN.md)와 사용법 [USAGE.md](USAGE.md)이고, 풀스크린 TUI·자유 양식 Phase 0 스캐폴딩·로컬/Docker 모드·품질 전략을 담은 다음 개편 설계안은 [docs/UX_ARCHITECTURE_V5.md](docs/UX_ARCHITECTURE_V5.md)에, 뒤로 미룬 고급 보안 설계는 [docs/SECURITY_BACKLOG_FUTURE.md](docs/SECURITY_BACKLOG_FUTURE.md)에 정리해 뒀어요.
 
+> **다음 판은 Rust로 새로 짜요(2026-12-09 결정).** 지금 코드(`src/orch/`, Python)는 동작의 정답지로 얼려 두고, 새 코드는 전부 Rust로 짜요. 화면은 Ratatui로 만들어요. 크레이트 구조는 [docs/RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md), 그날 정한 것 전체(보안 격리는 빼고 품질 격리만 남기기 등)는 [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md)에 있어요. 아래 설치·실행 안내는 지금의 Python 판 기준이에요.
+
 ## 왜 만드나요
 
 코딩 에이전트를 서너 개만 띄워도 사람이 바빠져요. 터미널을 오가며 누가 막혔는지, 둘이 같은 일을 하고 있지 않은지, 한도가 찼는지 살피고, 결과를 합치기 전에 테스트를 돌리고 다른 모델에게 리뷰를 맡겨요. 에이전트를 늘릴수록 사람이 병목이 돼요.
