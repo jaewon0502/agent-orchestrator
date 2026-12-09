@@ -83,7 +83,7 @@ orch-mergeq-model ─> orch-mergeq
 **금지 규칙**
 
 1. `orch-tui`는 `orch-contract`와 `orch-client`만 의존한다(`orch-mock`은 시험 의존으로만). 엔진, DB, 어댑터는 쓸 수 없다.
-2. `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 비동기 런타임이나 DB 크레이트도 쓰지 않는다. 직렬화(serde)만 쓴다.
+2. `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 비동기 런타임이나 DB 크레이트도 쓰지 않는다. 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `orch status --json`의 JSON Schema를 만드는 `schemars` 하나이고, `orch-contract`의 선택 기능 `schema`로만 들어오며 이 기능은 `xtask`만 켠다.
 3. `orch-mergeq`는 표준 라이브러리만 쓴다. 파일, 프로세스, 시계, git을 부르지 않는다.
 4. 어댑터 크레이트는 `orch-engine`과 `orch-store`에 의존하지 않는다.
 5. `orch-engine`은 `orch-tui`에 의존하지 않는다.
@@ -100,7 +100,7 @@ v5 [7장]의 계약 스케치는 Python 문법을 빌린 필드 수준 표기다
 | `class X(StrEnum)` | `enum`. 값은 `#[serde(rename_all = "snake_case")]`나 `#[serde(rename = "...")]`로 스케치의 문자열 값과 같게. 계약 열거형은 `#[non_exhaustive]` |
 | `X \| None` | `Option<X>`(JSON `null`) |
 | `tuple[X, ...]` | `Vec<X>`(JSON 배열) |
-| `dict[str, X]` | `BTreeMap<String, X>`(직렬화 순서 고정) |
+| `Mapping[K, X]`, `dict[K, X]` | `BTreeMap<K, X>`(키는 `String`이나 계약 열거형, 직렬화 순서 고정). 읽을 때는 같은 키가 두 번 오면 오류를 내는 맵 역직렬화(`deserialize_with`)를 단다. 기본 `BTreeMap`은 마지막 값만 남기고 오류를 내지 않는다. 스케치의 맵 필드 전부(`MessageRef.args`, `DisplayText` 인자, `VerificationSpec.red_on_base` 등)에 단다 |
 | 태그 유니언(변형마다 `kind`) | `#[serde(tag = "kind")]`을 단 `enum` |
 | `Protocol` | `trait` |
 | 시각 `*_at: float`(epoch 초) | `f64` |
@@ -108,7 +108,7 @@ v5 [7장]의 계약 스케치는 Python 문법을 빌린 필드 수준 표기다
 | 비동기 반복자(`events(since_seq)`) | `orch-client`의 스트림. 계약 크레이트에는 비동기 런타임을 두지 않는다 |
 
 - 계약 열거형의 `#[non_exhaustive]` 덕분에 멤버를 더해도 다른 쪽 `match`가 깨지지 않는다. "레인 브랜치에서는 열거형 멤버 추가만" 규칙(CONTRIBUTING.md '계약과 공유 목록')이 언어 차원에서 자연스럽게 지켜진다.
-- JSON 규칙(모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류)은 v5 [7.1] 그대로이고, 0-B의 왕복 시험이 serde 설정으로 실제로 그렇게 되는지 확인한다.
+- JSON 규칙(모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류)은 v5 [7.1] 그대로이고, 0-B의 왕복 시험이 serde 설정으로 실제로 그렇게 되는지 확인한다. 중복 키는 두 곳을 따로 본다. 구조체 필드의 중복은 serde derive가 거절하지만, 맵 안 키의 중복은 `deny_unknown_fields`가 막지 못하므로 위 표의 맵 역직렬화가 맡는다. 시험은 둘 다 넣는다.
 - `CONTRACT_VERSION`은 지금처럼 변경 메모(`kind: additive` 또는 `kind: breaking`)에서 계산한다. 메모 폴더는 `crates/orch-contract/changes/`다.
 
 ## 7. Python 참조 구현과의 관계
