@@ -90,6 +90,15 @@ title = "human surfaces and UX: commander screen, message catalog, key map, inpu
 pattern = "**"
 lane = "a2"
 
+# ------------------------------------------------------------------ a2 merge-queue model (Rust)
+# model/ hand-translates mergeq.py's two-phase merge record (COMMITTING, update-ref CAS,
+# MERGED), recover and _settle, and explores every interleaving in `cargo test`. It follows
+# mergeq.py, so it sits with mergeq.py in a2 (the catch-all already gives it to a2; this rule
+# makes the owner explicit). std only: no crates, so it builds offline.
+[[rule]]
+lane = "a2"
+patterns = ["model/**"]
+
 # ------------------------------------------------------------------ a1 commander core
 [[rule]]
 lane = "a1"

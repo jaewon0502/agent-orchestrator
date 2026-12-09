@@ -74,6 +74,17 @@ jobs:
           git config --global user.name "orch-ci"
           git config --global user.email "orch-ci@example.invalid"
           git config --global init.defaultBranch main
+      # Same step as verify.sh. GitHub-hosted ubuntu and macOS images ship cargo (rustup), so
+      # there is no install step; if an image ever drops it, this fails instead of skipping.
+      - name: Merge-queue model (model/, std-only Rust)
+        run: |
+          command -v cargo >/dev/null || { echo "::error::cargo not found on this runner: model/ needs Rust; add a rustup install step"; exit 1; }
+          cargo --version
+          if [ -f model/Cargo.toml ]; then
+            cargo test --quiet --manifest-path model/Cargo.toml
+          else
+            echo "model/Cargo.toml is not in this tree yet, so the merge-queue model did not run"
+          fi
       - name: Free suite on parallel pytest processes
         run: python scripts/test_parallel.py --pytest "python -m pytest"
 
