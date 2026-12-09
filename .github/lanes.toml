@@ -1,0 +1,268 @@
+# Lane map: who may WRITE which file. Read by scripts/lane_guard.py (CI job "lane-guard") and
+# turned into .github/CODEOWNERS (`python3 scripts/lane_guard.py codeowners`).
+#
+# - Rules: the LAST matching pattern wins (as in CODEOWNERS). `**` = any depth, `*` = one
+#   path segment. The first rule is the default owner.
+# - Lanes with team = "both" are shared: they change only on a c/<topic> branch. Lanes
+#   with frozen = true are the contract: a change adds a note under contract_changes_dir
+#   (`kind: additive` or `kind: breaking` on the first line); CONTRACT_VERSION is derived
+#   from those notes. On a/ and b/ branches a frozen file may only gain enum members, with
+#   an additive note.
+# - Every commit, on every branch kind, stays inside its author's team's lanes. A c/ branch
+#   only adds the right to change shared and contract files; stubs of the other team's
+#   modules are pushed to the c/ branch by that team.
+# - Patterns for files that do not exist yet reserve them for a lane (new modules).
+# - This file is itself shared: changing ownership (a "baton" hand-over) is a c/ PR that
+#   both teams approve.
+
+[settings]
+contract_version_file = "src/orch/contract/__init__.py"
+contract_changes_dir = "src/orch/contract/changes"
+review_heading = "Cross-vendor review"
+codeowners_path = ".github/CODEOWNERS"
+codeowners_mode = "both"
+cross_import_allowlist = ".github/lane-cross-imports.txt"
+# Tests whose job is to cross lanes: end-to-end and consumer contract tests.
+cross_import_free = ["tests/e2e/**", "tests/contract/**"]
+# Modules any test may import. The worker-adapter SPI (base, problem codes, detect, env,
+# process helpers), the secret redactor, the peer check and the shared process-group
+# fixture. When an a2 change to one of them breaks a Team B test, Team B pushes the fix-up
+# commit for its own test to that a2 branch.
+cross_import_ok = [
+  "src/orch/redact.py",
+  "src/orch/peercheck.py",
+  "src/orch/adapters/base.py",
+  "src/orch/adapters/detect.py",
+  "src/orch/problem_codes.py",
+  "src/orch/envbuild.py",
+  "src/orch/proc.py",
+  "tests/test_proc.py",
+]
+# Files whose READY/FEATURES feature ids may never lose an entry.
+feature_files = ["src/orch/**"]
+
+[teams.a]
+name = "Team A"
+# Real GitHub logins go here before the guard is turned on (they are public on PRs anyway).
+# Commit emails: link them to the GitHub account. If one cannot be linked, list only the
+# GitHub no-reply address (<id>+<login>@users.noreply.github.com); the guard refuses others.
+logins = ["jaewon0502"]
+review_vendor = "Claude"
+
+[teams.b]
+name = "Team B"
+logins = ["TEAM_B_LOGIN"]
+review_vendor = "Codex (Gemini second)"
+
+[lanes.contract]
+team = "both"
+frozen = true
+title = "frozen contract: enums, DB schema, ops, tool schemas, ports, sanitizer, harness registry"
+
+[lanes.infra]
+team = "both"
+title = "shared guardrails, test infrastructure, shared fakes, acceptance mapping"
+
+[lanes.a1]
+team = "a"
+title = "commander core: validation, budget, ledger, session runtime, human ops server side, identity and Verifier, check records"
+
+[lanes.a2]
+team = "a"
+title = "runtime and docs: manager, router, claude/agy adapters, harness extraction, real runs, measurement, perf, setup mechanics, P1c, DESIGN"
+
+[lanes.b1]
+team = "b"
+title = "commander boundary: MCP proxy, link socket, view tools, untrusted-text wrapping; acceptance tests of a1"
+
+[lanes.b2]
+team = "b"
+title = "Codex harness: adapter, ChatGPT login homes, hooks, detect data, conformance checks, login flow"
+
+[lanes.b3]
+team = "b"
+title = "human surfaces and UX: commander screen, message catalog, key map, input interpretation, walkthroughs, Touch ID signer"
+
+# ------------------------------------------------------------------ default: Team A runtime
+# Includes src/orch/mcp/server.py (today's stub MCP server, server_config(), --record), which
+# the dev checks and recorded fixtures use; the commander's proxy is b1's new mcp/proxy.py.
+[[rule]]
+pattern = "**"
+lane = "a2"
+
+# ------------------------------------------------------------------ a1 commander core
+[[rule]]
+lane = "a1"
+patterns = [
+  "src/orch/commander/**",
+  "src/orch/manager/commander*.py",
+  "src/orch/session.py",
+  "src/orch/store/commander.py",
+  "src/orch/store/schema_p1b.py",
+  "src/orch/human/identity.py",
+  "src/orch/human/server.py",
+  "src/orch/human/client.py",
+  "src/orch/human/watch.py",
+  "src/orch/human/topview.py",
+  "src/orch/cli/cmd_commander.py",
+  "src/orch/dev/records.py",
+  "src/orch/control/templates/commander*",
+  "tests/test_commander_*.py",
+  "tests/test_manager_commander*.py",
+  "tests/test_session*.py",
+  "tests/test_human_identity*.py",
+  "tests/test_human_server*.py",
+  "tests/test_human_client*.py",
+  "tests/test_verifier*.py",
+  "tests/test_owner_panel.py",
+  "tests/test_check_records*.py",
+  "tests/fixtures/session/**",
+  "tests/fixtures/commander/poison/**",
+  "tests/e2e/test_e2e_commander_poison.py",
+  "tests/e2e/test_e2e_commander_link.py",
+  "tests/e2e/test_e2e_commander_input.py",
+  "tests/contract/team_a/**",
+]
+
+# ------------------------------------------------------------------ b1 commander boundary + acceptance of a1
+[[rule]]
+lane = "b1"
+patterns = [
+  "src/orch/commander/views.py",
+  "src/orch/commander/wrap.py",
+  "src/orch/commander/link.py",
+  "src/orch/commander/client.py",
+  "src/orch/mcp/proxy.py",
+  "tests/test_commander_views*.py",
+  "tests/test_commander_wrap*.py",
+  "tests/test_commander_link*.py",
+  "tests/test_commander_client*.py",
+  "tests/test_mcp_proxy*.py",
+  "tests/fixtures/commander/scripts/**",
+  "tests/e2e/test_e2e_commander_rules.py",
+  "tests/e2e/test_e2e_commander_massaction.py",
+  "tests/e2e/test_e2e_commander_restart.py",
+  "tests/e2e/test_e2e_commander_identity.py",
+  "tests/e2e/test_e2e_commander_human.py",
+  "tests/contract/team_b/**",
+]
+
+# ------------------------------------------------------------------ b2 Codex harness
+# No `orch codex` command and no setup STEPS entry (DESIGN §18.1: a person types `orch` and
+# `orch stop`): the Codex login is an opt-in '지금 할 일' row and a settings entry, and the
+# internal command lives under orch-p0 like agy-login (dev/codex_cli.py, through C2's seam).
+[[rule]]
+lane = "b2"
+patterns = [
+  "src/orch/adapters/codex*.py",
+  "src/orch/codexhome.py",
+  "src/orch/dev/checks_codex.py",
+  "src/orch/dev/codex_cli.py",
+  "tests/test_adapter_codex*.py",
+  "tests/test_codex*.py",
+  "tests/test_checks_codex*.py",
+  "tests/fixtures/codex/**",
+  "tests/fixtures/recorded/codex/**",
+  "tests/fixtures/recorded/codex-*/**",
+  "tests/fakes_detect/synthetic_codex*",
+  "tests/fakes/fake_codex.py",
+  "tests/e2e/test_e2e_codex*.py",
+]
+
+# ------------------------------------------------------------------ b3 human surfaces and UX
+# Until baton U4 (after the first real run's fixes, A-RUN-1) the hot human files
+# (cli/home.py, cli/setup.py, cli/fmt.py, cli/term.py, cli/inputs.py, human/render.py and
+# their tests, USAGE §1) stay with a2. P1b and Codex screens, rows and strings reach b3 code
+# through the C1 registries (to-do row handlers, key map, message catalog).
+[[rule]]
+lane = "b3"
+patterns = [
+  "src/orch/ui/**",
+  "src/orch/cli/home_commander.py",
+  "src/orch/human/wordtable.py",
+  "src/orch/human/intent.py",
+  "src/orch/human/signing.py",
+  "src/orch/notify.py",
+  "helpers/orch-sign/**",
+  "docs/ux/**",
+  "tests/ux/**",
+  "tests/test_cli_home_commander*.py",
+  "tests/test_wordtable*.py",
+  "tests/test_review2_prod_wordtable.py",
+  "tests/test_intent*.py",
+  "tests/test_signing*.py",
+  "tests/test_notify*.py",
+  "tests/test_ui_*.py",
+]
+
+# ------------------------------------------------------------------ shared guardrails and test infrastructure
+[[rule]]
+lane = "infra"
+patterns = [
+  ".github/**",
+  ".gitignore",
+  "LICENSE",
+  "AGENTS.md",
+  "GEMINI.md",
+  "CLAUDE.md",
+  "CONTRIBUTING.md",
+  "pyproject.toml",
+  "verify.sh",
+  "scripts/lane_guard.py",
+  "scripts/test_parallel.py",
+  "tests/conftest.py",
+  "tests/e2e/__init__.py",
+  "tests/e2e/conftest.py",
+  "tests/e2e/harness.py",
+  "tests/e2e/fake_worker.py",
+  "tests/fakes/__init__.py",
+  "tests/fakes/fake_cli.py",
+  "tests/fakes/scripted_commander.py",
+  "tests/fakes/mcp_replay.py",
+  "tests/cli_fakes.py",
+  "tests/docs_helpers.py",
+  "tests/contract/*.py",
+  "tests/contract/*.toml",
+  "tests/test_lane_guard.py",
+  "tests/test_parallel_runner_skips.py",
+  "tests/test_no_model_ids.py",
+]
+
+# ------------------------------------------------------------------ frozen contract
+[[rule]]
+lane = "contract"
+patterns = [
+  "src/orch/contract/**",
+  "src/orch/model.py",
+  "src/orch/types.py",
+  "src/orch/events.py",
+  "src/orch/ids.py",
+  "src/orch/paths.py",
+  "src/orch/human/protocol.py",
+  "src/orch/mcp/tools.py",
+  "src/orch/store/db.py",
+  "src/orch/adapters/registry.py",
+  "src/orch/commander/__init__.py",
+  "tests/test_contract*.py",
+  "tests/test_events.py",
+  "tests/test_ids.py",
+  "tests/test_human_protocol.py",
+  "tests/test_paths.py",
+  "tests/fixtures/contract/**",
+]
+
+# ------------------------------------------------------------------ docs owned by section
+# Section keys: "16" covers §16 and all §16.x; "14/P1b" covers the unnumbered "### P1b ..."
+# heading under "## 14."; keys with no heading yet reserve a new section for a lane (that
+# lane adds the heading at the end of the neighbouring section, taking no existing line).
+# `<!-- lane:<id> -->` ... `<!-- /lane -->` blocks are granted only by a c/ PR. Planned
+# grants: C1 gives b1 the §16.7 wrapping rules and the §16.8 proxy paragraph, and b3 the
+# §18.1 paragraphs on '지금 할 일', the input box and the confirmation screen; C2 gives b2
+# the Codex lines of DESIGN §19 and USAGE §1. Baton U4 moves USAGE "1" to b3.
+[[doc]]
+path = "DESIGN.md"
+sections = { "14/P1b" = "a1", "16" = "a1", "4.8" = "b2", "6.5" = "b2", "18.2" = "b3" }
+
+[[doc]]
+path = "USAGE.md"
+sections = { "용어" = "b3", "칠 명령은 두 개" = "b3", "3" = "b3", "4" = "b3", "5" = "b3" }

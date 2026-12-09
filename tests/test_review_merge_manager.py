@@ -381,7 +381,10 @@ def test_unrecorded_pin_ref_is_dropped_at_restart(world: World, monkeypatch: pyt
 
     def pin_then_crash(*a: Any, **kw: Any) -> Any:
         p = real_pin(*a, **kw)
-        pinned.set()  # from here on the process is "dead": the main thread never sees it
+        # Only the mul acceptance card "dies" here: the end-to-end card is a test card too
+        # and may pin first on a fast host, which would leave t1 unpinned.
+        if kw.get("card_id") == "C00001":
+            pinned.set()  # from here on the process is "dead": the main thread never sees it
         return p
 
     monkeypatch.setattr(acc, "pin", pin_then_crash)
@@ -407,6 +410,7 @@ def test_unrecorded_pin_ref_is_dropped_at_restart(world: World, monkeypatch: pyt
     }
     world.judge.verdicts["mul 수락 테스트"] = [PASS_OUT, conditional, PASS_OUT]
     t1, _b1, _e1 = world.add_cards(m1, gid, [*mul_cards(), e2e(MUL_E2E)])
+    assert t1 == "C00001"  # pin_then_crash keys on this id
     world.drive(m1, pinned.is_set, timeout=90)
     world.drive(m1, lambda: m1.live_threads() == 0, timeout=30, step=0)
     ref = "refs/orch/acceptance/" + t1
