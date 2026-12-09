@@ -1,6 +1,6 @@
 # Rust 구조: 크레이트 경계와 계약 표기
 
-2026-12-09 소유자 결정([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절)으로 앞으로 새로 짜는 코드는 전부 Rust다. 이 문서는 Cargo workspace를 어떤 크레이트로 나누는지, 누가 어느 크레이트를 맡는지, 설계 문서의 계약 스케치를 Rust로 어떻게 옮기는지 정한다. workspace는 0-B([UX_ARCHITECTURE_V5.md](UX_ARCHITECTURE_V5.md) [13장])에서 이 문서대로 만든다.
+2026-12-09 소유자 결정([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절)으로 앞으로 새로 짜는 코드는 전부 Rust다. 이 문서는 Cargo workspace를 어떤 크레이트로 나누는지, 누가 어느 크레이트를 맡는지, 설계 문서의 계약 스케치를 Rust로 어떻게 옮기는지 정한다. workspace는 0-B([DESIGN.md](../DESIGN.md) [13장])에서 이 문서대로 만든다.
 
 ## 1. 원칙
 
@@ -40,9 +40,9 @@ xtask/                    저장소 도구
 
 | 크레이트 | 하는 일 | 담당 | 레인 |
 |---|---|---|---|
-| `orch-contract` | 화면과 엔진이 주고받는 타입(`Snapshot`, `UxEvent`, `ActionRequest`, `TodoKind`, `DisplayText` 등, v5 [7장]), 순수 리듀서 `reduce`, 순수 도우미 `derive_limit_row`, `orch status --json`의 모양과 JSON Schema | 공유 | contract |
+| `orch-contract` | 화면과 엔진이 주고받는 타입(`Snapshot`, `UxEvent`, `ActionRequest`, `TodoKind`, `DisplayText` 등, DESIGN §27), 순수 리듀서 `reduce`, 순수 도우미 `derive_limit_row`, `orch status --json`의 모양과 JSON Schema | 공유 | contract |
 | `orch-client` | 사람용 소켓 프로토콜의 클라이언트, `EngineClient` trait, `orch stop`·`orch status` 경로 | 공유 | infra |
-| `orch-mock` | `EngineClient`를 구현한 가짜 엔진과 시나리오 JSON(v5 [7.13]) | 공유 | infra |
+| `orch-mock` | `EngineClient`를 구현한 가짜 엔진과 시나리오 JSON(DESIGN §27.13) | 공유 | infra |
 | `orch-tui` | Ratatui 화면 전부: 온보딩, 설정, 화면 0~5, 홈, 모달, 입력 칸, 로케일 | 화면 담당(팀 B) | b3 |
 | `orch-engine` | 관리 프로그램: 카드 접수, 라우터, 입장 심사와 측정, 감시, 결정적 검사, 판정, 병합 실행(git), 착지, 사람용 소켓 서버, 플랫폼 경계(데몬, 알림, 비밀값) | 엔진 담당(팀 A) | a2 |
 | `orch-store` | SQLite 스키마, 덧붙이기만 하는 이전, 질의. 엔진만 쓰고 `orch status`는 읽기 전용으로 연다 | 엔진 담당(팀 A). 이전(`migrations/`)은 공유 | a2, 이전은 contract |
@@ -57,8 +57,8 @@ xtask/                    저장소 도구
 ## 4. 실행 파일과 프로세스
 
 - 실행 파일은 `orch` 하나다. `orch`(TUI), `orch stop`, `orch status [--json]`, `orch doctor`, 입력 칸과 같은 `orch "문장"`, 관리 프로그램을 띄우는 숨은 서브명령을 가진다.
-- TUI와 관리 프로그램은 늘 다른 프로세스다(v5 [2.3] 그대로). TUI가 죽어도 일은 이어지고, DB를 쓰는 것은 관리 프로그램 하나뿐이다.
-- `orch stop`과 `orch status`는 `orch-client`만 부르고 TUI도 엔진도 초기화하지 않는다. 터미널을 raw 모드로 바꾸지 않고 모델도 부르지 않는다(v5 [11장] I3). Python 판에서 "import하지 않는지" 시험하던 것을 Rust에서는 "그 경로가 무엇을 부르는가"로 시험한다.
+- TUI와 관리 프로그램은 늘 다른 프로세스다(DESIGN §22.3 그대로). TUI가 죽어도 일은 이어지고, DB를 쓰는 것은 관리 프로그램 하나뿐이다.
+- `orch stop`과 `orch status`는 `orch-client`만 부르고 TUI도 엔진도 초기화하지 않는다. 터미널을 raw 모드로 바꾸지 않고 모델도 부르지 않는다(DESIGN §31 I3). Python 판에서 "import하지 않는지" 시험하던 것을 Rust에서는 "그 경로가 무엇을 부르는가"로 시험한다.
 
 ## 5. 의존 방향
 
@@ -88,11 +88,11 @@ orch-mergeq-model ─> orch-mergeq
 4. 어댑터 크레이트는 `orch-engine`과 `orch-store`에 의존하지 않는다.
 5. `orch-engine`은 `orch-tui`에 의존하지 않는다.
 
-**강제:** Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패한다. 누가 의존성 한 줄을 더해 이 규칙을 뚫는 것은 `xtask`가 `cargo metadata`로 의존 그래프를 읽어 위 표와 맞는지 CI에서 확인해 막는다. v5 [9장]의 Python import 경계 시험 1~3을 이 검사가 대신한다.
+**강제:** Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패한다. 누가 의존성 한 줄을 더해 이 규칙을 뚫는 것은 `xtask`가 `cargo metadata`로 의존 그래프를 읽어 위 표와 맞는지 CI에서 확인해 막는다. DESIGN §29의 Python import 경계 시험 1~3을 이 검사가 대신한다.
 
 ## 6. 계약 표기 번역 규칙
 
-v5 [7장]의 계약 스케치는 Python 문법을 빌린 필드 수준 표기다. 0-B는 이 표기를 아래 규칙으로 `orch-contract`의 Rust 타입으로 옮긴다. 스케치를 Rust로 다시 쓰지는 않는다. 필드 이름, 의미, 열거형 값이 정본이고 표기는 그릇이다.
+DESIGN §27의 계약 스케치는 Python 문법을 빌린 필드 수준 표기다. 0-B는 이 표기를 아래 규칙으로 `orch-contract`의 Rust 타입으로 옮긴다. 스케치를 Rust로 다시 쓰지는 않는다. 필드 이름, 의미, 열거형 값이 정본이고 표기는 그릇이다.
 
 | 스케치 | Rust |
 |---|---|
@@ -108,7 +108,7 @@ v5 [7장]의 계약 스케치는 Python 문법을 빌린 필드 수준 표기다
 | 비동기 반복자(`events(since_seq)`) | `orch-client`의 스트림. 계약 크레이트에는 비동기 런타임을 두지 않는다 |
 
 - 계약 열거형의 `#[non_exhaustive]` 덕분에 멤버를 더해도 다른 쪽 `match`가 깨지지 않는다. "레인 브랜치에서는 열거형 멤버 추가만" 규칙(CONTRIBUTING.md '계약과 공유 목록')이 언어 차원에서 자연스럽게 지켜진다.
-- JSON 규칙(모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류)은 v5 [7.1] 그대로이고, 0-B의 왕복 시험이 serde 설정으로 실제로 그렇게 되는지 확인한다. 중복 키는 두 곳을 따로 본다. 구조체 필드의 중복은 serde derive가 거절하지만, 맵 안 키의 중복은 `deny_unknown_fields`가 막지 못하므로 위 표의 맵 역직렬화가 맡는다. 시험은 둘 다 넣는다.
+- JSON 규칙(모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류)은 DESIGN §27.1 그대로이고, 0-B의 왕복 시험이 serde 설정으로 실제로 그렇게 되는지 확인한다. 중복 키는 두 곳을 따로 본다. 구조체 필드의 중복은 serde derive가 거절하지만, 맵 안 키의 중복은 `deny_unknown_fields`가 막지 못하므로 위 표의 맵 역직렬화가 맡는다. 시험은 둘 다 넣는다.
 - `CONTRACT_VERSION`은 지금처럼 변경 메모(`kind: additive` 또는 `kind: breaking`)에서 계산한다. 메모 폴더는 `crates/orch-contract/changes/`다.
 
 ## 7. Python 참조 구현과의 관계

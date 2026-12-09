@@ -1,8 +1,10 @@
 # v5 UX·아키텍처 개편안 (상세 설계, 2026-12-09)
 
-> **상태: 장면 1~6 UX 검토(부록 A `U1`~`U36`) 반영 완료.** 2026-12-09에 보안을 실용선으로 다시 잘랐고, 교차 검토 결정은 `U37`~`U48`, 품질·검증 전략은 `U49`~`U57`이다. 확정 전 구현 정본은 [DESIGN.md](../DESIGN.md)(v4)이고, 이 문서는 바꾸거나 보강하는 v4 절을 번호로 잇는다(`§N`은 늘 DESIGN.md의 절, `[N장]`은 이 문서의 장). 코드는 아직 그대로다(0-B에서 계약 코드와 Mock을 만든다).
+> **보관본(2026-12-09).** 설계 정본은 [DESIGN.md](../../DESIGN.md)다. 이 파일은 2026-12-09 문서 통합과 격리 결정 전의 원문이라 내용과 절 번호는 그때 기준이다. 다른 보관 문서를 가리키는 링크는 이 폴더의 사본으로 이어진다.
+
+> **상태: 장면 1~6 UX 검토(부록 A `U1`~`U36`) 반영 완료.** 2026-12-09에 보안을 실용선으로 다시 잘랐고, 교차 검토 결정은 `U37`~`U48`, 품질·검증 전략은 `U49`~`U57`이다. 확정 전 구현 정본은 [DESIGN.md](DESIGN_v4.md)(v4)이고, 이 문서는 바꾸거나 보강하는 v4 절을 번호로 잇는다(`§N`은 늘 DESIGN.md의 절, `[N장]`은 이 문서의 장). 코드는 아직 그대로다(0-B에서 계약 코드와 Mock을 만든다).
 >
-> **2026-12-09 소유자 결정:** 앞으로 새로 짜는 코드는 전부 Rust이고, TUI는 Ratatui다. 이 문서에서 orch 자체 구현에 관한 Python 전제(Textual, dataclass 계약, `src/orch/` 경로, import 경계 시험, `pyproject.toml`)는 걷어냈고, 크레이트 경계와 계약 표기 번역 규칙은 [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md)에 있다. 같은 날 정한 격리 결정(보안 격리를 없애고 품질 격리만 남김)과 [14장] 질문의 답은 [DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md)에 기록만 해 두었고, 이 문서 본문(로컬·Docker 모드, 확인 코드, 샌드박스 등)에는 다음 문서 통합 PR에서 반영한다. 그 전까지는 그 기록이 본문보다 앞선다.
+> **2026-12-09 소유자 결정:** 앞으로 새로 짜는 코드는 전부 Rust이고, TUI는 Ratatui다. 이 문서에서 orch 자체 구현에 관한 Python 전제(Textual, dataclass 계약, `src/orch/` 경로, import 경계 시험, `pyproject.toml`)는 걷어냈고, 크레이트 경계와 계약 표기 번역 규칙은 [RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md)에 있다. 같은 날 정한 격리 결정(보안 격리를 없애고 품질 격리만 남김)과 [14장] 질문의 답은 [DECISIONS_2026-12-09.md](../DECISIONS_2026-12-09.md)에 기록만 해 두었고, 이 문서 본문(로컬·Docker 모드, 확인 코드, 샌드박스 등)에는 다음 문서 통합 PR에서 반영한다. 그 전까지는 그 기록이 본문보다 앞선다.
 
 ## 0. 읽는 법
 
@@ -63,7 +65,7 @@ v4는 작성자 환경(macOS, Claude 구독, Google AI Pro의 `agy`, launchd, �
 | 코딩 CLI | 어댑터가 있는 CLI 1개 이상(`claude`, `agy`; Codex는 켜면) | 어댑터 없는 CLI(`gemini`, `opencode` 등)는 "감지됨·아직 지원 안 함"([10장] X22) |
 | Docker | 없어도 됨 | 로컬 모드가 기본. Docker 모드와 외부 코드(`untrusted_inputs`)에만 필요([4.1]) |
 | git | 2.38 이상 | `merge-tree --write-tree`(§2.1) |
-| 런타임 | 따로 설치할 것 없음 | Rust로 만든 실행 파일 하나(`orch`). 배포 방식은 나중에 정한다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절) |
+| 런타임 | 따로 설치할 것 없음 | Rust로 만든 실행 파일 하나(`orch`). 배포 방식은 나중에 정한다([DECISIONS_2026-12-09.md](../DECISIONS_2026-12-09.md) 1절) |
 | 상주 데몬 | 없어도 됨 | 2단(무인 상주)에서만 켠다. 플랫폼 경계는 [7.11] |
 | 비밀값 저장소 | macOS 키체인 또는 Linux 0600 파일 | 따로 설치할 것 없음. Linux는 0600 파일이 정식 경로([3.1], [10장] X28) |
 
@@ -71,7 +73,7 @@ v4는 작성자 환경(macOS, Claude 구독, Google AI Pro의 `agy`, launchd, �
 
 ### 2.2 TUI 프레임워크: Ratatui
 
-**선정: [Ratatui](https://ratatui.rs/)(터미널 백엔드는 crossterm).** 2026-12-09 소유자 결정으로 구현 언어가 Rust가 되어 Textual(Python)에서 바꿨다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절). 화면은 `orch-tui` 크레이트에만 있고, `orch stop`·`orch status --json` 경로는 TUI를 초기화하지 않는다([2.4], [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 4절).
+**선정: [Ratatui](https://ratatui.rs/)(터미널 백엔드는 crossterm).** 2026-12-09 소유자 결정으로 구현 언어가 Rust가 되어 Textual(Python)에서 바꿨다([DECISIONS_2026-12-09.md](../DECISIONS_2026-12-09.md) 1절). 화면은 `orch-tui` 크레이트에만 있고, `orch stop`·`orch status --json` 경로는 TUI를 초기화하지 않는다([2.4], [RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md) 4절).
 
 | 기준 | Ratatui | 비교한 대안 |
 |---|---|---|
@@ -1122,14 +1124,14 @@ ML 목표의 구동 증거 블록 예:
 
 ## 7. Engine ↔ TUI 공유 계약 초안 (필드 수준)
 
-0-B에서 이 장을 `orch-contract` 크레이트의 Rust 타입으로 옮긴다. 아래 스케치는 필드 수준 표기라 Python 문법(`class`, `StrEnum`, `X | None`, `tuple[...]`)을 빌렸을 뿐이고, Rust로 옮기는 규칙은 [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 6절이다(`class` → `struct`, `StrEnum` → `#[non_exhaustive] enum`, `X | None` → `Option<X>`, `tuple` → `Vec`, `Protocol` → `trait`). 필드 이름, 의미, 열거형 값이 정본이고 표기는 그릇이다.
+0-B에서 이 장을 `orch-contract` 크레이트의 Rust 타입으로 옮긴다. 아래 스케치는 필드 수준 표기라 Python 문법(`class`, `StrEnum`, `X | None`, `tuple[...]`)을 빌렸을 뿐이고, Rust로 옮기는 규칙은 [RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md) 6절이다(`class` → `struct`, `StrEnum` → `#[non_exhaustive] enum`, `X | None` → `Option<X>`, `tuple` → `Vec`, `Protocol` → `trait`). 필드 이름, 의미, 열거형 값이 정본이고 표기는 그릇이다.
 
 ### 7.1 공통 규칙
 
-- **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `StatusJson` 스키마를 만드는 `schemars`이고 선택 기능 `schema`로만 들어오며 `xtask`만 켠다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`([7.14], [10장] X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`([12.1]).
-- **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`, 구조체 중복 필드를 거절하는 serde derive, 맵 안 중복 키를 거절하는 맵 역직렬화([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 6절)와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
+- **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `StatusJson` 스키마를 만드는 `schemars`이고 선택 기능 `schema`로만 들어오며 `xtask`만 켠다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`([7.14], [10장] X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`([12.1]).
+- **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`, 구조체 중복 필드를 거절하는 serde derive, 맵 안 중복 키를 거절하는 맵 역직렬화([RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md) 6절)와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
 - **태그 유니언:** 변형마다 `kind` 필드를 둔다(`VerificationSpec.checks`, `UxEvent.body`, `ActionRequest.params`, `OutputBlock`).
-- **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, [7.4])만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`, `orch-contract`의 선택 기능 `schema`를 `xtask`가 켜서) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절 5번).
+- **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, [7.4])만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`, `orch-contract`의 선택 기능 `schema`를 `xtask`가 켜서) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](../DECISIONS_2026-12-09.md) 1절 5번).
 - **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모에서 계산)이고, 메모 폴더는 `crates/orch-contract/changes/`다.
 - **크기 한도:** `DisplayText.text` 기본 2,000자(로그 줄 500자), 스냅숏 카드는 끝나지 않은 카드 전부 + 최근 병합 20장, 메시지 최대 크기는 v4 `MAX_MESSAGE_BYTES`. 넘는 글은 엔진이 자르고 `truncated=True`.
 
@@ -2431,10 +2433,10 @@ class ArenaOutcome:                                                             
 
 ## 8. 크레이트 매핑 (옮기기 · 넓히기 · 새로 만들기)
 
-Rust 크레이트([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 3절)와 Python 참조 구현(`src/orch/`) 사이의 대응표다. 이미 구현·검증된 P0/P1a 동작은 참조 구현과 그 시험·녹화 fixture를 정답지로 삼아 옮기고, 새 기능은 기능 단위로 나눠 붙인다. 규칙의 내용은 해당 절([4.x] 규칙, [5.x] 화면, [7.x] 계약)에 있고, 이 장은 어느 크레이트가 맡는지만 적는다.
+Rust 크레이트([RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md) 3절)와 Python 참조 구현(`src/orch/`) 사이의 대응표다. 이미 구현·검증된 P0/P1a 동작은 참조 구현과 그 시험·녹화 fixture를 정답지로 삼아 옮기고, 새 기능은 기능 단위로 나눠 붙인다. 규칙의 내용은 해당 절([4.x] 규칙, [5.x] 화면, [7.x] 계약)에 있고, 이 장은 어느 크레이트가 맡는지만 적는다.
 
-- 크레이트 이름 뒤의 기능 이름(`oneway`, `quota`, `opener` 등)은 이 문서 안에서 기능을 가리키는 이름이다. 크레이트 안의 실제 모듈 구성은 그 크레이트 담당이 구현하면서 정한다([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 1절 2번). 본문 다른 곳에 `oneway.py`, `briefing.py`처럼 `.py`가 붙어 남은 이름도 같은 기능을 가리킨다.
-- 8.1과 8.2의 '참조' 열은 동작의 정답지가 있는 곳이다. 참조 구현은 얼려 두고 고치지 않는다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절).
+- 크레이트 이름 뒤의 기능 이름(`oneway`, `quota`, `opener` 등)은 이 문서 안에서 기능을 가리키는 이름이다. 크레이트 안의 실제 모듈 구성은 그 크레이트 담당이 구현하면서 정한다([RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md) 1절 2번). 본문 다른 곳에 `oneway.py`, `briefing.py`처럼 `.py`가 붙어 남은 이름도 같은 기능을 가리킨다.
+- 8.1과 8.2의 '참조' 열은 동작의 정답지가 있는 곳이다. 참조 구현은 얼려 두고 고치지 않는다([DECISIONS_2026-12-09.md](../DECISIONS_2026-12-09.md) 1절).
 
 ### 8.1 그대로 옮기기 (동작 변경 없음)
 
@@ -2498,7 +2500,7 @@ Rust 크레이트([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 3절)와 Python �
 
 ## 9. Track A(엔진) · Track B(TUI) 파일 소유권 경계
 
-두 사람이 각자 브랜치에서 동시에 개발해도 머지 충돌이 나지 않도록 소유권을 크레이트 단위로 겹침 없이 가른다. 담당은 지금 레인대로(엔진 팀 A, 화면 팀 B) 적었고 두 팀이 협의한 뒤 바뀔 수 있다. 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙 때문에 계정을 따른다([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 3절).
+두 사람이 각자 브랜치에서 동시에 개발해도 머지 충돌이 나지 않도록 소유권을 크레이트 단위로 겹침 없이 가른다. 담당은 지금 레인대로(엔진 팀 A, 화면 팀 B) 적었고 두 팀이 협의한 뒤 바뀔 수 있다. 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙 때문에 계정을 따른다([RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md) 3절).
 
 | 영역 | 소유 | 경로 | 규칙 |
 |---|---|---|---|
@@ -2511,7 +2513,7 @@ Rust 크레이트([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 3절)와 Python �
 **품질 전략 기능의 소유([8.3]):** Track A는 거기 나온 엔진 쪽 품질 기능과 `briefing`의 블록 조립, `pipeline`·`router`·`phase0/planner`·`judge`·루브릭 틀 변경, 원장 `role_tag`를 맡는다. Track B는 증거 블록·플레이북 칩·교훈 항목 위젯, 품질 전략 할 일 항목, 화면 1·3탭 진단·화면 5·모델 화면의 표시, 피드 줄, `opener`를 맡는다. 둘 사이의 타입과 순수 도우미 `derive_limit_row`는 `orch-contract`에 있어 0-B에서 함께 고정한다. Track B는 `proof_open`이 돌려준 경로만 연다([11장] I5). 분류·수집·검사는 엔진 안에서 끝나므로 의존 규칙이 그대로 지켜진다.
 
 **코드로 강제하는 경계 시험(0-B에 추가):**
-1. 의존 방향 검사: `xtask`가 `cargo metadata`로 의존 그래프를 읽어 [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 5절 금지 규칙(계약의 외부 크레이트는 serde·serde_json만이고 `schemars`는 `schema` 기능으로만, TUI는 계약·클라이언트만, 엔진은 TUI 불가, 어댑터는 엔진·DB 불가, 병합 큐 상태 기계는 표준 라이브러리만)과 맞는지 CI에서 확인한다. Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패하므로, 이 검사는 누가 의존성 한 줄을 더해 규칙을 뚫는 것을 막는다. Python 판의 AST/import 검사를 대신한다.
+1. 의존 방향 검사: `xtask`가 `cargo metadata`로 의존 그래프를 읽어 [RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md) 5절 금지 규칙(계약의 외부 크레이트는 serde·serde_json만이고 `schemars`는 `schema` 기능으로만, TUI는 계약·클라이언트만, 엔진은 TUI 불가, 어댑터는 엔진·DB 불가, 병합 큐 상태 기계는 표준 라이브러리만)과 맞는지 CI에서 확인한다. Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패하므로, 이 검사는 누가 의존성 한 줄을 더해 규칙을 뚫는 것을 막는다. Python 판의 AST/import 검사를 대신한다.
 2. 경로 시험: `orch stop`과 `orch status --json`은 `orch-client`만 부르고, 엔진·TUI를 초기화하지 않으며 터미널을 raw 모드로 바꾸지 않는다(PTY에서 실행한 뒤 터미널 설정이 그대로인지 확인). Python 판의 `sys.modules` 시험을 대신한다.
 3. 시나리오 결합 시험: Track A가 실제 엔진에서 낸 `Snapshot` + `UxEvent`가 `orch-contract`의 `reduce`를 통과해 Track B 위젯에 그대로 그려진다.
 
@@ -2628,9 +2630,9 @@ Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrat
 
 ## 13. 다음 단계 0-B 완료 기준 (계약 코드 · Mock 픽스처)
 
-Track A와 Track B가 동시에 개발을 시작하기 전, 0-B PR이 `main`에 들어가기 위한 객관적 합격 기준이다. 크레이트 배치와 의존 규칙은 [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md)를 따른다.
+Track A와 Track B가 동시에 개발을 시작하기 전, 0-B PR이 `main`에 들어가기 위한 객관적 합격 기준이다. 크레이트 배치와 의존 규칙은 [RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md)를 따른다.
 
-- [ ] Cargo workspace와 [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 2절의 크레이트가 한꺼번에 만들어지고, 같은 PR이 `lanes.toml`에 크레이트 경로와 레인을 더해 CODEOWNERS를 다시 만든다(같은 문서 8절).
+- [ ] Cargo workspace와 [RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md) 2절의 크레이트가 한꺼번에 만들어지고, 같은 PR이 `lanes.toml`에 크레이트 경로와 레인을 더해 CODEOWNERS를 다시 만든다(같은 문서 8절).
 - [ ] `orch-contract`에 [7장](`7.1`~`7.14`)의 모든 구조체, 열거형(`#[non_exhaustive]`), 태그 유니언(`#[serde(tag = "kind")]`), 순수 리듀서 `reduce`가 serde·serde_json 말고는 외부 크레이트 없이 구현돼 있다(`schemars`는 `schema` 기능을 켤 때만). `xtask` 의존 방향 검사의 허용 목록도 같다(serde, serde_json, `schema` 기능의 `schemars`). `EngineClient` trait과 소켓 구현은 `orch-client`, `MockEngine`은 `orch-mock`에 있다.
 - [ ] `xtask`가 `orch status --json`의 `StatusJson` JSON Schema(2020-12)를 Rust 타입에서 만들고, 시험이 "생성 결과 == 커밋된 파일"을 확인한다. 내부 계약은 따로 스키마 파일을 두지 않는다([7.1]).
 - [ ] 계약 직렬화 시험이 정상 왕복과 거절 케이스(모르는 키, 빠진 필수 키, `NaN`/`Infinity`, 구조체 필드 중복, `Mapping` 필드 안 키 중복)를 모두 검증한다.
@@ -2648,7 +2650,7 @@ Track A와 Track B가 동시에 개발을 시작하기 전, 0-B PR이 `main`에 
 
 ## 14. 미결정 질문 (확정 전 검토 항목)
 
-본문에서 열어 둔 설계 결정 다섯 가지였고, 2026-12-09에 소유자가 모두 답했다(각 항목의 **결정** 줄, 이유는 [DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 3절). 5번(구현 언어)은 이 문서에 반영했고, 1~4번은 같은 날의 격리 결정(같은 문서 2절)과 함께 다음 문서 통합 PR에서 본문([3.1], [3.2], [4.1])에 반영한다. 아래 추천안과 대안은 질문 당시의 기록이다. 예전 질문 3(개인 스킬 사본의 동기화 시점)은 `U42`로 닫혔고, 예전 질문 4(호스트 샌드박스를 못 쓸 때)는 호스트 샌드박스와 함께 [보관 문서 B3](SECURITY_BACKLOG_FUTURE.md#b3)로 옮겼다.
+본문에서 열어 둔 설계 결정 다섯 가지였고, 2026-12-09에 소유자가 모두 답했다(각 항목의 **결정** 줄, 이유는 [DECISIONS_2026-12-09.md](../DECISIONS_2026-12-09.md) 3절). 5번(구현 언어)은 이 문서에 반영했고, 1~4번은 같은 날의 격리 결정(같은 문서 2절)과 함께 다음 문서 통합 PR에서 본문([3.1], [3.2], [4.1])에 반영한다. 아래 추천안과 대안은 질문 당시의 기록이다. 예전 질문 3(개인 스킬 사본의 동기화 시점)은 `U42`로 닫혔고, 예전 질문 4(호스트 샌드박스를 못 쓸 때)는 호스트 샌드박스와 함께 [보관 문서 B3](SECURITY_BACKLOG_FUTURE.md#b3)로 옮겼다.
 
 1. **1단 온보딩의 Claude 자격증명 연결 방식([3.1]):** v4 Claude 작업자는 빈 `CLAUDE_CONFIG_DIR`로 돌아 사람의 대화형 로그인을 쓰지 못한다.
    - **추천:** 1단 확인 화면 안에 `setup-token` 1회 연결 단계를 두고, `safe_suspend` 안에서 키체인(macOS)이나 0600 파일 도우미(Linux)가 값을 직접 받는다 *(v4 격리를 유지하면서 첫 화면 안에서 끝남)*.
@@ -2669,7 +2671,7 @@ Track A와 Track B가 동시에 개발을 시작하기 전, 0-B PR이 `main`에 
 5. **v5 구현 언어 유지 vs 네이티브(Rust) 전환 시점([2.2]):** 0-B~v5 첫 오픈소스 판을 기존 Python P0/P1a 자산과 `Textual`로 갈지, 메모리·대역폭 최소화를 위해 지금 `Rust` 단일(`Ratatui`)로 새로 쓸지.
    - **추천:** v5 첫 오픈소스 판은 기존 Python P0/P1a + `Textual`로 빠르게 완주·검증하고, 0-B에서 공유 계약을 JSON 스키마로 고정해 두어 추후 필요 시 엔진이나 TUI를 Rust 단일 바이너리로 교체할 수 있게 열어 둔다 *(이미 검증된 P0/P1a 자산과 2인 병렬 속도를 살리면서 미래 이행 경로를 확보)*.
    - 대안: 0-B부터 `Rust` 단일(`Cargo Workspace`)로 전면 재작성한다.
-   - **결정(2026-12-09):** 앞으로 새로 짜는 코드는 전부 Rust(Cargo workspace, Ratatui)다. Python P0/P1a는 동작의 정답지로 얼린다([2.2], [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md)).
+   - **결정(2026-12-09):** 앞으로 새로 짜는 코드는 전부 Rust(Cargo workspace, Ratatui)다. Python P0/P1a는 동작의 정답지로 얼린다([2.2], [RUST_ARCHITECTURE.md](../RUST_ARCHITECTURE.md)).
 
 ## 부록 A. 같이 정한 UX 결정 기록
 

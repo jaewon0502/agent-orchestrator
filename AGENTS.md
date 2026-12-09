@@ -14,7 +14,7 @@ anything here.
 - Language (owner decision 2026-12-09): all new code is Rust, tooling included
   (docs/DECISIONS_2026-12-09.md). Crate boundaries and dependency rules are in
   docs/RUST_ARCHITECTURE.md; the Cargo workspace is created in step 0-B
-  (docs/UX_ARCHITECTURE_V5.md §13). Do not add new features to the Python code.
+  (DESIGN.md §33). Do not add new features to the Python code.
 - `src/orch/` (Python >= 3.12, standard library only) is the frozen reference implementation
   of P0/P1a: the answer key for behavior, deleted in a separate PR once the Rust version passes
   the same e2e scenarios. Do not add third-party imports under `src/`, and change it only to
@@ -127,5 +127,5 @@ anything here.
 4. Ease of use (one-line install, setup automation, a Claude Code skill front-end) comes after
    the first Rust release. The distribution method is decided later.
 5. Isolation: quality isolation stays, security isolation goes (docs/DECISIONS_2026-12-09.md
-   section 2). Until the next docs PR applies it, that record wins over the body of DESIGN.md
-   and docs/UX_ARCHITECTURE_V5.md where they differ.
+   section 2, applied to DESIGN.md). The Python reference still has the removed security
+   isolation; the Rust version follows DESIGN.md. Pre-decision texts are in docs/archive/.
