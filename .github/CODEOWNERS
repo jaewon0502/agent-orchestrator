@@ -7,6 +7,7 @@
 
 # lane a2: runtime and docs: manager, router, claude/agy adapters, harness extraction, real runs, measurement, perf, setup mechanics, P1c, DESIGN (Team A)
 * @jaewon0502 @TEAM_B_LOGIN
+/model/** @jaewon0502 @TEAM_B_LOGIN
 # lane a1: commander core: validation, budget, ledger, session runtime, human ops server side, identity and Verifier, check records (Team A)
 /src/orch/commander/** @jaewon0502 @TEAM_B_LOGIN
 /src/orch/manager/commander*.py @jaewon0502 @TEAM_B_LOGIN
