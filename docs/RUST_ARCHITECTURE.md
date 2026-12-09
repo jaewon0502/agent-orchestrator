@@ -1,6 +1,6 @@
 # Rust 구조: 크레이트 경계와 계약 표기
 
-2026-12-09 소유자 결정([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절)으로 앞으로 새로 짜는 코드는 전부 Rust다. 이 문서는 Cargo workspace를 어떤 크레이트로 나누는지, 누가 어느 크레이트를 맡는지, 설계 문서의 계약 스케치를 Rust로 어떻게 옮기는지 정한다. workspace는 0-B([DESIGN.md](../DESIGN.md) [13장])에서 이 문서대로 만든다.
+2026-12-09 소유자 결정([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절)으로 앞으로 새로 짜는 코드는 전부 Rust다. 이 문서는 Cargo workspace를 어떤 크레이트로 나누는지, 누가 어느 크레이트를 맡는지, 설계 문서의 계약 스케치를 Rust로 어떻게 옮기는지 정한다. workspace는 0-B([DESIGN.md](../DESIGN.md) §33)에서 이 문서대로 만든다.
 
 ## 1. 원칙
 
