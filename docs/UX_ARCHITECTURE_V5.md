@@ -1,6 +1,8 @@
 # v5 UX·아키텍처 개편안 (상세 설계, 2026-12-09)
 
 > **상태: 장면 1~6 UX 검토(부록 A `U1`~`U36`) 반영 완료.** 2026-12-09에 보안을 실용선으로 다시 잘랐고, 교차 검토 결정은 `U37`~`U48`, 품질·검증 전략은 `U49`~`U57`이다. 확정 전 구현 정본은 [DESIGN.md](../DESIGN.md)(v4)이고, 이 문서는 바꾸거나 보강하는 v4 절을 번호로 잇는다(`§N`은 늘 DESIGN.md의 절, `[N장]`은 이 문서의 장). 코드는 아직 그대로다(0-B에서 계약 코드와 Mock을 만든다).
+>
+> **2026-12-09 소유자 결정:** 앞으로 새로 짜는 코드는 전부 Rust이고, TUI는 Ratatui다. 이 문서에서 orch 자체 구현에 관한 Python 전제(Textual, dataclass 계약, `src/orch/` 경로, import 경계 시험, `pyproject.toml`)는 걷어냈고, 크레이트 경계와 계약 표기 번역 규칙은 [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md)에 있다. 같은 날 정한 격리 결정(보안 격리를 없애고 품질 격리만 남김)과 [14장] 질문의 답은 [DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md)에 기록만 해 두었고, 이 문서 본문(로컬·Docker 모드, 확인 코드, 샌드박스 등)에는 다음 문서 통합 PR에서 반영한다. 그 전까지는 그 기록이 본문보다 앞선다.
 
 ## 0. 읽는 법
 
@@ -13,7 +15,8 @@
 - **무엇을 안 바꾸나:** 관리 프로그램만 DB에 쓰고 에이전트 앱 터미널은 상태 보기와 정지만 되는 구조(§2.1, [2.3]), 결정적 검사와 다른 모델 판정을 모두 통과해야 병합하는 결정 3, 사람 전용 동작의 TUI 확인 모달(해석 H를 실용선으로 단순화, [10장] X25), AI 글은 보여 주기만 하고 동작은 DB id와 구조화된 필드에만 묶는 원칙(§16.7, §18.1), 화면·모델을 거치지 않는 `orch stop`(§11.2). 편해지자고 이 다섯을 느슨하게 하지 않는다(첫째는 [2.3]의 구조 규칙, 나머지는 [11장] 불변식).
 - **확장 포인트만 남기는 것:** P1c 원격 VM, P3 LiteLLM 게이트웨이와 브로커, P4 레지스트리, P5 웹 대시보드. 맞닿는 자리(계약 필드, 설정 항목)만 정한다.
 - **보관 문서:** 고급 보안 강화(호스트 샌드박스, Touch ID 같은 본인 확인 강화, 패키지 공급망 검사 등)는 [보관 문서](SECURITY_BACKLOG_FUTURE.md)에 있다. 본문은 [보관 문서 B3](SECURITY_BACKLOG_FUTURE.md#b3)처럼 절 링크로 가리키고, 다시 꺼낼 조건은 [B0](SECURITY_BACKLOG_FUTURE.md#b0)에 있다.
-- **용어:** Track A는 엔진 코어(관리 프로그램, 어댑터, 검사, 병합, 착지), Track B는 TUI 앱이고, 엔진은 관리 프로그램과 같은 뜻이다. "계약"은 두 Track이 서로의 내부 코드를 import하지 않고 주고받는 데이터 모양과 함수 경계다. 격리는 **로컬 모드**(기본, 검사를 내 계정으로 돌림)와 **Docker 모드**(선택, 외부 코드에 필수) 둘이다([4.1]). "본인 확인"은 사람 전용 동작에서 TUI 확인 모달에 뜬 **확인 코드**를 쳐 넣는 일이다. 모델 이름은 금방 낡으므로 "Claude Opus(최신)"처럼 계열만 적는다.
+- **구현 언어(2026-12-09):** Rust다. 본문에 남은 `*.py` 이름은 기능을 가리키는 이름표다. 이미 있는 것은 Python 참조 구현(`src/orch/`)에서 그 동작이 있는 곳이고, 아직 없는 것([8.3])은 새로 만들 기능의 이름이다. Rust에서 어느 크레이트가 맡는지는 [8장]이 정한다. 사용자 저장소를 다루는 Python 이야기(pytest, `conftest.py`, ruff 가드레일, `pyproject.toml` 감지)는 orch가 지원하는 대상 프로젝트의 기능이라 언어 전환과 상관없다.
+- **용어:** Track A는 엔진 코어(관리 프로그램, 어댑터, 검사, 병합, 착지), Track B는 TUI 앱이고, 엔진은 관리 프로그램과 같은 뜻이다. "계약"은 두 Track이 서로의 내부 코드를 쓰지 않고 주고받는 데이터 모양과 함수 경계이고, 코드로는 `orch-contract` 크레이트다. 격리는 **로컬 모드**(기본, 검사를 내 계정으로 돌림)와 **Docker 모드**(선택, 외부 코드에 필수) 둘이다([4.1]). "본인 확인"은 사람 전용 동작에서 TUI 확인 모달에 뜬 **확인 코드**를 쳐 넣는 일이다. 모델 이름은 금방 낡으므로 "Claude Opus(최신)"처럼 계열만 적는다.
 
 ## 1. 확정 요구와 이 문서의 대응
 
@@ -56,58 +59,62 @@ v4는 작성자 환경(macOS, Claude 구독, Google AI Pro의 `agy`, launchd, �
 
 | 항목 | v5 최소 조건 | 비고 |
 |---|---|---|
-| OS | macOS(Apple Silicon, Intel) 또는 Linux(x86_64, arm64) | Windows는 범위 밖. Unix 도메인 소켓과 피어 자격 확인(`human/server.py`, `peercheck.py`), 프로세스 그룹(`setsid`·`killpg`, `proc.py`), `fcntl.flock`, `termios`에 기댄다 |
+| OS | macOS(Apple Silicon, Intel) 또는 Linux(x86_64, arm64) | Windows는 범위 밖. Unix 도메인 소켓과 피어 자격 확인, 프로세스 그룹(`setsid`·`killpg`), `flock`, 터미널 raw 모드(termios)에 기댄다 |
 | 코딩 CLI | 어댑터가 있는 CLI 1개 이상(`claude`, `agy`; Codex는 켜면) | 어댑터 없는 CLI(`gemini`, `opencode` 등)는 "감지됨·아직 지원 안 함"([10장] X22) |
 | Docker | 없어도 됨 | 로컬 모드가 기본. Docker 모드와 외부 코드(`untrusted_inputs`)에만 필요([4.1]) |
 | git | 2.38 이상 | `merge-tree --write-tree`(§2.1) |
-| Python | 3.12 이상 | 지금 `pyproject.toml`과 같다 |
+| 런타임 | 따로 설치할 것 없음 | Rust로 만든 실행 파일 하나(`orch`). 배포 방식은 나중에 정한다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절) |
 | 상주 데몬 | 없어도 됨 | 2단(무인 상주)에서만 켠다. 플랫폼 경계는 [7.11] |
 | 비밀값 저장소 | macOS 키체인 또는 Linux 0600 파일 | 따로 설치할 것 없음. Linux는 0600 파일이 정식 경로([3.1], [10장] X28) |
 
-**3분 시작 경로(목표치):** 설치 1분(`uv tool install` 또는 `pipx install`로 `agent-orchestrator[tui]`, 배포 이름은 0-B 뒤 정함) → `orch` → 자동 감지와 확인 화면 1장(10초) → `[Enter]` → 포그라운드 관리 프로그램과 홈(30초 안) → 빈 폴더면 바로 화면 0. 자격증명 연결 시간은 빠질 수 있다([3.1], [14장] 질문 1). **Linux 예외:** Claude 작업자 전제(`bwrap`·`socat`·AppArmor, §7.1)를 1회 해결하기 전에는 다른 CLI(`agy`)로 시작한다([3.1] 예외 흐름).
+**3분 시작 경로(목표치):** 설치 1분(실행 파일 `orch` 하나. 배포 방식과 이름은 나중에 정함) → `orch` → 자동 감지와 확인 화면 1장(10초) → `[Enter]` → 포그라운드 관리 프로그램과 홈(30초 안) → 빈 폴더면 바로 화면 0. 자격증명 연결 시간은 빠질 수 있다([3.1], [14장] 질문 1). **Linux 예외:** Claude 작업자 전제(`bwrap`·`socat`·AppArmor, §7.1)를 1회 해결하기 전에는 다른 CLI(`agy`)로 시작한다([3.1] 예외 흐름).
 
-### 2.2 TUI 프레임워크: Textual
+### 2.2 TUI 프레임워크: Ratatui
 
-**선정: [Textual](https://textual.textualize.io/).** 0-B에서 `pyproject.toml`에 선택 의존성 `tui = ["textual>=…"]`로 넣고(하한은 그때의 최신 안정판), 엔진과 `orch stop`·`orch status --json`은 Textual 없이 돈다.
+**선정: [Ratatui](https://ratatui.rs/)(터미널 백엔드는 crossterm).** 2026-12-09 소유자 결정으로 구현 언어가 Rust가 되어 Textual(Python)에서 바꿨다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절). 화면은 `orch-tui` 크레이트에만 있고, `orch stop`·`orch status --json` 경로는 TUI를 초기화하지 않는다([2.4], [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 4절).
 
-| 기준 | Textual | 비교한 대안 |
+| 기준 | Ratatui | 비교한 대안 |
 |---|---|---|
-| 기존 스택 | 순수 Python, asyncio라 계약 dataclass를 그대로 import한다 | Go(Bubble Tea)·Rust(Ratatui)는 계약을 두 언어로 유지해야 한다 |
-| 풀스크린과 레이아웃 | 화면(Screen) 스택, 모달, CSS 레이아웃, 위젯(DataTable, TextArea, Tabs, Input) | urwid·`curses`는 레이아웃·모달·탭을 손으로 짜야 한다(지금 `cli/home.py`, raw ANSI 1,353줄이 그 비용) |
-| 시험 | `App.run_test()`로 화면 없이(headless) 띄우고 `Pilot`으로 키를 흉내 낸다. SVG 스냅숏 비교(`pytest-textual-snapshot`)도 있다 | prompt_toolkit은 풀스크린 시험 도구가 약하다 |
-| `$EDITOR` 직접 수정 | `App.suspend()` 동안 외부 프로그램에 터미널을 넘긴다(textual-web에서는 안 됨). `safe_suspend` 감싸개와 그동안의 임대 유지는 [2.3], [6.13] | - |
-| 클립보드 `[c]` | `App.copy_to_clipboard()`를 덮어써 OSC 52(지원이 알려진 터미널) → `pbcopy`·`wl-copy`·`xclip` 순으로 쓰고, SSH 안에서는 OSC 52만 쓴다(Textual 문서상 Terminal.app은 OSC 52가 안 됨). 고른 글의 `Ctrl+C`도 같다([6.9], [6.13]) | - |
-| 멀티라인 붙여넣기 칩 | bracketed paste를 켜고 `Paste(text)` 이벤트로 한 덩어리로 받는다 | - |
+| 기존 스택 | 엔진과 같은 Rust라 계약 타입(`orch-contract`)을 그대로 쓴다 | Textual(Python)·Bubble Tea(Go)는 계약을 두 언어로 유지해야 한다 |
+| 그리는 방식 | 즉시 모드(immediate mode): 매 프레임 상태에서 화면 전체를 다시 그린다. `Snapshot` → 화면, 입력 → `reduce` → 새 상태라는 [7장] 구조와 그대로 맞는다 | cursive 같은 유지 모드(retained mode) 라이브러리는 상태가 위젯 트리 안에 흩어져 Snapshot 구조와 어긋난다 |
+| 풀스크린과 레이아웃 | 제약 기반 `Layout` 분할, 위젯(`Table`, `Paragraph`, `Tabs`, `List`, `Block`). 모달은 `Clear` 뒤 겹쳐 그린다. 화면 스택과 포커스는 `orch-tui`가 상태로 직접 들고 있다 | - |
+| 글 입력 | Ratatui에는 입력 위젯이 없다. 여러 줄 입력은 `tui-textarea`(또는 같은 역할의 크레이트, 0-B에서 확정)를 쓰고 IME 규칙은 [6.8] | - |
+| 시험 | `TestBackend`로 화면 없이 버퍼에 그리고 글자 격자를 스냅숏(`insta`)으로 비교한다. 키 입력은 이벤트를 `reduce`에 넣어 시험한다 | - |
+| `$EDITOR` 직접 수정 | raw 모드와 대체 화면을 잠시 끄고(crossterm `LeaveAlternateScreen`, `disable_raw_mode`) 외부 프로그램에 터미널을 넘긴 뒤 되돌린다. 그동안의 임대 유지는 [2.3], [6.13] | - |
+| 클립보드 `[c]` | OSC 52(지원이 알려진 터미널) → `pbcopy`·`wl-copy`·`xclip` 순으로 쓰고, SSH 안에서는 OSC 52만 쓴다. Terminal.app은 OSC 52가 안 되는 것으로 알려져 있어 수동 점검표에서 확인한다. 고른 글의 `Ctrl+C`도 같다([6.9], [6.13]) | - |
+| 멀티라인 붙여넣기 칩 | crossterm으로 bracketed paste를 켜고 `Event::Paste(String)`으로 한 덩어리로 받는다 | - |
+| 마우스 | crossterm의 마우스 캡처를 실행 중에 켜고 끌 수 있어, 끄고 켤 때 TUI를 다시 띄울 필요가 없다([6.13]) | - |
 | 라이선스 | MIT(이 저장소와 같음) | - |
 
-**알려진 위험과 대응:** (1) 의존성(Rich 등): 엔진은 의존성 0개로 두고 `orch stop`의 import를 시험으로 고정한다([2.4]). (2) 한글 IME 조합 중 키 전달이 터미널마다 다르다: 탐색/입력 포커스 분리([6.8])로 피하고 0-B 다음 단계에서 Terminal.app, iTerm2, Rex, Ghostty, WezTerm, GNOME Terminal 수동 점검표를 만든다. (3) Rich 마크업 주입(`[link=…]`, `[bold]`): AI·작업자·외부 글은 마크업을 끈 평문으로만 그린다([7.2] `DisplayText` 규칙, [11장] I4).
+**알려진 위험과 대응:** (1) 의존성: 엔진·`orch stop`·`orch status` 경로는 `orch-tui`에 의존하지 않고, 이 방향은 `xtask` 의존 검사가 지킨다([9장]). (2) 한글 IME 조합 중 키 전달이 터미널마다 다르다: 탐색/입력 포커스 분리([6.8])로 피하고 0-B 다음 단계에서 Terminal.app, iTerm2, Rex, Ghostty, WezTerm, GNOME Terminal 수동 점검표를 만든다. (3) 터미널 제어 문자 주입: Ratatui는 마크업을 해석하지 않지만, AI·작업자·외부 글에 섞인 ANSI·OSC 제어 문자(링크 OSC 8, 화면 지우기 등)는 그대로 터미널에 닿을 수 있다. 그런 글은 제어 문자를 지운 평문으로만 그린다([7.2] `DisplayText` 규칙, [11장] I4).
 
 ### 2.3 프로세스 구조
 
 ```mermaid
 flowchart LR
-    T["orch (TUI 프로세스, Track B)<br/>orch.ui"] -- "사람용 소켓: ux_* 요청·이벤트 스트림" --> M["관리 프로그램 (Track A)<br/>orch.manager"]
-    S["orch stop / orch status --json<br/>(Textual 없음)"] -- "정지 요청 파일 + 소켓 / 읽기 전용 DB" --> M
+    T["orch (TUI 프로세스, Track B)<br/>orch-tui"] -- "사람용 소켓: ux_* 요청·이벤트 스트림" --> M["관리 프로그램 (Track A)<br/>orch-engine"]
+    S["orch stop / orch status --json<br/>(orch-client만, TUI 초기화 없음)"] -- "정지 요청 파일 + 소켓 / 읽기 전용 DB" --> M
     M --> W["작업자 CLI들"]
     M --> D[("orch.db")]
 ```
 
 - TUI와 관리 프로그램은 늘 다른 프로세스다. TUI가 죽어도 일은 이어지고 DB 단일 작성자(§2.1)는 그대로다. TUI는 소켓 액션만 보내고, 에이전트 앱 터미널에서 온 요청은 상태 보기와 `orch stop`만 받는다(§2.1 peer check, `STOP_ONLY_OPS`).
-- **포그라운드 모드(1단 기본):** `orch`가 관리 프로그램을 새 세션(`setsid`)으로 띄우고, 관리 프로그램은 그 TUI의 **임대(lease)**를 쥔다. 임대는 TUI가 `ux_subscribe{lease=true}` 연결로 5초마다 보내는 `ux_lease` 심장 박동이고 15초 끊기면 잃는다(EngineLink 스레드가 보내 재기동·suspend 중에도 이어짐, [6.13], [7.6]). 임대가 없으면 터미널을 닫은 뒤 몰래 한도를 쓰지 않도록 새 시도를 띄우지 않고(큐 일시정지와 같음, §11.2) 도는 시도는 끝까지 둔다. 다시 열면 사람이 건 정지가 아닌 단순 중단(임대 끊김·재시작)은 자동으로 이어 가고 상단에 1줄로 알린다(`U34`, `U33`). `q` 모달의 "백그라운드로 계속"은 임대를 풀고 관리 프로그램을 무인으로 계속 돌린다(감시 작업은 없다).
+- **포그라운드 모드(1단 기본):** `orch`가 관리 프로그램을 새 세션(`setsid`)으로 띄우고, 관리 프로그램은 그 TUI의 **임대(lease)**를 쥔다. 임대는 TUI가 `ux_subscribe{lease=true}` 연결로 5초마다 보내는 `ux_lease` 심장 박동이고 15초 끊기면 잃는다(화면 그리기와 따로 도는 EngineLink 작업이 보내 터미널을 넘긴 동안에도 이어짐, [6.13], [7.6]). 임대가 없으면 터미널을 닫은 뒤 몰래 한도를 쓰지 않도록 새 시도를 띄우지 않고(큐 일시정지와 같음, §11.2) 도는 시도는 끝까지 둔다. 다시 열면 사람이 건 정지가 아닌 단순 중단(임대 끊김·재시작)은 자동으로 이어 가고 상단에 1줄로 알린다(`U34`, `U33`). `q` 모달의 "백그라운드로 계속"은 임대를 풀고 관리 프로그램을 무인으로 계속 돌린다(감시 작업은 없다).
 - **무인 상주 모드(2단):** v4와 같다. OS 데몬(launchd 또는 systemd 사용자 유닛)이 관리 프로그램과 감시 작업을 띄우고, 임대 규칙은 꺼진다.
 - `Ctrl+C`는 TUI 프로세스 그룹에만 간다. 관리 프로그램은 다른 세션이라 받지 않는다([6.7]).
 
 ### 2.4 초경량 CLI 경로
 
-| 명령 | v5 동작 | import 경계 |
+| 명령 | v5 동작 | TUI 초기화 |
 |---|---|---|
-| `orch stop` | v4 그대로(정지 요청 파일 + 소켓, 화면·모델 없음, §11.2) | `orch.ui`, `textual`을 import하지 않는다(0-B 시험: `sys.modules` 검사) |
+| `orch stop` | v4 그대로(정지 요청 파일 + 소켓, 화면·모델 없음, §11.2) | 하지 않는다. `orch-client`만 부르고 터미널을 raw 모드로 바꾸지 않는다(0-B 시험, [9장]) |
 | `orch status --json` | 새 옵션. [7.4]의 `StatusJson`을 한 번 출력하고 끝난다. 관리 프로그램이 없으면 읽기 전용 DB로 만든다. 종료 코드: 0 정상, 3 관리 프로그램 없음, 4 DB 없음 | 같음 |
 | `orch status` | v4 그대로(사람용 요약) | 같음 |
 | `orch doctor` | 새 명령(`U5`). 연결, 로그인·토큰, CLI 판, Docker, Linux의 Claude 작업자 전제(`bwrap`·`socat`), git, 개인 스킬 폴더를 한 번에 점검하고 고칠 방법을 출력한다 | 같음 |
-| `orch` | 제어 터미널이 있으면 TUI, 없으면 `orch status` 요약(v4와 같음) | TUI만 `orch.ui` import |
-| `orch "문장"` | v4 그대로(입력 칸과 같은 처리 후 끝) | `orch.ui` import 안 함 |
-| `orch --legacy-home` | 이행 기간에만 둔다. 지금 `cli/home.py`를 띄우고, Textual이 없을 때도 여기로 떨어진다 | - |
+| `orch` | 제어 터미널이 있으면 TUI, 없으면 `orch status` 요약(v4와 같음) | TUI일 때만 `orch-tui`를 띄운다 |
+| `orch "문장"` | v4 그대로(입력 칸과 같은 처리 후 끝) | 하지 않는다 |
+
+Python 참조 구현의 `orch --legacy-home`(raw ANSI 홈 `cli/home.py`)은 Rust 판에 옮기지 않는다. Rust 판은 처음부터 Ratatui TUI 하나다.
 
 ## 3. 2단 온보딩과 설정 TUI (B)
 
@@ -134,7 +141,7 @@ start ──▶ detecting ──▶ confirm ──[Enter]──▶ starting ─�
 | 코딩 CLI | PATH에서 `claude`, `agy`, `codex`, `gemini`, `opencode`를 찾아 `--version`(3초 제한) | 경로, 버전, 시험한 범위인지, 어댑터 유무 | "Claude Code 2.1.x · 바로 씀", "Gemini CLI · 감지됨, 아직 지원 안 함" |
 | 로그인·자격증명(`U46`) | `claude`: 저장된 orch용 토큰(setup-token) 유무와 모양(값은 읽지 않음), 환경 변수 API 키 유무. `agy`: v4와 같은 `agy usage`를 orch 전용 로그인 홈에서. 무료 확인법이 없는 CLI는 '모름' | `LoginState` | "로그인 필요 [l]" |
 | Docker | `docker info`(3초) | 설치, 실행 중, 메모리 | "Docker 꺼짐 · 로컬 모드로 시작" |
-| git, Python | `git --version`, 인터프리터 버전 | 하한 충족 | 막는 문제면 해결 안내 |
+| git | `git --version` | 하한 충족 | 막는 문제면 해결 안내 |
 | 플랫폼 | OS, 아키텍처, Apple Silicon(MPS), `nvidia-smi` 유무(CUDA) | `PlatformInfo` | 배지 재료 |
 | Claude 작업자 전제(Linux) | Claude 자체 샌드박스(§7.1)가 쓰는 `bwrap`·`socat` 유무와 짧은 자체 시험(예: `bwrap --unshare-net true` 1회) | 통과, 빠짐, AppArmor 제한으로 막힘 | 막히면 Claude 줄에 막는 문제(아래 예외 흐름) |
 | 비밀값 저장소 | macOS 키체인 / Linux 0600 파일(`~/.local/state/agent-orchestrator/secrets/`, 폴더 0700, 계정마다 0600 파일 하나) | `SecretsBackend`(`keychain`·`file_0600`) | 정보만. 도움말: 같은 사용자로 도는 orch 밖 프로그램은 0600 파일을 읽을 수 있다(Claude Code·Codex·gh의 Linux 자격증명과 같은 수준). 권한이 어긋난 파일은 쓰지 않고 막는 문제로 띄운다([7.11], [10장] X28) |
@@ -189,7 +196,7 @@ Claude는 세션 초반 한도 이벤트로 첫 응답에 사용률이 실려 �
 
 | 단계 | macOS | Linux | 끝났는지 보는 법 |
 |---|---|---|---|
-| 1. 상주 작업 | launchd 두 작업(관리 프로그램, 감시), 지금 `src/orch/launchd.py` | systemd 사용자 유닛 두 개(`--user`, `loginctl enable-linger` 안내) | 데몬 상태 조회 |
+| 1. 상주 작업 | launchd 두 작업(관리 프로그램, 감시). `orch-engine`의 플랫폼 경계([7.11]), 참조: `src/orch/launchd.py` | systemd 사용자 유닛 두 개(`--user`, `loginctl enable-linger` 안내) | 데몬 상태 조회 |
 | 2. 격리 기본값 | Docker 점검이 통과하면 기본 격리를 Docker 모드로 바꾸자고 권한다(강화라 `Enter`만). Docker가 없으면 노란 `로컬` 배지를 보이고 확인 코드 뒤 로컬 모드로 계속한다. 맥 Docker는 MPS를 못 쓴다([4.1]). `untrusted_inputs` 카드는 언제나 Docker 모드 | 같음 | `[isolation] default` 값과 상단 배지 |
 | 3. setup-token(무인용 장기 토큰) | `claude setup-token` 안내 + 키체인 | 같은 안내 + 0600 파일(`safe_suspend` 안에서 화면에 보이지 않게 입력) | 키 항목 유무, 발급일(§18.1 2번과 같음) |
 | 4. 원격 VM | P1c 등록 메뉴로 연결(확장 포인트) | 같음 | P1c |
@@ -462,7 +469,7 @@ intake ─▶ questioning ─▶ blueprint ─▶ preparing ─▶ planning ─�
 - **임시 추정과 한도(`U16`~`U18`, `U44`):** 예상은 범위와 안전 판정(`여유`·`주의`·`API 전환 가능`)으로 보이고 `"임시 추정 · 계획표에서 다시 계산"`을 밝힌다. 지난 기록이 없으면 시간은 `"짧음·보통·김"` 등급만, 한도는 계정·창마다 [6.13] 규칙으로 보인다. `"한도 아끼기"`의 아낄 순서와 무료 등급(`⚠ 무료 등급`, 비공개 저장소는 기본 제외)은 부록 A `U17`·`U18`대로다.
 - **목표별 모델 고르기(`w`, `U14`):** ① 결과 프리셋(`빠르게`·`균형`·`최고 품질`·`한도 아끼기`) → ② 이번 목표의 제공사와 API 허용 → ③ 역할별 고정(`Tab` 뒤) 순이다. 실제 배치를 미리 보이고, 충돌 표시(`↺`·`⚠`), 전역 고정 유지, 실행 중 변경 규칙은 부록 A `U14`대로다. 결과 프리셋은 한도가 허락하면 검증 역할에 회사마다 가장 강한 모델을 먼저 둔다(`U56`, [6.12]).
 - **②의 스킬과 격리:** 엔진이 고른 개인 스킬 이름을 작게 보인다(카드마다 최대 3개, 판정자 제외, 관리는 설정 `[o]`, `U35`, `U42`, [4.4]). 격리 모드(`로컬`·`Docker`, [4.1])도 보이고, ML 양식을 로컬 모드로 돌리면 `지표 격리 약함`을 붙여 대회 목표에는 Docker 모드를 권한다([10장] X18).
-- **플레이북 줄(`U53`, [5.1]):** 플레이북, 이유(`playbook_reason`), 자동이면 `(자동)`(`playbook_auto`)을 보인다. `k`로 바꾸면(확인 없음) 엔진이 플레이북 틀(`src/orch/playbooks.py`)로 마일스톤 틀([5.4]), 기본 구동 증거, 테스트 방향, 가드레일 강도를 다시 채운 새 판을 만든다. 틀로 못 채우는 값(`bugfix` 재현 방법, `hillclimb` 목표치와 최소 실험 횟수, `gardening` 지킬 동작)이 비면 `e`와 같은 길로 설계안 모델을 한 번 다시 부른다.
+- **플레이북 줄(`U53`, [5.1]):** 플레이북, 이유(`playbook_reason`), 자동이면 `(자동)`(`playbook_auto`)을 보인다. `k`로 바꾸면(확인 없음) 엔진이 플레이북 틀(`playbooks`)로 마일스톤 틀([5.4]), 기본 구동 증거, 테스트 방향, 가드레일 강도를 다시 채운 새 판을 만든다. 틀로 못 채우는 값(`bugfix` 재현 방법, `hillclimb` 목표치와 최소 실험 횟수, `gardening` 지킬 동작)이 비면 `e`와 같은 길로 설계안 모델을 한 번 다시 부른다.
 - **가드레일 목록(새 프로젝트, `U49`):** ①에 Seed가 넣을 가드레일(`GuardrailSpec`, [7.7])을 보인다. 스택별 고정 틀에서 오고(목록과 강도는 [5.3]), 레이어 순서(위 예의 `ui→api→data`, 안쪽 층은 바깥을 import하지 않음)는 설계안 `skeleton`에서 만든다. `r`로 열어 규칙마다 `Space`로 끄는 것은 확정 전 이 화면에서만 되고, 그 뒤 변경은 `kind=plan` 카드와 실수 구조화 루프로만 간다([5.5], [10장] X30). 기존 저장소는 찾아낸 린터·타입 검사기를 보이고, 화면 2에서 래칫 기준선을 잰다([5.3]).
 - **구동 증거 계획(`U51`):** ①에 마일스톤마다 모을 증거 종류(`ProofKind`: 스크린샷, 상태 차트, HTTP 확인, DOM 확인, CLI 입출력, ML 실측 지표, 제출 제한 확인)와, 웹·API 목표면 주요 상태(`Blueprint.states`)를 보인다. 증거 단계(`ProofStep`, [7.8])는 구조화된 필드이고 명령은 `CommandSpec`이다. 해당되는 곳마다 성공·취소·오류·빈 상태·저장 유지 경로를 덮는다. 증거 단계와 수락 테스트는 CLI·HTTP·UI 같은 바깥 입구로 돌리고, 시계와 난수 시드는 넣은 값을 기록해 찾은 반례를 똑같이 다시 돌려 볼 수 있게 한다([7.8]). `required` 증거만 카드를 막고, 나머지 실패와 미검증 전이는 메모다.
 - **2안 비교(`prototype`, 원전 명령 `/arena`):** 설계안이 핵심 선택 하나(`ArenaSpec`, 예: 라이브러리 A 대 B)를 적으면 2안 비교 줄이 보인다. `[quality] arena = "ask"`(기본)면 켠 채로 제안하고 사람은 `a`로 끈다. `"off"`면 제안하지 않는다. 두 길로 도는 조건은 [5.5]다.
@@ -503,7 +510,7 @@ intake ─▶ questioning ─▶ blueprint ─▶ preparing ─▶ planning ─�
 
 - **전역 `pytest -q` 고정 해제:** v4 `manager/repos.py`의 `DEFAULT_FULL_TEST`는 레포 프로필이 없는 기존 저장소의 기본값으로만 남고, 새 저장소는 `VerificationSpec.full_test`를 쓴다([10장] X1).
 - **외부 API mock 경계:** `EnvConfig.external_api_mocks`의 서비스는 검사와 구동 증거에서 loopback 스텁으로 부른다(주소 환경 변수를 바꿀 뿐 망 차단이 아니다, [4.2]). 제품 코드가 실제로 부르는 주소 뒤의 스텁만 증거로 세고, 코드 안에서 대상 단위를 바꿔 끼운 가짜는 증거가 아니다. 실제 외부 호출이 필요한 카드는 SE2이고, v4처럼 R2 작업자 배치(P1c) 전에는 받지 않는다.
-- **Seed 기본 가드레일(새 프로젝트, `U49`, [10장] X30):** 화면 1에서 확정한 목록을 스택별 고정 틀(`src/orch/seed/guardrails/<stack>/`, 판 번호 있음)로 쓴다.
+- **Seed 기본 가드레일(새 프로젝트, `U49`, [10장] X30):** 화면 1에서 확정한 목록을 스택별 고정 틀(`orch-engine`의 `seed/guardrails/<stack>/`, 판 번호 있음)로 쓴다.
   - Python: `ruff`(pyflakes·bugbear·미사용 import·미사용 변수·`print`/`pdb` 금지 같은 오용 쉬운 패턴 규칙), strict 타입 검사(`mypy --strict`나 `pyright` strict 가운데 스택 틀이 고른 하나), import 경계(`import-linter` 계약: 레이어 순서와 금지 import).
   - TypeScript/JS: `tsconfig.json`의 `strict: true`와 `noUnusedLocals`·`noUnusedParameters`·`noFallthroughCasesInSwitch`, ESLint flat config(`no-explicit-any`, `no-floating-promises`, 레이어 경계 `import/no-restricted-paths`나 `eslint-plugin-boundaries`), 미사용 파일·export 검사(`knip` 같은 도구, 스택 틀이 정함).
   - 그 밖의 스택: 스택 틀의 표준 strict 컴파일러 옵션과 린터(예: Go `go vet` + `staticcheck`, Rust `clippy -D warnings`).
@@ -527,11 +534,11 @@ intake ─▶ questioning ─▶ blueprint ─▶ preparing ─▶ planning ─�
 
 ### 5.4 화면 3: M1 우선 마일스톤 계획표와 자동 출발
 
-**Planner Lite(엔진):** `plan` 역할의 R0 호출이 설계안과 Seed 트리 스냅숏으로 카드 파일(§3.1 스키마)을 만들고 `milestone` 칸(§3.1)에 `M1`·`M2`·`M3`을 쓴다. 마일스톤 틀은 플레이북이 정한다(아래 표, `src/orch/playbooks.py`). 카드는 목표의 `playbook`을 물려받고, 실수 구조화 카드는 늘 `gardening`이다([5.5]).
+**Planner Lite(엔진):** `plan` 역할의 R0 호출이 설계안과 Seed 트리 스냅숏으로 카드 파일(§3.1 스키마)을 만들고 `milestone` 칸(§3.1)에 `M1`·`M2`·`M3`을 쓴다. 마일스톤 틀은 플레이북이 정한다(아래 표, `playbooks`). 카드는 목표의 `playbook`을 물려받고, 실수 구조화 카드는 늘 `gardening`이다([5.5]).
 
 - M1: 가장 먼저 끝까지 도는 최소 데모나 베이스라인. M1 카드가 모두 병합되면 미리 보기([5.5]).
 - M2: 병렬 확장. M3: 통합과 종단 검증(§3.2 4번의 종단 수락 카드), 회귀 스윕(Feature Map의 `어떻게 구동하나` 항목을 README 순서대로 모두 다시 돌림, `U52`).
-- **자동 보정:** v4 접수 검사(§3.2 1~5번, `src/orch/cards.py`)에서 떨어지면 위반 코드와 위치만 계획 호출에 돌려준다(작업자 글 없음, 3회까지). 그래도 떨어지면 '지금 결정'의 `plan_failed`(`FailureMenu.menu="plan"`, [7.7])로 `[1] 다시 [2] 설계안 수정 [3] 카드 파일 직접 편집($EDITOR)`. [2]는 `prepare_back_to_blueprint`, [3]은 `launch_replace_cards`다. 6번(red 확인)은 v4처럼 test 카드가 테스트를 쓴 뒤에, 7번(계획 판정 모델)은 P2다.
+- **자동 보정:** v4 접수 검사(§3.2 1~5번, 참조: `cards.py`)에서 떨어지면 위반 코드와 위치만 계획 호출에 돌려준다(작업자 글 없음, 3회까지). 그래도 떨어지면 '지금 결정'의 `plan_failed`(`FailureMenu.menu="plan"`, [7.7])로 `[1] 다시 [2] 설계안 수정 [3] 카드 파일 직접 편집($EDITOR)`. [2]는 `prepare_back_to_blueprint`, [3]은 `launch_replace_cards`다. 6번(red 확인)은 v4처럼 test 카드가 테스트를 쓴 뒤에, 7번(계획 판정 모델)은 P2다.
 - 스케줄러는 M1 카드를 먼저 띄운다(같은 입장 심사 안 우선순위만). 동시 개수는 정하지 않는다(결정 10).
 
 **플레이북별 마일스톤 틀(`U53`):**
@@ -636,7 +643,7 @@ intake ─▶ questioning ─▶ blueprint ─▶ preparing ─▶ planning ─�
 5. 두 안이 모두 떨어지면 계보 실패 1번이고, 다음 시도는 보통 모드 한 길이다.
 
 **도중 패키지 요청(`missing_dependency`, `U40`, [10장] X9·X27):**
-1. 작업자의 구조화된 상태(§10, `src/orch/handoff.py`)에 `missing_dependency{ecosystem, name, version_spec, change, reason}`를 더한다. `change`는 `add`(추가)·`upgrade`(올림)·`remove`(제거)다(`PackageChange`). 이 시도는 작업 실패가 아니고 카드는 새 상태 `waiting_env`로 간다.
+1. 작업자의 구조화된 상태(§10, 참조: `handoff.py`)에 `missing_dependency{ecosystem, name, version_spec, change, reason}`를 더한다. `change`는 `add`(추가)·`upgrade`(올림)·`remove`(제거)다(`PackageChange`). 이 시도는 작업 실패가 아니고 카드는 새 상태 `waiting_env`로 간다.
 2. **의존성 파일은 관리 프로그램 몫이다**(보호 파일 §9.3, [7.9], X27). 작업자 diff가 의존성 항목이나 잠금 파일을 건드리면 비실행 검사(§8.1 1번)가 `dependency_unmanaged`로 떨어뜨리고 "직접 고치지 말고 `missing_dependency`로 요청" 힌트를 붙인다. 올림·제거도 같은 요청이다.
 3. 엔진이 요청 `D7`을 만든다. 중요한 것만 검토에서는 '지금 결정 필요'에 "패키지 요청: pandas>=2 추가 (C00012 · PyPI)" `[Enter] 승인 · [x] 거절 · [d] 자세히`로 띄운다. Auto는 기본 공개 레지스트리(PyPI, npm, crates.io, Go 모듈 프록시)에서 오고, 금지 목록에 없고, 시스템 패키지(brew, apt)가 아니고, 설계안의 생태계 안이면 묻지 않고 설치해 '참고·정리'에 한 줄 남긴다(예: "자동 설치: pandas>=2 추가 · C00012 · PyPI"). 하나라도 아니면 1키 승인이다.
 4. 설치는 패키지 관리자의 보통 동작 그대로다. 설치 스크립트를 끄던 예전 조건(npm `--ignore-scripts`, Python wheel만)은 vitest·esbuild에 필요 없고 의존성 파일 직접 수정으로 비켜 갈 수 있어 2번으로 바꿨다(원문과 공급망 검사는 [보관 문서 B4](SECURITY_BACKLOG_FUTURE.md#b4)).
@@ -684,7 +691,7 @@ v4의 3연속 규칙(§5, 해석 C)과 계보 세기는 그대로이고, 바뀌�
 | `1` 힌트 적고 다시 | 보류 해제 + 사람 힌트를 다음 인계에 사람 지시로 넣음 | 예(보류 해제, 해석 H) |
 | `2` 다른 모델로 다시 (`U26`) | 목록 맨 위에 **이 카드에 아직 안 써 본 회사의 모델 1개를 추천 + 이유**와 함께 보이고, 고른 모델로 보류 해제 | 예 |
 | `3` 카드 고치기·건너뛰기 | 카드 파일을 `$EDITOR`로 고쳐 다시 접수(§3.2 1~5번), 또는 카드 취소(의존 카드에 미치는 영향 목록을 먼저 보임) | 수정 뒤 재개는 예, 취소는 확인 모달(`Enter`)만 |
-| `4` 편집기로 직접 고치기 | 마지막 시도 트리로 사람용 작업 폴더(상태 디렉터리 `human/<card_id>/`)를 `Canonical.materialize`로 만든다. TUI가 `safe_suspend`(`App.suspend()`를 감싸 끝나면 늘 화면으로 돌아오는 래퍼)로 편집기를 띄우거나(GUI 편집기면 경로만), 사람이 끝냈다고 하면 엔진이 그 트리를 사람 시도(`offering=human`)로 받아 v4 결정적 검사와 판정을 그대로 돌리고 재개한다 | 예 |
+| `4` 편집기로 직접 고치기 | 마지막 시도 트리로 사람용 작업 폴더(상태 디렉터리 `human/<card_id>/`)를 `Canonical.materialize`로 만든다. TUI가 `safe_suspend`(raw 모드와 대체 화면을 잠시 끄고 터미널을 넘긴 뒤 끝나면 늘 화면으로 돌아오는 래퍼, [2.2])로 편집기를 띄우거나(GUI 편집기면 경로만), 사람이 끝냈다고 하면 엔진이 그 트리를 사람 시도(`offering=human`)로 받아 v4 결정적 검사와 판정을 그대로 돌리고 재개한다 | 예 |
 | `5` AI에게 원인 물어보기 (`U27`, [10장] X16) | 사람이 누를 때만 R0 읽기 전용 호출로 원인 요약·제안을 받는다(보기 전용). 힌트로 쓰면 `1` 칸에 `"AI 제안 바탕"`을 붙여 옮기고, **사람이 고친 뒤 `Enter`를 눌러야** 들어간다 | 힌트로 보낼 때 `1`과 같음(예) |
 
 - "확인 코드: 예"인 선택은 엔진이 `NEEDS_IDENTITY`로 답하고([7.5]) 사람이 TUI 확인 모달에 화면의 코드를 쳐야 진행된다. 나머지는 `Enter`만 받는 확인 모달이다.
@@ -828,7 +835,7 @@ ML 목표의 구동 증거 블록 예:
 
 ### 6.2 카드별 1줄 활동 피드 (결정적, LLM 호출 없음)
 
-엔진의 새 모듈 `src/orch/activity.py`가 어댑터가 정규화한 이벤트(`src/orch/types.py`의 `ToolUse`, `Text`, `RateLimit`, `ApiRetry`, `Compaction`, `Result`)와 카드 상태로 한 줄을 만든다. 도구 이름 → 동사 대응표는 어댑터 상수다(`adapters/claude.py`, `adapters/agy.py`). 제조사 형식은 읽지 않고, 증거·검사 결과·시도 방식(`AttemptMode`, [7.14])도 DB의 구조화된 값만 본다.
+엔진의 새 기능 `activity`([8.3])가 어댑터가 정규화한 이벤트(`orch-harness`의 `ToolUse`, `Text`, `RateLimit`, `ApiRetry`, `Compaction`, `Result`)와 카드 상태로 한 줄을 만든다. 도구 이름 → 동사 대응표는 어댑터 상수다(`adapters/claude.py`, `adapters/agy.py`). 제조사 형식은 읽지 않고, 증거·검사 결과·시도 방식(`AttemptMode`, [7.14])도 DB의 구조화된 값만 본다.
 
 | 입력 | 동사(`ActivityVerb`) | 대상 글 |
 |---|---|---|
@@ -876,7 +883,7 @@ ML 목표의 구동 증거 블록 예:
 
 - 홈에서 카드 줄을 고르고 `Enter`: 그 시도의 최근 200개 항목 타임라인(시각, 종류, 이름, 요약, 오류 여부)을 보이고 1초마다 `ux_query` `peek{attempt_id, since_index}`로 이어 받는다.
 - `r`(`ㄱ`) 원본 로그: 엔진이 시도 로그(§19.1 `logs/`, 비밀값 가림)를 청소해 줄 단위 페이지로 준다(`ux_query` `raw_log{attempt_id, page}`). 파일 경로는 TUI에 넘기지 않는다. `Esc` 닫기. Peek은 읽기 전용이고 그 글은 어떤 동작에도 쓰이지 않는다.
-- 마우스가 켜져 있으면 Peek과 원본 로그 글을 골라 `Ctrl+C`로 복사한다([6.9]). 그래서 고를 수 있는 Textual `Log` 위젯으로 그린다(`RichLog`는 못 고름).
+- 마우스가 켜져 있으면 Peek과 원본 로그 글을 골라 `Ctrl+C`로 복사한다([6.9]의 고르기 규칙을 그대로 따른다).
 - **시도 방식(`U54`, `U53`):** 전제 재점검 시도는 머리에 `전제 다시 보는 중`과 앞 두 시도가 같은 관문에서 떨어진 요약 두 줄을, 2안 비교 후보는 `A안`·`B안`과 비교 질문(`ArenaSpec.question`, [7.7])을 보인다. `premise_broken` 보고는 끝난 뒤 보류 항목([6.4])에서 본다.
 - **위로 쌓이는 화면 공통 스크롤(`U1`, `U2`):** Live Peek, 원본 로그, 이벤트 기록(`e`), 지휘관 대화(`m`)는 맨 아래면 새 줄을 따라가고 한 줄이라도 올리면 멈춘다. 멈춘 동안 입력 칸에 쳐도 화면은 그대로이고 `"↓ 새 항목 n개 · End 맨 아래"` 버튼을 띄운다. `End`나 버튼으로 맨 아래로 가며 다시 따라간다. `Enter`로 보낼 때 내려가는 것은 대화형 화면(지휘관 대화)뿐이고, 홈 입력 칸은 보던 자리에 둔다.
 
@@ -967,7 +974,7 @@ ML 목표의 구동 증거 블록 예:
 | `OneWayKind` | 되돌리기 어려운 변경 | hard-to-undo change |
 
 **i18n 구조(단순하게):**
-- Track B의 `src/orch/ui/locales/ko.toml`·`en.toml`: 평평한 키(`todo.package_request.title = "패키지 요청: {name}"`)와 `{이름}` 자리표시만 쓰고, 속성·인덱스 접근을 막은 안전한 `format_map`으로 채운다. 복수형 규칙은 없고 영어 문구를 그에 맞게 쓴다.
+- Track B의 `orch-tui` 로케일 파일 `ko.toml`·`en.toml`: 평평한 키(`todo.package_request.title = "패키지 요청: {name}"`)와 `{이름}` 자리표시만 쓰고, 이름이 같은 인자로만 바꾸는 단순 치환으로 채운다(서식 지정자, 속성·인덱스 접근 없음). 복수형 규칙은 없고 영어 문구를 그에 맞게 쓴다.
 - 엔진은 계약 모듈의 문구 키(`MessageKey`, [7.12])와 인자(숫자, 불, id, `DisplayText`)만 보내고 문장을 만들지 않는다.
 - 찾는 순서는 설정 언어 → 영어 → 키 그대로. 0-B 시험: 계약과 TUI 코드가 쓰는 모든 키가 두 파일에 있고 자리표시 이름이 두 언어에서 같다.
 - v4 엔진의 `message_ko`(사람용 소켓 오류 등)는 CLI 경로용으로 남기고 같은 오류에 `message_key`를 더한다.
@@ -997,7 +1004,7 @@ ML 목표의 구동 증거 블록 예:
 
 `Ctrl+C`는 처음 맞는 것 하나만 한다. (1) 고른 글이 있으면 복사하고 `"복사함 · N자 · Esc 고르기 풀기"`를 띄운다([6.9]). (2) 입력 칸에 글이 있으면 지운다. (3) 모달이 열려 있으면 닫는다. (4) 그 밖에는 첫 번째에 "나가려면 q · 2초 안에 Ctrl+C를 한 번 더 누르면 종료 확인"을 띄우고 두 번째에 `q` 모달을 연다. 실수로 일을 끊지 않게 `Ctrl+C`는 정지를 보내지 않는다. 급히 멈추는 길은 `!`와 `orch stop`이다.
 
-Textual 기본 `Ctrl+Q`(다른 키보다 먼저 받는 즉시 종료)는 `q` 모달 열기로 바꿔, 나가는 길은 늘 위 `q` 표를 탄다.
+`Ctrl+Q`도 `q` 모달 열기로 묶어, 나가는 길은 늘 위 `q` 표를 탄다. Ratatui에는 기본 키 묶음이 없으므로 모든 키는 `orch-tui` 키맵이 직접 정한다.
 
 ### 6.8 한글 IME 안전: 탐색/입력 포커스 분리와 입력 칸 자동완성 (`U15`, `U23`, `U28`, `U29`)
 
@@ -1011,15 +1018,16 @@ Textual 기본 `Ctrl+Q`(다른 키보다 먼저 받는 즉시 종료)는 `q` 모
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 자모 | ㅂ | ㅈ | ㄷ | ㄱ | ㅅ | ㅛ | ㅕ | ㅑ | ㅐ | ㅔ | ㅁ | ㄴ | ㅇ | ㄹ | ㅎ | ㅗ | ㅓ | ㅏ | ㅣ | ㅋ | ㅌ | ㅊ | ㅍ | ㅠ | ㅜ | ㅡ |
 
-- 비밀값은 Textual 입력 칸으로 받지 않는다. `safe_suspend`([6.13])로 터미널을 넘기고, macOS는 `security`가 키체인에, Linux는 orch 입력 도우미가 글자를 보이지 않게 받아 0600 파일에 바로 쓴다([3.1] 비밀값). 값은 TUI 위젯, 소켓, argv, 환경 변수, 로그를 지나지 않는다(§18.1 2번).
-- 0-B 다음 단계 수동 점검표(터미널 6종): (1) 탐색 포커스 자모 별칭, (2) 입력 포커스 조합 중 `Enter`, (3) 붙여넣기 칩, (4) `safe_suspend` 뒤 IME 상태 복귀, (5) `Ctrl+T` 전환 뒤 입력 초안·조합 상태 유지와 터미널별 우회 키 드래그([6.13]).
+- 비밀값은 TUI 입력 칸으로 받지 않는다. `safe_suspend`([6.13])로 터미널을 넘기고, macOS는 `security`가 키체인에, Linux는 orch 입력 도우미가 글자를 보이지 않게 받아 0600 파일에 바로 쓴다([3.1] 비밀값). 값은 TUI 위젯, 소켓, argv, 환경 변수, 로그를 지나지 않는다(§18.1 2번).
+- 0-B 다음 단계 수동 점검표(터미널 6종): (1) 탐색 포커스 자모 별칭, (2) 입력 포커스 조합 중 `Enter`, (3) 붙여넣기 칩, (4) `safe_suspend` 뒤 IME 상태 복귀, (5) `Ctrl+T` 전환 뒤 조합 상태 유지와 터미널별 우회 키 드래그([6.13]).
 
 ### 6.9 실행 명령 `[c]` 복사와 화면 글 복사 (`U43`)
 
 - **원클릭 `[c]`:** 엔진이 구조화된 값으로 준 `CommandSpec`의 표시 문자열과 URL에만 단다(미리 보기 폴더 경로는 `CommandSpec`의 `cd` 안에 있음). 작업자·모델 글(`DisplayText`)에는 `[c]`가 없고 TUI가 그 글로 클립보드를 미리 채우지도 않는다. 복사한 명령은 사람이 붙여 넣어 돌리고 orch는 실행하지 않는다([11장] I5).
 - **구동 증거 안의 글(`U51`):** `cli_transcript`의 명령 줄은 `ProofStep.command`(`CommandSpec`, [7.8])라 `[c]`가 붙고, 출력 발췌와 `http_check`·`dom_check` 결과는 `DisplayText`라 골라 복사만 된다.
-- **사람이 고른 글 복사([11장] I4):** 화면의 작업자 글도 사람이 직접 골라 복사한다. 마우스가 켜져 있으면 Textual 글 고르기(드래그, 두 번 클릭은 그 칸 전체) 뒤 `Ctrl+C`, 꺼져 있거나 우회 키를 쓰면 터미널 자체 드래그다([6.13]). 복사되는 글은 엔진이 청소해 평문으로 그린 그대로다.
-- **복사 순서([2.2]):** `[c]`와 고른 글 복사는 같은 길이다(TUI가 `App.copy_to_clipboard`를 덮어씀). (1) OSC 52 지원이 알려진 터미널은 OSC 52, (2) `pbcopy`·`wl-copy`·`xclip -selection clipboard`, (3) 다 안 되면 글을 반전 표시해 사람이 직접 복사한다. SSH 세션(`SSH_TTY`·`SSH_CONNECTION`)은 원격 컴퓨터 클립보드에 쓰지 않게 OSC 52만 쓴다. 어느 길로 됐는지 토스트로 알린다("복사함: npm run dev").
+- **사람이 고른 글 복사([11장] I4):** 화면의 작업자 글도 사람이 직접 골라 복사한다. 마우스가 켜져 있으면 앱 안 글 고르기(드래그, 두 번 클릭은 그 칸 전체) 뒤 `Ctrl+C`, 꺼져 있거나 우회 키를 쓰면 터미널 자체 드래그다([6.13]). 복사되는 글은 엔진이 청소해 평문으로 그린 그대로다.
+- **앱 안 고르기 구현:** Ratatui에는 글 고르기 기능이 없어 `orch-tui`가 마우스 이벤트로 직접 만든다. 고른 범위는 화면 좌표가 아니라 그 칸에 그린 평문 기준으로 잡아, 줄바꿈과 넓은 글자(한글)에서도 원문 그대로 복사한다. 드래그 부분 고르기가 터미널마다 믿을 만하지 않으면 첫 판은 두 번 클릭 '그 칸 전체'만 두고 부분 고르기는 터미널 우회 키 드래그에 맡긴다(Track B가 0-B 다음 단계에서 정함).
+- **복사 순서([2.2]):** `[c]`와 고른 글 복사는 같은 길이다(`orch-tui`의 클립보드 모듈 하나가 맡음). (1) OSC 52 지원이 알려진 터미널은 OSC 52, (2) `pbcopy`·`wl-copy`·`xclip -selection clipboard`, (3) 다 안 되면 글을 반전 표시해 사람이 직접 복사한다. SSH 세션(`SSH_TTY`·`SSH_CONNECTION`)은 원격 컴퓨터 클립보드에 쓰지 않게 OSC 52만 쓴다. 어느 길로 됐는지 토스트로 알린다("복사함: npm run dev").
 - 작업자 글 속 OSC 52는 v4 청소 목록(§18)에서 지워지므로 클립보드에 쓰는 것은 TUI뿐이다.
 
 ### 6.10 긴 스펙 멀티라인 붙여넣기 칩
@@ -1040,7 +1048,7 @@ Textual 기본 `Ctrl+Q`(다른 키보다 먼저 받는 즉시 종료)는 `q` 모
 | 겹창: 2안 비교 보기(`arena_result`), `hillclimb_decision` 고르기 모달 | 2안 비교 보기: `p`(`ㅔ`) 다른 안 고르기(`arena_pick`, 확인 모달), `x` 가져올 부분 카드 빼기, `Esc` 닫기. 고르기 모달: `1`·`2` 선택지, `Esc` 닫기 |
 | 구동 증거 블록(화면 5, 열린 M1 미리 보기, `proof_failed`의 증거 보기, `U51`) | `↑`·`↓` 증거 줄 고르기, `o`(`ㅐ`) 고른 증거 열기(그림은 `proof_open{artifact_id}`, 글 종류는 `proof_text` 겹창), `Enter` 고른 글 증거 전체 보기(`proof_text`, 글 종류에서 `o`와 같음), `d`(`ㅇ`) diff 보기(읽기 질의 `diff`, 화면 5의 `1`과 같음), `Esc` 닫기 |
 | 마우스([6.13]) | 켬: 휠 스크롤, 클릭, 드래그·두 번 클릭으로 글 고르기 → `Ctrl+C` 복사, `Esc` 고르기 풀기. 끔: 터미널 드래그 복사. 켠 채로 터미널 드래그를 쓰려면 터미널 우회 키(`?` 도움말) |
-| Textual 기본 키를 바꾼 것 | `ctrl+q`: 기본은 먼저 받는 즉시 종료 → `q` 나가기 모달([6.7]). `ctrl+c`: 기본은 고른 글 복사 → 고른 글이 있으면 복사, 없으면 [6.7] 순서 |
+| 흔한 종료 키 | `ctrl+q`: `q` 나가기 모달([6.7]). `ctrl+c`: 고른 글이 있으면 복사, 없으면 [6.7] 순서. 둘 다 바로 끄지 않는다 |
 
 - v4는 홈 `c`를 지휘관 화면(P1b)에 줬지만 v5 화면들이 `c`를 복사·취소에 쓰므로 지휘관 화면을 `m`으로 옮긴다(P1b 전이라 비용 없음, [10장] X19). 화면 0의 `s`(AI 알아서 결정)처럼 홈과 뜻이 다른 키가 있어 급정지는 늘 `!`이고 바닥줄 맨 앞에 둔다.
 - **항목 키 규칙:** 엔진은 `ActionSpec.key`에 홈 키(`s`·`p`·`g`·`m`·`w`·`e`·`o`·`b`·`u`·`q`)를 쓰지 않고, 같은 글자가 필요한 동작은 겹창 안에 둔다. 그래서 항목을 고른 채 `p`를 눌러도 늘 일시정지다.
@@ -1053,7 +1061,7 @@ Textual 기본 `Ctrl+Q`(다른 키보다 먼저 받는 즉시 종료)는 `q` 모
   - `0`: 설정 `[o]` 안에서만 10번(품질) 항목([3.3]). 홈에는 묶지 않아 항목 번호 `1`~`9`와 겹치지 않는다. 모달 안의 숫자는 그 모달의 선택지다.
 - **증거 열기(`o`)의 경계([11장] I5):** 그림(`screenshot`)은 `proof_open{artifact_id}`이 돌려준 경로(엔진이 상태 폴더 `proofs/<goal_id>/`에 직접 만든 파일, 조건은 [7.5])를 TUI가 이 컴퓨터의 OS 열기 프로그램(`open`·`xdg-open`)으로 열고, SSH 세션에서는 경로만 보인다. 글 종류(`cli_transcript`, `http_check`, `dom_check`, `state_chart`의 Mermaid 원문)는 `proof_text`로 받아 읽기 전용 겹창에 청소한 평문으로 보이고 OS 열기 프로그램에 넘기지 않는다. 모델이 준 경로·명령은 쓰지 않는다.
 - 새 키도 모두 자모 별칭이 있다([6.8]: `k`=`ㅏ`, `o`=`ㅐ`, `d`=`ㅇ`, `p`=`ㅔ`, `r`=`ㄱ`, `x`=`ㅌ`). 별칭이 먹지 않으면 `Ctrl+P`에서 "플레이북 바꾸기", "증거 열기", "diff 보기"로 찾는다.
-- Textual 기본 묶음이 남지 않았는지(`ctrl+q`가 모달 없이 끄지 않는지, `ctrl+c`가 정지를 보내지 않는지)와 항목 키가 홈 키와 겹치지 않는지는 Track B 시험으로 고정한다.
+- `ctrl+q`가 모달 없이 끄지 않는지, `ctrl+c`가 정지를 보내지 않는지, 항목 키가 홈 키와 겹치지 않는지는 Track B 시험으로 고정한다.
 
 ### 6.12 오케스트레이터와 지금 쓰는 모델 보기
 
@@ -1107,22 +1115,22 @@ Textual 기본 `Ctrl+Q`(다른 키보다 먼저 받는 즉시 종료)는 `q` 모
 - **예측 가능한 기다림(`U13`):** 기다리는 모든 곳(설계안 쓰기, 환경 준비, 계획, 카드 실행, 구동 증거와 회귀 스윕, 목표 전체)에 **진행 단계, 지난 시간, 남은 예상 시간**을 보인다. 예상은 모델 호출 없이 이 컴퓨터의 지난 기록(`duration_stats`, [12.1], 같은 모델·종류 단계)으로 범위를 내고, 기록이 없으면 `"처음이라 대략"`이다. 넘기면 이유(한도 대기, 재시도, 느린 테스트)를, 한도 거절이면 리셋 시각(`"한도 대기 · 14:00 리셋"`)을 붙인다.
 - **한도가 끼는 예상(`U44`):** 설계안, 계획표 머리, 목표 전체의 한도 줄은 범위, `"현재 42% · 소모 예상은 첫 기록 뒤"`, `"사용률 모름 · 주의"` 가운데 하나다([5.2], [5.4]). 범위는 `정확`·`하한`(`≥42%`)이고 소모 예상이 있을 때만 낸다. 소모 예상은 같은 창 `LimitObservation`([7.3]) 관측 쌍 3개 이상에서 orch 토큰 100만 개당 사용률이 오른 폭의 중앙값이다. 모름이면 자동 출발을 멈추지 않는다(`U20`).
 - **마우스 켜짐과 꺼짐(`U47`, `U3` 보강):** 켜면 휠 스크롤, 클릭, 글 고르기(드래그, 두 번 클릭은 그 칸 전체) 뒤 `Ctrl+C` 복사([6.9]). 끄면 터미널 기본 드래그 복사를 쓰고 바닥줄에 `마우스 끔`을 보인다. 꺼진 동안 휠이 화살표로 들어오는 터미널에서도 화살표는 고르기만 하고 동작은 `Enter`로만 일어난다. 시작 값은 설정 `[o]`의 `[ui] mouse`(기본 켜짐), 이번 실행만 바꾸려면 `orch --mouse`·`orch --no-mouse`.
-- **`Ctrl+T` 바로 전환:** Textual에는 실행 중 마우스 모드를 바꾸는 공개 API가 없어 같은 프로세스 안에서 `App.exit(RelaunchState(…))` 뒤 새 `App.run(mouse=…)`로 다시 띄운다. `RelaunchState`([7.14])는 화면·포커스·입력 초안·붙여넣기 칩·모달·Peek 대상·칸별 스크롤·새 마우스 값을 담는 TUI 안의 값이고 엔진 `Snapshot`([7.3])과 다르다. 이번 세션만 적용하고 저장·확인하지 않는다. 다시 띄운 뒤 토스트: `"마우스 끔 · 드래그로 복사 · Ctrl+T 켜기"` 또는 `"마우스 켬 · 글 고른 뒤 Ctrl+C 복사 · 터미널 선택은 <우회 키>+드래그"`.
-- **임대와 터미널 넘기기:** 임대 심장 박동(`ux_lease`, [7.6])은 실행기 스레드(EngineLink)가 보내 앱 재기동과 `App.suspend()` 동안에도 15초 임대가 끊기지 않는다([2.3]). 터미널을 넘기는 모든 흐름(`$EDITOR`, 비밀값 입력, setup-token)은 `safe_suspend`를 거쳐 오류가 나도 `finally`에서 화면을 되살린다([2.2]). 넘긴 동안에는 `Ctrl+T`를 받지 않는다.
-- **안 될 때:** 0-B PTY 시험에서 다시 띄우기가 믿을 만하지 않으면 `Ctrl+T`를 "저장 후 다음 시작부터 반영"으로 낮추고(`orch --mouse`·`--no-mouse`는 그대로) 토스트에 우회 키를 안내한다. 실행 중이 아니라 시험 결과로 정한다.
+- **`Ctrl+T` 바로 전환:** crossterm은 실행 중에 마우스 캡처를 켜고 끌 수 있어(`EnableMouseCapture`·`DisableMouseCapture`) TUI를 다시 띄우지 않고 그 자리에서 바꾼다. 화면·포커스·입력 초안·붙여넣기 칩·모달·Peek 대상·칸별 스크롤은 그대로다(Textual 판에서 다시 띄우려고 두었던 `RelaunchState`는 필요 없어졌다). 이번 세션만 적용하고 저장·확인하지 않는다. 바꾼 뒤 토스트: `"마우스 끔 · 드래그로 복사 · Ctrl+T 켜기"` 또는 `"마우스 켬 · 글 고른 뒤 Ctrl+C 복사 · 터미널 선택은 <우회 키>+드래그"`.
+- **임대와 터미널 넘기기:** 임대 심장 박동(`ux_lease`, [7.6])은 화면 그리기와 따로 도는 EngineLink 작업이 보내, 터미널을 넘긴 동안에도 15초 임대가 끊기지 않는다([2.3]). 터미널을 넘기는 모든 흐름(`$EDITOR`, 비밀값 입력, setup-token)은 `safe_suspend`를 거쳐, 오류가 나도 화면 상태(raw 모드, 대체 화면, 마우스·붙여넣기 설정)를 되살린다([2.2]). 넘긴 동안에는 `Ctrl+T`를 받지 않는다.
+- **안 될 때:** 0-B PTY 시험에서 실행 중 전환이 어떤 터미널에서 믿을 만하지 않으면 그 터미널에서는 `Ctrl+T`를 "저장 후 다음 시작부터 반영"으로 낮추고(`orch --mouse`·`--no-mouse`는 그대로) 토스트에 우회 키를 안내한다. 실행 중이 아니라 시험 결과로 정한다.
 - **터미널 우회 키(`TerminalInfo.select_bypass`, [7.10]):** 마우스를 켠 채 터미널 자체 드래그를 쓰는 법(Terminal.app `⌘R`(보기 > 마우스 보고 허용 끄기) 또는 `fn`+드래그, iTerm2 `⌥`+드래그, Ghostty·WezTerm·kitty·Alacritty·GNOME Terminal 등 `Shift`+드래그)을 "보통"이라 적어 `?` 도움말과 `Ctrl+T` 토스트에 보인다. `TERM_PROGRAM`·`TERM`으로 고른 문구 키이고, 모르는 터미널은 "터미널의 마우스 보고 우회 키"다.
 
 ## 7. Engine ↔ TUI 공유 계약 초안 (필드 수준)
 
-0-B에서 `src/orch/contract/ux/`에 이 장을 그대로 코드로 옮긴다. 스케치는 Python 문법을 빌렸고, 클래스는 모두 `@dataclass(frozen=True, kw_only=True)`, 열거형은 `StrEnum`이다(`src/orch/types.py`, `model.py` 관례).
+0-B에서 이 장을 `orch-contract` 크레이트의 Rust 타입으로 옮긴다. 아래 스케치는 필드 수준 표기라 Python 문법(`class`, `StrEnum`, `X | None`, `tuple[...]`)을 빌렸을 뿐이고, Rust로 옮기는 규칙은 [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 6절이다(`class` → `struct`, `StrEnum` → `#[non_exhaustive] enum`, `X | None` → `Option<X>`, `tuple` → `Vec`, `Protocol` → `trait`). 필드 이름, 의미, 열거형 값이 정본이고 표기는 그릇이다.
 
 ### 7.1 공통 규칙
 
-- **의존성:** 표준 라이브러리만. 계약 모듈은 `orch.contract.*`와 고정된 모듈(`orch.model`, `orch.types`, `orch.ids`, `orch.events`, `orch.human.protocol`)만 import하고 엔진·TUI 모듈은 import하지 않는다(PR #15 C1 규칙). 기존 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 다시 정의하지 않고 값만 더한다: `Outcome.NEGATIVE_RESULT`([7.14], [10장] X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`([12.1]).
-- **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(`human/protocol.py` 기준). 시각은 epoch 초(`float`, `*_at`), 길이는 초(`int`, `*_s`).
+- **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde)만 쓴다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`([7.14], [10장] X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`([12.1]).
+- **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
 - **태그 유니언:** 변형마다 `kind` 필드를 둔다(`VerificationSpec.checks`, `UxEvent.body`, `ActionRequest.params`, `OutputBlock`).
-- **스키마 고정:** 0-B는 dataclass로 JSON Schema(2020-12)를 만들어 `src/orch/contract/ux/schema.json`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다. 계약을 바꾸면 리뷰에 스키마 diff가 보인다.
-- **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모 `src/orch/contract/changes/*.md`에서 계산)이다.
+- **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, [7.4])만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절 5번).
+- **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모에서 계산)이고, 메모 폴더는 `crates/orch-contract/changes/`다.
 - **크기 한도:** `DisplayText.text` 기본 2,000자(로그 줄 500자), 스냅숏 카드는 끝나지 않은 카드 전부 + 최근 병합 20장, 메시지 최대 크기는 v4 `MAX_MESSAGE_BYTES`. 넘는 글은 엔진이 자르고 `truncated=True`.
 
 ### 7.2 표시 전용 글과 참조
@@ -1157,7 +1165,7 @@ class PlainMessageRef:     # 키 + 엔진 인자만. text_args가 없어 Display
     args: Mapping[str, Scalar] = {}
 ```
 
-**`DisplayText` 규칙(코드로 강제, [11장] I4):** (1) TUI는 마크업을 끈 평문(Textual `Text`·`Content`)으로만 그린다. (2) `DisplayText`에서 id를 뽑아 액션 대상으로 쓰지 않는다. 대상은 늘 `TargetRef`나 `TodoItem.actions`다. (3) 셸 실행·URL 열기에 쓰지 않고 원클릭 `[c]`도 달지 않는다(`[c]`는 `CommandSpec`과 URL에만, [6.9]). 사람이 직접 고른 글의 복사(터미널 드래그, 마우스가 켜졌을 때 Textual 선택 + `Ctrl+C`)는 된다(U43). TUI가 스스로 클립보드에 넣지는 않는다. (4) `ActionSpec`, `CommandSpec`, `TargetRef`, `StatusJson`에는 안쪽 필드까지 `DisplayText`가 없다(`ActionSpec`의 문구는 `PlainMessageRef`). 0-B 시험이 dataclass를 훑어 (4)를, Track B 시험이 위젯의 평문 그리기를 확인한다. 예전 복사 금지 원문은 [보관 문서 B8](SECURITY_BACKLOG_FUTURE.md#b8)에 있다.
+**`DisplayText` 규칙(코드로 강제, [11장] I4):** (1) TUI는 제어 문자를 지운 평문(Ratatui `Span`·`Line`에 원문 그대로)으로만 그린다. 엔진이 청소한 뒤에도 TUI가 그리기 직전에 한 번 더 제어 문자를 거른다. (2) `DisplayText`에서 id를 뽑아 액션 대상으로 쓰지 않는다. 대상은 늘 `TargetRef`나 `TodoItem.actions`다. (3) 셸 실행·URL 열기에 쓰지 않고 원클릭 `[c]`도 달지 않는다(`[c]`는 `CommandSpec`과 URL에만, [6.9]). 사람이 직접 고른 글의 복사(터미널 드래그, 마우스가 켜졌을 때 앱 안 고르기 + `Ctrl+C`)는 된다(U43). TUI가 스스로 클립보드에 넣지는 않는다. (4) `ActionSpec`, `CommandSpec`, `TargetRef`, `StatusJson`에는 안쪽 필드까지 `DisplayText`가 없다(`ActionSpec`의 문구는 `PlainMessageRef`). 0-B 시험이 계약 타입을 훑어 (4)를, Track B 시험이 위젯의 평문 그리기를 확인한다. 예전 복사 금지 원문은 [보관 문서 B8](SECURITY_BACKLOG_FUTURE.md#b8)에 있다.
 
 ### 7.3 상태 스냅숏 `Snapshot`
 
@@ -1365,7 +1373,7 @@ class Snapshot:
 ```
 
 - 배지 문구는 [6.1]이다. 예전 전역 `Modes.usage_known`은 없앴다. 사용률을 읽을 수 있는지는 계정·창마다 다르므로 한도 배지는 `LimitRow`에서 바로 만든다.
-- **`LimitRow` 만들기(`U44`):** 계약의 순수 함수 `derive_limit_row`(`contract/ux/limits.py`)가 계정·창마다 가장 최근 `LimitObservation`(DB `quota_observations`, [12.1])과 지금 시각으로 만든다. `used_pct`는 정확·하한이면 `used_frac × 100`, 모름이면 `None`이고 `vendor`는 계정 설정에서 온다. 관측이 없는 계정은 `window=None`, 모름, `source`=`CliDetect.quota_source`([7.10])인 줄 하나다. 엔진과 Mock이 같은 함수를 쓰고 0-B 시험이 단계 경계를 확인한다. 시간만 지나도 단계가 바뀌므로 엔진이 바뀐 줄을 `limit_upsert`([7.6])로 보내고, TUI는 "n분 전"만 그린다. `LimitSafety.UNKNOWN`([7.14])도 `knowledge`에서 나온다. 이 관측으로 내는 소모 예상 계산은 [6.13]이다.
+- **`LimitRow` 만들기(`U44`):** 계약의 순수 함수 `derive_limit_row`(`orch-contract`)가 계정·창마다 가장 최근 `LimitObservation`(DB `quota_observations`, [12.1])과 지금 시각으로 만든다. `used_pct`는 정확·하한이면 `used_frac × 100`, 모름이면 `None`이고 `vendor`는 계정 설정에서 온다. 관측이 없는 계정은 `window=None`, 모름, `source`=`CliDetect.quota_source`([7.10])인 줄 하나다. 엔진과 Mock이 같은 함수를 쓰고 0-B 시험이 단계 경계를 확인한다. 시간만 지나도 단계가 바뀌므로 엔진이 바뀐 줄을 `limit_upsert`([7.6])로 보내고, TUI는 "n분 전"만 그린다. `LimitSafety.UNKNOWN`([7.14])도 `knowledge`에서 나온다. 이 관측으로 내는 소모 예상 계산은 [6.13]이다.
 - **플레이북(`U53`):** `GoalRow.playbook`은 화면 1 칩과 홈 목표 줄 칩이 된다([6.1]). 카드 피드는 `CardRow.attempt_mode`를 보고 "전제 다시 보는 중"(`U54`)이나 "A안·B안 비교 중"이 된다([5.5], [6.2]).
 - **되돌리기 어려운 변경(`U57`, [10장] X35):** `CardRow.one_way`가 걸린 카드는 최소 `standard`(다른 회사 판정 + breaker, v4 §8.3 민감 경로와 같음)다. '중요한 것만 검토'에서는 게이트를 지난 뒤 `one_way_review`([7.4])를 기다리고, `Auto`는 보통 게이트(I1)로 병합해 완료 브리핑의 구동 증거 바로 다음(`Briefing.one_way`, [5.6], [7.10])에 보인다.
 - **검증 몫(`VerifyShare`, `U56`, [10장] X32):** 원장(v4 §12)의 `role_tag`([12.1])로 잰다. 검증은 `verify`(판정·breaker 반례)·`proof`·`sweep`·`premise`·`arena`(두 안 비교 판정만. 후보를 쓰는 호출은 `build`), 쓰기는 `build`·`plan`이다. `actual`은 검증 ÷ (검증 + 쓰기)의 입력·출력 토큰 비율이고, 캐시 읽기와 지휘관·파서 호출은 뺀다. 화면 모양과 70%의 출처(발표자의 수치가 아니라 이 설계의 목표값)는 [6.12]다. 파서 배치의 입력일 뿐이고, 카드 판정 등급(v4 §8.3)도 그대로다(§12, 결정 4). 이 값 때문에 보내는 `goal_upsert`·`orchestration`([7.6])은 30초에 한 번까지다.
@@ -1467,7 +1475,7 @@ class ActionRequest:
     action: ActionKind
     item_id: str | None
     target: TargetRef | None
-    params: ActionParams             # action마다 정해진 dataclass(kind=action 값)
+    params: ActionParams             # action마다 정해진 구조체(kind=action 값)
     expect: Expect
     # 확인 코드 답은 요청에 붙이지 않고 별도 액션 identity_confirm으로 보낸다(아래 흐름)
 
@@ -1507,7 +1515,7 @@ class ActionResponse:
   1. 엔진은 바로 실행하지 않고 `NEEDS_IDENTITY`와 `IdentityChallenge`를 준다. 도전은 원래 요청의 해시(v4 `protocol.request_hash`)에 묶이고 한 번만 쓴다.
   2. TUI 모달이 `op_label`, `code`, 남은 시간을 그리고 사람이 코드를 옮겨 친다.
   3. TUI가 `identity_confirm{challenge_id, code}`를 보낸다. 맞으면 원래 액션의 결과(`status`, `result`, `receipt`, `effects`)가 이 응답으로 온다. 틀리면 `tries_left`를 줄인 `NEEDS_IDENTITY`, 기회를 다 쓰거나 시간이 지나면 `REJECTED`(v4 `ErrorCode`의 `code_locked`, `code_expired`)이고 원래 동작부터 다시 한다.
-- **`human/identity.py`는 풀스크린 TUI 터미널에 아무것도 쓰지 않는다**(Textual 화면이 깨짐). 코드는 응답에 실려 모달로만 그려지고, TUI 밖 CLI 경로(`orch unhold` 등)만 v4처럼 tty에 코드를 쓴다. `IdentityProvider`는 TUI가 `tui_code`, 평범한 CLI가 `tty_code`이고([7.11]), Mock 시나리오 `identity_modal_code`([7.13])가 흐름을 고정한다.
+- **본인 확인 구현(참조: `human/identity.py`)은 풀스크린 TUI 터미널에 아무것도 쓰지 않는다**(TUI 화면이 깨짐). 코드는 응답에 실려 모달로만 그려지고, TUI 밖 CLI 경로(`orch unhold` 등)만 v4처럼 tty에 코드를 쓴다. `IdentityProvider`는 TUI가 `tui_code`, 평범한 CLI가 `tty_code`이고([7.11]), Mock 시나리오 `identity_modal_code`([7.13])가 흐름을 고정한다.
 - 이 확인은 실수와, 다른 프로그램·에이전트 앱 터미널의 엉뚱한 요청을 막는다(peer 확인과 `STOP_ONLY_OPS`는 그대로). 같은 OS 계정에서 작정하고 도는 프로그램까지 막으려면 orch를 별도 OS 계정에서 돌린다([보관 문서 B2](SECURITY_BACKLOG_FUTURE.md#b2)).
 
 '본인 확인' 칸에서 '예'는 확인 코드 모달, '아니요(확인)'·'아니요(확인 모달)'은 `Enter` 확인 모달, 그냥 '아니요'는 모달 없음이다.
@@ -1567,7 +1575,7 @@ class ActionResponse:
 | `identity_confirm` | `challenge_id`, `code` | 새 `identity`(검증은 v4 `IdentityGate`) | -(이것이 확인 코드 답) | 원래 액션의 응답 |
 
 - **`skills_confirm`:** 흐름은 [4.4]다. `sha256s`는 사람이 본 목록의 해시라 그새 바뀐 스킬이 있으면 `STALE`이다.
-- **`blueprint_set_playbook`(`U53`):** 엔진이 플레이북 틀(`src/orch/playbooks.py`, [8.3])로 다시 채운 새 판을 만들고(바뀌는 것은 [5.2]) `playbook_auto=False`로 둔다. 설명 글은 계획 모델이 다시 쓰므로 `ACCEPTED` 뒤 `phase0_update`로 온다. 매개변수가 `kind`가 아닌 것은 `ActionParams` 태그와 겹치기 때문이다([7.1]).
+- **`blueprint_set_playbook`(`U53`):** 엔진이 플레이북 틀(`playbooks`, [8.3])로 다시 채운 새 판을 만들고(바뀌는 것은 [5.2]) `playbook_auto=False`로 둔다. 설명 글은 계획 모델이 다시 쓰므로 `ACCEPTED` 뒤 `phase0_update`로 온다. 매개변수가 `kind`가 아닌 것은 `ActionParams` 태그와 겹치기 때문이다([7.1]).
 - **`lesson_accept`·`lesson_dismiss`(`U50`):** 초안 카드로 그 저장소에 `gardening` 목표를 만든다(출발 전 교훈 목표가 있으면 거기에 더함). 역질문 없이 레포 프로필로 설계안을 만들어 이 `Enter`를 확정으로 치고(`ConfirmInfo.by="human"`) 화면 2·3을 지난다. 카드 규칙은 [5.5]이고(보호된 가드레일 설정을 건드리면 `kind=plan`, v4 §9.3대로 최소 standard), 수락 테스트의 나쁜 예는 실패한 시도에서 관리 프로그램이 뽑은 고정 자료다(원전 명령 `/correct`). `lesson_dismiss`는 서명을 `dismissed`로 기억하고, 3번 더 나와야 다시 제안한다.
 - **`proof_open`(`U51`):** 엔진은 `artifact_id`가 DB `proof_artifacts`([12.1])에 있고, 파일이 상태 디렉터리 `proofs/<goal_id>/` 안의 일반 파일(심볼릭 링크 아님)이며, 스크립트가 돌지 않는 그림 형식(`png`, `jpg`. 영상·HTML·SVG는 안 됨)일 때만 경로를 준다. 글 종류(`cli_transcript`, `http_check`, `dom_check`, `state_chart`의 Mermaid 원문)는 OS 열기 프로그램에 넘기지 않고 `proof_text`로 받아 읽기 전용 겹창에 보인다([6.11]). 로컬이면 TUI가 `open`(macOS)·`xdg-open`(Linux)에 그 경로 하나만 argv로 넘기고(셸 없음), SSH 터미널(`TerminalInfo`, [7.10])이면 경로만 보인다([11장] I5).
 - **`proof_rerun`·`proof_fix_card`(`U51`):** rerun은 환경을 고친 뒤 같은 SHA에서 그 묶음을 다시 돌리고, fix_card는 떨어진 증거 단계를 수락 기준으로 삼은 고치기 카드를 Planner Lite로 그 마일스톤에 더한다(§3.2 검사).
@@ -1625,7 +1633,7 @@ arena_decided:    goal_id: str; card_id: str; winner: int | None (0 | 1. None = 
 
 - **전송:** 사람용 소켓(v4, 한 줄 한 JSON)에 새 Op `ux_subscribe{since_seq, lease}`를 더한다. 열린 연결로 엔진이 `{"v":1,"stream":"ux","event":{…}}` 줄과 5초마다 `heartbeat`를 보내고, TUI는 `lease=true`일 때 같은 연결로 5초마다 `{"op":"ux_lease"}`를 보낸다([2.3]).
 - **이어 받기:** 엔진은 최근 1,000개 이벤트를 둔다. `since_seq`가 버퍼 밖이거나 `run_id`가 다르면 `resync_required`를 보내고 TUI는 `snapshot`을 다시 받는다.
-- **리듀서:** `contract/ux/reduce.py`의 순수 함수 `apply(snapshot, event) -> Snapshot`을 계약에 둔다. TUI와 Mock이 같은 함수를 쓰고, Track A 시험은 "스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏"을 확인한다(엔진 이벤트 누락 감지). `limit_upsert`는 `account`·`window`가 같은 줄을 바꿔 끼우고, 없으면 더한다.
+- **리듀서:** `orch-contract`의 순수 함수 `reduce(snapshot, event) -> Snapshot`을 계약에 둔다. TUI와 Mock이 같은 함수를 쓰고, Track A 시험은 "스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏"을 확인한다(엔진 이벤트 누락 감지). `limit_upsert`는 `account`·`window`가 같은 줄을 바꿔 끼우고, 없으면 더한다.
 - v4 `events` 표(§16.5)는 그대로다. UX 이벤트는 거기서 만든 파생 신호이고 저장하지 않으므로 지휘관 전달 규칙(§16.5)과 섞이지 않는다.
 - **품질 전략 신호(`proof_ready`, `lesson_suggested`, `premise_review_started`, `arena_started`, `arena_decided`):** 스냅숏을 바꾸지 않는다. 남는 내용은 같이 오는 `card_upsert`(`attempt_mode`, `arena_peer`, `one_way`), `todo_upsert`, `goal_upsert`에 있으므로 리듀서는 `seq`만 올린다. TUI는 이 신호를 토스트와 피드 줄("전제 다시 보는 중", "구동 증거 5/6 통과", "A안 채택")에 쓴다.
 - **증거 순서:** 마일스톤 증거는 `proof_ready`가 먼저 오고, 같은 `bundle_id`가 그 뒤 `PreviewInfo.proof`(`m1_preview_ready`)와 브리핑의 `proof`([7.10])에 실린다. 묶음 전체는 `proof{bundle_id}` 질의로 받는다.
@@ -1762,7 +1770,7 @@ class Phase0Session:
     failure: FailureMenu | None
 ```
 
-**플레이북별 마일스톤 틀(`U53`, `src/orch/playbooks.py`, [8.3]):** 설계안과 Planner Lite는 이 틀로 `WorkPlan.milestones`를 채운다. 역할(`MilestoneRole`)과 증거 기본값은 틀이 정하고, 마일스톤 설명(`goal`)만 계획 모델이 쓴다.
+**플레이북별 마일스톤 틀(`U53`, `playbooks`, [8.3]):** 설계안과 Planner Lite는 이 틀로 `WorkPlan.milestones`를 채운다. 역할(`MilestoneRole`)과 증거 기본값은 틀이 정하고, 마일스톤 설명(`goal`)만 계획 모델이 쓴다.
 
 | `PlaybookKind` | M1 | M2 | M3 | 기본 구동 증거(`ProofKind`, [7.10]) | test·chore 카드가 더하거나 바꾼 테스트의 red-on-base(`BasePolarity`, [7.8], [10장] X34) |
 |---|---|---|---|---|---|
@@ -1904,7 +1912,7 @@ class VerificationSpec:
    - `warn_until` 전 위반은 판정자에게 사실로만 간다. `[seed] guardrails = "light"`(`prototype` 기본, [12.2])면 Seed 틀이 strict 타입 검사에 `warn_until="M2"`를 단다([7.7]).
 9. **구동 증거(`ProofStep`, `U51`):** 작업자의 말이 아니라 관리 프로그램이 직접 돌려 모은다.
    - **누가·언제:** 파서나 Planner Lite가 구조화된 칸으로 쓰고 엔진이 규칙 1·2로 검사한다(모델의 자유 글 명령 없음). 결정적 검사를 통과한 트리에서 목표의 격리 모드로 돈다. 마일스톤 증거([7.7] `MilestonePlan.proofs`)는 그 마일스톤 카드가 다 병합된 정본 `main`에서, 카드 증거는 `{"proof": …}`가 부를 때만 후보 SHA에서 돈다. M3 회귀 스윕은 `.orch/features/README.md` 목차 순서로 구역마다 증거 단계를 모두 돌린다.
-   - **웹과 HTTP:** 엔진이 고른 포트를 `PORT`로 주고 `127.0.0.1`에서만 연다. `route`·`goto`는 앱 안 상대 경로만, `ui`는 정해진 동작만 받고(스크립트 칸 없음, 비밀값 모양 입력 거절) Playwright headless로 연다(`src/orch/proof/web.py`, [8.3]). 스크린샷 단계는 `dom` 확인이 하나 이상 있어야 하고, 마지막 동작 뒤 `wait_for`로 끝 상태가 선 다음 찍는다. 열리기만 한 화면은 증거가 아니다(원전 `verification-skill-example`).
+   - **웹과 HTTP:** 엔진이 고른 포트를 `PORT`로 주고 `127.0.0.1`에서만 연다. `route`·`goto`는 앱 안 상대 경로만, `ui`는 정해진 동작만 받고(스크립트 칸 없음, 비밀값 모양 입력 거절) Playwright headless로 연다(`proof/web`, [8.3]. Rust 엔진에서 Playwright를 부르는 방식은 Track A가 구현하며 정한다). 스크린샷 단계는 `dom` 확인이 하나 이상 있어야 하고, 마지막 동작 뒤 `wait_for`로 끝 상태가 선 다음 찍는다. 열리기만 한 화면은 증거가 아니다(원전 `verification-skill-example`).
    - **경로:** 구역마다 성공 경로 단계가 하나 이상 있어야 한다(없으면 설계안 `Violation`). 취소·오류·빈 상태·저장 유지는 해당할 때 적고, 저장 유지는 `reload` 뒤 같은 결과로 본다.
    - **바깥 입구와 mock(`U55` 보강):** 수락 테스트와 증거 단계는 CLI·HTTP·UI 같은 바깥 입구로만 돌린다. 시계와 난수 시드는 제품이 원래 받는 인자·환경 변수로 넣고 그 값을 결과에 적어, 반례를 똑같이 다시 돌린다. 바꿔 끼울 수 있는 것은 `external_api_mocks`의 loopback 스텁(제품과 같은 바깥 경계 뒤, [7.9])뿐이고, 시험 대상 안쪽을 바꿔 끼운 mock은 증거가 아니다. '지금 증거를 모으는 중'이라는 신호는 주지 않아 제품이 증거 때만 다르게 굴 수 없다(§8.1 2번이 테스트 환경 감지 코드를 막는 것과 같은 생각).
    - **산출물:** 상태 디렉터리 `proofs/<goal_id>/`에 모아 `ProofBundle`([7.10])로 묶고 `proof_ready`([7.6])로 알린다. 글 종류(`cli_transcript`, `http_check`, `dom_check`)는 받은 그대로 발췌한다.
@@ -1939,7 +1947,7 @@ class VerificationSpec:
 15. **못 돌림 ≠ 통과(`U55` 보강):** 필수 검사나 증거가 실제로 돌지 않았으면(도구 없음, 수집 0개, 전부 skip, 결과 전 시간 초과, 러너 중단) 통과가 아니다. 원인의 실패 부류로 간다(환경 탓은 v4 §5의 인프라 실패·보류, 코드 탓은 `task_fail`). 흔들린 필수 증거도 같고, 브리핑에는 "검사 못 돌림"으로 보인다([7.10]).
 16. **규칙 id와 발동 기록(`U50` 보강):** 가드레일 규칙(`GuardrailSpec.rule_id`), 루브릭 항목(규칙 13), orch 작업자·판정자 지시문 틀의 규칙마다 id가 있고, 발동한 id(검사 실패, 루브릭 항목별 판정 지적)는 덧붙이기만 하는 원장 `rule_firings`([12.1])에 남는다. 최근 30개 목표에서 한 번도 발동하지 않은 id는 완료 브리핑(`Briefing.idle_rules`, [7.10])과 `orch doctor`에 '정리 후보'로만 보이고 자동으로 지우지 않는다. orch 지시문 틀에는 코드에서 읽을 수 없는 것만 적고 IMPORTANT·NEVER 같은 강조를 남발하지 않는다(개인 스킬 상한은 `U42` 그대로).
 
-**플레이북별 값(`U53`):** 마일스톤 틀, 기본 증거 종류, 역할별 red-on-base(실패해야 하나·통과해야 하나)의 뜻은 [7.7] 표가 정한다. 엔진(`src/orch/playbooks.py`, [8.3])이 그 틀로 `proofs`와 `red_on_base`를 채우고, 사람은 화면 1에서 고칠 수 있다([5.2]).
+**플레이북별 값(`U53`):** 마일스톤 틀, 기본 증거 종류, 역할별 red-on-base(실패해야 하나·통과해야 하나)의 뜻은 [7.7] 표가 정한다. 엔진(`playbooks`, [8.3])이 그 틀로 `proofs`와 `red_on_base`를 채우고, 사람은 화면 1에서 고칠 수 있다([5.2]).
 
 | 플레이북 | `red_on_base` | 꼭 통과해야 하는 증거(`required`) |
 |---|---|---|
@@ -1994,7 +2002,7 @@ class EnvConfig:
     hash: str
 ```
 
-**규칙:** 패키지 이름은 생태계별 문법만 받고, URL·git·로컬 경로 의존성은 모델이 제안할 수 없다(사람이 편집기로 넣으면 경고와 함께 받음). `SYSTEM` 생태계는 Auto에서도 늘 사람 승인이다. `deny_patterns` 기본값은 `AWS_*`, `AZURE_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `HF_TOKEN`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `SSH_AUTH_SOCK`, `KUBECONFIG`, `DOCKER_AUTH_CONFIG`이고, `passthrough`가 여기에 걸리면 거절한다. v4 `src/orch/envbuild.py`가 이미 allowlist라 이것은 사람이 `passthrough`를 열 때의 두 번째 방어다.
+**규칙:** 패키지 이름은 생태계별 문법만 받고, URL·git·로컬 경로 의존성은 모델이 제안할 수 없다(사람이 편집기로 넣으면 경고와 함께 받음). `SYSTEM` 생태계는 Auto에서도 늘 사람 승인이다. `deny_patterns` 기본값은 `AWS_*`, `AZURE_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `HF_TOKEN`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `SSH_AUTH_SOCK`, `KUBECONFIG`, `DOCKER_AUTH_CONFIG`이고, `passthrough`가 여기에 걸리면 거절한다. v4 참조 구현(`envbuild.py`)이 이미 allowlist라 이것은 사람이 `passthrough`를 열 때의 두 번째 방어다.
 
 **패키지 변경 요청(`PackageRequest`, 부록 A `U40`):** 작업자는 의존성을 직접 바꾸지 않고 `missing_dependency{ecosystem, name, version_spec, change, reason}`로 요청한다. `change`(`add`·`upgrade`·`remove`)가 있어 판 올림과 제거도 같은 길로 가고 사람이 손댈 일이 없다. 엔진이 요청 `D…`를 만들고, Auto 자동 승인과 1키 승인은 [5.5]다. 승인되면 로컬 모드는 새 환경 캐시 항목을 만들고, Docker 모드는 이미지를 증분 빌드해 그 안에서 설치·실행한다. 설치는 패키지 관리자의 보통 동작 그대로다(설치 스크립트를 빼지 않는다).
 
@@ -2240,12 +2248,12 @@ class RawLogPage: attempt_id: str; page: int; pages: int; lines: tuple[DisplayTe
 
 ### 7.11 플랫폼 경계 (OS 종속 기능)
 
-계약에는 `Protocol`만 두고 구현은 Track A의 `src/orch/platform/`에 둔다(`IdentityProvider`만 `src/orch/human/identity.py`, [8.2]). TUI 쪽 클립보드와 구동 증거 그림 파일 열기(`proof_open`이 돌려준 경로 하나를 macOS `open`·Linux `xdg-open`에 argv로 넘김, 셸 없음, SSH 세션이면 경로만 보임, [7.5])만 Track B 안에서 끝난다.
+계약에는 `trait`(스케치의 `Protocol`)만 두고 구현은 Track A의 `orch-engine` 플랫폼 모듈에 둔다(`IdentityProvider`의 참조는 `src/orch/human/identity.py`, [8장]). TUI 쪽 클립보드와 구동 증거 그림 파일 열기(`proof_open`이 돌려준 경로 하나를 macOS `open`·Linux `xdg-open`에 argv로 넘김, 셸 없음, SSH 세션이면 경로만 보임, [7.5])만 Track B 안에서 끝난다.
 
 ```python
 class DaemonSpec: label: str; program_args: tuple[str, ...]; state_dir: str; keep_alive: bool
 class DaemonStatus: installed: bool; running: bool; pid: int | None; last_exit: int | None   # [3.2] 1번 '데몬 상태 조회'
-class DaemonBackend(Protocol):      # launchd(지금 launchd.py) | systemd 사용자 유닛 | none
+class DaemonBackend(Protocol):      # launchd(참조: launchd.py) | systemd 사용자 유닛 | none
     kind: str
     def install(self, spec: DaemonSpec) -> None: ...
     def uninstall(self) -> None: ...
@@ -2265,20 +2273,20 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
     def read(self, account: str) -> str: ...      # 엔진만, 작업자 환경에 넣을 때
 ```
 
-- **`IdentityProvider`([10장] X25, `U39`):** 확인 코드가 필요한 동작([11장] I2)을 TUI가 요청하면 엔진은 `NEEDS_IDENTITY`와 `IdentityChallenge`로 답하고, TUI 모달이 사람이 친 코드를 `identity_confirm{challenge_id, code}`로 보낸다([7.5]). 요청자가 TUI면 `identity.py`는 전체 화면 Textual 터미널에 아무것도 쓰지 않는다. TUI 밖 일반 터미널의 CLI(`orch unhold` 등)는 v4처럼 `tty_code`다.
+- **`IdentityProvider`([10장] X25, `U39`):** 확인 코드가 필요한 동작([11장] I2)을 TUI가 요청하면 엔진은 `NEEDS_IDENTITY`와 `IdentityChallenge`로 답하고, TUI 모달이 사람이 친 코드를 `identity_confirm{challenge_id, code}`로 보낸다([7.5]). 요청자가 TUI면 본인 확인 구현은 전체 화면 TUI 터미널에 아무것도 쓰지 않는다. TUI 밖 일반 터미널의 CLI(`orch unhold` 등)는 v4처럼 `tty_code`다.
 - 막는 범위와 별도 OS 계정 안내는 [7.5]다.
 - **`SecretStore`([10장] X28, `U41`):** macOS는 v4의 로그인 키체인, Linux는 0600 파일이 정식 경로다(`~/.local/state/agent-orchestrator/secrets/`, 디렉터리 0700, 계정마다 0600 파일 하나). 값은 `safe_suspend` 동안 도우미가 숨김 입력으로 받아 TUI 위젯, 소켓, argv, 환경 변수, 로그를 지나지 않는다. 일반 파일이 아니거나, 사람 소유가 아니거나, 그룹·기타 권한 비트가 있으면 읽기를 거절한다. Claude Code, Codex, gh의 Linux 자격증명과 같은 수준이고, orch 밖에서 같은 사용자로 도는 프로그램은 읽을 수 있다([3.1], 강화는 [보관 문서 B5](SECURITY_BACKLOG_FUTURE.md#b5)).
 - 호스트 샌드박스 백엔드(`SandboxBackend`)는 [보관 문서 B3](SECURITY_BACKLOG_FUTURE.md#b3)로 옮겼다. 검사 격리는 Docker 모드의 v4 R2 실행기(`runners/docker.py`)가 맡는다.
 
 ### 7.12 문구 키와 엔진 클라이언트 경계
 
-- `class MessageKey(StrEnum)`: 엔진이 보낼 수 있는 문구 키 전부(`todo.*`, `action.*`, `error.*`, `badge.*`, `prepare.*`, `brief.*`, `onboard.*`, `setting.*`, 품질 전략의 `playbook.*`, `proof.*`, `lesson.*`, `premise.*`, `arena.*`, `one_way.*`). 새 키는 열거형 멤버 추가라 additive 변경이다.
-- `class EngineClient(Protocol)`: `hello()`, `snapshot()`, `events(since_seq)`(비동기 반복자), `act(ActionRequest) -> ActionResponse`, `query(name, **args)`. 실제 구현은 Track A의 `src/orch/human/uxclient.py`, Mock은 계약의 `MockEngine`.
-- **TUI 진입점:** 계약 상수 `TUI_ENTRY = "orch.ui.app:main"`. `orch.cli`(Track A)가 진짜 `EngineClient`를 만들어 `main(client, *, locale, terminal)`에 넘기므로 TUI는 엔진 모듈을 import하지 않는다(시험으로 강제, [9장]).
+- `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부(`todo.*`, `action.*`, `error.*`, `badge.*`, `prepare.*`, `brief.*`, `onboard.*`, `setting.*`, 품질 전략의 `playbook.*`, `proof.*`, `lesson.*`, `premise.*`, `arena.*`, `one_way.*`). 새 키는 열거형 멤버 추가라 additive 변경이다.
+- `EngineClient`(trait): `hello()`, `snapshot()`, `events(since_seq)`(이벤트 스트림), `act(ActionRequest) -> ActionResponse`, `query(name, args)`. trait과 소켓 구현은 `orch-client`, 가짜 구현은 `orch-mock`의 `MockEngine`이다.
+- **TUI 진입점:** 실행 파일 `orch`가 진짜 `EngineClient`(소켓 구현)를 만들어 `orch-tui`의 진입 함수(`run(client, locale, terminal)`)에 넘긴다. 그래서 `orch-tui`는 엔진 크레이트에 의존하지 않고, 이 방향은 `xtask` 의존 검사가 지킨다([9장]).
 
 ### 7.13 Mock 엔진과 화면별 시나리오 (0-B 산출물)
 
-`src/orch/contract/ux/mock/engine.py`의 `MockEngine`은 `EngineClient`를 구현한다. 시나리오 파일(`mock/scenarios/<이름>.json`)은 `{snapshot, script: [{after_s, event}], responses: [{match, response}], queries: {...}}`이고, 시계는 시험이 돌린다(`advance(seconds)`). 기본 응답 규칙(예: `blueprint_confirm` → `goal_phase` 이벤트)은 Mock이 리듀서로 처리한다.
+`orch-mock` 크레이트의 `MockEngine`은 `EngineClient`를 구현한다. 시나리오 파일(`crates/orch-mock/scenarios/<이름>.json`)은 `{snapshot, script: [{after_s, event}], responses: [{match, response}], queries: {...}}`이고, 시계는 시험이 돌린다(`advance(seconds)`). 기본 응답 규칙(예: `blueprint_confirm` → `goal_phase` 이벤트)은 Mock이 리듀서로 처리한다.
 
 | 화면·기능 | 필요한 계약 | 시나리오 |
 |---|---|---|
@@ -2310,7 +2318,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 실수 구조화 제안(`U50`) | `Briefing.lessons`, `LessonCandidate`(`source`), `GuardKind`, `lesson_suggested`, `lesson_accept`, `lesson_dismiss` | `s5_lesson_suggest` |
 | `[b]` 지난 요약 | `Briefing(away/morning)` | `brief_away`, `brief_morning` |
 | `q` 모달, 복구 배너 | `EngineHealth.lease`, `RecoveryBanner`, `exit_choice`, `recovery_resume` | `exit_foreground_busy`, `recovery_lease_lost`, `recovery_restart` |
-| 붙여넣기 칩, IME, 클립보드, 마우스 전환(`Ctrl+T`) | 없음(TUI 안에서 끝남). `Ctrl+T` 복원 기준은 `RelaunchState`([7.14]) | Track B 단위 시험 |
+| 붙여넣기 칩, IME, 클립보드, 마우스 전환(`Ctrl+T`) | 없음(TUI 안에서 끝남) | Track B 단위 시험 |
 
 0-B 완료 기준은 [13장]이다.
 
@@ -2318,7 +2326,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 
 장면 1~6 검토에서 더해진 항목은 기존 [7.3]~[7.12] 스키마에 아래 필드를 덧붙여 0-B에서 함께 고정한다.
 
-실용 보안선(`U37`~`U48`)의 계약은 해당 절에 바로 넣었다: `IsolationMode`(`U38`)·`QuotaSource`·`QuotaKnowledge`·`LimitObservation`·`LimitRow`(`U44`)는 [7.3], `IdentityChallenge`(`U39`)는 [7.5], `PackageChange`·`PackageRequest`·`LocalEnv`(`U40`, `U48`)는 [7.9], `CliDetect.catalog_source`(`U45`)·`TerminalInfo.select_bypass`(`U47`)는 [7.10], `SecretStore`(`U41`)는 [7.11]이다. 품질·검증 전략(`U49`~`U57`, [0])의 계약 위치는 아래 표다. 이 절의 블록에는 그 밖의 확장, `U42` 개인 스킬, `LimitSafety.UNKNOWN`(`U44`), `AttemptMode`, `Outcome.NEGATIVE_RESULT`, `PremiseBroken`(`Counterexample`), `ArenaOutcome`(`U53`, `U54`), `RelaunchState`(`U47`)를 둔다.
+실용 보안선(`U37`~`U48`)의 계약은 해당 절에 바로 넣었다: `IsolationMode`(`U38`)·`QuotaSource`·`QuotaKnowledge`·`LimitObservation`·`LimitRow`(`U44`)는 [7.3], `IdentityChallenge`(`U39`)는 [7.5], `PackageChange`·`PackageRequest`·`LocalEnv`(`U40`, `U48`)는 [7.9], `CliDetect.catalog_source`(`U45`)·`TerminalInfo.select_bypass`(`U47`)는 [7.10], `SecretStore`(`U41`)는 [7.11]이다. 품질·검증 전략(`U49`~`U57`, [0])의 계약 위치는 아래 표다. 이 절의 블록에는 그 밖의 확장, `U42` 개인 스킬, `LimitSafety.UNKNOWN`(`U44`), `AttemptMode`, `Outcome.NEGATIVE_RESULT`, `PremiseBroken`(`Counterexample`), `ArenaOutcome`(`U53`, `U54`)을 둔다.
 
 ```python
 class Difficulty(StrEnum): EASY = "easy"; MEDIUM = "medium"; HARD = "hard"          # U9, U21
@@ -2386,14 +2394,6 @@ class ArenaOutcome:                                                             
     winner: int | None                         # ArenaSpec.options 순번(0, 1). 판정 전이면 None
     by: str | None ("judge" | "human")         # human = arena_pick으로 사람이 고름. 판정 갈림이면 None
     graft: tuple[DisplayText, ...]             # 진 안에서 가져올 부분(origin=MODEL). 있으면 엔진이 가져오기 카드를 더함([7.7])
-class PasteChip: chip_id: str; text: str; lines: int; bytes: int                    # [6.10]. 사람이 붙인 글
-class RelaunchState:                                                                 # U47. TUI 프로세스 안에서만 씀
-    screen_id: str; focus_id: str | None
-    input_draft: str; chips: tuple[PasteChip, ...]
-    modal: str | None                          # 열린 모달 id
-    peek_target: str | None                    # Peek 중인 attempt_id
-    scroll: Mapping[str, int]                  # 칸 id → 스크롤 자리
-    mouse: bool                                # 다시 띄울 앱의 마우스 모드
 ```
 
 - **`LimitSafety.UNKNOWN`(`U20`, `U44`):** 사용률 모름 계정([7.3])은 "사용률 모름 · 주의"만 보이고 자동 출발 카운트다운을 멈추지 않는다. 카운트다운은 모름이 아니고 넘침이 예상될 때만 멈춘다.
@@ -2427,91 +2427,93 @@ class RelaunchState:                                                            
   - **세기:** 두 시도는 한 카드의 한 번 시도다(`CardRow.arena_peer`, [7.3]). 둘 다 작업 실패면 계보 실패 1번이고 다음 시도는 보통 한 길이다. 하나라도 통과하면 실패로 세지 않는다(§5).
   - **그 뒤:** 이긴 안만 보통 병합 게이트([11장] I1)를 지나고 진 안은 기록만 남는다. `graft`가 있으면 엔진이 다음 마일스톤에 가져오기 카드를 저절로 더한다([7.7]). 결과는 `arena_decided`([7.6]), '참고·정리'의 `arena_result`([7.4]. 판정자가 정하지 못했으면 '지금 결정'), `PreviewInfo.arena`로 보인다. 사람은 `Enter`로 비교를 보고, 바꿀 때만 `p`(`arena_pick`)나 `x`(`arena_drop_graft`, 가져오기 카드 빼기)를 누른다([7.5]).
 - **`Outcome.NEGATIVE_RESULT`(`U53`, [10장] X36):** `hillclimb` 실험 카드의 지표가 시드 잡음 폭(§8.7)을 넘지 못하면 이 값으로 끝난다. 커밋 없이 기록만 하고, `task_fail`이 아니라 3연속(§5)에 세지 않지만 실험 수(`HillclimbStop.min_experiments`)에는 센다. 멈춤 규칙과 예산을 다 썼을 때의 `hillclimb_decision` 항목("실험 더 하기 / 지금 결과로 M3")은 [5.4]·[7.7]·[7.4]다. 지표가 아닌 결정적 검사 실패는 그대로 `task_fail`이다.
-- **`RelaunchState`(`U47`, [6.13]):** `Ctrl+T`는 `App.exit(RelaunchState(...))` 뒤 새 `App.run(mouse=state.mouse)`로 앱을 다시 띄우고, 이 값으로 화면·포커스·입력 초안·붙여넣기 칩·열린 모달·Peek 대상·스크롤을 되살린다(예전 초안의 `Relaunch(mouse=…, snapshot=…)`를 대신함). TUI 프로세스 안에서만 쓰고 엔진과 주고받거나 저장하지 않으며, 0-B PTY 시험([13장])이 이 값으로 복원을 확인하므로 계약에 둔다. 입력 초안과 칩 글은 사람이 쓴 글이라 `DisplayText`가 아니라 `str`이다.
+- **`Ctrl+T`와 붙여넣기 칩(`U47`, [6.10], [6.13]):** 마우스 전환은 crossterm으로 그 자리에서 하므로, Textual 판에서 앱을 다시 띄우려고 두었던 `RelaunchState`와 그 안의 `PasteChip`은 계약에서 뺐다. 붙여넣기 칩은 `orch-tui` 안의 상태이고 엔진과 주고받지 않는다.
 
-## 8. 재사용 · 수정 · 신규 모듈 매핑
+## 8. 크레이트 매핑 (옮기기 · 넓히기 · 새로 만들기)
 
-실제 저장소(`src/orch/`, `tests/`) 기준 대응표다. 이미 구현·검증된 P0/P1a 자산을 최대한 그대로 쓰고, 새 기능은 모듈을 분리해 붙인다. 규칙의 내용은 해당 절([4.x] 규칙, [5.x] 화면, [7.x] 계약)에 있고, 이 장은 어느 모듈이 맡는지만 적는다.
+Rust 크레이트([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 3절)와 Python 참조 구현(`src/orch/`) 사이의 대응표다. 이미 구현·검증된 P0/P1a 동작은 참조 구현과 그 시험·녹화 fixture를 정답지로 삼아 옮기고, 새 기능은 기능 단위로 나눠 붙인다. 규칙의 내용은 해당 절([4.x] 규칙, [5.x] 화면, [7.x] 계약)에 있고, 이 장은 어느 크레이트가 맡는지만 적는다.
 
-### 8.1 그대로 재사용 (변경 없음)
+- 크레이트 이름 뒤의 기능 이름(`oneway`, `quota`, `opener` 등)은 이 문서 안에서 기능을 가리키는 이름이다. 크레이트 안의 실제 모듈 구성은 그 크레이트 담당이 구현하면서 정한다([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 1절 2번). 본문 다른 곳에 `oneway.py`, `briefing.py`처럼 `.py`가 붙어 남은 이름도 같은 기능을 가리킨다.
+- 8.1과 8.2의 '참조' 열은 동작의 정답지가 있는 곳이다. 참조 구현은 얼려 두고 고치지 않는다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 1절).
 
-| 경로 | 역할 |
-|---|---|
-| `src/orch/adapters/base.py`, `agyhome.py`, `cliver.py`, `homelock.py`, `settings_watch.py` | 어댑터 기반, `agy` 로그인 홈 격리, CLI 자체 사본·따라가기(§4.7) |
-| `src/orch/checks/junit.py`, `checks/static.py`, `acceptance.py` | JUnit XML 파서, 정적 검사, 수락 테스트 ref 고정(§3.1, §8.1) |
-| `src/orch/mergeq.py`, `admission.py`, `classify.py`, `problem_codes.py`, `sizing.py` | 직렬 병합 큐, 메모리 입장 심사, 실패 분류, 크기 계산(`oneway.py`가 이 크기 신호를 다시 쓴다. 블라인드 판정 `judge.py`는 입력이 늘어 [8.2]로 옮겼다) |
-| `src/orch/peercheck.py`, `redact.py`, `selfdeadline.py`, `watchdog.py`, `proc.py`, `owner_names.py` | 터미널 프로세스 검사, 비밀값 가림, 프로세스 그룹·감시·작성자 이름 |
-| `src/orch/measure/mac.py`, `measure/linux.py`, `measure/record.py` | macOS·Linux 자원 측정 |
-| `src/orch/runners/docker.py`, `runners/remote.py`, `runners/base.py` | Docker 모드의 R2 실행기와 원격 실행기 |
-| `src/orch/mcp/server.py`, `mcp/tools.py`, `src/orch/dev/*` | P1b 지휘관 MCP 경계 및 P0 개발·적합성 시험 도구 |
+### 8.1 그대로 옮기기 (동작 변경 없음)
 
-### 8.2 확장 · 수정 (기존 경로 유지)
-
-| 경로 | 바꾸는 내용 |
-|---|---|
-| `src/orch/ids.py` | 새 id 종류 `D`(패키지 요청), `F`(피드백), `B`(브리핑), `K`(개인 스킬), `N`(교훈 후보) 추가([12.1]) |
-| `src/orch/model.py`, `src/orch/types.py` | `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`, `GoalPhase`, `ApprovalMode`, `IsolationMode`(`local`·`docker`), `Attempt.reported_model`, `Goal.playbook`(`PlaybookKind`, [7.3]. 카드는 물려받고 교훈 카드는 `gardening`), `Attempt.mode`(`AttemptMode`, [7.14]), `Outcome.NEGATIVE_RESULT`([10장] X36) 추가(`U53`, `U54`, `U57`) |
-| `src/orch/adapters/claude.py`, `adapters/agy.py` | 활동 피드([6.2])용 도구→동사 상수, init `reported_model` 기록. Claude 스트림의 `rate_limit_event`(이미 있는 `_parse_rate_limit`)와 `agy usage`·`agy models` 조회를 한도 관측·모델 감지로 넘긴다(`U44`, `U45`). R1 실행 잠금은 개인 스킬이 있든 없든 바이트까지 같고([4.4]), 환경 캐시 항목을 읽기 전용으로 더 연다([10장] X29) |
-| `src/orch/adapters/detect.py`, `creds.py` | 1단 자동 감지(`DetectReport`, `CliDetect.quota_source`·`catalog_source`), 다중 제공사 로그인·API 키(`U46`, `U11`), 무료 등급 약관 표시(`U18`), 어댑터 없는 CLI `detect_only`([10장] X22), Linux Claude 작업자 전제 확인(`bwrap`·`socat`·짧은 자체 시험, [3.1]). 비밀값은 `platform/secrets.py`로 읽는다 |
-| `src/orch/cards.py`, `checks/criteria.py`, `manager/checking.py` | `done_criteria`의 `{"check": …}`·`{"proof": …}` 참조, `VerificationSpec` 실행기 분기(로컬 모드·Docker 모드), 카드 난이도(`U9`, `U21`), 플레이북 물려받기(`U53`). 검사 순서([7.8] 규칙 8), 수집 수 확인(규칙 14), '못 돌림 ≠ 통과'(규칙 15)를 지킨다(`U49`, `U55`) |
-| `src/orch/protected.py`, `checks/nonexec.py`, `envbuild.py` | 레포별 `protected_extra`(`.orch/**`), 의존성 파일 보호와 `dependency_unmanaged`([10장] X27), `EnvPolicy.deny_patterns` 2중 방어(로컬 모드 검사 환경에도 같게). 저장소 안 규칙·스킬 차단은 그대로. Seed 가드레일 설정 파일을 보호 파일에 더하고([10장] X30), `.orch/features/**`만 일반 카드 경로로 빼며([10장] X33), 막는 검사 `feature_map_format`(`U52`)을 더한다 |
-| `src/orch/handoff.py` | `missing_dependency{ecosystem, name, version_spec, change, reason}`(`change`는 `add`·`upgrade`·`remove`), `human_hint`, `offering=human` 인계. `render_worker_prompt`의 개인 스킬 블록([4.4]). 전제 재점검 지시문 틀(`U54`, 내용은 [7.14], [10장] X31). 플레이북별 지시(`bugfix`는 원전 원칙 `fix-root-causes`)와 Feature Map 함께 고치기(`U52`). 틀의 규칙마다 id를 달고, 코드에서 읽을 수 없는 것만 적으며 강조를 남발하지 않는다(`U50`) |
-| `src/orch/router.py`, `control/schema.py`, `control/init.py`, `control/snapshot.py`, `control/templates/policy.toml` | v5 정책 섹션([12.2]), 파서 배치표·목표별 모델 덮어쓰기(`U6`, `U9`, `U14`), 한도 아낄 순서(`U17`). 전제 재점검 모델 고르기([10장] X31), arena 두 후보와 비교 판정자 고르기(`U53`)는 [7.14] 순서를 따른다. 한도 보기가 허락하면 검증·반례 역할에 회사마다 가장 강한 모델을 먼저 고른다(`U56`) |
-| `src/orch/store/db.py`, `store/repo.py` | 마이그레이션 `_V4`와 신규 표 DAO([12.1]), 원장 `role_tag`(`U56`) |
-| `src/orch/human/protocol.py`, `server.py`, `client.py`, `render.py`, `wordtable.py` | `ux_hello`, `ux_subscribe`, `ux_lease`, `ux_act`, `ux_query`, `StatusJson`, 쉬운 UI 라벨 별칭. `server.py`는 `identity_confirm`과 품질 전략 액션([7.5])을 받고, 피어 검사와 `STOP_ONLY_OPS`는 그대로 둔다. `proof_open`은 산출물 id만 받아 엔진이 만든 `proofs/` 아래 파일 경로(`ProofFilePath`)를 돌려주고, 여는 일은 TUI가 한다([7.11], [11장] I5) |
-| `src/orch/human/identity.py` | 확인 코드가 필요한 액션(`hold_accept_replan` 포함)에 `NEEDS_IDENTITY` + `IdentityChallenge`로 답하고 `identity_confirm{challenge_id, code}`를 검증한다. 요청자가 TUI면 풀스크린 터미널에 아무것도 쓰지 않는다. TUI 밖 CLI(`orch unhold` 등)는 v4 tty 동작 그대로([7.11], [10장] X25) |
-| `src/orch/manager/core.py`, `repos.py`, `ops.py`, `schedule.py`, `merging.py`, `recovery.py`, `r2places.py`, `setup_checks.py`, `places.py`, `watch.py` | 포그라운드 임대·자동 복구(`U34`), 레포별 `full_test`(X1), 사람 기본 브랜치 매핑(X2), M1 우선순위·미리 보기, 설정 보안 등급 판정(X8: Docker 모드 → 로컬 모드와 `[seed] guardrails` 낮추기는 약화), `Auto` 1회 재계획(X10), 패키지 Auto 규칙과 잠금 파일 관리 커밋(X9, X27), 로컬 모드의 `untrusted_inputs` 거절. 품질 전략: 마일스톤 증거 요청과 `proof_failed`(`U51`), 보류 항목의 전제 보고·재계획안(`U54`), '기준 약화' 재계획안 붙잡기와 `spec_amendments` 기록([10장] X31), arena 띄우기·기록·가져오기 카드(`U53`), `hillclimb_decision` 항목([10장] X36), '중요한 것만 검토'의 `one_way_review` 대기(`U57`, [10장] X35), 원장 `role_tag`(`U56`) |
-| `src/orch/judge.py`, `manager/judging.py`, `control/templates/rubrics/` | 블라인드 판정(§8.2)은 그대로 두고 관리 프로그램이 만든 사실만 더한다: `ProofBundle` 요약과 흔들림(`U51`), `comment_density`와 `gate_weakening`의 사실 항목(`U55`), `feature_map_stale`(`U52`). 루브릭(§9.3 제어 파일)에 id가 붙은 항목 넷을 더한다(`comment_flood`, `symptom_patch`, `implementation_test`, Feature Map 갱신, [7.8]). 판정자는 되돌리기 어려운 변경 표시에 한 줄(`OneWayFlag.judge_note`)을 더할 수 있다(`U57`). arena 비교 판정도 여기서 한다([7.14], 원전 명령 `/arena`). breaker(§8.3)는 실행으로 재현된 반례만 남기고(원전 명령 `/interrogate`), 상태가 선언된 구역에서는 상태 차트를 모델로 상태 기반 속성 테스트를 쓴다([7.8], `U55`) |
-| `src/orch/cli/__init__.py`, `commands.py`, `backend.py`, `setup.py`, `home.py`, `launchd.py`, `paths.py`, `gitops.py` | `orch` TUI 진입(`--legacy-home` 폴백, `--mouse`·`--no-mouse`), `orch stop`·`orch status --json` Textual 무의존 유지, `orch doctor`(`U5`), 플랫폼 경계 위임. `paths.py`에 환경 캐시 루트([4.2])와 Linux 비밀값 폴더를 더한다. `gitops.py`의 `materialize`는 그대로 쓰고, 미리 보기(`previews/<goal_id>/`)와 사람 수정 폴더(`human/<card_id>/`)도 이것으로만 만든다 |
-| `src/orch/pipeline.py` | 시도 한 번에 품질 단계를 더한다([7.8] 순서): build 카드는 결정적 검사 → 플레이북이 부르면 후보 SHA 구동 증거(필수 증거 실패는 결정적 검사 실패처럼 셈, `U51`) → 되돌리기 어려운 변경 분류(`oneway.py`) → 판정. test·chore 카드는 red-on-base(`BasePolarity`, [10장] X34). 같은 관문 2연속 실패 뒤 `AttemptMode.PREMISE_REVIEW`, `premise_broken`이면 Planner Lite 재계획 초안([10장] X31). `hillclimb` 실험이 시드 잡음 폭(§8.7)을 못 넘으면 `Outcome.NEGATIVE_RESULT`([10장] X36) |
-
-### 8.3 신규 모듈
-
-| 구분 | 경로 | 역할 |
+| Rust 위치 | 참조(Python) | 역할 |
 |---|---|---|
-| **공유 계약(0-B)** | `src/orch/contract/ux/` (`__init__.py`, `types.py`, `events.py`, `actions.py`, `reduce.py`, `limits.py`, `schema.json`, `mock/engine.py`, `mock/scenarios/*.json`) | [7장] 공유 계약 모델, 순수 리듀서, 고정 JSON Schema, Mock 엔진과 전 화면 시나리오. 순수 도우미 `limits.py`의 `derive_limit_row`(가장 최근 `LimitObservation`과 지금 시각 → `LimitRow`, [7.3])는 엔진 `quota.py`와 Mock이 같이 쓴다. 품질 전략 계약(위치는 [7.14] 표)과 `LimitObservation`, `RelaunchState`도 여기 있다 |
-| **Track A (엔진)** | `src/orch/runners/local.py` | 로컬 모드 검사 실행기([4.2]): 검사용 사본에서 내 계정으로 돌린다(OS 샌드박스·망 차단 없음). §7.2 allowlist 환경과 민감 변수 비우기, 외부 API loopback 스텁, 환경 캐시 항목 연결. R2 작업 모델(`runners/base.py`)과 결과 회수는 그대로 쓴다 |
-| | `src/orch/envcache.py` | 환경 캐시([4.2], `U48`): 키 계산, 저장소 밖 orch 캐시 루트에 복사 모드로 빌드, 바꾸지 않는 항목(패키지 변경은 새 항목), 검사·작업자(R1)에 읽기 전용 노출, 쓰기가 필요한 스택의 검사별 개인 사본, 안 쓰는 항목 정리 |
-| | `src/orch/quota.py` | 한도 관측(`U44`, [10장] X26): `quota_observations` 기록, `derive_limit_row`로 `LimitRow` 만들기, 본인 몫 예약(`U7`), 모름 계정의 조심스러운 출발 + AIMD 동시 작업 상한, 소모 예상, 카운트다운 멈춤 판정(`U20`), agy 조회 주기 |
-| | `src/orch/checks/smoke.py`, `checks/metric.py`, `checks/artifact.py` | `VerificationSpec` HTTP·CLI 스모크, ML 지표, 산출물 검사기. 구동 증거(`proof/`)가 이 실행 부분을 다시 쓴다 |
-| | `src/orch/checks/gate_weakening.py` | 게이트 약화 감지(`U55`, 목록은 [7.8] 규칙 14): 검사를 느슨하게 만드는 diff를 파일·줄과 함께 FAIL로 잡고, 판정에 넘길 사실 항목을 낸다. Python·TypeScript부터, 그 밖은 스택 틀이 규칙을 준다 |
-| | `src/orch/checks/ratchet.py` | 래칫(`U49`, 검사 코드 `ratchet_regressed`): 가드레일을 다 켤 수 없는 기존 저장소에서 화면 2 때 감지한 도구로 (규칙 id, 파일)별 위반 수 기준선을 잡아 `ratchet_baselines`([12.1])에 둔다(`VerificationSpec.ratchet`의 원본, 저장소 밖). 카드는 어떤 수도 올릴 수 없고 새 파일은 0에서 시작하며, 병합이 수를 낮추면 기준선도 따라 내려간다 |
-| | `src/orch/oneway.py` | 되돌리기 어려운 변경 분류(`U57`, [10장] X35): `sizing.py`의 크기 신호(§8.3)를 다시 써서 후보 diff를 결정적으로 `OneWayKind` 8종으로 나누고, 표시된 카드를 최소 `standard`로 올리며, 엔진 문구 키와 diff 사실로 세 줄 설명(`OneWayFlag`)을 만든다. 결과는 `attempts.one_way_json` |
-| | `src/orch/phase0/` (`intake.py`, `questions.py`, `blueprint.py`, `seed.py`, `planner.py`, `envprep.py`) | 화면 0~3 백엔드: 동적 역질문, 하이브리드 설계안, Seed 커밋, 환경 준비, Planner Lite. 설계안에 플레이북과 이유, 가드레일 목록, 상태 목록, arena 질문을 싣는다([7.7], `U53`). 역질문과 설계안은 되돌리기 어려운 설계 선택에만 사람 주의를 쓴다(`U57`, [5.2]). Seed 커밋에 가드레일 설정(`U49`)과 구역별 Feature Map 틀(`U52`)을 넣는다. Planner Lite는 플레이북 틀로 M1~M3을 짜고, Feature Map을 읽고, `premise_broken` 뒤 재계획 초안을 쓴다(`U54`) |
-| | `src/orch/skills/` (`catalog.py`, `matcher.py`) | 개인 스킬 폴더 스캔(아무것도 실행하지 않음), 확인 상태(`SkillState`)와 `skills_confirm`, 비밀값 검사에 걸린 스킬 자동 제외, '이 환경에서 못 씀' 표시, 확인된 스킬 중 최대 3개 매칭(`U42`, [4.4]) |
-| | `src/orch/parser_model.py`, `estimate.py`, `activity.py` | 파서 배치표(`U6`, `U9`. 검증 몫 목표를 따름, `U56`), 공식 무료 모델 목록 읽기·서빙 모델 변화 감지(`U45`), 로컬 기록 기반 예상 시간(`U13`), 결정적 1줄 활동 피드([6.2]. `ActivityVerb.PROVING`·`PREMISE_REVIEW`와 엔진 단계 글 `ActivityLine.stage`, [7.3]) |
-| | `src/orch/landing.py`, `briefing.py`, `doctor.py` | 원클릭 착지·되돌리기([5.6], `U31`, `U32`. 사람 저장소로는 `git fetch`로만 객체를 옮김), 지난 요약·완료 브리핑([6.6], `U34`), 통합 점검(`U5`. 한도 관측 수준, Linux Claude 작업자 전제, 스킬 재스캔 포함). 완료 브리핑([7.10])은 엔진 사실로만 [5.6]의 순서대로 조립한다: 구동 증거(맨 위, 흔들림·"검사 못 돌림" 표시, `U51`), 되돌리기 어려운 변경(그다음, `U57`), 결과 요약(`stats`·검증 몫 `verify_share`·한도, 바로 확인 `outputs`, `U56`), '이 결과가 기대는 것'(`TrustedBase`), '요청과 달라진 점'(`SpecAmendment`, `spec_amendments`, `U54`), 규칙 정리(교훈 후보 `lessons`·정리 후보 `idle_rules`, `U50`), 바뀐 코드(diff는 한 키 뒤). 완료 브리핑과 `doctor`는 지난 30개 목표 동안 발동하지 않은 규칙 id를 '정리 후보'(`Briefing.idle_rules`)로만 보인다(`rule_firings`, `U50`) |
-| | `src/orch/human/uxview.py`, `human/uxclient.py` | `Snapshot`·`UxEvent` 생성기와 실제 `EngineClient` 구현. 품질 전략 이벤트([7.6])도 여기서 낸다 |
-| | `src/orch/platform/` (`daemon.py`, `notify.py`, `secrets.py`) | [7.11] OS 추상화 구현(macOS·Linux). `secrets.py`는 `SecretStore` 두 구현(macOS 로그인 키체인, Linux 0600 파일)과 `safe_suspend` 안에서 도는 무에코 입력 도우미([10장] X28) |
-| | `src/orch/playbooks.py` | 플레이북 5종(`U53`, 틀의 내용은 [7.7])을 한곳에 둔다: 마일스톤 틀과 역할(`MilestoneRole`), 기본 구동 증거, 역할별 `BasePolarity`(기본 `MUST_FAIL`, `gardening` `lock`만 `MUST_PASS`, [10장] X34), 전제 재점검 정책, `hillclimb` 멈춤 규칙([10장] X36), `prototype`의 arena. 파서·Planner Lite에 매칭 근거(예: 스택 트레이스 → `bugfix`)와 이유를 낸다 |
-| | `src/orch/seed/guardrails/<stack>/`, `seed/guardrails.py` | Seed 기본 가드레일(`U49`, [10장] X30, 스택별 도구는 [5.3]). 판 번호가 있는 고정 틀이고 AI가 쓴 코드가 아니다. `skeleton`에서 레이어 지도를 만들고, 화면 1의 `GuardrailSpec` 목록을 내고, 설정 파일을 Seed 커밋에 쓰고, 규칙마다 비실행 검사로 잇는다. 기존 저장소는 쓰던 도구를 잇는다([3.1]). 강도는 `[seed] guardrails`([12.2]) |
-| | `src/orch/proof/` (`runner.py`, `web.py`, `http.py`, `cli.py`, `ml.py`, `statechart.py`) | 구동 증거 수집(`U51`, 규칙은 [7.8], 결과 모양은 [7.10]). 관리 프로그램이 직접 돌린 것만 증거다. `runner.py`는 결정적 검사 뒤 `ProofStep`을 [7.8] 규칙대로(공개 진입점, 주입한 시계·시드) 돌리고, 브리핑용 글 증거는 두 번 돌려 다르면 흔들림(`ProofArtifact.flaky`)으로 표시한다. `web.py`(Playwright headless 스크린샷·DOM), `http.py`, `cli.py`, `ml.py`(시드 잡음 폭과 함께 잰 CV 점수, 제출 제한), `statechart.py`(Mermaid `stateDiagram-v2`, 안 지나간 전이, `pstack`의 `/statechart`처럼). 파일은 상태 디렉터리 `proofs/<goal_id>/`에 두고 `proof_ready`를 낸다 |
-| | `src/orch/featuremap.py` | Feature Map(`U52`, [10장] X33, 검사는 [7.8]): `.orch/features/README.md`와 구역마다 `<area>.md`(제목 넷, 4KiB 이하, `verification-skill-example`의 기능 지도 형식)를 다룬다(구역 → 경로의 원본은 X33). Seed가 `skeleton` 구역마다 틀을 만들고, 기존 저장소는 구역을 처음 건드리는 카드가 더한다. Planner Lite·파서는 믿을 수 없는 블록 안에 넣어 읽고, M3 회귀 스윕은 README 순서대로 `어떻게 구동하나` 항목을 돈다. DB에 두지 않는다(`FeatureMapRef`) |
-| | `src/orch/lessons.py` | 실수 구조화 루프(`U50`, 원전 원칙 `encode-lessons-in-structure`, 원전 명령 `/correct`, 흐름은 [5.5]·[6.4]): 실패 서명([7.10])을 시도·목표를 넘어 묶고, 서로 다른 카드 2장이나 같은 뜻의 힌트 2번이면 `LessonCandidate`(`source="recurrence"`)를 만든다. 기존 저장소의 빠진 가드레일은 첫 목표의 완료 브리핑 뒤 한 번 `source="setup"`으로 낸다(`U49`). 장치는 `GuardKind` 순서로 고르고 초안은 `gardening` 카드다(보호된 가드레일 설정을 건드리면 `kind=plan`, §9.3). 규칙 발동 원장 `rule_firings`도 여기서 쓴다 |
-| | `src/orch/checks/deslop.py` | Deslop(`U55`)과 red-on-base 실행기([7.8]). 안 쓰는 코드·임시 땜질은 켜진 가드레일 규칙이 막고, 더한 줄의 `comment_density`는 판정에 넘기는 사실이다. test·chore 카드가 더하거나 바꾼 테스트를 base + 테스트 변경분만 얹은 트리에서 하나씩 돌려 `BasePolarity`와 견준다(`test_passes_on_base`, `test_fails_on_base`, [10장] X34) |
-| **Track B (TUI)** | `src/orch/ui/` (`__init__.py`, `app.py`, `state.py`, `keymap.py`, `autocomplete.py`, `clipboard.py`, `opener.py`, `i18n.py`, `theme.tcss`, `locales/ko.toml`, `locales/en.toml`) | Textual 앱 진입점과 실행 구조(`app.py`: `Ctrl+T` 재기동 실행기(`U47`, `RelaunchState`, [7.14]), EngineLink 임대 심장 박동 스레드, `safe_suspend` 래퍼), 리듀서 상태 스토어, 한글 안전 키맵, 규칙 자동완성(`U28`, `U29`), 클립보드([6.9]), 증거 파일 열기(`opener.py`: `proof_open`이 돌려준 경로를 `open`·`xdg-open`에 argv로 넘김, SSH면 경로만, [7.11]), EN/KO 로케일 |
-| | `src/orch/ui/screens/` (`onboard.py`, `settings.py`, `doctor.py`, `phase0_intake.py`, `phase0_blueprint.py`, `phase0_prepare.py`, `phase0_plan.py`, `home.py`, `diagnosis.py`, `briefing.py`, `orchestration.py`, `models_modal.py`, `exit_modal.py`, `identity_modal.py`, `command_palette.py`) | 1단 온보딩, 설정 `[o]`, `doctor`, 화면 0~5, 홈 대시보드, 3탭 진단, 지난 요약, `w` 실행 구성, 목표 모델 모달, `q` 모달, 확인 코드 모달(본인 확인), `Ctrl+P` 명령 찾기. 품질 전략 표시: 화면 1의 플레이북 칩·가드레일 목록·arena 질문, 화면 5와 M1 미리 보기의 증거 우선 배치([5.6]), 3탭 진단의 전제 보고와 재계획안(`Enter` → 확인 코드), 모델 화면의 검증 몫([6.12]) |
-| | `src/orch/ui/widgets/` (`header_badges.py`, `todo_board.py`, `card_list.py`, `live_peek.py`, `input_bar.py`, `paste_chip.py`, `scroll_follow.py`, `progress_eta.py`, `diff_view.py`, `proof_block.py`, `playbook_chip.py`, `lesson_item.py`) | 상단 배지, 2단 할 일(품질 전략 항목 포함, [6.4]), 카드 목록, Live Peek, 자동완성 입력 칸, 붙여넣기 칩, 스크롤 따라가기(`U1`), 진행·예상 바(`U13`), diff 뷰. 구동 증거 블록(`U51`, [7.10]), 플레이북 칩(`U53`), 교훈 항목(`U50`). 피드 줄은 엔진의 활동 줄을 그대로 그린다(`U54`) |
+| `orch-harness`, `orch-adapter-agy` | `src/orch/adapters/base.py`, `agyhome.py`, `cliver.py`, `homelock.py`, `settings_watch.py` | 어댑터 기반, `agy` 로그인 홈 격리, CLI 자체 사본·따라가기(§4.7) |
+| `orch-engine` | `src/orch/checks/junit.py`, `checks/static.py`, `acceptance.py` | JUnit XML 파서, 정적 검사, 수락 테스트 ref 고정(§3.1, §8.1) |
+| `orch-mergeq`(병합 큐), 나머지는 `orch-engine` | `src/orch/mergeq.py`, `admission.py`, `classify.py`, `problem_codes.py`, `sizing.py` | 직렬 병합 큐, 메모리 입장 심사, 실패 분류, 크기 계산(`oneway.py`가 이 크기 신호를 다시 쓴다. 블라인드 판정 `judge.py`는 입력이 늘어 [8.2]로 옮겼다) |
+| `orch-engine` | `src/orch/peercheck.py`, `redact.py`, `selfdeadline.py`, `watchdog.py`, `proc.py`, `owner_names.py` | 터미널 프로세스 검사, 비밀값 가림, 프로세스 그룹·감시·작성자 이름 |
+| `orch-engine` | `src/orch/measure/mac.py`, `measure/linux.py`, `measure/record.py` | macOS·Linux 자원 측정 |
+| `orch-engine` | `src/orch/runners/docker.py`, `runners/remote.py`, `runners/base.py` | Docker 모드의 R2 실행기와 원격 실행기 |
+| P1b(`orch-commander`, Rust 첫 판 밖), 개발 도구는 `xtask` | `src/orch/mcp/server.py`, `mcp/tools.py`, `src/orch/dev/*` | P1b 지휘관 MCP 경계 및 P0 개발·적합성 시험 도구 |
+
+### 8.2 옮기며 넓히기 (참조 동작 + v5 확장)
+
+| Rust 위치 | 참조(Python) | 바꾸는 내용 |
+|---|---|---|
+| `orch-contract` | `src/orch/ids.py` | 새 id 종류 `D`(패키지 요청), `F`(피드백), `B`(브리핑), `K`(개인 스킬), `N`(교훈 후보) 추가([12.1]) |
+| `orch-contract`(공유 열거형), `orch-engine` | `src/orch/model.py`, `src/orch/types.py` | `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`, `GoalPhase`, `ApprovalMode`, `IsolationMode`(`local`·`docker`), `Attempt.reported_model`, `Goal.playbook`(`PlaybookKind`, [7.3]. 카드는 물려받고 교훈 카드는 `gardening`), `Attempt.mode`(`AttemptMode`, [7.14]), `Outcome.NEGATIVE_RESULT`([10장] X36) 추가(`U53`, `U54`, `U57`) |
+| `orch-adapter-claude`, `orch-adapter-agy` | `src/orch/adapters/claude.py`, `adapters/agy.py` | 활동 피드([6.2])용 도구→동사 상수, init `reported_model` 기록. Claude 스트림의 `rate_limit_event`(이미 있는 `_parse_rate_limit`)와 `agy usage`·`agy models` 조회를 한도 관측·모델 감지로 넘긴다(`U44`, `U45`). R1 실행 잠금은 개인 스킬이 있든 없든 바이트까지 같고([4.4]), 환경 캐시 항목을 읽기 전용으로 더 연다([10장] X29) |
+| `orch-engine`(감지), 각 어댑터(버전·로그인 확인) | `src/orch/adapters/detect.py`, `creds.py` | 1단 자동 감지(`DetectReport`, `CliDetect.quota_source`·`catalog_source`), 다중 제공사 로그인·API 키(`U46`, `U11`), 무료 등급 약관 표시(`U18`), 어댑터 없는 CLI `detect_only`([10장] X22), Linux Claude 작업자 전제 확인(`bwrap`·`socat`·짧은 자체 시험, [3.1]). 비밀값은 플랫폼 경계의 `SecretStore`([7.11])로 읽는다 |
+| `orch-engine` | `src/orch/cards.py`, `checks/criteria.py`, `manager/checking.py` | `done_criteria`의 `{"check": …}`·`{"proof": …}` 참조, `VerificationSpec` 실행기 분기(로컬 모드·Docker 모드), 카드 난이도(`U9`, `U21`), 플레이북 물려받기(`U53`). 검사 순서([7.8] 규칙 8), 수집 수 확인(규칙 14), '못 돌림 ≠ 통과'(규칙 15)를 지킨다(`U49`, `U55`) |
+| `orch-engine` | `src/orch/protected.py`, `checks/nonexec.py`, `envbuild.py` | 레포별 `protected_extra`(`.orch/**`), 의존성 파일 보호와 `dependency_unmanaged`([10장] X27), `EnvPolicy.deny_patterns` 2중 방어(로컬 모드 검사 환경에도 같게). 저장소 안 규칙·스킬 차단은 그대로. Seed 가드레일 설정 파일을 보호 파일에 더하고([10장] X30), `.orch/features/**`만 일반 카드 경로로 빼며([10장] X33), 막는 검사 `feature_map_format`(`U52`)을 더한다 |
+| `orch-engine` | `src/orch/handoff.py` | `missing_dependency{ecosystem, name, version_spec, change, reason}`(`change`는 `add`·`upgrade`·`remove`), `human_hint`, `offering=human` 인계. `render_worker_prompt`의 개인 스킬 블록([4.4]). 전제 재점검 지시문 틀(`U54`, 내용은 [7.14], [10장] X31). 플레이북별 지시(`bugfix`는 원전 원칙 `fix-root-causes`)와 Feature Map 함께 고치기(`U52`). 틀의 규칙마다 id를 달고, 코드에서 읽을 수 없는 것만 적으며 강조를 남발하지 않는다(`U50`) |
+| `orch-engine` | `src/orch/router.py`, `control/schema.py`, `control/init.py`, `control/snapshot.py`, `control/templates/policy.toml` | v5 정책 섹션([12.2]), 파서 배치표·목표별 모델 덮어쓰기(`U6`, `U9`, `U14`), 한도 아낄 순서(`U17`). 전제 재점검 모델 고르기([10장] X31), arena 두 후보와 비교 판정자 고르기(`U53`)는 [7.14] 순서를 따른다. 한도 보기가 허락하면 검증·반례 역할에 회사마다 가장 강한 모델을 먼저 고른다(`U56`) |
+| `orch-store`(이전은 공유) | `src/orch/store/db.py`, `store/repo.py` | 마이그레이션 `_V4`와 신규 표 DAO([12.1]), 원장 `role_tag`(`U56`) |
+| `orch-contract`(메시지 모양), `orch-engine`(서버), `orch-client`(클라이언트) | `src/orch/human/protocol.py`, `server.py`, `client.py`, `render.py`, `wordtable.py` | `ux_hello`, `ux_subscribe`, `ux_lease`, `ux_act`, `ux_query`, `StatusJson`, 쉬운 UI 라벨 별칭. `server.py`는 `identity_confirm`과 품질 전략 액션([7.5])을 받고, 피어 검사와 `STOP_ONLY_OPS`는 그대로 둔다. `proof_open`은 산출물 id만 받아 엔진이 만든 `proofs/` 아래 파일 경로(`ProofFilePath`)를 돌려주고, 여는 일은 TUI가 한다([7.11], [11장] I5) |
+| `orch-engine` | `src/orch/human/identity.py` | 확인 코드가 필요한 액션(`hold_accept_replan` 포함)에 `NEEDS_IDENTITY` + `IdentityChallenge`로 답하고 `identity_confirm{challenge_id, code}`를 검증한다. 요청자가 TUI면 풀스크린 터미널에 아무것도 쓰지 않는다. TUI 밖 CLI(`orch unhold` 등)는 v4 tty 동작 그대로([7.11], [10장] X25) |
+| `orch-engine` | `src/orch/manager/core.py`, `repos.py`, `ops.py`, `schedule.py`, `merging.py`, `recovery.py`, `r2places.py`, `setup_checks.py`, `places.py`, `watch.py` | 포그라운드 임대·자동 복구(`U34`), 레포별 `full_test`(X1), 사람 기본 브랜치 매핑(X2), M1 우선순위·미리 보기, 설정 보안 등급 판정(X8: Docker 모드 → 로컬 모드와 `[seed] guardrails` 낮추기는 약화), `Auto` 1회 재계획(X10), 패키지 Auto 규칙과 잠금 파일 관리 커밋(X9, X27), 로컬 모드의 `untrusted_inputs` 거절. 품질 전략: 마일스톤 증거 요청과 `proof_failed`(`U51`), 보류 항목의 전제 보고·재계획안(`U54`), '기준 약화' 재계획안 붙잡기와 `spec_amendments` 기록([10장] X31), arena 띄우기·기록·가져오기 카드(`U53`), `hillclimb_decision` 항목([10장] X36), '중요한 것만 검토'의 `one_way_review` 대기(`U57`, [10장] X35), 원장 `role_tag`(`U56`) |
+| `orch-engine` | `src/orch/judge.py`, `manager/judging.py`, `control/templates/rubrics/` | 블라인드 판정(§8.2)은 그대로 두고 관리 프로그램이 만든 사실만 더한다: `ProofBundle` 요약과 흔들림(`U51`), `comment_density`와 `gate_weakening`의 사실 항목(`U55`), `feature_map_stale`(`U52`). 루브릭(§9.3 제어 파일)에 id가 붙은 항목 넷을 더한다(`comment_flood`, `symptom_patch`, `implementation_test`, Feature Map 갱신, [7.8]). 판정자는 되돌리기 어려운 변경 표시에 한 줄(`OneWayFlag.judge_note`)을 더할 수 있다(`U57`). arena 비교 판정도 여기서 한다([7.14], 원전 명령 `/arena`). breaker(§8.3)는 실행으로 재현된 반례만 남기고(원전 명령 `/interrogate`), 상태가 선언된 구역에서는 상태 차트를 모델로 상태 기반 속성 테스트를 쓴다([7.8], `U55`) |
+| `orch`(실행 파일), `orch-client`(stop·status), `orch-engine`(경로·gitops·플랫폼) | `src/orch/cli/__init__.py`, `commands.py`, `backend.py`, `setup.py`, `home.py`, `launchd.py`, `paths.py`, `gitops.py` | `orch` TUI 진입(`--mouse`·`--no-mouse`), `orch stop`·`orch status --json`은 `orch-client`만 부름([2.4]), `orch doctor`(`U5`), 플랫폼 경계 위임. `paths.py`에 환경 캐시 루트([4.2])와 Linux 비밀값 폴더를 더한다. `gitops.py`의 `materialize`는 그대로 쓰고, 미리 보기(`previews/<goal_id>/`)와 사람 수정 폴더(`human/<card_id>/`)도 이것으로만 만든다 |
+| `orch-engine` | `src/orch/pipeline.py` | 시도 한 번에 품질 단계를 더한다([7.8] 순서): build 카드는 결정적 검사 → 플레이북이 부르면 후보 SHA 구동 증거(필수 증거 실패는 결정적 검사 실패처럼 셈, `U51`) → 되돌리기 어려운 변경 분류(`oneway.py`) → 판정. test·chore 카드는 red-on-base(`BasePolarity`, [10장] X34). 같은 관문 2연속 실패 뒤 `AttemptMode.PREMISE_REVIEW`, `premise_broken`이면 Planner Lite 재계획 초안([10장] X31). `hillclimb` 실험이 시드 잡음 폭(§8.7)을 못 넘으면 `Outcome.NEGATIVE_RESULT`([10장] X36) |
+
+### 8.3 새로 만들기 (참조 구현 없음)
+
+| 구분 | Rust 위치 · 기능 이름 | 역할 |
+|---|---|---|
+| **공유 계약(0-B)** | `orch-contract` · `reduce`, `limits`, `status_schema.json`<br/>`orch-mock` · `MockEngine`, `scenarios/*.json` | [7장] 공유 계약 타입과 순수 리듀서, `orch status --json`의 고정 JSON Schema(`orch-contract`). Mock 엔진과 전 화면 시나리오(`orch-mock`). 순수 도우미 `derive_limit_row`(가장 최근 `LimitObservation`과 지금 시각 → `LimitRow`, [7.3])는 엔진 `quota`와 Mock이 같이 쓴다. 품질 전략 계약(위치는 [7.14] 표)과 `LimitObservation`도 여기 있다 |
+| **Track A (엔진)** | `orch-engine` · `runners/local` | 로컬 모드 검사 실행기([4.2]): 검사용 사본에서 내 계정으로 돌린다(OS 샌드박스·망 차단 없음). §7.2 allowlist 환경과 민감 변수 비우기, 외부 API loopback 스텁, 환경 캐시 항목 연결. R2 작업 모델(참조: `runners/base.py`)과 결과 회수는 그대로 옮긴다 |
+| | `orch-engine` · `envcache` | 환경 캐시([4.2], `U48`): 키 계산, 저장소 밖 orch 캐시 루트에 복사 모드로 빌드, 바꾸지 않는 항목(패키지 변경은 새 항목), 검사·작업자(R1)에 읽기 전용 노출, 쓰기가 필요한 스택의 검사별 개인 사본, 안 쓰는 항목 정리 |
+| | `orch-engine` · `quota` | 한도 관측(`U44`, [10장] X26): `quota_observations` 기록, `derive_limit_row`로 `LimitRow` 만들기, 본인 몫 예약(`U7`), 모름 계정의 조심스러운 출발 + AIMD 동시 작업 상한, 소모 예상, 카운트다운 멈춤 판정(`U20`), agy 조회 주기 |
+| | `orch-engine` · `checks/smoke`, `checks/metric`, `checks/artifact` | `VerificationSpec` HTTP·CLI 스모크, ML 지표, 산출물 검사기. 구동 증거(`proof/`)가 이 실행 부분을 다시 쓴다 |
+| | `orch-engine` · `checks/gate_weakening` | 게이트 약화 감지(`U55`, 목록은 [7.8] 규칙 14): 검사를 느슨하게 만드는 diff를 파일·줄과 함께 FAIL로 잡고, 판정에 넘길 사실 항목을 낸다. Python·TypeScript부터, 그 밖은 스택 틀이 규칙을 준다 |
+| | `orch-engine` · `checks/ratchet` | 래칫(`U49`, 검사 코드 `ratchet_regressed`): 가드레일을 다 켤 수 없는 기존 저장소에서 화면 2 때 감지한 도구로 (규칙 id, 파일)별 위반 수 기준선을 잡아 `ratchet_baselines`([12.1])에 둔다(`VerificationSpec.ratchet`의 원본, 저장소 밖). 카드는 어떤 수도 올릴 수 없고 새 파일은 0에서 시작하며, 병합이 수를 낮추면 기준선도 따라 내려간다 |
+| | `orch-engine` · `oneway` | 되돌리기 어려운 변경 분류(`U57`, [10장] X35): `sizing.py`의 크기 신호(§8.3)를 다시 써서 후보 diff를 결정적으로 `OneWayKind` 8종으로 나누고, 표시된 카드를 최소 `standard`로 올리며, 엔진 문구 키와 diff 사실로 세 줄 설명(`OneWayFlag`)을 만든다. 결과는 `attempts.one_way_json` |
+| | `orch-engine` · `phase0/`(intake, questions, blueprint, seed, planner, envprep) | 화면 0~3 백엔드: 동적 역질문, 하이브리드 설계안, Seed 커밋, 환경 준비, Planner Lite. 설계안에 플레이북과 이유, 가드레일 목록, 상태 목록, arena 질문을 싣는다([7.7], `U53`). 역질문과 설계안은 되돌리기 어려운 설계 선택에만 사람 주의를 쓴다(`U57`, [5.2]). Seed 커밋에 가드레일 설정(`U49`)과 구역별 Feature Map 틀(`U52`)을 넣는다. Planner Lite는 플레이북 틀로 M1~M3을 짜고, Feature Map을 읽고, `premise_broken` 뒤 재계획 초안을 쓴다(`U54`) |
+| | `orch-engine` · `skills/`(catalog, matcher) | 개인 스킬 폴더 스캔(아무것도 실행하지 않음), 확인 상태(`SkillState`)와 `skills_confirm`, 비밀값 검사에 걸린 스킬 자동 제외, '이 환경에서 못 씀' 표시, 확인된 스킬 중 최대 3개 매칭(`U42`, [4.4]) |
+| | `orch-engine` · `parser_model`, `estimate`, `activity` | 파서 배치표(`U6`, `U9`. 검증 몫 목표를 따름, `U56`), 공식 무료 모델 목록 읽기·서빙 모델 변화 감지(`U45`), 로컬 기록 기반 예상 시간(`U13`), 결정적 1줄 활동 피드([6.2]. `ActivityVerb.PROVING`·`PREMISE_REVIEW`와 엔진 단계 글 `ActivityLine.stage`, [7.3]) |
+| | `orch-engine` · `landing`, `briefing`, `doctor` | 원클릭 착지·되돌리기([5.6], `U31`, `U32`. 사람 저장소로는 `git fetch`로만 객체를 옮김), 지난 요약·완료 브리핑([6.6], `U34`), 통합 점검(`U5`. 한도 관측 수준, Linux Claude 작업자 전제, 스킬 재스캔 포함). 완료 브리핑([7.10])은 엔진 사실로만 [5.6]의 순서대로 조립한다: 구동 증거(맨 위, 흔들림·"검사 못 돌림" 표시, `U51`), 되돌리기 어려운 변경(그다음, `U57`), 결과 요약(`stats`·검증 몫 `verify_share`·한도, 바로 확인 `outputs`, `U56`), '이 결과가 기대는 것'(`TrustedBase`), '요청과 달라진 점'(`SpecAmendment`, `spec_amendments`, `U54`), 규칙 정리(교훈 후보 `lessons`·정리 후보 `idle_rules`, `U50`), 바뀐 코드(diff는 한 키 뒤). 완료 브리핑과 `doctor`는 지난 30개 목표 동안 발동하지 않은 규칙 id를 '정리 후보'(`Briefing.idle_rules`)로만 보인다(`rule_firings`, `U50`) |
+| | `orch-engine` · `uxview`(생성기)<br/>`orch-client` · 소켓 `EngineClient` | `Snapshot`·`UxEvent` 생성기와 실제 `EngineClient` 구현. 품질 전략 이벤트([7.6])도 여기서 낸다 |
+| | `orch-engine` · `platform/`(daemon, notify, secrets) | [7.11] OS 추상화 구현(macOS·Linux). `secrets.py`는 `SecretStore` 두 구현(macOS 로그인 키체인, Linux 0600 파일)과 `safe_suspend` 안에서 도는 무에코 입력 도우미([10장] X28) |
+| | `orch-engine` · `playbooks` | 플레이북 5종(`U53`, 틀의 내용은 [7.7])을 한곳에 둔다: 마일스톤 틀과 역할(`MilestoneRole`), 기본 구동 증거, 역할별 `BasePolarity`(기본 `MUST_FAIL`, `gardening` `lock`만 `MUST_PASS`, [10장] X34), 전제 재점검 정책, `hillclimb` 멈춤 규칙([10장] X36), `prototype`의 arena. 파서·Planner Lite에 매칭 근거(예: 스택 트레이스 → `bugfix`)와 이유를 낸다 |
+| | `orch-engine` · `seed/guardrails/<stack>/`, `seed/guardrails` | Seed 기본 가드레일(`U49`, [10장] X30, 스택별 도구는 [5.3]). 판 번호가 있는 고정 틀이고 AI가 쓴 코드가 아니다. `skeleton`에서 레이어 지도를 만들고, 화면 1의 `GuardrailSpec` 목록을 내고, 설정 파일을 Seed 커밋에 쓰고, 규칙마다 비실행 검사로 잇는다. 기존 저장소는 쓰던 도구를 잇는다([3.1]). 강도는 `[seed] guardrails`([12.2]) |
+| | `orch-engine` · `proof/`(runner, web, http, cli, ml, statechart) | 구동 증거 수집(`U51`, 규칙은 [7.8], 결과 모양은 [7.10]). 관리 프로그램이 직접 돌린 것만 증거다. `runner.py`는 결정적 검사 뒤 `ProofStep`을 [7.8] 규칙대로(공개 진입점, 주입한 시계·시드) 돌리고, 브리핑용 글 증거는 두 번 돌려 다르면 흔들림(`ProofArtifact.flaky`)으로 표시한다. `web.py`(Playwright headless 스크린샷·DOM), `http.py`, `cli.py`, `ml.py`(시드 잡음 폭과 함께 잰 CV 점수, 제출 제한), `statechart.py`(Mermaid `stateDiagram-v2`, 안 지나간 전이, `pstack`의 `/statechart`처럼). 파일은 상태 디렉터리 `proofs/<goal_id>/`에 두고 `proof_ready`를 낸다 |
+| | `orch-engine` · `featuremap` | Feature Map(`U52`, [10장] X33, 검사는 [7.8]): `.orch/features/README.md`와 구역마다 `<area>.md`(제목 넷, 4KiB 이하, `verification-skill-example`의 기능 지도 형식)를 다룬다(구역 → 경로의 원본은 X33). Seed가 `skeleton` 구역마다 틀을 만들고, 기존 저장소는 구역을 처음 건드리는 카드가 더한다. Planner Lite·파서는 믿을 수 없는 블록 안에 넣어 읽고, M3 회귀 스윕은 README 순서대로 `어떻게 구동하나` 항목을 돈다. DB에 두지 않는다(`FeatureMapRef`) |
+| | `orch-engine` · `lessons` | 실수 구조화 루프(`U50`, 원전 원칙 `encode-lessons-in-structure`, 원전 명령 `/correct`, 흐름은 [5.5]·[6.4]): 실패 서명([7.10])을 시도·목표를 넘어 묶고, 서로 다른 카드 2장이나 같은 뜻의 힌트 2번이면 `LessonCandidate`(`source="recurrence"`)를 만든다. 기존 저장소의 빠진 가드레일은 첫 목표의 완료 브리핑 뒤 한 번 `source="setup"`으로 낸다(`U49`). 장치는 `GuardKind` 순서로 고르고 초안은 `gardening` 카드다(보호된 가드레일 설정을 건드리면 `kind=plan`, §9.3). 규칙 발동 원장 `rule_firings`도 여기서 쓴다 |
+| | `orch-engine` · `checks/deslop` | Deslop(`U55`)과 red-on-base 실행기([7.8]). 안 쓰는 코드·임시 땜질은 켜진 가드레일 규칙이 막고, 더한 줄의 `comment_density`는 판정에 넘기는 사실이다. test·chore 카드가 더하거나 바꾼 테스트를 base + 테스트 변경분만 얹은 트리에서 하나씩 돌려 `BasePolarity`와 견준다(`test_passes_on_base`, `test_fails_on_base`, [10장] X34) |
+| **Track B (TUI)** | `orch-tui` · `app`, `state`, `keymap`, `autocomplete`, `clipboard`, `selection`, `opener`, `i18n`, `locales/ko.toml`, `locales/en.toml` | TUI 진입 함수와 실행 구조(`app`: EngineLink 임대 심장 박동 작업, `safe_suspend` 래퍼, `Ctrl+T` 마우스 전환(`U47`)), 리듀서 상태 스토어, 한글 안전 키맵, 규칙 자동완성(`U28`, `U29`), 클립보드([6.9]), 앱 안 글 고르기(`selection`, [6.9]), 증거 파일 열기(`opener`: `proof_open`이 돌려준 경로를 `open`·`xdg-open`에 argv로 넘김, SSH면 경로만, [7.11]), EN/KO 로케일 |
+| | `orch-tui` · `screens/`(onboard, settings, doctor, phase0_intake, phase0_blueprint, phase0_prepare, phase0_plan, home, diagnosis, briefing, orchestration, models_modal, exit_modal, identity_modal, command_palette) | 1단 온보딩, 설정 `[o]`, `doctor`, 화면 0~5, 홈 대시보드, 3탭 진단, 지난 요약, `w` 실행 구성, 목표 모델 모달, `q` 모달, 확인 코드 모달(본인 확인), `Ctrl+P` 명령 찾기. 품질 전략 표시: 화면 1의 플레이북 칩·가드레일 목록·arena 질문, 화면 5와 M1 미리 보기의 증거 우선 배치([5.6]), 3탭 진단의 전제 보고와 재계획안(`Enter` → 확인 코드), 모델 화면의 검증 몫([6.12]) |
+| | `orch-tui` · `widgets/`(header_badges, todo_board, card_list, live_peek, input_bar, paste_chip, scroll_follow, progress_eta, diff_view, proof_block, playbook_chip, lesson_item) | 상단 배지, 2단 할 일(품질 전략 항목 포함, [6.4]), 카드 목록, Live Peek, 자동완성 입력 칸, 붙여넣기 칩, 스크롤 따라가기(`U1`), 진행·예상 바(`U13`), diff 뷰. 구동 증거 블록(`U51`, [7.10]), 플레이북 칩(`U53`), 교훈 항목(`U50`). 피드 줄은 엔진의 활동 줄을 그대로 그린다(`U54`) |
 
 ## 9. Track A(엔진) · Track B(TUI) 파일 소유권 경계
 
-두 사람이 각자 브랜치에서 동시에 개발해도 머지 충돌이 나지 않도록 소유권을 겹침 없이 가른다.
+두 사람이 각자 브랜치에서 동시에 개발해도 머지 충돌이 나지 않도록 소유권을 크레이트 단위로 겹침 없이 가른다. 담당은 지금 레인대로(엔진 팀 A, 화면 팀 B) 적었고 두 팀이 협의한 뒤 바뀔 수 있다. 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙 때문에 계정을 따른다([RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 3절).
 
 | 영역 | 소유 | 경로 | 규칙 |
 |---|---|---|---|
-| **공유 계약** | 0-B에서 고정 · 변경 시 양측 합의 PR | `src/orch/contract/ux/**`, `tests/contract/**`, `pyproject.toml`(`tui` 선택 의존성) | 계약 변경 PR은 `schema.json`과 `MockEngine` 시나리오를 함께 갱신해 `main`에 먼저 머지한다 |
-| **Track A** | 엔진 담당자 독점 | `src/orch/**` 중 `src/orch/ui/**`·`src/orch/contract/ux/**` 제외 전부, `tests/**` 중 `tests/ui/**`·`tests/contract/**` 제외 전부 | `orch.ui`와 `textual`을 import하지 않는다(`orch.cli`의 `TUI_ENTRY` 지연 로드만 예외) |
-| **Track B** | TUI 담당자 독점 | `src/orch/ui/**`, `tests/ui/**` | `orch.contract.ux.*` 외의 어떤 `orch.*` 모듈도 import하지 않는다 |
+| **공유(계약·기반)** | 0-B에서 고정 · 변경 시 양측 합의 PR(`c/` 브랜치) | `crates/orch-contract/**`, `crates/orch-harness/**`, `crates/orch-store/migrations/**`, `crates/orch-client/**`, `crates/orch-mock/**`, `crates/orch/**`, `xtask/**`, workspace `Cargo.toml` | 계약 변경 PR은 `MockEngine` 시나리오(와 바뀌었으면 `StatusJson` 스키마)를 함께 갱신해 `main`에 먼저 머지한다 |
+| **Track A** | 엔진 담당 | `crates/orch-engine/**`, `crates/orch-store/**`(이전 제외), `crates/orch-mergeq/**`, `crates/orch-mergeq-model/**`, `crates/orch-adapter-claude/**`, `crates/orch-adapter-agy/**` | `orch-tui`에 의존하지 않는다. 어댑터는 `orch-engine`·`orch-store`에 의존하지 않는다 |
+| **Track B** | TUI 담당 | `crates/orch-tui/**`, `crates/orch-adapter-codex/**` | `orch-tui`는 `orch-contract`와 `orch-client`만 의존한다(`orch-mock`은 시험 의존으로만) |
 
-**Track B가 가진 실행 구조:** `src/orch/ui/app.py`의 재기동 실행기(`Ctrl+T`, [6.13]. 화면 상태는 `RelaunchState`([7.14])로 넘김), 엔진 구독(`ux_subscribe{lease=true}`)과 5초마다 `ux_lease` 임대 심장 박동을 보내는 EngineLink 스레드([7.6]), 모든 suspend 흐름을 감싸는 `safe_suspend` 래퍼는 Track B 소유다. EngineLink는 계약의 `EngineClient`만 쓰므로 import 규칙을 지키고, 재기동이나 suspend 중에도 15초 임대가 끊기지 않는다([2.3]).
+**Track B가 가진 실행 구조:** `orch-tui`의 실행 구조, 엔진 구독(`ux_subscribe{lease=true}`)과 5초마다 `ux_lease` 임대 심장 박동을 보내는 EngineLink 작업([7.6]), 모든 터미널 넘기기를 감싸는 `safe_suspend` 래퍼, `Ctrl+T` 마우스 전환([6.13])은 Track B 소유다. EngineLink는 `EngineClient` trait만 쓰므로 의존 규칙을 지키고, 터미널을 넘긴 동안에도 15초 임대가 끊기지 않는다([2.3]).
 
-**품질 전략 모듈의 소유([8.3]):** Track A는 거기 나온 엔진 쪽 품질 모듈과 `briefing.py`의 블록 조립, `pipeline.py`·`router.py`·`phase0/planner.py`·`judge.py`·루브릭 틀 변경, 원장 `role_tag`를 맡는다. Track B는 증거 블록·플레이북 칩·교훈 항목 위젯, 품질 전략 할 일 항목, 화면 1·3탭 진단·화면 5·모델 화면의 표시, 피드 줄, `ui/opener.py`를 맡는다. 둘 사이의 타입과 순수 도우미 `contract/ux/limits.py`(`derive_limit_row`)는 `contract/ux`에 있어 0-B에서 함께 고정한다. Track B는 `proof_open`이 돌려준 경로만 연다([11장] I5). 분류·수집·검사는 엔진 안에서 끝나므로 import 규칙이 그대로 지켜진다.
+**품질 전략 기능의 소유([8.3]):** Track A는 거기 나온 엔진 쪽 품질 기능과 `briefing`의 블록 조립, `pipeline`·`router`·`phase0/planner`·`judge`·루브릭 틀 변경, 원장 `role_tag`를 맡는다. Track B는 증거 블록·플레이북 칩·교훈 항목 위젯, 품질 전략 할 일 항목, 화면 1·3탭 진단·화면 5·모델 화면의 표시, 피드 줄, `opener`를 맡는다. 둘 사이의 타입과 순수 도우미 `derive_limit_row`는 `orch-contract`에 있어 0-B에서 함께 고정한다. Track B는 `proof_open`이 돌려준 경로만 연다([11장] I5). 분류·수집·검사는 엔진 안에서 끝나므로 의존 규칙이 그대로 지켜진다.
 
-**코드로 강제하는 경계 시험(0-B에 추가, `tests/contract/test_ux_boundaries.py`):**
-1. AST/import 검사: `src/orch/contract/ux/`는 표준 라이브러리와 `orch.model`·`orch.types`·`orch.ids`·`orch.events`·`orch.human.protocol` 외에는 import하지 않는다.
-2. AST/import 검사: `src/orch/ui/`는 `orch.contract.ux` 외의 `orch.*`를 import하지 않는다.
-3. 프로세스 시험: `orch stop`과 `orch status --json` 실행 뒤 `sys.modules`에 `textual`과 `orch.ui`가 없다.
-4. 시나리오 결합 시험: Track A가 실제 엔진에서 낸 `Snapshot` + `UxEvent`가 `contract/ux/reduce.py`를 통과해 Track B 위젯에 그대로 그려진다.
+**코드로 강제하는 경계 시험(0-B에 추가):**
+1. 의존 방향 검사: `xtask`가 `cargo metadata`로 의존 그래프를 읽어 [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 5절 금지 규칙(계약은 serde만, TUI는 계약·클라이언트만, 엔진은 TUI 불가, 어댑터는 엔진·DB 불가, 병합 큐 상태 기계는 표준 라이브러리만)과 맞는지 CI에서 확인한다. Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패하므로, 이 검사는 누가 의존성 한 줄을 더해 규칙을 뚫는 것을 막는다. Python 판의 AST/import 검사를 대신한다.
+2. 경로 시험: `orch stop`과 `orch status --json`은 `orch-client`만 부르고, 엔진·TUI를 초기화하지 않으며 터미널을 raw 모드로 바꾸지 않는다(PTY에서 실행한 뒤 터미널 설정이 그대로인지 확인). Python 판의 `sys.modules` 시험을 대신한다.
+3. 시나리오 결합 시험: Track A가 실제 엔진에서 낸 `Snapshot` + `UxEvent`가 `orch-contract`의 `reduce`를 통과해 Track B 위젯에 그대로 그려진다.
 
 ## 10. v4(`DESIGN.md`)와의 충돌과 해결안
 
@@ -2538,7 +2540,7 @@ v4 정본과 v5 UX 설계가 부딪히는 지점을 숨기지 않고 모두 번�
 | **X17** | 제공사 한도 소진 판정(§4.5, §17.6) | `"한도 아끼기"` 프리셋에서 제공사 간 비교 금지(`U17`) | 요금제 크기가 다른 제공사끼리 비율 비교·자동 환산을 하지 않고, 사람이 정한 **아낄 순서**를 따른다. 비율은 한 제공사 안에서만 표시한다 |
 | **X18** | ML 지표 채점·홀드아웃 격리(§8.7) | 로컬 모드는 검사가 내 계정으로 돌아 Docker R2보다 격리가 약함([7.8]) | 채점 스크립트·홀드아웃을 저장소 밖 상태 디렉터리 `datasets/`에 두고 작업자에게 주지 않는다. 로컬 모드에서는 배지 `"지표 격리 약함"`을 띄우고 대회용은 Docker 모드를 권한다 |
 | **X19** | 홈 화면 `c` 키 = 지휘관 화면(§18.1, P1b) | v5 화면들에서 `c`를 복사·취소에 사용([6.11]) | 지휘관 화면 단축키를 `m`으로 옮긴다(P1b 구현 전이라 호환 비용 없음) |
-| **X20** | 홈 화면 `raw ANSI`(`cli/home.py`). 사람이 치는 명령은 `orch`와 `orch stop` 둘(§18.1) | Textual 풀스크린 TUI 전환([2.2], [2.4]) | `orch --legacy-home` 폴백을 이행 기간 동안 남기고, 통합 점검 `orch doctor`(`U5`)를 사람 명령으로 더한다. `orch stop`·`orch status --json`은 Textual 없이 돈다 |
+| **X20** | 홈 화면 `raw ANSI`(`cli/home.py`). 사람이 치는 명령은 `orch`와 `orch stop` 둘(§18.1) | Ratatui 풀스크린 TUI 전환([2.2], [2.4]) | Rust 판은 처음부터 Ratatui TUI 하나라 raw ANSI 홈 폴백(`--legacy-home`)을 두지 않는다. 통합 점검 `orch doctor`(`U5`)를 사람 명령으로 더한다. `orch stop`·`orch status --json`은 `orch-client`만 부르고 TUI를 초기화하지 않는다 |
 | **X21** | 서빙 모델·지휘관 표시는 P2 전체판(§18) | v5 TUI 첫 판부터 모델·실행 구성 노출([6.12], `U24`) | 이미 DB에 있는 필드에 `attempts.reported_model`만 더해 첫 판부터 보여 준다. 코드에 모델 id 상수 금지(§4.1, `tests/test_no_model_ids.py`)는 그대로 지킨다 |
 | **X22** | 지원 어댑터(`claude`, `agy`, 선택 `codex`)만 취급 | 1단 감지표가 `gemini`, `opencode` 등도 PATH에서 발견([2.1], [3.1]) | 어댑터 없는 CLI는 `"감지됨 · 아직 지원 안 함"`(`adapter="detect_only"`)으로만 보여 주고 실행 경로에는 넣지 않는다 |
 | **X23** | 작업자 홈·규칙 파일 전면 차단(§7.2, `claude-parent-rules`, `agy` scrub) | 사람 홈의 개인 스킬을 작업자에게 전달(`U42`, 예전 `U35`·`U36`) | **작업 대상 저장소** 안의 `.claude/`·`.agents/`·`CLAUDE.md`·`AGENTS.md`는 v4처럼 계속 완전 차단한다. **사람 홈**의 개인 스킬은 어떤 하네스 스킬 로더에도 넘기지 않는다. 관리 프로그램이 확인된 스킬 가운데 맞는 것 최대 3개의 이름·설명·`SKILL.md` 본문만 작업자(R1) 프롬프트에 평문으로 붙인다(16KiB 이하). R1 실행 잠금(Claude `--safe-mode`, `Skill` 없는 고정 도구 목록, 빈 `CLAUDE_CONFIG_DIR`, agy `--disable-slash-commands`)은 스킬이 있든 없든 바이트까지 같다. 첫 스캔 때와 내용이 바뀔 때 사람이 `Enter` 한 번으로 확인한 해시의 스킬만 보내고, 판정자(R0)와 지휘관에는 넣지 않는다([4.4]). 스킬 강화(파일 팩, 실행 가능 분류 등)는 [보관 문서 B7](SECURITY_BACKLOG_FUTURE.md#b7) |
@@ -2562,11 +2564,11 @@ v5 UX가 아무리 편해져도 아래 다섯 가지는 코드와 시험으로 �
 
 | 번호 | 불변식 | 강제 지점 |
 |---|---|---|
-| **I1** | **병합 게이트 불변:** `Auto`나 로컬 모드에서도 결정적 검사·테스트 통과, 다른 모델 판정 PASS(결정 3), 보호 파일 규칙(§9.3, 의존성 파일 포함, [10장] X27), 수락 테스트 ref 고정(§3.1)을 건너뛰지 않는다 | `mergeq.py`, `manager/merging.py`, `checks/nonexec.py`, `protected.py` |
-| **I2** | **SE4·사람 전용 결정 보호:** 사전 허가 없는 `SE4`, 3연속 보류 해제, 전체 정지 해제, 약화 설정 변경(X8. SE4 사전 허가 넓히기, 유출된 offering 다시 켜기 포함), 실행 방식 전환(포그라운드 ↔ 무인)은 `Auto`에서도 늘 TUI 확인 코드 모달을 거친다. 로컬 모드에서는 사전 허가가 있어도 `SE4`는 늘 사람이 승인한다 | `human/identity.py`, `human/server.py`, `manager/ops.py` |
-| **I3** | **`orch stop` 즉시 정지:** `orch stop`과 `!` 급정지는 모델 호출·TUI 렌더링·Textual import 없이 동작한다(§11.2) | `cli/commands.py`, `sys.modules` 시험 |
-| **I4** | **화면 글 안전:** AI·작업자·외부에서 온 글(`DisplayText`)은 엔진이 제어문자를 청소하고, TUI는 Rich 마크업을 끈 평문으로만 그린다. 동작은 DB id와 구조화된 필드에만 묶고(버튼 → id), 액션 대상·승인 해시·자동완성 후보(`U28`)를 글에서 뽑지 않는다. AI 원인 제안(`U27`)은 보기 전용이다. 사람이 화면에서 직접 드래그하거나 선택해 작업자 글을 복사하는 것은 된다(터미널 드래그, Textual 선택 + `Ctrl+C`). 원클릭 `[c]` 복사는 구조화된 `CommandSpec`과 URL에만 있다. `ActionSpec`·`CommandSpec`·`TargetRef`·`StatusJson`에는 `DisplayText` 필드가 없다 | `contract/ux/types.py`, `session.py`, Track B 위젯 시험, 0-B 구조 시험([13장]) |
-| **I5** | **미리 보기·브리핑 명령 비실행:** M1 미리 보기와 완료 브리핑의 실행 명령(`CommandSpec`)은 표시·복사 전용이며 `orch`가 직접 실행하지 않는다. 원본 저장소 조작은 `landing.py`의 고정 git 명령(`core.hooksPath=/dev/null`, CAS, `--ff-only`, 강제 push·reset 금지)만 허용한다 | `landing.py`, `ui/screens/briefing.py` |
+| **I1** | **병합 게이트 불변:** `Auto`나 로컬 모드에서도 결정적 검사·테스트 통과, 다른 모델 판정 PASS(결정 3), 보호 파일 규칙(§9.3, 의존성 파일 포함, [10장] X27), 수락 테스트 ref 고정(§3.1)을 건너뛰지 않는다 | `orch-mergeq`, `orch-engine`(병합 실행, 비실행 검사, 보호 파일). 참조: `mergeq.py`, `manager/merging.py`, `checks/nonexec.py`, `protected.py` |
+| **I2** | **SE4·사람 전용 결정 보호:** 사전 허가 없는 `SE4`, 3연속 보류 해제, 전체 정지 해제, 약화 설정 변경(X8. SE4 사전 허가 넓히기, 유출된 offering 다시 켜기 포함), 실행 방식 전환(포그라운드 ↔ 무인)은 `Auto`에서도 늘 TUI 확인 코드 모달을 거친다. 로컬 모드에서는 사전 허가가 있어도 `SE4`는 늘 사람이 승인한다 | `orch-engine`(본인 확인, 사람용 소켓 서버, 운영 동작). 참조: `human/identity.py`, `human/server.py`, `manager/ops.py` |
+| **I3** | **`orch stop` 즉시 정지:** `orch stop`과 `!` 급정지는 모델 호출·TUI 초기화 없이 동작한다(§11.2) | `orch-client`, [9장] 경로 시험(참조: `cli/commands.py`) |
+| **I4** | **화면 글 안전:** AI·작업자·외부에서 온 글(`DisplayText`)은 엔진이 제어문자를 청소하고, TUI는 그리기 직전에 제어 문자를 한 번 더 걸러 평문으로만 그린다. 동작은 DB id와 구조화된 필드에만 묶고(버튼 → id), 액션 대상·승인 해시·자동완성 후보(`U28`)를 글에서 뽑지 않는다. AI 원인 제안(`U27`)은 보기 전용이다. 사람이 화면에서 직접 드래그하거나 선택해 작업자 글을 복사하는 것은 된다(터미널 드래그, 앱 안 고르기 + `Ctrl+C`). 원클릭 `[c]` 복사는 구조화된 `CommandSpec`과 URL에만 있다. `ActionSpec`·`CommandSpec`·`TargetRef`·`StatusJson`에는 `DisplayText` 필드가 없다 | `orch-contract`(계약 타입), `orch-engine`(글 청소, 참조: `session.py`), Track B 위젯 시험, 0-B 구조 시험([13장]) |
+| **I5** | **미리 보기·브리핑 명령 비실행:** M1 미리 보기와 완료 브리핑의 실행 명령(`CommandSpec`)은 표시·복사 전용이며 `orch`가 직접 실행하지 않는다. 원본 저장소 조작은 `landing.py`의 고정 git 명령(`core.hooksPath=/dev/null`, CAS, `--ff-only`, 강제 push·reset 금지)만 허용한다 | `orch-engine` `landing`, `orch-tui` `screens/briefing` |
 
 단일 DB 작성자와 에이전트 앱 터미널의 정지 전용 규칙은 불변식 줄이 아니라 구조 규칙으로 [0장]·[2.3]에 둔다. 비밀값을 화면·소켓·로그에 내놓지 않는 규칙은 [3.1]·[6.8]·[6.10]에, 개인 스킬 전달 규칙은 [4.4]에 있다. 품질 전략으로 I1이 덮는 범위도 넓어졌다: 보호 파일에 Seed 가드레일 설정(X30), 결정적 검사에 가드레일·래칫·red-on-base(X34)·게이트 약화 감지가 들고, 구동 증거가 필수인 플레이북에서는 증거 실패도 병합을 막는다([7.8] 규칙 10). 검사를 느슨하게 만드는 diff는 그 자체로 떨어지고, 실제로 돌지 못한 필수 검사·증거는 통과로 세지 않는다(못 돌림 ≠ 통과, [4.3], [7.8]).
 
@@ -2576,7 +2578,7 @@ v5 UX가 아무리 편해져도 아래 다섯 가지는 코드와 시험으로 �
 
 ### 12.1 DB 스키마 이전 (`SCHEMA_VERSION` 3 → 4)
 
-`src/orch/store/db.py`의 append-only `MIGRATIONS` 규칙을 그대로 따른다. 기존 `_V1`, `_V2`, `_V3`는 수정하지 않고 `_V4`만 덧붙인다. v4 기존 행의 새 열은 `NULL` 또는 하위 호환 기본값으로 채워 기존 P1a DB가 무중단으로 올라간다.
+Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrations/`)는 공유라 `c/` 브랜치에서만 바꾼다([9장]). 덧붙이기만 하는 이전 규칙(참조: `src/orch/store/db.py`의 `MIGRATIONS`)을 그대로 따라, 이미 있는 이전은 고치지 않고 새 이전만 덧붙인다. 참조 구현의 `_V1`~`_V3`을 Rust로 옮겨 기존 P1a DB를 그대로 올릴지, Rust 판은 v4 스키마(`SCHEMA_VERSION` 3)에서 새로 시작할지는 0-B에서 정한다. 아래는 v4 스키마 위에 덧붙일 v5 변경이고, v4 기존 행의 새 열은 `NULL` 또는 하위 호환 기본값으로 채운다.
 
 - **기존 표 열 추가:**
   - `goals`: `phase TEXT NOT NULL DEFAULT 'running'`, `approval_mode TEXT`, `isolation TEXT`(`local` | `docker`), `landing_target TEXT`, `form TEXT`, `model_override_json TEXT` (v4 `state='needs_cards'` 행은 `phase='intake'`, `state='done'` 행은 `phase='done'`, `state='cancelled'` 행은 `phase='cancelled'`로 채움), `playbook TEXT`(`feature` | `prototype` | `bugfix` | `hillclimb` | `gardening`, `U53`. v4 기존 행은 `NULL`이고 v4 흐름 그대로)
@@ -2601,7 +2603,7 @@ v5 UX가 아무리 편해져도 아래 다섯 가지는 코드와 시험으로 �
   - `spec_amendments(id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id, card_id, kind, tests_json, evidence_json, decided_by, created_at)` — `U54` 목표 중 수락 테스트·명세 변경 한 건(`SpecAmendment`, [7.10]). `kind`는 `weaken` | `neutral` | `strengthen`, `tests_json`은 영향받은 수락 테스트 id, `evidence_json`은 전제 보고와 반례를 낸 시도의 참조, `decided_by`는 `human`(확인 코드) | `auto`(중립·강화의 보통 규칙). 완료 브리핑 "요청과 달라진 점"의 원본이다
   - `rule_firings(id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id, source, goal_id, attempt_id, created_at)` — `U50` 규칙 발동 원장(덧붙이기만). `rule_id`는 가드레일 규칙·루브릭 항목·지시문 틀 규칙의 id, `source`는 `check`(검사 실패) | `judge`(루브릭 항목별 지적). 지난 30개 목표에 한 줄도 없는 id가 '정리 후보'(`Briefing.idle_rules`)다
 - **DB에 두지 않는 것:** Feature Map(`.orch/features/**`)은 그 SHA의 저장소에서 읽는다(캐시는 선택, `U52`). '이 결과가 기대는 것'(`TrustedBase`)은 브리핑을 만들 때 조립해 `briefings.payload_json`에 남긴다.
-- **id와 상태 열거형 확장:** `orch.ids.Kind`에 `D`(패키지 요청), `F`(피드백), `B`(브리핑), `K`(개인 스킬), `N`(교훈 후보) 추가(`L`은 계보가 쓴다). `CardState`에 `waiting_env`, `HoldKind`에 `human_undo`와 `one_way`(되돌리기 어려운 변경을 사람이 붙잡음, `U57`), `Outcome`에 `negative_result`(`attempts.outcome`, [10장] X36) 추가.
+- **id와 상태 열거형 확장:** `ids.Kind`(`orch-contract`)에 `D`(패키지 요청), `F`(피드백), `B`(브리핑), `K`(개인 스킬), `N`(교훈 후보) 추가(`L`은 계보가 쓴다). `CardState`에 `waiting_env`, `HoldKind`에 `human_undo`와 `one_way`(되돌리기 어려운 변경을 사람이 붙잡음, `U57`), `Outcome`에 `negative_result`(`attempts.outcome`, [10장] X36) 추가.
 
 ### 12.2 설정 파일 이전 (`~/.config/agent-orchestrator/control/`)
 
@@ -2626,42 +2628,48 @@ v5 UX가 아무리 편해져도 아래 다섯 가지는 코드와 시험으로 �
 
 ## 13. 다음 단계 0-B 완료 기준 (계약 코드 · Mock 픽스처)
 
-Track A와 Track B가 동시에 개발을 시작하기 전, 0-B PR이 `main`에 들어가기 위한 객관적 합격 기준이다.
+Track A와 Track B가 동시에 개발을 시작하기 전, 0-B PR이 `main`에 들어가기 위한 객관적 합격 기준이다. 크레이트 배치와 의존 규칙은 [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md)를 따른다.
 
-- [ ] `src/orch/contract/ux/`에 [7장](`7.1`~`7.14`)의 모든 `@dataclass(frozen=True, kw_only=True)`, `StrEnum`, 태그 유니언, `EngineClient`, `reduce.apply`가 표준 라이브러리만으로 구현돼 있다.
-- [ ] 스키마 생성 스크립트가 `src/orch/contract/ux/schema.json`(JSON Schema 2020-12)을 만들고, 시험이 "생성 결과 == 커밋된 파일"을 확인한다.
+- [ ] Cargo workspace와 [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md) 2절의 크레이트가 한꺼번에 만들어지고, 같은 PR이 `lanes.toml`에 크레이트 경로와 레인을 더해 CODEOWNERS를 다시 만든다(같은 문서 8절).
+- [ ] `orch-contract`에 [7장](`7.1`~`7.14`)의 모든 구조체, 열거형(`#[non_exhaustive]`), 태그 유니언(`#[serde(tag = "kind")]`), 순수 리듀서 `reduce`가 serde 말고는 외부 크레이트 없이 구현돼 있다. `EngineClient` trait과 소켓 구현은 `orch-client`, `MockEngine`은 `orch-mock`에 있다.
+- [ ] `xtask`가 `orch status --json`의 `StatusJson` JSON Schema(2020-12)를 Rust 타입에서 만들고, 시험이 "생성 결과 == 커밋된 파일"을 확인한다. 내부 계약은 따로 스키마 파일을 두지 않는다([7.1]).
 - [ ] 계약 직렬화 시험이 정상 왕복과 거절 케이스(모르는 키, 빠진 필수 키, `NaN`/`Infinity`, 중복 키)를 모두 검증한다.
-- [ ] 품질 전략 계약도 같은 시험으로 왕복한다: `PlaybookKind`, `AttemptMode`, `MilestoneRole`·`BasePolarity`, `ProofKind`·`ProofStep`·`ProofArtifact`(`flaky` 포함)·`MetricValue`·`ProofBundle`, `LessonCandidate`(`source` 포함)·`GuardKind`, `FeatureMapRef`, `ArenaSpec`·`ArenaOutcome`, `GuardrailSpec`, `RatchetBaseline`, `VerifyShare`, `OneWayKind`·`OneWayFlag`(`CardRow.one_way`, `Briefing.one_way`), `TrustedBase`·`SpecAmendment`·`Briefing.idle_rules`([7.10]), `ActivityVerb.PROVING`·`PREMISE_REVIEW`와 `ActivityLine.stage`, `Outcome.NEGATIVE_RESULT`, 인계 상태 `premise_broken{premise, evidence, proposal}`(`PremiseBroken`·`Counterexample`), `LimitObservation`([7.3]), `RelaunchState`([7.14]). 새 액션(`blueprint_set_playbook`, `lesson_accept`, `lesson_dismiss`, `proof_open`, `proof_rerun`, `proof_fix_card`, `arena_pick`, `arena_drop_graft`, `hold_accept_replan`, `hillclimb_decide`, `one_way_approve`, `one_way_hold`), 할 일 종류(`lesson_suggest`, `proof_failed`, `arena_result`, `one_way_review`, `hillclimb_decision`, 전제 보고가 붙은 `unhold`), 이벤트(`proof_ready`, `lesson_suggested`, `premise_review_started`, `arena_started`, `arena_decided`), 질의(`proof`, `proof_text`, `lesson`, `lessons`, `arena`, `feature_maps`)가 스키마에 있다. 구조 시험은 `proof_open`이 `artifact_id` 말고 경로나 명령을 받지 않고 엔진이 만든 상태 디렉터리 경로만 돌려주는지, `hold_accept_replan`이 확인 코드 대상인지 본다([11장] I2, I4, I5).
-- [ ] `contract/ux/limits.py`의 `derive_limit_row`가 표준 라이브러리만 쓰는 순수 함수이고, 정확(30분 이내)·하한(오래됐지만 `resets_at` 전)·모름 경계와 `LimitSafety.UNKNOWN`을 시험이 확인한다([7.3], `U44`). Mock 엔진도 이 함수로 `LimitRow`를 만든다.
-- [ ] `DisplayText` 격리 시험이 `ActionSpec`, `CommandSpec`, `TargetRef`, `StatusJson`에 `DisplayText` 필드가 하나도 없음을 구조적으로 확인한다([11장] I4).
-- [ ] `MockEngine`과 [7.13]·[7.14] 시나리오 JSON이 화면 0 → 1 → 2 → 3 → M1 미리 보기 → 피드백 영수증 → 패키지 요청 → 3탭 진단(AI 원인 질문·힌트·직접 수정) → 완료 브리핑 → 원클릭 착지 → 되돌리기 → 자동 중단 복구까지 `reduce.apply`로 예외 없이 완주한다. 확인 코드 모달(`identity_modal_code`), 한도 3단계 표시(`home_quota_levels`: 정확·하한·모름), 스킬 확인(`skills_confirm_batch`), Auto 패키지 자동 설치 기록(`package_auto_logged`) 시나리오도 통과한다.
-- [ ] 품질 전략 Mock 시나리오([7.13])가 `reduce.apply`로 예외 없이 그려진다: `s1_playbook_auto`(스택 트레이스에서 `bugfix` 자동 선택, 칩과 이유), `s3_arena`, `s4_premise_review`(피드 줄 "전제 다시 보는 중 · 다른 회사 모델"과 보류 항목의 전제 보고·재계획안), `s4_premise_amendment_weaken`(기준 약화 재계획안이 `Auto`에서도 확인 코드를 기다림), `s4_gate_weakening`(검사 코드와 파일·줄), `s4_one_way_review`, `s4_proof_failed`(정본 `main`의 필수 M1 증거가 실패해 M1 미리 보기 대신 '지금 결정'에 `proof_failed`와 `proof_rerun`·`proof_fix_card`가 뜸), `s4_hillclimb_decision`(`hillclimb_decide`로 "실험 더 하기 / 지금 결과로 M3" 고르기), `s5_proof_web`(스크린샷 + 상태 차트, 안 지나간 전이), `s5_proof_cli`, `s5_proof_ml`(지표 + 제출 제한 확인), `s5_trusted_base`('이 결과가 기대는 것'·'요청과 달라진 점'·정리 후보·흔들림), `s5_lesson_suggest`. 화면 5와 M1 미리 보기에서는 구동 증거 블록이 diff보다 먼저 나오고, 화면 5에서는 되돌리기 어려운 변경이 구동 증거 바로 다음(다른 브리핑 항목보다 먼저)에 나온다.
-- [ ] `src/orch/ui/locales/ko.toml`과 `en.toml` 기본 골격이 있고, 모든 `MessageKey` 존재와 `{자리표시}` 일치를 확인하는 시험이 통과한다.
-- [ ] [9장]의 import 경계 시험 3종(`contract/ux` 무의존, `ui` 엔진 미-import, `orch stop`·`orch status --json`의 `textual`/`orch.ui` 미-import)이 통과한다.
-- [ ] PTY 시험: `Ctrl+T` 재기동 전환 뒤 `RelaunchState`로 넘긴 화면·포커스·입력 초안·스크롤이 그대로이고 `ux_lease` 임대(15초)가 끊기지 않는다. 통과하지 못하면 `Ctrl+T`를 "저장 후 다음 시작부터 반영"으로 낮춘다(`U47`).
-- [ ] `pyproject.toml`에 선택 의존성 `tui = ["textual>=..."]`가 추가되고(엔진 기본 `dependencies = []` 유지), `./verify.sh` 전체가 0으로 통과한다.
+- [ ] 품질 전략 계약도 같은 시험으로 왕복한다: `PlaybookKind`, `AttemptMode`, `MilestoneRole`·`BasePolarity`, `ProofKind`·`ProofStep`·`ProofArtifact`(`flaky` 포함)·`MetricValue`·`ProofBundle`, `LessonCandidate`(`source` 포함)·`GuardKind`, `FeatureMapRef`, `ArenaSpec`·`ArenaOutcome`, `GuardrailSpec`, `RatchetBaseline`, `VerifyShare`, `OneWayKind`·`OneWayFlag`(`CardRow.one_way`, `Briefing.one_way`), `TrustedBase`·`SpecAmendment`·`Briefing.idle_rules`([7.10]), `ActivityVerb.PROVING`·`PREMISE_REVIEW`와 `ActivityLine.stage`, `Outcome.NEGATIVE_RESULT`, 인계 상태 `premise_broken{premise, evidence, proposal}`(`PremiseBroken`·`Counterexample`), `LimitObservation`([7.3]). 새 액션(`blueprint_set_playbook`, `lesson_accept`, `lesson_dismiss`, `proof_open`, `proof_rerun`, `proof_fix_card`, `arena_pick`, `arena_drop_graft`, `hold_accept_replan`, `hillclimb_decide`, `one_way_approve`, `one_way_hold`), 할 일 종류(`lesson_suggest`, `proof_failed`, `arena_result`, `one_way_review`, `hillclimb_decision`, 전제 보고가 붙은 `unhold`), 이벤트(`proof_ready`, `lesson_suggested`, `premise_review_started`, `arena_started`, `arena_decided`), 질의(`proof`, `proof_text`, `lesson`, `lessons`, `arena`, `feature_maps`)가 계약 타입에 있다. 구조 시험은 `proof_open`이 `artifact_id` 말고 경로나 명령을 받지 않고 엔진이 만든 상태 디렉터리 경로만 돌려주는지, `hold_accept_replan`이 확인 코드 대상인지 본다([11장] I2, I4, I5).
+- [ ] `orch-contract`의 `derive_limit_row`가 입출력과 시계 호출 없이 지금 시각을 인자로 받는 순수 함수이고, 정확(30분 이내)·하한(오래됐지만 `resets_at` 전)·모름 경계와 `LimitSafety.UNKNOWN`을 시험이 확인한다([7.3], `U44`). Mock 엔진도 이 함수로 `LimitRow`를 만든다.
+- [ ] `DisplayText` 격리 시험이 `ActionSpec`, `CommandSpec`, `TargetRef`, `StatusJson`에 `DisplayText` 필드가 하나도 없음을 구조적으로 확인한다(타입을 훑는 시험이나 컴파일 시점 검사, [11장] I4).
+- [ ] `MockEngine`과 [7.13]·[7.14] 시나리오 JSON이 화면 0 → 1 → 2 → 3 → M1 미리 보기 → 피드백 영수증 → 패키지 요청 → 3탭 진단(AI 원인 질문·힌트·직접 수정) → 완료 브리핑 → 원클릭 착지 → 되돌리기 → 자동 중단 복구까지 `reduce`로 오류 없이 완주한다. 확인 코드 모달(`identity_modal_code`), 한도 3단계 표시(`home_quota_levels`: 정확·하한·모름), 스킬 확인(`skills_confirm_batch`), Auto 패키지 자동 설치 기록(`package_auto_logged`) 시나리오도 통과한다.
+- [ ] 품질 전략 Mock 시나리오([7.13])가 `reduce`로 오류 없이 그려진다: `s1_playbook_auto`(스택 트레이스에서 `bugfix` 자동 선택, 칩과 이유), `s3_arena`, `s4_premise_review`(피드 줄 "전제 다시 보는 중 · 다른 회사 모델"과 보류 항목의 전제 보고·재계획안), `s4_premise_amendment_weaken`(기준 약화 재계획안이 `Auto`에서도 확인 코드를 기다림), `s4_gate_weakening`(검사 코드와 파일·줄), `s4_one_way_review`, `s4_proof_failed`(정본 `main`의 필수 M1 증거가 실패해 M1 미리 보기 대신 '지금 결정'에 `proof_failed`와 `proof_rerun`·`proof_fix_card`가 뜸), `s4_hillclimb_decision`(`hillclimb_decide`로 "실험 더 하기 / 지금 결과로 M3" 고르기), `s5_proof_web`(스크린샷 + 상태 차트, 안 지나간 전이), `s5_proof_cli`, `s5_proof_ml`(지표 + 제출 제한 확인), `s5_trusted_base`('이 결과가 기대는 것'·'요청과 달라진 점'·정리 후보·흔들림), `s5_lesson_suggest`. 화면 5와 M1 미리 보기에서는 구동 증거 블록이 diff보다 먼저 나오고, 화면 5에서는 되돌리기 어려운 변경이 구동 증거 바로 다음(다른 브리핑 항목보다 먼저)에 나온다.
+- [ ] `orch-tui`의 `locales/ko.toml`과 `en.toml` 기본 골격이 있고, 모든 `MessageKey` 존재와 `{자리표시}` 일치를 확인하는 시험이 통과한다.
+- [ ] [9장]의 경계 시험(`xtask` 의존 방향 검사, `orch stop`·`orch status --json` 경로 시험)이 통과한다.
+- [ ] PTY 시험: `Ctrl+T` 실행 중 전환 뒤 화면·포커스·입력 초안·스크롤이 그대로이고 `ux_lease` 임대(15초)가 끊기지 않는다. 어떤 터미널에서 통과하지 못하면 그 터미널에서는 `Ctrl+T`를 "저장 후 다음 시작부터 반영"으로 낮춘다(`U47`).
+- [ ] CI에서 `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`가 통과하고, Python 참조 구현의 `./verify.sh`도 그대로 0으로 통과한다(참조 구현은 지우기 전까지 정답지라 깨지면 안 된다).
 - [ ] 범위 메모: 보관 문서로 옮긴 항목(호스트 샌드박스, Touch ID, 공급망 스캐너, `secret-tool`)은 0-B 범위가 아니다. 계약에 이 항목을 위한 필드·열거형·시나리오가 없는지 확인한다.
 - [ ] 범위 메모(품질 전략): 구동 증거 수집과 흔들림 재실행(`proof/`), red-on-base 실행, Seed 가드레일 틀과 연결, 게이트 약화 감지·래칫, 되돌리기 어려운 변경 분류(`oneway.py`), 실패 서명 묶기와 규칙 발동 기록(`lessons.py`), 전제 재점검과 arena 실행은 0-B 뒤의 엔진 일이다(Track A). 0-B에는 이들의 계약 필드와 Mock 픽스처만 들어간다.
 
 ## 14. 미결정 질문 (확정 전 검토 항목)
 
-본문에서 열어 둔 설계 결정 다섯 가지다. 답하지 않으면 각 항목의 추천안으로 0-B를 진행한다(`U8`). 예전 질문 3(개인 스킬 사본의 동기화 시점)은 `U42`로 닫혔고, 예전 질문 4(호스트 샌드박스를 못 쓸 때)는 호스트 샌드박스와 함께 [보관 문서 B3](SECURITY_BACKLOG_FUTURE.md#b3)로 옮겼다.
+본문에서 열어 둔 설계 결정 다섯 가지였고, 2026-12-09에 소유자가 모두 답했다(각 항목의 **결정** 줄, 이유는 [DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 3절). 5번(구현 언어)은 이 문서에 반영했고, 1~4번은 같은 날의 격리 결정(같은 문서 2절)과 함께 다음 문서 통합 PR에서 본문([3.1], [3.2], [4.1])에 반영한다. 아래 추천안과 대안은 질문 당시의 기록이다. 예전 질문 3(개인 스킬 사본의 동기화 시점)은 `U42`로 닫혔고, 예전 질문 4(호스트 샌드박스를 못 쓸 때)는 호스트 샌드박스와 함께 [보관 문서 B3](SECURITY_BACKLOG_FUTURE.md#b3)로 옮겼다.
 
 1. **1단 온보딩의 Claude 자격증명 연결 방식([3.1]):** v4 Claude 작업자는 빈 `CLAUDE_CONFIG_DIR`로 돌아 사람의 대화형 로그인을 쓰지 못한다.
    - **추천:** 1단 확인 화면 안에 `setup-token` 1회 연결 단계를 두고, `safe_suspend` 안에서 키체인(macOS)이나 0600 파일 도우미(Linux)가 값을 직접 받는다 *(v4 격리를 유지하면서 첫 화면 안에서 끝남)*.
    - 대안: 1단 포그라운드에서만 사람 로그인 디렉터리를 읽기 전용 공유하거나, API 키만으로 시작하게 한다.
+   - **결정(2026-12-09):** 사람의 평소 Claude 로그인을 그대로 쓴다(빈 `CLAUDE_CONFIG_DIR`를 없애는 격리 결정과 같이 감).
 2. **모델이 하나뿐일 때 단일 판정 허용 여부([3.1]):** CLI 1개에 등급 별칭도 1개뿐이라 결정 3(다른 모델 판정)을 채울 수 없는 경우.
    - **추천:** 빨간 `단일 판정` 배지와 명시적 경고 확인 뒤 **포그라운드 체험·해커톤(`orch/<목표>` 브랜치 착지)에서만** 허용하고, 무인 상주 모드와 `main` 자동 병합은 차단한다 *(1-CLI 오픈소스 진입 장벽을 없애면서 본선 `main` 품질을 지킴)*.
    - 대안: 모델이 하나뿐이면 실행을 아예 막는다.
+   - **결정(2026-12-09):** 추천안대로.
 3. **무인 상주(2단)·밤샘 Auto의 격리 기본값([3.2], [4.1]):** 사람이 보지 않는 동안에도 로컬 모드 검사는 내 계정으로 돌아 내 파일을 읽고 망에 닿을 수 있다.
    - **추천:** 무인 상주로 승격할 때 Docker 점검이 통과하면 기본 격리를 Docker 모드로 바꾸고, Docker가 없으면 노란 배지와 확인 코드 뒤 로컬 모드로 허용한다. `untrusted_inputs`는 언제나 Docker 모드가 필요하다 *(아무도 보지 않는 밤샘 실행을 기본으로 Docker 안에 두면서, Docker 없는 컴퓨터도 막지 않음)*.
    - 대안: 무인 상주는 Docker가 있을 때만 허용한다.
+   - **결정(2026-12-09):** 질문이 없어졌다. 검사는 늘 로컬 모드로 돌고, 대회용 ML 채점 데이터 숨기기만 선택으로 Docker를 쓴다.
 4. **Linux에서 Claude 작업자 샌드박스 전제(`bwrap`·`socat`·AppArmor)를 못 채울 때([3.1]):** Claude 자체 샌드박스는 Linux에서 `bwrap`과 `socat`이 필요하고, Ubuntu 23.10 이상에서는 AppArmor의 비특권 사용자 네임스페이스 제한이 이를 막을 수 있다. 이때 Claude 작업자는 시작하지 못한다(§7.1).
    - **추천:** 막는 문제로 띄우고 1회 해결 안내(sudo가 필요한 AppArmor 프로필)를 주며, 그동안 다른 CLI(agy)로 시작할 수 있게 한다. Claude 샌드박스 없이 돌리는 선택지는 두지 않는다 *(작업자 격리(R1)를 v4 그대로 지키면서, 막힌 사람에게 바로 갈 길을 줌)*.
    - 대안: 로컬 모드에서만 Claude 샌드박스 없이(권한 규칙만으로) 허용한다.
+   - **결정(2026-12-09):** Claude 작업자 샌드박스를 없애므로 이 전제 없이 돌린다.
 5. **v5 구현 언어 유지 vs 네이티브(Rust) 전환 시점([2.2]):** 0-B~v5 첫 오픈소스 판을 기존 Python P0/P1a 자산과 `Textual`로 갈지, 메모리·대역폭 최소화를 위해 지금 `Rust` 단일(`Ratatui`)로 새로 쓸지.
    - **추천:** v5 첫 오픈소스 판은 기존 Python P0/P1a + `Textual`로 빠르게 완주·검증하고, 0-B에서 공유 계약을 JSON 스키마로 고정해 두어 추후 필요 시 엔진이나 TUI를 Rust 단일 바이너리로 교체할 수 있게 열어 둔다 *(이미 검증된 P0/P1a 자산과 2인 병렬 속도를 살리면서 미래 이행 경로를 확보)*.
    - 대안: 0-B부터 `Rust` 단일(`Cargo Workspace`)로 전면 재작성한다.
+   - **결정(2026-12-09):** 앞으로 새로 짜는 코드는 전부 Rust(Cargo workspace, Ratatui)다. Python P0/P1a는 동작의 정답지로 얼린다([2.2], [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md)).
 
 ## 부록 A. 같이 정한 UX 결정 기록
 

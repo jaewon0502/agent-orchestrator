@@ -11,13 +11,22 @@ anything here.
 - orch: a resident manager program plus a terminal home screen that runs coding-agent CLIs on
   subscription logins (Claude setup-token, Codex ChatGPT login homes, agy/Gemini login), with a
   commander session (DESIGN.md §16). It is a program, not a Claude Code skill.
-- Python >= 3.12, standard library only at runtime (`dependencies = []`). Do not add
-  third-party imports under `src/`.
-- Lint: `ruff check src tests scripts` (ruff 0.17.6; line length 110; rules E, F, W, I, B, UP).
-- Tests: `./verify.sh` (ruff plus `scripts/test_parallel.py`, pytest 9.2.0). Run the files you
-  touched first: `python3 -m pytest -q tests/test_x.py`. Some tests bind Unix sockets, call
-  `ps` and use process groups: if a test fails only inside your sandbox, say so instead of
-  changing the test.
+- Language (owner decision 2026-12-09): all new code is Rust, tooling included
+  (docs/DECISIONS_2026-12-09.md). Crate boundaries and dependency rules are in
+  docs/RUST_ARCHITECTURE.md; the Cargo workspace is created in step 0-B
+  (docs/UX_ARCHITECTURE_V5.md §13). Do not add new features to the Python code.
+- `src/orch/` (Python >= 3.12, standard library only) is the frozen reference implementation
+  of P0/P1a: the answer key for behavior, deleted in a separate PR once the Rust version passes
+  the same e2e scenarios. Do not add third-party imports under `src/`, and change it only to
+  keep `./verify.sh` green. Existing Python tools (`scripts/lane_guard.py` and the checks
+  `verify.sh` runs) stay until they need a change; then move them to `xtask` in Rust.
+- Python checks, while `src/orch/` exists: `ruff check src tests scripts` (ruff 0.17.6; line
+  length 110; rules E, F, W, I, B, UP) and `./verify.sh` (ruff plus `scripts/test_parallel.py`,
+  pytest 9.2.0). Run the files you touched first: `python3 -m pytest -q tests/test_x.py`. Some
+  tests bind Unix sockets, call `ps` and use process groups: if a test fails only inside your
+  sandbox, say so instead of changing the test.
+- Rust checks, once the workspace exists: `cargo fmt --check`, `cargo clippy -- -D warnings`,
+  `cargo test`, and the `xtask` dependency-direction check.
 - Docs are Korean (DESIGN.md, USAGE.md, README.md). Code comments, docstrings and commit
   messages are English.
 - DESIGN.md §0 "enforce by code": a rule that code can check is checked by code (a test, a
@@ -107,12 +116,16 @@ anything here.
 - Commit messages: imperative English subject, body says why. Follow the attribution lines
   the person's tool settings ask for.
 
-## Priorities (owner decisions 2026-12-08)
+## Priorities (owner decisions 2026-12-08, updated 2026-12-09)
 
-1. The commander (DESIGN.md §14 P1b) is the critical path.
-2. All three logins in scope: Claude (setup-token), Codex (ChatGPT login homes, lane b2, off
-   on any install without a Codex login home: the owner's install behaves exactly as before),
-   Gemini (agy login).
+1. The first Rust release: one goal goes from plan to a `main` merge with real CLIs, plus the
+   v5 screens it needs (docs/DECISIONS_2026-12-09.md section 4). The commander (DESIGN.md §14
+   P1b) and remote hosts (P1c) come in the next release.
+2. All three logins in scope: Claude, Codex (ChatGPT login homes, Team B, because paid tests
+   run only on your own account), Gemini (agy login).
 3. UI/UX of the human surfaces is a real lane (b3) with walkthrough tests and wording review.
 4. Ease of use (one-line install, setup automation, a Claude Code skill front-end) comes after
-   the commander.
+   the first Rust release. The distribution method is decided later.
+5. Isolation: quality isolation stays, security isolation goes (docs/DECISIONS_2026-12-09.md
+   section 2). Until the next docs PR applies it, that record wins over the body of DESIGN.md
+   and docs/UX_ARCHITECTURE_V5.md where they differ.

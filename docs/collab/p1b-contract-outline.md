@@ -1,5 +1,10 @@
 # Contract-first plan: C0 guardrails, C1 commander contract, C2 harness registry
 
+> **On hold (2026-12-09):** this plan assumes the Python code base (`src/orch/`, AST checks,
+> Python stub files). All new code is now Rust (docs/DECISIONS_2026-12-09.md), and the
+> commander (P1b) is outside the first Rust release. When P1b starts, rewrite this plan per
+> crate following docs/RUST_ARCHITECTURE.md. Until then it is a record, not a plan to follow.
+
 Shared and contract files change only on `c/` branches, and every commit on any branch stays
 inside its author's lanes (`scripts/lane_guard.py`). So a `c/` PR that needs the other team's
 stub files gets them as that team's commits on the same branch: C1 is co-authored, and Team
