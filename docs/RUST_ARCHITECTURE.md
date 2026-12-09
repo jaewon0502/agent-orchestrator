@@ -100,7 +100,7 @@ v5 [7장]의 계약 스케치는 Python 문법을 빌린 필드 수준 표기다
 | `class X(StrEnum)` | `enum`. 값은 `#[serde(rename_all = "snake_case")]`나 `#[serde(rename = "...")]`로 스케치의 문자열 값과 같게. 계약 열거형은 `#[non_exhaustive]` |
 | `X \| None` | `Option<X>`(JSON `null`) |
 | `tuple[X, ...]` | `Vec<X>`(JSON 배열) |
-| `dict[str, X]` | `BTreeMap<String, X>`(직렬화 순서 고정). 읽을 때는 같은 키가 두 번 오면 오류를 내는 맵 역직렬화(`deserialize_with`)를 단다. 기본 `BTreeMap`은 마지막 값만 남기고 오류를 내지 않는다 |
+| `Mapping[K, X]`, `dict[K, X]` | `BTreeMap<K, X>`(키는 `String`이나 계약 열거형, 직렬화 순서 고정). 읽을 때는 같은 키가 두 번 오면 오류를 내는 맵 역직렬화(`deserialize_with`)를 단다. 기본 `BTreeMap`은 마지막 값만 남기고 오류를 내지 않는다. 스케치의 맵 필드 전부(`MessageRef.args`, `DisplayText` 인자, `VerificationSpec.red_on_base` 등)에 단다 |
 | 태그 유니언(변형마다 `kind`) | `#[serde(tag = "kind")]`을 단 `enum` |
 | `Protocol` | `trait` |
 | 시각 `*_at: float`(epoch 초) | `f64` |
