@@ -36,6 +36,10 @@ STUB_MESSAGE = "orch manager not connected (P0 stub)"
 
 #: Longer lines are dropped with an Invalid Request error instead of being parsed.
 MAX_LINE_BYTES = 4 * 1024 * 1024
+#: Deeper JSON nesting is a parse error. Python up to 3.14 refused it inside json.loads with
+#: RecursionError near depth 1000; 3.15 parses it, so the limit is explicit and the same on
+#: every version. MCP messages nest a few levels.
+MAX_JSON_DEPTH = 512
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -52,6 +56,23 @@ class _InvalidParams(Exception):
 
 def _reject_constant(name: str) -> Any:
     raise ValueError(f"not JSON: {name}")
+
+
+def _too_deep(obj: Any, limit: int = MAX_JSON_DEPTH) -> bool:
+    """True when arrays and objects nest deeper than ``limit`` (iterative: no recursion)."""
+    stack = [(obj, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, dict):
+            children: Any = cur.values()
+        elif isinstance(cur, list):
+            children = cur
+        else:
+            continue
+        if depth > limit:
+            return True
+        stack.extend((c, depth + 1) for c in children)
+    return False
 
 
 def _error(req_id: Any, code: int, message: str) -> dict[str, Any]:
@@ -116,6 +137,8 @@ class Server:
             return None
         try:
             msg = json.loads(text.decode("utf-8"), parse_constant=_reject_constant)
+            if _too_deep(msg):
+                raise ValueError("nesting too deep")
         except (ValueError, RecursionError):  # bad UTF-8 or JSON, NaN, nesting too deep
             self._record({"error": "parse_error", "size": len(text)})
             return _error(None, PARSE_ERROR, "Parse error")

@@ -19,6 +19,7 @@ from orch.mcp.server import (
     INVALID_PARAMS,
     INVALID_REQUEST,
     LATEST_PROTOCOL_VERSION,
+    MAX_JSON_DEPTH,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
     STUB_MESSAGE,
@@ -439,6 +440,17 @@ def test_parse_errors(raw):
     resp = Server().handle_line(raw)
     assert resp is not None
     assert resp == {"jsonrpc": "2.0", "id": None, "error": {"code": PARSE_ERROR, "message": "Parse error"}}
+
+
+def test_nesting_limit_is_the_same_on_every_python():
+    """Python 3.15 parses JSON nested 100k deep; the server still refuses it, at a fixed depth."""
+    at = Server().handle_line(b"[" * MAX_JSON_DEPTH + b"]" * MAX_JSON_DEPTH)
+    assert at is not None and at["error"]["code"] == INVALID_REQUEST  # parsed: a (refused) batch
+    over = Server().handle_line(b"[" * (MAX_JSON_DEPTH + 1) + b"]" * (MAX_JSON_DEPTH + 1))
+    assert over is not None and over["error"] == {"code": PARSE_ERROR, "message": "Parse error"}
+    deep_params = b'{"jsonrpc":"2.0","id":1,"method":"ping","params":' + b'{"a":' * 600 + b"1" + b"}" * 601
+    resp = Server().handle_line(deep_params)
+    assert resp is not None and resp["error"]["code"] == PARSE_ERROR
 
 
 def test_stream_edge_cases():

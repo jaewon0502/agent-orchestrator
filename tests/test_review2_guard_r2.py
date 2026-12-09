@@ -132,14 +132,14 @@ MODULES_TREE = {
     "tests/test_mods.py": f"""import subprocess
 import sys
 
-RUNNER = {sorted(prot._RUNNER_MODULES)!r}
+REFUSED = {sorted(prot._ROOT_SHADOWS)!r}
 
 
 def test_mods():
     code = "import sys; print(' '.join(sys.modules))"
     start = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     top = {{n.split(".")[0] for n in sys.modules}} - {{n.split(".")[0] for n in start.stdout.split()}}
-    extra = top - set(sys.stdlib_module_names) - set(RUNNER) - {{"test_mods"}}
+    extra = top - set(sys.stdlib_module_names) - set(REFUSED) - {{"test_mods"}}
     assert not extra, sorted(extra)
 """.encode()
 }
