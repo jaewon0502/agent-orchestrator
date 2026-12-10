@@ -212,7 +212,8 @@ fn strings(v: &Value) -> Vec<String> {
 /// Every violation of §5 in the workspace, in a stable order.
 pub fn check(ws: &Workspace) -> Vec<Violation> {
     let mut out = Vec::new();
-    // orch-contract's features that turn `schema` on, directly or through other features.
+    // orch-contract's features that turn `schema` or schemars on, directly or through other
+    // features.
     let schema_features: BTreeSet<String> = ws
         .crates
         .iter()
@@ -220,7 +221,10 @@ pub fn check(ws: &Workspace) -> Vec<Violation> {
         .map(|c| {
             c.features
                 .keys()
-                .filter(|f| closure(c, f).contains(SCHEMA_FEATURE))
+                .filter(|f| {
+                    let reached = closure(c, f);
+                    reached.contains(SCHEMA_FEATURE) || pulls_schemars(c, &reached)
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         })
@@ -381,13 +385,7 @@ pub fn check(ws: &Workspace) -> Vec<Violation> {
         if from == "orch-contract" {
             for feat in c.features.keys().filter(|f| *f != SCHEMA_FEATURE) {
                 let reached = closure(c, feat);
-                let pulls_schemars = reached.iter().any(|x| {
-                    *x == SCHEMARS
-                        || *x == "dep:schemars"
-                        || x.starts_with("schemars/")
-                        || x.starts_with("schemars?/")
-                });
-                if reached.contains(SCHEMA_FEATURE) || pulls_schemars {
+                if reached.contains(SCHEMA_FEATURE) || pulls_schemars(c, &reached) {
                     bad(
                         Rule::Prohibition(2),
                         format!(
@@ -400,6 +398,23 @@ pub fn check(ws: &Workspace) -> Vec<Violation> {
         }
     }
     out
+}
+
+/// Whether the feature entries `reached` of `c` turn schemars on, under the key schemars has
+/// in `c`'s manifest (a rename included): `key`, `dep:key`, `key/f` or `key?/f`.
+fn pulls_schemars(c: &Crate, reached: &BTreeSet<&str>) -> bool {
+    let keys: BTreeSet<&str> = c
+        .deps
+        .iter()
+        .filter(|d| d.name == SCHEMARS)
+        .map(Dep::key)
+        .chain([SCHEMARS])
+        .collect();
+    reached.iter().any(|x| {
+        let x = x.strip_prefix("dep:").unwrap_or(x);
+        let key = x.split_once('/').map_or(x, |(k, _)| k);
+        keys.contains(key.strip_suffix('?').unwrap_or(key))
+    })
 }
 
 /// Everything the feature `start` of `c` turns on, transitively: its own features and the
@@ -611,6 +626,59 @@ mod tests {
     }
 
     #[test]
+    fn rule_2_renamed_schemars_inside_the_contract() {
+        // orch-contract declares schemars under another key: `schema` may still turn it on.
+        let renamed = || {
+            let mut ws = full_design();
+            let c = find(&mut ws, "orch-contract");
+            c.deps
+                .iter_mut()
+                .find(|d| d.name == SCHEMARS)
+                .unwrap()
+                .rename = Some("s".into());
+            c.features
+                .insert(SCHEMA_FEATURE.into(), vec!["dep:s".into()]);
+            ws
+        };
+        assert!(check(&renamed()).is_empty(), "{:?}", check(&renamed()));
+
+        // Any other feature that reaches it under the new key is caught: `dep:s`, `s/...`,
+        // `s?/...`, and the implicit feature `s`.
+        for (feat, entry) in [
+            ("default", "dep:s"),
+            ("other", "s/derive"),
+            ("other", "s?/derive"),
+            ("s", "dep:s"),
+        ] {
+            let mut ws = renamed();
+            find(&mut ws, "orch-contract")
+                .features
+                .insert(feat.into(), vec![entry.into()]);
+            caught(&ws, Rule::Prohibition(2));
+        }
+
+        // A crate other than xtask that turns on such a feature is caught too.
+        let mut ws = renamed();
+        find(&mut ws, "orch-contract")
+            .features
+            .insert("other".into(), vec!["s/derive".into()]);
+        find(&mut ws, "orch-engine")
+            .deps
+            .iter_mut()
+            .find(|d| d.name == "orch-contract")
+            .unwrap()
+            .features
+            .push("other".into());
+        let found = check(&ws);
+        assert!(
+            found
+                .iter()
+                .any(|v| v.rule == Rule::Prohibition(2) && v.message.starts_with("orch-engine")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
     fn rule_2_schema_through_another_contract_feature_or_a_renamed_dependency() {
         // A contract feature that turns on `schema` is itself caught, and so is a crate other
         // than xtask that turns that feature on.
@@ -721,7 +789,7 @@ mod tests {
                {"name": "orch-mergeq", "kind": null, "optional": false, "features": [],
                 "path": "/w/crates/orch-mergeq"},
                {"name": "orch-mergeq", "kind": "dev", "optional": false, "features": [],
-                "path": "/w/crates/orch-mergeq"},
+                "path": "/w/crates/orch-mergeq", "rename": "mq"},
                {"name": "serde_json", "kind": "build", "optional": true, "features": ["std"],
                 "source": "registry+https://github.com/rust-lang/crates.io-index"}],
              "features": {"default": ["x"], "x": []}}
@@ -734,6 +802,7 @@ mod tests {
         assert_eq!(e.deps.len(), 3);
         assert!(e.deps[0].internal && e.deps[0].kind == Kind::Normal);
         assert!(e.deps[1].internal && e.deps[1].kind == Kind::Dev);
+        assert_eq!((e.deps[0].key(), e.deps[1].key()), ("orch-mergeq", "mq"));
         let s = &e.deps[2];
         assert!(!s.internal && s.kind == Kind::Build && s.optional && s.features == ["std"]);
         assert_eq!(e.features["default"], ["x"]);
