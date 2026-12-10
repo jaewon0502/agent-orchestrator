@@ -1,0 +1,44 @@
+# Cargo workspace of the Rust version (docs/RUST_ARCHITECTURE.md). Crate boundaries and the
+# allowed dependency directions are in that document's sections 2 to 5; `cargo run -p xtask
+# -- check-deps` checks them. This file and Cargo.lock are shared (infra): creating a crate or
+# changing a dependency is a c/ branch (CONTRIBUTING.md '구현 언어와 크레이트').
+
+[workspace]
+resolver = "3"
+# A glob, so a new crate under crates/ joins without editing this list.
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Internal crates, so a crate names its neighbours with `{ workspace = true }`.
+orch-adapter-agy = { path = "crates/orch-adapter-agy" }
+orch-adapter-claude = { path = "crates/orch-adapter-claude" }
+orch-client = { path = "crates/orch-client" }
+orch-contract = { path = "crates/orch-contract" }
+orch-engine = { path = "crates/orch-engine" }
+orch-harness = { path = "crates/orch-harness" }
+orch-mergeq = { path = "crates/orch-mergeq" }
+orch-store = { path = "crates/orch-store" }
+# External crates: only what docs/RUST_ARCHITECTURE.md section 5 allows.
+serde_json = "1"
+
+# The skeleton crates declare the whole §5 graph before they use it, so that adding code later
+# leaves Cargo.lock as it is on lane branches. Cargo's unused-dependency lint would flag every
+# such edge; it comes back once the crates hold code (the 0-B contract change).
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+# The merge-queue model explores every interleaving in `cargo test`; unoptimized it is several
+# times slower. Only the model and the state machine it drives get opt-level 2, so the rest
+# of the workspace keeps fast debug builds.
+[profile.test.package.orch-mergeq-model]
+opt-level = 2
+
+[profile.test.package.orch-mergeq]
+opt-level = 2

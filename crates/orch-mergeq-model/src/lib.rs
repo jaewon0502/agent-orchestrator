@@ -323,10 +323,11 @@ impl Model {
 
     /// The first invariant the step from `from` to `to` breaks.
     pub fn violation(&self, from: Option<&State>, to: &State) -> Option<&'static str> {
-        if let Some(f) = from {
-            if f.main != to.main && !to.is_ancestor(f.main, to.main) {
-                return Some(INV_FORWARD);
-            }
+        if let Some(f) = from
+            && f.main != to.main
+            && !to.is_ancestor(f.main, to.main)
+        {
+            return Some(INV_FORWARD);
         }
         for i in 0..CARDS as u8 {
             let landed = to.landed(i);
