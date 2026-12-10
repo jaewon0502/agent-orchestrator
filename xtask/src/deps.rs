@@ -789,7 +789,7 @@ mod tests {
                {"name": "orch-mergeq", "kind": null, "optional": false, "features": [],
                 "path": "/w/crates/orch-mergeq"},
                {"name": "orch-mergeq", "kind": "dev", "optional": false, "features": [],
-                "path": "/w/crates/orch-mergeq"},
+                "path": "/w/crates/orch-mergeq", "rename": "mq"},
                {"name": "serde_json", "kind": "build", "optional": true, "features": ["std"],
                 "source": "registry+https://github.com/rust-lang/crates.io-index"}],
              "features": {"default": ["x"], "x": []}}
@@ -802,6 +802,7 @@ mod tests {
         assert_eq!(e.deps.len(), 3);
         assert!(e.deps[0].internal && e.deps[0].kind == Kind::Normal);
         assert!(e.deps[1].internal && e.deps[1].kind == Kind::Dev);
+        assert_eq!((e.deps[0].key(), e.deps[1].key()), ("orch-mergeq", "mq"));
         let s = &e.deps[2];
         assert!(!s.internal && s.kind == Kind::Build && s.optional && s.features == ["std"]);
         assert_eq!(e.features["default"], ["x"]);
