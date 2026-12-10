@@ -19,3 +19,7 @@ pub mod text;
 
 pub use shared::{CardKind, CardState, Diversity, HoldKind, Level, Outcome, VerdictValue};
 pub use text::{DisplayText, Scalar, TargetRef, TextOrigin};
+
+/// The contract version, `<major>.<minor>`, derived from the notes under `changes/` by
+/// `build.rs`. `ux_hello` exchanges it; a different major opens the screens read-only (§27.1).
+pub const CONTRACT_VERSION: &str = env!("ORCH_CONTRACT_VERSION");

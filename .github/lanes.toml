@@ -17,9 +17,9 @@
 
 [settings]
 # Contract notes live in the Rust contract crate (docs/RUST_ARCHITECTURE.md §6; the Python
-# reference never got a contract package). 0-B decides where CONTRACT_VERSION is computed and
-# points contract_version_file there.
-contract_version_file = "src/orch/contract/__init__.py"
+# reference never got a contract package). CONTRACT_VERSION is computed from the notes by the
+# contract crate's build script (0-B, c/contract-base).
+contract_version_file = "crates/orch-contract/build.rs"
 contract_changes_dir = "crates/orch-contract/changes"
 review_heading = "Cross-vendor review"
 codeowners_path = ".github/CODEOWNERS"

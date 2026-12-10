@@ -4,8 +4,8 @@
 use orch_contract::ids::Kind;
 use orch_contract::json::{finite, finite_opt, strict_map};
 use orch_contract::{
-    CardKind, CardState, DisplayText, Diversity, HoldKind, Level, Outcome, Scalar, TargetRef,
-    TextOrigin, VerdictValue,
+    CONTRACT_VERSION, CardKind, CardState, DisplayText, Diversity, HoldKind, Level, Outcome,
+    Scalar, TargetRef, TextOrigin, VerdictValue,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -190,4 +190,11 @@ fn nan_and_infinity_are_refused_both_ways() {
     );
     // Without the helper serde_json writes null and the reader would see a different value.
     assert_eq!(serde_json::to_string(&f64::NAN).unwrap(), "null");
+}
+
+#[test]
+fn contract_version_comes_from_the_notes() {
+    let (major, minor) = CONTRACT_VERSION.split_once('.').expect("<major>.<minor>");
+    major.parse::<u32>().unwrap();
+    assert!(minor.parse::<u32>().unwrap() >= 1, "{CONTRACT_VERSION}");
 }
