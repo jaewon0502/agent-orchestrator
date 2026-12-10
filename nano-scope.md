@@ -63,6 +63,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(병합 큐 상태 기계): 브랜치 `a/a2/rust-mergeq`(기준 `c/rust-workspace`). `orch-mergeq`에 COMMITTING → CAS → MERGED 기록과 `recover`·`_settle`의 결정을 입출력 없는 상태 기계 둘(`Commit`, `Settle`)로 옮겼다. 관찰한 사실(잠금, main 값, CAS 결과, 조상 여부)을 넣으면 남길 기록과 다음에 할 일을 돌려주고, 결과 이름은 Python과 같다(MERGED, REQUEUED, BUSY, GIT_ERROR / MERGED, RETRY, REBUILD, SKIPPED). `orch-mergeq-model`은 자기 사본 대신 이 상태 기계를 직접 부르고, 탐색 상태 수(31,464), 도달 확인 7개, 다시 넣은 버그 4개의 결과가 그대로다. 버그는 모델 쪽(기록을 실행하는 부분과 관찰을 넣는 부분)에서만 넣으므로 엔진 빌드에는 들어가지 않는다. 같은 14개 상황을 진짜 `mergeq.py`(임시 git 저장소와 DB)와 `orch-mergeq`에 넣어 결과 종류, 행 상태, 카드 상태, main 위치가 같은지 보는 비교 시험이 `cargo test`에 들어갔다.
 
+2026-12-11(교차 검토 대응): 다른 회사 모델의 검토를 항목마다 다시 돌려 확인했다. `check-deps`의 금지 규칙 2가 계약 기능을 이어서 따라가고(`extra = ["schema"]`) 이름을 바꾼 의존(`c = { package = "orch-contract" }`의 `c/schema`)도 잡는다. `orch-mergeq-model`은 결과가 SKIPPED여도 단계의 기록을 먼저 쓰고, 이를 지키는지 보는 버그 `RecordOnSkipped`를 더해 다시 넣는 버그가 5개가 되었다. Python 비교 시험은 21개 상황으로 늘어 기록 전 main 없음, CAS 실패 뒤 main 없음, 후보가 없는 COMMITTING 행, 잠금이 바쁠 때 main이 이미 후보이거나 그 뒤인 경우를 더 덮는다. `Commit`은 CAS를 기다릴 때 `GitFailed`를 받지 않고 `Cas(Failed)`로만 받는다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
