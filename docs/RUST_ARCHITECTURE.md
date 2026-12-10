@@ -23,7 +23,7 @@ crates/
   orch-engine/            관리 프로그램
   orch-store/             SQLite 스키마·이전·질의
   orch-mergeq/            병합 큐 순수 상태 기계
-  orch-mergeq-model/      병합 큐 전수 탐색 시험 (지금의 model/을 옮김)
+  orch-mergeq-model/      병합 큐 전수 탐색 시험 (옛 model/을 옮김)
   orch-harness/           CLI 어댑터 공통 trait
   orch-adapter-claude/
   orch-adapter-agy/
@@ -115,7 +115,7 @@ DESIGN §27의 계약 스케치는 Python 문법을 빌린 필드 수준 표기�
 
 - `src/orch/`와 Python 시험은 동작의 정답지다. 새 기능을 넣지 않고 고치지도 않는다.
 - Rust 판은 같은 e2e 시나리오(`tests/e2e/`의 흐름)와 녹화 fixture(`tests/fixtures/recorded/`)로 시험한다. 녹화는 CLI가 실제로 낸 출력이라 언어와 상관없이 그대로 쓴다.
-- 병합 큐: 지금 `model/`은 `mergeq.py`를 손으로 옮긴 것이라 둘을 같은 커밋에서 함께 고쳐야 했다. Rust에서는 `orch-mergeq`의 상태 기계를 엔진과 `orch-mergeq-model`이 함께 쓰므로, 모델이 실제 코드를 직접 훑고 둘이 어긋날 수 없다.
+- 병합 큐: 지금 `orch-mergeq-model`(옛 `model/`)은 `mergeq.py`를 손으로 옮긴 것이라 둘을 같은 커밋에서 함께 고쳐야 했다. Rust에서는 `orch-mergeq`의 상태 기계를 엔진과 `orch-mergeq-model`이 함께 쓰므로, 모델이 실제 코드를 직접 훑고 둘이 어긋날 수 없다.
 - 지우는 때: Rust 판이 P1a 완료 기준(DESIGN §14 P1a)과 같은 e2e 시나리오를 통과하면 `src/orch/`, Python 시험, `pyproject.toml`을 별도 PR로 지운다. 그 PR이 `verify.sh`와 CI도 Rust 기준으로 바꾼다.
 - 문서 읽는 법: 설계 문서에 남은 `*.py` 이름은 그 기능이 참조 구현의 어디에 있는지 가리키는 이름표다. 사용자 저장소를 다루는 Python 이야기(pytest, `conftest.py`, ruff 가드레일, `pyproject.toml` 감지 등)는 orch가 지원하는 대상 프로젝트의 기능이라 언어 전환과 상관없다.
 
