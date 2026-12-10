@@ -1,0 +1,193 @@
+//! DESIGN.md §27.1 JSON rules on the contract types: a normal round trip, then each refusal
+//! (unknown key, missing required key, NaN and Infinity, a struct field twice, a map key twice).
+
+use orch_contract::ids::Kind;
+use orch_contract::json::{finite, finite_opt, strict_map};
+use orch_contract::{
+    CardKind, CardState, DisplayText, Diversity, HoldKind, Level, Outcome, Scalar, TargetRef,
+    TextOrigin, VerdictValue,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+
+fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(v: &T) -> String {
+    let s = serde_json::to_string(v).expect("encode");
+    let back: T = serde_json::from_str(&s).expect("decode");
+    assert_eq!(&back, v, "{s}");
+    s
+}
+
+fn refuses<T: DeserializeOwned + Debug>(json: &str, why: &str) {
+    match serde_json::from_str::<T>(json) {
+        Ok(v) => panic!("{json} decoded as {v:?}, expected an error: {why}"),
+        Err(e) => assert!(
+            e.to_string().contains(why),
+            "{json}: {e} does not mention {why:?}"
+        ),
+    }
+}
+
+#[test]
+fn display_text_and_target_ref_round_trip() {
+    let t = DisplayText::new("방금 \"끝\"", TextOrigin::Worker);
+    assert!(t.tainted);
+    assert_eq!(
+        round_trip(&t),
+        r#"{"text":"방금 \"끝\"","origin":"worker","tainted":true,"truncated":false}"#
+    );
+    assert!(!DisplayText::new("x", TextOrigin::Engine).tainted);
+    let d: DisplayText =
+        serde_json::from_str(r#"{"text":"a","origin":"human","tainted":false}"#).unwrap();
+    assert!(!d.truncated, "truncated defaults to false");
+
+    let r = TargetRef::new(Kind::Card, "C00042").unwrap();
+    assert_eq!(round_trip(&r), r#"{"kind":"C","id":"C00042"}"#);
+    round_trip(&TargetRef::new(Kind::Lesson, "N3").unwrap());
+}
+
+#[test]
+fn shared_enums_keep_the_reference_values() {
+    let cases: [(String, &str); 10] = [
+        (round_trip(&CardState::RedCheck), "\"red_check\""),
+        (round_trip(&CardState::WaitingEnv), "\"waiting_env\""),
+        (round_trip(&CardKind::Chore), "\"chore\""),
+        (round_trip(&HoldKind::HumanUndo), "\"human_undo\""),
+        (round_trip(&HoldKind::OneWay), "\"one_way\""),
+        (
+            round_trip(&VerdictValue::PassConditional),
+            "\"PASS_CONDITIONAL\"",
+        ),
+        (
+            round_trip(&Diversity::SameVendorDiffModel),
+            "\"same_vendor_diff_model\"",
+        ),
+        (round_trip(&Outcome::NegativeResult), "\"negative_result\""),
+        (round_trip(&Level::High), "\"high\""),
+        (round_trip(&Kind::PackageRequest), "\"D\""),
+    ];
+    for (got, want) in cases {
+        assert_eq!(got, want);
+    }
+    refuses::<CardState>("\"Waiting\"", "unknown variant");
+    refuses::<VerdictValue>("\"pass\"", "unknown variant");
+}
+
+#[test]
+fn unknown_and_missing_keys_are_refused() {
+    refuses::<DisplayText>(
+        r#"{"text":"a","origin":"engine","tainted":false,"color":"red"}"#,
+        "unknown field `color`",
+    );
+    refuses::<DisplayText>(r#"{"text":"a","tainted":false}"#, "missing field `origin`");
+    refuses::<TargetRef>(
+        r#"{"kind":"C","id":"C00001","label":"x"}"#,
+        "unknown field `label`",
+    );
+    refuses::<TargetRef>(r#"{"kind":"C"}"#, "missing field `id`");
+}
+
+#[test]
+fn a_struct_field_given_twice_is_refused() {
+    refuses::<DisplayText>(
+        r#"{"text":"a","text":"b","origin":"engine","tainted":false}"#,
+        "duplicate field `text`",
+    );
+    refuses::<TargetRef>(
+        r#"{"kind":"C","id":"C00001","id":"C00002"}"#,
+        "duplicate field `id`",
+    );
+}
+
+#[test]
+fn contract_invariants_are_checked_when_decoding() {
+    refuses::<DisplayText>(
+        r#"{"text":"a","origin":"model","tainted":false}"#,
+        "tainted",
+    );
+    refuses::<DisplayText>(
+        r#"{"text":"a","origin":"external","tainted":false}"#,
+        "tainted",
+    );
+    refuses::<TargetRef>(r#"{"kind":"C","id":"G12"}"#, "not a Card id");
+    refuses::<TargetRef>(r#"{"kind":"C","id":"C12"}"#, "not a Card id");
+    refuses::<TargetRef>(r#"{"kind":"G","id":"G1; rm -rf ~"}"#, "not a Goal id");
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithMap {
+    #[serde(default, deserialize_with = "strict_map")]
+    args: BTreeMap<String, Scalar>,
+}
+
+#[test]
+fn a_map_key_given_twice_is_refused() {
+    let ok = round_trip(&WithMap {
+        args: BTreeMap::from([
+            ("n".into(), Scalar::Int(-3)),
+            ("big".into(), Scalar::Int(i64::MAX)),
+            ("pct".into(), Scalar::Float(12.5)),
+            ("id".into(), Scalar::Str("C00001".into())),
+            ("on".into(), Scalar::Bool(true)),
+            ("none".into(), Scalar::Null),
+        ]),
+    });
+    assert!(
+        ok.contains(r#""n":-3"#) && ok.contains(r#""none":null"#),
+        "{ok}"
+    );
+    refuses::<WithMap>(r#"{"args":{"n":1,"n":2}}"#, "duplicate key \"n\"");
+    // Plain serde keeps the last value silently; this is why every map field needs strict_map.
+    let lax: BTreeMap<String, i32> = serde_json::from_str(r#"{"n":1,"n":2}"#).unwrap();
+    assert_eq!(lax["n"], 2);
+}
+
+#[derive(Debug, Serialize)]
+struct At {
+    #[serde(serialize_with = "finite")]
+    at: f64,
+    #[serde(serialize_with = "finite_opt")]
+    until: Option<f64>,
+}
+
+#[test]
+fn nan_and_infinity_are_refused_both_ways() {
+    for bad in ["NaN", "Infinity", "-Infinity", "1e999"] {
+        assert!(
+            serde_json::from_str::<Scalar>(bad).is_err(),
+            "{bad} decoded"
+        );
+        assert!(serde_json::from_str::<WithMap>(&format!(r#"{{"args":{{"x":{bad}}}}}"#)).is_err());
+    }
+    refuses::<Scalar>("18446744073709551615", "does not fit");
+    for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(
+            serde_json::to_string(&Scalar::Float(v)).is_err(),
+            "{v} encoded"
+        );
+        assert!(
+            serde_json::to_string(&At { at: v, until: None }).is_err(),
+            "{v} encoded"
+        );
+        assert!(
+            serde_json::to_string(&At {
+                at: 1.0,
+                until: Some(v)
+            })
+            .is_err(),
+            "{v} encoded"
+        );
+    }
+    assert_eq!(
+        serde_json::to_string(&At {
+            at: 1.5,
+            until: None
+        })
+        .unwrap(),
+        r#"{"at":1.5,"until":null}"#
+    );
+    // Without the helper serde_json writes null and the reader would see a different value.
+    assert_eq!(serde_json::to_string(&f64::NAN).unwrap(), "null");
+}
