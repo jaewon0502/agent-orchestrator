@@ -124,7 +124,9 @@ pub enum Observation<O> {
     Cas(CasResult),
     Ancestor(bool),
     /// git could not answer (it failed to run, or reading a ref failed). Nothing is
-    /// written; a COMMITTING row stays for recovery.
+    /// written; a COMMITTING row stays for recovery. Not an answer to the
+    /// compare-and-swap: a swap that fails in any way is `Cas(CasResult::Failed)`, so
+    /// that main is read again before the row is left COMMITTING.
     GitFailed,
 }
 
@@ -300,7 +302,7 @@ impl<O: Clone + Eq> Commit<O> {
                     Step::unsettled()
                 }
             }
-            (P::Finished, obs) => return Err(self.unexpected(&obs)),
+            (P::Finished | P::WaitCas, obs) => return Err(self.unexpected(&obs)),
             (_, Observation::GitFailed) => Step::unsettled(),
             (_, obs) => return Err(self.unexpected(&obs)),
         };
@@ -580,6 +582,15 @@ mod tests {
         assert!(m.observe(Observation::LockBusy).is_ok());
         let e = m.observe(Observation::LockTaken).unwrap_err();
         assert_eq!(e.phase, "Finished");
+
+        // A failed swap is `Cas(Failed)`, never `GitFailed`: main must be read again.
+        let (mut m, _) = C::start("cand", "old");
+        m.observe(Observation::LockTaken).unwrap();
+        m.observe(Observation::Main(Some("old"))).unwrap();
+        let e = m.observe(Observation::GitFailed).unwrap_err();
+        assert_eq!(e.phase, "WaitCas");
+        let s = m.observe(Observation::Cas(CasResult::Failed)).unwrap();
+        assert_eq!(s.next, Next::Ask(Request::ReadMain));
     }
 
     fn run_settle(
