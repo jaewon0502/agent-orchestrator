@@ -22,6 +22,7 @@
 - `src/orch/`의 Python 코드는 P0~P1a 참조 구현으로 얼립니다. 새 기능을 넣지 않고, `./verify.sh`를 초록으로 지키는 수정만 합니다. Rust 판이 같은 e2e 시나리오를 통과하면 별도 PR로 지웁니다.
 - 지금 있는 Python 도구(`scripts/lane_guard.py`, `verify.sh`가 부르는 검사)는 그대로 씁니다. 고칠 일이 생기면 그때 Rust(`xtask`)로 옮깁니다.
 - 크레이트 경계, 담당, 의존 방향 규칙은 [docs/RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md)에 있습니다. 크레이트 경로와 레인은 `lanes.toml`에 미리 예약해 두었으므로, 0-B(DESIGN.md §33)가 크레이트를 만들면 바로 제 레인에 들어갑니다.
+- 크레이트를 새로 만들거나 의존성(외부 크레이트, 크레이트 사이 의존)을 더하고 빼면 `Cargo.lock`이 바뀝니다. `Cargo.lock`과 루트 `Cargo.toml`은 공유(infra)라서 이런 변경은 `c/` 브랜치에서 하고, 레인 브랜치(`a/`, `b/`)에서는 `Cargo.lock`이 바뀌지 않는 변경만 합니다. CI는 `--locked`로 돌아서 `Cargo.lock`을 빼먹으면 실패합니다. 그래서 0-B는 만드는 크레이트 사이의 의존을 처음부터 RUST_ARCHITECTURE 5절대로 적어 두고, 팀 B 크레이트(`orch-tui`, `orch-adapter-codex`)를 처음 만드는 PR도 `c/` 브랜치로 엽니다.
 
 ## 레인
 

@@ -50,6 +50,8 @@ anything here.
    "Requests to other lanes" in the PR body; that team pushes it to your branch.
 4. Shared (`infra`) and contract (`contract`) files change only on a `c/` branch. A `c/`
    branch does not open the other team's files: stubs of their modules are their commits.
+   `Cargo.lock` and the root `Cargo.toml` are `infra`, so creating a crate or adding or removing
+   a dependency is a `c/` change; on `a/` and `b/` branches `Cargo.lock` stays as it is.
 5. A contract change adds a note `crates/orch-contract/changes/<yyyymmdd>-<topic>.md` whose
    first line is `kind: additive` or `kind: breaking`. Never edit an existing note. The guard's
    "enum members only on `a/` and `b/` branches" check reads Python only, so until it moves to

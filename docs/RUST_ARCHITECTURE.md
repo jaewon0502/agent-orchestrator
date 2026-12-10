@@ -121,7 +121,7 @@ DESIGN §27의 계약 스케치는 Python 문법을 빌린 필드 수준 표기�
 
 ## 8. 레인 규칙 옮기기
 
-- 3절 표의 크레이트 경로와 레인은 `lanes.toml`에 미리 예약했고 CODEOWNERS도 다시 만들었다(2026-12-10, `c/collab-rust`). 0-B는 크레이트를 만든 뒤 `python3 scripts/lane_guard.py owner <경로>`로 각 크레이트가 제 레인에 들어갔는지 확인한다. 팀 B 크레이트(`orch-tui`, `orch-adapter-codex`)의 파일은 팀 B가 만든다.
+- 3절 표의 크레이트 경로와 레인은 `lanes.toml`에 미리 예약했고 CODEOWNERS도 다시 만들었다(2026-12-10, `c/collab-rust`). 0-B는 크레이트를 만든 뒤 `python3 scripts/lane_guard.py owner <경로>`로 각 크레이트가 제 레인에 들어갔는지 확인한다. 팀 B 크레이트(`orch-tui`, `orch-adapter-codex`)의 파일은 팀 B가 만든다. 크레이트를 만들거나 의존성을 바꾸면 공유 파일 `Cargo.lock`이 바뀌므로 그 PR은 `c/` 브랜치다(CONTRIBUTING.md '구현 언어와 크레이트').
 - 계약 변경 메모 폴더(`contract_changes_dir`)는 `crates/orch-contract/changes/`로 바꿨다. `CONTRACT_VERSION`을 어디서 계산할지는 0-B가 정하고 `lanes.toml`의 `contract_version_file`을 그 파일로 바꾼다.
 - 지금 레인 검사(`scripts/lane_guard.py`)의 "계약 파일은 열거형 멤버 추가만" 검사는 Python 문법을 읽는다. `xtask`로 옮기기 전까지 Rust 계약 크레이트(`orch-contract`, `orch-harness`, `orch-store`의 이전)는 `c/` 브랜치에서만 바꾼다.
 - 레인 사이 import 검사(`lane-cross-imports.txt`)는 Python 시험에만 해당한다. Rust 크레이트 사이의 경계는 5절의 의존 방향 검사가 맡는다.

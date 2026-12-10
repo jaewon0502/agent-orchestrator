@@ -4529,7 +4529,7 @@ Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrat
 
 Track A와 Track B가 동시에 개발을 시작하기 전, 0-B PR이 `main`에 들어가기 위한 객관적 합격 기준이다. 크레이트 배치와 의존 규칙은 [RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md)를 따른다.
 
-- [ ] Cargo workspace와 [RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 2절의 크레이트가 한꺼번에 만들어지고, 각 크레이트가 `lanes.toml`에 미리 예약된 레인에 들어갔는지 `lane_guard.py owner`로 확인한다(같은 문서 8절). 팀 B 크레이트의 파일은 팀 B가 만든다.
+- [ ] Cargo workspace와 [RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 2절의 크레이트가 한꺼번에 만들어지고, 각 크레이트가 `lanes.toml`에 미리 예약된 레인에 들어갔는지 `lane_guard.py owner`로 확인한다(같은 문서 8절). 팀 B 크레이트의 파일은 팀 B가 `c/` 브랜치로 만든다(`Cargo.lock`이 바뀌므로).
 - [ ] `orch-contract`에 §27(§27.1~§27.14)의 모든 구조체, 열거형(`#[non_exhaustive]`), 태그 유니언(`#[serde(tag = "kind")]`), 순수 리듀서 `reduce`가 serde·serde_json 말고는 외부 크레이트 없이 구현돼 있다(`schemars`는 `schema` 기능을 켤 때만). `xtask` 의존 방향 검사의 허용 목록도 같다(serde, serde_json, `schema` 기능의 `schemars`). `EngineClient` trait과 소켓 구현은 `orch-client`, `MockEngine`은 `orch-mock`에 있다.
 - [ ] `xtask`가 `orch status --json`의 `StatusJson` JSON Schema(2020-12)를 Rust 타입에서 만들고, 시험이 "생성 결과 == 커밋된 파일"을 확인한다. 내부 계약은 따로 스키마 파일을 두지 않는다(§27.1).
 - [ ] 계약 직렬화 시험이 정상 왕복과 거절 케이스(모르는 키, 빠진 필수 키, `NaN`/`Infinity`, 구조체 필드 중복, `Mapping` 필드 안 키 중복)를 모두 검증한다.
