@@ -201,6 +201,22 @@ fn strings(v: &Value) -> Vec<String> {
 /// Every violation of §5 in the workspace, in a stable order.
 pub fn check(ws: &Workspace) -> Vec<Violation> {
     let mut out = Vec::new();
+    // orch-contract's features that turn `schema` on, directly or through other features.
+    let schema_features: BTreeSet<String> = ws
+        .crates
+        .iter()
+        .find(|c| c.name == "orch-contract")
+        .map(|c| {
+            c.features
+                .keys()
+                .filter(|f| closure(c, f).contains(SCHEMA_FEATURE))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .chain([SCHEMA_FEATURE.to_string()])
+        .collect();
     let mut bad = |rule: Rule, message: String| out.push(Violation { rule, message });
 
     for c in &ws.crates {
@@ -275,15 +291,18 @@ pub fn check(ws: &Workspace) -> Vec<Violation> {
                 }
             }
 
-            // The `schema` feature of orch-contract is xtask's alone.
-            if to == "orch-contract"
-                && from != "xtask"
-                && d.features.iter().any(|f| f == SCHEMA_FEATURE)
-            {
-                bad(
-                    Rule::Prohibition(2),
-                    format!("{from} turns on orch-contract's `schema` feature; only xtask may"),
-                );
+            // The `schema` feature of orch-contract is xtask's alone, also through another
+            // contract feature that turns it on.
+            if to == "orch-contract" && from != "xtask" {
+                for f in d.features.iter().filter(|f| schema_features.contains(*f)) {
+                    bad(
+                        Rule::Prohibition(2),
+                        format!(
+                            "{from} turns on orch-contract's `{f}` feature, which turns on \
+                             `schema`; only xtask may"
+                        ),
+                    );
+                }
             }
 
             // Rule 3: orch-mergeq uses the standard library only.
@@ -319,11 +338,16 @@ pub fn check(ws: &Workspace) -> Vec<Violation> {
 
         // Features that reach orch-contract's `schema` from another crate.
         if from != "xtask" {
+            let keys: BTreeSet<&str> = ["orch-contract"].into();
             for (feat, list) in &c.features {
-                if list
-                    .iter()
-                    .any(|x| x == "orch-contract/schema" || x == "orch-contract?/schema")
-                {
+                let turns_on_schema = list.iter().any(|x| {
+                    let Some((key, f)) = x.split_once('/') else {
+                        return false;
+                    };
+                    let key = key.strip_suffix('?').unwrap_or(key);
+                    keys.contains(key) && schema_features.contains(f)
+                });
+                if turns_on_schema {
                     bad(
                         Rule::Prohibition(2),
                         format!(
@@ -335,39 +359,37 @@ pub fn check(ws: &Workspace) -> Vec<Violation> {
             }
         }
 
-        // Rule 2: schemars comes in only through `schema`, which is not a default feature.
+        // Rule 2: schemars comes in only through `schema`. No other feature, `default`
+        // included, turns on schemars or `schema`, directly or through other features.
         if from == "orch-contract" {
-            for (feat, list) in &c.features {
-                let pulls_schemars = list.iter().any(|x| {
-                    x == SCHEMARS
-                        || x == "dep:schemars"
+            for feat in c.features.keys().filter(|f| *f != SCHEMA_FEATURE) {
+                let reached = closure(c, feat);
+                let pulls_schemars = reached.iter().any(|x| {
+                    *x == SCHEMARS
+                        || *x == "dep:schemars"
                         || x.starts_with("schemars/")
                         || x.starts_with("schemars?/")
                 });
-                if pulls_schemars && feat != SCHEMA_FEATURE {
+                if reached.contains(SCHEMA_FEATURE) || pulls_schemars {
                     bad(
                         Rule::Prohibition(2),
                         format!(
-                            "orch-contract's feature `{feat}` turns on schemars; only `schema` may"
+                            "orch-contract's feature `{feat}` turns on `schema` or schemars; \
+                             only `schema` may, and only xtask turns it on"
                         ),
                     );
                 }
-            }
-            if enabled_by_default(c).contains(SCHEMA_FEATURE) {
-                bad(
-                    Rule::Prohibition(2),
-                    "orch-contract turns on `schema` by default; only xtask turns it on".into(),
-                );
             }
         }
     }
     out
 }
 
-/// The crate's features the `default` feature turns on, transitively.
-fn enabled_by_default(c: &Crate) -> BTreeSet<&str> {
+/// Everything the feature `start` of `c` turns on, transitively: its own features and the
+/// entries they list (`dep:x`, `x/f` included). `start` itself is in the set.
+fn closure<'a>(c: &'a Crate, start: &'a str) -> BTreeSet<&'a str> {
     let mut seen = BTreeSet::new();
-    let mut todo = vec!["default"];
+    let mut todo = vec![start];
     while let Some(f) = todo.pop() {
         if !seen.insert(f) {
             continue;
@@ -568,6 +590,57 @@ mod tests {
             .features
             .insert("schemas".into(), vec!["orch-contract/schema".into()]);
         caught(&ws, Rule::Prohibition(2));
+    }
+
+    #[test]
+    fn rule_2_schema_through_another_contract_feature() {
+        // A contract feature that turns on `schema` is itself caught, and so is a crate other
+        // than xtask that turns that feature on.
+        let mut ws = full_design();
+        find(&mut ws, "orch-contract")
+            .features
+            .insert("extra".into(), vec![SCHEMA_FEATURE.into()]);
+        caught(&ws, Rule::Prohibition(2));
+        find(&mut ws, "orch-engine")
+            .deps
+            .iter_mut()
+            .find(|d| d.name == "orch-contract")
+            .unwrap()
+            .features
+            .push("extra".into());
+        let engine = check(&ws)
+            .into_iter()
+            .filter(|v| v.rule == Rule::Prohibition(2) && v.message.starts_with("orch-engine"))
+            .count();
+        assert_eq!(engine, 1, "{:?}", check(&ws));
+
+        // Two steps away: `outer` turns on `extra`, which turns on `schema`.
+        let mut ws = full_design();
+        let c = find(&mut ws, "orch-contract");
+        c.features
+            .insert("extra".into(), vec![SCHEMA_FEATURE.into()]);
+        c.features.insert("outer".into(), vec!["extra".into()]);
+        let found = check(&ws);
+        assert!(
+            found.iter().any(|v| v.message.contains("`outer`")),
+            "{found:?}"
+        );
+
+        // A contract feature that reaches neither `schema` nor schemars is allowed anywhere.
+        let mut ws = full_design();
+        find(&mut ws, "orch-contract")
+            .features
+            .insert("plain".into(), vec![]);
+        let e = find(&mut ws, "orch-engine");
+        e.deps
+            .iter_mut()
+            .find(|d| d.name == "orch-contract")
+            .unwrap()
+            .features
+            .push("plain".into());
+        e.features
+            .insert("p".into(), vec!["orch-contract/plain".into()]);
+        assert!(check(&ws).is_empty(), "{:?}", check(&ws));
     }
 
     #[test]
