@@ -1,19 +1,26 @@
 //! Exhaustive model of the merge queue's two-phase commit and crash recovery.
 //!
-//! It mirrors DESIGN §2.1 and §9.1 item 4 as `src/orch/mergeq.py` implements them
-//! (`_commit_locked`, `recover`, `_settle`), together with one fact from
-//! `src/orch/manager/merging.py`: `_dispatch_merges` keeps moving the queue while a row
-//! that recovery skipped (lock busy) stays COMMITTING. One manager, one repository,
-//! `CARDS` cards. The explorer visits every interleaving of builds, commits, a crash at
-//! any step, an outside lock holder and a human commit on main, and checks the
+//! The protocol decisions (DESIGN §2.1 and §9.1 item 4) are not copied here: the model
+//! drives `orch-mergeq`'s state machines, the same code the engine runs ([`Commit`] for
+//! `commit_merge`, [`Settle`] for `recover` and `_settle`). The model supplies the world
+//! around them: git commits and main, the durable rows, the repository lock, crashes, and
+//! one fact from `src/orch/manager/merging.py`: `_dispatch_merges` keeps moving the queue
+//! while a row that recovery skipped (lock busy) stays COMMITTING. One manager, one
+//! repository, `CARDS` cards. The explorer visits every interleaving of builds, commits, a
+//! crash at any step, an outside lock holder and a human commit on main, and checks the
 //! invariants in each reachable state.
 //!
 //! Two guards keep a passing run meaningful: every witness must be reached (an invariant
 //! that holds only because nothing happens proves nothing), and every `Bug` must be
-//! caught (a check that cannot fail is not a check). When `mergeq.py` changes these
-//! steps, change `Model::next` in the same commit.
+//! caught (a check that cannot fail is not a check). The bugs live on the model's side,
+//! where it carries out the machines' records and answers their requests, so nothing of
+//! them is in the engine's build of `orch-mergeq`.
 
 use std::collections::{HashMap, VecDeque};
+
+use orch_mergeq::{
+    CasResult, Commit, CommitOutcome, Next, Observation, Record, RecoveryKind, Request, Settle,
+};
 
 pub const CARDS: usize = 2;
 const MAX_COMMITS: usize = 8;
@@ -42,17 +49,20 @@ const WITNESS_NAMES: [&str; 7] = [
     "every card merges",
 ];
 
-/// Re-injected defects. Each must make the explorer report a violation.
+/// Re-injected defects. Each must make the explorer report a violation. Each is injected
+/// where the model carries out a machine's output or answers its request.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bug {
     None,
-    /// The COMMITTING record is written after `update-ref` instead of before it.
+    /// The COMMITTING record is not written before `update-ref` (the executor drops it).
     RecordAfterCas,
-    /// Recovery marks a row merged only when main equals the candidate.
+    /// Recovery marks a row merged only when main equals the candidate (the ancestor
+    /// check always answers no).
     NoAncestorCheck,
-    /// Recovery treats "main still equals expected_old" as merged.
+    /// Recovery treats "main still equals expected_old" as merged (the executor writes
+    /// MERGED for a retry).
     MergedOnOld,
-    /// main is set without compare-and-swap.
+    /// main is set without compare-and-swap (`update-ref` always swaps).
     PlainUpdateRef,
 }
 
@@ -72,11 +82,19 @@ pub enum Row {
 }
 
 /// The manager's in-flight step under the repository lock; lost on a crash.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Pc {
     Idle,
-    Recorded { card: u8, cand: u8, old: u8 },
-    Swapped { card: u8 },
+    /// COMMITTING is on disk; the machine asks for the compare-and-swap.
+    Recorded {
+        card: u8,
+        commit: Commit<u8>,
+    },
+    /// main moved; the machine's MERGED record is not written yet.
+    Swapped {
+        card: u8,
+        record: Record<u8>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -199,26 +217,28 @@ impl Model {
                     let Row::Committing { cand, old } = t.rows[i] else {
                         continue;
                     };
-                    if t.lock_busy {
-                        w |= W_RECOVER_SKIPPED;
-                        continue;
-                    }
-                    let in_main = t.main == cand
-                        || (self.bug != Bug::NoAncestorCheck && t.is_ancestor(cand, t.main));
-                    t.rows[i] = if in_main {
-                        w |= W_RECOVER_MERGED;
-                        Row::Merged
-                    } else if t.main == old {
-                        w |= W_RECOVER_RETRY;
-                        if self.bug == Bug::MergedOnOld {
-                            Row::Merged
-                        } else {
-                            Row::Queued
+                    let (kind, record) = self.settle(&t, cand, old);
+                    w |= match kind {
+                        RecoveryKind::Skipped => {
+                            w |= W_RECOVER_SKIPPED;
+                            continue;
                         }
-                    } else {
-                        w |= W_RECOVER_REBUILD;
-                        Row::Queued
+                        RecoveryKind::Merged => W_RECOVER_MERGED,
+                        RecoveryKind::Retry => W_RECOVER_RETRY,
+                        RecoveryKind::Rebuild => W_RECOVER_REBUILD,
                     };
+                    let record = if kind == RecoveryKind::Retry && self.bug == Bug::MergedOnOld {
+                        Some(Record::Merged {
+                            commit: cand,
+                            main_old: Some(old),
+                            recovered: true,
+                        })
+                    } else {
+                        record
+                    };
+                    if let Some(r) = record {
+                        self.write(&mut t, i, &r);
+                    }
                     t.candidates[i] = None;
                 }
                 t.recovered = true;
@@ -236,45 +256,74 @@ impl Model {
                 }
                 t.candidates[k] = Some(t.add_commit(s.main, Author::Card(i)));
             }
-            // commit_merge -> _commit_locked up to the COMMITTING record.
+            // commit_merge: the Commit machine up to the COMMITTING record (or BUSY, or
+            // back to QUEUED when main moved since the candidate was built).
             Action::StartCommit(i) => {
                 let k = i as usize;
                 let cand = s.candidates[k]?;
-                if !s.recovered || s.pc != Pc::Idle || s.rows[k] != Row::Queued || s.lock_busy {
+                if !s.recovered || s.pc != Pc::Idle || s.rows[k] != Row::Queued {
                     return None;
                 }
                 let old = s.commits[cand as usize]
                     .0
                     .expect("a candidate has a parent");
-                if s.main != old {
-                    t.candidates[k] = None; // requeued: rebuild on the new main
-                } else {
-                    if self.bug != Bug::RecordAfterCas {
-                        t.rows[k] = Row::Committing { cand, old };
+                let (mut m, first) = Commit::start(cand, old);
+                assert_eq!(first.next, Next::Ask(Request::TakeLock));
+                if s.lock_busy {
+                    let step = answer(m.observe(Observation::LockBusy));
+                    assert_eq!(
+                        (step.record, step.next),
+                        (None, Next::Done(CommitOutcome::Busy))
+                    );
+                    return Some((t, w)); // BUSY: nothing written, nothing changes
+                }
+                let step = answer(m.observe(Observation::LockTaken));
+                assert_eq!(step.next, Next::Ask(Request::ReadMain));
+                let step = answer(m.observe(Observation::Main(Some(s.main))));
+                if let Some(r) = &step.record {
+                    self.write(&mut t, k, r);
+                }
+                match step.next {
+                    Next::Done(CommitOutcome::Requeued) => t.candidates[k] = None,
+                    Next::Ask(Request::CompareAndSwap { .. }) => {
+                        t.pc = Pc::Recorded { card: i, commit: m };
                     }
-                    t.pc = Pc::Recorded { card: i, cand, old };
+                    other => panic!("StartCommit: unexpected {other:?}"),
                 }
             }
-            // canonical.update_ref_cas(main, cand, old).
+            // The Commit machine's compare-and-swap request: canonical.update_ref_cas.
             Action::Cas => {
-                let Pc::Recorded { card, cand, old } = s.pc else {
+                let Pc::Recorded { card, commit } = &s.pc else {
                     return None;
                 };
-                if s.main == old || self.bug == Bug::PlainUpdateRef {
-                    t.main = cand;
-                    t.pc = Pc::Swapped { card };
+                let (card, mut m) = (*card, commit.clone());
+                let (new, old) = (*m.candidate(), *m.expected_old());
+                let result = if s.main == old || self.bug == Bug::PlainUpdateRef {
+                    t.main = new;
+                    CasResult::Swapped
                 } else {
-                    w |= W_CAS_LOST;
-                    t.rows[card as usize] = Row::Queued;
-                    t.candidates[card as usize] = None;
-                    t.pc = Pc::Idle;
+                    CasResult::Lost
+                };
+                let step = answer(m.observe(Observation::Cas(result)));
+                match (result, step.next, step.record) {
+                    (CasResult::Swapped, Next::Done(CommitOutcome::Merged), Some(record)) => {
+                        t.pc = Pc::Swapped { card, record };
+                    }
+                    (CasResult::Lost, Next::Done(CommitOutcome::Requeued), Some(record)) => {
+                        w |= W_CAS_LOST;
+                        self.write(&mut t, card as usize, &record);
+                        t.candidates[card as usize] = None;
+                        t.pc = Pc::Idle;
+                    }
+                    other => panic!("Cas: unexpected {other:?}"),
                 }
             }
-            // _mark_merged.
+            // The Commit machine's MERGED record (_mark_merged).
             Action::MarkMerged => {
-                let Pc::Swapped { card } = s.pc else {
+                let Pc::Swapped { card, record } = &s.pc else {
                     return None;
                 };
+                let card = *card;
                 if s.has_committing()
                     && s.rows
                         .iter()
@@ -283,7 +332,7 @@ impl Model {
                 {
                     w |= W_MERGED_PAST_COMMITTING;
                 }
-                t.rows[card as usize] = Row::Merged;
+                self.write(&mut t, card as usize, record);
                 t.candidates[card as usize] = None;
                 t.pc = Pc::Idle;
             }
@@ -321,6 +370,48 @@ impl Model {
         Some((t, w))
     }
 
+    /// Carries out a machine's durable record on the card's row (Bug::RecordAfterCas drops
+    /// the COMMITTING record).
+    fn write(&self, t: &mut State, card: usize, record: &Record<u8>) {
+        t.rows[card] = match *record {
+            Record::Committing {
+                candidate,
+                expected_old,
+            } => {
+                if self.bug == Bug::RecordAfterCas {
+                    return;
+                }
+                Row::Committing {
+                    cand: candidate,
+                    old: expected_old,
+                }
+            }
+            Record::Requeued { .. } => Row::Queued,
+            Record::Merged { .. } => Row::Merged,
+        };
+    }
+
+    /// Runs the Settle machine for one COMMITTING row against the state's lock and git
+    /// (Bug::NoAncestorCheck answers every ancestor check with no). Returns the kind and
+    /// the record to write.
+    fn settle(&self, s: &State, cand: u8, old: u8) -> (RecoveryKind, Option<Record<u8>>) {
+        let (mut m, mut step) = Settle::start(Some(cand), Some(old), true);
+        loop {
+            let obs = match step.next {
+                Next::Done(kind) => return (kind, step.record),
+                Next::Ask(Request::TakeLock) if s.lock_busy => Observation::LockBusy,
+                Next::Ask(Request::TakeLock) => Observation::LockTaken,
+                Next::Ask(Request::ReadMain) => Observation::Main(Some(s.main)),
+                Next::Ask(Request::IsAncestor { older, newer }) => Observation::Ancestor(
+                    self.bug != Bug::NoAncestorCheck && s.is_ancestor(older, newer),
+                ),
+                other => panic!("Settle: unexpected {other:?}"),
+            };
+            assert_eq!(step.record, None, "Settle writes only with its outcome");
+            step = answer(m.observe(obs));
+        }
+    }
+
     /// The first invariant the step from `from` to `to` breaks.
     pub fn violation(&self, from: Option<&State>, to: &State) -> Option<&'static str> {
         if let Some(f) = from
@@ -344,6 +435,13 @@ impl Model {
         }
         None
     }
+}
+
+/// The model answers exactly what a machine asks, so an `Unexpected` is a model bug.
+fn answer<K>(
+    r: Result<orch_mergeq::Step<u8, K>, orch_mergeq::Unexpected>,
+) -> orch_mergeq::Step<u8, K> {
+    r.unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[derive(Debug)]
