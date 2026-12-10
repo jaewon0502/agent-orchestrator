@@ -80,6 +80,16 @@ pub struct Dep {
     pub features: Vec<String>,
     /// A workspace member (an orch crate or xtask), as opposed to an external crate.
     pub internal: bool,
+    /// The key the dependency has in this crate's manifest when renamed
+    /// (`key = { package = "..." }`); feature entries name it as `<key>/<feature>`.
+    pub rename: Option<String>,
+}
+
+impl Dep {
+    /// The name this crate's feature table uses for the dependency.
+    pub fn key(&self) -> &str {
+        self.rename.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -172,6 +182,7 @@ pub fn parse_metadata(json: &[u8]) -> Result<Workspace, String> {
                 optional: d["optional"].as_bool().unwrap_or(false),
                 features: strings(&d["features"]),
                 internal: names.contains(dep_name) && !d["path"].is_null(),
+                rename: d["rename"].as_str().map(str::to_string),
             });
         }
         let features = p["features"]
@@ -336,9 +347,15 @@ pub fn check(ws: &Workspace) -> Vec<Violation> {
             }
         }
 
-        // Features that reach orch-contract's `schema` from another crate.
+        // Features that reach orch-contract's `schema` from another crate, under the key the
+        // dependency has there (a rename included).
         if from != "xtask" {
-            let keys: BTreeSet<&str> = ["orch-contract"].into();
+            let keys: BTreeSet<&str> = c
+                .deps
+                .iter()
+                .filter(|d| d.name == "orch-contract")
+                .map(Dep::key)
+                .collect();
             for (feat, list) in &c.features {
                 let turns_on_schema = list.iter().any(|x| {
                     let Some((key, f)) = x.split_once('/') else {
@@ -412,6 +429,7 @@ mod tests {
             optional: false,
             features: vec![],
             internal: name == "xtask" || name.starts_with("orch"),
+            rename: None,
         }
     }
 
@@ -593,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_2_schema_through_another_contract_feature() {
+    fn rule_2_schema_through_another_contract_feature_or_a_renamed_dependency() {
         // A contract feature that turns on `schema` is itself caught, and so is a crate other
         // than xtask that turns that feature on.
         let mut ws = full_design();
@@ -625,6 +643,17 @@ mod tests {
             found.iter().any(|v| v.message.contains("`outer`")),
             "{found:?}"
         );
+
+        // orch-contract renamed in orch-engine's manifest, `schema` turned on under the new key.
+        let mut ws = full_design();
+        let e = find(&mut ws, "orch-engine");
+        e.deps
+            .iter_mut()
+            .find(|d| d.name == "orch-contract")
+            .unwrap()
+            .rename = Some("c".into());
+        e.features.insert("sneaky".into(), vec!["c?/schema".into()]);
+        caught(&ws, Rule::Prohibition(2));
 
         // A contract feature that reaches neither `schema` nor schemars is allowed anywhere.
         let mut ws = full_design();
