@@ -40,6 +40,9 @@ struct Scenario {
     cas: &'static str,
     /// commit, after a failed compare-and-swap: where main is.
     main_after: &'static str,
+    /// recover: the COMMITTING row holds its candidate (the store always writes it; a row
+    /// written outside the store may not).
+    cand_recorded: bool,
 }
 
 const fn commit(name: &'static str, lock_busy: bool, main: &'static str) -> Scenario {
@@ -51,6 +54,7 @@ const fn commit(name: &'static str, lock_busy: bool, main: &'static str) -> Scen
         main,
         cas: "-",
         main_after: "-",
+        cand_recorded: true,
     }
 }
 
@@ -76,12 +80,21 @@ const fn recover(
         main,
         cas: "-",
         main_after: "-",
+        cand_recorded: true,
+    }
+}
+
+const fn without_candidate(name: &'static str, main: &'static str) -> Scenario {
+    Scenario {
+        cand_recorded: false,
+        ..recover(name, false, true, main)
     }
 }
 
 const SCENARIOS: &[Scenario] = &[
     cas("commit_merges", "swapped", "-"),
     commit("commit_main_moved_before_record", false, "other"),
+    commit("commit_main_missing_before_record", false, "missing"),
     cas("commit_cas_lost", "lost", "-"),
     commit("commit_lock_busy", true, "old"),
     // A stale refs/heads/main.lock: git refuses and main stays.
@@ -92,13 +105,29 @@ const SCENARIOS: &[Scenario] = &[
         "candidate",
     ),
     cas("commit_update_ref_fails_main_elsewhere", "failed", "other"),
+    cas("commit_update_ref_fails_main_gone", "failed", "missing"),
     recover("recover_main_is_candidate", false, true, "candidate"),
     recover("recover_main_past_candidate", false, true, "descendant"),
     recover("recover_main_still_old", false, true, "old"),
     recover("recover_main_elsewhere", false, true, "other"),
     recover("recover_main_missing", false, true, "missing"),
     recover("recover_lock_busy", true, true, "old"),
+    recover(
+        "recover_lock_busy_main_is_candidate",
+        true,
+        true,
+        "candidate",
+    ),
+    recover(
+        "recover_lock_busy_main_past_candidate",
+        true,
+        true,
+        "descendant",
+    ),
     recover("recover_no_canonical_repo", false, false, "old"),
+    without_candidate("recover_no_candidate_main_still_old", "old"),
+    without_candidate("recover_no_candidate_main_elsewhere", "other"),
+    without_candidate("recover_no_candidate_main_is_candidate", "candidate"),
 ];
 
 /// kind, row status, card state, main.
@@ -184,7 +213,8 @@ fn run_recover(sc: &Scenario) -> Result4 {
         card: "merging",
         main: sc.main,
     };
-    let (mut m, mut step) = Settle::start(Some("candidate"), Some("old"), sc.repo_known);
+    let cand = sc.cand_recorded.then_some("candidate");
+    let (mut m, mut step) = Settle::start(cand, Some("old"), sc.repo_known);
     loop {
         w.write(&step.record);
         let obs = match &step.next {
@@ -222,8 +252,9 @@ fn run_python() -> Vec<(String, Result4)> {
         };
         let lock = if sc.lock_busy { "busy" } else { "free" };
         let repo = if sc.repo_known { "present" } else { "missing" };
+        let cand = if sc.cand_recorded { "recorded" } else { "none" };
         input += &format!(
-            "{} {call} {lock} {repo} {} {} {}\n",
+            "{} {call} {lock} {repo} {} {} {} {cand}\n",
             sc.name, sc.main, sc.cas, sc.main_after
         );
     }

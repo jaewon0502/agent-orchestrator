@@ -7,8 +7,8 @@ is. The reference is called as it is; only the world around it is arranged (a ra
 a stale ref lock, a held repository lock, a failing ``update-ref``). No network.
 
 Usage: python3 -I driver.py <repository>/src < scenarios
-Input, one line per scenario: ``name call lock repo main cas main_after`` (``-`` when not
-used). Output, one line per scenario: ``name kind row card main``.
+Input, one line per scenario: ``name call lock repo main cas main_after cand`` (``-`` when
+not used). Output, one line per scenario: ``name kind row card main``.
 """
 
 from __future__ import annotations
@@ -150,9 +150,11 @@ def _bare(git: Git, path: Path) -> Canonical:
 
 
 def commit(w: World, name: str, lock: str, main: str, cas: str, main_after: str) -> str:
+    c = w.canonical
     if main == "other":
         w.move_main(w.other)
-    c = w.canonical
+    if main == "missing":
+        assert c.delete_ref(MAIN)
     real = c.update_ref_cas
     if cas == "lost":
 
@@ -169,6 +171,8 @@ def commit(w: World, name: str, lock: str, main: str, cas: str, main_after: str)
         def failing(ref: str, new: str, expected_old: str | None) -> bool:
             if main_after == "candidate":
                 real(ref, new, expected_old)
+            elif main_after == "missing":
+                assert c.delete_ref(MAIN)
             else:
                 w.move_main(w.other)
             raise GitError(["git", "update-ref"], 1, b"simulated", "update-ref failed")
@@ -191,11 +195,20 @@ def commit(w: World, name: str, lock: str, main: str, cas: str, main_after: str)
     return w.report(name, kind)
 
 
-def recover(w: World, name: str, lock: str, repo: str, main: str) -> str:
+def recover(w: World, name: str, lock: str, repo: str, main: str, cand: str) -> str:
     c = w.canonical
-    store.set_merge_status(
-        w.conn, w.merge_id, MergeStatus.COMMITTING, candidate_sha=w.cand, expected_old_sha=w.old, now=T0
-    )
+    if cand == "recorded":
+        store.set_merge_status(
+            w.conn, w.merge_id, MergeStatus.COMMITTING, candidate_sha=w.cand, expected_old_sha=w.old, now=T0
+        )
+    else:
+        # A COMMITTING row without its candidate. The store refuses to write one, so it is
+        # written here directly: a row from outside the store, which recover() still settles.
+        with w.conn:
+            w.conn.execute(
+                "UPDATE merges SET status = ?, candidate_sha = NULL, expected_old_sha = ? WHERE id = ?",
+                (MergeStatus.COMMITTING.value, w.old, w.merge_id),
+            )
     if main in ("candidate", "descendant"):
         w.move_main(w.cand)
     if main == "descendant":
@@ -218,14 +231,14 @@ def main() -> None:
     for line in sys.stdin:
         if not line.strip():
             continue
-        name, call, lock, repo, main, cas, main_after = line.split()
+        name, call, lock, repo, main, cas, main_after, cand = line.split()
         with tempfile.TemporaryDirectory(prefix="orch-parity-") as tmp:
             w = World(Path(tmp))
             try:
                 if call == "commit":
                     print(commit(w, name, lock, main, cas, main_after), flush=True)
                 elif call == "recover":
-                    print(recover(w, name, lock, repo, main), flush=True)
+                    print(recover(w, name, lock, repo, main, cand), flush=True)
                 else:
                     sys.exit(f"unknown call {call!r}")
             finally:
