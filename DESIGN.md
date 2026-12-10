@@ -4398,12 +4398,12 @@ Rust 크레이트([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절)와 Pyt
 
 ## 29. Track A(엔진) · Track B(TUI) 파일 소유권 경계
 
-두 사람이 각자 브랜치에서 동시에 개발해도 머지 충돌이 나지 않도록 소유권을 크레이트 단위로 겹침 없이 가른다. 담당은 지금 레인대로(엔진 팀 A, 화면 팀 B) 적었고 두 팀이 협의한 뒤 바뀔 수 있다. 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙 때문에 계정을 따른다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절).
+두 사람이 각자 브랜치에서 동시에 개발해도 머지 충돌이 나지 않도록 소유권을 크레이트 단위로 겹침 없이 가른다. 담당은 2026-12-10에 확정했다(엔진 팀 A, 화면 팀 B). 협업 규칙 전체는 [CONTRIBUTING.md](CONTRIBUTING.md)에 있고, 경로는 `.github/lanes.toml`에 예약돼 있다. 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙 때문에 계정을 따른다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절).
 
 | 영역 | 소유 | 경로 | 규칙 |
 |---|---|---|---|
-| **공유(계약·기반)** | 0-B에서 고정 · 변경 시 양측 합의 PR(`c/` 브랜치) | `crates/orch-contract/**`, `crates/orch-harness/**`, `crates/orch-store/migrations/**`, `crates/orch-client/**`, `crates/orch-mock/**`, `crates/orch/**`, `xtask/**`, workspace `Cargo.toml` | 계약 변경 PR은 `MockEngine` 시나리오(와 바뀌었으면 `StatusJson` 스키마)를 함께 갱신해 `main`에 먼저 머지한다 |
-| **Track A** | 엔진 담당 | `crates/orch-engine/**`, `crates/orch-store/**`(이전 제외), `crates/orch-mergeq/**`, `crates/orch-mergeq-model/**`, `crates/orch-adapter-claude/**`, `crates/orch-adapter-agy/**` | `orch-tui`에 의존하지 않는다. 어댑터는 `orch-engine`·`orch-store`에 의존하지 않는다 |
+| **공유(계약·기반)** | 0-B에서 고정 · 변경 시 양측 합의 PR(`c/` 브랜치) | `crates/orch-contract/**`, `crates/orch-harness/**`, `crates/orch-store/migrations/**`, `crates/orch-client/**`, `crates/orch-mock/**`(시나리오 빼고), `crates/orch/**`(결합 시험 빼고), `xtask/**`, workspace `Cargo.toml` | 계약 변경 PR은 `MockEngine` 시나리오(와 바뀌었으면 `StatusJson` 스키마)를 함께 갱신해 `main`에 먼저 머지한다 |
+| **Track A** | 엔진 담당 | `crates/orch-engine/**`, `crates/orch-store/**`(이전 제외), `crates/orch-mergeq/**`, `crates/orch-mergeq-model/**`, `crates/orch-adapter-claude/**`, `crates/orch-adapter-agy/**`, `crates/orch-mock/scenarios/**`, `crates/orch/tests/coupling*` | `orch-tui`에 의존하지 않는다. 어댑터는 `orch-engine`·`orch-store`에 의존하지 않는다. 엔진 동작을 바꾸는 PR은 그 동작을 보여 주는 Mock 시나리오를 같은 PR에서 고친다 |
 | **Track B** | TUI 담당 | `crates/orch-tui/**`, `crates/orch-adapter-codex/**` | `orch-tui`는 `orch-contract`와 `orch-client`만 의존한다(`orch-mock`은 시험 의존으로만) |
 
 **Track B가 가진 실행 구조:** `orch-tui`의 실행 구조, 엔진 구독(`ux_subscribe{lease=true}`)과 5초마다 `ux_lease` 임대 심장 박동을 보내는 EngineLink 작업(§27.6), 모든 터미널 넘기기를 감싸는 `safe_suspend` 래퍼, `Ctrl+T` 마우스 전환(§26.13)은 Track B 소유다. EngineLink는 `EngineClient` trait만 쓰므로 의존 규칙을 지키고, 터미널을 넘긴 동안에도 15초 임대가 끊기지 않는다(§22.3).
@@ -4413,7 +4413,7 @@ Rust 크레이트([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절)와 Pyt
 **코드로 강제하는 경계 시험(0-B에 추가):**
 1. 의존 방향 검사: `xtask`가 `cargo metadata`로 의존 그래프를 읽어 [RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 5절 금지 규칙(계약의 외부 크레이트는 serde·serde_json만이고 `schemars`는 `schema` 기능으로만, TUI는 계약·클라이언트만, 엔진은 TUI 불가, 어댑터는 엔진·DB 불가, 병합 큐 상태 기계는 표준 라이브러리만)과 맞는지 CI에서 확인한다. Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패하므로, 이 검사는 누가 의존성 한 줄을 더해 규칙을 뚫는 것을 막는다. Python 판의 AST/import 검사를 대신한다.
 2. 경로 시험: `orch stop`과 `orch status --json`은 `orch-client`만 부르고, 엔진·TUI를 초기화하지 않으며 터미널을 raw 모드로 바꾸지 않는다(PTY에서 실행한 뒤 터미널 설정이 그대로인지 확인). Python 판의 `sys.modules` 시험을 대신한다.
-3. 시나리오 결합 시험: Track A가 실제 엔진에서 낸 `Snapshot` + `UxEvent`가 `orch-contract`의 `reduce`를 통과해 Track B 위젯에 그대로 그려진다.
+3. 시나리오 결합 시험(Track A, `crates/orch/tests/coupling*`): Mock 시나리오의 액션 순서를 가짜 CLI로 띄운 실제 엔진에 넣고, 엔진이 낸 `Snapshot` + `UxEvent`가 `orch-contract`의 `reduce`를 통과해 시나리오와 같은 화면 상태(시각·id처럼 실행마다 다른 값은 빼고)가 되는지, 그 상태가 Track B 위젯에 그대로 그려지는지 본다. Mock이 실제 엔진과 어긋나는 것을 이 시험이 잡는다.
 
 ## 30. v4 본문(0~19장)과의 충돌과 해결안
 
@@ -4529,7 +4529,7 @@ Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrat
 
 Track A와 Track B가 동시에 개발을 시작하기 전, 0-B PR이 `main`에 들어가기 위한 객관적 합격 기준이다. 크레이트 배치와 의존 규칙은 [RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md)를 따른다.
 
-- [ ] Cargo workspace와 [RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 2절의 크레이트가 한꺼번에 만들어지고, 같은 PR이 `lanes.toml`에 크레이트 경로와 레인을 더해 CODEOWNERS를 다시 만든다(같은 문서 8절).
+- [ ] Cargo workspace와 [RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 2절의 크레이트가 한꺼번에 만들어지고, 각 크레이트가 `lanes.toml`에 미리 예약된 레인에 들어갔는지 `lane_guard.py owner`로 확인한다(같은 문서 8절). 팀 B 크레이트의 파일은 팀 B가 `c/` 브랜치로 만든다(`Cargo.lock`이 바뀌므로).
 - [ ] `orch-contract`에 §27(§27.1~§27.14)의 모든 구조체, 열거형(`#[non_exhaustive]`), 태그 유니언(`#[serde(tag = "kind")]`), 순수 리듀서 `reduce`가 serde·serde_json 말고는 외부 크레이트 없이 구현돼 있다(`schemars`는 `schema` 기능을 켤 때만). `xtask` 의존 방향 검사의 허용 목록도 같다(serde, serde_json, `schema` 기능의 `schemars`). `EngineClient` trait과 소켓 구현은 `orch-client`, `MockEngine`은 `orch-mock`에 있다.
 - [ ] `xtask`가 `orch status --json`의 `StatusJson` JSON Schema(2020-12)를 Rust 타입에서 만들고, 시험이 "생성 결과 == 커밋된 파일"을 확인한다. 내부 계약은 따로 스키마 파일을 두지 않는다(§27.1).
 - [ ] 계약 직렬화 시험이 정상 왕복과 거절 케이스(모르는 키, 빠진 필수 키, `NaN`/`Infinity`, 구조체 필드 중복, `Mapping` 필드 안 키 중복)를 모두 검증한다.

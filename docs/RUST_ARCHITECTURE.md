@@ -36,13 +36,13 @@ xtask/                    저장소 도구
 
 ## 3. 크레이트
 
-담당 열의 "엔진 담당"과 "화면 담당"은 지금 레인(엔진 팀 A, 화면 팀 B)대로 적었고, 두 팀이 협의한 뒤 바뀔 수 있다. 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙(CONTRIBUTING.md '유료 시험과 녹화') 때문에 계정을 따르며 고정이다. 레인 열은 0-B가 `lanes.toml`에 더할 값이다.
+담당은 2026-12-10에 확정했다: 엔진은 팀 A, 화면은 팀 B다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 5절, 협업 규칙은 [CONTRIBUTING.md](../CONTRIBUTING.md)). 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙(CONTRIBUTING.md '유료 시험과 녹화') 때문에 계정을 따르며 고정이다. 레인 열은 `lanes.toml`에 미리 예약해 둔 값이다.
 
 | 크레이트 | 하는 일 | 담당 | 레인 |
 |---|---|---|---|
 | `orch-contract` | 화면과 엔진이 주고받는 타입(`Snapshot`, `UxEvent`, `ActionRequest`, `TodoKind`, `DisplayText` 등, DESIGN §27), 순수 리듀서 `reduce`, 순수 도우미 `derive_limit_row`, `orch status --json`의 모양과 JSON Schema | 공유 | contract |
 | `orch-client` | 사람용 소켓 프로토콜의 클라이언트, `EngineClient` trait, `orch stop`·`orch status` 경로 | 공유 | infra |
-| `orch-mock` | `EngineClient`를 구현한 가짜 엔진과 시나리오 JSON(DESIGN §27.13) | 공유 | infra |
+| `orch-mock` | `EngineClient`를 구현한 가짜 엔진과 시나리오 JSON(DESIGN §27.13). 시나리오(`scenarios/`)는 실제 엔진이 낼 수 있는 흐름이라 엔진 담당이 엔진 동작과 함께 고친다 | 가짜 엔진 코드는 공유, 시나리오는 엔진 담당(팀 A) | infra, 시나리오는 a2 |
 | `orch-tui` | Ratatui 화면 전부: 온보딩, 설정, 화면 0~5, 홈, 모달, 입력 칸, 로케일 | 화면 담당(팀 B) | b3 |
 | `orch-engine` | 관리 프로그램: 카드 접수, 라우터, 입장 심사와 측정, 감시, 결정적 검사, 판정, 병합 실행(git), 착지, 사람용 소켓 서버, 플랫폼 경계(데몬, 알림, 비밀값) | 엔진 담당(팀 A) | a2 |
 | `orch-store` | SQLite 스키마, 덧붙이기만 하는 이전, 질의. 엔진만 쓰고 `orch status`는 읽기 전용으로 연다 | 엔진 담당(팀 A). 이전(`migrations/`)은 공유 | a2, 이전은 contract |
@@ -51,7 +51,7 @@ xtask/                    저장소 도구
 | `orch-harness` | CLI 어댑터가 구현하는 trait, 결과 분류, 한도 신호와 정규화한 이벤트 타입, 하네스 등록표 | 공유 | contract |
 | `orch-adapter-claude`, `orch-adapter-agy` | 각 CLI 띄우기, 출력 해석, 버전 따라가기 | 팀 A | a2 |
 | `orch-adapter-codex` | Codex 띄우기, 출력 해석, ChatGPT 로그인 홈 | 팀 B | b2 |
-| `orch` | 실행 파일. 서브명령을 나누고 어댑터를 엔진에 꽂는다 | 공유(얇게 유지) | infra |
+| `orch` | 실행 파일. 서브명령을 나누고 어댑터를 엔진에 꽂는다. 엔진과 TUI를 함께 부를 수 있는 유일한 크레이트라 결합 시험(`tests/coupling*`, DESIGN §29 경계 시험 3)이 여기 있다 | 공유(얇게 유지), 결합 시험은 엔진 담당(팀 A) | infra, 결합 시험은 a2 |
 | `xtask` | 저장소 도구: 의존 방향 검사, `status --json` 스키마 생성, 녹화 가리기, 레인 검사(옮길 때) | 공유 | infra |
 
 ## 4. 실행 파일과 프로세스
@@ -121,6 +121,7 @@ DESIGN §27의 계약 스케치는 Python 문법을 빌린 필드 수준 표기�
 
 ## 8. 레인 규칙 옮기기
 
-- 0-B PR이 `lanes.toml`에 3절 표의 크레이트 경로와 레인을 더하고 CODEOWNERS를 다시 만든다. 그 전에 크레이트를 만들면 새 경로가 기본 레인(a2)에 떨어지므로, 크레이트는 0-B에서 한꺼번에 만든다.
+- 3절 표의 크레이트 경로와 레인은 `lanes.toml`에 미리 예약했고 CODEOWNERS도 다시 만들었다(2026-12-10, `c/collab-rust`). 0-B는 크레이트를 만든 뒤 `python3 scripts/lane_guard.py owner <경로>`로 각 크레이트가 제 레인에 들어갔는지 확인한다. 팀 B 크레이트(`orch-tui`, `orch-adapter-codex`)의 파일은 팀 B가 만든다. 크레이트를 만들거나 의존성을 바꾸면 공유 파일 `Cargo.lock`이 바뀌므로 그 PR은 `c/` 브랜치다(CONTRIBUTING.md '구현 언어와 크레이트').
+- 계약 변경 메모 폴더(`contract_changes_dir`)는 `crates/orch-contract/changes/`로 바꿨다. `CONTRACT_VERSION`을 어디서 계산할지는 0-B가 정하고 `lanes.toml`의 `contract_version_file`을 그 파일로 바꾼다.
 - 지금 레인 검사(`scripts/lane_guard.py`)의 "계약 파일은 열거형 멤버 추가만" 검사는 Python 문법을 읽는다. `xtask`로 옮기기 전까지 Rust 계약 크레이트(`orch-contract`, `orch-harness`, `orch-store`의 이전)는 `c/` 브랜치에서만 바꾼다.
 - 레인 사이 import 검사(`lane-cross-imports.txt`)는 Python 시험에만 해당한다. Rust 크레이트 사이의 경계는 5절의 의존 방향 검사가 맡는다.
