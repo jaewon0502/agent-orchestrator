@@ -61,6 +61,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(0-B 첫 단계, Cargo workspace): 브랜치 `c/rust-workspace`. 루트에 Cargo workspace(edition 2024, 툴체인 1.100.1 고정)를 만들고, RUST_ARCHITECTURE 2절의 크레이트 중 팀 B 몫(`orch-tui`, `orch-adapter-codex`)을 뺀 뼈대를 만들었다. 크레이트 사이 의존은 5절 그림대로 지금 다 적어, 레인 브랜치에서 `Cargo.lock`이 바뀌지 않게 했다. `model/`은 `crates/orch-mergeq-model`로 옮겼고 탐색 상태 수(31,464)와 시험 3개는 그대로다. `xtask check-deps`가 `cargo metadata`로 5절의 허용 그래프와 금지 규칙 1~5를 확인하고, 규칙마다 일부러 어긴 그래프로 검사 자체도 시험한다. `verify.sh`와 CI는 fmt, clippy, `cargo test --workspace --locked`, 의존 방향 검사를 돌린다. 계약 타입, Mock, `CONTRACT_VERSION` 위치는 다음 0-B 변경이다.
 
+2026-12-11(병합 큐 상태 기계): 브랜치 `a/a2/rust-mergeq`(기준 `c/rust-workspace`). `orch-mergeq`에 COMMITTING → CAS → MERGED 기록과 `recover`·`_settle`의 결정을 입출력 없는 상태 기계 둘(`Commit`, `Settle`)로 옮겼다. 관찰한 사실(잠금, main 값, CAS 결과, 조상 여부)을 넣으면 남길 기록과 다음에 할 일을 돌려주고, 결과 이름은 Python과 같다(MERGED, REQUEUED, BUSY, GIT_ERROR / MERGED, RETRY, REBUILD, SKIPPED). `orch-mergeq-model`은 자기 사본 대신 이 상태 기계를 직접 부르고, 탐색 상태 수(31,464), 도달 확인 7개, 다시 넣은 버그 4개의 결과가 그대로다. 버그는 모델 쪽(기록을 실행하는 부분과 관찰을 넣는 부분)에서만 넣으므로 엔진 빌드에는 들어가지 않는다. 같은 14개 상황을 진짜 `mergeq.py`(임시 git 저장소와 DB)와 `orch-mergeq`에 넣어 결과 종류, 행 상태, 카드 상태, main 위치가 같은지 보는 비교 시험이 `cargo test`에 들어갔다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
