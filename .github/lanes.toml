@@ -16,8 +16,11 @@
 #   both teams approve.
 
 [settings]
+# Contract notes live in the Rust contract crate (docs/RUST_ARCHITECTURE.md §6; the Python
+# reference never got a contract package). 0-B decides where CONTRACT_VERSION is computed and
+# points contract_version_file there.
 contract_version_file = "src/orch/contract/__init__.py"
-contract_changes_dir = "src/orch/contract/changes"
+contract_changes_dir = "crates/orch-contract/changes"
 review_heading = "Cross-vendor review"
 codeowners_path = ".github/CODEOWNERS"
 codeowners_mode = "both"
@@ -65,23 +68,23 @@ title = "shared guardrails, test infrastructure, shared fakes, acceptance mappin
 
 [lanes.a1]
 team = "a"
-title = "commander core: validation, budget, ledger, session runtime, human ops server side, identity and Verifier, check records"
+title = "commander core (Python reference; the Rust commander comes with P1b): validation, budget, ledger, session runtime, human ops server side, check records"
 
 [lanes.a2]
 team = "a"
-title = "runtime and docs: manager, router, claude/agy adapters, harness extraction, real runs, measurement, perf, setup mechanics, P1c, DESIGN"
+title = "engine and docs: Rust engine, store, merge queue, claude/agy adapters, Mock scenarios, coupling tests; Python manager; real runs, measurement, perf, P1c, DESIGN"
 
 [lanes.b1]
 team = "b"
-title = "commander boundary: MCP proxy, link socket, view tools, untrusted-text wrapping; acceptance tests of a1"
+title = "commander boundary (Python reference; P1b): MCP proxy, link socket, view tools, untrusted-text wrapping; acceptance tests of a1"
 
 [lanes.b2]
 team = "b"
-title = "Codex harness: adapter, ChatGPT login homes, hooks, detect data, conformance checks, login flow"
+title = "Codex harness: Rust orch-adapter-codex and the Python adapter, ChatGPT login homes, hooks, detect data, conformance checks, login flow"
 
 [lanes.b3]
 team = "b"
-title = "human surfaces and UX: commander screen, message catalog, key map, input interpretation, walkthroughs, Touch ID signer"
+title = "human surfaces and UX: the Rust TUI (orch-tui: screens, locales, key map, input box, screen snapshots, walkthroughs); Python message catalog and input interpretation"
 
 # ------------------------------------------------------------------ default: Team A runtime
 # Includes src/orch/mcp/server.py (today's stub MCP server, server_config(), --record), which
@@ -98,6 +101,21 @@ lane = "a2"
 [[rule]]
 lane = "a2"
 patterns = ["model/**"]
+
+# ------------------------------------------------------------------ a2 Rust engine (reserved until 0-B creates the crates)
+# DESIGN §29 Track A and docs/RUST_ARCHITECTURE.md §3 (owner decision 2026-12-10: engine Team A,
+# screens Team B). The Mock scenarios and coupling tests inside shared crates are Team A's too;
+# those rules sit at the end of this file because the last match wins.
+[[rule]]
+lane = "a2"
+patterns = [
+  "crates/orch-engine/**",
+  "crates/orch-store/**",
+  "crates/orch-mergeq/**",
+  "crates/orch-mergeq-model/**",
+  "crates/orch-adapter-claude/**",
+  "crates/orch-adapter-agy/**",
+]
 
 # ------------------------------------------------------------------ a1 commander core
 [[rule]]
@@ -176,10 +194,14 @@ patterns = [
   "tests/fakes_detect/synthetic_codex*",
   "tests/fakes/fake_codex.py",
   "tests/e2e/test_e2e_codex*.py",
+  "crates/orch-adapter-codex/**",
 ]
 
 # ------------------------------------------------------------------ b3 human surfaces and UX
-# Until baton U4 (after the first real run's fixes, A-RUN-1) the hot human files
+# The Rust TUI is Team B's from the start, screen snapshots (insta .snap files) included: only
+# Team B accepts a changed snapshot (CONTRIBUTING.md). The Touch ID signer reservations went
+# with the 2026-12-09 isolation decision.
+# Python reference: until baton U4 (after the first real run's fixes, A-RUN-1) the hot human files
 # (cli/home.py, cli/setup.py, cli/fmt.py, cli/term.py, cli/inputs.py, human/render.py and
 # their tests, USAGE §1) stay with a2. P1b and Codex screens, rows and strings reach b3 code
 # through the C1 registries (to-do row handlers, key map, message catalog).
@@ -190,18 +212,16 @@ patterns = [
   "src/orch/cli/home_commander.py",
   "src/orch/human/wordtable.py",
   "src/orch/human/intent.py",
-  "src/orch/human/signing.py",
   "src/orch/notify.py",
-  "helpers/orch-sign/**",
   "docs/ux/**",
   "tests/ux/**",
   "tests/test_cli_home_commander*.py",
   "tests/test_wordtable*.py",
   "tests/test_review2_prod_wordtable.py",
   "tests/test_intent*.py",
-  "tests/test_signing*.py",
   "tests/test_notify*.py",
   "tests/test_ui_*.py",
+  "crates/orch-tui/**",
 ]
 
 # ------------------------------------------------------------------ shared guardrails and test infrastructure
@@ -235,6 +255,13 @@ patterns = [
   "tests/test_lane_guard.py",
   "tests/test_parallel_runner_skips.py",
   "tests/test_no_model_ids.py",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  "crates/orch-client/**",
+  "crates/orch-mock/**",
+  "crates/orch/**",
+  "xtask/**",
 ]
 
 # ------------------------------------------------------------------ frozen contract
@@ -258,6 +285,22 @@ patterns = [
   "tests/test_human_protocol.py",
   "tests/test_paths.py",
   "tests/fixtures/contract/**",
+  "crates/orch-contract/**",
+  "crates/orch-harness/**",
+  "crates/orch-store/migrations/**",
+]
+
+# ------------------------------------------------------------------ a2 inside shared crates (Rust)
+# A Mock scenario shows what the real engine does, so the engine owner changes it in the same
+# PR that changes that behaviour, and the coupling tests that replay the scenarios on the real
+# engine are Team A's (CONTRIBUTING.md 'Mock과 결합 시험'). Team B builds other screen states
+# inside its own orch-tui tests. Last match wins: keep this block after the infra rules.
+[[rule]]
+lane = "a2"
+patterns = [
+  "crates/orch-mock/scenarios/**",
+  "crates/orch/tests/coupling*.rs",
+  "crates/orch/tests/coupling/**",
 ]
 
 # ------------------------------------------------------------------ docs owned by section
@@ -268,9 +311,13 @@ patterns = [
 # grants: C1 gives b1 the §16.7 wrapping rules and the §16.8 proxy paragraph, and b3 the
 # §18.1 paragraphs on '지금 할 일', the input box and the confirmation screen; C2 gives b2
 # the Codex lines of DESIGN §19 and USAGE §1. Baton U4 moves USAGE "1" to b3.
+# Rust redesign (owner decision 2026-12-10): the screen chapters (§22.2 Ratatui, §23 onboarding
+# and settings, §25 screens 0~5, §26 home and TUI details) are b3; the contract sketch §27 is
+# shared (c/ only); everything else stays a2. Engine paragraphs inside a b3 chapter change
+# through 'Requests to other lanes'.
 [[doc]]
 path = "DESIGN.md"
-sections = { "14/P1b" = "a1", "16" = "a1", "4.8" = "b2", "6.5" = "b2", "18.2" = "b3" }
+sections = { "14/P1b" = "a1", "16" = "a1", "4.8" = "b2", "6.5" = "b2", "18.2" = "b3", "22.2" = "b3", "23" = "b3", "25" = "b3", "26" = "b3", "27" = "contract" }
 
 [[doc]]
 path = "USAGE.md"

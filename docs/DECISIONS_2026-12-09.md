@@ -1,6 +1,6 @@
 # 2026-12-09 소유자 결정 기록
 
-이날 소유자가 정한 것을 한곳에 모았다. 1절(구현 언어)은 `c/rust-docs` PR이, 2절(격리)·3절(v5 질문의 답)·4절 3번(문서 통합)은 `c/design-merge` PR이 [DESIGN.md](../DESIGN.md) 본문에 반영했다. 4절 1·2·4번(첫 Rust 판 범위, Codex 켜기, Python 판 실제 CLI 첫 실행)은 아직 본문에 넣지 않았으므로, 이 셋은 본문과 다르면 이 문서가 맞다. 통합 전 원문은 [archive/](archive/)에 있다.
+이날 소유자가 정한 것을 한곳에 모았다. 1절(구현 언어)은 `c/rust-docs` PR이, 2절(격리)·3절(v5 질문의 답)·4절 3번(문서 통합)은 `c/design-merge` PR이 [DESIGN.md](../DESIGN.md) 본문에 반영했다. 4절 1·2·4번(첫 Rust 판 범위, Codex 켜기, Python 판 실제 CLI 첫 실행)은 아직 본문에 넣지 않았으므로, 이 셋은 본문과 다르면 이 문서가 맞다. 5절의 담당 항목은 2026-12-10에 확정되어 `c/collab-rust` PR이 [CONTRIBUTING.md](../CONTRIBUTING.md)와 `.github/lanes.toml`에 반영했다. 통합 전 원문은 [archive/](archive/)에 있다.
 
 ## 1. 구현 언어: Rust
 
@@ -66,6 +66,6 @@ v5의 최상위 순서(`U37`: 결과물 품질 → 사람의 노력 최소화 �
 
 ## 5. 아직 열린 것
 
-- 엔진 담당과 화면 담당: [RUST_ARCHITECTURE.md](RUST_ARCHITECTURE.md)의 표는 지금 레인대로(엔진 팀 A, 화면 팀 B) 적었고, 두 팀이 협의한 뒤 바뀔 수 있다. 어댑터 담당은 계정을 따르므로 고정이다.
+- (2026-12-10 닫음) 엔진 담당과 화면 담당: 엔진은 팀 A(소유자), 화면은 팀 B로 확정했다. 어댑터 담당은 계정을 따르므로 그대로다(Claude·agy 팀 A, Codex 팀 B). 협업 규칙(레인, 계약 변경, Mock과 결합 시험, 화면 스냅숏, 설계서 절 주인, 결합 지점)은 [CONTRIBUTING.md](../CONTRIBUTING.md)에 있다.
 - 배포 방식.
 - 2026-12-07 '코드로 강제' 점검에서 남은 소유자 결정 4개(card_problem 보류의 unhold 거절, `blocked` 시도를 판정으로 보낼지, 단계 사다리 모양, 빈 후보의 수락 테스트만 병합): Rust 엔진을 설계할 때 다시 꺼낸다. 같은 목록의 'R2 작업자 배치 단계'는 2절로 질문이 없어졌고, 'Claude 거부 규칙 유료 시험'은 2026-12-08에 통과했다(USAGE.md 7절).

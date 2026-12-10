@@ -5,10 +5,16 @@
 # author cannot approve their own PR, so the approval always comes from the other team.
 # Set settings.codeowners_mode = "other" once a team has two or more members.
 
-# lane a2: runtime and docs: manager, router, claude/agy adapters, harness extraction, real runs, measurement, perf, setup mechanics, P1c, DESIGN (Team A)
+# lane a2: engine and docs: Rust engine, store, merge queue, claude/agy adapters, Mock scenarios, coupling tests; Python manager; real runs, measurement, perf, P1c, DESIGN (Team A)
 * @jaewon0502 @TEAM_B_LOGIN
 /model/** @jaewon0502 @TEAM_B_LOGIN
-# lane a1: commander core: validation, budget, ledger, session runtime, human ops server side, identity and Verifier, check records (Team A)
+/crates/orch-engine/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch-store/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch-mergeq/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch-mergeq-model/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch-adapter-claude/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch-adapter-agy/** @jaewon0502 @TEAM_B_LOGIN
+# lane a1: commander core (Python reference; the Rust commander comes with P1b): validation, budget, ledger, session runtime, human ops server side, check records (Team A)
 /src/orch/commander/** @jaewon0502 @TEAM_B_LOGIN
 /src/orch/manager/commander*.py @jaewon0502 @TEAM_B_LOGIN
 /src/orch/session.py @jaewon0502 @TEAM_B_LOGIN
@@ -37,7 +43,7 @@
 /tests/e2e/test_e2e_commander_link.py @jaewon0502 @TEAM_B_LOGIN
 /tests/e2e/test_e2e_commander_input.py @jaewon0502 @TEAM_B_LOGIN
 /tests/contract/team_a/** @jaewon0502 @TEAM_B_LOGIN
-# lane b1: commander boundary: MCP proxy, link socket, view tools, untrusted-text wrapping; acceptance tests of a1 (Team B)
+# lane b1: commander boundary (Python reference; P1b): MCP proxy, link socket, view tools, untrusted-text wrapping; acceptance tests of a1 (Team B)
 /src/orch/commander/views.py @TEAM_B_LOGIN @jaewon0502
 /src/orch/commander/wrap.py @TEAM_B_LOGIN @jaewon0502
 /src/orch/commander/link.py @TEAM_B_LOGIN @jaewon0502
@@ -55,7 +61,7 @@
 /tests/e2e/test_e2e_commander_identity.py @TEAM_B_LOGIN @jaewon0502
 /tests/e2e/test_e2e_commander_human.py @TEAM_B_LOGIN @jaewon0502
 /tests/contract/team_b/** @TEAM_B_LOGIN @jaewon0502
-# lane b2: Codex harness: adapter, ChatGPT login homes, hooks, detect data, conformance checks, login flow (Team B)
+# lane b2: Codex harness: Rust orch-adapter-codex and the Python adapter, ChatGPT login homes, hooks, detect data, conformance checks, login flow (Team B)
 /src/orch/adapters/codex*.py @TEAM_B_LOGIN @jaewon0502
 /src/orch/codexhome.py @TEAM_B_LOGIN @jaewon0502
 /src/orch/dev/checks_codex.py @TEAM_B_LOGIN @jaewon0502
@@ -69,23 +75,22 @@
 /tests/fakes_detect/synthetic_codex* @TEAM_B_LOGIN @jaewon0502
 /tests/fakes/fake_codex.py @TEAM_B_LOGIN @jaewon0502
 /tests/e2e/test_e2e_codex*.py @TEAM_B_LOGIN @jaewon0502
-# lane b3: human surfaces and UX: commander screen, message catalog, key map, input interpretation, walkthroughs, Touch ID signer (Team B)
+/crates/orch-adapter-codex/** @TEAM_B_LOGIN @jaewon0502
+# lane b3: human surfaces and UX: the Rust TUI (orch-tui: screens, locales, key map, input box, screen snapshots, walkthroughs); Python message catalog and input interpretation (Team B)
 /src/orch/ui/** @TEAM_B_LOGIN @jaewon0502
 /src/orch/cli/home_commander.py @TEAM_B_LOGIN @jaewon0502
 /src/orch/human/wordtable.py @TEAM_B_LOGIN @jaewon0502
 /src/orch/human/intent.py @TEAM_B_LOGIN @jaewon0502
-/src/orch/human/signing.py @TEAM_B_LOGIN @jaewon0502
 /src/orch/notify.py @TEAM_B_LOGIN @jaewon0502
-/helpers/orch-sign/** @TEAM_B_LOGIN @jaewon0502
 /docs/ux/** @TEAM_B_LOGIN @jaewon0502
 /tests/ux/** @TEAM_B_LOGIN @jaewon0502
 /tests/test_cli_home_commander*.py @TEAM_B_LOGIN @jaewon0502
 /tests/test_wordtable*.py @TEAM_B_LOGIN @jaewon0502
 /tests/test_review2_prod_wordtable.py @TEAM_B_LOGIN @jaewon0502
 /tests/test_intent*.py @TEAM_B_LOGIN @jaewon0502
-/tests/test_signing*.py @TEAM_B_LOGIN @jaewon0502
 /tests/test_notify*.py @TEAM_B_LOGIN @jaewon0502
 /tests/test_ui_*.py @TEAM_B_LOGIN @jaewon0502
+/crates/orch-tui/** @TEAM_B_LOGIN @jaewon0502
 # lane infra: shared guardrails, test infrastructure, shared fakes, acceptance mapping (shared)
 /.github/** @jaewon0502 @TEAM_B_LOGIN
 /.gitignore @jaewon0502 @TEAM_B_LOGIN
@@ -114,6 +119,13 @@
 /tests/test_lane_guard.py @jaewon0502 @TEAM_B_LOGIN
 /tests/test_parallel_runner_skips.py @jaewon0502 @TEAM_B_LOGIN
 /tests/test_no_model_ids.py @jaewon0502 @TEAM_B_LOGIN
+/Cargo.toml @jaewon0502 @TEAM_B_LOGIN
+/Cargo.lock @jaewon0502 @TEAM_B_LOGIN
+/rust-toolchain.toml @jaewon0502 @TEAM_B_LOGIN
+/crates/orch-client/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch-mock/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch/** @jaewon0502 @TEAM_B_LOGIN
+/xtask/** @jaewon0502 @TEAM_B_LOGIN
 # lane contract: frozen contract: enums, DB schema, ops, tool schemas, ports, sanitizer, harness registry (shared)
 /src/orch/contract/** @jaewon0502 @TEAM_B_LOGIN
 /src/orch/model.py @jaewon0502 @TEAM_B_LOGIN
@@ -132,6 +144,13 @@
 /tests/test_human_protocol.py @jaewon0502 @TEAM_B_LOGIN
 /tests/test_paths.py @jaewon0502 @TEAM_B_LOGIN
 /tests/fixtures/contract/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch-contract/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch-harness/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch-store/migrations/** @jaewon0502 @TEAM_B_LOGIN
+# lane a2: engine and docs: Rust engine, store, merge queue, claude/agy adapters, Mock scenarios, coupling tests; Python manager; real runs, measurement, perf, P1c, DESIGN (Team A)
+/crates/orch-mock/scenarios/** @jaewon0502 @TEAM_B_LOGIN
+/crates/orch/tests/coupling*.rs @jaewon0502 @TEAM_B_LOGIN
+/crates/orch/tests/coupling/** @jaewon0502 @TEAM_B_LOGIN
 # docs owned by section (see [[doc]] in lanes.toml)
 /DESIGN.md @jaewon0502 @TEAM_B_LOGIN
 /USAGE.md @jaewon0502 @TEAM_B_LOGIN
