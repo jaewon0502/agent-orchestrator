@@ -64,6 +64,10 @@ pub enum Bug {
     MergedOnOld,
     /// main is set without compare-and-swap (`update-ref` always swaps).
     PlainUpdateRef,
+    /// A skipped recovery (busy lock) carries a MERGED record. The model writes every
+    /// step's record whatever its outcome, so this is caught; a model that dropped the
+    /// record of a skipped step would miss it.
+    RecordOnSkipped,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -218,16 +222,9 @@ impl Model {
                         continue;
                     };
                     let (kind, record) = self.settle(&t, cand, old);
-                    w |= match kind {
-                        RecoveryKind::Skipped => {
-                            w |= W_RECOVER_SKIPPED;
-                            continue;
-                        }
-                        RecoveryKind::Merged => W_RECOVER_MERGED,
-                        RecoveryKind::Retry => W_RECOVER_RETRY,
-                        RecoveryKind::Rebuild => W_RECOVER_REBUILD,
-                    };
-                    let record = if kind == RecoveryKind::Retry && self.bug == Bug::MergedOnOld {
+                    let wrong = (kind == RecoveryKind::Retry && self.bug == Bug::MergedOnOld)
+                        || (kind == RecoveryKind::Skipped && self.bug == Bug::RecordOnSkipped);
+                    let record = if wrong {
                         Some(Record::Merged {
                             commit: cand,
                             main_old: Some(old),
@@ -236,10 +233,19 @@ impl Model {
                     } else {
                         record
                     };
+                    // Whatever the outcome, the step's record is written before anything else.
                     if let Some(r) = record {
                         self.write(&mut t, i, &r);
                     }
-                    t.candidates[i] = None;
+                    w |= match kind {
+                        RecoveryKind::Skipped => W_RECOVER_SKIPPED,
+                        RecoveryKind::Merged => W_RECOVER_MERGED,
+                        RecoveryKind::Retry => W_RECOVER_RETRY,
+                        RecoveryKind::Rebuild => W_RECOVER_REBUILD,
+                    };
+                    if kind != RecoveryKind::Skipped {
+                        t.candidates[i] = None;
+                    }
                 }
                 t.recovered = true;
             }
@@ -267,17 +273,24 @@ impl Model {
                 let old = s.commits[cand as usize]
                     .0
                     .expect("a candidate has a parent");
+                // Every step's record is written before its next action, as Step says.
                 let (mut m, first) = Commit::start(cand, old);
+                if let Some(r) = &first.record {
+                    self.write(&mut t, k, r);
+                }
                 assert_eq!(first.next, Next::Ask(Request::TakeLock));
                 if s.lock_busy {
                     let step = answer(m.observe(Observation::LockBusy));
-                    assert_eq!(
-                        (step.record, step.next),
-                        (None, Next::Done(CommitOutcome::Busy))
-                    );
-                    return Some((t, w)); // BUSY: nothing written, nothing changes
+                    if let Some(r) = &step.record {
+                        self.write(&mut t, k, r);
+                    }
+                    assert_eq!(step.next, Next::Done(CommitOutcome::Busy));
+                    return Some((t, w)); // BUSY
                 }
                 let step = answer(m.observe(Observation::LockTaken));
+                if let Some(r) = &step.record {
+                    self.write(&mut t, k, r);
+                }
                 assert_eq!(step.next, Next::Ask(Request::ReadMain));
                 let step = answer(m.observe(Observation::Main(Some(s.main))));
                 if let Some(r) = &step.record {
@@ -562,6 +575,7 @@ mod tests {
             (Bug::NoAncestorCheck, INV_RECORDED),
             (Bug::MergedOnOld, INV_MERGED_IN_MAIN),
             (Bug::PlainUpdateRef, INV_FORWARD),
+            (Bug::RecordOnSkipped, INV_MERGED_IN_MAIN),
         ];
         for (bug, expected) in cases {
             let v = explore(bug)
