@@ -233,6 +233,6 @@ v4에서 경로, 설정 스키마, 전체 `orch` CLI, 설치와 VM 준비 명세
 
 ## 8. 테스트 돌리기 (개발용)
 
-이 절은 Python 참조 구현의 시험입니다. Rust 시험(`cargo test` 등)은 Cargo workspace가 생기면(docs/UX_ARCHITECTURE_V5.md의 0-B 단계) CONTRIBUTING.md에 더합니다.
+이 절은 Python 참조 구현의 시험입니다. Rust 시험(`cargo test` 등)은 Cargo workspace가 생기면(DESIGN.md §33의 0-B 단계) CONTRIBUTING.md에 더합니다.
 
 `./verify.sh`는 `ruff check` 뒤에 테스트 파일을 여러 pytest 프로세스에 나눠 동시에 돌립니다(`scripts/test_parallel.py`, 표준 라이브러리만 씁니다). 프로세스 수는 CPU 개수(최대 16)이고 `./verify.sh -n 8`처럼 바꿀 수 있으며, 테스트 경로와 `-k`·`-m`도 그대로 넘어갑니다. 지난번에 오래 걸린 파일부터 돌리고, 혼자 너무 오래 걸리는 파일은 테스트 id 묶음으로 나눠 돌립니다. 파일별 시간은 저장소 맨 위 `.test-timings.json`에 남고 git에는 올라가지 않습니다. 한 묶음이 10분(`--timeout`)을 넘으면 그 프로세스 그룹을 끝내고 실패로 셉니다. 끝나면 통과·실패·건너뜀 수, 실패한 테스트 id와 출력 끝부분, 오래 걸린 파일을 한 번에 보여 주고, 하나라도 실패하면 0이 아닌 코드로 끝납니다. 12코어 맥에서 직렬로 15분쯤 걸리던 전체 테스트가 2분 반쯤에 끝납니다. 예전처럼 pytest 하나로 차례로 돌리려면 `ORCH_SERIAL_TESTS=1 ./verify.sh`를 씁니다. `pytest` 명령이 PATH에 없는 Linux 호스트에서는 `PYTHONPATH=<의존 패키지 경로>:<저장소>/src python3 scripts/test_parallel.py`로 돌리고, 이때 각 파일은 `python3 -m pytest`로 돕니다(다른 명령은 `--pytest "..."`로 줍니다). 테스트는 서로 다른 프로세스에서 동시에 돌기 때문에, 새 테스트는 고정 포트나 고정 임시 경로 대신 `tmp_path`를 쓰고, 실제 시간에 기대는 단정은 바쁜 맥에서도 버티도록 씁니다.
