@@ -61,6 +61,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(0-B 첫 단계, Cargo workspace): 브랜치 `c/rust-workspace`. 루트에 Cargo workspace(edition 2024, 툴체인 1.100.1 고정)를 만들고, RUST_ARCHITECTURE 2절의 크레이트 중 팀 B 몫(`orch-tui`, `orch-adapter-codex`)을 뺀 뼈대를 만들었다. 크레이트 사이 의존은 5절 그림대로 지금 다 적어, 레인 브랜치에서 `Cargo.lock`이 바뀌지 않게 했다. `model/`은 `crates/orch-mergeq-model`로 옮겼고 탐색 상태 수(31,464)와 시험 3개는 그대로다. `xtask check-deps`가 `cargo metadata`로 5절의 허용 그래프와 금지 규칙 1~5를 확인하고, 규칙마다 일부러 어긴 그래프로 검사 자체도 시험한다. `verify.sh`와 CI는 fmt, clippy, `cargo test --workspace --locked`, 의존 방향 검사를 돌린다. 계약 타입, Mock, `CONTRACT_VERSION` 위치는 다음 0-B 변경이다.
 
+2026-12-11(0-B 계약 바탕): 브랜치 `c/contract-base`(base `c/rust-workspace`). `orch-contract`에 serde·serde_json을 들이고 §27.1의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `Level`, `ids::Kind`, v5 값 포함)과 §27.2의 `TextOrigin`, `DisplayText`, `TargetRef`, `Scalar`를 옮겼다. JSON 규칙 중 serde가 스스로 지키지 않는 두 가지(맵 안 중복 키, 인코딩 때 NaN·Infinity가 `null`이 되는 것)는 `json::strict_map`과 `json::finite`가 막고, 시험이 정상 왕복과 거절 다섯 가지를 실제 타입으로 확인한다. `CONTRACT_VERSION`은 빌드 스크립트가 변경 메모에서 계산한다. `MessageKey`의 멤버 목록이 설계서에 없어 `MessageRef`·`PlainMessageRef`는 다음 변경으로 미뤘다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
