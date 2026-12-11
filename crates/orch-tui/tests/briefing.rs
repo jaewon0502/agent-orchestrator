@@ -382,3 +382,24 @@ fn pending_landing_binds_the_offered_row_version_and_target_choices() {
     assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
     assert_eq!(link.client_mut().requests().len(), 1);
 }
+
+#[test]
+fn no_target_picker_does_not_offer_an_unlisted_remote_or_main() {
+    let mut data = landing();
+    data["queries"]["briefing"]["actions"][0]["params"] = json!([]);
+    let mut link = connected(&data);
+    let b = link.briefing("B7").unwrap();
+    for target in [LandingTarget::DraftPr, LandingTarget::Main] {
+        assert_eq!(
+            link.request_landing("bad".into(), &b, target),
+            Err(LinkError::InvalidAction)
+        );
+    }
+    assert!(link.client_mut().requests().is_empty());
+    assert_eq!(
+        link.request_landing("apply".into(), &b, LandingTarget::Branch)
+            .unwrap()
+            .status,
+        ActionStatus::NeedsConfirm
+    );
+}

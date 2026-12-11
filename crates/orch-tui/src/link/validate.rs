@@ -10,6 +10,7 @@ use orch_contract::{
 /// Keep only the identity of the proposed change, not user input or model text.
 pub(super) struct Pending {
     pub challenge: ConfirmChallenge,
+    pub feedback_goal: Option<String>,
     item: Option<(String, i64, Option<TargetRef>)>,
     session_goal: Option<String>,
     landing_goal: Option<String>,
@@ -21,9 +22,11 @@ impl Pending {
         challenge: ConfirmChallenge,
         request: &ActionRequest,
         s: &Snapshot,
+        feedback_goal: Option<&str>,
     ) -> Result<Self, LinkError> {
         Ok(Self {
             challenge,
+            feedback_goal: feedback_goal.map(str::to_owned),
             item: request
                 .item_id
                 .clone()
@@ -93,6 +96,11 @@ impl Pending {
     }
 
     pub fn current(&self, s: &Snapshot) -> bool {
+        if let Some(goal_id) = &self.feedback_goal
+            && !running(s, goal_id)
+        {
+            return false;
+        }
         self.item.as_ref().is_none_or(|(id, version, target)| {
             items(s).any(|i| {
                 i.item_id == *id
@@ -105,6 +113,12 @@ impl Pending {
             })
         })
     }
+}
+
+fn running(s: &Snapshot, goal_id: &str) -> bool {
+    s.goals
+        .iter()
+        .any(|g| g.goal_id == goal_id && g.phase == GoalPhase::Running)
 }
 
 fn items(s: &Snapshot) -> impl Iterator<Item = &TodoItem> {
@@ -213,24 +227,26 @@ pub(super) fn check(
                 .find(|g| g.goal_id == *goal_id)
                 .ok_or(invalid)?;
             let offered = row.is_some_and(|(item, _)| item.kind == TodoKind::LandingPending);
-            (offered || (row.is_none() && briefing.is_some()))
+            // An action without a target picker only offers the configured destination.
+            let mut pickers = specs
+                .iter()
+                .flatten()
+                .flat_map(|a| &a.params)
+                .filter(|p| p.name == "target")
+                .peekable();
+            let available = if pickers.peek().is_none() {
+                *target == goal.landing_target
+            } else {
+                pickers.all(|p| {
+                    p.r#type == "choice" && p.choices.iter().any(|c| c.value == target.as_str())
+                })
+            };
+            available
+                && (offered || (row.is_none() && briefing.is_some()))
                 && (matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly)
                     || (goal.phase == GoalPhase::Done && offered))
-                && specs
-                    .iter()
-                    .flatten()
-                    .flat_map(|a| &a.params)
-                    .filter(|p| p.name == "target")
-                    .all(|p| {
-                        p.r#type == "choice" && p.choices.iter().any(|c| c.value == target.as_str())
-                    })
         }
-        P::FeedbackSubmit { goal_id, text } => {
-            !text.trim().is_empty()
-                && s.goals
-                    .iter()
-                    .any(|g| g.goal_id == *goal_id && g.phase == GoalPhase::Running)
-        }
+        P::FeedbackSubmit { goal_id, text } => !text.trim().is_empty() && running(s, goal_id),
         P::BriefingMarkRead { .. } => {
             row.is_none_or(|(item, _)| item.kind == TodoKind::BriefingUnread)
         }

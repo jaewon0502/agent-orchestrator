@@ -152,3 +152,63 @@ fn success_requires_a_feedback_receipt() {
         assert!(!link.writable());
     }
 }
+
+fn confirmable(events: Value, receipt: Value) -> EngineLink<MockEngine> {
+    let now = MockEngine::load("s3_arena").unwrap().scenario_start().at;
+    connected(json!([
+        {"match":{"action":"feedback_submit"},"response":{
+            "request_id":"","status":"needs_confirm","challenge":{
+                "challenge_id":"feedback","op":"feedback_submit","human_only":true,
+                "op_label":{"key":"action.feedback_submit.label"},"expires_at":now + 120.0
+            }
+        },"events":events},
+        {"match":{"action":"confirm","params":{"challenge_id":"feedback"}},
+            "response":{"request_id":"","status":"accepted","receipt":receipt}}
+    ]))
+}
+
+#[test]
+fn confirmed_feedback_checks_the_final_receipt_against_the_original_goal() {
+    for id in ["F3", "D3", ""] {
+        let receipt = (!id.is_empty()).then(|| {
+            json!({
+                "receipt_id":id, "message":{"key":"action.feedback_submit.label"}
+            })
+        });
+        let mut link = confirmable(json!([]), json!(receipt));
+        let reply = link
+            .submit_feedback("ask".into(), "G2", "new idea")
+            .unwrap();
+        assert_eq!(reply.status, ActionStatus::NeedsConfirm);
+        assert!(link.feedback().is_empty() && link.writable());
+        let result = link.confirm("feedback", "ok".into(), link.snapshot().unwrap().at);
+        if id == "F3" {
+            assert_eq!(result.unwrap().status, ActionStatus::Accepted);
+            assert_eq!(link.feedback()[0].receipt_id, id);
+            assert_eq!(link.feedback()[0].goal_id, "G2");
+            assert_eq!(link.feedback()[0].state, FeedbackState::Received);
+        } else {
+            assert_eq!(result, Err(LinkError::Protocol));
+            assert!(!link.writable() && link.feedback().is_empty());
+        }
+    }
+}
+
+#[test]
+fn feedback_confirmation_expires_when_its_goal_stops_running() {
+    let mut link = confirmable(
+        json!([{
+            "kind":"goal_phase","goal_id":"G1","prev":"running","phase":"briefing"
+        }]),
+        Value::Null,
+    );
+    link.submit_feedback("ask".into(), "G1", "new idea")
+        .unwrap();
+    assert_eq!(link.poll(), Ok(Sync::Events(1)));
+    assert_eq!(
+        link.confirm("feedback", "ok".into(), link.snapshot().unwrap().at),
+        Err(LinkError::NoConfirmation)
+    );
+    assert_eq!(link.client_mut().requests().len(), 1);
+    assert!(link.writable());
+}

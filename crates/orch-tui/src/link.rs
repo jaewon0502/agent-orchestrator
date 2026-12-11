@@ -217,7 +217,11 @@ impl<C: EngineClient> EngineLink<C> {
         if let ActionParams::Phase0Start { folder_choice, .. } = &request.params {
             self.check_start_folder(folder_choice)?;
         }
-        self.send(request, confirmation)
+        let feedback_goal = match &request.params {
+            ActionParams::FeedbackSubmit { goal_id, .. } => Some(goal_id.as_str()),
+            _ => None,
+        };
+        self.send(request, confirmation, feedback_goal)
     }
 
     /// Caller supplies the clock of this session. A failed or expired challenge is never replayed.
@@ -239,11 +243,8 @@ impl<C: EngineClient> EngineLink<C> {
         {
             return Err(LinkError::NoConfirmation);
         }
-        let challenge = self
-            .pending
-            .take()
-            .ok_or(LinkError::NoConfirmation)?
-            .challenge;
+        let pending = self.pending.take().ok_or(LinkError::NoConfirmation)?;
+        let challenge = pending.challenge;
         if !now.is_finite() || now >= challenge.expires_at {
             return Err(LinkError::Expired);
         }
@@ -264,6 +265,7 @@ impl<C: EngineClient> EngineLink<C> {
                 },
             },
             Confirmation::Optional,
+            pending.feedback_goal.as_deref(),
         )
     }
 
@@ -271,6 +273,7 @@ impl<C: EngineClient> EngineLink<C> {
         &mut self,
         request: &ActionRequest,
         confirmation: Confirmation,
+        feedback_goal: Option<&str>,
     ) -> Result<ActionResponse, LinkError> {
         let reply = self.client.act(request);
         let response = self.receive(reply)?;
@@ -287,7 +290,9 @@ impl<C: EngineClient> EngineLink<C> {
             self.disconnect();
             return Err(LinkError::Protocol);
         }
-        if let ActionParams::FeedbackSubmit { goal_id, .. } = &request.params
+        // A challenge has no receipt yet. Confirm returns the original action's result.
+        if response.challenge.is_none()
+            && let Some(goal_id) = feedback_goal
             && !self.feedback.acknowledge(goal_id, &response)
         {
             self.disconnect();
@@ -297,7 +302,12 @@ impl<C: EngineClient> EngineLink<C> {
             self.connect()?;
         } else if let Some(challenge) = &response.challenge {
             let current = self.snapshot().ok_or(LinkError::Offline)?;
-            self.pending = Some(Pending::new(challenge.clone(), request, current)?);
+            self.pending = Some(Pending::new(
+                challenge.clone(),
+                request,
+                current,
+                feedback_goal,
+            )?);
         }
         Ok(response)
     }
