@@ -73,6 +73,13 @@ fn exact_up_to_thirty_minutes_then_lower_bound_until_the_reset() {
             row.concurrency_cap, None,
             "the cap is only for unknown rows"
         );
+        // An observed row names its account, vendor, window and reset.
+        assert_eq!(
+            (row.account.as_str(), row.vendor.as_str()),
+            ("acct-a", "anthropic")
+        );
+        assert_eq!(row.window, Some(o.window.clone()));
+        assert_eq!(row.resets_at, o.resets_at);
     }
     for now in [
         T0 + EXACT_FOR_S + 0.001,
