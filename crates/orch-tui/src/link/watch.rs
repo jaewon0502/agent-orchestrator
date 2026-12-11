@@ -1,0 +1,330 @@
+//! Read-only home subscription. Only the transport can renew a specific subscription.
+//! No terminal input or draw call is required to drive this loop (DESIGN.md §27.6).
+use super::{EngineLink, LinkError, Sync};
+use orch_client::{ClientError, EngineClient};
+use orch_contract::{EngineState, LeaseState, RunMode, Snapshot};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
+
+const PERIOD: Duration = Duration::from_secs(5);
+const LOST: Duration = Duration::from_secs(15);
+const POLL: Duration = Duration::from_millis(200);
+
+type View = Result<Arc<Snapshot>, LinkError>;
+
+/// The render thread reads just the newest snapshot. A suspended UI cannot build up a
+/// backlog of stale frames. Dropping the handle ends the subscription and joins its task.
+pub struct ForegroundWatch {
+    latest: Arc<Mutex<View>>,
+    stop: mpsc::Sender<()>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl ForegroundWatch {
+    pub fn latest(&self) -> View {
+        let view = self.latest.lock().map_err(|_| LinkError::Protocol)?.clone();
+        if view.is_ok() && self.task.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Err(LinkError::Offline);
+        }
+        view
+    }
+}
+
+impl Drop for ForegroundWatch {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(task) = self.task.take() {
+            let _ = task.join();
+        }
+    }
+}
+
+impl<C: EngineClient + Send + 'static> EngineLink<C> {
+    /// Start immediately after connecting a lease=true subscription. The callback must
+    /// renew on that same client, with bounded I/O. EngineClient does not yet expose the
+    /// socket's ux_lease operation. Never emulate it with an action or a query.
+    pub fn watch_foreground(
+        self,
+        renew: impl FnMut(&mut C) -> Result<(), ClientError> + Send + 'static,
+    ) -> Result<ForegroundWatch, LinkError> {
+        self.watch_with_clock(renew, Tick::now)
+    }
+
+    fn watch_with_clock(
+        mut self,
+        mut renew: impl FnMut(&mut C) -> Result<(), ClientError> + Send + 'static,
+        clock: impl Fn() -> Tick + Send + 'static,
+    ) -> Result<ForegroundWatch, LinkError> {
+        if self.challenge().is_some() {
+            return Err(LinkError::InvalidAction);
+        }
+        let snapshot = self.snapshot().ok_or(LinkError::Offline)?;
+        let latest = Arc::new(Mutex::new(Ok(Arc::new(snapshot.clone()))));
+        let shared = Arc::clone(&latest);
+        let (stop, rx) = mpsc::channel();
+        let mut lease = Lease::new(&self, clock());
+        let task = thread::Builder::new()
+            .name("orch-home".into())
+            .spawn(move || {
+                loop {
+                    let wait = lease.wait(clock());
+                    match rx.recv_timeout(wait) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => break,
+                    }
+                    let next = match lease.step(&mut self, &mut renew, &clock) {
+                        Ok(Sync::Events(0)) => continue,
+                        Ok(_) => self
+                            .snapshot()
+                            .cloned()
+                            .map(Arc::new)
+                            .ok_or(LinkError::Offline),
+                        Err(e) => Err(e),
+                    };
+                    let failed = next.is_err();
+                    let Ok(mut view) = shared.lock() else { break };
+                    *view = next;
+                    if failed {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| LinkError::Offline)?;
+        Ok(ForegroundWatch {
+            latest,
+            stop,
+            task: Some(task),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Tick(Instant, SystemTime);
+
+impl Tick {
+    fn now() -> Self {
+        Self(Instant::now(), SystemTime::now())
+    }
+
+    fn since(self, last: Self) -> Duration {
+        // Monotonic time can stop during suspend. A forward wall-clock jump may
+        // force a new handshake, but a rollback must never extend the lease.
+        self.0
+            .saturating_duration_since(last.0)
+            .max(self.1.duration_since(last.1).unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    fn after(self, elapsed: Duration) -> Self {
+        Self(self.0 + elapsed, self.1 + elapsed)
+    }
+}
+
+struct Lease {
+    last: Tick,
+    held: bool,
+}
+
+impl Lease {
+    fn new<C: EngineClient>(link: &EngineLink<C>, now: Tick) -> Self {
+        Self {
+            last: now,
+            held: Self::held(link),
+        }
+    }
+
+    fn held<C: EngineClient>(link: &EngineLink<C>) -> bool {
+        link.writable()
+            && link.snapshot().is_some_and(|s| {
+                s.modes.run_mode == RunMode::Foreground
+                    && s.engine.lease == LeaseState::Held
+                    && !matches!(s.engine.state, EngineState::Offline | EngineState::Stopped)
+            })
+    }
+
+    fn wait(&self, now: Tick) -> Duration {
+        if self.held {
+            PERIOD.saturating_sub(now.since(self.last)).min(POLL)
+        } else {
+            POLL
+        }
+    }
+
+    fn step<C: EngineClient>(
+        &mut self,
+        link: &mut EngineLink<C>,
+        renew: &mut impl FnMut(&mut C) -> Result<(), ClientError>,
+        clock: impl Fn() -> Tick,
+    ) -> Result<Sync, LinkError> {
+        let update = link.poll()?;
+        let now = clock();
+        // Refreshing a snapshot or toggling the mode is not a lease acknowledgement.
+        self.held = Self::held(link);
+        if self.held {
+            let elapsed = now.since(self.last);
+            if elapsed >= LOST {
+                link.disconnect();
+                return Err(LinkError::Offline);
+            }
+            if elapsed >= PERIOD {
+                let response = renew(&mut link.client);
+                link.receive(response)?;
+                self.last = now;
+            }
+        }
+        Ok(update)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ScreenState;
+    use orch_mock::MockEngine;
+    use std::cell::Cell;
+
+    fn connected() -> EngineLink<MockEngine> {
+        let mut link = EngineLink::new(MockEngine::load("home_quota_levels").unwrap());
+        link.connect().unwrap();
+        link
+    }
+
+    #[test]
+    fn renewal_deadlines_do_not_drift_with_polling_or_replay_after_sleep() {
+        let mut link = connected();
+        let start = Tick::now();
+        let mut lease = Lease::new(&link, start);
+        assert_eq!(
+            lease.wait(start.after(Duration::from_millis(4_975))),
+            Duration::from_millis(25)
+        );
+        let calls = Cell::new(0u32);
+        for (millis, expected) in [
+            (0, 0),
+            (4999, 0),
+            (5000, 1),
+            (9999, 1),
+            (10000, 2),
+            (24999, 3),
+            (39999, 3),
+        ] {
+            let result = lease.step(
+                &mut link,
+                &mut |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+                || start.after(Duration::from_millis(millis)),
+            );
+            assert_eq!(calls.get(), expected);
+            if millis == 39_999 {
+                assert_eq!(result, Err(LinkError::Offline));
+                assert!(link.snapshot().is_none());
+            } else {
+                assert_eq!(result, Ok(Sync::Events(0)));
+            }
+        }
+    }
+
+    #[test]
+    fn no_renewal_on_release_unattended_mode_or_incompatible_version() {
+        for condition in ["released", "lost", "unattended", "wrong-version", "stopped"] {
+            let mut link = connected();
+            let start = Tick::now();
+            let mut lease = Lease::new(&link, start);
+            let mut s = link.snapshot().unwrap().clone();
+            match condition {
+                "released" => s.engine.lease = LeaseState::Released,
+                "lost" => s.engine.lease = LeaseState::Lost,
+                "unattended" => s.modes.run_mode = RunMode::Unattended,
+                "wrong-version" => link.writable = false,
+                _ => s.engine.state = EngineState::Stopped,
+            }
+            link.state = Some(ScreenState::new(s));
+            lease
+                .step(&mut link, &mut |_| panic!("unexpected renewal"), || {
+                    start.after(PERIOD)
+                })
+                .unwrap();
+            assert!(!lease.held);
+        }
+    }
+
+    #[test]
+    fn clock_changes_cannot_keep_an_expired_subscription_alive() {
+        let start = Tick::now();
+        for now in [
+            Tick(start.0, start.1 + LOST),
+            Tick(start.0 + LOST, start.1 - PERIOD),
+        ] {
+            let mut link = connected();
+            let mut lease = Lease::new(&link, start);
+            assert_eq!(
+                lease.step(&mut link, &mut |_| panic!("late renewal"), || now),
+                Err(LinkError::Offline)
+            );
+            assert!(link.snapshot().is_none());
+        }
+    }
+
+    #[test]
+    fn returning_to_held_does_not_reset_the_last_renewal() {
+        let mut link = connected();
+        let start = Tick::now();
+        let mut lease = Lease::new(&link, start);
+        let held = link.snapshot().unwrap().clone();
+        let mut released = held.clone();
+        released.engine.lease = LeaseState::Released;
+        link.state = Some(ScreenState::new(released));
+        lease
+            .step(&mut link, &mut |_| panic!("released"), || {
+                start.after(PERIOD)
+            })
+            .unwrap();
+        link.state = Some(ScreenState::new(held));
+        assert_eq!(
+            lease.step(&mut link, &mut |_| panic!("late renewal"), || start
+                .after(LOST)),
+            Err(LinkError::Offline)
+        );
+    }
+
+    #[test]
+    fn suspended_renderer_sees_the_latest_event_then_a_failed_renewal() {
+        // Drive two ticks without a real timer or an input from the terminal.
+        let mut link = connected();
+        link.client_mut().advance(1501.0).unwrap();
+        let expected = link.client_mut().state().seq;
+        let start = Tick::now();
+        let calls = Cell::new(0u32);
+        let clock = move || {
+            let n = calls.get();
+            calls.set(n + 1);
+            start.after(PERIOD * n.div_ceil(2))
+        };
+        let (ready, events) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let mut sent = 0;
+        let mut watch = link
+            .watch_with_clock(
+                move |client| {
+                    assert!(client.requests().is_empty());
+                    sent += 1;
+                    if sent == 1 {
+                        return Ok(());
+                    }
+                    ready.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Err(ClientError::Offline("test disconnect".into()))
+                },
+                clock,
+            )
+            .unwrap();
+        events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(watch.latest().unwrap().seq, expected);
+        resume.send(()).unwrap();
+        watch.task.take().unwrap().join().unwrap();
+        assert_eq!(watch.latest().unwrap_err(), LinkError::Offline);
+    }
+}

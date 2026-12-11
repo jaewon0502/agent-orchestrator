@@ -1,0 +1,223 @@
+//! Screen-side protocol driver. The client (real transport or scenario engine) owns I/O.
+//! Call the synchronous methods from the engine task, not a terminal render callback.
+use crate::state::{ScreenState, Update};
+use orch_client::{ClientError, EngineClient, same_major};
+use orch_contract::{
+    ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, CONTRACT_VERSION,
+    ConfirmChallenge, Expect, QUERIES, Snapshot,
+};
+use serde_json::Value;
+
+mod validate;
+mod watch;
+use validate::Confirmation;
+pub use watch::ForegroundWatch;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkError {
+    Offline,
+    Protocol,
+    UnknownQuery,
+    ReadOnly,
+    InvalidAction,
+    NoConfirmation,
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sync {
+    Snapshot,
+    Events(usize),
+}
+
+pub struct EngineLink<C> {
+    client: C,
+    state: Option<ScreenState>,
+    writable: bool,
+    pending: Option<ConfirmChallenge>,
+}
+
+impl<C: EngineClient> EngineLink<C> {
+    pub fn new(client: C) -> Self {
+        Self {
+            client,
+            state: None,
+            writable: false,
+            pending: None,
+        }
+    }
+
+    /// For transport maintenance, including advancing the official scenario clock.
+    pub fn client_mut(&mut self) -> &mut C {
+        &mut self.client
+    }
+
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.state.as_ref().and_then(ScreenState::current)
+    }
+
+    pub fn writable(&self) -> bool {
+        self.writable && self.snapshot().is_some()
+    }
+
+    pub fn challenge(&self) -> Option<&ConfirmChallenge> {
+        self.pending.as_ref()
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    fn disconnect(&mut self) {
+        self.state = None;
+        self.writable = false;
+        self.cancel();
+    }
+
+    fn receive<T>(&mut self, result: Result<T, ClientError>) -> Result<T, LinkError> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(ClientError::UnknownQuery(_)) => Err(LinkError::UnknownQuery),
+            Err(e) => {
+                self.disconnect();
+                Err(if matches!(e, ClientError::Offline(_)) {
+                    LinkError::Offline
+                } else {
+                    LinkError::Protocol
+                })
+            }
+        }
+    }
+
+    /// A different major allows viewing only. Never retain the old cursor or a challenge
+    /// across a new handshake, including one that fails midway.
+    pub fn connect(&mut self) -> Result<Sync, LinkError> {
+        self.disconnect();
+        let reply = self.client.hello();
+        let version = self.receive(reply)?;
+        let reply = self.client.snapshot();
+        let snapshot = self.receive(reply)?;
+        self.writable = same_major(&version, CONTRACT_VERSION)
+            && same_major(&snapshot.contract_version, CONTRACT_VERSION);
+        self.state = Some(ScreenState::new(snapshot));
+        Ok(Sync::Snapshot)
+    }
+
+    pub fn poll(&mut self) -> Result<Sync, LinkError> {
+        let seq = self.snapshot().ok_or(LinkError::Offline)?.seq;
+        let reply = self.client.events(seq);
+        let events = self.receive(reply)?;
+        let state = self.state.as_mut().ok_or(LinkError::Offline)?;
+        let stream = state.stream_id();
+        for event in &events {
+            if let Update::RequestSnapshot(_) = state.apply(&stream, event) {
+                // A fresh snapshot replaces the whole batch, including its unused tail.
+                return self.connect();
+            }
+        }
+        Ok(Sync::Events(events.len()))
+    }
+
+    pub fn query(&mut self, name: &str, args: &Value) -> Result<Value, LinkError> {
+        self.snapshot().ok_or(LinkError::Offline)?;
+        if !QUERIES.contains(&name) {
+            return Err(LinkError::UnknownQuery);
+        }
+        let reply = self.client.query(name, args);
+        self.receive(reply)
+    }
+
+    /// Never derive a target or an operation from a displayed label. Confirmations are
+    /// consumed only by the separate explicit Enter path.
+    pub fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, LinkError> {
+        let current = self.snapshot().ok_or(LinkError::Offline)?;
+        if !self.writable() {
+            return Err(LinkError::ReadOnly);
+        }
+        if self.pending.is_some()
+            || request.request_id.trim().is_empty()
+            || request.action == ActionKind::Confirm
+            || request.action != request.params.action()
+            || request
+                .expect
+                .snapshot_seq
+                .is_some_and(|seq| seq != current.seq)
+        {
+            return Err(LinkError::InvalidAction);
+        }
+        let confirmation = validate::check(current, request)?;
+        self.send(request, confirmation)
+    }
+
+    /// Caller supplies the clock of this session. A failed or expired challenge is never replayed.
+    pub fn confirm(
+        &mut self,
+        displayed_id: &str,
+        request_id: String,
+        now: f64,
+    ) -> Result<ActionResponse, LinkError> {
+        if !self.writable() {
+            return Err(LinkError::ReadOnly);
+        }
+        if request_id.trim().is_empty() {
+            return Err(LinkError::InvalidAction);
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|c| c.challenge_id != displayed_id)
+        {
+            return Err(LinkError::NoConfirmation);
+        }
+        let challenge = self.pending.take().ok_or(LinkError::NoConfirmation)?;
+        if !now.is_finite() || now >= challenge.expires_at {
+            return Err(LinkError::Expired);
+        }
+        self.send(
+            &ActionRequest {
+                request_id,
+                action: ActionKind::Confirm,
+                item_id: None,
+                target: None,
+                params: ActionParams::Confirm {
+                    challenge_id: challenge.challenge_id,
+                },
+                expect: Expect {
+                    snapshot_seq: None,
+                    item_version: None,
+                    blueprint: None,
+                    merge_id: None,
+                },
+            },
+            Confirmation::Optional,
+        )
+    }
+
+    fn send(
+        &mut self,
+        request: &ActionRequest,
+        confirmation: Confirmation,
+    ) -> Result<ActionResponse, LinkError> {
+        let reply = self.client.act(request);
+        let response = self.receive(reply)?;
+        if response.request_id != request.request_id
+            || !confirmation.allows(&response)
+            || (response.status == ActionStatus::NeedsConfirm) != response.challenge.is_some()
+            || response.challenge.as_ref().is_some_and(|c| {
+                c.op != request.action
+                    || c.op == ActionKind::Confirm
+                    || c.challenge_id.trim().is_empty()
+                    || !c.expires_at.is_finite()
+            })
+        {
+            self.disconnect();
+            return Err(LinkError::Protocol);
+        }
+        if response.status == ActionStatus::Stale {
+            self.connect()?;
+        } else {
+            self.pending.clone_from(&response.challenge);
+        }
+        Ok(response)
+    }
+}
