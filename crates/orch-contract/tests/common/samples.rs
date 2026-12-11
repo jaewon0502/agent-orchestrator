@@ -325,6 +325,24 @@ pub fn action_spec() -> ActionSpec {
     }
 }
 
+/// `ActionSpec` is exactly one of action, query and copy, so one sample cannot fill all three:
+/// the other two targets get their own sample.
+pub fn action_spec_query() -> ActionSpec {
+    ActionSpec {
+        action: None,
+        query: Some("s".to_owned()),
+        ..action_spec()
+    }
+}
+
+pub fn action_spec_copy() -> ActionSpec {
+    ActionSpec {
+        action: None,
+        copy: Some(command_spec()),
+        ..action_spec()
+    }
+}
+
 pub fn premise_report() -> PremiseReport {
     PremiseReport {
         card_id: "s".to_owned(),
@@ -2370,6 +2388,8 @@ pub fn check_every_type() {
     super::checks::check_struct::<ChoiceOption>(&choice_option(), &[]);
     super::checks::check_struct::<ParamSpec>(&param_spec(), &["max_len", "choices"]);
     super::checks::check_struct::<ActionSpec>(&action_spec(), &["query", "copy", "params"]);
+    super::checks::check_struct::<ActionSpec>(&action_spec_query(), &["action", "copy", "params"]);
+    super::checks::check_struct::<ActionSpec>(&action_spec_copy(), &["action", "query", "params"]);
     super::checks::check_struct::<PremiseReport>(&premise_report(), &[]);
     super::checks::check_struct::<TodoItem>(
         &todo_item(),
@@ -2527,6 +2547,14 @@ pub fn check_every_type() {
     super::checks::check_struct::<LandingState>(&landing_state(), &[]);
     super::checks::check_enum::<BriefingScope>(&BriefingScope::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<BriefItem>(&brief_item(), &[]);
+    // `kind` is a to-do kind, or another engine word for a briefing-only item (§27.10).
+    super::checks::check_struct::<BriefItem>(
+        &BriefItem {
+            kind: BriefItemKind::Other("s".to_owned()),
+            ..brief_item()
+        },
+        &[],
+    );
     super::checks::check_struct::<Briefing>(&briefing(), &[]);
     super::checks::check_struct::<AttemptBrief>(&attempt_brief(), &[]);
     super::checks::check_struct::<DiffFile>(&diff_file(), &[]);

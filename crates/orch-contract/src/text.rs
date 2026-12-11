@@ -129,10 +129,26 @@ impl TryFrom<TargetRefWire> for TargetRef {
 pub enum Scalar {
     Str(String),
     Int(i64),
-    /// Finite; encoding a non-finite float is an error.
+    /// Finite with |v| < 2^63; anything else is refused when encoding and when decoding.
     Float(f64),
     Bool(bool),
     Null,
+}
+
+/// 2^63. Every f64 at or past this magnitude is a whole number, and serde_json hands integer
+/// literals outside i64/u64 to `visit_f64`, so such a float may be an integer that did not fit.
+const I64_LIMIT: f64 = 9_223_372_036_854_775_808.0;
+
+/// Why `v` cannot be a `Scalar::Float`, the same rule both ways: finite, and |v| < 2^63
+/// (open: `-9223372036854775809` rounds to exactly -2^63).
+fn float_problem(v: f64) -> Option<&'static str> {
+    if !v.is_finite() {
+        Some("is not a JSON number")
+    } else if v.abs() >= I64_LIMIT {
+        Some("is a whole number that does not fit in an i64")
+    } else {
+        None
+    }
 }
 
 impl Serialize for Scalar {
@@ -140,8 +156,10 @@ impl Serialize for Scalar {
         match self {
             Scalar::Str(v) => s.serialize_str(v),
             Scalar::Int(v) => s.serialize_i64(*v),
-            Scalar::Float(v) if v.is_finite() => s.serialize_f64(*v),
-            Scalar::Float(v) => Err(S::Error::custom(format_args!("{v} is not a JSON number"))),
+            Scalar::Float(v) => match float_problem(*v) {
+                None => s.serialize_f64(*v),
+                Some(why) => Err(S::Error::custom(format_args!("{v:?} {why}"))),
+            },
             Scalar::Bool(v) => s.serialize_bool(*v),
             Scalar::Null => s.serialize_unit(),
         }
@@ -178,10 +196,9 @@ impl<'de> Deserialize<'de> for Scalar {
             }
 
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Scalar, E> {
-                if v.is_finite() {
-                    Ok(Scalar::Float(v))
-                } else {
-                    Err(E::custom(format_args!("{v} is not a JSON number")))
+                match float_problem(v) {
+                    None => Ok(Scalar::Float(v)),
+                    Some(why) => Err(E::custom(format_args!("{v:?} {why}"))),
                 }
             }
 

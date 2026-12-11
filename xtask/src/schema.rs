@@ -82,10 +82,33 @@ mod tests {
         }
     }
 
+    /// A JSON number as an exact whole number, `None` for one with a fraction. As in 2020-12,
+    /// a number with a zero fraction is an integer (`1.0` is `1`). `as` saturates past `i128`,
+    /// which keeps the order against 64-bit bounds.
+    fn whole(n: &serde_json::Number) -> Option<i128> {
+        n.as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from))
+            .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i128))
+    }
+
+    /// `a` against `b`: exact when both are whole; a number with a fraction is below 2^52, where
+    /// `f64` holds every whole bound it can meet exactly.
+    fn order(a: &serde_json::Number, b: &serde_json::Number) -> std::cmp::Ordering {
+        match (whole(a), whole(b)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => a
+                .as_f64()
+                .unwrap()
+                .partial_cmp(&b.as_f64().unwrap())
+                .unwrap(),
+        }
+    }
+
     /// A small validator for the keywords this schema uses (`$ref` into `$defs`, `type`,
-    /// `enum`, `const`, `oneOf`, `anyOf`, `properties`, `required`, `additionalProperties`,
-    /// `items`); `format`, `description` and `title` only annotate. It fails on any other
-    /// keyword so that a new one is noticed.
+    /// `minimum`, `maximum`, `enum`, `const`, `oneOf`, `anyOf`, `properties`, `required`,
+    /// `additionalProperties`, `items`) with 2020-12's meaning; `format`, `description` and
+    /// `title` only annotate. It fails on any other keyword so that a new one is noticed.
     fn valid(root: &Value, schema: &Value, v: &Value) -> bool {
         let Value::Object(s) = schema else {
             return schema == &Value::Bool(true);
@@ -106,13 +129,19 @@ mod tests {
                         "object" => v.is_object(),
                         "array" => v.is_array(),
                         "string" => v.is_string(),
-                        "integer" => v.is_i64() || v.is_u64(),
+                        "integer" => v.as_number().and_then(whole).is_some(),
                         "number" => v.is_number(),
                         "boolean" => v.is_boolean(),
                         "null" => v.is_null(),
                         other => panic!("type {other}"),
                     })
                 }
+                "minimum" => v
+                    .as_number()
+                    .is_none_or(|n| order(n, rule.as_number().unwrap()).is_ge()),
+                "maximum" => v
+                    .as_number()
+                    .is_none_or(|n| order(n, rule.as_number().unwrap()).is_le()),
                 "enum" => rule.as_array().unwrap().contains(v),
                 "const" => rule == v,
                 "oneOf" => {
@@ -268,6 +297,43 @@ mod tests {
             false,
         );
         add(
+            "i64::MAX and i64::MIN",
+            &|v| {
+                v["counters"]["held"] = i64::MAX.into();
+                v["counters"]["running"] = i64::MIN.into();
+            },
+            true,
+        );
+        add(
+            "integer above i64::MAX",
+            &|v| {
+                v["counters"]["held"] = (i64::MAX as u64 + 1).into();
+            },
+            false,
+        );
+        add(
+            "nullable integer above i64::MAX",
+            &|v| {
+                v["limits"][1]["concurrency_cap"] = u64::MAX.into();
+            },
+            false,
+        );
+        add(
+            // serde_json reads -9223372036854775809 as the float -2^63, so the test goes further.
+            "integer below i64::MIN",
+            &|v| {
+                v["goals"][0]["cards_total"] = (-1e19).into();
+            },
+            false,
+        );
+        add(
+            "zero-fraction float above i64::MAX",
+            &|v| {
+                v["modes"]["onboarding_tier"] = 1e19.into();
+            },
+            false,
+        );
+        add(
             "null for a required value",
             &|v| {
                 v["modes"]["locale"] = Value::Null;
@@ -307,6 +373,55 @@ mod tests {
             assert_eq!(decoded.is_ok(), ok, "{what}: decoder {decoded:?}");
             assert_eq!(valid(&schema, &schema, &v), ok, "{what}: schema");
         }
+    }
+
+    /// What the schema takes and the decoder refuses: 2020-12 counts a number with a zero
+    /// fraction as an integer and no keyword can tell `1.0` from `1`, while serde_json reads
+    /// `1.0`, `1e2` and `-0` as floats, which an `i64` refuses. Change note
+    /// `20261211-contract-strict.md`.
+    #[test]
+    fn the_schema_takes_zero_fraction_integers_that_the_decoder_refuses() {
+        let schema: Value = serde_json::from_str(&super::generate()).unwrap();
+        for (what, held) in [("1.0", "1.0"), ("1e2", "1e2"), ("-0", "-0")] {
+            let mut v = sample();
+            v["counters"]["held"] = serde_json::from_str(held).unwrap();
+            assert!(
+                v["counters"]["held"].is_f64(),
+                "{what}: serde_json reads a float"
+            );
+            let decoded = serde_json::from_value::<orch_contract::StatusJson>(v.clone());
+            assert!(decoded.is_err(), "{what}: decoder {decoded:?}");
+            assert!(valid(&schema, &schema, &v), "{what}: schema");
+        }
+    }
+
+    /// Every integer of the schema carries the range of `i64`, the only integer type
+    /// `StatusJson` reaches.
+    #[test]
+    fn every_integer_of_the_schema_has_the_i64_range() {
+        fn walk(v: &Value, n: &mut usize) {
+            match v {
+                Value::Object(m) => {
+                    let integer = match &m.get("type") {
+                        Some(Value::String(t)) => t == "integer",
+                        Some(Value::Array(ts)) => ts.iter().any(|t| t == "integer"),
+                        _ => false,
+                    };
+                    if integer {
+                        *n += 1;
+                        assert_eq!(m["format"], "int64", "{v}");
+                        assert_eq!(m["minimum"], i64::MIN, "{v}");
+                        assert_eq!(m["maximum"], i64::MAX, "{v}");
+                    }
+                    m.values().for_each(|x| walk(x, n));
+                }
+                Value::Array(a) => a.iter().for_each(|x| walk(x, n)),
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        walk(&serde_json::from_str(&super::generate()).unwrap(), &mut n);
+        assert!(n > 0, "the schema has integers");
     }
 
     #[test]

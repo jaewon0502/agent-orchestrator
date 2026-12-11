@@ -1,5 +1,6 @@
 //! Generic checks of one contract type, used by the generated `samples` and the tests: round
-//! trip, unknown key, missing and duplicate keys, enum values, non-finite numbers.
+//! trip, unknown key, missing and duplicate keys (also one level down, inside a map or nested
+//! object), enum values, non-finite numbers.
 #![allow(dead_code)]
 
 use serde::Serialize;
@@ -51,6 +52,48 @@ where
     let twice = format!("{{{}:{},{}", Value::String(k.clone()), v, &text[1..]);
     let err = serde_json::from_str::<T>(&twice).expect_err(&format!("{name}: `{k}` twice"));
     assert!(err.to_string().contains("duplicate field"), "{name}: {err}");
+    nested_duplicates_refused::<T>(name, &m);
+}
+
+/// The JSON text of `m` with the first key of the object under `key` given twice.
+fn with_inner_key_twice(m: &Map<String, Value>, key: &str) -> Option<String> {
+    let Value::Object(inner) = &m[key] else {
+        return None;
+    };
+    let (ik, iv) = inner.iter().next()?;
+    let inner_text = Value::Object(inner.clone()).to_string();
+    let inner_twice = format!(
+        "{{{}:{},{}",
+        Value::String(ik.clone()),
+        iv,
+        &inner_text[1..]
+    );
+    let fields: Vec<String> = m
+        .iter()
+        .map(|(k, v)| {
+            let v = if k == key {
+                inner_twice.clone()
+            } else {
+                v.to_string()
+            };
+            format!("{}:{v}", Value::String(k.clone()))
+        })
+        .collect();
+    Some(format!("{{{}}}", fields.join(",")))
+}
+
+/// DESIGN.md §33 'Mapping 필드 안 키 중복': for every field holding a non-empty object (a map such
+/// as `MessageRef.args`, or a nested struct), a key given twice inside it is refused.
+fn nested_duplicates_refused<T: DeserializeOwned>(name: &str, m: &Map<String, Value>) {
+    for k in m.keys() {
+        let Some(text) = with_inner_key_twice(m, k) else {
+            continue;
+        };
+        let err = serde_json::from_str::<T>(&text)
+            .err()
+            .unwrap_or_else(|| panic!("{name}.{k}: a key given twice inside it was taken\n{text}"));
+        assert!(err.to_string().contains("duplicate"), "{name}.{k}: {err}");
+    }
 }
 
 pub fn check_union<U>(all: &[U], defaulted: &[&[&str]])
@@ -100,6 +143,8 @@ where
                 "{name} {tag}.{k}: {err}"
             );
         }
+
+        nested_duplicates_refused::<U>(&format!("{name} {tag}"), &m);
 
         let mut wrong = m.clone();
         wrong.insert("kind".into(), Value::String("zz_unknown".into()));

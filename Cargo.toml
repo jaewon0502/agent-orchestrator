@@ -30,7 +30,7 @@ orch-store = { path = "crates/orch-store" }
 orch-tui = { path = "crates/orch-tui" }
 # External crates: only what docs/RUST_ARCHITECTURE.md section 5 allows.
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # Only for the `orch status --json` JSON Schema: orch-contract's `schema` feature, which only xtask
 # turns on (docs/RUST_ARCHITECTURE.md §5 rule 2).
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }

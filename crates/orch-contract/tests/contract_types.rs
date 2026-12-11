@@ -248,3 +248,19 @@ fn the_section_27_14_extensions_exist() {
         &["m1_eta", "total_eta", "limit_safety"],
     );
 }
+
+#[test]
+fn a_brief_item_kind_is_a_todo_kind_or_another_word() {
+    // §27.10 `kind: TodoKind | str`: a to-do kind decodes as one, any other word stays a word.
+    for k in TodoKind::ALL {
+        let v: BriefItemKind = serde_json::from_value(Value::String(k.as_str().into())).unwrap();
+        assert_eq!(v, BriefItemKind::Todo(k));
+    }
+    let v: BriefItemKind = serde_json::from_value(Value::String("weekly_digest".into())).unwrap();
+    assert_eq!(v, BriefItemKind::Other("weekly_digest".into()));
+    assert_eq!(
+        serde_json::to_value(&v).unwrap(),
+        Value::String("weekly_digest".into())
+    );
+    serde_json::from_value::<BriefItemKind>(Value::Bool(true)).unwrap_err();
+}

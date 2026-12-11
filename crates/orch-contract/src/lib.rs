@@ -64,6 +64,12 @@ pub const CONTRACT_VERSION: &str = env!("ORCH_CONTRACT_VERSION");
 /// Every key of every object is required: `StatusJson` has no defaulted keys, and a `None` is
 /// written as `null` (§27.1), which the decoder also demands. schemars leaves `Option` keys out
 /// of `required`, so this adds them.
+///
+/// Every `i64` also gets `minimum` and `maximum`: schemars writes only `"format": "int64"`,
+/// which 2020-12 validators do not check, so `9223372036854775808` would pass the schema and
+/// fail the decoder. A number with a zero fraction (`1.0`) is an integer in 2020-12 and no
+/// keyword can tell it from `1`; the decoder refuses it (change note
+/// `20261211-contract-strict.md`).
 #[cfg(feature = "schema")]
 #[must_use]
 pub fn status_schema() -> serde_json::Value {
@@ -72,7 +78,36 @@ pub fn status_schema() -> serde_json::Value {
         .into_root_schema_for::<StatusJson>()
         .to_value();
     require_every_key(&mut schema);
+    bound_integers(&mut schema);
     schema
+}
+
+/// Gives every integer the range of its Rust type. Only `i64` reaches `StatusJson` today; another
+/// integer format stops generation here, so that its range is decided when it first appears.
+#[cfg(feature = "schema")]
+fn bound_integers(v: &mut serde_json::Value) {
+    use serde_json::Value;
+    match v {
+        Value::Object(m) => {
+            let integer = match m.get("type") {
+                Some(Value::String(t)) => t == "integer",
+                Some(Value::Array(ts)) => ts.iter().any(|t| t == "integer"),
+                _ => false,
+            };
+            if integer {
+                match m.get("format").and_then(Value::as_str) {
+                    Some("int64") => {
+                        m.insert("minimum".into(), i64::MIN.into());
+                        m.insert("maximum".into(), i64::MAX.into());
+                    }
+                    other => panic!("status_schema: no range for integer format {other:?}"),
+                }
+            }
+            m.values_mut().for_each(bound_integers);
+        }
+        Value::Array(a) => a.iter_mut().for_each(bound_integers),
+        _ => {}
+    }
 }
 
 #[cfg(feature = "schema")]
