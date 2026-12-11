@@ -159,6 +159,56 @@ fn rejects_drift_missing_evidence_and_nonzero_exits_without_disclosing_output() 
 }
 
 #[test]
+fn login_cannot_redirect_the_worker_to_a_replacement_program_or_workdir() {
+    let f = Fixture::new();
+    for change in ["replace-program", "replace-workdir"] {
+        fs::write(f.login.join("probe-change"), change).unwrap();
+        assert_eq!(
+            f.spec().run("build", TIME).err(),
+            Some(Failure::Drift),
+            "{change}"
+        );
+        assert!(!f.login.join("worker-ran").exists());
+        File::open(&f.login).unwrap().try_lock().unwrap();
+    }
+}
+
+#[test]
+fn login_requires_consistent_route_evidence_from_both_streams() {
+    let f = Fixture::new();
+    let change = f.login.join("probe-change");
+    fs::write(&change, "both").unwrap();
+    assert_eq!(f.spec().check_login(TIME), Ok(()));
+    fs::write(&change, "conflict").unwrap();
+    assert_eq!(
+        f.spec().run("build", TIME).err(),
+        Some(Failure::LoginRequired)
+    );
+    assert!(!f.login.join("worker-ran").exists());
+}
+
+#[test]
+fn login_failure_cannot_hide_a_configuration_change() {
+    let f = Fixture::new();
+    fs::write(f.login.join("probe-change"), "reject-after-change").unwrap();
+    assert_eq!(f.spec().check_login(TIME), Err(Failure::Drift));
+    File::open(&f.login).unwrap().try_lock().unwrap();
+    assert_eq!(
+        fs::read(f.login.join("config.toml")).unwrap(),
+        b"# changed during login"
+    );
+}
+
+#[test]
+fn login_that_hangs_after_changing_configuration_is_stopped() {
+    let f = Fixture::new();
+    fs::write(f.login.join("probe-change"), "hang-after-change").unwrap();
+    assert_eq!(f.spec().run("build", TIME).err(), Some(Failure::Drift));
+    assert!(!f.login.join("worker-ran").exists());
+    File::open(&f.login).unwrap().try_lock().unwrap();
+}
+
+#[test]
 fn config_drift_stops_a_silent_worker() {
     check_running_config_drift("drift-silent");
 }

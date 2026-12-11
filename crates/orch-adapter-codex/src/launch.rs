@@ -53,6 +53,8 @@ pub(crate) struct Prepared<'a> {
     pub login: PathBuf,
     executable: PathBuf,
     workdir: PathBuf,
+    executable_meta: fs::Metadata,
+    workdir_meta: fs::Metadata,
     sandbox_home: TempDir,
     lease: LoginLease,
 }
@@ -101,7 +103,6 @@ fn is_personal_home(login: &Path, home: &Path) -> bool {
 impl<'a> LaunchSpec<'a> {
     pub(crate) fn prepare(&'a self) -> Result<Prepared<'a>, Failure> {
         if !self.executable.is_absolute()
-            || !self.executable.is_file()
             || !self.login_home.is_absolute()
             || !self.workdir.is_absolute()
             || self.model.is_empty()
@@ -130,7 +131,14 @@ impl<'a> LaunchSpec<'a> {
             .executable
             .canonicalize()
             .map_err(|_| Failure::InvalidLaunch)?;
-        if !workdir.is_dir()
+        let workdir_meta = workdir
+            .symlink_metadata()
+            .map_err(|_| Failure::InvalidLaunch)?;
+        let executable_meta = executable
+            .symlink_metadata()
+            .map_err(|_| Failure::InvalidLaunch)?;
+        if !workdir_meta.is_dir()
+            || !executable_meta.is_file()
             || !login.is_dir()
             || login.starts_with(&workdir)
             || workdir.starts_with(&login)
@@ -158,6 +166,8 @@ impl<'a> LaunchSpec<'a> {
             login,
             executable,
             workdir,
+            executable_meta,
+            workdir_meta,
             sandbox_home,
             lease,
         };
@@ -179,7 +189,31 @@ impl Prepared<'_> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err(Failure::InvalidHome),
         }
-        self.check_config()
+        self.check_launch()
+    }
+
+    /// A canonical path can still be replaced between the login probe and exec.
+    /// Directory contents may change normally, but the directory itself must match.
+    pub fn check_launch(&self) -> Result<(), Failure> {
+        self.check_config()?;
+        let program = self
+            .executable
+            .symlink_metadata()
+            .map_err(|_| Failure::Drift)?;
+        let work = self
+            .workdir
+            .symlink_metadata()
+            .map_err(|_| Failure::Drift)?;
+        let identity = |m: &fs::Metadata| (m.dev(), m.ino());
+        let revision = |m: &fs::Metadata| (identity(m), m.len(), m.mtime(), m.mtime_nsec());
+        if !program.is_file()
+            || !work.is_dir()
+            || revision(&program) != revision(&self.executable_meta)
+            || identity(&work) != identity(&self.workdir_meta)
+        {
+            return Err(Failure::Drift);
+        }
+        Ok(())
     }
 
     /// Never replace the user's settings, follow a link, or accept MCP/profile additions.

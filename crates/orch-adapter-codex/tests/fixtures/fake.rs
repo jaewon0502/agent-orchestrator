@@ -36,6 +36,36 @@ fn main() {
         assert!(config.contains(setting));
     }
     if args == ["login", "status"] {
+        if let Ok(change) = fs::read_to_string(home.join("probe-change")) {
+            match change.as_str() {
+                "replace-program" => {
+                    let program = env::current_exe().unwrap();
+                    let original = program.with_extension("original");
+                    fs::rename(&program, &original).unwrap();
+                    fs::copy(original, program).unwrap();
+                }
+                "replace-workdir" => {
+                    let work = home.parent().unwrap().join("example repo");
+                    fs::rename(&work, work.with_extension("original")).unwrap();
+                    fs::create_dir(work).unwrap();
+                }
+                "conflict" | "both" => {
+                    println!("Logged in using ChatGPT");
+                    if change == "conflict" {
+                        eprintln!("Logged in with an API key");
+                        return;
+                    }
+                }
+                "reject-after-change" | "hang-after-change" => {
+                    fs::write(home.join("config.toml"), "# changed during login").unwrap();
+                    if change == "hang-after-change" {
+                        std::thread::sleep(std::time::Duration::from_secs(30));
+                    }
+                    exit(1);
+                }
+                _ => panic!("unexpected probe change"),
+            }
+        }
         if home.join("other-route").exists() {
             eprintln!("Logged in with an API key");
         } else {
@@ -44,6 +74,9 @@ fn main() {
         return;
     }
 
+    if home.join("probe-change").exists() {
+        fs::write(home.join("worker-ran"), "").unwrap();
+    }
     let mut mode = String::new();
     std::io::stdin().read_to_string(&mut mode).unwrap();
     let sandbox = if mode == "judge" {

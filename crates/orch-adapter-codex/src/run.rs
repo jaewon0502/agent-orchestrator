@@ -1,5 +1,5 @@
 //! The status probe and one worker share the same exclusive login-home lease.
-use crate::{Failure, LaunchSpec, Report, output::Turn, rollout::Rollout};
+use crate::{Failure, LaunchSpec, Report, launch::Prepared, output::Turn, rollout::Rollout};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
@@ -12,8 +12,7 @@ impl LaunchSpec<'_> {
     /// Check the selected home without a model call. Never expose the command's output.
     pub fn check_login(&self, timeout: Duration) -> Result<(), Failure> {
         let launch = self.prepare()?;
-        login(launch.status(), deadline(timeout)?)?;
-        launch.check_config()
+        login(&launch, deadline(timeout)?)
     }
 
     /// Run one bounded, non-interactive turn. Login, execution and cleanup share a deadline.
@@ -23,8 +22,7 @@ impl LaunchSpec<'_> {
             return Err(Failure::InvalidLaunch);
         }
         let launch = self.prepare()?;
-        login(launch.status(), until)?;
-        launch.check_config()?;
+        login(&launch, until)?;
         let mut turn = Turn::default();
         let mut rollout = Rollout::default();
         let result = pump(launch.worker(), prompt.as_bytes(), until, |data, eof| {
@@ -50,12 +48,23 @@ fn deadline(timeout: Duration) -> Result<Instant, Failure> {
         .ok_or(Failure::InvalidLaunch)
 }
 
-fn login(command: Command, until: Instant) -> Result<(), Failure> {
+fn login(launch: &Prepared<'_>, until: Instant) -> Result<(), Failure> {
     let mut stdout = Vec::new();
-    let (status, stderr) = pump(command, &[], until, |bytes, _| append(&mut stdout, bytes))?;
-    // The CLI has written the status line to both stdout and stderr across releases.
-    let status_text = if stdout.is_empty() { &stderr } else { &stdout };
-    if status.success() && status_text.trim_ascii() == b"Logged in using ChatGPT" {
+    let (status, stderr) = pump(launch.status(), &[], until, |bytes, _| {
+        if bytes.is_empty() {
+            // Periodic ticks and EOF, even for a failed or silent login probe.
+            launch.check_launch()
+        } else {
+            append(&mut stdout, bytes)
+        }
+    })?;
+    // Either stream can report the route. Never prefer one over a conflicting report.
+    let streams = [stdout.trim_ascii(), stderr.trim_ascii()];
+    let expected = b"Logged in using ChatGPT".as_slice();
+    if status.success()
+        && streams.contains(&expected)
+        && streams.iter().all(|s| s.is_empty() || *s == expected)
+    {
         Ok(())
     } else {
         Err(Failure::LoginRequired)
