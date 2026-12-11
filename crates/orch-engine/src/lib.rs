@@ -5,4 +5,5 @@
 
 pub mod human;
 pub mod peercheck;
+pub mod redact;
 pub mod state;
