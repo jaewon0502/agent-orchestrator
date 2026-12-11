@@ -7,7 +7,7 @@
 //! fingerprint, registered), `redact`, `redact_obj`, registered secrets and fingerprints,
 //! `looks_random` and the short-secret refusal. It also checks that the port's white space
 //! class and `\d` match the characters Python's `\s` and `\d` match, apart from characters
-//! the reference's Unicode database does not know.
+//! the reference's or the `regex` crate's Unicode database does not know.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
@@ -168,16 +168,20 @@ fn char_set(name: &str) -> BTreeSet<u32> {
 }
 
 /// The characters `class` matches that Python's set does not, or the other way round,
-/// leaving out characters the reference's Unicode database does not know.
+/// leaving out characters either Unicode database does not know: the python3 on PATH and
+/// the `regex` crate each follow their own Unicode version.
 fn class_differences(class: &str, python: &BTreeSet<u32>, unassigned: &BTreeSet<u32>) -> Vec<u32> {
     let re = Regex::new(&format!("^{class}$")).expect("a class");
+    let unknown_here = Regex::new(r"^\p{Cn}$").expect("the unassigned class");
     (0..0x11_0000u32)
         .filter_map(char::from_u32)
         .filter(|c| {
             let cp = u32::from(*c);
             let mut buf = [0u8; 4];
-            re.is_match(c.encode_utf8(&mut buf)) != python.contains(&cp)
+            let text = c.encode_utf8(&mut buf);
+            re.is_match(text) != python.contains(&cp)
                 && !unassigned.contains(&cp)
+                && !unknown_here.is_match(text)
         })
         .map(u32::from)
         .collect()
