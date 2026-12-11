@@ -255,15 +255,18 @@ pub(super) fn check(
             P::Se4Decide { decision, .. } | P::PackageDecide { decision, .. } => {
                 decisions::decision_spec(item, &r.params, decision)
             }
-            _ => item.actions.iter().find(|a| a.action == Some(r.action)),
+            _ => item
+                .actions
+                .iter()
+                .find(|a| a.action == Some(r.action))
+                .or_else(|| {
+                    context.filter(|a| {
+                        diagnosis_card.is_some()
+                            && a.action == Some(r.action)
+                            && diagnosis::offers_diagnosis(item)
+                    })
+                }),
         }
-        .or_else(|| {
-            context.filter(|a| {
-                diagnosis_card.is_some()
-                    && a.action == Some(r.action)
-                    && diagnosis::offers_diagnosis(item)
-            })
-        })
         .ok_or(invalid)?;
         Some((item, spec))
     } else {
