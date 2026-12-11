@@ -2,8 +2,7 @@
 //!
 //! `DisplayText` is text the screens only draw (§31 I4): never a target, never a command,
 //! never a URL to open. Targets are [`TargetRef`]s, whose id must be a whole manager id.
-//! `MessageRef` and `PlainMessageRef` come with `MessageKey` (§27.12), whose members the design
-//! does not list yet.
+//! `MessageRef` and `PlainMessageRef` are in [`crate::message`].
 
 use crate::ids::{self, Kind};
 use serde::de::{self, Deserializer, Visitor};
@@ -199,4 +198,12 @@ impl<'de> Deserialize<'de> for Scalar {
 
         d.deserialize_any(V)
     }
+}
+
+/// `BriefItem.kind` (§27.10): a to-do kind, or another engine word for briefing-only items.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BriefItemKind {
+    Todo(crate::TodoKind),
+    Other(String),
 }

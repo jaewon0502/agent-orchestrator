@@ -12,13 +12,43 @@
 //! twice and a map key given twice; encoding refuses a non-finite number instead of writing
 //! `null`. The tests under `tests/` check each of these on the real types.
 
+mod defaults;
 pub mod ids;
 pub mod json;
+mod rules;
+pub use rules::QUERIES;
 pub mod shared;
 pub mod text;
 
+// §27.2 (message references) to §27.14, generated from the sketches.
+pub mod action;
+pub mod env;
+pub mod event;
+pub mod ext;
+pub mod message;
+pub mod message_key;
+pub mod phase0;
+pub mod platform;
+pub mod snapshot;
+pub mod todo;
+pub mod verify;
+pub mod views;
+
+pub use action::*;
+pub use env::*;
+pub use event::*;
+pub use ext::*;
+pub use message::*;
+pub use message_key::*;
+pub use phase0::*;
+pub use platform::*;
+pub use snapshot::*;
+pub use todo::*;
+pub use verify::*;
+pub use views::*;
+
 pub use shared::{CardKind, CardState, Diversity, HoldKind, Level, Outcome, VerdictValue};
-pub use text::{DisplayText, Scalar, TargetRef, TextOrigin};
+pub use text::{BriefItemKind, DisplayText, Scalar, TargetRef, TextOrigin};
 
 /// The contract version, `<major>.<minor>`, derived from the notes under `changes/` by
 /// `build.rs`. `ux_hello` exchanges it; a different major opens the screens read-only (§27.1).
