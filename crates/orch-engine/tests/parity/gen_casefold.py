@@ -2,8 +2,10 @@
 
 Every code point whose casefold differs from itself, with its folding. ``str.casefold`` of a
 string is the concatenation of each code point's folding (no context rules), so a per-code
-point table is exact. The Unicode version is written into the file; the parity test
-(tests/protected_parity.rs) checks the table against the python3 on PATH.
+point table is exact. The Unicode version, and the code points it leaves unassigned, are
+written into the file; the parity test (tests/protected_parity.rs) checks the table against
+the python3 on PATH. Case folding of an assigned character never changes (Unicode's
+stability policy), so a newer python3 differs only on code points this table does not know.
 
 Usage: python3 -I gen_casefold.py > crates/orch-engine/src/casefold_table.rs
 """
@@ -22,6 +24,13 @@ def esc(text: str) -> str:
 
 
 rows = []
+unassigned: list[list[int]] = []
+for cp in range(0x110000):
+    if unicodedata.category(chr(cp)) == "Cn":
+        if unassigned and unassigned[-1][1] == cp - 1:
+            unassigned[-1][1] = cp
+        else:
+            unassigned.append([cp, cp])
 for cp in range(0x110000):
     if 0xD800 <= cp < 0xE000:
         continue
@@ -35,5 +44,11 @@ print(
     f'pub const UNICODE_VERSION: &str = "{unicodedata.unidata_version}";\n\n'
     "/// (code point, folding), sorted by code point; code points not listed fold to themselves.\n"
     "#[rustfmt::skip]\n"
-    "pub const TABLE: &[(u32, &str)] = &[\n" + "\n".join(rows) + "\n];"
+    "pub const TABLE: &[(u32, &str)] = &[\n" + "\n".join(rows) + "\n];\n\n"
+    "/// Code points [`UNICODE_VERSION`] does not assign (inclusive ranges); a later Unicode may\n"
+    "/// give them a folding this table does not have.\n"
+    "#[rustfmt::skip]\n"
+    "pub const UNASSIGNED: &[(u32, u32)] = &[\n"
+    + "\n".join(f"    (0x{a:x}, 0x{z:x})," for a, z in unassigned)
+    + "\n];"
 )

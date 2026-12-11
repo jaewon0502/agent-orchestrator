@@ -8,7 +8,7 @@
 #[path = "casefold_table.rs"]
 mod table;
 
-pub use table::UNICODE_VERSION;
+pub use table::{UNASSIGNED, UNICODE_VERSION};
 
 /// The folding of one character: itself, or the table's text.
 #[must_use]

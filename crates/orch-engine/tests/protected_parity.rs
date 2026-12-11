@@ -242,6 +242,7 @@ fn constants_match_the_reference() {
 
 /// Every code point folds as Python folds it, except one that either side's Unicode does
 /// not assign yet (the table's or the python3's on PATH, which can be newer or older).
+/// Case folding of an assigned character never changes, so nothing else may differ.
 #[test]
 fn case_folding_matches_python_for_every_code_point() {
     let folds = REFERENCE["folds"].as_object().expect("folds");
@@ -255,7 +256,11 @@ fn case_folding_matches_python_for_every_code_point() {
         })
         .collect();
     let python_cn = |cp: u32| unassigned.iter().any(|(a, z)| (*a..=*z).contains(&cp));
-    let rust_cn = regex::Regex::new(r"^\p{Cn}$").expect("regex");
+    let table_cn = |cp: u32| {
+        casefold::UNASSIGNED
+            .iter()
+            .any(|(a, z)| (*a..=*z).contains(&cp))
+    };
     let mut checked = 0;
     for cp in 0..=0x10_ffff_u32 {
         let Some(c) = char::from_u32(cp) else {
@@ -264,9 +269,8 @@ fn case_folding_matches_python_for_every_code_point() {
         let python = folds.get(&cp.to_string()).map(s);
         let ours = casefold::fold_char(c);
         if python != ours {
-            let mut buf = [0; 4];
             assert!(
-                python_cn(cp) || rust_cn.is_match(c.encode_utf8(&mut buf)),
+                python_cn(cp) || table_cn(cp),
                 "U+{cp:04X}: python {python:?}, ours {ours:?} (table {}, python {})",
                 casefold::UNICODE_VERSION,
                 s(&REFERENCE["unicode"])
