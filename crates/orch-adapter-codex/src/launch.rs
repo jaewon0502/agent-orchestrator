@@ -54,10 +54,31 @@ pub(crate) struct Prepared<'a> {
     executable: PathBuf,
     workdir: PathBuf,
     sandbox_home: TempDir,
-    _lease: LoginLease,
+    lease: LoginLease,
 }
 
 struct LoginLease(File);
+
+impl LoginLease {
+    fn check(&self, login: &Path) -> Result<(), Failure> {
+        let locked = self.0.metadata().map_err(|_| Failure::InvalidHome)?;
+        let current = login.symlink_metadata().map_err(|_| Failure::InvalidHome)?;
+        if !current.is_dir()
+            || !private(&current)
+            || (current.dev(), current.ino()) != (locked.dev(), locked.ino())
+        {
+            return Err(Failure::InvalidHome);
+        }
+
+        // Two separately locked directories must never share a rotating credential file.
+        // The CLI owns its contents and decides whether an empty home needs a login.
+        match login.join("auth.json").symlink_metadata() {
+            Ok(meta) if meta.is_file() && meta.uid() == locked.uid() && meta.nlink() == 1 => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(Failure::InvalidHome),
+        }
+    }
+}
 
 impl Drop for LoginLease {
     fn drop(&mut self) {
@@ -130,6 +151,7 @@ impl<'a> LaunchSpec<'a> {
             _ => Failure::InvalidHome,
         })?;
         let lease = LoginLease(lease);
+        lease.check(&login)?;
         let sandbox_home = tempfile::tempdir().map_err(|_| Failure::Io)?;
         let launch = Prepared {
             spec: self,
@@ -137,7 +159,7 @@ impl<'a> LaunchSpec<'a> {
             executable,
             workdir,
             sandbox_home,
-            _lease: lease,
+            lease,
         };
         launch.ensure_config()?;
         Ok(launch)
@@ -162,6 +184,7 @@ impl Prepared<'_> {
 
     /// Never replace the user's settings, follow a link, or accept MCP/profile additions.
     pub fn check_config(&self) -> Result<(), Failure> {
+        self.lease.check(&self.login).map_err(|_| Failure::Drift)?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
@@ -235,6 +258,60 @@ impl Prepared<'_> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn credential_metadata_excludes_aliases_and_non_files_but_allows_login_rotation() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("seat");
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        let lease = LoginLease(File::open(&login).unwrap());
+        lease.0.try_lock().unwrap();
+        let auth = login.join("auth.json");
+        let other = root.path().join("other");
+        assert_eq!(lease.check(&login), Ok(()));
+        File::create_new(&other).unwrap();
+        symlink(&other, &auth).unwrap();
+        assert_eq!(lease.check(&login), Err(Failure::InvalidHome));
+        fs::remove_file(&auth).unwrap();
+        fs::hard_link(&other, &auth).unwrap();
+        assert_eq!(lease.check(&login), Err(Failure::InvalidHome));
+        fs::remove_file(&auth).unwrap();
+        fs::create_dir(&auth).unwrap();
+        assert_eq!(lease.check(&login), Err(Failure::InvalidHome));
+        fs::remove_dir(&auth).unwrap();
+        File::create_new(&auth).unwrap();
+        assert_eq!(lease.check(&login), Ok(()));
+        fs::rename(&other, &auth).unwrap();
+        assert_eq!(lease.check(&login), Ok(()));
+    }
+
+    #[test]
+    fn replacing_the_locked_directory_invalidates_the_probe_even_with_identical_config() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("seat");
+        let work = root.path().join("work");
+        let program = root.path().join("synthetic-worker");
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&work).unwrap();
+        File::create_new(&program).unwrap();
+        let spec = LaunchSpec {
+            executable: &program,
+            workdir: &work,
+            login_home: &login,
+            role: Role::ReadOnly,
+            model: "test-model",
+            effort: "high",
+        };
+        let original = spec.prepare().unwrap();
+        fs::rename(&login, root.path().join("old-seat")).unwrap();
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        let replacement = spec.prepare().unwrap();
+        assert_eq!(replacement.check_config(), Ok(()));
+        assert_eq!(original.check_config(), Err(Failure::Drift));
+    }
 
     #[test]
     fn a_duplicate_descriptor_cannot_delay_the_next_login_lease() {
