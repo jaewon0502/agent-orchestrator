@@ -1,0 +1,170 @@
+{
+  "about": "Tier-1 confirmation on Linux with claude and agy both logged in (the person's usual claude login, and agy's orch-only login home that already holds its one login made with l), before Enter starts the foreground manager: every role gets both CLIs, the verify role is led by the strongest tier of the other company than build, so judging is cross-vendor (the green badge); claude's usage comes from its run stream and its model list is observed while agy has the free usage probe and model list, secrets go to 0600 files, the daemon backend is systemd and Docker is information only (DESIGN.md §23.1, §27.10).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "starting",
+      "run_id": "run-1",
+      "started_at": null,
+      "heartbeat_age_s": null,
+      "lease": "not_used",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "queries": {
+    "detect": {
+      "at": 1765399992.0,
+      "clis": [
+        {
+          "harness": "claude",
+          "path_display": "/work/bin/claude",
+          "version": "2.1.0",
+          "tested": true,
+          "adapter": "available",
+          "login": "ok",
+          "credential": "ok",
+          "model_tiers": 2,
+          "quota_source": "passive",
+          "catalog_source": "observed"
+        },
+        {
+          "harness": "agy",
+          "path_display": "/work/bin/agy",
+          "version": "1.5.0",
+          "tested": true,
+          "adapter": "available",
+          "login": "ok",
+          "credential": "ok",
+          "model_tiers": 2,
+          "quota_source": "probe",
+          "catalog_source": "free_list"
+        }
+      ],
+      "docker": {
+        "installed": true,
+        "running": true,
+        "version": "27.3.1",
+        "memory_gib": 8.0
+      },
+      "git_ok": true,
+      "python_ok": true,
+      "platform": {
+        "os": "linux",
+        "arch": "x86_64",
+        "apple_silicon": false,
+        "gpu": "none",
+        "secrets_backend": "file_0600",
+        "daemon_backend": "systemd_user"
+      },
+      "terminal": {
+        "program": null,
+        "truecolor": true,
+        "clipboard": "osc52",
+        "select_bypass": "todo.resume_all.title"
+      },
+      "folder": {
+        "path_display": "/work/demo",
+        "kind": "git",
+        "default_branch": "trunk",
+        "dirty_files": 0,
+        "manifests": [
+          "pyproject.toml"
+        ],
+        "languages": [
+          "python"
+        ]
+      },
+      "proposal": {
+        "routes": [
+          {
+            "role": "plan",
+            "offering_ids": [
+              "claude-a",
+              "agy-a"
+            ]
+          },
+          {
+            "role": "build",
+            "offering_ids": [
+              "claude-b",
+              "agy-b"
+            ]
+          },
+          {
+            "role": "test",
+            "offering_ids": [
+              "agy-b",
+              "claude-b"
+            ]
+          },
+          {
+            "role": "verify",
+            "offering_ids": [
+              "agy-a",
+              "claude-a"
+            ]
+          }
+        ],
+        "judge_diversity": "cross_vendor",
+        "run_mode": "foreground",
+        "approval": "review_important",
+        "human_reserve_pct": 20,
+        "allow_api_fallback": false,
+        "locale": "ko",
+        "warnings": []
+      },
+      "blockers": []
+    }
+  }
+}
