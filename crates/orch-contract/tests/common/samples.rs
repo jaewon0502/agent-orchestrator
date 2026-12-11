@@ -2039,242 +2039,242 @@ pub fn ux_event() -> UxEvent {
 
 /// Every number field of every contract type refuses NaN or Infinity when encoding.
 pub fn check_every_number_field() {
-    crate::refuses_to_encode("StopState.since", &{
+    super::checks::refuses_to_encode("StopState.since", &{
         let mut v = stop_state();
         v.since = f64::NAN;
         v
     });
-    crate::refuses_to_encode("EngineHealth.started_at", &{
+    super::checks::refuses_to_encode("EngineHealth.started_at", &{
         let mut v = engine_health();
         v.started_at = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("EngineHealth.heartbeat_age_s", &{
+    super::checks::refuses_to_encode("EngineHealth.heartbeat_age_s", &{
         let mut v = engine_health();
         v.heartbeat_age_s = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("LimitObservation.used_frac", &{
+    super::checks::refuses_to_encode("LimitObservation.used_frac", &{
         let mut v = limit_observation();
         v.used_frac = f64::NAN;
         v
     });
-    crate::refuses_to_encode("LimitObservation.resets_at", &{
+    super::checks::refuses_to_encode("LimitObservation.resets_at", &{
         let mut v = limit_observation();
         v.resets_at = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("LimitObservation.observed_at", &{
+    super::checks::refuses_to_encode("LimitObservation.observed_at", &{
         let mut v = limit_observation();
         v.observed_at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("LimitRow.used_pct", &{
+    super::checks::refuses_to_encode("LimitRow.used_pct", &{
         let mut v = limit_row();
         v.used_pct = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("LimitRow.resets_at", &{
+    super::checks::refuses_to_encode("LimitRow.resets_at", &{
         let mut v = limit_row();
         v.resets_at = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("LimitRow.observed_at", &{
+    super::checks::refuses_to_encode("LimitRow.observed_at", &{
         let mut v = limit_row();
         v.observed_at = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("GoalRow.started_at", &{
+    super::checks::refuses_to_encode("GoalRow.started_at", &{
         let mut v = goal_row();
         v.started_at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("GoalRow.updated_at", &{
+    super::checks::refuses_to_encode("GoalRow.updated_at", &{
         let mut v = goal_row();
         v.updated_at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("ActivityLine.at", &{
+    super::checks::refuses_to_encode("ActivityLine.at", &{
         let mut v = activity_line();
         v.at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("HoldBrief.since", &{
+    super::checks::refuses_to_encode("HoldBrief.since", &{
         let mut v = hold_brief();
         v.since = f64::NAN;
         v
     });
-    crate::refuses_to_encode("PlaceRow.free_gib", &{
+    super::checks::refuses_to_encode("PlaceRow.free_gib", &{
         let mut v = place_row();
         v.free_gib = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("CommanderView.context_pct", &{
+    super::checks::refuses_to_encode("CommanderView.context_pct", &{
         let mut v = commander_view();
         v.context_pct = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("CommanderView.last_turn_at", &{
+    super::checks::refuses_to_encode("CommanderView.last_turn_at", &{
         let mut v = commander_view();
         v.last_turn_at = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("VerifyShare.target", &{
+    super::checks::refuses_to_encode("VerifyShare.target", &{
         let mut v = verify_share();
         v.target = f64::NAN;
         v
     });
-    crate::refuses_to_encode("VerifyShare.actual", &{
+    super::checks::refuses_to_encode("VerifyShare.actual", &{
         let mut v = verify_share();
         v.actual = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("Banner.expires_at", &{
+    super::checks::refuses_to_encode("Banner.expires_at", &{
         let mut v = banner();
         v.expires_at = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("Snapshot.at", &{
+    super::checks::refuses_to_encode("Snapshot.at", &{
         let mut v = snapshot();
         v.at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("TodoItem.created_at", &{
+    super::checks::refuses_to_encode("TodoItem.created_at", &{
         let mut v = todo_item();
         v.created_at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("StatusJson.at", &{
+    super::checks::refuses_to_encode("StatusJson.at", &{
         let mut v = status_json();
         v.at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("ConfirmChallenge.expires_at", &{
+    super::checks::refuses_to_encode("ConfirmChallenge.expires_at", &{
         let mut v = confirm_challenge();
         v.expires_at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("HillclimbStop.target", &{
+    super::checks::refuses_to_encode("HillclimbStop.target", &{
         let mut v = hillclimb_stop();
         v.target = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("ConfirmInfo.at", &{
+    super::checks::refuses_to_encode("ConfirmInfo.at", &{
         let mut v = confirm_info();
         v.at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("Blueprint.created_at", &{
+    super::checks::refuses_to_encode("Blueprint.created_at", &{
         let mut v = blueprint();
         v.created_at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("Phase0Session.countdown_deadline", &{
+    super::checks::refuses_to_encode("Phase0Session.countdown_deadline", &{
         let mut v = phase0_session();
         v.countdown_deadline = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("Improvement.k", &{
+    super::checks::refuses_to_encode("Improvement.k", &{
         let mut v = improvement();
         v.k = f64::NAN;
         v
     });
-    crate::refuses_to_encode("MetricCheck.baseline", &{
+    super::checks::refuses_to_encode("MetricCheck.baseline", &{
         let mut v = metric_check();
         v.baseline = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("RatchetBaseline.updated_at", &{
+    super::checks::refuses_to_encode("RatchetBaseline.updated_at", &{
         let mut v = ratchet_baseline();
         v.updated_at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("RepoProfile.confirmed_at", &{
+    super::checks::refuses_to_encode("RepoProfile.confirmed_at", &{
         let mut v = repo_profile();
         v.confirmed_at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("DockerDetect.memory_gib", &{
+    super::checks::refuses_to_encode("DockerDetect.memory_gib", &{
         let mut v = docker_detect();
         v.memory_gib = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("DetectReport.at", &{
+    super::checks::refuses_to_encode("DetectReport.at", &{
         let mut v = detect_report();
         v.at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("MlBlock.baseline", &{
+    super::checks::refuses_to_encode("MlBlock.baseline", &{
         let mut v = ml_block();
         v.baseline = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("MlBlock.score_mean", &{
+    super::checks::refuses_to_encode("MlBlock.score_mean", &{
         let mut v = ml_block();
         v.score_mean = f64::NAN;
         v
     });
-    crate::refuses_to_encode("MlBlock.score_std", &{
+    super::checks::refuses_to_encode("MlBlock.score_std", &{
         let mut v = ml_block();
         v.score_std = f64::NAN;
         v
     });
-    crate::refuses_to_encode("MetricValue.value", &{
+    super::checks::refuses_to_encode("MetricValue.value", &{
         let mut v = metric_value();
         v.value = f64::NAN;
         v
     });
-    crate::refuses_to_encode("MetricValue.baseline", &{
+    super::checks::refuses_to_encode("MetricValue.baseline", &{
         let mut v = metric_value();
         v.baseline = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("MetricValue.noise_band", &{
+    super::checks::refuses_to_encode("MetricValue.noise_band", &{
         let mut v = metric_value();
         v.noise_band = f64::NAN;
         v
     });
-    crate::refuses_to_encode("ProofBundle.created_at", &{
+    super::checks::refuses_to_encode("ProofBundle.created_at", &{
         let mut v = proof_bundle();
         v.created_at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("LimitDelta.used_pct_delta", &{
+    super::checks::refuses_to_encode("LimitDelta.used_pct_delta", &{
         let mut v = limit_delta();
         v.used_pct_delta = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("BriefStats.api_usd_est", &{
+    super::checks::refuses_to_encode("BriefStats.api_usd_est", &{
         let mut v = brief_stats();
         v.api_usd_est = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("LandingState.at", &{
+    super::checks::refuses_to_encode("LandingState.at", &{
         let mut v = landing_state();
         v.at = Some(f64::INFINITY);
         v
     });
-    crate::refuses_to_encode("Briefing.period_from", &{
+    super::checks::refuses_to_encode("Briefing.period_from", &{
         let mut v = briefing();
         v.period_from = f64::NAN;
         v
     });
-    crate::refuses_to_encode("Briefing.period_to", &{
+    super::checks::refuses_to_encode("Briefing.period_to", &{
         let mut v = briefing();
         v.period_to = f64::NAN;
         v
     });
-    crate::refuses_to_encode("AttemptBrief.started_at", &{
+    super::checks::refuses_to_encode("AttemptBrief.started_at", &{
         let mut v = attempt_brief();
         v.started_at = f64::NAN;
         v
     });
-    crate::refuses_to_encode("PeekEntry.at", &{
+    super::checks::refuses_to_encode("PeekEntry.at", &{
         let mut v = peek_entry();
         v.at = f64::NAN;
         v
     });
-    crate::refuses_to_encode(
+    super::checks::refuses_to_encode(
         "UxEventBody::Countdown.deadline_at",
         &UxEventBody::Countdown {
             goal_id: "s".to_owned(),
@@ -2282,7 +2282,7 @@ pub fn check_every_number_field() {
             deadline_at: Some(f64::INFINITY),
         },
     );
-    crate::refuses_to_encode("UxEvent.at", &{
+    super::checks::refuses_to_encode("UxEvent.at", &{
         let mut v = ux_event();
         v.at = f64::NAN;
         v
@@ -2291,133 +2291,136 @@ pub fn check_every_number_field() {
 
 /// Runs the generic checks of tests/contract_types.rs on every generated type.
 pub fn check_every_type() {
-    crate::check_struct::<MessageRef>(&message_ref(), &["args", "text_args"]);
-    crate::check_struct::<PlainMessageRef>(&plain_message_ref(), &["args"]);
-    crate::check_enum::<RunMode>(&RunMode::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<ApprovalMode>(&ApprovalMode::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<JudgeDiversity>(&JudgeDiversity::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<EngineState>(&EngineState::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<LeaseState>(&LeaseState::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<GoalPhase>(&GoalPhase::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<Milestone>(&Milestone::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<Locale>(&Locale::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<PlaybookKind>(&PlaybookKind::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<OneWayKind>(&OneWayKind::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<OneWayFlag>(&one_way_flag(), &[]);
-    crate::check_struct::<Modes>(&modes(), &[]);
-    crate::check_struct::<StopState>(&stop_state(), &[]);
-    crate::check_struct::<EngineHealth>(&engine_health(), &[]);
-    crate::check_struct::<Counters>(&counters(), &[]);
-    crate::check_enum::<QuotaSource>(&QuotaSource::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<QuotaKnowledge>(&QuotaKnowledge::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<LimitObservation>(&limit_observation(), &[]);
-    crate::check_struct::<LimitRow>(&limit_row(), &[]);
-    crate::check_struct::<MilestoneRow>(&milestone_row(), &[]);
-    crate::check_struct::<GoalRow>(&goal_row(), &[]);
-    crate::check_enum::<ActivityVerb>(&ActivityVerb::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<ActivityLine>(&activity_line(), &[]);
-    crate::check_struct::<HoldBrief>(&hold_brief(), &[]);
-    crate::check_struct::<CardRow>(&card_row(), &["arena_peer", "one_way"]);
-    crate::check_struct::<PlaceRow>(&place_row(), &[]);
-    crate::check_enum::<ModelConfidence>(&ModelConfidence::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<ModelInfo>(&model_info(), &[]);
-    crate::check_struct::<RouteSkip>(&route_skip(), &[]);
-    crate::check_struct::<RoleRouteView>(&role_route_view(), &[]);
-    crate::check_enum::<CommanderState>(&CommanderState::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<CommanderView>(&commander_view(), &[]);
-    crate::check_struct::<ModelCount>(&model_count(), &[]);
-    crate::check_struct::<VerifyShare>(&verify_share(), &[]);
-    crate::check_struct::<OrchestrationView>(&orchestration_view(), &[]);
-    crate::check_struct::<RecoveryBanner>(&recovery_banner(), &[]);
-    crate::check_struct::<Banner>(&banner(), &[]);
-    crate::check_struct::<Snapshot>(&snapshot(), &[]);
-    crate::check_enum::<Urgency>(&Urgency::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<TodoKind>(&TodoKind::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<ChoiceOption>(&choice_option(), &[]);
-    crate::check_struct::<ParamSpec>(&param_spec(), &["max_len", "choices"]);
-    crate::check_struct::<ActionSpec>(&action_spec(), &["query", "copy", "params"]);
-    crate::check_struct::<PremiseReport>(&premise_report(), &[]);
-    crate::check_struct::<TodoItem>(&todo_item(), &["premise_report", "one_way", "package"]);
-    crate::check_struct::<TodoBoard>(&todo_board(), &[]);
-    crate::check_struct::<GoalStatus>(&goal_status(), &[]);
-    crate::check_struct::<TodoBrief>(&todo_brief(), &[]);
-    crate::check_struct::<StatusJson>(&status_json(), &[]);
-    crate::check_struct::<ActionRequest>(&action_request(), &[]);
-    crate::check_struct::<BlueprintRef>(&blueprint_ref(), &[]);
-    crate::check_struct::<Expect>(
+    super::checks::check_struct::<MessageRef>(&message_ref(), &["args", "text_args"]);
+    super::checks::check_struct::<PlainMessageRef>(&plain_message_ref(), &["args"]);
+    super::checks::check_enum::<RunMode>(&RunMode::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<ApprovalMode>(&ApprovalMode::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<JudgeDiversity>(&JudgeDiversity::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<EngineState>(&EngineState::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<LeaseState>(&LeaseState::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<GoalPhase>(&GoalPhase::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<Milestone>(&Milestone::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<Locale>(&Locale::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<PlaybookKind>(&PlaybookKind::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<OneWayKind>(&OneWayKind::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<OneWayFlag>(&one_way_flag(), &[]);
+    super::checks::check_struct::<Modes>(&modes(), &[]);
+    super::checks::check_struct::<StopState>(&stop_state(), &[]);
+    super::checks::check_struct::<EngineHealth>(&engine_health(), &[]);
+    super::checks::check_struct::<Counters>(&counters(), &[]);
+    super::checks::check_enum::<QuotaSource>(&QuotaSource::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<QuotaKnowledge>(&QuotaKnowledge::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<LimitObservation>(&limit_observation(), &[]);
+    super::checks::check_struct::<LimitRow>(&limit_row(), &[]);
+    super::checks::check_struct::<MilestoneRow>(&milestone_row(), &[]);
+    super::checks::check_struct::<GoalRow>(&goal_row(), &[]);
+    super::checks::check_enum::<ActivityVerb>(&ActivityVerb::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<ActivityLine>(&activity_line(), &[]);
+    super::checks::check_struct::<HoldBrief>(&hold_brief(), &[]);
+    super::checks::check_struct::<CardRow>(&card_row(), &["arena_peer", "one_way"]);
+    super::checks::check_struct::<PlaceRow>(&place_row(), &[]);
+    super::checks::check_enum::<ModelConfidence>(&ModelConfidence::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<ModelInfo>(&model_info(), &[]);
+    super::checks::check_struct::<RouteSkip>(&route_skip(), &[]);
+    super::checks::check_struct::<RoleRouteView>(&role_route_view(), &[]);
+    super::checks::check_enum::<CommanderState>(&CommanderState::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<CommanderView>(&commander_view(), &[]);
+    super::checks::check_struct::<ModelCount>(&model_count(), &[]);
+    super::checks::check_struct::<VerifyShare>(&verify_share(), &[]);
+    super::checks::check_struct::<OrchestrationView>(&orchestration_view(), &[]);
+    super::checks::check_struct::<RecoveryBanner>(&recovery_banner(), &[]);
+    super::checks::check_struct::<Banner>(&banner(), &[]);
+    super::checks::check_struct::<Snapshot>(&snapshot(), &[]);
+    super::checks::check_enum::<Urgency>(&Urgency::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<TodoKind>(&TodoKind::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<ChoiceOption>(&choice_option(), &[]);
+    super::checks::check_struct::<ParamSpec>(&param_spec(), &["max_len", "choices"]);
+    super::checks::check_struct::<ActionSpec>(&action_spec(), &["query", "copy", "params"]);
+    super::checks::check_struct::<PremiseReport>(&premise_report(), &[]);
+    super::checks::check_struct::<TodoItem>(
+        &todo_item(),
+        &["premise_report", "one_way", "package"],
+    );
+    super::checks::check_struct::<TodoBoard>(&todo_board(), &[]);
+    super::checks::check_struct::<GoalStatus>(&goal_status(), &[]);
+    super::checks::check_struct::<TodoBrief>(&todo_brief(), &[]);
+    super::checks::check_struct::<StatusJson>(&status_json(), &[]);
+    super::checks::check_struct::<ActionRequest>(&action_request(), &[]);
+    super::checks::check_struct::<BlueprintRef>(&blueprint_ref(), &[]);
+    super::checks::check_struct::<Expect>(
         &expect(),
         &["snapshot_seq", "item_version", "blueprint", "merge_id"],
     );
-    crate::check_enum::<ActionStatus>(&ActionStatus::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<Receipt>(&receipt(), &[]);
-    crate::check_struct::<ActionError>(&action_error(), &[]);
-    crate::check_struct::<ConfirmChallenge>(&confirm_challenge(), &[]);
-    crate::check_struct::<ActionResponse>(
+    super::checks::check_enum::<ActionStatus>(&ActionStatus::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<Receipt>(&receipt(), &[]);
+    super::checks::check_struct::<ActionError>(&action_error(), &[]);
+    super::checks::check_struct::<ConfirmChallenge>(&confirm_challenge(), &[]);
+    super::checks::check_struct::<ActionResponse>(
         &action_response(),
         &["receipt", "error", "challenge", "effects", "result"],
     );
-    crate::check_enum::<QuestionTopic>(&QuestionTopic::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<QuestionOption>(&question_option(), &[]);
-    crate::check_enum::<AnswerChoice>(&AnswerChoice::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<Answer>(&answer(), &["free_text"]);
-    crate::check_struct::<Question>(&question(), &[]);
-    crate::check_enum::<FolderKind>(&FolderKind::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<FolderInfo>(&folder_info(), &[]);
-    crate::check_struct::<AttachmentRef>(&attachment_ref(), &[]);
-    crate::check_enum::<ArtifactForm>(&ArtifactForm::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<FreeSection>(&free_section(), &[]);
-    crate::check_struct::<FreeDesign>(&free_design(), &[]);
-    crate::check_enum::<SkeletonKind>(&SkeletonKind::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<SkeletonEntry>(&skeleton_entry(), &["layer"]);
-    crate::check_enum::<LandingTarget>(&LandingTarget::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<LandingPlan>(&landing_plan(), &[]);
-    crate::check_enum::<LimitPreset>(&LimitPreset::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<LimitPlan>(&limit_plan(), &[]);
-    crate::check_struct::<WorkZone>(&work_zone(), &[]);
-    crate::check_enum::<MilestoneRole>(&MilestoneRole::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<HillclimbStop>(&hillclimb_stop(), &[]);
-    crate::check_struct::<MilestonePlan>(&milestone_plan(), &["proofs", "hillclimb"]);
-    crate::check_struct::<WorkPlan>(&work_plan(), &[]);
-    crate::check_struct::<CommonContracts>(&common_contracts(), &[]);
-    crate::check_struct::<ArenaSpec>(&arena_spec(), &[]);
-    crate::check_enum::<GuardrailKind>(&GuardrailKind::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<GuardrailSpec>(&guardrail_spec(), &["warn_until"]);
-    crate::check_struct::<StateEdge>(&state_edge(), &["required"]);
-    crate::check_struct::<Violation>(&violation(), &[]);
-    crate::check_struct::<ConfirmInfo>(&confirm_info(), &[]);
-    crate::check_struct::<Blueprint>(&blueprint(), &[]);
-    crate::check_enum::<PrepareStep>(&PrepareStep::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<StepStatus>(&StepStatus::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<PrepareProgress>(&prepare_progress(), &[]);
-    crate::check_struct::<FailureMenu>(&failure_menu(), &[]);
-    crate::check_struct::<PlanCard>(&plan_card(), &["arena"]);
-    crate::check_struct::<PlanPreview>(&plan_preview(), &[]);
-    crate::check_struct::<Phase0Session>(&phase0_session(), &[]);
-    crate::check_enum::<NetworkNeed>(&NetworkNeed::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<GpuNeed>(&GpuNeed::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<CheckScope>(&CheckScope::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<EnvVar>(&env_var(), &[]);
-    crate::check_struct::<CommandSpec>(&command_spec(), &["cwd", "env"]);
-    crate::check_struct::<JUnitCheck>(&j_unit_check(), &[]);
-    crate::check_struct::<HttpProbe>(&http_probe(), &[]);
-    crate::check_struct::<SmokeHttpCheck>(&smoke_http_check(), &[]);
-    crate::check_struct::<SmokeCliCheck>(&smoke_cli_check(), &[]);
-    crate::check_struct::<ScorerRef>(&scorer_ref(), &[]);
-    crate::check_struct::<DatasetRef>(&dataset_ref(), &[]);
-    crate::check_struct::<Improvement>(&improvement(), &["k"]);
-    crate::check_struct::<FoldPlan>(&fold_plan(), &[]);
-    crate::check_enum::<MetricScoring>(&MetricScoring::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<MetricCheck>(&metric_check(), &[]);
-    crate::check_struct::<ArtifactCheck>(&artifact_check(), &[]);
-    crate::check_struct::<GuardrailCheck>(&guardrail_check(), &[]);
-    crate::check_union::<Check>(&check_all(), &[&[], &[], &[], &[], &[], &[]]);
-    crate::check_struct::<RatchetCount>(&ratchet_count(), &[]);
-    crate::check_struct::<RatchetBaseline>(&ratchet_baseline(), &[]);
-    crate::check_enum::<ProofPath>(&ProofPath::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<UiStep>(&ui_step(), &[]);
-    crate::check_struct::<DomExpect>(&dom_expect(), &[]);
-    crate::check_struct::<SubmissionLimits>(&submission_limits(), &[]);
-    crate::check_struct::<ProofExpect>(
+    super::checks::check_enum::<QuestionTopic>(&QuestionTopic::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<QuestionOption>(&question_option(), &[]);
+    super::checks::check_enum::<AnswerChoice>(&AnswerChoice::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<Answer>(&answer(), &["free_text"]);
+    super::checks::check_struct::<Question>(&question(), &[]);
+    super::checks::check_enum::<FolderKind>(&FolderKind::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<FolderInfo>(&folder_info(), &[]);
+    super::checks::check_struct::<AttachmentRef>(&attachment_ref(), &[]);
+    super::checks::check_enum::<ArtifactForm>(&ArtifactForm::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<FreeSection>(&free_section(), &[]);
+    super::checks::check_struct::<FreeDesign>(&free_design(), &[]);
+    super::checks::check_enum::<SkeletonKind>(&SkeletonKind::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<SkeletonEntry>(&skeleton_entry(), &["layer"]);
+    super::checks::check_enum::<LandingTarget>(&LandingTarget::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<LandingPlan>(&landing_plan(), &[]);
+    super::checks::check_enum::<LimitPreset>(&LimitPreset::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<LimitPlan>(&limit_plan(), &[]);
+    super::checks::check_struct::<WorkZone>(&work_zone(), &[]);
+    super::checks::check_enum::<MilestoneRole>(&MilestoneRole::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<HillclimbStop>(&hillclimb_stop(), &[]);
+    super::checks::check_struct::<MilestonePlan>(&milestone_plan(), &["proofs", "hillclimb"]);
+    super::checks::check_struct::<WorkPlan>(&work_plan(), &[]);
+    super::checks::check_struct::<CommonContracts>(&common_contracts(), &[]);
+    super::checks::check_struct::<ArenaSpec>(&arena_spec(), &[]);
+    super::checks::check_enum::<GuardrailKind>(&GuardrailKind::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<GuardrailSpec>(&guardrail_spec(), &["warn_until"]);
+    super::checks::check_struct::<StateEdge>(&state_edge(), &["required"]);
+    super::checks::check_struct::<Violation>(&violation(), &[]);
+    super::checks::check_struct::<ConfirmInfo>(&confirm_info(), &[]);
+    super::checks::check_struct::<Blueprint>(&blueprint(), &[]);
+    super::checks::check_enum::<PrepareStep>(&PrepareStep::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<StepStatus>(&StepStatus::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<PrepareProgress>(&prepare_progress(), &[]);
+    super::checks::check_struct::<FailureMenu>(&failure_menu(), &[]);
+    super::checks::check_struct::<PlanCard>(&plan_card(), &["arena"]);
+    super::checks::check_struct::<PlanPreview>(&plan_preview(), &[]);
+    super::checks::check_struct::<Phase0Session>(&phase0_session(), &[]);
+    super::checks::check_enum::<NetworkNeed>(&NetworkNeed::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<GpuNeed>(&GpuNeed::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<CheckScope>(&CheckScope::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<EnvVar>(&env_var(), &[]);
+    super::checks::check_struct::<CommandSpec>(&command_spec(), &["cwd", "env"]);
+    super::checks::check_struct::<JUnitCheck>(&j_unit_check(), &[]);
+    super::checks::check_struct::<HttpProbe>(&http_probe(), &[]);
+    super::checks::check_struct::<SmokeHttpCheck>(&smoke_http_check(), &[]);
+    super::checks::check_struct::<SmokeCliCheck>(&smoke_cli_check(), &[]);
+    super::checks::check_struct::<ScorerRef>(&scorer_ref(), &[]);
+    super::checks::check_struct::<DatasetRef>(&dataset_ref(), &[]);
+    super::checks::check_struct::<Improvement>(&improvement(), &["k"]);
+    super::checks::check_struct::<FoldPlan>(&fold_plan(), &[]);
+    super::checks::check_enum::<MetricScoring>(&MetricScoring::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<MetricCheck>(&metric_check(), &[]);
+    super::checks::check_struct::<ArtifactCheck>(&artifact_check(), &[]);
+    super::checks::check_struct::<GuardrailCheck>(&guardrail_check(), &[]);
+    super::checks::check_union::<Check>(&check_all(), &[&[], &[], &[], &[], &[], &[]]);
+    super::checks::check_struct::<RatchetCount>(&ratchet_count(), &[]);
+    super::checks::check_struct::<RatchetBaseline>(&ratchet_baseline(), &[]);
+    super::checks::check_enum::<ProofPath>(&ProofPath::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<UiStep>(&ui_step(), &[]);
+    super::checks::check_struct::<DomExpect>(&dom_expect(), &[]);
+    super::checks::check_struct::<SubmissionLimits>(&submission_limits(), &[]);
+    super::checks::check_struct::<ProofExpect>(
         &proof_expect(),
         &[
             "http",
@@ -2428,98 +2431,98 @@ pub fn check_every_type() {
             "limits",
         ],
     );
-    crate::check_struct::<ProofStep>(&proof_step(), &["ui", "stdin", "transitions"]);
-    crate::check_enum::<BasePolarity>(&BasePolarity::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<FeatureArea>(&feature_area(), &[]);
-    crate::check_struct::<FeatureMapChecks>(
+    super::checks::check_struct::<ProofStep>(&proof_step(), &["ui", "stdin", "transitions"]);
+    super::checks::check_enum::<BasePolarity>(&BasePolarity::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<FeatureArea>(&feature_area(), &[]);
+    super::checks::check_struct::<FeatureMapChecks>(
         &feature_map_checks(),
         &["format_blocking", "stale_to_judge", "max_bytes"],
     );
-    crate::check_struct::<VerificationSpec>(&verification_spec(), &[]);
-    crate::check_enum::<Ecosystem>(&Ecosystem::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<Toolchain>(&toolchain(), &[]);
-    crate::check_struct::<PackageSpec>(&package_spec(), &["request_id"]);
-    crate::check_enum::<PackageChange>(&PackageChange::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<PackageRequest>(&package_request(), &[]);
-    crate::check_struct::<LocalEnv>(&local_env(), &[]);
-    crate::check_struct::<DockerEnv>(&docker_env(), &[]);
-    crate::check_struct::<EnvPolicy>(&env_policy(), &[]);
-    crate::check_struct::<NetworkPolicy>(&network_policy(), &[]);
-    crate::check_struct::<GpuPolicy>(&gpu_policy(), &[]);
-    crate::check_struct::<MockBoundary>(&mock_boundary(), &[]);
-    crate::check_struct::<EnvConfig>(&env_config(), &[]);
-    crate::check_struct::<RemoteInfo>(&remote_info(), &[]);
-    crate::check_struct::<GuardrailTool>(&guardrail_tool(), &[]);
-    crate::check_struct::<RepoProfile>(&repo_profile(), &[]);
-    crate::check_enum::<LoginState>(&LoginState::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<CliDetect>(&cli_detect(), &[]);
-    crate::check_struct::<DockerDetect>(&docker_detect(), &[]);
-    crate::check_struct::<PlatformInfo>(&platform_info(), &[]);
-    crate::check_struct::<TerminalInfo>(&terminal_info(), &[]);
-    crate::check_struct::<Blocker>(&blocker(), &[]);
-    crate::check_struct::<RouteProposal>(&route_proposal(), &[]);
-    crate::check_struct::<OnboardProposal>(&onboard_proposal(), &[]);
-    crate::check_struct::<DetectReport>(&detect_report(), &[]);
-    crate::check_enum::<SettingKey>(&SettingKey::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<SettingOption>(&setting_option(), &[]);
-    crate::check_struct::<SettingRow>(&setting_row(), &[]);
-    crate::check_enum::<PromoteStep>(&PromoteStep::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<PromoteStepState>(&promote_step_state(), &[]);
-    crate::check_struct::<SettingsView>(&settings_view(), &[]);
-    crate::check_struct::<WebBlock>(&web_block(), &[]);
-    crate::check_struct::<CliBlock>(&cli_block(), &[]);
-    crate::check_struct::<MlBlock>(&ml_block(), &[]);
-    crate::check_struct::<LibraryBlock>(&library_block(), &[]);
-    crate::check_struct::<ArtifactRow>(&artifact_row(), &[]);
-    crate::check_struct::<GenericBlock>(&generic_block(), &[]);
-    crate::check_union::<OutputBlock>(&output_block_all(), &[&[], &[], &[], &[], &[]]);
-    crate::check_enum::<ProofKind>(&ProofKind::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<MetricValue>(&metric_value(), &[]);
-    crate::check_struct::<ProofArtifact>(&proof_artifact(), &[]);
-    crate::check_struct::<ProofBundle>(&proof_bundle(), &[]);
-    crate::check_enum::<GuardKind>(&GuardKind::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<LessonCandidate>(&lesson_candidate(), &[]);
-    crate::check_struct::<FeatureMapRef>(&feature_map_ref(), &[]);
-    crate::check_struct::<TrustedBase>(&trusted_base(), &[]);
-    crate::check_struct::<SpecAmendment>(&spec_amendment(), &[]);
-    crate::check_struct::<PreviewInfo>(&preview_info(), &[]);
-    crate::check_struct::<LimitDelta>(&limit_delta(), &[]);
-    crate::check_struct::<ModelUsage>(&model_usage(), &[]);
-    crate::check_struct::<BriefStats>(&brief_stats(), &[]);
-    crate::check_enum::<LandingStateKind>(&LandingStateKind::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<LandingState>(&landing_state(), &[]);
-    crate::check_enum::<BriefingScope>(&BriefingScope::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<BriefItem>(&brief_item(), &[]);
-    crate::check_struct::<Briefing>(&briefing(), &[]);
-    crate::check_struct::<AttemptBrief>(&attempt_brief(), &[]);
-    crate::check_struct::<DiffFile>(&diff_file(), &[]);
-    crate::check_struct::<DiffView>(&diff_view(), &[]);
-    crate::check_struct::<RouteOption>(&route_option(), &[]);
-    crate::check_struct::<FailureDiagnosis>(&failure_diagnosis(), &[]);
-    crate::check_struct::<PeekEntry>(&peek_entry(), &[]);
-    crate::check_struct::<PeekView>(&peek_view(), &[]);
-    crate::check_struct::<RawLogPage>(&raw_log_page(), &[]);
-    crate::check_struct::<DaemonSpec>(&daemon_spec(), &[]);
-    crate::check_struct::<DaemonStatus>(&daemon_status(), &[]);
-    crate::check_enum::<SecretsBackend>(&SecretsBackend::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<Difficulty>(&Difficulty::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<EstimateTier>(&EstimateTier::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<LimitSafety>(&LimitSafety::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<EtaEstimate>(&eta_estimate(), &[]);
-    crate::check_enum::<ModelPreset>(&ModelPreset::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<GoalModelOverride>(&goal_model_override(), &[]);
-    crate::check_enum::<FieldOrigin>(&FieldOrigin::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<SkillSource>(&SkillSource::ALL.map(|v| (v, v.as_str())));
-    crate::check_enum::<SkillState>(&SkillState::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<PersonalSkill>(&personal_skill(), &[]);
-    crate::check_struct::<AutocompleteCandidate>(&autocomplete_candidate(), &[]);
-    crate::check_struct::<CauseExplain>(&cause_explain(), &[]);
-    crate::check_enum::<AttemptMode>(&AttemptMode::ALL.map(|v| (v, v.as_str())));
-    crate::check_struct::<Counterexample>(&counterexample(), &[]);
-    crate::check_struct::<PremiseBroken>(&premise_broken(), &[]);
-    crate::check_struct::<ArenaScore>(&arena_score(), &[]);
-    crate::check_struct::<ArenaOutcome>(&arena_outcome(), &[]);
-    crate::check_union::<UxEventBody>(
+    super::checks::check_struct::<VerificationSpec>(&verification_spec(), &[]);
+    super::checks::check_enum::<Ecosystem>(&Ecosystem::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<Toolchain>(&toolchain(), &[]);
+    super::checks::check_struct::<PackageSpec>(&package_spec(), &["request_id"]);
+    super::checks::check_enum::<PackageChange>(&PackageChange::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<PackageRequest>(&package_request(), &[]);
+    super::checks::check_struct::<LocalEnv>(&local_env(), &[]);
+    super::checks::check_struct::<DockerEnv>(&docker_env(), &[]);
+    super::checks::check_struct::<EnvPolicy>(&env_policy(), &[]);
+    super::checks::check_struct::<NetworkPolicy>(&network_policy(), &[]);
+    super::checks::check_struct::<GpuPolicy>(&gpu_policy(), &[]);
+    super::checks::check_struct::<MockBoundary>(&mock_boundary(), &[]);
+    super::checks::check_struct::<EnvConfig>(&env_config(), &[]);
+    super::checks::check_struct::<RemoteInfo>(&remote_info(), &[]);
+    super::checks::check_struct::<GuardrailTool>(&guardrail_tool(), &[]);
+    super::checks::check_struct::<RepoProfile>(&repo_profile(), &[]);
+    super::checks::check_enum::<LoginState>(&LoginState::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<CliDetect>(&cli_detect(), &[]);
+    super::checks::check_struct::<DockerDetect>(&docker_detect(), &[]);
+    super::checks::check_struct::<PlatformInfo>(&platform_info(), &[]);
+    super::checks::check_struct::<TerminalInfo>(&terminal_info(), &[]);
+    super::checks::check_struct::<Blocker>(&blocker(), &[]);
+    super::checks::check_struct::<RouteProposal>(&route_proposal(), &[]);
+    super::checks::check_struct::<OnboardProposal>(&onboard_proposal(), &[]);
+    super::checks::check_struct::<DetectReport>(&detect_report(), &[]);
+    super::checks::check_enum::<SettingKey>(&SettingKey::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<SettingOption>(&setting_option(), &[]);
+    super::checks::check_struct::<SettingRow>(&setting_row(), &[]);
+    super::checks::check_enum::<PromoteStep>(&PromoteStep::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<PromoteStepState>(&promote_step_state(), &[]);
+    super::checks::check_struct::<SettingsView>(&settings_view(), &[]);
+    super::checks::check_struct::<WebBlock>(&web_block(), &[]);
+    super::checks::check_struct::<CliBlock>(&cli_block(), &[]);
+    super::checks::check_struct::<MlBlock>(&ml_block(), &[]);
+    super::checks::check_struct::<LibraryBlock>(&library_block(), &[]);
+    super::checks::check_struct::<ArtifactRow>(&artifact_row(), &[]);
+    super::checks::check_struct::<GenericBlock>(&generic_block(), &[]);
+    super::checks::check_union::<OutputBlock>(&output_block_all(), &[&[], &[], &[], &[], &[]]);
+    super::checks::check_enum::<ProofKind>(&ProofKind::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<MetricValue>(&metric_value(), &[]);
+    super::checks::check_struct::<ProofArtifact>(&proof_artifact(), &[]);
+    super::checks::check_struct::<ProofBundle>(&proof_bundle(), &[]);
+    super::checks::check_enum::<GuardKind>(&GuardKind::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<LessonCandidate>(&lesson_candidate(), &[]);
+    super::checks::check_struct::<FeatureMapRef>(&feature_map_ref(), &[]);
+    super::checks::check_struct::<TrustedBase>(&trusted_base(), &[]);
+    super::checks::check_struct::<SpecAmendment>(&spec_amendment(), &[]);
+    super::checks::check_struct::<PreviewInfo>(&preview_info(), &[]);
+    super::checks::check_struct::<LimitDelta>(&limit_delta(), &[]);
+    super::checks::check_struct::<ModelUsage>(&model_usage(), &[]);
+    super::checks::check_struct::<BriefStats>(&brief_stats(), &[]);
+    super::checks::check_enum::<LandingStateKind>(&LandingStateKind::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<LandingState>(&landing_state(), &[]);
+    super::checks::check_enum::<BriefingScope>(&BriefingScope::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<BriefItem>(&brief_item(), &[]);
+    super::checks::check_struct::<Briefing>(&briefing(), &[]);
+    super::checks::check_struct::<AttemptBrief>(&attempt_brief(), &[]);
+    super::checks::check_struct::<DiffFile>(&diff_file(), &[]);
+    super::checks::check_struct::<DiffView>(&diff_view(), &[]);
+    super::checks::check_struct::<RouteOption>(&route_option(), &[]);
+    super::checks::check_struct::<FailureDiagnosis>(&failure_diagnosis(), &[]);
+    super::checks::check_struct::<PeekEntry>(&peek_entry(), &[]);
+    super::checks::check_struct::<PeekView>(&peek_view(), &[]);
+    super::checks::check_struct::<RawLogPage>(&raw_log_page(), &[]);
+    super::checks::check_struct::<DaemonSpec>(&daemon_spec(), &[]);
+    super::checks::check_struct::<DaemonStatus>(&daemon_status(), &[]);
+    super::checks::check_enum::<SecretsBackend>(&SecretsBackend::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<Difficulty>(&Difficulty::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<EstimateTier>(&EstimateTier::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<LimitSafety>(&LimitSafety::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<EtaEstimate>(&eta_estimate(), &[]);
+    super::checks::check_enum::<ModelPreset>(&ModelPreset::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<GoalModelOverride>(&goal_model_override(), &[]);
+    super::checks::check_enum::<FieldOrigin>(&FieldOrigin::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<SkillSource>(&SkillSource::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_enum::<SkillState>(&SkillState::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<PersonalSkill>(&personal_skill(), &[]);
+    super::checks::check_struct::<AutocompleteCandidate>(&autocomplete_candidate(), &[]);
+    super::checks::check_struct::<CauseExplain>(&cause_explain(), &[]);
+    super::checks::check_enum::<AttemptMode>(&AttemptMode::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<Counterexample>(&counterexample(), &[]);
+    super::checks::check_struct::<PremiseBroken>(&premise_broken(), &[]);
+    super::checks::check_struct::<ArenaScore>(&arena_score(), &[]);
+    super::checks::check_struct::<ArenaOutcome>(&arena_outcome(), &[]);
+    super::checks::check_union::<UxEventBody>(
         &ux_event_body_all(),
         &[
             &[],
@@ -2554,8 +2557,8 @@ pub fn check_every_type() {
             &[],
         ],
     );
-    crate::check_enum::<ActionKind>(&ActionKind::ALL.map(|v| (v, v.as_str())));
-    crate::check_union::<ActionParams>(
+    super::checks::check_enum::<ActionKind>(&ActionKind::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_union::<ActionParams>(
         &action_params_all(),
         &[
             &["approval_mode"],
@@ -2620,13 +2623,16 @@ pub fn check_every_type() {
             &[],
         ],
     );
-    crate::check_union::<ActionResult>(
+    super::checks::check_union::<ActionResult>(
         &action_result_all(),
         &[&[], &[], &[], &[], &[], &[], &[], &[]],
     );
-    crate::check_struct::<JunitExpect>(&junit_expect(), &["tests_min", "failed", "skipped"]);
-    crate::check_struct::<AttachmentIn>(&attachment_in(), &[]);
-    crate::check_struct::<Notification>(&notification(), &[]);
-    crate::check_struct::<UxEvent>(&ux_event(), &[]);
-    crate::check_enum::<MessageKey>(&MessageKey::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<JunitExpect>(
+        &junit_expect(),
+        &["tests_min", "failed", "skipped"],
+    );
+    super::checks::check_struct::<AttachmentIn>(&attachment_in(), &[]);
+    super::checks::check_struct::<Notification>(&notification(), &[]);
+    super::checks::check_struct::<UxEvent>(&ux_event(), &[]);
+    super::checks::check_enum::<MessageKey>(&MessageKey::ALL.map(|v| (v, v.as_str())));
 }
