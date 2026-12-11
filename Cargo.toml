@@ -28,6 +28,9 @@ orch-store = { path = "crates/orch-store" }
 # External crates: only what docs/RUST_ARCHITECTURE.md section 5 allows.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Only for the `orch status --json` JSON Schema: orch-contract's `schema` feature, which only xtask
+# turns on (docs/RUST_ARCHITECTURE.md §5 rule 2).
+schemars = { version = "1", default-features = false, features = ["derive", "std"] }
 
 # The skeleton crates declare the whole §5 graph before they use it, so that adding code later
 # leaves Cargo.lock as it is on lane branches. Cargo's unused-dependency lint would flag every

@@ -1,0 +1,552 @@
+{
+  "$defs": {
+    "ApprovalMode": {
+      "description": "DESIGN.md §27.3 `ApprovalMode`.",
+      "enum": [
+        "review_important",
+        "auto"
+      ],
+      "type": "string"
+    },
+    "Counters": {
+      "additionalProperties": false,
+      "description": "DESIGN.md §27.3 `Counters`.",
+      "properties": {
+        "held": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "judging": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "merge_queue": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "merged_today": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "running": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "waiting_human": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "held",
+        "judging",
+        "merge_queue",
+        "merged_today",
+        "running",
+        "waiting_human"
+      ],
+      "type": "object"
+    },
+    "EngineHealth": {
+      "additionalProperties": false,
+      "description": "DESIGN.md §27.3 `EngineHealth`.",
+      "properties": {
+        "heartbeat_age_s": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lease": {
+          "$ref": "#/$defs/LeaseState"
+        },
+        "paused_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "started_at": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/EngineState"
+        },
+        "stops": {
+          "items": {
+            "$ref": "#/$defs/StopState"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "heartbeat_age_s",
+        "lease",
+        "paused_reason",
+        "run_id",
+        "started_at",
+        "state",
+        "stops"
+      ],
+      "type": "object"
+    },
+    "EngineState": {
+      "description": "DESIGN.md §27.3 `EngineState`.",
+      "enum": [
+        "starting",
+        "running",
+        "paused",
+        "stopped",
+        "degraded",
+        "offline"
+      ],
+      "type": "string"
+    },
+    "GoalPhase": {
+      "description": "DESIGN.md §27.3 `GoalPhase`.",
+      "enum": [
+        "intake",
+        "questioning",
+        "blueprint",
+        "preparing",
+        "prep_failed",
+        "planning",
+        "launching",
+        "running",
+        "briefing",
+        "landed",
+        "done",
+        "seed_only",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "GoalStatus": {
+      "additionalProperties": false,
+      "description": "DESIGN.md §27.4 `GoalStatus`.",
+      "properties": {
+        "cards_merged": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "cards_total": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "goal_id": {
+          "type": "string"
+        },
+        "held": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "phase": {
+          "$ref": "#/$defs/GoalPhase"
+        },
+        "playbook": {
+          "$ref": "#/$defs/PlaybookKind"
+        }
+      },
+      "required": [
+        "cards_merged",
+        "cards_total",
+        "goal_id",
+        "held",
+        "phase",
+        "playbook"
+      ],
+      "type": "object"
+    },
+    "JudgeDiversity": {
+      "description": "DESIGN.md §27.3 `JudgeDiversity`.",
+      "enum": [
+        "cross_vendor",
+        "same_vendor_diff_model",
+        "single_model",
+        "none"
+      ],
+      "type": "string"
+    },
+    "Kind": {
+      "description": "What an id names: its one-letter prefix. v5 adds D, F, B, K and N (§32.1).",
+      "oneOf": [
+        {
+          "enum": [
+            "R",
+            "G",
+            "C",
+            "L",
+            "A",
+            "V",
+            "M",
+            "E"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "D",
+          "description": "A package request (`package_requests`).",
+          "type": "string"
+        },
+        {
+          "const": "F",
+          "description": "Feedback on a goal (`feedbacks`).",
+          "type": "string"
+        },
+        {
+          "const": "B",
+          "description": "A briefing (`briefings`).",
+          "type": "string"
+        },
+        {
+          "const": "K",
+          "description": "A personal skill (`personal_skills`, U42).",
+          "type": "string"
+        },
+        {
+          "const": "N",
+          "description": "A lesson candidate (`lessons`, U50).",
+          "type": "string"
+        }
+      ]
+    },
+    "LeaseState": {
+      "description": "DESIGN.md §27.3 `LeaseState`.",
+      "enum": [
+        "held",
+        "released",
+        "lost",
+        "not_used"
+      ],
+      "type": "string"
+    },
+    "LimitRow": {
+      "additionalProperties": false,
+      "description": "DESIGN.md §27.3 `LimitRow`.",
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "concurrency_cap": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "knowledge": {
+          "$ref": "#/$defs/QuotaKnowledge"
+        },
+        "observed_at": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "resets_at": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/QuotaSource"
+        },
+        "used_pct": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "vendor": {
+          "type": "string"
+        },
+        "window": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "account",
+        "concurrency_cap",
+        "knowledge",
+        "observed_at",
+        "resets_at",
+        "source",
+        "used_pct",
+        "vendor",
+        "window"
+      ],
+      "type": "object"
+    },
+    "Locale": {
+      "description": "DESIGN.md §27.3 `Locale`.",
+      "enum": [
+        "ko",
+        "en"
+      ],
+      "type": "string"
+    },
+    "Modes": {
+      "additionalProperties": false,
+      "description": "DESIGN.md §27.3 `Modes`.",
+      "properties": {
+        "approval_default": {
+          "$ref": "#/$defs/ApprovalMode"
+        },
+        "human_reserve_pct": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "judge_diversity": {
+          "$ref": "#/$defs/JudgeDiversity"
+        },
+        "locale": {
+          "$ref": "#/$defs/Locale"
+        },
+        "onboarding_tier": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "run_mode": {
+          "$ref": "#/$defs/RunMode"
+        }
+      },
+      "required": [
+        "approval_default",
+        "human_reserve_pct",
+        "judge_diversity",
+        "locale",
+        "onboarding_tier",
+        "run_mode"
+      ],
+      "type": "object"
+    },
+    "PlaybookKind": {
+      "description": "DESIGN.md §27.3 `PlaybookKind`.",
+      "enum": [
+        "feature",
+        "prototype",
+        "bugfix",
+        "hillclimb",
+        "gardening"
+      ],
+      "type": "string"
+    },
+    "QuotaKnowledge": {
+      "description": "DESIGN.md §27.3 `QuotaKnowledge`.",
+      "enum": [
+        "exact",
+        "lower_bound",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "QuotaSource": {
+      "description": "DESIGN.md §27.3 `QuotaSource`.",
+      "enum": [
+        "probe",
+        "passive",
+        "ledger",
+        "none"
+      ],
+      "type": "string"
+    },
+    "RunMode": {
+      "description": "DESIGN.md §27.3 `RunMode`.",
+      "enum": [
+        "foreground",
+        "unattended"
+      ],
+      "type": "string"
+    },
+    "StopState": {
+      "additionalProperties": false,
+      "description": "DESIGN.md §27.3 `StopState`.",
+      "properties": {
+        "scope": {
+          "type": "string"
+        },
+        "since": {
+          "format": "double",
+          "type": "number"
+        },
+        "targets": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "scope",
+        "since",
+        "targets"
+      ],
+      "type": "object"
+    },
+    "TargetRef": {
+      "additionalProperties": false,
+      "description": "What an action or a row points at: always a manager id, never text pulled out of a\n`DisplayText`.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/Kind"
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "TodoBrief": {
+      "additionalProperties": false,
+      "description": "DESIGN.md §27.4 `TodoBrief`.",
+      "properties": {
+        "item_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/TodoKind"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TargetRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "urgency": {
+          "$ref": "#/$defs/Urgency"
+        }
+      },
+      "required": [
+        "item_id",
+        "kind",
+        "target",
+        "urgency"
+      ],
+      "type": "object"
+    },
+    "TodoKind": {
+      "description": "DESIGN.md §27.4 `TodoKind`.",
+      "enum": [
+        "resume_all",
+        "resume_pause",
+        "resume_scope",
+        "unhold",
+        "package_request",
+        "one_way_review",
+        "proof_failed",
+        "hillclimb_decision",
+        "phase0_waiting",
+        "prep_failed",
+        "plan_failed",
+        "se4_approval",
+        "se4_unknown",
+        "credential_missing",
+        "token_age",
+        "agy_login",
+        "offering_token",
+        "r2_place_missing",
+        "no_cross_verifier",
+        "baseline_blocked",
+        "cli_stopped",
+        "control_apply",
+        "commander_mass_action",
+        "decision_confirm",
+        "daemon_missing",
+        "state_root_instructions",
+        "m1_preview",
+        "landing_pending",
+        "briefing_unread",
+        "cli_refused",
+        "cli_followed",
+        "skills_confirm",
+        "package_auto_installed",
+        "model_plan_changed",
+        "lesson_suggest",
+        "arena_result"
+      ],
+      "type": "string"
+    },
+    "Urgency": {
+      "description": "DESIGN.md §27.4 `Urgency`.",
+      "enum": [
+        "decide_now",
+        "fyi"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "DESIGN.md §27.4 `StatusJson`.",
+  "properties": {
+    "at": {
+      "format": "double",
+      "type": "number"
+    },
+    "contract_version": {
+      "type": "string"
+    },
+    "counters": {
+      "$ref": "#/$defs/Counters"
+    },
+    "engine": {
+      "$ref": "#/$defs/EngineHealth"
+    },
+    "goals": {
+      "items": {
+        "$ref": "#/$defs/GoalStatus"
+      },
+      "type": "array"
+    },
+    "limits": {
+      "items": {
+        "$ref": "#/$defs/LimitRow"
+      },
+      "type": "array"
+    },
+    "modes": {
+      "$ref": "#/$defs/Modes"
+    },
+    "todo": {
+      "items": {
+        "$ref": "#/$defs/TodoBrief"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "at",
+    "contract_version",
+    "counters",
+    "engine",
+    "goals",
+    "limits",
+    "modes",
+    "todo"
+  ],
+  "title": "StatusJson",
+  "type": "object"
+}

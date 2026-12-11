@@ -1,11 +1,13 @@
 //! Repository tools. `cargo run -p xtask -- check-deps` reads `cargo metadata` and checks the
-//! crate graph against docs/RUST_ARCHITECTURE.md §5.
+//! crate graph against docs/RUST_ARCHITECTURE.md §5. `cargo run -p xtask -- schema [--check]`
+//! writes or checks the committed JSON Schema of `orch status --json`.
 
 mod deps;
+mod schema;
 
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo run -p xtask -- check-deps";
+const USAGE: &str = "usage: cargo run -p xtask -- check-deps | schema [--check]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -16,9 +18,24 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["check-deps"] => check_deps(),
+        ["schema"] => report(schema::run(false)),
+        ["schema", "--check"] => report(schema::run(true)),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn report(r: Result<String, String>) -> ExitCode {
+    match r {
+        Ok(msg) => {
+            println!("{msg}");
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            ExitCode::FAILURE
         }
     }
 }

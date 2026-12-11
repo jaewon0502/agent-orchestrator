@@ -13,3 +13,8 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+schemars = { workspace = true, optional = true }
+
+[features]
+# The JSON Schema of `orch status --json` (`StatusJson`). Only xtask turns it on.
+schema = ["dep:schemars"]

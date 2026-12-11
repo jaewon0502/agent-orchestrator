@@ -67,6 +67,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(0-B 리듀서·한도 줄): 브랜치 `c/contract-reduce`(base `c/contract-types`). 순수 도우미 `derive_limit_row`(지금 시각을 인자로 받음, 30분 이내 정확·리셋 전 하한·그 밖은 모름, 관측 없는 계정은 창 없는 모름 줄 하나)와 순수 리듀서 `reduce`를 넣었다. 설계의 `reduce(snapshot, event) -> Snapshot`과 달리 `Result`를 돌려준다. 다른 run, 다음 번호가 아닌 `seq`, 스냅숏에 없는 목표·카드·할 일·세션, `prev`가 맞지 않는 `goal_phase`, 오래된 `version`은 받지 않고 거절해 TUI가 스냅숏을 다시 받게 한다. 설계가 비워 둔 이벤트별 효과(화면 3을 지나면 phase0 세션을 뺌 등)는 변경 기록에 적고 PR에서 확인을 받는다. 앞 조각에서 빠진 `UxEvent` 봉투도 여기서 찾아 `c/contract-types`에 고쳤다. `StatusJson` 스키마와 Mock은 다음 조각이다.
 
+2026-12-11(0-B 상태 스키마): 브랜치 `c/contract-schema`(base `c/contract-reduce`). `orch status --json`의 JSON Schema(2020-12)를 `schemars`로 Rust 타입에서 만들어 `crates/orch-contract/status_schema.json`에 커밋했다. `schemars`는 `orch-contract`의 선택 기능 `schema`로만 들어오고 `xtask`만 켠다. `cargo test`가 "만든 것 == 커밋된 것"을 확인하고, 좋은 값과 나쁜 값 15가지에서 스키마와 디코더의 판정이 같은지도 본다. `TargetRef.id`의 id 형식은 스키마에 없고 디코더만 검사한다. Mock은 다음 조각이다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 

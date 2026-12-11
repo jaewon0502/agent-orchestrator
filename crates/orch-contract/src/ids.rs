@@ -7,6 +7,7 @@ use std::fmt;
 
 /// What an id names: its one-letter prefix. v5 adds D, F, B, K and N (§32.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum Kind {
     #[serde(rename = "R")]
