@@ -73,6 +73,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(0-B 화면 0 시나리오): 브랜치 `c/mock-phase0`(base `c/mock-engine`). 화면 0 시나리오 `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder`를 더했다. Mock은 이제 시나리오의 질의 이름이 §27.5 목록에 있는지, 응답 이벤트가 파일 순서대로 리듀서를 지나는지도 본다. 모든 시나리오의 질문이 고정 포맷(선지 셋, 1번만 추천)이고 Auto는 질문이 하나 이하이며 빈 폴더는 `bugfix`·`gardening`을 고르지 않는지 시험이 확인한다. 화면 1~3 시나리오는 설계안(`Blueprint`)이 커서 다음 조각이다.
 
+2026-12-11(0-B 폴더 질의): 브랜치 `c/folder-query`(base `c/mock-phase0`). #32 결정으로 읽기 전용 질의 `folder{path}`(답 `FolderInfo`)를 계약에 더했다(additive). 화면 0이 `phase0_start` 전에 폴더 종류를 엔진에 물어 '파일은 있는데 git이 아님' 선택지를 그린다. `s0_plain_folder` 시나리오가 이 질의를 보인다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
