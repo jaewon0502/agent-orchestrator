@@ -3066,7 +3066,7 @@ class TargetRef:
     kind: ids.Kind         # R G C L A V M E (+ 새 D F B K, 그리고 교훈 후보 N, §32.1)
     id: str                # ids.parse_id를 통과한 관리 프로그램 id
 
-Scalar = str | int | float | bool | None
+Scalar = str | int | float | bool | None   # int는 i64. float는 유한하고 |값| < 2^63. 그 밖의 정수(예: 18446744073709551616)는 실수로 바꾸지 않고 거절한다
 
 class MessageRef:          # 엔진이 만드는 문구: 키 + 인자. 문장은 TUI가 locale로 만든다
     key: MessageKey        # §27.12
@@ -3542,7 +3542,7 @@ arena_decided:    goal_id: str; card_id: str; winner: int | None (0 | 1. None = 
 
 - **전송:** 사람용 소켓(v4, 한 줄 한 JSON)에 새 Op `ux_subscribe{since_seq, lease}`를 더한다. 열린 연결로 엔진이 `{"v":1,"stream":"ux","event":{…}}` 줄과 5초마다 `heartbeat`를 보내고, TUI는 `lease=true`일 때 같은 연결로 5초마다 `{"op":"ux_lease"}`를 보낸다(§22.3).
 - **이어 받기:** 엔진은 최근 1,000개 이벤트를 둔다. `since_seq`가 버퍼 밖이거나 `run_id`가 다르면 `resync_required`를 보내고 TUI는 `snapshot`을 다시 받는다.
-- **리듀서:** `orch-contract`의 순수 함수 `reduce(snapshot, event) -> Result<Snapshot, ReduceError>`를 계약에 둔다. TUI와 Mock이 같은 함수를 쓰고, Track A 시험은 "스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏"을 확인한다(엔진 이벤트 누락 감지). 스냅숏에서 이어지지 않는 이벤트(다른 `run_id`, 다음 번호가 아닌 `seq`, `resync_required`, 스냅숏에 없는 목표·카드·할 일·phase0 세션, `prev`가 맞지 않는 `goal_phase`, 카드의 시도도 arena 상대도 아닌 `activity`, 더 낮은 `version`의 `todo_upsert`)는 짐작해서 그리지 않고 `Err`로 거절하며, TUI는 그때 `snapshot`을 다시 받는다. 이벤트마다의 효과는 `crates/orch-contract/src/reduce.rs`와 변경 메모가 정본이다. `limit_upsert`는 `account`·`window`가 같은 줄을 바꿔 끼우고, 없으면 더한다.
+- **리듀서:** `orch-contract`의 순수 함수 `reduce(snapshot, event) -> Result<Snapshot, ReduceError>`를 계약에 둔다. TUI와 Mock이 같은 함수를 쓰고, Track A 시험은 "스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏"을 확인한다(엔진 이벤트 누락 감지). 스냅숏에서 이어지지 않는 이벤트(다른 `run_id`, 다음 번호가 아닌 `seq`, `resync_required`, 스냅숏에 없는 목표·카드·할 일·phase0 세션, `prev`가 맞지 않는 `goal_phase`, 카드의 시도도 arena 상대도 아닌 `activity`, 더 낮은 `version`의 `todo_upsert`)는 짐작해서 그리지 않고 `Err`로 거절하며, TUI는 그때 `snapshot`을 다시 받는다. 스냅숏을 바꾸지 않는 신호도 자기 목표(`receipt`, `merged`, `landing`, `proof_ready`, `arena_started`, `arena_decided`의 `goal_id`)와, 카드가 끝나기 전에 나는 신호의 카드(`premise_review_started`, `arena_started`, `arena_decided`의 `card_id`)는 스냅숏에 있어야 한다. 행이 빠진 뒤나 들어오기 전에 날 수 있는 id는 확인하지 않는다: `merged.card_id`(목표 취소로 카드가 빠진 뒤에도 그 병합은 끝날 수 있음), `undo.goal_id`(저장소 단위 되돌리기는 지난 목표를 가리킬 수 있음), `receipt.affected_cards`, `arena_decided.graft_card_id`, `proof_ready.card_id`, 시도 id. 이벤트마다의 효과는 `crates/orch-contract/src/reduce.rs`와 변경 메모가 정본이다. `limit_upsert`는 `account`·`window`가 같은 줄을 바꿔 끼우고, 없으면 더한다.
 - v4 `events` 표(§16.5)는 그대로다. UX 이벤트는 거기서 만든 파생 신호이고 저장하지 않으므로 지휘관 전달 규칙(§16.5)과 섞이지 않는다.
 - **품질 전략 신호(`proof_ready`, `lesson_suggested`, `premise_review_started`, `arena_started`, `arena_decided`):** 스냅숏을 바꾸지 않는다. 남는 내용은 같이 오는 `card_upsert`(`attempt_mode`, `arena_peer`, `one_way`), `todo_upsert`, `goal_upsert`에 있으므로 리듀서는 `seq`만 올린다. TUI는 이 신호를 토스트와 피드 줄("전제 다시 보는 중", "구동 증거 5/6 통과", "A안 채택")에 쓴다.
 - **증거 순서:** 마일스톤 증거는 `proof_ready`가 먼저 오고, 같은 `bundle_id`가 그 뒤 `PreviewInfo.proof`(`m1_preview_ready`)와 브리핑의 `proof`(§27.10)에 실린다. 묶음 전체는 `proof{bundle_id}` 질의로 받는다.
