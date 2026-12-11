@@ -8,7 +8,7 @@
 //! { "about":     one line: what the scenario shows,
 //!   "snapshot":  the Snapshot at the start (its `at` is the start time),
 //!   "script":    [{ "after_s": seconds from the start, "event": a UxEventBody }],
-//!   "responses": [{ "match": { "action": ..., "item_id"?: ... },
+//!   "responses": [{ "match": { "action": ..., "item_id"?: ..., "params"?: {...} },
 //!                   "response": an ActionResponse (its request_id is replaced),
 //!                   "events": [UxEventBody, ...] sent right after }],
 //!   "queries":   { "<query name>": the answer's JSON },
@@ -22,6 +22,11 @@
 //! reducer refuses fails to play. With `quota`, the limit rows come from
 //! `orch_contract::derive_limit_row` at the current time (DESIGN.md §33), and a row whose
 //! derivation changes as time passes is sent as `limit_upsert`.
+//!
+//! A response with a `challenge` (`needs_confirm`) opens that challenge; `confirm{challenge_id}`
+//! then answers only for an open challenge, once, before its `expires_at` (DESIGN.md §27.5):
+//! an id the Mock never gave is `rejected` with `challenge_unknown`, a used or late one with
+//! `confirm_expired`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -29,8 +34,9 @@ use std::path::PathBuf;
 
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{
-    ActionKind, ActionRequest, ActionResponse, LimitAccount, LimitObservation, LimitRow,
-    QuotaSource, ReduceError, Snapshot, UxEvent, UxEventBody, derive_limit_row, reduce,
+    ActionKind, ActionParams, ActionRequest, ActionResponse, LimitAccount, LimitObservation,
+    LimitRow, MessageKey, QuotaSource, ReduceError, Snapshot, UxEvent, UxEventBody,
+    derive_limit_row, reduce,
 };
 use serde::Deserialize;
 
@@ -67,6 +73,10 @@ pub struct Match {
     pub action: ActionKind,
     #[serde(default)]
     pub item_id: Option<String>,
+    /// Keys the request's `params` must have, with these values; keys left out may be anything
+    /// (such as text a person types).
+    #[serde(default)]
+    pub params: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// A scripted answer to one action request; each answers once, in file order.
@@ -149,7 +159,7 @@ pub fn scenario_names() -> Result<Vec<String>, ScenarioError> {
 }
 
 /// The fake engine.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct MockEngine {
     scenario: Scenario,
     start: f64,
@@ -161,6 +171,8 @@ pub struct MockEngine {
     state: Snapshot,
     sent: Vec<UxEvent>,
     requests: Vec<ActionRequest>,
+    /// Challenges the Mock gave: id to (`expires_at`, used).
+    challenges: BTreeMap<String, (f64, bool)>,
 }
 
 impl MockEngine {
@@ -214,6 +226,7 @@ impl MockEngine {
             state,
             sent: Vec::new(),
             requests: Vec::new(),
+            challenges: BTreeMap::new(),
         };
         mock.advance(0.0)?;
         Ok(mock)
@@ -310,9 +323,11 @@ impl MockEngine {
 
     /// Whether the scripted answers fit the scenario: from the state after the whole script, the
     /// events of every response, in file order, go through the reducer. A test that acts in
-    /// another order checks its own flow.
+    /// another order checks its own flow. The engine itself does not move.
     pub fn check_responses(&self) -> Result<(), ScenarioError> {
-        let mut state = self.state.clone();
+        let mut end = self.clone();
+        end.play_to_end()?;
+        let mut state = end.state;
         for r in &self.scenario.responses {
             for body in &r.events {
                 let event = UxEvent {
@@ -328,6 +343,12 @@ impl MockEngine {
             }
         }
         Ok(())
+    }
+
+    /// The scripted responses no request has used yet, by their place in the file.
+    #[must_use]
+    pub fn unused_responses(&self) -> Vec<usize> {
+        (0..self.used.len()).filter(|&i| !self.used[i]).collect()
     }
 
     /// Advance until the last script step is sent.
@@ -419,6 +440,27 @@ impl EngineClient for MockEngine {
     fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
         self.offline()?;
         self.requests.push(request.clone());
+        if let ActionParams::Confirm { challenge_id } = &request.params {
+            match self.challenges.get_mut(challenge_id) {
+                None => {
+                    return Ok(rejected(
+                        &request.request_id,
+                        "challenge_unknown",
+                        MessageKey::ErrorChallengeUnknown,
+                    ));
+                }
+                Some((expires_at, used)) if *used || self.now > *expires_at => {
+                    return Ok(rejected(
+                        &request.request_id,
+                        "confirm_expired",
+                        MessageKey::ErrorConfirmExpired,
+                    ));
+                }
+                Some((_, used)) => *used = true,
+            }
+        }
+        let params = serde_json::to_value(&request.params)
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
         let found = self
             .scenario
             .responses
@@ -431,14 +473,26 @@ impl EngineClient for MockEngine {
                         .item_id
                         .as_ref()
                         .is_none_or(|id| request.item_id.as_ref() == Some(id))
+                    && r.when
+                        .params
+                        .as_ref()
+                        .is_none_or(|want| want.iter().all(|(k, v)| params.get(k) == Some(v)))
             });
         let Some(i) = found else {
-            return Ok(refused(&request.request_id));
+            return Ok(rejected(
+                &request.request_id,
+                "refused",
+                MessageKey::ErrorRefused,
+            ));
         };
         self.used[i] = true;
         let Response {
             response, events, ..
         } = self.scenario.responses[i].clone();
+        if let Some(c) = &response.challenge {
+            self.challenges
+                .insert(c.challenge_id.clone(), (c.expires_at, false));
+        }
         for body in events {
             self.send(body, self.now)
                 .map_err(|e| ClientError::Protocol(e.to_string()))?;
@@ -463,15 +517,15 @@ impl EngineClient for MockEngine {
     }
 }
 
-fn refused(request_id: &str) -> ActionResponse {
+fn rejected(request_id: &str, code: &str, key: MessageKey) -> ActionResponse {
     ActionResponse {
         request_id: request_id.to_owned(),
         status: orch_contract::ActionStatus::Rejected,
         receipt: None,
         error: Some(orch_contract::ActionError {
-            code: "refused".into(),
+            code: code.into(),
             message: orch_contract::MessageRef {
-                key: orch_contract::MessageKey::ErrorRefused,
+                key,
                 args: BTreeMap::new(),
                 text_args: BTreeMap::new(),
             },

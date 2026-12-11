@@ -165,7 +165,7 @@
           "approval_mode": "review_important",
           "questions": [
             {
-              "question_id": "Q1",
+              "question_id": "q1",
               "topic": "deadline",
               "prompt": {
                 "text": "데모 마감까지 남은 시간은?",
@@ -208,7 +208,7 @@
               "answer": null
             },
             {
-              "question_id": "Q2",
+              "question_id": "q2",
               "topic": "scope",
               "prompt": {
                 "text": "지도에 무엇을 보여 줄까요?",
@@ -263,7 +263,11 @@
   "responses": [
     {
       "match": {
-        "action": "phase0_answer"
+        "action": "phase0_answer",
+        "params": {
+          "question_id": "q1",
+          "choice": "1"
+        }
       },
       "response": {
         "request_id": "",
@@ -299,7 +303,7 @@
             "approval_mode": "review_important",
             "questions": [
               {
-                "question_id": "Q1",
+                "question_id": "q1",
                 "topic": "deadline",
                 "prompt": {
                   "text": "데모 마감까지 남은 시간은?",
@@ -345,7 +349,7 @@
                 }
               },
               {
-                "question_id": "Q2",
+                "question_id": "q2",
                 "topic": "scope",
                 "prompt": {
                   "text": "지도에 무엇을 보여 줄까요?",

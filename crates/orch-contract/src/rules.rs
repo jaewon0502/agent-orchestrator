@@ -80,6 +80,7 @@ pub const QUERIES: &[&str] = &[
     "briefing",
     "briefings",
     "detect",
+    "folder",
     "settings",
     "blueprint",
     "plan",
@@ -89,5 +90,8 @@ pub const QUERIES: &[&str] = &[
     "lesson",
     "lessons",
     "arena",
+    "doctor",
+    "skills",
+    "autocomplete",
     "feature_maps",
 ];

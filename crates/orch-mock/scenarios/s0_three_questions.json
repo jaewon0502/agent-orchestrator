@@ -161,7 +161,7 @@
           "approval_mode": "review_important",
           "questions": [
             {
-              "question_id": "Q1",
+              "question_id": "q1",
               "topic": "data",
               "prompt": {
                 "text": "어떤 데이터를 내보낼까요?",
@@ -204,7 +204,7 @@
               "answer": null
             },
             {
-              "question_id": "Q2",
+              "question_id": "q2",
               "topic": "constraint",
               "prompt": {
                 "text": "파일 크기 제한이 있나요?",
@@ -247,7 +247,7 @@
               "answer": null
             },
             {
-              "question_id": "Q3",
+              "question_id": "q3",
               "topic": "success_criteria",
               "prompt": {
                 "text": "무엇을 보면 끝났다고 할까요?",
@@ -302,7 +302,11 @@
   "responses": [
     {
       "match": {
-        "action": "phase0_answer"
+        "action": "phase0_answer",
+        "params": {
+          "question_id": "q1",
+          "choice": "1"
+        }
       },
       "response": {
         "request_id": "",
@@ -336,7 +340,7 @@
             "approval_mode": "review_important",
             "questions": [
               {
-                "question_id": "Q1",
+                "question_id": "q1",
                 "topic": "data",
                 "prompt": {
                   "text": "어떤 데이터를 내보낼까요?",
@@ -382,7 +386,7 @@
                 }
               },
               {
-                "question_id": "Q2",
+                "question_id": "q2",
                 "topic": "constraint",
                 "prompt": {
                   "text": "파일 크기 제한이 있나요?",
@@ -425,7 +429,7 @@
                 "answer": null
               },
               {
-                "question_id": "Q3",
+                "question_id": "q3",
                 "topic": "success_criteria",
                 "prompt": {
                   "text": "무엇을 보면 끝났다고 할까요?",
@@ -479,7 +483,11 @@
     },
     {
       "match": {
-        "action": "phase0_answer"
+        "action": "phase0_answer",
+        "params": {
+          "question_id": "q2",
+          "choice": "free"
+        }
       },
       "response": {
         "request_id": "",
@@ -513,7 +521,7 @@
             "approval_mode": "review_important",
             "questions": [
               {
-                "question_id": "Q1",
+                "question_id": "q1",
                 "topic": "data",
                 "prompt": {
                   "text": "어떤 데이터를 내보낼까요?",
@@ -559,7 +567,7 @@
                 }
               },
               {
-                "question_id": "Q2",
+                "question_id": "q2",
                 "topic": "constraint",
                 "prompt": {
                   "text": "파일 크기 제한이 있나요?",
@@ -610,7 +618,7 @@
                 }
               },
               {
-                "question_id": "Q3",
+                "question_id": "q3",
                 "topic": "success_criteria",
                 "prompt": {
                   "text": "무엇을 보면 끝났다고 할까요?",
@@ -664,7 +672,11 @@
     },
     {
       "match": {
-        "action": "phase0_answer"
+        "action": "phase0_answer",
+        "params": {
+          "question_id": "q3",
+          "choice": "ai_decide"
+        }
       },
       "response": {
         "request_id": "",
@@ -698,7 +710,7 @@
             "approval_mode": "review_important",
             "questions": [
               {
-                "question_id": "Q1",
+                "question_id": "q1",
                 "topic": "data",
                 "prompt": {
                   "text": "어떤 데이터를 내보낼까요?",
@@ -744,7 +756,7 @@
                 }
               },
               {
-                "question_id": "Q2",
+                "question_id": "q2",
                 "topic": "constraint",
                 "prompt": {
                   "text": "파일 크기 제한이 있나요?",
@@ -795,7 +807,7 @@
                 }
               },
               {
-                "question_id": "Q3",
+                "question_id": "q3",
                 "topic": "success_criteria",
                 "prompt": {
                   "text": "무엇을 보면 끝났다고 할까요?",
