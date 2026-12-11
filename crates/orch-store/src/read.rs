@@ -539,6 +539,18 @@ pub struct StopRow {
     pub cleared_at: Option<f64>,
 }
 
+/// An offering with this id is on record (`SELECT * FROM offerings WHERE id = ?` in the
+/// reference's `get_offering`, which the stop op uses only for this).
+pub fn offering_exists(conn: &Connection, offering_id: &str) -> Result<bool, StoreError> {
+    Ok(query_one(
+        conn,
+        "SELECT 1 FROM offerings WHERE id = ?",
+        &[&offering_id],
+        |_| Ok(()),
+    )?
+    .is_some())
+}
+
 /// Stops not cleared yet, oldest first.
 pub fn active_stops(conn: &Connection) -> Result<Vec<StopRow>, StoreError> {
     query(
