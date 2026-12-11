@@ -22,14 +22,22 @@ mod check;
 mod lock;
 mod runner;
 mod stream;
+mod worktree;
 
 pub use blobhash::{BlobHasher, ObjectFormat, blob_id};
 pub use canonical::{
-    BlobText, Canonical, CanonicalError, Change, DEFAULT_RECLAIM_EXPIRE, DEFAULT_TEXT_LIMIT,
-    INTEGRITY_DIRS, INTEGRITY_FILES, Invalid, MergeResult, NumStat, TEMP_INDEX_PREFIX, TreeEntry,
-    glob_text, sweep_temp_indexes,
+    BlobText, Canonical, CanonicalError, Change, CollectOpts, DEFAULT_RECLAIM_EXPIRE,
+    DEFAULT_TEXT_LIMIT, INTEGRITY_DIRS, INTEGRITY_FILES, Invalid, MergeResult, NumStat, PathFilter,
+    TEMP_INDEX_PREFIX, TreeEntry, glob_text, sweep_temp_indexes,
 };
 pub use stream::{GitPipe, Stream};
+pub use worktree::{
+    CollectError, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_MAX_NEW_BYTES,
+    DEFAULT_MAX_READ_BYTES, FAST_IMPORT_UNPACK_LIMIT, IGNORE_CHECK_MAX_FILES, LIST_TIMEOUT,
+    MAX_LIST_BYTES, SnapshotError, SnapshotResult, TYPE_CHANGE_TRIES, UNCOLLECTED_MAX_PATHS,
+    UNCOLLECTED_SKIP_DIRS, UNCOLLECTED_WALK_MAX, UNTRACKED_EXCLUDES, Uncollected, WipSnapshot,
+    glob_root, safe_extract_tar,
+};
 
 pub use check::{
     ArgKind, BUNDLE_TMP_PREFIX, BadArg, BadIdentity, CONTENT_ID_SCHEME, CommitIdentity, FIXED_DATE,

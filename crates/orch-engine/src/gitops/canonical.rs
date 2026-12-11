@@ -30,8 +30,13 @@ use super::check::{
 use super::lock::{LockError, RepoLock, repo_lock};
 use super::runner::{Git, GitError, GitNote, GitResult, Run, SLOW_TIMEOUT, absolute};
 use super::stream::{GitPipe, Stream};
+use super::worktree::{CollectError, SnapshotError};
 use super::{BadGlob, SYMLINK_MODE, matches_any};
 use crate::pystr::{py_repr, py_split};
+
+mod collect;
+
+pub use collect::{CollectOpts, PathFilter};
 
 /// Bytes of a blob [`Canonical::blob_text`] reads unless told otherwise.
 pub const DEFAULT_TEXT_LIMIT: u64 = 256 * 1024;
@@ -175,6 +180,10 @@ pub enum CanonicalError {
     Git(GitError),
     /// The file system refused (a temporary directory, a fingerprint read).
     Io(io::Error),
+    /// A work tree cannot be collected.
+    Collect(CollectError),
+    /// A tree or archive cannot be written safely, or does not match its tree.
+    Snapshot(SnapshotError),
 }
 
 impl fmt::Display for CanonicalError {
@@ -185,6 +194,8 @@ impl fmt::Display for CanonicalError {
             Self::Invalid(e) => e.fmt(f),
             Self::Git(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
+            Self::Collect(e) => e.fmt(f),
+            Self::Snapshot(e) => e.fmt(f),
         }
     }
 }
@@ -212,6 +223,18 @@ impl From<Invalid> for CanonicalError {
 impl From<GitError> for CanonicalError {
     fn from(e: GitError) -> Self {
         Self::Git(e)
+    }
+}
+
+impl From<CollectError> for CanonicalError {
+    fn from(e: CollectError) -> Self {
+        Self::Collect(e)
+    }
+}
+
+impl From<SnapshotError> for CanonicalError {
+    fn from(e: SnapshotError) -> Self {
+        Self::Snapshot(e)
     }
 }
 
@@ -300,8 +323,21 @@ impl CatFile<'_> {
         }
     }
 
+    fn exists(&mut self, oid: &str) -> Result<bool> {
+        Ok(self.ask(oid)?.is_some())
+    }
+
+    fn read(&mut self, oid: &str) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.chunks(oid, |c| {
+            out.extend_from_slice(c);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     /// Feeds the object's content to `sink` in pieces of at most 1 MiB.
-    fn chunks(&mut self, oid: &str, mut sink: impl FnMut(&[u8])) -> Result<()> {
+    fn chunks(&mut self, oid: &str, mut sink: impl FnMut(&[u8]) -> io::Result<()>) -> Result<()> {
         let Some((_, mut left)) = self.ask(oid)? else {
             return Err(self
                 .pipe
@@ -316,7 +352,7 @@ impl CatFile<'_> {
                 return Err(self.pipe.error(b"", "cat-file ended early").into());
             }
             left -= n as u64;
-            sink(&buf[..n]);
+            sink(&buf[..n])?;
         }
         let mut nl = [0u8; 1];
         let n = self.pipe.stdout().read(&mut nl)?;
@@ -403,9 +439,15 @@ impl Canonical {
         Ok(blob_id(self.object_format()?, data))
     }
 
-    fn cat_file<T>(&self, body: impl FnOnce(&mut CatFile<'_>) -> Result<T>) -> Result<T> {
+    /// `cat-file --batch`, or `--batch-check` when `check`.
+    fn cat_file<T>(
+        &self,
+        check: bool,
+        body: impl FnOnce(&mut CatFile<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mode = if check { "--batch-check" } else { "--batch" };
         self.git.stream(
-            &["cat-file", "--batch"],
+            &["cat-file", mode],
             &Stream {
                 git_dir: Some(&self.path),
                 stdin: true,
@@ -1078,11 +1120,14 @@ impl Canonical {
                 wanted.push((p, e));
             }
         }
-        self.cat_file(|cat| {
+        self.cat_file(false, |cat| {
             let mut hashes = BTreeMap::new();
             for (p, e) in wanted {
                 let mut h = Sha256::new();
-                cat.chunks(&e.oid, |c| h.update(c))?;
+                cat.chunks(&e.oid, |c| {
+                    h.update(c);
+                    Ok(())
+                })?;
                 hashes.insert(p, hex(&h.finalize()));
             }
             Ok(hashes)
@@ -1613,7 +1658,7 @@ fn regular_file(path: &Path) -> Result<PathBuf, Invalid> {
 
 /// `os.path.realpath` without `strict`: symlinks resolved as far as the path exists, the
 /// rest taken as written, `..` applied after resolving.
-fn realpath(p: &Path) -> PathBuf {
+pub(super) fn realpath(p: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     let mut hops = 0;
     let mut todo: Vec<OsString> = absolute(p)
