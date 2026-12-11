@@ -55,7 +55,8 @@ fn find(
     depth: usize,
     suffix: &str,
     budget: &mut usize,
-) -> Result<Option<RolloutFile>, Failure> {
+    require_unique: bool,
+) -> Result<Option<PathBuf>, Failure> {
     let meta = match path.symlink_metadata() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Failure::Io),
@@ -65,6 +66,7 @@ fn find(
         return Err(Failure::Drift);
     }
     let mut entries = Vec::new();
+    let mut found = None;
     for entry in fs::read_dir(path).map_err(|_| Failure::Io)? {
         *budget = budget.checked_sub(1).ok_or(Failure::OutputTooLarge)?;
         let entry = entry.map_err(|_| Failure::Io)?;
@@ -72,13 +74,12 @@ fn find(
         let Some(name) = name.to_str() else { continue };
         if depth == 3 {
             if name.starts_with("rollout-") && name.ends_with(suffix) {
-                let path = entry.path();
-                let file = OpenOptions::new()
-                    .read(true)
-                    .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-                    .open(&path)
-                    .map_err(|_| Failure::Drift)?;
-                return Ok(Some(RolloutFile { file, path }));
+                if found.replace(entry.path()).is_some() {
+                    return Err(Failure::Drift);
+                }
+                if !require_unique {
+                    break;
+                }
             }
         } else if name.len() == if depth == 0 { 4 } else { 2 }
             && name.bytes().all(|b| b.is_ascii_digit())
@@ -88,11 +89,16 @@ fn find(
     }
     entries.sort_unstable();
     for dir in entries.iter().rev() {
-        if let Some(file) = find(dir, depth + 1, suffix, budget)? {
-            return Ok(Some(file));
+        if let Some(path) = find(dir, depth + 1, suffix, budget, require_unique)? {
+            if found.replace(path).is_some() {
+                return Err(Failure::Drift);
+            }
+            if !require_unique {
+                break;
+            }
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 // A live writer can append a full chunk after a short read near the end of the budget.
@@ -126,7 +132,7 @@ impl Rollout {
     ) -> Result<(), Failure> {
         // The announcement can precede file creation. Back off independently of the
         // number of chunks, but never defer the final check when the worker exits.
-        if self.file.is_some() {
+        if self.file.is_some() && !eof {
             return Ok(());
         }
         let delay = match self.last_search {
@@ -135,15 +141,30 @@ impl Rollout {
             None => Duration::from_millis(250),
         };
         self.last_search = Some((now, delay));
-        self.file = match find(
+        // Follow the first match promptly during execution. Before publishing any
+        // evidence, check the bounded tree for duplicates, including late arrivals.
+        let path = match find(
             &login.join("sessions"),
             0,
             &format!("-{id}.jsonl"),
             &mut budget,
+            eof,
         ) {
             Err(Failure::OutputTooLarge) if !eof => None,
             result => result?,
         };
+        if let Some(log) = &self.file {
+            if path.as_ref() != Some(&log.path) {
+                return Err(Failure::Drift);
+            }
+        } else if let Some(path) = path {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+                .open(&path)
+                .map_err(|_| Failure::Drift)?;
+            self.file = Some(RolloutFile { file, path });
+        }
         Ok(())
     }
 
@@ -396,6 +417,33 @@ mod tests {
                     .limits
                     .iter()
                     .all(|row| matches!(row.window_minutes, 9 | 10))
+            );
+        });
+    }
+
+    #[test]
+    fn final_evidence_must_identify_exactly_one_rollout_across_dates() {
+        for day in ["17", "16"] {
+            let duplicate = |path: &Path| {
+                let dir = path.parent().unwrap().parent().unwrap().join(day);
+                fs::create_dir_all(&dir).unwrap();
+                fs::copy(path, dir.join("rollout-duplicate-id.jsonl")).unwrap();
+            };
+            assert_eq!(observe_after(duplicate, true), Err(Failure::Drift));
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_final_search_cannot_pick_one_of_two_new_files() {
+        with_launch(|launch| {
+            let dir = launch.login.join("sessions/2026/01/17");
+            fs::create_dir_all(&dir).unwrap();
+            for name in ["rollout-one-id.jsonl", "rollout-two-id.jsonl"] {
+                fs::write(dir.join(name), "").unwrap();
+            }
+            assert_eq!(
+                Rollout::default().observe(launch, "id", true),
+                Err(Failure::Drift)
             );
         });
     }
