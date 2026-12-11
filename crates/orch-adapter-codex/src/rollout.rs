@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limit {
@@ -17,7 +18,7 @@ pub struct Limit {
 #[derive(Default)]
 pub(crate) struct Rollout {
     file: Option<File>,
-    searched: bool,
+    last_search: Option<(Instant, Duration)>,
     tail: Vec<u8>,
     session: bool,
     context: bool,
@@ -101,13 +102,19 @@ impl Rollout {
         id: &str,
         eof: bool,
         mut budget: usize,
+        now: Instant,
     ) -> Result<(), Failure> {
-        // The thread announcement can precede file creation. Retry only at EOF, when
-        // the new rollout should be present, instead of rescanning on every chunk.
-        if self.file.is_some() || (self.searched && !eof) {
+        // The announcement can precede file creation. Back off independently of the
+        // number of chunks, but never defer the final check when the worker exits.
+        if self.file.is_some() {
             return Ok(());
         }
-        self.searched = true;
+        let delay = match self.last_search {
+            Some((last, delay)) if !eof && now.duration_since(last) < delay => return Ok(()),
+            Some((_, delay)) => (delay * 2).min(Duration::from_secs(4)),
+            None => Duration::from_millis(250),
+        };
+        self.last_search = Some((now, delay));
         self.file = match find(
             &login.join("sessions"),
             0,
@@ -121,7 +128,7 @@ impl Rollout {
     }
 
     pub fn observe(&mut self, launch: &Prepared<'_>, id: &str, eof: bool) -> Result<(), Failure> {
-        self.locate(&launch.login, id, eof, 50_000)?;
+        self.locate(&launch.login, id, eof, 50_000, Instant::now())?;
         let Some(mut file) = self.file.take() else {
             return Ok(());
         };
@@ -241,38 +248,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_late_rollout_is_searched_again_only_at_eof() {
+    fn retries_are_throttled_but_eof_always_checks_for_a_late_rollout() {
+        let now = Instant::now();
         for initial_budget in [0, 10] {
             let root = tempfile::tempdir().unwrap();
             let login = root.path();
             let dir = login.join("sessions/2026/01/17");
             fs::create_dir_all(&dir).unwrap();
             let mut rollout = Rollout::default();
-            rollout.locate(login, "id", false, initial_budget).unwrap();
+            rollout
+                .locate(login, "id", false, initial_budget, now)
+                .unwrap();
             fs::write(dir.join("rollout-late-id.jsonl"), "").unwrap();
-            rollout.locate(login, "id", false, 10).unwrap();
+            rollout.locate(login, "id", false, 10, now).unwrap();
             assert!(rollout.file.is_none());
-            rollout.locate(login, "id", true, 10).unwrap();
+            rollout.locate(login, "id", true, 10, now).unwrap();
             assert!(rollout.file.is_some());
         }
     }
 
     #[test]
+    fn missing_rollouts_back_off_and_resume_observation_before_eof() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions/2026/01/17");
+        fs::create_dir_all(&dir).unwrap();
+        let mut rollout = Rollout::default();
+        let start = Instant::now();
+        let mut check = |ms| {
+            rollout
+                .locate(
+                    root.path(),
+                    "id",
+                    false,
+                    10,
+                    start + Duration::from_millis(ms),
+                )
+                .unwrap();
+            rollout.file.is_some()
+        };
+        assert!(!check(0));
+        assert!(!check(250));
+        fs::write(dir.join("rollout-late-id.jsonl"), "").unwrap();
+        assert!(!check(749));
+        assert!(check(750));
+    }
+
+    #[test]
     fn drift_is_immediate_and_the_final_search_still_enforces_its_budget() {
+        let now = Instant::now();
         let root = tempfile::tempdir().unwrap();
         let login = root.path();
         let sessions = login.join("sessions");
         fs::write(&sessions, "").unwrap();
         assert_eq!(
-            Rollout::default().locate(login, "id", false, 10),
+            Rollout::default().locate(login, "id", false, 10, now),
             Err(Failure::Drift)
         );
         fs::remove_file(&sessions).unwrap();
         fs::create_dir_all(sessions.join("2026")).unwrap();
         let mut rollout = Rollout::default();
-        rollout.locate(login, "id", false, 0).unwrap();
+        rollout.locate(login, "id", false, 0, now).unwrap();
         assert_eq!(
-            rollout.locate(login, "id", true, 0),
+            rollout.locate(login, "id", true, 0, now),
             Err(Failure::OutputTooLarge)
         );
     }

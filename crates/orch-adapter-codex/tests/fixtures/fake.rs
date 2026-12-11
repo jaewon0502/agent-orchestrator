@@ -1,7 +1,7 @@
 //! Standalone synthetic CLI compiled by tests/process.rs. No network, login or CLI dependency.
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::exit;
 
@@ -98,6 +98,12 @@ fn main() {
         eprintln!("{}", "warning\n".repeat(32_768));
     }
     let thread = format!("019bd247-ad49-7000-a000-{:012x}", std::process::id());
+    let late = matches!(mode.as_str(), "late-api" | "late-api-diagnostics");
+    if late {
+        println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
     if mode != "missing" {
         let dir = home.join("sessions/2026/01/17");
         fs::create_dir_all(&dir).unwrap();
@@ -120,7 +126,9 @@ fn main() {
         );
         let count = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":340,"cached_input_tokens":100,"output_tokens":25,"reasoning_output_tokens":8}},"rate_limits":{"primary":{"used_percent":45.5,"window_minutes":300,"resets_at":1900000000},"secondary":null}}}"#;
         let context = match mode.as_str() {
-            "api" => context.replace("\"payload\":{", "\"payload\":{\"auth_mode\":\"api\","),
+            "api" | "late-api" | "late-api-diagnostics" => {
+                context.replace("\"payload\":{", "\"payload\":{\"auth_mode\":\"api\",")
+            }
             "tier" => context.replace("\"payload\":{", "\"payload\":{\"service_tier\":\"fast\","),
             "partial" => {
                 context.replace("\"payload\":{", "\"payload\":{\"auth_mode\":\"chatgpt\",")
@@ -144,6 +152,18 @@ fn main() {
             events.push('\n');
         }
         fs::write(log, format!("{events}{count}\n")).unwrap();
+    }
+    if late {
+        // No more stdout. Diagnostics can keep the poll loop continuously ready.
+        if mode == "late-api-diagnostics" {
+            for _ in 0..3000 {
+                eprintln!("still running");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+        return;
     }
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);

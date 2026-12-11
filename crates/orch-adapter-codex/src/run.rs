@@ -132,6 +132,8 @@ fn pump(
     let mut diagnostics = Vec::new();
     let mut buf = [0u8; 32 * 1024];
     let (mut out_eof, mut err_eof) = (false, false);
+    const OBSERVE_EVERY: Duration = Duration::from_millis(200);
+    let mut last_observation = Instant::now();
     loop {
         let mut progress = false;
         if input.is_empty() {
@@ -154,6 +156,7 @@ fn pump(
                 Ok(0) => out_eof = true,
                 Ok(n) => {
                     consume(&buf[..n], false)?;
+                    last_observation = Instant::now();
                     progress = true;
                 }
                 Err(e) if retry(&e) => {}
@@ -185,6 +188,12 @@ fn pump(
             consume(&[], true)?;
             return Ok((status, diagnostics));
         }
+        // A late rollout can expose a route change while only stderr is active.
+        // A continuously readable pipe never produces a poll timeout.
+        if last_observation.elapsed() >= OBSERVE_EVERY {
+            consume(&[], false)?;
+            last_observation = Instant::now();
+        }
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Failure::Timeout);
@@ -200,11 +209,12 @@ fn pump(
             if !err_eof {
                 fds.push(PollFd::new(&stderr, PollFlags::IN));
             }
-            let interval = if fds.is_empty() { 5 } else { 200 };
-            let wait = remaining.min(Duration::from_millis(interval));
+            let mut wait = remaining.min(OBSERVE_EVERY.saturating_sub(last_observation.elapsed()));
+            if fds.is_empty() {
+                wait = wait.min(Duration::from_millis(5));
+            }
             let timeout = Timespec::try_from(wait).map_err(|_| Failure::Io)?;
             match poll(&mut fds, Some(&timeout)) {
-                Ok(0) => consume(&[], false)?,
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(_) => return Err(Failure::Io),
             }

@@ -155,6 +155,19 @@ fn rejects_drift_missing_evidence_and_nonzero_exits_without_disclosing_output() 
 }
 
 #[test]
+fn late_route_drift_stops_the_worker_before_exit_and_releases_the_seat() {
+    let f = Fixture::new();
+    for mode in ["late-api", "late-api-diagnostics"] {
+        assert_eq!(
+            f.spec().run(mode, TIME).err(),
+            Some(Failure::Drift),
+            "{mode}"
+        );
+        assert_eq!(f.spec().check_login(TIME), Ok(()));
+    }
+}
+
+#[test]
 fn applied_thread_tier_is_checked_even_when_turn_context_omits_it() {
     let f = Fixture::new();
     let spec = f.spec();
