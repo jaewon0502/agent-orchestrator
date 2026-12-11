@@ -54,7 +54,7 @@ review_vendor = "Claude"
 
 [teams.b]
 name = "Team B"
-logins = ["TEAM_B_LOGIN"]
+logins = ["h2g0219-ops"]
 review_vendor = "Codex (Gemini second)"
 
 [lanes.contract]
