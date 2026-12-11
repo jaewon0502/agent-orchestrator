@@ -155,6 +155,19 @@ fn rejects_drift_missing_evidence_and_nonzero_exits_without_disclosing_output() 
 }
 
 #[test]
+fn applied_thread_tier_is_checked_even_when_turn_context_omits_it() {
+    let f = Fixture::new();
+    let spec = f.spec();
+    let report = spec.run("thread-default", TIME).unwrap();
+    assert!(!report.rollout_reports_chatgpt);
+    assert_eq!(spec.run("thread-fast", TIME).err(), Some(Failure::Drift));
+    assert_eq!(
+        spec.run("thread-malformed", TIME).err(),
+        Some(Failure::MalformedOutput)
+    );
+}
+
+#[test]
 fn retry_notifications_do_not_override_a_completed_turn() {
     let f = Fixture::new();
     assert!(f.spec().run("retry", TIME).is_ok());

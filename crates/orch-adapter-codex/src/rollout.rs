@@ -86,6 +86,14 @@ fn read_chunk(
     Ok(n)
 }
 
+fn check_service_tier(settings: &Value) -> Result<(), Failure> {
+    match settings.get("service_tier") {
+        None | Some(Value::Null) => Ok(()),
+        Some(tier) if tier == "default" => Ok(()),
+        _ => Err(Failure::Drift),
+    }
+}
+
 impl Rollout {
     fn locate(
         &mut self,
@@ -165,12 +173,19 @@ impl Rollout {
                     || p["approval_policy"] != "never"
                     || p["sandbox_policy"]["type"] != launch.spec.role.sandbox()
                     || p.get("effort").is_some_and(|v| v != launch.spec.effort)
-                    || p.get("service_tier")
-                        .is_some_and(|v| !v.is_null() && v != "default")
                 {
                     return Err(Failure::Drift);
                 }
+                check_service_tier(p)?;
                 self.context = true;
+            }
+            // Codex CLI 0.175.0 can report the effective tier only in this event.
+            Some("event_msg") if p["type"] == "thread_settings_applied" => {
+                let settings = &p["thread_settings"];
+                if !settings.is_object() {
+                    return Err(Failure::MalformedOutput);
+                }
+                check_service_tier(settings)?;
             }
             Some("event_msg") if p["type"] == "token_count" => {
                 let totals = &p["info"]["total_token_usage"];

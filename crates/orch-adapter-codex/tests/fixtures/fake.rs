@@ -132,7 +132,18 @@ fn main() {
         } else {
             count
         };
-        fs::write(log, format!("{meta}\n{context}\n{count}\n")).unwrap();
+        let mut events = format!("{meta}\n{context}\n");
+        if let Some(tier) = mode.strip_prefix("thread-") {
+            let settings = match tier {
+                "malformed" => "null".to_owned(),
+                _ => format!(r#"{{"service_tier":"{tier}"}}"#),
+            };
+            events.push_str(&format!(
+                r#"{{"type":"event_msg","payload":{{"type":"thread_settings_applied","thread_settings":{settings}}}}}"#
+            ));
+            events.push('\n');
+        }
+        fs::write(log, format!("{events}{count}\n")).unwrap();
     }
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
