@@ -1,0 +1,290 @@
+//! Screens 2 and 3 consume progress, recovery menus and launch events through the link.
+use orch_contract::{
+    ActionParams as P, ActionRequest, ActionStatus, AttemptMode, Expect, GoalPhase, Milestone,
+    PrepareStep, Snapshot, StepStatus, TargetRef, TodoKind, ids::Kind,
+};
+use orch_mock::MockEngine;
+use orch_tui::link::{EngineLink, LinkError, Sync};
+
+type Link = EngineLink<MockEngine>;
+
+fn connected(name: &str) -> Link {
+    let mut link = Link::new(MockEngine::load(name).unwrap());
+    assert_eq!(link.connect(), Ok(Sync::Snapshot));
+    link
+}
+
+fn poll_changes(link: &mut Link) {
+    assert!(matches!(link.poll(), Ok(Sync::Events(n)) if n > 0));
+    let expected = link.client_mut().state().clone();
+    assert_eq!(link.snapshot(), Some(&expected));
+    assert_eq!(link.poll(), Ok(Sync::Events(0)));
+}
+
+fn at_prompt(name: &str) -> Link {
+    let mut link = connected(name);
+    link.client_mut().play_to_end().unwrap();
+    poll_changes(&mut link);
+    link
+}
+
+fn request(s: &Snapshot, params: P) -> ActionRequest {
+    let target = Some(TargetRef::new(Kind::Goal, &s.phase0[0].goal_id).unwrap());
+    let action = params.action();
+    let row = s.todo.decide_now.iter().find(|item| {
+        item.target == target && item.actions.iter().any(|a| a.action == Some(action))
+    });
+    ActionRequest {
+        request_id: action.as_str().into(),
+        action,
+        item_id: row.map(|item| item.item_id.clone()),
+        target,
+        params,
+        expect: Expect {
+            snapshot_seq: Some(s.seq),
+            item_version: row.map(|item| item.version),
+            blueprint: None,
+            merge_id: None,
+        },
+    }
+}
+
+fn refused(link: &mut Link, req: ActionRequest) {
+    assert_eq!(
+        link.act(&req),
+        Err(LinkError::InvalidAction),
+        "{:?}",
+        req.action
+    );
+    assert!(link.client_mut().requests().is_empty());
+}
+
+fn submit(link: &mut Link, params: P) {
+    let before = link.snapshot().unwrap().clone();
+    let req = request(&before, params);
+    let mut wrong_goal = req.clone();
+    wrong_goal.target = Some(TargetRef::new(Kind::Goal, "G2").unwrap());
+    refused(link, wrong_goal);
+    assert_eq!(link.act(&req).unwrap().status, ActionStatus::Accepted);
+    assert_eq!(link.client_mut().requests(), &[req]);
+    assert_eq!(link.snapshot(), Some(&before));
+    poll_changes(link);
+}
+
+#[test]
+fn preparation_advances_through_six_steps_without_input() {
+    let mut link = connected("s2_progress_ok");
+    link.client_mut().advance(1.0).unwrap();
+    poll_changes(&mut link);
+    let s = link.snapshot().unwrap();
+    assert_eq!(
+        s.phase0[0].prepare.as_ref().unwrap().steps,
+        [(PrepareStep::Canonical, StepStatus::Running)]
+    );
+    let early = request(s, P::PrepareRetry {});
+    refused(&mut link, early);
+    link.client_mut().play_to_end().unwrap();
+    poll_changes(&mut link);
+    let session = &link.snapshot().unwrap().phase0[0];
+    assert_eq!(session.phase, GoalPhase::Planning);
+    let expected: Vec<_> = PrepareStep::ALL
+        .iter()
+        .map(|s| (*s, StepStatus::Ok))
+        .collect();
+    assert_eq!(session.prepare.as_ref().unwrap().steps, expected);
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn preparation_recovery_uses_only_the_current_failure_menu() {
+    for (name, failed, unavailable, allowed) in [
+        (
+            "s2_local_fail",
+            PrepareStep::Baseline,
+            P::PrepareRetry {},
+            P::PrepareFixAuto {},
+        ),
+        (
+            "s2_metric_docker_down",
+            PrepareStep::Environment,
+            P::PrepareFixAuto {},
+            P::PrepareRetry {},
+        ),
+    ] {
+        let mut link = at_prompt(name);
+        let session = &link.snapshot().unwrap().phase0[0];
+        assert_eq!(session.phase, GoalPhase::PrepFailed);
+        assert_eq!(
+            session.prepare.as_ref().unwrap().steps.last(),
+            Some(&(failed, StepStatus::Failed))
+        );
+        for params in [unavailable, P::LaunchNow {}] {
+            let req = request(link.snapshot().unwrap(), params);
+            refused(&mut link, req);
+        }
+        submit(&mut link, allowed);
+        let s = link.snapshot().unwrap();
+        assert_eq!(s.phase0[0].phase, GoalPhase::Planning);
+        assert!(s.phase0[0].failure.is_none() && s.todo.decide_now.is_empty());
+        if failed == PrepareStep::Baseline {
+            assert_eq!(s.phase0[0].blueprint.as_ref().unwrap().version, 2);
+        }
+    }
+}
+
+#[test]
+fn a_todo_row_cannot_restore_an_action_removed_from_the_failure_menu() {
+    for name in ["s2_local_fail", "s3_plan_failed"] {
+        let mut link = at_prompt(name);
+        let mut s = link.snapshot().unwrap().clone();
+        let req = request(&s, P::PrepareBackToBlueprint {});
+        assert!(req.item_id.is_some());
+        // The menu offers this path, but neither scenario scripts a reply for it.
+        assert_eq!(link.act(&req).unwrap().status, ActionStatus::Rejected);
+        assert_eq!(link.client_mut().requests(), std::slice::from_ref(&req));
+        let menu = s.phase0[0].failure.as_mut().unwrap();
+        menu.actions.retain(|a| a.action != Some(req.action));
+        let data = serde_json::json!({"about": "outdated todo actions", "snapshot": s});
+        let mut link = Link::new(MockEngine::from_json(&data.to_string()).unwrap());
+        assert_eq!(link.connect(), Ok(Sync::Snapshot));
+        refused(&mut link, req);
+    }
+}
+
+#[test]
+fn automatic_launch_waits_for_the_engine_event() {
+    let mut link = connected("s3_launch_countdown");
+    let early = request(link.snapshot().unwrap(), P::LaunchNow {});
+    refused(&mut link, early);
+    link.client_mut().advance(10.0).unwrap();
+    poll_changes(&mut link);
+    let deadline = link.client_mut().now() + 20.0;
+    let session = &link.snapshot().unwrap().phase0[0];
+    assert_eq!(session.phase, GoalPhase::Launching);
+    assert_eq!(session.countdown_deadline, Some(deadline));
+    assert_eq!(
+        session.plan.as_ref().unwrap().cards[0].milestone,
+        Milestone::M1
+    );
+    link.client_mut().advance(19.0).unwrap();
+    assert_eq!(link.poll(), Ok(Sync::Events(0)));
+    link.client_mut().advance(1.0).unwrap();
+    assert_eq!(
+        link.snapshot().unwrap().goals[0].phase,
+        GoalPhase::Launching
+    );
+    poll_changes(&mut link);
+    let s = link.snapshot().unwrap();
+    assert_eq!(s.goals[0].phase, GoalPhase::Running);
+    assert!(s.phase0.is_empty());
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn failed_plan_requires_an_offered_action_and_a_card_array() {
+    let mut link = connected("s3_plan_failed");
+    let replace = |json: &str| P::LaunchReplaceCards {
+        cards_json: json.into(),
+    };
+    let cards = replace(r#"[{"slug":"add-due-test","kind":"test"}]"#);
+    let early = request(link.snapshot().unwrap(), cards.clone());
+    refused(&mut link, early);
+    link.client_mut().play_to_end().unwrap();
+    poll_changes(&mut link);
+    let s = link.snapshot().unwrap();
+    assert_eq!(s.todo.decide_now[0].kind, TodoKind::PlanFailed);
+    let plan = s.phase0[0].plan.as_ref().unwrap();
+    assert_eq!((plan.review_rounds, plan.violations.len()), (3, 1));
+    for params in [
+        P::PrepareRetry {},
+        P::LaunchNow {},
+        replace(" \n "),
+        replace("["),
+        replace("{}"),
+    ] {
+        let req = request(link.snapshot().unwrap(), params);
+        refused(&mut link, req);
+    }
+    submit(&mut link, cards);
+    let s = link.snapshot().unwrap();
+    assert_eq!(s.phase0[0].phase, GoalPhase::Launching);
+    assert!(s.phase0[0].plan.as_ref().unwrap().violations.is_empty());
+    assert!(s.phase0[0].countdown_deadline.is_some() && s.todo.decide_now.is_empty());
+}
+
+#[test]
+fn retry_can_omit_the_revision_text_only_when_the_menu_allows_it() {
+    let mut link = at_prompt("s3_plan_failed");
+    let revise = |text| P::LaunchRevise { text };
+    let too_long = request(link.snapshot().unwrap(), revise("가".repeat(2001)));
+    refused(&mut link, too_long);
+    // This scenario only scripts card replacement, so forwarding a retry gets a rejection.
+    for text in [String::new(), "가".repeat(2000)] {
+        let mut retry = request(link.snapshot().unwrap(), revise(text));
+        retry.request_id = format!("retry-{}", link.client_mut().requests().len());
+        assert_eq!(link.act(&retry).unwrap().status, ActionStatus::Rejected);
+        assert_eq!(link.client_mut().requests().last(), Some(&retry));
+    }
+
+    let mut link = at_prompt("s3_arena");
+    let empty = request(link.snapshot().unwrap(), revise("   ".into()));
+    refused(&mut link, empty);
+}
+
+#[test]
+fn manual_launch_starts_arena_attempts_and_surfaces_the_split_decision() {
+    let mut link = at_prompt("s3_arena");
+    let plan = link.snapshot().unwrap().phase0[0].plan.as_ref().unwrap();
+    assert_eq!(plan.cards.iter().filter(|c| c.arena).count(), 1);
+    submit(&mut link, P::LaunchNow {});
+    let s = link.snapshot().unwrap();
+    assert_eq!(s.goals[0].phase, GoalPhase::Running);
+    assert!(
+        s.cards
+            .iter()
+            .any(|c| c.attempt_mode == Some(AttemptMode::Arena) && c.arena_peer.is_some())
+    );
+    assert_eq!(s.todo.decide_now[0].kind, TodoKind::ArenaResult);
+}
+
+#[test]
+fn dropping_both_the_goal_and_row_cannot_bypass_the_item_version() {
+    for (name, params) in [
+        ("s2_local_fail", P::PrepareFixAuto {}),
+        (
+            "s3_plan_failed",
+            P::LaunchRevise {
+                text: String::new(),
+            },
+        ),
+    ] {
+        let mut link = at_prompt(name);
+        let mut req = request(link.snapshot().unwrap(), params);
+        assert!(req.item_id.take().is_some());
+        req.expect.item_version = None;
+        refused(&mut link, req.clone());
+        req.target = None;
+        refused(&mut link, req);
+    }
+}
+
+#[test]
+fn a_plan_with_violations_remains_editable_but_cannot_launch() {
+    let mut s = at_prompt("s3_plan_failed").snapshot().unwrap().clone();
+    s.phase0[0].phase = GoalPhase::Launching;
+    s.phase0[0].failure = None;
+    s.goals[0].phase = GoalPhase::Launching;
+    s.todo.decide_now.clear();
+    let data = serde_json::json!({"about":"Revising a plan", "snapshot":s});
+    let mut link = Link::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    refused(&mut link, request(&s, P::LaunchNow {}));
+    let edit = request(
+        &s,
+        P::LaunchRevise {
+            text: "fix the plan".into(),
+        },
+    );
+    assert_eq!(link.act(&edit).unwrap().status, ActionStatus::Rejected);
+    assert_eq!(link.client_mut().requests(), &[edit]);
+}

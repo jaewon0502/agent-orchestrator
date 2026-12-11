@@ -1,28 +1,73 @@
 //! Local checks against the last synchronized contract rows (§27.4–5).
 //! The engine still validates the request against its own current state.
-use super::LinkError;
+use super::{LinkError, workflow};
 use orch_contract::{
-    ActionParams as P, ActionRequest, ActionResponse, ActionStatus, AnswerChoice, BlueprintRef,
-    ConfirmChallenge, GoalPhase, Phase0Session, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind,
+    ActionParams as P, ActionRequest, ActionResponse, ActionStatus, AnswerChoice, ConfirmChallenge,
+    Snapshot, TargetRef, TodoItem, TodoKind, UxEventBody as Event, ids::Kind,
 };
 
 /// Keep only the identity of the proposed change, not user input or model text.
 pub(super) struct Pending {
     pub challenge: ConfirmChallenge,
     item: Option<(String, i64, Option<TargetRef>)>,
-    blueprint: Option<BlueprintRef>,
+    session_goal: Option<String>,
+    undo: Option<(TargetRef, String)>,
 }
 
 impl Pending {
-    pub fn new(challenge: ConfirmChallenge, request: &ActionRequest) -> Self {
-        Self {
+    pub fn new(
+        challenge: ConfirmChallenge,
+        request: &ActionRequest,
+        s: &Snapshot,
+    ) -> Result<Self, LinkError> {
+        Ok(Self {
             challenge,
             item: request
                 .item_id
                 .clone()
                 .zip(request.expect.item_version)
                 .map(|(id, version)| (id, version, request.target.clone())),
-            blueprint: request.expect.blueprint.clone(),
+            session_goal: workflow::selected(s, request)?.map(|p| p.goal_id.clone()),
+            undo: undo_target(&request.params)?.zip(request.expect.merge_id.clone()),
+        })
+    }
+
+    // Plans have no version. Compare before reducing an update without storing a second
+    // copy of user text or plan contents. Countdown ticks and unrelated goals are harmless.
+    pub fn superseded(&self, s: &Snapshot, event: &Event) -> bool {
+        if let Some(id) = &self.session_goal {
+            match event {
+                Event::Phase0Update { session } if &session.goal_id == id => {
+                    return s.phase0.iter().find(|p| &p.goal_id == id).is_none_or(|p| {
+                        p.phase != session.phase
+                            || p.blueprint != session.blueprint
+                            || p.plan != session.plan
+                            || p.failure != session.failure
+                            || p.questions != session.questions
+                    });
+                }
+                Event::GoalPhase { goal_id, .. } if goal_id == id => return true,
+                Event::GoalUpsert { goal } if &goal.goal_id == id => {
+                    return s
+                        .phase0
+                        .iter()
+                        .any(|p| &p.goal_id == id && p.phase != goal.phase);
+                }
+                _ => {}
+            }
+        }
+        match (&self.undo, event) {
+            (
+                Some((target, _)),
+                Event::Merged {
+                    goal_id, repo_id, ..
+                },
+            ) => {
+                (target.kind == Kind::Goal && &target.id == goal_id)
+                    || (target.kind == Kind::Repo && &target.id == repo_id)
+            }
+            (Some((_, id)), Event::Undo { merge_id, .. }) => id == merge_id,
+            _ => false,
         }
     }
 
@@ -37,28 +82,12 @@ impl Pending {
                             && (!a.human_only || self.challenge.human_only)
                     })
             })
-        }) && self
-            .blueprint
-            .as_ref()
-            .is_none_or(|b| current_blueprint(s, b))
+        })
     }
 }
 
 fn items(s: &Snapshot) -> impl Iterator<Item = &TodoItem> {
     s.todo.decide_now.iter().chain(&s.todo.fyi)
-}
-
-fn current_blueprint(s: &Snapshot, b: &BlueprintRef) -> bool {
-    !b.hash.trim().is_empty()
-        && s.phase0.iter().any(|p| {
-            p.phase == GoalPhase::Blueprint
-                && p.goal_id == b.goal_id
-                && p.blueprint.as_ref().is_some_and(|current| {
-                    current.goal_id == b.goal_id
-                        && current.version == b.version
-                        && current.hash == b.hash
-                })
-        })
 }
 
 #[derive(Clone, Copy)]
@@ -82,8 +111,24 @@ impl Confirmation {
     }
 }
 
+fn undo_target(params: &P) -> Result<Option<TargetRef>, LinkError> {
+    let P::UndoLastMerge { goal_id, repo_id } = params else {
+        return Ok(None);
+    };
+    let (kind, id) = match (goal_id, repo_id) {
+        (Some(id), None) => (Kind::Goal, id),
+        (None, Some(id)) => (Kind::Repo, id),
+        _ => return Err(LinkError::InvalidAction),
+    };
+    TargetRef::new(kind, id)
+        .map(Some)
+        .map_err(|_| LinkError::InvalidAction)
+}
+
 pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, LinkError> {
     let invalid = LinkError::InvalidAction;
+    let session = workflow::selected(s, r)?;
+    let undo = undo_target(&r.params)?;
     let row = if let Some(id) = &r.item_id {
         let item = items(s).find(|i| &i.item_id == id).ok_or(invalid)?;
         if item.target != r.target || r.expect.item_version != Some(item.version) {
@@ -97,9 +142,16 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
         Some((item, spec))
     } else {
         // Omitting the row must not bypass its version or confirmation requirements.
+        let effective = r
+            .target
+            .as_ref()
+            .or(undo.as_ref())
+            .map(|t| (t.kind, &t.id))
+            .or_else(|| session.map(|p| (Kind::Goal, &p.goal_id)));
         if r.expect.item_version.is_some()
             || items(s).any(|i| {
-                i.target == r.target && i.actions.iter().any(|a| a.action == Some(r.action))
+                (i.target == r.target || i.target.as_ref().map(|t| (t.kind, &t.id)) == effective)
+                    && i.actions.iter().any(|a| a.action == Some(r.action))
             })
         {
             return Err(invalid);
@@ -107,6 +159,7 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
         None
     };
 
+    let menu = workflow::check(s, r, session)?;
     let valid = match &r.params {
         P::Phase0Start {
             text,
@@ -121,7 +174,7 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
             choice,
             free_text,
         } => {
-            let session = questioning(s, r).ok_or(invalid)?;
+            let session = session.ok_or(invalid)?;
             let q = session
                 .questions
                 .iter()
@@ -136,11 +189,6 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
                 AnswerChoice::Free => free_text.as_ref().is_some_and(|t| !t.trim().is_empty()),
                 _ => false,
             }
-        }
-        P::Phase0QuestionsDone {} => questioning(s, r).is_some(),
-        P::BlueprintConfirm {} => {
-            let b = r.expect.blueprint.as_ref().ok_or(invalid)?;
-            matches_goal(r, &b.goal_id) && current_blueprint(s, b)
         }
         P::OneWayApprove { card_id } | P::HoldAcceptReplan { card_id } => {
             row.is_some()
@@ -157,16 +205,8 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
                         | (TodoKind::Se4Unknown, "done" | "not_done")
                 )
         }
-        P::UndoLastMerge { goal_id, repo_id } => {
-            let (kind, id) = match (goal_id, repo_id) {
-                (Some(id), None) => (Kind::Goal, id),
-                (None, Some(id)) => (Kind::Repo, id),
-                _ => return Err(invalid),
-            };
-            !id.trim().is_empty()
-                && r.target
-                    .as_ref()
-                    .is_none_or(|t| t.kind == kind && t.id == *id)
+        P::UndoLastMerge { .. } => {
+            (r.target.is_none() || r.target == undo)
                 && r.expect
                     .merge_id
                     .as_ref()
@@ -178,36 +218,23 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
         return Err(invalid);
     }
 
-    let spec = row.map(|(_, spec)| spec);
+    let specs = [row.map(|(_, spec)| spec), menu];
     Ok(
         if r.action.always_human_only()
-            || spec.is_some_and(|a| a.human_only)
+            || specs.iter().flatten().any(|a| a.human_only)
             || matches!(&r.params, P::Resume { scope, .. } if scope == "all")
             || matches!(&r.params, P::Se4Decide { decision, .. } if decision != "reject")
         {
             Confirmation::Human
-        } else if spec.is_some_and(|a| a.needs_confirm)
-            || matches!(r.params, P::Se4Decide { .. } | P::UndoLastMerge { .. })
+        } else if specs.iter().flatten().any(|a| a.needs_confirm)
+            || matches!(
+                r.params,
+                P::Se4Decide { .. } | P::UndoLastMerge { .. } | P::BlueprintCancel {}
+            )
         {
             Confirmation::Required
         } else {
             Confirmation::Optional
         },
     )
-}
-
-fn matches_goal(r: &ActionRequest, id: &str) -> bool {
-    r.target
-        .as_ref()
-        .is_none_or(|t| t.kind == Kind::Goal && t.id == id)
-}
-
-// Question numbers repeat across goals. Never guess which session owns an untargeted answer.
-fn questioning<'a>(s: &'a Snapshot, r: &ActionRequest) -> Option<&'a Phase0Session> {
-    let mut sessions = s
-        .phase0
-        .iter()
-        .filter(|p| p.phase == GoalPhase::Questioning && matches_goal(r, &p.goal_id));
-    let first = sessions.next()?;
-    sessions.next().is_none().then_some(first)
 }

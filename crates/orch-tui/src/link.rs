@@ -11,6 +11,7 @@ use serde_json::Value;
 mod folder;
 mod validate;
 mod watch;
+mod workflow;
 use validate::{Confirmation, Pending};
 pub use watch::ForegroundWatch;
 
@@ -111,6 +112,13 @@ impl<C: EngineClient> EngineLink<C> {
         let state = self.state.as_mut().ok_or(LinkError::Offline)?;
         let stream = state.stream_id();
         for event in &events {
+            if let Some(pending) = &self.pending
+                && state
+                    .current()
+                    .is_some_and(|s| pending.superseded(s, &event.body))
+            {
+                self.pending = None;
+            }
             if let Update::RequestSnapshot(_) = state.apply(&stream, event) {
                 // A fresh snapshot replaces the whole batch, including its unused tail.
                 return self.connect();
@@ -229,8 +237,9 @@ impl<C: EngineClient> EngineLink<C> {
         }
         if response.status == ActionStatus::Stale {
             self.connect()?;
-        } else {
-            self.pending = response.challenge.clone().map(|c| Pending::new(c, request));
+        } else if let Some(challenge) = &response.challenge {
+            let current = self.snapshot().ok_or(LinkError::Offline)?;
+            self.pending = Some(Pending::new(challenge.clone(), request, current)?);
         }
         Ok(response)
     }
