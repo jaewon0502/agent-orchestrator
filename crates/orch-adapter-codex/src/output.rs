@@ -51,14 +51,26 @@ pub(crate) struct Turn {
     reconnecting: bool,
 }
 
+fn temporary_http_refusal(text: &str) -> bool {
+    let words = text.split_ascii_whitespace();
+    words.clone().zip(words.skip(1)).any(|(label, status)| {
+        matches!(
+            label.trim_end_matches(':'),
+            "http" | "http/1.1" | "http/2" | "status"
+        ) && matches!(
+            status.trim_end_matches([':', ',', '.', ')', ']']),
+            "429" | "529"
+        )
+    })
+}
+
 fn classify(message: &str) -> Failure {
     let text = message.to_ascii_lowercase();
     if [
         "usagelimitreached",
         "usage_limit_reached",
         "usage limit",
-        "rate_limit_exceeded",
-        "rate limit reached",
+        "billing_error",
     ]
     .iter()
     .any(|s| text.contains(s))
@@ -76,6 +88,8 @@ fn classify(message: &str) -> Failure {
     {
         Failure::LoginRequired
     } else if [
+        "rate_limit_exceeded",
+        "rate limit reached",
         "server_error",
         "temporarily unavailable",
         "connection reset",
@@ -84,11 +98,38 @@ fn classify(message: &str) -> Failure {
     ]
     .iter()
     .any(|s| text.contains(s))
+        || temporary_http_refusal(&text)
     {
         Failure::Transient
     } else {
         Failure::TaskFailed
     }
+}
+
+fn classify_error(event: &Value) -> Failure {
+    let error = event.get("error").unwrap_or(event);
+    let field = |key: &str| error.get(key).unwrap_or(&event[key]);
+    let code = classify(field("code").as_str().unwrap_or_default());
+    let message = classify(field("message").as_str().unwrap_or_default());
+    // A 429 can carry explicit quota exhaustion. Only a bare refusal is transient (§4.4).
+    if message == Failure::LimitReached {
+        return message;
+    }
+    if code != Failure::TaskFailed {
+        return code;
+    }
+    if message == Failure::TaskFailed
+        && ["code", "status", "status_code", "http_status"]
+            .into_iter()
+            .map(field)
+            .any(|value| {
+                matches!(value.as_u64(), Some(429 | 529))
+                    || matches!(value.as_str(), Some("429" | "529"))
+            })
+    {
+        return Failure::Transient;
+    }
+    message
 }
 
 impl Turn {
@@ -122,13 +163,7 @@ impl Turn {
         let bad = Failure::MalformedOutput;
         match v["type"].as_str().ok_or(bad)? {
             "error" | "turn.failed" => {
-                let error = v.get("error").unwrap_or(&v);
-                let reason = error
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .map(classify)
-                    .filter(|r| *r != Failure::TaskFailed)
-                    .unwrap_or_else(|| classify(error["message"].as_str().unwrap_or_default()));
+                let reason = classify_error(&v);
                 if v["type"] == "error" && reason == Failure::Transient && !self.completed {
                     self.reconnecting = true;
                 } else if self.failure.is_none() || self.failure == Some(Failure::Transient) {
@@ -234,18 +269,71 @@ mod tests {
 
     #[test]
     fn failure_cannot_be_overridden_by_a_later_completion() {
+        for (error, reason) in [
+            (r#"{"code":"rate_limit_exceeded"}"#, Failure::Transient),
+            (r#"{"status":429}"#, Failure::Transient),
+            (r#"{"http_status":"529"}"#, Failure::Transient),
+            (r#"{"code":429}"#, Failure::Transient),
+            (r#"{"code":"529"}"#, Failure::Transient),
+            (r#"{"status_code":429}"#, Failure::Transient),
+            (r#"{"status_code":4290}"#, Failure::TaskFailed),
+            (
+                r#"{"code":"usage_limit_reached","message":"HTTP 429"}"#,
+                Failure::LimitReached,
+            ),
+            (
+                r#"{"code":"rate_limit_exceeded","message":"UsageLimitReached"}"#,
+                Failure::LimitReached,
+            ),
+            (
+                r#"{"code":"billing_error","status":429}"#,
+                Failure::LimitReached,
+            ),
+        ] {
+            let mut turn = Turn::default();
+            let input = format!(
+                r#"{BEGIN}{{"type":"turn.failed","error":{error}}}
+{{"type":"turn.completed"}}"#
+            );
+            turn.feed(input.as_bytes(), true).unwrap();
+            assert_eq!(
+                turn.finish(true, b"", Rollout::default()).err(),
+                Some(reason),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_http_statuses_require_a_complete_status_code() {
+        for message in [
+            "HTTP 429 Too Many Requests",
+            "HTTP 529",
+            "HTTP/1.1 429 Too Many Requests",
+            "unexpected status 429:",
+            "rate limit reached",
+        ] {
+            assert_eq!(classify(message), Failure::Transient, "{message}");
+        }
+        for message in ["request 429", "HTTP 4290", "status 1529", "HTTP 529abc"] {
+            assert_eq!(classify(message), Failure::TaskFailed, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_retried_throttle_and_agent_text_do_not_fail_a_completed_turn() {
         let mut turn = Turn::default();
         turn.feed(BEGIN.as_bytes(), false).unwrap();
         turn.feed(
-            br#"{"type":"turn.failed","error":{"code":"rate_limit_exceeded"}}
+            br#"{"type":"error","code":"rate_limit_exceeded","message":"HTTP 429"}
+{"type":"item.completed","item":{"type":"agent_message","text":"HTTP 529 UsageLimitReached"}}
 {"type":"turn.completed"}"#,
             true,
         )
         .unwrap();
-        assert_eq!(
-            turn.finish(true, b"", Rollout::default()).err(),
-            Some(Failure::LimitReached)
-        );
+        assert!(turn.completed);
+        assert_eq!(turn.failure, None);
+        assert_eq!(turn.text.as_deref(), Some("HTTP 529 UsageLimitReached"));
     }
 
     #[test]
