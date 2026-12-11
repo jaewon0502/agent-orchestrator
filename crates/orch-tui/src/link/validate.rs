@@ -196,6 +196,29 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
                     .as_ref()
                     .is_some_and(|t| t.kind == Kind::Card && t.id == *card_id)
         }
+        P::ArenaPick { goal_id, .. } | P::ArenaDropGraft { goal_id } => {
+            let (item, spec) = row.ok_or(invalid)?;
+            if let P::ArenaPick { option, .. } = &r.params {
+                let value = match option {
+                    0 => "0",
+                    1 => "1",
+                    _ => return Err(invalid),
+                };
+                if !spec.params.iter().any(|p| {
+                    p.name == "option"
+                        && p.r#type == "choice"
+                        && p.choices.iter().any(|c| c.value == value)
+                }) {
+                    return Err(invalid);
+                }
+            }
+            item.kind == TodoKind::ArenaResult
+                && item
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.kind == Kind::Goal && t.id == *goal_id)
+                && s.goals.iter().any(|g| g.goal_id == *goal_id)
+        }
         P::Se4Decide { item_id, decision } => {
             let (item, _) = row.ok_or(invalid)?;
             item_id == &item.item_id
@@ -229,7 +252,11 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
         } else if specs.iter().flatten().any(|a| a.needs_confirm)
             || matches!(
                 r.params,
-                P::Se4Decide { .. } | P::UndoLastMerge { .. } | P::BlueprintCancel {}
+                P::Se4Decide { .. }
+                    | P::UndoLastMerge { .. }
+                    | P::BlueprintCancel {}
+                    | P::ArenaPick { .. }
+                    | P::ArenaDropGraft { .. }
             )
         {
             Confirmation::Required

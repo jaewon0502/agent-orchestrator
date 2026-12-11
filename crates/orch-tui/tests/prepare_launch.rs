@@ -1,10 +1,11 @@
 //! Screens 2 and 3 consume progress, recovery menus and launch events through the link.
 use orch_contract::{
-    ActionParams as P, ActionRequest, ActionStatus, AttemptMode, Expect, GoalPhase, Milestone,
-    PrepareStep, Snapshot, StepStatus, TargetRef, TodoKind, ids::Kind,
+    ActionKind, ActionParams as P, ActionRequest, ActionStatus, AttemptMode, Expect, GoalPhase,
+    Milestone, PrepareStep, Snapshot, StepStatus, TargetRef, TodoKind, ids::Kind,
 };
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, LinkError, Sync};
+use serde_json::json;
 
 type Link = EngineLink<MockEngine>;
 
@@ -29,9 +30,9 @@ fn at_prompt(name: &str) -> Link {
 }
 
 fn request(s: &Snapshot, params: P) -> ActionRequest {
-    let target = Some(TargetRef::new(Kind::Goal, &s.phase0[0].goal_id).unwrap());
+    let target = Some(TargetRef::new(Kind::Goal, &s.goals[0].goal_id).unwrap());
     let action = params.action();
-    let row = s.todo.decide_now.iter().find(|item| {
+    let row = s.todo.decide_now.iter().chain(&s.todo.fyi).find(|item| {
         item.target == target && item.actions.iter().any(|a| a.action == Some(action))
     });
     ActionRequest {
@@ -245,6 +246,127 @@ fn manual_launch_starts_arena_attempts_and_surfaces_the_split_decision() {
             .any(|c| c.attempt_mode == Some(AttemptMode::Arena) && c.arena_peer.is_some())
     );
     assert_eq!(s.todo.decide_now[0].kind, TodoKind::ArenaResult);
+    // The current scenario offers a confirmed pick but replies Done immediately.
+    // Reject that shortcut. A corrected scenario must require an explicit confirmation.
+    let req = request(s, pick("G1", 1));
+    match link.act(&req) {
+        Err(LinkError::Protocol) => assert!(!link.writable() && link.snapshot().is_none()),
+        Ok(reply) => assert_eq!(reply.status, ActionStatus::NeedsConfirm),
+        other => panic!("unexpected pick response: {other:?}"),
+    }
+}
+
+fn pick(goal: &str, option: i64) -> P {
+    P::ArenaPick {
+        goal_id: goal.into(),
+        option,
+    }
+}
+
+fn drop_graft(goal: &str) -> P {
+    P::ArenaDropGraft {
+        goal_id: goal.into(),
+    }
+}
+
+fn arena_snapshot() -> Snapshot {
+    let mut link = at_prompt("s3_arena");
+    submit(&mut link, P::LaunchNow {});
+    let mut s = link.snapshot().unwrap().clone();
+    let row = &mut s.todo.decide_now[0];
+    let mut drop = row
+        .actions
+        .iter()
+        .find(|a| a.action == Some(ActionKind::ArenaPick))
+        .unwrap()
+        .clone();
+    drop.action = Some(ActionKind::ArenaDropGraft);
+    drop.params.clear();
+    row.actions.push(drop);
+    s
+}
+
+fn arena_link(s: &Snapshot, responses: serde_json::Value) -> Link {
+    let data = json!({"about":"Arena decisions", "snapshot":s, "responses":responses});
+    let mut link = Link::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    link
+}
+
+#[test]
+fn arena_decisions_require_the_current_row_goal_and_offered_option() {
+    let mut s = arena_snapshot();
+    let mut other = s.goals[0].clone();
+    other.goal_id = "G2".into();
+    s.goals.push(other);
+    let choices = &mut s.todo.decide_now[0]
+        .actions
+        .iter_mut()
+        .find(|a| a.action == Some(ActionKind::ArenaPick))
+        .unwrap()
+        .params[0]
+        .choices;
+    // Even a malformed menu cannot authorize a third option.
+    choices[1].value = "2".into();
+    let mut link = arena_link(&s, json!([]));
+    for option in [-1, 1, 2] {
+        refused(&mut link, request(&s, pick("G1", option)));
+    }
+    for params in [pick("G2", 0), drop_graft("G2")] {
+        refused(&mut link, request(&s, params));
+    }
+    for params in [pick("G1", 0), drop_graft("G1")] {
+        let mut req = request(&s, params);
+        req.expect.item_version = Some(999);
+        refused(&mut link, req.clone());
+        req.item_id = None;
+        req.expect.item_version = None;
+        req.target = None;
+        refused(&mut link, req);
+    }
+    s.todo.decide_now[0].kind = TodoKind::PlanFailed;
+    let mut link = arena_link(&s, json!([]));
+    for params in [pick("G1", 0), drop_graft("G1")] {
+        refused(&mut link, request(&s, params));
+    }
+}
+
+#[test]
+fn arena_decisions_require_confirmation_even_if_the_row_downgrades_it() {
+    let mut s = arena_snapshot();
+    let mut row = s.todo.decide_now.pop().unwrap();
+    for spec in &mut row.actions {
+        spec.needs_confirm = false;
+    }
+    s.todo.fyi.push(row);
+    for params in [pick("G1", 0), pick("G1", 1), drop_graft("G1")] {
+        let req = request(&s, params);
+        let op = req.action.as_str();
+        let done = json!({"request_id":"", "status":"done"});
+        let mut link = arena_link(&s, json!([{"match":{"action":op},"response":done}]));
+        assert_eq!(link.act(&req), Err(LinkError::Protocol));
+        assert!(!link.writable());
+
+        let mut link = arena_link(
+            &s,
+            json!([
+                {"match":{"action":op},"response":{"request_id":"","status":"needs_confirm","challenge":{
+                    "challenge_id":"pick","op":op,"human_only":false,"expires_at":s.at+120.0,
+                    "op_label":{"key":format!("action.{op}.label"),"args":{},"text_args":{}}
+                }}},
+                {"match":{"action":"confirm","params":{"challenge_id":"pick"}},"response":done}
+            ]),
+        );
+        assert_eq!(link.act(&req).unwrap().status, ActionStatus::NeedsConfirm);
+        assert_eq!(link.client_mut().requests(), &[req]);
+        assert_eq!(
+            link.confirm("pick", "confirm".into(), s.at + 1.0)
+                .unwrap()
+                .status,
+            ActionStatus::Done
+        );
+        assert!(link.challenge().is_none());
+    }
 }
 
 #[test]
