@@ -8,6 +8,7 @@ use orch_contract::{
 };
 use serde_json::Value;
 
+mod folder;
 mod validate;
 mod watch;
 use validate::{Confirmation, Pending};
@@ -153,6 +154,9 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::InvalidAction);
         }
         let confirmation = validate::check(current, request)?;
+        if let ActionParams::Phase0Start { folder_choice, .. } = &request.params {
+            self.check_start_folder(folder_choice)?;
+        }
         self.send(request, confirmation)
     }
 

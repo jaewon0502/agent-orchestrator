@@ -152,20 +152,24 @@ fn invalid_start_and_out_of_phase_or_malformed_answers_never_reach_the_engine() 
     refused(&mut plain, start("search", "unknown"));
 
     let mut link = connected("s0_three_questions");
-    refused(&mut link, answer("Q1", Opt1, None));
+    refused(&mut link, answer("q1", Opt1, None));
     refused(&mut link, done());
     link.client_mut().play_to_end().unwrap();
     poll_changes(&mut link);
+    let id = link.snapshot().unwrap().phase0[0].questions[0]
+        .question_id
+        .clone();
     for req in [
-        answer("Q999", Opt1, None),
-        answer("Q1", Free, None),
-        answer("Q1", Free, Some("  ")),
-        answer("Q1", Opt1, Some("extra")),
-        answer("Q1", AiDecide, Some("extra")),
+        answer("Q1", Opt1, None),
+        answer("q999", Opt1, None),
+        answer(&id, Free, None),
+        answer(&id, Free, Some("  ")),
+        answer(&id, Opt1, Some("extra")),
+        answer(&id, AiDecide, Some("extra")),
     ] {
         refused(&mut link, req);
     }
-    for mut req in [answer("Q1", Opt1, None), done()] {
+    for mut req in [answer(&id, Opt1, None), done()] {
         req.target = Some(TargetRef::new(Kind::Goal, "G2").unwrap());
         refused(&mut link, req);
     }
@@ -185,7 +189,9 @@ fn with_questions(edit: impl FnOnce(&mut Snapshot)) -> EngineLink<MockEngine> {
 #[test]
 fn an_option_must_be_offered_by_number() {
     let mut link = with_questions(|s| s.phase0[0].questions[0].options.retain(|o| o.n != 2));
-    refused(&mut link, answer("Q1", AnswerChoice::Opt2, None));
+    let qid = &link.snapshot().unwrap().phase0[0].questions[0].question_id;
+    let req = answer(qid, AnswerChoice::Opt2, None);
+    refused(&mut link, req);
 }
 
 #[test]
@@ -198,7 +204,8 @@ fn repeated_question_ids_require_an_explicit_goal() {
         s.goals.push(goal);
         s.phase0.push(session);
     });
-    let mut req = answer("Q1", AnswerChoice::Opt1, None);
+    let qid = &link.snapshot().unwrap().phase0[0].questions[0].question_id;
+    let mut req = answer(qid, AnswerChoice::Opt1, None);
     refused(&mut link, req.clone());
     refused(&mut link, done());
     req.target = Some(TargetRef::new(Kind::Goal, "G2").unwrap());
