@@ -189,6 +189,15 @@ impl MockEngine {
             }
             last = step.after_s;
         }
+        if let Some(name) = scenario
+            .queries
+            .keys()
+            .find(|n| !orch_contract::QUERIES.contains(&n.as_str()))
+        {
+            return Err(ScenarioError::Parse(format!(
+                "query `{name}` is not one of the §27.5 queries"
+            )));
+        }
         let start = scenario.snapshot.at;
         let mut state = scenario.snapshot.clone();
         if !scenario.quota.is_empty() {
@@ -294,6 +303,28 @@ impl MockEngine {
                 for limit in changed {
                     self.send(UxEventBody::LimitUpsert { limit }, self.now)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the scripted answers fit the scenario: from the state after the whole script, the
+    /// events of every response, in file order, go through the reducer. A test that acts in
+    /// another order checks its own flow.
+    pub fn check_responses(&self) -> Result<(), ScenarioError> {
+        let mut state = self.state.clone();
+        for r in &self.scenario.responses {
+            for body in &r.events {
+                let event = UxEvent {
+                    run_id: state.run_id.clone(),
+                    seq: state.seq + 1,
+                    at: state.at,
+                    body: body.clone(),
+                };
+                state = reduce(&state, &event).map_err(|error| ScenarioError::Reduce {
+                    event: Box::new(event),
+                    error,
+                })?;
             }
         }
         Ok(())
