@@ -1,0 +1,1062 @@
+{
+  "about": "A hillclimb goal spends its experiment budget (max_experiments of the blueprint's HillclimbStop on the cv_f1 metric check) with the best cv_f1 below the target: of the twelve M2 experiments four were adopted and eight ended as negative results, none held; hillclimb_decision in decide-now offers 1 more experiments and 2 finish with the current result through one choice, and 2 makes the M3 confirm card ready (DESIGN.md §25.4, §26.4, §27.4, §27.5, §27.7, §27.14 NEGATIVE_RESULT).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [
+        {
+          "role": "build",
+          "order": [
+            "offering-a"
+          ],
+          "active": [
+            "offering-a"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "1.0.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-a",
+              "reported": "model-a",
+              "served": [
+                "model-a"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        }
+      ],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 5,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "리뷰 감정 분류 F1을 0.85까지 올려 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": "local",
+        "landing_target": "branch",
+        "form": "ml_pipeline",
+        "playbook": "hillclimb",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 1,
+            "merged": 1,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M2",
+            "total": 12,
+            "merged": 4,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M3",
+            "total": 1,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          }
+        ],
+        "cards_total": 14,
+        "cards_merged": 5,
+        "started_at": 1765396400.0,
+        "updated_at": 1765396400.0,
+        "interrupted": false,
+        "preview_ready": true,
+        "briefing_id": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00011",
+        "goal_id": "G1",
+        "lineage_id": "L11",
+        "lineage_name": {
+          "text": "기준선과 지표 확인 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "기준선과 지표 확인 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "hillclimb",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00020",
+        "goal_id": "G1",
+        "lineage_id": "L20",
+        "lineage_name": {
+          "text": "실험 1: 불용어 빼기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 1: 불용어 빼기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00021",
+        "goal_id": "G1",
+        "lineage_id": "L21",
+        "lineage_name": {
+          "text": "실험 2: TF-IDF 하한 2",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 2: TF-IDF 하한 2",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00022",
+        "goal_id": "G1",
+        "lineage_id": "L22",
+        "lineage_name": {
+          "text": "실험 3: 단어 bigram",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 3: 단어 bigram",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00023",
+        "goal_id": "G1",
+        "lineage_id": "L23",
+        "lineage_name": {
+          "text": "실험 4: 로지스틱 C 0.5",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 4: 로지스틱 C 0.5",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00024",
+        "goal_id": "G1",
+        "lineage_id": "L24",
+        "lineage_name": {
+          "text": "실험 5: 클래스 가중치",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 5: 클래스 가중치",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00025",
+        "goal_id": "G1",
+        "lineage_id": "L25",
+        "lineage_name": {
+          "text": "실험 6: 문장 길이 특성",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 6: 문장 길이 특성",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00026",
+        "goal_id": "G1",
+        "lineage_id": "L26",
+        "lineage_name": {
+          "text": "실험 7: 이모티콘 토큰",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 7: 이모티콘 토큰",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00027",
+        "goal_id": "G1",
+        "lineage_id": "L27",
+        "lineage_name": {
+          "text": "실험 8: 로지스틱 C 2.0",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 8: 로지스틱 C 2.0",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00028",
+        "goal_id": "G1",
+        "lineage_id": "L28",
+        "lineage_name": {
+          "text": "실험 9: SVM 선형",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 9: SVM 선형",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00029",
+        "goal_id": "G1",
+        "lineage_id": "L29",
+        "lineage_name": {
+          "text": "실험 10: 어간 추출",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 10: 어간 추출",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00030",
+        "goal_id": "G1",
+        "lineage_id": "L30",
+        "lineage_name": {
+          "text": "실험 11: 부정어 묶기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 11: 부정어 묶기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00031",
+        "goal_id": "G1",
+        "lineage_id": "L31",
+        "lineage_name": {
+          "text": "실험 12: 문자 n-gram",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 12: 문자 n-gram",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00040",
+        "goal_id": "G1",
+        "lineage_id": "L40",
+        "lineage_name": {
+          "text": "확인용 fold로 최종 지표 재기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "확인용 fold로 최종 지표 재기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "hillclimb",
+        "milestone": "M3",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      }
+    ],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 5,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "hillclimb_decision:G1",
+          "version": 1,
+          "kind": "hillclimb_decision",
+          "urgency": "decide_now",
+          "level": "warn",
+          "target": {
+            "kind": "G",
+            "id": "G1"
+          },
+          "title": {
+            "key": "todo.hillclimb_decision.title",
+            "args": {
+              "metric": "cv_f1",
+              "best": 0.83,
+              "target": 0.85,
+              "experiments": 12
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400005.0,
+          "actions": [
+            {
+              "action": "hillclimb_decide",
+              "key": "enter",
+              "label": {
+                "key": "action.hillclimb_decide.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": [
+                {
+                  "name": "choice",
+                  "type": "choice",
+                  "required": true,
+                  "max_len": null,
+                  "choices": [
+                    {
+                      "value": "more",
+                      "label": {
+                        "key": "action.hillclimb_decide.label",
+                        "args": {
+                          "choice": "more"
+                        }
+                      }
+                    },
+                    {
+                      "value": "finish",
+                      "label": {
+                        "key": "action.hillclimb_decide.label",
+                        "args": {
+                          "choice": "finish"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        }
+      }
+    },
+    {
+      "after_s": 5,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 5,
+          "running": 0,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 1
+        }
+      }
+    }
+  ],
+  "queries": {
+    "blueprint": {
+      "goal_id": "G1",
+      "version": 1,
+      "hash": "sha256:g1-v1",
+      "form": "ml_pipeline",
+      "form_label": null,
+      "summary": {
+        "headline": {
+          "text": "리뷰 감정 분류 F1 올리기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "sections": [
+          {
+            "title": {
+              "text": "목표 지표",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "body": {
+              "text": "5겹 CV F1 0.85",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            }
+          }
+        ]
+      },
+      "contracts": {
+        "verification": {
+          "spec_version": 1,
+          "hash": "vs-g1-1",
+          "seed_check": "seed_smoke",
+          "checks": [
+            {
+              "kind": "junit",
+              "check_id": "unit",
+              "runner": "pytest",
+              "argv": [
+                "uv",
+                "run",
+                "pytest",
+                "-q"
+              ],
+              "scope": "smoke",
+              "expect": {
+                "tests_min": 1,
+                "failed": 0,
+                "skipped": 0
+              }
+            },
+            {
+              "kind": "metric",
+              "check_id": "cv_f1",
+              "predict": {
+                "argv": [
+                  "uv",
+                  "run",
+                  "python",
+                  "-m",
+                  "sentiment.predict"
+                ],
+                "cwd": ".",
+                "env": [],
+                "timeout_s": 900,
+                "display": "uv run python -m sentiment.predict"
+              },
+              "scorer": {
+                "scorer_id": "f1_macro",
+                "sha256": "sha256:scorer-f1"
+              },
+              "holdout": {
+                "dataset_id": "reviews-holdout",
+                "sha256": "sha256:holdout-1"
+              },
+              "metric_name": "f1_macro",
+              "direction": "maximize",
+              "baseline": 0.78,
+              "improvement": {
+                "mode": "seed_std_k",
+                "k": 2.0
+              },
+              "seeds": 3,
+              "folds": {
+                "select": [
+                  0,
+                  1,
+                  2,
+                  3
+                ],
+                "confirm": [
+                  4
+                ]
+              }
+            }
+          ],
+          "m1_checks": [
+            "unit"
+          ],
+          "full_test": [],
+          "network": "none",
+          "gpu": "none",
+          "metric_scoring": "local",
+          "proofs": [
+            {
+              "proof_id": "confirm_metric",
+              "kind": "metric",
+              "path": "success",
+              "area": null,
+              "command": {
+                "argv": [
+                  "uv",
+                  "run",
+                  "python",
+                  "-m",
+                  "sentiment.predict"
+                ],
+                "cwd": ".",
+                "env": [],
+                "timeout_s": 900,
+                "display": "uv run python -m sentiment.predict"
+              },
+              "route": null,
+              "ui": [],
+              "stdin": null,
+              "transitions": [],
+              "expect": {
+                "http": [],
+                "dom": [],
+                "exit_code": null,
+                "stdout_contains": [],
+                "metric_check": "cv_f1",
+                "limits": null
+              },
+              "required": true
+            },
+            {
+              "proof_id": "confirm_limits",
+              "kind": "limit_check",
+              "path": "success",
+              "area": null,
+              "command": {
+                "argv": [
+                  "uv",
+                  "run",
+                  "python",
+                  "-m",
+                  "sentiment.predict"
+                ],
+                "cwd": ".",
+                "env": [],
+                "timeout_s": 900,
+                "display": "uv run python -m sentiment.predict"
+              },
+              "route": null,
+              "ui": [],
+              "stdin": null,
+              "transitions": [],
+              "expect": {
+                "http": [],
+                "dom": [],
+                "exit_code": null,
+                "stdout_contains": [],
+                "metric_check": null,
+                "limits": {
+                  "runtime_s": 900,
+                  "memory_mib": 4096,
+                  "file_mb": null,
+                  "format": "csv",
+                  "per_day": null
+                }
+              },
+              "required": true
+            }
+          ],
+          "red_on_base": {
+            "experiment": "must_fail"
+          },
+          "feature_map_checks": {
+            "areas": [],
+            "format_blocking": true,
+            "max_bytes": 65536,
+            "stale_to_judge": true
+          },
+          "ratchet": null
+        },
+        "environment": {
+          "env_id": "env-g1",
+          "hash": "env-g1-1",
+          "toolchains": [
+            {
+              "lang": "python",
+              "manager": "uv",
+              "version": "3.12"
+            }
+          ],
+          "packages": [],
+          "lockfiles": [],
+          "external_api_mocks": [],
+          "env_policy": {
+            "allow": [],
+            "deny_patterns": [],
+            "passthrough": []
+          },
+          "network": {
+            "checks": "none",
+            "install_registries": []
+          },
+          "gpu": {
+            "cuda": false,
+            "mps": false
+          },
+          "local_env": null,
+          "metric_docker": null
+        },
+        "work": {
+          "zones": [],
+          "milestones": [
+            {
+              "milestone": "M1",
+              "role": "baseline",
+              "goal": {
+                "text": "M1 baseline",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "done_when": [],
+              "proofs": [],
+              "hillclimb": null
+            },
+            {
+              "milestone": "M2",
+              "role": "experiment",
+              "goal": {
+                "text": "M2 experiment",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "done_when": [],
+              "proofs": [],
+              "hillclimb": {
+                "metric_check": "cv_f1",
+                "target": 0.85,
+                "min_experiments": 5,
+                "max_experiments": 12
+              }
+            },
+            {
+              "milestone": "M3",
+              "role": "confirm",
+              "goal": {
+                "text": "M3 confirm",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "done_when": [],
+              "proofs": [
+                "confirm_metric",
+                "confirm_limits"
+              ],
+              "hillclimb": null
+            }
+          ],
+          "landing": {
+            "target": "branch",
+            "available": [
+              "branch"
+            ],
+            "branch": "orch/G1",
+            "remote": null,
+            "auto_apply": false
+          },
+          "limits": {
+            "preset": "reserve_20",
+            "human_reserve_pct": 20,
+            "time_box_min": null,
+            "allow_api_fallback": false
+          }
+        }
+      },
+      "skeleton": [],
+      "approval_mode": "review_important",
+      "playbook": "hillclimb",
+      "playbook_reason": {
+        "key": "playbook.hillclimb",
+        "args": {},
+        "text_args": {}
+      },
+      "playbook_auto": true,
+      "arena": null,
+      "guardrails": [],
+      "layers": [],
+      "states": [],
+      "transitions": [],
+      "origin": "model",
+      "made_by": null,
+      "created_at": 1765392800.0,
+      "confirmed": {
+        "at": 1765393000.0,
+        "by": "human"
+      },
+      "violations": [],
+      "field_origins": {
+        "form": "ai_decided",
+        "playbook": "ai_auto",
+        "contracts.verification.checks": "ai_auto",
+        "contracts.work.landing.target": "ai_auto"
+      },
+      "eta": {
+        "stage": "blueprint",
+        "elapsed_s": 0,
+        "min_s": null,
+        "max_s": null,
+        "tier": "medium",
+        "provisional": true,
+        "overrun_reason": null,
+        "from_history": false
+      },
+      "applied_skills": []
+    }
+  },
+  "responses": [
+    {
+      "match": {
+        "action": "hillclimb_decide",
+        "item_id": "hillclimb_decision:G1",
+        "params": {
+          "goal_id": "G1",
+          "choice": "finish"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "todo_removed",
+          "item_id": "hillclimb_decision:G1"
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00040",
+            "goal_id": "G1",
+            "lineage_id": "L40",
+            "lineage_name": {
+              "text": "확인용 fold로 최종 지표 재기",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "확인용 fold로 최종 지표 재기",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "test",
+            "playbook": "hillclimb",
+            "milestone": "M3",
+            "state": "ready",
+            "activity": null,
+            "attempt_id": null,
+            "attempt_mode": null,
+            "arena_peer": null,
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": null,
+            "elapsed_s": null,
+            "hold": null
+          }
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "merged_today": 5,
+            "running": 0,
+            "judging": 0,
+            "merge_queue": 0,
+            "held": 0,
+            "waiting_human": 0
+          }
+        }
+      ]
+    }
+  ]
+}

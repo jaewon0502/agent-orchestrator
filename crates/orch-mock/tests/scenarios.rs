@@ -29,6 +29,8 @@ fn request(
 /// Scenarios whose flow test acts every scripted response (each such test ends with `all_used`).
 const ACTED: &[&str] = &[
     "confirm_modal_human_only",
+    "hold_blocked",
+    "hold_three_strikes",
     "s0_auto_one_question",
     "s0_empty_folder",
     "s0_plain_folder",
@@ -43,6 +45,12 @@ const ACTED: &[&str] = &[
     "s2_metric_docker_down",
     "s3_arena",
     "s3_plan_failed",
+    "s4_gate_weakening",
+    "s4_hillclimb_decision",
+    "s4_one_way_review",
+    "s4_premise_amendment_weaken",
+    "s4_premise_review",
+    "s4_proof_failed",
 ];
 
 #[track_caller]
@@ -1315,4 +1323,1431 @@ fn s1_cli_confirms_and_moves_to_preparation() {
     assert_eq!(r.status, ActionStatus::Accepted);
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
     all_used(&mock);
+}
+/// The 3-tab hold diagnosis and the screen 4 quality-strategy scenarios (DESIGN.md §27.13).
+mod hold_diagnosis_quality {
+    use super::*;
+
+    // Three-tab hold diagnosis and the screen 4 quality-strategy flows (DESIGN.md §25.5, §26.4).
+    // Some message keys these scenarios need do not exist yet (§27.12); the scenarios use existing
+    // keys as stand-ins there, so these tests never read a label's or a summary line's key.
+
+    fn card_of<'s>(st: &'s Snapshot, card_id: &str) -> &'s CardRow {
+        st.cards
+            .iter()
+            .find(|c| c.card_id == card_id)
+            .unwrap_or_else(|| panic!("no card {card_id}"))
+    }
+
+    /// Act on a to-do item as the TUI does: its id and the version it showed (`expect.item_version`).
+    fn act_item(
+        mock: &mut MockEngine,
+        id: &str,
+        item: &TodoItem,
+        params: ActionParams,
+    ) -> ActionResponse {
+        let mut r = request(id, params.action(), Some(&item.item_id), params);
+        r.expect.item_version = Some(item.version);
+        mock.act(&r).unwrap()
+    }
+
+    fn confirm_with(
+        mock: &mut MockEngine,
+        id: &str,
+        challenge: &ConfirmChallenge,
+    ) -> ActionResponse {
+        let params = ActionParams::Confirm {
+            challenge_id: challenge.challenge_id.clone(),
+        };
+        mock.act(&request(id, ActionKind::Confirm, None, params))
+            .unwrap()
+    }
+
+    /// The challenge of a `needs_confirm` answer.
+    #[track_caller]
+    fn challenge_of(r: ActionResponse) -> ConfirmChallenge {
+        assert_eq!(r.status, ActionStatus::NeedsConfirm);
+        r.challenge.expect("needs_confirm carries a challenge")
+    }
+
+    /// (key, action, query) of every key an item shows.
+    fn keys_of(item: &TodoItem) -> Vec<(&str, Option<ActionKind>, Option<&str>)> {
+        item.actions
+            .iter()
+            .map(|a| (a.key.as_str(), a.action, a.query.as_deref()))
+            .collect()
+    }
+
+    fn goal_ref() -> Option<TargetRef> {
+        Some(TargetRef::new(ids::Kind::Goal, "G1").unwrap())
+    }
+
+    fn card_ref(card_id: &str) -> Option<TargetRef> {
+        Some(TargetRef::new(ids::Kind::Card, card_id).unwrap())
+    }
+
+    /// Cards a milestone row counts as running: in flight between ready and merged.
+    const IN_FLIGHT: [CardState; 7] = [
+        CardState::Running,
+        CardState::Checking,
+        CardState::RedCheck,
+        CardState::Judging,
+        CardState::Queued,
+        CardState::Merging,
+        CardState::WaitingEnv,
+    ];
+
+    /// What the engine derives from its cards agrees with them: each goal's milestone rows and
+    /// totals, the counters, the build role's running attempts and the workers by model; every
+    /// to-do target exists; the plan has an acceptance test card for its build cards and the
+    /// end-to-end acceptance card in M3 (§3.2 3-4, §27.3).
+    #[track_caller]
+    fn board_agrees(st: &Snapshot) {
+        let count = |f: &dyn Fn(&CardRow) -> bool| st.cards.iter().filter(|c| f(c)).count() as i64;
+        for g in &st.goals {
+            let ours = |m: Milestone, f: &dyn Fn(&CardRow) -> bool| {
+                count(&|c| c.goal_id == g.goal_id && c.milestone == Some(m) && f(c))
+            };
+            for r in &g.milestones {
+                let m = r.milestone;
+                assert_eq!(
+                    (r.total, r.merged, r.running, r.held),
+                    (
+                        ours(m, &|_| true),
+                        ours(m, &|c| c.state == CardState::Merged),
+                        ours(m, &|c| IN_FLIGHT.contains(&c.state)),
+                        ours(m, &|c| c.state == CardState::Held),
+                    ),
+                    "{} {m:?} at seq {}",
+                    g.goal_id,
+                    st.seq
+                );
+            }
+            let totals = (
+                g.milestones.iter().map(|r| r.total).sum::<i64>(),
+                g.milestones.iter().map(|r| r.merged).sum::<i64>(),
+            );
+            assert_eq!((g.cards_total, g.cards_merged), totals, "at seq {}", st.seq);
+            if g.preview_ready {
+                assert!(
+                    m1_preview_due(st, g),
+                    "{}: an M1 preview before M1 is merged with its proof passed, at seq {}",
+                    g.goal_id,
+                    st.seq
+                );
+            }
+            let cards: Vec<&CardRow> = st.cards.iter().filter(|c| c.goal_id == g.goal_id).collect();
+            let tests = |f: &dyn Fn(&CardRow) -> bool| {
+                cards.iter().any(|t| t.kind == CardKind::Test && f(t))
+            };
+            // A build card's acceptance test card is planned in its milestone (a test card may serve
+            // several build cards, §3.2 2); a hillclimb experiment is accepted by its metric instead.
+            let builds = cards
+                .iter()
+                .filter(|c| c.kind == CardKind::Build && c.playbook != PlaybookKind::Hillclimb);
+            for b in builds {
+                assert!(
+                    tests(&|t| t.milestone == b.milestone),
+                    "{}: no acceptance test card",
+                    b.card_id
+                );
+            }
+            if cards.iter().any(|c| c.kind == CardKind::Build) {
+                assert!(
+                    tests(&|t| t.milestone == Some(Milestone::M3)),
+                    "no end-to-end card"
+                );
+            }
+        }
+        let state = |s: &[CardState]| count(&|c| s.contains(&c.state));
+        let c = &st.counters;
+        assert_eq!(
+            (
+                c.running,
+                c.judging,
+                c.merge_queue,
+                c.held,
+                c.waiting_human,
+                c.merged_today
+            ),
+            (
+                state(&[CardState::Running]),
+                state(&[CardState::Judging]),
+                state(&[CardState::Queued, CardState::Merging]),
+                state(&[CardState::Held]),
+                st.todo.decide_now.len() as i64,
+                state(&[CardState::Merged]),
+            ),
+            "counters at seq {}",
+            st.seq
+        );
+        let mut workers = std::collections::BTreeMap::new();
+        for c in st.cards.iter().filter(|c| c.state == CardState::Running) {
+            let m = c.model.as_ref().expect("a running card names its model");
+            let label = m.requested.clone().expect("the requested model");
+            *workers.entry((label, m.vendor.clone())).or_insert(0) += 1;
+        }
+        let shown: std::collections::BTreeMap<(String, String), i64> = st
+            .orchestration
+            .workers_by_model
+            .iter()
+            .filter(|w| w.running > 0)
+            .map(|w| ((w.label.clone(), w.vendor.clone()), w.running))
+            .collect();
+        assert_eq!(shown, workers, "workers by model at seq {}", st.seq);
+        let build: i64 = st
+            .orchestration
+            .roles
+            .iter()
+            .filter(|r| r.role == "build")
+            .map(|r| r.running_attempts)
+            .sum();
+        assert_eq!(
+            build,
+            count(&|c| c.state == CardState::Running && c.kind == CardKind::Build),
+            "build attempts at seq {}",
+            st.seq
+        );
+        for item in st.todo.decide_now.iter().chain(&st.todo.fyi) {
+            match item.target.as_ref().map(|t| (t.kind, t.id.as_str())) {
+                Some((ids::Kind::Card, id)) => {
+                    assert!(st.cards.iter().any(|c| c.card_id == id), "{}", item.item_id)
+                }
+                Some((ids::Kind::Goal, id)) => {
+                    assert!(st.goals.iter().any(|g| g.goal_id == id), "{}", item.item_id)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Every M1 card of the goal is merged and no `proof_failed` item for its M1 is open: the M1
+    /// preview may be up (§25.5 M1 preview; §26.4: a failed M1 proof stops it).
+    fn m1_preview_due(st: &Snapshot, g: &GoalRow) -> bool {
+        let mut m1 = st
+            .cards
+            .iter()
+            .filter(|c| c.goal_id == g.goal_id && c.milestone == Some(Milestone::M1))
+            .peekable();
+        let merged = m1.peek().is_some() && m1.all(|c| c.state == CardState::Merged);
+        let failed = st.todo.decide_now.iter().chain(&st.todo.fyi).any(|i| {
+            i.kind == TodoKind::ProofFailed
+                && i.target.as_ref().map(|t| (t.kind, t.id.as_str()))
+                    == Some((ids::Kind::Goal, g.goal_id.as_str()))
+                && i.title.args.get("milestone") == Some(&Scalar::Str("M1".into()))
+        });
+        merged && !failed
+    }
+
+    /// The M1 preview is up exactly when M1 is merged with no failed M1 proof open and the M1 proof
+    /// on the canonical main has reported: while its `proof_ready` is still to come there is no
+    /// preview, and after it there is one (§25.5, §27.6: `proof_ready` before `m1_preview_ready`).
+    #[track_caller]
+    fn preview_agrees(st: &Snapshot, rest: &[UxEvent]) {
+        for g in &st.goals {
+            let proof_to_come = rest.iter().any(|e| {
+                matches!(&e.body, UxEventBody::ProofReady { goal_id, milestone: Milestone::M1, card_id: None, .. }
+                    if goal_id == &g.goal_id)
+            });
+            if g.preview_ready {
+                assert!(
+                    m1_preview_due(st, g) && !proof_to_come,
+                    "{}: an M1 preview before M1 is merged with its proof passed, at seq {}",
+                    g.goal_id,
+                    st.seq
+                );
+            } else {
+                assert!(
+                    !m1_preview_due(st, g) || proof_to_come,
+                    "{}: M1 merged with its proof passed but no preview, at seq {}",
+                    g.goal_id,
+                    st.seq
+                );
+            }
+        }
+    }
+
+    /// `board_agrees` at the start and after every batch of events the Mock sent at one time (the
+    /// engine sends a change as one batch: the rows, then what it derives from them), and
+    /// `preview_agrees` also right after every `goal_upsert`, which carries `preview_ready` whole.
+    /// The card rows keep the attempt counter's order.
+    #[track_caller]
+    fn agrees_throughout(mock: &MockEngine) {
+        let sent = mock.sent();
+        let mut st = mock.scenario_start();
+        board_agrees(&st);
+        preview_agrees(&st, sent);
+        for (i, e) in sent.iter().enumerate() {
+            st = reduce(&st, e).unwrap();
+            if sent.get(i + 1).is_none_or(|next| next.at != e.at) {
+                board_agrees(&st);
+                preview_agrees(&st, &sent[i + 1..]);
+            } else if matches!(e.body, UxEventBody::GoalUpsert { .. }) {
+                preview_agrees(&st, &sent[i + 1..]);
+            }
+        }
+        attempts_rise(mock, None);
+    }
+
+    /// Attempt ids come from one rising counter, so an attempt never started before one with a
+    /// lower id. A card row (or `premise_review_started`) shows an attempt by the time it is sent,
+    /// which bounds the attempt's start from above; a card runs one attempt at a time (an arena card
+    /// two), so an attempt that replaces the one its row showed started after that row was sent; a
+    /// diagnosis gives each attempt's start (`AttemptBrief.started_at`).
+    #[track_caller]
+    fn attempts_rise(mock: &MockEngine, diag: Option<&FailureDiagnosis>) {
+        // (attempt, earliest start, latest start)
+        let mut bounds: Vec<(&str, f64, f64)> = Vec::new();
+        // card -> the attempt its last row showed, and when
+        let mut last = std::collections::BTreeMap::new();
+        let start = mock.scenario_start();
+        let rows = start.cards.iter().map(|c| (c, start.at));
+        let sent = mock.sent().iter().filter_map(|e| match &e.body {
+            UxEventBody::CardUpsert { card } => Some((card, e.at)),
+            _ => None,
+        });
+        for (card, at) in rows.chain(sent) {
+            if let Some(a) = card.attempt_id.as_deref() {
+                let after = match last.get(card.card_id.as_str()) {
+                    Some(&(Some(prev), t)) if prev != a && card.arena_peer.is_none() => {
+                        f64::next_up(t)
+                    }
+                    _ => f64::NEG_INFINITY,
+                };
+                bounds.push((a, after, at));
+            }
+            last.insert(card.card_id.as_str(), (card.attempt_id.as_deref(), at));
+        }
+        for e in mock.sent() {
+            if let UxEventBody::PremiseReviewStarted { attempt_id, .. } = &e.body {
+                bounds.push((attempt_id, f64::NEG_INFINITY, e.at));
+            }
+        }
+        for a in diag.iter().flat_map(|d| &d.attempts) {
+            bounds.push((&a.attempt_id, a.started_at, a.started_at));
+        }
+        // attempt number -> (earliest, latest) start
+        let mut span = std::collections::BTreeMap::new();
+        for (id, lo, hi) in bounds {
+            let n: u64 = id[1..]
+                .parse()
+                .unwrap_or_else(|_| panic!("attempt id {id}"));
+            let s = span.entry(n).or_insert((f64::NEG_INFINITY, f64::INFINITY));
+            *s = (s.0.max(lo), s.1.min(hi));
+        }
+        let spans: Vec<(u64, (f64, f64))> = span.into_iter().collect();
+        for (i, (a, (lo, _))) in spans.iter().enumerate() {
+            for (b, (_, hi)) in &spans[i + 1..] {
+                assert!(
+                    lo <= hi,
+                    "attempt {a} started after {lo}, but attempt {b} was already shown at {hi}"
+                );
+            }
+        }
+    }
+
+    /// The `diagnosis` answer (§27.10 `FailureDiagnosis`) a held card's item opens; its attempts
+    /// and the card rows sent so far keep the attempt counter's order.
+    #[track_caller]
+    fn diagnosis(mock: &mut MockEngine, card_id: &str) -> FailureDiagnosis {
+        let answer = mock
+            .query("diagnosis", &serde_json::json!({ "card_id": card_id }))
+            .unwrap();
+        let d = serde_json::from_value(answer).unwrap();
+        attempts_rise(mock, Some(&d));
+        d
+    }
+
+    /// What a three-tab diagnosis says about the held card it opens on (§25.5, §27.10, §27.14).
+    #[track_caller]
+    fn diagnosis_of_held(d: &FailureDiagnosis, card: &CardRow) {
+        let hold = card.hold.as_ref().expect("held");
+        assert_eq!(
+            (d.card_id.as_str(), d.lineage_id.as_str(), &d.lineage_name),
+            (
+                card.card_id.as_str(),
+                card.lineage_id.as_str(),
+                &card.lineage_name
+            )
+        );
+        assert_eq!((d.hold_kind, d.strikes), (hold.hold_kind, hold.strikes));
+        // The card was held on its last attempt.
+        let last = d.attempts.last().expect("the attempts");
+        assert_eq!(Some(&last.attempt_id), card.attempt_id.as_ref());
+        assert_eq!(
+            (Some(last.mode), Some(&last.model)),
+            (card.attempt_mode, card.model.as_ref())
+        );
+        // A premise report is the review of that last attempt (§25.5 U54).
+        if let Some(r) = &d.premise_report {
+            assert_eq!(
+                (r.card_id.as_str(), r.attempt_id.as_str()),
+                (card.card_id.as_str(), last.attempt_id.as_str()),
+                "the report of the attempt the card was held on"
+            );
+        }
+        // The strikes are the attempts that count as failures (§5, §10).
+        let counted = d
+            .attempts
+            .iter()
+            .filter(|a| matches!(a.outcome, Outcome::TaskFail | Outcome::VerifierFail))
+            .count();
+        assert_eq!(
+            d.strikes, counted as i64,
+            "strikes are the counted failures"
+        );
+        // U26: the recommendation is a route of a vendor this card has not tried.
+        let tried: std::collections::BTreeSet<&str> =
+            d.attempts.iter().map(|a| a.model.vendor.as_str()).collect();
+        match &d.recommended_route {
+            Some(r) => {
+                assert!(!tried.contains(r.vendor.as_str()), "{r:?}");
+                assert!(d.routes.contains(r) && d.recommended_reason.is_some());
+            }
+            None => {
+                assert!(
+                    d.routes.iter().all(|r| tried.contains(r.vendor.as_str())),
+                    "a vendor not tried yet is recommended"
+                );
+                assert!(d.recommended_reason.is_none());
+            }
+        }
+        three_tab_menu(d);
+    }
+
+    /// §25.5 three-tab table and §27.5: the digit of each choice, what it sends and which confirm it
+    /// asks; with a premise report, Enter takes the replan.
+    #[track_caller]
+    fn three_tab_menu(d: &FailureDiagnosis) {
+        use ActionKind as A;
+        let menu: Vec<(&str, ActionKind, bool, bool)> = d
+            .actions
+            .iter()
+            .map(|a| {
+                let op = a.action.expect("every menu key acts");
+                (a.key.as_str(), op, a.human_only, a.needs_confirm)
+            })
+            .collect();
+        let mut want = Vec::new();
+        if d.premise_report.is_some() {
+            want.push(("enter", A::HoldAcceptReplan, true, true));
+        }
+        want.extend([
+            ("1", A::HoldRetryHint, true, true),
+            ("2", A::HoldRetryRoute, true, true),
+            ("3", A::HoldEditCard, true, true),
+            ("3", A::HoldSkipCard, false, true),
+            ("4", A::HoldOpenWorkspace, false, false),
+            ("4", A::HoldWorkspaceDone, true, true),
+            ("5", A::HoldAskAi, false, false),
+        ]);
+        assert_eq!(menu, want);
+        for (_, op, human_only, _) in &menu {
+            assert_eq!(*human_only, op.always_human_only(), "{op:?}");
+        }
+        // 2 offers the routes of the diagnosis, no other.
+        let route = d
+            .actions
+            .iter()
+            .find(|a| a.action == Some(A::HoldRetryRoute))
+            .unwrap();
+        let offered: Vec<&str> = route.params[0]
+            .choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect();
+        let routes: Vec<&str> = d.routes.iter().map(|r| r.offering_id.as_str()).collect();
+        assert_eq!(
+            (route.params[0].name.as_str(), offered),
+            ("offering_id", routes)
+        );
+    }
+
+    #[test]
+    fn hold_three_strikes_asks_the_ai_read_only_and_unholds_only_through_the_human_only_confirm() {
+        let mut mock = MockEngine::load("hold_three_strikes").unwrap();
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        board_agrees(&st);
+        let card = card_of(&st, "C00014");
+        let hold = card.hold.as_ref().expect("held");
+        assert_eq!(
+            (card.state, hold.hold_kind, hold.strikes),
+            (CardState::Held, HoldKind::Strikes, 3)
+        );
+        let item = &st.todo.decide_now[0];
+        assert_eq!(
+            (item.kind, item.level, item.target.clone()),
+            (TodoKind::Unhold, Level::High, card_ref("C00014"))
+        );
+        assert!(item.premise_report.is_none());
+        // Enter opens the three-tab diagnosis (§26.4).
+        assert_eq!(keys_of(item), [("enter", None, Some("diagnosis"))]);
+        let diag = diagnosis(&mut mock, "C00014");
+        diagnosis_of_held(&diag, card);
+        // Three different gates: the v4 ladder ran, not a premise review (§25.5 U54 rule 1).
+        let gates: Vec<(Option<&str>, Option<VerdictValue>)> = diag
+            .attempts
+            .iter()
+            .map(|a| (a.check_stage.as_deref(), a.verdict))
+            .collect();
+        assert_eq!(
+            gates,
+            [
+                (Some("acceptance"), None),
+                (None, Some(VerdictValue::Fail)),
+                (Some("full_test"), None)
+            ]
+        );
+        assert!(diag.attempts.iter().all(|a| a.mode == AttemptMode::Normal));
+        assert!(diag.premise_report.is_none() && diag.same_gate.is_none());
+        let recommended = diag.recommended_route.clone().expect("a vendor not tried");
+        assert_eq!(mock.state(), &st, "the diagnosis is read-only");
+        let card_id = || "C00014".to_owned();
+
+        // 5 ask the AI (U27): a view-only answer; no event, nothing changes.
+        let r = act_item(
+            &mut mock,
+            "ask",
+            item,
+            ActionParams::HoldAskAi { card_id: card_id() },
+        );
+        assert_eq!(r.status, ActionStatus::Done);
+        let Some(ActionResult::CauseExplain { explain }) = r.result else {
+            panic!("{:?}", r.result)
+        };
+        assert_eq!(explain.card_id, "C00014");
+        assert_eq!(explain.suggested_hint.origin, TextOrigin::Model);
+        assert_eq!(mock.state(), &st, "asking the AI changes nothing");
+
+        // 2 the recommended model and 1 a hint both lift a three-strike hold: human-only (§31 I2).
+        let route = challenge_of(act_item(
+            &mut mock,
+            "route",
+            item,
+            ActionParams::HoldRetryRoute {
+                card_id: card_id(),
+                offering_id: recommended.offering_id.clone(),
+            },
+        ));
+        let hint = challenge_of(act_item(
+            &mut mock,
+            "hint",
+            item,
+            ActionParams::HoldRetryHint {
+                card_id: card_id(),
+                hint: format!("AI 제안 바탕: {}", explain.suggested_hint.text),
+            },
+        ));
+        for (c, op) in [
+            (&route, ActionKind::HoldRetryRoute),
+            (&hint, ActionKind::HoldRetryHint),
+        ] {
+            assert_eq!(c.op, op);
+            assert!(c.human_only && op.always_human_only(), "{op:?}");
+        }
+        assert_eq!(mock.state(), &st, "nothing happens before confirm");
+
+        // Esc on the route modal, Enter on the hint modal: the hold lifts.
+        assert_eq!(
+            confirm_with(&mut mock, "c", &hint).status,
+            ActionStatus::Done
+        );
+        let st = mock.state();
+        let card = card_of(st, "C00014");
+        assert_eq!((card.state, card.hold.as_ref()), (CardState::Ready, None));
+        assert!(st.todo.decide_now.is_empty());
+        assert_eq!(st.counters.held, 0);
+        agrees_throughout(&mock);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn hold_blocked_adds_no_strike_and_a_hand_fix_goes_back_through_the_checks() {
+        let mut mock = MockEngine::load("hold_blocked").unwrap();
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        board_agrees(&st);
+        let card = card_of(&st, "C00012");
+        let hold = card.hold.as_ref().expect("held");
+        assert_eq!(
+            (card.state, hold.hold_kind),
+            (CardState::Held, HoldKind::Blocked)
+        );
+        // The changed tree of the blocked attempt is checked before the hold.
+        let rows: Vec<CardState> = mock
+            .sent()
+            .iter()
+            .filter_map(|e| match &e.body {
+                UxEventBody::CardUpsert { card } if card.card_id == "C00012" => Some(card.state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows, [CardState::Checking, CardState::Held]);
+        let item = &st.todo.decide_now[0];
+        assert_eq!(
+            (item.kind, item.target.clone()),
+            (TodoKind::Unhold, card_ref("C00012"))
+        );
+        assert_eq!(keys_of(item), [("enter", None, Some("diagnosis"))]);
+        let diag = diagnosis(&mut mock, "C00012");
+        diagnosis_of_held(&diag, card);
+        // A blocked attempt is not a strike (§10): it ends with its report, its checked tree is a
+        // fact of the hold, and the strike count is the first attempt's alone.
+        let blocked = diag.attempts.last().unwrap();
+        assert_eq!(blocked.outcome, Outcome::Succeeded);
+        assert!(
+            blocked.check_stage.is_some(),
+            "the check report rides on the hold"
+        );
+        assert_eq!(
+            hold.strikes,
+            diag.attempts.len() as i64 - 1,
+            "every attempt but the blocked one counted"
+        );
+        let card_id = || "C00012".to_owned();
+
+        // 3 skip the card: the normal confirm; 3 edit the card file: human-only. Esc on both.
+        let skip = challenge_of(act_item(
+            &mut mock,
+            "skip",
+            item,
+            ActionParams::HoldSkipCard { card_id: card_id() },
+        ));
+        assert_eq!(
+            (skip.op, skip.human_only),
+            (ActionKind::HoldSkipCard, false)
+        );
+        let edit = challenge_of(act_item(
+            &mut mock,
+            "edit",
+            item,
+            ActionParams::HoldEditCard {
+                card_id: card_id(),
+                card_json: "{}".into(),
+            },
+        ));
+        assert_eq!((edit.op, edit.human_only), (ActionKind::HoldEditCard, true));
+
+        // 4 fix it by hand: the engine makes the human folder and says where; no confirm, no change.
+        let r = act_item(
+            &mut mock,
+            "open",
+            item,
+            ActionParams::HoldOpenWorkspace { card_id: card_id() },
+        );
+        assert_eq!(r.status, ActionStatus::Done);
+        let Some(ActionResult::WorkspacePath { path }) = r.result else {
+            panic!("{:?}", r.result)
+        };
+        assert!(path.ends_with("/human/C00012"), "{path}");
+        assert_eq!(mock.state(), &st);
+
+        // Done: human-only, then the tree is a human attempt that goes through the checks.
+        let done = challenge_of(act_item(
+            &mut mock,
+            "done",
+            item,
+            ActionParams::HoldWorkspaceDone { card_id: card_id() },
+        ));
+        assert_eq!(
+            (done.op, done.human_only),
+            (ActionKind::HoldWorkspaceDone, true)
+        );
+        assert_eq!(mock.state(), &st, "nothing happens before confirm");
+        assert_eq!(
+            confirm_with(&mut mock, "c", &done).status,
+            ActionStatus::Accepted
+        );
+        let card = card_of(mock.state(), "C00012");
+        assert_eq!(
+            (card.state, card.route.as_deref(), card.hold.as_ref()),
+            (CardState::Checking, Some("human"), None)
+        );
+        assert!(
+            diag.attempts
+                .iter()
+                .all(|a| card.attempt_id.as_ref() != Some(&a.attempt_id)),
+            "a new attempt"
+        );
+        assert!(card.model.is_none(), "no model wrote this attempt");
+        assert!(mock.state().todo.decide_now.is_empty());
+        agrees_throughout(&mock);
+        all_used(&mock);
+    }
+
+    /// Each `premise_review_started` follows the card row of the attempt it names (§27.6: the
+    /// lasting content is in the row; the signal only marks the start).
+    #[track_caller]
+    fn review_row_first(mock: &MockEngine) {
+        let sent = mock.sent();
+        for (i, e) in sent.iter().enumerate() {
+            if let UxEventBody::PremiseReviewStarted {
+                card_id,
+                attempt_id,
+            } = &e.body
+            {
+                let row = sent[..i].iter().any(|r| {
+                    matches!(&r.body, UxEventBody::CardUpsert { card }
+                        if &card.card_id == card_id && card.attempt_id.as_ref() == Some(attempt_id))
+                });
+                assert!(
+                    row,
+                    "{card_id} {attempt_id}: the signal came before the row"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s4_premise_review_runs_the_third_attempt_on_another_vendor_and_the_replan_needs_the_human() {
+        let mut mock = MockEngine::load("s4_premise_review").unwrap();
+        // Two connected vendors: the feed says "another vendor's model" (§25.5, §27.3 attempt_mode).
+        let vendors: std::collections::BTreeSet<&str> = mock.state().orchestration.roles[0]
+            .models
+            .iter()
+            .map(|m| m.vendor.as_str())
+            .collect();
+        assert_eq!(vendors.len(), 2);
+        mock.advance(600.0).unwrap();
+        let start = mock.scenario_start();
+        let attempts: Vec<(String, AttemptMode, String)> =
+            std::iter::once(card_of(&start, "C00014"))
+                .chain(mock.sent().iter().filter_map(|e| match &e.body {
+                    UxEventBody::CardUpsert { card } if card.card_id == "C00014" => Some(card),
+                    _ => None,
+                }))
+                .map(|c| {
+                    (
+                        c.attempt_id.clone().unwrap(),
+                        c.attempt_mode.unwrap(),
+                        c.model.as_ref().unwrap().vendor.clone(),
+                    )
+                })
+                .fold(Vec::new(), |mut v, a| {
+                    if v.last() != Some(&a) {
+                        v.push(a);
+                    }
+                    v
+                });
+        let a = |id: &str, mode, vendor: &str| (id.to_owned(), mode, vendor.to_owned());
+        assert_eq!(
+            attempts,
+            [
+                a("A00031", AttemptMode::Normal, "anthropic"),
+                a("A00032", AttemptMode::Normal, "anthropic"),
+                a("A00033", AttemptMode::PremiseReview, "google"),
+            ],
+            "the third attempt reviews the premise on the vendor the first two did not use"
+        );
+        review_row_first(&mock);
+        let started: Vec<_> = mock
+            .sent()
+            .iter()
+            .filter_map(|e| match &e.body {
+                UxEventBody::PremiseReviewStarted {
+                    card_id,
+                    attempt_id,
+                } => Some((card_id.as_str(), attempt_id.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [("C00014", "A00033")]);
+        let card = card_of(mock.state(), "C00014");
+        assert_eq!(
+            card.activity.as_ref().map(|l| l.verb),
+            Some(ActivityVerb::PremiseReview)
+        );
+        let reviewer = card.model.clone();
+
+        // premise_broken: held, and the hold item carries the report and the replan.
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        board_agrees(&st);
+        let item = &st.todo.decide_now[0];
+        assert_eq!(item.kind, TodoKind::Unhold);
+        let report = item.premise_report.as_ref().expect("a premise report");
+        assert_eq!(
+            (report.card_id.as_str(), report.attempt_id.as_str()),
+            ("C00014", "A00033")
+        );
+        assert_eq!(report.reviewer, reviewer);
+        assert_eq!(report.premise.origin, TextOrigin::Worker);
+        assert!(!report.weakens_acceptance);
+        let replan = &report.replan.as_ref().expect("a replan").cards;
+        assert_eq!(
+            replan
+                .iter()
+                .map(|c| (c.card_id.as_deref(), c.kind))
+                .collect::<Vec<_>>(),
+            [(Some("C00021"), CardKind::Plan)]
+        );
+        assert!(
+            st.cards.iter().all(|c| c.card_id != "C00021"),
+            "the replan waits for the person"
+        );
+        assert_eq!(
+            keys_of(item),
+            [
+                ("enter", Some(ActionKind::HoldAcceptReplan), None),
+                ("d", None, Some("diagnosis")),
+            ]
+        );
+        assert!(item.actions[0].human_only && item.actions[0].needs_confirm);
+
+        // d: the diagnosis shows the shared gate, the attempts and the same report (§27.14).
+        let diag = diagnosis(&mut mock, "C00014");
+        diagnosis_of_held(&diag, card_of(&st, "C00014"));
+        assert_eq!(diag.premise_report.as_ref(), Some(report));
+        assert!(diag.same_gate.is_some());
+        let gate = |a: &AttemptBrief| (a.check_stage.clone(), a.failed_tests.clone());
+        assert_eq!(gate(&diag.attempts[0]), gate(&diag.attempts[1]));
+        assert!(gate(&diag.attempts[0]).0.is_some(), "a failed gate");
+        let modes: Vec<AttemptMode> = diag.attempts.iter().map(|a| a.mode).collect();
+        assert_eq!(
+            modes,
+            [
+                AttemptMode::Normal,
+                AttemptMode::Normal,
+                AttemptMode::PremiseReview
+            ]
+        );
+        assert_eq!(mock.state(), &st, "the diagnosis is read-only");
+
+        // Enter: the human-only modal, then the plan card is taken and the hold lifts.
+        let c = challenge_of(act_item(
+            &mut mock,
+            "accept",
+            item,
+            ActionParams::HoldAcceptReplan {
+                card_id: "C00014".into(),
+            },
+        ));
+        assert!(c.human_only && c.op == ActionKind::HoldAcceptReplan);
+        assert_eq!(mock.state(), &st, "nothing happens before confirm");
+        assert_eq!(confirm_with(&mut mock, "c", &c).status, ActionStatus::Done);
+        let st = mock.state();
+        let plan = card_of(st, "C00021");
+        assert_eq!((plan.kind, plan.state), (CardKind::Plan, CardState::Ready));
+        let login = card_of(st, "C00014");
+        assert_eq!(
+            (login.state, login.hold.as_ref()),
+            (CardState::Waiting, None),
+            "the card waits for the plan card"
+        );
+        assert!(st.todo.decide_now.is_empty());
+        agrees_throughout(&mock);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s4_premise_amendment_weaken_is_not_applied_in_auto_and_waits_for_the_human_only_confirm() {
+        let mut mock = MockEngine::load("s4_premise_amendment_weaken").unwrap();
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        board_agrees(&st);
+        assert_eq!(st.goals[0].approval_mode, ApprovalMode::Auto);
+        let mut seen = vec![mock.scenario_start()];
+        for e in mock.sent() {
+            let next = reduce(seen.last().unwrap(), e).unwrap();
+            seen.push(next);
+        }
+        review_row_first(&mock);
+        // A replan that keeps the acceptance tests is used by itself in Auto: nobody is asked.
+        assert_eq!(card_of(&st, "C00022").kind, CardKind::Plan);
+        assert_eq!(card_of(&st, "C00018").state, CardState::Waiting);
+        let c00018 = card_ref("C00018");
+        for s in &seen {
+            assert!(
+                s.cards
+                    .iter()
+                    .all(|c| c.card_id != "C00018" || c.hold.is_none())
+            );
+            for i in s.todo.decide_now.iter().chain(&s.todo.fyi) {
+                assert!(i.target != c00018, "{}", i.item_id);
+                assert!(
+                    i.premise_report
+                        .as_ref()
+                        .is_none_or(|r| r.card_id != "C00018"),
+                    "{} asks about C00018's replan",
+                    i.item_id
+                );
+            }
+        }
+
+        // The weakening one is still a proposal ten minutes after the hold.
+        let item = &st.todo.decide_now[0];
+        let report = item.premise_report.as_ref().expect("a premise report");
+        assert!(report.weakens_acceptance);
+        let replan = &report.replan.as_ref().expect("a replan").cards;
+        assert_eq!(replan[0].card_id.as_deref(), Some("C00023"));
+        assert!(mock.now() - item.created_at >= 600.0);
+        assert!(
+            st.cards.iter().all(|c| c.card_id != "C00023"),
+            "not applied"
+        );
+        assert_eq!(card_of(&st, "C00014").state, CardState::Held);
+        assert_eq!(
+            keys_of(item),
+            [
+                ("enter", Some(ActionKind::HoldAcceptReplan), None),
+                ("d", None, Some("diagnosis")),
+            ]
+        );
+        assert!(item.actions[0].human_only);
+        let diag = diagnosis(&mut mock, "C00014");
+        diagnosis_of_held(&diag, card_of(&st, "C00014"));
+        assert_eq!(diag.premise_report.as_ref(), Some(report));
+
+        // Auto does not skip the human-only modal.
+        let c = challenge_of(act_item(
+            &mut mock,
+            "accept",
+            item,
+            ActionParams::HoldAcceptReplan {
+                card_id: "C00014".into(),
+            },
+        ));
+        assert!(c.human_only);
+        assert_eq!(mock.state(), &st);
+        assert_eq!(confirm_with(&mut mock, "c", &c).status, ActionStatus::Done);
+        let st = mock.state();
+        assert_eq!(card_of(st, "C00023").kind, CardKind::Plan);
+        assert!(card_of(st, "C00014").hold.is_none());
+        assert!(st.todo.decide_now.is_empty());
+        agrees_throughout(&mock);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s4_gate_weakening_names_each_check_code_with_its_file_and_line_in_the_feed_and_the_diagnosis()
+     {
+        let mut mock = MockEngine::load("s4_gate_weakening").unwrap();
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        board_agrees(&st);
+        // Each failed check leaves its result line on the attempt it checked (§26.2): the code with
+        // the file and line, or the rule, the file and the counts.
+        let lines: Vec<(String, MessageRef)> = mock
+            .sent()
+            .iter()
+            .filter_map(|e| match &e.body {
+                UxEventBody::Activity {
+                    card_id,
+                    attempt_id,
+                    line,
+                } if card_id == "C00012" => line.stage.clone().map(|s| (attempt_id.clone(), s)),
+                _ => None,
+            })
+            .collect();
+        let fact = |m: &MessageRef, k: &str| m.args.get(k).cloned();
+        let s = |v: &str| Some(Scalar::Str(v.into()));
+        let n = |v: i64| Some(Scalar::Int(v));
+        assert_eq!(
+            lines
+                .iter()
+                .map(|(a, m)| (
+                    a.as_str(),
+                    fact(m, "check"),
+                    fact(m, "path"),
+                    fact(m, "line")
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "A00051",
+                    s("gate_weakening"),
+                    s("tests/test_orders.py"),
+                    n(42)
+                ),
+                ("A00052", s("ratchet_regressed"), s("src/api.py"), None),
+                ("A00053", s("gate_weakening"), s("src/api.py"), n(58)),
+            ]
+        );
+        // The ratchet line counts against the baseline the engine keeps for this repository (§27.8).
+        let bp: Blueprint = serde_json::from_value(
+            mock.query("blueprint", &serde_json::json!({"goal_id": "G1"}))
+                .unwrap(),
+        )
+        .unwrap();
+        let ratchet = bp
+            .contracts
+            .verification
+            .ratchet
+            .as_ref()
+            .expect("an existing repository's ratchet");
+        let base = ratchet
+            .counts
+            .iter()
+            .find(|c| c.rule_id == "py.ruff.F401" && c.path == "src/api.py")
+            .expect("the baseline of that rule and file")
+            .count;
+        let regressed = &lines[1].1;
+        assert_eq!(
+            (
+                fact(regressed, "rule_id"),
+                fact(regressed, "before"),
+                fact(regressed, "after")
+            ),
+            (s("py.ruff.F401"), n(base), n(base + 1))
+        );
+
+        // Three counted failures at different gates: held after the v4 ladder.
+        let card = card_of(&st, "C00012");
+        let hold = card.hold.as_ref().expect("held");
+        assert_eq!((hold.hold_kind, hold.strikes), (HoldKind::Strikes, 3));
+        let item = &st.todo.decide_now[0];
+        assert_eq!(
+            (item.kind, item.target.clone()),
+            (TodoKind::Unhold, card_ref("C00012"))
+        );
+        assert_eq!(keys_of(item), [("enter", None, Some("diagnosis"))]);
+        let diag = diagnosis(&mut mock, "C00012");
+        diagnosis_of_held(&diag, card);
+        // Each attempt's check code (AttemptBrief.check_stage) is the code of its result line.
+        let codes: Vec<(&str, Option<Scalar>)> = diag
+            .attempts
+            .iter()
+            .map(|a| {
+                let code = a.check_stage.clone().map(Scalar::Str);
+                (a.attempt_id.as_str(), code)
+            })
+            .collect();
+        let line_codes: Vec<(&str, Option<Scalar>)> = lines
+            .iter()
+            .map(|(a, m)| (a.as_str(), fact(m, "check")))
+            .collect();
+        assert_eq!(codes, line_codes);
+        // Non-executing checks: nothing ran after them, so no failed test and no verdict.
+        assert!(diag.attempts.iter().all(|a| a.outcome == Outcome::TaskFail
+            && a.failed_tests.is_empty()
+            && a.verdict.is_none()
+            && a.mode == AttemptMode::Normal));
+        assert!(diag.premise_report.is_none() && diag.same_gate.is_none());
+        // The last finding's file and line: in the summary's facts, the diff and the check log.
+        let first = &diag.summary.0;
+        assert_eq!(
+            (
+                fact(first, "check"),
+                fact(first, "path"),
+                fact(first, "line")
+            ),
+            (s("gate_weakening"), s("src/api.py"), n(58))
+        );
+        assert!(diag.diff.files.iter().any(|f| f.path == "src/api.py"));
+        assert!(
+            diag.log_tail
+                .iter()
+                .any(|l| l.origin == TextOrigin::Engine && l.text.contains("src/api.py:58"))
+        );
+        assert_eq!(mock.state(), &st, "the diagnosis is read-only");
+
+        // 1 a hint: lifting a three-strike hold is human-only (§31 I2).
+        let c = challenge_of(act_item(
+            &mut mock,
+            "hint",
+            item,
+            ActionParams::HoldRetryHint {
+                card_id: "C00012".into(),
+                hint: "테스트를 건너뛰거나 예외를 삼키지 말고 잘못된 page 값에 400을 돌려주세요."
+                    .into(),
+            },
+        ));
+        assert_eq!((c.op, c.human_only), (ActionKind::HoldRetryHint, true));
+        assert_eq!(mock.state(), &st, "nothing happens before confirm");
+        assert_eq!(confirm_with(&mut mock, "c", &c).status, ActionStatus::Done);
+        let st = mock.state();
+        let card = card_of(st, "C00012");
+        assert_eq!((card.state, card.hold.as_ref()), (CardState::Ready, None));
+        assert!(st.todo.decide_now.is_empty());
+        agrees_throughout(&mock);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s4_proof_failed_holds_back_the_m1_preview_and_no_key_passes_over_the_proof() {
+        let mut mock = MockEngine::load("s4_proof_failed").unwrap();
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        board_agrees(&st);
+        let proof_ready = |m: &MockEngine| -> Vec<(Milestone, String)> {
+            m.sent()
+                .iter()
+                .filter_map(|e| match &e.body {
+                    UxEventBody::ProofReady {
+                        milestone,
+                        bundle_id,
+                        card_id: None,
+                        ..
+                    } => Some((*milestone, bundle_id.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let no_preview = |m: &MockEngine| {
+            assert!(
+                !m.sent()
+                    .iter()
+                    .any(|e| matches!(e.body, UxEventBody::M1PreviewReady { .. }))
+            );
+            let st = m.state();
+            assert!(!st.goals[0].preview_ready);
+            assert!(
+                st.todo
+                    .fyi
+                    .iter()
+                    .chain(&st.todo.decide_now)
+                    .all(|i| i.kind != TodoKind::M1Preview)
+            );
+        };
+        assert_eq!(proof_ready(&mock), [(Milestone::M1, "b1".to_owned())]);
+        no_preview(&mock);
+        let item = &st.todo.decide_now[0];
+        assert_eq!(
+            (item.kind, item.urgency, item.target.clone()),
+            (TodoKind::ProofFailed, Urgency::DecideNow, goal_ref())
+        );
+        assert_eq!(
+            keys_of(item),
+            [
+                ("enter", Some(ActionKind::ProofFixCard), None),
+                ("r", Some(ActionKind::ProofRerun), None),
+                ("d", None, Some("proof")),
+            ],
+            "fix, rerun or look: nothing passes over a failed required proof (§26.4)"
+        );
+        assert!(
+            item.actions
+                .iter()
+                .all(|a| !a.human_only && !a.needs_confirm)
+        );
+
+        // d: the bundle from the canonical main; a required check failed, a required one is flaky.
+        let bundle: ProofBundle = serde_json::from_value(
+            mock.query(
+                "proof",
+                &serde_json::json!({"goal_id": "G1", "milestone": "M1"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                bundle.bundle_id.as_str(),
+                bundle.milestone,
+                bundle.card_id.as_deref()
+            ),
+            ("b1", Milestone::M1, None)
+        );
+        let required: Vec<&ProofArtifact> =
+            bundle.artifacts.iter().filter(|a| a.required).collect();
+        let failed = required
+            .iter()
+            .filter(|a| a.status == "fail" && !a.flaky)
+            .count();
+        let flaky = required
+            .iter()
+            .filter(|a| a.flaky && a.status != "pass")
+            .count();
+        assert!(
+            failed > 0 && flaky > 0,
+            "a failed and a flaky required proof"
+        );
+        // The title counts them: a flaky required proof is not a pass (§26.4, §27.8 rule 15).
+        let arg = |i: &TodoItem, k: &str| i.title.args.get(k).cloned();
+        let int = |v: usize| Some(Scalar::Int(v as i64));
+        assert_eq!(
+            (arg(item, "failed"), arg(item, "flaky"), arg(item, "total")),
+            (int(failed), int(flaky), int(required.len()))
+        );
+        // A later milestone's feature is skipped on M1 and not required (§25.5 M1 preview).
+        assert!(
+            bundle
+                .artifacts
+                .iter()
+                .filter(|a| a.status == "skipped")
+                .all(|a| !a.required)
+        );
+
+        // r: rerun after fixing the environment; no longer flaky but still failing, still no preview.
+        let r = act_item(
+            &mut mock,
+            "r",
+            item,
+            ActionParams::ProofRerun {
+                bundle_id: bundle.bundle_id.clone(),
+            },
+        );
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let ready = proof_ready(&mock);
+        let (_, again) = ready.last().unwrap();
+        assert_ne!(again, "b1", "a new bundle");
+        no_preview(&mock);
+        let item = mock.state().todo.decide_now[0].clone();
+        assert_eq!((item.kind, item.version), (TodoKind::ProofFailed, 2));
+        assert_eq!(
+            (arg(&item, "failed"), arg(&item, "flaky")),
+            (int(1), int(0))
+        );
+
+        // Enter: a fix card in M1 with its acceptance test card; the preview still waits.
+        let r = act_item(
+            &mut mock,
+            "f",
+            &item,
+            ActionParams::ProofFixCard {
+                bundle_id: again.clone(),
+            },
+        );
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let st = mock.state();
+        assert!(st.todo.decide_now.is_empty());
+        let row = |id: &str| {
+            let c = card_of(st, id);
+            (c.kind, c.milestone, c.state)
+        };
+        assert_eq!(
+            (row("C00019"), row("C00020")),
+            (
+                (CardKind::Build, Some(Milestone::M1), CardState::Waiting),
+                (CardKind::Test, Some(Milestone::M1), CardState::Ready)
+            )
+        );
+        no_preview(&mock);
+        agrees_throughout(&mock);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s4_hillclimb_decision_offers_more_or_finish_once_the_budget_is_spent_and_holds_nothing() {
+        let mut mock = MockEngine::load("s4_hillclimb_decision").unwrap();
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        board_agrees(&st);
+        let item = &st.todo.decide_now[0];
+        assert_eq!(
+            (item.kind, item.target.clone()),
+            (TodoKind::HillclimbDecision, goal_ref())
+        );
+        // The budget is the blueprint's HillclimbStop; the best result is below its target.
+        let bp: Blueprint = serde_json::from_value(
+            mock.query("blueprint", &serde_json::json!({"goal_id": "G1"}))
+                .unwrap(),
+        )
+        .unwrap();
+        let stop = bp
+            .contracts
+            .work
+            .milestones
+            .iter()
+            .find_map(|m| m.hillclimb.clone())
+            .expect("the experiment milestone's stop rule");
+        // The stop rule's metric is a metric check of the spec; M3 confirms it with the metric and
+        // the submission limits (§27.7 hillclimb row).
+        let metric_checks: Vec<&str> = bp
+            .contracts
+            .verification
+            .checks
+            .iter()
+            .filter_map(|c| match c {
+                Check::MetricCheck(m) => Some(m.check_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(metric_checks, [stop.metric_check.as_str()]);
+        let confirm = bp
+            .contracts
+            .work
+            .milestones
+            .iter()
+            .find(|m| m.milestone == Milestone::M3)
+            .unwrap();
+        let proofs: Vec<ProofKind> = confirm
+            .proofs
+            .iter()
+            .map(|id| {
+                let mut steps = bp.contracts.verification.proofs.iter();
+                steps
+                    .find(|p| &p.proof_id == id)
+                    .expect("a declared proof")
+                    .kind
+            })
+            .collect();
+        assert_eq!(proofs, [ProofKind::Metric, ProofKind::LimitCheck]);
+        let arg = |k: &str| item.title.args.get(k).cloned();
+        let m2 = &st.goals[0].milestones[1];
+        assert_eq!(
+            (arg("experiments"), Some(m2.total)),
+            (stop.max_experiments.map(Scalar::Int), stop.max_experiments),
+            "every experiment of the budget ran"
+        );
+        let (Some(Scalar::Float(best)), Some(Scalar::Float(target))) = (arg("best"), arg("target"))
+        else {
+            panic!("{:?}", item.title.args)
+        };
+        assert!(best < target && stop.target == Some(target));
+        // Experiments without improvement are recorded, not failures: nothing is held.
+        assert!(m2.merged < m2.total && m2.held == 0);
+        assert_eq!(st.counters.held, 0);
+        assert!(st.cards.iter().all(|c| c.hold.is_none()));
+        // One Enter opens one choice: more experiments or finish with this result.
+        let spec = &item.actions[0];
+        assert_eq!(
+            (item.actions.len(), spec.action),
+            (1, Some(ActionKind::HillclimbDecide))
+        );
+        assert!(!spec.human_only && !spec.needs_confirm);
+        let choices: Vec<&str> = spec.params[0]
+            .choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(
+            (spec.params[0].name.as_str(), choices),
+            ("choice", vec!["more", "finish"])
+        );
+
+        // 2: finish with the current result; the M3 confirm card is ready.
+        let r = act_item(
+            &mut mock,
+            "finish",
+            item,
+            ActionParams::HillclimbDecide {
+                goal_id: "G1".into(),
+                choice: "finish".into(),
+            },
+        );
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let st = mock.state();
+        assert!(st.todo.decide_now.is_empty());
+        let confirm = card_of(st, "C00040");
+        assert_eq!(
+            (confirm.milestone, confirm.state),
+            (Some(Milestone::M3), CardState::Ready)
+        );
+        agrees_throughout(&mock);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s4_one_way_review_approves_with_one_key_and_a_one_way_hold_adds_no_strike() {
+        let mut mock = MockEngine::load("s4_one_way_review").unwrap();
+        // The classifier tags a card before it is judged (§25.5 U57 rule 1).
+        let start = mock.scenario_start();
+        for id in ["C00016", "C00017"] {
+            let c = card_of(&start, id);
+            assert!(
+                c.state == CardState::Judging && !c.one_way.is_empty(),
+                "{id}"
+            );
+        }
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        board_agrees(&st);
+        assert_eq!(st.goals[0].approval_mode, ApprovalMode::ReviewImportant);
+        let items = &st.todo.decide_now;
+        assert_eq!(items.len(), 2);
+        for item in items {
+            assert_eq!(item.kind, TodoKind::OneWayReview);
+            let target = item.target.as_ref().unwrap();
+            let card = card_of(&st, &target.id);
+            let kinds: Vec<OneWayKind> = item.one_way.iter().map(|f| f.kind).collect();
+            assert_eq!(kinds, card.one_way, "{}", target.id);
+            // Three lines: what (kind, paths), why it is hard to undo, how to undo.
+            for f in &item.one_way {
+                assert!(!f.paths.is_empty());
+                assert_eq!(
+                    (f.why.key.as_str(), f.undo.key.as_str()),
+                    (
+                        format!("one_way.{}.why", f.kind.as_str()).as_str(),
+                        format!("one_way.{}.undo", f.kind.as_str()).as_str()
+                    )
+                );
+            }
+            assert_eq!(
+                keys_of(item),
+                [
+                    ("enter", Some(ActionKind::OneWayApprove), None),
+                    ("x", Some(ActionKind::OneWayHold), None),
+                    ("d", None, Some("diff")),
+                ]
+            );
+            assert!(
+                item.actions
+                    .iter()
+                    .all(|a| !a.human_only && !a.needs_confirm),
+                "one key, no modal (§27.4)"
+            );
+        }
+        let (mig, api) = (&items[0], &items[1]);
+        assert_eq!(
+            mig.one_way[0].judge_note.as_ref().map(|t| t.origin),
+            Some(TextOrigin::Model)
+        );
+        // d: the diff holds the files the flag names.
+        let diff: DiffView = serde_json::from_value(
+            mock.query("diff", &serde_json::json!({"card_id": "C00016"}))
+                .unwrap(),
+        )
+        .unwrap();
+        for path in &mig.one_way[0].paths {
+            assert!(diff.files.iter().any(|f| &f.path == path), "{path}");
+        }
+
+        // Enter: into the merge queue at once.
+        let r = act_item(
+            &mut mock,
+            "ok",
+            mig,
+            ActionParams::OneWayApprove {
+                card_id: "C00016".into(),
+            },
+        );
+        assert_eq!(r.status, ActionStatus::Done);
+        assert_eq!(card_of(mock.state(), "C00016").state, CardState::Queued);
+        board_agrees(mock.state());
+
+        // x: held as one_way, which is not a failure.
+        let r = act_item(
+            &mut mock,
+            "x",
+            api,
+            ActionParams::OneWayHold {
+                card_id: "C00017".into(),
+            },
+        );
+        assert_eq!(r.status, ActionStatus::Done);
+        let held = mock.state().clone();
+        board_agrees(&held);
+        let card = card_of(&held, "C00017");
+        let hold = card.hold.as_ref().expect("held");
+        assert_eq!((hold.hold_kind, hold.strikes), (HoldKind::OneWay, 0));
+        let unhold = &held.todo.decide_now[0];
+        assert_eq!(unhold.kind, TodoKind::Unhold);
+        assert_eq!(
+            keys_of(unhold),
+            [("enter", Some(ActionKind::OneWayApprove), None)]
+        );
+        assert!(unhold.actions[0].needs_confirm && !unhold.actions[0].human_only);
+
+        // Releasing it asks the normal confirm, not the human-only one.
+        let c = challenge_of(act_item(
+            &mut mock,
+            "release",
+            unhold,
+            ActionParams::OneWayApprove {
+                card_id: "C00017".into(),
+            },
+        ));
+        assert_eq!((c.op, c.human_only), (ActionKind::OneWayApprove, false));
+        assert_eq!(mock.state(), &held);
+        assert_eq!(confirm_with(&mut mock, "c", &c).status, ActionStatus::Done);
+        let st = mock.state();
+        let card = card_of(st, "C00017");
+        assert_eq!((card.state, card.hold.as_ref()), (CardState::Queued, None));
+        assert!(st.todo.decide_now.is_empty());
+        assert_eq!(st.counters.held, 0);
+        agrees_throughout(&mock);
+        all_used(&mock);
+    }
 }

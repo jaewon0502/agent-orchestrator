@@ -1,0 +1,1210 @@
+{
+  "about": "Three-tab hold after three counted failures at three different gates (acceptance test, judge FAIL, full test), so the v4 ladder ran (effort, then another model) and no premise review: the card is held with a decide-now unhold item whose Enter opens the diagnosis; the diagnosis lists the three attempts with their gates, recommends the vendor the card has not tried and offers the 1-5 menu; asking the AI (5) is view-only and changes nothing, another model (2) and a hint (1) each open a human-only challenge, and confirming the hint releases the hold (DESIGN.md §25.5 three-tab table, §26.4, §27.5, §27.10, §27.14 U26 and hold_ask_ai).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [
+        {
+          "role": "build",
+          "order": [
+            "offering-a",
+            "offering-c",
+            "offering-b"
+          ],
+          "active": [
+            "offering-a",
+            "offering-c",
+            "offering-b"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "1.0.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-a",
+              "reported": "model-a",
+              "served": [
+                "model-a"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            {
+              "harness": "claude",
+              "cli_version": "1.0.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-c",
+              "reported": "model-c",
+              "served": [
+                "model-c"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            {
+              "harness": "agy",
+              "cli_version": "1.0.0",
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [
+                "model-b"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        }
+      ],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 2,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "메모 웹앱에 로그인을 붙여 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": "web_app",
+        "playbook": "feature",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 4,
+            "merged": 2,
+            "running": 1,
+            "held": 0
+          },
+          {
+            "milestone": "M2",
+            "total": 2,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M3",
+            "total": 1,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          }
+        ],
+        "cards_total": 7,
+        "cards_merged": 2,
+        "started_at": 1765396400.0,
+        "updated_at": 1765396400.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00011",
+        "goal_id": "G1",
+        "lineage_id": "L11",
+        "lineage_name": {
+          "text": "가입 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "가입 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00012",
+        "goal_id": "G1",
+        "lineage_id": "L12",
+        "lineage_name": {
+          "text": "가입 화면",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "가입 화면",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00013",
+        "goal_id": "G1",
+        "lineage_id": "L13",
+        "lineage_name": {
+          "text": "로그인 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "로그인 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "pinned",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00014",
+        "goal_id": "G1",
+        "lineage_id": "L14",
+        "lineage_name": {
+          "text": "로그인 화면",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "로그인 화면",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "checking",
+        "activity": {
+          "at": 1765399995.0,
+          "verb": "checking",
+          "object": null,
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 0
+        },
+        "attempt_id": "A00033",
+        "attempt_mode": "normal",
+        "arena_peer": null,
+        "one_way": [],
+        "route": "offering-c",
+        "model": {
+          "harness": "claude",
+          "cli_version": "1.0.0",
+          "vendor": "anthropic",
+          "alias": null,
+          "requested": "model-c",
+          "reported": "model-c",
+          "served": [
+            "model-c"
+          ],
+          "confidence": "cli_reported",
+          "effort": null,
+          "mismatch": false
+        },
+        "place": "local",
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00015",
+        "goal_id": "G1",
+        "lineage_id": "L15",
+        "lineage_name": {
+          "text": "로그인 유지",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "로그인 유지",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "feature",
+        "milestone": "M2",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00016",
+        "goal_id": "G1",
+        "lineage_id": "L16",
+        "lineage_name": {
+          "text": "로그인 유지 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "로그인 유지 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M2",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00017",
+        "goal_id": "G1",
+        "lineage_id": "L17",
+        "lineage_name": {
+          "text": "종단 수락: 가입 → 로그인 → 메모",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "종단 수락: 가입 → 로그인 → 메모",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M3",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      }
+    ],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 12,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00014",
+          "goal_id": "G1",
+          "lineage_id": "L14",
+          "lineage_name": {
+            "text": "로그인 화면",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "로그인 화면",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "build",
+          "playbook": "feature",
+          "milestone": "M1",
+          "state": "held",
+          "activity": null,
+          "attempt_id": "A00033",
+          "attempt_mode": "normal",
+          "arena_peer": null,
+          "one_way": [],
+          "route": "offering-c",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-c",
+            "reported": "model-c",
+            "served": [
+              "model-c"
+            ],
+            "confidence": "cli_reported",
+            "effort": null,
+            "mismatch": false
+          },
+          "place": "local",
+          "elapsed_s": null,
+          "hold": {
+            "hold_kind": "strikes",
+            "strikes": 3,
+            "since": 1765400012.0
+          }
+        }
+      }
+    },
+    {
+      "after_s": 12,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "unhold:C00014",
+          "version": 1,
+          "kind": "unhold",
+          "urgency": "decide_now",
+          "level": "high",
+          "target": {
+            "kind": "C",
+            "id": "C00014"
+          },
+          "title": {
+            "key": "todo.unhold.title",
+            "args": {
+              "card": "C00014",
+              "hold_kind": "strikes",
+              "strikes": 3
+            },
+            "text_args": {
+              "lineage": {
+                "text": "로그인 화면",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
+          },
+          "detail": null,
+          "created_at": 1765400012.0,
+          "actions": [
+            {
+              "query": "diagnosis",
+              "key": "enter",
+              "label": {
+                "key": "todo.unhold.title",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        }
+      }
+    },
+    {
+      "after_s": 12,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G1",
+          "repo_id": "R1",
+          "title": {
+            "text": "메모 웹앱에 로그인을 붙여 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": null,
+          "landing_target": "branch",
+          "form": "web_app",
+          "playbook": "feature",
+          "verify_share": {
+            "target": 0.7,
+            "actual": null
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 4,
+              "merged": 2,
+              "running": 0,
+              "held": 1
+            },
+            {
+              "milestone": "M2",
+              "total": 2,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 1,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 7,
+          "cards_merged": 2,
+          "started_at": 1765396400.0,
+          "updated_at": 1765400012.0,
+          "interrupted": false,
+          "preview_ready": false,
+          "briefing_id": null
+        }
+      }
+    },
+    {
+      "after_s": 12,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 2,
+          "running": 0,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 1,
+          "waiting_human": 1
+        }
+      }
+    }
+  ],
+  "queries": {
+    "diagnosis": {
+      "card_id": "C00014",
+      "lineage_id": "L14",
+      "lineage_name": {
+        "text": "로그인 화면",
+        "origin": "model",
+        "tainted": true,
+        "truncated": false
+      },
+      "hold_kind": "strikes",
+      "strikes": 3,
+      "summary": [
+        {
+          "key": "todo.unhold.title",
+          "args": {
+            "attempt": 3,
+            "check_stage": "full_test",
+            "failed_test": "tests/test_notes.py::test_notes_require_login"
+          },
+          "text_args": {}
+        },
+        {
+          "key": "todo.unhold.title",
+          "args": {
+            "attempt": 2,
+            "verdict": "FAIL",
+            "findings": 2
+          },
+          "text_args": {}
+        },
+        {
+          "key": "todo.unhold.title",
+          "args": {
+            "files": 3,
+            "protected_edits": 0
+          },
+          "text_args": {}
+        }
+      ],
+      "judge_notes": [
+        {
+          "text": "비밀번호가 틀리면 401 대신 500을 돌려줍니다. 사용자 조회가 None일 때를 다루지 않습니다.",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        }
+      ],
+      "attempts": [
+        {
+          "attempt_id": "A00031",
+          "route": "offering-a",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-a",
+            "reported": "model-a",
+            "served": [
+              "model-a"
+            ],
+            "confidence": "cli_reported",
+            "effort": null,
+            "mismatch": false
+          },
+          "outcome": "task_fail",
+          "check_stage": "acceptance",
+          "failed_tests": [
+            "tests/test_login.py::test_login_rejects_bad_password"
+          ],
+          "verdict": null,
+          "verdict_model": null,
+          "diversity": null,
+          "started_at": 1765398500.0,
+          "duration_s": 420,
+          "mode": "normal"
+        },
+        {
+          "attempt_id": "A00032",
+          "route": "offering-a",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-a",
+            "reported": "model-a",
+            "served": [
+              "model-a"
+            ],
+            "confidence": "cli_reported",
+            "effort": "high",
+            "mismatch": false
+          },
+          "outcome": "verifier_fail",
+          "check_stage": null,
+          "failed_tests": [],
+          "verdict": "FAIL",
+          "verdict_model": {
+            "harness": "agy",
+            "cli_version": "1.0.0",
+            "vendor": "google",
+            "alias": null,
+            "requested": "model-b",
+            "reported": "model-b",
+            "served": [
+              "model-b"
+            ],
+            "confidence": "cli_reported",
+            "effort": null,
+            "mismatch": false
+          },
+          "diversity": "cross_vendor",
+          "started_at": 1765399000.0,
+          "duration_s": 380,
+          "mode": "normal"
+        },
+        {
+          "attempt_id": "A00033",
+          "route": "offering-c",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-c",
+            "reported": "model-c",
+            "served": [
+              "model-c"
+            ],
+            "confidence": "cli_reported",
+            "effort": null,
+            "mismatch": false
+          },
+          "outcome": "task_fail",
+          "check_stage": "full_test",
+          "failed_tests": [
+            "tests/test_notes.py::test_notes_require_login"
+          ],
+          "verdict": null,
+          "verdict_model": null,
+          "diversity": null,
+          "started_at": 1765399500.0,
+          "duration_s": 400,
+          "mode": "normal"
+        }
+      ],
+      "diff": {
+        "base_short": "9c1d2e4",
+        "head_short": "b7e01f3",
+        "files": [
+          {
+            "path": "src/auth/login.py",
+            "status": "modified",
+            "added": 14,
+            "removed": 3,
+            "hunks": {
+              "text": "@@ -38,7 +38,18 @@ def login(form):\n-    user = users.get(form.email)\n+    user = users.find(form.email)",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "truncated": false
+          },
+          {
+            "path": "src/notes/views.py",
+            "status": "modified",
+            "added": 4,
+            "removed": 1,
+            "hunks": {
+              "text": "@@ -12,6 +12,9 @@ def list_notes(request):",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "truncated": false
+          },
+          {
+            "path": "src/auth/session.py",
+            "status": "added",
+            "added": 22,
+            "removed": 0,
+            "hunks": {
+              "text": "@@ -0,0 +1,22 @@\n+def current_user(request):",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "truncated": false
+          }
+        ],
+        "truncated": false
+      },
+      "log_tail": [
+        {
+          "text": "FAILED tests/test_notes.py::test_notes_require_login - assert 500 == 401",
+          "origin": "worker",
+          "tainted": true,
+          "truncated": false
+        },
+        {
+          "text": "1 failed, 41 passed in 3.2s",
+          "origin": "worker",
+          "tainted": true,
+          "truncated": false
+        }
+      ],
+      "routes": [
+        {
+          "offering_id": "offering-a",
+          "vendor": "anthropic",
+          "label": {
+            "key": "action.hold_retry_route.label",
+            "args": {
+              "offering_id": "offering-a",
+              "vendor": "anthropic"
+            },
+            "text_args": {}
+          }
+        },
+        {
+          "offering_id": "offering-c",
+          "vendor": "anthropic",
+          "label": {
+            "key": "action.hold_retry_route.label",
+            "args": {
+              "offering_id": "offering-c",
+              "vendor": "anthropic"
+            },
+            "text_args": {}
+          }
+        },
+        {
+          "offering_id": "offering-b",
+          "vendor": "google",
+          "label": {
+            "key": "action.hold_retry_route.label",
+            "args": {
+              "offering_id": "offering-b",
+              "vendor": "google"
+            },
+            "text_args": {}
+          }
+        }
+      ],
+      "actions": [
+        {
+          "action": "hold_retry_hint",
+          "key": "1",
+          "label": {
+            "key": "action.hold_retry_hint.label",
+            "args": {}
+          },
+          "human_only": true,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": [
+            {
+              "name": "hint",
+              "type": "text",
+              "required": true,
+              "max_len": 2000,
+              "choices": []
+            }
+          ]
+        },
+        {
+          "action": "hold_retry_route",
+          "key": "2",
+          "label": {
+            "key": "action.hold_retry_route.label",
+            "args": {}
+          },
+          "human_only": true,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": [
+            {
+              "name": "offering_id",
+              "type": "choice",
+              "required": true,
+              "max_len": null,
+              "choices": [
+                {
+                  "value": "offering-a",
+                  "label": {
+                    "key": "action.hold_retry_route.label",
+                    "args": {
+                      "offering_id": "offering-a"
+                    }
+                  }
+                },
+                {
+                  "value": "offering-c",
+                  "label": {
+                    "key": "action.hold_retry_route.label",
+                    "args": {
+                      "offering_id": "offering-c"
+                    }
+                  }
+                },
+                {
+                  "value": "offering-b",
+                  "label": {
+                    "key": "action.hold_retry_route.label",
+                    "args": {
+                      "offering_id": "offering-b"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "action": "hold_edit_card",
+          "key": "3",
+          "label": {
+            "key": "action.hold_edit_card.label",
+            "args": {}
+          },
+          "human_only": true,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": [
+            {
+              "name": "card_json",
+              "type": "text",
+              "required": true,
+              "max_len": null,
+              "choices": []
+            }
+          ]
+        },
+        {
+          "action": "hold_skip_card",
+          "key": "3",
+          "label": {
+            "key": "action.hold_skip_card.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": true,
+          "destructive": true,
+          "params": []
+        },
+        {
+          "action": "hold_open_workspace",
+          "key": "4",
+          "label": {
+            "key": "action.hold_open_workspace.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": false,
+          "destructive": false,
+          "params": []
+        },
+        {
+          "action": "hold_workspace_done",
+          "key": "4",
+          "label": {
+            "key": "action.hold_workspace_done.label",
+            "args": {}
+          },
+          "human_only": true,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": []
+        },
+        {
+          "action": "hold_ask_ai",
+          "key": "5",
+          "label": {
+            "key": "action.hold_ask_ai.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": false,
+          "destructive": false,
+          "params": []
+        }
+      ],
+      "blocked_dependents": 3,
+      "recommended_route": {
+        "offering_id": "offering-b",
+        "vendor": "google",
+        "label": {
+          "key": "action.hold_retry_route.label",
+          "args": {
+            "offering_id": "offering-b",
+            "vendor": "google"
+          },
+          "text_args": {}
+        }
+      },
+      "recommended_reason": {
+        "key": "action.hold_retry_route.label",
+        "args": {
+          "vendor": "google",
+          "why": "vendor_untried"
+        },
+        "text_args": {}
+      },
+      "premise_report": null,
+      "same_gate": null
+    }
+  },
+  "responses": [
+    {
+      "match": {
+        "action": "hold_ask_ai",
+        "params": {
+          "card_id": "C00014"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done",
+        "result": {
+          "kind": "cause_explain",
+          "explain": {
+            "card_id": "C00014",
+            "model": {
+              "harness": "agy",
+              "cli_version": "1.0.0",
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [
+                "model-b"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            "summary": {
+              "text": "세 시도 모두 비밀번호가 틀렸을 때 401 대신 500을 돌려줍니다. 사용자 조회가 None일 때를 다루지 않습니다.",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "suggested_hint": {
+              "text": "사용자가 없거나 비밀번호가 틀리면 같은 401을 돌려주세요.",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "hold_retry_route",
+        "params": {
+          "card_id": "C00014",
+          "offering_id": "offering-b"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-1",
+          "op": "hold_retry_route",
+          "op_label": {
+            "key": "action.hold_retry_route.label",
+            "args": {},
+            "text_args": {}
+          },
+          "human_only": true,
+          "expires_at": 1765400132.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "hold_retry_hint",
+        "params": {
+          "card_id": "C00014"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-2",
+          "op": "hold_retry_hint",
+          "op_label": {
+            "key": "action.hold_retry_hint.label",
+            "args": {},
+            "text_args": {}
+          },
+          "human_only": true,
+          "expires_at": 1765400132.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-2"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done"
+      },
+      "events": [
+        {
+          "kind": "todo_removed",
+          "item_id": "unhold:C00014"
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00014",
+            "goal_id": "G1",
+            "lineage_id": "L14",
+            "lineage_name": {
+              "text": "로그인 화면",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "로그인 화면",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "build",
+            "playbook": "feature",
+            "milestone": "M1",
+            "state": "ready",
+            "activity": null,
+            "attempt_id": null,
+            "attempt_mode": null,
+            "arena_peer": null,
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": null,
+            "elapsed_s": null,
+            "hold": null
+          }
+        },
+        {
+          "kind": "goal_upsert",
+          "goal": {
+            "goal_id": "G1",
+            "repo_id": "R1",
+            "title": {
+              "text": "메모 웹앱에 로그인을 붙여 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "phase": "running",
+            "approval_mode": "review_important",
+            "metric_scoring": null,
+            "landing_target": "branch",
+            "form": "web_app",
+            "playbook": "feature",
+            "verify_share": {
+              "target": 0.7,
+              "actual": null
+            },
+            "milestones": [
+              {
+                "milestone": "M1",
+                "total": 4,
+                "merged": 2,
+                "running": 0,
+                "held": 0
+              },
+              {
+                "milestone": "M2",
+                "total": 2,
+                "merged": 0,
+                "running": 0,
+                "held": 0
+              },
+              {
+                "milestone": "M3",
+                "total": 1,
+                "merged": 0,
+                "running": 0,
+                "held": 0
+              }
+            ],
+            "cards_total": 7,
+            "cards_merged": 2,
+            "started_at": 1765396400.0,
+            "updated_at": 1765400012.0,
+            "interrupted": false,
+            "preview_ready": false,
+            "briefing_id": null
+          }
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "merged_today": 2,
+            "running": 0,
+            "judging": 0,
+            "merge_queue": 0,
+            "held": 0,
+            "waiting_human": 0
+          }
+        }
+      ]
+    }
+  ]
+}
