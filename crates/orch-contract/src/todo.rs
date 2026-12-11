@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 /// DESIGN.md §27.4 `Urgency`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum Urgency {
     #[serde(rename = "decide_now")]
@@ -35,6 +36,7 @@ impl Urgency {
 
 /// DESIGN.md §27.4 `TodoKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum TodoKind {
     #[serde(rename = "resume_all")]
@@ -303,6 +305,7 @@ pub struct TodoBoard {
 
 /// DESIGN.md §27.4 `GoalStatus`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GoalStatus {
     pub goal_id: String,
@@ -315,6 +318,7 @@ pub struct GoalStatus {
 
 /// DESIGN.md §27.4 `TodoBrief`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TodoBrief {
     pub item_id: String,
@@ -326,6 +330,7 @@ pub struct TodoBrief {
 
 /// DESIGN.md §27.4 `StatusJson`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StatusJson {
     pub contract_version: String,

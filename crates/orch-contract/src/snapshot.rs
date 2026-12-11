@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 /// DESIGN.md §27.3 `RunMode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum RunMode {
     #[serde(rename = "foreground")]
@@ -35,6 +36,7 @@ impl RunMode {
 
 /// DESIGN.md §27.3 `ApprovalMode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum ApprovalMode {
     #[serde(rename = "review_important")]
@@ -57,6 +59,7 @@ impl ApprovalMode {
 
 /// DESIGN.md §27.3 `JudgeDiversity`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum JudgeDiversity {
     #[serde(rename = "cross_vendor")]
@@ -90,6 +93,7 @@ impl JudgeDiversity {
 
 /// DESIGN.md §27.3 `EngineState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum EngineState {
     #[serde(rename = "starting")]
@@ -131,6 +135,7 @@ impl EngineState {
 
 /// DESIGN.md §27.3 `LeaseState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum LeaseState {
     #[serde(rename = "held")]
@@ -164,6 +169,7 @@ impl LeaseState {
 
 /// DESIGN.md §27.3 `GoalPhase`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum GoalPhase {
     #[serde(rename = "intake")]
@@ -258,6 +264,7 @@ impl Milestone {
 
 /// DESIGN.md §27.3 `Locale`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum Locale {
     #[serde(rename = "ko")]
@@ -280,6 +287,7 @@ impl Locale {
 
 /// DESIGN.md §27.3 `PlaybookKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum PlaybookKind {
     #[serde(rename = "feature")]
@@ -378,6 +386,7 @@ pub struct OneWayFlag {
 
 /// DESIGN.md §27.3 `Modes`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Modes {
     pub run_mode: RunMode,
@@ -390,6 +399,7 @@ pub struct Modes {
 
 /// DESIGN.md §27.3 `StopState`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StopState {
     pub scope: String,
@@ -400,6 +410,7 @@ pub struct StopState {
 
 /// DESIGN.md §27.3 `EngineHealth`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct EngineHealth {
     pub state: EngineState,
@@ -422,6 +433,7 @@ pub struct EngineHealth {
 
 /// DESIGN.md §27.3 `Counters`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Counters {
     pub merged_today: i64,
@@ -434,6 +446,7 @@ pub struct Counters {
 
 /// DESIGN.md §27.3 `QuotaSource`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum QuotaSource {
     #[serde(rename = "probe")]
@@ -467,6 +480,7 @@ impl QuotaSource {
 
 /// DESIGN.md §27.3 `QuotaKnowledge`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum QuotaKnowledge {
     #[serde(rename = "exact")]
@@ -514,6 +528,7 @@ pub struct LimitObservation {
 
 /// DESIGN.md §27.3 `LimitRow`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LimitRow {
     pub account: String,

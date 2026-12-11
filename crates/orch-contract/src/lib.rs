@@ -57,3 +57,36 @@ pub use text::{BriefItemKind, DisplayText, Scalar, TargetRef, TextOrigin};
 /// The contract version, `<major>.<minor>`, derived from the notes under `changes/` by
 /// `build.rs`. `ux_hello` exchanges it; a different major opens the screens read-only (§27.1).
 pub const CONTRACT_VERSION: &str = env!("ORCH_CONTRACT_VERSION");
+
+/// The JSON Schema (2020-12) of `orch status --json` (`StatusJson`, DESIGN.md §27.4), as
+/// committed in `status_schema.json`. Only with the `schema` feature, which only xtask turns on.
+///
+/// Every key of every object is required: `StatusJson` has no defaulted keys, and a `None` is
+/// written as `null` (§27.1), which the decoder also demands. schemars leaves `Option` keys out
+/// of `required`, so this adds them.
+#[cfg(feature = "schema")]
+#[must_use]
+pub fn status_schema() -> serde_json::Value {
+    let mut schema = schemars::generate::SchemaSettings::draft2020_12()
+        .into_generator()
+        .into_root_schema_for::<StatusJson>()
+        .to_value();
+    require_every_key(&mut schema);
+    schema
+}
+
+#[cfg(feature = "schema")]
+fn require_every_key(v: &mut serde_json::Value) {
+    use serde_json::Value;
+    match v {
+        Value::Object(m) => {
+            if let Some(Value::Object(props)) = m.get("properties") {
+                let keys = props.keys().cloned().map(Value::String).collect();
+                m.insert("required".into(), Value::Array(keys));
+            }
+            m.values_mut().for_each(require_every_key);
+        }
+        Value::Array(a) => a.iter_mut().for_each(require_every_key),
+        _ => {}
+    }
+}

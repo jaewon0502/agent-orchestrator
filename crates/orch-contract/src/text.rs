@@ -91,6 +91,7 @@ impl TryFrom<DisplayTextWire> for DisplayText {
 /// What an action or a row points at: always a manager id, never text pulled out of a
 /// `DisplayText`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, try_from = "TargetRefWire")]
 pub struct TargetRef {
     pub kind: Kind,
@@ -107,6 +108,7 @@ impl TargetRef {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct TargetRefWire {
     kind: Kind,
