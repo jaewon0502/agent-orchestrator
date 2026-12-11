@@ -1240,6 +1240,11 @@ impl PyEq for serde_json::Value {
     }
 }
 
+/// Python's `==` on two parsed TOML values (for `crate::sizing`).
+pub(crate) fn toml_py_eq(a: &toml::Value, b: &toml::Value) -> bool {
+    a.py_eq(b)
+}
+
 fn map_eq<V: PyEq>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -> bool {
     a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| v.py_eq(w)))
 }

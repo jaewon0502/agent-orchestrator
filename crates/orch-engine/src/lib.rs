@@ -14,4 +14,5 @@ pub mod problem_codes;
 pub mod protected;
 mod pystr;
 pub mod redact;
+pub mod sizing;
 pub mod state;
