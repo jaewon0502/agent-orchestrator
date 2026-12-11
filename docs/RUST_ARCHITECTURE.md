@@ -88,7 +88,7 @@ orch-mergeq-model ─> orch-mergeq
 4. 어댑터 크레이트는 `orch-engine`과 `orch-store`에 의존하지 않는다.
 5. `orch-engine`은 `orch-tui`에 의존하지 않는다.
 
-**강제:** Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패한다. 누가 의존성 한 줄을 더해 이 규칙을 뚫는 것은 `xtask`가 `cargo metadata`로 의존 그래프를 읽어 위 표와 맞는지 CI에서 확인해 막는다. DESIGN §29의 Python import 경계 시험 1~3을 이 검사가 대신한다.
+**강제:** Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패한다. 누가 의존성 한 줄을 더해 이 규칙을 뚫는 것은 `xtask`가 `cargo metadata`로 의존 그래프를 읽어 위 표와 맞는지 CI에서 확인해 막는다. DESIGN §29의 Python import 경계 시험 1~3을 이 검사가 대신한다. 그래프와 금지 규칙은 이 작업 공간의 경로 의존성만 보므로, orch 크레이트(`orch`, `orch-*`, `xtask`)를 git이나 저장소에서 가져오는 의존성은 그 자체로 실패한다(가져오면 위 규칙을 비켜 간다).
 
 ## 6. 계약 표기 번역 규칙
 

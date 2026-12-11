@@ -153,7 +153,7 @@
           "approval_mode": "auto",
           "questions": [
             {
-              "question_id": "Q1",
+              "question_id": "q1",
               "topic": "scope",
               "prompt": {
                 "text": "할 일을 어디에 저장할까요?",
@@ -208,7 +208,11 @@
   "responses": [
     {
       "match": {
-        "action": "phase0_answer"
+        "action": "phase0_answer",
+        "params": {
+          "question_id": "q1",
+          "choice": "1"
+        }
       },
       "response": {
         "request_id": "",
@@ -238,7 +242,7 @@
             "approval_mode": "auto",
             "questions": [
               {
-                "question_id": "Q1",
+                "question_id": "q1",
                 "topic": "scope",
                 "prompt": {
                   "text": "할 일을 어디에 저장할까요?",

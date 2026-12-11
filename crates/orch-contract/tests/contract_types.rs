@@ -179,3 +179,72 @@ fn an_action_request_names_the_action_of_its_params() {
         decodes::<ActionRequest>(&m).unwrap();
     }
 }
+
+#[test]
+fn the_section_27_14_extensions_exist() {
+    // §27.14 '액션·질의 확장': actions, the `hold_ask_ai` answer, queries and setting keys.
+    let actions: Vec<&str> = ActionKind::ALL.iter().map(|a| a.as_str()).collect();
+    for a in [
+        "hold_ask_ai",
+        "card_set_model",
+        "goal_set_models",
+        "undo_goal",
+        "skill_set_excluded",
+        "skills_confirm",
+    ] {
+        assert!(actions.contains(&a), "action {a}");
+        if a != "skills_confirm" {
+            let kind = *ActionKind::ALL.iter().find(|k| k.as_str() == a).unwrap();
+            assert!(!kind.always_human_only(), "{a} is not always human-only");
+        }
+    }
+    let results: Vec<String> = samples::action_result_all()
+        .iter()
+        .map(|r| obj(r)["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(results.contains(&"cause_explain".to_owned()));
+    for q in ["doctor", "skills", "autocomplete", "feature_maps"] {
+        assert!(QUERIES.contains(&q), "query {q}");
+    }
+    let settings: Vec<&str> = SettingKey::ALL.iter().map(|k| k.as_str()).collect();
+    for k in [
+        "ui.mouse",
+        "quota.save_order",
+        "credits.api_daily_cap_usd",
+        "credits.api_use_when",
+        "skills.auto_scan",
+        "parser.enabled",
+        "parser.pins",
+    ] {
+        assert!(settings.contains(&k), "setting {k}");
+        let label = format!("setting.{k}");
+        assert!(
+            MessageKey::ALL.iter().any(|m| m.as_str() == label),
+            "{label}"
+        );
+    }
+    // §27.14 'FailureDiagnosis 확장' and 'Blueprint·PlanPreview 확장': the keys are on the wire.
+    let has = |v: serde_json::Map<String, serde_json::Value>, keys: &[&str]| {
+        for k in keys {
+            assert!(v.contains_key(*k), "{k}");
+        }
+    };
+    has(
+        obj(&samples::failure_diagnosis()),
+        &[
+            "blocked_dependents",
+            "recommended_route",
+            "recommended_reason",
+            "premise_report",
+            "same_gate",
+        ],
+    );
+    has(
+        obj(&samples::blueprint()),
+        &["field_origins", "eta", "applied_skills"],
+    );
+    has(
+        obj(&samples::plan_preview()),
+        &["m1_eta", "total_eta", "limit_safety"],
+    );
+}

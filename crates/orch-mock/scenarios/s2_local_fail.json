@@ -1,0 +1,1136 @@
+{
+  "about": "Screen 2 on an existing repository: the baseline checks fail on a guardrail rule, the goal goes to prep_failed with the [1] AI fix [2] back to blueprint [3] cancel menu and a decide-now item; [1] makes blueprint version 2, preparation runs again and reaches planning. The folder step is skipped because an existing repository is never touched here (DESIGN.md §25.3).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "할 일 목록 CLI에 마감일을 더해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "preparing",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": null,
+        "playbook": "feature",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765399880.0,
+        "updated_at": 1765399880.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [
+      {
+        "goal_id": "G1",
+        "phase": "preparing",
+        "input_text": {
+          "text": "할 일 목록 CLI에 마감일을 더해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "attachments": [],
+        "folder": {
+          "path_display": "~/work/demo",
+          "kind": "git",
+          "default_branch": "main",
+          "dirty_files": 0,
+          "manifests": [
+            "pyproject.toml"
+          ],
+          "languages": [
+            "python"
+          ]
+        },
+        "approval_mode": "review_important",
+        "questions": [],
+        "blueprint": {
+          "goal_id": "G1",
+          "version": 1,
+          "hash": "sha256:g1-v1",
+          "form": "cli",
+          "form_label": null,
+          "summary": {
+            "headline": {
+              "text": "할 일 목록 CLI",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "sections": [
+              {
+                "title": {
+                  "text": "사용 예시",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "body": {
+                  "text": "todo add '우유'",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
+            ]
+          },
+          "contracts": {
+            "verification": {
+              "spec_version": 1,
+              "hash": "vs-g1-1",
+              "seed_check": "seed_smoke",
+              "checks": [
+                {
+                  "kind": "junit",
+                  "check_id": "unit",
+                  "runner": "pytest",
+                  "argv": [
+                    "uv",
+                    "run",
+                    "pytest",
+                    "-q"
+                  ],
+                  "scope": "smoke",
+                  "expect": {
+                    "tests_min": 1,
+                    "failed": 0,
+                    "skipped": 0
+                  }
+                }
+              ],
+              "m1_checks": [
+                "unit"
+              ],
+              "full_test": [],
+              "network": "none",
+              "gpu": "none",
+              "metric_scoring": "local",
+              "proofs": [],
+              "red_on_base": {
+                "demo": "must_fail"
+              },
+              "feature_map_checks": {
+                "areas": [],
+                "format_blocking": true,
+                "max_bytes": 65536,
+                "stale_to_judge": true
+              },
+              "ratchet": null
+            },
+            "environment": {
+              "env_id": "env-g1",
+              "hash": "env-g1-1",
+              "toolchains": [
+                {
+                  "lang": "python",
+                  "manager": "uv",
+                  "version": "3.12"
+                }
+              ],
+              "packages": [],
+              "lockfiles": [],
+              "external_api_mocks": [],
+              "env_policy": {
+                "allow": [],
+                "deny_patterns": [],
+                "passthrough": []
+              },
+              "network": {
+                "checks": "none",
+                "install_registries": []
+              },
+              "gpu": {
+                "cuda": false,
+                "mps": false
+              },
+              "local_env": null,
+              "metric_docker": null
+            },
+            "work": {
+              "zones": [],
+              "milestones": [
+                {
+                  "milestone": "M1",
+                  "role": "demo",
+                  "goal": {
+                    "text": "M1 demo",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "done_when": [],
+                  "proofs": [],
+                  "hillclimb": null
+                },
+                {
+                  "milestone": "M2",
+                  "role": "extend",
+                  "goal": {
+                    "text": "M2 extend",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "done_when": [],
+                  "proofs": [],
+                  "hillclimb": null
+                },
+                {
+                  "milestone": "M3",
+                  "role": "accept_sweep",
+                  "goal": {
+                    "text": "M3 accept_sweep",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "done_when": [],
+                  "proofs": [],
+                  "hillclimb": null
+                }
+              ],
+              "landing": {
+                "target": "branch",
+                "available": [
+                  "branch"
+                ],
+                "branch": "orch/G1",
+                "remote": null,
+                "auto_apply": false
+              },
+              "limits": {
+                "preset": "reserve_20",
+                "human_reserve_pct": 20,
+                "time_box_min": null,
+                "allow_api_fallback": false
+              }
+            }
+          },
+          "skeleton": [],
+          "approval_mode": "review_important",
+          "playbook": "feature",
+          "playbook_reason": {
+            "key": "playbook.feature",
+            "args": {},
+            "text_args": {}
+          },
+          "playbook_auto": true,
+          "arena": null,
+          "guardrails": [],
+          "layers": [],
+          "states": [],
+          "transitions": [],
+          "origin": "model",
+          "made_by": null,
+          "created_at": 1765400006.0,
+          "confirmed": {
+            "at": 1765399995.0,
+            "by": "human"
+          },
+          "violations": [],
+          "field_origins": {
+            "form": "ai_decided",
+            "playbook": "ai_auto",
+            "contracts.verification.checks": "ai_auto",
+            "contracts.work.landing.target": "ai_auto"
+          },
+          "eta": {
+            "stage": "blueprint",
+            "elapsed_s": 0,
+            "min_s": null,
+            "max_s": null,
+            "tier": "medium",
+            "provisional": true,
+            "overrun_reason": null,
+            "from_history": false
+          },
+          "applied_skills": []
+        },
+        "prepare": null,
+        "plan": null,
+        "countdown_deadline": null,
+        "failure": null
+      }
+    ],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 1,
+      "event": {
+        "kind": "prepare_progress",
+        "goal_id": "G1",
+        "step": "canonical",
+        "status": "running",
+        "detail": null
+      }
+    },
+    {
+      "after_s": 3,
+      "event": {
+        "kind": "prepare_progress",
+        "goal_id": "G1",
+        "step": "canonical",
+        "status": "ok",
+        "detail": null
+      }
+    },
+    {
+      "after_s": 3,
+      "event": {
+        "kind": "prepare_progress",
+        "goal_id": "G1",
+        "step": "seed_tree",
+        "status": "running",
+        "detail": null
+      }
+    },
+    {
+      "after_s": 5,
+      "event": {
+        "kind": "prepare_progress",
+        "goal_id": "G1",
+        "step": "seed_tree",
+        "status": "ok",
+        "detail": null
+      }
+    },
+    {
+      "after_s": 5,
+      "event": {
+        "kind": "prepare_progress",
+        "goal_id": "G1",
+        "step": "environment",
+        "status": "running",
+        "detail": null
+      }
+    },
+    {
+      "after_s": 7,
+      "event": {
+        "kind": "prepare_progress",
+        "goal_id": "G1",
+        "step": "environment",
+        "status": "ok",
+        "detail": null
+      }
+    },
+    {
+      "after_s": 7,
+      "event": {
+        "kind": "prepare_progress",
+        "goal_id": "G1",
+        "step": "baseline",
+        "status": "running",
+        "detail": null
+      }
+    },
+    {
+      "after_s": 10,
+      "event": {
+        "kind": "prepare_progress",
+        "goal_id": "G1",
+        "step": "baseline",
+        "status": "failed",
+        "detail": {
+          "key": "prepare.baseline",
+          "args": {
+            "rule_id": "ruff:F401"
+          },
+          "text_args": {}
+        }
+      }
+    },
+    {
+      "after_s": 10,
+      "event": {
+        "kind": "phase0_update",
+        "session": {
+          "goal_id": "G1",
+          "phase": "prep_failed",
+          "input_text": {
+            "text": "할 일 목록 CLI에 마감일을 더해 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "attachments": [],
+          "folder": {
+            "path_display": "~/work/demo",
+            "kind": "git",
+            "default_branch": "main",
+            "dirty_files": 0,
+            "manifests": [
+              "pyproject.toml"
+            ],
+            "languages": [
+              "python"
+            ]
+          },
+          "approval_mode": "review_important",
+          "questions": [],
+          "blueprint": {
+            "goal_id": "G1",
+            "version": 1,
+            "hash": "sha256:g1-v1",
+            "form": "cli",
+            "form_label": null,
+            "summary": {
+              "headline": {
+                "text": "할 일 목록 CLI",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "sections": [
+                {
+                  "title": {
+                    "text": "사용 예시",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "todo add '우유'",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ]
+            },
+            "contracts": {
+              "verification": {
+                "spec_version": 1,
+                "hash": "vs-g1-1",
+                "seed_check": "seed_smoke",
+                "checks": [
+                  {
+                    "kind": "junit",
+                    "check_id": "unit",
+                    "runner": "pytest",
+                    "argv": [
+                      "uv",
+                      "run",
+                      "pytest",
+                      "-q"
+                    ],
+                    "scope": "smoke",
+                    "expect": {
+                      "tests_min": 1,
+                      "failed": 0,
+                      "skipped": 0
+                    }
+                  }
+                ],
+                "m1_checks": [
+                  "unit"
+                ],
+                "full_test": [],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {
+                  "demo": "must_fail"
+                },
+                "feature_map_checks": {
+                  "areas": [],
+                  "format_blocking": true,
+                  "max_bytes": 65536,
+                  "stale_to_judge": true
+                },
+                "ratchet": null
+              },
+              "environment": {
+                "env_id": "env-g1",
+                "hash": "env-g1-1",
+                "toolchains": [
+                  {
+                    "lang": "python",
+                    "manager": "uv",
+                    "version": "3.12"
+                  }
+                ],
+                "packages": [],
+                "lockfiles": [],
+                "external_api_mocks": [],
+                "env_policy": {
+                  "allow": [],
+                  "deny_patterns": [],
+                  "passthrough": []
+                },
+                "network": {
+                  "checks": "none",
+                  "install_registries": []
+                },
+                "gpu": {
+                  "cuda": false,
+                  "mps": false
+                },
+                "local_env": null,
+                "metric_docker": null
+              },
+              "work": {
+                "zones": [],
+                "milestones": [
+                  {
+                    "milestone": "M1",
+                    "role": "demo",
+                    "goal": {
+                      "text": "M1 demo",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M2",
+                    "role": "extend",
+                    "goal": {
+                      "text": "M2 extend",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M3",
+                    "role": "accept_sweep",
+                    "goal": {
+                      "text": "M3 accept_sweep",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  }
+                ],
+                "landing": {
+                  "target": "branch",
+                  "available": [
+                    "branch"
+                  ],
+                  "branch": "orch/G1",
+                  "remote": null,
+                  "auto_apply": false
+                },
+                "limits": {
+                  "preset": "reserve_20",
+                  "human_reserve_pct": 20,
+                  "time_box_min": null,
+                  "allow_api_fallback": false
+                }
+              }
+            },
+            "skeleton": [],
+            "approval_mode": "review_important",
+            "playbook": "feature",
+            "playbook_reason": {
+              "key": "playbook.feature",
+              "args": {},
+              "text_args": {}
+            },
+            "playbook_auto": true,
+            "arena": null,
+            "guardrails": [],
+            "layers": [],
+            "states": [],
+            "transitions": [],
+            "origin": "model",
+            "made_by": null,
+            "created_at": 1765400006.0,
+            "confirmed": {
+              "at": 1765399995.0,
+              "by": "human"
+            },
+            "violations": [],
+            "field_origins": {
+              "form": "ai_decided",
+              "playbook": "ai_auto",
+              "contracts.verification.checks": "ai_auto",
+              "contracts.work.landing.target": "ai_auto"
+            },
+            "eta": {
+              "stage": "blueprint",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "medium",
+              "provisional": true,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "applied_skills": []
+          },
+          "prepare": {
+            "steps": [
+              [
+                "canonical",
+                "ok"
+              ],
+              [
+                "seed_tree",
+                "ok"
+              ],
+              [
+                "environment",
+                "ok"
+              ],
+              [
+                "baseline",
+                "failed"
+              ]
+            ],
+            "failed_detail": {
+              "key": "prepare.baseline",
+              "args": {
+                "rule_id": "ruff:F401"
+              },
+              "text_args": {}
+            },
+            "log_tail": [
+              {
+                "text": "src/todo/cli.py:3:1: F401 `os` imported but unused",
+                "origin": "external",
+                "tainted": true,
+                "truncated": false
+              }
+            ]
+          },
+          "plan": null,
+          "countdown_deadline": null,
+          "failure": {
+            "menu": "prepare",
+            "actions": [
+              {
+                "action": "prepare_fix_auto",
+                "key": "1",
+                "label": {
+                  "key": "action.prepare_fix_auto.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": false,
+                "destructive": false,
+                "params": []
+              },
+              {
+                "action": "prepare_back_to_blueprint",
+                "key": "2",
+                "label": {
+                  "key": "action.prepare_back_to_blueprint.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": false,
+                "destructive": false,
+                "params": []
+              },
+              {
+                "action": "prepare_cancel",
+                "key": "3",
+                "label": {
+                  "key": "action.prepare_cancel.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": false,
+                "destructive": true,
+                "params": []
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "after_s": 10,
+      "event": {
+        "kind": "goal_phase",
+        "goal_id": "G1",
+        "phase": "prep_failed",
+        "prev": "preparing"
+      }
+    },
+    {
+      "after_s": 10,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "prep_failed:G1",
+          "version": 1,
+          "kind": "prep_failed",
+          "urgency": "decide_now",
+          "level": "high",
+          "target": {
+            "kind": "G",
+            "id": "G1"
+          },
+          "title": {
+            "key": "todo.prep_failed.title",
+            "args": {},
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400010.0,
+          "actions": [
+            {
+              "action": "prepare_fix_auto",
+              "key": "1",
+              "label": {
+                "key": "action.prepare_fix_auto.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            },
+            {
+              "action": "prepare_back_to_blueprint",
+              "key": "2",
+              "label": {
+                "key": "action.prepare_back_to_blueprint.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            },
+            {
+              "action": "prepare_cancel",
+              "key": "3",
+              "label": {
+                "key": "action.prepare_cancel.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": true,
+              "params": []
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "match": {
+        "action": "prepare_fix_auto"
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "todo_removed",
+          "item_id": "prep_failed:G1"
+        },
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G1",
+            "phase": "preparing",
+            "input_text": {
+              "text": "할 일 목록 CLI에 마감일을 더해 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "git",
+              "default_branch": "main",
+              "dirty_files": 0,
+              "manifests": [
+                "pyproject.toml"
+              ],
+              "languages": [
+                "python"
+              ]
+            },
+            "approval_mode": "review_important",
+            "questions": [],
+            "blueprint": {
+              "goal_id": "G1",
+              "version": 2,
+              "hash": "sha256:g1-v2",
+              "form": "cli",
+              "form_label": null,
+              "summary": {
+                "headline": {
+                  "text": "할 일 목록 CLI",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "sections": [
+                  {
+                    "title": {
+                      "text": "사용 예시",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "todo add '우유'",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              "contracts": {
+                "verification": {
+                  "spec_version": 1,
+                  "hash": "vs-g1-1",
+                  "seed_check": "seed_smoke",
+                  "checks": [
+                    {
+                      "kind": "junit",
+                      "check_id": "unit",
+                      "runner": "pytest",
+                      "argv": [
+                        "uv",
+                        "run",
+                        "pytest",
+                        "-q"
+                      ],
+                      "scope": "smoke",
+                      "expect": {
+                        "tests_min": 1,
+                        "failed": 0,
+                        "skipped": 0
+                      }
+                    }
+                  ],
+                  "m1_checks": [
+                    "unit"
+                  ],
+                  "full_test": [],
+                  "network": "none",
+                  "gpu": "none",
+                  "metric_scoring": "local",
+                  "proofs": [],
+                  "red_on_base": {
+                    "demo": "must_fail"
+                  },
+                  "feature_map_checks": {
+                    "areas": [],
+                    "format_blocking": true,
+                    "max_bytes": 65536,
+                    "stale_to_judge": true
+                  },
+                  "ratchet": null
+                },
+                "environment": {
+                  "env_id": "env-g1",
+                  "hash": "env-g1-1",
+                  "toolchains": [
+                    {
+                      "lang": "python",
+                      "manager": "uv",
+                      "version": "3.12"
+                    }
+                  ],
+                  "packages": [],
+                  "lockfiles": [],
+                  "external_api_mocks": [],
+                  "env_policy": {
+                    "allow": [],
+                    "deny_patterns": [],
+                    "passthrough": []
+                  },
+                  "network": {
+                    "checks": "none",
+                    "install_registries": []
+                  },
+                  "gpu": {
+                    "cuda": false,
+                    "mps": false
+                  },
+                  "local_env": null,
+                  "metric_docker": null
+                },
+                "work": {
+                  "zones": [],
+                  "milestones": [
+                    {
+                      "milestone": "M1",
+                      "role": "demo",
+                      "goal": {
+                        "text": "M1 demo",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M2",
+                      "role": "extend",
+                      "goal": {
+                        "text": "M2 extend",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M3",
+                      "role": "accept_sweep",
+                      "goal": {
+                        "text": "M3 accept_sweep",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    }
+                  ],
+                  "landing": {
+                    "target": "branch",
+                    "available": [
+                      "branch"
+                    ],
+                    "branch": "orch/G1",
+                    "remote": null,
+                    "auto_apply": false
+                  },
+                  "limits": {
+                    "preset": "reserve_20",
+                    "human_reserve_pct": 20,
+                    "time_box_min": null,
+                    "allow_api_fallback": false
+                  }
+                }
+              },
+              "skeleton": [],
+              "approval_mode": "review_important",
+              "playbook": "feature",
+              "playbook_reason": {
+                "key": "playbook.feature",
+                "args": {},
+                "text_args": {}
+              },
+              "playbook_auto": true,
+              "arena": null,
+              "guardrails": [],
+              "layers": [],
+              "states": [],
+              "transitions": [],
+              "origin": "model",
+              "made_by": null,
+              "created_at": 1765400006.0,
+              "confirmed": {
+                "at": 1765400040.0,
+                "by": "human"
+              },
+              "violations": [],
+              "field_origins": {
+                "form": "ai_decided",
+                "playbook": "ai_auto",
+                "contracts.verification.checks": "ai_auto",
+                "contracts.work.landing.target": "ai_auto"
+              },
+              "eta": {
+                "stage": "blueprint",
+                "elapsed_s": 0,
+                "min_s": null,
+                "max_s": null,
+                "tier": "medium",
+                "provisional": true,
+                "overrun_reason": null,
+                "from_history": false
+              },
+              "applied_skills": []
+            },
+            "prepare": null,
+            "plan": null,
+            "countdown_deadline": null,
+            "failure": null
+          }
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G1",
+          "phase": "preparing",
+          "prev": "prep_failed"
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "canonical",
+          "status": "running",
+          "detail": null
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "canonical",
+          "status": "ok",
+          "detail": null
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "seed_tree",
+          "status": "running",
+          "detail": null
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "seed_tree",
+          "status": "ok",
+          "detail": null
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "environment",
+          "status": "running",
+          "detail": null
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "environment",
+          "status": "ok",
+          "detail": null
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "baseline",
+          "status": "running",
+          "detail": null
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "baseline",
+          "status": "ok",
+          "detail": null
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "seed_commit",
+          "status": "running",
+          "detail": null
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "seed_commit",
+          "status": "ok",
+          "detail": null
+        },
+        {
+          "kind": "prepare_progress",
+          "goal_id": "G1",
+          "step": "folder_land",
+          "status": "skipped",
+          "detail": null
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G1",
+          "phase": "planning",
+          "prev": "preparing"
+        }
+      ]
+    }
+  ]
+}

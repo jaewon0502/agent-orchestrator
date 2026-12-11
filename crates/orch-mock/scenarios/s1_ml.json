@@ -1,0 +1,652 @@
+{
+  "about": "Screen 1 for an ML goal: hillclimb playbook (baseline, experiments, confirm) with local metric scoring, so the goal row carries the weak-metric-isolation badge; Enter confirms (DESIGN.md §25.2, §26.1).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "리뷰 감정 분류 F1을 0.85까지 올려 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "blueprint",
+        "approval_mode": "review_important",
+        "metric_scoring": "local",
+        "landing_target": "branch",
+        "form": null,
+        "playbook": "hillclimb",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765399940.0,
+        "updated_at": 1765399940.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [
+      {
+        "goal_id": "G1",
+        "phase": "blueprint",
+        "input_text": {
+          "text": "리뷰 감정 분류 F1을 0.85까지 올려 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "attachments": [],
+        "folder": {
+          "path_display": "~/work/demo",
+          "kind": "git",
+          "default_branch": "main",
+          "dirty_files": 0,
+          "manifests": [
+            "pyproject.toml"
+          ],
+          "languages": [
+            "python"
+          ]
+        },
+        "approval_mode": "review_important",
+        "questions": [],
+        "blueprint": null,
+        "prepare": null,
+        "plan": null,
+        "countdown_deadline": null,
+        "failure": null
+      }
+    ],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 6,
+      "event": {
+        "kind": "phase0_update",
+        "session": {
+          "goal_id": "G1",
+          "phase": "blueprint",
+          "input_text": {
+            "text": "리뷰 감정 분류 F1을 0.85까지 올려 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "attachments": [],
+          "folder": {
+            "path_display": "~/work/demo",
+            "kind": "git",
+            "default_branch": "main",
+            "dirty_files": 0,
+            "manifests": [
+              "pyproject.toml"
+            ],
+            "languages": [
+              "python"
+            ]
+          },
+          "approval_mode": "review_important",
+          "questions": [],
+          "blueprint": {
+            "goal_id": "G1",
+            "version": 1,
+            "hash": "sha256:g1-v1",
+            "form": "ml_pipeline",
+            "form_label": null,
+            "summary": {
+              "headline": {
+                "text": "리뷰 감정 분류 F1 올리기",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "sections": [
+                {
+                  "title": {
+                    "text": "파이프라인",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "전처리 → 학습 → 평가",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "title": {
+                    "text": "목표 지표",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "5겹 CV F1 0.85",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ]
+            },
+            "contracts": {
+              "verification": {
+                "spec_version": 1,
+                "hash": "vs-g1-1",
+                "seed_check": "seed_smoke",
+                "checks": [
+                  {
+                    "kind": "junit",
+                    "check_id": "unit",
+                    "runner": "pytest",
+                    "argv": [
+                      "uv",
+                      "run",
+                      "pytest",
+                      "-q"
+                    ],
+                    "scope": "smoke",
+                    "expect": {
+                      "tests_min": 1,
+                      "failed": 0,
+                      "skipped": 0
+                    }
+                  }
+                ],
+                "m1_checks": [
+                  "unit"
+                ],
+                "full_test": [],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {
+                  "experiment": "must_fail"
+                },
+                "feature_map_checks": {
+                  "areas": [],
+                  "format_blocking": true,
+                  "max_bytes": 65536,
+                  "stale_to_judge": true
+                },
+                "ratchet": null
+              },
+              "environment": {
+                "env_id": "env-g1",
+                "hash": "env-g1-1",
+                "toolchains": [
+                  {
+                    "lang": "python",
+                    "manager": "uv",
+                    "version": "3.12"
+                  }
+                ],
+                "packages": [],
+                "lockfiles": [],
+                "external_api_mocks": [],
+                "env_policy": {
+                  "allow": [],
+                  "deny_patterns": [],
+                  "passthrough": []
+                },
+                "network": {
+                  "checks": "none",
+                  "install_registries": []
+                },
+                "gpu": {
+                  "cuda": false,
+                  "mps": false
+                },
+                "local_env": null,
+                "metric_docker": null
+              },
+              "work": {
+                "zones": [],
+                "milestones": [
+                  {
+                    "milestone": "M1",
+                    "role": "baseline",
+                    "goal": {
+                      "text": "M1 baseline",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M2",
+                    "role": "experiment",
+                    "goal": {
+                      "text": "M2 experiment",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": {
+                      "metric_check": "cv_f1",
+                      "target": 0.85,
+                      "min_experiments": 5,
+                      "max_experiments": 20
+                    }
+                  },
+                  {
+                    "milestone": "M3",
+                    "role": "confirm",
+                    "goal": {
+                      "text": "M3 confirm",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  }
+                ],
+                "landing": {
+                  "target": "branch",
+                  "available": [
+                    "branch"
+                  ],
+                  "branch": "orch/G1",
+                  "remote": null,
+                  "auto_apply": false
+                },
+                "limits": {
+                  "preset": "reserve_20",
+                  "human_reserve_pct": 20,
+                  "time_box_min": null,
+                  "allow_api_fallback": false
+                }
+              }
+            },
+            "skeleton": [],
+            "approval_mode": "review_important",
+            "playbook": "hillclimb",
+            "playbook_reason": {
+              "key": "playbook.hillclimb",
+              "args": {},
+              "text_args": {}
+            },
+            "playbook_auto": true,
+            "arena": null,
+            "guardrails": [],
+            "layers": [],
+            "states": [],
+            "transitions": [],
+            "origin": "model",
+            "made_by": null,
+            "created_at": 1765400006.0,
+            "confirmed": null,
+            "violations": [],
+            "field_origins": {
+              "form": "ai_decided",
+              "playbook": "ai_auto",
+              "contracts.verification.checks": "ai_auto",
+              "contracts.work.landing.target": "ai_auto"
+            },
+            "eta": {
+              "stage": "blueprint",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "medium",
+              "provisional": true,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "applied_skills": []
+          },
+          "prepare": null,
+          "plan": null,
+          "countdown_deadline": null,
+          "failure": null
+        }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "match": {
+        "action": "blueprint_confirm"
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G1",
+            "phase": "blueprint",
+            "input_text": {
+              "text": "리뷰 감정 분류 F1을 0.85까지 올려 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "git",
+              "default_branch": "main",
+              "dirty_files": 0,
+              "manifests": [
+                "pyproject.toml"
+              ],
+              "languages": [
+                "python"
+              ]
+            },
+            "approval_mode": "review_important",
+            "questions": [],
+            "blueprint": {
+              "goal_id": "G1",
+              "version": 1,
+              "hash": "sha256:g1-v1",
+              "form": "ml_pipeline",
+              "form_label": null,
+              "summary": {
+                "headline": {
+                  "text": "리뷰 감정 분류 F1 올리기",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "sections": [
+                  {
+                    "title": {
+                      "text": "파이프라인",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "전처리 → 학습 → 평가",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "title": {
+                      "text": "목표 지표",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "5겹 CV F1 0.85",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              "contracts": {
+                "verification": {
+                  "spec_version": 1,
+                  "hash": "vs-g1-1",
+                  "seed_check": "seed_smoke",
+                  "checks": [
+                    {
+                      "kind": "junit",
+                      "check_id": "unit",
+                      "runner": "pytest",
+                      "argv": [
+                        "uv",
+                        "run",
+                        "pytest",
+                        "-q"
+                      ],
+                      "scope": "smoke",
+                      "expect": {
+                        "tests_min": 1,
+                        "failed": 0,
+                        "skipped": 0
+                      }
+                    }
+                  ],
+                  "m1_checks": [
+                    "unit"
+                  ],
+                  "full_test": [],
+                  "network": "none",
+                  "gpu": "none",
+                  "metric_scoring": "local",
+                  "proofs": [],
+                  "red_on_base": {
+                    "experiment": "must_fail"
+                  },
+                  "feature_map_checks": {
+                    "areas": [],
+                    "format_blocking": true,
+                    "max_bytes": 65536,
+                    "stale_to_judge": true
+                  },
+                  "ratchet": null
+                },
+                "environment": {
+                  "env_id": "env-g1",
+                  "hash": "env-g1-1",
+                  "toolchains": [
+                    {
+                      "lang": "python",
+                      "manager": "uv",
+                      "version": "3.12"
+                    }
+                  ],
+                  "packages": [],
+                  "lockfiles": [],
+                  "external_api_mocks": [],
+                  "env_policy": {
+                    "allow": [],
+                    "deny_patterns": [],
+                    "passthrough": []
+                  },
+                  "network": {
+                    "checks": "none",
+                    "install_registries": []
+                  },
+                  "gpu": {
+                    "cuda": false,
+                    "mps": false
+                  },
+                  "local_env": null,
+                  "metric_docker": null
+                },
+                "work": {
+                  "zones": [],
+                  "milestones": [
+                    {
+                      "milestone": "M1",
+                      "role": "baseline",
+                      "goal": {
+                        "text": "M1 baseline",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M2",
+                      "role": "experiment",
+                      "goal": {
+                        "text": "M2 experiment",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": {
+                        "metric_check": "cv_f1",
+                        "target": 0.85,
+                        "min_experiments": 5,
+                        "max_experiments": 20
+                      }
+                    },
+                    {
+                      "milestone": "M3",
+                      "role": "confirm",
+                      "goal": {
+                        "text": "M3 confirm",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    }
+                  ],
+                  "landing": {
+                    "target": "branch",
+                    "available": [
+                      "branch"
+                    ],
+                    "branch": "orch/G1",
+                    "remote": null,
+                    "auto_apply": false
+                  },
+                  "limits": {
+                    "preset": "reserve_20",
+                    "human_reserve_pct": 20,
+                    "time_box_min": null,
+                    "allow_api_fallback": false
+                  }
+                }
+              },
+              "skeleton": [],
+              "approval_mode": "review_important",
+              "playbook": "hillclimb",
+              "playbook_reason": {
+                "key": "playbook.hillclimb",
+                "args": {},
+                "text_args": {}
+              },
+              "playbook_auto": true,
+              "arena": null,
+              "guardrails": [],
+              "layers": [],
+              "states": [],
+              "transitions": [],
+              "origin": "model",
+              "made_by": null,
+              "created_at": 1765400006.0,
+              "confirmed": {
+                "at": 1765400030.0,
+                "by": "human"
+              },
+              "violations": [],
+              "field_origins": {
+                "form": "ai_decided",
+                "playbook": "ai_auto",
+                "contracts.verification.checks": "ai_auto",
+                "contracts.work.landing.target": "ai_auto"
+              },
+              "eta": {
+                "stage": "blueprint",
+                "elapsed_s": 0,
+                "min_s": null,
+                "max_s": null,
+                "tier": "medium",
+                "provisional": true,
+                "overrun_reason": null,
+                "from_history": false
+              },
+              "applied_skills": []
+            },
+            "prepare": null,
+            "plan": null,
+            "countdown_deadline": null,
+            "failure": null
+          }
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G1",
+          "phase": "preparing",
+          "prev": "blueprint"
+        }
+      ]
+    }
+  ]
+}

@@ -1,5 +1,5 @@
 {
-  "about": "Screen 0 in a folder with files but no git: the screen offers [1] git init here, [2] a new subfolder, [3] cancel; [1] starts the goal, no question is needed and the blueprint is made at once (DESIGN.md §25.1 folder table).",
+  "about": "Screen 0 in a folder with files but no git: the folder query says plain, so the screen offers [1] git init here, [2] a new subfolder, [3] cancel; [1] starts the goal, no question is needed and the blueprint is made at once (DESIGN.md §25.1 folder table).",
   "snapshot": {
     "contract_version": "0.6",
     "run_id": "run-1",
@@ -61,6 +61,20 @@
     "recovery": null,
     "banners": [],
     "unread_briefings": 0
+  },
+  "queries": {
+    "folder": {
+      "path_display": "~/work/demo",
+      "kind": "plain",
+      "default_branch": null,
+      "dirty_files": null,
+      "manifests": [
+        "package.json"
+      ],
+      "languages": [
+        "javascript"
+      ]
+    }
   },
   "responses": [
     {

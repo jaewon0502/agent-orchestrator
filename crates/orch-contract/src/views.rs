@@ -222,10 +222,24 @@ pub enum SettingKey {
     Arena,
     #[serde(rename = "seed.guardrails")]
     SeedGuardrails,
+    #[serde(rename = "ui.mouse")]
+    UiMouse,
+    #[serde(rename = "quota.save_order")]
+    QuotaSaveOrder,
+    #[serde(rename = "credits.api_daily_cap_usd")]
+    CreditsApiDailyCapUsd,
+    #[serde(rename = "credits.api_use_when")]
+    CreditsApiUseWhen,
+    #[serde(rename = "skills.auto_scan")]
+    SkillsAutoScan,
+    #[serde(rename = "parser.enabled")]
+    ParserEnabled,
+    #[serde(rename = "parser.pins")]
+    ParserPins,
 }
 
 impl SettingKey {
-    pub const ALL: [SettingKey; 11] = [
+    pub const ALL: [SettingKey; 18] = [
         SettingKey::ApprovalDefault,
         SettingKey::RunMode,
         SettingKey::HumanReservePct,
@@ -237,6 +251,13 @@ impl SettingKey {
         SettingKey::VerifyShareTarget,
         SettingKey::Arena,
         SettingKey::SeedGuardrails,
+        SettingKey::UiMouse,
+        SettingKey::QuotaSaveOrder,
+        SettingKey::CreditsApiDailyCapUsd,
+        SettingKey::CreditsApiUseWhen,
+        SettingKey::SkillsAutoScan,
+        SettingKey::ParserEnabled,
+        SettingKey::ParserPins,
     ];
 
     /// The JSON value.
@@ -253,6 +274,13 @@ impl SettingKey {
             SettingKey::VerifyShareTarget => "quality.verify_share_target",
             SettingKey::Arena => "quality.arena",
             SettingKey::SeedGuardrails => "seed.guardrails",
+            SettingKey::UiMouse => "ui.mouse",
+            SettingKey::QuotaSaveOrder => "quota.save_order",
+            SettingKey::CreditsApiDailyCapUsd => "credits.api_daily_cap_usd",
+            SettingKey::CreditsApiUseWhen => "credits.api_use_when",
+            SettingKey::SkillsAutoScan => "skills.auto_scan",
+            SettingKey::ParserEnabled => "parser.enabled",
+            SettingKey::ParserPins => "parser.pins",
         }
     }
 }
@@ -859,6 +887,19 @@ pub struct FailureDiagnosis {
     pub log_tail: Vec<DisplayText>,
     pub routes: Vec<RouteOption>,
     pub actions: Vec<ActionSpec>,
+    /// §27.14: "n cards wait for this card".
+    pub blocked_dependents: i64,
+    /// §27.14 (U26): one recommended route, a vendor not tried yet.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub recommended_route: Option<RouteOption>,
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub recommended_reason: Option<MessageRef>,
+    /// §27.14 (U54): set when the last attempt was a premise review.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub premise_report: Option<PremiseReport>,
+    /// §27.14 (U54): the gate the last two failures share.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub same_gate: Option<MessageRef>,
 }
 
 /// DESIGN.md §27.10 `PeekEntry`.
