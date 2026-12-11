@@ -3,6 +3,7 @@
 //! platform boundary (daemon, notifications, secrets). Never depends on the TUI
 //! (docs/RUST_ARCHITECTURE.md §5 rule 5).
 
+pub mod control;
 pub mod events;
 pub mod human;
 pub mod peercheck;
