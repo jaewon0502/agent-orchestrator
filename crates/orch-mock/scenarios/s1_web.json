@@ -1,0 +1,598 @@
+{
+  "about": "Screen 1 for a web demo: the blueprint arrives with the prototype playbook chosen automatically, the main states and their transitions; Enter confirms it and preparation starts (DESIGN.md §25.2).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "blueprint",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": null,
+        "playbook": "prototype",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765399940.0,
+        "updated_at": 1765399940.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [
+      {
+        "goal_id": "G1",
+        "phase": "blueprint",
+        "input_text": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "attachments": [],
+        "folder": {
+          "path_display": "~/work/demo",
+          "kind": "empty",
+          "default_branch": null,
+          "dirty_files": null,
+          "manifests": [],
+          "languages": []
+        },
+        "approval_mode": "review_important",
+        "questions": [],
+        "blueprint": null,
+        "prepare": null,
+        "plan": null,
+        "countdown_deadline": null,
+        "failure": null
+      }
+    ],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 6,
+      "event": {
+        "kind": "phase0_update",
+        "session": {
+          "goal_id": "G1",
+          "phase": "blueprint",
+          "input_text": {
+            "text": "주말 해커톤용 동네 맛집 지도 데모",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "attachments": [],
+          "folder": {
+            "path_display": "~/work/demo",
+            "kind": "empty",
+            "default_branch": null,
+            "dirty_files": null,
+            "manifests": [],
+            "languages": []
+          },
+          "approval_mode": "review_important",
+          "questions": [],
+          "blueprint": {
+            "goal_id": "G1",
+            "version": 1,
+            "hash": "sha256:g1-v1",
+            "form": "web_app",
+            "form_label": null,
+            "summary": {
+              "headline": {
+                "text": "동네 맛집 지도",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "sections": [
+                {
+                  "title": {
+                    "text": "데모 흐름",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "지도 열기 → 필터 → 상세",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "title": {
+                    "text": "화면",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "지도, 목록, 상세 카드",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ]
+            },
+            "contracts": {
+              "verification": {
+                "spec_version": 1,
+                "hash": "vs-g1-1",
+                "seed_check": "seed_smoke",
+                "checks": [],
+                "m1_checks": [],
+                "full_test": [],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {
+                  "demo": "must_fail"
+                },
+                "feature_map_checks": {
+                  "areas": [],
+                  "format_blocking": true,
+                  "max_bytes": 65536,
+                  "stale_to_judge": true
+                },
+                "ratchet": null
+              },
+              "environment": {
+                "env_id": "env-g1",
+                "hash": "env-g1-1",
+                "toolchains": [
+                  {
+                    "lang": "typescript",
+                    "manager": "npm",
+                    "version": "22"
+                  }
+                ],
+                "packages": [],
+                "lockfiles": [],
+                "external_api_mocks": [],
+                "env_policy": {
+                  "allow": [],
+                  "deny_patterns": [],
+                  "passthrough": []
+                },
+                "network": {
+                  "checks": "none",
+                  "install_registries": []
+                },
+                "gpu": {
+                  "cuda": false,
+                  "mps": false
+                },
+                "local_env": null,
+                "metric_docker": null
+              },
+              "work": {
+                "zones": [],
+                "milestones": [
+                  {
+                    "milestone": "M1",
+                    "role": "demo",
+                    "goal": {
+                      "text": "M1 demo",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M2",
+                    "role": "extend",
+                    "goal": {
+                      "text": "M2 extend",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M3",
+                    "role": "accept_sweep",
+                    "goal": {
+                      "text": "M3 accept_sweep",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  }
+                ],
+                "landing": {
+                  "target": "branch",
+                  "available": [
+                    "branch"
+                  ],
+                  "branch": "orch/G1",
+                  "remote": null,
+                  "auto_apply": false
+                },
+                "limits": {
+                  "preset": "reserve_20",
+                  "human_reserve_pct": 20,
+                  "time_box_min": null,
+                  "allow_api_fallback": false
+                }
+              }
+            },
+            "skeleton": [],
+            "approval_mode": "review_important",
+            "playbook": "prototype",
+            "playbook_reason": {
+              "key": "playbook.prototype",
+              "args": {},
+              "text_args": {}
+            },
+            "playbook_auto": true,
+            "arena": null,
+            "guardrails": [],
+            "layers": [],
+            "states": [
+              "empty",
+              "loading",
+              "results",
+              "error"
+            ],
+            "transitions": [
+              {
+                "src": "empty",
+                "dst": "loading",
+                "required": false
+              },
+              {
+                "src": "loading",
+                "dst": "results",
+                "required": false
+              },
+              {
+                "src": "loading",
+                "dst": "error",
+                "required": false
+              }
+            ],
+            "origin": "model",
+            "made_by": null,
+            "created_at": 1765400006.0,
+            "confirmed": null,
+            "violations": []
+          },
+          "prepare": null,
+          "plan": null,
+          "countdown_deadline": null,
+          "failure": null
+        }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "match": {
+        "action": "blueprint_confirm"
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G1",
+            "phase": "blueprint",
+            "input_text": {
+              "text": "주말 해커톤용 동네 맛집 지도 데모",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "empty",
+              "default_branch": null,
+              "dirty_files": null,
+              "manifests": [],
+              "languages": []
+            },
+            "approval_mode": "review_important",
+            "questions": [],
+            "blueprint": {
+              "goal_id": "G1",
+              "version": 1,
+              "hash": "sha256:g1-v1",
+              "form": "web_app",
+              "form_label": null,
+              "summary": {
+                "headline": {
+                  "text": "동네 맛집 지도",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "sections": [
+                  {
+                    "title": {
+                      "text": "데모 흐름",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "지도 열기 → 필터 → 상세",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  },
+                  {
+                    "title": {
+                      "text": "화면",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "body": {
+                      "text": "지도, 목록, 상세 카드",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              "contracts": {
+                "verification": {
+                  "spec_version": 1,
+                  "hash": "vs-g1-1",
+                  "seed_check": "seed_smoke",
+                  "checks": [],
+                  "m1_checks": [],
+                  "full_test": [],
+                  "network": "none",
+                  "gpu": "none",
+                  "metric_scoring": "local",
+                  "proofs": [],
+                  "red_on_base": {
+                    "demo": "must_fail"
+                  },
+                  "feature_map_checks": {
+                    "areas": [],
+                    "format_blocking": true,
+                    "max_bytes": 65536,
+                    "stale_to_judge": true
+                  },
+                  "ratchet": null
+                },
+                "environment": {
+                  "env_id": "env-g1",
+                  "hash": "env-g1-1",
+                  "toolchains": [
+                    {
+                      "lang": "typescript",
+                      "manager": "npm",
+                      "version": "22"
+                    }
+                  ],
+                  "packages": [],
+                  "lockfiles": [],
+                  "external_api_mocks": [],
+                  "env_policy": {
+                    "allow": [],
+                    "deny_patterns": [],
+                    "passthrough": []
+                  },
+                  "network": {
+                    "checks": "none",
+                    "install_registries": []
+                  },
+                  "gpu": {
+                    "cuda": false,
+                    "mps": false
+                  },
+                  "local_env": null,
+                  "metric_docker": null
+                },
+                "work": {
+                  "zones": [],
+                  "milestones": [
+                    {
+                      "milestone": "M1",
+                      "role": "demo",
+                      "goal": {
+                        "text": "M1 demo",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M2",
+                      "role": "extend",
+                      "goal": {
+                        "text": "M2 extend",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    },
+                    {
+                      "milestone": "M3",
+                      "role": "accept_sweep",
+                      "goal": {
+                        "text": "M3 accept_sweep",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "done_when": [],
+                      "proofs": [],
+                      "hillclimb": null
+                    }
+                  ],
+                  "landing": {
+                    "target": "branch",
+                    "available": [
+                      "branch"
+                    ],
+                    "branch": "orch/G1",
+                    "remote": null,
+                    "auto_apply": false
+                  },
+                  "limits": {
+                    "preset": "reserve_20",
+                    "human_reserve_pct": 20,
+                    "time_box_min": null,
+                    "allow_api_fallback": false
+                  }
+                }
+              },
+              "skeleton": [],
+              "approval_mode": "review_important",
+              "playbook": "prototype",
+              "playbook_reason": {
+                "key": "playbook.prototype",
+                "args": {},
+                "text_args": {}
+              },
+              "playbook_auto": true,
+              "arena": null,
+              "guardrails": [],
+              "layers": [],
+              "states": [
+                "empty",
+                "loading",
+                "results",
+                "error"
+              ],
+              "transitions": [
+                {
+                  "src": "empty",
+                  "dst": "loading",
+                  "required": false
+                },
+                {
+                  "src": "loading",
+                  "dst": "results",
+                  "required": false
+                },
+                {
+                  "src": "loading",
+                  "dst": "error",
+                  "required": false
+                }
+              ],
+              "origin": "model",
+              "made_by": null,
+              "created_at": 1765400006.0,
+              "confirmed": {
+                "at": 1765400030.0,
+                "by": "human"
+              },
+              "violations": []
+            },
+            "prepare": null,
+            "plan": null,
+            "countdown_deadline": null,
+            "failure": null
+          }
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G1",
+          "phase": "preparing",
+          "prev": "blueprint"
+        }
+      ]
+    }
+  ]
+}
