@@ -4,7 +4,7 @@ Engine port step S0a (`c/engine-deps`, crates/orch-engine/PORTING.md §2, §5). 
 type or behaviour change:
 
 1. The external crates the engine side will use are declared once in the workspace and in
-   `orch-store`, `orch-engine`, `orch-harness` and the two Team A adapters, so that the a2
+   `orch-store` (with `libc`, to create the DB file `O_NOFOLLOW` with mode 0600), `orch-engine`, `orch-harness` and the two Team A adapters, so that the a2
    branches that fill those crates leave `Cargo.lock` as it is: `rusqlite` (bundled SQLite),
    `toml`, `regex`, `libc`, `sha2`, `quick-xml`, `unicode-normalization`, `tar`, `tempfile`.
    No async runtime. `orch-contract` and `orch-client` gain no new dependency.
