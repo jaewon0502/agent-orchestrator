@@ -69,6 +69,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(0-B 상태 스키마): 브랜치 `c/contract-schema`(base `c/contract-reduce`). `orch status --json`의 JSON Schema(2020-12)를 `schemars`로 Rust 타입에서 만들어 `crates/orch-contract/status_schema.json`에 커밋했다. `schemars`는 `orch-contract`의 선택 기능 `schema`로만 들어오고 `xtask`만 켠다. `cargo test`가 "만든 것 == 커밋된 것"을 확인하고, 좋은 값과 나쁜 값 15가지에서 스키마와 디코더의 판정이 같은지도 본다. `TargetRef.id`의 id 형식은 스키마에 없고 디코더만 검사한다. Mock은 다음 조각이다.
 
+2026-12-11(0-B Mock 엔진): 브랜치 `c/mock-engine`(base `c/contract-schema`). `orch-client`에 동기식 `EngineClient` trait(`hello`, `snapshot`, `events(since_seq)`, `act`, `query`)을, `orch-mock`에 시나리오 JSON을 재생하는 `MockEngine`을 넣었다. 시계는 시험이 `advance`로 돌리고, 대본·응답·한도의 모든 이벤트가 `reduce`를 지나며, 한도 줄은 `derive_limit_row`로 만든다. 시나리오는 `home_quota_levels`, `confirm_modal_human_only`, `engine_offline` 셋으로 시작했고, §27.13의 나머지 시나리오는 화면 조각마다 더한다. 시나리오 형식에 설계에 없던 `about`, `quota`, `offline`, 응답 뒤 `events`를 더한 것은 PR에서 확인을 받는다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 

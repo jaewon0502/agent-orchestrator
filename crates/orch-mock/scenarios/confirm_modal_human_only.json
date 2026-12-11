@@ -1,0 +1,150 @@
+{
+  "about": "Resuming after a full stop is human-only: the engine answers needs_confirm with a human_only challenge, the TUI shows the Enter modal, confirm runs the resume (DESIGN.md §27.5, §31 I2).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "paused",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [
+        {
+          "scope": "all",
+          "targets": [],
+          "since": 1765399880.0
+        }
+      ],
+      "paused_reason": "human"
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [],
+    "cards": [],
+    "todo": {
+      "decide_now": [
+        {
+          "item_id": "resume_all:all",
+          "version": 1,
+          "kind": "resume_all",
+          "urgency": "decide_now",
+          "level": "high",
+          "target": null,
+          "title": {
+            "key": "todo.resume_all.title",
+            "args": {},
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765399880.0,
+          "actions": [
+            {
+              "action": "resume",
+              "key": "enter",
+              "label": {
+                "key": "action.resume.label",
+                "args": {}
+              },
+              "human_only": true,
+              "needs_confirm": true,
+              "destructive": false
+            }
+          ]
+        }
+      ],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "responses": [
+    {
+      "match": {
+        "action": "resume",
+        "item_id": "resume_all:all"
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-1",
+          "op": "resume",
+          "op_label": {
+            "key": "action.resume.label",
+            "args": {},
+            "text_args": {}
+          },
+          "human_only": true,
+          "expires_at": 1765400120.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm"
+      },
+      "response": {
+        "request_id": "",
+        "status": "done"
+      },
+      "events": [
+        {
+          "kind": "engine_health",
+          "engine": {
+            "state": "running",
+            "run_id": "run-1",
+            "started_at": 1765399400.0,
+            "heartbeat_age_s": 0.5,
+            "lease": "held",
+            "stops": [],
+            "paused_reason": null
+          }
+        },
+        {
+          "kind": "todo_removed",
+          "item_id": "resume_all:all"
+        }
+      ]
+    }
+  ]
+}
