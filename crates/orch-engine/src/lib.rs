@@ -4,15 +4,18 @@
 //! (docs/RUST_ARCHITECTURE.md §5 rule 5).
 
 pub mod admission;
+pub mod cards;
 pub mod casefold;
 pub mod control;
 pub mod criteria;
 pub mod events;
 pub mod human;
 pub mod junit;
+pub mod model;
 pub mod peercheck;
 pub mod problem_codes;
 pub mod protected;
+mod pyjson;
 mod pystr;
 pub mod redact;
 pub mod sizing;
