@@ -162,6 +162,38 @@ fn nan_and_infinity_are_refused_both_ways() {
         assert!(serde_json::from_str::<WithMap>(&format!(r#"{{"args":{{"x":{bad}}}}}"#)).is_err());
     }
     refuses::<Scalar>("18446744073709551615", "does not fit");
+    // serde_json hands integers past u64::MAX or below i64::MIN to visit_f64; a whole float
+    // at or past 2^63 is refused too, so such a literal never becomes a Float quietly.
+    for big in [
+        "18446744073709551616",
+        "-9223372036854775809", // rounds to exactly -2^63
+        "1e19",
+        "9223372036854775807.0",
+        "-9223372036854775808.0",
+        "1e300",
+    ] {
+        refuses::<Scalar>(big, "does not fit");
+        assert!(serde_json::from_str::<WithMap>(&format!(r#"{{"args":{{"x":{big}}}}}"#)).is_err());
+    }
+    let edge = f64::from_bits((9_223_372_036_854_775_808.0_f64).to_bits() - 1);
+    for ok in [-edge, -1.5e18, -0.0, 12.5, 1.5e18, edge] {
+        round_trip(&Scalar::Float(ok));
+    }
+    assert_eq!(
+        serde_json::from_str::<Scalar>("-9223372036854775808").unwrap(),
+        Scalar::Int(i64::MIN)
+    );
+    for v in [
+        9_223_372_036_854_775_808.0,
+        -9_223_372_036_854_775_808.0,
+        1e19,
+        f64::MAX,
+    ] {
+        assert!(
+            serde_json::to_string(&Scalar::Float(v)).is_err(),
+            "{v} encoded"
+        );
+    }
     for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert!(
             serde_json::to_string(&Scalar::Float(v)).is_err(),
