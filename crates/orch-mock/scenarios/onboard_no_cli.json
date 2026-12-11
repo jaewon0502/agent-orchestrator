@@ -1,0 +1,224 @@
+{
+  "about": "Tier-1 confirmation with no usable CLI, before any manager starts: gemini is found but detect-only, so the no_cli blocker replaces Enter with install guidance and there is no route and no judge; after claude is installed a recheck finds it without a login, l hands the terminal to claude's own login flow and a second recheck finds it logged in, and nothing is created meanwhile (DESIGN.md §23.1 exceptions, §27.5 cli_recheck, cred_connect).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "none",
+      "approval_default": "review_important",
+      "locale": "en",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "starting",
+      "run_id": "run-1",
+      "started_at": null,
+      "heartbeat_age_s": null,
+      "lease": "not_used",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "queries": {
+    "detect": {
+      "at": 1765399992.0,
+      "clis": [
+        {
+          "harness": "gemini",
+          "path_display": "/work/bin/gemini",
+          "version": "0.9.0",
+          "tested": false,
+          "adapter": "detect_only",
+          "login": "unknown",
+          "credential": "unknown",
+          "model_tiers": null,
+          "quota_source": "none",
+          "catalog_source": "none"
+        }
+      ],
+      "docker": {
+        "installed": false,
+        "running": false,
+        "version": null,
+        "memory_gib": null
+      },
+      "git_ok": true,
+      "python_ok": true,
+      "platform": {
+        "os": "macos",
+        "arch": "x86_64",
+        "apple_silicon": false,
+        "gpu": "none",
+        "secrets_backend": "keychain",
+        "daemon_backend": "launchd"
+      },
+      "terminal": {
+        "program": "Apple_Terminal",
+        "truecolor": false,
+        "clipboard": "native",
+        "select_bypass": "todo.resume_all.title"
+      },
+      "folder": {
+        "path_display": "/work/demo",
+        "kind": "empty",
+        "default_branch": null,
+        "dirty_files": null,
+        "manifests": [],
+        "languages": []
+      },
+      "proposal": {
+        "routes": [],
+        "judge_diversity": "none",
+        "run_mode": "foreground",
+        "approval": "review_important",
+        "human_reserve_pct": 20,
+        "allow_api_fallback": false,
+        "locale": "en",
+        "warnings": []
+      },
+      "blockers": [
+        {
+          "code": "no_cli",
+          "message": {
+            "key": "error.not_found",
+            "args": {
+              "what": "cli"
+            },
+            "text_args": {}
+          },
+          "fix": {
+            "key": "action.cli_recheck.label",
+            "args": {
+              "harness": "claude"
+            },
+            "text_args": {}
+          }
+        }
+      ]
+    }
+  },
+  "responses": [
+    {
+      "match": {
+        "action": "cli_recheck",
+        "params": {
+          "harness": "claude"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done",
+        "result": {
+          "kind": "cli_detect",
+          "detect": {
+            "harness": "claude",
+            "path_display": "/work/bin/claude",
+            "version": "2.1.0",
+            "tested": true,
+            "adapter": "available",
+            "login": "missing",
+            "credential": "missing",
+            "model_tiers": 2,
+            "quota_source": "passive",
+            "catalog_source": "observed"
+          }
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "cred_connect",
+        "params": {
+          "harness": "claude"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done",
+        "result": {
+          "kind": "suspend_command",
+          "argv": [
+            "claude"
+          ],
+          "hint": {
+            "key": "action.cred_connect.label",
+            "args": {
+              "harness": "claude"
+            },
+            "text_args": {}
+          }
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "cli_recheck",
+        "params": {
+          "harness": "claude"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done",
+        "result": {
+          "kind": "cli_detect",
+          "detect": {
+            "harness": "claude",
+            "path_display": "/work/bin/claude",
+            "version": "2.1.0",
+            "tested": true,
+            "adapter": "available",
+            "login": "ok",
+            "credential": "ok",
+            "model_tiers": 2,
+            "quota_source": "passive",
+            "catalog_source": "observed"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -93,6 +93,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-12(0-B 화면 5 시나리오): 브랜치 `c/mock-s5`. §27.13의 `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`, `s5_undo`, `s5_proof_web`, `s5_proof_cli`, `s5_proof_ml`, `s5_trusted_base`, `s5_lesson_suggest`, `brief_away`, `brief_morning`을 더했다. 완료 브리핑은 배너와 알림 줄만 올리고 사람이 열 때만 화면 5가 뜬다. 착지는 보통 확인 한 번이고, 더러운 `main`이면 브랜치로 물러나며 까닭을 말한다. 되돌리기는 `expect.merge_id`로 마지막 병합 하나만 되돌리고 실패 횟수 없이 보류한다. 구동 증거, 믿는 범위, 교훈 제안, 자리 비움·아침 요약도 각각 흐름 시험이 있고, 모든 상태에서 카드·계수가 맞는지 보는 시험을 붙였다.
 
+2026-12-12(0-B 온보딩·설정·복구 시나리오): 브랜치 `c/mock-onboard`. §27.13의 `onboard_single_claude`, `onboard_two_clis`, `onboard_no_cli`, `settings_default`, `settings_weaken_human_only`, `promote_macos`, `promote_linux`, `exit_foreground_busy`, `recovery_lease_lost`, `recovery_restart`를 더했다. 1단 확인 화면의 경로 제안(검증은 다른 회사 모델이 먼저, 한 회사뿐이면 다른 등급), CLI가 없을 때 막는 Blocker, 약하게 바꾸는 설정만 Auto에서도 사람 전용 확인을 받는 것, macOS·Linux의 2단 승격 차이, `q` 모달의 세 갈래(백그라운드, 일시정지, 전체 정지)와 그 재개 항목, 임대를 잃었거나 다시 시작했을 때의 복구 배너를 흐름 시험으로 고정했다. 전체 정지는 `main`의 `confirm_modal_human_only`처럼 `paused`·`human`·`stops`에 `all`로 보인다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
