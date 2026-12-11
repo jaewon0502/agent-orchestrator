@@ -1,0 +1,1379 @@
+{
+  "about": "Tier-2 promotion on Linux from settings [o]: every step waits for the human-only Enter modal; the daemon step installs two systemd user units with the enable-linger hint, the setup-token step is skipped because the usual login holds, the remote step is left for later, the webhook step keeps its secret in a 0600 file and sends a test notification, and only finish switches to unattended, ends the foreground lease and moves to tier 2 (DESIGN.md §23.2, §27.5 settings_promote).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [
+        {
+          "role": "plan",
+          "order": [
+            "claude-a",
+            "agy-a"
+          ],
+          "active": [
+            "claude-a",
+            "agy-a"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-a",
+              "reported": "model-a",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-c",
+              "reported": "model-c",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        },
+        {
+          "role": "build",
+          "order": [
+            "claude-b",
+            "agy-b"
+          ],
+          "active": [
+            "claude-b",
+            "agy-b"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-d",
+              "reported": "model-d",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        },
+        {
+          "role": "test",
+          "order": [
+            "agy-b",
+            "claude-b"
+          ],
+          "active": [
+            "agy-b",
+            "claude-b"
+          ],
+          "models": [
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-d",
+              "reported": "model-d",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        },
+        {
+          "role": "verify",
+          "order": [
+            "agy-a",
+            "claude-a"
+          ],
+          "active": [
+            "agy-a",
+            "claude-a"
+          ],
+          "models": [
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-c",
+              "reported": "model-c",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-a",
+              "reported": "model-a",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        }
+      ],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "queries": {
+    "settings": {
+      "rows": [
+        {
+          "key": "credits.api_daily_cap_usd",
+          "scope": null,
+          "value": 5.0,
+          "options": [
+            {
+              "value": 2.0,
+              "label": {
+                "key": "setting.credits.api_daily_cap_usd",
+                "args": {
+                  "value": 2.0
+                },
+                "text_args": {}
+              },
+              "security": "strengthen"
+            },
+            {
+              "value": 5.0,
+              "label": {
+                "key": "setting.credits.api_daily_cap_usd",
+                "args": {
+                  "value": 5.0
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": 10.0,
+              "label": {
+                "key": "setting.credits.api_daily_cap_usd",
+                "args": {
+                  "value": 10.0
+                },
+                "text_args": {}
+              },
+              "security": "weaken"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "credits.api_use_when",
+          "scope": null,
+          "value": "after_subscription",
+          "options": [
+            {
+              "value": "after_subscription",
+              "label": {
+                "key": "setting.credits.api_use_when",
+                "args": {
+                  "value": "after_subscription"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": "always",
+              "label": {
+                "key": "setting.credits.api_use_when",
+                "args": {
+                  "value": "always"
+                },
+                "text_args": {}
+              },
+              "security": "weaken"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "parser.enabled",
+          "scope": null,
+          "value": true,
+          "options": [
+            {
+              "value": true,
+              "label": {
+                "key": "setting.parser.enabled",
+                "args": {
+                  "value": true
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": false,
+              "label": {
+                "key": "setting.parser.enabled",
+                "args": {
+                  "value": false
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "parser.pins",
+          "scope": null,
+          "value": null,
+          "options": [],
+          "disabled_reason": null
+        },
+        {
+          "key": "approval.default",
+          "scope": null,
+          "value": "review_important",
+          "options": [
+            {
+              "value": "review_important",
+              "label": {
+                "key": "setting.approval.default",
+                "args": {
+                  "value": "review_important"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": "auto",
+              "label": {
+                "key": "setting.approval.default",
+                "args": {
+                  "value": "auto"
+                },
+                "text_args": {}
+              },
+              "security": "weaken"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "run.mode",
+          "scope": null,
+          "value": "foreground",
+          "options": [
+            {
+              "value": "foreground",
+              "label": {
+                "key": "setting.run.mode",
+                "args": {
+                  "value": "foreground"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": "unattended",
+              "label": {
+                "key": "setting.run.mode",
+                "args": {
+                  "value": "unattended"
+                },
+                "text_args": {}
+              },
+              "security": "weaken"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "quota.human_reserve_pct",
+          "scope": null,
+          "value": 20,
+          "options": [
+            {
+              "value": 0,
+              "label": {
+                "key": "setting.quota.human_reserve_pct",
+                "args": {
+                  "value": 0
+                },
+                "text_args": {}
+              },
+              "security": "weaken"
+            },
+            {
+              "value": 10,
+              "label": {
+                "key": "setting.quota.human_reserve_pct",
+                "args": {
+                  "value": 10
+                },
+                "text_args": {}
+              },
+              "security": "weaken"
+            },
+            {
+              "value": 20,
+              "label": {
+                "key": "setting.quota.human_reserve_pct",
+                "args": {
+                  "value": 20
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": 30,
+              "label": {
+                "key": "setting.quota.human_reserve_pct",
+                "args": {
+                  "value": 30
+                },
+                "text_args": {}
+              },
+              "security": "strengthen"
+            },
+            {
+              "value": 50,
+              "label": {
+                "key": "setting.quota.human_reserve_pct",
+                "args": {
+                  "value": 50
+                },
+                "text_args": {}
+              },
+              "security": "strengthen"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "quota.save_order",
+          "scope": null,
+          "value": null,
+          "options": [],
+          "disabled_reason": null
+        },
+        {
+          "key": "credits.allow_api_fallback",
+          "scope": null,
+          "value": false,
+          "options": [
+            {
+              "value": false,
+              "label": {
+                "key": "setting.credits.allow_api_fallback",
+                "args": {
+                  "value": false
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": true,
+              "label": {
+                "key": "setting.credits.allow_api_fallback",
+                "args": {
+                  "value": true
+                },
+                "text_args": {}
+              },
+              "security": "weaken"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "skills.auto_scan",
+          "scope": null,
+          "value": true,
+          "options": [
+            {
+              "value": true,
+              "label": {
+                "key": "setting.skills.auto_scan",
+                "args": {
+                  "value": true
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": false,
+              "label": {
+                "key": "setting.skills.auto_scan",
+                "args": {
+                  "value": false
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "landing.default",
+          "scope": null,
+          "value": "branch",
+          "options": [
+            {
+              "value": "branch",
+              "label": {
+                "key": "setting.landing.default",
+                "args": {
+                  "value": "branch"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": "draft_pr",
+              "label": {
+                "key": "setting.landing.default",
+                "args": {
+                  "value": "draft_pr"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": "main",
+              "label": {
+                "key": "setting.landing.default",
+                "args": {
+                  "value": "main"
+                },
+                "text_args": {}
+              },
+              "security": "weaken"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "alerts.desktop",
+          "scope": null,
+          "value": false,
+          "options": [
+            {
+              "value": false,
+              "label": {
+                "key": "setting.alerts.desktop",
+                "args": {
+                  "value": false
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": true,
+              "label": {
+                "key": "setting.alerts.desktop",
+                "args": {
+                  "value": true
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "ui.locale",
+          "scope": null,
+          "value": "auto",
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "setting.ui.locale",
+                "args": {
+                  "value": "auto"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": "ko",
+              "label": {
+                "key": "setting.ui.locale",
+                "args": {
+                  "value": "ko"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": "en",
+              "label": {
+                "key": "setting.ui.locale",
+                "args": {
+                  "value": "en"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "ui.mouse",
+          "scope": null,
+          "value": true,
+          "options": [
+            {
+              "value": true,
+              "label": {
+                "key": "setting.ui.mouse",
+                "args": {
+                  "value": true
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": false,
+              "label": {
+                "key": "setting.ui.mouse",
+                "args": {
+                  "value": false
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "seed.guardrails",
+          "scope": null,
+          "value": "strict",
+          "options": [
+            {
+              "value": "strict",
+              "label": {
+                "key": "setting.seed.guardrails",
+                "args": {
+                  "value": "strict"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": "light",
+              "label": {
+                "key": "setting.seed.guardrails",
+                "args": {
+                  "value": "light"
+                },
+                "text_args": {}
+              },
+              "security": "weaken"
+            },
+            {
+              "value": "off",
+              "label": {
+                "key": "setting.seed.guardrails",
+                "args": {
+                  "value": "off"
+                },
+                "text_args": {}
+              },
+              "security": "weaken"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "quality.premise_review_after",
+          "scope": null,
+          "value": 2,
+          "options": [
+            {
+              "value": 2,
+              "label": {
+                "key": "setting.quality.premise_review_after",
+                "args": {
+                  "value": 2
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": 0,
+              "label": {
+                "key": "setting.quality.premise_review_after",
+                "args": {
+                  "value": 0
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "quality.arena",
+          "scope": null,
+          "value": "ask",
+          "options": [
+            {
+              "value": "ask",
+              "label": {
+                "key": "setting.quality.arena",
+                "args": {
+                  "value": "ask"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": "off",
+              "label": {
+                "key": "setting.quality.arena",
+                "args": {
+                  "value": "off"
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            }
+          ],
+          "disabled_reason": null
+        },
+        {
+          "key": "quality.verify_share_target",
+          "scope": null,
+          "value": 0.7,
+          "options": [
+            {
+              "value": 0.5,
+              "label": {
+                "key": "setting.quality.verify_share_target",
+                "args": {
+                  "value": 0.5
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": 0.6,
+              "label": {
+                "key": "setting.quality.verify_share_target",
+                "args": {
+                  "value": 0.6
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": 0.7,
+              "label": {
+                "key": "setting.quality.verify_share_target",
+                "args": {
+                  "value": 0.7
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            },
+            {
+              "value": 0.8,
+              "label": {
+                "key": "setting.quality.verify_share_target",
+                "args": {
+                  "value": 0.8
+                },
+                "text_args": {}
+              },
+              "security": "neutral"
+            }
+          ],
+          "disabled_reason": null
+        }
+      ],
+      "clis": [
+        {
+          "harness": "claude",
+          "path_display": "/work/bin/claude",
+          "version": "2.1.0",
+          "tested": true,
+          "adapter": "available",
+          "login": "ok",
+          "credential": "ok",
+          "model_tiers": 2,
+          "quota_source": "passive",
+          "catalog_source": "observed"
+        },
+        {
+          "harness": "agy",
+          "path_display": "/work/bin/agy",
+          "version": "1.5.0",
+          "tested": true,
+          "adapter": "available",
+          "login": "ok",
+          "credential": "ok",
+          "model_tiers": 2,
+          "quota_source": "probe",
+          "catalog_source": "free_list"
+        }
+      ],
+      "promote": [
+        {
+          "step": "daemon",
+          "status": "pending",
+          "detail": {
+            "key": "action.settings_promote.label",
+            "args": {
+              "step": "daemon",
+              "backend": "systemd_user",
+              "jobs": 2,
+              "linger": true
+            },
+            "text_args": {}
+          }
+        },
+        {
+          "step": "setup_token",
+          "status": "pending",
+          "detail": null
+        },
+        {
+          "step": "remote",
+          "status": "pending",
+          "detail": null
+        },
+        {
+          "step": "webhook",
+          "status": "pending",
+          "detail": {
+            "key": "action.settings_promote.label",
+            "args": {
+              "step": "webhook",
+              "store": "file_0600"
+            },
+            "text_args": {}
+          }
+        },
+        {
+          "step": "finish",
+          "status": "pending",
+          "detail": null
+        }
+      ]
+    }
+  },
+  "responses": [
+    {
+      "match": {
+        "action": "settings_promote",
+        "params": {
+          "step": "daemon"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-p1",
+          "op": "settings_promote",
+          "op_label": {
+            "key": "action.settings_promote.label",
+            "args": {
+              "step": "daemon"
+            },
+            "text_args": {}
+          },
+          "human_only": true,
+          "expires_at": 1765400120.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-p1"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done",
+        "result": {
+          "kind": "promote_guide",
+          "steps": [
+            {
+              "step": "daemon",
+              "status": "ok",
+              "detail": {
+                "key": "action.settings_promote.label",
+                "args": {
+                  "step": "daemon",
+                  "backend": "systemd_user",
+                  "jobs": 2,
+                  "linger": true
+                },
+                "text_args": {}
+              }
+            },
+            {
+              "step": "setup_token",
+              "status": "skipped",
+              "detail": {
+                "key": "action.settings_promote.label",
+                "args": {
+                  "step": "setup_token",
+                  "login": "ok"
+                },
+                "text_args": {}
+              }
+            },
+            {
+              "step": "remote",
+              "status": "pending",
+              "detail": null
+            },
+            {
+              "step": "webhook",
+              "status": "pending",
+              "detail": {
+                "key": "action.settings_promote.label",
+                "args": {
+                  "step": "webhook",
+                  "store": "file_0600"
+                },
+                "text_args": {}
+              }
+            },
+            {
+              "step": "finish",
+              "status": "pending",
+              "detail": null
+            }
+          ]
+        }
+      },
+      "events": []
+    },
+    {
+      "match": {
+        "action": "settings_promote",
+        "params": {
+          "step": "webhook"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-p2",
+          "op": "settings_promote",
+          "op_label": {
+            "key": "action.settings_promote.label",
+            "args": {
+              "step": "webhook"
+            },
+            "text_args": {}
+          },
+          "human_only": true,
+          "expires_at": 1765400120.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-p2"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done",
+        "result": {
+          "kind": "promote_guide",
+          "steps": [
+            {
+              "step": "daemon",
+              "status": "ok",
+              "detail": {
+                "key": "action.settings_promote.label",
+                "args": {
+                  "step": "daemon",
+                  "backend": "systemd_user",
+                  "jobs": 2,
+                  "linger": true
+                },
+                "text_args": {}
+              }
+            },
+            {
+              "step": "setup_token",
+              "status": "skipped",
+              "detail": {
+                "key": "action.settings_promote.label",
+                "args": {
+                  "step": "setup_token",
+                  "login": "ok"
+                },
+                "text_args": {}
+              }
+            },
+            {
+              "step": "remote",
+              "status": "pending",
+              "detail": null
+            },
+            {
+              "step": "webhook",
+              "status": "ok",
+              "detail": {
+                "key": "action.settings_promote.label",
+                "args": {
+                  "step": "webhook",
+                  "test_sent": true,
+                  "channel": "ntfy",
+                  "store": "file_0600"
+                },
+                "text_args": {}
+              }
+            },
+            {
+              "step": "finish",
+              "status": "pending",
+              "detail": null
+            }
+          ]
+        }
+      },
+      "events": []
+    },
+    {
+      "match": {
+        "action": "settings_promote",
+        "params": {
+          "step": "finish"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-p3",
+          "op": "settings_promote",
+          "op_label": {
+            "key": "action.settings_promote.label",
+            "args": {
+              "step": "finish"
+            },
+            "text_args": {}
+          },
+          "human_only": true,
+          "expires_at": 1765400120.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-p3"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done",
+        "result": {
+          "kind": "promote_guide",
+          "steps": [
+            {
+              "step": "daemon",
+              "status": "ok",
+              "detail": {
+                "key": "action.settings_promote.label",
+                "args": {
+                  "step": "daemon",
+                  "backend": "systemd_user",
+                  "jobs": 2,
+                  "linger": true
+                },
+                "text_args": {}
+              }
+            },
+            {
+              "step": "setup_token",
+              "status": "skipped",
+              "detail": {
+                "key": "action.settings_promote.label",
+                "args": {
+                  "step": "setup_token",
+                  "login": "ok"
+                },
+                "text_args": {}
+              }
+            },
+            {
+              "step": "remote",
+              "status": "skipped",
+              "detail": null
+            },
+            {
+              "step": "webhook",
+              "status": "ok",
+              "detail": {
+                "key": "action.settings_promote.label",
+                "args": {
+                  "step": "webhook",
+                  "test_sent": true,
+                  "channel": "ntfy",
+                  "store": "file_0600"
+                },
+                "text_args": {}
+              }
+            },
+            {
+              "step": "finish",
+              "status": "ok",
+              "detail": {
+                "key": "action.settings_promote.label",
+                "args": {
+                  "step": "finish",
+                  "run_mode": "unattended"
+                },
+                "text_args": {}
+              }
+            }
+          ]
+        }
+      },
+      "events": [
+        {
+          "kind": "modes_changed",
+          "modes": {
+            "run_mode": "unattended",
+            "judge_diversity": "cross_vendor",
+            "approval_default": "review_important",
+            "locale": "ko",
+            "onboarding_tier": 2,
+            "human_reserve_pct": 20
+          }
+        },
+        {
+          "kind": "engine_health",
+          "engine": {
+            "state": "running",
+            "run_id": "run-1",
+            "started_at": 1765399400.0,
+            "heartbeat_age_s": 0.5,
+            "lease": "not_used",
+            "stops": [],
+            "paused_reason": null
+          }
+        },
+        {
+          "kind": "orchestration",
+          "orchestration": {
+            "engine_version": "0.0.1",
+            "run_mode": "unattended",
+            "commander": {
+              "state": "not_yet",
+              "generation": null,
+              "route": null,
+              "model": null,
+              "context_pct": null,
+              "last_turn_at": null,
+              "actions_pending": 0
+            },
+            "roles": [
+              {
+                "role": "plan",
+                "order": [
+                  "claude-a",
+                  "agy-a"
+                ],
+                "active": [
+                  "claude-a",
+                  "agy-a"
+                ],
+                "models": [
+                  {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": null,
+                    "requested": "model-a",
+                    "reported": "model-a",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": null,
+                    "mismatch": false
+                  },
+                  {
+                    "harness": "agy",
+                    "cli_version": "1.5.0",
+                    "vendor": "google",
+                    "alias": null,
+                    "requested": "model-c",
+                    "reported": "model-c",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": null,
+                    "mismatch": false
+                  }
+                ],
+                "skipped": [],
+                "running_attempts": 0
+              },
+              {
+                "role": "build",
+                "order": [
+                  "claude-b",
+                  "agy-b"
+                ],
+                "active": [
+                  "claude-b",
+                  "agy-b"
+                ],
+                "models": [
+                  {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": null,
+                    "requested": "model-b",
+                    "reported": "model-b",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": null,
+                    "mismatch": false
+                  },
+                  {
+                    "harness": "agy",
+                    "cli_version": "1.5.0",
+                    "vendor": "google",
+                    "alias": null,
+                    "requested": "model-d",
+                    "reported": "model-d",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": null,
+                    "mismatch": false
+                  }
+                ],
+                "skipped": [],
+                "running_attempts": 0
+              },
+              {
+                "role": "test",
+                "order": [
+                  "agy-b",
+                  "claude-b"
+                ],
+                "active": [
+                  "agy-b",
+                  "claude-b"
+                ],
+                "models": [
+                  {
+                    "harness": "agy",
+                    "cli_version": "1.5.0",
+                    "vendor": "google",
+                    "alias": null,
+                    "requested": "model-d",
+                    "reported": "model-d",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": null,
+                    "mismatch": false
+                  },
+                  {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": null,
+                    "requested": "model-b",
+                    "reported": "model-b",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": null,
+                    "mismatch": false
+                  }
+                ],
+                "skipped": [],
+                "running_attempts": 0
+              },
+              {
+                "role": "verify",
+                "order": [
+                  "agy-a",
+                  "claude-a"
+                ],
+                "active": [
+                  "agy-a",
+                  "claude-a"
+                ],
+                "models": [
+                  {
+                    "harness": "agy",
+                    "cli_version": "1.5.0",
+                    "vendor": "google",
+                    "alias": null,
+                    "requested": "model-c",
+                    "reported": "model-c",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": null,
+                    "mismatch": false
+                  },
+                  {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": null,
+                    "requested": "model-a",
+                    "reported": "model-a",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": null,
+                    "mismatch": false
+                  }
+                ],
+                "skipped": [],
+                "running_attempts": 0
+              }
+            ],
+            "workers_by_model": [],
+            "verify_share": {
+              "target": 0.7,
+              "actual": null
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

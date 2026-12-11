@@ -29,6 +29,11 @@ fn request(
 /// Scenarios whose flow test acts every scripted response (each such test ends with `all_used`).
 const ACTED: &[&str] = &[
     "confirm_modal_human_only",
+    "exit_foreground_busy",
+    "onboard_no_cli",
+    "promote_linux",
+    "promote_macos",
+    "recovery_lease_lost",
     "s0_auto_one_question",
     "s0_empty_folder",
     "s0_plain_folder",
@@ -43,6 +48,7 @@ const ACTED: &[&str] = &[
     "s2_metric_docker_down",
     "s3_arena",
     "s3_plan_failed",
+    "settings_weaken_human_only",
 ];
 
 #[track_caller]
@@ -1315,4 +1321,970 @@ fn s1_cli_confirms_and_moves_to_preparation() {
     assert_eq!(r.status, ActionStatus::Accepted);
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
     all_used(&mock);
+}
+/// First-run confirmation, settings, tier-2 promotion, the q modal and recovery (DESIGN.md §27.13).
+mod onboarding_settings_recovery {
+    use super::*;
+
+    // Tier-1 confirmation, settings [o] with the tier-2 promotion, the q modal and the recovery banners.
+
+    fn detect_of(mock: &mut MockEngine) -> DetectReport {
+        serde_json::from_value(mock.query("detect", &serde_json::Value::Null).unwrap()).unwrap()
+    }
+
+    fn settings_of(mock: &mut MockEngine) -> SettingsView {
+        serde_json::from_value(mock.query("settings", &serde_json::Value::Null).unwrap()).unwrap()
+    }
+
+    fn act(mock: &mut MockEngine, id: &str, params: ActionParams) -> ActionResponse {
+        mock.act(&request(id, params.action(), None, params))
+            .unwrap()
+    }
+
+    fn confirm_challenge(mock: &mut MockEngine, id: &str, c: &ConfirmChallenge) -> ActionResponse {
+        let params = ActionParams::Confirm {
+            challenge_id: c.challenge_id.clone(),
+        };
+        act(mock, id, params)
+    }
+
+    /// The CLI an offering belongs to: the scenarios name offerings `<harness>-<tier>`.
+    fn harness_of(offering: &str) -> &str {
+        offering.split('-').next().unwrap()
+    }
+
+    /// The tier alias of an offering `<harness>-<tier>`; tier `a` is that company's strongest.
+    fn tier_of(offering: &str) -> &str {
+        offering.split('-').nth(1).unwrap()
+    }
+
+    fn route<'p>(p: &'p OnboardProposal, role: &str) -> &'p [String] {
+        &p.routes
+            .iter()
+            .find(|r| r.role == role)
+            .unwrap()
+            .offering_ids
+    }
+
+    /// DESIGN.md §23.1: the first-run proposal is foreground, review-important, 20 % kept for the
+    /// person and no paid API fallback (§30 X5, X6), and the engine behind the screen shows the same
+    /// modes on the badges (§26.1). Enter starts the foreground manager, so none runs yet: no lease,
+    /// no start time, no goal.
+    #[track_caller]
+    fn assert_first_run_proposal(mock: &MockEngine, report: &DetectReport) {
+        let p = &report.proposal;
+        assert_eq!(
+            (
+                p.run_mode,
+                p.approval,
+                p.human_reserve_pct,
+                p.allow_api_fallback
+            ),
+            (
+                RunMode::Foreground,
+                ApprovalMode::ReviewImportant,
+                20,
+                false
+            )
+        );
+        let m = &mock.state().modes;
+        assert_eq!(
+            (m.run_mode, m.approval_default, m.judge_diversity),
+            (p.run_mode, p.approval, p.judge_diversity)
+        );
+        assert_eq!(
+            (m.human_reserve_pct, m.locale, m.onboarding_tier),
+            (p.human_reserve_pct, p.locale, 1)
+        );
+        let st = mock.state();
+        assert_eq!(
+            (st.engine.state, st.engine.lease, st.engine.started_at),
+            (EngineState::Starting, LeaseState::NotUsed, None),
+            "no manager before Enter"
+        );
+        assert!(st.goals.is_empty() && st.cards.is_empty());
+    }
+
+    #[test]
+    fn onboard_single_claude_judges_with_another_claude_tier_and_opens_screen_0() {
+        let mut mock = MockEngine::load("onboard_single_claude").unwrap();
+        let d = detect_of(&mut mock);
+        assert!(d.blockers.is_empty(), "nothing blocks Enter");
+        let [claude] = d.clis.as_slice() else {
+            panic!("{:?}", d.clis)
+        };
+        assert_eq!(
+            (
+                claude.harness.as_str(),
+                claude.adapter.as_str(),
+                claude.login
+            ),
+            ("claude", "available", LoginState::Ok)
+        );
+        assert_eq!(claude.model_tiers, Some(2));
+        // §23.1 judge table, row 2: one CLI with two tier aliases judges with the other model.
+        let p = &d.proposal;
+        assert_eq!(p.judge_diversity, JudgeDiversity::SameVendorDiffModel);
+        for o in p.routes.iter().flat_map(|r| &r.offering_ids) {
+            assert_eq!(harness_of(o), "claude", "{o}");
+        }
+        assert_ne!(route(p, "build")[0], route(p, "verify")[0]);
+        // The verify role starts with the company's strongest model (§23.1, U56).
+        assert_eq!(tier_of(&route(p, "verify")[0]), "a");
+        // One warning that no other company judges (its key is a stand-in until onboard.* exists).
+        assert_eq!(p.warnings.len(), 1);
+        assert_first_run_proposal(&mock, &d);
+        // No Docker is information only (§24.1); a Mac keeps secrets in the keychain (§27.11).
+        assert!(!d.docker.installed);
+        assert_eq!(
+            (d.platform.os.as_str(), d.platform.secrets_backend),
+            ("macos", SecretsBackend::Keychain)
+        );
+        // The current folder decides screen 0 over home: an empty one starts a new project.
+        assert_eq!(d.folder.kind, FolderKind::Empty);
+        assert!(mock.state().goals.is_empty());
+    }
+
+    #[test]
+    fn onboard_two_clis_routes_both_and_judges_across_vendors() {
+        let mut mock = MockEngine::load("onboard_two_clis").unwrap();
+        let d = detect_of(&mut mock);
+        assert!(d.blockers.is_empty());
+        let harnesses: Vec<&str> = d.clis.iter().map(|c| c.harness.as_str()).collect();
+        assert_eq!(harnesses, ["claude", "agy"]);
+        assert!(
+            d.clis
+                .iter()
+                .all(|c| c.adapter == "available" && c.login == LoginState::Ok)
+        );
+        // U44, U45: claude reports usage in its run stream and has no model list; agy has both probes.
+        let sources: Vec<(QuotaSource, &str)> = d
+            .clis
+            .iter()
+            .map(|c| (c.quota_source, c.catalog_source.as_str()))
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                (QuotaSource::Passive, "observed"),
+                (QuotaSource::Probe, "free_list")
+            ]
+        );
+        // §23.1 judge table, row 1: the other company judges.
+        let p = &d.proposal;
+        assert_eq!(p.judge_diversity, JudgeDiversity::CrossVendor);
+        for r in &p.routes {
+            let mut h: Vec<&str> = r.offering_ids.iter().map(|o| harness_of(o)).collect();
+            h.sort_unstable();
+            assert_eq!(h, ["agy", "claude"], "{}: both CLIs", r.role);
+        }
+        assert_ne!(
+            harness_of(&route(p, "build")[0]),
+            harness_of(&route(p, "verify")[0])
+        );
+        // The verify role starts with that company's strongest model (§23.1, U56).
+        assert_eq!(tier_of(&route(p, "verify")[0]), "a");
+        assert!(p.warnings.is_empty());
+        assert_first_run_proposal(&mock, &d);
+        assert_eq!(
+            (
+                d.platform.os.as_str(),
+                d.platform.secrets_backend,
+                d.platform.daemon_backend.as_str()
+            ),
+            ("linux", SecretsBackend::File0600, "systemd_user")
+        );
+        assert!(d.docker.running, "Docker is information only, not a route");
+        // The person's default branch may have any name (§27.10 RepoProfile.default_branch).
+        assert_eq!(
+            (d.folder.kind, d.folder.default_branch.as_deref()),
+            (FolderKind::Git, Some("trunk"))
+        );
+    }
+
+    #[test]
+    fn onboard_no_cli_blocks_enter_until_claude_is_installed_and_logged_in() {
+        let mut mock = MockEngine::load("onboard_no_cli").unwrap();
+        let d = detect_of(&mut mock);
+        // §23.1 exceptions: no CLI with an adapter. A detect-only CLI does not count.
+        assert!(d.clis.iter().all(|c| c.adapter != "available"));
+        assert_eq!(
+            (d.clis[0].harness.as_str(), d.clis[0].adapter.as_str()),
+            ("gemini", "detect_only")
+        );
+        let codes: Vec<&str> = d.blockers.iter().map(|b| b.code.as_str()).collect();
+        assert_eq!(codes, ["no_cli"]);
+        assert!(d.proposal.routes.is_empty());
+        assert_eq!(d.proposal.judge_diversity, JudgeDiversity::None);
+        // The badges show the proposal and no manager runs: Enter is what would start one.
+        assert_first_run_proposal(&mock, &d);
+
+        let recheck = |mock: &mut MockEngine, id: &str| -> CliDetect {
+            let r = act(
+                mock,
+                id,
+                ActionParams::CliRecheck {
+                    harness: "claude".into(),
+                },
+            );
+            match (r.status, r.result) {
+                (ActionStatus::Done, Some(ActionResult::CliDetect { detect })) => detect,
+                other => panic!("{other:?}"),
+            }
+        };
+        // Installed: found, with an adapter, but not logged in ("로그인 필요 [l]").
+        let found = recheck(&mut mock, "r1");
+        assert_eq!(
+            (found.adapter.as_str(), found.login),
+            ("available", LoginState::Missing)
+        );
+        // l: the engine names the command and the TUI hands it the terminal; no secret crosses the TUI.
+        let r = act(
+            &mut mock,
+            "l",
+            ActionParams::CredConnect {
+                harness: "claude".into(),
+            },
+        );
+        let Some(ActionResult::SuspendCommand { argv, .. }) = r.result else {
+            panic!("{:?}", r.result)
+        };
+        assert_eq!(argv, ["claude"]);
+        let ok = recheck(&mut mock, "r2");
+        assert_eq!(
+            (ok.adapter.as_str(), ok.login, ok.credential.as_str()),
+            ("available", LoginState::Ok, "ok")
+        );
+        assert!(mock.sent().is_empty(), "nothing is made before Enter");
+        all_used(&mock);
+    }
+
+    #[test]
+    fn settings_default_lists_every_key_with_its_default_and_grades_each_option() {
+        let mut mock = MockEngine::load("settings_default").unwrap();
+        let v = settings_of(&mut mock);
+        // One row per key, in the order of the §23.3 table (items 1 to 9).
+        let keys: Vec<&str> = v.rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "credits.api_daily_cap_usd",
+                "credits.api_use_when",
+                "parser.enabled",
+                "parser.pins",
+                "approval.default",
+                "run.mode",
+                "quota.human_reserve_pct",
+                "quota.save_order",
+                "credits.allow_api_fallback",
+                "skills.auto_scan",
+                "landing.default",
+                "alerts.desktop",
+                "ui.locale",
+                "ui.mouse",
+                "seed.guardrails",
+                "quality.premise_review_after",
+                "quality.arena",
+                "quality.verify_share_target",
+            ]
+        );
+        let mut have: Vec<SettingKey> = v.rows.iter().map(|r| r.key).collect();
+        have.sort();
+        let mut all = SettingKey::ALL.to_vec();
+        all.sort();
+        assert_eq!(have, all, "every key once");
+        // §32.2 defaults.
+        let value = |k: SettingKey| v.rows.iter().find(|r| r.key == k).unwrap().value.clone();
+        let s = |t: &str| Scalar::Str(t.into());
+        use SettingKey as K;
+        assert_eq!(
+            [
+                K::ApprovalDefault,
+                K::RunMode,
+                K::LandingDefault,
+                K::SeedGuardrails,
+                K::Arena,
+                K::CreditsApiUseWhen,
+                K::UiLocale
+            ]
+            .map(value),
+            [
+                s("review_important"),
+                s("foreground"),
+                s("branch"),
+                s("strict"),
+                s("ask"),
+                s("after_subscription"),
+                s("auto")
+            ]
+        );
+        assert_eq!(
+            [
+                K::HumanReservePct,
+                K::PremiseReviewAfter,
+                K::VerifyShareTarget,
+                K::CreditsApiDailyCapUsd
+            ]
+            .map(value),
+            [
+                Scalar::Int(20),
+                Scalar::Int(2),
+                Scalar::Float(0.7),
+                Scalar::Float(5.0)
+            ]
+        );
+        assert_eq!(
+            [
+                K::AllowApiFallback,
+                K::AlertsDesktop,
+                K::UiMouse,
+                K::SkillsAutoScan,
+                K::ParserEnabled
+            ]
+            .map(value),
+            [false, false, true, true, true].map(Scalar::Bool)
+        );
+        for r in &v.rows {
+            assert!(r.disabled_reason.is_none(), "{:?}", r.key);
+            if !r.options.is_empty() {
+                let current = r.options.iter().find(|o| o.value == r.value);
+                assert_eq!(
+                    current.map(|o| o.security.as_str()),
+                    Some("neutral"),
+                    "{:?}: the current value is an option, and keeping it changes nothing",
+                    r.key
+                );
+            }
+        }
+        // The weakening choices are exactly those of §23.3 and X8; each needs the human-only modal.
+        let weaken: Vec<(SettingKey, Scalar)> = v
+            .rows
+            .iter()
+            .flat_map(|r| {
+                r.options
+                    .iter()
+                    .filter(|o| o.security == "weaken")
+                    .map(|o| (r.key, o.value.clone()))
+            })
+            .collect();
+        assert_eq!(
+            weaken,
+            [
+                (K::CreditsApiDailyCapUsd, Scalar::Float(10.0)),
+                (K::CreditsApiUseWhen, s("always")),
+                (K::ApprovalDefault, s("auto")),
+                (K::RunMode, s("unattended")),
+                (K::HumanReservePct, Scalar::Int(0)),
+                (K::HumanReservePct, Scalar::Int(10)),
+                (K::AllowApiFallback, Scalar::Bool(true)),
+                (K::LandingDefault, s("main")),
+                (K::SeedGuardrails, s("light")),
+                (K::SeedGuardrails, s("off")),
+            ]
+        );
+        // Strengthening: a lower API cap and a larger reserve; each gets the plain Enter modal.
+        let strengthen: Vec<(SettingKey, Scalar)> = v
+            .rows
+            .iter()
+            .flat_map(|r| {
+                r.options
+                    .iter()
+                    .filter(|o| o.security == "strengthen")
+                    .map(|o| (r.key, o.value.clone()))
+            })
+            .collect();
+        assert_eq!(
+            strengthen,
+            [
+                (K::CreditsApiDailyCapUsd, Scalar::Float(2.0)),
+                (K::HumanReservePct, Scalar::Int(30)),
+                (K::HumanReservePct, Scalar::Int(50)),
+            ]
+        );
+        // §32.2: turning premise review or arena off and lowering the verify share are neutral.
+        for k in [K::PremiseReviewAfter, K::Arena, K::VerifyShareTarget] {
+            let row = v.rows.iter().find(|r| r.key == k).unwrap();
+            assert!(row.options.iter().all(|o| o.security == "neutral"), "{k:?}");
+        }
+        // The badges agree with the rows, and nothing is promoted yet (§23.2 order).
+        let m = &mock.state().modes;
+        assert_eq!(
+            (
+                m.approval_default,
+                m.run_mode,
+                m.human_reserve_pct,
+                m.onboarding_tier
+            ),
+            (ApprovalMode::ReviewImportant, RunMode::Foreground, 20, 1)
+        );
+        let harnesses: Vec<&str> = v.clis.iter().map(|c| c.harness.as_str()).collect();
+        assert_eq!(harnesses, ["claude", "agy"]);
+        let steps: Vec<(PromoteStep, StepStatus)> =
+            v.promote.iter().map(|s| (s.step, s.status)).collect();
+        assert_eq!(steps, PromoteStep::ALL.map(|s| (s, StepStatus::Pending)));
+    }
+
+    #[test]
+    fn settings_weaken_human_only_asks_the_person_only_for_weakening_changes_even_in_auto() {
+        let mut mock = MockEngine::load("settings_weaken_human_only").unwrap();
+        let view = settings_of(&mut mock);
+        let security = |key: SettingKey, value: &Scalar| -> String {
+            let row = view.rows.iter().find(|r| r.key == key).unwrap();
+            let opt = row.options.iter().find(|o| &o.value == value).unwrap();
+            opt.security.clone()
+        };
+        use SettingKey as K;
+        let changes = [
+            (K::PremiseReviewAfter, Scalar::Int(0), false),
+            (K::ApprovalDefault, Scalar::Str("auto".into()), true),
+            (K::SeedGuardrails, Scalar::Str("light".into()), true),
+        ];
+        for (i, (key, value, human_only)) in changes.into_iter().enumerate() {
+            if key == K::SeedGuardrails {
+                // §27.5, §31 I2: Auto does not skip the human-only modal.
+                assert_eq!(mock.state().modes.approval_default, ApprovalMode::Auto);
+            }
+            // The TUI sends the key and the new value; the engine grades the change (§23.3).
+            assert_eq!(security(key, &value) == "weaken", human_only, "{key:?}");
+            let seq = mock.state().seq;
+            let params = ActionParams::SettingsSet {
+                key,
+                value: value.clone(),
+            };
+            let r = act(&mut mock, &format!("s{i}"), params);
+            assert_eq!(
+                r.status,
+                ActionStatus::NeedsConfirm,
+                "{key:?}: always a modal"
+            );
+            let c = r.challenge.unwrap();
+            assert_eq!(
+                (c.op, c.human_only),
+                (ActionKind::SettingsSet, human_only),
+                "{key:?}"
+            );
+            assert_eq!(
+                mock.state().seq,
+                seq,
+                "{key:?}: nothing changes before Enter"
+            );
+            let done = confirm_challenge(&mut mock, &format!("c{i}"), &c);
+            assert_eq!(done.status, ActionStatus::Done, "{key:?}");
+        }
+        assert_eq!(
+            mock.state().modes.approval_default,
+            ApprovalMode::Auto,
+            "the badge shows Auto"
+        );
+        all_used(&mock);
+    }
+
+    /// §23.2 from settings [o]: every step waits for the human-only modal, the steps come in their
+    /// order, the optional setup token and the remote VM may be skipped, and finish switches to
+    /// unattended without the foreground lease. Each platform keeps its own daemon and secret store.
+    fn promote_to_unattended(name: &str, daemon: &str, secrets: SecretsBackend, linger: bool) {
+        let mut mock = MockEngine::load(name).unwrap();
+        let view = settings_of(&mut mock);
+        let pending: Vec<(PromoteStep, StepStatus)> =
+            view.promote.iter().map(|s| (s.step, s.status)).collect();
+        assert_eq!(pending, PromoteStep::ALL.map(|s| (s, StepStatus::Pending)));
+        let st = mock.state();
+        assert_eq!(
+            (st.modes.run_mode, st.modes.onboarding_tier, st.engine.lease),
+            (RunMode::Foreground, 1, LeaseState::Held)
+        );
+        let mut guide = Vec::new();
+        for (i, step) in [
+            PromoteStep::Daemon,
+            PromoteStep::Webhook,
+            PromoteStep::Finish,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = mock.state().seq;
+            let r = act(
+                &mut mock,
+                &format!("p{i}"),
+                ActionParams::SettingsPromote { step },
+            );
+            assert_eq!(r.status, ActionStatus::NeedsConfirm, "{step:?}");
+            let c = r.challenge.unwrap();
+            assert!(ActionKind::SettingsPromote.always_human_only());
+            assert_eq!((c.op, c.human_only), (ActionKind::SettingsPromote, true));
+            assert_eq!(mock.state().seq, seq, "{step:?}: nothing before Enter");
+            let done = confirm_challenge(&mut mock, &format!("c{i}"), &c);
+            assert_eq!(done.status, ActionStatus::Done);
+            let Some(ActionResult::PromoteGuide { steps }) = done.result else {
+                panic!("{step:?}: {:?}", done.result)
+            };
+            let order: Vec<PromoteStep> = steps.iter().map(|s| s.step).collect();
+            assert_eq!(order, PromoteStep::ALL, "§23.2 step order");
+            let this = steps.iter().find(|s| s.step == step).unwrap();
+            assert_eq!(this.status, StepStatus::Ok, "{step:?}");
+            if step != PromoteStep::Finish {
+                // Only finish switches the mode and ends the foreground lease (§23.2 step 5).
+                let st = mock.state();
+                assert_eq!(
+                    (
+                        st.modes.run_mode,
+                        st.orchestration.run_mode,
+                        st.modes.onboarding_tier,
+                        st.engine.lease
+                    ),
+                    (
+                        RunMode::Foreground,
+                        RunMode::Foreground,
+                        1,
+                        LeaseState::Held
+                    ),
+                    "{step:?}: only finish switches"
+                );
+            }
+            guide = steps;
+        }
+        use StepStatus as S;
+        let status: Vec<StepStatus> = guide.iter().map(|s| s.status).collect();
+        assert_eq!(status, [S::Ok, S::Skipped, S::Skipped, S::Ok, S::Ok]);
+        let facts = |step: PromoteStep| {
+            let s = guide.iter().find(|s| s.step == step).unwrap();
+            s.detail.clone().unwrap().args
+        };
+        let d = facts(PromoteStep::Daemon);
+        assert_eq!(d.get("backend"), Some(&Scalar::Str(daemon.into())));
+        assert_eq!(d.get("jobs"), Some(&Scalar::Int(2)), "manager and watcher");
+        assert_eq!(
+            d.get("linger").cloned(),
+            linger.then_some(Scalar::Bool(true))
+        );
+        let w = facts(PromoteStep::Webhook);
+        assert_eq!(w.get("store"), Some(&Scalar::Str(secrets.as_str().into())));
+        assert_eq!(w.get("test_sent"), Some(&Scalar::Bool(true)));
+        // Finish: the blue 'unattended' badge, no foreground lease, tier 2.
+        let st = mock.state();
+        assert_eq!(
+            (st.modes.run_mode, st.orchestration.run_mode),
+            (RunMode::Unattended, RunMode::Unattended)
+        );
+        assert_eq!(
+            (st.engine.lease, st.modes.onboarding_tier),
+            (LeaseState::NotUsed, 2)
+        );
+        all_used(&mock);
+    }
+
+    #[test]
+    fn promote_macos_installs_launchd_jobs_and_keeps_the_webhook_secret_in_the_keychain() {
+        promote_to_unattended("promote_macos", "launchd", SecretsBackend::Keychain, false);
+    }
+
+    #[test]
+    fn promote_linux_installs_systemd_user_units_with_linger_and_keeps_the_webhook_secret_in_a_file()
+     {
+        promote_to_unattended(
+            "promote_linux",
+            "systemd_user",
+            SecretsBackend::File0600,
+            true,
+        );
+    }
+
+    /// What the engine derives from the cards and the to-do items agrees with them (the goal rows,
+    /// the counters and the worker counts), and every stop or pause the person set has its resume
+    /// item in decide-now: a full stop the human-only `resume_all`, a queue pause and a card stop a
+    /// plain-Enter `resume_pause` and `resume_scope` (DESIGN.md §26.4, §26.6, §31 I2).
+    #[track_caller]
+    fn assert_rows_and_resume_items_follow_the_state(st: &Snapshot) {
+        let count = |f: &dyn Fn(&CardRow) -> bool| {
+            i64::try_from(st.cards.iter().filter(|c| f(c)).count()).unwrap()
+        };
+        let in_flight = |c: &CardRow| {
+            matches!(
+                c.state,
+                CardState::Running
+                    | CardState::Checking
+                    | CardState::RedCheck
+                    | CardState::Judging
+                    | CardState::Queued
+                    | CardState::Merging
+                    | CardState::WaitingEnv
+            )
+        };
+        let running = count(&|c| c.state == CardState::Running);
+        let judging = count(&|c| c.state == CardState::Judging);
+        let c = &st.counters;
+        assert_eq!(
+            (c.running, c.judging, c.held, c.waiting_human),
+            (
+                running,
+                judging,
+                count(&|c| c.state == CardState::Held),
+                i64::try_from(st.todo.decide_now.len()).unwrap()
+            ),
+            "counters"
+        );
+        let o = &st.orchestration;
+        let workers: i64 = o.workers_by_model.iter().map(|w| w.running).sum();
+        let attempts: i64 = o.roles.iter().map(|r| r.running_attempts).sum();
+        assert_eq!((workers, attempts), (running, running + judging), "workers");
+        for card in &st.cards {
+            assert!(
+                st.goals.iter().any(|g| g.goal_id == card.goal_id),
+                "{}",
+                card.card_id
+            );
+            let live = card.state == CardState::Running;
+            assert_eq!(
+                (card.attempt_id.is_some(), card.model.is_some()),
+                (live, live),
+                "{}: only a running card has an attempt and a model",
+                card.card_id
+            );
+        }
+        for g in &st.goals {
+            let mine = |m: Option<Milestone>, f: &dyn Fn(&CardRow) -> bool| {
+                count(&|c| {
+                    c.goal_id == g.goal_id && m.is_none_or(|m| c.milestone == Some(m)) && f(c)
+                })
+            };
+            assert_eq!(
+                (g.cards_total, g.cards_merged),
+                (
+                    mine(None, &|_| true),
+                    mine(None, &|c| c.state == CardState::Merged)
+                ),
+                "{}",
+                g.goal_id
+            );
+            for r in &g.milestones {
+                let m = Some(r.milestone);
+                assert_eq!(
+                    (r.total, r.merged, r.running, r.held),
+                    (
+                        mine(m, &|_| true),
+                        mine(m, &|c| c.state == CardState::Merged),
+                        mine(m, &in_flight),
+                        mine(m, &|c| c.state == CardState::Held)
+                    ),
+                    "{} {:?}",
+                    g.goal_id,
+                    r.milestone
+                );
+            }
+        }
+        // D2: one resume item per stop or pause the person set.
+        let mut want: Vec<(TodoKind, Option<String>, bool)> = Vec::new();
+        for stop in &st.engine.stops {
+            match stop.scope.as_str() {
+                "all" => want.push((TodoKind::ResumeAll, None, true)),
+                _ => want.extend(
+                    stop.targets
+                        .iter()
+                        .map(|t| (TodoKind::ResumeScope, Some(t.clone()), false)),
+                ),
+            }
+        }
+        let full_stop = st.engine.stops.iter().any(|s| s.scope == "all");
+        if st.engine.paused_reason.as_deref() == Some("human") && !full_stop {
+            want.push((TodoKind::ResumePause, None, false));
+        }
+        let have: Vec<(TodoKind, Option<String>, bool)> = st
+            .todo
+            .decide_now
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.kind,
+                    TodoKind::ResumeAll | TodoKind::ResumePause | TodoKind::ResumeScope
+                )
+            })
+            .map(|i| {
+                let [resume] = i.actions.as_slice() else {
+                    panic!("{}: {:?}", i.item_id, i.actions)
+                };
+                assert_eq!(resume.action, Some(ActionKind::Resume), "{}", i.item_id);
+                assert_eq!(resume.human_only, resume.needs_confirm, "{}", i.item_id);
+                (
+                    i.kind,
+                    i.target.as_ref().map(|t| t.id.clone()),
+                    resume.human_only,
+                )
+            })
+            .collect();
+        assert_eq!(have, want, "resume items");
+    }
+
+    /// The decide-now items as (kind, item id).
+    fn decide_now_of(st: &Snapshot) -> Vec<(TodoKind, &str)> {
+        st.todo
+            .decide_now
+            .iter()
+            .map(|i| (i.kind, i.item_id.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn exit_foreground_busy_background_keeps_working_pause_lets_attempts_finish_stop_ends_them() {
+        let mut mock = MockEngine::load("exit_foreground_busy").unwrap();
+        let exit = |mock: &mut MockEngine, choice: &str| {
+            let r = act(
+                mock,
+                choice,
+                ActionParams::ExitChoice {
+                    choice: choice.into(),
+                },
+            );
+            assert_eq!(r.status, ActionStatus::Done, "{choice}");
+            assert!(r.challenge.is_none(), "{choice}: no confirm (§27.5)");
+            assert_rows_and_resume_items_follow_the_state(mock.state());
+        };
+        let workers = |st: &Snapshot| -> Vec<(String, CardState, Option<String>)> {
+            ["C00013", "C00015"]
+                .iter()
+                .map(|id| {
+                    let c = st.cards.iter().find(|c| c.card_id == *id).unwrap();
+                    (c.card_id.clone(), c.state, c.attempt_id.clone())
+                })
+                .collect()
+        };
+        // §26.7: the modal is for foreground with work running or waiting.
+        let start = mock.state().clone();
+        assert_eq!(
+            (
+                start.modes.run_mode,
+                start.engine.lease,
+                start.counters.running
+            ),
+            (RunMode::Foreground, LeaseState::Held, 2)
+        );
+        assert_rows_and_resume_items_follow_the_state(&start);
+        assert!(start.todo.decide_now.is_empty());
+
+        // [1] Keep going in the background: the lease is let go and work goes on (§22.3).
+        exit(&mut mock, "background");
+        let st = mock.state();
+        assert_eq!(
+            (
+                st.engine.state,
+                st.engine.lease,
+                st.engine.paused_reason.as_deref()
+            ),
+            (EngineState::Running, LeaseState::Released, None)
+        );
+        assert_eq!(st.modes.run_mode, RunMode::Foreground, "not a promotion");
+        assert_eq!(workers(st), workers(&start), "the workers keep going");
+        assert!(st.todo.decide_now.is_empty(), "nothing to resume");
+        mock.advance(600.0).unwrap();
+        assert_eq!(mock.state().engine.lease, LeaseState::Held, "reopened");
+
+        // [2] Pause and exit: no new attempt, the running ones finish; 'paused', not 'full stop',
+        // lifted from decide-now with a plain Enter.
+        exit(&mut mock, "pause");
+        let st = mock.state();
+        assert_eq!(
+            (
+                st.engine.state,
+                st.engine.lease,
+                st.engine.paused_reason.as_deref()
+            ),
+            (EngineState::Paused, LeaseState::Released, Some("human"))
+        );
+        assert!(st.engine.stops.is_empty());
+        assert_eq!(workers(st), workers(&start), "running attempts finish");
+        assert_eq!(
+            decide_now_of(st),
+            [(TodoKind::ResumePause, "resume_pause:all")]
+        );
+        // Reopening does not lift the person's pause (§26.6): the item is still there.
+        mock.advance(600.0).unwrap();
+        let st = mock.state();
+        assert_eq!(
+            (
+                st.engine.state,
+                st.engine.lease,
+                st.engine.paused_reason.as_deref()
+            ),
+            (EngineState::Paused, LeaseState::Held, Some("human"))
+        );
+        assert_eq!(
+            decide_now_of(st),
+            [(TodoKind::ResumePause, "resume_pause:all")]
+        );
+        assert_rows_and_resume_items_follow_the_state(st);
+
+        // [3] Stop everything (= orch stop): a full stop, no attempt left, and lifting it is
+        // human-only (D2: paused for the person with a stop of scope all).
+        exit(&mut mock, "stop_all");
+        let st = mock.state();
+        assert_eq!(
+            (
+                st.engine.state,
+                st.engine.lease,
+                st.engine.paused_reason.as_deref()
+            ),
+            (EngineState::Paused, LeaseState::Released, Some("human"))
+        );
+        let scopes: Vec<&str> = st.engine.stops.iter().map(|s| s.scope.as_str()).collect();
+        assert_eq!(scopes, ["all"]);
+        assert_eq!(st.counters.running, 0);
+        assert_eq!(
+            workers(st),
+            [
+                ("C00013".to_owned(), CardState::Stopped, None),
+                ("C00015".to_owned(), CardState::Stopped, None)
+            ]
+        );
+        assert_eq!(decide_now_of(st), [(TodoKind::ResumeAll, "resume_all:all")]);
+        all_used(&mock);
+    }
+
+    /// §26.6: the banner names the interrupted goals (running, launching or preparing ones) and the
+    /// cards they have left.
+    #[track_caller]
+    fn assert_banner_names_the_interrupted_goals(st: &Snapshot) -> RecoveryBanner {
+        let banner = st.recovery.clone().expect("a recovery banner");
+        let interrupted: Vec<&GoalRow> = st.goals.iter().filter(|g| g.interrupted).collect();
+        let ids: Vec<&str> = interrupted.iter().map(|g| g.goal_id.as_str()).collect();
+        assert_eq!(banner.goal_ids, ids);
+        let left: i64 = interrupted
+            .iter()
+            .map(|g| g.cards_total - g.cards_merged)
+            .sum();
+        assert_eq!(banner.cards_left, left);
+        for g in &interrupted {
+            assert!(
+                matches!(
+                    g.phase,
+                    GoalPhase::Running | GoalPhase::Launching | GoalPhase::Preparing
+                ),
+                "{}",
+                g.goal_id
+            );
+            let open = st
+                .cards
+                .iter()
+                .filter(|c| c.goal_id == g.goal_id && c.state != CardState::Merged)
+                .count();
+            assert_eq!(
+                i64::try_from(open).unwrap(),
+                g.cards_total - g.cards_merged,
+                "{}",
+                g.goal_id
+            );
+        }
+        banner
+    }
+
+    #[test]
+    fn recovery_lease_lost_resumes_the_banner_goals_without_asking_and_keeps_a_card_stop() {
+        let mut mock = MockEngine::load("recovery_lease_lost").unwrap();
+        let start = mock.state().clone();
+        assert_eq!(
+            (
+                start.engine.state,
+                start.engine.lease,
+                start.engine.paused_reason.as_deref()
+            ),
+            (EngineState::Paused, LeaseState::Lost, Some("lease_lost"))
+        );
+        // The person's stop on C00015 is there from the start, with its own resume item.
+        let card_stop = |st: &Snapshot| -> Vec<(String, Vec<String>)> {
+            st.engine
+                .stops
+                .iter()
+                .map(|s| (s.scope.clone(), s.targets.clone()))
+                .collect()
+        };
+        let stopped = vec![("card".to_owned(), vec!["C00015".to_owned()])];
+        assert_eq!(card_stop(&start), stopped);
+        assert_eq!(
+            decide_now_of(&start),
+            [(TodoKind::ResumeScope, "resume_scope:C00015")]
+        );
+        assert_rows_and_resume_items_follow_the_state(&start);
+        let banner = assert_banner_names_the_interrupted_goals(&start);
+        assert_eq!(
+            (banner.cause.as_str(), banner.cards_left),
+            ("lease_lost", 7)
+        );
+        // The new screen holds the lease again (ux_subscribe with lease); that alone resumes nothing.
+        mock.advance(1.0).unwrap();
+        let e = &mock.state().engine;
+        assert_eq!((e.state, e.lease), (EngineState::Paused, LeaseState::Held));
+        // The screen resumes the banner's goals itself: no question, no modal (§26.6, §27.5).
+        let params = ActionParams::RecoveryResume {
+            goal_ids: banner.goal_ids.clone(),
+        };
+        let r = act(&mut mock, "resume", params);
+        assert_eq!(r.status, ActionStatus::Done);
+        assert!(r.challenge.is_none());
+        let st = mock.state();
+        assert_eq!(
+            (st.engine.state, st.engine.paused_reason.as_deref()),
+            (EngineState::Running, None)
+        );
+        // New attempts start again; the card the person stopped stays stopped, and so does its
+        // resume item.
+        assert_eq!(card_stop(st), stopped);
+        let state = |id: &str| st.cards.iter().find(|c| c.card_id == id).unwrap().state;
+        assert_eq!(
+            (state("C00013"), state("C00015")),
+            (CardState::Running, CardState::Stopped)
+        );
+        assert_eq!(st.counters.running, 1);
+        assert_eq!(
+            decide_now_of(st),
+            [(TodoKind::ResumeScope, "resume_scope:C00015")]
+        );
+        assert_rows_and_resume_items_follow_the_state(st);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn recovery_restart_resumes_by_itself_and_leaves_a_held_card_to_the_person() {
+        let mut mock = MockEngine::load("recovery_restart").unwrap();
+        // Nothing for the screen to send: the scenario scripts no response at all.
+        assert!(
+            mock.unused_responses().is_empty(),
+            "the manager resumes by itself"
+        );
+        let start = mock.state().clone();
+        // A new run, just started, whose recovery already resumed: running with the lease.
+        assert_eq!(
+            (start.run_id.as_str(), start.engine.run_id.as_str()),
+            ("run-2", "run-2")
+        );
+        assert_eq!(
+            (start.engine.state, start.engine.lease),
+            (EngineState::Running, LeaseState::Held)
+        );
+        assert!(start.at - start.engine.started_at.unwrap() < 60.0);
+        assert_rows_and_resume_items_follow_the_state(&start);
+        let banner = assert_banner_names_the_interrupted_goals(&start);
+        assert_eq!(
+            (
+                banner.cause.as_str(),
+                banner.goal_ids.as_slice(),
+                banner.cards_left
+            ),
+            ("restart", ["G3".to_owned(), "G5".to_owned()].as_slice(), 12)
+        );
+        mock.play_to_end().unwrap();
+        let st = mock.state();
+        assert_rows_and_resume_items_follow_the_state(st);
+        let running: Vec<&str> = st
+            .cards
+            .iter()
+            .filter(|c| c.state == CardState::Running)
+            .map(|c| c.goal_id.as_str())
+            .collect();
+        assert_eq!(running, ["G3", "G5"]);
+        // A hold is the person's to lift (§26.6): the card and its decide-now item stay.
+        let held = st.cards.iter().find(|c| c.card_id == "C00015").unwrap();
+        assert_eq!(
+            (held.state, held.hold.as_ref().map(|h| h.hold_kind)),
+            (CardState::Held, Some(HoldKind::Strikes))
+        );
+        assert_eq!(decide_now_of(st), [(TodoKind::Unhold, "unhold:C00015")]);
+    }
 }

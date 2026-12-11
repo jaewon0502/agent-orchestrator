@@ -89,6 +89,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(계약 엄격화): 브랜치 `c/contract-strict`(base `main`). 병합 전 독립 검토의 계약 쪽 남은 후속. 계약에 맞지 않는 입력을 거절하게 했다. 대부분은 DESIGN이 이미 거절한다고 적은 것이고, `Scalar` 실수의 |값| < 2^63은 새로 좁힌 것이다. `Scalar`는 i64를 넘는 정수와 |값| ≥ 2^63인 실수를 양방향으로 거절하고(예전에는 u64를 넘는 정수가 조용히 실수가 됨), 작업 공간의 serde_json에 `float_roundtrip`을 켜 실수 열 개에 하나쯤이 정확히 돌아오지 않던 것을 고쳤다. 리듀서는 신호의 목표와, 카드가 끝나기 전에 나는 신호의 카드가 스냅숏에 있어야 받는다. 행이 스냅숏에서 빠진 뒤에도 날 수 있는 id(`merged.card_id`, `arena_decided.card_id` 등)는 근거와 함께 확인에서 뺐다. 상태 스키마의 정수 열둘에 i64 범위를 넣고, 스키마로 막을 수 없는 `1.0`은 알려진 차이로 적었다. 시험 빈틈(실제 맵 칸의 중복 키, `BriefItemKind::Other`, `copy`·`query`인 `ActionSpec`, 리듀서 효과, 한도 줄의 `vendor`·`resets_at`)도 채웠다.
 
+2026-12-12(0-B 온보딩·설정·복구 시나리오): 브랜치 `c/mock-onboard`. §27.13의 `onboard_single_claude`, `onboard_two_clis`, `onboard_no_cli`, `settings_default`, `settings_weaken_human_only`, `promote_macos`, `promote_linux`, `exit_foreground_busy`, `recovery_lease_lost`, `recovery_restart`를 더했다. 1단 확인 화면의 경로 제안(검증은 다른 회사 모델이 먼저, 한 회사뿐이면 다른 등급), CLI가 없을 때 막는 Blocker, 약하게 바꾸는 설정만 Auto에서도 사람 전용 확인을 받는 것, macOS·Linux의 2단 승격 차이, `q` 모달의 세 갈래(백그라운드, 일시정지, 전체 정지)와 그 재개 항목, 임대를 잃었거나 다시 시작했을 때의 복구 배너를 흐름 시험으로 고정했다. 전체 정지는 `main`의 `confirm_modal_human_only`처럼 `paused`·`human`·`stops`에 `all`로 보인다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
