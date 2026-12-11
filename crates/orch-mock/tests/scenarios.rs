@@ -34,8 +34,11 @@ const ACTED: &[&str] = &[
     "exit_foreground_busy",
     "feedback_applied",
     "feedback_archived",
+    "home_single_judge",
+    "home_stopped",
     "m1_preview_web",
     "onboard_no_cli",
+    "orch_route_skipped_login",
     "package_auto_logged",
     "package_request_review",
     "promote_linux",
@@ -4694,5 +4697,1394 @@ mod onboarding_settings_recovery {
             (CardState::Held, Some(HoldKind::Strikes))
         );
         assert_eq!(decide_now_of(st), [(TodoKind::Unhold, "unhold:C00015")]);
+    }
+}
+
+/// Home (screen 4), the run-configuration line and w screen, and Live Peek (DESIGN.md §27.13).
+mod home_orchestration_peek {
+    use super::*;
+
+    // Home (screen 4), Live Peek and the run-configuration line / `w` screen (DESIGN.md §26, §27.13).
+
+    /// The scenarios of the home area; every state they reach is checked by `engine_could_send`.
+    const HOME_AREA: &[&str] = &[
+        "home_running",
+        "home_single_judge",
+        "home_metric_isolation_weak",
+        "home_stopped",
+        "peek_testing",
+        "orch_mixed_models",
+        "orch_route_skipped_login",
+        "orch_model_mismatch",
+        "orch_commander_not_yet",
+    ];
+
+    fn act_item(
+        mock: &mut MockEngine,
+        id: &str,
+        kind: ActionKind,
+        item: Option<&str>,
+        params: ActionParams,
+    ) -> ActionResponse {
+        mock.act(&request(id, kind, item, params)).unwrap()
+    }
+
+    fn card_of<'s>(st: &'s Snapshot, card_id: &str) -> &'s CardRow {
+        st.cards
+            .iter()
+            .find(|c| c.card_id == card_id)
+            .unwrap_or_else(|| panic!("no card {card_id}"))
+    }
+
+    fn role_of<'o>(o: &'o OrchestrationView, name: &str) -> &'o RoleRouteView {
+        o.roles
+            .iter()
+            .find(|r| r.role == name)
+            .unwrap_or_else(|| panic!("no role {name}"))
+    }
+
+    fn todo_kinds(items: &[TodoItem]) -> Vec<TodoKind> {
+        items.iter().map(|i| i.kind).collect()
+    }
+
+    /// Whether `part` keeps the order of `whole` (active routes follow routes.toml, §27.3).
+    fn in_order(part: &[String], whole: &[String]) -> bool {
+        let mut rest = whole.iter();
+        part.iter().all(|p| rest.any(|w| w == p))
+    }
+
+    /// The home's to-do columns as the screen numbers them (§26.4): decide-now by level (high
+    /// first) then oldest first, fyi newest first, the numbers running on from one column into
+    /// the next. The reducer appends new items, so the screen orders each column itself.
+    fn numbered_board(board: &TodoBoard) -> Vec<(usize, String)> {
+        let rank = |l: Level| match l {
+            Level::High => 0,
+            Level::Warn => 1,
+            _ => 2,
+        };
+        let mut now: Vec<&TodoItem> = board.decide_now.iter().collect();
+        now.sort_by(|a, b| {
+            rank(a.level)
+                .cmp(&rank(b.level))
+                .then(a.created_at.total_cmp(&b.created_at))
+        });
+        let mut fyi: Vec<&TodoItem> = board.fyi.iter().collect();
+        fyi.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
+        now.into_iter()
+            .chain(fyi)
+            .enumerate()
+            .map(|(i, item)| (i + 1, item.item_id.clone()))
+            .collect()
+    }
+
+    /// The states a screen settles on: the start, then the state after the last event sent at each
+    /// moment (the engine sends one change as several events at the same time).
+    fn settled_states(mock: &MockEngine) -> Vec<Snapshot> {
+        let sent = mock.sent();
+        let mut st = mock.scenario_start();
+        let mut out = vec![st.clone()];
+        for (i, e) in sent.iter().enumerate() {
+            st = reduce(&st, e).unwrap();
+            if sent.get(i + 1).is_none_or(|next| next.at != e.at) {
+                out.push(st.clone());
+            }
+        }
+        out
+    }
+
+    /// Every settled state of a scenario, labelled: those of its script, then the state after each
+    /// scripted response's events, in file order from the end of the script (as `check_responses`
+    /// plays them).
+    fn settled_states_of(name: &str) -> Vec<(String, Snapshot)> {
+        let mut mock = MockEngine::load(name).unwrap();
+        mock.play_to_end().unwrap();
+        let t0 = mock.scenario_start().at;
+        let mut out: Vec<(String, Snapshot)> = settled_states(&mock)
+            .into_iter()
+            .map(|s| (format!("{name} at {}s", s.at - t0), s))
+            .collect();
+        let text = std::fs::read_to_string(orch_mock::scenario_dir().join(format!("{name}.json")))
+            .unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut st = mock.state().clone();
+        for (i, r) in raw["responses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            for body in r["events"].as_array().cloned().unwrap_or_default() {
+                let e = UxEvent {
+                    run_id: st.run_id.clone(),
+                    seq: st.seq + 1,
+                    at: st.at,
+                    body: serde_json::from_value(body).unwrap(),
+                };
+                st = reduce(&st, &e).unwrap();
+            }
+            out.push((format!("{name} after response {i}"), st.clone()));
+        }
+        out
+    }
+
+    /// The role whose routes run a card of this kind (§27.3 `RoleRouteView.role`).
+    fn role_name(kind: CardKind) -> &'static str {
+        match kind {
+            CardKind::Build => "build",
+            CardKind::Test => "test",
+            CardKind::Plan => "plan",
+            CardKind::Chore => "chore",
+            other => panic!("no role for {other:?}"),
+        }
+    }
+
+    /// A state a real engine could send (review rules D2 and D3): what the counters, goal and
+    /// milestone rows, role rows and workers say agrees with the cards and the to-do board; every
+    /// goal, card, attempt, place and to-do target named exists; each goal's cards follow §3.2; and
+    /// each stop or pause has its resume item, of which only the full stop's is human-only.
+    #[track_caller]
+    fn engine_could_send(at: &str, st: &Snapshot) {
+        use CardState as S;
+        use std::collections::BTreeMap;
+        let n =
+            |cards: &[&CardRow], s: CardState| cards.iter().filter(|c| c.state == s).count() as i64;
+        let all: Vec<&CardRow> = st.cards.iter().collect();
+        let running: Vec<&CardRow> = st.cards.iter().filter(|c| c.state == S::Running).collect();
+        let o = &st.orchestration;
+
+        let c = &st.counters;
+        assert_eq!(
+            (
+                c.running,
+                c.judging,
+                c.held,
+                c.merged_today,
+                c.merge_queue,
+                c.waiting_human
+            ),
+            (
+                n(&all, S::Running),
+                n(&all, S::Judging),
+                n(&all, S::Held),
+                n(&all, S::Merged),
+                n(&all, S::Queued) + n(&all, S::Merging),
+                st.todo.decide_now.len() as i64
+            ),
+            "{at}: counters (running, judging, held, merged_today, merge_queue, waiting_human)"
+        );
+
+        for card in &st.cards {
+            let id = &card.card_id;
+            let goal = st
+                .goals
+                .iter()
+                .find(|g| g.goal_id == card.goal_id)
+                .unwrap_or_else(|| panic!("{at}: {id} of a missing goal"));
+            assert_eq!(card.playbook, goal.playbook, "{at}: {id} playbook");
+            assert_eq!(
+                card.hold.is_some(),
+                card.state == S::Held,
+                "{at}: {id} hold"
+            );
+            let live = card.attempt_id.is_some();
+            match card.state {
+                S::Running => {
+                    assert!(
+                        live && card.route.is_some() && card.elapsed_s.is_some(),
+                        "{at}: running {id} without its attempt, route or time"
+                    );
+                    let m = card.model.as_ref().unwrap();
+                    // The served model comes with the attempt's result (§26.12 trust marks).
+                    assert_ne!(
+                        m.confidence,
+                        ModelConfidence::ServedConfirmed,
+                        "{at}: running {id} confirmed before its result"
+                    );
+                    let r = role_of(o, role_name(card.kind));
+                    let i = r
+                        .active
+                        .iter()
+                        .position(|x| Some(x) == card.route.as_ref())
+                        .unwrap_or_else(|| {
+                            panic!("{at}: {id} runs on a route its role does not pick")
+                        });
+                    assert_eq!(
+                        (r.models[i].vendor.as_str(), r.models[i].requested.as_ref()),
+                        (m.vendor.as_str(), m.requested.as_ref()),
+                        "{at}: {id} model against its route"
+                    );
+                }
+                S::Waiting | S::Ready | S::Merged | S::Pinned | S::Held | S::Stopped => assert!(
+                    !live
+                        && card.activity.is_none()
+                        && card.route.is_none()
+                        && card.model.is_none(),
+                    "{at}: {id} is {:?} but has an attempt",
+                    card.state
+                ),
+                _ => {}
+            }
+            if let Some(a) = &card.activity {
+                // §26.2: paths and commands are worker text drawn as plain text; model text never
+                // reaches the feed; engine stages carry no worker text.
+                assert!(live && a.at <= st.at, "{at}: {id} feed line");
+                if let Some(obj) = &a.object {
+                    assert!(
+                        obj.tainted && obj.origin == TextOrigin::Worker,
+                        "{at}: {id}"
+                    );
+                }
+                if a.verb == ActivityVerb::Thinking {
+                    assert!(a.object.is_none(), "{at}: {id}");
+                }
+                assert!(
+                    a.stage.as_ref().is_none_or(|s| s.text_args.is_empty()),
+                    "{at}: {id} stage"
+                );
+                // Evidence steps run inside the check stage; the premise-review line belongs to a
+                // premise-review attempt (§26.2).
+                if a.verb == ActivityVerb::Proving {
+                    assert_eq!(
+                        card.state,
+                        S::Checking,
+                        "{at}: {id} proving outside checking"
+                    );
+                }
+                if a.verb == ActivityVerb::PremiseReview {
+                    assert_eq!(
+                        card.attempt_mode,
+                        Some(AttemptMode::PremiseReview),
+                        "{at}: {id} premise-review line of another attempt mode"
+                    );
+                }
+            }
+            if let Some(p) = &card.place {
+                assert!(st.places.iter().any(|x| &x.place == p), "{at}: {id} place");
+            }
+        }
+
+        // The run-configuration line (§26.12): workers per model are the running cards, the verify
+        // role counts the cards being judged and the others the running cards on their routes.
+        let mut want: BTreeMap<(String, String), i64> = BTreeMap::new();
+        for card in &running {
+            let m = card.model.as_ref().unwrap();
+            *want
+                .entry((m.requested.clone().unwrap_or_default(), m.vendor.clone()))
+                .or_default() += 1;
+        }
+        let got: BTreeMap<(String, String), i64> = o
+            .workers_by_model
+            .iter()
+            .map(|w| ((w.label.clone(), w.vendor.clone()), w.running))
+            .collect();
+        assert_eq!(got.len(), o.workers_by_model.len(), "{at}: a model twice");
+        assert_eq!(got, want, "{at}: workers per model");
+        assert_eq!(o.run_mode, st.modes.run_mode, "{at}");
+        for r in &o.roles {
+            assert_eq!(r.models.len(), r.active.len(), "{at}: {}", r.role);
+            assert!(in_order(&r.active, &r.order), "{at}: {}", r.role);
+            let mut seen: Vec<&String> = r
+                .active
+                .iter()
+                .chain(r.skipped.iter().map(|s| &s.offering_id))
+                .collect();
+            let mut order: Vec<&String> = r.order.iter().collect();
+            seen.sort();
+            order.sort();
+            assert_eq!(seen, order, "{at}: {} routes are active or skipped", r.role);
+            let want = if r.role == "verify" {
+                n(&all, S::Judging)
+            } else {
+                running
+                    .iter()
+                    .filter(|c| c.route.as_ref().is_some_and(|x| r.order.contains(x)))
+                    .count() as i64
+            };
+            assert_eq!(r.running_attempts, want, "{at}: {} running", r.role);
+            // Every vendor the line can pick has a limit row (§26.1, §27.3).
+            for m in &r.models {
+                assert!(
+                    st.limits.iter().any(|l| l.vendor == m.vendor),
+                    "{at}: no limit row for {}",
+                    m.vendor
+                );
+            }
+        }
+        // The judge badge is the best the routes allow (§23.1 table).
+        if let (Some(v), Some(b)) = (
+            o.roles.iter().find(|r| r.role == "verify"),
+            o.roles.iter().find(|r| r.role == "build"),
+        ) {
+            let pairs = || {
+                v.models
+                    .iter()
+                    .flat_map(|x| b.models.iter().map(move |y| (x, y)))
+            };
+            let best = if pairs().any(|(x, y)| x.vendor != y.vendor) {
+                JudgeDiversity::CrossVendor
+            } else if pairs().any(|(x, y)| x.requested != y.requested) {
+                JudgeDiversity::SameVendorDiffModel
+            } else {
+                JudgeDiversity::SingleModel
+            };
+            assert_eq!(st.modes.judge_diversity, best, "{at}: judge badge");
+        }
+
+        for g in &st.goals {
+            let gid = &g.goal_id;
+            let cards: Vec<&CardRow> = st.cards.iter().filter(|c| &c.goal_id == gid).collect();
+            assert_eq!(
+                (g.cards_total, g.cards_merged),
+                (cards.len() as i64, n(&cards, S::Merged)),
+                "{at}: {gid} cards"
+            );
+            let mut ms: Vec<Milestone> = cards.iter().filter_map(|c| c.milestone).collect();
+            ms.sort();
+            ms.dedup();
+            let rows: Vec<Milestone> = g.milestones.iter().map(|r| r.milestone).collect();
+            assert_eq!(rows, ms, "{at}: {gid} milestone rows");
+            for row in &g.milestones {
+                let of: Vec<&CardRow> = cards
+                    .iter()
+                    .copied()
+                    .filter(|c| c.milestone == Some(row.milestone))
+                    .collect();
+                assert_eq!(
+                    (row.total, row.merged, row.running, row.held),
+                    (
+                        of.len() as i64,
+                        n(&of, S::Merged),
+                        n(&of, S::Running),
+                        n(&of, S::Held)
+                    ),
+                    "{at}: {gid} {:?} row",
+                    row.milestone
+                );
+            }
+            if g.preview_ready {
+                assert!(
+                    cards
+                        .iter()
+                        .filter(|c| c.milestone == Some(Milestone::M1))
+                        .all(|c| c.state == S::Merged),
+                    "{at}: {gid} preview before M1 merged"
+                );
+            }
+            assert_eq!(
+                st.phase0.iter().any(|p| &p.goal_id == gid),
+                is_phase0(g.phase),
+                "{at}: {gid} phase-0 session"
+            );
+            if cards.is_empty() {
+                continue;
+            }
+            // §3.2 3 and 4: every build card has an acceptance test card in its milestone, and one
+            // end-to-end test card (M3) covers the goal. v4 `deps_ready`: a build card starts only
+            // once that test card is pinned; the test card merges with the last of its builds.
+            let tests = |m: Option<Milestone>| {
+                cards
+                    .iter()
+                    .copied()
+                    .filter(move |t| t.kind == CardKind::Test && t.milestone == m)
+            };
+            assert!(
+                tests(Some(Milestone::M3)).count() > 0,
+                "{at}: {gid} has no end-to-end test card"
+            );
+            for b in cards.iter().filter(|c| c.kind == CardKind::Build) {
+                assert!(
+                    tests(b.milestone).count() > 0,
+                    "{at}: {} has no test card",
+                    b.card_id
+                );
+                if !matches!(b.state, S::Waiting | S::Stopped | S::Cancelled) {
+                    assert!(
+                        tests(b.milestone).any(|t| matches!(t.state, S::Pinned | S::Merged)),
+                        "{at}: {} started before its acceptance test was pinned",
+                        b.card_id
+                    );
+                }
+            }
+            for t in cards
+                .iter()
+                .filter(|c| c.kind == CardKind::Test && c.state == S::Merged)
+            {
+                assert!(
+                    cards
+                        .iter()
+                        .filter(|b| b.kind == CardKind::Build && b.milestone == t.milestone)
+                        .all(|b| b.state == S::Merged),
+                    "{at}: {} merged before its builds",
+                    t.card_id
+                );
+            }
+        }
+        // With one goal running, the line's share is that goal's (§27.3 VerifyShare).
+        let open: Vec<&GoalRow> = st
+            .goals
+            .iter()
+            .filter(|g| g.phase == GoalPhase::Running)
+            .collect();
+        if let [g] = open.as_slice() {
+            assert_eq!(g.verify_share, o.verify_share, "{at}: verify share");
+        }
+
+        // To-do items: in their column, about things that exist.
+        for (col, urgency) in [
+            (&st.todo.decide_now, Urgency::DecideNow),
+            (&st.todo.fyi, Urgency::Fyi),
+        ] {
+            for item in col {
+                assert_eq!(item.urgency, urgency, "{at}: {}", item.item_id);
+            }
+        }
+        for item in st.todo.decide_now.iter().chain(&st.todo.fyi) {
+            let id = &item.item_id;
+            if let Some(t) = &item.target {
+                use orch_contract::ids::Kind;
+                match t.kind {
+                    Kind::Card => {
+                        card_of(st, &t.id);
+                    }
+                    Kind::Goal => assert!(st.goals.iter().any(|g| g.goal_id == t.id), "{at}: {id}"),
+                    Kind::Repo => assert!(st.goals.iter().any(|g| g.repo_id == t.id), "{at}: {id}"),
+                    Kind::PackageRequest => {
+                        let p = item.package.as_ref().unwrap();
+                        let card = card_of(st, &p.card_id);
+                        assert_eq!(
+                            (
+                                p.request_id.as_str(),
+                                card.state,
+                                card.attempt_id.as_deref(),
+                                card.goal_id.as_str()
+                            ),
+                            (
+                                t.id.as_str(),
+                                S::WaitingEnv,
+                                Some(p.attempt_id.as_str()),
+                                p.goal_id.as_str()
+                            ),
+                            "{at}: {id}"
+                        );
+                    }
+                    Kind::Briefing => assert!(st.unread_briefings >= 1, "{at}: {id}"),
+                    _ => {}
+                }
+            }
+            if item.kind == TodoKind::Unhold {
+                let card = card_of(st, &item.target.as_ref().unwrap().id);
+                assert!(card.state == S::Held, "{at}: {id} on a card not held");
+            }
+        }
+
+        // Stops (D2, §26.4, §26.6, §27.5): a full stop pauses the engine for the person and ends
+        // every worker; each stop or pause has its resume item; only the full stop's is human-only.
+        let e = &st.engine;
+        let full = e.stops.iter().any(|s| s.scope == "all");
+        let human_pause =
+            e.state == EngineState::Paused && e.paused_reason.as_deref() == Some("human");
+        if full {
+            assert!(human_pause && running.is_empty(), "{at}: full stop");
+        }
+        if e.state == EngineState::Running {
+            assert!(e.paused_reason.is_none(), "{at}");
+        }
+        let items = |k: TodoKind| st.todo.decide_now.iter().filter(move |i| i.kind == k);
+        assert_eq!(
+            items(TodoKind::ResumeAll).count(),
+            usize::from(full),
+            "{at}"
+        );
+        assert_eq!(
+            items(TodoKind::ResumePause).count(),
+            usize::from(human_pause && !full),
+            "{at}"
+        );
+        let mut stopped: Vec<&str> = e
+            .stops
+            .iter()
+            .filter(|s| s.scope == "card")
+            .flat_map(|s| s.targets.iter().map(String::as_str))
+            .collect();
+        let mut scoped: Vec<&str> = items(TodoKind::ResumeScope)
+            .map(|i| i.target.as_ref().unwrap().id.as_str())
+            .collect();
+        stopped.sort_unstable();
+        scoped.sort_unstable();
+        assert_eq!(stopped, scoped, "{at}: one resume_scope item per card stop");
+        for id in stopped {
+            assert_eq!(card_of(st, id).state, S::Stopped, "{at}: {id}");
+        }
+        for k in [
+            TodoKind::ResumeAll,
+            TodoKind::ResumePause,
+            TodoKind::ResumeScope,
+        ] {
+            for item in items(k) {
+                let a = &item.actions[0];
+                let human = k == TodoKind::ResumeAll;
+                assert_eq!(
+                    (a.action, a.human_only, a.needs_confirm),
+                    (Some(ActionKind::Resume), human, human),
+                    "{at}: {}",
+                    item.item_id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn home_area_states_are_ones_an_engine_could_send() {
+        for name in HOME_AREA {
+            let states = settled_states_of(name);
+            assert!(states.len() >= 2, "{name}: nothing happens");
+            for (at, st) in &states {
+                engine_could_send(at, st);
+            }
+        }
+    }
+
+    /// Keys the home keeps for itself; an item's `ActionSpec.key` never uses one (§26.11).
+    const HOME_KEYS: &[&str] = &["s", "p", "g", "m", "w", "e", "o", "b", "u", "q"];
+
+    #[test]
+    fn home_running_feeds_each_card_and_the_counters_follow_the_cards() {
+        use std::collections::BTreeMap;
+        let mut mock = MockEngine::load("home_running").unwrap();
+        let start = mock.snapshot().unwrap();
+        // §26.1 badges: foreground, cross-vendor judging, review-important, no stop; both limits
+        // were seen minutes ago, so they are exact.
+        let m = &start.modes;
+        assert_eq!(
+            (m.run_mode, m.judge_diversity, m.approval_default),
+            (
+                RunMode::Foreground,
+                JudgeDiversity::CrossVendor,
+                ApprovalMode::ReviewImportant
+            )
+        );
+        assert_eq!(start.engine.state, EngineState::Running);
+        assert!(start.engine.stops.is_empty(), "no stop badge");
+        let knowledge: Vec<_> = start.limits.iter().map(|r| r.knowledge).collect();
+        assert_eq!(knowledge, [QuotaKnowledge::Exact, QuotaKnowledge::Exact]);
+        assert_eq!(start.goals[0].playbook, PlaybookKind::Prototype);
+        // A running card row shows its route and the model's short name (§26, U24).
+        let running: Vec<&CardRow> = start
+            .cards
+            .iter()
+            .filter(|c| c.state == CardState::Running)
+            .collect();
+        assert_eq!(running.len(), 4);
+        assert!(
+            running
+                .iter()
+                .all(|c| c.model.is_some() && c.route.is_some())
+        );
+        // The §26 mock-up's engine feed lines (§26.2, U51, U54): a card being checked shows its
+        // evidence progress, and a lineage that failed twice at the same gate runs its third attempt
+        // as a premise review. Both are engine stages with no worker text; the stage keys are
+        // stand-ins (D1), so only their presence is checked.
+        let feed = |id: &str| {
+            let c = card_of(&start, id);
+            let a = c.activity.as_ref().unwrap();
+            assert!(a.stage.is_some() && a.object.is_none(), "{id} stage");
+            (c.state, a.verb, c.attempt_mode)
+        };
+        assert_eq!(
+            feed("C00021"),
+            (
+                CardState::Checking,
+                ActivityVerb::Proving,
+                Some(AttemptMode::Normal)
+            )
+        );
+        assert_eq!(
+            feed("C00022"),
+            (
+                CardState::Running,
+                ActivityVerb::PremiseReview,
+                Some(AttemptMode::PremiseReview)
+            )
+        );
+
+        mock.play_to_end().unwrap();
+        // At most two feed updates a second per card (§26.2).
+        let mut last: BTreeMap<String, f64> = BTreeMap::new();
+        let mut c12 = Vec::new();
+        for e in mock.sent() {
+            if let UxEventBody::Activity { card_id, line, .. } = &e.body {
+                if let Some(prev) = last.insert(card_id.clone(), e.at) {
+                    assert!(e.at - prev >= 0.5, "{card_id}: {} after {prev}", e.at);
+                }
+                if card_id == "C00012" {
+                    c12.push(line.verb);
+                }
+            }
+        }
+        assert_eq!(c12, [ActivityVerb::Editing, ActivityVerb::Testing]);
+        // The tested card went to judging, then merged; the rows followed (checked at every state by
+        // `home_area_states_are_ones_an_engine_could_send`).
+        let judged = settled_states(&mock)
+            .into_iter()
+            .any(|st| card_of(&st, "C00012").state == CardState::Judging);
+        assert!(judged, "C00012 never judged");
+        assert!(mock.sent().iter().any(
+            |e| matches!(&e.body, UxEventBody::Merged { card_id, .. } if card_id == "C00012")
+        ));
+        let end = mock.state();
+        let c = card_of(end, "C00012");
+        assert_eq!(c.state, CardState::Merged);
+        assert!(c.activity.is_none() && c.model.is_none());
+        assert_eq!(
+            (end.counters.merged_today, end.goals[0].cards_merged),
+            (2, 2)
+        );
+    }
+
+    #[test]
+    fn home_running_board_splits_and_numbers_both_columns() {
+        let st = MockEngine::load("home_running").unwrap().state().clone();
+        let numbered = numbered_board(&st.todo);
+        let want = [
+            "unhold:C00019",
+            "unhold:C00014",
+            "package_request:D3",
+            "briefing_unread:B7",
+            "cli_followed:claude",
+        ];
+        assert_eq!(
+            numbered,
+            want.iter()
+                .enumerate()
+                .map(|(i, id)| (i + 1, (*id).to_owned()))
+                .collect::<Vec<_>>()
+        );
+        // The engine's order is not the screen's.
+        let engine: Vec<&str> = st
+            .todo
+            .decide_now
+            .iter()
+            .chain(&st.todo.fyi)
+            .map(|i| i.item_id.as_str())
+            .collect();
+        assert_ne!(engine, want);
+        for item in st.todo.decide_now.iter().chain(&st.todo.fyi) {
+            assert_eq!(item.actions[0].key, "enter", "{}", item.item_id);
+            for a in &item.actions {
+                assert!(!HOME_KEYS.contains(&a.key.as_str()), "{}", item.item_id);
+            }
+        }
+        // A held card's item opens the three-tab diagnosis; the human-only unhold is inside it.
+        for item in st
+            .todo
+            .decide_now
+            .iter()
+            .filter(|i| i.kind == TodoKind::Unhold)
+        {
+            let enter = &item.actions[0];
+            assert_eq!(
+                (enter.query.as_deref(), enter.action),
+                (Some("diagnosis"), None)
+            );
+        }
+        // The package request (§26.4): Enter approves and x rejects, with no modal.
+        let pkg = st
+            .todo
+            .decide_now
+            .iter()
+            .find(|i| i.kind == TodoKind::PackageRequest)
+            .unwrap();
+        let decisions: Vec<(&str, Option<ActionKind>, &str, bool)> = pkg
+            .actions
+            .iter()
+            .map(|a| {
+                (
+                    a.key.as_str(),
+                    a.action,
+                    a.params[0].choices[0].value.as_str(),
+                    a.needs_confirm,
+                )
+            })
+            .collect();
+        assert_eq!(
+            decisions,
+            [
+                ("enter", Some(ActionKind::PackageDecide), "approve", false),
+                ("x", Some(ActionKind::PackageDecide), "reject", false)
+            ]
+        );
+        let brief = st
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.kind == TodoKind::BriefingUnread)
+            .unwrap();
+        assert_eq!(brief.actions[0].query.as_deref(), Some("briefing"));
+    }
+
+    #[test]
+    fn home_single_judge_shows_the_red_badge_refuses_unattended_and_turns_cross_with_a_second_cli()
+    {
+        let mut mock = MockEngine::load("home_single_judge").unwrap();
+        let st = mock.state().clone();
+        assert_eq!(st.modes.judge_diversity, JudgeDiversity::SingleModel);
+        // One model only: every route of every role runs it.
+        let mut models: Vec<(&str, Option<&str>)> = st
+            .orchestration
+            .roles
+            .iter()
+            .flat_map(|r| &r.models)
+            .map(|m| (m.vendor.as_str(), m.requested.as_deref()))
+            .collect();
+        models.dedup();
+        assert_eq!(models, [("anthropic", Some("model-a"))]);
+        // §34 answer 2: foreground and the goal's branch only.
+        assert_eq!(st.modes.run_mode, RunMode::Foreground);
+        assert!(
+            st.goals
+                .iter()
+                .all(|g| g.landing_target == LandingTarget::Branch)
+        );
+        let item = &st.todo.decide_now[0];
+        assert_eq!(item.kind, TodoKind::NoCrossVerifier);
+        let enter = &item.actions[0];
+        assert_eq!(
+            (enter.key.as_str(), enter.action),
+            ("enter", Some(ActionKind::CredConnect))
+        );
+        assert!(!enter.human_only);
+        let choices: Vec<&str> = enter.params[0]
+            .choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect();
+        assert!(choices.contains(&"agy"));
+
+        // A policy refusal (v4 ErrorCode refused), answered by the engine, not the Mock's default.
+        let unattended = ActionParams::SettingsSet {
+            key: SettingKey::RunMode,
+            value: Scalar::Str("unattended".into()),
+        };
+        let open = mock.unused_responses().len();
+        let r = act_item(&mut mock, "u", ActionKind::SettingsSet, None, unattended);
+        assert_eq!(mock.unused_responses().len(), open - 1, "scripted refusal");
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert_eq!(r.error.unwrap().code, "refused");
+        assert_eq!(mock.state(), &st);
+
+        // Enter: the TUI runs the login command in safe_suspend; nothing changes before the recheck.
+        let agy = || "agy".to_owned();
+        let r = act_item(
+            &mut mock,
+            "c",
+            ActionKind::CredConnect,
+            Some(&item.item_id),
+            ActionParams::CredConnect { harness: agy() },
+        );
+        assert_eq!(r.status, ActionStatus::Done);
+        assert!(
+            matches!(&r.result, Some(ActionResult::SuspendCommand { argv, .. }) if argv[0] == "agy")
+        );
+        assert_eq!(mock.state(), &st);
+        let r = act_item(
+            &mut mock,
+            "k",
+            ActionKind::CliRecheck,
+            None,
+            ActionParams::CliRecheck { harness: agy() },
+        );
+        let Some(ActionResult::CliDetect { detect }) = r.result else {
+            panic!("{r:?}")
+        };
+        assert_eq!(detect.login, LoginState::Ok);
+        // The next verdicts are cross-vendor: the badge turns green and the item goes; the new
+        // account shows with unknown usage.
+        let st = mock.state();
+        assert_eq!(st.modes.judge_diversity, JudgeDiversity::CrossVendor);
+        let o = &st.orchestration;
+        assert_ne!(
+            role_of(o, "verify").models[0].vendor,
+            role_of(o, "build").models[0].vendor
+        );
+        assert!(st.todo.decide_now.is_empty());
+        let agy_row = st.limits.iter().find(|l| l.account == "acct-agy").unwrap();
+        assert_eq!(agy_row.knowledge, QuotaKnowledge::Unknown);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn home_metric_isolation_weak_badges_only_the_locally_scored_goal() {
+        let badged = |st: &Snapshot| -> Vec<(String, bool)> {
+            st.goals
+                .iter()
+                .map(|g| {
+                    (
+                        g.goal_id.clone(),
+                        g.metric_scoring == Some(MetricScoring::Local),
+                    )
+                })
+                .collect()
+        };
+        let want = [
+            ("G1".to_owned(), true),
+            ("G2".to_owned(), false),
+            ("G3".to_owned(), false),
+        ];
+        let states = states_of("home_metric_isolation_weak");
+        for st in &states {
+            assert_eq!(badged(st), want);
+            // Only goals with a metric check (the ML pipelines here) have a scoring at all.
+            for g in &st.goals {
+                assert_eq!(
+                    g.metric_scoring.is_some(),
+                    g.form == Some(ArtifactForm::MlPipeline),
+                    "{}",
+                    g.goal_id
+                );
+            }
+            // On screen 3 the goal row's scoring is the confirmed blueprint's choice.
+            for s in &st.phase0 {
+                let g = st.goals.iter().find(|g| g.goal_id == s.goal_id).unwrap();
+                let bp = s.blueprint.as_ref().unwrap();
+                assert!(bp.confirmed.is_some());
+                assert_eq!(
+                    g.metric_scoring,
+                    Some(bp.contracts.verification.metric_scoring)
+                );
+            }
+        }
+        let launching = &states[0];
+        assert_eq!(launching.goals[1].phase, GoalPhase::Launching);
+        assert_eq!(launching.phase0.len(), 1);
+        let st = states.last().unwrap();
+        let g2 = &st.goals[1];
+        assert_eq!(
+            (g2.phase, g2.metric_scoring, g2.playbook),
+            (
+                GoalPhase::Running,
+                Some(MetricScoring::Docker),
+                PlaybookKind::Hillclimb
+            ),
+            "competition Docker scoring: no badge once it runs"
+        );
+        assert!(st.phase0.is_empty(), "the launch ended screen 3");
+        assert_eq!(g2.cards_total, 6);
+        // Checks always run locally, so there is no isolation mode to badge (§26.1). The snapshot
+        // has no such field, so no scenario data can say otherwise; nothing to assert here.
+    }
+
+    #[test]
+    fn home_stopped_bang_stops_everything_and_only_the_person_lifts_a_stop() {
+        let mut mock = MockEngine::load("home_stopped").unwrap();
+        let full = |st: &Snapshot| st.engine.stops.iter().any(|s| s.scope == "all");
+        let enter = |st: &Snapshot, kind: TodoKind| -> (bool, bool) {
+            let item = st.todo.decide_now.iter().find(|i| i.kind == kind).unwrap();
+            let a = &item.actions[0];
+            assert_eq!(a.action, Some(ActionKind::Resume));
+            (a.human_only, a.needs_confirm)
+        };
+        let st = mock.state().clone();
+        assert!(!full(&st));
+        assert_eq!(todo_kinds(&st.todo.decide_now), [TodoKind::ResumeScope]);
+        // Lifting a card stop is an ordinary Enter (§27.5: only the full stop is human-only).
+        assert_eq!(enter(&st, TodoKind::ResumeScope), (false, false));
+
+        // `!`: stop{scope=all} at once, with no item and no modal (§26.11, §31 I3).
+        let all = || ActionParams::Stop {
+            scope: "all".into(),
+            target: None,
+        };
+        let r = act_item(&mut mock, "bang", ActionKind::Stop, None, all());
+        assert_eq!((r.status, r.challenge), (ActionStatus::Done, None));
+        let st = mock.state().clone();
+        // D2: the engine pauses for the person, with an `all` stop beside the card stop.
+        assert!(full(&st), "the red full-stop badge");
+        assert_eq!(
+            (st.engine.state, st.engine.paused_reason.as_deref()),
+            (EngineState::Paused, Some("human"))
+        );
+        assert!(
+            st.cards.iter().all(|c| c.attempt_id.is_none()),
+            "every worker ended"
+        );
+        assert!(st.orchestration.workers_by_model.is_empty());
+        assert_eq!(
+            todo_kinds(&st.todo.decide_now),
+            [TodoKind::ResumeScope, TodoKind::ResumeAll],
+            "one item per stop"
+        );
+        assert_eq!(enter(&st, TodoKind::ResumeAll), (true, true));
+
+        // Enter on the full stop: the human-only modal first, nothing before confirm.
+        let resume = || ActionParams::Resume {
+            scope: "all".into(),
+            target: None,
+        };
+        let r = act_item(
+            &mut mock,
+            "r",
+            ActionKind::Resume,
+            Some("resume_all:all"),
+            resume(),
+        );
+        assert_eq!(r.status, ActionStatus::NeedsConfirm);
+        let ch = r.challenge.unwrap();
+        assert!(ch.human_only && ch.op == ActionKind::Resume);
+        assert_eq!(mock.state(), &st);
+        let confirm = ActionParams::Confirm {
+            challenge_id: ch.challenge_id,
+        };
+        let r = act_item(&mut mock, "c", ActionKind::Confirm, None, confirm);
+        assert_eq!(r.status, ActionStatus::Done);
+        // Lifting the full stop keeps the card stop (v4 rule).
+        let st = mock.state().clone();
+        assert_eq!(st.engine.state, EngineState::Running);
+        let stops: Vec<(&str, &[String])> = st
+            .engine
+            .stops
+            .iter()
+            .map(|s| (s.scope.as_str(), s.targets.as_slice()))
+            .collect();
+        assert_eq!(stops, [("card", &["C00024".to_owned()][..])]);
+        assert_eq!(card_of(&st, "C00024").state, CardState::Stopped);
+        for id in ["C00021", "C00022"] {
+            assert_eq!(card_of(&st, id).state, CardState::Waiting, "{id}");
+        }
+        assert_eq!(todo_kinds(&st.todo.decide_now), [TodoKind::ResumeScope]);
+
+        // `p` pauses the queue; lifting a pause needs no confirm at all (v4 §11.2).
+        let pause = ActionParams::Pause {
+            scope: "all".into(),
+            target: None,
+        };
+        let r = act_item(&mut mock, "p", ActionKind::Pause, None, pause);
+        assert_eq!(r.status, ActionStatus::Done);
+        let st = mock.state().clone();
+        assert_eq!(
+            (st.engine.state, st.engine.paused_reason.as_deref()),
+            (EngineState::Paused, Some("human"))
+        );
+        assert!(!full(&st), "a pause is not a stop");
+        assert_eq!(enter(&st, TodoKind::ResumePause), (false, false));
+        let r = act_item(
+            &mut mock,
+            "p2",
+            ActionKind::Resume,
+            Some("resume_pause:all"),
+            resume(),
+        );
+        assert_eq!((r.status, r.challenge), (ActionStatus::Done, None));
+        let st = mock.state().clone();
+        assert_eq!(st.engine.state, EngineState::Running);
+        assert_eq!(st.engine.stops.len(), 1);
+        assert_eq!(todo_kinds(&st.todo.decide_now), [TodoKind::ResumeScope]);
+
+        // Enter on the card stop: resume{scope=card, target} at once, no challenge.
+        let r = act_item(
+            &mut mock,
+            "s",
+            ActionKind::Resume,
+            Some("resume_scope:C00024"),
+            ActionParams::Resume {
+                scope: "card".into(),
+                target: Some("C00024".into()),
+            },
+        );
+        assert_eq!((r.status, r.challenge), (ActionStatus::Done, None));
+        let st = mock.state();
+        assert!(st.engine.stops.is_empty());
+        assert_eq!(card_of(st, "C00024").state, CardState::Waiting);
+        assert!(st.todo.decide_now.is_empty());
+        all_used(&mock);
+    }
+
+    #[test]
+    fn peek_testing_shows_the_attempt_timeline_and_a_raw_log_page() {
+        let mut mock = MockEngine::load("peek_testing").unwrap();
+        let start = mock.scenario_start();
+        let started_at = start.at - card_of(&start, "C00012").elapsed_s.unwrap() as f64;
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        let card = card_of(&st, "C00012");
+        let attempt = card.attempt_id.clone().unwrap();
+        let args = serde_json::json!({"attempt_id": attempt, "since_index": 0});
+        let peek: PeekView = serde_json::from_value(mock.query("peek", &args).unwrap()).unwrap();
+        assert_eq!(
+            (peek.attempt_id.as_str(), peek.card_id.as_str()),
+            (attempt.as_str(), "C00012")
+        );
+        // The head: CLI version, model with its trust mark and effort, as on the card row (§26.12).
+        assert_eq!(peek.model, card.model);
+        let model = peek.model.as_ref().unwrap();
+        assert!(model.cli_version.is_some() && model.effort.is_some());
+        // The timeline: at most 200 entries, in order, `next_index` right after the last, nothing
+        // before the attempt started.
+        assert!(!peek.entries.is_empty() && peek.entries.len() <= 200);
+        for w in peek.entries.windows(2) {
+            assert_eq!(w[0].index + 1, w[1].index);
+            assert!(w[0].at <= w[1].at);
+        }
+        assert!(peek.entries[0].at >= started_at);
+        let last = peek.entries.last().unwrap();
+        assert_eq!(peek.next_index, last.index + 1);
+        // Summaries are worker or model text, drawn as plain text and used for nothing.
+        for e in &peek.entries {
+            assert!(e.summary.tainted && e.summary.origin != TextOrigin::Engine);
+        }
+        // The last entry is the failing test run that the card's feed line shows, and a timeline
+        // from index 0 holds every tool call the feed line counts.
+        let feed = card.activity.as_ref().unwrap();
+        assert_eq!(feed.verb, ActivityVerb::Testing);
+        assert_eq!((last.at, last.is_error), (feed.at, true));
+        assert!(
+            last.summary
+                .text
+                .starts_with(&feed.object.as_ref().unwrap().text)
+        );
+        assert_eq!(peek.entries.iter().filter(|e| e.is_error).count(), 1);
+        assert_eq!(peek.entries[0].index, 0);
+        let tool_uses = peek.entries.iter().filter(|e| e.kind == "tool_use").count();
+        assert_eq!(tool_uses as i64, feed.tool_calls);
+
+        // `r`: a page of the cleaned raw log of the same attempt, as lines, never a path.
+        let args = serde_json::json!({"attempt_id": attempt, "page": 2});
+        let page: RawLogPage =
+            serde_json::from_value(mock.query("raw_log", &args).unwrap()).unwrap();
+        assert_eq!(page.attempt_id, attempt);
+        assert_eq!(page.pages, peek.raw_pages);
+        assert!((0..page.pages).contains(&page.page));
+        assert!(!page.lines.is_empty());
+        for l in &page.lines {
+            assert!(l.tainted && l.origin == TextOrigin::Worker);
+            assert!(!l.text.contains("logs/"), "no log file path: {}", l.text);
+        }
+        // Peek is read-only by construction: it is a query, and `MockEngine::query` cannot change
+        // the state, so there is nothing to assert about it here.
+    }
+
+    /// The time of each orchestration or goal event that changed only the verification share.
+    fn share_only_updates(mock: &MockEngine) -> Vec<(String, f64)> {
+        let mut st = mock.scenario_start();
+        let mut out = Vec::new();
+        for e in mock.sent() {
+            match &e.body {
+                UxEventBody::Orchestration { orchestration } => {
+                    let mut same = orchestration.clone();
+                    same.verify_share = st.orchestration.verify_share.clone();
+                    if same == st.orchestration && *orchestration != st.orchestration {
+                        out.push(("line".to_owned(), e.at));
+                    }
+                }
+                UxEventBody::GoalUpsert { goal } => {
+                    if let Some(old) = st.goals.iter().find(|g| g.goal_id == goal.goal_id) {
+                        let mut same = goal.clone();
+                        same.verify_share = old.verify_share.clone();
+                        same.updated_at = old.updated_at;
+                        if &same == old && goal.verify_share != old.verify_share {
+                            out.push((goal.goal_id.clone(), e.at));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            st = reduce(&st, e).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn orch_mixed_models_shows_each_role_route_model_and_the_verify_share() {
+        use std::collections::BTreeSet;
+        let mut mock = MockEngine::load("orch_mixed_models").unwrap();
+        let st = mock.state().clone();
+        let o = &st.orchestration;
+        // Plan on one vendor, verify on the other vendor's strongest model first, build on both.
+        assert_eq!(role_of(o, "plan").models[0].vendor, "anthropic");
+        assert_eq!(role_of(o, "verify").models[0].vendor, "google");
+        let build: BTreeSet<&str> = role_of(o, "build")
+            .models
+            .iter()
+            .map(|m| m.vendor.as_str())
+            .collect();
+        assert_eq!(build.len(), 2);
+        // Trust marks (§26.12): requested and CLI-reported carry no served model; only a
+        // served-confirmed one does.
+        let mut marks = BTreeSet::new();
+        for m in o.roles.iter().flat_map(|r| &r.models) {
+            marks.insert(m.confidence);
+            match m.confidence {
+                ModelConfidence::Requested => assert!(m.reported.is_none() && m.served.is_empty()),
+                ModelConfidence::CliReported => {
+                    assert!(m.reported.is_some() && m.served.is_empty())
+                }
+                ModelConfidence::ServedConfirmed => {
+                    assert!(m.served.iter().any(|s| Some(s) == m.requested.as_ref()));
+                }
+                _ => {}
+            }
+            assert!(!m.mismatch);
+        }
+        assert_eq!(marks.len(), 3);
+        // Workers per model: the line's "model-b×2 model-g×1" are the running cards.
+        let workers: Vec<(&str, i64)> = o
+            .workers_by_model
+            .iter()
+            .map(|w| (w.label.as_str(), w.running))
+            .collect();
+        assert_eq!(workers, [("model-b", 2), ("model-g", 1)]);
+        assert_eq!(
+            o.verify_share,
+            VerifyShare {
+                target: 0.7,
+                actual: Some(0.64)
+            }
+        );
+
+        mock.play_to_end().unwrap();
+        // Updates caused by the share alone come at most every 30 s (§27.3).
+        let updates = share_only_updates(&mock);
+        for who in ["line", "G3"] {
+            let at: Vec<f64> = updates.iter().filter(|u| u.0 == who).map(|u| u.1).collect();
+            assert!(at.len() >= 2, "{who}: {updates:?}");
+            for w in at.windows(2) {
+                assert!(w[1] - w[0] >= 30.0, "{who}: {w:?}");
+            }
+        }
+        let end = mock.state().clone();
+        assert_eq!(end.orchestration.verify_share.actual, Some(0.68));
+        assert_eq!(role_of(&end.orchestration, "verify").running_attempts, 1);
+        let w: OrchestrationView = serde_json::from_value(
+            mock.query("orchestration", &serde_json::Value::Null)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(w, end.orchestration, "the w screen shows the same view");
+    }
+
+    #[test]
+    fn orch_route_skipped_login_skips_the_agy_routes_until_the_login_is_back() {
+        let mut mock = MockEngine::load("orch_route_skipped_login").unwrap();
+        let st = mock.state().clone();
+        // Unknown usage is no reason to skip a route; only the concurrency is lower (§26.12).
+        let agy = st.limits.iter().find(|r| r.account == "acct-agy").unwrap();
+        assert_eq!(
+            (agy.knowledge, agy.concurrency_cap),
+            (QuotaKnowledge::Unknown, Some(1))
+        );
+        for r in &st.orchestration.roles {
+            assert!(r.skipped.is_empty() && r.active == r.order, "{}", r.role);
+        }
+        assert_eq!(st.modes.judge_diversity, JudgeDiversity::CrossVendor);
+
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        let o = &st.orchestration;
+        // Every agy route is skipped; the reason key is a stand-in (no route-skip key family), so
+        // only the routes are checked.
+        let skipped: Vec<&str> = o
+            .roles
+            .iter()
+            .flat_map(|r| &r.skipped)
+            .map(|s| s.offering_id.as_str())
+            .collect();
+        assert_eq!(skipped, ["agy-plan", "agy-test", "agy-build", "agy-verify"]);
+        // Verify falls back to the builders' vendor: the badge turns yellow (§23.1 table).
+        assert_eq!(
+            st.modes.judge_diversity,
+            JudgeDiversity::SameVendorDiffModel
+        );
+        let (v, b) = (
+            &role_of(o, "verify").models[0],
+            &role_of(o, "build").models[0],
+        );
+        assert_eq!(
+            (v.vendor.as_str(), b.vendor.as_str()),
+            ("anthropic", "anthropic")
+        );
+        assert_ne!(v.requested, b.requested, "another model of the same vendor");
+        let item = st
+            .todo
+            .decide_now
+            .iter()
+            .find(|i| i.kind == TodoKind::AgyLogin)
+            .unwrap();
+        let enter = &item.actions[0];
+        assert_eq!(enter.action, Some(ActionKind::CredConnect));
+        assert!(!enter.human_only);
+        // The harness the TUI sends is in the spec, not guessed from the item (§26.4).
+        let harness: Vec<(&str, &str)> = enter
+            .params
+            .iter()
+            .flat_map(|p| {
+                p.choices
+                    .iter()
+                    .map(move |c| (p.name.as_str(), c.value.as_str()))
+            })
+            .collect();
+        assert_eq!(harness, [("harness", "agy")]);
+
+        let agy = || "agy".to_owned();
+        let r = act_item(
+            &mut mock,
+            "l",
+            ActionKind::CredConnect,
+            Some(&item.item_id),
+            ActionParams::CredConnect { harness: agy() },
+        );
+        assert!(matches!(
+            r.result,
+            Some(ActionResult::SuspendCommand { .. })
+        ));
+        assert_eq!(mock.state(), &st, "nothing changes before the recheck");
+        let r = act_item(
+            &mut mock,
+            "k",
+            ActionKind::CliRecheck,
+            None,
+            ActionParams::CliRecheck { harness: agy() },
+        );
+        assert!(
+            matches!(&r.result, Some(ActionResult::CliDetect { detect }) if detect.login == LoginState::Ok)
+        );
+        let st = mock.state();
+        for r in &st.orchestration.roles {
+            assert!(r.skipped.is_empty() && r.active == r.order, "{}", r.role);
+        }
+        assert_eq!(st.modes.judge_diversity, JudgeDiversity::CrossVendor);
+        assert!(
+            !st.todo
+                .decide_now
+                .iter()
+                .any(|i| i.kind == TodoKind::AgyLogin)
+        );
+        all_used(&mock);
+    }
+
+    #[test]
+    fn orch_model_mismatch_moves_from_requested_to_reported_to_a_different_served_model() {
+        let states = states_of("orch_model_mismatch");
+        let mut marks: Vec<ModelConfidence> = states
+            .iter()
+            .filter_map(|s| card_of(s, "C00012").model.as_ref().map(|m| m.confidence))
+            .collect();
+        marks.dedup();
+        assert_eq!(
+            marks,
+            [
+                ModelConfidence::Requested,
+                ModelConfidence::CliReported,
+                ModelConfidence::ServedConfirmed
+            ]
+        );
+        // No check mark before the served model is known; mismatch means it differs (§26.12).
+        for st in &states {
+            let models = st
+                .cards
+                .iter()
+                .filter_map(|c| c.model.as_ref())
+                .chain(st.orchestration.roles.iter().flat_map(|r| &r.models));
+            for m in models {
+                let confirmed = m.confidence == ModelConfidence::ServedConfirmed;
+                assert!(confirmed || m.served.is_empty());
+                assert_eq!(
+                    m.mismatch,
+                    confirmed && m.requested.as_ref().is_some_and(|r| !m.served.contains(r))
+                );
+            }
+            // The CLI's init event names the model before any tool use or text: while the model is
+            // only requested, the card has no feed line.
+            let c = card_of(st, "C00012");
+            if c.model.as_ref().unwrap().confidence == ModelConfidence::Requested {
+                assert!(c.activity.is_none());
+            }
+        }
+        let mut mock = MockEngine::load("orch_model_mismatch").unwrap();
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        let c = card_of(&st, "C00012");
+        // The attempt started with the scenario; its time follows the clock.
+        assert_eq!(c.elapsed_s, Some((st.at - mock.scenario_start().at) as u64));
+        let m = c.model.clone().unwrap();
+        assert!(m.mismatch);
+        assert_eq!(
+            (m.requested.as_deref(), m.served.as_slice()),
+            (Some("model-b"), &["model-b-next".to_owned()][..])
+        );
+        // The run-configuration line shows the same, sent as an orchestration event with the card.
+        assert_eq!(role_of(&st.orchestration, "build").models[0], m);
+        let when = |want: fn(&UxEventBody) -> bool| {
+            mock.sent().iter().find(|e| want(&e.body)).map(|e| e.at)
+        };
+        let card_at = when(
+            |b| matches!(b, UxEventBody::CardUpsert { card } if card.model.as_ref().is_some_and(|m| m.mismatch)),
+        );
+        let line_at = when(
+            |b| matches!(b, UxEventBody::Orchestration { orchestration } if orchestration.roles.iter().flat_map(|r| &r.models).any(|m| m.mismatch)),
+        );
+        assert!(card_at.is_some());
+        assert_eq!(card_at, line_at);
+        // A served model the plan did not expect: model_plan_changed in fyi, Enter opens `w`.
+        let item = st
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.kind == TodoKind::ModelPlanChanged)
+            .unwrap();
+        let enter = &item.actions[0];
+        assert_eq!(
+            (enter.key.as_str(), enter.query.as_deref(), enter.action),
+            ("enter", Some("orchestration"), None)
+        );
+        let w: OrchestrationView = serde_json::from_value(
+            mock.query("orchestration", &serde_json::Value::Null)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(w, st.orchestration);
+    }
+
+    #[test]
+    fn orch_commander_not_yet_stays_not_yet_with_no_commander_route_or_item() {
+        let not_yet = CommanderView {
+            state: CommanderState::NotYet,
+            generation: None,
+            route: None,
+            model: None,
+            context_pct: None,
+            last_turn_at: None,
+            actions_pending: 0,
+        };
+        let none_for_commander = |st: &Snapshot| {
+            st.todo.decide_now.iter().chain(&st.todo.fyi).all(|i| {
+                !matches!(
+                    i.kind,
+                    TodoKind::CommanderMassAction | TodoKind::DecisionConfirm
+                )
+            })
+        };
+        for st in states_of("orch_commander_not_yet") {
+            assert_eq!(st.orchestration.commander, not_yet);
+            assert!(
+                st.orchestration
+                    .roles
+                    .iter()
+                    .all(|r| !r.role.starts_with("command")),
+                "no commander route before P1b"
+            );
+            assert!(none_for_commander(&st));
+        }
+        let mut mock = MockEngine::load("orch_commander_not_yet").unwrap();
+        mock.play_to_end().unwrap();
+        // The engine kept scheduling on its rules: another card started and the line followed.
+        let st = mock.state().clone();
+        assert_eq!(card_of(&st, "C00015").state, CardState::Running);
+        assert_eq!(role_of(&st.orchestration, "build").running_attempts, 2);
+        let w: OrchestrationView = serde_json::from_value(
+            mock.query("orchestration", &serde_json::Value::Null)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(w.commander, not_yet);
+        assert_eq!(w, st.orchestration);
     }
 }

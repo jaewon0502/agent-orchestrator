@@ -95,6 +95,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-12(0-B 온보딩·설정·복구 시나리오): 브랜치 `c/mock-onboard`. §27.13의 `onboard_single_claude`, `onboard_two_clis`, `onboard_no_cli`, `settings_default`, `settings_weaken_human_only`, `promote_macos`, `promote_linux`, `exit_foreground_busy`, `recovery_lease_lost`, `recovery_restart`를 더했다. 1단 확인 화면의 경로 제안(검증은 다른 회사 모델이 먼저, 한 회사뿐이면 다른 등급), CLI가 없을 때 막는 Blocker, 약하게 바꾸는 설정만 Auto에서도 사람 전용 확인을 받는 것, macOS·Linux의 2단 승격 차이, `q` 모달의 세 갈래(백그라운드, 일시정지, 전체 정지)와 그 재개 항목, 임대를 잃었거나 다시 시작했을 때의 복구 배너를 흐름 시험으로 고정했다. 전체 정지는 `main`의 `confirm_modal_human_only`처럼 `paused`·`human`·`stops`에 `all`로 보인다.
 
+2026-12-12(0-B 홈·오케스트레이션·엿보기 시나리오): 브랜치 `c/mock-home`. §27.13의 `home_running`, `home_single_judge`, `home_metric_isolation_weak`, `home_stopped`, `peek_testing`, `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet`를 더했다. 홈의 카드별 활동 줄(증거 진행, 전제 검토 포함)과 두 열 번호 매김, 같은 회사 심판일 때의 빨간 배지와 무인 운전 거절, 지역 채점 목표에만 붙는 격리 약함 배지, `!` 전체 정지와 사람만 푸는 정지, 시도 타임라인과 원시 로그, 역할별 경로·모델 표시와 로그인 빠진 경로 건너뛰기, 요청한 모델과 실제 모델이 다를 때, 지휘자 역할이 아직 없을 때를 흐름 시험으로 고정했다. 이 영역의 모든 상태가 실제 엔진이 보낼 수 있는 상태인지(계수, 일꾼 수, 마일스톤 줄, 시도 번호 순서, 활동 줄과 카드 상태의 짝) 따로 시험한다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 

@@ -1,0 +1,752 @@
+{
+  "about": "Live Peek on a card whose attempt is testing: Enter on the card row asks peek{attempt_id, since_index} and gets the attempt's timeline from its start (time, kind, name, summary, error flag; as many tool calls as the feed line counts, the last test run failed) with the CLI, model and effort in its head, and r asks raw_log{attempt_id, page} and gets cleaned worker log lines, never a file path; Peek is a read-only query (DESIGN.md §26.3, §26.12 Live Peek head, §27.10 PeekView and RawLogPage).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [
+        {
+          "role": "plan",
+          "order": [
+            "claude-plan",
+            "agy-plan"
+          ],
+          "active": [
+            "claude-plan",
+            "agy-plan"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": "default",
+              "requested": "model-strong-a",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": "high",
+              "mismatch": false
+            },
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": "default",
+              "requested": "model-strong-g",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": "high",
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        },
+        {
+          "role": "test",
+          "order": [
+            "agy-test",
+            "claude-test"
+          ],
+          "active": [
+            "agy-test",
+            "claude-test"
+          ],
+          "models": [
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": "alt_tier",
+              "requested": "model-g",
+              "reported": "model-g",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": "high",
+              "mismatch": false
+            },
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": "alt_tier",
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": "high",
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        },
+        {
+          "role": "build",
+          "order": [
+            "claude-build",
+            "agy-build"
+          ],
+          "active": [
+            "claude-build",
+            "agy-build"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": "alt_tier",
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": "high",
+              "mismatch": false
+            },
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": "alt_tier",
+              "requested": "model-g",
+              "reported": "model-g",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": "high",
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 1
+        },
+        {
+          "role": "verify",
+          "order": [
+            "agy-verify",
+            "claude-verify"
+          ],
+          "active": [
+            "agy-verify",
+            "claude-verify"
+          ],
+          "models": [
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": "default",
+              "requested": "model-strong-g",
+              "reported": "model-strong-g",
+              "served": [
+                "model-strong-g"
+              ],
+              "confidence": "served_confirmed",
+              "effort": "high",
+              "mismatch": false
+            },
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": "default",
+              "requested": "model-strong-a",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": "high",
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        }
+      ],
+      "workers_by_model": [
+        {
+          "label": "model-b",
+          "vendor": "anthropic",
+          "running": 1
+        }
+      ],
+      "verify_share": {
+        "target": 0.7,
+        "actual": 0.64
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 1,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [
+      {
+        "place": "local",
+        "kind": "local",
+        "free_gib": 182.0,
+        "pressure": "normal",
+        "blocked_reason": null
+      }
+    ],
+    "goals": [
+      {
+        "goal_id": "G3",
+        "repo_id": "R1",
+        "title": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": "web_app",
+        "playbook": "prototype",
+        "verify_share": {
+          "target": 0.7,
+          "actual": 0.64
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 3,
+            "merged": 0,
+            "running": 1,
+            "held": 0
+          },
+          {
+            "milestone": "M2",
+            "total": 2,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M3",
+            "total": 1,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          }
+        ],
+        "cards_total": 6,
+        "cards_merged": 0,
+        "started_at": 1765396400.0,
+        "updated_at": 1765396400.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00012",
+        "goal_id": "G3",
+        "lineage_id": "L12",
+        "lineage_name": {
+          "text": "샘플 데이터 API",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "샘플 데이터 API",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "running",
+        "activity": {
+          "at": 1765399990.0,
+          "verb": "editing",
+          "object": {
+            "text": "src/api/places.py",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 8
+        },
+        "attempt_id": "A31",
+        "attempt_mode": "normal",
+        "arena_peer": null,
+        "one_way": [],
+        "route": "claude-build",
+        "model": {
+          "harness": "claude",
+          "cli_version": "2.1.0",
+          "vendor": "anthropic",
+          "alias": "alt_tier",
+          "requested": "model-b",
+          "reported": "model-b",
+          "served": [],
+          "confidence": "cli_reported",
+          "effort": "high",
+          "mismatch": false
+        },
+        "place": "local",
+        "elapsed_s": 330,
+        "hold": null
+      },
+      {
+        "card_id": "C00013",
+        "goal_id": "G3",
+        "lineage_id": "L13",
+        "lineage_name": {
+          "text": "샘플 데이터 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "샘플 데이터 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "pinned",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00015",
+        "goal_id": "G3",
+        "lineage_id": "L15",
+        "lineage_name": {
+          "text": "필터",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "필터",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "ready",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00018",
+        "goal_id": "G3",
+        "lineage_id": "L18",
+        "lineage_name": {
+          "text": "상세 카드",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "상세 카드",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00019",
+        "goal_id": "G3",
+        "lineage_id": "L19",
+        "lineage_name": {
+          "text": "상세 카드 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "상세 카드 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00020",
+        "goal_id": "G3",
+        "lineage_id": "L20",
+        "lineage_name": {
+          "text": "종단 데모 시나리오",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "종단 데모 시나리오",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M3",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      }
+    ],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "quota": [
+    {
+      "account": "acct-claude",
+      "vendor": "anthropic",
+      "unobserved_source": "passive",
+      "concurrency_cap": null,
+      "observations": [
+        {
+          "account": "acct-claude",
+          "window": "weekly",
+          "used_frac": 0.42,
+          "resets_at": 1765659200.0,
+          "observed_at": 1765399820.0,
+          "source": "passive"
+        }
+      ]
+    },
+    {
+      "account": "acct-agy",
+      "vendor": "google",
+      "unobserved_source": "probe",
+      "concurrency_cap": null,
+      "observations": [
+        {
+          "account": "acct-agy",
+          "window": "weekly",
+          "used_frac": 0.12,
+          "resets_at": 1765659200.0,
+          "observed_at": 1765399940.0,
+          "source": "probe"
+        }
+      ]
+    }
+  ],
+  "script": [
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "activity",
+        "card_id": "C00012",
+        "attempt_id": "A31",
+        "line": {
+          "at": 1765400002.0,
+          "verb": "testing",
+          "object": {
+            "text": "npx vitest run tests/api",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 9
+        }
+      }
+    }
+  ],
+  "queries": {
+    "peek": {
+      "attempt_id": "A31",
+      "card_id": "C00012",
+      "model": {
+        "harness": "claude",
+        "cli_version": "2.1.0",
+        "vendor": "anthropic",
+        "alias": "alt_tier",
+        "requested": "model-b",
+        "reported": "model-b",
+        "served": [],
+        "confidence": "cli_reported",
+        "effort": "high",
+        "mismatch": false
+      },
+      "entries": [
+        {
+          "index": 0,
+          "at": 1765399680.0,
+          "kind": "tool_use",
+          "name": "Read",
+          "summary": {
+            "text": "src/api/places.py",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": false
+        },
+        {
+          "index": 1,
+          "at": 1765399700.0,
+          "kind": "tool_use",
+          "name": "Grep",
+          "summary": {
+            "text": "fetchPlaces src/",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": false
+        },
+        {
+          "index": 2,
+          "at": 1765399720.0,
+          "kind": "tool_use",
+          "name": "Read",
+          "summary": {
+            "text": "tests/api/places.test.ts",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": false
+        },
+        {
+          "index": 3,
+          "at": 1765399760.0,
+          "kind": "text",
+          "name": null,
+          "summary": {
+            "text": "API 응답 모양을 테스트에 맞춘다",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": false
+        },
+        {
+          "index": 4,
+          "at": 1765399800.0,
+          "kind": "tool_use",
+          "name": "Edit",
+          "summary": {
+            "text": "src/api/places.py",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": false
+        },
+        {
+          "index": 5,
+          "at": 1765399850.0,
+          "kind": "tool_use",
+          "name": "Read",
+          "summary": {
+            "text": "src/api/schema.ts",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": false
+        },
+        {
+          "index": 6,
+          "at": 1765399880.0,
+          "kind": "tool_use",
+          "name": "Edit",
+          "summary": {
+            "text": "src/api/schema.ts",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": false
+        },
+        {
+          "index": 7,
+          "at": 1765399940.0,
+          "kind": "tool_use",
+          "name": "Write",
+          "summary": {
+            "text": "src/api/fixtures/places.json",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": false
+        },
+        {
+          "index": 8,
+          "at": 1765399970.0,
+          "kind": "text",
+          "name": null,
+          "summary": {
+            "text": "샘플 30곳을 채우고 다시 돌린다",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": false
+        },
+        {
+          "index": 9,
+          "at": 1765399990.0,
+          "kind": "tool_use",
+          "name": "Edit",
+          "summary": {
+            "text": "src/api/places.py",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": false
+        },
+        {
+          "index": 10,
+          "at": 1765400002.0,
+          "kind": "tool_use",
+          "name": "Bash",
+          "summary": {
+            "text": "npx vitest run tests/api · exit 1",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "is_error": true
+        }
+      ],
+      "next_index": 11,
+      "raw_pages": 3
+    },
+    "raw_log": {
+      "attempt_id": "A31",
+      "page": 2,
+      "pages": 3,
+      "lines": [
+        {
+          "text": " FAIL  tests/api/places.test.ts > GET /api/places returns 30 places",
+          "origin": "worker",
+          "tainted": true,
+          "truncated": false
+        },
+        {
+          "text": "AssertionError: expected 28 to be 30",
+          "origin": "worker",
+          "tainted": true,
+          "truncated": false
+        },
+        {
+          "text": " Test Files  1 failed (1)",
+          "origin": "worker",
+          "tainted": true,
+          "truncated": false
+        },
+        {
+          "text": "      Tests  1 failed | 4 passed (5)",
+          "origin": "worker",
+          "tainted": true,
+          "truncated": false
+        }
+      ]
+    }
+  }
+}
