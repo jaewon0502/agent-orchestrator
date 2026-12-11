@@ -4180,12 +4180,12 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 ### 27.12 문구 키와 엔진 클라이언트 경계
 
 - `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부(`todo.*`, `action.*`, `error.*`, `badge.*`, `prepare.*`, `brief.*`, `onboard.*`, `setting.*`, 품질 전략의 `playbook.*`, `proof.*`, `lesson.*`, `premise.*`, `arena.*`, `one_way.*`). 새 키는 열거형 멤버 추가라 additive 변경이다.
-- `EngineClient`(trait): `hello()`, `snapshot()`, `events(since_seq)`(이벤트 스트림), `act(ActionRequest) -> ActionResponse`, `query(name, args)`. trait과 소켓 구현은 `orch-client`, 가짜 구현은 `orch-mock`의 `MockEngine`이다.
+- `EngineClient`(trait, 동기식): `hello() -> contract_version`(주 번호 비교는 `same_major`), `snapshot()`, `events(since_seq) -> Vec<UxEvent>`(기다리지 않고 지금까지 온 이벤트), `act(&ActionRequest) -> ActionResponse`, `query(name, args: JSON) -> JSON`(질의마다 답의 타입이 달라 부르는 쪽이 디코드). 오류는 `ClientError`(`Offline`, `Protocol`, `UnknownQuery`)이고, 거절된 액션은 오류가 아니라 `rejected`·`stale` 응답이다. TUI의 EngineLink 작업이 자기 스레드에서 부르므로 비동기 런타임을 쓰지 않는다. trait과 소켓 구현은 `orch-client`, 가짜 구현은 `orch-mock`의 `MockEngine`이다.
 - **TUI 진입점:** 실행 파일 `orch`가 진짜 `EngineClient`(소켓 구현)를 만들어 `orch-tui`의 진입 함수(`run(client, locale, terminal)`)에 넘긴다. 그래서 `orch-tui`는 엔진 크레이트에 의존하지 않고, 이 방향은 `xtask` 의존 검사가 지킨다(§29).
 
 ### 27.13 Mock 엔진과 화면별 시나리오 (0-B 산출물)
 
-`orch-mock` 크레이트의 `MockEngine`은 `EngineClient`를 구현한다. 시나리오 파일(`crates/orch-mock/scenarios/<이름>.json`)은 `{snapshot, script: [{after_s, event}], responses: [{match, response}], queries: {...}}`이고, 시계는 시험이 돌린다(`advance(seconds)`). 기본 응답 규칙(예: `blueprint_confirm` → `goal_phase` 이벤트)은 Mock이 리듀서로 처리한다.
+`orch-mock` 크레이트의 `MockEngine`은 `EngineClient`를 구현한다. 시나리오 파일(`crates/orch-mock/scenarios/<이름>.json`)은 `{about, snapshot, script: [{after_s, event}], responses: [{match: {action, item_id?}, response, events}], queries: {...}, quota: [...], offline}`이다. `about`은 시나리오가 보여 주는 것 한 줄이고, `after_s`는 시작부터 센 초다. 응답은 파일 순서대로 한 번씩 쓰고, 응답 뒤 `events`가 기본 응답 규칙(예: `blueprint_confirm` → `goal_phase` 이벤트)을 시나리오에 적는 자리다. 맞는 응답이 없으면 `rejected`(`error.refused`)다. `quota`(계정별 `LimitObservation` 목록)가 있으면 Mock이 지금 시각으로 `derive_limit_row`를 불러 한도 줄을 만들고 바뀐 줄을 `limit_upsert`로 보낸다. `offline`이면 모든 호출이 `Offline`이다. 시계는 시험이 돌리고(`advance(seconds)`), 대본·응답·한도의 모든 이벤트가 리듀서를 지나므로 리듀서가 거절하는 시나리오는 재생되지 않는다.
 
 | 화면·기능 | 필요한 계약 | 시나리오 |
 |---|---|---|
