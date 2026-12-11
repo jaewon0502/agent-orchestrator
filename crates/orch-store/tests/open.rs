@@ -50,6 +50,26 @@ fn a_symlink_is_refused() {
 }
 
 #[test]
+fn a_symlinked_directory_on_the_way_is_followed() {
+    // macOS keeps temp dirs under /var, itself a link to /private/var: only the last
+    // component has to be a plain file.
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let via = tmp.path().join("via");
+    std::os::unix::fs::symlink(&real, &via).unwrap();
+    let mut conn = orch_store::open(via.join("orch.db")).unwrap();
+    orch_store::migrate(&mut conn).unwrap();
+    drop(conn);
+    assert_eq!(mode(&real.join("orch.db")), 0o600);
+    let ro = orch_store::open_read_only(via.join("orch.db")).unwrap();
+    assert_eq!(
+        orch_store::user_version(&ro).unwrap(),
+        orch_store::SCHEMA_VERSION
+    );
+}
+
+#[test]
 fn read_only_needs_the_file_and_refuses_writes() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("orch.db");

@@ -39,6 +39,17 @@ fn absolute(path: &Path) -> PathBuf {
     }
 }
 
+/// `path` made absolute with its directory resolved, so that only the last component can be
+/// a symlink. SQLite's `NOFOLLOW` refuses a link anywhere on the way (macOS puts temp dirs
+/// under `/var`, a link to `/private/var`); the file itself is still opened `O_NOFOLLOW`.
+fn resolved(path: &Path) -> PathBuf {
+    let p = absolute(path);
+    match (p.parent(), p.file_name()) {
+        (Some(dir), Some(name)) => dir.canonicalize().map(|d| d.join(name)).unwrap_or(p),
+        _ => p,
+    }
+}
+
 fn configure(conn: &Connection, read_only: bool) -> Result<(), StoreError> {
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -60,7 +71,7 @@ fn configure(conn: &Connection, read_only: bool) -> Result<(), StoreError> {
 /// file open to group or others is tightened to 0600 (the manager owns it). A symlink is
 /// refused.
 pub fn open(path: impl AsRef<Path>) -> Result<Connection, StoreError> {
-    let p = absolute(path.as_ref());
+    let p = resolved(path.as_ref());
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -83,7 +94,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Connection, StoreError> {
 
 /// Open an existing database read-only, with `query_only` set. A missing file is an error.
 pub fn open_read_only(path: impl AsRef<Path>) -> Result<Connection, StoreError> {
-    let p = absolute(path.as_ref());
+    let p = resolved(path.as_ref());
     if !p.is_file() {
         return Err(StoreError::Missing(p));
     }
