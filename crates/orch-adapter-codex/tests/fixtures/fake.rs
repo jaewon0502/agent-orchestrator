@@ -183,7 +183,11 @@ fn main() {
         } else {
             count
         };
-        let mut events = format!("{meta}\n{context}\n");
+        let mut events = if mode == "limit-no-context" {
+            format!("{meta}\n")
+        } else {
+            format!("{meta}\n{context}\n")
+        };
         if let Some(tier) = mode.strip_prefix("thread-") {
             let settings = match tier {
                 "malformed" => "null".to_owned(),
@@ -194,7 +198,12 @@ fn main() {
             ));
             events.push('\n');
         }
-        fs::write(log, format!("{events}{count}\n")).unwrap();
+        if mode == "limit-observed" || mode == "limit-no-context" {
+            let full = count.replace("45.5", "100");
+            fs::write(log, format!("{events}{full}\n")).unwrap();
+        } else {
+            fs::write(log, format!("{events}{count}\n")).unwrap();
+        }
     }
     if late {
         // No more stdout. Diagnostics can keep the poll loop continuously ready.
@@ -210,6 +219,10 @@ fn main() {
     }
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
+    if matches!(mode.as_str(), "limit-observed" | "limit-no-context") {
+        println!(r#"{{"type":"turn.failed","error":{{"message":"UsageLimitReached"}}}}"#);
+        exit(1);
+    }
     if mode == "retry" {
         println!(r#"{{"type":"error","message":"Reconnecting... stream disconnected"}}"#);
     }

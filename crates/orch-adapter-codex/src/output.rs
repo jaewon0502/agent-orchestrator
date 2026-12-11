@@ -1,6 +1,6 @@
 //! Incremental parsing of one non-interactive turn. Only vendor error envelopes
 //! and the diagnostic stream can affect failure classification.
-use crate::{Failure, Limit, rollout::Rollout};
+use crate::{Failure, Limit, RunFailure, rollout::Rollout};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,18 +214,30 @@ impl Turn {
         success: bool,
         stderr: &[u8],
         evidence: Rollout,
-    ) -> Result<Report, Failure> {
-        if let Some(failure) = self.failure {
-            return Err(failure);
-        }
-        if self.reconnecting && !self.completed {
-            return Err(Failure::Transient);
-        }
-        if !success {
-            return Err(classify(&String::from_utf8_lossy(stderr)));
+    ) -> Result<Report, RunFailure> {
+        let failure = self
+            .failure
+            .or_else(|| (self.reconnecting && !self.completed).then_some(Failure::Transient))
+            .or_else(|| (!success).then(|| classify(&String::from_utf8_lossy(stderr))));
+        if let Some(reason) = failure {
+            // A refusal can arrive before thread.started or turn_context. Keep
+            // the refusal, but never attribute unverifiable windows to this run.
+            return Err(
+                if matches!(reason, Failure::LimitReached | Failure::Transient)
+                    && evidence.verify().is_ok()
+                {
+                    RunFailure {
+                        reason,
+                        limits: evidence.limits,
+                        rollout_reports_chatgpt: evidence.chatgpt,
+                    }
+                } else {
+                    reason.into()
+                },
+            );
         }
         if !self.completed {
-            return Err(Failure::MalformedOutput);
+            return Err(Failure::MalformedOutput.into());
         }
         let text = self
             .text
@@ -297,7 +309,9 @@ mod tests {
             );
             turn.feed(input.as_bytes(), true).unwrap();
             assert_eq!(
-                turn.finish(true, b"", Rollout::default()).err(),
+                turn.finish(true, b"", Rollout::default())
+                    .err()
+                    .map(|e| e.reason),
                 Some(reason),
                 "{error}"
             );

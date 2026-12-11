@@ -1,5 +1,7 @@
 //! The status probe and one worker share the same exclusive login-home lease.
-use crate::{Failure, LaunchSpec, Report, launch::Prepared, output::Turn, rollout::Rollout};
+use crate::{
+    Failure, LaunchSpec, Report, RunFailure, launch::Prepared, output::Turn, rollout::Rollout,
+};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
@@ -17,9 +19,15 @@ impl LaunchSpec<'_> {
 
     /// Run one bounded, non-interactive turn. Login, execution and cleanup share a deadline.
     pub fn run(&self, prompt: &str, timeout: Duration) -> Result<Report, Failure> {
+        self.run_with_limits(prompt, timeout).map_err(|e| e.reason)
+    }
+
+    /// Keep the original refusal and its observed windows separate. The engine
+    /// chooses the retry policy, including the fallback when no reset was reported.
+    pub fn run_with_limits(&self, prompt: &str, timeout: Duration) -> Result<Report, RunFailure> {
         let until = deadline(timeout)?;
         if prompt.trim().is_empty() {
-            return Err(Failure::InvalidLaunch);
+            return Err(Failure::InvalidLaunch.into());
         }
         let launch = self.prepare()?;
         login(&launch, until)?;

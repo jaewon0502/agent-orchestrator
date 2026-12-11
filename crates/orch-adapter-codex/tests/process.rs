@@ -259,6 +259,37 @@ fn retry_notifications_do_not_override_a_completed_turn() {
 }
 
 #[test]
+fn a_refusal_preserves_only_observations_from_a_verified_session() {
+    let f = Fixture::new();
+    let failure = f
+        .spec()
+        .run_with_limits("limit-observed", TIME)
+        .err()
+        .unwrap();
+    assert_eq!(failure.reason, Failure::LimitReached);
+    assert!(!failure.rollout_reports_chatgpt);
+    assert_eq!(failure.limits.len(), 1);
+    let window = &failure.limits[0];
+    assert_eq!(window.window_minutes, 300);
+    assert_eq!(window.used_percent, 100.0);
+    assert_eq!(window.resets_at, Some(1_900_000_000));
+    let transient = f.spec().run_with_limits("terminal", TIME).err().unwrap();
+    assert_eq!(transient.reason, Failure::Transient);
+    assert_eq!(transient.limits[0].used_percent, 45.5);
+    for (mode, reason) in [
+        ("limit", Failure::LimitReached),
+        ("limit-no-context", Failure::LimitReached),
+        ("api", Failure::Drift),
+        ("failed", Failure::TaskFailed),
+    ] {
+        let error = f.spec().run_with_limits(mode, TIME).err().unwrap();
+        assert_eq!(error.reason, reason, "{mode}");
+        assert!(error.limits.is_empty(), "{mode}");
+        assert!(!error.rollout_reports_chatgpt, "{mode}");
+    }
+}
+
+#[test]
 fn partial_telemetry_never_fabricates_a_window_or_loses_a_valid_turn() {
     let f = Fixture::new();
     let report = f.spec().run("partial", TIME).unwrap();

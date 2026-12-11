@@ -27,3 +27,23 @@ pub enum Failure {
     Timeout,
     Io,
 }
+
+/// A refusal may carry quota observations needed for scheduling (§4.4).
+/// A missing window has no implied reset time or remaining allowance.
+#[derive(Debug)]
+pub struct RunFailure {
+    pub reason: Failure,
+    pub limits: Vec<Limit>,
+    /// As on a successful report, a login probe alone does not attest the route.
+    pub rollout_reports_chatgpt: bool,
+}
+
+impl From<Failure> for RunFailure {
+    fn from(reason: Failure) -> Self {
+        Self {
+            reason,
+            limits: Vec::new(),
+            rollout_reports_chatgpt: false,
+        }
+    }
+}
