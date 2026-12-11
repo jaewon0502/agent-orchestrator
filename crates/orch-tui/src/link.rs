@@ -14,6 +14,7 @@ mod diagnosis;
 mod feedback;
 mod folder;
 mod peek;
+mod session;
 mod validate;
 mod watch;
 mod workflow;
@@ -21,6 +22,7 @@ pub use decisions::{PackageDecision, Se4Decision};
 pub use diagnosis::Diagnosis;
 pub use feedback::{FeedbackState, FeedbackUpdate};
 pub use peek::LivePeek;
+pub use session::ExitChoice;
 use validate::{Confirmation, Pending};
 pub use watch::{ForegroundFrame, ForegroundWatch};
 

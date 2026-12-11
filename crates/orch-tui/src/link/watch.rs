@@ -1,6 +1,6 @@
 //! Home subscription with an independent emergency stop. Only the transport can renew a lease.
 //! No terminal input or draw call is required to drive this loop (DESIGN.md §27.6).
-use super::{EngineLink, FeedbackUpdate, LinkError, Sync, feedback::FeedbackLog};
+use super::{EngineLink, ExitChoice, FeedbackUpdate, LinkError, Sync, feedback::FeedbackLog};
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{ActionResponse, ActionStatus, EngineState, LeaseState, RunMode, Snapshot};
 use std::sync::{Arc, Mutex, mpsc};
@@ -12,10 +12,16 @@ const LOST: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(200);
 
 type View = Result<ForegroundFrame, LinkError>;
+type Answer = Result<ActionResponse, LinkError>;
+
+enum Command {
+    StopAll,
+    Exit(ExitChoice),
+}
 
 enum Control {
     Close,
-    StopAll(String, mpsc::Sender<Result<ActionResponse, LinkError>>),
+    Request(String, Command, mpsc::Sender<Answer>),
 }
 
 /// The snapshot and feedback signals observed at the same event cursor.
@@ -42,13 +48,27 @@ pub struct ForegroundWatch {
 impl ForegroundWatch {
     /// Wake the subscription task without waiting for a redraw or the next poll.
     /// The receiver reports the engine's answer, not just that the request was queued.
-    pub fn stop_all(
+    pub fn stop_all(&self, request_id: String) -> Result<mpsc::Receiver<Answer>, LinkError> {
+        self.request(request_id, Command::StopAll)
+    }
+
+    /// Release the subscription only once the engine has completed the explicit exit.
+    pub fn exit_choice(
         &self,
         request_id: String,
-    ) -> Result<mpsc::Receiver<Result<ActionResponse, LinkError>>, LinkError> {
+        choice: ExitChoice,
+    ) -> Result<mpsc::Receiver<Answer>, LinkError> {
+        self.request(request_id, Command::Exit(choice))
+    }
+
+    fn request(
+        &self,
+        request_id: String,
+        command: Command,
+    ) -> Result<mpsc::Receiver<Answer>, LinkError> {
         let (reply, answer) = mpsc::channel();
         self.control
-            .send(Control::StopAll(request_id, reply))
+            .send(Control::Request(request_id, command, reply))
             .map_err(|_| LinkError::Offline)?;
         Ok(answer)
     }
@@ -111,9 +131,23 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                 loop {
                     let wait = lease.wait(clock());
                     let command = match rx.recv_timeout(wait) {
-                        Ok(Control::StopAll(id, reply)) => {
-                            let result = self.stop_all(id);
+                        Ok(Control::Request(id, command, reply)) => {
+                            let result = match command {
+                                Command::StopAll => self.stop_all(id),
+                                Command::Exit(choice) => self.exit_choice(id, choice),
+                            };
                             let outcome = result.as_ref().map(|r| r.status).map_err(|e| *e);
+                            if matches!(command, Command::Exit(_))
+                                && outcome == Ok(ActionStatus::Done)
+                            {
+                                // No final poll or heartbeat on a relinquished subscription.
+                                drop(rx);
+                                if let Ok(mut view) = shared.lock() {
+                                    *view = Err(LinkError::Offline);
+                                }
+                                let _ = reply.send(result);
+                                return;
+                            }
                             let _ = reply.send(result);
                             Some(outcome)
                         }
@@ -240,6 +274,49 @@ mod tests {
         let mut link = EngineLink::new(MockEngine::load("home_quota_levels").unwrap());
         link.connect().unwrap();
         link
+    }
+
+    #[test]
+    fn only_a_completed_exit_closes_the_watch_before_answering() {
+        use serde_json::json;
+        for status in [
+            ActionStatus::Rejected,
+            ActionStatus::Stale,
+            ActionStatus::Accepted,
+        ] {
+            let data = json!({
+                "about":"Only the second exit completes", "snapshot":connected().snapshot().unwrap(),
+                "responses":[
+                    {"match":{"action":"exit_choice","params":{"choice":"pause"}},
+                     "response":{"request_id":"","status":status}},
+                    {"match":{"action":"exit_choice","params":{"choice":"background"}},
+                     "response":{"request_id":"","status":"done"}}
+                ]
+            });
+            let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+            link.connect().unwrap();
+            let now = Tick::now();
+            let watch = link
+                .watch_with_clock(|_| panic!("unexpected renewal"), move || now)
+                .unwrap();
+            let exit = |id: &str, choice| {
+                watch
+                    .exit_choice(id.into(), choice)
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap()
+                    .status
+            };
+            assert_eq!(exit("first", ExitChoice::Pause), status);
+            assert!(watch.latest().is_ok());
+            assert_eq!(exit("second", ExitChoice::Background), ActionStatus::Done);
+            assert_eq!(watch.latest().unwrap_err(), LinkError::Offline);
+            assert_eq!(
+                watch.stop_all("late".into()).unwrap_err(),
+                LinkError::Offline
+            );
+        }
     }
 
     #[test]

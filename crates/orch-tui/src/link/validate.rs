@@ -289,6 +289,7 @@ pub(super) fn check(
     let menu = workflow::check(s, r, session)?;
     let specs = [row.map(|(_, spec)| spec), menu, context];
     let valid = match &r.params {
+        P::RecoveryResume { .. } | P::ExitChoice { .. } => return super::session::check(s, r),
         P::TodoDismiss { item_id } => {
             let (item, _) = row.ok_or(invalid)?;
             item_id == &item.item_id
