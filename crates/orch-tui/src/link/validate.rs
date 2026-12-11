@@ -1,9 +1,10 @@
 //! Local checks against the last synchronized contract rows (§27.4–5).
 //! The engine still validates the request against its own current state.
-use super::{LinkError, workflow};
+use super::{LinkError, decisions, diagnosis, workflow};
 use orch_contract::{
-    ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus, AnswerChoice,
-    ConfirmChallenge, GoalPhase, Snapshot, TargetRef, TodoItem, TodoKind, UxEventBody as Event,
+    ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
+    AnswerChoice, ConfirmChallenge, GoalPhase, Snapshot, TargetRef, TodoItem, TodoKind,
+    UxEventBody as Event,
     ids::{Kind, parse_id},
 };
 
@@ -12,6 +13,7 @@ pub(super) struct Pending {
     pub challenge: ConfirmChallenge,
     pub feedback_goal: Option<String>,
     item: Option<(String, i64, Option<TargetRef>)>,
+    via_diagnosis: bool,
     session_goal: Option<String>,
     landing_goal: Option<String>,
     undo: Option<(TargetRef, String)>,
@@ -32,6 +34,14 @@ impl Pending {
                 .clone()
                 .zip(request.expect.item_version)
                 .map(|(id, version)| (id, version, request.target.clone())),
+            // A nested action can be absent from its parent row. For a direct action,
+            // keep checking the row's own confirmation policy.
+            via_diagnosis: diagnosis::action_card(&request.params).is_some()
+                && request
+                    .item_id
+                    .as_ref()
+                    .and_then(|id| item(s, id))
+                    .is_some_and(|i| !i.actions.iter().any(|a| a.action == Some(request.action))),
             session_goal: workflow::selected(s, request)?.map(|p| p.goal_id.clone()),
             landing_goal: match &request.params {
                 P::LandingApply { goal_id, .. } => Some(goal_id.clone()),
@@ -44,6 +54,33 @@ impl Pending {
     // Plans have no version. Compare before reducing an update without storing a second
     // copy of user text or plan contents. Countdown ticks and unrelated goals are harmless.
     pub fn superseded(&self, s: &Snapshot, event: &Event) -> bool {
+        if let Some((id, _, _)) = &self.item
+            && let Event::TodoUpsert { item: next } = event
+            && &next.item_id == id
+        {
+            return item(s, id) != Some(next);
+        }
+        if let Some((_, _, Some(target))) = &self.item
+            && target.kind == Kind::Card
+        {
+            match event {
+                Event::CardRemoved { card_id } if card_id == &target.id => return true,
+                Event::CardUpsert { card } if card.card_id == target.id => {
+                    return s
+                        .cards
+                        .iter()
+                        .find(|c| c.card_id == target.id)
+                        .is_none_or(|old| {
+                            (self.challenge.op == ActionKind::HoldEditCard && old != card)
+                                || old.hold != card.hold
+                                || old.state != card.state
+                                || old.lineage_id != card.lineage_id
+                                || old.goal_id != card.goal_id
+                        });
+                }
+                _ => {}
+            }
+        }
         if let Some(id) = &self.session_goal {
             match event {
                 Event::Phase0Update { session } if &session.goal_id == id => {
@@ -101,18 +138,36 @@ impl Pending {
         {
             return false;
         }
-        self.item.as_ref().is_none_or(|(id, version, target)| {
-            items(s).any(|i| {
-                i.item_id == *id
-                    && i.version == *version
-                    && i.target == *target
-                    && i.actions.iter().any(|a| {
-                        a.action == Some(self.challenge.op)
-                            && (!a.human_only || self.challenge.human_only)
-                    })
-            })
+        let Some((id, version, target)) = &self.item else {
+            return true;
+        };
+        let Some(row) = item(s, id) else {
+            return false;
+        };
+        if row.version != *version || row.target != *target {
+            return false;
+        }
+        if self.via_diagnosis {
+            return diagnosis::offers_diagnosis(row);
+        }
+        if self.challenge.op == ActionKind::PackageDecide
+            && !row
+                .package
+                .as_ref()
+                .is_some_and(|p| decisions::pending_package(s, row, &p.request_id))
+        {
+            return false;
+        }
+        row.actions.iter().any(|a| {
+            a.action == Some(self.challenge.op) && (!a.human_only || self.challenge.human_only)
         })
     }
+}
+
+pub(super) fn item<'s>(s: &'s Snapshot, id: &str) -> Option<&'s TodoItem> {
+    let mut rows = items(s).filter(|i| i.item_id == id);
+    let row = rows.next()?;
+    rows.next().is_none().then_some(row)
 }
 
 fn running(s: &Snapshot, goal_id: &str) -> bool {
@@ -163,11 +218,12 @@ fn undo_target(params: &P) -> Result<Option<TargetRef>, LinkError> {
 pub(super) fn check(
     s: &Snapshot,
     r: &ActionRequest,
-    briefing: Option<&ActionSpec>,
+    context: Option<&ActionSpec>,
 ) -> Result<Confirmation, LinkError> {
     let invalid = LinkError::InvalidAction;
     let session = workflow::selected(s, r)?;
     let undo = undo_target(&r.params)?;
+    let diagnosis_card = diagnosis::action_card(&r.params);
     let subject = match &r.params {
         P::FeedbackSubmit { goal_id, .. } | P::LandingApply { goal_id, .. } => {
             Some((Kind::Goal, goal_id))
@@ -184,7 +240,7 @@ pub(super) fn check(
         return Err(invalid);
     }
     let row = if let Some(id) = &r.item_id {
-        let item = items(s).find(|i| &i.item_id == id).ok_or(invalid)?;
+        let item = item(s, id).ok_or(invalid)?;
         if (subject.is_some() && item.target.is_none())
             || item.target != r.target
             || r.expect.item_version != Some(item.version)
@@ -195,6 +251,13 @@ pub(super) fn check(
             .actions
             .iter()
             .find(|a| a.action == Some(r.action))
+            .or_else(|| {
+                context.filter(|a| {
+                    diagnosis_card.is_some()
+                        && a.action == Some(r.action)
+                        && diagnosis::offers_diagnosis(item)
+                })
+            })
             .ok_or(invalid)?;
         Some((item, spec))
     } else {
@@ -218,8 +281,25 @@ pub(super) fn check(
     };
 
     let menu = workflow::check(s, r, session)?;
-    let specs = [row.map(|(_, spec)| spec), menu, briefing];
+    let specs = [row.map(|(_, spec)| spec), menu, context];
     let valid = match &r.params {
+        P::PackageDecide {
+            request_id,
+            decision,
+        } => {
+            let (item, spec) = row.ok_or(invalid)?;
+            decisions::pending_package(s, item, request_id)
+                && matches!(decision.as_str(), "approve" | "reject")
+                && spec
+                    .params
+                    .iter()
+                    .filter(|p| p.name == "decision")
+                    .all(|p| p.r#type == "choice" && p.choices.iter().any(|c| c.value == *decision))
+        }
+        _ if diagnosis_card.is_some() => {
+            let (item, spec) = row.ok_or(invalid)?;
+            diagnosis::valid_action(s, item, &r.params, spec, context.is_some())
+        }
         P::LandingApply { goal_id, target } => {
             let goal = s
                 .goals
@@ -242,7 +322,7 @@ pub(super) fn check(
                 })
             };
             available
-                && (offered || (row.is_none() && briefing.is_some()))
+                && (offered || (row.is_none() && context.is_some()))
                 && (matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly)
                     || (goal.phase == GoalPhase::Done && offered))
         }
@@ -279,11 +359,8 @@ pub(super) fn check(
                 _ => false,
             }
         }
-        P::OneWayApprove { card_id } | P::HoldAcceptReplan { card_id } => {
-            row.is_some()
-                && r.target
-                    .as_ref()
-                    .is_some_and(|t| t.kind == Kind::Card && t.id == *card_id)
+        P::HoldAcceptReplan { .. } | P::OneWayApprove { .. } | P::OneWayHold { .. } => {
+            decisions::card_decision(s, row.ok_or(invalid)?.0, &r.params)
         }
         P::ArenaPick { goal_id, .. } | P::ArenaDropGraft { goal_id } => {
             let (item, spec) = row.ok_or(invalid)?;
@@ -338,9 +415,12 @@ pub(super) fn check(
         {
             Confirmation::Human
         } else if specs.iter().flatten().any(|a| a.needs_confirm)
+            || (matches!(r.params, P::OneWayApprove { .. })
+                && row.is_some_and(|(i, _)| i.kind == TodoKind::Unhold))
             || matches!(
                 r.params,
                 P::Se4Decide { .. }
+                    | P::HoldSkipCard { .. }
                     | P::LandingApply { .. }
                     | P::UndoLastMerge { .. }
                     | P::BlueprintCancel {}

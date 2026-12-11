@@ -9,11 +9,15 @@ use orch_contract::{
 use serde_json::Value;
 
 mod briefing;
+mod decisions;
+mod diagnosis;
 mod feedback;
 mod folder;
 mod validate;
 mod watch;
 mod workflow;
+pub use decisions::PackageDecision;
+pub use diagnosis::Diagnosis;
 pub use feedback::{FeedbackState, FeedbackUpdate};
 use validate::{Confirmation, Pending};
 pub use watch::{ForegroundFrame, ForegroundWatch};

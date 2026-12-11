@@ -45,6 +45,10 @@ impl ScreenState {
         self.stream.clone()
     }
 
+    pub(crate) fn on_stream(&self, stream: &StreamId) -> bool {
+        Arc::ptr_eq(&self.stream.0, &stream.0)
+    }
+
     /// No stale rows or resume cursor are exposed during a resync.
     pub fn current(&self) -> Option<&Snapshot> {
         self.current.as_ref()
@@ -53,7 +57,7 @@ impl ScreenState {
     /// After resync, replace this state with `ScreenState::new(fresh)` and subscribe
     /// from the new snapshot's run ID and sequence, discarding the old stream.
     pub fn apply(&mut self, stream: &StreamId, event: &UxEvent) -> Update {
-        if !Arc::ptr_eq(&self.stream.0, &stream.0) {
+        if !self.on_stream(stream) {
             return Update::Ignored;
         }
         let Some(snapshot) = self.current() else {
