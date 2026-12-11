@@ -89,13 +89,17 @@ fn preflight_rejects_unmanaged_settings_busy_seats_and_unsafe_paths() {
     let config = f.login.join("config.toml");
     let seat = File::open(&f.login).unwrap();
     seat.try_lock().unwrap();
+    // A parallel worker can inherit a duplicate until it calls exec.
+    let inherited = seat.try_clone().unwrap();
     assert_eq!(spec.check_login(TIME), Err(Failure::HomeBusy));
+    seat.unlock().unwrap();
     drop(seat);
     assert!(!config.exists());
     let other = f.work.join("do-not-overwrite");
     fs::write(&other, "unchanged").unwrap();
     symlink(&other, &config).unwrap();
     assert_eq!(spec.check_login(TIME), Err(Failure::Drift));
+    drop(inherited);
     assert_eq!(fs::read_to_string(&other).unwrap(), "unchanged");
     fs::remove_file(&config).unwrap();
     fs::write(&config, "service_tier = \"fast\"").unwrap();
