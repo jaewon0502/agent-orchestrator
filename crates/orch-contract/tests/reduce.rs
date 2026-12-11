@@ -597,7 +597,8 @@ fn whole_value_events_replace_and_upserts_replace_in_place() {
     ));
 }
 
-/// The sample body of one event kind, with `key` set to `v`.
+/// The sample body of one event kind, naming goal "s" and card "c" (the snapshot of
+/// `signals_name_a_goal_and_a_card_the_snapshot_has`), with `key` set to `v`.
 fn sample_with(kind: &str, key: &str, v: serde_json::Value) -> UxEventBody {
     let body = samples::ux_event_body_all()
         .into_iter()
@@ -605,6 +606,11 @@ fn sample_with(kind: &str, key: &str, v: serde_json::Value) -> UxEventBody {
         .unwrap_or_else(|| panic!("no sample {kind}"));
     let mut j = serde_json::to_value(&body).unwrap();
     assert!(j.get(key).is_some(), "{kind} has no {key}");
+    for (id, have) in [("goal_id", "s"), ("card_id", "c")] {
+        if j.get(id).is_some_and(serde_json::Value::is_string) {
+            j[id] = have.into();
+        }
+    }
     j[key] = v;
     serde_json::from_value(j).unwrap()
 }
@@ -612,30 +618,40 @@ fn sample_with(kind: &str, key: &str, v: serde_json::Value) -> UxEventBody {
 #[test]
 fn signals_name_a_goal_and_a_card_the_snapshot_has() {
     // DESIGN.md §27.6: a signal's own goal, and the card of the card-level signals sent while
-    // the card is unfinished, must be in the snapshot.
-    let s = base();
+    // the card is unfinished, must be in the snapshot. The card is renamed so that a goal id is
+    // looked up among goals and a card id among cards: "c" is only a card, "s" is not one.
+    let mut s = base();
+    s.cards[0].card_id = "c".into();
     for (kind, key, what) in [
         ("receipt", "goal_id", "goal"),
         ("merged", "goal_id", "goal"),
         ("landing", "goal_id", "goal"),
+        ("undo", "goal_id", "goal"),
         ("proof_ready", "goal_id", "goal"),
         ("arena_started", "goal_id", "goal"),
         ("arena_decided", "goal_id", "goal"),
         ("premise_review_started", "card_id", "card"),
         ("arena_started", "card_id", "card"),
-        ("arena_decided", "card_id", "card"),
     ] {
-        only_seq_moved(&s, &ok(&s, sample_with(kind, key, "s".into())));
-        let r = next(&s, sample_with(kind, key, "x".into()));
-        assert!(
-            matches!(&r, Err(ReduceError::Unknown { what: w, id }) if *w == what && id == "x"),
-            "{kind}.{key}: {r:?}"
-        );
+        let (have, other) = if what == "goal" {
+            ("s", "c")
+        } else {
+            ("c", "s")
+        };
+        only_seq_moved(&s, &ok(&s, sample_with(kind, key, have.into())));
+        for bad in [other, "x"] {
+            let r = next(&s, sample_with(kind, key, bad.into()));
+            assert!(
+                matches!(&r, Err(ReduceError::Unknown { what: w, id }) if *w == what && id == bad),
+                "{kind}.{key} = {bad}: {r:?}"
+            );
+        }
     }
-    // Ids the engine may send after the row left or before it arrives are not checked.
+    // Ids the engine may send after the row left the snapshot or before it arrives are not
+    // checked.
     for (kind, key, v) in [
         ("merged", "card_id", serde_json::json!("x")),
-        ("undo", "goal_id", serde_json::json!("x")),
+        ("arena_decided", "card_id", serde_json::json!("x")),
         ("receipt", "affected_cards", serde_json::json!(["x"])),
         ("proof_ready", "card_id", serde_json::json!("x")),
         ("arena_decided", "graft_card_id", serde_json::json!("x")),

@@ -100,14 +100,14 @@ pub fn is_phase0(phase: GoalPhase) -> bool {
 /// signals (§27.6), `receipt` (its banner comes as `banner`), `merged` (as `card_upsert` and
 /// `counters`), `landing` and `undo` (as `goal_upsert`, `todo_upsert` and `banner`).
 ///
-/// A signal must still name a goal the snapshot has (`receipt`, `merged`, `landing`,
-/// `proof_ready`, `arena_started`, `arena_decided`): no event removes a goal within a run. So
-/// must the card of `premise_review_started`, `arena_started` and `arena_decided`, which are sent
-/// while the card is unfinished or main's last merge. Not checked, because the engine may send
-/// them after the row left or before it arrives: `merged.card_id` (a goal cancel can drop the
-/// card while its merge still settles), `undo.goal_id` (a repo-wide undo can name an older
-/// goal), `receipt.affected_cards`, `arena_decided.graft_card_id`, `proof_ready.card_id` and
-/// attempt ids.
+/// A signal must still name a goal the snapshot has (`receipt`, `merged`, `landing`, `undo`,
+/// `proof_ready`, `arena_started`, `arena_decided`): §27.1 bounds only the snapshot's cards and no
+/// event removes a goal. So must the card of `premise_review_started` and `arena_started`, which
+/// are sent while the card is unfinished. Not checked, because the engine may send them after
+/// the row left the snapshot or before it arrives: `merged.card_id` (a goal cancel can drop the
+/// card while its merge still settles), `arena_decided.card_id` (`arena_pick` may come after the
+/// merge, when the card has left the last-20-merges window), `receipt.affected_cards`,
+/// `arena_decided.graft_card_id`, `proof_ready.card_id` and attempt ids.
 pub fn reduce(snapshot: &Snapshot, event: &UxEvent) -> Result<Snapshot, ReduceError> {
     if let UxEventBody::ResyncRequired { reason } = &event.body {
         return Err(ReduceError::Resync {
@@ -271,20 +271,17 @@ fn apply(s: &mut Snapshot, body: &UxEventBody) -> Result<(), ReduceError> {
         UxEventBody::Receipt { goal_id, .. }
         | UxEventBody::Merged { goal_id, .. }
         | UxEventBody::Landing { goal_id, .. }
-        | UxEventBody::ProofReady { goal_id, .. } => has_goal(s, goal_id)?,
+        | UxEventBody::Undo { goal_id, .. }
+        | UxEventBody::ProofReady { goal_id, .. }
+        | UxEventBody::ArenaDecided { goal_id, .. } => has_goal(s, goal_id)?,
         UxEventBody::ArenaStarted {
-            goal_id, card_id, ..
-        }
-        | UxEventBody::ArenaDecided {
             goal_id, card_id, ..
         } => {
             has_goal(s, goal_id)?;
             has_card(s, card_id)?;
         }
         UxEventBody::PremiseReviewStarted { card_id, .. } => has_card(s, card_id)?,
-        UxEventBody::Heartbeat {}
-        | UxEventBody::Undo { .. }
-        | UxEventBody::LessonSuggested { .. } => {}
+        UxEventBody::Heartbeat {} | UxEventBody::LessonSuggested { .. } => {}
         // Handled in `reduce` before any change.
         UxEventBody::ResyncRequired { reason } => {
             return Err(ReduceError::Resync {

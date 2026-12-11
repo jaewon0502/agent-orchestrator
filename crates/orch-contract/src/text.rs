@@ -129,7 +129,7 @@ impl TryFrom<TargetRefWire> for TargetRef {
 pub enum Scalar {
     Str(String),
     Int(i64),
-    /// Finite; encoding a non-finite float is an error.
+    /// Finite with |v| < 2^63; anything else is refused when encoding and when decoding.
     Float(f64),
     Bool(bool),
     Null,

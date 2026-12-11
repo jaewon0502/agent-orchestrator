@@ -178,6 +178,13 @@ fn nan_and_infinity_are_refused_both_ways() {
     let edge = f64::from_bits((9_223_372_036_854_775_808.0_f64).to_bits() - 1);
     for ok in [-edge, -1.5e18, -0.0, 12.5, 1.5e18, edge] {
         round_trip(&Scalar::Float(ok));
+        // Bit for bit: `PartialEq` takes -0.0 for 0.0.
+        let back: Scalar =
+            serde_json::from_str(&serde_json::to_string(&Scalar::Float(ok)).unwrap()).unwrap();
+        assert!(
+            matches!(back, Scalar::Float(b) if b.to_bits() == ok.to_bits()),
+            "{ok:?} came back as {back:?}"
+        );
     }
     assert_eq!(
         serde_json::from_str::<Scalar>("-9223372036854775808").unwrap(),
