@@ -12,6 +12,7 @@ pub mod events;
 pub mod human;
 pub mod intake;
 pub mod junit;
+pub mod mergeq;
 pub mod model;
 pub mod peercheck;
 pub mod problem_codes;
