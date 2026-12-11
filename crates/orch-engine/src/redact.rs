@@ -17,6 +17,9 @@
 //!   matches `İ`/`ı` (i), `ſ` (s) and `K` (k), and `\s` also matches `\x1c`-`\x1f`.
 //!
 //! Offsets are byte offsets into the UTF-8 text (the reference counts code points).
+//! `\d` follows the `regex` crate's Unicode tables, which may know digits the reference's
+//! Python does not. When masking makes two keys of a JSON object equal, `redact_obj` keeps
+//! the value the map's key order keeps, not the one of Python's insertion order.
 
 use std::sync::LazyLock;
 
