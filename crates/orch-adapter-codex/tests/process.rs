@@ -159,6 +159,24 @@ fn rejects_drift_missing_evidence_and_nonzero_exits_without_disclosing_output() 
 }
 
 #[test]
+fn config_drift_stops_a_silent_worker() {
+    check_running_config_drift("drift-silent");
+}
+
+#[test]
+fn config_drift_stops_a_worker_with_continuous_stdout() {
+    check_running_config_drift("drift-stdout");
+}
+
+fn check_running_config_drift(mode: &str) {
+    let f = Fixture::new();
+    assert_eq!(f.spec().run(mode, TIME).err(), Some(Failure::Drift));
+    let seat = File::open(&f.login).unwrap();
+    seat.try_lock().unwrap();
+    assert_eq!(fs::read(f.login.join("config.toml")).unwrap(), b"# changed");
+}
+
+#[test]
 fn late_route_drift_stops_the_worker_before_exit_and_releases_the_seat() {
     let f = Fixture::new();
     for mode in ["late-api", "late-api-diagnostics"] {

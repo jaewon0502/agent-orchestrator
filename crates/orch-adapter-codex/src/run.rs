@@ -28,6 +28,10 @@ impl LaunchSpec<'_> {
         let mut turn = Turn::default();
         let mut rollout = Rollout::default();
         let result = pump(launch.worker(), prompt.as_bytes(), until, |data, eof| {
+            // Empty non-final reads are periodic ticks, even before thread.started.
+            if data.is_empty() && !eof {
+                launch.check_config()?;
+            }
             turn.feed(data, eof)?;
             if let Some(id) = turn.thread_id() {
                 rollout.observe(&launch, id, eof)?;
@@ -133,7 +137,7 @@ fn pump(
     let mut buf = [0u8; 32 * 1024];
     let (mut out_eof, mut err_eof) = (false, false);
     const OBSERVE_EVERY: Duration = Duration::from_millis(200);
-    let mut last_observation = Instant::now();
+    let mut last_tick = Instant::now();
     loop {
         let mut progress = false;
         if input.is_empty() {
@@ -156,7 +160,6 @@ fn pump(
                 Ok(0) => out_eof = true,
                 Ok(n) => {
                     consume(&buf[..n], false)?;
-                    last_observation = Instant::now();
                     progress = true;
                 }
                 Err(e) if retry(&e) => {}
@@ -188,11 +191,10 @@ fn pump(
             consume(&[], true)?;
             return Ok((status, diagnostics));
         }
-        // A late rollout can expose a route change while only stderr is active.
-        // A continuously readable pipe never produces a poll timeout.
-        if last_observation.elapsed() >= OBSERVE_EVERY {
+        // A busy pipe must not postpone configuration checks or late rollout discovery.
+        if last_tick.elapsed() >= OBSERVE_EVERY {
             consume(&[], false)?;
-            last_observation = Instant::now();
+            last_tick = Instant::now();
         }
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -209,7 +211,7 @@ fn pump(
             if !err_eof {
                 fds.push(PollFd::new(&stderr, PollFlags::IN));
             }
-            let mut wait = remaining.min(OBSERVE_EVERY.saturating_sub(last_observation.elapsed()));
+            let mut wait = remaining.min(OBSERVE_EVERY.saturating_sub(last_tick.elapsed()));
             if fds.is_empty() {
                 wait = wait.min(Duration::from_millis(5));
             }

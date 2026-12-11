@@ -79,8 +79,18 @@ fn main() {
         println!("not json");
         return;
     }
-    if mode == "drift" {
+    if matches!(mode.as_str(), "drift" | "drift-silent" | "drift-stdout") {
         fs::write(home.join("config.toml"), "# changed").unwrap();
+        if mode == "drift-silent" {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        } else if mode == "drift-stdout" {
+            // Keep stdout active before the first thread ID becomes available.
+            for _ in 0..3000 {
+                println!();
+                std::io::stdout().flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         return;
     }
     if mode == "limit" {
