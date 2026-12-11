@@ -97,6 +97,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-12(0-B 홈·오케스트레이션·엿보기 시나리오): 브랜치 `c/mock-home`. §27.13의 `home_running`, `home_single_judge`, `home_metric_isolation_weak`, `home_stopped`, `peek_testing`, `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet`를 더했다. 홈의 카드별 활동 줄(증거 진행, 전제 검토 포함)과 두 열 번호 매김, 같은 회사 심판일 때의 빨간 배지와 무인 운전 거절, 지역 채점 목표에만 붙는 격리 약함 배지, `!` 전체 정지와 사람만 푸는 정지, 시도 타임라인과 원시 로그, 역할별 경로·모델 표시와 로그인 빠진 경로 건너뛰기, 요청한 모델과 실제 모델이 다를 때, 지휘자 역할이 아직 없을 때를 흐름 시험으로 고정했다. 이 영역의 모든 상태가 실제 엔진이 보낼 수 있는 상태인지(계수, 일꾼 수, 마일스톤 줄, 시도 번호 순서, 활동 줄과 카드 상태의 짝) 따로 시험한다.
 
+2026-12-12(0-B 보류 진단·품질 전략 시나리오): 브랜치 `c/mock-hold`. §27.13의 `hold_three_strikes`, `hold_blocked`, `s4_gate_weakening`, `s4_premise_review`, `s4_premise_amendment_weaken`, `s4_proof_failed`, `s4_hillclimb_decision`, `s4_one_way_review`를 더했다. 세 번 실패한 보류는 세 탭 진단을 보이고 AI에게는 읽기 전용으로만 묻고 사람 전용 확인으로만 푼다. 막힘 보류는 실패 횟수를 늘리지 않는다. 검사 약화는 검사 코드와 파일·줄을 알림과 진단에 남긴다. 같은 관문에서 두 번 실패하면 세 번째 시도는 다른 회사 모델로 전제를 검토하고, 계획 수정은 사람이, 약하게 바꾸는 수정은 Auto에서도 사람 전용 확인을 받는다. M1 구동 증거가 실패하면 미리 보기를 막고 어떤 키로도 건너뛸 수 없다. 언덕 오르기 예산이 끝나면 더 할지 끝낼지 묻고, 되돌릴 수 없는 일은 한 키로 승인한다. 모든 상태에서 카드·계수·미리 보기 여부와 시도 번호 순서가 맞는지 시험한다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 

@@ -1,0 +1,1250 @@
+{
+  "about": "Three-tab hold for a worker that reported status blocked (spec_conflict) on the card's second attempt: its changed tree is checked first and the card is held with the one strike of the first attempt, the blocked attempt adding none; Enter opens the diagnosis with both attempts and the 1-5 menu; skipping the card (3) asks only the normal confirm, editing its card file (3) the human-only one, opening the human workspace (4) returns its folder under the state folder with no confirm, and 'done' (4) asks the human-only confirm before the human attempt goes to the checks (DESIGN.md §10, §25.5 three-tab table, §26.4, §27.5, §27.10).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [
+        {
+          "role": "build",
+          "order": [
+            "offering-a",
+            "offering-c",
+            "offering-b"
+          ],
+          "active": [
+            "offering-a",
+            "offering-c",
+            "offering-b"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "1.0.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-a",
+              "reported": "model-a",
+              "served": [
+                "model-a"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            {
+              "harness": "claude",
+              "cli_version": "1.0.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-c",
+              "reported": "model-c",
+              "served": [
+                "model-c"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            {
+              "harness": "agy",
+              "cli_version": "1.0.0",
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [
+                "model-b"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 1
+        }
+      ],
+      "workers_by_model": [
+        {
+          "label": "model-a",
+          "vendor": "anthropic",
+          "running": 1
+        }
+      ],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 1,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "CSV 가져오기 기능을 더해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": "cli",
+        "playbook": "feature",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 2,
+            "merged": 0,
+            "running": 1,
+            "held": 0
+          },
+          {
+            "milestone": "M2",
+            "total": 2,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M3",
+            "total": 1,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          }
+        ],
+        "cards_total": 5,
+        "cards_merged": 0,
+        "started_at": 1765396400.0,
+        "updated_at": 1765396400.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00011",
+        "goal_id": "G1",
+        "lineage_id": "L11",
+        "lineage_name": {
+          "text": "CSV 가져오기 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "CSV 가져오기 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "pinned",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00012",
+        "goal_id": "G1",
+        "lineage_id": "L12",
+        "lineage_name": {
+          "text": "CSV 가져오기 명령",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "CSV 가져오기 명령",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "running",
+        "activity": {
+          "at": 1765399997.0,
+          "verb": "editing",
+          "object": {
+            "text": "src/importer.py",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 0
+        },
+        "attempt_id": "A00022",
+        "attempt_mode": "normal",
+        "arena_peer": null,
+        "one_way": [],
+        "route": "offering-a",
+        "model": {
+          "harness": "claude",
+          "cli_version": "1.0.0",
+          "vendor": "anthropic",
+          "alias": null,
+          "requested": "model-a",
+          "reported": "model-a",
+          "served": [
+            "model-a"
+          ],
+          "confidence": "cli_reported",
+          "effort": "high",
+          "mismatch": false
+        },
+        "place": "local",
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00013",
+        "goal_id": "G1",
+        "lineage_id": "L13",
+        "lineage_name": {
+          "text": "가져온 행 미리 보기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "가져온 행 미리 보기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "feature",
+        "milestone": "M2",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00014",
+        "goal_id": "G1",
+        "lineage_id": "L14",
+        "lineage_name": {
+          "text": "미리 보기 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "미리 보기 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M2",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00015",
+        "goal_id": "G1",
+        "lineage_id": "L15",
+        "lineage_name": {
+          "text": "종단 수락: 가져오기 → 미리 보기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "종단 수락: 가져오기 → 미리 보기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M3",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      }
+    ],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 10,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00012",
+          "goal_id": "G1",
+          "lineage_id": "L12",
+          "lineage_name": {
+            "text": "CSV 가져오기 명령",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "CSV 가져오기 명령",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "build",
+          "playbook": "feature",
+          "milestone": "M1",
+          "state": "checking",
+          "activity": {
+            "at": 1765400010.0,
+            "verb": "checking",
+            "object": null,
+            "stage": null,
+            "idle_s": 0,
+            "tool_calls": 0
+          },
+          "attempt_id": "A00022",
+          "attempt_mode": "normal",
+          "arena_peer": null,
+          "one_way": [],
+          "route": "offering-a",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-a",
+            "reported": "model-a",
+            "served": [
+              "model-a"
+            ],
+            "confidence": "cli_reported",
+            "effort": "high",
+            "mismatch": false
+          },
+          "place": "local",
+          "elapsed_s": null,
+          "hold": null
+        }
+      }
+    },
+    {
+      "after_s": 10,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 0,
+          "running": 0,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 0
+        }
+      }
+    },
+    {
+      "after_s": 10,
+      "event": {
+        "kind": "orchestration",
+        "orchestration": {
+          "engine_version": "0.0.1",
+          "run_mode": "foreground",
+          "commander": {
+            "state": "not_yet",
+            "generation": null,
+            "route": null,
+            "model": null,
+            "context_pct": null,
+            "last_turn_at": null,
+            "actions_pending": 0
+          },
+          "roles": [
+            {
+              "role": "build",
+              "order": [
+                "offering-a",
+                "offering-c",
+                "offering-b"
+              ],
+              "active": [
+                "offering-a",
+                "offering-c",
+                "offering-b"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "1.0.0",
+                  "vendor": "anthropic",
+                  "alias": null,
+                  "requested": "model-a",
+                  "reported": "model-a",
+                  "served": [
+                    "model-a"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                },
+                {
+                  "harness": "claude",
+                  "cli_version": "1.0.0",
+                  "vendor": "anthropic",
+                  "alias": null,
+                  "requested": "model-c",
+                  "reported": "model-c",
+                  "served": [
+                    "model-c"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.0.0",
+                  "vendor": "google",
+                  "alias": null,
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [
+                    "model-b"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            }
+          ],
+          "workers_by_model": [],
+          "verify_share": {
+            "target": 0.7,
+            "actual": null
+          }
+        }
+      }
+    },
+    {
+      "after_s": 15,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00012",
+          "goal_id": "G1",
+          "lineage_id": "L12",
+          "lineage_name": {
+            "text": "CSV 가져오기 명령",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "CSV 가져오기 명령",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "build",
+          "playbook": "feature",
+          "milestone": "M1",
+          "state": "held",
+          "activity": null,
+          "attempt_id": "A00022",
+          "attempt_mode": "normal",
+          "arena_peer": null,
+          "one_way": [],
+          "route": "offering-a",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-a",
+            "reported": "model-a",
+            "served": [
+              "model-a"
+            ],
+            "confidence": "cli_reported",
+            "effort": "high",
+            "mismatch": false
+          },
+          "place": "local",
+          "elapsed_s": null,
+          "hold": {
+            "hold_kind": "blocked",
+            "strikes": 1,
+            "since": 1765400015.0
+          }
+        }
+      }
+    },
+    {
+      "after_s": 15,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "unhold:C00012",
+          "version": 1,
+          "kind": "unhold",
+          "urgency": "decide_now",
+          "level": "high",
+          "target": {
+            "kind": "C",
+            "id": "C00012"
+          },
+          "title": {
+            "key": "todo.unhold.title",
+            "args": {
+              "card": "C00012",
+              "hold_kind": "blocked",
+              "reason": "spec_conflict"
+            },
+            "text_args": {
+              "lineage": {
+                "text": "CSV 가져오기 명령",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
+          },
+          "detail": null,
+          "created_at": 1765400015.0,
+          "actions": [
+            {
+              "query": "diagnosis",
+              "key": "enter",
+              "label": {
+                "key": "todo.unhold.title",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        }
+      }
+    },
+    {
+      "after_s": 15,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G1",
+          "repo_id": "R1",
+          "title": {
+            "text": "CSV 가져오기 기능을 더해 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": null,
+          "landing_target": "branch",
+          "form": "cli",
+          "playbook": "feature",
+          "verify_share": {
+            "target": 0.7,
+            "actual": null
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 2,
+              "merged": 0,
+              "running": 0,
+              "held": 1
+            },
+            {
+              "milestone": "M2",
+              "total": 2,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 1,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 5,
+          "cards_merged": 0,
+          "started_at": 1765396400.0,
+          "updated_at": 1765400015.0,
+          "interrupted": false,
+          "preview_ready": false,
+          "briefing_id": null
+        }
+      }
+    },
+    {
+      "after_s": 15,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 0,
+          "running": 0,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 1,
+          "waiting_human": 1
+        }
+      }
+    }
+  ],
+  "queries": {
+    "diagnosis": {
+      "card_id": "C00012",
+      "lineage_id": "L12",
+      "lineage_name": {
+        "text": "CSV 가져오기 명령",
+        "origin": "model",
+        "tainted": true,
+        "truncated": false
+      },
+      "hold_kind": "blocked",
+      "strikes": 1,
+      "summary": [
+        {
+          "key": "todo.unhold.title",
+          "args": {
+            "attempt": 2,
+            "blocked": "spec_conflict"
+          },
+          "text_args": {}
+        },
+        {
+          "key": "todo.unhold.title",
+          "args": {
+            "attempt": 2,
+            "check_stage": "acceptance",
+            "failed_test": "tests/test_import.py::test_import_rejects_unknown_columns",
+            "counted": false
+          },
+          "text_args": {}
+        },
+        {
+          "key": "todo.unhold.title",
+          "args": {
+            "files": 2,
+            "protected_edits": 0
+          },
+          "text_args": {}
+        }
+      ],
+      "judge_notes": [],
+      "attempts": [
+        {
+          "attempt_id": "A00021",
+          "route": "offering-a",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-a",
+            "reported": "model-a",
+            "served": [
+              "model-a"
+            ],
+            "confidence": "cli_reported",
+            "effort": null,
+            "mismatch": false
+          },
+          "outcome": "task_fail",
+          "check_stage": "acceptance",
+          "failed_tests": [
+            "tests/test_import.py::test_import_rejects_unknown_columns"
+          ],
+          "verdict": null,
+          "verdict_model": null,
+          "diversity": null,
+          "started_at": 1765399100.0,
+          "duration_s": 360,
+          "mode": "normal"
+        },
+        {
+          "attempt_id": "A00022",
+          "route": "offering-a",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-a",
+            "reported": "model-a",
+            "served": [
+              "model-a"
+            ],
+            "confidence": "cli_reported",
+            "effort": "high",
+            "mismatch": false
+          },
+          "outcome": "succeeded",
+          "check_stage": "acceptance",
+          "failed_tests": [
+            "tests/test_import.py::test_import_rejects_unknown_columns"
+          ],
+          "verdict": null,
+          "verdict_model": null,
+          "diversity": null,
+          "started_at": 1765399600.0,
+          "duration_s": 410,
+          "mode": "normal"
+        }
+      ],
+      "diff": {
+        "base_short": "9c1d2e4",
+        "head_short": "b7e01f3",
+        "files": [
+          {
+            "path": "src/importer.py",
+            "status": "modified",
+            "added": 31,
+            "removed": 4,
+            "hunks": {
+              "text": "@@ -20,6 +20,33 @@ def import_csv(path):",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "truncated": false
+          },
+          {
+            "path": "src/cli.py",
+            "status": "modified",
+            "added": 3,
+            "removed": 0,
+            "hunks": {
+              "text": "@@ -8,4 +8,7 @@ def main(argv):",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "truncated": false
+          }
+        ],
+        "truncated": false
+      },
+      "log_tail": [
+        {
+          "text": "FAILED tests/test_import.py::test_import_rejects_unknown_columns - SystemExit not raised",
+          "origin": "worker",
+          "tainted": true,
+          "truncated": false
+        }
+      ],
+      "routes": [
+        {
+          "offering_id": "offering-a",
+          "vendor": "anthropic",
+          "label": {
+            "key": "action.hold_retry_route.label",
+            "args": {
+              "offering_id": "offering-a",
+              "vendor": "anthropic"
+            },
+            "text_args": {}
+          }
+        },
+        {
+          "offering_id": "offering-c",
+          "vendor": "anthropic",
+          "label": {
+            "key": "action.hold_retry_route.label",
+            "args": {
+              "offering_id": "offering-c",
+              "vendor": "anthropic"
+            },
+            "text_args": {}
+          }
+        },
+        {
+          "offering_id": "offering-b",
+          "vendor": "google",
+          "label": {
+            "key": "action.hold_retry_route.label",
+            "args": {
+              "offering_id": "offering-b",
+              "vendor": "google"
+            },
+            "text_args": {}
+          }
+        }
+      ],
+      "actions": [
+        {
+          "action": "hold_retry_hint",
+          "key": "1",
+          "label": {
+            "key": "action.hold_retry_hint.label",
+            "args": {}
+          },
+          "human_only": true,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": [
+            {
+              "name": "hint",
+              "type": "text",
+              "required": true,
+              "max_len": 2000,
+              "choices": []
+            }
+          ]
+        },
+        {
+          "action": "hold_retry_route",
+          "key": "2",
+          "label": {
+            "key": "action.hold_retry_route.label",
+            "args": {}
+          },
+          "human_only": true,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": [
+            {
+              "name": "offering_id",
+              "type": "choice",
+              "required": true,
+              "max_len": null,
+              "choices": [
+                {
+                  "value": "offering-a",
+                  "label": {
+                    "key": "action.hold_retry_route.label",
+                    "args": {
+                      "offering_id": "offering-a"
+                    }
+                  }
+                },
+                {
+                  "value": "offering-c",
+                  "label": {
+                    "key": "action.hold_retry_route.label",
+                    "args": {
+                      "offering_id": "offering-c"
+                    }
+                  }
+                },
+                {
+                  "value": "offering-b",
+                  "label": {
+                    "key": "action.hold_retry_route.label",
+                    "args": {
+                      "offering_id": "offering-b"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "action": "hold_edit_card",
+          "key": "3",
+          "label": {
+            "key": "action.hold_edit_card.label",
+            "args": {}
+          },
+          "human_only": true,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": [
+            {
+              "name": "card_json",
+              "type": "text",
+              "required": true,
+              "max_len": null,
+              "choices": []
+            }
+          ]
+        },
+        {
+          "action": "hold_skip_card",
+          "key": "3",
+          "label": {
+            "key": "action.hold_skip_card.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": true,
+          "destructive": true,
+          "params": []
+        },
+        {
+          "action": "hold_open_workspace",
+          "key": "4",
+          "label": {
+            "key": "action.hold_open_workspace.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": false,
+          "destructive": false,
+          "params": []
+        },
+        {
+          "action": "hold_workspace_done",
+          "key": "4",
+          "label": {
+            "key": "action.hold_workspace_done.label",
+            "args": {}
+          },
+          "human_only": true,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": []
+        },
+        {
+          "action": "hold_ask_ai",
+          "key": "5",
+          "label": {
+            "key": "action.hold_ask_ai.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": false,
+          "destructive": false,
+          "params": []
+        }
+      ],
+      "blocked_dependents": 3,
+      "recommended_route": {
+        "offering_id": "offering-b",
+        "vendor": "google",
+        "label": {
+          "key": "action.hold_retry_route.label",
+          "args": {
+            "offering_id": "offering-b",
+            "vendor": "google"
+          },
+          "text_args": {}
+        }
+      },
+      "recommended_reason": {
+        "key": "action.hold_retry_route.label",
+        "args": {
+          "vendor": "google",
+          "why": "vendor_untried"
+        },
+        "text_args": {}
+      },
+      "premise_report": null,
+      "same_gate": null
+    }
+  },
+  "responses": [
+    {
+      "match": {
+        "action": "hold_skip_card",
+        "params": {
+          "card_id": "C00012"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-1",
+          "op": "hold_skip_card",
+          "op_label": {
+            "key": "action.hold_skip_card.label",
+            "args": {},
+            "text_args": {}
+          },
+          "human_only": false,
+          "expires_at": 1765400135.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "hold_edit_card",
+        "params": {
+          "card_id": "C00012"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-2",
+          "op": "hold_edit_card",
+          "op_label": {
+            "key": "action.hold_edit_card.label",
+            "args": {},
+            "text_args": {}
+          },
+          "human_only": true,
+          "expires_at": 1765400135.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "hold_open_workspace",
+        "params": {
+          "card_id": "C00012"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done",
+        "result": {
+          "kind": "workspace_path",
+          "path": "/work/orch-state/human/C00012"
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "hold_workspace_done",
+        "params": {
+          "card_id": "C00012"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-3",
+          "op": "hold_workspace_done",
+          "op_label": {
+            "key": "action.hold_workspace_done.label",
+            "args": {},
+            "text_args": {}
+          },
+          "human_only": true,
+          "expires_at": 1765400135.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-3"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "todo_removed",
+          "item_id": "unhold:C00012"
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00012",
+            "goal_id": "G1",
+            "lineage_id": "L12",
+            "lineage_name": {
+              "text": "CSV 가져오기 명령",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "CSV 가져오기 명령",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "build",
+            "playbook": "feature",
+            "milestone": "M1",
+            "state": "checking",
+            "activity": {
+              "at": 1765400015.0,
+              "verb": "checking",
+              "object": null,
+              "stage": null,
+              "idle_s": 0,
+              "tool_calls": 0
+            },
+            "attempt_id": "A00023",
+            "attempt_mode": "normal",
+            "arena_peer": null,
+            "one_way": [],
+            "route": "human",
+            "model": null,
+            "place": "local",
+            "elapsed_s": null,
+            "hold": null
+          }
+        },
+        {
+          "kind": "goal_upsert",
+          "goal": {
+            "goal_id": "G1",
+            "repo_id": "R1",
+            "title": {
+              "text": "CSV 가져오기 기능을 더해 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "phase": "running",
+            "approval_mode": "review_important",
+            "metric_scoring": null,
+            "landing_target": "branch",
+            "form": "cli",
+            "playbook": "feature",
+            "verify_share": {
+              "target": 0.7,
+              "actual": null
+            },
+            "milestones": [
+              {
+                "milestone": "M1",
+                "total": 2,
+                "merged": 0,
+                "running": 1,
+                "held": 0
+              },
+              {
+                "milestone": "M2",
+                "total": 2,
+                "merged": 0,
+                "running": 0,
+                "held": 0
+              },
+              {
+                "milestone": "M3",
+                "total": 1,
+                "merged": 0,
+                "running": 0,
+                "held": 0
+              }
+            ],
+            "cards_total": 5,
+            "cards_merged": 0,
+            "started_at": 1765396400.0,
+            "updated_at": 1765400015.0,
+            "interrupted": false,
+            "preview_ready": false,
+            "briefing_id": null
+          }
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "merged_today": 0,
+            "running": 0,
+            "judging": 0,
+            "merge_queue": 0,
+            "held": 0,
+            "waiting_human": 0
+          }
+        }
+      ]
+    }
+  ]
+}
