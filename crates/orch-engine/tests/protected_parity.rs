@@ -1,0 +1,279 @@
+//! Parity of `orch_engine::protected` and `orch_engine::casefold` with the frozen Python
+//! reference (`src/orch/protected.py`, `str.casefold`).
+//!
+//! The driver (`tests/parity/protected_driver.py`) builds seeded cases and prints each with
+//! the reference's answer: glob matching, overlap and cover (folded and not), literal
+//! prefixes, the protected list, shadow and hijack modules, shadow-probe parsing, and
+//! `pyproject.toml` and `package.json` pairs. It also prints the reference's constant lists
+//! and Python's case folding of every code point.
+//!
+//! A missing `python3` or an unimportable reference fails the test with the reason: it never
+//! skips.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::LazyLock;
+
+use orch_engine::casefold;
+use orch_engine::protected as p;
+use serde_json::Value;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
+    let root = repo_root();
+    let out = Command::new("python3")
+        .arg("-I")
+        .arg(root.join("crates/orch-engine/tests/parity/protected_driver.py"))
+        .arg(root.join("src"))
+        .output()
+        .expect("python3 must be on PATH for the parity test");
+    assert!(
+        out.status.success(),
+        "reference driver failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("the driver prints JSON")
+});
+
+fn s(v: &Value) -> &str {
+    v.as_str().expect("a string")
+}
+
+fn b(v: &Value) -> bool {
+    v.as_bool().expect("a bool")
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .expect("a list")
+        .iter()
+        .map(|x| s(x).to_string())
+        .collect()
+}
+
+fn cases(key: &str) -> &'static [Value] {
+    REFERENCE[key].as_array().expect("cases")
+}
+
+#[test]
+fn globs_match_the_reference() {
+    for c in cases("globs") {
+        let (path, a, g) = (s(&c["path"]), s(&c["a"]), s(&c["b"]));
+        let what = format!("path {path:?} a {a:?} b {g:?}");
+        assert_eq!(
+            p::glob_match(path, a, false),
+            b(&c["match"]),
+            "match {what}"
+        );
+        assert_eq!(
+            p::glob_match(path, a, true),
+            b(&c["match_cf"]),
+            "match_cf {what}"
+        );
+        assert_eq!(
+            p::globs_may_overlap(a, g, false),
+            b(&c["overlap"]),
+            "overlap {what}"
+        );
+        assert_eq!(
+            p::globs_may_overlap(a, g, true),
+            b(&c["overlap_cf"]),
+            "overlap_cf {what}"
+        );
+        assert_eq!(
+            p::glob_covers(a, g, false),
+            b(&c["covers"]),
+            "covers {what}"
+        );
+        assert_eq!(
+            p::glob_covers(a, g, true),
+            b(&c["covers_cf"]),
+            "covers_cf {what}"
+        );
+        assert_eq!(p::literal_prefix(a), s(&c["prefix"]), "prefix {what}");
+        assert_eq!(p::is_literal(a), b(&c["literal"]), "literal {what}");
+    }
+}
+
+#[test]
+fn the_protected_list_matches_the_reference() {
+    for c in cases("protected") {
+        let path = s(&c["path"]);
+        let acc = strings(&c["acceptance"]);
+        assert_eq!(
+            p::is_protected(path, &acc),
+            c["protected"].as_str(),
+            "{path:?} {acc:?}"
+        );
+        assert_eq!(p::is_control_file(path), b(&c["control"]), "{path:?}");
+        assert_eq!(p::is_pyproject(path), b(&c["pyproject"]), "{path:?}");
+        assert_eq!(p::is_package_json(path), b(&c["package_json"]), "{path:?}");
+    }
+}
+
+#[test]
+fn shadow_and_hijack_modules_match_the_reference() {
+    for c in cases("shadow") {
+        let path = s(&c["path"]);
+        let plugins = strings(&c["plugins"]);
+        let names = (!c["names"].is_null()).then(|| strings(&c["names"]));
+        let names = names.as_deref();
+        let what = format!("{path:?} {plugins:?} {names:?}");
+        assert_eq!(
+            p::is_shadow_module(path, &plugins, names),
+            b(&c["shadow"]),
+            "shadow {what}"
+        );
+        assert_eq!(p::is_stdlib_module(path), b(&c["stdlib"]), "stdlib {what}");
+        assert_eq!(
+            p::is_import_hijack(path, true, &plugins, names),
+            b(&c["hijack"]),
+            "hijack {what}"
+        );
+        assert_eq!(
+            p::is_import_hijack(path, false, &plugins, names),
+            b(&c["hijack_no_shadow"]),
+            "hijack without shadow {what}"
+        );
+    }
+}
+
+#[test]
+fn shadow_probes_parse_as_the_reference() {
+    for c in cases("probes") {
+        let text = s(&c["text"]);
+        let ours = p::parse_shadow_probe(text);
+        match &c["out"] {
+            Value::String(err) => {
+                assert_eq!(
+                    ours.map_err(|e| e.to_string()),
+                    Err(err.clone()),
+                    "{text:?}"
+                );
+            }
+            names => assert_eq!(ours.ok(), Some(strings(names)), "{text:?}"),
+        }
+    }
+    assert_eq!(p::SHADOW_PROBE_SCRIPT, s(&REFERENCE["probe_script"]));
+    assert_eq!(p::SHADOW_PROBE_DONE, s(&REFERENCE["probe_done"]));
+}
+
+fn hex(v: &Value) -> Option<Vec<u8>> {
+    let h = v.as_str()?;
+    Some(
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).expect("hex"))
+            .collect(),
+    )
+}
+
+#[test]
+fn pyproject_and_package_json_changes_match_the_reference() {
+    for c in cases("pairs") {
+        let (old, new) = (hex(&c["old"]), hex(&c["new"]));
+        let ours = if s(&c["kind"]) == "pyproject" {
+            p::pyproject_protected_change(old.as_deref(), new.as_deref())
+        } else {
+            p::package_json_protected_change(old.as_deref(), new.as_deref())
+        };
+        let show = |x: &Option<Vec<u8>>| {
+            x.as_deref()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+        };
+        assert_eq!(
+            ours,
+            b(&c["change"]),
+            "{} old {:?} new {:?}",
+            s(&c["kind"]),
+            show(&old),
+            show(&new)
+        );
+    }
+}
+
+#[test]
+fn constants_match_the_reference() {
+    let consts = &REFERENCE["consts"];
+    let ours: [(&str, &[&str]); 9] = [
+        ("CONTROL_GLOBS", p::CONTROL_GLOBS),
+        ("TEST_CONFIG_GLOBS", p::TEST_CONFIG_GLOBS),
+        ("SNAPSHOT_GLOBS", p::SNAPSHOT_GLOBS),
+        ("CONTRACT_GLOBS", p::CONTRACT_GLOBS),
+        ("DECISION_GLOBS", p::DECISION_GLOBS),
+        ("CI_GLOBS", p::CI_GLOBS),
+        ("GIT_META_GLOBS", p::GIT_META_GLOBS),
+        ("AGENT_CONFIG_GLOBS", p::AGENT_CONFIG_GLOBS),
+        ("RUNNER_GLOBS", p::RUNNER_GLOBS),
+    ];
+    for (name, list) in ours {
+        assert_eq!(strings(&consts[name]), list, "{name}");
+    }
+    assert_eq!(
+        strings(&consts["PACKAGE_JSON_TEST_KEYS"]),
+        p::PACKAGE_JSON_TEST_KEYS
+    );
+    assert_eq!(strings(&consts["STDLIB_312"]), p::STDLIB_312);
+    assert_eq!(strings(&consts["REASONS"]), p::REASONS);
+    assert_eq!(
+        strings(&consts["BUILTIN_SHADOW_NAMES"]),
+        p::builtin_shadow_names()
+    );
+    let pairs = |v: &Value| -> Vec<(String, String)> {
+        v.as_array()
+            .expect("pairs")
+            .iter()
+            .map(|x| (s(&x[0]).to_string(), s(&x[1]).to_string()))
+            .collect()
+    };
+    let protected: Vec<(String, String)> = p::protected()
+        .map(|(g, r)| (g.to_string(), r.to_string()))
+        .collect();
+    assert_eq!(pairs(&consts["PROTECTED"]), protected);
+    let with_acc: Vec<(String, String)> = p::protected_globs(&["tests/acc/**", "x"])
+        .into_iter()
+        .map(|(g, r)| (g, r.to_string()))
+        .collect();
+    assert_eq!(pairs(&consts["PROTECTED_GLOBS_ACC"]), with_acc);
+}
+
+/// Every code point folds as Python folds it, except one that either side's Unicode does
+/// not assign yet (the table's or the python3's on PATH, which can be newer or older).
+#[test]
+fn case_folding_matches_python_for_every_code_point() {
+    let folds = REFERENCE["folds"].as_object().expect("folds");
+    let unassigned: Vec<(u32, u32)> = REFERENCE["unassigned"]
+        .as_array()
+        .expect("ranges")
+        .iter()
+        .map(|r| {
+            let n = |i: usize| u32::try_from(r[i].as_u64().expect("cp")).expect("u32");
+            (n(0), n(1))
+        })
+        .collect();
+    let python_cn = |cp: u32| unassigned.iter().any(|(a, z)| (*a..=*z).contains(&cp));
+    let rust_cn = regex::Regex::new(r"^\p{Cn}$").expect("regex");
+    let mut checked = 0;
+    for cp in 0..=0x10_ffff_u32 {
+        let Some(c) = char::from_u32(cp) else {
+            continue;
+        };
+        let python = folds.get(&cp.to_string()).map(s);
+        let ours = casefold::fold_char(c);
+        if python != ours {
+            let mut buf = [0; 4];
+            assert!(
+                python_cn(cp) || rust_cn.is_match(c.encode_utf8(&mut buf)),
+                "U+{cp:04X}: python {python:?}, ours {ours:?} (table {}, python {})",
+                casefold::UNICODE_VERSION,
+                s(&REFERENCE["unicode"])
+            );
+        } else {
+            checked += 1;
+        }
+    }
+    assert!(checked > 1_000_000);
+}
