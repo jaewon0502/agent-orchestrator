@@ -1,0 +1,158 @@
+{
+  "about": "Tier-1 confirmation on a Mac with only claude installed and logged in, before Enter starts the foreground manager: detection finds no blocker, the proposal routes every role to claude with its strongest tier leading the verify role, so judging is same-vendor (the yellow badge, with one warning that no other company judges), foreground, review-important, 20% kept for the person and no paid API fallback, and the empty folder sends the person to screen 0 after Enter (DESIGN.md §23.1).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "same_vendor_diff_model",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "starting",
+      "run_id": "run-1",
+      "started_at": null,
+      "heartbeat_age_s": null,
+      "lease": "not_used",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "queries": {
+    "detect": {
+      "at": 1765399992.0,
+      "clis": [
+        {
+          "harness": "claude",
+          "path_display": "/work/bin/claude",
+          "version": "2.1.0",
+          "tested": true,
+          "adapter": "available",
+          "login": "ok",
+          "credential": "ok",
+          "model_tiers": 2,
+          "quota_source": "passive",
+          "catalog_source": "observed"
+        }
+      ],
+      "docker": {
+        "installed": false,
+        "running": false,
+        "version": null,
+        "memory_gib": null
+      },
+      "git_ok": true,
+      "python_ok": true,
+      "platform": {
+        "os": "macos",
+        "arch": "arm64",
+        "apple_silicon": true,
+        "gpu": "mps",
+        "secrets_backend": "keychain",
+        "daemon_backend": "launchd"
+      },
+      "terminal": {
+        "program": "iTerm.app",
+        "truecolor": true,
+        "clipboard": "native",
+        "select_bypass": "todo.resume_all.title"
+      },
+      "folder": {
+        "path_display": "/work/demo",
+        "kind": "empty",
+        "default_branch": null,
+        "dirty_files": null,
+        "manifests": [],
+        "languages": []
+      },
+      "proposal": {
+        "routes": [
+          {
+            "role": "plan",
+            "offering_ids": [
+              "claude-a"
+            ]
+          },
+          {
+            "role": "build",
+            "offering_ids": [
+              "claude-b",
+              "claude-a"
+            ]
+          },
+          {
+            "role": "test",
+            "offering_ids": [
+              "claude-b",
+              "claude-a"
+            ]
+          },
+          {
+            "role": "verify",
+            "offering_ids": [
+              "claude-a"
+            ]
+          }
+        ],
+        "judge_diversity": "same_vendor_diff_model",
+        "run_mode": "foreground",
+        "approval": "review_important",
+        "human_reserve_pct": 20,
+        "allow_api_fallback": false,
+        "locale": "ko",
+        "warnings": [
+          {
+            "key": "todo.no_cross_verifier.title",
+            "args": {},
+            "text_args": {}
+          }
+        ]
+      },
+      "blockers": []
+    }
+  }
+}

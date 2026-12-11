@@ -1,0 +1,1471 @@
+{
+  "about": "Landing on the person's main with two uncommitted files: the goal planned main, [2] main asks the ordinary Enter modal, the fast-forward is refused because the work tree is dirty, so the engine lands on orch/G3 instead in the same apply, the landing item goes and the banner says why; main is never touched. Whether main is checked out is not shown: FolderInfo has no current-branch field, and the dirty files matter only when it is (DESIGN.md §25.6 landing table, main row).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765391420.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": 0.67
+      }
+    },
+    "counters": {
+      "merged_today": 8,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 1,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G3",
+        "repo_id": "R1",
+        "title": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "main",
+        "form": "web_app",
+        "playbook": "prototype",
+        "verify_share": {
+          "target": 0.7,
+          "actual": 0.67
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 3,
+            "merged": 3,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M2",
+            "total": 4,
+            "merged": 4,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M3",
+            "total": 2,
+            "merged": 1,
+            "running": 1,
+            "held": 0
+          }
+        ],
+        "cards_total": 9,
+        "cards_merged": 8,
+        "started_at": 1765392020.0,
+        "updated_at": 1765399940.0,
+        "interrupted": false,
+        "preview_ready": true,
+        "briefing_id": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00014",
+        "goal_id": "G3",
+        "lineage_id": "L14",
+        "lineage_name": {
+          "text": "지도 첫 화면 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "지도 첫 화면 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00015",
+        "goal_id": "G3",
+        "lineage_id": "L15",
+        "lineage_name": {
+          "text": "지도 첫 화면과 장소 목록 API",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "지도 첫 화면과 장소 목록 API",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00016",
+        "goal_id": "G3",
+        "lineage_id": "L16",
+        "lineage_name": {
+          "text": "지도 타일 스텁 서버",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "지도 타일 스텁 서버",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "chore",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00017",
+        "goal_id": "G3",
+        "lineage_id": "L17",
+        "lineage_name": {
+          "text": "필터 칩과 장소 분류 필드",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "필터 칩과 장소 분류 필드",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [
+          "data_format"
+        ],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00018",
+        "goal_id": "G3",
+        "lineage_id": "L18",
+        "lineage_name": {
+          "text": "필터 칩 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "필터 칩 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00019",
+        "goal_id": "G3",
+        "lineage_id": "L19",
+        "lineage_name": {
+          "text": "가게 상세 화면",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "가게 상세 화면",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00020",
+        "goal_id": "G3",
+        "lineage_id": "L20",
+        "lineage_name": {
+          "text": "가게 상세 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "가게 상세 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00028",
+        "goal_id": "G3",
+        "lineage_id": "L28",
+        "lineage_name": {
+          "text": "데모용 장소 샘플 데이터",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "데모용 장소 샘플 데이터",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "chore",
+        "playbook": "prototype",
+        "milestone": "M3",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00029",
+        "goal_id": "G3",
+        "lineage_id": "L29",
+        "lineage_name": {
+          "text": "종단 데모 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "종단 데모 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M3",
+        "state": "merging",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      }
+    ],
+    "todo": {
+      "decide_now": [],
+      "fyi": [
+        {
+          "item_id": "m1_preview:G3",
+          "version": 1,
+          "kind": "m1_preview",
+          "urgency": "fyi",
+          "level": "info",
+          "target": {
+            "kind": "G",
+            "id": "G3"
+          },
+          "title": {
+            "key": "todo.m1_preview.title",
+            "args": {},
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765394600.0,
+          "actions": [
+            {
+              "query": "proof",
+              "key": "enter",
+              "label": {
+                "key": "action.proof_open.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ]
+        }
+      ]
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00029",
+          "goal_id": "G3",
+          "lineage_id": "L29",
+          "lineage_name": {
+            "text": "종단 데모 수락 테스트",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "종단 데모 수락 테스트",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "test",
+          "playbook": "prototype",
+          "milestone": "M3",
+          "state": "merged",
+          "activity": null,
+          "attempt_id": null,
+          "attempt_mode": null,
+          "arena_peer": null,
+          "one_way": [],
+          "route": null,
+          "model": null,
+          "place": null,
+          "elapsed_s": null,
+          "hold": null
+        }
+      }
+    },
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "merged",
+        "merge_id": "M9",
+        "card_id": "C00029",
+        "goal_id": "G3",
+        "repo_id": "R1",
+        "short_sha": "9c1e0b2"
+      }
+    },
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G3",
+          "repo_id": "R1",
+          "title": {
+            "text": "주말 해커톤용 동네 맛집 지도 데모",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": null,
+          "landing_target": "main",
+          "form": "web_app",
+          "playbook": "prototype",
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.67
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 3,
+              "merged": 3,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M2",
+              "total": 4,
+              "merged": 4,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 2,
+              "merged": 2,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 9,
+          "cards_merged": 9,
+          "started_at": 1765392020.0,
+          "updated_at": 1765400002.0,
+          "interrupted": false,
+          "preview_ready": true,
+          "briefing_id": null
+        }
+      }
+    },
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 9,
+          "running": 0,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 0
+        }
+      }
+    },
+    {
+      "after_s": 30,
+      "event": {
+        "kind": "proof_ready",
+        "goal_id": "G3",
+        "milestone": "M3",
+        "bundle_id": "pb-g3-m3",
+        "card_id": null
+      }
+    },
+    {
+      "after_s": 31,
+      "event": {
+        "kind": "goal_phase",
+        "goal_id": "G3",
+        "phase": "briefing",
+        "prev": "running"
+      }
+    },
+    {
+      "after_s": 31,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "landing_pending:G3",
+          "version": 1,
+          "kind": "landing_pending",
+          "urgency": "fyi",
+          "level": "info",
+          "target": {
+            "kind": "G",
+            "id": "G3"
+          },
+          "title": {
+            "key": "todo.landing_pending.title",
+            "args": {},
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400031.0,
+          "actions": [
+            {
+              "action": "landing_apply",
+              "key": "enter",
+              "label": {
+                "key": "action.landing_apply.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": true,
+              "destructive": false,
+              "params": [
+                {
+                  "name": "target",
+                  "type": "choice",
+                  "required": true,
+                  "max_len": null,
+                  "choices": [
+                    {
+                      "value": "branch",
+                      "label": {
+                        "key": "setting.landing.default",
+                        "args": {
+                          "target": "branch"
+                        }
+                      }
+                    },
+                    {
+                      "value": "main",
+                      "label": {
+                        "key": "setting.landing.default",
+                        "args": {
+                          "target": "main"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_s": 32,
+      "event": {
+        "kind": "briefing_ready",
+        "briefing_id": "B7",
+        "scope": "goal_done",
+        "goal_id": "G3"
+      }
+    },
+    {
+      "after_s": 32,
+      "event": {
+        "kind": "banner",
+        "banner": {
+          "banner_id": "briefing:B7",
+          "kind": "briefing_ready",
+          "message": {
+            "key": "todo.briefing_unread.title",
+            "args": {
+              "goal_id": "G3"
+            },
+            "text_args": {}
+          },
+          "expires_at": null
+        }
+      }
+    },
+    {
+      "after_s": 32,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "briefing_unread:B7",
+          "version": 1,
+          "kind": "briefing_unread",
+          "urgency": "fyi",
+          "level": "info",
+          "target": {
+            "kind": "B",
+            "id": "B7"
+          },
+          "title": {
+            "key": "todo.briefing_unread.title",
+            "args": {
+              "goal_id": "G3"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400032.0,
+          "actions": [
+            {
+              "query": "briefing",
+              "key": "enter",
+              "label": {
+                "key": "todo.briefing_unread.title",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "match": {
+        "action": "landing_apply",
+        "params": {
+          "goal_id": "G3",
+          "target": "main"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-land-main",
+          "op": "landing_apply",
+          "op_label": {
+            "key": "action.landing_apply.label",
+            "args": {
+              "target": "main",
+              "commits": 9
+            },
+            "text_args": {}
+          },
+          "human_only": false,
+          "expires_at": 1765400152.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-land-main"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "todo_removed",
+          "item_id": "landing_pending:G3"
+        },
+        {
+          "kind": "landing",
+          "goal_id": "G3",
+          "landing_seq": 1,
+          "target": "main",
+          "state": "landing"
+        },
+        {
+          "kind": "landing",
+          "goal_id": "G3",
+          "landing_seq": 1,
+          "target": "main",
+          "state": "failed"
+        },
+        {
+          "kind": "landing",
+          "goal_id": "G3",
+          "landing_seq": 2,
+          "target": "branch",
+          "state": "landing"
+        },
+        {
+          "kind": "landing",
+          "goal_id": "G3",
+          "landing_seq": 2,
+          "target": "branch",
+          "state": "landed"
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G3",
+          "phase": "landed",
+          "prev": "briefing"
+        },
+        {
+          "kind": "banner",
+          "banner": {
+            "banner_id": "landing:G3",
+            "kind": "landing",
+            "message": {
+              "key": "error.conflict",
+              "args": {
+                "target": "main",
+                "reason": "dirty_worktree",
+                "dirty_files": 2,
+                "fallback": "orch/G3"
+              },
+              "text_args": {}
+            },
+            "expires_at": null
+          }
+        }
+      ]
+    }
+  ],
+  "queries": {
+    "briefing": {
+      "briefing_id": "B7",
+      "scope": "goal_done",
+      "goal_id": "G3",
+      "period_from": 1765392020.0,
+      "period_to": 1765400032.0,
+      "stats": {
+        "cards_done": 9,
+        "cards_total": 9,
+        "checks_passed": 41,
+        "merges": 9,
+        "holds_new": 0,
+        "duration_s": 8012,
+        "limits": [
+          {
+            "account": "acct-a",
+            "vendor": "anthropic",
+            "used_pct_delta": 18.0
+          },
+          {
+            "account": "acct-b",
+            "vendor": "google",
+            "used_pct_delta": 6.0
+          }
+        ],
+        "api_usd_est": null,
+        "models": [
+          {
+            "label": "model-a",
+            "vendor": "anthropic",
+            "attempts": 7,
+            "verdicts": 0,
+            "confirmed": true
+          },
+          {
+            "label": "model-b",
+            "vendor": "google",
+            "attempts": 2,
+            "verdicts": 9,
+            "confirmed": true
+          }
+        ]
+      },
+      "outputs": [
+        {
+          "kind": "web",
+          "run": {
+            "argv": [
+              "npm",
+              "run",
+              "dev"
+            ],
+            "cwd": ".",
+            "env": [],
+            "timeout_s": 60,
+            "display": "npm run dev"
+          },
+          "url": "http://127.0.0.1:5173",
+          "smoke_ok": true
+        }
+      ],
+      "landing": {
+        "target": "main",
+        "state": "not_landed",
+        "ref": null,
+        "sha_short": null,
+        "at": null
+      },
+      "undo_merge_id": "M9",
+      "items": [],
+      "actions": [
+        {
+          "action": "landing_apply",
+          "key": "2",
+          "label": {
+            "key": "action.landing_apply.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": [
+            {
+              "name": "target",
+              "type": "choice",
+              "required": true,
+              "max_len": null,
+              "choices": [
+                {
+                  "value": "branch",
+                  "label": {
+                    "key": "setting.landing.default",
+                    "args": {
+                      "target": "branch"
+                    }
+                  }
+                },
+                {
+                  "value": "main",
+                  "label": {
+                    "key": "setting.landing.default",
+                    "args": {
+                      "target": "main"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "action": "goal_followup",
+          "key": "3",
+          "label": {
+            "key": "action.goal_followup.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": false,
+          "destructive": false,
+          "params": []
+        },
+        {
+          "action": "undo_last_merge",
+          "key": "4",
+          "label": {
+            "key": "action.undo_last_merge.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": true,
+          "destructive": true,
+          "params": []
+        }
+      ],
+      "proof": {
+        "bundle_id": "pb-g3-m3",
+        "goal_id": "G3",
+        "milestone": "M3",
+        "card_id": null,
+        "sha": "9c1e0b2",
+        "playbook": "prototype",
+        "artifacts": [
+          {
+            "artifact_id": "pa-31",
+            "proof_id": "map_filter_detail",
+            "kind": "screenshot",
+            "title": {
+              "key": "proof.screenshot",
+              "args": {
+                "shots": 3
+              },
+              "text_args": {}
+            },
+            "path": "success",
+            "status": "pass",
+            "required": true,
+            "flaky": false,
+            "sha": "9c1e0b2",
+            "how": {
+              "key": "proof.screenshot",
+              "args": {
+                "sha": "9c1e0b2",
+                "tool": "playwright"
+              },
+              "text_args": {}
+            },
+            "command": {
+              "argv": [
+                "npm",
+                "run",
+                "start"
+              ],
+              "cwd": ".",
+              "env": [],
+              "timeout_s": 60,
+              "display": "npm run start"
+            },
+            "file": "proofs/G3/map-filter-detail.png",
+            "excerpt": null,
+            "metric": null
+          },
+          {
+            "artifact_id": "pa-33",
+            "proof_id": "places_by_category",
+            "kind": "http_check",
+            "title": {
+              "key": "proof.http_check",
+              "args": {
+                "method": "GET",
+                "status": 200
+              },
+              "text_args": {}
+            },
+            "path": "success",
+            "status": "pass",
+            "required": false,
+            "flaky": false,
+            "sha": "9c1e0b2",
+            "how": {
+              "key": "proof.http_check",
+              "args": {
+                "sha": "9c1e0b2",
+                "runs": 2
+              },
+              "text_args": {}
+            },
+            "command": null,
+            "file": "proofs/G3/http-places.txt",
+            "excerpt": {
+              "text": "GET /api/places?cat=분식 → 200 · 7곳",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "metric": null
+          }
+        ],
+        "unexercised_transitions": [],
+        "created_at": 1765400030.0
+      },
+      "trusted_base": {
+        "acceptance_ref": "a41c07e",
+        "acceptance_count": 12,
+        "checks": [
+          "lint",
+          "typecheck",
+          "unit",
+          "acceptance",
+          "smoke_root",
+          "red_on_base",
+          "feature_map_format"
+        ],
+        "judge_vendors": [
+          "google"
+        ],
+        "stubs_assumptions": [
+          {
+            "key": "proof.http_check",
+            "args": {
+              "stub": "map_tiles",
+              "via": "loopback"
+            },
+            "text_args": {}
+          }
+        ]
+      },
+      "amendments": [],
+      "one_way": [
+        {
+          "kind": "data_format",
+          "paths": [
+            "data/places.json"
+          ],
+          "why": {
+            "key": "one_way.data_format.why",
+            "args": {
+              "field_from": "category",
+              "field_to": "cat"
+            },
+            "text_args": {}
+          },
+          "undo": {
+            "key": "one_way.data_format.undo",
+            "args": {
+              "cards": 1
+            },
+            "text_args": {}
+          },
+          "judge_note": {
+            "text": "저장된 장소 파일의 필드 이름이 바뀌어 예전 파일은 변환이 필요함",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          }
+        }
+      ],
+      "lessons": [],
+      "idle_rules": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": 0.67
+      }
+    },
+    "briefings": [
+      {
+        "briefing_id": "B7",
+        "scope": "goal_done",
+        "goal_id": "G3",
+        "period_from": 1765392020.0,
+        "period_to": 1765400032.0,
+        "stats": {
+          "cards_done": 9,
+          "cards_total": 9,
+          "checks_passed": 41,
+          "merges": 9,
+          "holds_new": 0,
+          "duration_s": 8012,
+          "limits": [
+            {
+              "account": "acct-a",
+              "vendor": "anthropic",
+              "used_pct_delta": 18.0
+            },
+            {
+              "account": "acct-b",
+              "vendor": "google",
+              "used_pct_delta": 6.0
+            }
+          ],
+          "api_usd_est": null,
+          "models": [
+            {
+              "label": "model-a",
+              "vendor": "anthropic",
+              "attempts": 7,
+              "verdicts": 0,
+              "confirmed": true
+            },
+            {
+              "label": "model-b",
+              "vendor": "google",
+              "attempts": 2,
+              "verdicts": 9,
+              "confirmed": true
+            }
+          ]
+        },
+        "outputs": [
+          {
+            "kind": "web",
+            "run": {
+              "argv": [
+                "npm",
+                "run",
+                "dev"
+              ],
+              "cwd": ".",
+              "env": [],
+              "timeout_s": 60,
+              "display": "npm run dev"
+            },
+            "url": "http://127.0.0.1:5173",
+            "smoke_ok": true
+          }
+        ],
+        "landing": {
+          "target": "main",
+          "state": "not_landed",
+          "ref": null,
+          "sha_short": null,
+          "at": null
+        },
+        "undo_merge_id": "M9",
+        "items": [],
+        "actions": [
+          {
+            "action": "landing_apply",
+            "key": "2",
+            "label": {
+              "key": "action.landing_apply.label",
+              "args": {}
+            },
+            "human_only": false,
+            "needs_confirm": true,
+            "destructive": false,
+            "params": [
+              {
+                "name": "target",
+                "type": "choice",
+                "required": true,
+                "max_len": null,
+                "choices": [
+                  {
+                    "value": "branch",
+                    "label": {
+                      "key": "setting.landing.default",
+                      "args": {
+                        "target": "branch"
+                      }
+                    }
+                  },
+                  {
+                    "value": "main",
+                    "label": {
+                      "key": "setting.landing.default",
+                      "args": {
+                        "target": "main"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "action": "goal_followup",
+            "key": "3",
+            "label": {
+              "key": "action.goal_followup.label",
+              "args": {}
+            },
+            "human_only": false,
+            "needs_confirm": false,
+            "destructive": false,
+            "params": []
+          },
+          {
+            "action": "undo_last_merge",
+            "key": "4",
+            "label": {
+              "key": "action.undo_last_merge.label",
+              "args": {}
+            },
+            "human_only": false,
+            "needs_confirm": true,
+            "destructive": true,
+            "params": []
+          }
+        ],
+        "proof": {
+          "bundle_id": "pb-g3-m3",
+          "goal_id": "G3",
+          "milestone": "M3",
+          "card_id": null,
+          "sha": "9c1e0b2",
+          "playbook": "prototype",
+          "artifacts": [
+            {
+              "artifact_id": "pa-31",
+              "proof_id": "map_filter_detail",
+              "kind": "screenshot",
+              "title": {
+                "key": "proof.screenshot",
+                "args": {
+                  "shots": 3
+                },
+                "text_args": {}
+              },
+              "path": "success",
+              "status": "pass",
+              "required": true,
+              "flaky": false,
+              "sha": "9c1e0b2",
+              "how": {
+                "key": "proof.screenshot",
+                "args": {
+                  "sha": "9c1e0b2",
+                  "tool": "playwright"
+                },
+                "text_args": {}
+              },
+              "command": {
+                "argv": [
+                  "npm",
+                  "run",
+                  "start"
+                ],
+                "cwd": ".",
+                "env": [],
+                "timeout_s": 60,
+                "display": "npm run start"
+              },
+              "file": "proofs/G3/map-filter-detail.png",
+              "excerpt": null,
+              "metric": null
+            },
+            {
+              "artifact_id": "pa-33",
+              "proof_id": "places_by_category",
+              "kind": "http_check",
+              "title": {
+                "key": "proof.http_check",
+                "args": {
+                  "method": "GET",
+                  "status": 200
+                },
+                "text_args": {}
+              },
+              "path": "success",
+              "status": "pass",
+              "required": false,
+              "flaky": false,
+              "sha": "9c1e0b2",
+              "how": {
+                "key": "proof.http_check",
+                "args": {
+                  "sha": "9c1e0b2",
+                  "runs": 2
+                },
+                "text_args": {}
+              },
+              "command": null,
+              "file": "proofs/G3/http-places.txt",
+              "excerpt": {
+                "text": "GET /api/places?cat=분식 → 200 · 7곳",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "metric": null
+            }
+          ],
+          "unexercised_transitions": [],
+          "created_at": 1765400030.0
+        },
+        "trusted_base": {
+          "acceptance_ref": "a41c07e",
+          "acceptance_count": 12,
+          "checks": [
+            "lint",
+            "typecheck",
+            "unit",
+            "acceptance",
+            "smoke_root",
+            "red_on_base",
+            "feature_map_format"
+          ],
+          "judge_vendors": [
+            "google"
+          ],
+          "stubs_assumptions": [
+            {
+              "key": "proof.http_check",
+              "args": {
+                "stub": "map_tiles",
+                "via": "loopback"
+              },
+              "text_args": {}
+            }
+          ]
+        },
+        "amendments": [],
+        "one_way": [
+          {
+            "kind": "data_format",
+            "paths": [
+              "data/places.json"
+            ],
+            "why": {
+              "key": "one_way.data_format.why",
+              "args": {
+                "field_from": "category",
+                "field_to": "cat"
+              },
+              "text_args": {}
+            },
+            "undo": {
+              "key": "one_way.data_format.undo",
+              "args": {
+                "cards": 1
+              },
+              "text_args": {}
+            },
+            "judge_note": {
+              "text": "저장된 장소 파일의 필드 이름이 바뀌어 예전 파일은 변환이 필요함",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            }
+          }
+        ],
+        "lessons": [],
+        "idle_rules": [],
+        "verify_share": {
+          "target": 0.7,
+          "actual": 0.67
+        }
+      }
+    ],
+    "proof": {
+      "bundle_id": "pb-g3-m3",
+      "goal_id": "G3",
+      "milestone": "M3",
+      "card_id": null,
+      "sha": "9c1e0b2",
+      "playbook": "prototype",
+      "artifacts": [
+        {
+          "artifact_id": "pa-31",
+          "proof_id": "map_filter_detail",
+          "kind": "screenshot",
+          "title": {
+            "key": "proof.screenshot",
+            "args": {
+              "shots": 3
+            },
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "pass",
+          "required": true,
+          "flaky": false,
+          "sha": "9c1e0b2",
+          "how": {
+            "key": "proof.screenshot",
+            "args": {
+              "sha": "9c1e0b2",
+              "tool": "playwright"
+            },
+            "text_args": {}
+          },
+          "command": {
+            "argv": [
+              "npm",
+              "run",
+              "start"
+            ],
+            "cwd": ".",
+            "env": [],
+            "timeout_s": 60,
+            "display": "npm run start"
+          },
+          "file": "proofs/G3/map-filter-detail.png",
+          "excerpt": null,
+          "metric": null
+        },
+        {
+          "artifact_id": "pa-33",
+          "proof_id": "places_by_category",
+          "kind": "http_check",
+          "title": {
+            "key": "proof.http_check",
+            "args": {
+              "method": "GET",
+              "status": 200
+            },
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "pass",
+          "required": false,
+          "flaky": false,
+          "sha": "9c1e0b2",
+          "how": {
+            "key": "proof.http_check",
+            "args": {
+              "sha": "9c1e0b2",
+              "runs": 2
+            },
+            "text_args": {}
+          },
+          "command": null,
+          "file": "proofs/G3/http-places.txt",
+          "excerpt": {
+            "text": "GET /api/places?cat=분식 → 200 · 7곳",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "metric": null
+        }
+      ],
+      "unexercised_transitions": [],
+      "created_at": 1765400030.0
+    },
+    "folder": {
+      "path_display": "/work/demo",
+      "kind": "git",
+      "default_branch": "main",
+      "dirty_files": 2,
+      "manifests": [
+        "package.json"
+      ],
+      "languages": [
+        "typescript"
+      ]
+    }
+  }
+}
