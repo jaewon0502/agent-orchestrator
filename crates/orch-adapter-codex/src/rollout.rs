@@ -3,9 +3,9 @@ use crate::{Failure, Usage, launch::Prepared};
 use rustix::fs::OFlags;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::io::{ErrorKind, Read, Seek};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -17,7 +17,7 @@ pub struct Limit {
 
 #[derive(Default)]
 pub(crate) struct Rollout {
-    file: Option<File>,
+    file: Option<RolloutFile>,
     last_search: Option<(Instant, Duration)>,
     tail: Vec<u8>,
     session: bool,
@@ -27,13 +27,35 @@ pub(crate) struct Rollout {
     pub limits: Vec<Limit>,
 }
 
+struct RolloutFile {
+    file: File,
+    path: PathBuf,
+}
+
+impl RolloutFile {
+    // A cached descriptor can still read a removed or replaced file. Its previously
+    // parsed records are valid only while the same single-link log keeps growing.
+    fn check(&mut self) -> Result<(), Failure> {
+        let opened = self.file.metadata().map_err(|_| Failure::Drift)?;
+        let current = self.path.symlink_metadata().map_err(|_| Failure::Drift)?;
+        if !current.is_file()
+            || current.nlink() != 1
+            || (current.dev(), current.ino()) != (opened.dev(), opened.ino())
+            || current.len() < self.file.stream_position().map_err(|_| Failure::Io)?
+        {
+            return Err(Failure::Drift);
+        }
+        Ok(())
+    }
+}
+
 // The sole allowed layout is sessions/YYYY/MM/DD/rollout-...-<thread UUID>.jsonl.
 fn find(
     path: &Path,
     depth: usize,
     suffix: &str,
     budget: &mut usize,
-) -> Result<Option<File>, Failure> {
+) -> Result<Option<RolloutFile>, Failure> {
     let meta = match path.symlink_metadata() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Failure::Io),
@@ -50,15 +72,13 @@ fn find(
         let Some(name) = name.to_str() else { continue };
         if depth == 3 {
             if name.starts_with("rollout-") && name.ends_with(suffix) {
+                let path = entry.path();
                 let file = OpenOptions::new()
                     .read(true)
                     .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-                    .open(entry.path())
+                    .open(&path)
                     .map_err(|_| Failure::Drift)?;
-                if !file.metadata().is_ok_and(|m| m.is_file()) {
-                    return Err(Failure::Drift);
-                }
-                return Ok(Some(file));
+                return Ok(Some(RolloutFile { file, path }));
             }
         } else if name.len() == if depth == 0 { 4 } else { 2 }
             && name.bytes().all(|b| b.is_ascii_digit())
@@ -129,14 +149,15 @@ impl Rollout {
 
     pub fn observe(&mut self, launch: &Prepared<'_>, id: &str, eof: bool) -> Result<(), Failure> {
         self.locate(&launch.login, id, eof, 50_000, Instant::now())?;
-        let Some(mut file) = self.file.take() else {
+        let Some(mut log) = self.file.take() else {
             return Ok(());
         };
+        log.check()?;
         let mut chunk = [0; 32 * 1024];
         // Limit work per poll while the child is active. Never follow an unbounded writer.
         let mut remaining = if eof { 64 * 1024 * 1024 } else { 512 * 1024 };
         while remaining > 0 {
-            let n = read_chunk(&mut file, &mut chunk, &mut remaining)?;
+            let n = read_chunk(&mut log.file, &mut chunk, &mut remaining)?;
             if n == 0 {
                 break;
             }
@@ -153,15 +174,18 @@ impl Rollout {
                 return Err(Failure::OutputTooLarge);
             }
         }
-        if eof && remaining == 0 {
-            return Err(Failure::OutputTooLarge);
+        if eof {
+            log.check()?;
+            if remaining == 0 {
+                return Err(Failure::OutputTooLarge);
+            }
+            if !self.tail.is_empty() {
+                let v = serde_json::from_slice(&self.tail).map_err(|_| Failure::MalformedOutput)?;
+                self.record(v, launch, id)?;
+                self.tail.clear();
+            }
         }
-        if eof && !self.tail.is_empty() {
-            let v = serde_json::from_slice(&self.tail).map_err(|_| Failure::MalformedOutput)?;
-            self.record(v, launch, id)?;
-            self.tail.clear();
-        }
-        self.file = Some(file);
+        self.file = Some(log);
         Ok(())
     }
 
@@ -246,6 +270,77 @@ impl Rollout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{LaunchSpec, Role};
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Observe an already valid session twice without starting a worker or using a timer.
+    fn observe_after(change: impl FnOnce(&Path), eof: bool) -> Result<bool, Failure> {
+        let login = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        fs::set_permissions(login.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let spec = LaunchSpec {
+            executable: &std::env::current_exe().unwrap(),
+            login_home: login.path(),
+            workdir: work.path(),
+            role: Role::ReadOnly,
+            model: "test-model",
+            effort: "high",
+        };
+        let launch = spec.prepare().unwrap();
+        let dir = login.path().join("sessions/2026/01/17");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-test-id.jsonl");
+        let meta = r#"{"type":"session_meta","payload":{"id":"id","model_provider":"openai"}}"#;
+        let context = r#"{"type":"turn_context","payload":{"model":"test-model","approval_policy":"never","sandbox_policy":{"type":"read-only"}}}"#;
+        fs::write(&path, format!("{meta}\n{context}\n")).unwrap();
+        let mut rollout = Rollout::default();
+        rollout.observe(&launch, "id", false).unwrap();
+        rollout.verify().unwrap();
+        change(&path);
+        rollout.observe(&launch, "id", eof)?;
+        rollout.verify()?;
+        Ok(rollout.chatgpt)
+    }
+
+    #[test]
+    fn replacing_the_rollout_retires_previously_valid_evidence() {
+        let replace = |path: &Path| {
+            let old = path.with_extension("old");
+            fs::rename(path, &old).unwrap();
+            fs::copy(old, path).unwrap();
+        };
+        assert_eq!(observe_after(replace, true), Err(Failure::Drift));
+    }
+
+    #[test]
+    fn removing_the_rollout_invalidates_the_open_descriptor() {
+        let remove = |path: &Path| fs::remove_file(path).unwrap();
+        assert_eq!(observe_after(remove, false), Err(Failure::Drift));
+    }
+
+    #[test]
+    fn truncation_below_the_read_offset_is_drift() {
+        let truncate = |path: &Path| fs::write(path, "").unwrap();
+        assert_eq!(observe_after(truncate, true), Err(Failure::Drift));
+    }
+
+    #[test]
+    fn a_rollout_cannot_be_shared_by_hard_link() {
+        let alias = |path: &Path| fs::hard_link(path, path.with_extension("alias")).unwrap();
+        assert_eq!(observe_after(alias, false), Err(Failure::Drift));
+    }
+
+    #[test]
+    fn appending_to_the_original_rollout_advances_the_evidence() {
+        let append = |path: &Path| {
+            let event =
+                r#"{"type":"event_msg","payload":{"type":"token_count","auth_mode":"chatgpt"}}"#;
+            let mut file = OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(file, "{event}").unwrap();
+        };
+        assert_eq!(observe_after(append, true), Ok(true));
+    }
 
     #[test]
     fn retries_are_throttled_but_eof_always_checks_for_a_late_rollout() {
