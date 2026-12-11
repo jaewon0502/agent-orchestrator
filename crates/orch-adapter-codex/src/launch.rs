@@ -54,7 +54,17 @@ pub(crate) struct Prepared<'a> {
     executable: PathBuf,
     workdir: PathBuf,
     sandbox_home: TempDir,
-    _lease: File,
+    _lease: LoginLease,
+}
+
+struct LoginLease(File);
+
+impl Drop for LoginLease {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly retain the open file description until exec.
+        // Release the lock on our own schedule, even when that descriptor is still open.
+        let _ = self.0.unlock();
+    }
 }
 
 fn private(meta: &fs::Metadata) -> bool {
@@ -119,6 +129,7 @@ impl<'a> LaunchSpec<'a> {
             std::fs::TryLockError::WouldBlock => Failure::HomeBusy,
             _ => Failure::InvalidHome,
         })?;
+        let lease = LoginLease(lease);
         let sandbox_home = tempfile::tempdir().map_err(|_| Failure::Io)?;
         let launch = Prepared {
             spec: self,
@@ -224,6 +235,23 @@ impl Prepared<'_> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn a_duplicate_descriptor_cannot_delay_the_next_login_lease() {
+        let home = tempfile::tempdir().unwrap();
+        let file = File::open(home.path()).unwrap();
+        file.try_lock().unwrap();
+        let inherited = file.try_clone().unwrap();
+        let lease = LoginLease(file);
+        let next = File::open(home.path()).unwrap();
+        assert!(matches!(
+            next.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(lease);
+        next.try_lock().unwrap();
+        drop(inherited);
+    }
 
     #[test]
     fn personal_home_and_default_codex_home_are_protected_through_aliases() {

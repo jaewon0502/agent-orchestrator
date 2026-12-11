@@ -17,6 +17,7 @@ pub struct Limit {
 #[derive(Default)]
 pub(crate) struct Rollout {
     file: Option<File>,
+    searched: bool,
     tail: Vec<u8>,
     session: bool,
     context: bool,
@@ -86,15 +87,33 @@ fn read_chunk(
 }
 
 impl Rollout {
-    pub fn observe(&mut self, launch: &Prepared<'_>, id: &str, eof: bool) -> Result<(), Failure> {
-        if self.file.is_none() {
-            self.file = find(
-                &launch.login.join("sessions"),
-                0,
-                &format!("-{id}.jsonl"),
-                &mut 50_000,
-            )?;
+    fn locate(
+        &mut self,
+        login: &Path,
+        id: &str,
+        eof: bool,
+        mut budget: usize,
+    ) -> Result<(), Failure> {
+        // The thread announcement can precede file creation. Retry only at EOF, when
+        // the new rollout should be present, instead of rescanning on every chunk.
+        if self.file.is_some() || (self.searched && !eof) {
+            return Ok(());
         }
+        self.searched = true;
+        self.file = match find(
+            &login.join("sessions"),
+            0,
+            &format!("-{id}.jsonl"),
+            &mut budget,
+        ) {
+            Err(Failure::OutputTooLarge) if !eof => None,
+            result => result?,
+        };
+        Ok(())
+    }
+
+    pub fn observe(&mut self, launch: &Prepared<'_>, id: &str, eof: bool) -> Result<(), Failure> {
+        self.locate(&launch.login, id, eof, 50_000)?;
         let Some(mut file) = self.file.take() else {
             return Ok(());
         };
@@ -205,6 +224,43 @@ impl Rollout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_rollout_is_searched_again_only_at_eof() {
+        for initial_budget in [0, 10] {
+            let root = tempfile::tempdir().unwrap();
+            let login = root.path();
+            let dir = login.join("sessions/2026/01/17");
+            fs::create_dir_all(&dir).unwrap();
+            let mut rollout = Rollout::default();
+            rollout.locate(login, "id", false, initial_budget).unwrap();
+            fs::write(dir.join("rollout-late-id.jsonl"), "").unwrap();
+            rollout.locate(login, "id", false, 10).unwrap();
+            assert!(rollout.file.is_none());
+            rollout.locate(login, "id", true, 10).unwrap();
+            assert!(rollout.file.is_some());
+        }
+    }
+
+    #[test]
+    fn drift_is_immediate_and_the_final_search_still_enforces_its_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let sessions = login.join("sessions");
+        fs::write(&sessions, "").unwrap();
+        assert_eq!(
+            Rollout::default().locate(login, "id", false, 10),
+            Err(Failure::Drift)
+        );
+        fs::remove_file(&sessions).unwrap();
+        fs::create_dir_all(sessions.join("2026")).unwrap();
+        let mut rollout = Rollout::default();
+        rollout.locate(login, "id", false, 0).unwrap();
+        assert_eq!(
+            rollout.locate(login, "id", true, 0),
+            Err(Failure::OutputTooLarge)
+        );
+    }
 
     #[test]
     fn a_short_then_full_read_leaves_excess_bytes_for_the_next_poll() {
