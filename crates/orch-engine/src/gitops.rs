@@ -1,6 +1,9 @@
-//! The path globs of `src/orch/gitops.py` (`path_matches`, `matches_any`): the dialect git
-//! trees, pins and merge candidates are filtered with. The git calls themselves are S4.
+//! The manager's git layer, `src/orch/gitops.py`: the runner every git command goes
+//! through ([`Git`]), the checks on what reaches it as an argument, [`content_id`], and the
+//! path globs (`path_matches`, `matches_any`): the dialect git trees, pins and merge
+//! candidates are filtered with.
 //!
+//! About the globs:
 //! It differs from the card dialect of [`crate::protected`]: `**` as the last segment
 //! matches one or more characters of any kind (`a/**` does not match `a`), `**` elsewhere
 //! zero or more whole segments, and a glob that is empty, absolute or has an empty, `.` or
@@ -10,7 +13,27 @@
 /// File modes in a git tree.
 pub const FILE_MODE: &str = "100644";
 pub const EXEC_MODE: &str = "100755";
+pub const SYMLINK_MODE: &str = "120000";
 pub const GITLINK_MODE: &str = "160000";
+
+mod check;
+mod lock;
+mod runner;
+
+pub use check::{
+    ArgKind, BUNDLE_TMP_PREFIX, BadArg, BadIdentity, CONTENT_ID_SCHEME, CommitIdentity, FIXED_DATE,
+    GitVersion, IMPORT_PREFIX, MANAGED_REF_NAMESPACES, MANAGER_EMAIL, MANAGER_NAME,
+    MERGE_BASE_OPTION_VERSION, MIN_GIT_VERSION, PATCH_ID_VERBATIM_VERSION, SOURCE_PREFIX,
+    UnsafeTreePath, WIP_PREFIX, check_attempt_id, check_oid, check_ref, check_rev, content_id,
+    fmt_version, parse_git_version, tree_path_parts,
+};
+pub use lock::{
+    DEFAULT_LOCK_TIMEOUT, LOCK_POLL, LockError, RepoLock, lock_path_for, repo_lock, repo_lock_with,
+};
+pub use runner::{
+    DEFAULT_PATH, DEFAULT_TIMEOUT, Git, GitError, GitNote, GitOptions, GitResult, GitSetupError,
+    KILL_WAIT, Run, SAFE_CONFIG, SLOW_TIMEOUT, STDERR_TAIL_CHARS, display_args, fmt_g,
+};
 
 /// The glob is not a repo-relative glob of this dialect.
 #[derive(Clone, Debug, PartialEq, Eq)]
