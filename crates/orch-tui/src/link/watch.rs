@@ -1,8 +1,8 @@
-//! Read-only home subscription. Only the transport can renew a specific subscription.
+//! Home subscription with an independent emergency stop. Only the transport can renew a lease.
 //! No terminal input or draw call is required to drive this loop (DESIGN.md §27.6).
 use super::{EngineLink, FeedbackUpdate, LinkError, Sync, feedback::FeedbackLog};
 use orch_client::{ClientError, EngineClient};
-use orch_contract::{EngineState, LeaseState, RunMode, Snapshot};
+use orch_contract::{ActionResponse, ActionStatus, EngineState, LeaseState, RunMode, Snapshot};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -12,6 +12,11 @@ const LOST: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(200);
 
 type View = Result<ForegroundFrame, LinkError>;
+
+enum Control {
+    Close,
+    StopAll(String, mpsc::Sender<Result<ActionResponse, LinkError>>),
+}
 
 /// The snapshot and feedback signals observed at the same event cursor.
 #[derive(Clone)]
@@ -30,11 +35,24 @@ impl ForegroundFrame {
 /// backlog of stale frames. Dropping the handle ends the subscription and joins its task.
 pub struct ForegroundWatch {
     latest: Arc<Mutex<View>>,
-    stop: mpsc::Sender<()>,
+    control: mpsc::Sender<Control>,
     task: Option<JoinHandle<()>>,
 }
 
 impl ForegroundWatch {
+    /// Wake the subscription task without waiting for a redraw or the next poll.
+    /// The receiver reports the engine's answer, not just that the request was queued.
+    pub fn stop_all(
+        &self,
+        request_id: String,
+    ) -> Result<mpsc::Receiver<Result<ActionResponse, LinkError>>, LinkError> {
+        let (reply, answer) = mpsc::channel();
+        self.control
+            .send(Control::StopAll(request_id, reply))
+            .map_err(|_| LinkError::Offline)?;
+        Ok(answer)
+    }
+
     pub fn latest(&self) -> Result<Arc<Snapshot>, LinkError> {
         self.latest_frame().map(|frame| frame.snapshot)
     }
@@ -50,7 +68,7 @@ impl ForegroundWatch {
 
 impl Drop for ForegroundWatch {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.control.send(Control::Close);
         if let Some(task) = self.task.take() {
             let _ = task.join();
         }
@@ -85,21 +103,36 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
         }
         let latest = Arc::new(Mutex::new(Ok(self.frame()?)));
         let shared = Arc::clone(&latest);
-        let (stop, rx) = mpsc::channel();
+        let (control, rx) = mpsc::channel();
         let mut lease = Lease::new(&self, clock());
         let task = thread::Builder::new()
             .name("orch-home".into())
             .spawn(move || {
                 loop {
                     let wait = lease.wait(clock());
-                    match rx.recv_timeout(wait) {
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        _ => break,
-                    }
-                    let next = match lease.step(&mut self, &mut renew, &clock) {
-                        Ok(Sync::Events(0)) => continue,
-                        Ok(_) => self.frame(),
-                        Err(e) => Err(e),
+                    let command = match rx.recv_timeout(wait) {
+                        Ok(Control::StopAll(id, reply)) => {
+                            let result = self.stop_all(id);
+                            let outcome = result.as_ref().map(|r| r.status).map_err(|e| *e);
+                            let _ = reply.send(result);
+                            Some(outcome)
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Ok(Control::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    // Poll even after a command so repeated input cannot starve the lease.
+                    let next = if let Some(Err(e)) = command
+                        && self.snapshot().is_none()
+                    {
+                        Err(e)
+                    } else {
+                        match lease.step(&mut self, &mut renew, &clock) {
+                            Ok(Sync::Events(0)) if command != Some(Ok(ActionStatus::Stale)) => {
+                                continue;
+                            }
+                            Ok(_) => self.frame(),
+                            Err(e) => Err(e),
+                        }
                     };
                     let failed = next.is_err();
                     let Ok(mut view) = shared.lock() else { break };
@@ -112,7 +145,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
             .map_err(|_| LinkError::Offline)?;
         Ok(ForegroundWatch {
             latest,
-            stop,
+            control,
             task: Some(task),
         })
     }

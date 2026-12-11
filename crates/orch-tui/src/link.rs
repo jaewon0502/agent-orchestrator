@@ -162,6 +162,26 @@ impl<C: EngineClient> EngineLink<C> {
         self.act_from(request, None)
     }
 
+    /// Emergency stop is independent of the selected row and any open dialog (§26.11).
+    pub fn stop_all(&mut self, request_id: String) -> Result<ActionResponse, LinkError> {
+        self.act(&ActionRequest {
+            request_id,
+            action: ActionKind::Stop,
+            item_id: None,
+            target: None,
+            params: ActionParams::Stop {
+                scope: "all".into(),
+                target: None,
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+    }
+
     // Bind a typed action to its unique matching row. Briefings can offer actions
     // independently of the todo board, including stricter confirmation policies.
     fn act_on(
@@ -208,8 +228,7 @@ impl<C: EngineClient> EngineLink<C> {
         if !self.writable() {
             return Err(LinkError::ReadOnly);
         }
-        if self.pending.is_some()
-            || request.request_id.trim().is_empty()
+        if request.request_id.trim().is_empty()
             || request.action == ActionKind::Confirm
             || request.action != request.params.action()
             || request
@@ -217,6 +236,25 @@ impl<C: EngineClient> EngineLink<C> {
                 .snapshot_seq
                 .is_some_and(|seq| seq != current.seq)
         {
+            return Err(LinkError::InvalidAction);
+        }
+        if let ActionParams::Stop { scope, target } = &request.params
+            && scope == "all"
+        {
+            if target.is_some()
+                || request.target.is_some()
+                || request.item_id.is_some()
+                || request.expect.item_version.is_some()
+                || request.expect.blueprint.is_some()
+                || request.expect.merge_id.is_some()
+            {
+                return Err(LinkError::InvalidAction);
+            }
+            // Do not leave a pre-stop resume challenge available for a later Enter.
+            self.cancel();
+            return self.send(request, Confirmation::Never, None);
+        }
+        if self.pending.is_some() {
             return Err(LinkError::InvalidAction);
         }
         let confirmation = validate::check(current, request, menu)?;

@@ -95,6 +95,25 @@ pub(super) fn pending_package(s: &Snapshot, item: &TodoItem, id: &str) -> bool {
 }
 
 impl<C: EngineClient> EngineLink<C> {
+    /// Only an informational row that still offers dismissal may be closed (§27.5).
+    pub fn dismiss_fyi(
+        &mut self,
+        request_id: String,
+        displayed: &TodoItem,
+    ) -> Result<ActionResponse, LinkError> {
+        let s = self.snapshot().ok_or(LinkError::Offline)?;
+        if validate::item(s, &displayed.item_id) != Some(displayed) {
+            return Err(LinkError::InvalidAction);
+        }
+        self.act(&request(
+            request_id,
+            displayed,
+            ActionParams::TodoDismiss {
+                item_id: displayed.item_id.clone(),
+            },
+        ))
+    }
+
     /// A package decision never installs anything in the client. Its D ID comes from
     /// the structured request, independently of the envelope's request ID.
     pub fn decide_package(

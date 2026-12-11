@@ -182,6 +182,7 @@ fn items(s: &Snapshot) -> impl Iterator<Item = &TodoItem> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Confirmation {
+    Never,
     Optional,
     Required,
     Human,
@@ -190,7 +191,10 @@ pub(super) enum Confirmation {
 impl Confirmation {
     pub(super) fn allows(self, reply: &ActionResponse) -> bool {
         match reply.status {
-            ActionStatus::Done | ActionStatus::Accepted => matches!(self, Self::Optional),
+            ActionStatus::Done | ActionStatus::Accepted => {
+                matches!(self, Self::Optional | Self::Never)
+            }
+            ActionStatus::NeedsConfirm if matches!(self, Self::Never) => false,
             ActionStatus::NeedsConfirm => reply
                 .challenge
                 .as_ref()
@@ -283,6 +287,12 @@ pub(super) fn check(
     let menu = workflow::check(s, r, session)?;
     let specs = [row.map(|(_, spec)| spec), menu, context];
     let valid = match &r.params {
+        P::TodoDismiss { item_id } => {
+            let (item, _) = row.ok_or(invalid)?;
+            item_id == &item.item_id
+                && item.urgency == orch_contract::Urgency::Fyi
+                && s.todo.fyi.iter().any(|i| &i.item_id == item_id)
+        }
         P::PackageDecide {
             request_id,
             decision,

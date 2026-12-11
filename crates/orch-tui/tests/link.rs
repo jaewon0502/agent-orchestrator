@@ -2,7 +2,7 @@
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, EngineState, Expect,
-    QuotaKnowledge, Snapshot, TargetRef, TodoKind, UxEvent, UxEventBody, ids::Kind,
+    QuotaKnowledge, Snapshot, TargetRef, TodoKind, Urgency, UxEvent, UxEventBody, ids::Kind,
 };
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, LinkError, Sync};
@@ -110,6 +110,93 @@ fn explicit_confirmation_is_required_and_one_shot() {
         Err(LinkError::NoConfirmation)
     );
     assert_eq!(link.client_mut().requests().len(), 2);
+}
+
+#[test]
+fn only_a_global_emergency_stop_can_interrupt_a_confirmation() {
+    let mut link = connected();
+    let mut req = resume(link.snapshot().unwrap());
+    link.act(&req).unwrap();
+    let id = link.challenge().unwrap().challenge_id.clone();
+    req.action = ActionKind::Stop;
+    req.params = ActionParams::Stop {
+        scope: "all".into(),
+        target: None,
+    };
+    req.request_id = "stop-now".into();
+    // Neither a row-bound stop nor a narrower scope can interrupt this dialog.
+    assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
+    req.item_id = None;
+    req.target = None;
+    req.expect.item_version = None;
+    req.expect.snapshot_seq = None;
+    for (scope, target) in [("goal", Some("G1")), ("all", Some("G1")), ("all", None)] {
+        let mut bad = req.clone();
+        bad.params = ActionParams::Stop {
+            scope: scope.into(),
+            target: target.map(str::to_owned),
+        };
+        if target.is_none() {
+            bad.request_id.clear();
+        }
+        assert_eq!(link.act(&bad), Err(LinkError::InvalidAction));
+        assert_eq!(link.challenge().unwrap().challenge_id, id);
+    }
+    // The scenario has no stop response. Even a refusal retires the old resume challenge.
+    assert_eq!(link.act(&req).unwrap().status, ActionStatus::Rejected);
+    let now = link.client_mut().now();
+    assert_eq!(
+        link.confirm(&id, "stale".into(), now),
+        Err(LinkError::NoConfirmation)
+    );
+    assert_eq!(link.client_mut().requests().len(), 2);
+    assert_eq!(link.client_mut().requests()[1], req);
+}
+
+#[test]
+fn a_foreground_stop_reports_the_engine_reply_and_leaves_monitoring_open() {
+    let data = json!({"about":"Stop on the active subscription", "snapshot":connected().snapshot().unwrap(),
+        "responses":[{"match":{"action":"stop","params":{"scope":"all"}},
+            "response":{"request_id":"","status":"done"}}]});
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    let watch = link.watch_foreground(|_| Ok(())).unwrap();
+    for (id, status) in [
+        ("first", ActionStatus::Done),
+        ("second", ActionStatus::Rejected),
+    ] {
+        let reply = watch
+            .stop_all(id.into())
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.request_id, id);
+        assert_eq!(reply.status, status);
+    }
+    assert!(watch.latest().is_ok());
+}
+
+#[test]
+fn an_emergency_stop_never_opens_a_confirmation_or_writes_on_a_read_only_link() {
+    let mut data: Value = serde_json::from_reader(
+        std::fs::File::open(orch_mock::scenario_dir().join("confirm_modal_human_only.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    data["responses"][0]["match"] = json!({"action":"stop"});
+    data["responses"][0]["response"]["challenge"]["op"] = json!("stop");
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    assert_eq!(link.stop_all("offline".into()), Err(LinkError::Offline));
+    link.connect().unwrap();
+    assert_eq!(link.stop_all("stop".into()), Err(LinkError::Protocol));
+    assert!(link.snapshot().is_none() && link.challenge().is_none());
+    let mut incompatible = with_fault("major");
+    assert_eq!(
+        incompatible.stop_all("readonly".into()),
+        Err(LinkError::ReadOnly)
+    );
+    assert!(incompatible.client_mut().mock.requests().is_empty());
 }
 
 #[test]
@@ -340,6 +427,73 @@ fn confirmation_follows_the_item_version_not_the_heartbeat_counter() {
             );
         }
         assert_eq!(link.client_mut().mock.requests().len(), 1);
+    }
+}
+
+#[test]
+fn dismiss_requires_the_exact_informational_row_even_for_raw_requests() {
+    let mut snapshot = connected().snapshot().unwrap().clone();
+    let mut row = snapshot.todo.decide_now.pop().unwrap();
+    row.kind = TodoKind::BriefingUnread;
+    row.item_id = "briefing_unread:B1".into();
+    row.urgency = Urgency::Fyi;
+    row.actions[0].action = Some(ActionKind::TodoDismiss);
+    row.actions[0].human_only = false;
+    row.actions[0].needs_confirm = false;
+    snapshot.todo.fyi = vec![row.clone()];
+    let make = |s: &Snapshot| {
+        let data = json!({"about":"Dismiss an FYI", "snapshot":s,
+            "responses":[{"match":{"action":"todo_dismiss","item_id":row.item_id},
+                "response":{"request_id":"","status":"done"}}]});
+        let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+        link.connect().unwrap();
+        link
+    };
+    let mut valid = make(&snapshot);
+    assert_eq!(
+        valid.dismiss_fyi("dismiss".into(), &row).unwrap().status,
+        ActionStatus::Done
+    );
+    let req = valid.client_mut().requests()[0].clone();
+    assert_eq!(req.expect.item_version, Some(row.version));
+    assert_eq!(req.target, row.target);
+    assert_eq!(
+        req.params,
+        ActionParams::TodoDismiss {
+            item_id: row.item_id.clone()
+        }
+    );
+    let mut link = make(&snapshot);
+    let mut old = row.clone();
+    old.version -= 1;
+    assert_eq!(
+        link.dismiss_fyi("stale".into(), &old),
+        Err(LinkError::InvalidAction)
+    );
+    let mut other = req.clone();
+    other.params = ActionParams::TodoDismiss {
+        item_id: "briefing_unread:B2".into(),
+    };
+    assert_eq!(link.act(&other), Err(LinkError::InvalidAction));
+    other.item_id = None;
+    other.expect.item_version = None;
+    other.target = Some(TargetRef::new(Kind::Card, "C00001").unwrap());
+    assert_eq!(link.act(&other), Err(LinkError::InvalidAction));
+    assert!(link.client_mut().requests().is_empty());
+    assert_eq!(link.act(&req).unwrap().status, ActionStatus::Done);
+    for (in_decisions, urgency) in [
+        (true, Urgency::DecideNow),
+        (false, Urgency::DecideNow),
+        (true, Urgency::Fyi),
+    ] {
+        let mut invalid = snapshot.clone();
+        invalid.todo.fyi[0].urgency = urgency;
+        if in_decisions {
+            invalid.todo.decide_now = std::mem::take(&mut invalid.todo.fyi);
+        }
+        let mut link = make(&invalid);
+        assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
+        assert!(link.client_mut().requests().is_empty());
     }
 }
 
