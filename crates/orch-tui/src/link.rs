@@ -15,6 +15,7 @@ mod feedback;
 mod folder;
 mod peek;
 mod session;
+mod settings;
 mod validate;
 mod watch;
 mod workflow;
@@ -259,7 +260,10 @@ impl<C: EngineClient> EngineLink<C> {
         if self.pending.is_some() {
             return Err(LinkError::InvalidAction);
         }
-        let confirmation = validate::check(current, request, menu)?;
+        let mut confirmation = validate::check(current, request, menu)?;
+        if matches!(request.params, ActionParams::SettingsSet { .. }) {
+            confirmation = self.setting_confirmation(request)?;
+        }
         if let ActionParams::Phase0Start { folder_choice, .. } = &request.params {
             self.check_start_folder(folder_choice)?;
         }
