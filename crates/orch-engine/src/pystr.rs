@@ -153,6 +153,26 @@ pub(crate) fn decimal_number(digits: &str) -> Option<u64> {
     Some(n)
 }
 
+/// Python's `sum()` of floats (3.12 and later): Neumaier's compensated summation, the
+/// compensation added at the end when it is non-zero and finite.
+pub(crate) fn py_fsum(values: impl IntoIterator<Item = f64>) -> f64 {
+    let mut total = 0.0_f64;
+    let mut c = 0.0_f64;
+    for x in values {
+        let t = total + x;
+        if total.abs() >= x.abs() {
+            c += (total - t) + x;
+        } else {
+            c += (x - t) + total;
+        }
+        total = t;
+    }
+    if c != 0.0 && c.is_finite() {
+        total += c;
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
