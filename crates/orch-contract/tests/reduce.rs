@@ -509,3 +509,147 @@ fn reduce_all_applies_in_order_and_stops_at_the_first_refusal() {
         Err(ReduceError::Seq { have: 3, got: 5 })
     );
 }
+
+#[test]
+fn whole_value_events_replace_and_upserts_replace_in_place() {
+    let s = base();
+    let mut engine = s.engine.clone();
+    engine.state = if engine.state == EngineState::Paused {
+        EngineState::Running
+    } else {
+        EngineState::Paused
+    };
+    assert_eq!(
+        ok(
+            &s,
+            UxEventBody::EngineHealth {
+                engine: engine.clone()
+            }
+        )
+        .engine,
+        engine
+    );
+    let mut modes = s.modes.clone();
+    modes.onboarding_tier += 1;
+    modes.human_reserve_pct += 5;
+    assert_eq!(
+        ok(
+            &s,
+            UxEventBody::ModesChanged {
+                modes: modes.clone()
+            }
+        )
+        .modes,
+        modes
+    );
+    let mut orchestration = s.orchestration.clone();
+    orchestration.engine_version = "changed".into();
+    assert_eq!(
+        ok(
+            &s,
+            UxEventBody::Orchestration {
+                orchestration: orchestration.clone()
+            }
+        )
+        .orchestration,
+        orchestration
+    );
+    let mut counters = s.counters.clone();
+    counters.held += 3;
+    counters.merged_today += 1;
+    assert_eq!(
+        ok(
+            &s,
+            UxEventBody::Counters {
+                counters: counters.clone()
+            }
+        )
+        .counters,
+        counters
+    );
+
+    // An upsert of an id already there replaces that row; it does not add a second one.
+    let mut card = s.cards[0].clone();
+    card.attempt_id = Some("A99".into());
+    let a = ok(&s, UxEventBody::CardUpsert { card: card.clone() });
+    assert_eq!(a.cards, vec![card]);
+    let mut session = s.phase0[0].clone();
+    session.countdown_deadline = Some(500.0);
+    let b = ok(
+        &s,
+        UxEventBody::Phase0Update {
+            session: session.clone(),
+        },
+    );
+    assert_eq!(b.phase0, vec![session]);
+
+    // A briefing for a goal the snapshot lacks is refused.
+    assert!(matches!(
+        next(
+            &s,
+            UxEventBody::BriefingReady {
+                briefing_id: "B1".into(),
+                scope: BriefingScope::GoalDone,
+                goal_id: Some("x".into()),
+            }
+        ),
+        Err(ReduceError::Unknown { what: "goal", .. })
+    ));
+}
+
+/// The sample body of one event kind, with `key` set to `v`.
+fn sample_with(kind: &str, key: &str, v: serde_json::Value) -> UxEventBody {
+    let body = samples::ux_event_body_all()
+        .into_iter()
+        .find(|b| serde_json::to_value(b).unwrap()["kind"] == kind)
+        .unwrap_or_else(|| panic!("no sample {kind}"));
+    let mut j = serde_json::to_value(&body).unwrap();
+    assert!(j.get(key).is_some(), "{kind} has no {key}");
+    j[key] = v;
+    serde_json::from_value(j).unwrap()
+}
+
+#[test]
+fn signals_name_a_goal_and_a_card_the_snapshot_has() {
+    // DESIGN.md §27.6: a signal's own goal, and the card of the card-level signals sent while
+    // the card is unfinished, must be in the snapshot.
+    let s = base();
+    for (kind, key, what) in [
+        ("receipt", "goal_id", "goal"),
+        ("merged", "goal_id", "goal"),
+        ("landing", "goal_id", "goal"),
+        ("proof_ready", "goal_id", "goal"),
+        ("arena_started", "goal_id", "goal"),
+        ("arena_decided", "goal_id", "goal"),
+        ("premise_review_started", "card_id", "card"),
+        ("arena_started", "card_id", "card"),
+        ("arena_decided", "card_id", "card"),
+    ] {
+        only_seq_moved(&s, &ok(&s, sample_with(kind, key, "s".into())));
+        let r = next(&s, sample_with(kind, key, "x".into()));
+        assert!(
+            matches!(&r, Err(ReduceError::Unknown { what: w, id }) if *w == what && id == "x"),
+            "{kind}.{key}: {r:?}"
+        );
+    }
+    // Ids the engine may send after the row left or before it arrives are not checked.
+    for (kind, key, v) in [
+        ("merged", "card_id", serde_json::json!("x")),
+        ("undo", "goal_id", serde_json::json!("x")),
+        ("receipt", "affected_cards", serde_json::json!(["x"])),
+        ("proof_ready", "card_id", serde_json::json!("x")),
+        ("arena_decided", "graft_card_id", serde_json::json!("x")),
+        (
+            "premise_review_started",
+            "attempt_id",
+            serde_json::json!("x"),
+        ),
+        (
+            "arena_started",
+            "attempt_ids",
+            serde_json::json!(["x", "y"]),
+        ),
+    ] {
+        only_seq_moved(&s, &ok(&s, sample_with(kind, key, v)));
+    }
+}

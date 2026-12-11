@@ -99,6 +99,15 @@ pub fn is_phase0(phase: GoalPhase) -> bool {
 /// Signals whose lasting content arrives in other events change only `seq` and `at`: the quality
 /// signals (§27.6), `receipt` (its banner comes as `banner`), `merged` (as `card_upsert` and
 /// `counters`), `landing` and `undo` (as `goal_upsert`, `todo_upsert` and `banner`).
+///
+/// A signal must still name a goal the snapshot has (`receipt`, `merged`, `landing`,
+/// `proof_ready`, `arena_started`, `arena_decided`): no event removes a goal within a run. So
+/// must the card of `premise_review_started`, `arena_started` and `arena_decided`, which are sent
+/// while the card is unfinished or main's last merge. Not checked, because the engine may send
+/// them after the row left or before it arrives: `merged.card_id` (a goal cancel can drop the
+/// card while its merge still settles), `undo.goal_id` (a repo-wide undo can name an older
+/// goal), `receipt.affected_cards`, `arena_decided.graft_card_id`, `proof_ready.card_id` and
+/// attempt ids.
 pub fn reduce(snapshot: &Snapshot, event: &UxEvent) -> Result<Snapshot, ReduceError> {
     if let UxEventBody::ResyncRequired { reason } = &event.body {
         return Err(ReduceError::Resync {
@@ -257,17 +266,25 @@ fn apply(s: &mut Snapshot, body: &UxEventBody) -> Result<(), ReduceError> {
                 a.banner_id == b.banner_id
             });
         }
-        // Signals: nothing to keep beyond seq and at (see `reduce`).
+        // Signals: nothing to keep beyond seq and at, but the goal and card they are about must
+        // be in the snapshot (see `reduce` for which ids are checked and why).
+        UxEventBody::Receipt { goal_id, .. }
+        | UxEventBody::Merged { goal_id, .. }
+        | UxEventBody::Landing { goal_id, .. }
+        | UxEventBody::ProofReady { goal_id, .. } => has_goal(s, goal_id)?,
+        UxEventBody::ArenaStarted {
+            goal_id, card_id, ..
+        }
+        | UxEventBody::ArenaDecided {
+            goal_id, card_id, ..
+        } => {
+            has_goal(s, goal_id)?;
+            has_card(s, card_id)?;
+        }
+        UxEventBody::PremiseReviewStarted { card_id, .. } => has_card(s, card_id)?,
         UxEventBody::Heartbeat {}
-        | UxEventBody::Receipt { .. }
-        | UxEventBody::Merged { .. }
-        | UxEventBody::Landing { .. }
         | UxEventBody::Undo { .. }
-        | UxEventBody::ProofReady { .. }
-        | UxEventBody::LessonSuggested { .. }
-        | UxEventBody::PremiseReviewStarted { .. }
-        | UxEventBody::ArenaStarted { .. }
-        | UxEventBody::ArenaDecided { .. } => {}
+        | UxEventBody::LessonSuggested { .. } => {}
         // Handled in `reduce` before any change.
         UxEventBody::ResyncRequired { reason } => {
             return Err(ReduceError::Resync {
@@ -276,6 +293,22 @@ fn apply(s: &mut Snapshot, body: &UxEventBody) -> Result<(), ReduceError> {
         }
     }
     Ok(())
+}
+
+fn has_goal(s: &Snapshot, goal_id: &str) -> Result<(), ReduceError> {
+    if s.goals.iter().any(|g| g.goal_id == goal_id) {
+        Ok(())
+    } else {
+        Err(unknown("goal", goal_id))
+    }
+}
+
+fn has_card(s: &Snapshot, card_id: &str) -> Result<(), ReduceError> {
+    if s.cards.iter().any(|c| c.card_id == card_id) {
+        Ok(())
+    } else {
+        Err(unknown("card", card_id))
+    }
 }
 
 fn goal<'s>(s: &'s mut Snapshot, goal_id: &str) -> Result<&'s mut crate::GoalRow, ReduceError> {
