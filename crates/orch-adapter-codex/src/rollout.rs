@@ -1,0 +1,221 @@
+//! Read only the current thread's rollout, never login files or another session's text.
+use crate::{Failure, Usage, launch::Prepared};
+use rustix::fs::OFlags;
+use serde_json::Value;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limit {
+    pub window_minutes: u64,
+    pub used_percent: f64,
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Default)]
+pub(crate) struct Rollout {
+    file: Option<File>,
+    tail: Vec<u8>,
+    session: bool,
+    context: bool,
+    pub chatgpt: bool,
+    pub usage: Option<Usage>,
+    pub limits: Vec<Limit>,
+}
+
+// The sole allowed layout is sessions/YYYY/MM/DD/rollout-...-<thread UUID>.jsonl.
+fn find(
+    path: &Path,
+    depth: usize,
+    suffix: &str,
+    budget: &mut usize,
+) -> Result<Option<File>, Failure> {
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Failure::Io),
+        Ok(meta) => meta,
+    };
+    if !meta.is_dir() {
+        return Err(Failure::Drift);
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(path).map_err(|_| Failure::Io)? {
+        *budget = budget.checked_sub(1).ok_or(Failure::OutputTooLarge)?;
+        let entry = entry.map_err(|_| Failure::Io)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if depth == 3 {
+            if name.starts_with("rollout-") && name.ends_with(suffix) {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+                    .open(entry.path())
+                    .map_err(|_| Failure::Drift)?;
+                if !file.metadata().is_ok_and(|m| m.is_file()) {
+                    return Err(Failure::Drift);
+                }
+                return Ok(Some(file));
+            }
+        } else if name.len() == if depth == 0 { 4 } else { 2 }
+            && name.bytes().all(|b| b.is_ascii_digit())
+        {
+            entries.push(entry.path());
+        }
+    }
+    entries.sort_unstable();
+    for dir in entries.iter().rev() {
+        if let Some(file) = find(dir, depth + 1, suffix, budget)? {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+// A live writer can append a full chunk after a short read near the end of the budget.
+fn read_chunk(
+    reader: &mut impl Read,
+    buf: &mut [u8],
+    remaining: &mut usize,
+) -> Result<usize, Failure> {
+    let cap = buf.len().min(*remaining);
+    let n = reader.read(&mut buf[..cap]).map_err(|_| Failure::Io)?;
+    *remaining -= n;
+    Ok(n)
+}
+
+impl Rollout {
+    pub fn observe(&mut self, launch: &Prepared<'_>, id: &str, eof: bool) -> Result<(), Failure> {
+        if self.file.is_none() {
+            self.file = find(
+                &launch.login.join("sessions"),
+                0,
+                &format!("-{id}.jsonl"),
+                &mut 50_000,
+            )?;
+        }
+        let Some(mut file) = self.file.take() else {
+            return Ok(());
+        };
+        let mut chunk = [0; 32 * 1024];
+        // Limit work per poll while the child is active. Never follow an unbounded writer.
+        let mut remaining = if eof { 64 * 1024 * 1024 } else { 512 * 1024 };
+        while remaining > 0 {
+            let n = read_chunk(&mut file, &mut chunk, &mut remaining)?;
+            if n == 0 {
+                break;
+            }
+            self.tail.extend_from_slice(&chunk[..n]);
+            let mut offset = 0;
+            while let Some(end) = self.tail[offset..].iter().position(|&b| b == b'\n') {
+                let v: Value = serde_json::from_slice(&self.tail[offset..offset + end])
+                    .map_err(|_| Failure::MalformedOutput)?;
+                self.record(v, launch, id)?;
+                offset += end + 1;
+            }
+            self.tail.drain(..offset);
+            if self.tail.len() > 4 * 1024 * 1024 {
+                return Err(Failure::OutputTooLarge);
+            }
+        }
+        if eof && remaining == 0 {
+            return Err(Failure::OutputTooLarge);
+        }
+        if eof && !self.tail.is_empty() {
+            let v = serde_json::from_slice(&self.tail).map_err(|_| Failure::MalformedOutput)?;
+            self.record(v, launch, id)?;
+            self.tail.clear();
+        }
+        self.file = Some(file);
+        Ok(())
+    }
+
+    fn record(&mut self, v: Value, launch: &Prepared<'_>, id: &str) -> Result<(), Failure> {
+        let p = &v["payload"];
+        match v["type"].as_str() {
+            Some("session_meta") => {
+                if self.session || p["id"] != id || p["model_provider"] != "openai" {
+                    return Err(Failure::Drift);
+                }
+                self.session = true;
+            }
+            Some("turn_context") => {
+                if !self.session
+                    || p["model"] != launch.spec.model
+                    || p["approval_policy"] != "never"
+                    || p["sandbox_policy"]["type"] != launch.spec.role.sandbox()
+                    || p.get("effort").is_some_and(|v| v != launch.spec.effort)
+                    || p.get("service_tier")
+                        .is_some_and(|v| !v.is_null() && v != "default")
+                {
+                    return Err(Failure::Drift);
+                }
+                self.context = true;
+            }
+            Some("event_msg") if p["type"] == "token_count" => {
+                let totals = &p["info"]["total_token_usage"];
+                if !totals.is_null() {
+                    self.usage = Some(Usage::parse(totals)?);
+                }
+                if let Some(limits) = p["rate_limits"].as_object() {
+                    let mut rows = Vec::new();
+                    for k in ["primary", "secondary"] {
+                        if let Some(row) = limits.get(k).filter(|r| !r.is_null()) {
+                            // Quota metadata may be partial. Never invent a window or
+                            // interpret a missing percentage as unused capacity.
+                            let Some(minutes) = row["window_minutes"].as_u64().filter(|&n| n > 0)
+                            else {
+                                continue;
+                            };
+                            let Some(used) = row["used_percent"].as_f64().filter(|&n| n >= 0.0)
+                            else {
+                                continue;
+                            };
+                            rows.push(Limit {
+                                window_minutes: minutes,
+                                used_percent: used.min(100.0),
+                                resets_at: row["resets_at"].as_i64().filter(|&t| t >= 0),
+                            });
+                        }
+                    }
+                    self.limits = rows;
+                }
+            }
+            _ => return Ok(()),
+        }
+        if let Some(auth) = p.get("auth_mode") {
+            if auth != "chatgpt" {
+                return Err(Failure::Drift);
+            }
+            self.chatgpt = true;
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self) -> Result<(), Failure> {
+        if self.session && self.context {
+            Ok(())
+        } else {
+            Err(Failure::Drift)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_then_full_read_leaves_excess_bytes_for_the_next_poll() {
+        let mut reader = b"a".as_slice().chain(b"bcdef".as_slice());
+        let mut buf = [0; 4];
+        let mut remaining = 4;
+        assert_eq!(read_chunk(&mut reader, &mut buf, &mut remaining), Ok(1));
+        assert_eq!(read_chunk(&mut reader, &mut buf, &mut remaining), Ok(3));
+        assert_eq!(remaining, 0);
+        assert_eq!(&buf[..3], b"bcd");
+        assert_eq!(reader.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"ef");
+    }
+}

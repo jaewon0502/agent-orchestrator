@@ -1,0 +1,192 @@
+//! Only a locally compiled Rust fake is executed. No user login is required or opened.
+use orch_adapter_codex::{Failure, LaunchSpec, Role};
+use std::{
+    fs::{self, File, Permissions},
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+use tempfile::{TempDir, tempdir};
+
+struct Fixture {
+    _root: TempDir,
+    cli: PathBuf,
+    work: PathBuf,
+    login: PathBuf,
+}
+
+const TIME: Duration = Duration::from_secs(5);
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempdir().unwrap();
+        let cli = root.path().join("synthetic-worker");
+        let work = root.path().join("example repo");
+        let login = root.path().join("test seat");
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            Command::new("rustc")
+                .args(["--edition=2024", "tests/fixtures/fake.rs", "-o"])
+                .arg(&cli)
+                .status()
+                .unwrap()
+                .success()
+        );
+        Self {
+            _root: root,
+            cli,
+            login,
+            work,
+        }
+    }
+
+    fn spec(&self) -> LaunchSpec<'_> {
+        LaunchSpec {
+            executable: &self.cli,
+            login_home: &self.login,
+            workdir: &self.work,
+            role: Role::WorkspaceWrite,
+            model: "test-model",
+            effort: "high",
+        }
+    }
+}
+
+#[test]
+fn worker_and_read_only_roles_use_stdin_and_rollout_accounting() {
+    let f = Fixture::new();
+    for (role, prompt) in [
+        (Role::WorkspaceWrite, "build\n한글"),
+        (Role::ReadOnly, "judge"),
+    ] {
+        let spec = LaunchSpec { role, ..f.spec() };
+        let report = spec.run(prompt, TIME).unwrap();
+        assert!(!report.rollout_reports_chatgpt);
+        assert_eq!(report.text, "완료 · UsageLimitReached");
+        assert_eq!(report.usage.unwrap().input, 12);
+        let usage = report.rollout_usage.unwrap();
+        assert_eq!(
+            (usage.input, usage.cached_input, usage.output),
+            (340, 100, 25)
+        );
+        assert_eq!(usage.reasoning_output, Some(8));
+        assert_eq!(report.limits.len(), 1);
+        assert_eq!(report.limits[0].used_percent, 45.5);
+        assert_eq!(report.limits[0].window_minutes, 300);
+        assert_eq!(report.limits[0].resets_at, Some(1_900_000_000));
+    }
+    let meta = f.login.join("config.toml").metadata().unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn preflight_rejects_unmanaged_settings_busy_seats_and_unsafe_paths() {
+    let f = Fixture::new();
+    let spec = f.spec();
+    let config = f.login.join("config.toml");
+    let seat = File::open(&f.login).unwrap();
+    seat.try_lock().unwrap();
+    assert_eq!(spec.check_login(TIME), Err(Failure::HomeBusy));
+    drop(seat);
+    assert!(!config.exists());
+    let other = f.work.join("do-not-overwrite");
+    fs::write(&other, "unchanged").unwrap();
+    symlink(&other, &config).unwrap();
+    assert_eq!(spec.check_login(TIME), Err(Failure::Drift));
+    assert_eq!(fs::read_to_string(&other).unwrap(), "unchanged");
+    fs::remove_file(&config).unwrap();
+    fs::write(&config, "service_tier = \"fast\"").unwrap();
+    assert_eq!(spec.check_login(TIME), Err(Failure::Drift));
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "service_tier = \"fast\""
+    );
+    fs::remove_file(&config).unwrap();
+    fs::set_permissions(&f.login, Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(spec.check_login(TIME), Err(Failure::InvalidHome));
+    for invalid in [
+        LaunchSpec {
+            model: "--remote",
+            ..f.spec()
+        },
+        LaunchSpec {
+            effort: "high\nother=1",
+            ..f.spec()
+        },
+        LaunchSpec {
+            workdir: &f.login,
+            ..f.spec()
+        },
+        LaunchSpec {
+            executable: Path::new("codex"),
+            ..f.spec()
+        },
+    ] {
+        assert_eq!(invalid.check_login(TIME), Err(Failure::InvalidLaunch));
+    }
+}
+
+#[test]
+fn rejects_drift_missing_evidence_and_nonzero_exits_without_disclosing_output() {
+    let f = Fixture::new();
+    let spec = f.spec();
+    fs::write(f.login.join("other-route"), "").unwrap();
+    assert_eq!(spec.run("build", TIME).err(), Some(Failure::LoginRequired));
+    fs::remove_file(f.login.join("other-route")).unwrap();
+    for (mode, expected) in [
+        ("missing", Failure::Drift),
+        ("limit", Failure::LimitReached),
+        ("auth", Failure::LoginRequired),
+        ("malformed", Failure::MalformedOutput),
+        ("provider", Failure::Drift),
+        ("model", Failure::Drift),
+        ("api", Failure::Drift),
+        ("tier", Failure::Drift),
+        ("terminal", Failure::Transient),
+        ("incomplete", Failure::MalformedOutput),
+        ("failed", Failure::TaskFailed),
+        ("drift", Failure::Drift),
+    ] {
+        assert_eq!(spec.run(mode, TIME).err(), Some(expected), "{mode}");
+    }
+}
+
+#[test]
+fn retry_notifications_do_not_override_a_completed_turn() {
+    let f = Fixture::new();
+    assert!(f.spec().run("retry", TIME).is_ok());
+}
+
+#[test]
+fn partial_telemetry_never_fabricates_a_window_or_loses_a_valid_turn() {
+    let f = Fixture::new();
+    let report = f.spec().run("partial", TIME).unwrap();
+    assert!(report.rollout_reports_chatgpt);
+    assert_eq!(report.limits.len(), 1);
+    assert_eq!(report.limits[0].window_minutes, 10080);
+    assert_eq!(report.limits[0].used_percent, 100.0);
+}
+
+#[test]
+fn successful_worker_drains_verbose_logs_and_cleans_up_descendants() {
+    let f = Fixture::new();
+    for prompt in ["verbose", "background"] {
+        assert_eq!(
+            f.spec().run(prompt, TIME).unwrap().text,
+            "완료 · UsageLimitReached"
+        );
+    }
+}
+
+#[test]
+fn timeout_releases_the_login_seat() {
+    let f = Fixture::new();
+    assert_eq!(
+        f.spec().run("timeout", Duration::from_millis(800)).err(),
+        Some(Failure::Timeout)
+    );
+    assert_eq!(f.spec().check_login(TIME), Ok(()));
+}
