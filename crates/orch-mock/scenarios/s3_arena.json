@@ -1,0 +1,1037 @@
+{
+  "about": "Screen 3 two-option comparison (prototype, one key choice Leaflet vs MapLibre): the plan marks the M1 map card arena; Enter starts the goal, the card runs as two attempts (arena_peer), the two writer-side judges each pick their own option so the result lands in decide-now, and the person picks option B with p (DESIGN.md §25.2 arena, §25.5, §27.14).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "planning",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": null,
+        "playbook": "prototype",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765399700.0,
+        "updated_at": 1765399700.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [
+      {
+        "goal_id": "G1",
+        "phase": "planning",
+        "input_text": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "attachments": [],
+        "folder": {
+          "path_display": "~/work/demo",
+          "kind": "empty",
+          "default_branch": null,
+          "dirty_files": null,
+          "manifests": [],
+          "languages": []
+        },
+        "approval_mode": "review_important",
+        "questions": [],
+        "blueprint": {
+          "goal_id": "G1",
+          "version": 1,
+          "hash": "sha256:g1-v1",
+          "form": "web_app",
+          "form_label": null,
+          "summary": {
+            "headline": {
+              "text": "동네 맛집 지도",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "sections": [
+              {
+                "title": {
+                  "text": "데모 흐름",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "body": {
+                  "text": "지도 열기 → 필터 → 상세",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
+            ]
+          },
+          "contracts": {
+            "verification": {
+              "spec_version": 1,
+              "hash": "vs-g1-1",
+              "seed_check": "seed_smoke",
+              "checks": [],
+              "m1_checks": [],
+              "full_test": [],
+              "network": "none",
+              "gpu": "none",
+              "metric_scoring": "local",
+              "proofs": [],
+              "red_on_base": {
+                "demo": "must_fail"
+              },
+              "feature_map_checks": {
+                "areas": [],
+                "format_blocking": true,
+                "max_bytes": 65536,
+                "stale_to_judge": true
+              },
+              "ratchet": null
+            },
+            "environment": {
+              "env_id": "env-g1",
+              "hash": "env-g1-1",
+              "toolchains": [
+                {
+                  "lang": "typescript",
+                  "manager": "npm",
+                  "version": "22"
+                }
+              ],
+              "packages": [],
+              "lockfiles": [],
+              "external_api_mocks": [],
+              "env_policy": {
+                "allow": [],
+                "deny_patterns": [],
+                "passthrough": []
+              },
+              "network": {
+                "checks": "none",
+                "install_registries": []
+              },
+              "gpu": {
+                "cuda": false,
+                "mps": false
+              },
+              "local_env": null,
+              "metric_docker": null
+            },
+            "work": {
+              "zones": [],
+              "milestones": [
+                {
+                  "milestone": "M1",
+                  "role": "demo",
+                  "goal": {
+                    "text": "M1 demo",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "done_when": [],
+                  "proofs": [],
+                  "hillclimb": null
+                },
+                {
+                  "milestone": "M2",
+                  "role": "extend",
+                  "goal": {
+                    "text": "M2 extend",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "done_when": [],
+                  "proofs": [],
+                  "hillclimb": null
+                },
+                {
+                  "milestone": "M3",
+                  "role": "accept_sweep",
+                  "goal": {
+                    "text": "M3 accept_sweep",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "done_when": [],
+                  "proofs": [],
+                  "hillclimb": null
+                }
+              ],
+              "landing": {
+                "target": "branch",
+                "available": [
+                  "branch"
+                ],
+                "branch": "orch/G1",
+                "remote": null,
+                "auto_apply": false
+              },
+              "limits": {
+                "preset": "reserve_20",
+                "human_reserve_pct": 20,
+                "time_box_min": null,
+                "allow_api_fallback": false
+              }
+            }
+          },
+          "skeleton": [],
+          "approval_mode": "review_important",
+          "playbook": "prototype",
+          "playbook_reason": {
+            "key": "playbook.prototype",
+            "args": {},
+            "text_args": {}
+          },
+          "playbook_auto": true,
+          "arena": {
+            "question": {
+              "text": "지도 그리기 라이브러리",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "options": [
+              {
+                "text": "Leaflet",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              {
+                "text": "MapLibre",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            ],
+            "criteria": [
+              {
+                "text": "첫 화면까지 걸리는 시간",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              {
+                "text": "번들 크기",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            ]
+          },
+          "guardrails": [],
+          "layers": [],
+          "states": [
+            "empty",
+            "loading",
+            "results",
+            "error"
+          ],
+          "transitions": [
+            {
+              "src": "empty",
+              "dst": "loading",
+              "required": false
+            },
+            {
+              "src": "loading",
+              "dst": "results",
+              "required": false
+            },
+            {
+              "src": "loading",
+              "dst": "error",
+              "required": false
+            }
+          ],
+          "origin": "model",
+          "made_by": null,
+          "created_at": 1765400006.0,
+          "confirmed": {
+            "at": 1765399800.0,
+            "by": "human"
+          },
+          "violations": []
+        },
+        "prepare": {
+          "steps": [
+            [
+              "canonical",
+              "ok"
+            ],
+            [
+              "seed_tree",
+              "ok"
+            ],
+            [
+              "environment",
+              "ok"
+            ],
+            [
+              "baseline",
+              "ok"
+            ],
+            [
+              "seed_commit",
+              "ok"
+            ],
+            [
+              "folder_land",
+              "ok"
+            ]
+          ],
+          "failed_detail": null,
+          "log_tail": []
+        },
+        "plan": null,
+        "countdown_deadline": null,
+        "failure": null
+      }
+    ],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 8,
+      "event": {
+        "kind": "phase0_update",
+        "session": {
+          "goal_id": "G1",
+          "phase": "launching",
+          "input_text": {
+            "text": "주말 해커톤용 동네 맛집 지도 데모",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "attachments": [],
+          "folder": {
+            "path_display": "~/work/demo",
+            "kind": "empty",
+            "default_branch": null,
+            "dirty_files": null,
+            "manifests": [],
+            "languages": []
+          },
+          "approval_mode": "review_important",
+          "questions": [],
+          "blueprint": {
+            "goal_id": "G1",
+            "version": 1,
+            "hash": "sha256:g1-v1",
+            "form": "web_app",
+            "form_label": null,
+            "summary": {
+              "headline": {
+                "text": "동네 맛집 지도",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "sections": [
+                {
+                  "title": {
+                    "text": "데모 흐름",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "지도 열기 → 필터 → 상세",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ]
+            },
+            "contracts": {
+              "verification": {
+                "spec_version": 1,
+                "hash": "vs-g1-1",
+                "seed_check": "seed_smoke",
+                "checks": [],
+                "m1_checks": [],
+                "full_test": [],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {
+                  "demo": "must_fail"
+                },
+                "feature_map_checks": {
+                  "areas": [],
+                  "format_blocking": true,
+                  "max_bytes": 65536,
+                  "stale_to_judge": true
+                },
+                "ratchet": null
+              },
+              "environment": {
+                "env_id": "env-g1",
+                "hash": "env-g1-1",
+                "toolchains": [
+                  {
+                    "lang": "typescript",
+                    "manager": "npm",
+                    "version": "22"
+                  }
+                ],
+                "packages": [],
+                "lockfiles": [],
+                "external_api_mocks": [],
+                "env_policy": {
+                  "allow": [],
+                  "deny_patterns": [],
+                  "passthrough": []
+                },
+                "network": {
+                  "checks": "none",
+                  "install_registries": []
+                },
+                "gpu": {
+                  "cuda": false,
+                  "mps": false
+                },
+                "local_env": null,
+                "metric_docker": null
+              },
+              "work": {
+                "zones": [],
+                "milestones": [
+                  {
+                    "milestone": "M1",
+                    "role": "demo",
+                    "goal": {
+                      "text": "M1 demo",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M2",
+                    "role": "extend",
+                    "goal": {
+                      "text": "M2 extend",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M3",
+                    "role": "accept_sweep",
+                    "goal": {
+                      "text": "M3 accept_sweep",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  }
+                ],
+                "landing": {
+                  "target": "branch",
+                  "available": [
+                    "branch"
+                  ],
+                  "branch": "orch/G1",
+                  "remote": null,
+                  "auto_apply": false
+                },
+                "limits": {
+                  "preset": "reserve_20",
+                  "human_reserve_pct": 20,
+                  "time_box_min": null,
+                  "allow_api_fallback": false
+                }
+              }
+            },
+            "skeleton": [],
+            "approval_mode": "review_important",
+            "playbook": "prototype",
+            "playbook_reason": {
+              "key": "playbook.prototype",
+              "args": {},
+              "text_args": {}
+            },
+            "playbook_auto": true,
+            "arena": {
+              "question": {
+                "text": "지도 그리기 라이브러리",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "options": [
+                {
+                  "text": "Leaflet",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                {
+                  "text": "MapLibre",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              ],
+              "criteria": [
+                {
+                  "text": "첫 화면까지 걸리는 시간",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                {
+                  "text": "번들 크기",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              ]
+            },
+            "guardrails": [],
+            "layers": [],
+            "states": [
+              "empty",
+              "loading",
+              "results",
+              "error"
+            ],
+            "transitions": [
+              {
+                "src": "empty",
+                "dst": "loading",
+                "required": false
+              },
+              {
+                "src": "loading",
+                "dst": "results",
+                "required": false
+              },
+              {
+                "src": "loading",
+                "dst": "error",
+                "required": false
+              }
+            ],
+            "origin": "model",
+            "made_by": null,
+            "created_at": 1765400006.0,
+            "confirmed": {
+              "at": 1765399800.0,
+              "by": "human"
+            },
+            "violations": []
+          },
+          "prepare": {
+            "steps": [
+              [
+                "canonical",
+                "ok"
+              ],
+              [
+                "seed_tree",
+                "ok"
+              ],
+              [
+                "environment",
+                "ok"
+              ],
+              [
+                "baseline",
+                "ok"
+              ],
+              [
+                "seed_commit",
+                "ok"
+              ],
+              [
+                "folder_land",
+                "ok"
+              ]
+            ],
+            "failed_detail": null,
+            "log_tail": []
+          },
+          "plan": {
+            "cards": [
+              {
+                "card_id": null,
+                "slug": "map-view",
+                "title": {
+                  "text": "지도 화면 뼈대",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "kind": "build",
+                "milestone": "M1",
+                "zone_id": "Z1",
+                "depends_on": [],
+                "playbook": "prototype",
+                "arena": true
+              },
+              {
+                "card_id": null,
+                "slug": "map-view-test",
+                "title": {
+                  "text": "지도 화면 수락 테스트",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "kind": "test",
+                "milestone": "M1",
+                "zone_id": "Z1",
+                "depends_on": [],
+                "playbook": "prototype",
+                "arena": false
+              },
+              {
+                "card_id": null,
+                "slug": "filter",
+                "title": {
+                  "text": "필터",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "kind": "build",
+                "milestone": "M2",
+                "zone_id": "Z1",
+                "depends_on": [
+                  "map-view"
+                ],
+                "playbook": "prototype",
+                "arena": false
+              },
+              {
+                "card_id": null,
+                "slug": "filter-test",
+                "title": {
+                  "text": "필터 수락 테스트",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "kind": "test",
+                "milestone": "M2",
+                "zone_id": "Z1",
+                "depends_on": [
+                  "map-view"
+                ],
+                "playbook": "prototype",
+                "arena": false
+              },
+              {
+                "card_id": null,
+                "slug": "demo-e2e",
+                "title": {
+                  "text": "종단 데모 시나리오",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "kind": "test",
+                "milestone": "M3",
+                "zone_id": "Z1",
+                "depends_on": [
+                  "map-view",
+                  "filter"
+                ],
+                "playbook": "prototype",
+                "arena": false
+              }
+            ],
+            "review_rounds": 1,
+            "violations": []
+          },
+          "countdown_deadline": null,
+          "failure": null
+        }
+      }
+    },
+    {
+      "after_s": 8,
+      "event": {
+        "kind": "goal_phase",
+        "goal_id": "G1",
+        "phase": "launching",
+        "prev": "planning"
+      }
+    },
+    {
+      "after_s": 10,
+      "event": {
+        "kind": "countdown",
+        "goal_id": "G1",
+        "purpose": "launch",
+        "deadline_at": 1765400030.0
+      }
+    }
+  ],
+  "responses": [
+    {
+      "match": {
+        "action": "launch_now"
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "countdown",
+          "goal_id": "G1",
+          "purpose": "launch",
+          "deadline_at": null
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G1",
+          "phase": "running",
+          "prev": "launching"
+        },
+        {
+          "kind": "goal_upsert",
+          "goal": {
+            "goal_id": "G1",
+            "repo_id": "R1",
+            "title": {
+              "text": "주말 해커톤용 동네 맛집 지도 데모",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "phase": "running",
+            "approval_mode": "review_important",
+            "metric_scoring": null,
+            "landing_target": "branch",
+            "form": null,
+            "playbook": "prototype",
+            "verify_share": {
+              "target": 0.7,
+              "actual": null
+            },
+            "milestones": [],
+            "cards_total": 5,
+            "cards_merged": 0,
+            "started_at": 1765399700.0,
+            "updated_at": 1765400012.0,
+            "interrupted": false,
+            "preview_ready": false,
+            "briefing_id": null
+          }
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00011",
+            "goal_id": "G1",
+            "lineage_id": "L00011",
+            "lineage_name": {
+              "text": "지도 화면 뼈대",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "지도 화면 뼈대",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "build",
+            "playbook": "prototype",
+            "milestone": "M1",
+            "state": "running",
+            "activity": null,
+            "attempt_id": "A00021",
+            "attempt_mode": "arena",
+            "arena_peer": "A00022",
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": "local",
+            "elapsed_s": 0,
+            "hold": null
+          }
+        },
+        {
+          "kind": "arena_started",
+          "goal_id": "G1",
+          "card_id": "C00011",
+          "attempt_ids": [
+            "A00021",
+            "A00022"
+          ]
+        },
+        {
+          "kind": "arena_decided",
+          "goal_id": "G1",
+          "card_id": "C00011",
+          "winner": null,
+          "by": null,
+          "graft_card_id": null
+        },
+        {
+          "kind": "todo_upsert",
+          "item": {
+            "item_id": "arena_result:G1",
+            "version": 1,
+            "kind": "arena_result",
+            "urgency": "decide_now",
+            "level": "warn",
+            "target": {
+              "kind": "G",
+              "id": "G1"
+            },
+            "title": {
+              "key": "todo.arena_result.title",
+              "args": {},
+              "text_args": {}
+            },
+            "detail": null,
+            "created_at": 1765400300.0,
+            "actions": [
+              {
+                "query": "arena",
+                "key": "enter",
+                "label": {
+                  "key": "action.arena_pick.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": false,
+                "destructive": false,
+                "params": []
+              },
+              {
+                "action": "arena_pick",
+                "key": "p",
+                "label": {
+                  "key": "action.arena_pick.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": true,
+                "destructive": false,
+                "params": [
+                  {
+                    "name": "option",
+                    "type": "choice",
+                    "required": true,
+                    "max_len": null,
+                    "choices": [
+                      {
+                        "value": "0",
+                        "label": {
+                          "key": "action.arena_pick.label",
+                          "args": {
+                            "option": "A"
+                          }
+                        }
+                      },
+                      {
+                        "value": "1",
+                        "label": {
+                          "key": "action.arena_pick.label",
+                          "args": {
+                            "option": "B"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "match": {
+        "action": "arena_pick"
+      },
+      "response": {
+        "request_id": "",
+        "status": "done"
+      },
+      "events": [
+        {
+          "kind": "arena_decided",
+          "goal_id": "G1",
+          "card_id": "C00011",
+          "winner": 1,
+          "by": "human",
+          "graft_card_id": null
+        },
+        {
+          "kind": "todo_upsert",
+          "item": {
+            "item_id": "arena_result:G1",
+            "version": 2,
+            "kind": "arena_result",
+            "urgency": "fyi",
+            "level": "info",
+            "target": {
+              "kind": "G",
+              "id": "G1"
+            },
+            "title": {
+              "key": "todo.arena_result.title",
+              "args": {},
+              "text_args": {}
+            },
+            "detail": null,
+            "created_at": 1765400300.0,
+            "actions": [
+              {
+                "query": "arena",
+                "key": "enter",
+                "label": {
+                  "key": "action.arena_pick.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": false,
+                "destructive": false,
+                "params": []
+              },
+              {
+                "action": "arena_pick",
+                "key": "p",
+                "label": {
+                  "key": "action.arena_pick.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": true,
+                "destructive": false,
+                "params": [
+                  {
+                    "name": "option",
+                    "type": "choice",
+                    "required": true,
+                    "max_len": null,
+                    "choices": [
+                      {
+                        "value": "0",
+                        "label": {
+                          "key": "action.arena_pick.label",
+                          "args": {
+                            "option": "A"
+                          }
+                        }
+                      },
+                      {
+                        "value": "1",
+                        "label": {
+                          "key": "action.arena_pick.label",
+                          "args": {
+                            "option": "B"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

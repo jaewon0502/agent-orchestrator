@@ -667,3 +667,421 @@ fn s1_ml_scores_locally_and_shows_the_weak_isolation_badge() {
         ("cv_f1", 5)
     );
 }
+
+/// Every snapshot a scenario passes through: the start, after each script event, then after each
+/// response event in file order (as `check_responses` applies them).
+fn states_of(name: &str) -> Vec<Snapshot> {
+    let mut mock = MockEngine::load(name).unwrap();
+    mock.play_to_end().unwrap();
+    let mut states = vec![mock.scenario_start()];
+    for e in mock.sent() {
+        let next = reduce(states.last().unwrap(), e).unwrap();
+        states.push(next);
+    }
+    let text =
+        std::fs::read_to_string(orch_mock::scenario_dir().join(format!("{name}.json"))).unwrap();
+    let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for body in raw["responses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|r| r["events"].as_array().cloned().unwrap_or_default())
+    {
+        let last = states.last().unwrap();
+        let e = UxEvent {
+            run_id: last.run_id.clone(),
+            seq: last.seq + 1,
+            at: last.at,
+            body: serde_json::from_value(body).unwrap(),
+        };
+        let next = reduce(last, &e).unwrap();
+        states.push(next);
+    }
+    states
+}
+
+fn menu_kinds(menu: &str) -> Option<Vec<ActionKind>> {
+    use ActionKind as K;
+    Some(match menu {
+        "prepare" => vec![
+            K::PrepareFixAuto,
+            K::PrepareBackToBlueprint,
+            K::PrepareCancel,
+        ],
+        "metric_docker_down" => vec![K::PrepareRetry, K::PrepareBackToBlueprint],
+        "plan" => vec![
+            K::LaunchRevise,
+            K::PrepareBackToBlueprint,
+            K::LaunchReplaceCards,
+        ],
+        _ => return None,
+    })
+}
+
+#[test]
+fn every_preparation_and_failure_menu_follows_screen_2_and_3() {
+    for name in scenario_names().unwrap() {
+        for st in states_of(&name) {
+            for s in &st.phase0 {
+                if let Some(p) = &s.prepare {
+                    // Steps appear in the §25.3 order, at most one runs or fails at a time.
+                    let pos: Vec<usize> = p
+                        .steps
+                        .iter()
+                        .map(|(step, _)| PrepareStep::ALL.iter().position(|x| x == step).unwrap())
+                        .collect();
+                    assert!(
+                        pos.windows(2).all(|w| w[0] < w[1]),
+                        "{name}: step order {pos:?}"
+                    );
+                    let count =
+                        |want: StepStatus| p.steps.iter().filter(|(_, x)| *x == want).count();
+                    assert!(
+                        count(StepStatus::Running) + count(StepStatus::Failed) <= 1,
+                        "{name}"
+                    );
+                    assert_eq!(
+                        p.failed_detail.is_some(),
+                        count(StepStatus::Failed) == 1,
+                        "{name}"
+                    );
+                    // A step only starts after every earlier step passed or was skipped.
+                    let open = p
+                        .steps
+                        .iter()
+                        .position(|(_, x)| !matches!(x, StepStatus::Ok | StepStatus::Skipped));
+                    if let Some(i) = open {
+                        assert_eq!(
+                            i + 1,
+                            p.steps.len(),
+                            "{name}: steps after an unfinished one"
+                        );
+                    }
+                    // Step 6 lands only into an empty folder (§25.3); an existing one is untouched.
+                    if let Some((_, x)) = p
+                        .steps
+                        .iter()
+                        .find(|(st, _)| *st == PrepareStep::FolderLand)
+                    {
+                        let empty = s.folder.kind == FolderKind::Empty;
+                        assert_eq!(
+                            *x == StepStatus::Skipped,
+                            !empty,
+                            "{name}: folder_land {x:?}"
+                        );
+                    }
+                }
+                if s.phase == GoalPhase::PrepFailed {
+                    assert!(s.failure.is_some(), "{name}: prep_failed without a menu");
+                }
+                let Some(f) = &s.failure else { continue };
+                let want = menu_kinds(&f.menu).unwrap_or_else(|| panic!("{name}: menu {}", f.menu));
+                let got: Vec<ActionKind> = f.actions.iter().map(|a| a.action.unwrap()).collect();
+                assert_eq!(got, want, "{name}: {} menu", f.menu);
+                for (i, a) in f.actions.iter().enumerate() {
+                    assert_eq!(a.key, (i + 1).to_string(), "{name}: menu keys");
+                    assert_eq!(
+                        a.label.key.as_str(),
+                        format!("action.{}.label", a.action.unwrap().as_str()),
+                        "{name}"
+                    );
+                    assert!(!a.human_only, "{name}: recovery is not human-only");
+                }
+                match f.menu.as_str() {
+                    "plan" => assert_eq!(s.phase, GoalPhase::Planning, "{name}"),
+                    _ => assert_eq!(s.phase, GoalPhase::PrepFailed, "{name}"),
+                }
+                if f.menu == "metric_docker_down" {
+                    let bp = s.blueprint.as_ref().unwrap();
+                    assert_eq!(
+                        bp.contracts.verification.metric_scoring,
+                        MetricScoring::Docker
+                    );
+                }
+                // The decide-now item carries the same menu (§26.4 `prep_failed`, `plan_failed`).
+                let kind = if f.menu == "plan" {
+                    TodoKind::PlanFailed
+                } else {
+                    TodoKind::PrepFailed
+                };
+                if let Some(item) = st.todo.decide_now.iter().find(|i| i.kind == kind) {
+                    assert_eq!(item.actions, f.actions, "{name}: to-do and menu differ");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_plan_follows_the_intake_rules_and_its_playbook() {
+    for name in scenario_names().unwrap() {
+        let (sessions, _) = sessions_and_goals(&name);
+        for s in &sessions {
+            let Some(plan) = &s.plan else { continue };
+            assert!(
+                matches!(s.phase, GoalPhase::Planning | GoalPhase::Launching),
+                "{name}"
+            );
+            let bp = s.blueprint.as_ref().expect("a plan follows a blueprint");
+            assert!(
+                bp.confirmed.is_some(),
+                "{name}: plan before the blueprint is confirmed"
+            );
+            let by_slug = |slug: &str| plan.cards.iter().find(|c| c.slug == slug);
+            for c in &plan.cards {
+                assert_eq!(
+                    c.playbook, bp.playbook,
+                    "{name}: {} inherits the playbook",
+                    c.slug
+                );
+                for d in &c.depends_on {
+                    let dep = by_slug(d).unwrap_or_else(|| panic!("{name}: {} needs {d}", c.slug));
+                    assert!(
+                        dep.milestone <= c.milestone,
+                        "{name}: {} depends on a later {d}",
+                        c.slug
+                    );
+                }
+            }
+            let arena: Vec<&PlanCard> = plan.cards.iter().filter(|c| c.arena).collect();
+            assert!(arena.len() <= 1, "{name}: one key choice, one arena card");
+            if let Some(c) = arena.first() {
+                assert!(
+                    bp.playbook == PlaybookKind::Prototype && bp.arena.is_some(),
+                    "{name}"
+                );
+                assert_eq!(
+                    (c.kind, c.milestone),
+                    (CardKind::Build, Milestone::M1),
+                    "{name}"
+                );
+            }
+            if plan.violations.is_empty() {
+                assert!(
+                    plan.cards.iter().any(|c| c.milestone == Milestone::M1),
+                    "{name}: no M1"
+                );
+                // v4 §3.2 3: every build card has an acceptance test card in its milestone.
+                for c in plan.cards.iter().filter(|c| c.kind == CardKind::Build) {
+                    assert!(
+                        plan.cards
+                            .iter()
+                            .any(|t| t.kind == CardKind::Test && t.milestone == c.milestone),
+                        "{name}: {} has no test card",
+                        c.slug
+                    );
+                }
+                assert!(s.failure.is_none(), "{name}: a passing plan shows no menu");
+            } else {
+                assert!(
+                    s.failure.as_ref().is_some_and(|f| f.menu == "plan"),
+                    "{name}"
+                );
+                assert_eq!(plan.review_rounds, 3, "{name}: three repair rounds first");
+            }
+        }
+    }
+}
+
+fn session_of(mock: &MockEngine) -> &Phase0Session {
+    &mock.state().phase0[0]
+}
+
+fn steps_of(mock: &MockEngine) -> Vec<(PrepareStep, StepStatus)> {
+    session_of(mock)
+        .prepare
+        .as_ref()
+        .map(|p| p.steps.clone())
+        .unwrap_or_default()
+}
+
+fn act_ok(mock: &mut MockEngine, id: &str, kind: ActionKind, params: ActionParams) -> ActionStatus {
+    mock.act(&request(id, kind, None, params)).unwrap().status
+}
+
+#[test]
+fn s2_progress_ok_runs_six_steps_in_order_then_plans() {
+    let mut mock = MockEngine::load("s2_progress_ok").unwrap();
+    mock.advance(1.0).unwrap();
+    assert_eq!(
+        steps_of(&mock),
+        [(PrepareStep::Canonical, StepStatus::Running)]
+    );
+    mock.play_to_end().unwrap();
+    let all_ok: Vec<_> = PrepareStep::ALL
+        .iter()
+        .map(|s| (*s, StepStatus::Ok))
+        .collect();
+    assert_eq!(
+        steps_of(&mock),
+        all_ok,
+        "an empty folder gets the seed in step 6"
+    );
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Planning);
+    assert!(session_of(&mock).failure.is_none());
+    assert!(mock.requests().is_empty(), "nobody had to do anything");
+}
+
+#[test]
+fn s2_local_fail_shows_the_menu_and_the_ai_fix_prepares_again() {
+    let mut mock = MockEngine::load("s2_local_fail").unwrap();
+    mock.play_to_end().unwrap();
+    let s = session_of(&mock);
+    assert_eq!(s.phase, GoalPhase::PrepFailed);
+    assert_eq!(s.failure.as_ref().unwrap().menu, "prepare");
+    let p = s.prepare.as_ref().unwrap();
+    assert_eq!(
+        p.steps.last(),
+        Some(&(PrepareStep::Baseline, StepStatus::Failed))
+    );
+    assert!(
+        !p.steps.iter().any(|(st, _)| *st == PrepareStep::SeedCommit),
+        "nothing committed"
+    );
+    assert_eq!(
+        p.failed_detail.as_ref().unwrap().key,
+        MessageKey::PrepareBaseline
+    );
+    assert_eq!(mock.state().todo.decide_now[0].kind, TodoKind::PrepFailed);
+    let status = act_ok(
+        &mut mock,
+        "f",
+        ActionKind::PrepareFixAuto,
+        ActionParams::PrepareFixAuto {},
+    );
+    assert_eq!(status, ActionStatus::Accepted);
+    let s = session_of(&mock);
+    assert_eq!(
+        s.blueprint.as_ref().unwrap().version,
+        2,
+        "the AI fix makes a new blueprint"
+    );
+    assert!(s.failure.is_none());
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Planning);
+    assert_eq!(
+        steps_of(&mock).last(),
+        Some(&(PrepareStep::FolderLand, StepStatus::Skipped)),
+        "an existing repository is not touched"
+    );
+    assert!(mock.state().todo.decide_now.is_empty());
+}
+
+#[test]
+fn s2_metric_docker_down_offers_retry_and_local_scoring() {
+    let mut mock = MockEngine::load("s2_metric_docker_down").unwrap();
+    mock.play_to_end().unwrap();
+    assert_eq!(
+        mock.state().goals[0].metric_scoring,
+        Some(MetricScoring::Docker)
+    );
+    let s = session_of(&mock);
+    assert_eq!(s.failure.as_ref().unwrap().menu, "metric_docker_down");
+    assert_eq!(
+        s.prepare.as_ref().unwrap().steps.last(),
+        Some(&(PrepareStep::Environment, StepStatus::Failed)),
+        "the scoring image is built in the environment step"
+    );
+    let status = act_ok(
+        &mut mock,
+        "r",
+        ActionKind::PrepareRetry,
+        ActionParams::PrepareRetry {},
+    );
+    assert_eq!(status, ActionStatus::Accepted);
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Planning);
+    assert!(steps_of(&mock).contains(&(PrepareStep::Environment, StepStatus::Ok)));
+}
+
+#[test]
+fn s3_launch_countdown_starts_by_itself_after_twenty_seconds() {
+    let mut mock = MockEngine::load("s3_launch_countdown").unwrap();
+    mock.advance(10.0).unwrap();
+    let s = session_of(&mock);
+    assert_eq!(s.phase, GoalPhase::Launching);
+    assert_eq!(s.countdown_deadline.map(|d| d - mock.now()), Some(20.0));
+    let plan = s.plan.as_ref().unwrap();
+    assert_eq!(plan.cards[0].milestone, Milestone::M1, "M1 first");
+    mock.advance(19.0).unwrap();
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Launching, "not yet");
+    mock.advance(1.0).unwrap();
+    let st = mock.state();
+    assert_eq!(st.goals[0].phase, GoalPhase::Running);
+    assert!(
+        st.phase0.is_empty(),
+        "the phase 0 session ends when the goal runs"
+    );
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn s3_plan_failed_takes_an_edited_card_file() {
+    let mut mock = MockEngine::load("s3_plan_failed").unwrap();
+    mock.play_to_end().unwrap();
+    let s = session_of(&mock);
+    let plan = s.plan.as_ref().unwrap();
+    assert_eq!((plan.review_rounds, plan.violations.len()), (3, 1));
+    assert_eq!(s.failure.as_ref().unwrap().menu, "plan");
+    assert_eq!(mock.state().todo.decide_now[0].kind, TodoKind::PlanFailed);
+    let cards = ActionParams::LaunchReplaceCards {
+        cards_json: "[]".into(),
+    };
+    assert_eq!(
+        act_ok(&mut mock, "e", ActionKind::LaunchReplaceCards, cards),
+        ActionStatus::Accepted
+    );
+    let s = session_of(&mock);
+    assert_eq!(s.phase, GoalPhase::Launching);
+    assert!(s.plan.as_ref().unwrap().violations.is_empty());
+    assert_eq!(s.countdown_deadline.map(|d| d - mock.now()), Some(20.0));
+    assert!(mock.state().todo.decide_now.is_empty());
+}
+
+#[test]
+fn s3_arena_runs_two_attempts_and_the_person_picks_when_judges_split() {
+    let mut mock = MockEngine::load("s3_arena").unwrap();
+    mock.play_to_end().unwrap();
+    let bp = blueprint_of(&mock);
+    assert_eq!(bp.arena.as_ref().unwrap().options.1.text, "MapLibre");
+    let plan = session_of(&mock).plan.clone().unwrap();
+    assert_eq!(plan.cards.iter().filter(|c| c.arena).count(), 1);
+    assert_eq!(
+        act_ok(
+            &mut mock,
+            "go",
+            ActionKind::LaunchNow,
+            ActionParams::LaunchNow {}
+        ),
+        ActionStatus::Accepted
+    );
+    let st = mock.state();
+    assert_eq!(st.goals[0].phase, GoalPhase::Running);
+    let card = st.cards.iter().find(|c| c.card_id == "C00011").unwrap();
+    assert_eq!(card.attempt_mode, Some(AttemptMode::Arena));
+    assert!(
+        card.arena_peer.is_some(),
+        "the B attempt runs beside the A attempt"
+    );
+    let item = &st.todo.decide_now[0];
+    assert_eq!(
+        item.kind,
+        TodoKind::ArenaResult,
+        "split judges: the person decides"
+    );
+    let pick = item
+        .actions
+        .iter()
+        .find(|a| a.action == Some(ActionKind::ArenaPick))
+        .unwrap();
+    assert!(pick.needs_confirm && !pick.human_only);
+    let params = ActionParams::ArenaPick {
+        goal_id: "G1".into(),
+        option: 1,
+    };
+    assert_eq!(
+        act_ok(&mut mock, "p", ActionKind::ArenaPick, params),
+        ActionStatus::Done
+    );
+    let st = mock.state();
+    assert!(st.todo.decide_now.is_empty());
+    assert_eq!(st.todo.fyi[0].kind, TodoKind::ArenaResult);
+}
