@@ -7,5 +7,6 @@ pub mod control;
 pub mod events;
 pub mod human;
 pub mod peercheck;
+pub mod problem_codes;
 pub mod redact;
 pub mod state;
