@@ -90,5 +90,8 @@ pub const QUERIES: &[&str] = &[
     "lesson",
     "lessons",
     "arena",
+    "doctor",
+    "skills",
+    "autocomplete",
     "feature_maps",
 ];

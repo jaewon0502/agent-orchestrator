@@ -294,7 +294,24 @@
             "at": 1765399800.0,
             "by": "human"
           },
-          "violations": []
+          "violations": [],
+          "field_origins": {
+            "form": "ai_decided",
+            "playbook": "ai_auto",
+            "contracts.verification.checks": "ai_auto",
+            "contracts.work.landing.target": "ai_auto"
+          },
+          "eta": {
+            "stage": "blueprint",
+            "elapsed_s": 0,
+            "min_s": null,
+            "max_s": null,
+            "tier": "medium",
+            "provisional": true,
+            "overrun_reason": null,
+            "from_history": false
+          },
+          "applied_skills": []
         },
         "prepare": {
           "steps": [
@@ -547,7 +564,24 @@
               "at": 1765399800.0,
               "by": "human"
             },
-            "violations": []
+            "violations": [],
+            "field_origins": {
+              "form": "ai_decided",
+              "playbook": "ai_auto",
+              "contracts.verification.checks": "ai_auto",
+              "contracts.work.landing.target": "ai_auto"
+            },
+            "eta": {
+              "stage": "blueprint",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "medium",
+              "provisional": true,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "applied_skills": []
           },
           "prepare": {
             "steps": [
@@ -670,7 +704,28 @@
               }
             ],
             "review_rounds": 1,
-            "violations": []
+            "violations": [],
+            "m1_eta": {
+              "stage": "plan",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "short",
+              "provisional": false,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "total_eta": {
+              "stage": "plan",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "medium",
+              "provisional": false,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "limit_safety": "ok"
           },
           "countdown_deadline": null,
           "failure": null

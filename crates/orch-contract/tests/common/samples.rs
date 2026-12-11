@@ -661,6 +661,11 @@ pub fn blueprint() -> Blueprint {
         created_at: 1.5,
         confirmed: Some(confirm_info()),
         violations: vec![violation()],
+        field_origins: [("s".to_owned(), FieldOrigin::ALL[0])]
+            .into_iter()
+            .collect(),
+        eta: eta_estimate(),
+        applied_skills: vec!["s".to_owned()],
     }
 }
 
@@ -698,6 +703,9 @@ pub fn plan_preview() -> PlanPreview {
         cards: vec![plan_card()],
         review_rounds: 1,
         violations: vec![violation()],
+        m1_eta: eta_estimate(),
+        total_eta: eta_estimate(),
+        limit_safety: LimitSafety::ALL[0],
     }
 }
 
@@ -1513,6 +1521,11 @@ pub fn failure_diagnosis() -> FailureDiagnosis {
         log_tail: vec![DisplayText::new("t", TextOrigin::Model)],
         routes: vec![route_option()],
         actions: vec![action_spec()],
+        blocked_dependents: 1,
+        recommended_route: Some(route_option()),
+        recommended_reason: Some(message_ref()),
+        premise_report: Some(premise_report()),
+        same_gate: Some(message_ref()),
     }
 }
 
@@ -1962,6 +1975,24 @@ pub fn action_params_all() -> Vec<ActionParams> {
         ActionParams::Confirm {
             challenge_id: "s".to_owned(),
         },
+        ActionParams::HoldAskAi {
+            card_id: "s".to_owned(),
+        },
+        ActionParams::CardSetModel {
+            card_id: "s".to_owned(),
+            offering_id: "s".to_owned(),
+        },
+        ActionParams::GoalSetModels {
+            goal_id: "s".to_owned(),
+            r#override: goal_model_override(),
+        },
+        ActionParams::UndoGoal {
+            goal_id: "s".to_owned(),
+        },
+        ActionParams::SkillSetExcluded {
+            skill_id: "s".to_owned(),
+            excluded: true,
+        },
     ]
 }
 
@@ -1997,6 +2028,9 @@ pub fn action_result_all() -> Vec<ActionResult> {
         },
         ActionResult::PromoteGuide {
             steps: vec![promote_step_state()],
+        },
+        ActionResult::CauseExplain {
+            explain: cause_explain(),
         },
     ]
 }
@@ -2621,11 +2655,16 @@ pub fn check_every_type() {
             &[],
             &[],
             &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
         ],
     );
     super::checks::check_union::<ActionResult>(
         &action_result_all(),
-        &[&[], &[], &[], &[], &[], &[], &[], &[]],
+        &[&[], &[], &[], &[], &[], &[], &[], &[], &[]],
     );
     super::checks::check_struct::<JunitExpect>(
         &junit_expect(),
