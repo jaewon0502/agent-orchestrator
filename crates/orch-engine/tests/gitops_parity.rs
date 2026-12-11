@@ -404,14 +404,15 @@ fn the_runner_matches_on_a_fake_git() {
         .trim()
         .parse()
         .expect("pid");
+    // Checked once per round: asked again after it is gone, the number may already
+    // belong to a new process of a test running beside this one.
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while !pid_gone(pid) && std::time::Instant::now() < deadline {
+    let mut gone = pid_gone(pid);
+    while !gone && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
+        gone = pid_gone(pid);
     }
-    assert!(
-        pid_gone(pid),
-        "the hanging git's child {pid} outlived the kill"
-    );
+    assert!(gone, "the hanging git's child {pid} outlived the kill");
 
     for case in reference["setup"].as_array().expect("setup") {
         let version = s(&case["version"]);
