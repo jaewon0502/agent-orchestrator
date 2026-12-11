@@ -5,6 +5,7 @@
 
 pub mod casefold;
 pub mod control;
+pub mod criteria;
 pub mod events;
 pub mod human;
 pub mod junit;
