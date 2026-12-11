@@ -584,13 +584,13 @@ fn collect(mut child: Child, input: Option<&[u8]>, limit: Duration) -> Collected
     }
 }
 
-fn returncode(status: ExitStatus) -> i32 {
+pub(super) fn returncode(status: ExitStatus) -> i32 {
     status
         .code()
         .unwrap_or_else(|| status.signal().map_or(-1, |s| -s))
 }
 
-fn kill_group(pid: u32) {
+pub(super) fn kill_group(pid: u32) {
     if let Ok(pid) = libc::pid_t::try_from(pid) {
         // SAFETY: plain syscall; every git runs in its own session, so pgid == pid.
         unsafe {
@@ -599,7 +599,7 @@ fn kill_group(pid: u32) {
     }
 }
 
-fn new_session(cmd: &mut Command) {
+pub(super) fn new_session(cmd: &mut Command) {
     // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
     unsafe {
         cmd.pre_exec(|| {

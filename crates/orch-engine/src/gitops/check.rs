@@ -140,6 +140,20 @@ pub struct BadArg {
     pub value: String,
 }
 
+impl std::fmt::Display for BadArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.kind {
+            ArgKind::Oid => "not a full object id",
+            ArgKind::Rev => "bad revision",
+            ArgKind::Ref => "bad ref name",
+            ArgKind::AttemptId => "bad attempt id",
+        };
+        write!(f, "{what}: {}", crate::pystr::py_repr(&self.value))
+    }
+}
+
+impl std::error::Error for BadArg {}
+
 fn bad(kind: ArgKind, value: &str) -> BadArg {
     BadArg {
         kind,

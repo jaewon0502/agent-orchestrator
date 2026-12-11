@@ -1,6 +1,6 @@
 //! The manager's git layer, `src/orch/gitops.py`: the runner every git command goes
-//! through ([`Git`]), the checks on what reaches it as an argument, [`content_id`], and the
-//! path globs (`path_matches`, `matches_any`): the dialect git trees, pins and merge
+//! through ([`Git`], [`Git::stream`]), the checks on what reaches it as an argument,
+//! [`content_id`], the canonical repository's plumbing ([`Canonical`]), and the path globs (`path_matches`, `matches_any`): the dialect git trees, pins and merge
 //! candidates are filtered with.
 //!
 //! About the globs:
@@ -16,9 +16,20 @@ pub const EXEC_MODE: &str = "100755";
 pub const SYMLINK_MODE: &str = "120000";
 pub const GITLINK_MODE: &str = "160000";
 
+mod blobhash;
+mod canonical;
 mod check;
 mod lock;
 mod runner;
+mod stream;
+
+pub use blobhash::{BlobHasher, ObjectFormat, blob_id};
+pub use canonical::{
+    BlobText, Canonical, CanonicalError, Change, DEFAULT_RECLAIM_EXPIRE, DEFAULT_TEXT_LIMIT,
+    INTEGRITY_DIRS, INTEGRITY_FILES, Invalid, MergeResult, NumStat, TEMP_INDEX_PREFIX, TreeEntry,
+    glob_text, sweep_temp_indexes,
+};
+pub use stream::{GitPipe, Stream};
 
 pub use check::{
     ArgKind, BUNDLE_TMP_PREFIX, BadArg, BadIdentity, CONTENT_ID_SCHEME, CommitIdentity, FIXED_DATE,
@@ -41,6 +52,18 @@ pub struct BadGlob {
     pub glob: String,
     pub kind: BadGlobKind,
 }
+
+impl std::fmt::Display for BadGlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let glob = crate::pystr::py_repr(&self.glob);
+        match self.kind {
+            BadGlobKind::NotRelative => write!(f, "glob must be repo-relative: {glob}"),
+            BadGlobKind::BadSegment => write!(f, "bad glob segment in {glob}"),
+        }
+    }
+}
+
+impl std::error::Error for BadGlob {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadGlobKind {
