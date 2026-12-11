@@ -13,6 +13,8 @@ Commands:
   dump <db>      print the schema and every table's rows
   write <db>     open a database (made by the Rust store), migrate it, write a goal and read
                  it back; print the version and the goal id
+  ops <db>       migrate a new database and run the write ops given as JSON on stdin
+                 (counters, events, stops, kv); print each op's result
 """
 
 from __future__ import annotations
@@ -366,6 +368,39 @@ def dump(conn: sqlite3.Connection) -> dict:
     return out
 
 
+def ops(conn: store.Connection, script: list[list]) -> list:
+    """Run the write ops the Rust test lists (read from stdin); return each one's result.
+
+    An op the reference refuses with ValueError answers "error". An event's payload must be
+    one ``events.emit`` stores unchanged, so the Rust side can store it as it is.
+    """
+    db.migrate(conn)
+    out: list = []
+    for op, *args in script:
+        try:
+            if op == "next_number":
+                out.append(store.next_number(conn, ids.Kind(args[0])))
+            elif op == "kv_set":
+                key, value, now = args
+                out.append(store.kv_set(conn, key, value, now=now))
+            elif op in ("add_stop", "clear_stop"):
+                scope, target, now = args
+                fn = store.add_stop if op == "add_stop" else store.clear_stop
+                out.append(fn(conn, store.StopScope(scope), target, now=now))
+            elif op == "event":
+                kind, level, subjects, payload, now = args
+                eid = events.emit(conn, kind, level, subject_ids=subjects, payload=payload, now=now)
+                (stored,) = conn.execute("SELECT payload FROM events WHERE id = ?", (eid,)).fetchone()
+                if stored != store.dumps(payload):
+                    sys.exit(f"emit changed the payload {payload!r} to {stored!r}")
+                out.append(eid)
+            else:
+                sys.exit(f"unknown op {op!r}")
+        except ValueError:
+            out.append("error")
+    return out
+
+
 cmd, path = sys.argv[2], sys.argv[3]
 if cmd == "schema":
     conn = db.open_db(path)
@@ -380,6 +415,8 @@ elif cmd == "migrate":
     result = db.migrate(db.open_db(path))
 elif cmd == "dump":
     result = dump(db.open_db(path, readonly=True))
+elif cmd == "ops":
+    result = ops(db.open_db(path), json.load(sys.stdin))
 elif cmd == "write":
     conn = db.open_db(path)
     v = db.migrate(conn)
