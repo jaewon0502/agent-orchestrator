@@ -78,8 +78,11 @@ pub struct Dep {
     pub optional: bool,
     /// Features of the dependency this crate turns on.
     pub features: Vec<String>,
-    /// A workspace member (an orch crate or xtask), as opposed to an external crate.
+    /// An orch crate or xtask (a workspace member, a crate of the §2/§3 table or any `orch-*`
+    /// package), as opposed to an external crate, wherever it comes from.
     pub internal: bool,
+    /// Comes from this workspace by `path` (not from a registry or git).
+    pub local: bool,
     /// The key the dependency has in this crate's manifest when renamed
     /// (`key = { package = "..." }`); feature entries name it as `<key>/<feature>`.
     pub rename: Option<String>,
@@ -113,6 +116,9 @@ pub enum Rule {
     Graph,
     /// §5 prohibition rules 1 to 5.
     Prohibition(u8),
+    /// An orch crate taken from a registry or git instead of this workspace: the graph and the
+    /// rules only see path dependencies, so such a dependency would slip past them.
+    NotLocal,
 }
 
 impl fmt::Display for Rule {
@@ -121,6 +127,7 @@ impl fmt::Display for Rule {
             Rule::UnknownCrate => write!(f, "unknown crate"),
             Rule::Graph => write!(f, "graph"),
             Rule::Prohibition(n) => write!(f, "rule {n}"),
+            Rule::NotLocal => write!(f, "not local"),
         }
     }
 }
@@ -181,7 +188,10 @@ pub fn parse_metadata(json: &[u8]) -> Result<Workspace, String> {
                 kind,
                 optional: d["optional"].as_bool().unwrap_or(false),
                 features: strings(&d["features"]),
-                internal: names.contains(dep_name) && !d["path"].is_null(),
+                internal: names.contains(dep_name)
+                    || KNOWN.contains(&dep_name)
+                    || dep_name.starts_with("orch-"),
+                local: !d["path"].is_null(),
                 rename: d["rename"].as_str().map(str::to_string),
             });
         }
@@ -248,6 +258,15 @@ pub fn check(ws: &Workspace) -> Vec<Violation> {
         for d in &c.deps {
             let to = d.name.as_str();
             let what = kind_name(d.kind);
+            if d.internal && !d.local {
+                bad(
+                    Rule::NotLocal,
+                    format!(
+                        "{from} -> {to} ({what}) does not come from this workspace by path; an \
+                         orch crate is used only from here"
+                    ),
+                );
+            }
             if d.internal {
                 let edge = EDGES.contains(&(from, to));
                 let dev_edge = d.kind == Kind::Dev && DEV_EDGES.contains(&(from, to));
@@ -444,6 +463,7 @@ mod tests {
             optional: false,
             features: vec![],
             internal: name == "xtask" || name.starts_with("orch"),
+            local: true,
             rename: None,
         }
     }
@@ -791,7 +811,9 @@ mod tests {
                {"name": "orch-mergeq", "kind": "dev", "optional": false, "features": [],
                 "path": "/w/crates/orch-mergeq", "rename": "mq"},
                {"name": "serde_json", "kind": "build", "optional": true, "features": ["std"],
-                "source": "registry+https://github.com/rust-lang/crates.io-index"}],
+                "source": "registry+https://github.com/rust-lang/crates.io-index"},
+               {"name": "orch-store", "kind": null, "optional": false, "features": [],
+                "source": "git+https://example.invalid/orch?rev=0#0"}],
              "features": {"default": ["x"], "x": []}}
           ]
         }"#;
@@ -799,13 +821,37 @@ mod tests {
         assert_eq!(ws.crates.len(), 2);
         let e = &ws.crates[1];
         assert_eq!(e.name, "orch-engine");
-        assert_eq!(e.deps.len(), 3);
-        assert!(e.deps[0].internal && e.deps[0].kind == Kind::Normal);
+        assert_eq!(e.deps.len(), 4);
+        assert!(e.deps[0].internal && e.deps[0].local && e.deps[0].kind == Kind::Normal);
         assert!(e.deps[1].internal && e.deps[1].kind == Kind::Dev);
         assert_eq!((e.deps[0].key(), e.deps[1].key()), ("orch-mergeq", "mq"));
         let s = &e.deps[2];
         assert!(!s.internal && s.kind == Kind::Build && s.optional && s.features == ["std"]);
+        // An orch crate from git is still an orch crate (not a workspace member here, but named
+        // like one), and it is not local.
+        let g = &e.deps[3];
+        assert!(g.internal && !g.local);
         assert_eq!(e.features["default"], ["x"]);
-        assert!(check(&ws).is_empty());
+        assert_eq!(rules(&ws), vec![Rule::NotLocal]);
+    }
+
+    #[test]
+    fn an_orch_crate_from_git_or_a_registry_fails() {
+        // Before, a non-path orch dependency counted as external and skipped the graph and
+        // rule 1: orch-tui could take orch-engine from git.
+        let mut ws = full_design();
+        let mut d = dep("orch-engine", Kind::Normal);
+        d.local = false;
+        find(&mut ws, "orch-tui").deps.push(d);
+        let found = rules(&ws);
+        for r in [Rule::NotLocal, Rule::Graph, Rule::Prohibition(1)] {
+            assert!(found.contains(&r), "{r}: {:?}", check(&ws));
+        }
+        // An allowed edge taken from git fails on its source alone.
+        let mut ws = full_design();
+        let c = find(&mut ws, "orch-tui");
+        let i = c.deps.iter().position(|d| d.name == "orch-client").unwrap();
+        c.deps[i].local = false;
+        assert_eq!(rules(&ws), vec![Rule::NotLocal]);
     }
 }

@@ -85,6 +85,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(Mock 후속): 브랜치 `c/mock-followups`(base `c/contract-ext14`). 병합 전 독립 검토가 #31·#32에 남긴 Mock 쪽 후속. `confirm`이 `challenge_id`를 보지 않던 것을 §27.5대로 고쳤다(준 적 없는 id는 `challenge_unknown`, 쓴 것이나 늦은 것은 `confirm_expired`). 응답의 `match`에 `params`(요청이 가져야 할 키와 값)를 더해 질문 답이 질문 id와 선택까지 맞아야 통하게 했다. 질문 id를 §27.7대로 `q1`~`q3`로 바꿨다. `check_responses`는 설명대로 대본 끝의 상태에서 시작하고 엔진을 움직이지 않는다. `hello` 확인이 `if let Ok` 안에 있어 실패를 놓치던 것, 응답이 있는데 어떤 흐름 시험도 `act`로 부르지 않던 시나리오 셋(`s0_auto_one_question`, `s1_cli`, `s1_ml`)을 고쳤고, 응답이 있는 시나리오는 모든 응답을 쓰는 흐름 시험이 있어야 한다는 확인을 더했다. 알 수 없는 질의와 리듀서가 거절하는 응답의 실패 시험도 더했다.
 
+2026-12-11(검사 보강): 브랜치 `c/check-hardening`(base `main`). 병합 전 독립 검토의 후속. `check-deps`는 경로가 아닌 orch 의존성(git, 저장소)을 바깥 크레이트로 보고 그래프와 금지 규칙 1을 건너뛰었다. 이제 이름으로 orch 크레이트를 알아보고, 경로 의존성이 아니면 그것만으로 실패한다. 같은 검토의 계약 쪽 둘(`CONTRACT_VERSION` 시험, `changes/` 아래 폴더)은 계약 파일이라 변경 메모가 필요해서, 이미 메모가 있는 `c/contract-ext14`로 옮겼다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
