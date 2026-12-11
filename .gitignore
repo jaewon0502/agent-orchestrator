@@ -13,5 +13,5 @@ records/
 .test-timings.json
 .test-timings.json.tmp
 
-# Rust model build output (model/, cargo test)
-model/target/
+# Rust build output (the Cargo workspace at the root)
+/target/

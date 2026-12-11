@@ -3542,7 +3542,7 @@ arena_decided:    goal_id: str; card_id: str; winner: int | None (0 | 1. None = 
 
 - **전송:** 사람용 소켓(v4, 한 줄 한 JSON)에 새 Op `ux_subscribe{since_seq, lease}`를 더한다. 열린 연결로 엔진이 `{"v":1,"stream":"ux","event":{…}}` 줄과 5초마다 `heartbeat`를 보내고, TUI는 `lease=true`일 때 같은 연결로 5초마다 `{"op":"ux_lease"}`를 보낸다(§22.3).
 - **이어 받기:** 엔진은 최근 1,000개 이벤트를 둔다. `since_seq`가 버퍼 밖이거나 `run_id`가 다르면 `resync_required`를 보내고 TUI는 `snapshot`을 다시 받는다.
-- **리듀서:** `orch-contract`의 순수 함수 `reduce(snapshot, event) -> Snapshot`을 계약에 둔다. TUI와 Mock이 같은 함수를 쓰고, Track A 시험은 "스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏"을 확인한다(엔진 이벤트 누락 감지). `limit_upsert`는 `account`·`window`가 같은 줄을 바꿔 끼우고, 없으면 더한다.
+- **리듀서:** `orch-contract`의 순수 함수 `reduce(snapshot, event) -> Result<Snapshot, ReduceError>`를 계약에 둔다. TUI와 Mock이 같은 함수를 쓰고, Track A 시험은 "스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏"을 확인한다(엔진 이벤트 누락 감지). 스냅숏에서 이어지지 않는 이벤트(다른 `run_id`, 다음 번호가 아닌 `seq`, `resync_required`, 스냅숏에 없는 목표·카드·할 일·phase0 세션, `prev`가 맞지 않는 `goal_phase`, 카드의 시도도 arena 상대도 아닌 `activity`, 더 낮은 `version`의 `todo_upsert`)는 짐작해서 그리지 않고 `Err`로 거절하며, TUI는 그때 `snapshot`을 다시 받는다. 이벤트마다의 효과는 `crates/orch-contract/src/reduce.rs`와 변경 메모가 정본이다. `limit_upsert`는 `account`·`window`가 같은 줄을 바꿔 끼우고, 없으면 더한다.
 - v4 `events` 표(§16.5)는 그대로다. UX 이벤트는 거기서 만든 파생 신호이고 저장하지 않으므로 지휘관 전달 규칙(§16.5)과 섞이지 않는다.
 - **품질 전략 신호(`proof_ready`, `lesson_suggested`, `premise_review_started`, `arena_started`, `arena_decided`):** 스냅숏을 바꾸지 않는다. 남는 내용은 같이 오는 `card_upsert`(`attempt_mode`, `arena_peer`, `one_way`), `todo_upsert`, `goal_upsert`에 있으므로 리듀서는 `seq`만 올린다. TUI는 이 신호를 토스트와 피드 줄("전제 다시 보는 중", "구동 증거 5/6 통과", "A안 채택")에 쓴다.
 - **증거 순서:** 마일스톤 증거는 `proof_ready`가 먼저 오고, 같은 `bundle_id`가 그 뒤 `PreviewInfo.proof`(`m1_preview_ready`)와 브리핑의 `proof`(§27.10)에 실린다. 묶음 전체는 `proof{bundle_id}` 질의로 받는다.
@@ -3737,7 +3737,7 @@ class ArtifactCheck:     # kind="artifact"
     columns: tuple[str, ...]; rows_min: int | None; size_max_mb: int
 class GuardrailCheck:    # 제품 코드를 실행하지 않는 도구 검사(U49, U55). 규칙 하나하나는 §27.7 GuardrailSpec
     check_id: str
-    kind: GuardrailKind              # §27.7. lint | typecheck | import_boundary | unused
+    guardrail_kind: GuardrailKind    # §27.7. lint | typecheck | import_boundary | unused. `kind`는 `Check`의 태그라 쓰지 않는다(§27.1)
     tool: str                        # ruff, mypy, pyright, import-linter, eslint, tsc, knip, go vet, staticcheck, clippy 등
     command: CommandSpec             # 환경 캐시 항목의 도구(§27.9). 설정 파일은 보호 파일(§30 X30)
     rules: tuple[str, ...]           # 이 검사로 도는 켜진 GuardrailSpec.rule_id. warn_until이 같은 규칙끼리 묶음
@@ -4180,12 +4180,12 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 ### 27.12 문구 키와 엔진 클라이언트 경계
 
 - `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부(`todo.*`, `action.*`, `error.*`, `badge.*`, `prepare.*`, `brief.*`, `onboard.*`, `setting.*`, 품질 전략의 `playbook.*`, `proof.*`, `lesson.*`, `premise.*`, `arena.*`, `one_way.*`). 새 키는 열거형 멤버 추가라 additive 변경이다.
-- `EngineClient`(trait): `hello()`, `snapshot()`, `events(since_seq)`(이벤트 스트림), `act(ActionRequest) -> ActionResponse`, `query(name, args)`. trait과 소켓 구현은 `orch-client`, 가짜 구현은 `orch-mock`의 `MockEngine`이다.
+- `EngineClient`(trait, 동기식): `hello() -> contract_version`(주 번호 비교는 `same_major`), `snapshot()`, `events(since_seq) -> Vec<UxEvent>`(기다리지 않고 지금까지 온 이벤트), `act(&ActionRequest) -> ActionResponse`, `query(name, args: JSON) -> JSON`(질의마다 답의 타입이 달라 부르는 쪽이 디코드). 오류는 `ClientError`(`Offline`, `Protocol`, `UnknownQuery`)이고, 거절된 액션은 오류가 아니라 `rejected`·`stale` 응답이다. TUI의 EngineLink 작업이 자기 스레드에서 부르므로 비동기 런타임을 쓰지 않는다. trait과 소켓 구현은 `orch-client`, 가짜 구현은 `orch-mock`의 `MockEngine`이다.
 - **TUI 진입점:** 실행 파일 `orch`가 진짜 `EngineClient`(소켓 구현)를 만들어 `orch-tui`의 진입 함수(`run(client, locale, terminal)`)에 넘긴다. 그래서 `orch-tui`는 엔진 크레이트에 의존하지 않고, 이 방향은 `xtask` 의존 검사가 지킨다(§29).
 
 ### 27.13 Mock 엔진과 화면별 시나리오 (0-B 산출물)
 
-`orch-mock` 크레이트의 `MockEngine`은 `EngineClient`를 구현한다. 시나리오 파일(`crates/orch-mock/scenarios/<이름>.json`)은 `{snapshot, script: [{after_s, event}], responses: [{match, response}], queries: {...}}`이고, 시계는 시험이 돌린다(`advance(seconds)`). 기본 응답 규칙(예: `blueprint_confirm` → `goal_phase` 이벤트)은 Mock이 리듀서로 처리한다.
+`orch-mock` 크레이트의 `MockEngine`은 `EngineClient`를 구현한다. 시나리오 파일(`crates/orch-mock/scenarios/<이름>.json`)은 `{about, snapshot, script: [{after_s, event}], responses: [{match: {action, item_id?}, response, events}], queries: {...}, quota: [...], offline}`이다. `about`은 시나리오가 보여 주는 것 한 줄이고, `after_s`는 시작부터 센 초다. 응답은 파일 순서대로 한 번씩 쓰고, 응답 뒤 `events`가 기본 응답 규칙(예: `blueprint_confirm` → `goal_phase` 이벤트)을 시나리오에 적는 자리다. 맞는 응답이 없으면 `rejected`(`error.refused`)다. `quota`(계정별 `LimitObservation` 목록)가 있으면 Mock이 지금 시각으로 `derive_limit_row`를 불러 한도 줄을 만들고 바뀐 줄을 `limit_upsert`로 보낸다. `offline`이면 모든 호출이 `Offline`이다. 시계는 시험이 돌리고(`advance(seconds)`), 대본·응답·한도의 모든 이벤트가 리듀서를 지나므로 리듀서가 거절하는 시나리오는 재생되지 않는다.
 
 | 화면·기능 | 필요한 계약 | 시나리오 |
 |---|---|---|

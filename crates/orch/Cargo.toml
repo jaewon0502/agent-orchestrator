@@ -1,0 +1,18 @@
+[package]
+name = "orch"
+description = "The orch executable"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+orch-adapter-agy = { workspace = true }
+orch-adapter-claude = { workspace = true }
+orch-client = { workspace = true }
+orch-engine = { workspace = true }
+# orch-tui and orch-adapter-codex join here on the c/ branch that creates them (Team B).

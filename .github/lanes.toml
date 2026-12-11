@@ -17,9 +17,9 @@
 
 [settings]
 # Contract notes live in the Rust contract crate (docs/RUST_ARCHITECTURE.md §6; the Python
-# reference never got a contract package). 0-B decides where CONTRACT_VERSION is computed and
-# points contract_version_file there.
-contract_version_file = "src/orch/contract/__init__.py"
+# reference never got a contract package). CONTRACT_VERSION is computed from the notes by the
+# contract crate's build script (0-B, c/contract-base).
+contract_version_file = "crates/orch-contract/build.rs"
 contract_changes_dir = "crates/orch-contract/changes"
 review_heading = "Cross-vendor review"
 codeowners_path = ".github/CODEOWNERS"
@@ -92,15 +92,6 @@ title = "human surfaces and UX: the Rust TUI (orch-tui: screens, locales, key ma
 [[rule]]
 pattern = "**"
 lane = "a2"
-
-# ------------------------------------------------------------------ a2 merge-queue model (Rust)
-# model/ hand-translates mergeq.py's two-phase merge record (COMMITTING, update-ref CAS,
-# MERGED), recover and _settle, and explores every interleaving in `cargo test`. It follows
-# mergeq.py, so it sits with mergeq.py in a2 (the catch-all already gives it to a2; this rule
-# makes the owner explicit). std only: no crates, so it builds offline.
-[[rule]]
-lane = "a2"
-patterns = ["model/**"]
 
 # ------------------------------------------------------------------ a2 Rust engine (reserved until 0-B creates the crates)
 # DESIGN §29 Track A and docs/RUST_ARCHITECTURE.md §3 (owner decision 2026-12-10: engine Team A,

@@ -1,0 +1,366 @@
+//! `cargo run -p xtask -- schema [--check]`: the JSON Schema (2020-12) of `orch status --json`,
+//! made from the Rust type `StatusJson` (DESIGN.md §27.1 "스키마 고정") and committed as
+//! `crates/orch-contract/status_schema.json`. `--check` fails when the committed file differs;
+//! the test below does the same in `cargo test`.
+
+use std::path::PathBuf;
+
+/// Where the schema is committed.
+pub fn path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/orch-contract/status_schema.json")
+}
+
+/// The file's text: pretty JSON with a final newline, keys in the generator's order.
+pub fn generate() -> String {
+    let mut text = serde_json::to_string_pretty(&orch_contract::status_schema())
+        .expect("a schema is plain JSON");
+    text.push('\n');
+    text
+}
+
+/// Write the schema, or with `check` only compare. Returns a message for the user.
+pub fn run(check: bool) -> Result<String, String> {
+    let path = path();
+    let want = generate();
+    if check {
+        let have = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if have == want {
+            Ok("schema: crates/orch-contract/status_schema.json matches StatusJson".into())
+        } else {
+            Err(
+                "schema: crates/orch-contract/status_schema.json differs from StatusJson; run \
+                 `cargo run -p xtask -- schema` and commit it with a contract change note"
+                    .into(),
+            )
+        }
+    } else {
+        std::fs::write(&path, want).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok("schema: wrote crates/orch-contract/status_schema.json".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    #[test]
+    fn the_committed_schema_is_the_generated_one() {
+        let have = std::fs::read_to_string(super::path()).expect("status_schema.json is committed");
+        assert!(
+            have == super::generate(),
+            "crates/orch-contract/status_schema.json is stale: run `cargo run -p xtask -- schema`"
+        );
+    }
+
+    #[test]
+    fn the_schema_is_2020_12_and_closed() {
+        let v: Value = serde_json::from_str(&super::generate()).unwrap();
+        assert_eq!(v["$schema"], "https://json-schema.org/draft/2020-12/schema");
+        assert_eq!(v["title"], "StatusJson");
+        assert_eq!(
+            v["additionalProperties"], false,
+            "unknown keys are refused (§27.1)"
+        );
+        let required: Vec<&str> = v["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        for key in [
+            "contract_version",
+            "at",
+            "engine",
+            "modes",
+            "counters",
+            "limits",
+            "goals",
+            "todo",
+        ] {
+            assert!(required.contains(&key), "{key} is required");
+        }
+    }
+
+    /// A small validator for the keywords this schema uses (`$ref` into `$defs`, `type`,
+    /// `enum`, `const`, `oneOf`, `anyOf`, `properties`, `required`, `additionalProperties`,
+    /// `items`); `format`, `description` and `title` only annotate. It fails on any other
+    /// keyword so that a new one is noticed.
+    fn valid(root: &Value, schema: &Value, v: &Value) -> bool {
+        let Value::Object(s) = schema else {
+            return schema == &Value::Bool(true);
+        };
+        for (k, rule) in s {
+            let ok = match k.as_str() {
+                "$ref" => {
+                    let name = rule.as_str().unwrap().strip_prefix("#/$defs/").unwrap();
+                    valid(root, &root["$defs"][name], v)
+                }
+                "type" => {
+                    let types: Vec<&str> = match rule {
+                        Value::String(t) => vec![t.as_str()],
+                        Value::Array(a) => a.iter().map(|t| t.as_str().unwrap()).collect(),
+                        _ => panic!("type {rule}"),
+                    };
+                    types.iter().any(|t| match *t {
+                        "object" => v.is_object(),
+                        "array" => v.is_array(),
+                        "string" => v.is_string(),
+                        "integer" => v.is_i64() || v.is_u64(),
+                        "number" => v.is_number(),
+                        "boolean" => v.is_boolean(),
+                        "null" => v.is_null(),
+                        other => panic!("type {other}"),
+                    })
+                }
+                "enum" => rule.as_array().unwrap().contains(v),
+                "const" => rule == v,
+                "oneOf" => {
+                    rule.as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|s| valid(root, s, v))
+                        .count()
+                        == 1
+                }
+                "anyOf" => rule.as_array().unwrap().iter().any(|s| valid(root, s, v)),
+                "properties" => v.as_object().is_none_or(|o| {
+                    o.iter()
+                        .all(|(key, x)| rule.get(key).is_none_or(|ps| valid(root, ps, x)))
+                }),
+                "required" => v.as_object().is_none_or(|o| {
+                    rule.as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|key| o.contains_key(key.as_str().unwrap()))
+                }),
+                "additionalProperties" => {
+                    assert_eq!(rule, &Value::Bool(false));
+                    v.as_object()
+                        .is_none_or(|o| o.keys().all(|key| s["properties"].get(key).is_some()))
+                }
+                "items" => v
+                    .as_array()
+                    .is_none_or(|a| a.iter().all(|x| valid(root, rule, x))),
+                "format" | "description" | "title" | "$schema" | "$defs" => true,
+                other => panic!("keyword {other} is not handled by this test"),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn sample() -> Value {
+        serde_json::json!({
+            "contract_version": "0.5",
+            "at": 1000.5,
+            "engine": {
+                "state": "running", "run_id": "r1", "started_at": 900.0, "heartbeat_age_s": null,
+                "lease": "held", "paused_reason": null,
+                "stops": [{"scope": "card", "targets": ["C00001"], "since": 950.0}]
+            },
+            "modes": {
+                "run_mode": "foreground", "judge_diversity": "cross_vendor",
+                "approval_default": "auto", "locale": "ko", "onboarding_tier": 1,
+                "human_reserve_pct": 20
+            },
+            "counters": {
+                "merged_today": 3, "running": 2, "judging": 0, "merge_queue": 1, "held": 0,
+                "waiting_human": 1
+            },
+            "limits": [
+                {"account": "acct-a", "vendor": "anthropic", "used_pct": 42.0, "window": "weekly",
+                 "resets_at": 5000.0, "source": "passive", "knowledge": "exact",
+                 "observed_at": 990.0, "concurrency_cap": null},
+                {"account": "acct-b", "vendor": "openai", "used_pct": null, "window": null,
+                 "resets_at": null, "source": "none", "knowledge": "unknown",
+                 "observed_at": null, "concurrency_cap": 1}
+            ],
+            "goals": [{"goal_id": "G1", "phase": "running", "playbook": "bugfix",
+                       "cards_total": 5, "cards_merged": 2, "held": 0}],
+            "todo": [
+                {"item_id": "unhold:C00001", "kind": "unhold", "urgency": "decide_now",
+                 "target": {"kind": "C", "id": "C00001"}},
+                {"item_id": "lesson_suggest:K1", "kind": "lesson_suggest", "urgency": "fyi",
+                 "target": null}
+            ]
+        })
+    }
+
+    /// Each change of the sample, and whether the decoder must take it.
+    fn variants() -> Vec<(&'static str, Value, bool)> {
+        let mut out = vec![("sample", sample(), true)];
+        let mut add = |what, f: &dyn Fn(&mut Value), ok| {
+            let mut v = sample();
+            f(&mut v);
+            out.push((what, v, ok));
+        };
+        add(
+            "unknown top key",
+            &|v| {
+                v["extra"] = 1.into();
+            },
+            false,
+        );
+        add(
+            "unknown nested key",
+            &|v| {
+                v["limits"][0]["extra"] = 1.into();
+            },
+            false,
+        );
+        add(
+            "missing top key",
+            &|v| {
+                v.as_object_mut().unwrap().remove("todo");
+            },
+            false,
+        );
+        add(
+            "missing nullable key",
+            &|v| {
+                v["engine"].as_object_mut().unwrap().remove("paused_reason");
+            },
+            false,
+        );
+        add(
+            "missing nullable target",
+            &|v| {
+                v["todo"][1].as_object_mut().unwrap().remove("target");
+            },
+            false,
+        );
+        add(
+            "unknown enum value",
+            &|v| {
+                v["engine"]["state"] = "zz".into();
+            },
+            false,
+        );
+        add(
+            "unknown to-do kind",
+            &|v| {
+                v["todo"][0]["kind"] = "zz".into();
+            },
+            false,
+        );
+        add(
+            "unknown id letter",
+            &|v| {
+                v["todo"][0]["target"]["kind"] = "Z".into();
+            },
+            false,
+        );
+        add(
+            "string for a number",
+            &|v| {
+                v["at"] = "1".into();
+            },
+            false,
+        );
+        add(
+            "float for an integer",
+            &|v| {
+                v["counters"]["held"] = 1.5.into();
+            },
+            false,
+        );
+        add(
+            "null for a required value",
+            &|v| {
+                v["modes"]["locale"] = Value::Null;
+            },
+            false,
+        );
+        add(
+            "integer for a float",
+            &|v| {
+                v["at"] = 1000.into();
+            },
+            true,
+        );
+        add(
+            "null where allowed",
+            &|v| {
+                v["limits"][0]["used_pct"] = Value::Null;
+            },
+            true,
+        );
+        add(
+            "no rows",
+            &|v| {
+                v["limits"] = serde_json::json!([]);
+                v["goals"] = serde_json::json!([]);
+            },
+            true,
+        );
+        out
+    }
+
+    #[test]
+    fn the_schema_and_the_decoder_agree_on_good_and_bad_status_json() {
+        let schema: Value = serde_json::from_str(&super::generate()).unwrap();
+        for (what, v, ok) in variants() {
+            let decoded = serde_json::from_value::<orch_contract::StatusJson>(v.clone());
+            assert_eq!(decoded.is_ok(), ok, "{what}: decoder {decoded:?}");
+            assert_eq!(valid(&schema, &schema, &v), ok, "{what}: schema");
+        }
+    }
+
+    #[test]
+    fn every_enum_of_the_schema_lists_the_rust_values() {
+        use orch_contract::*;
+        let schema: Value = serde_json::from_str(&super::generate()).unwrap();
+        let values = |name: &str| -> Vec<String> {
+            let d = &schema["$defs"][name];
+            let mut out: Vec<String> = Vec::new();
+            if let Some(e) = d["enum"].as_array() {
+                out.extend(e.iter().map(|x| x.as_str().unwrap().to_owned()));
+            }
+            for alt in d["oneOf"].as_array().into_iter().flatten() {
+                match (&alt["const"], alt["enum"].as_array()) {
+                    (Value::String(c), _) => out.push(c.clone()),
+                    (_, Some(e)) => out.extend(e.iter().map(|x| x.as_str().unwrap().to_owned())),
+                    _ => panic!("{name}: {alt}"),
+                }
+            }
+            out.sort();
+            out
+        };
+        fn rust<T: Copy>(all: &[T], s: fn(T) -> &'static str) -> Vec<String> {
+            let mut v: Vec<String> = all.iter().map(|x| s(*x).to_owned()).collect();
+            v.sort();
+            v
+        }
+        assert_eq!(values("TodoKind"), rust(&TodoKind::ALL, TodoKind::as_str));
+        assert_eq!(
+            values("GoalPhase"),
+            rust(&GoalPhase::ALL, GoalPhase::as_str)
+        );
+        assert_eq!(
+            values("EngineState"),
+            rust(&EngineState::ALL, EngineState::as_str)
+        );
+        assert_eq!(
+            values("QuotaKnowledge"),
+            rust(&QuotaKnowledge::ALL, QuotaKnowledge::as_str)
+        );
+        assert_eq!(
+            values("QuotaSource"),
+            rust(&QuotaSource::ALL, QuotaSource::as_str)
+        );
+        assert_eq!(
+            values("PlaybookKind"),
+            rust(&PlaybookKind::ALL, PlaybookKind::as_str)
+        );
+        assert_eq!(values("Urgency"), rust(&Urgency::ALL, Urgency::as_str));
+        let mut letters: Vec<String> = ids::Kind::ALL
+            .iter()
+            .map(|k| k.letter().to_string())
+            .collect();
+        letters.sort();
+        assert_eq!(values("Kind"), letters);
+    }
+}

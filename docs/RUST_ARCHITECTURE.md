@@ -23,7 +23,7 @@ crates/
   orch-engine/            관리 프로그램
   orch-store/             SQLite 스키마·이전·질의
   orch-mergeq/            병합 큐 순수 상태 기계
-  orch-mergeq-model/      병합 큐 전수 탐색 시험 (지금의 model/을 옮김)
+  orch-mergeq-model/      병합 큐 전수 탐색 시험 (옛 model/을 옮김)
   orch-harness/           CLI 어댑터 공통 trait
   orch-adapter-claude/
   orch-adapter-agy/
@@ -115,13 +115,13 @@ DESIGN §27의 계약 스케치는 Python 문법을 빌린 필드 수준 표기�
 
 - `src/orch/`와 Python 시험은 동작의 정답지다. 새 기능을 넣지 않고 고치지도 않는다.
 - Rust 판은 같은 e2e 시나리오(`tests/e2e/`의 흐름)와 녹화 fixture(`tests/fixtures/recorded/`)로 시험한다. 녹화는 CLI가 실제로 낸 출력이라 언어와 상관없이 그대로 쓴다.
-- 병합 큐: 지금 `model/`은 `mergeq.py`를 손으로 옮긴 것이라 둘을 같은 커밋에서 함께 고쳐야 했다. Rust에서는 `orch-mergeq`의 상태 기계를 엔진과 `orch-mergeq-model`이 함께 쓰므로, 모델이 실제 코드를 직접 훑고 둘이 어긋날 수 없다.
+- 병합 큐: 지금 `orch-mergeq-model`(옛 `model/`)은 `mergeq.py`를 손으로 옮긴 것이라 둘을 같은 커밋에서 함께 고쳐야 했다. Rust에서는 `orch-mergeq`의 상태 기계를 엔진과 `orch-mergeq-model`이 함께 쓰므로, 모델이 실제 코드를 직접 훑고 둘이 어긋날 수 없다.
 - 지우는 때: Rust 판이 P1a 완료 기준(DESIGN §14 P1a)과 같은 e2e 시나리오를 통과하면 `src/orch/`, Python 시험, `pyproject.toml`을 별도 PR로 지운다. 그 PR이 `verify.sh`와 CI도 Rust 기준으로 바꾼다.
 - 문서 읽는 법: 설계 문서에 남은 `*.py` 이름은 그 기능이 참조 구현의 어디에 있는지 가리키는 이름표다. 사용자 저장소를 다루는 Python 이야기(pytest, `conftest.py`, ruff 가드레일, `pyproject.toml` 감지 등)는 orch가 지원하는 대상 프로젝트의 기능이라 언어 전환과 상관없다.
 
 ## 8. 레인 규칙 옮기기
 
 - 3절 표의 크레이트 경로와 레인은 `lanes.toml`에 미리 예약했고 CODEOWNERS도 다시 만들었다(2026-12-10, `c/collab-rust`). 0-B는 크레이트를 만든 뒤 `python3 scripts/lane_guard.py owner <경로>`로 각 크레이트가 제 레인에 들어갔는지 확인한다. 팀 B 크레이트(`orch-tui`, `orch-adapter-codex`)의 파일은 팀 B가 만든다. 크레이트를 만들거나 의존성을 바꾸면 공유 파일 `Cargo.lock`이 바뀌므로 그 PR은 `c/` 브랜치다(CONTRIBUTING.md '구현 언어와 크레이트').
-- 계약 변경 메모 폴더(`contract_changes_dir`)는 `crates/orch-contract/changes/`로 바꿨다. `CONTRACT_VERSION`을 어디서 계산할지는 0-B가 정하고 `lanes.toml`의 `contract_version_file`을 그 파일로 바꾼다.
+- 계약 변경 메모 폴더(`contract_changes_dir`)는 `crates/orch-contract/changes/`로 바꿨다. `CONTRACT_VERSION`은 `orch-contract`의 빌드 스크립트(`crates/orch-contract/build.rs`)가 메모에서 계산하고(주 번호 = `breaking` 메모 수, 부 번호 = 마지막 `breaking` 뒤 `additive` 메모 수, 파일 이름 순서), `lanes.toml`의 `contract_version_file`도 그 파일을 가리킨다. 첫 줄이 두 종류가 아닌 메모는 빌드를 실패시킨다.
 - 지금 레인 검사(`scripts/lane_guard.py`)의 "계약 파일은 열거형 멤버 추가만" 검사는 Python 문법을 읽는다. `xtask`로 옮기기 전까지 Rust 계약 크레이트(`orch-contract`, `orch-harness`, `orch-store`의 이전)는 `c/` 브랜치에서만 바꾼다.
 - 레인 사이 import 검사(`lane-cross-imports.txt`)는 Python 시험에만 해당한다. Rust 크레이트 사이의 경계는 5절의 의존 방향 검사가 맡는다.
