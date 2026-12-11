@@ -89,6 +89,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(계약 엄격화): 브랜치 `c/contract-strict`(base `main`). 병합 전 독립 검토의 계약 쪽 남은 후속. 계약에 맞지 않는 입력을 거절하게 했다. 대부분은 DESIGN이 이미 거절한다고 적은 것이고, `Scalar` 실수의 |값| < 2^63은 새로 좁힌 것이다. `Scalar`는 i64를 넘는 정수와 |값| ≥ 2^63인 실수를 양방향으로 거절하고(예전에는 u64를 넘는 정수가 조용히 실수가 됨), 작업 공간의 serde_json에 `float_roundtrip`을 켜 실수 열 개에 하나쯤이 정확히 돌아오지 않던 것을 고쳤다. 리듀서는 신호의 목표와, 카드가 끝나기 전에 나는 신호의 카드가 스냅숏에 있어야 받는다. 행이 스냅숏에서 빠진 뒤에도 날 수 있는 id(`merged.card_id`, `arena_decided.card_id` 등)는 근거와 함께 확인에서 뺐다. 상태 스키마의 정수 열둘에 i64 범위를 넣고, 스키마로 막을 수 없는 `1.0`은 알려진 차이로 적었다. 시험 빈틈(실제 맵 칸의 중복 키, `BriefItemKind::Other`, `copy`·`query`인 `ActionSpec`, 리듀서 효과, 한도 줄의 `vendor`·`resets_at`)도 채웠다.
 
+2026-12-12(0-B 화면 5 시나리오): 브랜치 `c/mock-s5`. §27.13의 `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`, `s5_undo`, `s5_proof_web`, `s5_proof_cli`, `s5_proof_ml`, `s5_trusted_base`, `s5_lesson_suggest`, `brief_away`, `brief_morning`을 더했다. 완료 브리핑은 배너와 알림 줄만 올리고 사람이 열 때만 화면 5가 뜬다. 착지는 보통 확인 한 번이고, 더러운 `main`이면 브랜치로 물러나며 까닭을 말한다. 되돌리기는 `expect.merge_id`로 마지막 병합 하나만 되돌리고 실패 횟수 없이 보류한다. 구동 증거, 믿는 범위, 교훈 제안, 자리 비움·아침 요약도 각각 흐름 시험이 있고, 모든 상태에서 카드·계수가 맞는지 보는 시험을 붙였다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
