@@ -1,6 +1,6 @@
 //! Read-only home subscription. Only the transport can renew a specific subscription.
 //! No terminal input or draw call is required to drive this loop (DESIGN.md §27.6).
-use super::{EngineLink, LinkError, Sync};
+use super::{EngineLink, FeedbackUpdate, LinkError, Sync, feedback::FeedbackLog};
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{EngineState, LeaseState, RunMode, Snapshot};
 use std::sync::{Arc, Mutex, mpsc};
@@ -11,7 +11,20 @@ const PERIOD: Duration = Duration::from_secs(5);
 const LOST: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(200);
 
-type View = Result<Arc<Snapshot>, LinkError>;
+type View = Result<ForegroundFrame, LinkError>;
+
+/// The snapshot and feedback signals observed at the same event cursor.
+#[derive(Clone)]
+pub struct ForegroundFrame {
+    pub snapshot: Arc<Snapshot>,
+    feedback: FeedbackLog,
+}
+
+impl ForegroundFrame {
+    pub fn feedback(&self) -> &[FeedbackUpdate] {
+        &self.feedback.0
+    }
+}
 
 /// The render thread reads just the newest snapshot. A suspended UI cannot build up a
 /// backlog of stale frames. Dropping the handle ends the subscription and joins its task.
@@ -22,7 +35,11 @@ pub struct ForegroundWatch {
 }
 
 impl ForegroundWatch {
-    pub fn latest(&self) -> View {
+    pub fn latest(&self) -> Result<Arc<Snapshot>, LinkError> {
+        self.latest_frame().map(|frame| frame.snapshot)
+    }
+
+    pub fn latest_frame(&self) -> View {
         let view = self.latest.lock().map_err(|_| LinkError::Protocol)?.clone();
         if view.is_ok() && self.task.as_ref().is_some_and(JoinHandle::is_finished) {
             return Err(LinkError::Offline);
@@ -41,6 +58,13 @@ impl Drop for ForegroundWatch {
 }
 
 impl<C: EngineClient + Send + 'static> EngineLink<C> {
+    fn frame(&self) -> View {
+        Ok(ForegroundFrame {
+            snapshot: Arc::new(self.snapshot().ok_or(LinkError::Offline)?.clone()),
+            feedback: self.feedback.clone(),
+        })
+    }
+
     /// Start immediately after connecting a lease=true subscription. The callback must
     /// renew on that same client, with bounded I/O. EngineClient does not yet expose the
     /// socket's ux_lease operation. Never emulate it with an action or a query.
@@ -59,8 +83,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
         if self.challenge().is_some() {
             return Err(LinkError::InvalidAction);
         }
-        let snapshot = self.snapshot().ok_or(LinkError::Offline)?;
-        let latest = Arc::new(Mutex::new(Ok(Arc::new(snapshot.clone()))));
+        let latest = Arc::new(Mutex::new(Ok(self.frame()?)));
         let shared = Arc::clone(&latest);
         let (stop, rx) = mpsc::channel();
         let mut lease = Lease::new(&self, clock());
@@ -75,11 +98,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                     }
                     let next = match lease.step(&mut self, &mut renew, &clock) {
                         Ok(Sync::Events(0)) => continue,
-                        Ok(_) => self
-                            .snapshot()
-                            .cloned()
-                            .map(Arc::new)
-                            .ok_or(LinkError::Offline),
+                        Ok(_) => self.frame(),
                         Err(e) => Err(e),
                     };
                     let failed = next.is_err();
@@ -288,6 +307,30 @@ mod tests {
                 .after(LOST)),
             Err(LinkError::Offline)
         );
+    }
+
+    #[test]
+    fn each_frame_keeps_feedback_at_its_own_cursor() {
+        let mut snapshot = MockEngine::load("s3_arena").unwrap().scenario_start();
+        snapshot.phase0.clear();
+        snapshot.goals[0].phase = orch_contract::GoalPhase::Running;
+        let data = serde_json::json!({
+            "about":"A receipt between frames", "snapshot":snapshot,
+            "script":[{"after_s":1.0, "event":{"kind":"receipt", "goal_id":"G1",
+                "receipt_id":"F1", "state":"applied", "affected_cards":["C00001"],
+                "message":{"key":"action.feedback_submit.label"}}}]
+        });
+        let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+        link.connect().unwrap();
+        let before = link.frame().unwrap();
+        link.client_mut().play_to_end().unwrap();
+        assert_eq!(link.poll(), Ok(Sync::Events(1)));
+        let watch = link.watch_foreground(|_| Ok(())).unwrap();
+        let after = watch.latest_frame().unwrap();
+        assert_eq!(after.snapshot.seq, before.snapshot.seq + 1);
+        assert_eq!(after.feedback()[0].receipt_id, "F1");
+        assert!(before.feedback().is_empty());
+        assert!(Arc::ptr_eq(&after.snapshot, &watch.latest().unwrap()));
     }
 
     #[test]

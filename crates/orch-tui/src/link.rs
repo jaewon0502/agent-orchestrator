@@ -3,17 +3,20 @@
 use crate::state::{ScreenState, Update};
 use orch_client::{ClientError, EngineClient, same_major};
 use orch_contract::{
-    ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, CONTRACT_VERSION,
-    ConfirmChallenge, Expect, QUERIES, Snapshot,
+    ActionKind, ActionParams, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
+    CONTRACT_VERSION, ConfirmChallenge, Expect, QUERIES, Snapshot, TargetRef,
 };
 use serde_json::Value;
 
+mod briefing;
+mod feedback;
 mod folder;
 mod validate;
 mod watch;
 mod workflow;
+pub use feedback::{FeedbackState, FeedbackUpdate};
 use validate::{Confirmation, Pending};
-pub use watch::ForegroundWatch;
+pub use watch::{ForegroundFrame, ForegroundWatch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkError {
@@ -37,6 +40,7 @@ pub struct EngineLink<C> {
     state: Option<ScreenState>,
     writable: bool,
     pending: Option<Pending>,
+    feedback: feedback::FeedbackLog,
 }
 
 impl<C: EngineClient> EngineLink<C> {
@@ -46,6 +50,7 @@ impl<C: EngineClient> EngineLink<C> {
             state: None,
             writable: false,
             pending: None,
+            feedback: feedback::FeedbackLog::default(),
         }
     }
 
@@ -73,6 +78,7 @@ impl<C: EngineClient> EngineLink<C> {
     fn disconnect(&mut self) {
         self.state = None;
         self.writable = false;
+        self.feedback = feedback::FeedbackLog::default();
         self.cancel();
     }
 
@@ -123,6 +129,7 @@ impl<C: EngineClient> EngineLink<C> {
                 // A fresh snapshot replaces the whole batch, including its unused tail.
                 return self.connect();
             }
+            self.feedback.observe(&event.body);
             // A replaced or removed row invalidates its challenge immediately, even
             // when the same ID reappears later in this batch. Heartbeats do not.
             if let Some(pending) = &self.pending
@@ -146,6 +153,51 @@ impl<C: EngineClient> EngineLink<C> {
     /// Never derive a target or an operation from a displayed label. Confirmations are
     /// consumed only by the separate explicit Enter path.
     pub fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, LinkError> {
+        self.act_from(request, None)
+    }
+
+    // Bind a typed action to its unique matching row. Briefings can offer actions
+    // independently of the todo board, including stricter confirmation policies.
+    fn act_on(
+        &mut self,
+        request_id: String,
+        target: TargetRef,
+        params: ActionParams,
+        menu: Option<&ActionSpec>,
+    ) -> Result<ActionResponse, LinkError> {
+        let board = &self.snapshot().ok_or(LinkError::Offline)?.todo;
+        let action = params.action();
+        let mut rows = board.decide_now.iter().chain(&board.fyi).filter(|item| {
+            item.target.as_ref() == Some(&target)
+                && item.actions.iter().any(|spec| spec.action == Some(action))
+        });
+        let row = rows.next();
+        if rows.next().is_some() {
+            return Err(LinkError::InvalidAction);
+        }
+        self.act_from(
+            &ActionRequest {
+                request_id,
+                action,
+                item_id: row.map(|item| item.item_id.clone()),
+                target: Some(target),
+                params,
+                expect: Expect {
+                    snapshot_seq: None,
+                    item_version: row.map(|item| item.version),
+                    blueprint: None,
+                    merge_id: None,
+                },
+            },
+            menu,
+        )
+    }
+
+    fn act_from(
+        &mut self,
+        request: &ActionRequest,
+        menu: Option<&ActionSpec>,
+    ) -> Result<ActionResponse, LinkError> {
         let current = self.snapshot().ok_or(LinkError::Offline)?;
         if !self.writable() {
             return Err(LinkError::ReadOnly);
@@ -161,7 +213,7 @@ impl<C: EngineClient> EngineLink<C> {
         {
             return Err(LinkError::InvalidAction);
         }
-        let confirmation = validate::check(current, request)?;
+        let confirmation = validate::check(current, request, menu)?;
         if let ActionParams::Phase0Start { folder_choice, .. } = &request.params {
             self.check_start_folder(folder_choice)?;
         }
@@ -231,6 +283,12 @@ impl<C: EngineClient> EngineLink<C> {
                     || c.challenge_id.trim().is_empty()
                     || !c.expires_at.is_finite()
             })
+        {
+            self.disconnect();
+            return Err(LinkError::Protocol);
+        }
+        if let ActionParams::FeedbackSubmit { goal_id, .. } = &request.params
+            && !self.feedback.acknowledge(goal_id, &response)
         {
             self.disconnect();
             return Err(LinkError::Protocol);

@@ -2,8 +2,9 @@
 //! The engine still validates the request against its own current state.
 use super::{LinkError, workflow};
 use orch_contract::{
-    ActionParams as P, ActionRequest, ActionResponse, ActionStatus, AnswerChoice, ConfirmChallenge,
-    Snapshot, TargetRef, TodoItem, TodoKind, UxEventBody as Event, ids::Kind,
+    ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus, AnswerChoice,
+    ConfirmChallenge, GoalPhase, Snapshot, TargetRef, TodoItem, TodoKind, UxEventBody as Event,
+    ids::{Kind, parse_id},
 };
 
 /// Keep only the identity of the proposed change, not user input or model text.
@@ -11,6 +12,7 @@ pub(super) struct Pending {
     pub challenge: ConfirmChallenge,
     item: Option<(String, i64, Option<TargetRef>)>,
     session_goal: Option<String>,
+    landing_goal: Option<String>,
     undo: Option<(TargetRef, String)>,
 }
 
@@ -28,6 +30,10 @@ impl Pending {
                 .zip(request.expect.item_version)
                 .map(|(id, version)| (id, version, request.target.clone())),
             session_goal: workflow::selected(s, request)?.map(|p| p.goal_id.clone()),
+            landing_goal: match &request.params {
+                P::LandingApply { goal_id, .. } => Some(goal_id.clone()),
+                _ => None,
+            },
             undo: undo_target(&request.params)?.zip(request.expect.merge_id.clone()),
         })
     }
@@ -55,6 +61,21 @@ impl Pending {
                 }
                 _ => {}
             }
+        }
+        if let Some(id) = &self.landing_goal {
+            // The commit count, destination or completion report may have changed.
+            return match event {
+                Event::Landing { goal_id, .. }
+                | Event::Merged { goal_id, .. }
+                | Event::Undo { goal_id, .. }
+                | Event::GoalPhase { goal_id, .. }
+                | Event::BriefingReady {
+                    goal_id: Some(goal_id),
+                    ..
+                } => id == goal_id,
+                Event::GoalUpsert { goal } => id == &goal.goal_id && !s.goals.contains(goal),
+                _ => false,
+            };
         }
         match (&self.undo, event) {
             (
@@ -125,13 +146,35 @@ fn undo_target(params: &P) -> Result<Option<TargetRef>, LinkError> {
         .map_err(|_| LinkError::InvalidAction)
 }
 
-pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, LinkError> {
+pub(super) fn check(
+    s: &Snapshot,
+    r: &ActionRequest,
+    briefing: Option<&ActionSpec>,
+) -> Result<Confirmation, LinkError> {
     let invalid = LinkError::InvalidAction;
     let session = workflow::selected(s, r)?;
     let undo = undo_target(&r.params)?;
+    let subject = match &r.params {
+        P::FeedbackSubmit { goal_id, .. } | P::LandingApply { goal_id, .. } => {
+            Some((Kind::Goal, goal_id))
+        }
+        P::BriefingMarkRead { briefing_id } => Some((Kind::Briefing, briefing_id)),
+        _ => None,
+    };
+    if let Some((kind, id)) = subject
+        && (parse_id(id, Some(kind)).is_err()
+            || r.target
+                .as_ref()
+                .is_some_and(|t| t.kind != kind || &t.id != id))
+    {
+        return Err(invalid);
+    }
     let row = if let Some(id) = &r.item_id {
         let item = items(s).find(|i| &i.item_id == id).ok_or(invalid)?;
-        if item.target != r.target || r.expect.item_version != Some(item.version) {
+        if (subject.is_some() && item.target.is_none())
+            || item.target != r.target
+            || r.expect.item_version != Some(item.version)
+        {
             return Err(invalid);
         }
         let spec = item
@@ -147,6 +190,7 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
             .as_ref()
             .or(undo.as_ref())
             .map(|t| (t.kind, &t.id))
+            .or(subject)
             .or_else(|| session.map(|p| (Kind::Goal, &p.goal_id)));
         if r.expect.item_version.is_some()
             || items(s).any(|i| {
@@ -160,7 +204,36 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
     };
 
     let menu = workflow::check(s, r, session)?;
+    let specs = [row.map(|(_, spec)| spec), menu, briefing];
     let valid = match &r.params {
+        P::LandingApply { goal_id, target } => {
+            let goal = s
+                .goals
+                .iter()
+                .find(|g| g.goal_id == *goal_id)
+                .ok_or(invalid)?;
+            let offered = row.is_some_and(|(item, _)| item.kind == TodoKind::LandingPending);
+            (offered || (row.is_none() && briefing.is_some()))
+                && (matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly)
+                    || (goal.phase == GoalPhase::Done && offered))
+                && specs
+                    .iter()
+                    .flatten()
+                    .flat_map(|a| &a.params)
+                    .filter(|p| p.name == "target")
+                    .all(|p| {
+                        p.r#type == "choice" && p.choices.iter().any(|c| c.value == target.as_str())
+                    })
+        }
+        P::FeedbackSubmit { goal_id, text } => {
+            !text.trim().is_empty()
+                && s.goals
+                    .iter()
+                    .any(|g| g.goal_id == *goal_id && g.phase == GoalPhase::Running)
+        }
+        P::BriefingMarkRead { .. } => {
+            row.is_none_or(|(item, _)| item.kind == TodoKind::BriefingUnread)
+        }
         P::Phase0Start {
             text,
             folder_choice,
@@ -241,7 +314,6 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
         return Err(invalid);
     }
 
-    let specs = [row.map(|(_, spec)| spec), menu];
     Ok(
         if r.action.always_human_only()
             || specs.iter().flatten().any(|a| a.human_only)
@@ -253,6 +325,7 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
             || matches!(
                 r.params,
                 P::Se4Decide { .. }
+                    | P::LandingApply { .. }
                     | P::UndoLastMerge { .. }
                     | P::BlueprintCancel {}
                     | P::ArenaPick { .. }
