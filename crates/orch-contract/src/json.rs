@@ -68,3 +68,14 @@ pub fn finite_opt<S: Serializer>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Erro
         None => s.serialize_none(),
     }
 }
+
+/// `#[serde(deserialize_with = "crate::json::nullable")]` on an `Option` field without a
+/// default: the key must be present (`null` is allowed). Without it serde would take a missing
+/// key as `None`, but a missing required key is a decode error (§27.1).
+pub fn nullable<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(d)
+}

@@ -63,6 +63,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(0-B 계약 바탕): 브랜치 `c/contract-base`(base `c/rust-workspace`). `orch-contract`에 serde·serde_json을 들이고 §27.1의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `Level`, `ids::Kind`, v5 값 포함)과 §27.2의 `TextOrigin`, `DisplayText`, `TargetRef`, `Scalar`를 옮겼다. JSON 규칙 중 serde가 스스로 지키지 않는 두 가지(맵 안 중복 키, 인코딩 때 NaN·Infinity가 `null`이 되는 것)는 `json::strict_map`과 `json::finite`가 막고, 시험이 정상 왕복과 거절 다섯 가지를 실제 타입으로 확인한다. `CONTRACT_VERSION`은 빌드 스크립트가 변경 메모에서 계산한다. `MessageKey`의 멤버 목록이 설계서에 없어 `MessageRef`·`PlainMessageRef`는 다음 변경으로 미뤘다.
 
+2026-12-11(0-B 계약 타입): 브랜치 `c/contract-types`(base `c/contract-base`). §27.2~§27.14의 타입 전부(구조체·열거형 230여 개, 태그 유니언 5개, 플랫폼 trait 3개)를 설계서 스케치에서 기계적으로 만들어 커밋했다. `MessageKey`는 설계서에 멤버 목록이 없어 문구가 붙는 열거형 값에서 뽑았고(160개), 팀 B가 locale 골격과 함께 검토한다. 시험은 모든 타입을 같은 규칙으로 훑는다: 모든 선택 칸을 채운 표본의 왕복, 모르는 키·빠진 필수 키·중복 필드 거절, 기본값 있는 키 생략, 모든 숫자 칸의 NaN 인코딩 거절, `ActionSpec`·`CommandSpec`·`TargetRef`·`StatusJson`에 `DisplayText`가 없음. 이 시험이 설계의 충돌 하나(`GuardrailCheck.kind`와 `Check` 태그)를 찾아 `guardrail_kind`로 바꿨다. `reduce`, `derive_limit_row`, `StatusJson` 스키마, Mock은 다음 조각이다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
