@@ -3737,7 +3737,7 @@ class ArtifactCheck:     # kind="artifact"
     columns: tuple[str, ...]; rows_min: int | None; size_max_mb: int
 class GuardrailCheck:    # 제품 코드를 실행하지 않는 도구 검사(U49, U55). 규칙 하나하나는 §27.7 GuardrailSpec
     check_id: str
-    kind: GuardrailKind              # §27.7. lint | typecheck | import_boundary | unused
+    guardrail_kind: GuardrailKind    # §27.7. lint | typecheck | import_boundary | unused. `kind`는 `Check`의 태그라 쓰지 않는다(§27.1)
     tool: str                        # ruff, mypy, pyright, import-linter, eslint, tsc, knip, go vet, staticcheck, clippy 등
     command: CommandSpec             # 환경 캐시 항목의 도구(§27.9). 설정 파일은 보호 파일(§30 X30)
     rules: tuple[str, ...]           # 이 검사로 도는 켜진 GuardrailSpec.rule_id. warn_until이 같은 규칙끼리 묶음
