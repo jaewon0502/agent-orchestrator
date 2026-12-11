@@ -212,19 +212,25 @@ impl Rollout {
             }
             // Codex CLI 0.175.0 can report the effective tier only in this event.
             Some("event_msg") if p["type"] == "thread_settings_applied" => {
+                if !self.session {
+                    return Err(Failure::Drift);
+                }
                 let settings = &p["thread_settings"];
                 if !settings.is_object() {
                     return Err(Failure::MalformedOutput);
                 }
                 check_service_tier(settings)?;
+                self.check_auth_mode(settings)?;
             }
             Some("event_msg") if p["type"] == "token_count" => {
+                if !self.session {
+                    return Err(Failure::Drift);
+                }
                 let totals = &p["info"]["total_token_usage"];
                 if !totals.is_null() {
                     self.usage = Some(Usage::parse(totals)?);
                 }
                 if let Some(limits) = p["rate_limits"].as_object() {
-                    let mut rows = Vec::new();
                     for k in ["primary", "secondary"] {
                         if let Some(row) = limits.get(k).filter(|r| !r.is_null()) {
                             // Quota metadata may be partial. Never invent a window or
@@ -237,18 +243,27 @@ impl Rollout {
                             else {
                                 continue;
                             };
-                            rows.push(Limit {
+                            // A partial update can move a window between slots. Keep
+                            // the two most recently observed distinct durations.
+                            self.limits.retain(|r| r.window_minutes != minutes);
+                            if self.limits.len() == 2 {
+                                self.limits.remove(0);
+                            }
+                            self.limits.push(Limit {
                                 window_minutes: minutes,
                                 used_percent: used.min(100.0),
                                 resets_at: row["resets_at"].as_i64().filter(|&t| t >= 0),
                             });
                         }
                     }
-                    self.limits = rows;
                 }
             }
             _ => return Ok(()),
         }
+        self.check_auth_mode(p)
+    }
+
+    fn check_auth_mode(&mut self, p: &Value) -> Result<(), Failure> {
         if let Some(auth) = p.get("auth_mode") {
             if auth != "chatgpt" {
                 return Err(Failure::Drift);
@@ -271,11 +286,11 @@ impl Rollout {
 mod tests {
     use super::*;
     use crate::{LaunchSpec, Role};
+    use serde_json::json;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
-    // Observe an already valid session twice without starting a worker or using a timer.
-    fn observe_after(change: impl FnOnce(&Path), eof: bool) -> Result<bool, Failure> {
+    fn with_launch<T>(run: impl FnOnce(&Prepared<'_>) -> T) -> T {
         let login = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         fs::set_permissions(login.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -288,19 +303,101 @@ mod tests {
             effort: "high",
         };
         let launch = spec.prepare().unwrap();
-        let dir = login.path().join("sessions/2026/01/17");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("rollout-test-id.jsonl");
-        let meta = r#"{"type":"session_meta","payload":{"id":"id","model_provider":"openai"}}"#;
-        let context = r#"{"type":"turn_context","payload":{"model":"test-model","approval_policy":"never","sandbox_policy":{"type":"read-only"}}}"#;
-        fs::write(&path, format!("{meta}\n{context}\n")).unwrap();
-        let mut rollout = Rollout::default();
-        rollout.observe(&launch, "id", false).unwrap();
-        rollout.verify().unwrap();
-        change(&path);
-        rollout.observe(&launch, "id", eof)?;
-        rollout.verify()?;
-        Ok(rollout.chatgpt)
+        run(&launch)
+    }
+
+    // Observe an already valid session twice without starting a worker or using a timer.
+    fn observe_after(change: impl FnOnce(&Path), eof: bool) -> Result<bool, Failure> {
+        with_launch(|launch| {
+            let dir = launch.login.join("sessions/2026/01/17");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("rollout-test-id.jsonl");
+            let meta = r#"{"type":"session_meta","payload":{"id":"id","model_provider":"openai"}}"#;
+            let context = r#"{"type":"turn_context","payload":{"model":"test-model","approval_policy":"never","sandbox_policy":{"type":"read-only"}}}"#;
+            fs::write(&path, format!("{meta}\n{context}\n")).unwrap();
+            let mut rollout = Rollout::default();
+            rollout.observe(launch, "id", false).unwrap();
+            rollout.verify().unwrap();
+            change(&path);
+            rollout.observe(launch, "id", eof)?;
+            rollout.verify()?;
+            Ok(rollout.chatgpt)
+        })
+    }
+
+    #[test]
+    fn usage_and_settings_cannot_attest_an_unidentified_session() {
+        with_launch(|launch| {
+            for kind in ["token_count", "thread_settings_applied"] {
+                let mut rollout = Rollout::default();
+                let event = json!({"type":"event_msg","payload":{
+                    "type":kind,"auth_mode":"chatgpt","thread_settings":{},
+                    "rate_limits":{"primary":{"window_minutes":300,"used_percent":80}}
+                }});
+                assert_eq!(rollout.record(event, launch, "id"), Err(Failure::Drift));
+                assert!(!rollout.chatgpt && rollout.limits.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn applied_auth_mode_cannot_contradict_the_subscription() {
+        for (auth, expected) in [("api", Err(Failure::Drift)), ("chatgpt", Ok(true))] {
+            let append = |path: &Path| {
+                let event = json!({"type":"event_msg","payload":{
+                    "type":"thread_settings_applied","thread_settings":{"auth_mode":auth}
+                }});
+                let mut file = OpenOptions::new().append(true).open(path).unwrap();
+                writeln!(file, "{event}").unwrap();
+            };
+            assert_eq!(observe_after(append, true), expected);
+        }
+    }
+
+    #[test]
+    fn incomplete_updates_keep_the_latest_valid_observation_per_window() {
+        with_launch(|launch| {
+            let mut rollout = Rollout::default();
+            let meta =
+                json!({"type":"session_meta","payload":{"id":"id","model_provider":"openai"}});
+            rollout.record(meta, launch, "id").unwrap();
+            let count = |rows: Value| {
+                json!({"type":"event_msg","payload":{
+                    "type":"token_count","rate_limits":rows
+                }})
+            };
+            for rows in [
+                json!({"primary":{"window_minutes":300,"used_percent":40,"resets_at":100},
+                       "secondary":{"window_minutes":10080,"used_percent":77}}),
+                json!({"secondary":{"window_minutes":300,"used_percent":53,"resets_at":200}}),
+                json!({}),
+                json!({"primary":{"window_minutes":300},"secondary":{"used_percent":5}}),
+            ] {
+                rollout.record(count(rows), launch, "id").unwrap();
+            }
+            assert_eq!(rollout.limits.len(), 2);
+            assert!(rollout.limits.contains(&Limit {
+                window_minutes: 300,
+                used_percent: 53.0,
+                resets_at: Some(200)
+            }));
+            assert!(rollout.limits.contains(&Limit {
+                window_minutes: 10080,
+                used_percent: 77.0,
+                resets_at: None
+            }));
+            for minutes in 1..=10 {
+                let row = json!({"primary":{"window_minutes":minutes,"used_percent":2}});
+                rollout.record(count(row), launch, "id").unwrap();
+            }
+            assert_eq!(rollout.limits.len(), 2);
+            assert!(
+                rollout
+                    .limits
+                    .iter()
+                    .all(|row| matches!(row.window_minutes, 9 | 10))
+            );
+        });
     }
 
     #[test]
