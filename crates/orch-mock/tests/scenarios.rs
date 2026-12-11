@@ -414,6 +414,14 @@ fn s0_empty_folder_goes_on_with_unanswered_questions() {
 fn s0_plain_folder_starts_the_goal_with_git_init() {
     let mut mock = MockEngine::load("s0_plain_folder").unwrap();
     assert!(mock.snapshot().unwrap().goals.is_empty());
+    // Before starting, the screen asks the engine what the folder is (DESIGN.md §27.5 `folder`).
+    let folder: FolderInfo = serde_json::from_value(
+        mock.query("folder", &serde_json::json!({"path": "."}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(folder.kind, FolderKind::Plain);
+    assert!(folder.default_branch.is_none());
     let start = request(
         "s",
         ActionKind::Phase0Start,

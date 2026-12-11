@@ -3493,7 +3493,7 @@ class ActionResponse:
 - **`hillclimb_decide`:** `more`는 Planner Lite가 지난 실험 기록으로 새 가설 카드를 만들어 예산을 늘리고, `finish`는 지금까지 채택한 결과로 M3에 간다.
 - **`hold_accept_replan`(`U54`):** 보류를 풀고 `PremiseReport.replan`의 카드를 접수한다. 계보 횟수는 초기화되지 않는다(v4 §5).
 
-**읽기 전용 질의(`ux_query`, 액션 아님):** `snapshot`, `peek{attempt_id, since_index}`, `raw_log{attempt_id, page}`, `diagnosis{card_id}`, `diff{goal_id | card_id, path?}`, `briefing{briefing_id}`, `briefings{limit}`, `detect`, `settings`, `blueprint{goal_id, version?}`, `plan{goal_id}`, `orchestration`(`w` 화면, 역할별 시도 목록 포함), `proof{bundle_id | goal_id, milestone? | card_id}`(`ProofBundle`, §27.10), `proof_text{artifact_id}`(글 증거 전문, `DisplayText`), `lesson{lesson_id}`·`lessons{repo_id?}`(`LessonCandidate`와 근거), `arena{goal_id}`(기준별 점수, 두 안의 증거, '가져올 부분'). 에이전트 앱 터미널(v4 `STOP_ONLY_OPS`)은 `ux_hello`, `snapshot`, `ux_subscribe`, `stop`만 쓴다(`confirm`·`skills_confirm` 불가).
+**읽기 전용 질의(`ux_query`, 액션 아님):** `snapshot`, `peek{attempt_id, since_index}`, `raw_log{attempt_id, page}`, `diagnosis{card_id}`, `diff{goal_id | card_id, path?}`, `briefing{briefing_id}`, `briefings{limit}`, `detect`, `folder{path}`(화면 0 시작 전 폴더 판정. 답은 `FolderInfo`이고 orch 상태·설정 루트 안이나 그 위면 `kind=refused`, §25.1), `settings`, `blueprint{goal_id, version?}`, `plan{goal_id}`, `orchestration`(`w` 화면, 역할별 시도 목록 포함), `proof{bundle_id | goal_id, milestone? | card_id}`(`ProofBundle`, §27.10), `proof_text{artifact_id}`(글 증거 전문, `DisplayText`), `lesson{lesson_id}`·`lessons{repo_id?}`(`LessonCandidate`와 근거), `arena{goal_id}`(기준별 점수, 두 안의 증거, '가져올 부분'). 에이전트 앱 터미널(v4 `STOP_ONLY_OPS`)은 `ux_hello`, `snapshot`, `ux_subscribe`, `stop`만 쓴다(`confirm`·`skills_confirm` 불가).
 
 ### 27.6 이벤트 스트림
 

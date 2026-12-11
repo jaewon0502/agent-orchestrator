@@ -80,6 +80,7 @@ pub const QUERIES: &[&str] = &[
     "briefing",
     "briefings",
     "detect",
+    "folder",
     "settings",
     "blueprint",
     "plan",
