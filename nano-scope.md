@@ -91,6 +91,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-12(0-B M1·피드백·패키지·스킬 시나리오): 브랜치 `c/mock-m1`(base `main`). §27.13의 `m1_preview_web`, `feedback_applied`, `feedback_archived`, `package_request_review`, `package_auto_logged`, `skills_confirm_batch`를 더했다. M1 미리 보기는 정본 `main`에서 돈 관리 프로그램의 M1 구동 증거가 통과한 뒤에만 뜨고 증거가 실행 명령·diff보다 먼저 온다. 피드백은 시작 전 카드만 바꾸고 바꾼 카드도 §3.2를 다시 지키며, 반영할 카드가 없으면 메모로 보관한다. 패키지 요청은 보류·실패 횟수 없이 한 키로 승인·거절하고, Auto에서도 시스템 패키지는 묻는다. 스킬 확인은 모달 없이 한 번의 Enter다. 시나리오마다 흐름 시험과, 모든 상태에서 카드·계수·마일스톤 줄이 맞는지 보는 시험을 붙였다. 계약에 없는 문구 키는 있는 키로 대신하고 시험에서 읽지 않는다(빈틈 목록은 PR 본문).
 
+2026-12-12(0-B 화면 5 시나리오): 브랜치 `c/mock-s5`. §27.13의 `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`, `s5_undo`, `s5_proof_web`, `s5_proof_cli`, `s5_proof_ml`, `s5_trusted_base`, `s5_lesson_suggest`, `brief_away`, `brief_morning`을 더했다. 완료 브리핑은 배너와 알림 줄만 올리고 사람이 열 때만 화면 5가 뜬다. 착지는 보통 확인 한 번이고, 더러운 `main`이면 브랜치로 물러나며 까닭을 말한다. 되돌리기는 `expect.merge_id`로 마지막 병합 하나만 되돌리고 실패 횟수 없이 보류한다. 구동 증거, 믿는 범위, 교훈 제안, 자리 비움·아침 요약도 각각 흐름 시험이 있고, 모든 상태에서 카드·계수가 맞는지 보는 시험을 붙였다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 

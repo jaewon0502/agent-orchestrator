@@ -28,6 +28,8 @@ fn request(
 
 /// Scenarios whose flow test acts every scripted response (each such test ends with `all_used`).
 const ACTED: &[&str] = &[
+    "brief_away",
+    "brief_morning",
     "confirm_modal_human_only",
     "feedback_applied",
     "feedback_archived",
@@ -48,6 +50,12 @@ const ACTED: &[&str] = &[
     "s2_metric_docker_down",
     "s3_arena",
     "s3_plan_failed",
+    "s5_landing_branch",
+    "s5_landing_main_refused_dirty",
+    "s5_lesson_suggest",
+    "s5_proof_web",
+    "s5_undo",
+    "s5_web",
     "skills_confirm_batch",
 ];
 
@@ -1322,6 +1330,7 @@ fn s1_cli_confirms_and_moves_to_preparation() {
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
     all_used(&mock);
 }
+
 /// M1 preview, feedback receipts, package requests and personal skills (DESIGN.md §27.13).
 mod m1_preview_feedback_packages {
     use super::*;
@@ -2124,5 +2133,1593 @@ mod m1_preview_feedback_packages {
                 assert_rows_follow_the_cards(st, &format!("{name} state {i}"));
             }
         }
+    }
+}
+
+/// Screen 5, landing, undo, proof, trusted base, lessons and past briefings (DESIGN.md §27.13).
+mod screen5 {
+    use super::*;
+
+    // ---- Screen 5, landing, undo and the past briefings (DESIGN.md §25.6, §26.6, §27.10) ----
+    //
+    // Some message keys these scenarios carry are stand-ins for key families the contract does not
+    // have yet (brief.*, banner and diagnosis lines): the tests read only their args, never the key.
+
+    fn query_as<T: serde::de::DeserializeOwned>(mock: &mut MockEngine, name: &str) -> T {
+        let v = mock.query(name, &serde_json::Value::Null).unwrap();
+        serde_json::from_value(v).unwrap_or_else(|e| panic!("query {name}: {e}"))
+    }
+
+    fn briefing_of(mock: &mut MockEngine) -> Briefing {
+        query_as(mock, "briefing")
+    }
+
+    /// Where the first sent event that matches is in the stream.
+    #[track_caller]
+    fn sent_at(mock: &MockEngine, want: impl Fn(&UxEventBody) -> bool) -> usize {
+        mock.sent()
+            .iter()
+            .position(|e| want(&e.body))
+            .expect("event not sent")
+    }
+
+    /// Where the last sent event that matches is in the stream.
+    #[track_caller]
+    fn sent_last(mock: &MockEngine, want: impl Fn(&UxEventBody) -> bool) -> usize {
+        mock.sent()
+            .iter()
+            .rposition(|e| want(&e.body))
+            .expect("event not sent")
+    }
+
+    /// The last `merged` signal: (merge_id, card_id, short_sha).
+    #[track_caller]
+    fn last_merge(mock: &MockEngine) -> (String, String, String) {
+        let i = sent_last(mock, |e| matches!(e, UxEventBody::Merged { .. }));
+        match &mock.sent()[i].body {
+            UxEventBody::Merged {
+                merge_id,
+                card_id,
+                short_sha,
+                ..
+            } => (merge_id.clone(), card_id.clone(), short_sha.clone()),
+            _ => unreachable!(),
+        }
+    }
+
+    /// `landing` signals sent after `seq`: (landing_seq, target, state).
+    fn landings_after(mock: &MockEngine, seq: i64) -> Vec<(i64, LandingTarget, LandingStateKind)> {
+        mock.sent()
+            .iter()
+            .filter(|e| e.seq > seq)
+            .filter_map(|e| match &e.body {
+                UxEventBody::Landing {
+                    landing_seq,
+                    target,
+                    state,
+                    ..
+                } => Some((*landing_seq, *target, *state)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn specs_with_key<'a>(specs: &'a [ActionSpec], key: &str) -> Vec<&'a ActionSpec> {
+        specs.iter().filter(|s| s.key == key).collect()
+    }
+
+    /// Home keys an item or briefing action may not take (DESIGN.md §26.11 item key rule).
+    const HOME_KEYS: [&str; 10] = ["s", "p", "g", "m", "w", "e", "o", "b", "u", "q"];
+
+    fn goal_row<'a>(st: &'a Snapshot, goal_id: &str) -> &'a GoalRow {
+        st.goals
+            .iter()
+            .find(|g| g.goal_id == goal_id)
+            .unwrap_or_else(|| panic!("no goal {goal_id}"))
+    }
+
+    fn cards_of<'a>(st: &'a Snapshot, goal_id: &str) -> Vec<&'a CardRow> {
+        st.cards.iter().filter(|c| c.goal_id == goal_id).collect()
+    }
+
+    fn fyi_has(st: &Snapshot, item_id: &str) -> bool {
+        st.todo.fyi.iter().any(|i| i.item_id == item_id)
+    }
+
+    fn confirm_of(id: &str, challenge: &ConfirmChallenge) -> ActionRequest {
+        request(
+            id,
+            ActionKind::Confirm,
+            None,
+            ActionParams::Confirm {
+                challenge_id: challenge.challenge_id.clone(),
+            },
+        )
+    }
+
+    fn artifact_of(bundle: &ProofBundle, kind: ProofKind) -> &ProofArtifact {
+        bundle.artifacts.iter().find(|a| a.kind == kind).unwrap()
+    }
+
+    fn arg_int(m: &MessageRef, name: &str) -> i64 {
+        match m.args.get(name) {
+            Some(Scalar::Int(v)) => *v,
+            other => panic!("{:?} arg {name}: {other:?}", m.key),
+        }
+    }
+
+    fn required_kinds(bundle: &ProofBundle) -> Vec<ProofKind> {
+        bundle
+            .artifacts
+            .iter()
+            .filter(|a| a.required)
+            .map(|a| a.kind)
+            .collect()
+    }
+
+    /// The decide-now item the briefing's `1` button goes to: highest level, then oldest (§26.4).
+    fn most_urgent(st: &Snapshot) -> &TodoItem {
+        let rank = |l: Level| match l {
+            Level::High => 0,
+            Level::Warn => 1,
+            _ => 2,
+        };
+        st.todo
+            .decide_now
+            .iter()
+            .min_by(|a, b| {
+                (rank(a.level), a.created_at)
+                    .partial_cmp(&(rank(b.level), b.created_at))
+                    .unwrap()
+            })
+            .unwrap()
+    }
+
+    /// The ids of every briefing a scenario answers (`briefing` and `briefings`), decoded.
+    fn briefings_of(mock: &mut MockEngine) -> Vec<Briefing> {
+        let mut out = Vec::new();
+        if let Ok(v) = mock.query("briefing", &serde_json::Value::Null) {
+            out.push(serde_json::from_value(v).unwrap());
+        }
+        if let Ok(v) = mock.query("briefings", &serde_json::Value::Null) {
+            out.extend(serde_json::from_value::<Vec<Briefing>>(v).unwrap());
+        }
+        out
+    }
+
+    /// The newest 'for your information' item: the top of that list (§26.4, newest first). Ties are
+    /// refused, so the top is never left to the order of arrival.
+    #[track_caller]
+    fn newest_fyi(st: &Snapshot) -> &TodoItem {
+        let top = st
+            .todo
+            .fyi
+            .iter()
+            .max_by(|a, b| a.created_at.partial_cmp(&b.created_at).unwrap())
+            .unwrap();
+        assert_eq!(
+            st.todo
+                .fyi
+                .iter()
+                .filter(|i| i.created_at == top.created_at)
+                .count(),
+            1,
+            "one newest item"
+        );
+        top
+    }
+
+    /// A target that names a goal or a card names one the snapshot has.
+    #[track_caller]
+    fn assert_target_exists(st: &Snapshot, t: &TargetRef, what: &str) {
+        match t.kind {
+            ids::Kind::Goal => assert!(
+                st.goals.iter().any(|g| g.goal_id == t.id),
+                "{what}: no goal {}",
+                t.id
+            ),
+            ids::Kind::Card => assert!(
+                st.cards.iter().any(|c| c.card_id == t.id),
+                "{what}: no card {}",
+                t.id
+            ),
+            _ => {}
+        }
+    }
+
+    const IN_FLIGHT: [CardState; 7] = [
+        CardState::Running,
+        CardState::Checking,
+        CardState::RedCheck,
+        CardState::Judging,
+        CardState::Queued,
+        CardState::Merging,
+        CardState::WaitingEnv,
+    ];
+
+    /// What the engine derives from the cards agrees with them, for scenarios that keep every card of
+    /// their goals: milestone rows (a pinned test card is not in flight), goal totals, the M1 preview
+    /// flag, the counters, the workers, the cards' goals and the items' targets. The engine started
+    /// before every goal that runs in it, so none looks interrupted.
+    #[track_caller]
+    fn assert_agrees(st: &Snapshot, what: &str) {
+        for c in &st.cards {
+            assert!(
+                st.goals.iter().any(|g| g.goal_id == c.goal_id),
+                "{what}: {} without its goal",
+                c.card_id
+            );
+        }
+        for g in &st.goals {
+            let cards = cards_of(st, &g.goal_id);
+            let gid = &g.goal_id;
+            if cards.is_empty() {
+                assert!(
+                    g.cards_total == 0 && g.cards_merged == 0 && !g.preview_ready,
+                    "{what}: {gid} has no cards"
+                );
+                continue;
+            }
+            let rows: Vec<MilestoneRow> = [Milestone::M1, Milestone::M2, Milestone::M3]
+                .into_iter()
+                .map(|m| {
+                    let mc: Vec<&&CardRow> =
+                        cards.iter().filter(|c| c.milestone == Some(m)).collect();
+                    let n =
+                        |f: &dyn Fn(&CardRow) -> bool| mc.iter().filter(|c| f(c)).count() as i64;
+                    MilestoneRow {
+                        milestone: m,
+                        total: mc.len() as i64,
+                        merged: n(&|c| c.state == CardState::Merged),
+                        running: n(&|c| IN_FLIGHT.contains(&c.state)),
+                        held: n(&|c| c.state == CardState::Held),
+                    }
+                })
+                .collect();
+            assert_eq!(g.milestones, rows, "{what}: {gid} milestone rows");
+            let merged = rows.iter().map(|r| r.merged).sum::<i64>();
+            assert_eq!(
+                (g.cards_total, g.cards_merged),
+                (cards.len() as i64, merged),
+                "{what}: {gid} totals"
+            );
+            assert_eq!(
+                g.preview_ready,
+                rows[0].total > 0 && rows[0].merged == rows[0].total,
+                "{what}: {gid} preview_ready follows M1"
+            );
+            if matches!(g.phase, GoalPhase::Running | GoalPhase::Briefing) {
+                assert!(
+                    st.engine.started_at.is_some_and(|t| t <= g.started_at),
+                    "{what}: {gid} started before the engine"
+                );
+            }
+        }
+        let count = |states: &[CardState]| {
+            st.cards
+                .iter()
+                .filter(|c| states.contains(&c.state))
+                .count() as i64
+        };
+        let c = &st.counters;
+        assert_eq!(
+            (c.running, c.judging, c.merge_queue, c.held, c.waiting_human),
+            (
+                count(&[CardState::Running]),
+                count(&[CardState::Judging]),
+                count(&[CardState::Queued, CardState::Merging]),
+                count(&[CardState::Held]),
+                st.todo.decide_now.len() as i64
+            ),
+            "{what}: counters"
+        );
+        assert!(
+            (0..=count(&[CardState::Merged])).contains(&c.merged_today),
+            "{what}: merged_today"
+        );
+        let workers: i64 = st
+            .orchestration
+            .workers_by_model
+            .iter()
+            .map(|w| w.running)
+            .sum();
+        assert_eq!(workers, c.running, "{what}: workers");
+        for i in st.todo.decide_now.iter().chain(&st.todo.fyi) {
+            if let Some(t) = &i.target {
+                assert_target_exists(st, t, &format!("{what}: {}", i.item_id));
+            }
+        }
+    }
+
+    /// The screen-5 scenarios keep every card of their goals, so every state they show agrees with
+    /// its cards (`assert_agrees`): the start, each moment of the script, and after each scripted
+    /// response in file order.
+    #[test]
+    fn every_screen_5_state_agrees_with_its_cards() {
+        let names: Vec<String> = scenario_names()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.starts_with("s5_") || n.starts_with("brief_"))
+            .collect();
+        assert_eq!(names.len(), 12, "{names:?}");
+        for name in names {
+            let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+            let sc: orch_mock::Scenario =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let start = sc.snapshot.at;
+            let mut st = sc.snapshot.clone();
+            let step = |st: &Snapshot, at: f64, body: &UxEventBody| {
+                let event = UxEvent {
+                    run_id: st.run_id.clone(),
+                    seq: st.seq + 1,
+                    at,
+                    body: body.clone(),
+                };
+                reduce(st, &event).unwrap_or_else(|e| panic!("{name}: {e}"))
+            };
+            assert_agrees(&st, &format!("{name} start"));
+            for (i, s) in sc.script.iter().enumerate() {
+                st = step(&st, start + s.after_s, &s.event);
+                if sc.script.get(i + 1).is_none_or(|n| n.after_s != s.after_s) {
+                    assert_agrees(&st, &format!("{name} at {}", s.after_s));
+                }
+            }
+            for (i, r) in sc.responses.iter().enumerate() {
+                for body in &r.events {
+                    st = step(&st, st.at, body);
+                }
+                assert_agrees(&st, &format!("{name} after response {i}"));
+            }
+        }
+    }
+
+    /// A hillclimb tally (its key is a stand-in; only the args are read) agrees with the goal's M2
+    /// cards: one build card per experiment, the adopted ones merged, the negative results ended
+    /// with no merge (DESIGN.md §25.6 ML, §27.14 NEGATIVE_RESULT).
+    #[track_caller]
+    fn assert_tally_matches_m2(b: &Briefing, st: &Snapshot) {
+        let gid = b.goal_id.as_deref().unwrap();
+        let tally = &b
+            .items
+            .iter()
+            .find(|i| i.kind == BriefItemKind::Other("hillclimb".into()))
+            .expect("the hillclimb tally")
+            .message;
+        let experiments: Vec<&CardRow> = cards_of(st, gid)
+            .into_iter()
+            .filter(|c| c.milestone == Some(Milestone::M2) && c.kind == CardKind::Build)
+            .collect();
+        let adopted = experiments
+            .iter()
+            .filter(|c| c.state == CardState::Merged)
+            .count() as i64;
+        let n = experiments.len() as i64;
+        assert_eq!(arg_int(tally, "experiments"), n, "one card per experiment");
+        assert_eq!(arg_int(tally, "adopted"), adopted, "adopted ones merged");
+        assert_eq!(
+            arg_int(tally, "negative_results"),
+            n - adopted,
+            "a negative result leaves no merge"
+        );
+        assert!(n >= arg_int(tally, "min_experiments"), "minimum met");
+    }
+
+    #[test]
+    fn every_briefing_follows_the_screen_5_rules() {
+        for name in scenario_names().unwrap() {
+            let mut mock = MockEngine::load(&name).unwrap();
+            mock.play_to_end().unwrap();
+            let st = mock.state().clone();
+            if let Ok(v) = mock.query("briefings", &serde_json::Value::Null) {
+                // `b` lists past briefings newest first (§26.6).
+                let list: Vec<Briefing> = serde_json::from_value(v).unwrap();
+                assert!(
+                    list.windows(2).all(|w| w[0].period_to >= w[1].period_to),
+                    "{name}: briefings newest first"
+                );
+            }
+            for b in briefings_of(&mut mock) {
+                let id = &b.briefing_id;
+                match b.scope {
+                    BriefingScope::GoalDone => {
+                        // §27.10: the proof block is the last milestone's bundle; trusted_base only here.
+                        let proof = b
+                            .proof
+                            .as_ref()
+                            .unwrap_or_else(|| panic!("{name} {id}: proof"));
+                        assert_eq!(proof.milestone, Milestone::M3, "{name} {id}");
+                        assert_eq!(Some(&proof.goal_id), b.goal_id.as_ref(), "{name} {id}");
+                        let tb = b
+                            .trusted_base
+                            .as_ref()
+                            .unwrap_or_else(|| panic!("{name} {id}: trusted_base"));
+                        // §25.6 entry: the briefing exists only when every required proof passed, and a
+                        // flaky or unrun required proof is not a pass (§27.8 rules 10, 15).
+                        for a in &proof.artifacts {
+                            if a.required {
+                                assert!(
+                                    a.status == "pass" && !a.flaky,
+                                    "{name} {id}: {}",
+                                    a.artifact_id
+                                );
+                            }
+                        }
+                        // §27.6 proof order: proof_ready with the same bundle came before briefing_ready.
+                        let ready = mock.sent().iter().position(|e| {
+                            matches!(&e.body, UxEventBody::BriefingReady { briefing_id, .. } if briefing_id == id)
+                        });
+                        if let Some(ready) = ready {
+                            let proof_at = mock.sent().iter().position(|e| {
+                                matches!(&e.body, UxEventBody::ProofReady { bundle_id, milestone: Milestone::M3, .. }
+                                    if *bundle_id == proof.bundle_id)
+                            });
+                            assert!(
+                                proof_at.is_some_and(|p| p < ready),
+                                "{name} {id}: proof_ready before briefing_ready"
+                            );
+                        }
+                        let gid = b.goal_id.as_deref().unwrap();
+                        let g = goal_row(&st, gid);
+                        let cards = cards_of(&st, gid);
+                        // §25.6 entry: every card ended (merged, or an experiment with no commit).
+                        assert!(
+                            cards.iter().all(|c| matches!(
+                                c.state,
+                                CardState::Merged | CardState::Cancelled
+                            )),
+                            "{name} {id}: every card ended"
+                        );
+                        // The result summary counts the goal's cards and merges, and its verify share.
+                        assert_eq!(
+                            (b.stats.cards_done, b.stats.cards_total, b.stats.merges),
+                            (cards.len() as i64, g.cards_total, g.cards_merged),
+                            "{name} {id}: stats"
+                        );
+                        assert_eq!(b.verify_share, g.verify_share, "{name} {id}");
+                        // Hard-to-undo changes: exactly those of the goal's merged cards (U57).
+                        let flagged: Vec<OneWayKind> = cards
+                            .iter()
+                            .filter(|c| c.state == CardState::Merged)
+                            .flat_map(|c| c.one_way.clone())
+                            .collect();
+                        let listed: Vec<OneWayKind> = b.one_way.iter().map(|f| f.kind).collect();
+                        assert_eq!(listed, flagged, "{name} {id}: hard-to-undo changes");
+                        // The trusted base names the vendors whose models judged.
+                        let mut judges: Vec<String> = Vec::new();
+                        for m in b.stats.models.iter().filter(|m| m.verdicts > 0) {
+                            if !judges.contains(&m.vendor) {
+                                judges.push(m.vendor.clone());
+                            }
+                        }
+                        assert_eq!(tb.judge_vendors, judges, "{name} {id}: judges");
+                        // Review mode: a person took every change of the acceptance tests (§25.5 U54).
+                        if g.approval_mode == ApprovalMode::ReviewImportant {
+                            assert!(
+                                b.amendments.iter().all(|a| a.decided_by == "human"),
+                                "{name} {id}: decided by a person in review mode"
+                            );
+                        }
+                        // The landing block and keys follow the goal's phase (§25.0, §25.6, U31).
+                        let landing = b.landing.as_ref().unwrap();
+                        let applies = b
+                            .actions
+                            .iter()
+                            .filter(|s| s.action == Some(ActionKind::LandingApply))
+                            .count();
+                        let copies: Vec<&Vec<String>> = b
+                            .actions
+                            .iter()
+                            .filter_map(|s| s.copy.as_ref().map(|c| &c.argv))
+                            .collect();
+                        match g.phase {
+                            GoalPhase::Landed => {
+                                let want = format!("refs/heads/orch/{gid}");
+                                assert_eq!(
+                                    (landing.state, landing.r#ref.as_deref(), applies),
+                                    (LandingStateKind::Landed, Some(want.as_str()), 0),
+                                    "{name} {id}: landed"
+                                );
+                                let switch = format!("orch/{gid}");
+                                assert_eq!(
+                                    copies,
+                                    [&vec!["git".to_owned(), "switch".to_owned(), switch]],
+                                    "{name} {id}: the switch command to copy"
+                                );
+                            }
+                            GoalPhase::Briefing => {
+                                assert_eq!(
+                                    (landing.target, landing.state),
+                                    (g.landing_target, LandingStateKind::NotLanded),
+                                    "{name} {id}"
+                                );
+                                let two = specs_with_key(&b.actions, "2");
+                                assert!(
+                                    applies == 1
+                                        && two.len() == 1
+                                        && two[0].action == Some(ActionKind::LandingApply),
+                                    "{name} {id}: 2 lands"
+                                );
+                                assert!(copies.is_empty(), "{name} {id}");
+                            }
+                            other => panic!("{name} {id}: goal in {other:?}"),
+                        }
+                        if g.playbook == PlaybookKind::Hillclimb {
+                            assert_tally_matches_m2(&b, &st);
+                        }
+                    }
+                    _ => {
+                        // §26.6: away and morning cover every goal; the trusted base is goal-done only.
+                        assert!(b.goal_id.is_none(), "{name} {id}");
+                        assert!(b.trusted_base.is_none(), "{name} {id}");
+                        assert!(b.landing.is_none() && b.outputs.is_empty(), "{name} {id}");
+                        // What happened in the period: its proof, its merges and their flags.
+                        if let Some(p) = &b.proof {
+                            assert!(
+                                (b.period_from..=b.period_to).contains(&p.created_at),
+                                "{name} {id}: a proof of the period"
+                            );
+                        }
+                        let merged: Vec<&CardRow> = st
+                            .cards
+                            .iter()
+                            .filter(|c| c.state == CardState::Merged)
+                            .collect();
+                        assert!(b.stats.merges <= merged.len() as i64, "{name} {id}: merges");
+                        for f in &b.one_way {
+                            assert!(
+                                merged.iter().any(|c| c.one_way.contains(&f.kind)),
+                                "{name} {id}: {:?} on a merged card",
+                                f.kind
+                            );
+                        }
+                        for i in &b.items {
+                            if let Some(t) = &i.target {
+                                assert_target_exists(&st, t, &format!("{name} {id}"));
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = &b.proof {
+                    for a in &p.artifacts {
+                        assert_eq!(a.sha, p.sha, "{name} {id}: proof made on the bundle's tree");
+                        if a.flaky {
+                            assert_ne!(
+                                a.status, "pass",
+                                "{name} {id}: a flaky proof is not a pass"
+                            );
+                        }
+                    }
+                }
+                for a in &b.amendments {
+                    if a.kind == "weaken" {
+                        assert_eq!(
+                            a.decided_by, "human",
+                            "{name} {id}: weakening is never automatic"
+                        );
+                    }
+                }
+                for s in &b.actions {
+                    assert!(
+                        !HOME_KEYS.contains(&s.key.as_str()),
+                        "{name} {id}: key {}",
+                        s.key
+                    );
+                    assert!(!s.human_only || s.needs_confirm, "{name} {id}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s5_web_opens_only_on_request_with_the_proof_inline_and_the_diff_one_key_away() {
+        let mut mock = MockEngine::load("s5_web").unwrap();
+        let start = mock.snapshot().unwrap();
+        assert_eq!(goal_row(&start, "G3").phase, GoalPhase::Running);
+        // The M3 proof is announced first; the briefing follows it (§25.6 entry, §27.6 proof order).
+        mock.advance(30.0).unwrap();
+        assert_eq!(goal_row(mock.state(), "G3").phase, GoalPhase::Running);
+        assert_eq!(mock.state().unread_briefings, 0);
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        let g = goal_row(&st, "G3");
+        assert_eq!(g.phase, GoalPhase::Briefing);
+        assert_eq!(g.briefing_id.as_deref(), Some("B7"));
+        assert_eq!(st.unread_briefings, 1);
+        // Not a modal: a banner and the newest 'for your information' item; nothing to decide.
+        assert!(st.banners.iter().any(|b| b.banner_id == "briefing:B7"));
+        assert!(st.todo.decide_now.is_empty());
+        let newest = newest_fyi(&st);
+        assert_eq!(newest.kind, TodoKind::BriefingUnread);
+        assert_eq!(newest.target.as_ref().unwrap().id, "B7");
+        assert_eq!(newest.actions[0].query.as_deref(), Some("briefing"));
+        // Review mode: the goal waits for the landing confirm, also as a landing item (§25.0, §26.4).
+        let pending = st
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.item_id == "landing_pending:G3")
+            .unwrap();
+        assert_eq!(pending.actions[0].action, Some(ActionKind::LandingApply));
+
+        let b = briefing_of(&mut mock);
+        assert_eq!(
+            (b.scope, b.goal_id.as_deref()),
+            (BriefingScope::GoalDone, Some("G3"))
+        );
+        // The proof bundle and the hard-to-undo change are in the briefing; the diff is only a query.
+        let proof = b.proof.as_ref().unwrap();
+        let announced = sent_at(&mock, |e| matches!(e, UxEventBody::ProofReady { .. }));
+        let ready = sent_at(&mock, |e| matches!(e, UxEventBody::BriefingReady { .. }));
+        assert!(announced < ready);
+        match &mock.sent()[announced].body {
+            UxEventBody::ProofReady { bundle_id, .. } => assert_eq!(bundle_id, &proof.bundle_id),
+            _ => unreachable!(),
+        }
+        let one_way: Vec<OneWayKind> = b.one_way.iter().map(|f| f.kind).collect();
+        let flagged: Vec<OneWayKind> = st.cards.iter().flat_map(|c| c.one_way.clone()).collect();
+        assert_eq!(
+            one_way, flagged,
+            "every merged hard-to-undo change is listed"
+        );
+        let diff: DiffView = query_as(&mut mock, "diff");
+        assert!(!diff.files.is_empty());
+        // Quick check for the web: command, local URL, smoke result (§25.6 table).
+        match &b.outputs[..] {
+            [OutputBlock::WebBlock(w)] => {
+                assert!(w.url.starts_with("http://127.0.0.1:") && w.smoke_ok);
+                assert_eq!(w.run.argv, ["npm", "run", "dev"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let landing = b.landing.as_ref().unwrap();
+        assert_eq!(
+            (landing.target, landing.state),
+            (g.landing_target, LandingStateKind::NotLanded)
+        );
+        // The last merge, the goal's end-to-end acceptance card, is the one 4 undoes.
+        let (merge_id, card_id, _) = last_merge(&mock);
+        assert_eq!(b.undo_merge_id.as_ref(), Some(&merge_id));
+        let last = st.cards.iter().find(|c| c.card_id == card_id).unwrap();
+        assert_eq!(
+            (last.kind, last.milestone),
+            (CardKind::Test, Some(Milestone::M3))
+        );
+        // 2 land, 3 next feature goal, 4 undo (§25.6 footer).
+        let key = |k: &str| {
+            let s = specs_with_key(&b.actions, k);
+            assert_eq!(s.len(), 1, "key {k}");
+            s[0].clone()
+        };
+        let land = key("2");
+        assert_eq!(land.action, Some(ActionKind::LandingApply));
+        assert!(land.needs_confirm && !land.human_only);
+        assert_eq!(key("3").action, Some(ActionKind::GoalFollowup));
+        let undo = key("4");
+        assert_eq!(undo.action, Some(ActionKind::UndoLastMerge));
+        assert!(undo.needs_confirm && undo.destructive && !undo.human_only);
+
+        let read = ActionParams::BriefingMarkRead {
+            briefing_id: "B7".into(),
+        };
+        assert_eq!(
+            act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
+            ActionStatus::Done
+        );
+        assert!(!fyi_has(mock.state(), "briefing_unread:B7"));
+        let banner = mock
+            .state()
+            .banners
+            .iter()
+            .find(|x| x.banner_id == "briefing:B7")
+            .unwrap();
+        assert!(
+            banner.expires_at.is_some_and(|t| t <= mock.now()),
+            "read: the banner goes"
+        );
+        let next = mock
+            .act(&request(
+                "n",
+                ActionKind::GoalFollowup,
+                None,
+                ActionParams::GoalFollowup {
+                    goal_id: "G3".into(),
+                },
+            ))
+            .unwrap();
+        assert_eq!(
+            (next.status, next.result),
+            (
+                ActionStatus::Accepted,
+                Some(ActionResult::Goal {
+                    goal_id: "G4".into()
+                })
+            )
+        );
+        let st = mock.state();
+        let g4 = goal_row(st, "G4");
+        assert_eq!(
+            (g4.phase, g4.repo_id.as_str()),
+            (GoalPhase::Intake, "R1"),
+            "screen 0 for the same repository"
+        );
+        assert!(g4.started_at <= mock.now(), "made by this request");
+        assert_eq!(st.phase0[0].folder.kind, FolderKind::Git);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s5_proof_web_opens_the_screenshot_by_id_and_reads_the_state_chart_as_text() {
+        let mut mock = MockEngine::load("s5_proof_web").unwrap();
+        mock.play_to_end().unwrap();
+        let b = briefing_of(&mut mock);
+        let proof = b.proof.clone().unwrap();
+        let whole: ProofBundle = query_as(&mut mock, "proof");
+        assert_eq!(whole, proof, "the proof query gives the briefing's bundle");
+        let shot = artifact_of(&proof, ProofKind::Screenshot);
+        let chart = artifact_of(&proof, ProofKind::StateChart);
+        assert!(shot.required && shot.status == "pass");
+        // Unexercised transitions are a note: the chart passes and the goal still has its briefing.
+        assert_eq!(
+            proof.unexercised_transitions,
+            ["loading->error", "results->empty"]
+        );
+        assert!(!chart.required && chart.status == "pass" && chart.proof_id.is_none());
+        // o on the state chart, a text kind, sends no action: its Mermaid source comes from the
+        // proof_text query into a read-only overlay (§26.11, §27.10).
+        let text: DisplayText = query_as(&mut mock, "proof_text");
+        assert_eq!(text.origin, TextOrigin::Engine);
+        assert!(text.text.starts_with("stateDiagram-v2"));
+        for t in &proof.unexercised_transitions {
+            let (from, to) = t.split_once("->").unwrap();
+            assert!(text.text.contains(&format!("{from} --> {to}")), "{t}");
+        }
+        // The engine gives paths only for pictures in the goal's proofs folder (§27.5 proof_open):
+        // every proof_open the scenario answers names a picture of the bundle.
+        let path = orch_mock::scenario_dir().join("s5_proof_web.json");
+        let sc: orch_mock::Scenario =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut opened = 0;
+        for r in sc
+            .responses
+            .iter()
+            .filter(|r| r.when.action == ActionKind::ProofOpen)
+        {
+            let id = r.when.params.as_ref().unwrap()["artifact_id"]
+                .as_str()
+                .unwrap();
+            let a = proof
+                .artifacts
+                .iter()
+                .find(|a| a.artifact_id == id)
+                .unwrap();
+            let file = a.file.as_deref().unwrap();
+            assert!(
+                a.kind == ProofKind::Screenshot
+                    && file.starts_with("proofs/G3/")
+                    && (file.ends_with(".png") || file.ends_with(".jpg")),
+                "proof_open answers a picture only: {id}"
+            );
+            opened += 1;
+        }
+        assert_eq!(opened, 1);
+        // o on the picture: proof_open carries only the artifact id and gets a file in the state folder.
+        let r = mock
+            .act(&request(
+                "o1",
+                ActionKind::ProofOpen,
+                None,
+                ActionParams::ProofOpen {
+                    artifact_id: shot.artifact_id.clone(),
+                },
+            ))
+            .unwrap();
+        assert_eq!(r.status, ActionStatus::Done);
+        let Some(ActionResult::ProofFilePath { path }) = r.result else {
+            panic!("{:?}", r.result)
+        };
+        assert!(path.ends_with(shot.file.as_deref().unwrap()));
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s5_trusted_base_lists_engine_facts_and_puts_the_human_weakening_first() {
+        let mut mock = MockEngine::load("s5_trusted_base").unwrap();
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        let b = briefing_of(&mut mock);
+        let tb = b.trusted_base.as_ref().unwrap();
+        assert!(tb.acceptance_count > 0 && !tb.acceptance_ref.is_empty());
+        let mut checks = tb.checks.clone();
+        checks.sort();
+        checks.dedup();
+        assert_eq!(checks.len(), tb.checks.len(), "checks that ran, once each");
+        assert!(!tb.stubs_assumptions.is_empty());
+        // What changed from the request: everything, the weakening first; in review mode a person
+        // took each replan (§25.5 U54).
+        let kinds: Vec<(&str, &str)> = b
+            .amendments
+            .iter()
+            .map(|a| (a.kind.as_str(), a.decided_by.as_str()))
+            .collect();
+        assert_eq!(kinds, [("weaken", "human"), ("neutral", "human")]);
+        for a in &b.amendments {
+            assert!(
+                !a.tests.is_empty() && !a.evidence.is_empty(),
+                "{}",
+                a.card_id
+            );
+            // The change came with a replan: a plan card of this goal that merged.
+            let plan = st.cards.iter().find(|c| c.card_id == a.card_id).unwrap();
+            assert_eq!(
+                (plan.goal_id.as_str(), plan.kind, plan.state),
+                ("G3", CardKind::Plan, CardState::Merged),
+                "{}",
+                a.card_id
+            );
+            for t in &a.evidence {
+                assert_target_exists(&st, t, &a.card_id);
+            }
+        }
+        // Idle rules are only shown: no briefing action touches rules.
+        assert_eq!(b.idle_rules, ["ruff:B006", "judge:comment_flood"]);
+        for s in &b.actions {
+            assert!(matches!(
+                s.action,
+                Some(
+                    ActionKind::LandingApply | ActionKind::GoalFollowup | ActionKind::UndoLastMerge
+                )
+            ));
+        }
+        // A flaky proof and one that did not run are optional and neither counts as a pass.
+        let proof = b.proof.as_ref().unwrap();
+        let flaky: Vec<&ProofArtifact> = proof.artifacts.iter().filter(|a| a.flaky).collect();
+        let not_run: Vec<&ProofArtifact> = proof
+            .artifacts
+            .iter()
+            .filter(|a| a.status == "skipped")
+            .collect();
+        assert_eq!((flaky.len(), not_run.len()), (1, 1));
+        for a in flaky.iter().chain(&not_run) {
+            assert!(!a.required && a.status != "pass", "{}", a.artifact_id);
+        }
+        assert!(mock.requests().is_empty());
+    }
+
+    #[test]
+    fn s5_lesson_suggest_turns_a_repeated_mistake_into_a_gardening_goal() {
+        let mut mock = MockEngine::load("s5_lesson_suggest").unwrap();
+        // Found while the goal ran: the item is there before the last card merges.
+        let start = mock.state().clone();
+        let item = start
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.item_id == "lesson_suggest:N3")
+            .unwrap()
+            .clone();
+        assert!(item.created_at > goal_row(&start, "G3").started_at && item.created_at < start.at);
+        let keys: Vec<(&str, Option<ActionKind>, Option<&str>)> = item
+            .actions
+            .iter()
+            .map(|s| (s.key.as_str(), s.action, s.query.as_deref()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("enter", Some(ActionKind::LessonAccept), None),
+                ("x", Some(ActionKind::LessonDismiss), None),
+                ("d", None, Some("lesson")),
+            ]
+        );
+        assert!(
+            item.actions
+                .iter()
+                .all(|s| !s.human_only && !s.needs_confirm)
+        );
+        mock.play_to_end().unwrap();
+        let suggested = |id: &'static str| move |e: &UxEventBody| matches!(e, UxEventBody::LessonSuggested { lesson_id } if lesson_id == id);
+        let ready = sent_at(&mock, |e| matches!(e, UxEventBody::BriefingReady { .. }));
+        assert!(
+            sent_at(&mock, suggested("N4")) > ready,
+            "setup: after the first briefing"
+        );
+
+        let b = briefing_of(&mut mock);
+        let [l] = &b.lessons[..] else {
+            panic!("{:?}", b.lessons)
+        };
+        assert_eq!(
+            (l.lesson_id.as_str(), l.source.as_str(), l.state.as_str()),
+            ("N3", "recurrence", "suggested")
+        );
+        // The same signature on two of the goal's cards.
+        let mut cards: Vec<&str> = l
+            .evidence
+            .iter()
+            .filter(|t| t.kind == ids::Kind::Card)
+            .map(|t| t.id.as_str())
+            .collect();
+        cards.dedup();
+        assert!(
+            l.occurrences >= 2 && cards.len() >= 2,
+            "the same signature on two cards"
+        );
+        for c in &cards {
+            assert_eq!(
+                mock.state()
+                    .cards
+                    .iter()
+                    .find(|x| x.card_id == *c)
+                    .map(|x| x.goal_id.as_str()),
+                Some("G3"),
+                "{c}"
+            );
+        }
+        assert_eq!(l.guard_kind, GuardKind::LintRule);
+        let one: LessonCandidate = query_as(&mut mock, "lesson");
+        assert_eq!(&one, l);
+        let all: Vec<LessonCandidate> = query_as(&mut mock, "lessons");
+        let setup = all.iter().find(|c| c.source == "setup").unwrap();
+        assert!(setup.occurrences == 0 && setup.signature.starts_with("guardrail_missing:"));
+        assert!(!b.lessons.iter().any(|c| c.lesson_id == setup.lesson_id));
+
+        let accept = mock
+            .act(&request(
+                "a",
+                ActionKind::LessonAccept,
+                None,
+                ActionParams::LessonAccept {
+                    lesson_id: "N3".into(),
+                },
+            ))
+            .unwrap();
+        assert_eq!(accept.status, ActionStatus::Accepted);
+        let Some(ActionResult::Goal { goal_id }) = accept.result else {
+            panic!("{:?}", accept.result)
+        };
+        let st = mock.state();
+        let g = goal_row(st, &goal_id);
+        assert_eq!(
+            (g.playbook, g.phase, g.repo_id.as_str()),
+            (PlaybookKind::Gardening, GoalPhase::Preparing, "R1")
+        );
+        assert!(g.started_at <= mock.now(), "made by this Enter");
+        // That Enter is the blueprint's confirmation: no questions, confirmed by the person.
+        let s = st.phase0.iter().find(|s| s.goal_id == goal_id).unwrap();
+        assert!(s.questions.is_empty());
+        let confirmed = s.blueprint.as_ref().unwrap().confirmed.as_ref().unwrap();
+        assert!(confirmed.by == "human" && confirmed.at <= mock.now());
+        assert!(!fyi_has(st, "lesson_suggest:N3"));
+        let dismiss = ActionParams::LessonDismiss {
+            lesson_id: setup.lesson_id.clone(),
+        };
+        assert_eq!(
+            act_ok(&mut mock, "x", ActionKind::LessonDismiss, dismiss),
+            ActionStatus::Done
+        );
+        assert!(!fyi_has(mock.state(), "lesson_suggest:N4"));
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s5_landing_branch_asks_one_ordinary_confirm_then_lands_on_the_orch_branch() {
+        let mut mock = MockEngine::load("s5_landing_branch").unwrap();
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        assert_eq!(goal_row(&st, "G3").phase, GoalPhase::Briefing);
+        let pending = st
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.kind == TodoKind::LandingPending)
+            .unwrap();
+        let enter = &pending.actions[0];
+        assert_eq!(enter.action, Some(ActionKind::LandingApply));
+        assert!(enter.needs_confirm && !enter.human_only);
+        let b = briefing_of(&mut mock);
+        let landing = b.landing.as_ref().unwrap();
+        assert_eq!(
+            (landing.target, landing.state),
+            (
+                goal_row(&st, "G3").landing_target,
+                LandingStateKind::NotLanded
+            )
+        );
+        let apply = request(
+            "l",
+            ActionKind::LandingApply,
+            None,
+            ActionParams::LandingApply {
+                goal_id: "G3".into(),
+                target: LandingTarget::Branch,
+            },
+        );
+        let r = mock.act(&apply).unwrap();
+        assert_eq!(r.status, ActionStatus::NeedsConfirm);
+        let ch = r.challenge.unwrap();
+        assert!(!ch.human_only, "an ordinary Enter modal");
+        assert_eq!(ch.op, ActionKind::LandingApply);
+        assert_eq!(
+            arg_int(&ch.op_label, "commits"),
+            b.stats.merges,
+            "the modal shows how many commits land"
+        );
+        assert_eq!(mock.state().seq, st.seq, "nothing happens before Enter");
+        assert_eq!(
+            mock.act(&confirm_of("c", &ch)).unwrap().status,
+            ActionStatus::Accepted
+        );
+        assert_eq!(
+            landings_after(&mock, st.seq),
+            [
+                (1, LandingTarget::Branch, LandingStateKind::Landing),
+                (1, LandingTarget::Branch, LandingStateKind::Landed),
+            ]
+        );
+        assert_eq!(goal_row(mock.state(), "G3").phase, GoalPhase::Landed);
+        assert!(!fyi_has(mock.state(), "landing_pending:G3"));
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s5_landing_main_refused_dirty_falls_back_to_the_branch_and_says_why() {
+        let mut mock = MockEngine::load("s5_landing_main_refused_dirty").unwrap();
+        mock.play_to_end().unwrap();
+        let folder: FolderInfo = query_as(&mut mock, "folder");
+        assert_eq!(folder.default_branch.as_deref(), Some("main"));
+        let dirty = folder.dirty_files.unwrap();
+        assert!(dirty > 0, "uncommitted files on the person's main");
+        let st = mock.state().clone();
+        assert_eq!(goal_row(&st, "G3").landing_target, LandingTarget::Main);
+        assert!(fyi_has(&st, "landing_pending:G3"));
+        let apply = request(
+            "l",
+            ActionKind::LandingApply,
+            None,
+            ActionParams::LandingApply {
+                goal_id: "G3".into(),
+                target: LandingTarget::Main,
+            },
+        );
+        let r = mock.act(&apply).unwrap();
+        let ch = r.challenge.unwrap();
+        assert!(r.status == ActionStatus::NeedsConfirm && !ch.human_only);
+        assert_eq!(
+            mock.act(&confirm_of("c", &ch)).unwrap().status,
+            ActionStatus::Accepted
+        );
+        // Fast-forward only: a dirty main is refused and the same apply lands on the branch.
+        use LandingStateKind as S;
+        use LandingTarget as T;
+        assert_eq!(
+            landings_after(&mock, st.seq),
+            [
+                (1, T::Main, S::Landing),
+                (1, T::Main, S::Failed),
+                (2, T::Branch, S::Landing),
+                (2, T::Branch, S::Landed),
+            ]
+        );
+        let why = mock
+            .state()
+            .banners
+            .iter()
+            .find(|b| b.banner_id == "landing:G3")
+            .unwrap();
+        assert_eq!(
+            arg_int(&why.message, "dirty_files"),
+            dirty,
+            "the reason shown"
+        );
+        assert_eq!(
+            why.message.args.get("fallback"),
+            Some(&Scalar::Str("orch/G3".into()))
+        );
+        assert_eq!(goal_row(mock.state(), "G3").phase, GoalPhase::Landed);
+        assert!(!fyi_has(mock.state(), "landing_pending:G3"));
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s5_undo_reverts_the_last_card_once_and_holds_it_without_a_strike() {
+        let mut mock = MockEngine::load("s5_undo").unwrap();
+        mock.play_to_end().unwrap();
+        let b = briefing_of(&mut mock);
+        let (merge_id, card_id, short_sha) = last_merge(&mock);
+        assert_eq!(b.undo_merge_id.as_ref(), Some(&merge_id));
+        // 4: (1) the last card, (2) the whole goal; both an ordinary confirm (§25.6, U32).
+        let four: Vec<Option<ActionKind>> = specs_with_key(&b.actions, "4")
+            .iter()
+            .map(|s| s.action)
+            .collect();
+        assert_eq!(
+            four,
+            [Some(ActionKind::UndoLastMerge), Some(ActionKind::UndoGoal)]
+        );
+        for s in specs_with_key(&b.actions, "4") {
+            assert!(s.needs_confirm && s.destructive && !s.human_only);
+        }
+        let merged_before = goal_row(mock.state(), "G3").cards_merged;
+        let seq = mock.state().seq;
+        let mut undo = request(
+            "u",
+            ActionKind::UndoLastMerge,
+            None,
+            ActionParams::UndoLastMerge {
+                goal_id: Some("G3".into()),
+                repo_id: None,
+            },
+        );
+        undo.expect.merge_id = b.undo_merge_id.clone();
+        let r = mock.act(&undo).unwrap();
+        assert_eq!(r.status, ActionStatus::NeedsConfirm);
+        let ch = r.challenge.unwrap();
+        assert!(!ch.human_only && ch.op == ActionKind::UndoLastMerge);
+        assert_eq!(
+            mock.act(&confirm_of("c", &ch)).unwrap().status,
+            ActionStatus::Accepted
+        );
+        let undos: Vec<(String, String)> = mock
+            .sent()
+            .iter()
+            .filter(|e| e.seq > seq)
+            .filter_map(|e| match &e.body {
+                UxEventBody::Undo {
+                    merge_id, state, ..
+                } => Some((merge_id.clone(), state.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            undos,
+            [
+                (merge_id.clone(), "queued".to_owned()),
+                (merge_id.clone(), "done".to_owned())
+            ]
+        );
+        let st = mock.state().clone();
+        let c = st.cards.iter().find(|c| c.card_id == card_id).unwrap();
+        let hold = c.hold.as_ref().unwrap();
+        assert_eq!(
+            (c.state, hold.hold_kind, hold.strikes),
+            (CardState::Held, HoldKind::HumanUndo, 0),
+            "not a lineage failure"
+        );
+        assert_eq!(goal_row(&st, "G3").cards_merged, merged_before - 1);
+        let item = st
+            .todo
+            .decide_now
+            .iter()
+            .find(|i| i.kind == TodoKind::Unhold)
+            .unwrap();
+        assert_eq!(item.target.as_ref().unwrap().id, card_id);
+        assert_eq!(item.actions[0].query.as_deref(), Some("diagnosis"));
+        // Enter: the three-tab diagnosis of this hold (§25.6: the person picks a hint or skips).
+        let diag: FailureDiagnosis = query_as(&mut mock, "diagnosis");
+        assert_eq!(
+            (
+                diag.card_id.as_str(),
+                diag.lineage_id.as_str(),
+                diag.hold_kind,
+                diag.strikes
+            ),
+            (
+                card_id.as_str(),
+                c.lineage_id.as_str(),
+                HoldKind::HumanUndo,
+                0
+            )
+        );
+        // Not a failure: the attempt behind the merge passed its checks and its judge, and the change
+        // shown is the one reverted.
+        let a = diag.attempts.last().unwrap();
+        assert_eq!(
+            (a.outcome, a.verdict, a.failed_tests.len()),
+            (Outcome::Succeeded, Some(VerdictValue::Pass), 0)
+        );
+        assert_eq!(diag.diff.head_short, short_sha);
+        assert!(
+            diag.premise_report.is_none()
+                && diag.same_gate.is_none()
+                && diag.recommended_route.is_none()
+        );
+        // Only 1 hint (lifting a human_undo hold is human-only, §27.5) and 3 skip (ordinary confirm).
+        let menu: Vec<(&str, Option<ActionKind>, bool, bool)> = diag
+            .actions
+            .iter()
+            .map(|s| (s.key.as_str(), s.action, s.human_only, s.needs_confirm))
+            .collect();
+        assert_eq!(
+            menu,
+            [
+                ("1", Some(ActionKind::HoldRetryHint), true, true),
+                ("3", Some(ActionKind::HoldSkipCard), false, true),
+            ]
+        );
+        // One step only: the same merge cannot be undone again.
+        undo.request_id = "u2".into();
+        assert_eq!(mock.act(&undo).unwrap().status, ActionStatus::Stale);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s5_ml_auto_lands_by_itself_and_keeps_the_weak_isolation_badge() {
+        let mut mock = MockEngine::load("s5_ml").unwrap();
+        let g = goal_row(mock.state(), "G2");
+        assert_eq!(
+            (g.approval_mode, g.metric_scoring),
+            (ApprovalMode::Auto, Some(MetricScoring::Local))
+        );
+        mock.play_to_end().unwrap();
+        assert!(mock.requests().is_empty(), "nobody pressed a key");
+        let ready = sent_at(&mock, |e| matches!(e, UxEventBody::BriefingReady { .. }));
+        let landed = sent_at(&mock, |e| {
+            matches!(
+                e,
+                UxEventBody::Landing {
+                    state: LandingStateKind::Landed,
+                    ..
+                }
+            )
+        });
+        assert!(
+            landed < ready,
+            "Auto lands before screen 5 shows the result"
+        );
+        assert_eq!(
+            landings_after(&mock, 0),
+            [
+                (1, LandingTarget::Branch, LandingStateKind::Landing),
+                (1, LandingTarget::Branch, LandingStateKind::Landed),
+            ]
+        );
+        let st = mock.state().clone();
+        let g = goal_row(&st, "G2");
+        assert_eq!(
+            (g.phase, g.metric_scoring),
+            (GoalPhase::Landed, Some(MetricScoring::Local))
+        );
+        // Auto: no landing item.
+        assert!(
+            !st.todo
+                .fyi
+                .iter()
+                .any(|i| i.kind == TodoKind::LandingPending)
+        );
+        let b = briefing_of(&mut mock);
+        let landing = b.landing.as_ref().unwrap();
+        assert_eq!(
+            (landing.state, landing.r#ref.as_deref()),
+            (LandingStateKind::Landed, Some("refs/heads/orch/G2"))
+        );
+        assert!(
+            !b.actions
+                .iter()
+                .any(|s| s.action == Some(ActionKind::LandingApply))
+        );
+        // U31: the switch command to copy, as a structured command.
+        let copies: Vec<&CommandSpec> = b.actions.iter().filter_map(|s| s.copy.as_ref()).collect();
+        let [switch] = &copies[..] else {
+            panic!("{copies:?}")
+        };
+        assert_eq!(switch.argv, ["git", "switch", "orch/G2"]);
+        let proof = b.proof.as_ref().unwrap();
+        let metric = artifact_of(proof, ProofKind::Metric)
+            .metric
+            .clone()
+            .unwrap();
+        assert_eq!(metric.fold, "confirm");
+        assert!(metric.value - metric.baseline.unwrap() > metric.noise_band);
+        let [OutputBlock::MlBlock(ml)] = &b.outputs[..] else {
+            panic!("{:?}", b.outputs)
+        };
+        assert_eq!(
+            (ml.metric_name.as_str(), ml.score_mean, ml.baseline),
+            (metric.name.as_str(), metric.value, metric.baseline)
+        );
+        assert!(ml.seeds >= 2, "mean and seed spread");
+        assert_eq!(
+            (ml.submission_path.as_ref(), ml.submission_ok),
+            (None, None),
+            "not a competition"
+        );
+        assert_eq!(
+            required_kinds(proof),
+            [ProofKind::Metric, ProofKind::LimitCheck],
+            "hillclimb's required proofs"
+        );
+        // Negative results leave no commit: the merges are fewer than the cards that ended.
+        assert_tally_matches_m2(&b, &st);
+        assert!(b.stats.merges < b.stats.cards_done);
+    }
+
+    #[test]
+    fn s5_proof_ml_shows_the_confirm_fold_metric_beyond_noise_and_the_submission_limits() {
+        let mut mock = MockEngine::load("s5_proof_ml").unwrap();
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        assert_eq!(
+            goal_row(&st, "G5").metric_scoring,
+            Some(MetricScoring::Docker)
+        );
+        let b = briefing_of(&mut mock);
+        let proof = b.proof.clone().unwrap();
+        assert_eq!(query_as::<ProofBundle>(&mut mock, "proof"), proof);
+        assert_eq!(
+            required_kinds(&proof),
+            [ProofKind::Metric, ProofKind::LimitCheck]
+        );
+        let metric = artifact_of(&proof, ProofKind::Metric)
+            .metric
+            .clone()
+            .unwrap();
+        assert_eq!(metric.fold, "confirm", "the confirm fold only at M3");
+        let gain = metric.value - metric.baseline.unwrap();
+        assert!(
+            gain > metric.noise_band,
+            "beyond the noise band: an improvement"
+        );
+        let [OutputBlock::MlBlock(ml)] = &b.outputs[..] else {
+            panic!("{:?}", b.outputs)
+        };
+        assert_eq!(
+            (ml.score_mean, ml.baseline),
+            (metric.value, metric.baseline)
+        );
+        assert_eq!(
+            (ml.submission_path.as_deref(), ml.submission_ok),
+            (Some("submission.csv"), Some(true))
+        );
+        let limits = &artifact_of(&proof, ProofKind::LimitCheck).title;
+        assert!(arg_int(limits, "runtime_s") <= arg_int(limits, "runtime_limit_s"));
+        assert!(arg_int(limits, "memory_mib") <= arg_int(limits, "memory_limit_mib"));
+        assert!(arg_int(limits, "submissions_left") >= 1);
+        assert_eq!(limits.args.get("format_ok"), Some(&Scalar::Bool(true)));
+        assert_eq!(
+            limits.args.get("file"),
+            Some(&Scalar::Str("submission.csv".into()))
+        );
+        assert_tally_matches_m2(&b, &st);
+        let transcript: DisplayText = query_as(&mut mock, "proof_text");
+        assert!(transcript.origin == TextOrigin::Worker && transcript.tainted);
+    }
+
+    #[test]
+    fn s5_proof_cli_gives_every_transcript_a_copyable_command_and_tainted_output() {
+        let mut mock = MockEngine::load("s5_proof_cli").unwrap();
+        mock.play_to_end().unwrap();
+        let b = briefing_of(&mut mock);
+        let proof = b.proof.clone().unwrap();
+        assert_eq!(query_as::<ProofBundle>(&mut mock, "proof"), proof);
+        for a in &proof.artifacts {
+            assert_eq!(a.kind, ProofKind::CliTranscript);
+            let c = a.command.as_ref().unwrap();
+            assert!(!c.argv.is_empty() && c.display == c.argv.join(" "));
+            let out = a.excerpt.as_ref().unwrap();
+            assert!(
+                out.origin == TextOrigin::Worker && out.tainted,
+                "{}",
+                a.artifact_id
+            );
+            assert!(!a.flaky, "both runs agreed");
+            let file = a.file.as_deref().unwrap();
+            assert!(
+                !file.ends_with(".png") && !file.ends_with(".jpg"),
+                "text, never opened"
+            );
+            if a.required {
+                assert_eq!(
+                    (a.path, a.status.as_str()),
+                    (Some(ProofPath::Success), "pass")
+                );
+            }
+        }
+        let paths: Vec<Option<ProofPath>> = proof.artifacts.iter().map(|a| a.path).collect();
+        assert!(
+            paths.contains(&Some(ProofPath::Error)),
+            "the error path is shown too"
+        );
+        let [OutputBlock::CliBlock(cli)] = &b.outputs[..] else {
+            panic!("{:?}", b.outputs)
+        };
+        assert!(
+            proof
+                .artifacts
+                .iter()
+                .any(|a| a.command.as_ref() == Some(&cli.run))
+        );
+        let transcript: DisplayText = query_as(&mut mock, "proof_text");
+        assert!(transcript.origin == TextOrigin::Worker && transcript.tainted);
+    }
+
+    #[test]
+    fn brief_away_is_a_banner_and_lists_what_happened_while_away() {
+        let mut mock = MockEngine::load("brief_away").unwrap();
+        let start = mock.snapshot().unwrap();
+        assert!(start.banners.is_empty() && start.unread_briefings == 0);
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        assert!(st.banners.iter().any(|b| b.kind == "away"));
+        assert_eq!(st.unread_briefings, 1);
+        assert_eq!(st.todo, start.todo, "a banner, not a new item or a modal");
+        let b = briefing_of(&mut mock);
+        let list: Vec<Briefing> = query_as(&mut mock, "briefings");
+        assert_eq!(list[0], b, "b lists the newest first");
+        // The older goal-done briefing is of a goal the snapshot still has, landed.
+        let done = list
+            .iter()
+            .find(|x| x.scope == BriefingScope::GoalDone)
+            .unwrap();
+        let g = goal_row(&st, done.goal_id.as_deref().unwrap());
+        assert_eq!(
+            (g.phase, g.briefing_id.as_deref()),
+            (GoalPhase::Landed, Some(done.briefing_id.as_str()))
+        );
+        assert_eq!(b.scope, BriefingScope::Away);
+        assert!(
+            b.period_to - b.period_from >= 1800.0,
+            "more than 30 minutes"
+        );
+        // Merges of the period are today's too.
+        assert!(st.counters.merged_today >= b.stats.merges);
+        // The 1 button goes to the most urgent blocking item.
+        let first = &b.items[0];
+        assert_eq!(first.kind, BriefItemKind::Todo(TodoKind::Unhold));
+        assert_eq!(first.target, most_urgent(&st).target);
+        let kinds: Vec<&BriefItemKind> = b.items.iter().map(|i| &i.kind).collect();
+        for k in [
+            TodoKind::M1Preview,
+            TodoKind::ProofFailed,
+            TodoKind::LessonSuggest,
+        ] {
+            assert!(kinds.contains(&&BriefItemKind::Todo(k)), "{k:?}");
+        }
+        let lesson = b
+            .items
+            .iter()
+            .find(|i| i.kind == BriefItemKind::Todo(TodoKind::LessonSuggest))
+            .unwrap();
+        assert_eq!(
+            lesson.target.as_ref().map(|t| t.id.as_str()),
+            Some(b.lessons[0].lesson_id.as_str())
+        );
+        let proof = b.proof.as_ref().unwrap();
+        assert!(
+            proof.artifacts.iter().any(|a| a.flaky) && !proof.unexercised_transitions.is_empty()
+        );
+        assert!(
+            !b.one_way.is_empty() && b.stats.merges >= 1,
+            "merges, hard-to-undo marked"
+        );
+        assert!(!b.stats.limits.is_empty() && b.verify_share.actual.is_some());
+        let read = ActionParams::BriefingMarkRead {
+            briefing_id: b.briefing_id.clone(),
+        };
+        assert_eq!(
+            act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
+            ActionStatus::Done
+        );
+        let banner = mock
+            .state()
+            .banners
+            .iter()
+            .find(|x| x.kind == "away")
+            .unwrap();
+        assert!(
+            banner.expires_at.is_some_and(|t| t <= mock.now()),
+            "read: the banner goes"
+        );
+        all_used(&mock);
+    }
+
+    #[test]
+    fn brief_morning_covers_the_night_and_lists_the_goals_left_for_today() {
+        let mut mock = MockEngine::load("brief_morning").unwrap();
+        let start = mock.snapshot().unwrap();
+        // The goal-done briefing made overnight is still unread.
+        assert_eq!(start.unread_briefings, 1);
+        mock.play_to_end().unwrap();
+        let st = mock.state().clone();
+        assert!(st.banners.iter().any(|b| b.kind == "morning"));
+        assert_eq!(st.todo, start.todo, "a banner, not a new item or a modal");
+        let b = briefing_of(&mut mock);
+        assert_eq!(b.scope, BriefingScope::Morning);
+        let period = b.period_to - b.period_from;
+        assert!(period >= 6.0 * 3600.0, "more than six hours unseen");
+        let list: Vec<Briefing> = query_as(&mut mock, "briefings");
+        assert_eq!(list[0], b);
+        for x in list.iter().filter(|x| x.scope == BriefingScope::Away) {
+            assert!(
+                period > x.period_to - x.period_from,
+                "longer than an away briefing"
+            );
+        }
+        // A goal landed overnight: only Auto lands with nobody there (§25.6), its goal-done briefing
+        // came in the night and waits unread, and the morning briefing says so.
+        let landed: Vec<&BriefItem> = b
+            .items
+            .iter()
+            .filter(|i| i.kind == BriefItemKind::Other("landed".into()))
+            .collect();
+        let [item] = &landed[..] else {
+            panic!("{landed:?}")
+        };
+        let gid = item.target.as_ref().unwrap().id.as_str();
+        let g = goal_row(&st, gid);
+        assert_eq!(
+            (g.phase, g.approval_mode),
+            (GoalPhase::Landed, ApprovalMode::Auto)
+        );
+        let done = list
+            .iter()
+            .find(|x| x.briefing_id.as_str() == g.briefing_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(done.goal_id.as_deref(), Some(gid));
+        let at = done.landing.as_ref().unwrap().at.unwrap();
+        assert!((b.period_from..=b.period_to).contains(&at), "overnight");
+        assert!(fyi_has(
+            &st,
+            &format!("briefing_unread:{}", done.briefing_id)
+        ));
+        // Today's goals: one line for each goal still open, with its cards left.
+        let mut listed: Vec<(&str, i64)> = b
+            .items
+            .iter()
+            .filter(|i| i.kind == BriefItemKind::Other("goal_open".into()))
+            .map(|i| {
+                (
+                    i.target.as_ref().unwrap().id.as_str(),
+                    arg_int(&i.message, "cards_left"),
+                )
+            })
+            .collect();
+        listed.sort();
+        let mut open: Vec<(&str, i64)> = st
+            .goals
+            .iter()
+            .filter(|g| {
+                !matches!(
+                    g.phase,
+                    GoalPhase::Landed
+                        | GoalPhase::Done
+                        | GoalPhase::SeedOnly
+                        | GoalPhase::Cancelled
+                )
+            })
+            .map(|g| {
+                let left = cards_of(&st, &g.goal_id)
+                    .iter()
+                    .filter(|c| !matches!(c.state, CardState::Merged | CardState::Cancelled))
+                    .count() as i64;
+                (g.goal_id.as_str(), left)
+            })
+            .collect();
+        open.sort();
+        assert_eq!(listed, open);
+        assert_eq!(b.items[0].target, most_urgent(&st).target);
+        assert!(
+            b.items
+                .iter()
+                .any(|i| i.kind == BriefItemKind::Todo(TodoKind::M1Preview))
+        );
+        assert!(!b.lessons.is_empty() && !b.stats.limits.is_empty());
+        let read = ActionParams::BriefingMarkRead {
+            briefing_id: b.briefing_id.clone(),
+        };
+        assert_eq!(
+            act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
+            ActionStatus::Done
+        );
+        let banner = mock
+            .state()
+            .banners
+            .iter()
+            .find(|x| x.kind == "morning")
+            .unwrap();
+        assert!(
+            banner.expires_at.is_some_and(|t| t <= mock.now()),
+            "read: the banner goes"
+        );
+        all_used(&mock);
     }
 }
