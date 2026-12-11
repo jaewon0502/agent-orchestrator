@@ -3,12 +3,14 @@
 //! platform boundary (daemon, notifications, secrets). Never depends on the TUI
 //! (docs/RUST_ARCHITECTURE.md §5 rule 5).
 
+pub mod acceptance;
 pub mod admission;
 pub mod cards;
 pub mod casefold;
 pub mod control;
 pub mod criteria;
 pub mod events;
+pub mod gitops;
 pub mod human;
 pub mod intake;
 pub mod junit;
