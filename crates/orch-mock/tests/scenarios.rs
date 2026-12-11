@@ -449,3 +449,221 @@ fn s0_plain_folder_starts_the_goal_with_git_init() {
         "nothing to ask: straight to the blueprint"
     );
 }
+
+#[test]
+fn every_blueprint_follows_its_playbook_template() {
+    for name in scenario_names().unwrap() {
+        let (sessions, _) = sessions_and_goals(&name);
+        for bp in sessions.iter().filter_map(|s| s.blueprint.as_ref()) {
+            let roles: Vec<MilestoneRole> = bp
+                .contracts
+                .work
+                .milestones
+                .iter()
+                .map(|m| m.role)
+                .collect();
+            use MilestoneRole as R;
+            let want: &[MilestoneRole] = match bp.playbook {
+                PlaybookKind::Feature | PlaybookKind::Prototype => {
+                    &[R::Demo, R::Extend, R::AcceptSweep]
+                }
+                PlaybookKind::Bugfix => &[R::Repro, R::RootFix, R::AcceptSweep],
+                PlaybookKind::Hillclimb => &[R::Baseline, R::Experiment, R::Confirm],
+                PlaybookKind::Gardening => &[R::Lock, R::Cleanup, R::AcceptSweep],
+                other => panic!("{name}: playbook {other:?}"),
+            };
+            assert_eq!(
+                roles, want,
+                "{name} v{}: milestone roles (DESIGN.md §25.4)",
+                bp.version
+            );
+            for m in &bp.contracts.work.milestones {
+                assert_eq!(
+                    m.hillclimb.is_some(),
+                    m.role == R::Experiment,
+                    "{name}: hillclimb stop only on the experiment milestone"
+                );
+            }
+            assert!(
+                bp.arena.is_none() || bp.playbook == PlaybookKind::Prototype,
+                "{name}: arena"
+            );
+            if !bp.violations.is_empty() {
+                assert!(
+                    bp.confirmed.is_none(),
+                    "{name}: a blueprint with violations is not confirmed"
+                );
+            }
+            if let Some(c) = &bp.confirmed {
+                assert!(
+                    c.by == "human" || c.by == "countdown",
+                    "{name}: confirmed by {}",
+                    c.by
+                );
+            }
+            for t in &bp.transitions {
+                assert!(
+                    bp.states.contains(&t.src) && bp.states.contains(&t.dst),
+                    "{name}: transition {}->{} outside the states",
+                    t.src,
+                    t.dst
+                );
+            }
+        }
+    }
+}
+
+fn blueprint_of(mock: &MockEngine) -> Blueprint {
+    mock.state().phase0[0]
+        .blueprint
+        .clone()
+        .expect("a blueprint")
+}
+
+fn confirm_request(id: &str, bp: &Blueprint) -> ActionRequest {
+    let mut r = request(
+        id,
+        ActionKind::BlueprintConfirm,
+        None,
+        ActionParams::BlueprintConfirm {},
+    );
+    r.expect.blueprint = Some(BlueprintRef {
+        goal_id: bp.goal_id.clone(),
+        version: bp.version,
+        hash: bp.hash.clone(),
+    });
+    r
+}
+
+#[test]
+fn s1_web_confirms_and_moves_to_preparation() {
+    let mut mock = MockEngine::load("s1_web").unwrap();
+    assert!(
+        mock.state().phase0[0].blueprint.is_none(),
+        "the blueprint is still being made"
+    );
+    mock.play_to_end().unwrap();
+    let bp = blueprint_of(&mock);
+    assert_eq!(
+        (bp.form, bp.playbook, bp.playbook_auto),
+        (ArtifactForm::WebApp, PlaybookKind::Prototype, true)
+    );
+    assert_eq!(bp.states, ["empty", "loading", "results", "error"]);
+    let r = mock.act(&confirm_request("c", &bp)).unwrap();
+    assert_eq!(r.status, ActionStatus::Accepted);
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
+    assert_eq!(blueprint_of(&mock).confirmed.unwrap().by, "human");
+}
+
+#[test]
+fn s1_auto_countdown_confirms_by_itself_after_twenty_seconds() {
+    let mut mock = MockEngine::load("s1_auto_countdown").unwrap();
+    mock.advance(6.0).unwrap();
+    let s = &mock.state().phase0[0];
+    assert_eq!(s.countdown_deadline.map(|d| d - mock.now()), Some(20.0));
+    mock.advance(19.0).unwrap();
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Blueprint, "not yet");
+    mock.advance(1.0).unwrap();
+    let st = mock.state();
+    assert_eq!(st.goals[0].phase, GoalPhase::Preparing);
+    assert_eq!(st.phase0[0].countdown_deadline, None);
+    assert_eq!(blueprint_of(&mock).confirmed.unwrap().by, "countdown");
+    assert!(mock.requests().is_empty(), "nobody pressed a key");
+}
+
+#[test]
+fn s1_stale_confirm_refuses_the_old_version_then_confirms_the_new_one() {
+    let mut mock = MockEngine::load("s1_stale_confirm").unwrap();
+    mock.advance(6.0).unwrap();
+    let v1 = blueprint_of(&mock);
+    mock.play_to_end().unwrap();
+    let r = mock.act(&confirm_request("c1", &v1)).unwrap();
+    assert_eq!(r.status, ActionStatus::Stale);
+    let v2 = blueprint_of(&mock);
+    assert_eq!(v2.version, 2);
+    assert_ne!(v2.hash, v1.hash);
+    assert_eq!(
+        mock.act(&confirm_request("c2", &v2)).unwrap().status,
+        ActionStatus::Accepted
+    );
+    assert_eq!(blueprint_of(&mock).version, 2);
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
+}
+
+#[test]
+fn s1_violations_block_enter_until_a_revision_fixes_them() {
+    let mut mock = MockEngine::load("s1_violations").unwrap();
+    mock.play_to_end().unwrap();
+    let bad = blueprint_of(&mock);
+    assert_eq!(bad.violations.len(), 2);
+    let r = mock.act(&confirm_request("c", &bad)).unwrap();
+    assert_eq!(r.status, ActionStatus::Rejected);
+    assert_eq!(
+        r.result,
+        Some(ActionResult::Violations {
+            violations: bad.violations.clone()
+        })
+    );
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Blueprint);
+    let revise = request(
+        "e",
+        ActionKind::BlueprintRevise,
+        None,
+        ActionParams::BlueprintRevise {
+            text: "재현 테스트를 먼저 넣어 줘".into(),
+        },
+    );
+    assert_eq!(mock.act(&revise).unwrap().status, ActionStatus::Accepted);
+    let good = blueprint_of(&mock);
+    assert_eq!(good.version, 2);
+    assert!(good.violations.is_empty());
+}
+
+#[test]
+fn s1_playbook_auto_picks_bugfix_from_a_stack_trace_and_k_switches_it() {
+    let mut mock = MockEngine::load("s1_playbook_auto").unwrap();
+    mock.play_to_end().unwrap();
+    assert!(mock.state().phase0[0].input_text.text.contains("Traceback"));
+    let bp = blueprint_of(&mock);
+    assert_eq!(
+        (bp.playbook, bp.playbook_auto),
+        (PlaybookKind::Bugfix, true)
+    );
+    assert_eq!(bp.playbook_reason.key, MessageKey::PlaybookBugfix);
+    let k = request(
+        "k",
+        ActionKind::BlueprintSetPlaybook,
+        None,
+        ActionParams::BlueprintSetPlaybook {
+            playbook: PlaybookKind::Feature,
+        },
+    );
+    assert_eq!(mock.act(&k).unwrap().status, ActionStatus::Done);
+    let bp2 = blueprint_of(&mock);
+    assert_eq!(
+        (bp2.version, bp2.playbook, bp2.playbook_auto),
+        (2, PlaybookKind::Feature, false)
+    );
+    assert_eq!(mock.state().goals[0].playbook, PlaybookKind::Feature);
+}
+
+#[test]
+fn s1_ml_scores_locally_and_shows_the_weak_isolation_badge() {
+    let mut mock = MockEngine::load("s1_ml").unwrap();
+    mock.play_to_end().unwrap();
+    assert_eq!(
+        mock.state().goals[0].metric_scoring,
+        Some(MetricScoring::Local)
+    );
+    let bp = blueprint_of(&mock);
+    assert_eq!(
+        bp.contracts.verification.metric_scoring,
+        MetricScoring::Local
+    );
+    let exp = &bp.contracts.work.milestones[1];
+    let stop = exp.hillclimb.as_ref().unwrap();
+    assert_eq!(
+        (stop.metric_check.as_str(), stop.min_experiments),
+        ("cv_f1", 5)
+    );
+}
