@@ -1,0 +1,15 @@
+[package]
+name = "orch-client"
+description = "Client of the human socket protocol: the EngineClient trait and the orch stop and orch status paths"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+orch-contract = { workspace = true }
+orch-store = { workspace = true }

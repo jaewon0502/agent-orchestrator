@@ -1,0 +1,15 @@
+[package]
+name = "orch-mergeq-model"
+description = "Exhaustive model of the merge queue's two-phase commit and crash recovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# std only, no dev-dependencies either: the model builds offline and cannot rot with a crate.
+[dependencies]
+orch-mergeq = { workspace = true }

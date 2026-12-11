@@ -59,6 +59,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-10(협업 규칙 Rust판): 브랜치 `c/collab-rust`. 엔진은 팀 A(소유자), 화면은 팀 B로 담당을 확정하고(결정 기록 5절을 닫음) CONTRIBUTING.md와 AGENTS.md를 Rust 기준으로 고쳤다. `lanes.toml`에 크레이트 경로와 레인을 미리 예약하고 CODEOWNERS를 다시 만들었으며, 계약 변경 메모 폴더를 `crates/orch-contract/changes/`로 바꿨다. 새 규칙은 여섯 가지다. Mock 시나리오와 결합 시험은 팀 A가 맡아 엔진 동작이 바뀌는 PR에서 함께 고친다. 화면 스냅숏은 팀 B만 받아들인다. Rust 판에는 `needs`/`READY`를 두지 않는다. DESIGN.md의 화면 장(§22.2·§23·§25·§26)은 팀 B, 계약 §27은 공유다. 크레이트를 만들거나 의존성을 바꾸면 공유 파일 `Cargo.lock`이 바뀌므로 `c/` 브랜치에서 한다. 첫 Rust 판은 0-B 뒤 결합 지점 세 개(상태 읽기, 가짜 CLI로 끝까지, 실제 CLI로 끝까지)로 나눈다. 바통 U4는 Python을 얼려서 하지 않는다. 코드는 바꾸지 않았다.
 
+2026-12-11(0-B 첫 단계, Cargo workspace): 브랜치 `c/rust-workspace`. 루트에 Cargo workspace(edition 2024, 툴체인 1.100.1 고정)를 만들고, RUST_ARCHITECTURE 2절의 크레이트 중 팀 B 몫(`orch-tui`, `orch-adapter-codex`)을 뺀 뼈대를 만들었다. 크레이트 사이 의존은 5절 그림대로 지금 다 적어, 레인 브랜치에서 `Cargo.lock`이 바뀌지 않게 했다. `model/`은 `crates/orch-mergeq-model`로 옮겼고 탐색 상태 수(31,464)와 시험 3개는 그대로다. `xtask check-deps`가 `cargo metadata`로 5절의 허용 그래프와 금지 규칙 1~5를 확인하고, 규칙마다 일부러 어긴 그래프로 검사 자체도 시험한다. `verify.sh`와 CI는 fmt, clippy, `cargo test --workspace --locked`, 의존 방향 검사를 돌린다. 계약 타입, Mock, `CONTRACT_VERSION` 위치는 다음 0-B 변경이다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 

@@ -7,7 +7,6 @@
 
 # lane a2: engine and docs: Rust engine, store, merge queue, claude/agy adapters, Mock scenarios, coupling tests; Python manager; real runs, measurement, perf, P1c, DESIGN (Team A)
 * @jaewon0502 @TEAM_B_LOGIN
-/model/** @jaewon0502 @TEAM_B_LOGIN
 /crates/orch-engine/** @jaewon0502 @TEAM_B_LOGIN
 /crates/orch-store/** @jaewon0502 @TEAM_B_LOGIN
 /crates/orch-mergeq/** @jaewon0502 @TEAM_B_LOGIN
