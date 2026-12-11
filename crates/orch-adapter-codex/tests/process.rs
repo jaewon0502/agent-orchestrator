@@ -188,6 +188,15 @@ fn login_requires_consistent_route_evidence_from_both_streams() {
 }
 
 #[test]
+fn a_success_line_does_not_end_the_login_probe_early() {
+    let f = Fixture::new();
+    fs::write(f.login.join("probe-change"), "change-after-output").unwrap();
+    assert_eq!(f.spec().run("build", TIME).err(), Some(Failure::Drift));
+    assert!(!f.login.join("worker-ran").exists());
+    File::open(&f.login).unwrap().try_lock().unwrap();
+}
+
+#[test]
 fn login_failure_cannot_hide_a_configuration_change() {
     let f = Fixture::new();
     fs::write(f.login.join("probe-change"), "reject-after-change").unwrap();

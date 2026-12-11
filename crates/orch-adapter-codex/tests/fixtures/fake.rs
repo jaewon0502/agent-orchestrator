@@ -56,6 +56,12 @@ fn main() {
                         return;
                     }
                 }
+                "change-after-output" => {
+                    println!("Logged in using ChatGPT");
+                    std::io::stdout().flush().unwrap();
+                    fs::write(home.join("config.toml"), "# changed after output").unwrap();
+                    return;
+                }
                 "reject-after-change" | "hang-after-change" => {
                     fs::write(home.join("config.toml"), "# changed during login").unwrap();
                     if change == "hang-after-change" {

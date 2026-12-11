@@ -58,14 +58,16 @@ fn deadline(timeout: Duration) -> Result<Instant, Failure> {
 
 fn login(launch: &Prepared<'_>, until: Instant) -> Result<(), Failure> {
     let mut stdout = Vec::new();
-    let (status, stderr) = pump(launch.status(), &[], until, |bytes, _| {
-        if bytes.is_empty() {
-            // Periodic ticks and EOF, even for a failed or silent login probe.
+    let (status, stderr) = pump(launch.status(), &[], until, |bytes, eof| {
+        if bytes.is_empty() && !eof {
+            // Keep observing a silent login probe.
             launch.check_launch()
         } else {
             append(&mut stdout, bytes)
         }
     })?;
+    // Wait for process exit even when it printed a valid status earlier.
+    launch.check_launch()?;
     // Either stream can report the route. Never prefer one over a conflicting report.
     let streams = [stdout.trim_ascii(), stderr.trim_ascii()];
     let expected = b"Logged in using ChatGPT".as_slice();
