@@ -2,9 +2,64 @@
 //! The engine still validates the request against its own current state.
 use super::LinkError;
 use orch_contract::{
-    ActionParams as P, ActionRequest, ActionResponse, ActionStatus, AnswerChoice, GoalPhase,
-    Phase0Session, Snapshot, TodoKind, ids::Kind,
+    ActionParams as P, ActionRequest, ActionResponse, ActionStatus, AnswerChoice, BlueprintRef,
+    ConfirmChallenge, GoalPhase, Phase0Session, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind,
 };
+
+/// Keep only the identity of the proposed change, not user input or model text.
+pub(super) struct Pending {
+    pub challenge: ConfirmChallenge,
+    item: Option<(String, i64, Option<TargetRef>)>,
+    blueprint: Option<BlueprintRef>,
+}
+
+impl Pending {
+    pub fn new(challenge: ConfirmChallenge, request: &ActionRequest) -> Self {
+        Self {
+            challenge,
+            item: request
+                .item_id
+                .clone()
+                .zip(request.expect.item_version)
+                .map(|(id, version)| (id, version, request.target.clone())),
+            blueprint: request.expect.blueprint.clone(),
+        }
+    }
+
+    pub fn current(&self, s: &Snapshot) -> bool {
+        self.item.as_ref().is_none_or(|(id, version, target)| {
+            items(s).any(|i| {
+                i.item_id == *id
+                    && i.version == *version
+                    && i.target == *target
+                    && i.actions.iter().any(|a| {
+                        a.action == Some(self.challenge.op)
+                            && (!a.human_only || self.challenge.human_only)
+                    })
+            })
+        }) && self
+            .blueprint
+            .as_ref()
+            .is_none_or(|b| current_blueprint(s, b))
+    }
+}
+
+fn items(s: &Snapshot) -> impl Iterator<Item = &TodoItem> {
+    s.todo.decide_now.iter().chain(&s.todo.fyi)
+}
+
+fn current_blueprint(s: &Snapshot, b: &BlueprintRef) -> bool {
+    !b.hash.trim().is_empty()
+        && s.phase0.iter().any(|p| {
+            p.phase == GoalPhase::Blueprint
+                && p.goal_id == b.goal_id
+                && p.blueprint.as_ref().is_some_and(|current| {
+                    current.goal_id == b.goal_id
+                        && current.version == b.version
+                        && current.hash == b.hash
+                })
+        })
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Confirmation {
@@ -30,13 +85,7 @@ impl Confirmation {
 pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, LinkError> {
     let invalid = LinkError::InvalidAction;
     let row = if let Some(id) = &r.item_id {
-        let item = s
-            .todo
-            .decide_now
-            .iter()
-            .chain(&s.todo.fyi)
-            .find(|i| &i.item_id == id)
-            .ok_or(invalid)?;
+        let item = items(s).find(|i| &i.item_id == id).ok_or(invalid)?;
         if item.target != r.target || r.expect.item_version != Some(item.version) {
             return Err(invalid);
         }
@@ -47,6 +96,14 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
             .ok_or(invalid)?;
         Some((item, spec))
     } else {
+        // Omitting the row must not bypass its version or confirmation requirements.
+        if r.expect.item_version.is_some()
+            || items(s).any(|i| {
+                i.target == r.target && i.actions.iter().any(|a| a.action == Some(r.action))
+            })
+        {
+            return Err(invalid);
+        }
         None
     };
 
@@ -83,17 +140,7 @@ pub(super) fn check(s: &Snapshot, r: &ActionRequest) -> Result<Confirmation, Lin
         P::Phase0QuestionsDone {} => questioning(s, r).is_some(),
         P::BlueprintConfirm {} => {
             let b = r.expect.blueprint.as_ref().ok_or(invalid)?;
-            !b.hash.is_empty()
-                && matches_goal(r, &b.goal_id)
-                && s.phase0.iter().any(|p| {
-                    p.phase == GoalPhase::Blueprint
-                        && p.goal_id == b.goal_id
-                        && p.blueprint.as_ref().is_some_and(|current| {
-                            current.goal_id == b.goal_id
-                                && current.version == b.version
-                                && current.hash == b.hash
-                        })
-                })
+            matches_goal(r, &b.goal_id) && current_blueprint(s, b)
         }
         P::OneWayApprove { card_id } | P::HoldAcceptReplan { card_id } => {
             row.is_some()

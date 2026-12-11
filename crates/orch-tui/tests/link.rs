@@ -161,6 +161,24 @@ impl EngineClient for Faults {
     }
 
     fn events(&mut self, seq: i64) -> Result<Vec<UxEvent>, ClientError> {
+        if matches!(self.fault, "new version" | "removed" | "heartbeat") {
+            let s = self.mock.state();
+            let mut item = s.todo.decide_now[0].clone();
+            item.version += 1;
+            let body = match self.fault {
+                "new version" => UxEventBody::TodoUpsert { item },
+                "removed" => UxEventBody::TodoRemoved {
+                    item_id: item.item_id,
+                },
+                _ => UxEventBody::Heartbeat {},
+            };
+            return Ok(vec![UxEvent {
+                seq: seq + 1,
+                at: s.at,
+                run_id: s.run_id.clone(),
+                body,
+            }]);
+        }
         if self.fault == "gap" {
             let s = self.mock.state();
             return Ok([seq + 2, seq + 1]
@@ -291,6 +309,38 @@ fn mandatory_expectations_cannot_be_bypassed_by_omitting_the_todo_row() {
         assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
     }
     assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn a_row_action_cannot_drop_its_identity_and_confirmation_policy() {
+    let mut link = connected();
+    let mut req = resume(link.snapshot().unwrap());
+    req.item_id = None;
+    assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
+    req.expect.item_version = None;
+    assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn confirmation_follows_the_item_version_not_the_heartbeat_counter() {
+    for fault in ["new version", "removed", "heartbeat"] {
+        let mut link = with_fault(fault);
+        link.act(&resume(link.snapshot().unwrap())).unwrap();
+        let id = link.challenge().unwrap().challenge_id.clone();
+        let now = link.client_mut().mock.now();
+        assert_eq!(link.poll(), Ok(Sync::Events(1)));
+        if fault == "heartbeat" {
+            assert_eq!(link.challenge().unwrap().challenge_id, id);
+        } else {
+            assert!(link.challenge().is_none());
+            assert_eq!(
+                link.confirm(&id, "req-2".into(), now),
+                Err(LinkError::NoConfirmation)
+            );
+        }
+        assert_eq!(link.client_mut().mock.requests().len(), 1);
+    }
 }
 
 #[test]

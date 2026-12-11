@@ -10,7 +10,7 @@ use serde_json::Value;
 
 mod validate;
 mod watch;
-use validate::Confirmation;
+use validate::{Confirmation, Pending};
 pub use watch::ForegroundWatch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +34,7 @@ pub struct EngineLink<C> {
     client: C,
     state: Option<ScreenState>,
     writable: bool,
-    pending: Option<ConfirmChallenge>,
+    pending: Option<Pending>,
 }
 
 impl<C: EngineClient> EngineLink<C> {
@@ -61,7 +61,7 @@ impl<C: EngineClient> EngineLink<C> {
     }
 
     pub fn challenge(&self) -> Option<&ConfirmChallenge> {
-        self.pending.as_ref()
+        self.pending.as_ref().map(|p| &p.challenge)
     }
 
     pub fn cancel(&mut self) {
@@ -114,6 +114,13 @@ impl<C: EngineClient> EngineLink<C> {
                 // A fresh snapshot replaces the whole batch, including its unused tail.
                 return self.connect();
             }
+            // A replaced or removed row invalidates its challenge immediately, even
+            // when the same ID reappears later in this batch. Heartbeats do not.
+            if let Some(pending) = &self.pending
+                && !state.current().is_some_and(|s| pending.current(s))
+            {
+                self.pending = None;
+            }
         }
         Ok(Sync::Events(events.len()))
     }
@@ -163,13 +170,16 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::InvalidAction);
         }
         if self
-            .pending
-            .as_ref()
+            .challenge()
             .is_none_or(|c| c.challenge_id != displayed_id)
         {
             return Err(LinkError::NoConfirmation);
         }
-        let challenge = self.pending.take().ok_or(LinkError::NoConfirmation)?;
+        let challenge = self
+            .pending
+            .take()
+            .ok_or(LinkError::NoConfirmation)?
+            .challenge;
         if !now.is_finite() || now >= challenge.expires_at {
             return Err(LinkError::Expired);
         }
@@ -216,7 +226,7 @@ impl<C: EngineClient> EngineLink<C> {
         if response.status == ActionStatus::Stale {
             self.connect()?;
         } else {
-            self.pending.clone_from(&response.challenge);
+            self.pending = response.challenge.clone().map(|c| Pending::new(c, request));
         }
         Ok(response)
     }
