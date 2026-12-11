@@ -147,3 +147,14 @@ pub enum UxEventBody {
         graft_card_id: Option<String>,
     },
 }
+
+/// DESIGN.md §27.6 `UxEvent`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UxEvent {
+    pub run_id: String,
+    pub seq: i64,
+    #[serde(serialize_with = "crate::json::finite")]
+    pub at: f64,
+    pub body: UxEventBody,
+}

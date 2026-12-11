@@ -2028,6 +2028,15 @@ pub fn notification() -> Notification {
     }
 }
 
+pub fn ux_event() -> UxEvent {
+    UxEvent {
+        run_id: "s".to_owned(),
+        seq: 1,
+        at: 1.5,
+        body: ux_event_body(),
+    }
+}
+
 /// Every number field of every contract type refuses NaN or Infinity when encoding.
 pub fn check_every_number_field() {
     crate::refuses_to_encode("StopState.since", &{
@@ -2273,6 +2282,11 @@ pub fn check_every_number_field() {
             deadline_at: Some(f64::INFINITY),
         },
     );
+    crate::refuses_to_encode("UxEvent.at", &{
+        let mut v = ux_event();
+        v.at = f64::NAN;
+        v
+    });
 }
 
 /// Runs the generic checks of tests/contract_types.rs on every generated type.
@@ -2613,5 +2627,6 @@ pub fn check_every_type() {
     crate::check_struct::<JunitExpect>(&junit_expect(), &["tests_min", "failed", "skipped"]);
     crate::check_struct::<AttachmentIn>(&attachment_in(), &[]);
     crate::check_struct::<Notification>(&notification(), &[]);
+    crate::check_struct::<UxEvent>(&ux_event(), &[]);
     crate::check_enum::<MessageKey>(&MessageKey::ALL.map(|v| (v, v.as_str())));
 }
