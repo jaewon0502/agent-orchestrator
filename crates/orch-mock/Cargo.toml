@@ -13,3 +13,5 @@ workspace = true
 [dependencies]
 orch-client = { workspace = true }
 orch-contract = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

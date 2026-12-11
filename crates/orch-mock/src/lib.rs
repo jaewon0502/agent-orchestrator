@@ -1,3 +1,452 @@
 //! Mock engine: an `EngineClient` that plays the screen scenarios (DESIGN.md §27.13) so the
 //! TUI can be built and tested without the real engine. The scenarios under `scenarios/` are
 //! the engine owner's (Team A): they show only flows the real engine can produce.
+//!
+//! A scenario is `crates/orch-mock/scenarios/<name>.json`:
+//!
+//! ```text
+//! { "about":     one line: what the scenario shows,
+//!   "snapshot":  the Snapshot at the start (its `at` is the start time),
+//!   "script":    [{ "after_s": seconds from the start, "event": a UxEventBody }],
+//!   "responses": [{ "match": { "action": ..., "item_id"?: ... },
+//!                   "response": an ActionResponse (its request_id is replaced),
+//!                   "events": [UxEventBody, ...] sent right after }],
+//!   "queries":   { "<query name>": the answer's JSON },
+//!   "quota":     [{ "account", "vendor", "unobserved_source", "concurrency_cap",
+//!                   "observations": [LimitObservation] }],
+//!   "offline":   true when no engine answers }
+//! ```
+//!
+//! The test drives the clock with [`MockEngine::advance`]. Every event, from the script, from a
+//! response or from the quota, goes through `orch_contract::reduce`, so a scenario that the
+//! reducer refuses fails to play. With `quota`, the limit rows come from
+//! `orch_contract::derive_limit_row` at the current time (DESIGN.md §33), and a row whose
+//! derivation changes as time passes is sent as `limit_upsert`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+
+use orch_client::{ClientError, EngineClient};
+use orch_contract::{
+    ActionKind, ActionRequest, ActionResponse, LimitAccount, LimitObservation, LimitRow,
+    QuotaSource, ReduceError, Snapshot, UxEvent, UxEventBody, derive_limit_row, reduce,
+};
+use serde::Deserialize;
+
+/// A scenario file, as written.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
+    pub about: String,
+    pub snapshot: Snapshot,
+    #[serde(default)]
+    pub script: Vec<ScriptStep>,
+    #[serde(default)]
+    pub responses: Vec<Response>,
+    #[serde(default)]
+    pub queries: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub quota: Vec<QuotaAccount>,
+    #[serde(default)]
+    pub offline: bool,
+}
+
+/// One event of the script.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptStep {
+    pub after_s: f64,
+    pub event: UxEventBody,
+}
+
+/// What a scripted response answers.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Match {
+    pub action: ActionKind,
+    #[serde(default)]
+    pub item_id: Option<String>,
+}
+
+/// A scripted answer to one action request; each answers once, in file order.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Response {
+    #[serde(rename = "match")]
+    pub when: Match,
+    pub response: ActionResponse,
+    #[serde(default)]
+    pub events: Vec<UxEventBody>,
+}
+
+/// An account whose limit rows the Mock derives from observations.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaAccount {
+    pub account: String,
+    pub vendor: String,
+    pub unobserved_source: QuotaSource,
+    pub concurrency_cap: Option<i64>,
+    pub observations: Vec<LimitObservation>,
+}
+
+/// Why a scenario cannot be loaded or played.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ScenarioError {
+    Read(String),
+    Parse(String),
+    /// `after_s` goes back or is not finite.
+    Script(String),
+    /// The reducer refused an event of the scenario.
+    Reduce {
+        event: Box<UxEvent>,
+        error: ReduceError,
+    },
+}
+
+impl fmt::Display for ScenarioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(e) => write!(f, "cannot read the scenario: {e}"),
+            Self::Parse(e) => write!(f, "bad scenario JSON: {e}"),
+            Self::Script(e) => write!(f, "bad script: {e}"),
+            Self::Reduce { event, error } => write!(
+                f,
+                "the reducer refuses event seq {} ({}): {error}",
+                event.seq,
+                serde_json::to_string(&event.body).unwrap_or_default()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ScenarioError {}
+
+/// The folder of the scenario files.
+#[must_use]
+pub fn scenario_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
+}
+
+/// The names of all scenario files, sorted.
+pub fn scenario_names() -> Result<Vec<String>, ScenarioError> {
+    let mut names = Vec::new();
+    let dir = std::fs::read_dir(scenario_dir()).map_err(|e| ScenarioError::Read(e.to_string()))?;
+    for entry in dir {
+        let path = entry
+            .map_err(|e| ScenarioError::Read(e.to_string()))?
+            .path();
+        if path.extension().is_some_and(|e| e == "json")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            names.push(stem.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The fake engine.
+#[derive(Debug)]
+pub struct MockEngine {
+    scenario: Scenario,
+    start: f64,
+    now: f64,
+    /// Script steps not yet sent.
+    next_step: usize,
+    used: Vec<bool>,
+    initial: Snapshot,
+    state: Snapshot,
+    sent: Vec<UxEvent>,
+    requests: Vec<ActionRequest>,
+}
+
+impl MockEngine {
+    /// Load `scenarios/<name>.json`.
+    pub fn load(name: &str) -> Result<Self, ScenarioError> {
+        let path = scenario_dir().join(format!("{name}.json"));
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| ScenarioError::Read(format!("{}: {e}", path.display())))?;
+        Self::from_json(&text)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, ScenarioError> {
+        let scenario: Scenario =
+            serde_json::from_str(text).map_err(|e| ScenarioError::Parse(e.to_string()))?;
+        Self::new(scenario)
+    }
+
+    pub fn new(scenario: Scenario) -> Result<Self, ScenarioError> {
+        let mut last = 0.0;
+        for step in &scenario.script {
+            if !step.after_s.is_finite() || step.after_s < last {
+                return Err(ScenarioError::Script(format!(
+                    "after_s {} comes after {last}",
+                    step.after_s
+                )));
+            }
+            last = step.after_s;
+        }
+        let start = scenario.snapshot.at;
+        let mut state = scenario.snapshot.clone();
+        if !scenario.quota.is_empty() {
+            state.limits = quota_rows(&scenario.quota, start);
+        }
+        let used = vec![false; scenario.responses.len()];
+        let mut mock = Self {
+            scenario,
+            start,
+            now: start,
+            next_step: 0,
+            used,
+            initial: state.clone(),
+            state,
+            sent: Vec::new(),
+            requests: Vec::new(),
+        };
+        mock.advance(0.0)?;
+        Ok(mock)
+    }
+
+    /// The scenario's clock.
+    #[must_use]
+    pub fn now(&self) -> f64 {
+        self.now
+    }
+
+    /// The state the screens should show now: the start snapshot with every sent event applied.
+    #[must_use]
+    pub fn state(&self) -> &Snapshot {
+        &self.state
+    }
+
+    /// The state before any event: the scenario's snapshot, with the derived limit rows when the
+    /// scenario has `quota`. `reduce_all(scenario_start, sent)` gives [`Self::state`].
+    #[must_use]
+    pub fn scenario_start(&self) -> Snapshot {
+        self.initial.clone()
+    }
+
+    /// Every event sent so far.
+    #[must_use]
+    pub fn sent(&self) -> &[UxEvent] {
+        &self.sent
+    }
+
+    /// The action requests received, in order.
+    #[must_use]
+    pub fn requests(&self) -> &[ActionRequest] {
+        &self.requests
+    }
+
+    /// Whether every script step has been sent.
+    #[must_use]
+    pub fn finished(&self) -> bool {
+        self.next_step == self.scenario.script.len()
+    }
+
+    /// Seconds from now to the last script step (0 when finished).
+    #[must_use]
+    pub fn remaining_s(&self) -> f64 {
+        self.scenario
+            .script
+            .last()
+            .map_or(0.0, |s| (self.start + s.after_s - self.now).max(0.0))
+    }
+
+    /// Move the clock forward and send what is due: script steps up to the new time, then the
+    /// limit rows whose derivation changed.
+    pub fn advance(&mut self, seconds: f64) -> Result<(), ScenarioError> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(ScenarioError::Script(format!(
+                "cannot advance by {seconds}"
+            )));
+        }
+        self.now += seconds;
+        while let Some(step) = self.scenario.script.get(self.next_step) {
+            let at = self.start + step.after_s;
+            if at > self.now {
+                break;
+            }
+            let body = step.event.clone();
+            self.next_step += 1;
+            self.send(body, at)?;
+        }
+        if !self.scenario.quota.is_empty() {
+            let rows = quota_rows(&self.scenario.quota, self.now);
+            let key = |r: &LimitRow| (r.account.clone(), r.window.clone());
+            let same_keys = rows.len() == self.state.limits.len()
+                && rows
+                    .iter()
+                    .zip(&self.state.limits)
+                    .all(|(a, b)| key(a) == key(b));
+            if !same_keys {
+                self.send(UxEventBody::Limits { limits: rows }, self.now)?;
+            } else {
+                let changed: Vec<LimitRow> = rows
+                    .into_iter()
+                    .zip(self.state.limits.clone())
+                    .filter(|(new, old)| new != old)
+                    .map(|(new, _)| new)
+                    .collect();
+                for limit in changed {
+                    self.send(UxEventBody::LimitUpsert { limit }, self.now)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Advance until the last script step is sent.
+    pub fn play_to_end(&mut self) -> Result<(), ScenarioError> {
+        let rest = self.remaining_s();
+        self.advance(rest)
+    }
+
+    fn send(&mut self, body: UxEventBody, at: f64) -> Result<(), ScenarioError> {
+        let event = UxEvent {
+            run_id: self.state.run_id.clone(),
+            seq: self.state.seq + 1,
+            at,
+            body,
+        };
+        match reduce(&self.state, &event) {
+            Ok(next) => {
+                self.state = next;
+                self.sent.push(event);
+                Ok(())
+            }
+            Err(error) => Err(ScenarioError::Reduce {
+                event: Box::new(event),
+                error,
+            }),
+        }
+    }
+
+    fn offline(&self) -> Result<(), ClientError> {
+        if self.scenario.offline {
+            Err(ClientError::Offline("the scenario has no engine".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The limit rows of every account at `now`: one per observed window (the latest observation
+/// at or before `now`), or one unobserved row.
+fn quota_rows(accounts: &[QuotaAccount], now: f64) -> Vec<LimitRow> {
+    let mut rows = Vec::new();
+    for a in accounts {
+        let account = LimitAccount {
+            account: &a.account,
+            vendor: &a.vendor,
+            unobserved_source: a.unobserved_source,
+        };
+        let mut latest: BTreeMap<&str, &LimitObservation> = BTreeMap::new();
+        for o in a.observations.iter().filter(|o| o.observed_at <= now) {
+            let slot = latest.entry(o.window.as_str()).or_insert(o);
+            if o.observed_at >= slot.observed_at {
+                *slot = o;
+            }
+        }
+        if latest.is_empty() {
+            rows.push(derive_limit_row(&account, None, a.concurrency_cap, now));
+        }
+        for o in latest.values() {
+            rows.push(derive_limit_row(&account, Some(o), a.concurrency_cap, now));
+        }
+    }
+    rows
+}
+
+impl EngineClient for MockEngine {
+    fn hello(&mut self) -> Result<String, ClientError> {
+        self.offline()?;
+        Ok(self.state.contract_version.clone())
+    }
+
+    fn snapshot(&mut self) -> Result<Snapshot, ClientError> {
+        self.offline()?;
+        Ok(self.state.clone())
+    }
+
+    fn events(&mut self, since_seq: i64) -> Result<Vec<UxEvent>, ClientError> {
+        self.offline()?;
+        Ok(self
+            .sent
+            .iter()
+            .filter(|e| e.seq > since_seq)
+            .cloned()
+            .collect())
+    }
+
+    /// The first unused response that matches; none gives `rejected` with `error.refused`.
+    /// A response's events go through the reducer; a scenario whose events it refuses is a
+    /// broken scenario, so that is a protocol error.
+    fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
+        self.offline()?;
+        self.requests.push(request.clone());
+        let found = self
+            .scenario
+            .responses
+            .iter()
+            .enumerate()
+            .position(|(i, r)| {
+                !self.used[i]
+                    && r.when.action == request.action
+                    && r.when
+                        .item_id
+                        .as_ref()
+                        .is_none_or(|id| request.item_id.as_ref() == Some(id))
+            });
+        let Some(i) = found else {
+            return Ok(refused(&request.request_id));
+        };
+        self.used[i] = true;
+        let Response {
+            response, events, ..
+        } = self.scenario.responses[i].clone();
+        for body in events {
+            self.send(body, self.now)
+                .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        }
+        Ok(ActionResponse {
+            request_id: request.request_id.clone(),
+            ..response
+        })
+    }
+
+    fn query(
+        &mut self,
+        name: &str,
+        _args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.offline()?;
+        self.scenario
+            .queries
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ClientError::UnknownQuery(name.to_owned()))
+    }
+}
+
+fn refused(request_id: &str) -> ActionResponse {
+    ActionResponse {
+        request_id: request_id.to_owned(),
+        status: orch_contract::ActionStatus::Rejected,
+        receipt: None,
+        error: Some(orch_contract::ActionError {
+            code: "refused".into(),
+            message: orch_contract::MessageRef {
+                key: orch_contract::MessageKey::ErrorRefused,
+                args: BTreeMap::new(),
+                text_args: BTreeMap::new(),
+            },
+        }),
+        challenge: None,
+        effects: Vec::new(),
+        result: None,
+    }
+}

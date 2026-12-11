@@ -50,6 +50,7 @@ version = "0.0.1"
 dependencies = [
  "orch-contract",
  "orch-store",
+ "serde_json",
 ]
 
 [[package]]
@@ -92,6 +93,8 @@ version = "0.0.1"
 dependencies = [
  "orch-client",
  "orch-contract",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
