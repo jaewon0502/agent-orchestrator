@@ -1,0 +1,1319 @@
+{
+  "about": "Package requests in review mode: two workers ask for dependency changes instead of editing the dependency files (pandas>=2 add on C00013, numpy>=2 upgrade on C00015); each card waits in waiting_env without a strike or hold, and each request shows in decide-now with Enter approve and x reject, no confirm modal. Approving D7 and rejecting D8 both send the card back to ready, and nothing is installed without the person (DESIGN.md §25.5 package request, §26.4, §27.5 package_decide, §27.9 PackageRequest).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [
+        {
+          "role": "build",
+          "order": [
+            "offering-a",
+            "offering-b"
+          ],
+          "active": [
+            "offering-a",
+            "offering-b"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "1.0.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-a",
+              "reported": "model-a",
+              "served": [
+                "model-a"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            {
+              "harness": "agy",
+              "cli_version": "1.0.0",
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [
+                "model-b"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 2
+        },
+        {
+          "role": "test",
+          "order": [
+            "offering-a",
+            "offering-b"
+          ],
+          "active": [
+            "offering-a",
+            "offering-b"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "1.0.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-a",
+              "reported": "model-a",
+              "served": [
+                "model-a"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            {
+              "harness": "agy",
+              "cli_version": "1.0.0",
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [
+                "model-b"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        }
+      ],
+      "workers_by_model": [
+        {
+          "label": "model-a",
+          "vendor": "anthropic",
+          "running": 2
+        }
+      ],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 1,
+      "running": 2,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "리뷰 감정 분류 F1을 0.85까지 올려 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": "local",
+        "landing_target": "branch",
+        "form": "ml_pipeline",
+        "playbook": "hillclimb",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 4,
+            "merged": 2,
+            "running": 1,
+            "held": 0
+          },
+          {
+            "milestone": "M2",
+            "total": 2,
+            "merged": 0,
+            "running": 1,
+            "held": 0
+          },
+          {
+            "milestone": "M3",
+            "total": 1,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          }
+        ],
+        "cards_total": 7,
+        "cards_merged": 2,
+        "started_at": 1765394600.0,
+        "updated_at": 1765399940.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00011",
+        "goal_id": "G1",
+        "lineage_id": "L11",
+        "lineage_name": {
+          "text": "데이터 적재",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "데이터 적재",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00012",
+        "goal_id": "G1",
+        "lineage_id": "L12",
+        "lineage_name": {
+          "text": "데이터 적재 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "데이터 적재 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "hillclimb",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00013",
+        "goal_id": "G1",
+        "lineage_id": "L13",
+        "lineage_name": {
+          "text": "기준선 학습 파이프라인",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "기준선 학습 파이프라인",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M1",
+        "state": "running",
+        "activity": {
+          "at": 1765399985.0,
+          "verb": "editing",
+          "object": {
+            "text": "src/train.py",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 0
+        },
+        "attempt_id": "A00033",
+        "attempt_mode": "normal",
+        "arena_peer": null,
+        "one_way": [],
+        "route": "offering-a",
+        "model": {
+          "harness": "claude",
+          "cli_version": "1.0.0",
+          "vendor": "anthropic",
+          "alias": null,
+          "requested": "model-a",
+          "reported": "model-a",
+          "served": [
+            "model-a"
+          ],
+          "confidence": "cli_reported",
+          "effort": null,
+          "mismatch": false
+        },
+        "place": "local",
+        "elapsed_s": 300,
+        "hold": null
+      },
+      {
+        "card_id": "C00014",
+        "goal_id": "G1",
+        "lineage_id": "L14",
+        "lineage_name": {
+          "text": "기준선 학습 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "기준선 학습 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "hillclimb",
+        "milestone": "M1",
+        "state": "pinned",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00015",
+        "goal_id": "G1",
+        "lineage_id": "L15",
+        "lineage_name": {
+          "text": "실험: 문자 n-gram 특징",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험: 문자 n-gram 특징",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "running",
+        "activity": {
+          "at": 1765399990.0,
+          "verb": "running",
+          "object": {
+            "text": "uv run pytest -q",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 0
+        },
+        "attempt_id": "A00035",
+        "attempt_mode": "normal",
+        "arena_peer": null,
+        "one_way": [],
+        "route": "offering-a",
+        "model": {
+          "harness": "claude",
+          "cli_version": "1.0.0",
+          "vendor": "anthropic",
+          "alias": null,
+          "requested": "model-a",
+          "reported": "model-a",
+          "served": [
+            "model-a"
+          ],
+          "confidence": "cli_reported",
+          "effort": null,
+          "mismatch": false
+        },
+        "place": "local",
+        "elapsed_s": 300,
+        "hold": null
+      },
+      {
+        "card_id": "C00016",
+        "goal_id": "G1",
+        "lineage_id": "L16",
+        "lineage_name": {
+          "text": "n-gram 실험 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "n-gram 실험 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "pinned",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00017",
+        "goal_id": "G1",
+        "lineage_id": "L17",
+        "lineage_name": {
+          "text": "종단: 학습부터 F1 평가까지",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "종단: 학습부터 F1 평가까지",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "hillclimb",
+        "milestone": "M3",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      }
+    ],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 4,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00013",
+          "goal_id": "G1",
+          "lineage_id": "L13",
+          "lineage_name": {
+            "text": "기준선 학습 파이프라인",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "기준선 학습 파이프라인",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "build",
+          "playbook": "hillclimb",
+          "milestone": "M1",
+          "state": "waiting_env",
+          "activity": {
+            "at": 1765400004.0,
+            "verb": "waiting_env",
+            "object": null,
+            "stage": null,
+            "idle_s": 0,
+            "tool_calls": 0
+          },
+          "attempt_id": "A00033",
+          "attempt_mode": "normal",
+          "arena_peer": null,
+          "one_way": [],
+          "route": "offering-a",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-a",
+            "reported": "model-a",
+            "served": [
+              "model-a"
+            ],
+            "confidence": "cli_reported",
+            "effort": null,
+            "mismatch": false
+          },
+          "place": "local",
+          "elapsed_s": null,
+          "hold": null
+        }
+      }
+    },
+    {
+      "after_s": 4,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "package_request:D7",
+          "version": 1,
+          "kind": "package_request",
+          "urgency": "decide_now",
+          "level": "warn",
+          "target": {
+            "kind": "D",
+            "id": "D7"
+          },
+          "title": {
+            "key": "todo.package_request.title",
+            "args": {
+              "name": "pandas",
+              "version_spec": ">=2",
+              "change": "add",
+              "card_id": "C00013",
+              "ecosystem": "pypi"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400004.0,
+          "actions": [
+            {
+              "action": "package_decide",
+              "key": "enter",
+              "label": {
+                "key": "action.package_decide.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": [
+                {
+                  "name": "decision",
+                  "type": "choice",
+                  "required": true,
+                  "max_len": null,
+                  "choices": [
+                    {
+                      "value": "approve",
+                      "label": {
+                        "key": "action.package_decide.label",
+                        "args": {
+                          "decision": "approve"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "action": "package_decide",
+              "key": "x",
+              "label": {
+                "key": "action.package_decide.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": [
+                {
+                  "name": "decision",
+                  "type": "choice",
+                  "required": true,
+                  "max_len": null,
+                  "choices": [
+                    {
+                      "value": "reject",
+                      "label": {
+                        "key": "action.package_decide.label",
+                        "args": {
+                          "decision": "reject"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "premise_report": null,
+          "one_way": [],
+          "package": {
+            "request_id": "D7",
+            "goal_id": "G1",
+            "card_id": "C00013",
+            "attempt_id": "A00033",
+            "ecosystem": "pypi",
+            "name": "pandas",
+            "version_spec": ">=2",
+            "change": "add",
+            "reason": {
+              "text": "read_csv의 dtype_backend 인자가 pandas 2부터 있음",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "state": "pending",
+            "decided_by": null
+          }
+        }
+      }
+    },
+    {
+      "after_s": 4,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G1",
+          "repo_id": "R1",
+          "title": {
+            "text": "리뷰 감정 분류 F1을 0.85까지 올려 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": "local",
+          "landing_target": "branch",
+          "form": "ml_pipeline",
+          "playbook": "hillclimb",
+          "verify_share": {
+            "target": 0.7,
+            "actual": null
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 4,
+              "merged": 2,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M2",
+              "total": 2,
+              "merged": 0,
+              "running": 1,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 1,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 7,
+          "cards_merged": 2,
+          "started_at": 1765394600.0,
+          "updated_at": 1765400004.0,
+          "interrupted": false,
+          "preview_ready": false,
+          "briefing_id": null
+        }
+      }
+    },
+    {
+      "after_s": 4,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 1,
+          "running": 1,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 1
+        }
+      }
+    },
+    {
+      "after_s": 4,
+      "event": {
+        "kind": "orchestration",
+        "orchestration": {
+          "engine_version": "0.0.1",
+          "run_mode": "foreground",
+          "commander": {
+            "state": "not_yet",
+            "generation": null,
+            "route": null,
+            "model": null,
+            "context_pct": null,
+            "last_turn_at": null,
+            "actions_pending": 0
+          },
+          "roles": [
+            {
+              "role": "build",
+              "order": [
+                "offering-a",
+                "offering-b"
+              ],
+              "active": [
+                "offering-a",
+                "offering-b"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "1.0.0",
+                  "vendor": "anthropic",
+                  "alias": null,
+                  "requested": "model-a",
+                  "reported": "model-a",
+                  "served": [
+                    "model-a"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.0.0",
+                  "vendor": "google",
+                  "alias": null,
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [
+                    "model-b"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 1
+            },
+            {
+              "role": "test",
+              "order": [
+                "offering-a",
+                "offering-b"
+              ],
+              "active": [
+                "offering-a",
+                "offering-b"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "1.0.0",
+                  "vendor": "anthropic",
+                  "alias": null,
+                  "requested": "model-a",
+                  "reported": "model-a",
+                  "served": [
+                    "model-a"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.0.0",
+                  "vendor": "google",
+                  "alias": null,
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [
+                    "model-b"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            }
+          ],
+          "workers_by_model": [
+            {
+              "label": "model-a",
+              "vendor": "anthropic",
+              "running": 1
+            }
+          ],
+          "verify_share": {
+            "target": 0.7,
+            "actual": null
+          }
+        }
+      }
+    },
+    {
+      "after_s": 9,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00015",
+          "goal_id": "G1",
+          "lineage_id": "L15",
+          "lineage_name": {
+            "text": "실험: 문자 n-gram 특징",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "실험: 문자 n-gram 특징",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "build",
+          "playbook": "hillclimb",
+          "milestone": "M2",
+          "state": "waiting_env",
+          "activity": {
+            "at": 1765400009.0,
+            "verb": "waiting_env",
+            "object": null,
+            "stage": null,
+            "idle_s": 0,
+            "tool_calls": 0
+          },
+          "attempt_id": "A00035",
+          "attempt_mode": "normal",
+          "arena_peer": null,
+          "one_way": [],
+          "route": "offering-a",
+          "model": {
+            "harness": "claude",
+            "cli_version": "1.0.0",
+            "vendor": "anthropic",
+            "alias": null,
+            "requested": "model-a",
+            "reported": "model-a",
+            "served": [
+              "model-a"
+            ],
+            "confidence": "cli_reported",
+            "effort": null,
+            "mismatch": false
+          },
+          "place": "local",
+          "elapsed_s": null,
+          "hold": null
+        }
+      }
+    },
+    {
+      "after_s": 9,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "package_request:D8",
+          "version": 1,
+          "kind": "package_request",
+          "urgency": "decide_now",
+          "level": "warn",
+          "target": {
+            "kind": "D",
+            "id": "D8"
+          },
+          "title": {
+            "key": "todo.package_request.title",
+            "args": {
+              "name": "numpy",
+              "version_spec": ">=2",
+              "change": "upgrade",
+              "card_id": "C00015",
+              "ecosystem": "pypi"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400009.0,
+          "actions": [
+            {
+              "action": "package_decide",
+              "key": "enter",
+              "label": {
+                "key": "action.package_decide.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": [
+                {
+                  "name": "decision",
+                  "type": "choice",
+                  "required": true,
+                  "max_len": null,
+                  "choices": [
+                    {
+                      "value": "approve",
+                      "label": {
+                        "key": "action.package_decide.label",
+                        "args": {
+                          "decision": "approve"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "action": "package_decide",
+              "key": "x",
+              "label": {
+                "key": "action.package_decide.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": [
+                {
+                  "name": "decision",
+                  "type": "choice",
+                  "required": true,
+                  "max_len": null,
+                  "choices": [
+                    {
+                      "value": "reject",
+                      "label": {
+                        "key": "action.package_decide.label",
+                        "args": {
+                          "decision": "reject"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "premise_report": null,
+          "one_way": [],
+          "package": {
+            "request_id": "D8",
+            "goal_id": "G1",
+            "card_id": "C00015",
+            "attempt_id": "A00035",
+            "ecosystem": "pypi",
+            "name": "numpy",
+            "version_spec": ">=2",
+            "change": "upgrade",
+            "reason": {
+              "text": "numpy 2의 새 난수 API로 시드를 고정하려 함",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "state": "pending",
+            "decided_by": null
+          }
+        }
+      }
+    },
+    {
+      "after_s": 9,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G1",
+          "repo_id": "R1",
+          "title": {
+            "text": "리뷰 감정 분류 F1을 0.85까지 올려 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": "local",
+          "landing_target": "branch",
+          "form": "ml_pipeline",
+          "playbook": "hillclimb",
+          "verify_share": {
+            "target": 0.7,
+            "actual": null
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 4,
+              "merged": 2,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M2",
+              "total": 2,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 1,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 7,
+          "cards_merged": 2,
+          "started_at": 1765394600.0,
+          "updated_at": 1765400009.0,
+          "interrupted": false,
+          "preview_ready": false,
+          "briefing_id": null
+        }
+      }
+    },
+    {
+      "after_s": 9,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 1,
+          "running": 0,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 2
+        }
+      }
+    },
+    {
+      "after_s": 9,
+      "event": {
+        "kind": "orchestration",
+        "orchestration": {
+          "engine_version": "0.0.1",
+          "run_mode": "foreground",
+          "commander": {
+            "state": "not_yet",
+            "generation": null,
+            "route": null,
+            "model": null,
+            "context_pct": null,
+            "last_turn_at": null,
+            "actions_pending": 0
+          },
+          "roles": [
+            {
+              "role": "build",
+              "order": [
+                "offering-a",
+                "offering-b"
+              ],
+              "active": [
+                "offering-a",
+                "offering-b"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "1.0.0",
+                  "vendor": "anthropic",
+                  "alias": null,
+                  "requested": "model-a",
+                  "reported": "model-a",
+                  "served": [
+                    "model-a"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.0.0",
+                  "vendor": "google",
+                  "alias": null,
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [
+                    "model-b"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            },
+            {
+              "role": "test",
+              "order": [
+                "offering-a",
+                "offering-b"
+              ],
+              "active": [
+                "offering-a",
+                "offering-b"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "1.0.0",
+                  "vendor": "anthropic",
+                  "alias": null,
+                  "requested": "model-a",
+                  "reported": "model-a",
+                  "served": [
+                    "model-a"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.0.0",
+                  "vendor": "google",
+                  "alias": null,
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [
+                    "model-b"
+                  ],
+                  "confidence": "cli_reported",
+                  "effort": null,
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            }
+          ],
+          "workers_by_model": [],
+          "verify_share": {
+            "target": 0.7,
+            "actual": null
+          }
+        }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "match": {
+        "action": "package_decide",
+        "item_id": "package_request:D7",
+        "params": {
+          "request_id": "D7",
+          "decision": "approve"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "todo_removed",
+          "item_id": "package_request:D7"
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00013",
+            "goal_id": "G1",
+            "lineage_id": "L13",
+            "lineage_name": {
+              "text": "기준선 학습 파이프라인",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "기준선 학습 파이프라인",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "build",
+            "playbook": "hillclimb",
+            "milestone": "M1",
+            "state": "ready",
+            "activity": null,
+            "attempt_id": null,
+            "attempt_mode": null,
+            "arena_peer": null,
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": null,
+            "elapsed_s": null,
+            "hold": null
+          }
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "merged_today": 1,
+            "running": 0,
+            "judging": 0,
+            "merge_queue": 0,
+            "held": 0,
+            "waiting_human": 1
+          }
+        }
+      ]
+    },
+    {
+      "match": {
+        "action": "package_decide",
+        "item_id": "package_request:D8",
+        "params": {
+          "request_id": "D8",
+          "decision": "reject"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done"
+      },
+      "events": [
+        {
+          "kind": "todo_removed",
+          "item_id": "package_request:D8"
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00015",
+            "goal_id": "G1",
+            "lineage_id": "L15",
+            "lineage_name": {
+              "text": "실험: 문자 n-gram 특징",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "실험: 문자 n-gram 특징",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "build",
+            "playbook": "hillclimb",
+            "milestone": "M2",
+            "state": "ready",
+            "activity": null,
+            "attempt_id": null,
+            "attempt_mode": null,
+            "arena_peer": null,
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": null,
+            "elapsed_s": null,
+            "hold": null
+          }
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "merged_today": 1,
+            "running": 0,
+            "judging": 0,
+            "merge_queue": 0,
+            "held": 0,
+            "waiting_human": 0
+          }
+        }
+      ]
+    }
+  ]
+}
