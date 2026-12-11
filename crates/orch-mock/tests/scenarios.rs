@@ -26,6 +26,34 @@ fn request(
     }
 }
 
+/// Scenarios whose flow test acts every scripted response (each such test ends with `all_used`).
+const ACTED: &[&str] = &[
+    "confirm_modal_human_only",
+    "s0_auto_one_question",
+    "s0_empty_folder",
+    "s0_plain_folder",
+    "s0_three_questions",
+    "s1_cli",
+    "s1_ml",
+    "s1_playbook_auto",
+    "s1_stale_confirm",
+    "s1_violations",
+    "s1_web",
+    "s2_local_fail",
+    "s2_metric_docker_down",
+    "s3_arena",
+    "s3_plan_failed",
+];
+
+#[track_caller]
+fn all_used(mock: &MockEngine) {
+    assert!(
+        mock.unused_responses().is_empty(),
+        "responses never acted: {:?}",
+        mock.unused_responses()
+    );
+}
+
 #[test]
 fn every_scenario_plays_to_its_end_through_the_reducer() {
     let names = scenario_names().unwrap();
@@ -40,8 +68,27 @@ fn every_scenario_plays_to_its_end_through_the_reducer() {
         let replayed = reduce_all(&mock.scenario_start(), mock.sent())
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(&replayed, mock.state(), "{name}");
-        if let Ok(v) = mock.hello() {
-            assert_eq!(v, mock.state().contract_version, "{name}: hello");
+        match mock.hello() {
+            Ok(v) => assert_eq!(v, mock.state().contract_version, "{name}: hello"),
+            Err(ClientError::Offline(_)) => {
+                assert!(mock.snapshot().is_err(), "{name}: offline for hello only")
+            }
+            Err(e) => panic!("{name}: hello: {e}"),
+        }
+        // Checking the responses does not move the engine, and starts after the whole script
+        // even when the clock has not got there.
+        let fresh = MockEngine::load(&name).unwrap();
+        let before = fresh.state().clone();
+        fresh
+            .check_responses()
+            .unwrap_or_else(|e| panic!("{name}: responses from the start: {e}"));
+        assert_eq!(fresh.state(), &before, "{name}");
+        // A scenario with scripted responses has a flow test that acts every one of them.
+        if !fresh.unused_responses().is_empty() {
+            assert!(
+                ACTED.contains(&name.as_str()),
+                "{name}: no flow test acts its responses"
+            );
         }
         assert!(
             same_major(&mock.state().contract_version, CONTRACT_VERSION),
@@ -156,11 +203,85 @@ fn confirm_modal_human_only_needs_the_challenge_then_resumes() {
     assert!(seen.engine.stops.is_empty());
     assert!(seen.todo.decide_now.is_empty());
 
-    // Each scripted answer is used once: a second confirm is refused.
+    // A challenge answers once: a second confirm is expired (DESIGN.md §27.5).
     let again = mock.act(&confirm).unwrap();
     assert_eq!(again.status, ActionStatus::Rejected);
-    assert_eq!(again.error.unwrap().message.key, MessageKey::ErrorRefused);
+    let err = again.error.unwrap();
+    assert_eq!(
+        (err.code.as_str(), err.message.key),
+        ("confirm_expired", MessageKey::ErrorConfirmExpired)
+    );
     assert_eq!(mock.requests().len(), 3);
+    all_used(&mock);
+}
+
+#[test]
+fn confirm_answers_only_an_open_challenge_before_it_expires() {
+    let confirm = |id: &str, challenge: &str| {
+        request(
+            id,
+            ActionKind::Confirm,
+            None,
+            ActionParams::Confirm {
+                challenge_id: challenge.into(),
+            },
+        )
+    };
+    let resume = request(
+        "r",
+        ActionKind::Resume,
+        Some("resume_all:all"),
+        ActionParams::Resume {
+            scope: "all".into(),
+            target: None,
+        },
+    );
+    // An id the Mock never gave.
+    let mut mock = MockEngine::load("confirm_modal_human_only").unwrap();
+    let r = mock.act(&confirm("c0", "ch-1")).unwrap();
+    let err = r.error.unwrap();
+    assert_eq!(
+        (r.status, err.code.as_str(), err.message.key),
+        (
+            ActionStatus::Rejected,
+            "challenge_unknown",
+            MessageKey::ErrorChallengeUnknown
+        )
+    );
+    // Too late: nothing happens, and the scripted confirm answer stays unused.
+    let challenge = mock.act(&resume).unwrap().challenge.unwrap();
+    let wait = challenge.expires_at - mock.now() + 1.0;
+    mock.advance(wait).unwrap();
+    let seq = mock.state().seq;
+    let r = mock.act(&confirm("c1", &challenge.challenge_id)).unwrap();
+    assert_eq!(r.error.unwrap().code, "confirm_expired");
+    assert_eq!(mock.state().seq, seq);
+    assert_eq!(mock.unused_responses(), [1]);
+}
+
+#[test]
+fn a_response_that_names_params_answers_only_those_params() {
+    // s0_three_questions answers q1 with choice 1; another choice for q1, or a question it does
+    // not have, is refused and leaves the answers unused.
+    let mut mock = MockEngine::load("s0_three_questions").unwrap();
+    mock.play_to_end().unwrap();
+    for wrong in [
+        answer("w1", "q1", AnswerChoice::Opt2, None),
+        answer("w2", "q9", AnswerChoice::Opt1, None),
+    ] {
+        let r = mock.act(&wrong).unwrap();
+        assert_eq!(r.error.unwrap().message.key, MessageKey::ErrorRefused);
+    }
+    assert_eq!(mock.unused_responses(), [0, 1, 2, 3]);
+    let r = mock
+        .act(&answer("a", "q1", AnswerChoice::Opt1, None))
+        .unwrap();
+    assert_eq!(r.status, ActionStatus::Done);
+    // Text a person types is not pinned.
+    let r = mock
+        .act(&answer("b", "q2", AnswerChoice::Free, Some("다른 글")))
+        .unwrap();
+    assert_eq!(r.status, ActionStatus::Done);
 }
 
 #[test]
@@ -340,9 +461,9 @@ fn s0_three_questions_records_three_kinds_of_answer_then_makes_the_blueprint() {
     assert_eq!(mock.state().phase0[0].questions.len(), 3);
 
     for (i, (qid, choice, free)) in [
-        ("Q1", AnswerChoice::Opt1, None),
-        ("Q2", AnswerChoice::Free, Some("50MB까지")),
-        ("Q3", AnswerChoice::AiDecide, None),
+        ("q1", AnswerChoice::Opt1, None),
+        ("q2", AnswerChoice::Free, Some("50MB까지")),
+        ("q3", AnswerChoice::AiDecide, None),
     ]
     .into_iter()
     .enumerate()
@@ -385,6 +506,7 @@ fn s0_three_questions_records_three_kinds_of_answer_then_makes_the_blueprint() {
     assert_eq!(done.status, ActionStatus::Accepted);
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Blueprint);
     assert_eq!(mock.state().phase0[0].phase, GoalPhase::Blueprint);
+    all_used(&mock);
 }
 
 #[test]
@@ -395,7 +517,7 @@ fn s0_empty_folder_goes_on_with_unanswered_questions() {
     assert_eq!(s.folder.kind, FolderKind::Empty);
     assert_eq!(s.attachments[0].name, "요강.md");
     assert_eq!(mock.state().goals[0].playbook, PlaybookKind::Prototype);
-    mock.act(&answer("a", "Q1", AnswerChoice::Opt1, None))
+    mock.act(&answer("a", "q1", AnswerChoice::Opt1, None))
         .unwrap();
     // Enter with Q2 unanswered: the AI decides the rest (U12).
     mock.act(&request(
@@ -408,6 +530,7 @@ fn s0_empty_folder_goes_on_with_unanswered_questions() {
     let s = &mock.state().phase0[0];
     assert_eq!(s.phase, GoalPhase::Blueprint);
     assert!(s.questions[1].answer.is_none());
+    all_used(&mock);
 }
 
 #[test]
@@ -448,6 +571,7 @@ fn s0_plain_folder_starts_the_goal_with_git_init() {
         st.phase0[0].questions.is_empty(),
         "nothing to ask: straight to the blueprint"
     );
+    all_used(&mock);
 }
 
 #[test]
@@ -568,6 +692,7 @@ fn s1_web_confirms_and_moves_to_preparation() {
     assert_eq!(r.status, ActionStatus::Accepted);
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
     assert_eq!(blueprint_of(&mock).confirmed.unwrap().by, "human");
+    all_used(&mock);
 }
 
 #[test]
@@ -603,6 +728,7 @@ fn s1_stale_confirm_refuses_the_old_version_then_confirms_the_new_one() {
     );
     assert_eq!(blueprint_of(&mock).version, 2);
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
+    all_used(&mock);
 }
 
 #[test]
@@ -632,6 +758,7 @@ fn s1_violations_block_enter_until_a_revision_fixes_them() {
     let good = blueprint_of(&mock);
     assert_eq!(good.version, 2);
     assert!(good.violations.is_empty());
+    all_used(&mock);
 }
 
 #[test]
@@ -660,6 +787,7 @@ fn s1_playbook_auto_picks_bugfix_from_a_stack_trace_and_k_switches_it() {
         (2, PlaybookKind::Feature, false)
     );
     assert_eq!(mock.state().goals[0].playbook, PlaybookKind::Feature);
+    all_used(&mock);
 }
 
 #[test]
@@ -681,6 +809,10 @@ fn s1_ml_scores_locally_and_shows_the_weak_isolation_badge() {
         (stop.metric_check.as_str(), stop.min_experiments),
         ("cv_f1", 5)
     );
+    let r = mock.act(&confirm_request("c", &bp)).unwrap();
+    assert_eq!(r.status, ActionStatus::Accepted);
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
+    all_used(&mock);
 }
 
 /// Every snapshot a scenario passes through: the start, after each script event, then after each
@@ -991,6 +1123,7 @@ fn s2_local_fail_shows_the_menu_and_the_ai_fix_prepares_again() {
         "an existing repository is not touched"
     );
     assert!(mock.state().todo.decide_now.is_empty());
+    all_used(&mock);
 }
 
 #[test]
@@ -1017,6 +1150,7 @@ fn s2_metric_docker_down_offers_retry_and_local_scoring() {
     assert_eq!(status, ActionStatus::Accepted);
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Planning);
     assert!(steps_of(&mock).contains(&(PrepareStep::Environment, StepStatus::Ok)));
+    all_used(&mock);
 }
 
 #[test]
@@ -1061,6 +1195,7 @@ fn s3_plan_failed_takes_an_edited_card_file() {
     assert!(s.plan.as_ref().unwrap().violations.is_empty());
     assert_eq!(s.countdown_deadline.map(|d| d - mock.now()), Some(20.0));
     assert!(mock.state().todo.decide_now.is_empty());
+    all_used(&mock);
 }
 
 #[test]
@@ -1111,4 +1246,73 @@ fn s3_arena_runs_two_attempts_and_the_person_picks_when_judges_split() {
     let st = mock.state();
     assert!(st.todo.decide_now.is_empty());
     assert_eq!(st.todo.fyi[0].kind, TodoKind::ArenaResult);
+    all_used(&mock);
+}
+
+#[test]
+fn a_scenario_with_an_unknown_query_or_a_response_the_reducer_refuses_fails() {
+    let mut s: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(orch_mock::scenario_dir().join("engine_offline.json")).unwrap(),
+    )
+    .unwrap();
+    s["offline"] = false.into();
+    s["queries"] = serde_json::json!({"no_such_query": {}});
+    let err = MockEngine::from_json(&s.to_string()).unwrap_err();
+    assert!(
+        matches!(&err, ScenarioError::Parse(m) if m.contains("no_such_query")),
+        "{err}"
+    );
+
+    s["queries"] = serde_json::json!({});
+    s["responses"] = serde_json::json!([{
+        "match": {"action": "resume"},
+        "response": {"request_id": "", "status": "done", "receipt": null, "error": null,
+                     "challenge": null, "effects": [], "result": null},
+        "events": [{"kind": "card_removed", "card_id": "C00009"}]
+    }]);
+    let mock = MockEngine::from_json(&s.to_string()).unwrap();
+    let err = mock.check_responses().unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ScenarioError::Reduce {
+                error: ReduceError::Unknown { what: "card", .. },
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn s0_auto_one_question_answers_once_then_enter_makes_the_blueprint() {
+    let mut mock = MockEngine::load("s0_auto_one_question").unwrap();
+    mock.play_to_end().unwrap();
+    assert_eq!(mock.state().phase0[0].questions.len(), 1);
+    let r = mock
+        .act(&answer("a", "q1", AnswerChoice::Opt1, None))
+        .unwrap();
+    assert_eq!(r.status, ActionStatus::Done);
+    assert!(mock.state().phase0[0].questions[0].answer.is_some());
+    mock.act(&request(
+        "d",
+        ActionKind::Phase0QuestionsDone,
+        None,
+        ActionParams::Phase0QuestionsDone {},
+    ))
+    .unwrap();
+    assert_eq!(mock.state().phase0[0].phase, GoalPhase::Blueprint);
+    all_used(&mock);
+}
+
+#[test]
+fn s1_cli_confirms_and_moves_to_preparation() {
+    let mut mock = MockEngine::load("s1_cli").unwrap();
+    mock.play_to_end().unwrap();
+    let bp = blueprint_of(&mock);
+    assert_eq!(bp.form, ArtifactForm::Cli);
+    let r = mock.act(&confirm_request("c", &bp)).unwrap();
+    assert_eq!(r.status, ActionStatus::Accepted);
+    assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
+    all_used(&mock);
 }
