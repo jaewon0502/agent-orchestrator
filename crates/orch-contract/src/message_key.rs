@@ -207,6 +207,16 @@ pub enum MessageKey {
     ActionTodoDismissLabel,
     #[serde(rename = "action.confirm.label")]
     ActionConfirmLabel,
+    #[serde(rename = "action.hold_ask_ai.label")]
+    ActionHoldAskAiLabel,
+    #[serde(rename = "action.card_set_model.label")]
+    ActionCardSetModelLabel,
+    #[serde(rename = "action.goal_set_models.label")]
+    ActionGoalSetModelsLabel,
+    #[serde(rename = "action.undo_goal.label")]
+    ActionUndoGoalLabel,
+    #[serde(rename = "action.skill_set_excluded.label")]
+    ActionSkillSetExcludedLabel,
     #[serde(rename = "error.bad_request")]
     ErrorBadRequest,
     #[serde(rename = "error.bad_version")]
@@ -271,6 +281,20 @@ pub enum MessageKey {
     SettingQualityArena,
     #[serde(rename = "setting.seed.guardrails")]
     SettingSeedGuardrails,
+    #[serde(rename = "setting.ui.mouse")]
+    SettingUiMouse,
+    #[serde(rename = "setting.quota.save_order")]
+    SettingQuotaSaveOrder,
+    #[serde(rename = "setting.credits.api_daily_cap_usd")]
+    SettingCreditsApiDailyCapUsd,
+    #[serde(rename = "setting.credits.api_use_when")]
+    SettingCreditsApiUseWhen,
+    #[serde(rename = "setting.skills.auto_scan")]
+    SettingSkillsAutoScan,
+    #[serde(rename = "setting.parser.enabled")]
+    SettingParserEnabled,
+    #[serde(rename = "setting.parser.pins")]
+    SettingParserPins,
     #[serde(rename = "playbook.feature")]
     PlaybookFeature,
     #[serde(rename = "playbook.prototype")]
@@ -338,7 +362,7 @@ pub enum MessageKey {
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 160] = [
+    pub const ALL: [MessageKey; 172] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -435,6 +459,11 @@ impl MessageKey {
         MessageKey::ActionBriefingMarkReadLabel,
         MessageKey::ActionTodoDismissLabel,
         MessageKey::ActionConfirmLabel,
+        MessageKey::ActionHoldAskAiLabel,
+        MessageKey::ActionCardSetModelLabel,
+        MessageKey::ActionGoalSetModelsLabel,
+        MessageKey::ActionUndoGoalLabel,
+        MessageKey::ActionSkillSetExcludedLabel,
         MessageKey::ErrorBadRequest,
         MessageKey::ErrorBadVersion,
         MessageKey::ErrorTooLarge,
@@ -467,6 +496,13 @@ impl MessageKey {
         MessageKey::SettingQualityVerifyShareTarget,
         MessageKey::SettingQualityArena,
         MessageKey::SettingSeedGuardrails,
+        MessageKey::SettingUiMouse,
+        MessageKey::SettingQuotaSaveOrder,
+        MessageKey::SettingCreditsApiDailyCapUsd,
+        MessageKey::SettingCreditsApiUseWhen,
+        MessageKey::SettingSkillsAutoScan,
+        MessageKey::SettingParserEnabled,
+        MessageKey::SettingParserPins,
         MessageKey::PlaybookFeature,
         MessageKey::PlaybookPrototype,
         MessageKey::PlaybookBugfix,
@@ -602,6 +638,11 @@ impl MessageKey {
             MessageKey::ActionBriefingMarkReadLabel => "action.briefing_mark_read.label",
             MessageKey::ActionTodoDismissLabel => "action.todo_dismiss.label",
             MessageKey::ActionConfirmLabel => "action.confirm.label",
+            MessageKey::ActionHoldAskAiLabel => "action.hold_ask_ai.label",
+            MessageKey::ActionCardSetModelLabel => "action.card_set_model.label",
+            MessageKey::ActionGoalSetModelsLabel => "action.goal_set_models.label",
+            MessageKey::ActionUndoGoalLabel => "action.undo_goal.label",
+            MessageKey::ActionSkillSetExcludedLabel => "action.skill_set_excluded.label",
             MessageKey::ErrorBadRequest => "error.bad_request",
             MessageKey::ErrorBadVersion => "error.bad_version",
             MessageKey::ErrorTooLarge => "error.too_large",
@@ -634,6 +675,13 @@ impl MessageKey {
             MessageKey::SettingQualityVerifyShareTarget => "setting.quality.verify_share_target",
             MessageKey::SettingQualityArena => "setting.quality.arena",
             MessageKey::SettingSeedGuardrails => "setting.seed.guardrails",
+            MessageKey::SettingUiMouse => "setting.ui.mouse",
+            MessageKey::SettingQuotaSaveOrder => "setting.quota.save_order",
+            MessageKey::SettingCreditsApiDailyCapUsd => "setting.credits.api_daily_cap_usd",
+            MessageKey::SettingCreditsApiUseWhen => "setting.credits.api_use_when",
+            MessageKey::SettingSkillsAutoScan => "setting.skills.auto_scan",
+            MessageKey::SettingParserEnabled => "setting.parser.enabled",
+            MessageKey::SettingParserPins => "setting.parser.pins",
             MessageKey::PlaybookFeature => "playbook.feature",
             MessageKey::PlaybookPrototype => "playbook.prototype",
             MessageKey::PlaybookBugfix => "playbook.bugfix",

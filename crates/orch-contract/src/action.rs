@@ -268,10 +268,20 @@ pub enum ActionKind {
     TodoDismiss,
     #[serde(rename = "confirm")]
     Confirm,
+    #[serde(rename = "hold_ask_ai")]
+    HoldAskAi,
+    #[serde(rename = "card_set_model")]
+    CardSetModel,
+    #[serde(rename = "goal_set_models")]
+    GoalSetModels,
+    #[serde(rename = "undo_goal")]
+    UndoGoal,
+    #[serde(rename = "skill_set_excluded")]
+    SkillSetExcluded,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 60] = [
+    pub const ALL: [ActionKind; 65] = [
         ActionKind::Phase0Start,
         ActionKind::Phase0Answer,
         ActionKind::Phase0QuestionsDone,
@@ -332,6 +342,11 @@ impl ActionKind {
         ActionKind::BriefingMarkRead,
         ActionKind::TodoDismiss,
         ActionKind::Confirm,
+        ActionKind::HoldAskAi,
+        ActionKind::CardSetModel,
+        ActionKind::GoalSetModels,
+        ActionKind::UndoGoal,
+        ActionKind::SkillSetExcluded,
     ];
 
     /// The JSON value.
@@ -397,6 +412,11 @@ impl ActionKind {
             ActionKind::BriefingMarkRead => "briefing_mark_read",
             ActionKind::TodoDismiss => "todo_dismiss",
             ActionKind::Confirm => "confirm",
+            ActionKind::HoldAskAi => "hold_ask_ai",
+            ActionKind::CardSetModel => "card_set_model",
+            ActionKind::GoalSetModels => "goal_set_models",
+            ActionKind::UndoGoal => "undo_goal",
+            ActionKind::SkillSetExcluded => "skill_set_excluded",
         }
     }
 }
@@ -570,6 +590,22 @@ pub enum ActionParams {
     TodoDismiss { item_id: String },
     #[serde(rename = "confirm")]
     Confirm { challenge_id: String },
+    #[serde(rename = "hold_ask_ai")]
+    HoldAskAi { card_id: String },
+    #[serde(rename = "card_set_model")]
+    CardSetModel {
+        card_id: String,
+        offering_id: String,
+    },
+    #[serde(rename = "goal_set_models")]
+    GoalSetModels {
+        goal_id: String,
+        r#override: GoalModelOverride,
+    },
+    #[serde(rename = "undo_goal")]
+    UndoGoal { goal_id: String },
+    #[serde(rename = "skill_set_excluded")]
+    SkillSetExcluded { skill_id: String, excluded: bool },
 }
 
 impl ActionParams {
@@ -636,6 +672,11 @@ impl ActionParams {
             ActionParams::BriefingMarkRead { .. } => ActionKind::BriefingMarkRead,
             ActionParams::TodoDismiss { .. } => ActionKind::TodoDismiss,
             ActionParams::Confirm { .. } => ActionKind::Confirm,
+            ActionParams::HoldAskAi { .. } => ActionKind::HoldAskAi,
+            ActionParams::CardSetModel { .. } => ActionKind::CardSetModel,
+            ActionParams::GoalSetModels { .. } => ActionKind::GoalSetModels,
+            ActionParams::UndoGoal { .. } => ActionKind::UndoGoal,
+            ActionParams::SkillSetExcluded { .. } => ActionKind::SkillSetExcluded,
         }
     }
 }
@@ -665,6 +706,9 @@ pub enum ActionResult {
     CliDetect { detect: CliDetect },
     #[serde(rename = "promote_guide")]
     PromoteGuide { steps: Vec<PromoteStepState> },
+    /// §27.14 `hold_ask_ai` (U27): a view-only answer.
+    #[serde(rename = "cause_explain")]
+    CauseExplain { explain: CauseExplain },
 }
 
 /// DESIGN.md §27.5 `AttachmentIn`.

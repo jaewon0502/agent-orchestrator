@@ -590,6 +590,14 @@ pub struct Blueprint {
     #[serde(deserialize_with = "crate::json::nullable")]
     pub confirmed: Option<ConfirmInfo>,
     pub violations: Vec<Violation>,
+    /// §27.14 (U12): where each value came from (`human`, `ai_decided`, `ai_auto`), keyed by field
+    /// path such as `contracts.work.landing.target`; screen 1 counts "AI decided n" from this.
+    #[serde(deserialize_with = "crate::json::strict_map")]
+    pub field_origins: BTreeMap<String, FieldOrigin>,
+    /// §27.14 (U13, U16): the provisional estimate shown on screen 1.
+    pub eta: EtaEstimate,
+    /// §27.14 (U35, U42): names of the personal skills the engine chose (screen 1 ②).
+    pub applied_skills: Vec<String>,
 }
 
 /// DESIGN.md §27.7 `PrepareStep`.
@@ -713,6 +721,12 @@ pub struct PlanPreview {
     pub cards: Vec<PlanCard>,
     pub review_rounds: i64,
     pub violations: Vec<Violation>,
+    /// §27.14 (U19): the plan header's "first demo (M1) in", recomputed once the cards are known.
+    pub m1_eta: EtaEstimate,
+    /// §27.14 (U19): "everything done in".
+    pub total_eta: EtaEstimate,
+    /// §27.14 (U20, U44): the plan's limit verdict; only `may_spill_api` pauses the countdown.
+    pub limit_safety: LimitSafety,
 }
 
 /// DESIGN.md §27.7 `Phase0Session`.

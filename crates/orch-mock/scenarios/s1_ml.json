@@ -350,7 +350,24 @@
             "made_by": null,
             "created_at": 1765400006.0,
             "confirmed": null,
-            "violations": []
+            "violations": [],
+            "field_origins": {
+              "form": "ai_decided",
+              "playbook": "ai_auto",
+              "contracts.verification.checks": "ai_auto",
+              "contracts.work.landing.target": "ai_auto"
+            },
+            "eta": {
+              "stage": "blueprint",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "medium",
+              "provisional": true,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "applied_skills": []
           },
           "prepare": null,
           "plan": null,
@@ -598,7 +615,24 @@
                 "at": 1765400030.0,
                 "by": "human"
               },
-              "violations": []
+              "violations": [],
+              "field_origins": {
+                "form": "ai_decided",
+                "playbook": "ai_auto",
+                "contracts.verification.checks": "ai_auto",
+                "contracts.work.landing.target": "ai_auto"
+              },
+              "eta": {
+                "stage": "blueprint",
+                "elapsed_s": 0,
+                "min_s": null,
+                "max_s": null,
+                "tier": "medium",
+                "provisional": true,
+                "overrun_reason": null,
+                "from_history": false
+              },
+              "applied_skills": []
             },
             "prepare": null,
             "plan": null,

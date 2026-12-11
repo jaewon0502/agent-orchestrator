@@ -494,6 +494,21 @@ fn every_blueprint_follows_its_playbook_template() {
                     "{name}: a blueprint with violations is not confirmed"
                 );
             }
+            // §25.2: the estimate on screen 1 is provisional; `playbook_auto` shows as an AI choice.
+            assert!(
+                bp.eta.provisional,
+                "{name}: screen 1 estimate is provisional"
+            );
+            let want = if bp.playbook_auto {
+                FieldOrigin::AiAuto
+            } else {
+                FieldOrigin::Human
+            };
+            assert_eq!(
+                bp.field_origins.get("playbook"),
+                Some(&want),
+                "{name}: playbook origin"
+            );
             if let Some(c) = &bp.confirmed {
                 assert!(
                     c.by == "human" || c.by == "countdown",
@@ -842,6 +857,18 @@ fn every_plan_follows_the_intake_rules_and_its_playbook() {
                         c.slug
                     );
                 }
+            }
+            // §25.4: once the cards are known the estimate is recomputed, no longer provisional,
+            // and the countdown runs only when the limit verdict does not pause it (U20).
+            assert!(
+                !plan.m1_eta.provisional && !plan.total_eta.provisional,
+                "{name}"
+            );
+            if s.countdown_deadline.is_some() {
+                assert!(
+                    !plan.limit_safety.pauses_countdown(),
+                    "{name}: countdown over a pause"
+                );
             }
             let arena: Vec<&PlanCard> = plan.cards.iter().filter(|c| c.arena).collect();
             assert!(arena.len() <= 1, "{name}: one key choice, one arena card");

@@ -77,6 +77,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(0-B 화면 1 시나리오): 브랜치 `c/mock-screens13`(base `c/folder-query`). 화면 1 시나리오 `s1_web`, `s1_cli`, `s1_ml`, `s1_auto_countdown`, `s1_stale_confirm`, `s1_violations`, `s1_playbook_auto`를 더했다. 모든 시나리오의 설계안이 플레이북 틀(§25.4: 마일스톤 역할, `hillclimb` 멈춤 조건은 실험 마일스톤에만, 2안 비교는 `prototype`만)을 따르고, 위반이 있는 설계안은 확정되지 않으며, 상태 전이는 `states` 안에서만 쓰는지 시험이 확인한다. 화면 1 Auto 카운트다운을 멈추는 액션이 계약에 없어 PR 질문으로 올렸다. 이어서 화면 2·3 시나리오 `s2_progress_ok`, `s2_local_fail`, `s2_metric_docker_down`, `s3_launch_countdown`, `s3_plan_failed`, `s3_arena`를 더했다. 시험은 준비 단계가 §25.3 순서로만 나아가고 6단계는 빈 폴더에만 반영되며, 복구 메뉴가 메뉴 종류마다 정해진 액션(`prepare`, `metric_docker_down`, `plan`)을 1·2·3 키로 싣고 '지금 결정' 항목도 같은 메뉴를 싣는지, 계획이 플레이북을 물려받고 build 카드마다 같은 마일스톤에 test 카드가 있으며 2안 비교 카드는 `prototype`의 M1 build 하나뿐인지 확인한다. 이벤트 순서는 `phase0_update`(세션 전체)가 먼저, `goal_phase`가 다음이다. 계획 실패 메뉴의 `[1] 다시`에 맞는 액션이 계약에 없어 `launch_revise`(글 생략 가능)로 두고 PR 질문으로 올렸다.
 
+2026-12-11(0-B 계약 §27.14 마저): 브랜치 `c/contract-ext14`(base `c/mock-screens13`). 병합 전 독립 검토가 찾은 빠진 것을 넣었다. 계약 타입 조각이 §27.14의 코드 블록 타입만 옮기고 그 아래 글로 적힌 확장(액션 다섯과 `hold_ask_ai`의 답, 질의 셋, 설정 키 일곱, `FailureDiagnosis` 다섯 칸, `Blueprint`·`PlanPreview` 여섯 칸)을 빠뜨렸다. 새 칸은 모두 필수 키로 두었고, 어느 칸이 어느 타입에 붙는지는 §27.14에 적었다. 시험은 이 이름들이 모두 있는지, 시나리오의 설계안 예상은 임시이고 계획표 예상은 다시 계산한 값이며 카운트다운은 한도 판정이 멈추지 않을 때만 도는지 확인한다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
