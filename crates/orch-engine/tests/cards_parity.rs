@@ -105,8 +105,40 @@ fn reference_error(v: &Value) -> Value {
     json!([e[0], e[1], msg])
 }
 
+/// Python 3.12 has no trailing-comma message (3.13 added it): its scanner reads on and
+/// reports the closing bracket, `Expecting property name enclosed in double quotes` for an
+/// object and `Expecting value` for an array. With a 3.12 reference, the engine's 3.13
+/// wording is put in that form before comparing.
+fn as_python_312(e: Value, text: &str) -> Value {
+    static COMMA: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r": Illegal trailing comma before end of (object|array) \(char (\d+)\)$")
+            .unwrap()
+    });
+    let mut e = e;
+    let msg = s(&e[2]).to_owned();
+    if let Some(m) = COMMA.captures(&msg) {
+        let comma: usize = m[2].parse().unwrap();
+        let close = text
+            .chars()
+            .enumerate()
+            .skip(comma + 1)
+            .find(|(_, ch)| !matches!(ch, ' ' | '\t' | '\n' | '\r'))
+            .map(|(i, _)| i)
+            .unwrap();
+        let what = if &m[1] == "object" {
+            "Expecting property name enclosed in double quotes"
+        } else {
+            "Expecting value"
+        };
+        let head = &msg[..m.get(0).unwrap().start()];
+        e[2] = json!(format!("{head}: {what} (char {close})"));
+    }
+    e
+}
+
 #[test]
 fn card_files_match_python() {
+    let python_312 = REFERENCE["python"] == json!([3, 12]);
     let files = arr(&REFERENCE["files"]);
     let (mut ok, mut refused, mut crashed) = (0, 0, 0);
     for (n, case) in files.iter().enumerate() {
@@ -134,7 +166,10 @@ fn card_files_match_python() {
         } else {
             let want: Vec<Value> = arr(&case["errors"]).iter().map(reference_error).collect();
             let errs = got.expect_err(&format!("case {n}: {text:?} must be refused"));
-            let got: Vec<Value> = errs.iter().map(error_json).collect();
+            let mut got: Vec<Value> = errs.iter().map(error_json).collect();
+            if python_312 {
+                got = got.into_iter().map(|e| as_python_312(e, text)).collect();
+            }
             assert_eq!(got, want, "case {n}: {text:?}");
             refused += 1;
         }

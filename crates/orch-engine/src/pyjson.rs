@@ -11,6 +11,9 @@
 //! cannot hold one, and the reference only gets as far as storing it before SQLite refuses
 //! it. Nesting deeper than [`MAX_DEPTH`] is refused, where the reference raises
 //! `RecursionError`.
+//!
+//! Error wording follows Python 3.13 and later, which names a trailing comma; 3.12 reports
+//! the closing bracket after it instead.
 
 /// Deepest nesting accepted (the reference's recursion limit is near 1000).
 pub(crate) const MAX_DEPTH: usize = 500;

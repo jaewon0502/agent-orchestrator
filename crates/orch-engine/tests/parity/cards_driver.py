@@ -462,7 +462,14 @@ constants = {
 }
 
 json.dump(
-    {"files": files, "flags": flags, "paths": paths, "placements": placements, "constants": constants},
+    {
+        "python": list(sys.version_info[:2]),
+        "files": files,
+        "flags": flags,
+        "paths": paths,
+        "placements": placements,
+        "constants": constants,
+    },
     sys.stdout,
     ensure_ascii=True,
 )
