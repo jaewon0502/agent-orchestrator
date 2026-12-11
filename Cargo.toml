@@ -19,12 +19,15 @@ publish = false
 # Internal crates, so a crate names its neighbours with `{ workspace = true }`.
 orch-adapter-agy = { path = "crates/orch-adapter-agy" }
 orch-adapter-claude = { path = "crates/orch-adapter-claude" }
+orch-adapter-codex = { path = "crates/orch-adapter-codex" }
 orch-client = { path = "crates/orch-client" }
 orch-contract = { path = "crates/orch-contract" }
 orch-engine = { path = "crates/orch-engine" }
 orch-harness = { path = "crates/orch-harness" }
 orch-mergeq = { path = "crates/orch-mergeq" }
+orch-mock = { path = "crates/orch-mock" }
 orch-store = { path = "crates/orch-store" }
+orch-tui = { path = "crates/orch-tui" }
 # External crates: only what docs/RUST_ARCHITECTURE.md section 5 allows.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
