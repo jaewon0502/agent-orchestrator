@@ -1,0 +1,273 @@
+//! The state root's layout and the manager's single-instance files: the lock and the
+//! heartbeat (Python reference `src/orch/paths.py`, `src/orch/manager/core.py`; DESIGN.md
+//! §2.1, §19.1).
+//!
+//! - `manager.lock`: one manager per user. Opened without following a link, mode 0600,
+//!   `flock` exclusive and non-blocking, then truncated and written `"<pid>\n"`. The lock lives
+//!   as long as the file descriptor.
+//! - `heartbeat`: `"<pid> <epoch seconds>\n"`, rewritten on each tick; the watchdog reads its
+//!   age.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Overrides the state root, for tests and for a second install on the same machine.
+pub const STATE_ENV: &str = "ORCH_STATE_HOME";
+
+/// Files and folders under the state root (`~/.local/state/agent-orchestrator`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatePaths {
+    pub root: PathBuf,
+}
+
+impl StatePaths {
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// `$ORCH_STATE_HOME`, else `$HOME/.local/state/agent-orchestrator`, made absolute. `None`
+    /// when neither is set (the reference falls back to the password database's home; the
+    /// caller passes it with [`StatePaths::from_env`] then).
+    #[must_use]
+    pub fn from_env(
+        get: impl Fn(&str) -> Option<String>,
+        cwd: &Path,
+        db_home: Option<&str>,
+    ) -> Option<Self> {
+        let nonempty = |v: Option<String>| v.filter(|s| !s.is_empty());
+        let home = nonempty(get("HOME")).or_else(|| db_home.map(str::to_string));
+        let raw = match nonempty(get(STATE_ENV)) {
+            Some(s) => s,
+            None => format!("{}/.local/state/agent-orchestrator", home.clone()?),
+        };
+        let expanded = match (raw.strip_prefix('~'), &home) {
+            (Some(""), Some(h)) => h.clone(),
+            (Some(rest), Some(h)) if rest.starts_with('/') => format!("{h}{rest}"),
+            _ => raw,
+        };
+        let p = PathBuf::from(expanded);
+        Some(Self::new(if p.is_absolute() { p } else { cwd.join(p) }))
+    }
+
+    #[must_use]
+    pub fn db(&self) -> PathBuf {
+        self.root.join("orch.db")
+    }
+
+    #[must_use]
+    pub fn manager_lock(&self) -> PathBuf {
+        self.root.join("manager.lock")
+    }
+
+    #[must_use]
+    pub fn heartbeat(&self) -> PathBuf {
+        self.root.join("heartbeat")
+    }
+
+    /// Left by `orch stop` when the manager does not answer (§11.2).
+    #[must_use]
+    pub fn stop_request(&self) -> PathBuf {
+        self.root.join("stop-request")
+    }
+
+    #[must_use]
+    pub fn human_socket(&self) -> PathBuf {
+        self.root.join("sockets").join("human").join("orch.sock")
+    }
+
+    #[must_use]
+    pub fn worker_socket(&self) -> PathBuf {
+        self.root.join("sockets").join("worker").join("wrk.sock")
+    }
+
+    #[must_use]
+    pub fn logs(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+}
+
+/// Why the manager lock was not taken.
+#[derive(Debug)]
+pub enum LockError {
+    /// Another manager holds it (one manager per user).
+    Held,
+    Io(io::Error),
+}
+
+impl std::fmt::Display for LockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held => f.write_str("another manager holds the manager lock"),
+            Self::Io(e) => write!(f, "manager lock: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Held => None,
+            Self::Io(e) => Some(e),
+        }
+    }
+}
+
+impl From<io::Error> for LockError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// The held manager lock. Dropping it closes the file, which releases the lock.
+#[derive(Debug)]
+pub struct ManagerLock {
+    file: File,
+}
+
+impl ManagerLock {
+    /// Takes the lock at `path` for `pid`, or [`LockError::Held`] at once.
+    pub fn acquire(path: &Path, pid: u32) -> Result<Self, LockError> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false) // another manager's pid stays until we hold the lock
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        // SAFETY: `file` owns a valid descriptor for the call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                LockError::Held
+            } else {
+                LockError::Io(e)
+            });
+        }
+        file.set_len(0)?;
+        file.write_all(format!("{pid}\n").as_bytes())?;
+        Ok(Self { file })
+    }
+
+    /// The open lock file, for a caller that must keep it out of child processes (it is
+    /// already close-on-exec).
+    #[must_use]
+    pub const fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+/// Epoch seconds now, as a float.
+#[must_use]
+pub fn epoch_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Writes the heartbeat file: `"<pid> <epoch seconds, rounded>\n"`, mode 0600, without
+/// following a link.
+pub fn write_heartbeat(path: &Path, pid: u32, now: f64) -> io::Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    f.write_all(format!("{pid} {now:.0}\n").as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn the_second_lock_is_refused_until_the_first_drops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = StatePaths::new(tmp.path());
+        let first = ManagerLock::acquire(&p.manager_lock(), 41).unwrap();
+        assert!(matches!(
+            ManagerLock::acquire(&p.manager_lock(), 42),
+            Err(LockError::Held)
+        ));
+        // The refused try left the holder's pid in place.
+        assert_eq!(std::fs::read_to_string(p.manager_lock()).unwrap(), "41\n");
+        let mode = std::fs::metadata(p.manager_lock())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(first);
+        let _second = ManagerLock::acquire(&p.manager_lock(), 42).unwrap();
+        assert_eq!(std::fs::read_to_string(p.manager_lock()).unwrap(), "42\n");
+    }
+
+    #[test]
+    fn neither_file_follows_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = StatePaths::new(tmp.path());
+        let target = tmp.path().join("elsewhere");
+        std::os::unix::fs::symlink(&target, p.manager_lock()).unwrap();
+        std::os::unix::fs::symlink(&target, p.heartbeat()).unwrap();
+        assert!(matches!(
+            ManagerLock::acquire(&p.manager_lock(), 1),
+            Err(LockError::Io(_))
+        ));
+        assert!(write_heartbeat(&p.heartbeat(), 1, 0.0).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn heartbeat_is_pid_and_seconds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = StatePaths::new(tmp.path());
+        write_heartbeat(&p.heartbeat(), 77, 1_765_400_000.4).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(p.heartbeat()).unwrap(),
+            "77 1765400000\n"
+        );
+        write_heartbeat(&p.heartbeat(), 77, 1_765_400_001.6).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(p.heartbeat()).unwrap(),
+            "77 1765400002\n"
+        );
+    }
+
+    #[test]
+    fn layout_and_env() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+        let cwd = Path::new("/w");
+        let p = StatePaths::from_env(env(&[("HOME", "/h")]), cwd, None).unwrap();
+        assert_eq!(p.root, Path::new("/h/.local/state/agent-orchestrator"));
+        assert_eq!(
+            p.human_socket(),
+            Path::new("/h/.local/state/agent-orchestrator/sockets/human/orch.sock")
+        );
+        let p = StatePaths::from_env(env(&[("HOME", "/h"), (STATE_ENV, "~/s")]), cwd, None);
+        assert_eq!(p.unwrap().root, Path::new("/h/s"));
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "rel")]), cwd, None).unwrap();
+        assert_eq!(p.root, Path::new("/w/rel"));
+        let p = StatePaths::from_env(env(&[("HOME", "")]), cwd, Some("/db")).unwrap();
+        assert_eq!(
+            p.db(),
+            Path::new("/db/.local/state/agent-orchestrator/orch.db")
+        );
+        assert!(StatePaths::from_env(env(&[]), cwd, None).is_none());
+    }
+}
