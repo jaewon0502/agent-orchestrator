@@ -29,6 +29,11 @@ fn request(
 /// Scenarios whose flow test acts every scripted response (each such test ends with `all_used`).
 const ACTED: &[&str] = &[
     "confirm_modal_human_only",
+    "feedback_applied",
+    "feedback_archived",
+    "m1_preview_web",
+    "package_auto_logged",
+    "package_request_review",
     "s0_auto_one_question",
     "s0_empty_folder",
     "s0_plain_folder",
@@ -43,6 +48,7 @@ const ACTED: &[&str] = &[
     "s2_metric_docker_down",
     "s3_arena",
     "s3_plan_failed",
+    "skills_confirm_batch",
 ];
 
 #[track_caller]
@@ -1315,4 +1321,808 @@ fn s1_cli_confirms_and_moves_to_preparation() {
     assert_eq!(r.status, ActionStatus::Accepted);
     assert_eq!(mock.state().goals[0].phase, GoalPhase::Preparing);
     all_used(&mock);
+}
+/// M1 preview, feedback receipts, package requests and personal skills (DESIGN.md §27.13).
+mod m1_preview_feedback_packages {
+    use super::*;
+
+    fn card_in<'s>(st: &'s Snapshot, card_id: &str) -> &'s CardRow {
+        st.cards
+            .iter()
+            .find(|c| c.card_id == card_id)
+            .unwrap_or_else(|| panic!("no card {card_id}"))
+    }
+
+    #[test]
+    fn m1_preview_web_follows_the_main_proof_and_shows_it_before_the_command_and_the_diff() {
+        let mut mock = MockEngine::load("m1_preview_web").unwrap();
+        assert!(!mock.state().goals[0].preview_ready);
+        mock.play_to_end().unwrap();
+        let sent: Vec<UxEventBody> = mock.sent().iter().map(|e| e.body.clone()).collect();
+        let at = |want: fn(&UxEventBody) -> bool| sent.iter().position(want).expect("an event");
+        // §25.5: the last M1 merge, the M1 proof on the canonical main, then the preview and its line.
+        let merged = at(|b| matches!(b, UxEventBody::Merged { .. }));
+        let proved = at(|b| {
+            matches!(
+                b,
+                UxEventBody::ProofReady {
+                    milestone: Milestone::M1,
+                    card_id: None,
+                    ..
+                }
+            )
+        });
+        let shown = at(|b| matches!(b, UxEventBody::M1PreviewReady { .. }));
+        let listed = at(
+            |b| matches!(b, UxEventBody::TodoUpsert { item } if item.kind == TodoKind::M1Preview),
+        );
+        assert!(
+            merged < proved && proved < shown && shown < listed,
+            "merge {merged}, proof {proved}, preview {shown}, item {listed}"
+        );
+        let UxEventBody::Merged { short_sha, .. } = &sent[merged] else {
+            unreachable!()
+        };
+        let UxEventBody::ProofReady { bundle_id, .. } = &sent[proved] else {
+            unreachable!()
+        };
+        let UxEventBody::M1PreviewReady { preview, .. } = &sent[shown] else {
+            unreachable!()
+        };
+
+        // The preview carries that same bundle, made on main after the merge, every required proof
+        // passing and none flaky; skipped and unexercised entries are notes, not failures.
+        let st = mock.state().clone();
+        assert!(st.goals[0].preview_ready);
+        let m1 = st.goals[0]
+            .milestones
+            .iter()
+            .find(|m| m.milestone == Milestone::M1)
+            .unwrap();
+        assert_eq!(m1.merged, m1.total, "every M1 card merged");
+        // The rows themselves, not only the counters: the snapshot holds every unfinished card.
+        let m1_cards: Vec<&CardRow> = st
+            .cards
+            .iter()
+            .filter(|c| c.milestone == Some(Milestone::M1))
+            .collect();
+        assert_eq!(m1_cards.len() as i64, m1.total);
+        for c in &m1_cards {
+            assert_eq!(c.state, CardState::Merged, "{} is not merged", c.card_id);
+        }
+        let proof = preview.proof.as_ref().expect("PreviewInfo.proof");
+        assert_eq!(
+            (&proof.bundle_id, proof.milestone, proof.card_id.as_ref()),
+            (bundle_id, Milestone::M1, None)
+        );
+        assert!(proof.sha.starts_with(short_sha.as_str()), "{}", proof.sha);
+        assert!(
+            proof.sha.len() == 40 && proof.sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "a git object id: {}",
+            proof.sha
+        );
+        for a in &proof.artifacts {
+            assert_eq!(a.sha, proof.sha, "{}", a.artifact_id);
+            // The proof's start command is the engine's own (shlex.join of its argv, §27.8), not
+            // the person's preview command with its `cd`.
+            if let Some(c) = &a.command {
+                assert_eq!(c.display, c.argv.join(" "), "{}", a.artifact_id);
+            }
+            if a.required {
+                assert!(
+                    a.status == "pass" && !a.flaky,
+                    "{} blocks the preview",
+                    a.artifact_id
+                );
+            }
+        }
+        assert!(
+            proof
+                .artifacts
+                .iter()
+                .any(|a| a.status == "skipped" && !a.required)
+        );
+        assert_eq!(proof.unexercised_transitions, ["loading->error"]);
+        let run = preview.run.as_ref().expect("a run command");
+        assert!(
+            run.display.contains(&preview.path_display),
+            "{}",
+            run.display
+        );
+        assert!(
+            preview
+                .url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("http://127.0.0.1:"))
+        );
+        let arena = preview.arena.as_ref().expect("PreviewInfo.arena");
+        assert_eq!(
+            (arena.card_id.as_str(), arena.winner, arena.by.as_deref()),
+            ("C00011", Some(0), Some("judge"))
+        );
+        assert!(
+            (3..=6).contains(&arena.rubric.len()),
+            "3 to 6 rubric items (§25.5)"
+        );
+
+        // Non-blocking: one fyi line, nothing to decide, and the M2 card keeps working afterwards.
+        assert!(st.todo.decide_now.is_empty());
+        let item = st
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.kind == TodoKind::M1Preview)
+            .unwrap();
+        assert_eq!(card_in(&st, "C00015").state, CardState::Running);
+        assert!(
+            sent[shown..]
+                .iter()
+                .any(|b| matches!(b, UxEventBody::Activity { card_id, .. } if card_id == "C00015"))
+        );
+        // Enter opens the proof block first, `c` copies the run command, the diff is one key (`d`)
+        // behind; nothing on the line sends an action, so orch never runs the command (§31 I5).
+        assert_eq!(
+            (
+                item.actions[0].key.as_str(),
+                item.actions[0].query.as_deref()
+            ),
+            ("enter", Some("proof"))
+        );
+        let diff = item
+            .actions
+            .iter()
+            .position(|a| a.query.as_deref() == Some("diff"))
+            .expect("a diff key");
+        assert!(diff > 0 && item.actions[diff].key == "d");
+        let copies: Vec<&CommandSpec> = item
+            .actions
+            .iter()
+            .filter_map(|a| a.copy.as_ref())
+            .collect();
+        assert_eq!(copies, [run]);
+        assert!(item.actions.iter().all(|a| a.action.is_none()));
+
+        // Inside: `o` on the screenshot gets the engine's own file for that artifact id; a text proof
+        // is read with proof_text, it has no file to open.
+        let queried: ProofBundle = serde_json::from_value(
+            mock.query("proof", &serde_json::json!({ "bundle_id": bundle_id }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&queried, proof);
+        let shot = proof
+            .artifacts
+            .iter()
+            .find(|a| a.kind == ProofKind::Screenshot)
+            .unwrap();
+        let r = mock
+            .act(&request(
+                "o",
+                ActionKind::ProofOpen,
+                None,
+                ActionParams::ProofOpen {
+                    artifact_id: shot.artifact_id.clone(),
+                },
+            ))
+            .unwrap();
+        assert_eq!(r.status, ActionStatus::Done);
+        let Some(ActionResult::ProofFilePath { path }) = r.result else {
+            panic!("no path: {:?}", r.result)
+        };
+        assert!(
+            path.ends_with(&format!("/{}", shot.file.as_deref().unwrap())),
+            "{path}"
+        );
+        let http = proof
+            .artifacts
+            .iter()
+            .find(|a| a.kind == ProofKind::HttpCheck)
+            .unwrap();
+        assert!(http.file.is_none());
+        let full: DisplayText = serde_json::from_value(
+            mock.query(
+                "proof_text",
+                &serde_json::json!({ "artifact_id": http.artifact_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(full.origin, TextOrigin::Worker);
+        let d: DiffView = serde_json::from_value(
+            mock.query("diff", &serde_json::json!({ "goal_id": "G1" }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&d.head_short, short_sha);
+        all_used(&mock);
+    }
+
+    fn feedback(id: &str) -> ActionRequest {
+        request(
+            id,
+            ActionKind::FeedbackSubmit,
+            None,
+            ActionParams::FeedbackSubmit {
+                goal_id: "G1".into(),
+                text: "지도 핀 색을 평점에 따라 바꿔 줘".into(),
+            },
+        )
+    }
+
+    /// The receipt, banner and card events after `seq`, in order, and the affected cards of each
+    /// `receipt` event.
+    fn receipt_trail(mock: &mut MockEngine, seq: i64) -> (Vec<String>, Vec<Vec<String>>) {
+        let (mut trail, mut affected) = (Vec::new(), Vec::new());
+        for e in mock.events(seq).unwrap() {
+            match e.body {
+                UxEventBody::Receipt {
+                    receipt_id,
+                    goal_id,
+                    state,
+                    affected_cards,
+                    ..
+                } => {
+                    trail.push(format!("receipt {receipt_id} {goal_id} {state}"));
+                    affected.push(affected_cards);
+                }
+                UxEventBody::Banner { banner } => {
+                    trail.push(format!("banner {} {}", banner.banner_id, banner.kind))
+                }
+                UxEventBody::CardUpsert { card } => trail.push(format!("card {}", card.card_id)),
+                _ => {}
+            }
+        }
+        (trail, affected)
+    }
+
+    #[test]
+    fn feedback_applied_changes_only_unstarted_cards_and_the_received_receipt_turns_applied() {
+        let mut mock = MockEngine::load("feedback_applied").unwrap();
+        let before = mock.snapshot().unwrap();
+        let r = mock.act(&feedback("f")).unwrap();
+        assert_eq!(r.status, ActionStatus::Accepted, "Planner Lite runs after");
+        assert_eq!(r.receipt.unwrap().receipt_id, "F12");
+        let (trail, affected) = receipt_trail(&mut mock, before.seq);
+        assert_eq!(
+            trail,
+            [
+                "receipt F12 G1 received",
+                "banner receipt:F12 receipt",
+                "card C00016",
+                "card C00018",
+                "receipt F12 G1 applied",
+                "banner receipt:F12 receipt",
+            ]
+        );
+        assert_eq!(affected, [vec![], vec!["C00016", "C00018"]]);
+        // Only cards that had not started (waiting, ready) change, keeping their lineage, or are new;
+        // the running C00013, its pinned test card and the merged M1 cards stay exactly as they were
+        // (§25.5 step 3).
+        let after = mock.state().clone();
+        let changed = &affected[1];
+        // A changed or added card passes §3.2 again: a new build card gets its acceptance tests from
+        // a test card of its milestone that has not started and is among the changed ones (rule 3).
+        for id in changed {
+            let c = card_in(&after, id);
+            if c.kind == CardKind::Build && !before.cards.iter().any(|o| &o.card_id == id) {
+                assert!(
+                    changed.iter().map(|t| card_in(&after, t)).any(|t| {
+                        t.kind == CardKind::Test
+                            && t.milestone == c.milestone
+                            && matches!(t.state, CardState::Waiting | CardState::Ready)
+                    }),
+                    "new build card {id} has no acceptance-test card"
+                );
+            }
+        }
+        for c in &after.cards {
+            let old = before.cards.iter().find(|o| o.card_id == c.card_id);
+            if changed.contains(&c.card_id) {
+                assert!(
+                    matches!(c.state, CardState::Waiting | CardState::Ready),
+                    "{}",
+                    c.card_id
+                );
+                if let Some(o) = old {
+                    assert!(matches!(o.state, CardState::Waiting | CardState::Ready));
+                    assert_eq!(o.lineage_id, c.lineage_id, "the lineage goes on");
+                    assert_ne!(o.title, c.title);
+                }
+            } else {
+                assert_eq!(old, Some(c), "{} was touched", c.card_id);
+            }
+        }
+        assert_eq!(after.cards.len(), before.cards.len() + 1);
+        assert_eq!(card_in(&after, "C00013").state, CardState::Running);
+        assert_eq!(after.goals[0].cards_total, before.goals[0].cards_total + 1);
+        // The received banner is replaced by the result, not stacked.
+        assert_eq!(after.banners.len(), 1);
+        assert!(after.banners[0].expires_at.is_some());
+        all_used(&mock);
+    }
+
+    #[test]
+    fn feedback_archived_touches_no_card_and_keeps_the_feedback_as_a_memo() {
+        let mut mock = MockEngine::load("feedback_archived").unwrap();
+        let before = mock.snapshot().unwrap();
+        assert!(
+            before
+                .cards
+                .iter()
+                .all(|c| !matches!(c.state, CardState::Waiting | CardState::Ready)),
+            "nothing left that Planner Lite may change"
+        );
+        let r = mock.act(&feedback("f")).unwrap();
+        assert_eq!(
+            (r.status, r.receipt.unwrap().receipt_id.as_str()),
+            (ActionStatus::Accepted, "F13")
+        );
+        let (trail, affected) = receipt_trail(&mut mock, before.seq);
+        assert_eq!(
+            trail,
+            [
+                "receipt F13 G1 received",
+                "banner receipt:F13 receipt",
+                "receipt F13 G1 archived",
+                "banner receipt:F13 receipt",
+            ]
+        );
+        assert!(affected.iter().all(Vec::is_empty));
+        let after = mock.state();
+        assert_eq!(after.cards, before.cards);
+        assert_eq!(after.goals, before.goals);
+        assert_eq!(after.banners.len(), 1);
+        all_used(&mock);
+    }
+
+    fn decide(id: &str, request_id: &str, decision: &str) -> ActionRequest {
+        request(
+            id,
+            ActionKind::PackageDecide,
+            Some(&format!("package_request:{request_id}")),
+            ActionParams::PackageDecide {
+                request_id: request_id.into(),
+                decision: decision.into(),
+            },
+        )
+    }
+
+    /// `(key, action, the one decision the key sends)` of a package item.
+    fn package_keys(item: &TodoItem) -> Vec<(&str, Option<ActionKind>, Vec<&str>)> {
+        item.actions
+            .iter()
+            .map(|a| {
+                let values = a
+                    .params
+                    .iter()
+                    .filter(|p| p.name == "decision")
+                    .flat_map(|p| p.choices.iter().map(|c| c.value.as_str()))
+                    .collect();
+                (a.key.as_str(), a.action, values)
+            })
+            .collect()
+    }
+
+    /// A package request asks with one key and no modal: `Enter` approves, `x` rejects (§25.5
+    /// package step 3 "1키 승인", §27.5 package_decide: no human confirm).
+    #[track_caller]
+    fn assert_one_key_package_decision(item: &TodoItem) {
+        assert_eq!(
+            package_keys(item),
+            [
+                ("enter", Some(ActionKind::PackageDecide), vec!["approve"]),
+                ("x", Some(ActionKind::PackageDecide), vec!["reject"]),
+            ]
+        );
+        assert!(
+            item.actions
+                .iter()
+                .all(|a| !a.needs_confirm && !a.human_only && !a.destructive),
+            "one key, no modal"
+        );
+    }
+
+    /// The card waiting for a package is the request's card, still holding the attempt that asked.
+    #[track_caller]
+    fn assert_waits_for_its_request(st: &Snapshot, p: &PackageRequest) {
+        let c = card_in(st, &p.card_id);
+        assert_eq!(
+            (c.goal_id.as_str(), c.attempt_id.as_deref()),
+            (p.goal_id.as_str(), Some(p.attempt_id.as_str())),
+            "{} asked from another attempt",
+            p.request_id
+        );
+        // Asking for a package is not a failure: the card waits for the environment, unheld.
+        assert_eq!((c.state, c.hold.as_ref()), (CardState::WaitingEnv, None));
+    }
+
+    #[test]
+    fn package_request_review_waits_for_one_key_approve_or_reject_and_counts_no_strike() {
+        let mut mock = MockEngine::load("package_request_review").unwrap();
+        assert_eq!(
+            mock.state().goals[0].approval_mode,
+            ApprovalMode::ReviewImportant
+        );
+        mock.play_to_end().unwrap();
+        assert!(mock.requests().is_empty());
+        for s in states_of("package_request_review") {
+            assert!(
+                !s.todo
+                    .fyi
+                    .iter()
+                    .any(|i| i.kind == TodoKind::PackageAutoInstalled),
+                "nothing installs by itself in review mode"
+            );
+        }
+        let st = mock.state().clone();
+        let items: Vec<&TodoItem> = st
+            .todo
+            .decide_now
+            .iter()
+            .filter(|i| i.kind == TodoKind::PackageRequest)
+            .collect();
+        let mut changes = Vec::new();
+        for item in &items {
+            let p = item
+                .package
+                .as_ref()
+                .expect("the request rides on the item");
+            assert_eq!(item.item_id, format!("package_request:{}", p.request_id));
+            assert_eq!(
+                item.target,
+                Some(TargetRef::new(ids::Kind::PackageRequest, p.request_id.as_str()).unwrap())
+            );
+            assert_eq!(
+                (p.state.as_str(), p.decided_by.as_deref()),
+                ("pending", None)
+            );
+            assert_eq!(p.reason.origin, TextOrigin::Worker);
+            assert_waits_for_its_request(&st, p);
+            assert_one_key_package_decision(item);
+            changes.push((p.name.as_str(), p.change));
+        }
+        assert_eq!(
+            changes,
+            [
+                ("pandas", PackageChange::Add),
+                ("numpy", PackageChange::Upgrade)
+            ]
+        );
+
+        let r = mock.act(&decide("a", "D7", "approve")).unwrap();
+        assert_eq!((r.status, r.challenge), (ActionStatus::Accepted, None));
+        assert_eq!(card_in(mock.state(), "C00013").state, CardState::Ready);
+        let r = mock.act(&decide("r", "D8", "reject")).unwrap();
+        assert_eq!(r.status, ActionStatus::Done);
+        assert_eq!(card_in(mock.state(), "C00015").state, CardState::Ready);
+        assert!(mock.state().todo.decide_now.is_empty());
+        all_used(&mock);
+    }
+
+    #[test]
+    fn package_auto_logged_installs_a_registry_package_unasked_but_a_system_one_still_asks() {
+        let mut mock = MockEngine::load("package_auto_logged").unwrap();
+        assert_eq!(mock.state().goals[0].approval_mode, ApprovalMode::Auto);
+        mock.play_to_end().unwrap();
+        assert!(mock.requests().is_empty(), "nobody pressed a key");
+        for s in states_of("package_auto_logged") {
+            assert!(
+                !s.todo
+                    .decide_now
+                    .iter()
+                    .filter_map(|i| i.package.as_ref())
+                    .any(|p| p.ecosystem != Ecosystem::System),
+                "a registry package asked the person in Auto"
+            );
+        }
+        let st = mock.state().clone();
+        let logged = st
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.kind == TodoKind::PackageAutoInstalled)
+            .expect("the automatic install is logged");
+        let p = logged.package.as_ref().unwrap();
+        assert_eq!(
+            (
+                p.ecosystem,
+                p.change,
+                p.state.as_str(),
+                p.decided_by.as_deref()
+            ),
+            (
+                Ecosystem::Pypi,
+                PackageChange::Add,
+                "approved",
+                Some("auto_rule")
+            )
+        );
+        assert_eq!(card_in(&st, &p.card_id).state, CardState::Ready);
+        assert!(mock.sent().iter().any(|e| matches!(
+            &e.body,
+            UxEventBody::CardUpsert { card }
+                if card.card_id == p.card_id && card.state == CardState::WaitingEnv
+        )));
+        // A system package is never automatic (§27.9): one-key approval even in Auto, no modal.
+        let ask = &st.todo.decide_now[0];
+        let sys = ask.package.as_ref().unwrap();
+        assert_eq!(
+            (ask.kind, sys.ecosystem, sys.state.as_str()),
+            (TodoKind::PackageRequest, Ecosystem::System, "pending")
+        );
+        assert_waits_for_its_request(&st, sys);
+        assert_one_key_package_decision(ask);
+        let r = mock.act(&decide("a", &sys.request_id, "approve")).unwrap();
+        assert_eq!(r.status, ActionStatus::Accepted);
+        assert_eq!(card_in(mock.state(), &sys.card_id).state, CardState::Ready);
+        assert!(mock.state().todo.decide_now.is_empty());
+        // The log line stays until the person clears it.
+        let r = mock
+            .act(&request(
+                "x",
+                ActionKind::TodoDismiss,
+                None,
+                ActionParams::TodoDismiss {
+                    item_id: logged.item_id.clone(),
+                },
+            ))
+            .unwrap();
+        assert_eq!(r.status, ActionStatus::Done);
+        assert!(mock.state().todo.fyi.is_empty());
+        all_used(&mock);
+    }
+
+    #[test]
+    fn skills_confirm_batch_confirms_the_preselected_skills_with_one_enter_and_no_modal() {
+        let mut mock = MockEngine::load("skills_confirm_batch").unwrap();
+        let st = mock.snapshot().unwrap();
+        assert!(st.todo.decide_now.is_empty(), "a scan never blocks");
+        let item = st
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.kind == TodoKind::SkillsConfirm)
+            .unwrap()
+            .clone();
+        // Enter opens the list; inside, Enter sends skills_confirm: neutral, no modal (§24.4).
+        assert_eq!(
+            (
+                item.actions[0].key.as_str(),
+                item.actions[0].query.as_deref()
+            ),
+            ("enter", Some("skills"))
+        );
+        let send = item
+            .actions
+            .iter()
+            .find(|a| a.action == Some(ActionKind::SkillsConfirm))
+            .unwrap();
+        assert_eq!(send.key, "enter");
+        assert!(!send.human_only && !send.needs_confirm);
+        let skills: Vec<PersonalSkill> =
+            serde_json::from_value(mock.query("skills", &serde_json::Value::Null).unwrap())
+                .unwrap();
+        let states: Vec<SkillState> = skills.iter().map(|s| s.state).collect();
+        use SkillState as K;
+        assert_eq!(states, [K::Confirmed, K::Changed, K::Pending, K::Disabled]);
+        // Preselected: the skills waiting for a confirm. Confirmed and disabled ones are not sent.
+        let picked: Vec<&PersonalSkill> = skills
+            .iter()
+            .filter(|s| matches!(s.state, K::Pending | K::Changed))
+            .collect();
+        let confirm = |id: &str, sha256s: Vec<String>| {
+            request(
+                id,
+                ActionKind::SkillsConfirm,
+                Some(&item.item_id),
+                ActionParams::SkillsConfirm {
+                    skill_ids: picked.iter().map(|s| s.skill_id.clone()).collect(),
+                    sha256s,
+                },
+            )
+        };
+        let seen: Vec<String> = picked.iter().map(|s| s.sha256.clone()).collect();
+        // A list drawn before `verify` changed again carries an old hash: stale, nothing confirmed.
+        let mut old = seen.clone();
+        old[0] = "0".repeat(64);
+        let r = mock.act(&confirm("old", old)).unwrap();
+        assert_eq!(r.status, ActionStatus::Stale);
+        assert!(mock.state().todo.fyi.contains(&item));
+        let r = mock.act(&confirm("now", seen)).unwrap();
+        assert_eq!((r.status, r.challenge), (ActionStatus::Done, None));
+        assert!(
+            !mock
+                .state()
+                .todo
+                .fyi
+                .iter()
+                .any(|i| i.kind == TodoKind::SkillsConfirm)
+        );
+        all_used(&mock);
+    }
+
+    /// The rows a real engine derives from the cards and the to-do items agree with them in `st`
+    /// (§27.3 Counters, GoalRow, MilestoneRow, OrchestrationView), the plan pairs every build card
+    /// with an acceptance-test card of its milestone, pinned before the build card may start
+    /// (§3.1, §3.2 rule 3), and every goal, card and request a to-do item names is there.
+    #[track_caller]
+    fn assert_rows_follow_the_cards(st: &Snapshot, at: &str) {
+        let count = |f: &dyn Fn(&CardRow) -> bool| st.cards.iter().filter(|c| f(c)).count() as i64;
+        let running = count(&|c| c.state == CardState::Running);
+        let c = &st.counters;
+        assert_eq!(
+            (c.running, c.judging, c.held, c.merge_queue, c.waiting_human),
+            (
+                running,
+                count(&|c| c.state == CardState::Judging),
+                count(&|c| c.state == CardState::Held),
+                count(&|c| matches!(c.state, CardState::Queued | CardState::Merging)),
+                st.todo.decide_now.len() as i64
+            ),
+            "{at}: counters (running, judging, held, merge queue, waiting for the person)"
+        );
+        let o = &st.orchestration;
+        for w in &o.workers_by_model {
+            let on = count(&|c| {
+                c.state == CardState::Running
+                    && c.model.as_ref().is_some_and(|m| {
+                        m.requested.as_deref() == Some(w.label.as_str()) && m.vendor == w.vendor
+                    })
+            });
+            assert_eq!(w.running, on, "{at}: workers of {}", w.label);
+        }
+        assert_eq!(
+            o.workers_by_model.iter().map(|w| w.running).sum::<i64>(),
+            running,
+            "{at}: workers by model"
+        );
+        assert_eq!(
+            o.roles.iter().map(|r| r.running_attempts).sum::<i64>(),
+            running,
+            "{at}: running attempts by role"
+        );
+        for card in st.cards.iter().filter(|c| c.state == CardState::Running) {
+            assert!(
+                card.attempt_id.is_some() && card.route.is_some() && card.model.is_some(),
+                "{at}: {} runs without an attempt",
+                card.card_id
+            );
+        }
+        for g in &st.goals {
+            let mine: Vec<&CardRow> = st.cards.iter().filter(|c| c.goal_id == g.goal_id).collect();
+            let of = |f: &dyn Fn(&CardRow) -> bool| mine.iter().filter(|c| f(c)).count() as i64;
+            // Few cards here, so the snapshot holds every card of the goal (§27.1).
+            assert_eq!(
+                (g.cards_total, g.cards_merged),
+                (mine.len() as i64, of(&|c| c.state == CardState::Merged)),
+                "{at}: {} totals",
+                g.goal_id
+            );
+            let mut milestones: Vec<Milestone> = mine.iter().filter_map(|c| c.milestone).collect();
+            milestones.sort();
+            milestones.dedup();
+            let want: Vec<(Milestone, i64, i64, i64, i64)> = milestones
+                .iter()
+                .map(|m| {
+                    let at_m = |s: Option<CardState>| {
+                        of(&|c| c.milestone == Some(*m) && s.is_none_or(|s| c.state == s))
+                    };
+                    (
+                        *m,
+                        at_m(None),
+                        at_m(Some(CardState::Merged)),
+                        at_m(Some(CardState::Running)),
+                        at_m(Some(CardState::Held)),
+                    )
+                })
+                .collect();
+            let have: Vec<(Milestone, i64, i64, i64, i64)> = g
+                .milestones
+                .iter()
+                .map(|r| (r.milestone, r.total, r.merged, r.running, r.held))
+                .collect();
+            assert_eq!(have, want, "{at}: {} milestone rows", g.goal_id);
+            for b in mine.iter().filter(|c| c.kind == CardKind::Build) {
+                let started = !matches!(b.state, CardState::Waiting | CardState::Cancelled);
+                assert!(
+                    mine.iter().any(|t| {
+                        t.kind == CardKind::Test
+                            && t.milestone == b.milestone
+                            && (!started
+                                || matches!(t.state, CardState::Pinned | CardState::Merged))
+                    }),
+                    "{at}: build card {} ({:?}) has no acceptance-test card for its state",
+                    b.card_id,
+                    b.state
+                );
+            }
+            if g.preview_ready {
+                assert!(
+                    mine.iter()
+                        .filter(|c| c.milestone == Some(Milestone::M1))
+                        .all(|c| c.state == CardState::Merged),
+                    "{at}: a preview before M1 merged"
+                );
+            }
+        }
+        for item in st.todo.decide_now.iter().chain(&st.todo.fyi) {
+            let goal_there = |id: &str| st.goals.iter().any(|g| g.goal_id == id);
+            if let Some(t) = &item.target {
+                let there = match t.kind {
+                    ids::Kind::Goal => goal_there(&t.id),
+                    ids::Kind::Card => st.cards.iter().any(|c| c.card_id == t.id),
+                    ids::Kind::PackageRequest => {
+                        item.package.as_ref().map(|p| p.request_id.as_str()) == Some(t.id.as_str())
+                    }
+                    _ => true,
+                };
+                assert!(there, "{at}: {} names a missing {}", item.item_id, t.id);
+            }
+            if let Some(p) = &item.package {
+                assert!(
+                    goal_there(&p.goal_id) && st.cards.iter().any(|c| c.card_id == p.card_id),
+                    "{at}: {} asks for a missing card",
+                    item.item_id
+                );
+            }
+            if item.kind == TodoKind::M1Preview {
+                let g = item.target.as_ref().expect("the preview's goal");
+                assert!(
+                    st.goals
+                        .iter()
+                        .any(|r| r.goal_id == g.id && r.preview_ready),
+                    "{at}: a preview line without a ready preview"
+                );
+            }
+        }
+    }
+
+    /// The states a client sees between batches of events: the start, the end of each scripted
+    /// moment and the end of each response's events, in file order. Inside a batch the rows catch up
+    /// one event at a time (a `card_upsert` comes before its `counters`).
+    fn settled_states(name: &str) -> Vec<Snapshot> {
+        let mut mock = MockEngine::load(name).unwrap();
+        mock.play_to_end().unwrap();
+        let mut st = mock.scenario_start();
+        let mut states = vec![st.clone()];
+        let sent = mock.sent();
+        for (i, e) in sent.iter().enumerate() {
+            st = reduce(&st, e).unwrap();
+            if sent.get(i + 1).is_none_or(|next| next.at != e.at) {
+                states.push(st.clone());
+            }
+        }
+        let text = std::fs::read_to_string(orch_mock::scenario_dir().join(format!("{name}.json")))
+            .unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for r in raw["responses"].as_array().into_iter().flatten() {
+            for body in r["events"].as_array().into_iter().flatten() {
+                let e = UxEvent {
+                    run_id: st.run_id.clone(),
+                    seq: st.seq + 1,
+                    at: st.at,
+                    body: serde_json::from_value(body.clone()).unwrap(),
+                };
+                st = reduce(&st, &e).unwrap();
+            }
+            states.push(st.clone());
+        }
+        states
+    }
+
+    #[test]
+    fn m1_feedback_package_and_skills_rows_follow_the_cards_in_every_state() {
+        for name in [
+            "m1_preview_web",
+            "feedback_applied",
+            "feedback_archived",
+            "package_request_review",
+            "package_auto_logged",
+            "skills_confirm_batch",
+        ] {
+            for (i, st) in settled_states(name).iter().enumerate() {
+                assert_rows_follow_the_cards(st, &format!("{name} state {i}"));
+            }
+        }
+    }
 }
