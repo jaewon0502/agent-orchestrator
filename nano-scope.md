@@ -77,7 +77,7 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(0-B 화면 0 시나리오): 브랜치 `c/mock-phase0`(base `c/mock-engine`). 화면 0 시나리오 `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder`를 더했다. Mock은 이제 시나리오의 질의 이름이 §27.5 목록에 있는지, 응답 이벤트가 파일 순서대로 리듀서를 지나는지도 본다. 모든 시나리오의 질문이 고정 포맷(선지 셋, 1번만 추천)이고 Auto는 질문이 하나 이하이며 빈 폴더는 `bugfix`·`gardening`을 고르지 않는지 시험이 확인한다. 화면 1~3 시나리오는 설계안(`Blueprint`)이 커서 다음 조각이다.
 
-2026-12-11(검사 보강): 브랜치 `c/check-hardening`(base `main`). 병합 전 독립 검토의 후속 셋. `check-deps`는 경로가 아닌 orch 의존성(git, 저장소)을 바깥 크레이트로 보고 그래프와 금지 규칙 1을 건너뛰었다. 이제 이름으로 orch 크레이트를 알아보고, 경로 의존성이 아니면 그것만으로 실패한다. `CONTRACT_VERSION` 시험은 부 번호가 1 이상이라고만 봐서 첫 breaking 메모에서 깨졌을 것이다. 이제 메모를 다시 세어 같은지 본다. 빌드 스크립트는 `changes/` 아래 폴더를 조용히 건너뛰었는데 레인 검사는 그 안의 `.md`도 메모로 받는다. 이제 폴더가 있으면 빌드가 멈춘다.
+2026-12-11(검사 보강): 브랜치 `c/check-hardening`(base `main`). 병합 전 독립 검토의 후속. `check-deps`는 경로가 아닌 orch 의존성(git, 저장소)을 바깥 크레이트로 보고 그래프와 금지 규칙 1을 건너뛰었다. 이제 이름으로 orch 크레이트를 알아보고, 경로 의존성이 아니면 그것만으로 실패한다. 같은 검토의 계약 쪽 둘(`CONTRACT_VERSION` 시험, `changes/` 아래 폴더)은 계약 파일이라 변경 메모가 필요해서, 이미 메모가 있는 `c/contract-ext14`로 옮겼다.
 
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
