@@ -89,6 +89,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(계약 엄격화): 브랜치 `c/contract-strict`(base `main`). 병합 전 독립 검토의 계약 쪽 남은 후속. 계약에 맞지 않는 입력을 거절하게 했다. 대부분은 DESIGN이 이미 거절한다고 적은 것이고, `Scalar` 실수의 |값| < 2^63은 새로 좁힌 것이다. `Scalar`는 i64를 넘는 정수와 |값| ≥ 2^63인 실수를 양방향으로 거절하고(예전에는 u64를 넘는 정수가 조용히 실수가 됨), 작업 공간의 serde_json에 `float_roundtrip`을 켜 실수 열 개에 하나쯤이 정확히 돌아오지 않던 것을 고쳤다. 리듀서는 신호의 목표와, 카드가 끝나기 전에 나는 신호의 카드가 스냅숏에 있어야 받는다. 행이 스냅숏에서 빠진 뒤에도 날 수 있는 id(`merged.card_id`, `arena_decided.card_id` 등)는 근거와 함께 확인에서 뺐다. 상태 스키마의 정수 열둘에 i64 범위를 넣고, 스키마로 막을 수 없는 `1.0`은 알려진 차이로 적었다. 시험 빈틈(실제 맵 칸의 중복 키, `BriefItemKind::Other`, `copy`·`query`인 `ActionSpec`, 리듀서 효과, 한도 줄의 `vendor`·`resets_at`)도 채웠다.
 
+2026-12-12(0-B 홈·오케스트레이션·엿보기 시나리오): 브랜치 `c/mock-home`. §27.13의 `home_running`, `home_single_judge`, `home_metric_isolation_weak`, `home_stopped`, `peek_testing`, `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet`를 더했다. 홈의 카드별 활동 줄(증거 진행, 전제 검토 포함)과 두 열 번호 매김, 같은 회사 심판일 때의 빨간 배지와 무인 운전 거절, 지역 채점 목표에만 붙는 격리 약함 배지, `!` 전체 정지와 사람만 푸는 정지, 시도 타임라인과 원시 로그, 역할별 경로·모델 표시와 로그인 빠진 경로 건너뛰기, 요청한 모델과 실제 모델이 다를 때, 지휘자 역할이 아직 없을 때를 흐름 시험으로 고정했다. 이 영역의 모든 상태가 실제 엔진이 보낼 수 있는 상태인지(계수, 일꾼 수, 마일스톤 줄, 시도 번호 순서, 활동 줄과 카드 상태의 짝) 따로 시험한다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
