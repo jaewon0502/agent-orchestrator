@@ -2,8 +2,8 @@
 use super::{EngineLink, LinkError, validate};
 use orch_client::EngineClient;
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, CardState, Expect, HoldKind, Snapshot, TodoItem,
-    TodoKind, Urgency,
+    ActionParams, ActionRequest, ActionResponse, ActionSpec, CardState, Expect, HoldKind, Snapshot,
+    TodoItem, TodoKind, Urgency,
     ids::{Kind, parse_id},
 };
 
@@ -11,6 +11,34 @@ use orch_contract::{
 pub enum PackageDecision {
     Approve,
     Reject,
+}
+
+/// An approval request and an unknown outcome have disjoint decision sets (§27.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Se4Decision {
+    Approve,
+    Reject,
+    Done,
+    NotDone,
+}
+
+/// Separate buttons can share the same action ID but offer different choices.
+/// Never borrow another button's confirmation policy.
+/// A single action without a picker uses the decision set of its todo kind (§27.5).
+pub(super) fn decision_spec<'a>(
+    item: &'a TodoItem,
+    params: &ActionParams,
+    decision: &str,
+) -> Option<&'a ActionSpec> {
+    let mut matching = item.actions.iter().filter(|a| {
+        a.action == Some(params.action())
+            && a.params
+                .iter()
+                .filter(|p| p.name == "decision")
+                .all(|p| p.r#type == "choice" && p.choices.iter().any(|c| c.value == decision))
+    });
+    let spec = matching.next()?;
+    matching.next().is_none().then_some(spec)
 }
 
 pub(super) fn request(request_id: String, item: &TodoItem, params: ActionParams) -> ActionRequest {
@@ -95,16 +123,45 @@ pub(super) fn pending_package(s: &Snapshot, item: &TodoItem, id: &str) -> bool {
 }
 
 impl<C: EngineClient> EngineLink<C> {
+    fn check_displayed(&self, displayed: &TodoItem) -> Result<(), LinkError> {
+        let s = self.snapshot().ok_or(LinkError::Offline)?;
+        if validate::item(s, &displayed.item_id) != Some(displayed) {
+            return Err(LinkError::InvalidAction);
+        }
+        Ok(())
+    }
+
+    /// Ask the engine for a challenge. Only a separate confirm call can accept it.
+    pub fn decide_se4(
+        &mut self,
+        request_id: String,
+        displayed: &TodoItem,
+        decision: Se4Decision,
+    ) -> Result<ActionResponse, LinkError> {
+        self.check_displayed(displayed)?;
+        let decision = match decision {
+            Se4Decision::Approve => "approve",
+            Se4Decision::Reject => "reject",
+            Se4Decision::Done => "done",
+            Se4Decision::NotDone => "not_done",
+        };
+        self.act(&request(
+            request_id,
+            displayed,
+            ActionParams::Se4Decide {
+                item_id: displayed.item_id.clone(),
+                decision: decision.into(),
+            },
+        ))
+    }
+
     /// Only an informational row that still offers dismissal may be closed (§27.5).
     pub fn dismiss_fyi(
         &mut self,
         request_id: String,
         displayed: &TodoItem,
     ) -> Result<ActionResponse, LinkError> {
-        let s = self.snapshot().ok_or(LinkError::Offline)?;
-        if validate::item(s, &displayed.item_id) != Some(displayed) {
-            return Err(LinkError::InvalidAction);
-        }
+        self.check_displayed(displayed)?;
         self.act(&request(
             request_id,
             displayed,
@@ -122,10 +179,7 @@ impl<C: EngineClient> EngineLink<C> {
         displayed: &TodoItem,
         decision: PackageDecision,
     ) -> Result<ActionResponse, LinkError> {
-        let s = self.snapshot().ok_or(LinkError::Offline)?;
-        if validate::item(s, &displayed.item_id) != Some(displayed) {
-            return Err(LinkError::InvalidAction);
-        }
+        self.check_displayed(displayed)?;
         let package = displayed.package.as_ref().ok_or(LinkError::InvalidAction)?;
         let decision = match decision {
             PackageDecision::Approve => "approve",

@@ -17,7 +17,7 @@ mod peek;
 mod validate;
 mod watch;
 mod workflow;
-pub use decisions::PackageDecision;
+pub use decisions::{PackageDecision, Se4Decision};
 pub use diagnosis::Diagnosis;
 pub use feedback::{FeedbackState, FeedbackUpdate};
 pub use peek::LivePeek;

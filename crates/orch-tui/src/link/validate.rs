@@ -251,18 +251,20 @@ pub(super) fn check(
         {
             return Err(invalid);
         }
-        let spec = item
-            .actions
-            .iter()
-            .find(|a| a.action == Some(r.action))
-            .or_else(|| {
-                context.filter(|a| {
-                    diagnosis_card.is_some()
-                        && a.action == Some(r.action)
-                        && diagnosis::offers_diagnosis(item)
-                })
+        let spec = match &r.params {
+            P::Se4Decide { decision, .. } | P::PackageDecide { decision, .. } => {
+                decisions::decision_spec(item, &r.params, decision)
+            }
+            _ => item.actions.iter().find(|a| a.action == Some(r.action)),
+        }
+        .or_else(|| {
+            context.filter(|a| {
+                diagnosis_card.is_some()
+                    && a.action == Some(r.action)
+                    && diagnosis::offers_diagnosis(item)
             })
-            .ok_or(invalid)?;
+        })
+        .ok_or(invalid)?;
         Some((item, spec))
     } else {
         // Omitting the row must not bypass its version or confirmation requirements.
@@ -297,14 +299,9 @@ pub(super) fn check(
             request_id,
             decision,
         } => {
-            let (item, spec) = row.ok_or(invalid)?;
+            let (item, _) = row.ok_or(invalid)?;
             decisions::pending_package(s, item, request_id)
                 && matches!(decision.as_str(), "approve" | "reject")
-                && spec
-                    .params
-                    .iter()
-                    .filter(|p| p.name == "decision")
-                    .all(|p| p.r#type == "choice" && p.choices.iter().any(|c| c.value == *decision))
         }
         _ if diagnosis_card.is_some() => {
             let (item, spec) = row.ok_or(invalid)?;
@@ -397,7 +394,9 @@ pub(super) fn check(
         }
         P::Se4Decide { item_id, decision } => {
             let (item, _) = row.ok_or(invalid)?;
-            item_id == &item.item_id
+            decisions::actionable(s, item)
+                && !item_id.trim().is_empty()
+                && item_id == &item.item_id
                 && matches!(
                     (item.kind, decision.as_str()),
                     (TodoKind::Se4Approval, "approve" | "reject")
