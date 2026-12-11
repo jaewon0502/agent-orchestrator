@@ -348,6 +348,70 @@ pub enum Why {
     FailedNonzero,
     SkippedOnAcceptance,
     DuplicateSlug,
+    // Intake (`crate::intake`): the cards against each other, the goal and the stored cards.
+    /// The goal is done or cancelled.
+    GoalClosed(String),
+    /// More than [`MAX_CARDS`] cards handed to intake at once.
+    TooManyAtOnce,
+    /// A stored card of the goal has this slug.
+    SlugTaken,
+    DependencyMissing(String),
+    DependencyCancelled(String),
+    AcceptanceCardMissing(String),
+    AcceptanceCardNotTest(String),
+    AcceptanceCardCancelled(String),
+    /// A build card named an end-to-end card as its test card.
+    AcceptanceCardEndToEnd,
+    /// The cards wait for each other in a ring: `[a, b, ..., a]`.
+    Cycle(Vec<String>),
+    /// A non-end-to-end test card that no build card names.
+    TestCardUnused,
+    /// A test card's own acceptance path that no build card's path reaches, while it lists
+    /// test ids: (that path, its first five ids).
+    OwnPathUnclaimed(String, Vec<String>),
+    /// An own test id the build cards list only as parameter cases: (the id, up to three cases).
+    OwnIdOnlyCases(String, Vec<String>),
+    /// An own test id no build card lists.
+    OwnIdUnclaimed(String),
+    /// Two cards that may run at once share owns paths: (a, b, a's glob, b's glob).
+    OwnsOverlap(String, String, String, String),
+    /// A build or chore owns path overlaps an acceptance path: (owns glob, acceptance glob).
+    OwnsAcceptance(String, String),
+    /// A build card's owns path names only test files.
+    OnlyTestFiles(String),
+    /// A test card with no acceptance path to write.
+    TestNothingToWrite,
+    /// A test card's owns path outside its acceptance paths.
+    TestOwnsOutside(String),
+    /// A test card's acceptance path outside its owns paths.
+    AcceptanceOutsideOwns(String),
+    /// A test card's owns paths overlap another card's acceptance path: (owner, glob).
+    OtherAcceptance(String, String),
+    /// A build card's acceptance path outside its test card's owns paths: (glob, test card).
+    AcceptanceOutsideTestCard(String, String),
+    /// An owns path inside the orchestrator's control files.
+    ControlFile(String),
+    /// An owns path inside a protected file group (`crate::protected` reason).
+    ProtectedFile(String, &'static str),
+    /// An owns path that names only import hijack files.
+    HijackFile(String),
+    /// An owns path that is a runner or standard library module at the root or under `src/`.
+    RunnerModule(String),
+    /// Two build cards of one test card share acceptance paths: (glob, other build, its glob).
+    SharedTestCard(String, String, String),
+    /// A context file neither main nor the cards before it have.
+    ContextMissing(String),
+    /// An owns path that would add a module with a standard library name.
+    NewStdlib(String),
+    /// No end-to-end acceptance card for the goal.
+    EndToEndMissing,
+    /// More than one: stored ids, then new slugs.
+    EndToEndDuplicate(Vec<String>),
+    Se4,
+    Se3,
+    Placement(Placement),
+    /// The effect is above the goal's permission.
+    EffectAboveGoal(Effect),
 }
 
 /// One refusal. `slug` names the card (`#n` when it has no valid slug), `None` the file.
@@ -1244,7 +1308,7 @@ pub fn parse_cards(text: &str) -> Result<Vec<CardSpec>, Vec<IntakeError>> {
     }
 }
 
-fn duplicate_slugs(specs: &[CardSpec]) -> Vec<IntakeError> {
+pub fn duplicate_slugs(specs: &[CardSpec]) -> Vec<IntakeError> {
     let mut out = Vec::new();
     for (i, s) in specs.iter().enumerate() {
         if specs[..i].iter().any(|p| p.slug == s.slug) {

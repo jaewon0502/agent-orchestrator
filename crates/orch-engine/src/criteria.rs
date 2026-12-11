@@ -321,7 +321,7 @@ pub fn inject_junit(criterion: &DoneCriterion, junit_path: &str) -> Result<Comma
 // Matching test ids
 
 /// `a.py::test_x[1-2]` -> `a.py::test_x` (only a trailing bracket on the last segment).
-fn strip_params(tid: &str) -> &str {
+pub(crate) fn strip_params(tid: &str) -> &str {
     let last_start = tid.rfind("::").map_or(0, |i| i + 2);
     let last = &tid[last_start..];
     if last.ends_with(']')

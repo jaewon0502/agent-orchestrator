@@ -1,7 +1,7 @@
 //! The engine's own domain types (`src/orch/model.py`): a card as submitted and the classes
 //! it asks for. The shared enums (`CardKind`, `CardState`, ...) live in `orch_contract`.
 
-pub use orch_contract::shared::CardKind;
+pub use orch_contract::shared::{CardKind, CardState, HoldKind};
 
 pub use crate::criteria::{DoneCriterion, Expect};
 pub use crate::sizing::Size;
@@ -152,6 +152,115 @@ impl CardSpec {
             artifact_out_est_gb: None,
             input_refs: Vec::new(),
             end_to_end: false,
+        }
+    }
+}
+
+/// A goal's lifecycle in the DB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GoalState {
+    /// A person must submit a card file (§18.1).
+    NeedsCards,
+    Active,
+    Done,
+    Cancelled,
+}
+
+impl GoalState {
+    pub const ALL: [Self; 4] = [Self::NeedsCards, Self::Active, Self::Done, Self::Cancelled];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NeedsCards => "needs_cards",
+            Self::Active => "active",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == text)
+    }
+}
+
+/// One goal (`model.Goal`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Goal {
+    /// `G1`.
+    pub id: String,
+    pub repo_id: String,
+    /// The person's text, kept verbatim (the judge reads it, §8.2).
+    pub prompt: String,
+    pub state: GoalState,
+    pub milestone: Option<String>,
+    /// The effects the goal allows. P1a: SE0 and SE1 (SE2 waits for R2 placement, SE4 for
+    /// the broker).
+    pub allowed_effects: Vec<Effect>,
+    pub created_at: f64,
+}
+
+impl Goal {
+    /// A goal with the reference's defaults.
+    #[must_use]
+    pub fn new(id: &str, repo_id: &str, prompt: &str, state: GoalState) -> Self {
+        Self {
+            id: id.to_owned(),
+            repo_id: repo_id.to_owned(),
+            prompt: prompt.to_owned(),
+            state,
+            milestone: None,
+            allowed_effects: vec![Effect::Se0, Effect::Se1],
+            created_at: 0.0,
+        }
+    }
+}
+
+/// One stored card (`model.Card`): `spec.depends_on` and `spec.acceptance.card` hold card ids.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    /// `C00001`, issued by the manager.
+    pub id: String,
+    pub goal_id: String,
+    pub repo_id: String,
+    /// `L1`, attached by the manager, never by the plan.
+    pub lineage_id: String,
+    pub spec: CardSpec,
+    pub state: CardState,
+    /// `refs/orch/acceptance/<id>` commit once a test card is pinned.
+    pub acceptance_ref: Option<String>,
+    /// sha256 per acceptance file path, recorded when pinned.
+    pub acceptance_hashes: Vec<(String, String)>,
+    pub hold_reason: Option<String>,
+    pub created_at: f64,
+    /// Why the card is held, while it is.
+    pub hold_kind: Option<HoldKind>,
+}
+
+impl Card {
+    /// A card with no pin and no hold.
+    #[must_use]
+    pub fn new(
+        id: &str,
+        goal_id: &str,
+        repo_id: &str,
+        lineage_id: &str,
+        spec: CardSpec,
+        state: CardState,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            goal_id: goal_id.to_owned(),
+            repo_id: repo_id.to_owned(),
+            lineage_id: lineage_id.to_owned(),
+            spec,
+            state,
+            acceptance_ref: None,
+            acceptance_hashes: Vec::new(),
+            hold_reason: None,
+            created_at: 0.0,
+            hold_kind: None,
         }
     }
 }
