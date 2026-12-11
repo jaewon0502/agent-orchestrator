@@ -1,0 +1,191 @@
+{
+  "about": "Screen 0 in a folder with files but no git: the screen offers [1] git init here, [2] a new subfolder, [3] cancel; [1] starts the goal, no question is needed and the blueprint is made at once (DESIGN.md §25.1 folder table).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "responses": [
+    {
+      "match": {
+        "action": "phase0_start"
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted",
+        "result": {
+          "kind": "goal",
+          "goal_id": "G1"
+        }
+      },
+      "events": [
+        {
+          "kind": "goal_upsert",
+          "goal": {
+            "goal_id": "G1",
+            "repo_id": "R1",
+            "title": {
+              "text": "이 폴더의 메모 앱에 검색을 붙여 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "phase": "intake",
+            "approval_mode": "review_important",
+            "metric_scoring": null,
+            "landing_target": "branch",
+            "form": null,
+            "playbook": "feature",
+            "verify_share": {
+              "target": 0.7,
+              "actual": null
+            },
+            "milestones": [],
+            "cards_total": 0,
+            "cards_merged": 0,
+            "started_at": 1765400000.0,
+            "updated_at": 1765400000.0,
+            "interrupted": false,
+            "preview_ready": false,
+            "briefing_id": null
+          }
+        },
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G1",
+            "phase": "intake",
+            "input_text": {
+              "text": "이 폴더의 메모 앱에 검색을 붙여 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "plain",
+              "default_branch": null,
+              "dirty_files": null,
+              "manifests": [
+                "package.json"
+              ],
+              "languages": [
+                "javascript"
+              ]
+            },
+            "approval_mode": "review_important",
+            "questions": [],
+            "blueprint": null,
+            "prepare": null,
+            "plan": null,
+            "countdown_deadline": null,
+            "failure": null
+          }
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G1",
+          "phase": "questioning",
+          "prev": "intake"
+        },
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G1",
+            "phase": "questioning",
+            "input_text": {
+              "text": "이 폴더의 메모 앱에 검색을 붙여 줘",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "plain",
+              "default_branch": null,
+              "dirty_files": null,
+              "manifests": [
+                "package.json"
+              ],
+              "languages": [
+                "javascript"
+              ]
+            },
+            "approval_mode": "review_important",
+            "questions": [],
+            "blueprint": null,
+            "prepare": null,
+            "plan": null,
+            "countdown_deadline": null,
+            "failure": null
+          }
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G1",
+          "phase": "blueprint",
+          "prev": "questioning"
+        }
+      ]
+    }
+  ]
+}

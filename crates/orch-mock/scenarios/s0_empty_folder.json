@@ -1,0 +1,418 @@
+{
+  "about": "Screen 0 in an empty folder, review mode: the parser guesses prototype from 'hackathon' and 'demo', asks two questions with three options each (the first recommended); one answer, then Enter makes the blueprint with the rest decided by the AI (DESIGN.md §25.1, U12, U53).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "intake",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": null,
+        "playbook": "prototype",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765399998.0,
+        "updated_at": 1765399998.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [
+      {
+        "goal_id": "G1",
+        "phase": "intake",
+        "input_text": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "attachments": [
+          {
+            "name": "요강.md",
+            "bytes": 12288,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "folder": {
+          "path_display": "~/work/demo",
+          "kind": "empty",
+          "default_branch": null,
+          "dirty_files": null,
+          "manifests": [],
+          "languages": []
+        },
+        "approval_mode": "review_important",
+        "questions": [],
+        "blueprint": null,
+        "prepare": null,
+        "plan": null,
+        "countdown_deadline": null,
+        "failure": null
+      }
+    ],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 4,
+      "event": {
+        "kind": "goal_phase",
+        "goal_id": "G1",
+        "phase": "questioning",
+        "prev": "intake"
+      }
+    },
+    {
+      "after_s": 4,
+      "event": {
+        "kind": "phase0_update",
+        "session": {
+          "goal_id": "G1",
+          "phase": "questioning",
+          "input_text": {
+            "text": "주말 해커톤용 동네 맛집 지도 데모",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "attachments": [
+            {
+              "name": "요강.md",
+              "bytes": 12288,
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }
+          ],
+          "folder": {
+            "path_display": "~/work/demo",
+            "kind": "empty",
+            "default_branch": null,
+            "dirty_files": null,
+            "manifests": [],
+            "languages": []
+          },
+          "approval_mode": "review_important",
+          "questions": [
+            {
+              "question_id": "Q1",
+              "topic": "deadline",
+              "prompt": {
+                "text": "데모 마감까지 남은 시간은?",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "options": [
+                {
+                  "n": 1,
+                  "text": {
+                    "text": "24시간",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "recommended": true
+                },
+                {
+                  "n": 2,
+                  "text": {
+                    "text": "48시간",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "recommended": false
+                },
+                {
+                  "n": 3,
+                  "text": {
+                    "text": "시간 제한 없음",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "recommended": false
+                }
+              ],
+              "answer": null
+            },
+            {
+              "question_id": "Q2",
+              "topic": "scope",
+              "prompt": {
+                "text": "지도에 무엇을 보여 줄까요?",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "options": [
+                {
+                  "n": 1,
+                  "text": {
+                    "text": "가게 위치와 평점",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "recommended": true
+                },
+                {
+                  "n": 2,
+                  "text": {
+                    "text": "위치만",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "recommended": false
+                },
+                {
+                  "n": 3,
+                  "text": {
+                    "text": "위치, 평점, 영업시간",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "recommended": false
+                }
+              ],
+              "answer": null
+            }
+          ],
+          "blueprint": null,
+          "prepare": null,
+          "plan": null,
+          "countdown_deadline": null,
+          "failure": null
+        }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "match": {
+        "action": "phase0_answer"
+      },
+      "response": {
+        "request_id": "",
+        "status": "done"
+      },
+      "events": [
+        {
+          "kind": "phase0_update",
+          "session": {
+            "goal_id": "G1",
+            "phase": "questioning",
+            "input_text": {
+              "text": "주말 해커톤용 동네 맛집 지도 데모",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "attachments": [
+              {
+                "name": "요강.md",
+                "bytes": 12288,
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+              }
+            ],
+            "folder": {
+              "path_display": "~/work/demo",
+              "kind": "empty",
+              "default_branch": null,
+              "dirty_files": null,
+              "manifests": [],
+              "languages": []
+            },
+            "approval_mode": "review_important",
+            "questions": [
+              {
+                "question_id": "Q1",
+                "topic": "deadline",
+                "prompt": {
+                  "text": "데모 마감까지 남은 시간은?",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "options": [
+                  {
+                    "n": 1,
+                    "text": {
+                      "text": "24시간",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "recommended": true
+                  },
+                  {
+                    "n": 2,
+                    "text": {
+                      "text": "48시간",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "recommended": false
+                  },
+                  {
+                    "n": 3,
+                    "text": {
+                      "text": "시간 제한 없음",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "recommended": false
+                  }
+                ],
+                "answer": {
+                  "choice": "1",
+                  "free_text": null
+                }
+              },
+              {
+                "question_id": "Q2",
+                "topic": "scope",
+                "prompt": {
+                  "text": "지도에 무엇을 보여 줄까요?",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "options": [
+                  {
+                    "n": 1,
+                    "text": {
+                      "text": "가게 위치와 평점",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "recommended": true
+                  },
+                  {
+                    "n": 2,
+                    "text": {
+                      "text": "위치만",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "recommended": false
+                  },
+                  {
+                    "n": 3,
+                    "text": {
+                      "text": "위치, 평점, 영업시간",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "recommended": false
+                  }
+                ],
+                "answer": null
+              }
+            ],
+            "blueprint": null,
+            "prepare": null,
+            "plan": null,
+            "countdown_deadline": null,
+            "failure": null
+          }
+        }
+      ]
+    },
+    {
+      "match": {
+        "action": "phase0_questions_done"
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "goal_phase",
+          "goal_id": "G1",
+          "phase": "blueprint",
+          "prev": "questioning"
+        }
+      ]
+    }
+  ]
+}

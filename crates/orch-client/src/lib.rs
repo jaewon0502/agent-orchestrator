@@ -1,3 +1,95 @@
 //! Client side of the human socket protocol: the `EngineClient` trait, and the paths of
 //! `orch stop` and `orch status` (which open the store read-only when no manager runs). These
 //! paths call neither the TUI nor the engine (docs/RUST_ARCHITECTURE.md §4).
+//!
+//! The socket implementation comes with the engine's `uxview` (Track A, DESIGN.md §28.4). The
+//! Mock engine (`orch-mock`) implements the same trait, so the TUI is written against this trait
+//! only (DESIGN.md §27.12).
+
+use std::fmt;
+
+use orch_contract::{ActionRequest, ActionResponse, Snapshot, UxEvent};
+
+/// Why a call to the engine did not give an answer. A refused action is not an error: it is an
+/// `ActionResponse` with status `rejected` or `stale`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientError {
+    /// No engine answers (no socket, connection refused or closed). The screens show
+    /// `engine_offline`.
+    Offline(String),
+    /// The engine answered something this client cannot read.
+    Protocol(String),
+    /// A read-only query the engine does not know, or whose target does not exist.
+    UnknownQuery(String),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Offline(why) => write!(f, "engine offline: {why}"),
+            Self::Protocol(why) => write!(f, "protocol error: {why}"),
+            Self::UnknownQuery(what) => write!(f, "unknown query: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+/// The engine as the screens see it (DESIGN.md §27.12): `ux_hello`, `snapshot`, the event
+/// stream, `ux_act` and `ux_query`. Synchronous: the TUI's EngineLink task calls it from its own
+/// thread (§28.4 Track B), and the Mock answers at once.
+pub trait EngineClient {
+    /// `ux_hello`: the engine's `contract_version` (`<major>.<minor>`). Compare it with
+    /// [`same_major`]; a different major opens the screens read-only (§27.1).
+    fn hello(&mut self) -> Result<String, ClientError>;
+
+    /// The whole current state.
+    fn snapshot(&mut self) -> Result<Snapshot, ClientError>;
+
+    /// The events after `since_seq` that the engine has sent so far, in order, without waiting.
+    /// Apply them with `orch_contract::reduce`; on a `ReduceError` take a new snapshot.
+    fn events(&mut self, since_seq: i64) -> Result<Vec<UxEvent>, ClientError>;
+
+    /// `ux_act`: one action request (§27.5).
+    fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError>;
+
+    /// `ux_query`: a read-only query by name with its arguments (§27.5, `QUERIES`). The answer
+    /// is the JSON of the query's type (`PeekView`, `Briefing`, ...), decoded by the caller.
+    fn query(
+        &mut self,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ClientError>;
+}
+
+/// Whether two contract versions `<major>.<minor>` share the major number. An unreadable version
+/// does not match.
+#[must_use]
+pub fn same_major(a: &str, b: &str) -> bool {
+    fn major(v: &str) -> Option<u32> {
+        let (major, minor) = v.split_once('.')?;
+        minor.parse::<u32>().ok()?;
+        major.parse().ok()
+    }
+    matches!((major(a), major(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_major;
+
+    #[test]
+    fn only_the_major_number_matters() {
+        assert!(same_major("0.5", "0.9"));
+        assert!(same_major("1.0", "1.12"));
+        assert!(!same_major("1.0", "0.5"));
+        assert!(!same_major("1", "1.0"));
+        assert!(!same_major("1.x", "1.0"));
+        assert!(!same_major("", ""));
+        assert!(same_major(
+            orch_contract::CONTRACT_VERSION,
+            orch_contract::CONTRACT_VERSION
+        ));
+    }
+}

@@ -65,6 +65,18 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-11(교차 검토 대응): 다른 회사 모델의 검토를 항목마다 다시 돌려 확인했다. `check-deps`의 금지 규칙 2가 계약 기능을 이어서 따라가고(`extra = ["schema"]`) 이름을 바꾼 의존(`c = { package = "orch-contract" }`의 `c/schema`)도 잡는다. `orch-mergeq-model`은 결과가 SKIPPED여도 단계의 기록을 먼저 쓰고, 이를 지키는지 보는 버그 `RecordOnSkipped`를 더해 다시 넣는 버그가 5개가 되었다. Python 비교 시험은 21개 상황으로 늘어 기록 전 main 없음, CAS 실패 뒤 main 없음, 후보가 없는 COMMITTING 행, 잠금이 바쁠 때 main이 이미 후보이거나 그 뒤인 경우를 더 덮는다. `Commit`은 CAS를 기다릴 때 `GitFailed`를 받지 않고 `Cas(Failed)`로만 받는다.
 
+2026-12-11(0-B 계약 바탕): 브랜치 `c/contract-base`(base `c/rust-workspace`). `orch-contract`에 serde·serde_json을 들이고 §27.1의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `Level`, `ids::Kind`, v5 값 포함)과 §27.2의 `TextOrigin`, `DisplayText`, `TargetRef`, `Scalar`를 옮겼다. JSON 규칙 중 serde가 스스로 지키지 않는 두 가지(맵 안 중복 키, 인코딩 때 NaN·Infinity가 `null`이 되는 것)는 `json::strict_map`과 `json::finite`가 막고, 시험이 정상 왕복과 거절 다섯 가지를 실제 타입으로 확인한다. `CONTRACT_VERSION`은 빌드 스크립트가 변경 메모에서 계산한다. `MessageKey`의 멤버 목록이 설계서에 없어 `MessageRef`·`PlainMessageRef`는 다음 변경으로 미뤘다.
+
+2026-12-11(0-B 계약 타입): 브랜치 `c/contract-types`(base `c/contract-base`). §27.2~§27.14의 타입 전부(구조체·열거형 230여 개, 태그 유니언 5개, 플랫폼 trait 3개)를 설계서 스케치에서 기계적으로 만들어 커밋했다. `MessageKey`는 설계서에 멤버 목록이 없어 문구가 붙는 열거형 값에서 뽑았고(160개), 팀 B가 locale 골격과 함께 검토한다. 시험은 모든 타입을 같은 규칙으로 훑는다: 모든 선택 칸을 채운 표본의 왕복, 모르는 키·빠진 필수 키·중복 필드 거절, 기본값 있는 키 생략, 모든 숫자 칸의 NaN 인코딩 거절, `ActionSpec`·`CommandSpec`·`TargetRef`·`StatusJson`에 `DisplayText`가 없음. 이 시험이 설계의 충돌 하나(`GuardrailCheck.kind`와 `Check` 태그)를 찾아 `guardrail_kind`로 바꿨다. `reduce`, `derive_limit_row`, `StatusJson` 스키마, Mock은 다음 조각이다.
+
+2026-12-11(0-B 리듀서·한도 줄): 브랜치 `c/contract-reduce`(base `c/contract-types`). 순수 도우미 `derive_limit_row`(지금 시각을 인자로 받음, 30분 이내 정확·리셋 전 하한·그 밖은 모름, 관측 없는 계정은 창 없는 모름 줄 하나)와 순수 리듀서 `reduce`를 넣었다. 설계의 `reduce(snapshot, event) -> Snapshot`과 달리 `Result`를 돌려준다. 다른 run, 다음 번호가 아닌 `seq`, 스냅숏에 없는 목표·카드·할 일·세션, `prev`가 맞지 않는 `goal_phase`, 오래된 `version`은 받지 않고 거절해 TUI가 스냅숏을 다시 받게 한다. 설계가 비워 둔 이벤트별 효과(화면 3을 지나면 phase0 세션을 뺌 등)는 변경 기록에 적고 PR에서 확인을 받는다. 앞 조각에서 빠진 `UxEvent` 봉투도 여기서 찾아 `c/contract-types`에 고쳤다. `StatusJson` 스키마와 Mock은 다음 조각이다.
+
+2026-12-11(0-B 상태 스키마): 브랜치 `c/contract-schema`(base `c/contract-reduce`). `orch status --json`의 JSON Schema(2020-12)를 `schemars`로 Rust 타입에서 만들어 `crates/orch-contract/status_schema.json`에 커밋했다. `schemars`는 `orch-contract`의 선택 기능 `schema`로만 들어오고 `xtask`만 켠다. `cargo test`가 "만든 것 == 커밋된 것"을 확인하고, 좋은 값과 나쁜 값 15가지에서 스키마와 디코더의 판정이 같은지도 본다. `TargetRef.id`의 id 형식은 스키마에 없고 디코더만 검사한다. Mock은 다음 조각이다.
+
+2026-12-11(0-B Mock 엔진): 브랜치 `c/mock-engine`(base `c/contract-schema`). `orch-client`에 동기식 `EngineClient` trait(`hello`, `snapshot`, `events(since_seq)`, `act`, `query`)을, `orch-mock`에 시나리오 JSON을 재생하는 `MockEngine`을 넣었다. 시계는 시험이 `advance`로 돌리고, 대본·응답·한도의 모든 이벤트가 `reduce`를 지나며, 한도 줄은 `derive_limit_row`로 만든다. 시나리오는 `home_quota_levels`, `confirm_modal_human_only`, `engine_offline` 셋으로 시작했고, §27.13의 나머지 시나리오는 화면 조각마다 더한다. 시나리오 형식에 설계에 없던 `about`, `quota`, `offline`, 응답 뒤 `events`를 더한 것은 PR에서 확인을 받는다.
+
+2026-12-11(0-B 화면 0 시나리오): 브랜치 `c/mock-phase0`(base `c/mock-engine`). 화면 0 시나리오 `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder`를 더했다. Mock은 이제 시나리오의 질의 이름이 §27.5 목록에 있는지, 응답 이벤트가 파일 순서대로 리듀서를 지나는지도 본다. 모든 시나리오의 질문이 고정 포맷(선지 셋, 1번만 추천)이고 Auto는 질문이 하나 이하이며 빈 폴더는 `bugfix`·`gardening`을 고르지 않는지 시험이 확인한다. 화면 1~3 시나리오는 설계안(`Blueprint`)이 커서 다음 조각이다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 

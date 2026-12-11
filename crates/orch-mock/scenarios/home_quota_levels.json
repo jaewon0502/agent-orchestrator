@@ -1,0 +1,114 @@
+{
+  "about": "Home limit badges: exact (observed 5 min ago), lower bound (2 h ago, before the reset) and unknown (no observation, careful start at 1); after 25 more minutes the exact row becomes a lower bound (DESIGN.md §26.1 U44, §27.3).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "quota": [
+    {
+      "account": "acct-a",
+      "vendor": "anthropic",
+      "unobserved_source": "passive",
+      "concurrency_cap": null,
+      "observations": [
+        {
+          "account": "acct-a",
+          "window": "weekly",
+          "used_frac": 0.42,
+          "resets_at": 1765659200.0,
+          "observed_at": 1765399700.0,
+          "source": "passive"
+        }
+      ]
+    },
+    {
+      "account": "acct-b",
+      "vendor": "google",
+      "unobserved_source": "probe",
+      "concurrency_cap": null,
+      "observations": [
+        {
+          "account": "acct-b",
+          "window": "5h",
+          "used_frac": 0.7,
+          "resets_at": 1765403600.0,
+          "observed_at": 1765392800.0,
+          "source": "probe"
+        }
+      ]
+    },
+    {
+      "account": "acct-c",
+      "vendor": "anthropic",
+      "unobserved_source": "none",
+      "concurrency_cap": 1,
+      "observations": []
+    }
+  ],
+  "script": [
+    {
+      "after_s": 1501,
+      "event": {
+        "kind": "heartbeat"
+      }
+    }
+  ]
+}
