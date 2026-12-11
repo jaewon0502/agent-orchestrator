@@ -14,7 +14,9 @@ Usage: python3 -I junit_driver.py <repository>/src
 from __future__ import annotations
 
 import json
+import pyexpat
 import random
+import re
 import sys
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -28,6 +30,31 @@ sys.path.insert(0, sys.argv[1])
 from orch.checks import junit as j  # noqa: E402
 
 rng = random.Random(20261211)
+
+# expat 2.8.5 refuses an XML declaration whose version is not 1.[0-9]+ (2.8.3 an empty one);
+# an older expat accepts any. The Rust reader follows the newer expat, so with an older one
+# the driver applies that rule itself: such a document is a refusal.
+OLD_EXPAT = pyexpat.version_info < (2, 8, 5)
+XML_DECL_VERSION = re.compile(rb"<\?xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*([\"'])([^\"']*)\1")
+
+
+def bad_version(checked: bytes) -> bool:
+    """Whether an older expat accepts ``checked``'s XML declaration only because it is old."""
+    m = XML_DECL_VERSION.match(checked)
+    return OLD_EXPAT and m is not None and re.fullmatch(rb"1\.[0-9]+", m.group(2)) is None
+
+
+def et_tree(checked: bytes) -> dict:
+    """ElementTree's tree of ``checked``, or a refusal."""
+    if bad_version(checked):
+        return {"err": True}
+    parser = ET.XMLParser()
+    try:
+        parser.feed(checked)
+        return {"tree": tree(parser.close())}
+    except ET.ParseError:
+        return {"err": True}
+
 
 # ---------------------------------------------------------------------------
 # Characters
@@ -477,26 +504,14 @@ for doc in FIXED:
         checked = j._check_bytes(data, j.MAX_JUNIT_BYTES)
     except j.JUnitError:
         continue
-    parser = ET.XMLParser()
-    try:
-        parser.feed(checked)
-        result = {"tree": tree(parser.close())}
-    except ET.ParseError:
-        result = {"err": True}
-    xml_cases.append([checked.hex(), result])
+    xml_cases.append([checked.hex(), et_tree(checked)])
 while len(xml_cases) < 8000 + len(FIXED):
     data = document() if len(xml_cases) < 4000 + len(FIXED) else token_document()
     try:
         checked = j._check_bytes(data, j.MAX_JUNIT_BYTES)
     except j.JUnitError:
         continue
-    parser = ET.XMLParser()
-    try:
-        parser.feed(checked)
-        result = {"tree": tree(parser.close())}
-    except ET.ParseError:
-        result = {"err": True}
-    xml_cases.append([checked.hex(), result])
+    xml_cases.append([checked.hex(), et_tree(checked)])
 
 # ---------------------------------------------------------------------------
 # JUnit files
@@ -661,6 +676,11 @@ ERROR_KINDS = [
 
 def run_junit(data: bytes, runner: str | None, max_bytes: int) -> dict:
     try:
+        if bad_version(j._check_bytes(data, max_bytes)):
+            return {"err": "xml", "detail": None}
+    except j.JUnitError:
+        pass
+    try:
         return {"ok": report_json(j.parse_junit(data, runner=runner, max_bytes=max_bytes))}
     except j.JUnitError as e:
         kind = next(k for needle, k in ERROR_KINDS if needle in str(e))
@@ -708,6 +728,8 @@ for _ in range(1500):
     try:
         rep = j.parse_junit(data, runner=runner)
     except ValueError:
+        continue
+    if bad_version(j._check_bytes(data, j.MAX_JUNIT_BYTES)):
         continue
     ids = [c.id for c in rep.cases] or ["x"]
     ids += ["t.py::a - b", "nope"]

@@ -8,8 +8,8 @@
 //!
 //! What it does, as expat and ElementTree do:
 //! - Line ends become `\n` before anything else (`\r\n` and a lone `\r`).
-//! - The XML declaration only at the very start: `version` (any value of the pseudo-attribute
-//!   characters), then optional `encoding` (a name starting with a letter) and `standalone`
+//! - The XML declaration only at the very start: `version` (`1.` and digits, as expat 2.8.5
+//!   and later require; an older expat takes any value), then optional `encoding` (a name starting with a letter) and `standalone`
 //!   (`yes` or `no`). With `utf8`, `ascii` or `us-ascii` declared, any non-ASCII byte is an
 //!   error (Python's fallback decoder for those names is single-byte).
 //! - No DTD: the caller refuses `<!DOCTYPE` and `<!ENTITY` before parsing, so only the five
@@ -307,7 +307,11 @@ impl<'s> Parser<'s> {
         if self.pseudo_name() != "version" {
             return Err(E_TOKEN);
         }
-        self.pseudo_value()?;
+        let version = self.pseudo_value()?;
+        let minor = version.strip_prefix("1.").unwrap_or("");
+        if minor.is_empty() || !minor.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(E_TOKEN);
+        }
         let mut ws = self.skip_s();
         if self.starts("?>") {
             self.i += 2;
@@ -761,6 +765,10 @@ mod tests {
             "x<a/>",
             " <?xml version='1.0'?><a/>",
             "<?xml version='1.0' standalone='maybe'?><a/>",
+            "<?xml version='abc'?><a/>",
+            "<?xml version=''?><a/>",
+            "<?xml version='1.'?><a/>",
+            "<?xml version='2.0'?><a/>",
             "<p:a/>",
             "<a:b:c/>",
             "<a b='1' b='2'/>",
