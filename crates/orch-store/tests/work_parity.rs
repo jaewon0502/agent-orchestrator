@@ -576,6 +576,17 @@ fn run(conn: &mut orch_store::Connection, name: &str, a: &Value) -> Value {
                 &strs(&a["test_ids"]),
                 now
             )?),
+            "insert_lineage" => {
+                w::insert_lineage(
+                    tx,
+                    &s("lineage_id"),
+                    &s("repo_id"),
+                    &strs(&a["owns_paths"]),
+                    &strs(&a["test_ids"]),
+                    now,
+                )?;
+                Value::Null
+            }
             "extend_lineage" => serde_json::to_value(w::extend_lineage(
                 tx,
                 &s("lineage_id"),
@@ -989,6 +1000,14 @@ fn pass_lookup_rules_match_the_reference() {
         json!(["insert_goal", {"id": "G1", "repo_id": "R1", "prompt": "p", "state": "active",
             "milestone": null, "allowed_effects": [], "created_at": null, "now": now}]),
         json!(["create_lineage", {"repo_id": "R1", "owns_paths": [], "test_ids": [], "now": now}]),
+        json!(["insert_lineage", {"lineage_id": "L7", "repo_id": "R1", "owns_paths": ["a/**"],
+            "test_ids": ["t::x"], "now": now}]),
+        json!(["insert_lineage", {"lineage_id": "L7", "repo_id": "R1", "owns_paths": [],
+            "test_ids": [], "now": now}]),
+        json!(["insert_lineage", {"lineage_id": "L0", "repo_id": "R1", "owns_paths": [],
+            "test_ids": [], "now": now}]),
+        json!(["insert_lineage", {"lineage_id": "L08", "repo_id": "R1", "owns_paths": [],
+            "test_ids": [], "now": now}]),
         json!(["insert_cards", {"cards": [card("C1"), card("C2")], "now": now}]),
         attempt("A1", "C1"),
         attempt("A2", "C2"),

@@ -468,6 +468,19 @@ def work(conn: store.Connection, script: list[list]) -> list:
             return store.create_lineage(
                 conn, a["repo_id"], owns_paths=a["owns_paths"], test_ids=a["test_ids"], now=now
             )
+        if op == "insert_lineage":
+            from orch.manager.repos import insert_lineage
+
+            with conn:
+                insert_lineage(
+                    conn,
+                    a["lineage_id"],
+                    a["repo_id"],
+                    owns_paths=a["owns_paths"],
+                    test_ids=a["test_ids"],
+                    now=now,
+                )
+            return None
         if op == "extend_lineage":
             ln = store.extend_lineage(
                 conn, a["lineage_id"], owns_paths=a["owns_paths"], test_ids=a["test_ids"], now=now

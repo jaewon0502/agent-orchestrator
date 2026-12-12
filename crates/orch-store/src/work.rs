@@ -27,6 +27,14 @@ fn next_id(tx: &Transaction<'_>, kind: IdKind) -> Result<String, StoreError> {
     format_id(kind, next_number(tx, kind)?)
 }
 
+/// The next id of `kind` (`store.next_id`), for ids card intake issues.
+///
+/// # Errors
+/// A database failure.
+pub fn issue_id(tx: &Transaction<'_>, kind: IdKind) -> Result<String, StoreError> {
+    next_id(tx, kind)
+}
+
 fn require(changed: usize, what: &'static str, key: &str) -> Result<(), StoreError> {
     if changed == 0 {
         Err(StoreError::NotFound {
@@ -491,6 +499,40 @@ pub fn create_lineage(
         params![id, repo_id, texts(owns_paths), texts(test_ids), now, now],
     )?;
     Ok(id)
+}
+
+/// A lineage with an id card intake issued (`manager.repos.insert_lineage`);
+/// [`create_lineage`] issues its own.
+///
+/// # Errors
+/// [`StoreError::Invalid`] for an id that is not a lineage id; a database failure.
+pub fn insert_lineage(
+    tx: &Transaction<'_>,
+    lineage_id: &str,
+    repo_id: &str,
+    owns_paths: &[String],
+    test_ids: &[String],
+    now: f64,
+) -> Result<(), StoreError> {
+    let ok = lineage_id
+        .strip_prefix('L')
+        .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()) && n.bytes().any(|b| b != b'0'));
+    if !ok {
+        return Err(StoreError::Invalid("not a lineage id"));
+    }
+    tx.execute(
+        "INSERT INTO lineages(id, repo_id, owns_paths, test_ids, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+        params![
+            lineage_id,
+            repo_id,
+            texts(owns_paths),
+            texts(test_ids),
+            now,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 /// Add the paths and test ids of a card attached to a lineage (union, order kept).
