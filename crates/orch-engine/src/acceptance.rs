@@ -1,7 +1,8 @@
-//! The pure parts of `src/orch/acceptance.py` (§3.1, §8.1 item 3): the pin's ref name and
-//! record, narrowing a pin to a build card's paths, and the check that a tree carries the
-//! pinned files. Making a pin, the start tree and reading git are S4; the import checks
-//! over Python sources wait for PORTING.md open question 1.
+//! `src/orch/acceptance.py` (§3.1, §8.1 item 3) less its import checks: the pin's ref name
+//! and record, narrowing a pin to a build card's paths, the check that a tree carries the
+//! pinned files, and with git making a pin ([`pin()`], [`preview_pin`]), reading it back
+//! ([`load_pin`], [`verify_hashes`]) and laying pins on a start tree ([`build_start_tree`]).
+//! The import checks over Python sources wait for PORTING.md open question 1.
 //!
 //! Problems are values ([`HashProblem`]); the Korean text is the caller's (R5).
 
@@ -10,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use orch_contract::ids::{Kind, NotAnId, parse_id};
 
 use crate::gitops::{BadGlob, EXEC_MODE, FILE_MODE, GITLINK_MODE, matches_any};
+
+mod pin;
+pub use pin::{PinError, PinInput, build_start_tree, load_pin, pin, preview_pin, verify_hashes};
 
 pub const ACCEPTANCE_REF_PREFIX: &str = "refs/orch/acceptance/";
 
