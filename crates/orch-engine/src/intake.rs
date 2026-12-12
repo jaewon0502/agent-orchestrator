@@ -682,7 +682,7 @@ fn check_shared_test_card(cards: &Cards<'_>, repo_cards: &[&Card], errors: &mut 
 
 /// Whether a build card's test id covers a test card's own one: equal or a `::`-suffix,
 /// with or without pytest parameters (or the other way round: a short own id).
-fn same_test(build_id: &str, own_id: &str) -> bool {
+pub(crate) fn same_test(build_id: &str, own_id: &str) -> bool {
     let suffix = format!("::{build_id}");
     if [own_id, strip_params(own_id)]
         .iter()
