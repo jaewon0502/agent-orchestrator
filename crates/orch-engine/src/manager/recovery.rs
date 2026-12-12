@@ -44,16 +44,16 @@ impl Engine<'_> {
             self.recover_attempt(&card_from_row(&row)?, &a, now)?;
             attempts.push(a.id);
         }
-        let mut changed = self.recover_merges()?;
+        let (mut changed, merges) = self.recover_merges()?;
         changed |= self.recover_cards(now)?;
-        if !attempts.is_empty() {
+        if !attempts.is_empty() || !merges.is_empty() {
             write(self.conn, |tx| {
                 event(
                     tx,
                     "manager_started",
                     Level::Warn,
                     &[],
-                    json!({"recovered_attempts":attempts}),
+                    json!({"recovered_attempts": attempts, "recovered_merges": merges, "recovered_judges": []}),
                     now,
                 )
             })?;

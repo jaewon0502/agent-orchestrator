@@ -84,35 +84,36 @@ enum Failure<'a> {
 impl Engine<'_> {
     /// Finish durable records and their follow-ups even under a pause or stop.
     /// Recovery never starts a merge or advances a git ref.
-    pub(super) fn recover_merges(&mut self) -> Result<bool> {
-        let (mut progress, _) = self.settle_committing()?;
-        progress |= self.settle_goals(false)?;
-        Ok(progress)
+    pub(super) fn recover_merges(&mut self) -> Result<(bool, Vec<String>)> {
+        let actions = self.settle_committing()?;
+        let mut changed = actions.iter().any(|(_, k)| *k != RecoveryKind::Skipped);
+        changed |= self.settle_goals(false)?;
+        let summary = actions
+            .into_iter()
+            .take(20)
+            .map(|(id, kind)| format!("{id}:{}", kind.as_str()))
+            .collect();
+        Ok((changed, summary))
     }
 
-    /// (Any row advanced, any row still waiting for the repository lock.)
-    fn settle_committing(&mut self) -> Result<(bool, bool)> {
+    fn settle_committing(&mut self) -> Result<Vec<(String, RecoveryKind)>> {
         let now = self.now();
-        let mut progress = false;
-        let mut busy = false;
+        let mut actions = Vec::new();
         for row in work::get_committing(self.conn, Some(self.repo))? {
             let outcome = commit::settle(self.conn, self.git, &row, MAIN_REF, now)?;
-            if outcome == RecoveryKind::Skipped {
-                busy = true;
-                continue;
-            }
             if outcome == RecoveryKind::Merged {
                 self.after_merge(&row.card_id)?;
             }
-            progress = true;
+            actions.push((row.id, outcome));
         }
-        Ok((progress, busy))
+        Ok(actions)
     }
 
     pub(super) fn dispatch_merges(&mut self) -> Result<bool> {
         let now = self.now();
-        let (mut progress, busy) = self.settle_committing()?;
-        if busy {
+        let actions = self.settle_committing()?;
+        let mut progress = actions.iter().any(|(_, k)| *k != RecoveryKind::Skipped);
+        if actions.iter().any(|(_, k)| *k == RecoveryKind::Skipped) {
             return Ok(progress);
         }
         progress |= self.settle_goals(true)?;

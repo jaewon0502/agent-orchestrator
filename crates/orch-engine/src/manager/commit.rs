@@ -639,9 +639,11 @@ mod tests {
         assert_eq!(read::get_card(&db, "C00002")?.unwrap().state, "pinned");
         assert!(work::list_queued_merges(&db, "R1")?.is_empty());
         let events = read::list_events(&db, None, None, 10)?;
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert_eq!(events[0].payload["recovered"], true);
         assert_eq!(events[1].kind, "goal_state");
+        assert_eq!(events[2].kind, "manager_started");
+        assert_eq!(events[2].payload["recovered_merges"], json!(["M1:merged"]));
         Ok(())
     }
 
