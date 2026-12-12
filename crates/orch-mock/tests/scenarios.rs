@@ -3143,7 +3143,12 @@ mod screen5 {
     #[test]
     fn s5_landing_branch_asks_one_ordinary_confirm_then_lands_on_the_orch_branch() {
         let mut mock = MockEngine::load("s5_landing_branch").unwrap();
-        mock.play_to_end().unwrap();
+        // It starts where s5_web's script leaves the person, G3 in briefing with B7 unread
+        // (§33 item 8): nothing arrives before the person acts.
+        let mut web = MockEngine::load("s5_web").unwrap();
+        web.play_to_end().unwrap();
+        assert_eq!(&mock.scenario_start(), web.state());
+        assert!(mock.finished() && mock.sent().is_empty());
         let st = mock.state().clone();
         assert_eq!(goal_row(&st, "G3").phase, GoalPhase::Briefing);
         let pending = st
@@ -8624,13 +8629,13 @@ mod message_refs {
 /// undo → automatic-stop recovery, laid out stop by stop in that order, each stop held against the
 /// phase the stop before it ended in.
 ///
-/// Not every stop starts there. Of the eleven pairs of neighbouring stops, ten hand off: the
-/// stop starts in the phase the stop before ended in. The one-click landing does not start where
-/// the completion briefing ended: no scenario starts in `briefing`, so s5_landing_branch starts in
-/// `running` and its script replays s5_web's arrival in `briefing` before the person lands
-/// (`Entry::Replays`). The undo starts where the landing ended: s5_undo_goal undoes a goal landed
-/// on its branch, which goes back to `running` (PR #42 question 1), where both recovery scenarios
-/// and s6_auto_resume_lease start.
+/// Every stop hands off: in each of the eleven pairs of neighbouring stops, the later stop starts
+/// in the phase the earlier one ended in. The one-click landing starts in `briefing`, where the
+/// completion briefing ended: s5_landing_branch's snapshot is the state s5_web's script leaves the
+/// person in (its flow test compares the two), so the person lands with no arrival played first.
+/// The undo starts where the landing ended: s5_undo_goal undoes a goal landed on its branch, which
+/// goes back to `running` (PR #42 question 1), where both recovery scenarios and
+/// s6_auto_resume_lease start.
 ///
 /// "Phase" is DESIGN.md §25.0's: the `GoalPhase` of the goal a stop is about, the one state
 /// machine a goal goes through from screen 0 to landing. The §25.0 table gives each phase its
@@ -8641,9 +8646,9 @@ mod message_refs {
 /// four of them (M1 preview, feedback receipt, package request, diagnosis): feedback_applied,
 /// package_request_review and the holds all start before m1_preview_web's preview is up. What
 /// makes a scenario show its stop beyond the phases is the stop's `shows`; the rest of what it
-/// shows is its flow test's. Card rows are not compared across scenarios: each scenario is its
-/// own fixture of a goal, not one timeline, and goal ids differ between stops, so only the phase
-/// of the goal each scenario is about is compared, never ids.
+/// shows is its flow test's. This test compares no card rows across scenarios: most scenarios are
+/// their own fixture of a goal, not one timeline, and goal ids differ between stops, so only the
+/// phase of the goal each scenario is about is compared, never ids.
 mod hand_off {
     use super::*;
 
@@ -8669,10 +8674,6 @@ mod hand_off {
         First,
         /// Its scenarios start in the phase the stop before ended in.
         Hands,
-        /// Not a hand-off: its scenarios start where the stop before started and their script
-        /// plays that stop's arrival again, so the person acts in the phase the stop before ended
-        /// in. They end in `end`, so a stop that never gets there fails at itself.
-        Replays { end: GoalPhase, why: &'static str },
     }
 
     struct Stop {
@@ -8807,11 +8808,7 @@ mod hand_off {
         },
         Stop {
             name: "one-click landing",
-            entry: Entry::Replays {
-                end: GoalPhase::Landed,
-                why: "no scenario starts in briefing; s5_landing_branch replays s5_web's arrival \
-                      from running",
-            },
+            entry: Entry::Hands,
             shows: its_phases,
             plays: &[Play {
                 scenario: "s5_landing_branch",
@@ -8966,7 +8963,7 @@ mod hand_off {
     }
 
     #[test]
-    fn the_stops_of_the_path_hand_off_phase_by_phase_except_the_named_replay() {
+    fn every_stop_of_the_path_hands_off_phase_by_phase() {
         let mut before: Option<(&str, Leg)> = None;
         for stop in STOPS {
             let name = stop.name;
@@ -8987,14 +8984,6 @@ mod hand_off {
                     "{name} starts in {:?}, {prev_name} ended in {:?}",
                     leg.start, prev.end
                 ),
-                (Entry::Replays { end, why }, Some((prev_name, prev))) => {
-                    assert_eq!(
-                        (leg.start, leg.acts_in),
-                        (prev.start, prev.end),
-                        "{name} does not replay {prev_name} ({why})"
-                    );
-                    assert_eq!(leg.end, *end, "{name}");
-                }
                 _ => panic!("{name}: only the first stop is Entry::First"),
             }
             before = Some((name, leg));
@@ -10458,5 +10447,104 @@ mod section_27_14 {
         assert_eq!(list[0].source, "hold");
         // The scenario has no script: the candidates come from the start state as it is.
         assert!(mock.sent().is_empty());
+    }
+}
+
+/// What proof_open answers (DESIGN.md §33 item 5, §27.5 `proof_open`, §31 I4, I5): every scripted
+/// answer is `ProofFilePath`, the path of the file the engine made in its own state folder for
+/// the one artifact the request names, and no other action answers with a proof file path.
+mod proof_open_paths {
+    use super::*;
+    use orch_mock::{Scenario, scenario_dir};
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    /// The engine's state folder in every scenario: the root of its previews, human workspaces
+    /// and proofs (§25.5, §27.5).
+    const STATE_DIR: &str = "/work/orch-state";
+
+    /// Every artifact of every proof bundle anywhere in the scenario (start, script, responses,
+    /// queries), by id, with the goal of its bundle. An id given twice is the same artifact.
+    fn artifacts(v: &Value, out: &mut BTreeMap<String, (String, ProofArtifact)>) {
+        match v {
+            Value::Object(m) => {
+                if m.contains_key("bundle_id") && m.contains_key("artifacts") {
+                    let bundle: ProofBundle = serde_json::from_value(v.clone()).unwrap();
+                    for a in bundle.artifacts {
+                        let id = a.artifact_id.clone();
+                        let entry = (bundle.goal_id.clone(), a);
+                        let held = out.entry(id.clone()).or_insert_with(|| entry.clone());
+                        assert_eq!(*held, entry, "artifact {id} given twice, differently");
+                    }
+                }
+                m.values().for_each(|v| artifacts(v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| artifacts(v, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_proof_open_answer_is_a_file_the_engine_made_in_its_state_folder() {
+        let mut opened = Vec::new();
+        for name in scenario_names().unwrap() {
+            let path = scenario_dir().join(format!("{name}.json"));
+            let text = std::fs::read_to_string(path).unwrap();
+            let sc: Scenario = serde_json::from_str(&text).unwrap();
+            let mut known = BTreeMap::new();
+            artifacts(&serde_json::from_str(&text).unwrap(), &mut known);
+            for (i, r) in sc.responses.iter().enumerate() {
+                let at = format!("{name} response {i}");
+                let result = r.response.result.as_ref();
+                if r.when.action != ActionKind::ProofOpen {
+                    assert!(
+                        !matches!(result, Some(ActionResult::ProofFilePath { .. })),
+                        "{at}: {:?} answers a proof file path",
+                        r.when.action
+                    );
+                    continue;
+                }
+                // The answer is for the one artifact the request names, never for any id.
+                let id = r
+                    .when
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("artifact_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{at}: answers any artifact id"));
+                let Some(ActionResult::ProofFilePath { path }) = result else {
+                    panic!("{at}: proof_open answers {result:?}")
+                };
+                assert_eq!(r.response.status, ActionStatus::Done, "{at}");
+                let (goal_id, artifact) = known
+                    .get(id)
+                    .unwrap_or_else(|| panic!("{at}: no artifact {id} in the scenario"));
+                let file = artifact
+                    .file
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("{at}: artifact {id} has no file"));
+                // A picture: png or jpg, never a text kind or a format that runs scripts.
+                assert!(
+                    artifact.kind == ProofKind::Screenshot
+                        && (file.ends_with(".png") || file.ends_with(".jpg")),
+                    "{at}: artifact {id} is not a picture: {file}"
+                );
+                // The artifact's own file, in its goal's proofs folder of the state folder: no
+                // other root, and no `..` (or `.` or empty) component to climb out of it.
+                assert!(
+                    file.starts_with(&format!("proofs/{goal_id}/")),
+                    "{at}: {file}"
+                );
+                assert_eq!(*path, format!("{STATE_DIR}/{file}"), "{at}");
+                assert!(
+                    path.split('/')
+                        .skip(1)
+                        .all(|c| !["", ".", ".."].contains(&c)),
+                    "{at}: {path}"
+                );
+                opened.push(name.clone());
+            }
+        }
+        assert!(!opened.is_empty(), "no scenario answers proof_open");
     }
 }

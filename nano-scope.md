@@ -113,6 +113,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-12(0-B §27.14 시나리오): 브랜치 `c/mock-27-14`. §27.14가 요구하는 Mock 시나리오 일곱(`s4_ask_ai_explain`, `s4_recommend_unseen_vendor`, `s5_undo_goal`, `s6_auto_resume_lease`, `skills_auto_matched`, `skills_host_only`, `autocomplete_ghost`)과 흐름 시험을 더했다(`doctor_report`는 `c/setting-lists-doctor`). 계약은 바꾸지 않았다. 이어 달리기 시험의 빈틈 둘(되돌리기, 자동 중단 복구)이 `s5_undo_goal`과 `s6_auto_resume_lease`로 이어져, 열한 쌍 가운데 열 쌍이 이어지고 착지만 다시 재생한다. 소유자 결정을 기다리는 해석 둘은 시나리오 설명과 시험 주석에만 적었다: `undo_goal` 뒤 착지한 목표는 `running`으로 돌아간다(#42 질문 1의 추천), 카드에서 판정만 한 회사는 아직 안 써 본 회사로 친다(U26). 브랜치에 착지한 목표를 되돌린 뒤의 브랜치 정리 안내는 문구 키가 없어(계약 빈틈) 보이지 않는다.
 
+2026-12-12(0-B 닫음): 브랜치 `c/zero-b-closeout`. §33을 항목마다 `main`에서 감사했고, 빈틈 둘을 메운 뒤 0-B 안의 항목에 모두 표시했다. 첫째, `proof_open`의 답은 계약 시험에서 `{kind, path}`뿐이다. Mock 시험은 모든 시나리오에서 그 답이 엔진의 상태 폴더 아래 `proofs/<목표>/`의 그림 파일 하나이고, 다른 동작은 그 답을 주지 않는지 본다. 둘째, `s5_landing_branch`는 `s5_web`이 끝난 브리핑 단계에서 시작한다. 그래서 이어 달리기 시험의 열한 쌍이 모두 그대로 이어진다. 통째로 0-B 밖인 항목 둘(문구 파일, PTY)은 팀 B 첫 산출물로 남는다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
