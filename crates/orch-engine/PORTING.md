@@ -95,6 +95,8 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 
 **O5. git 호출 수를 먼저 센다.** git은 계속 CLI로 부른다. `gitops.py`는 의도적으로 사람의 시스템·전역 설정과 훅을 끈 채(`GIT_CONFIG_NOSYSTEM=1`, `core.hooksPath=/dev/null`, `fsmonitor=false`) plumbing 명령만 실행하며, `merge-tree --write-tree`·`patch-id --verbatim`·`update-ref` CAS·`fast-import`·reftable 등 git 2.38+ 동작과 `orch-mergeq-model`이 검증한 CAS 의미를 그대로 지키려면 `git` CLI를 유지하는 편이 안전하다. libgit2나 gix를 들이면 큰 의존성과 함께 모델이 보지 않는 두 번째 ref·잠금·병합 구현이 생긴다. Python은 이미 `cat-file --batch`/`--batch-check`와 일부 `update-ref --stdin`을 쓰지만 `cat-file -e`/`-s`와 단발 `update-ref`가 남아 있으므로, 시도 한 번·병합 한 번의 호출 수를 가짜 `Git`으로 먼저 센 뒤에 줄인다. 단, `orch-mergeq`의 단일 ref CAS `update-ref`는 `Swapped`/`Lost`/`Failed` 판정 의미를 흐리지 않게 배치 트랜잭션과 섞지 않는다. `Git` trait 뒤에 두어 나중에 구현을 바꿀 수 있게 한다.
 
+첫 측정(2026-12-12, git 2.43, Python 3.13): `tests/measure/git_calls.py`로 `tests/test_manager_flow.py`의 두 시험을 재면 카드 둘인 목표가 git 391번, 카드 다섯인 목표가 896번(세 번 재어 894~896)이다. 둘의 차이를 3으로 나눈 약 167번이 첫 시도에 통과하는 카드 하나의 몫이다. 가장 큰 덩어리는 `rev-parse`(896번 중 374번)이고, 그중 328번은 40자 객체 id 28개에 `^{tree}`·`^{commit}`을 거듭 묻는 호출이다. 객체 id가 가리키는 트리는 바뀌지 않으므로 `Canonical` 하나 안에서 이 답을 기억하면 약 3분의 1이 준다(`reclaim`이 객체를 지울 수 있으니 그 뒤에는 기억을 비운다). 다음은 `cat-file -s`(37번)와 단발 `cat-file blob`(39번)을 이미 있는 `--batch` 하나로 모으는 것이다. 둘 다 S5에서 시도·병합 흐름을 옮긴 뒤 Rust 쪽 가짜 `Git`으로 다시 세어 이 표를 고친다.
+
 **O6. 작업자 출력 읽기.** Python은 자식 프로세스마다 stdout·stderr·stdin 스레드 셋을 둔다. 동시 작업자가 수십 개라 Rust에서도 같은 스레드 구조로 충분하다. 다른 점은 둘이다. 줄을 읽을 때 단순 `BufRead::read_until`은 개행 없는 거대한 줄에서 메모리를 제한하지 못하므로, `Read::take(MAX_LINE_BYTES + 1)`(또는 고정 버퍼 청크 읽기)으로 한 줄 상한을 강제하고 상한을 넘긴 나머지는 다음 개행까지 버리며 잘림을 표시한다. Claude stream-json은 필요한 칸만 읽는 구조체로 해석하고 모르는 종류는 `Unknown`으로 넘기되, JSON 문자열에 이스케이프(`\n`, `\"`)가 흔하므로 텍스트 필드는 `&str` 대신 `Cow<'a, str>`(또는 `String`)을 쓴다. 작업자 수가 늘어 스레드 수가 문제로 재어지면 그때 poll 루프 하나로 바꾼다.
 
 **O7. 상주 메모리.** Python 관리 프로그램의 대기 RSS와 작업 N개일 때 RSS를 S2 전에 재어 이 표에 적고, Rust 판을 같은 방법으로 잰다. 목표 숫자는 첫 측정 뒤에 정한다.
@@ -104,7 +106,7 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 | O1 status 시동 | import 108ms, 실행 0.12초 이상 | 중앙값 20ms 미만 | 20회 실행 중앙값 |
 | O2 측정 샘플 | 샘플마다 프로세스 2~3개 | 프로세스 0개 | 샘플 지연 p50·p99 |
 | O3 틱 비용 | 미측정 | 첫 측정 뒤 | 틱 시간, 틱당 SQL 수 |
-| O5 git 호출 | 미측정 | 첫 측정 뒤 | 시도·병합당 git 프로세스 수 |
+| O5 git 호출 | 첫 시도에 통과하는 카드 하나에 약 167번(시도 39, 검사 68, 판정 13, 병합 47) | 첫 측정 뒤 | 시도·병합당 git 프로세스 수(`tests/measure/git_calls.py`) |
 | O7 상주 메모리 | 미측정 | 첫 측정 뒤 | 대기·작업 N개 RSS |
 
 ## 5. 외부 의존성 (S0a의 `c/` PR로 선언)
