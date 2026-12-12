@@ -103,6 +103,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-12(0-B DisplayText 격리 시험): 브랜치 `c/contract-isolation-tests`. §33 항목 7·14. `ActionSpec`·`CommandSpec`·`TargetRef`·`StatusJson`에 `DisplayText`가 없음을 구조적으로 확인한다. 표본에 빈 값이 없는지 보는 시험, 필드를 선에서 감추는 serde 속성 금지, `schema` 기능의 `JsonSchema` 컴파일 검사를 두었다. 격리 결정으로 없앤 이름(`IsolationMode`, `IdentityChallenge`, `identity_confirm`, `sandbox`)이 계약에 나오면 실패하는 시험도 더했다. 선 모양은 바뀌지 않는다(additive 메모).
 
+2026-12-12(0-B Mock 한도 줄): 브랜치 `c/mock-limit-rows`. §33 항목 6. Mock의 한도 줄이 늘 `derive_limit_row`에서 나오고 뒤의 시각 진행에도 남게 했다. 대본·응답의 `limit_upsert`·`limits`는 Mock이 이어 만드는 계정 목록을 바꾸고, 시나리오를 읽을 때 `derive_limit_row`가 주지 않을 줄(스냅숏의 `limits`, 관측이 있는 줄, 회사가 다른 줄, 한 묶음 안의 같은 계정)은 시나리오와 계정 이름을 단 오류로 거절한다. DESIGN §27.13에 규칙을 적었다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
