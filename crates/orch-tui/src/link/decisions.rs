@@ -1,5 +1,5 @@
 //! Decisions use the row the person reviewed, including its optimistic version (§27.4–5).
-use super::{EngineLink, HillclimbChoice, LinkError, validate};
+use super::{EngineLink, HillclimbChoice, LessonDecision, LinkError, validate};
 use orch_client::EngineClient;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionSpec, CardState, Expect,
@@ -219,6 +219,27 @@ impl<C: EngineClient> EngineLink<C> {
                 decision: decision.into(),
             },
         ))
+    }
+
+    /// Send the selected lesson's own action; dismissal records the lesson's signature.
+    pub fn decide_lesson(
+        &mut self,
+        request_id: String,
+        displayed: &TodoItem,
+        decision: LessonDecision,
+    ) -> Result<ActionResponse, LinkError> {
+        self.check_displayed(displayed)?;
+        let lesson_id = displayed
+            .target
+            .as_ref()
+            .ok_or(LinkError::InvalidAction)?
+            .id
+            .clone();
+        let params = match decision {
+            LessonDecision::Accept => ActionParams::LessonAccept { lesson_id },
+            LessonDecision::Dismiss => ActionParams::LessonDismiss { lesson_id },
+        };
+        self.act(&request(request_id, displayed, params))
     }
 
     /// Only an informational row that still offers dismissal may be closed (§27.5).

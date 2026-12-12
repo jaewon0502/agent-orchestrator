@@ -51,6 +51,13 @@ pub enum HillclimbChoice {
     Finish,
 }
 
+/// Accept the suggested gardening work or dismiss the lesson (§26.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LessonDecision {
+    Accept,
+    Dismiss,
+}
+
 pub struct EngineLink<C> {
     client: C,
     state: Option<ScreenState>,
