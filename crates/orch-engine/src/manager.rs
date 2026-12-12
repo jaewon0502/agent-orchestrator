@@ -15,6 +15,7 @@ mod recovery;
 pub mod rules;
 mod seed;
 mod snapshot;
+pub mod watch;
 mod worker_failure;
 pub mod worker_status;
 
