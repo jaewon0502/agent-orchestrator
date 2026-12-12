@@ -114,6 +114,19 @@ impl Engine<'_> {
         // A route which actually served the builder's model cannot try the
         // same candidate again. Another verifier may still be available.
         let prior = work::verdicts_by_patch_id(self.conn, &c.id, &t.patch_id, Some(&t.cid))?;
+        // A durable test PASS survives a lock timeout or a restart before the
+        // pin and card state were committed. Retry only the pin, never the judge.
+        if c.spec.kind == CardKind::Test
+            && let Some(pass) = prior.iter().rev().find(|r| {
+                r.attempt_id == a.id
+                    && r.head_sha == t.head
+                    && r.verdict == "PASS"
+                    && r.diversity != "same_model_fresh"
+            })
+        {
+            self.pin_pass(c, cards, a, t, &pass.id)?;
+            return Ok(true);
+        }
         let available = self.verifiers.iter().filter(|o| {
             self.available(o)
                 && !prior.iter().any(|r| {
@@ -145,12 +158,21 @@ impl Engine<'_> {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&o.model);
-        let vendor = self
+        let mut vendors = self
             .verifiers
             .iter()
             .chain(self.offerings)
-            .find(|x| router::same_model(&x.model, served))
-            .map_or(o.model_vendor.as_str(), |x| &x.model_vendor);
+            .filter(|x| !x.model.is_empty() && router::same_model(&x.model, served))
+            .map(|x| x.model_vendor.as_str());
+        let vendor = if v.served_model.as_deref().is_none_or(str::is_empty) {
+            o.model_vendor.as_str()
+        } else {
+            // An unknown or ambiguous vendor cannot claim cross-vendor review.
+            vendors
+                .next()
+                .filter(|v| vendors.all(|other| other == *v))
+                .unwrap_or("")
+        };
         let diversity = router::least_diversity(&builds, (vendor, served))
             .ok_or(Error::Invalid("missing worker identity"))?;
         let now = self.now();
@@ -179,7 +201,7 @@ impl Engine<'_> {
             event(
                 tx,
                 "verdict",
-                Level::Info,
+                if v.pass { Level::Info } else { Level::Warn },
                 &[("card", &c.id), ("attempt", &a.id), ("verdict", &id)],
                 json!({"verdict":verdict.verdict,"diversity":verdict.diversity}),
                 now,
@@ -247,7 +269,9 @@ impl Engine<'_> {
                 reset_answered(tx, c, cards, now)?;
                 state(tx, c, "pinned", now)
             })?,
-            Err(e @ (PinError::Canonical(_) | PinError::Lock(_))) => return Err(e.into()),
+            Err(PinError::Canonical(_) | PinError::Lock(_)) => {
+                self.retry_at.insert(c.id.clone(), now + 60.0);
+            }
             Err(e) => write(self.conn, |tx| {
                 strike(
                     tx,
