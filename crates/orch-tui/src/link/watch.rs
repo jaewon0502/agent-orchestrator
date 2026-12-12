@@ -279,13 +279,16 @@ mod tests {
     #[test]
     fn only_a_completed_exit_closes_the_watch_before_answering() {
         use serde_json::json;
+        let snapshot = MockEngine::load("exit_foreground_busy")
+            .unwrap()
+            .scenario_start();
         for status in [
             ActionStatus::Rejected,
             ActionStatus::Stale,
             ActionStatus::Accepted,
         ] {
             let data = json!({
-                "about":"Only the second exit completes", "snapshot":connected().snapshot().unwrap(),
+                "about":"Only the second exit completes", "snapshot":snapshot,
                 "responses":[
                     {"match":{"action":"exit_choice","params":{"choice":"pause"}},
                      "response":{"request_id":"","status":status}},
