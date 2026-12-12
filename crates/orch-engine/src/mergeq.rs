@@ -1,7 +1,8 @@
 //! The merge queue's pure decisions (DESIGN.md §8.3, §8.5, §9.1); the reference is
-//! `src/orch/mergeq.py`. The two-phase commit and its recovery are `orch-mergeq`; building
-//! a candidate needs git and waits for S4.
+//! `src/orch/mergeq.py`. The two-phase commit and its recovery are `orch-mergeq`.
 //!
+//! - [`build_candidate`], [`build_e2e_candidate`], [`with_verdict`], [`verdict_patch_id`],
+//!   [`predict_conflicts`]: the candidate commit and its patch-id, in git (`candidate`).
 //! - [`sensitive_reason`]: whether a path is a §8.3 sensitive path.
 //! - [`reuse_decision`]: may a candidate reuse an earlier PASS, or must it be judged again.
 //!   The verdicts it needs come through [`VerdictLookup`], asked in the reference's order.
@@ -21,6 +22,13 @@ use crate::casefold::casefold;
 use crate::model::{Card, CardKind, CardState};
 use crate::protected::is_protected;
 use crate::sizing::Size;
+
+mod candidate;
+
+pub use candidate::{
+    BuildInput, CandidateError, E2eInput, MAIN_REF, Refused, Stamp, TITLE_MAX, build_candidate,
+    build_e2e_candidate, one_line_title, predict_conflicts, verdict_patch_id, with_verdict,
+};
 
 /// At most this many paths are named in a reason; the rest are counted.
 pub const REASON_PATHS_MAX: usize = 5;
