@@ -183,6 +183,12 @@ impl Engine<'_> {
                     pgid: None,
                 },
             )?;
+            kv_set(
+                tx,
+                &format!("attempt:{id}:builder"),
+                &json!({"model_vendor":o.model_vendor, "model":o.model}),
+                now,
+            )?;
             state(tx, c, "running", now)?;
             event(
                 tx,
