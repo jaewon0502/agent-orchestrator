@@ -1,0 +1,256 @@
+//! List and map settings use the current row, role and confirmation (§27.5, §27.10).
+use orch_client::EngineClient;
+use orch_contract::{ActionParams, ActionRequest, ActionStatus, Expect, Scalar, SettingKey};
+use orch_mock::MockEngine;
+use orch_tui::link::{EngineLink, LinkError};
+use serde_json::{Value, json};
+
+fn request(params: ActionParams) -> ActionRequest {
+    ActionRequest {
+        request_id: "change".into(),
+        action: params.action(),
+        item_id: None,
+        target: None,
+        params,
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    }
+}
+
+fn order(values: &[&str]) -> ActionRequest {
+    request(ActionParams::SettingsSetList {
+        key: SettingKey::QuotaSaveOrder,
+        values: values.iter().map(|s| (*s).to_owned()).collect(),
+    })
+}
+
+fn pin(role: &str, offering: Option<&str>) -> ActionRequest {
+    request(ActionParams::SettingsPin {
+        role: role.into(),
+        offering_id: offering.map(str::to_owned),
+    })
+}
+
+fn connected(name: &str) -> EngineLink<MockEngine> {
+    let mut link = EngineLink::new(MockEngine::load(name).unwrap());
+    link.connect().unwrap();
+    link
+}
+
+#[test]
+fn both_changes_require_an_explicit_confirmation_in_the_official_scenario() {
+    for (change, label) in [
+        (order(&["google", "anthropic"]), "setting.quota.save_order"),
+        (pin("verify", Some("agy-a")), "setting.parser.pins"),
+    ] {
+        let mut link = connected("settings_weaken_human_only");
+        let now = link.snapshot().unwrap().at;
+        let answer = link.act(&change).unwrap();
+        assert_eq!(answer.status, ActionStatus::NeedsConfirm);
+        assert_eq!(link.client_mut().requests(), &[change]);
+        let prompt = answer.challenge.unwrap();
+        assert_eq!(prompt.op_label.key.as_str(), label);
+        assert!(!prompt.human_only);
+        assert_eq!(
+            link.confirm(&prompt.challenge_id, "ack".into(), now)
+                .unwrap()
+                .status,
+            ActionStatus::Done
+        );
+        assert!(link.challenge().is_none());
+    }
+}
+
+#[test]
+fn collection_keys_cannot_use_scalar_actions_or_unadvertised_values() {
+    let mut link = connected("settings_default");
+    for change in [
+        request(ActionParams::SettingsSet {
+            key: SettingKey::ParserPins,
+            value: Scalar::Str("agy-a".into()),
+        }),
+        request(ActionParams::SettingsSet {
+            key: SettingKey::QuotaSaveOrder,
+            value: Scalar::Null,
+        }),
+        request(ActionParams::SettingsSetList {
+            key: SettingKey::ParserPins,
+            values: vec![],
+        }),
+        request(ActionParams::SettingsSetList {
+            key: SettingKey::UiMouse,
+            values: vec![],
+        }),
+        order(&["google", "google"]),
+        order(&["anthropic", "unknown"]),
+        pin("build", Some("agy-a")),
+        pin("unknown", None),
+        pin("verify", Some("")),
+    ] {
+        assert_eq!(
+            link.act(&change),
+            Err(LinkError::InvalidAction),
+            "{change:?}"
+        );
+    }
+    assert!(link.client_mut().requests().is_empty());
+}
+
+// Reuse the published choices even for responses not covered by the scenario.
+fn fixture(
+    change: &ActionRequest,
+    edit: impl FnOnce(&mut Value, &mut Value),
+) -> EngineLink<MockEngine> {
+    let mut source = MockEngine::load("settings_default").unwrap();
+    let mut view = source.query("settings", &json!({})).unwrap();
+    let key = match change.params {
+        ActionParams::SettingsPin { .. } => "parser.pins",
+        _ => "quota.save_order",
+    };
+    let row = view["rows"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["key"] == key)
+        .unwrap();
+    let snapshot = source.scenario_start();
+    let mut response = json!({"request_id":"","status":"needs_confirm","challenge":{
+        "challenge_id":"set","op":change.action,"human_only":false,"expires_at":snapshot.at+60.0,
+        "op_label":{"key":format!("setting.{key}")}
+    }});
+    edit(row, &mut response);
+    let data = json!({"about":"Collection setting", "snapshot":snapshot, "queries":{"settings":view},
+        "responses":[{"match":{"action":change.action},"response":response}]});
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    link
+}
+
+#[test]
+fn a_subset_clear_and_role_specific_unpin_preserve_the_wire_values() {
+    for change in [order(&["google"]), order(&[]), pin("verify", None)] {
+        let mut link = fixture(&change, |row, _| {
+            if row["key"] == "parser.pins" {
+                row["map"] = json!({"verify":"agy-a","plan":"agy-a"});
+            } else {
+                row["list"] = json!(["anthropic", "google"]);
+            }
+        });
+        assert_eq!(
+            link.act(&change).unwrap().status,
+            ActionStatus::NeedsConfirm
+        );
+        let sent = &link.client_mut().requests()[0];
+        assert_eq!(sent, &change);
+        if matches!(sent.params, ActionParams::SettingsPin { .. }) {
+            assert_eq!(
+                serde_json::to_value(&sent.params)
+                    .unwrap()
+                    .get("offering_id"),
+                Some(&Value::Null)
+            );
+        }
+    }
+}
+
+#[test]
+fn neither_collection_accepts_success_without_confirmation_or_a_mislabelled_prompt() {
+    for change in [order(&[]), pin("verify", None)] {
+        for fault in ["accepted", "done", "wrong setting", "unexpected argument"] {
+            let mut link = fixture(&change, |_, response| match fault {
+                "accepted" | "done" => *response = json!({"request_id":"","status":fault}),
+                "wrong setting" => {
+                    response["challenge"]["op_label"]["key"] = json!("setting.ui.mouse")
+                }
+                _ => response["challenge"]["op_label"]["args"] = json!({"value":"other"}),
+            });
+            assert_eq!(link.act(&change), Err(LinkError::Protocol), "{fault}");
+            assert!(!link.writable());
+            assert!(link.challenge().is_none());
+        }
+    }
+}
+
+#[test]
+fn an_inconsistent_view_never_authorizes_a_change() {
+    for bad in [
+        "mixed",
+        "duplicate",
+        "grade",
+        "map",
+        "entry",
+        "list",
+        "wrong offering",
+        "missing auto",
+        "extra role",
+    ] {
+        let change = if matches!(bad, "list" | "extra role") {
+            order(&[])
+        } else {
+            pin("verify", None)
+        };
+        let mut link = fixture(&change, |row, _| match bad {
+            "mixed" => row["value"] = json!("other"),
+            "duplicate" => row["options"][1] = row["options"][0].clone(),
+            "grade" => row["options"][0]["security"] = json!("unknown"),
+            "map" => row["map"] = json!({"verify":""}),
+            "entry" => row["options"][0]["entry"] = Value::Null,
+            "list" => row["list"] = json!(["google", "google"]),
+            "wrong offering" => row["options"][1]["label"]["args"]["offering_id"] = json!("other"),
+            "missing auto" => {
+                row["options"].as_array_mut().unwrap().remove(0);
+            }
+            _ => row["options"][0]["entry"] = json!("build"),
+        });
+        assert_eq!(link.act(&change), Err(LinkError::Protocol), "{bad}");
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn disabled_or_stale_choices_are_not_submitted() {
+    for change in [order(&["google"]), pin("verify", Some("agy-a"))] {
+        let mut disabled = fixture(&change, |row, _| {
+            row["disabled_reason"] = json!({"key":"error.refused"})
+        });
+        assert_eq!(disabled.act(&change), Err(LinkError::InvalidAction));
+        assert!(disabled.client_mut().requests().is_empty());
+
+        let mut stale = fixture(&change, |row, _| {
+            row["options"].as_array_mut().unwrap().retain(|o| {
+                o["value"] != "google" && !(o["entry"] == "verify" && o["value"] == "agy-a")
+            });
+        });
+        assert_eq!(stale.act(&change), Err(LinkError::InvalidAction));
+        assert!(stale.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn disconnected_routes_can_be_cleared_without_blocking_other_settings() {
+    let scalar = request(ActionParams::SettingsSet {
+        key: SettingKey::UiMouse,
+        value: Scalar::Bool(false),
+    });
+    for change in [order(&[]), pin("verify", None), scalar] {
+        let mut link = fixture(&change, |row, reply| {
+            if row["key"] == "parser.pins" {
+                row["map"] = json!({"verify":"retired"});
+            } else {
+                row["list"] = json!(["retired"]);
+            }
+            if matches!(change.params, ActionParams::SettingsSet { .. }) {
+                reply["challenge"]["op_label"]["key"] = json!("setting.ui.mouse");
+            }
+        });
+        assert_eq!(
+            link.act(&change).unwrap().status,
+            ActionStatus::NeedsConfirm
+        );
+        assert_eq!(link.client_mut().requests(), &[change]);
+    }
+}
