@@ -629,3 +629,165 @@ fn an_empty_patch_that_would_land_only_acceptance_files_is_held_without_rechecki
     assert!(pinned.acceptance_ref.is_some());
     assert_eq!(fp.acceptance_ref, pinned.acceptance_ref);
 }
+
+struct Manual(std::cell::Cell<f64>);
+
+impl Clock for Manual {
+    fn now(&self) -> f64 {
+        self.0.get()
+    }
+}
+
+impl Fixture {
+    fn timed<'a>(&'a mut self, clock: &'a Manual) -> Engine<'a> {
+        Engine::new(
+            &mut self.conn,
+            "R1",
+            &self.git,
+            &self.offerings,
+            Ports {
+                worker: &mut self.worker,
+                checker: &mut self.checker,
+                judge: &mut self.judge,
+                clock,
+            },
+        )
+    }
+}
+
+#[test]
+fn blocked_infra_retries_the_same_snapshot_then_holds_without_a_strike() {
+    let mut f = Fixture::new(false);
+    f.worker.results.push_back(blocked(Some(f.changed.clone())));
+    f.checker.results =
+        std::iter::repeat_n(CheckResult::Infra("place unavailable".into()), 5).collect();
+    let clock = Manual(std::cell::Cell::new(0.0));
+    let mut e = f.timed(&clock);
+    for now in [0., 30., 90., 210., 450.] {
+        clock.0.set(now);
+        assert!(e.tick().unwrap());
+        assert!(!e.tick().unwrap());
+    }
+    let h = read::card_hold(e.connection(), CARD).unwrap().unwrap();
+    assert_eq!(h.kind.as_deref(), Some("blocked"));
+    assert_eq!(h.facts.unwrap()["checks"], "infra");
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert_eq!(f.worker.steps.len(), 1);
+    assert!(f.checker.results.is_empty());
+}
+
+#[test]
+fn a_changed_context_gets_a_fresh_verdict_on_the_candidate() {
+    let mut spec = chore(CARD);
+    spec.context_files = vec!["context.txt".into()];
+    let mut f = Fixture::with_cards(&[(CARD, spec)]);
+    let base = one_file(&f.git, "context.txt", b"v1\n");
+    f.git.set_ref(MAIN, &f.next_commit(&base)).unwrap();
+    f.changed = f.git.overlay(&base, &f.changed, &["notes.txt"]).unwrap();
+    let moved = one_file(&f.git, "context.txt", b"v2\n");
+    let new_main = f.next_commit(&moved);
+    f.judge.concurrent_main = Some(new_main.clone());
+    f.worker.results.push_back(f.success());
+    f.judge.results = [pass(), pass()].into();
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    let mut e = f.engine();
+    for _ in 0..8 {
+        if !e.tick().unwrap() {
+            break;
+        }
+    }
+    let db = e.connection();
+    assert_eq!(
+        work::get_merge(db, "M1")
+            .unwrap()
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("fresh_context")
+    );
+    assert_eq!(work::get_merge(db, "M2").unwrap().unwrap().status, "merged");
+    let fresh = work::get_verdict(db, "V2").unwrap().unwrap();
+    assert_eq!(
+        f.git.rev_parse(&format!("{}^", fresh.head_sha)).unwrap(),
+        new_main
+    );
+    assert_eq!(
+        f.git.tree_of(&fresh.head_sha).unwrap(),
+        f.git.tree_of(MAIN).unwrap()
+    );
+    assert_eq!(f.worker.steps.len(), 1);
+    assert_eq!(f.checker.rechecks.len(), 1);
+}
+
+#[test]
+fn stale_main_lock_pauses_only_merges_and_retries_after_a_probe() {
+    let mut f = Fixture::new(false);
+    let lock = f.git.path.join("refs/heads/main.lock");
+    f.worker.results.push_back(f.success());
+    f.judge.results.push_back(pass());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass, CheckResult::Pass].into();
+    let clock = Manual(std::cell::Cell::new(10.0));
+    let mut e = f.timed(&clock);
+    assert!(e.tick().unwrap());
+    std::fs::write(&lock, b"").unwrap();
+    assert!(e.tick().unwrap());
+    assert_eq!(
+        work::get_merge(e.connection(), "M1")
+            .unwrap()
+            .unwrap()
+            .status,
+        "queued"
+    );
+    assert_eq!(
+        read::kv_get(e.connection(), "card:C00001:infra_streak")
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    clock.0.set(40.0);
+    assert!(!e.tick().unwrap());
+    std::fs::remove_file(lock).unwrap();
+    assert!(!e.tick().unwrap());
+    clock.0.set(70.0);
+    assert!(e.tick().unwrap());
+    assert_eq!(
+        work::get_merge(e.connection(), "M1")
+            .unwrap()
+            .unwrap()
+            .status,
+        "merged"
+    );
+    assert_eq!(f.checker.rechecks.len(), 2);
+    assert_eq!(f.worker.steps.len(), 1);
+}
+
+#[test]
+fn a_pin_retry_does_not_repeat_a_recorded_judgment() {
+    let mut test = CardSpec::new("test", CardKind::Test, "Tests", "Add tests");
+    test.owns_paths = vec!["test_notes.py".into()];
+    let mut f = Fixture::with_cards(&[(CARD, test)]);
+    f.changed = one_file(&f.git, "test_notes.py", b"def test_notes(): assert False\n");
+    let lock = f.git.path.join("refs/orch/acceptance/C00001.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    f.worker.results.push_back(f.success());
+    f.judge.results.push_back(pass());
+    f.checker.results.push_back(CheckResult::Pass);
+    {
+        let mut e = f.engine();
+        assert!(e.tick().unwrap());
+        assert!(e.tick().unwrap());
+        assert_eq!(
+            read::get_card(e.connection(), CARD).unwrap().unwrap().state,
+            "judging"
+        );
+    }
+    std::fs::remove_file(lock).unwrap();
+    // A restarted manager still has the PASS and pins without another paid run.
+    assert!(f.engine().tick().unwrap());
+    assert_eq!(
+        read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+        "pinned"
+    );
+    assert!(work::get_verdict(&f.conn, "V2").unwrap().is_none());
+}
