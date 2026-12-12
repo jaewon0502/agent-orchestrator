@@ -4102,16 +4102,36 @@ mod onboarding_settings_recovery {
         );
         for r in &v.rows {
             assert!(r.disabled_reason.is_none(), "{:?}", r.key);
-            if !r.options.is_empty() {
-                let current = r.options.iter().find(|o| o.value == r.value);
-                assert_eq!(
-                    current.map(|o| o.security.as_str()),
-                    Some("neutral"),
-                    "{:?}: the current value is an option, and keeping it changes nothing",
-                    r.key
-                );
+            match r.key.shape() {
+                SettingShape::Scalar => {
+                    let current = r.options.iter().find(|o| o.value == r.value);
+                    assert_eq!(
+                        current.map(|o| o.security.as_str()),
+                        Some("neutral"),
+                        "{:?}: the current value is an option, and keeping it changes nothing",
+                        r.key
+                    );
+                }
+                // §32.2: the save order and the pins are unset (`[]`, `{}`), and their value
+                // travels in `list` and `map`, never in `value` (§27.10). No order of vendors and
+                // no pin weakens anything (U17, §23.3 item 2).
+                SettingShape::List | SettingShape::Map => {
+                    assert_eq!(
+                        (&r.value, r.list.is_empty(), r.map.is_empty()),
+                        (&Scalar::Null, true, true),
+                        "{:?}: unset",
+                        r.key
+                    );
+                    assert!(
+                        r.options.iter().all(|o| o.security == "neutral"),
+                        "{:?}",
+                        r.key
+                    );
+                }
             }
         }
+        // What the save order and the pins offer (vendors, routes) is checked for every
+        // scenario in `setting_lists_doctor::every_setting_row_has_the_shape_of_its_key`.
         // The weakening choices are exactly those of §23.3 and X8; each needs the human-only modal.
         let weaken: Vec<(SettingKey, Scalar)> = v
             .rows
@@ -4231,6 +4251,70 @@ mod onboarding_settings_recovery {
             mock.state().modes.approval_default,
             ApprovalMode::Auto,
             "the badge shows Auto"
+        );
+        // A list goes whole and a pin one role at a time (§27.5, §27.10). Neither key has a
+        // weakening value, so both get the plain Enter modal even in Auto, titled with the row's
+        // name; the new value is in the request the TUI sent.
+        let row = |k: SettingKey| view.rows.iter().find(|r| r.key == k).unwrap();
+        let save_order = vec!["google".to_owned(), "anthropic".to_owned()];
+        for vendor in &save_order {
+            let offered = row(K::QuotaSaveOrder).options.iter();
+            assert!(
+                offered
+                    .clone()
+                    .any(|o| o.value == Scalar::Str(vendor.clone())),
+                "{vendor}"
+            );
+        }
+        let pin = row(K::ParserPins).options.iter().find(|o| {
+            o.entry.as_deref() == Some("verify") && o.value == Scalar::Str("agy-a".into())
+        });
+        assert_eq!(pin.map(|o| o.security.as_str()), Some("neutral"));
+        let lists = [
+            (
+                K::QuotaSaveOrder,
+                ActionParams::SettingsSetList {
+                    key: K::QuotaSaveOrder,
+                    values: save_order,
+                },
+            ),
+            (
+                K::ParserPins,
+                ActionParams::SettingsPin {
+                    role: "verify".into(),
+                    offering_id: Some("agy-a".into()),
+                },
+            ),
+        ];
+        for (i, (key, params)) in lists.into_iter().enumerate() {
+            let op = params.action();
+            assert!(!op.always_human_only(), "{op:?}");
+            let seq = mock.state().seq;
+            let r = act(&mut mock, &format!("l{i}"), params);
+            assert_eq!(r.status, ActionStatus::NeedsConfirm, "{op:?}: a modal");
+            let c = r.challenge.unwrap();
+            assert_eq!((c.op, c.human_only), (op, false), "{op:?}: neutral");
+            assert_eq!(
+                (c.op_label.key.as_str(), c.op_label.args.is_empty()),
+                (format!("setting.{}", key.as_str()).as_str(), true),
+                "{op:?}"
+            );
+            let done = confirm_challenge(&mut mock, &format!("lc{i}"), &c);
+            assert_eq!(done.status, ActionStatus::Done, "{op:?}");
+            // Settings are not in the snapshot: the TUI asks `settings` again.
+            assert_eq!(mock.state().seq, seq, "{op:?}: no event");
+        }
+        // A key of the other shape decodes, and the engine refuses it.
+        let wrong = ActionParams::SettingsSet {
+            key: K::ParserPins,
+            value: Scalar::Str("agy-a".into()),
+        };
+        let r = act(&mut mock, "wrong-shape", wrong);
+        assert_eq!(r.status, ActionStatus::Rejected);
+        let e = r.error.unwrap();
+        assert_eq!(
+            (e.code.as_str(), e.message.key),
+            ("bad_request", MessageKey::ErrorBadRequest)
         );
         all_used(&mock);
     }
@@ -4898,7 +4982,7 @@ mod home_orchestration_peek {
     /// goal, card, attempt, place and to-do target named exists; each goal's cards follow §3.2; and
     /// each stop or pause has its resume item, of which only the full stop's is human-only.
     #[track_caller]
-    fn engine_could_send(at: &str, st: &Snapshot) {
+    pub(super) fn engine_could_send(at: &str, st: &Snapshot) {
         use CardState as S;
         use std::collections::BTreeMap;
         let n =
@@ -7955,6 +8039,16 @@ mod message_refs {
         ),
         field(&["blockers", "#", "fix"], "Blocker.fix", &["onboard.fix.*"]),
         field(
+            &["findings", "#", "message"],
+            "DoctorFinding.message",
+            &["onboard.check.*"],
+        ),
+        field(
+            &["findings", "#", "fix"],
+            "DoctorFinding.fix",
+            &["onboard.fix.*"],
+        ),
+        field(
             &["warnings", "#"],
             "OnboardProposal.warnings",
             &["onboard.warn.*"],
@@ -8476,9 +8570,11 @@ mod message_refs {
                         to.iter()
                             .any(|v| label == format!("confirm.setting.{setting}.{v}"))
                     }
-                    ActionKind::SettingsSet => {
+                    ActionKind::SettingsSet | ActionKind::SettingsSetList => {
                         label == format!("setting.{}", param_str("key")) && args.is_empty()
                     }
+                    // §27.10: a pin changes one entry of the one map key.
+                    ActionKind::SettingsPin => label == "setting.parser.pins" && args.is_empty(),
                     ActionKind::SettingsPromote => {
                         label == format!("onboard.promote_step.{}", param_str("step"))
                     }
@@ -9114,5 +9210,392 @@ mod hand_off {
             goal_ids: banner.goal_ids,
         };
         assert_eq!(ask(mock, params).status, ActionStatus::Done);
+    }
+}
+
+/// List and map setting rows and the doctor's answer (DESIGN.md §27.5, §27.10, §27.13).
+mod setting_lists_doctor {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// The `settings` answer of every scenario that has one, by scenario name, with the routes
+    /// of its roles (§27.3) that the save-order and pin options come from.
+    fn settings_views() -> Vec<(String, SettingsView, Vec<RoleRouteView>)> {
+        let mut out = Vec::new();
+        for name in scenario_names().unwrap() {
+            let mut mock = MockEngine::load(&name).unwrap();
+            if let Ok(v) = mock.query("settings", &serde_json::Value::Null) {
+                let view = serde_json::from_value(v).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let roles = mock.state().orchestration.roles.clone();
+                out.push((name, view, roles));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_setting_row_has_the_shape_of_its_key() {
+        // §27.10 '목록·맵 설정 값': the decoder takes a row of any shape, so this is where the
+        // rule is checked. A row's value is in the field of its key's shape, the two others are
+        // empty, and only a map row's options name their entry. What a list or map row offers
+        // follows from the routes (D3), and no order of vendors and no pin weakens anything
+        // (U17, §23.3 item 2).
+        let mut seen = BTreeSet::new();
+        for (name, view, roles) in settings_views() {
+            for r in &view.rows {
+                let at = format!("{name} {}", r.key.as_str());
+                let entries = r.options.iter().filter(|o| o.entry.is_some()).count();
+                let shape = r.key.shape();
+                seen.insert(format!("{shape:?}"));
+                match shape {
+                    SettingShape::Scalar => {
+                        assert!(r.list.is_empty() && r.map.is_empty(), "{at}");
+                        assert_eq!(entries, 0, "{at}");
+                    }
+                    SettingShape::List => {
+                        assert_eq!(r.value, Scalar::Null, "{at}");
+                        // The save order offers each vendor that has a subscription route, once,
+                        // by its name; API keys are never in it, they are always spent last.
+                        let vendors: BTreeSet<&str> = roles
+                            .iter()
+                            .flat_map(|x| x.models.iter().map(|m| m.vendor.as_str()))
+                            .collect();
+                        let offered: Vec<&str> = r
+                            .options
+                            .iter()
+                            .map(|o| match &o.value {
+                                Scalar::Str(v) => v.as_str(),
+                                other => panic!("{at}: {other:?} is no vendor"),
+                            })
+                            .collect();
+                        assert_eq!(offered.len(), vendors.len(), "{at}: {offered:?} once each");
+                        assert_eq!(
+                            offered.iter().copied().collect::<BTreeSet<_>>(),
+                            vendors,
+                            "{at}"
+                        );
+                        for (o, v) in r.options.iter().zip(&offered) {
+                            assert_eq!(o.label.key.as_str(), format!("value.vendor.{v}"), "{at}");
+                            assert!(o.label.args.is_empty(), "{at}: {v}");
+                            assert_eq!(o.security, "neutral", "{at}: {v}: no order weakens");
+                        }
+                        assert!(r.map.is_empty(), "{at}");
+                        assert_eq!(entries, 0, "{at}");
+                        // The list holds distinct option values.
+                        let distinct: BTreeSet<&String> = r.list.iter().collect();
+                        assert_eq!(distinct.len(), r.list.len(), "{at}: a value twice");
+                        for v in &r.list {
+                            assert!(
+                                r.options.iter().any(|o| o.value == Scalar::Str(v.clone())),
+                                "{at}: {v} is no option"
+                            );
+                        }
+                    }
+                    SettingShape::Map => {
+                        assert_eq!(r.value, Scalar::Null, "{at}");
+                        // The pins offer, role by role, the parser's own choice and then every
+                        // route of the role in its order (§27.3 `RoleRouteView.order`), each
+                        // labelled by its own offering; the role is the option's `entry`.
+                        let mut want = Vec::new();
+                        for x in &roles {
+                            let role = Some(x.role.clone());
+                            want.push((role.clone(), Scalar::Null, MessageKey::ValuePinAuto));
+                            for id in &x.order {
+                                let value = Scalar::Str(id.clone());
+                                want.push((role.clone(), value, MessageKey::ValueOffering));
+                            }
+                        }
+                        let got: Vec<_> = r
+                            .options
+                            .iter()
+                            .map(|o| (o.entry.clone(), o.value.clone(), o.label.key))
+                            .collect();
+                        assert_eq!(got, want, "{at}");
+                        for o in &r.options {
+                            let args: std::collections::BTreeMap<String, Scalar> = match &o.value {
+                                Scalar::Null => Default::default(),
+                                id => [("offering_id".to_owned(), id.clone())].into(),
+                            };
+                            assert_eq!(o.label.args, args, "{at}: {:?}", o.entry);
+                            assert_eq!(o.security, "neutral", "{at}: {:?}", o.entry);
+                        }
+                        assert!(r.list.is_empty(), "{at}");
+                        assert_eq!(
+                            entries,
+                            r.options.len(),
+                            "{at}: an option without its entry"
+                        );
+                        // Every entry offers the parser's own choice, and a set entry is one of
+                        // that entry's options.
+                        for o in &r.options {
+                            let entry = o.entry.as_deref();
+                            assert!(
+                                r.options
+                                    .iter()
+                                    .any(|x| x.entry.as_deref() == entry && x.value == Scalar::Null),
+                                "{at}: {entry:?} cannot go back to auto"
+                            );
+                        }
+                        for (k, v) in &r.map {
+                            assert!(
+                                r.options
+                                    .iter()
+                                    .any(|o| o.entry.as_deref() == Some(k.as_str())
+                                        && o.value == Scalar::Str(v.clone())),
+                                "{at}: {k} = {v} is no option"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            seen,
+            BTreeSet::from(["List".into(), "Map".into(), "Scalar".into()]),
+            "every shape in some scenario"
+        );
+    }
+
+    fn doctor_of(mock: &mut MockEngine) -> DoctorReport {
+        serde_json::from_value(mock.query("doctor", &serde_json::Value::Null).unwrap()).unwrap()
+    }
+
+    /// §27.10 '감지와 `doctor` 점검 항목': each finding has its code's level and keys, names a CLI
+    /// exactly when its code is about one, and comes in the order level, `DOCTOR_CHECKS`, `clis`;
+    /// and the findings that follow from the report's own facts are there exactly when the facts
+    /// are.
+    #[track_caller]
+    fn assert_report_follows_its_checks(at: &str, r: &DoctorReport) {
+        const PER_CLI: [&str; 4] = [
+            "login_missing",
+            "credential_expiring",
+            "cli_untested",
+            "cli_detect_only",
+        ];
+        let rank = |l: Level| match l {
+            Level::High => 0,
+            Level::Warn => 1,
+            Level::Info => 2,
+            other => panic!("{at}: no rank for {other:?}"),
+        };
+        let mut order = Vec::new();
+        let mut once = BTreeSet::new();
+        for f in &r.findings {
+            let code = f.code.as_str();
+            let (i, check) = DOCTOR_CHECKS
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.code == code)
+                .unwrap_or_else(|| panic!("{at}: {code} is no doctor check"));
+            assert_eq!(f.level, check.level, "{at}: {code} level");
+            assert_eq!(
+                f.message.key.as_str(),
+                format!("onboard.check.{code}"),
+                "{at}"
+            );
+            assert_eq!(f.fix.is_some(), check.has_fix, "{at}: {code} fix");
+            if let Some(fix) = &f.fix {
+                assert_eq!(fix.key.as_str(), format!("onboard.fix.{code}"), "{at}");
+                assert_eq!(
+                    fix.args, f.message.args,
+                    "{at}: {code}: the fix names the same facts"
+                );
+            }
+            assert_eq!(
+                f.subject.is_some(),
+                PER_CLI.contains(&code),
+                "{at}: {code} subject"
+            );
+            let cli = f.subject.as_ref().map(|h| {
+                assert_eq!(
+                    f.message.args.get("harness"),
+                    Some(&Scalar::Str(h.clone())),
+                    "{at}: {code} names its CLI"
+                );
+                r.clis
+                    .iter()
+                    .position(|c| &c.harness == h)
+                    .unwrap_or_else(|| panic!("{at}: {code}: {h} is not a detected CLI"))
+            });
+            assert!(once.insert((code, cli)), "{at}: {code} {cli:?} twice");
+            order.push((rank(f.level), i, cli));
+        }
+        assert!(
+            order.windows(2).all(|w| w[0] <= w[1]),
+            "{at}: by level, then check, then CLI: {order:?}"
+        );
+        let about = |code: &str| -> Vec<&str> {
+            r.findings
+                .iter()
+                .filter(|f| f.code == code)
+                .filter_map(|f| f.subject.as_deref())
+                .collect()
+        };
+        let clis = |p: &dyn Fn(&CliDetect) -> bool| -> Vec<&str> {
+            r.clis
+                .iter()
+                .filter(|c| p(c))
+                .map(|c| c.harness.as_str())
+                .collect()
+        };
+        let adapter = |c: &CliDetect| c.adapter == "available";
+        assert_eq!(
+            about("login_missing"),
+            clis(&|c| adapter(c) && (c.login == LoginState::Missing || c.credential == "missing")),
+            "{at}: login_missing"
+        );
+        assert_eq!(
+            about("credential_expiring"),
+            clis(&|c| adapter(c) && c.credential == "expiring"),
+            "{at}: credential_expiring"
+        );
+        // An untested version warns only when it was read; the manager follows it (§4.7).
+        assert_eq!(
+            about("cli_untested"),
+            clis(&|c| adapter(c) && !c.tested && c.version.is_some()),
+            "{at}: cli_untested"
+        );
+        for f in r.findings.iter().filter(|f| f.code == "cli_untested") {
+            let c = r
+                .clis
+                .iter()
+                .find(|c| Some(&c.harness) == f.subject.as_ref());
+            let version = c.and_then(|c| c.version.clone()).map(Scalar::Str);
+            assert_eq!(f.message.args.get("version"), version.as_ref(), "{at}");
+        }
+        assert_eq!(
+            about("cli_detect_only"),
+            clis(&|c| c.adapter == "detect_only"),
+            "{at}: cli_detect_only"
+        );
+        let has = |code: &str| r.findings.iter().any(|f| f.code == code);
+        assert_eq!(has("no_cli"), !r.clis.iter().any(adapter), "{at}: no_cli");
+        assert_eq!(has("git_missing"), !r.git_ok, "{at}: git_missing");
+        // Docker matters only for competition scoring (§24.1): information, never more.
+        let docker_up = r.docker.installed && r.docker.running;
+        assert_eq!(
+            has("docker_unavailable"),
+            !docker_up,
+            "{at}: docker_unavailable"
+        );
+    }
+
+    #[test]
+    fn every_doctor_answer_follows_its_checks() {
+        let mut seen = 0;
+        for name in scenario_names().unwrap() {
+            let mut mock = MockEngine::load(&name).unwrap();
+            if mock.query("doctor", &serde_json::Value::Null).is_ok() {
+                seen += 1;
+                assert_report_follows_its_checks(&name, &doctor_of(&mut mock));
+            }
+        }
+        assert!(seen > 0, "no doctor answer in any scenario");
+    }
+
+    #[test]
+    fn doctor_report_lists_problems_with_fixes_and_the_facts_behind_them() {
+        let mut mock = MockEngine::load("doctor_report").unwrap();
+        let report = doctor_of(&mut mock);
+        assert_report_follows_its_checks("doctor_report", &report);
+        let st = mock.state().clone();
+        // Every level shows, a problem the person can act on carries its fix, and none is an
+        // action: the person reads the lines (§27.10).
+        let found: Vec<(&str, Level, Option<&str>, bool)> = report
+            .findings
+            .iter()
+            .map(|f| {
+                (
+                    f.code.as_str(),
+                    f.level,
+                    f.subject.as_deref(),
+                    f.fix.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("secrets_perms", Level::High, None, true),
+                ("login_missing", Level::Warn, Some("agy"), true),
+                ("cli_untested", Level::Warn, Some("claude"), false),
+                ("cli_detect_only", Level::Info, Some("gemini"), false),
+                ("docker_unavailable", Level::Info, None, false),
+            ]
+        );
+        // The secrets file is named by its account (one file per account, §27.11), an engine
+        // value; a path would be text (§27.12).
+        assert_eq!(
+            report.findings[0].message.args,
+            [("account".to_owned(), Scalar::Str("acct-a".into()))].into()
+        );
+        // The last report: made no later than now, with the limit rows the engine derives at
+        // that time, all three knowledge levels (§27.3).
+        assert!(report.at <= st.at);
+        assert_eq!(report.limits, st.limits);
+        let knowledge: Vec<QuotaKnowledge> = report.limits.iter().map(|l| l.knowledge).collect();
+        assert_eq!(
+            knowledge,
+            [
+                QuotaKnowledge::Exact,
+                QuotaKnowledge::LowerBound,
+                QuotaKnowledge::Unknown
+            ]
+        );
+        // Home shows the same login problem: agy's routes are skipped for it, the judge badge
+        // is the same-vendor one, and agy_login waits in decide-now (§26.4, §26.12).
+        for role in &st.orchestration.roles {
+            assert!(
+                role.active.iter().all(|o| o.starts_with("claude-")),
+                "{}",
+                role.role
+            );
+            for s in &role.skipped {
+                assert!(s.offering_id.starts_with("agy-"), "{}", role.role);
+                assert_eq!(s.reason.key, MessageKey::RouteSkipLoginNeeded);
+            }
+        }
+        assert_eq!(
+            st.modes.judge_diversity,
+            JudgeDiversity::SameVendorDiffModel
+        );
+        let kinds: Vec<TodoKind> = st.todo.decide_now.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, [TodoKind::AgyLogin]);
+        // The skills are what the `skills` query lists, and the changed one waits for the
+        // person in the fyi list (§24.4).
+        let skills: Vec<PersonalSkill> =
+            serde_json::from_value(mock.query("skills", &serde_json::Value::Null).unwrap())
+                .unwrap();
+        assert_eq!(report.skills, skills);
+        let count = |s: SkillState| {
+            let n = report.skills.iter().filter(|k| k.state == s).count();
+            Scalar::Int(i64::try_from(n).unwrap())
+        };
+        let item = st
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.kind == TodoKind::SkillsConfirm)
+            .expect("the skills item");
+        // Only the start of `orch` and `orch doctor` rescan the skills (§24.4), so the item was
+        // raised by one of the two.
+        assert!(
+            item.created_at == report.at || Some(item.created_at) == st.engine.started_at,
+            "skills item raised at {}",
+            item.created_at
+        );
+        assert_eq!(
+            item.title.args,
+            [
+                ("changed".to_owned(), count(SkillState::Changed)),
+                ("new".to_owned(), count(SkillState::Pending)),
+            ]
+            .into()
+        );
+        assert_eq!(count(SkillState::Changed), Scalar::Int(1));
+        // The rules idle for 30 goals are shown, never deleted (§27.8 rule 16).
+        assert!(!report.idle_rules.is_empty());
+        // The home state is one an engine could send (D3).
+        super::home_orchestration_peek::engine_could_send("doctor_report", &st);
     }
 }

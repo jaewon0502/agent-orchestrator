@@ -190,6 +190,10 @@ pub enum MessageKey {
     ActionSettingsSetLabel,
     #[serde(rename = "action.settings_promote.label")]
     ActionSettingsPromoteLabel,
+    #[serde(rename = "action.settings_set_list.label")]
+    ActionSettingsSetListLabel,
+    #[serde(rename = "action.settings_pin.label")]
+    ActionSettingsPinLabel,
     #[serde(rename = "action.cred_connect.label")]
     ActionCredConnectLabel,
     #[serde(rename = "action.cli_recheck.label")]
@@ -1031,7 +1035,7 @@ pub enum MessageKey {
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 506] = [
+    pub const ALL: [MessageKey; 508] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1119,6 +1123,8 @@ impl MessageKey {
         MessageKey::ActionExitChoiceLabel,
         MessageKey::ActionSettingsSetLabel,
         MessageKey::ActionSettingsPromoteLabel,
+        MessageKey::ActionSettingsSetListLabel,
+        MessageKey::ActionSettingsPinLabel,
         MessageKey::ActionCredConnectLabel,
         MessageKey::ActionCliRecheckLabel,
         MessageKey::ActionOfferingEnableLabel,
@@ -1632,6 +1638,8 @@ impl MessageKey {
             MessageKey::ActionExitChoiceLabel => "action.exit_choice.label",
             MessageKey::ActionSettingsSetLabel => "action.settings_set.label",
             MessageKey::ActionSettingsPromoteLabel => "action.settings_promote.label",
+            MessageKey::ActionSettingsSetListLabel => "action.settings_set_list.label",
+            MessageKey::ActionSettingsPinLabel => "action.settings_pin.label",
             MessageKey::ActionCredConnectLabel => "action.cred_connect.label",
             MessageKey::ActionCliRecheckLabel => "action.cli_recheck.label",
             MessageKey::ActionOfferingEnableLabel => "action.offering_enable.label",
@@ -2204,6 +2212,8 @@ impl MessageKey {
             MessageKey::ActionExitChoiceLabel => &[],
             MessageKey::ActionSettingsSetLabel => &[],
             MessageKey::ActionSettingsPromoteLabel => &[],
+            MessageKey::ActionSettingsSetListLabel => &[],
+            MessageKey::ActionSettingsPinLabel => &[],
             MessageKey::ActionCredConnectLabel => &[],
             MessageKey::ActionCliRecheckLabel => &[],
             MessageKey::ActionOfferingEnableLabel => &[],
@@ -2744,6 +2754,8 @@ impl MessageKey {
             MessageKey::ActionExitChoiceLabel => &[],
             MessageKey::ActionSettingsSetLabel => &[],
             MessageKey::ActionSettingsPromoteLabel => &[],
+            MessageKey::ActionSettingsSetListLabel => &[],
+            MessageKey::ActionSettingsPinLabel => &[],
             MessageKey::ActionCredConnectLabel => &[],
             MessageKey::ActionCliRecheckLabel => &[],
             MessageKey::ActionOfferingEnableLabel => &[],
