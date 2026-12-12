@@ -1,6 +1,7 @@
 //! Synchronous P1a manager loop, from card intake to a durable main merge.
 
 mod attempt;
+pub mod cli;
 pub mod codec;
 mod commit;
 mod end_mark;
@@ -9,8 +10,10 @@ mod holds;
 mod judging;
 mod merging;
 pub mod ports;
+mod prompt;
 mod recovery;
 pub mod rules;
+mod seed;
 mod snapshot;
 mod worker_failure;
 pub mod worker_status;

@@ -38,7 +38,7 @@ pub(super) struct EndMark {
 }
 
 pub(super) enum Source<'a> {
-    Worker(Option<&'a str>),
+    Worker(Usage<'a>),
     Restart,
 }
 
@@ -80,14 +80,14 @@ impl EndMark {
             .as_deref()
             .map(|s| redact(s).chars().take(500).collect::<String>());
         let outcome = enum_text(&self.outcome);
-        let (served_model, level, payload) = match source {
+        let (usage, level, payload) = match source {
             Source::Worker(served) => (
                 served,
                 Level::Info,
                 json!({"outcome":outcome,"changed":self.changed}),
             ),
             Source::Restart => (
-                None,
+                Usage::default(),
                 Level::Warn,
                 json!({
                     "outcome":outcome, "counts":self.counts_as_failure, "recovered":true,
@@ -103,10 +103,7 @@ impl EndMark {
                 reason: reason.as_deref(),
                 result_tree: self.result_tree.as_deref(),
                 counts_as_failure: self.counts_as_failure,
-                usage: Usage {
-                    served_model,
-                    ..Usage::default()
-                },
+                usage,
                 ended_at: now,
             },
         )? {
@@ -191,6 +188,10 @@ impl EndMark {
             );
         }
         kv_set(tx, &streak, &json!(n), now)?;
+        if self.leaked {
+            // A dropped result never becomes a seed and reveals no worker text.
+            return state(tx, c, "ready", now);
+        }
         let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
         retry.not_before = retry.not_before.max(now + 30.0 * f64::from(1 << (n - 1)));
         // A failed local snapshot says nothing about the offering.

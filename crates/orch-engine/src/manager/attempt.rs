@@ -3,17 +3,18 @@
 
 use orch_contract::Outcome;
 use orch_store::read::{self, AttemptRow};
-use orch_store::work::{self, Finish, NewAttempt, Usage};
+use orch_store::work::{self, NewAttempt};
 use orch_store::write;
 use orch_store::write::{IdKind, kv_set};
 use serde_json::{Value, json};
 
+use super::cli::Usage;
 use super::end_mark::{EndMark, Source};
 use super::engine::{
     Engine, Error, LOCK, Result, event, key, last_success, state, test_ids, tree_paths,
 };
 use super::holds::{hold, strike};
-use super::ports::{Check, CheckResult, Work, WorkResult};
+use super::ports::{Check, CheckResult, Work, WorkResult, WorkerFailure};
 use super::rules;
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
@@ -149,6 +150,10 @@ impl Engine<'_> {
             )?;
             return Ok(true);
         }
+        let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
+        let handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
+        let e2e_after_build =
+            c.spec.end_to_end && self.red_base(c, cards, &base).ok().flatten().is_some();
         let now = self.now();
         let id = write(self.conn, |tx| {
             let id = work::issue_id(tx, IdKind::Attempt)?;
@@ -178,7 +183,11 @@ impl Engine<'_> {
             )?;
             Ok(id)
         })?;
-        let result = self.ports.worker.run(Work {
+        let job = Work {
+            cards,
+            goal_prompt: &goal.prompt,
+            handoff: handoff.as_ref(),
+            e2e_after_build,
             git: self.git,
             card: c,
             attempt_id: &id,
@@ -187,12 +196,9 @@ impl Engine<'_> {
             base_sha: &base,
             start_tree: &start,
             seed_tree: seed.as_deref(),
-        });
-        let end = match result {
-            WorkResult::Infra(failure) => self.worker_failure(c, cards, &id, o, failure),
-            other => self.finish(c, cards, &id, &base, &start, other),
         };
-        if let Err(e) = end {
+        let result = self.ports.worker.run(job);
+        if let Err(e) = self.finish(job, result) {
             // A failed store write may leave a live row even without a process restart.
             self.recovered = false;
             return Err(e);
@@ -200,64 +206,100 @@ impl Engine<'_> {
         Ok(true)
     }
 
-    fn finish(
-        &mut self,
-        c: &Card,
-        cards: &[Card],
-        id: &str,
-        base: &str,
-        start: &str,
-        result: WorkResult,
-    ) -> Result<()> {
-        let (tree, served, blocked, mut failed) = match result {
-            WorkResult::Succeeded { tree, served_model } => (Some(tree), served_model, None, None),
-            WorkResult::Blocked { tree, reason } => (tree, None, Some(redact(&reason)), None),
-            WorkResult::Failed(reason) => (None, None, None, Some(redact(&reason))),
-            WorkResult::Infra(_) => unreachable!("infrastructure failure handled at dispatch"),
+    fn finish(&mut self, job: Work<'_>, result: WorkResult) -> Result<()> {
+        let Work {
+            card: c,
+            cards,
+            attempt_id: id,
+            base_sha: base,
+            start_tree: start,
+            offering,
+            ..
+        } = job;
+        let infra =
+            |engine: &mut Self, failure| engine.worker_failure(c, cards, id, offering, failure);
+        let mut status = None;
+        let mut claims = Value::Null;
+        let mut blocked = None;
+        let mut failed = None;
+        let mut usage = Usage::default();
+        let anchored = matches!(result, WorkResult::Collected(_));
+        let tree = match result {
+            WorkResult::Succeeded { tree, served_model } => {
+                usage.served_model = served_model;
+                status = Some("done".to_owned());
+                Some(tree)
+            }
+            WorkResult::Blocked { tree, reason } => {
+                status = Some("blocked".to_owned());
+                blocked = Some(redact(&reason));
+                tree
+            }
+            WorkResult::Failed(reason) => {
+                failed = Some(redact(&reason));
+                None
+            }
+            WorkResult::Infra(failure) => return infra(self, failure),
+            WorkResult::Collected(turn) => {
+                usage = turn.usage;
+                if let Some(report) = turn.status {
+                    status = Some(report.status);
+                    claims = report.claims;
+                    blocked = report.blocked_reason;
+                }
+                if turn.tree.is_none() {
+                    self.record_kept_worktree(c, id)?;
+                    if blocked.is_none() {
+                        if turn.refused {
+                            failed = Some("worker tree refused".into());
+                        } else if status.is_none() {
+                            failed = Some("missing worker report".into());
+                        } else {
+                            return infra(self, WorkerFailure::Snapshot);
+                        }
+                    }
+                }
+                turn.tree
+            }
         };
-        // Anchor the snapshot so that git gc cannot remove a pending check or resume seed.
+        let Some(usage) = usage.ledger() else {
+            return infra(self, WorkerFailure::Drift);
+        };
+        // Anchor the snapshot so git gc cannot remove a pending check or resume seed.
         let snapshot = tree
             .map(|tree| {
+                if anchored {
+                    return Ok(tree);
+                }
+                let _lock = self
+                    .git
+                    .lock(LOCK)
+                    .map_err(|e| Error::Candidate(e.into()))?;
                 let tree = self.git.tree_of(&tree)?;
                 let head = self.git.commit_for_tree(&tree, Some(base))?;
                 self.git.set_ref(&format!("{WIP_PREFIX}{id}"), &head)?;
                 Ok::<_, Error>(tree)
             })
             .transpose();
-        let now = self.now();
-        let tree = match snapshot {
-            Ok(t) => t,
-            Err(e) => {
-                write(self.conn, |tx| {
-                    work::finish_attempt(
-                        tx,
-                        id,
-                        &Finish {
-                            outcome: "transient",
-                            reason: Some("cannot collect result tree"),
-                            result_tree: None,
-                            counts_as_failure: false,
-                            usage: Usage::default(),
-                            ended_at: now,
-                        },
-                    )?;
-                    hold(
-                        tx,
-                        c,
-                        HoldKind::Infra,
-                        "cannot collect result tree",
-                        None,
-                        None,
-                        now,
-                    )
-                })?;
-                return Err(e);
-            }
+        let Ok(tree) = snapshot else {
+            return infra(self, WorkerFailure::Snapshot);
         };
         let changed = tree.as_deref().is_some_and(|t| t != start);
-        if blocked.is_none() && tree.is_some() && !changed {
-            failed = Some("no change".into());
+        let mut reason = blocked.as_deref().map(|s| format!("worker blocked: {s}"));
+        if blocked.is_none() && tree.is_some() {
+            // DN-17(a): a clean turn without a valid report can only advance
+            // on a visible change. Keep status absent in the durable mark.
+            if status.is_none() {
+                if changed {
+                    reason = Some("missing worker report, checking changes".into());
+                } else {
+                    failed = Some("missing worker report".into());
+                }
+            } else if !changed {
+                failed = Some("no change".into());
+            }
         }
+        let now = self.now();
         let mark = EndMark {
             outcome: if failed.is_some() {
                 Outcome::TaskFail
@@ -265,13 +307,13 @@ impl Engine<'_> {
                 Outcome::Succeeded
             },
             counts_as_failure: failed.is_some(),
-            reason: failed.map(|s| s.chars().take(500).collect()),
-            worker_status: Some(if blocked.is_some() { "blocked" } else { "done" }.into()),
+            reason: failed.or(reason).map(|s| s.chars().take(500).collect()),
+            worker_status: status,
             blocked_reason: blocked,
             leaked: false,
             result_tree: tree,
             changed,
-            claims: Value::Null,
+            claims,
             at: now,
         };
         // DN-15: the mark must survive a rollback of the second transaction.
@@ -279,7 +321,20 @@ impl Engine<'_> {
             work::set_attempt_end_mark(tx, id, &json!(mark))
         })?;
         write(self.conn, |tx| {
-            mark.apply(tx, c, cards, id, Source::Worker(served.as_deref()), now)
+            mark.apply(tx, c, cards, id, Source::Worker(usage), now)
+        })?;
+        Ok(())
+    }
+
+    fn record_kept_worktree(&mut self, card: &Card, id: &str) -> Result<()> {
+        const KEPT: &str = "attempts:kept_worktrees";
+        let now = self.now();
+        write(self.conn, |tx| {
+            let mut entries = read::kv_get(tx, KEPT)?
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            entries[id] = json!({"card":card.id,"at":now});
+            kv_set(tx, KEPT, &entries, now)
         })?;
         Ok(())
     }

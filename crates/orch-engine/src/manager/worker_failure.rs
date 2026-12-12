@@ -18,10 +18,8 @@ impl WorkerFailure {
         match self {
             Self::Transient => (Outcome::Transient, "temporary worker failure"),
             Self::Snapshot => (Outcome::Transient, SNAPSHOT_FAILED),
-            Self::Timeout => (
-                Outcome::TimeoutInfra,
-                "worker timed out before starting work",
-            ),
+            Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),
+            Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
             Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
             Self::Drift => (Outcome::HarnessDrift, "unexpected CLI behavior"),
             Self::LimitReached | Self::LimitUntil(_) => {
@@ -109,7 +107,7 @@ impl Engine<'_> {
             counts_as_failure: false,
             worker_status: None,
             blocked_reason: None,
-            leaked: false,
+            leaked: failure == WorkerFailure::SensitiveOutput,
             result_tree: None,
             changed: false,
             claims: Value::Null,
@@ -121,7 +119,14 @@ impl Engine<'_> {
         let all = self.offerings.iter().chain(self.verifiers);
         write(self.conn, |tx| {
             failure.apply_route(tx, used, all, now)?;
-            mark.apply(tx, c, cards, id, Source::Worker(None), now)
+            mark.apply(
+                tx,
+                c,
+                cards,
+                id,
+                Source::Worker(work::Usage::default()),
+                now,
+            )
         })?;
         Ok(())
     }

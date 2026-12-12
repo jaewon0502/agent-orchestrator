@@ -3,9 +3,14 @@
 
 use crate::{gitops::Canonical, model::Card, router::Offering};
 
+#[derive(Clone, Copy)]
 pub struct Work<'a> {
     pub git: &'a Canonical,
     pub card: &'a Card,
+    pub cards: &'a [Card],
+    pub goal_prompt: &'a str,
+    pub handoff: Option<&'a serde_json::Value>,
+    pub e2e_after_build: bool,
     pub attempt_id: &'a str,
     pub offering: &'a Offering,
     pub effort: Option<&'a str>,
@@ -27,10 +32,13 @@ pub enum WorkerFailure {
     /// Account-wide reset in seconds since the Unix epoch.
     LimitUntil(i64),
     Snapshot,
+    SensitiveOutput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkResult {
+    /// A CLI turn, with validated status (if any) and independent usage evidence.
+    Collected(Box<super::cli::Collected>),
     Succeeded {
         tree: String,
         served_model: Option<String>,
