@@ -794,8 +794,167 @@ fn a_pin_retry_does_not_repeat_a_recorded_judgment() {
 }
 
 impl Fixture {
+    // DN-15: let the actual worker finish, then abort only the transaction closing
+    // the attempt. Reopening drops the temporary trigger and all in-memory state.
+    fn interrupt_finish(&mut self, result: WorkResult) {
+        self.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt_finish BEFORE UPDATE OF ended_at ON attempts
+                 WHEN NEW.ended_at IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'interrupted finish'); END;",
+            )
+            .unwrap();
+        self.worker.results.push_back(result);
+        let error = self.engine().tick().unwrap_err();
+        assert!(error.to_string().contains("interrupted finish"), "{error}");
+        self.conn = orch_store::open(self._dir.path().join("manager.db")).unwrap();
+        assert_eq!(read::list_running_attempts(&self.conn).unwrap().len(), 1);
+        assert!(work::attempt_end_mark(&self.conn, "A1").unwrap().is_some());
+    }
+
     fn state(&self, id: &str) -> String {
         read::get_card(&self.conn, id).unwrap().unwrap().state
+    }
+
+    fn recovered_attempt(&self) -> read::AttemptRow {
+        let attempt = read::get_attempt(&self.conn, "A1").unwrap().unwrap();
+        assert_eq!(attempt.ended_at, Some(Fixed.now()));
+        attempt
+    }
+}
+
+#[test]
+fn restart_supersedes_unmarked_work_and_resumes_only_a_usable_snapshot() {
+    for leaked in [false, true] {
+        let mut f = Fixture::new(false);
+        let base = f.git.rev_parse(MAIN).unwrap();
+        orch_store::write(&mut f.conn, |tx| {
+            let id = work::issue_id(tx, orch_store::write::IdKind::Attempt)?;
+            work::insert_attempt(
+                tx,
+                &work::NewAttempt {
+                    id: &id,
+                    card_id: CARD,
+                    lineage_id: "L1",
+                    role: "chore",
+                    offering_id: &f.offerings[0].id,
+                    host_id: "local",
+                    base_sha: &base,
+                    start_tree: &f.base,
+                    started_at: 1000.0,
+                    pgid: None,
+                },
+            )?;
+            work::set_card_state(tx, CARD, "running", None, 1000.0)?;
+            if leaked {
+                // Even a blocked end mark is ineligible for replay when excluded.
+                work::set_attempt_end_mark(
+                    tx,
+                    &id,
+                    &serde_json::json!({
+                        "outcome":"succeeded", "reason":null, "counts_as_failure":false,
+                        "worker_status":"blocked", "blocked_reason":null, "leaked":true,
+                        "result_tree":null, "changed":false, "claims":null, "at":1100.0
+                    }),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        if !leaked {
+            f.git
+                .set_ref("refs/orch/wip/A1", &f.next_commit(&f.changed))
+                .unwrap();
+        }
+
+        assert!(f.engine().recover().unwrap());
+        let a = f.recovered_attempt();
+        assert_eq!(a.outcome.as_deref(), Some("superseded"));
+        assert!(!a.counts_as_failure);
+        assert_eq!(f.state(CARD), "ready");
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        f.worker.results.push_back(blocked(None));
+        assert!(f.engine().tick().unwrap());
+        assert_eq!(f.worker.seeds, [(!leaked).then_some(f.changed)]);
+    }
+}
+
+#[test]
+fn restart_checks_the_finished_tree_without_repeating_the_worker() {
+    for was_blocked in [false, true] {
+        let mut f = Fixture::new(false);
+        f.interrupt_finish(if was_blocked {
+            blocked(Some(f.changed.clone()))
+        } else {
+            f.success()
+        });
+        assert!(f.engine().recover().unwrap());
+        assert_eq!(f.state(CARD), "checking");
+        let a = f.recovered_attempt();
+        assert_eq!(a.outcome.as_deref(), Some("succeeded"));
+        assert_eq!(a.result_tree.as_ref(), Some(&f.changed));
+        let events = read::list_events(&f.conn, None, None, 100).unwrap();
+        let mut finished = events.iter().filter(|e| e.kind == "attempt_finished");
+        assert_eq!(finished.next().unwrap().payload["recovered"], true);
+        assert!(finished.next().is_none());
+        f.checker.results.push_back(CheckResult::Pass);
+        assert!(f.engine().tick().unwrap());
+        assert!(f.checker.results.is_empty());
+        assert_eq!(f.worker.steps.len(), 1);
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        if was_blocked {
+            let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+            assert_eq!(hold.kind.as_deref(), Some("blocked"));
+            assert_eq!(hold.facts.unwrap()["checks"], "pass");
+            assert!(!f.engine().tick().unwrap());
+            assert!(
+                work::latest_verdict_for_card(&f.conn, CARD)
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert_eq!(f.state(CARD), "judging");
+        }
+    }
+}
+
+#[test]
+fn first_tick_recovers_a_block_without_a_change_before_scheduling() {
+    let mut f = Fixture::new(false);
+    f.interrupt_finish(blocked(None));
+    f.engine().tick().unwrap();
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(hold.kind.as_deref(), Some("blocked"));
+    assert!(hold.facts.is_none());
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn restart_counts_a_failure_once_unless_stopped() {
+    use orch_store::write::{StopScope, add_stop};
+    for stop in [None, Some(StopScope::Card), Some(StopScope::All)] {
+        let mut f = Fixture::new(false);
+        f.interrupt_finish(WorkResult::Failed("bad result".into()));
+        if let Some(scope) = stop {
+            let target = (scope == StopScope::Card).then_some(CARD);
+            orch_store::write(&mut f.conn, |tx| add_stop(tx, scope, target, Fixed.now())).unwrap();
+        }
+        assert!(f.engine().recover().unwrap());
+        assert!(!f.engine().recover().unwrap());
+        let a = f.recovered_attempt();
+        let strikes = work::open_strikes(&f.conn, "L1").unwrap();
+        if stop.is_some() {
+            assert_eq!(f.state(CARD), "stopped");
+            assert_eq!(a.outcome.as_deref(), Some("superseded"));
+            assert!(!a.counts_as_failure);
+            assert!(strikes.is_empty());
+        } else {
+            assert_eq!(f.state(CARD), "ready");
+            assert_eq!(a.outcome.as_deref(), Some("task_fail"));
+            assert!(a.counts_as_failure);
+            assert_eq!(strikes.len(), 1);
+            assert_eq!(strikes[0].attempt_id.as_deref(), Some("A1"));
+        }
     }
 }
 
@@ -837,4 +996,45 @@ fn restart_retries_red_checks_and_drops_only_unrecorded_test_pins() {
     assert_eq!(f.state(CARD), "checking");
     assert_eq!(f.git.ref_value(&orphan).unwrap(), None);
     assert_eq!(f.git.ref_value(&recorded).unwrap(), Some(commit));
+}
+
+#[test]
+fn recovery_ignores_incomplete_marks_and_never_revives_cancelled_cards() {
+    for (mark, state, next) in [
+        ("{", "running", "ready"),
+        (
+            r#"{"outcome":"task_fail","counts_as_failure":true}"#,
+            "running",
+            "ready",
+        ),
+        ("{}", "cancelled", "cancelled"),
+    ] {
+        let mut f = Fixture::new(false);
+        f.interrupt_finish(WorkResult::Failed("interrupted".into()));
+        orch_store::write(&mut f.conn, |tx| {
+            tx.execute("UPDATE attempts SET end_mark = ? WHERE id = 'A1'", [mark])?;
+            work::set_card_state(tx, CARD, state, None, Fixed.now())?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(f.engine().recover().unwrap());
+        assert_eq!(f.recovered_attempt().outcome.as_deref(), Some("superseded"));
+        assert_eq!(f.state(CARD), next);
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn restart_is_scoped_to_the_registered_repository() {
+    let mut f = Fixture::new(false);
+    f.interrupt_finish(WorkResult::Failed("interrupted".into()));
+    orch_store::write(&mut f.conn, |tx| {
+        tx.execute("INSERT INTO repos (id,source_path,canonical_path,default_branch,created_at) VALUES ('R2','other','other.git','main',0)",[])?;
+        tx.execute("UPDATE cards SET repo_id='R2' WHERE id=?",[CARD])?;
+        Ok(())
+    }).unwrap();
+    assert!(!f.engine().recover().unwrap());
+    assert_eq!(f.state(CARD), "running");
+    assert_eq!(read::list_running_attempts(&f.conn).unwrap().len(), 1);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
 }
