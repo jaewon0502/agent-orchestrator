@@ -1,10 +1,10 @@
 {
-  "about": "One-click landing in review mode on the default landing target, the orch/G3 branch: after the briefing a 'for your information' landing item waits; [2] with target branch answers needs_confirm with an ordinary (not human-only) modal naming the branch and the nine commits, Enter lands canonical main on refs/heads/orch/G3 by fetch, the person's work tree untouched, the landing item goes and the goal becomes landed (DESIGN.md §25.6 landing table, §26.4 landing_pending, §27.5 landing_apply).",
+  "about": "One-click landing in review mode on the default landing target, the orch/G3 branch. It starts where s5_web's script leaves the person: G3 in briefing with its goal-done briefing B7 unread and a 'for your information' landing item waiting, so nothing arrives before the person acts; [2] with target branch answers needs_confirm with an ordinary (not human-only) modal naming the branch and the nine commits, Enter lands canonical main on refs/heads/orch/G3 by fetch, the person's work tree untouched, the landing item goes and the goal becomes landed (DESIGN.md §25.6 landing table, §26.4 landing_pending, §27.5 landing_apply, §33 item 8).",
   "snapshot": {
     "contract_version": "1.0",
     "run_id": "run-1",
-    "seq": 0,
-    "at": 1765400000.0,
+    "seq": 10,
+    "at": 1765400032.0,
     "modes": {
       "run_mode": "foreground",
       "judge_diversity": "cross_vendor",
@@ -42,10 +42,10 @@
       }
     },
     "counters": {
-      "merged_today": 8,
+      "merged_today": 9,
       "running": 0,
       "judging": 0,
-      "merge_queue": 1,
+      "merge_queue": 0,
       "held": 0,
       "waiting_human": 0
     },
@@ -61,7 +61,7 @@
           "tainted": false,
           "truncated": false
         },
-        "phase": "running",
+        "phase": "briefing",
         "approval_mode": "review_important",
         "metric_scoring": null,
         "landing_target": "branch",
@@ -89,18 +89,18 @@
           {
             "milestone": "M3",
             "total": 2,
-            "merged": 1,
-            "running": 1,
+            "merged": 2,
+            "running": 0,
             "held": 0
           }
         ],
         "cards_total": 9,
-        "cards_merged": 8,
+        "cards_merged": 9,
         "started_at": 1765392020.0,
-        "updated_at": 1765399940.0,
+        "updated_at": 1765400002.0,
         "interrupted": false,
         "preview_ready": true,
-        "briefing_id": null
+        "briefing_id": "B7"
       }
     ],
     "cards": [
@@ -373,7 +373,7 @@
         "kind": "test",
         "playbook": "prototype",
         "milestone": "M3",
-        "state": "merging",
+        "state": "merged",
         "activity": null,
         "attempt_id": null,
         "attempt_mode": null,
@@ -420,157 +420,8 @@
               "params": []
             }
           ]
-        }
-      ]
-    },
-    "phase0": [],
-    "recovery": null,
-    "banners": [],
-    "unread_briefings": 0
-  },
-  "script": [
-    {
-      "after_s": 2,
-      "event": {
-        "kind": "card_upsert",
-        "card": {
-          "card_id": "C00029",
-          "goal_id": "G3",
-          "lineage_id": "L29",
-          "lineage_name": {
-            "text": "종단 데모 수락 테스트",
-            "origin": "model",
-            "tainted": true,
-            "truncated": false
-          },
-          "title": {
-            "text": "종단 데모 수락 테스트",
-            "origin": "model",
-            "tainted": true,
-            "truncated": false
-          },
-          "kind": "test",
-          "playbook": "prototype",
-          "milestone": "M3",
-          "state": "merged",
-          "activity": null,
-          "attempt_id": null,
-          "attempt_mode": null,
-          "arena_peer": null,
-          "one_way": [],
-          "route": null,
-          "model": null,
-          "place": null,
-          "elapsed_s": null,
-          "hold": null
-        }
-      }
-    },
-    {
-      "after_s": 2,
-      "event": {
-        "kind": "merged",
-        "merge_id": "M9",
-        "card_id": "C00029",
-        "goal_id": "G3",
-        "repo_id": "R1",
-        "short_sha": "9c1e0b2"
-      }
-    },
-    {
-      "after_s": 2,
-      "event": {
-        "kind": "goal_upsert",
-        "goal": {
-          "goal_id": "G3",
-          "repo_id": "R1",
-          "title": {
-            "text": "주말 해커톤용 동네 맛집 지도 데모",
-            "origin": "human",
-            "tainted": false,
-            "truncated": false
-          },
-          "phase": "running",
-          "approval_mode": "review_important",
-          "metric_scoring": null,
-          "landing_target": "branch",
-          "form": "web_app",
-          "playbook": "prototype",
-          "verify_share": {
-            "target": 0.7,
-            "actual": 0.67
-          },
-          "milestones": [
-            {
-              "milestone": "M1",
-              "total": 3,
-              "merged": 3,
-              "running": 0,
-              "held": 0
-            },
-            {
-              "milestone": "M2",
-              "total": 4,
-              "merged": 4,
-              "running": 0,
-              "held": 0
-            },
-            {
-              "milestone": "M3",
-              "total": 2,
-              "merged": 2,
-              "running": 0,
-              "held": 0
-            }
-          ],
-          "cards_total": 9,
-          "cards_merged": 9,
-          "started_at": 1765392020.0,
-          "updated_at": 1765400002.0,
-          "interrupted": false,
-          "preview_ready": true,
-          "briefing_id": null
-        }
-      }
-    },
-    {
-      "after_s": 2,
-      "event": {
-        "kind": "counters",
-        "counters": {
-          "merged_today": 9,
-          "running": 0,
-          "judging": 0,
-          "merge_queue": 0,
-          "held": 0,
-          "waiting_human": 0
-        }
-      }
-    },
-    {
-      "after_s": 30,
-      "event": {
-        "kind": "proof_ready",
-        "goal_id": "G3",
-        "milestone": "M3",
-        "bundle_id": "pb-g3-m3",
-        "card_id": null
-      }
-    },
-    {
-      "after_s": 31,
-      "event": {
-        "kind": "goal_phase",
-        "goal_id": "G3",
-        "phase": "briefing",
-        "prev": "running"
-      }
-    },
-    {
-      "after_s": 31,
-      "event": {
-        "kind": "todo_upsert",
-        "item": {
+        },
+        {
           "item_id": "landing_pending:G3",
           "version": 1,
           "kind": "landing_pending",
@@ -624,41 +475,8 @@
               ]
             }
           ]
-        }
-      }
-    },
-    {
-      "after_s": 32,
-      "event": {
-        "kind": "briefing_ready",
-        "briefing_id": "B7",
-        "scope": "goal_done",
-        "goal_id": "G3"
-      }
-    },
-    {
-      "after_s": 32,
-      "event": {
-        "kind": "banner",
-        "banner": {
-          "banner_id": "briefing:B7",
-          "kind": "briefing_ready",
-          "message": {
-            "key": "brief.banner.goal_done",
-            "args": {
-              "goal_id": "G3"
-            },
-            "text_args": {}
-          },
-          "expires_at": null
-        }
-      }
-    },
-    {
-      "after_s": 32,
-      "event": {
-        "kind": "todo_upsert",
-        "item": {
+        },
+        {
           "item_id": "briefing_unread:B7",
           "version": 1,
           "kind": "briefing_unread",
@@ -692,9 +510,27 @@
             }
           ]
         }
+      ]
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [
+      {
+        "banner_id": "briefing:B7",
+        "kind": "briefing_ready",
+        "message": {
+          "key": "brief.banner.goal_done",
+          "args": {
+            "goal_id": "G3"
+          },
+          "text_args": {}
+        },
+        "expires_at": null
       }
-    }
-  ],
+    ],
+    "unread_briefings": 1
+  },
+  "script": [],
   "responses": [
     {
       "match": {

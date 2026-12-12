@@ -342,6 +342,21 @@ fn proof_open_takes_only_an_artifact_id_and_replan_is_human_only() {
 }
 
 #[test]
+fn proof_open_answers_one_path_and_nothing_beside_it() {
+    // §33, §27.5 proof_open and §31 I4, I5: the answer is the path of one file the engine made in
+    // its state folder, with no command, argv or text beside it for the screen to run or show.
+    let path = samples::action_result_all()
+        .into_iter()
+        .find(|r| matches!(r, ActionResult::ProofFilePath { .. }))
+        .unwrap();
+    let m = obj(&path);
+    let keys: Vec<&str> = m.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["kind", "path"]);
+    assert_eq!(m["kind"], "proof_file_path");
+    assert!(m["path"].is_string());
+}
+
+#[test]
 fn the_quality_strategy_names_of_section_33_exist() {
     let actions: Vec<&str> = ActionKind::ALL.iter().map(|a| a.as_str()).collect();
     for a in [
