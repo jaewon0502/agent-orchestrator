@@ -399,6 +399,78 @@ fn refused_tree_is_kept_privately_without_anchoring_an_unsafe_link() {
             .unwrap()
             .is_none()
     );
+    fs::write(private.path().join("safe"), "keep").unwrap();
+    let clock = Manual(std::cell::Cell::new(Fixed.now() + 86399.0));
+    let mut engine = Engine::new(
+        &mut f.conn,
+        "R1",
+        &f.git,
+        &f.offerings,
+        Ports {
+            worker: &mut worker,
+            checker: &mut f.checker,
+            judge: &mut f.judge,
+            clock: &clock,
+        },
+    );
+    assert_eq!(engine.sweep_kept_worktrees(false).unwrap(), 0);
+    clock.0.set(Fixed.now() + 86400.0);
+    assert_eq!(engine.sweep_kept_worktrees(false).unwrap(), 1);
+    assert!(!root.path().join(&a.id).exists());
+    assert_eq!(
+        fs::read_to_string(private.path().join("safe")).unwrap(),
+        "keep"
+    );
+    assert_eq!(engine.sweep_kept_worktrees(true).unwrap(), 0);
+}
+
+#[test]
+fn reclaim_ignores_paths_from_the_store_and_retries_inaccessible_directories() {
+    let mut f = fixture("");
+    let root = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let mut worker = CliWorker {
+        worktrees: root.path().to_owned(),
+        adapter: Resume {
+            private: private.path().to_owned(),
+            refuse: true,
+        },
+    };
+    tick(&mut f, &mut worker);
+    let a = f.recovered_attempt();
+    let retained = root.path().join(&a.id);
+    let saved = root.path().join("saved");
+    fs::rename(&retained, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &retained).unwrap();
+    let key = "attempts:kept_worktrees";
+    let mut records = read::kv_get(&f.conn, key).unwrap().unwrap();
+    records["../saved"] = json!({"card":CARD, "at":0});
+    records[saved.to_str().unwrap()] = json!({"card":CARD, "at":0});
+    records[&a.id]["path"] = json!(private.path());
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::write::kv_set(tx, key, &records, Fixed.now())
+    })
+    .unwrap();
+    let mut engine = Engine::new(
+        &mut f.conn,
+        "R1",
+        &f.git,
+        &f.offerings,
+        Ports {
+            worker: &mut worker,
+            checker: &mut f.checker,
+            judge: &mut f.judge,
+            clock: &Fixed,
+        },
+    );
+    assert_eq!(engine.sweep_kept_worktrees(true).unwrap(), 2);
+    assert!(saved.join("notes.txt").is_file());
+    assert!(read::kv_get(engine.connection(), key).unwrap().unwrap()[&a.id].is_object());
+    fs::remove_file(&retained).unwrap();
+    fs::rename(&saved, &retained).unwrap();
+    assert_eq!(engine.sweep_kept_worktrees(true).unwrap(), 1);
+    assert!(!retained.exists());
+    assert!(private.path().is_dir());
 }
 
 #[test]

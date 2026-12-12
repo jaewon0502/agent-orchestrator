@@ -115,6 +115,10 @@ pub struct Collected {
 }
 
 impl<A: Adapter> Worker for CliWorker<A> {
+    fn worktree_root(&self) -> Option<&Path> {
+        Some(&self.worktrees)
+    }
+
     fn run(&mut self, job: Work<'_>) -> WorkResult {
         match self.collect(job) {
             Ok(turn) => WorkResult::Collected(Box::new(turn)),

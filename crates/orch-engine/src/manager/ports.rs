@@ -55,6 +55,11 @@ pub enum WorkResult {
 }
 
 pub trait Worker {
+    /// The manager-owned directory for retained CLI attempts, if any.
+    fn worktree_root(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     fn run(&mut self, job: Work<'_>) -> WorkResult;
 }
 

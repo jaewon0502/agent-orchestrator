@@ -334,7 +334,7 @@ impl Engine<'_> {
     }
 
     fn record_kept_worktree(&mut self, card: &Card, id: &str) -> Result<()> {
-        const KEPT: &str = "attempts:kept_worktrees";
+        use super::kept::KEPT;
         let now = self.now();
         write(self.conn, |tx| {
             let mut entries = read::kv_get(tx, KEPT)?

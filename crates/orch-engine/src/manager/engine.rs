@@ -338,6 +338,7 @@ impl<'a> Engine<'a> {
     }
 
     fn promote(&mut self) -> Result<bool> {
+        self.sweep_kept_worktrees(false)?;
         let cards = self.cards()?;
         let mut advanced = false;
         for c in cards.iter().filter(|c| c.state == CardState::Waiting) {
