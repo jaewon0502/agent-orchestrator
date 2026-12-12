@@ -305,3 +305,50 @@ fn a_later_merge_only_cancels_undo_in_the_affected_scope() {
         assert_eq!(link.challenge().is_some(), retained);
     }
 }
+
+#[test]
+fn undo_requests_cannot_mix_up_a_goal_and_a_single_merge() {
+    let mut link = ready("s1_web");
+    let mut one = request(P::UndoLastMerge {
+        goal_id: Some("G1".into()),
+        repo_id: None,
+    });
+    for id in ["G1", "M0", "M1 extra"] {
+        one.expect.merge_id = Some(id.into());
+        assert_eq!(link.act(&one), Err(LinkError::InvalidAction));
+    }
+    let mut all = request(P::UndoGoal {
+        goal_id: "G1".into(),
+    });
+    all.target = Some(TargetRef::new(Kind::Goal, "G2").unwrap());
+    assert_eq!(link.act(&all), Err(LinkError::InvalidAction));
+    all.target = None;
+    all.expect.merge_id = Some("M1".into());
+    assert_eq!(link.act(&all), Err(LinkError::InvalidAction));
+    assert_eq!(
+        link.act(&request(P::UndoGoal {
+            goal_id: "M1".into()
+        })),
+        Err(LinkError::InvalidAction)
+    );
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn changes_in_the_selected_goal_invalidate_its_pending_undo() {
+    let initial = ready("s1_web");
+    let mut snapshot = initial.snapshot().unwrap().clone();
+    snapshot.phase0.clear();
+    snapshot.goals[0].phase = GoalPhase::Done;
+    let mut other = snapshot.goals[0].clone();
+    other.goal_id = "G2".into();
+    snapshot.goals.push(other);
+    let req = request(P::UndoGoal {
+        goal_id: "G1".into(),
+    });
+    for (goal, retained) in [("G1", false), ("G2", true)] {
+        let event = json!({"kind":"undo","goal_id":goal,"merge_id":"M1","state":"done"});
+        let link = with_challenge(&snapshot, &req, event);
+        assert_eq!(link.challenge().is_some(), retained);
+    }
+}
