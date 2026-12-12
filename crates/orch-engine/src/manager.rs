@@ -3,12 +3,15 @@
 mod attempt;
 pub mod codec;
 mod commit;
+mod end_mark;
 mod engine;
 mod holds;
 mod judging;
 mod merging;
 pub mod ports;
+mod recovery;
 pub mod rules;
+mod snapshot;
 
 pub use commit::CommitError;
 pub use engine::{Engine, Error};

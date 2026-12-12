@@ -1,12 +1,14 @@
 //! READY -> RUNNING -> CHECKING (or RED_CHECK) -> JUDGING.
 //! Hold blocked changes only after their checks and retain the snapshot for resume.
 
+use orch_contract::Outcome;
 use orch_store::read::{self, AttemptRow};
 use orch_store::work::{self, Finish, NewAttempt, Usage};
 use orch_store::write;
 use orch_store::write::{IdKind, kv_set};
 use serde_json::{Value, json};
 
+use super::end_mark::{EndMark, Source};
 use super::engine::{
     Engine, Error, LOCK, Result, event, key, last_success, state, test_ids, tree_paths,
 };
@@ -60,11 +62,16 @@ impl Engine<'_> {
             if lin.held {
                 continue;
             }
+            let retry = work::get_card_retry(self.conn, &card.id)?.unwrap_or_default();
+            if retry.not_before > self.now() {
+                continue;
+            }
             let mut routes: Vec<_> = self
                 .offerings
                 .iter()
                 .filter(|o| {
                     self.available(o)
+                        && !retry.blocked_vendors.contains(&o.model_vendor)
                         && (card.spec.kind != CardKind::Build
                             || self.verifiers.iter().any(|v| {
                                 self.available(v) && !router::same_model(&o.model, &v.model)
@@ -78,6 +85,10 @@ impl Engine<'_> {
                 && routes.iter().any(|o| o.id != author.offering_id)
             {
                 routes.retain(|o| o.id != author.offering_id);
+            }
+            // When both preferences cannot hold, avoid the test author first.
+            if routes.iter().any(|o| !retry.avoid.contains(&o.id)) {
+                routes.retain(|o| !retry.avoid.contains(&o.id));
             }
             let ladder = router::effort_ladder(&routes, card.spec.size_planned);
             if let Some((o, effort)) = router::ladder_step(&ladder, lin.strikes as usize)
@@ -177,7 +188,11 @@ impl Engine<'_> {
             start_tree: &start,
             seed_tree: seed.as_deref(),
         });
-        self.finish(c, cards, &id, &base, &start, result)?;
+        if let Err(e) = self.finish(c, cards, &id, &base, &start, result) {
+            // A failed store write may leave a live row even without a process restart.
+            self.recovered = false;
+            return Err(e);
+        }
         Ok(true)
     }
 
@@ -238,60 +253,28 @@ impl Engine<'_> {
         if blocked.is_none() && tree.is_some() && !changed {
             failed = Some("no change".into());
         }
-        let outcome = if failed.is_some() {
-            "task_fail"
-        } else {
-            "succeeded"
-        };
-        let mark = json!({"outcome":outcome,"reason":failed,"counts_as_failure":failed.is_some(),
-            "worker_status":if blocked.is_some(){"blocked"}else{"done"},"blocked_reason":blocked,
-            "leaked":false,"result_tree":tree,"changed":changed,"claims":null,"at":now});
-        write(self.conn, |tx| {
-            work::set_attempt_end_mark(tx, id, &mark)?;
-            if tree.is_some() && read::kv_get(tx, &key(c, "resume_seed"))?.is_some() {
-                kv_set(tx, &key(c, "resume_seed"), &Value::Null, now)?;
-            }
-            work::finish_attempt(
-                tx,
-                id,
-                &Finish {
-                    outcome,
-                    reason: failed.as_deref(),
-                    result_tree: tree.as_deref(),
-                    counts_as_failure: failed.is_some(),
-                    usage: Usage {
-                        served_model: served.as_deref(),
-                        ..Usage::default()
-                    },
-                    ended_at: now,
-                },
-            )?;
-            event(
-                tx,
-                "attempt_finished",
-                Level::Info,
-                &[("card", &c.id), ("attempt", id)],
-                json!({"outcome":outcome,"changed":changed}),
-                now,
-            )?;
-            if failed.is_some() || !changed {
-                kv_set(tx, &key(c, "infra_streak"), &json!(0), now)?;
-            }
-            if let Some(reason) = failed {
-                strike(tx, c, cards, &reason, Some(id), None, now)
-            } else if let Some(reason) = blocked.filter(|_| !changed) {
-                hold(
-                    tx,
-                    c,
-                    HoldKind::Blocked,
-                    &format!("blocked: {reason}"),
-                    None,
-                    None,
-                    now,
-                )
+        let mark = EndMark {
+            outcome: if failed.is_some() {
+                Outcome::TaskFail
             } else {
-                state(tx, c, "checking", now)
-            }
+                Outcome::Succeeded
+            },
+            counts_as_failure: failed.is_some(),
+            reason: failed.map(|s| s.chars().take(500).collect()),
+            worker_status: Some(if blocked.is_some() { "blocked" } else { "done" }.into()),
+            blocked_reason: blocked,
+            leaked: false,
+            result_tree: tree,
+            changed,
+            claims: Value::Null,
+            at: now,
+        };
+        // DN-15: the mark must survive a rollback of the second transaction.
+        write(self.conn, |tx| {
+            work::set_attempt_end_mark(tx, id, &json!(mark))
+        })?;
+        write(self.conn, |tx| {
+            mark.apply(tx, c, cards, id, Source::Worker(served.as_deref()), now)
         })?;
         Ok(())
     }
@@ -332,11 +315,11 @@ impl Engine<'_> {
         if c.spec.kind == CardKind::Test && c.state == CardState::Checking {
             write(self.conn, |tx| state(tx, c, "red_check", now))?;
         }
-        let mark = work::attempt_end_mark(self.conn, &a.id)?;
+        let mark = EndMark::load(self.conn, &a.id)?;
         let blocked = mark
             .as_ref()
-            .filter(|m| m["worker_status"] == "blocked")
-            .map(|m| m["blocked_reason"].as_str().unwrap_or(""));
+            .filter(|m| m.blocked())
+            .map(|m| m.blocked_reason.as_deref().unwrap_or_default());
         let cid = self
             .git
             .diff_text(&a.start_tree, tree, globs)
@@ -481,7 +464,7 @@ impl Engine<'_> {
         let fp = problem.then(|| self.fingerprint(c, None)).transpose()?;
         write(self.conn, |tx| {
             kv_set(tx, &retry, &Value::Null, now)?;
-            kv_set(tx, &key(c, "infra_streak"), &json!(0), now)?;
+            super::engine::reset_infra(tx, c, now)?;
             if checks != "pass" {
                 event(
                     tx,

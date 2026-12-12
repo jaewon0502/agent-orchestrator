@@ -82,20 +82,41 @@ enum Failure<'a> {
 }
 
 impl Engine<'_> {
-    pub(super) fn dispatch_merges(&mut self) -> Result<bool> {
+    /// Finish durable records and their follow-ups even under a pause or stop.
+    /// Recovery never starts a merge or advances a git ref.
+    pub(super) fn recover_merges(&mut self) -> Result<(bool, Vec<String>)> {
+        let actions = self.settle_committing()?;
+        let mut changed = actions.iter().any(|(_, k)| *k != RecoveryKind::Skipped);
+        changed |= self.settle_goals(false)?;
+        let summary = actions
+            .into_iter()
+            .take(20)
+            .map(|(id, kind)| format!("{id}:{}", kind.as_str()))
+            .collect();
+        Ok((changed, summary))
+    }
+
+    fn settle_committing(&mut self) -> Result<Vec<(String, RecoveryKind)>> {
         let now = self.now();
-        let mut progress = false;
+        let mut actions = Vec::new();
         for row in work::get_committing(self.conn, Some(self.repo))? {
             let outcome = commit::settle(self.conn, self.git, &row, MAIN_REF, now)?;
-            if outcome == RecoveryKind::Skipped {
-                return Ok(progress);
-            }
             if outcome == RecoveryKind::Merged {
                 self.after_merge(&row.card_id)?;
             }
-            progress = true;
+            actions.push((row.id, outcome));
         }
-        progress |= self.settle_goals()?;
+        Ok(actions)
+    }
+
+    pub(super) fn dispatch_merges(&mut self) -> Result<bool> {
+        let now = self.now();
+        let actions = self.settle_committing()?;
+        let mut progress = actions.iter().any(|(_, k)| *k != RecoveryKind::Skipped);
+        if actions.iter().any(|(_, k)| *k == RecoveryKind::Skipped) {
+            return Ok(progress);
+        }
+        progress |= self.settle_goals(true)?;
         if self.probe_after.is_some() && !self.probe_main()? {
             return Ok(progress);
         }
@@ -126,7 +147,10 @@ impl Engine<'_> {
                 progress = true;
                 continue;
             };
-            if !self.due(&c.id) || !mergeq::merge_blockers(c, &cards).is_empty() {
+            if !self.due(&c.id)
+                || work::get_card_retry(self.conn, &c.id)?.is_some_and(|r| r.not_before > now)
+                || !mergeq::merge_blockers(c, &cards).is_empty()
+            {
                 continue;
             }
             // MERGING with a still queued row also covers a restart before COMMITTING.
@@ -406,7 +430,10 @@ impl Engine<'_> {
             commit::commit_merge(self.conn, self.git, &row.id, cand, now)?
         };
         match outcome {
-            CommitOutcome::Merged => self.after_merge(&c.id)?,
+            CommitOutcome::Merged => {
+                self.after_merge(&c.id)?;
+                self.settle_goals(true)?;
+            }
             CommitOutcome::Requeued => {}
             CommitOutcome::Busy => {
                 write(self.conn, |tx| state(tx, c, "queued", now))?;
@@ -505,11 +532,12 @@ impl Engine<'_> {
         }
         let now = self.now();
         write(self.conn, |tx| {
+            let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
+            retry.not_before = retry.not_before.max(now + 30.0 * f64::from(1 << (n - 1)));
+            work::save_card_retry(tx, &c.id, &retry, now)?;
             kv_set(tx, &k, &json!(n), now)?;
             state(tx, c, "queued", now)
         })?;
-        self.retry_at
-            .insert(c.id.clone(), now + 30.0 * f64::from(1 << (n - 1)));
         Ok(true)
     }
 
@@ -549,17 +577,17 @@ impl Engine<'_> {
         let now = self.now();
         write(self.conn, |tx| {
             reset_answered(tx, c, &cards, now)?;
+            work::save_card_retry(tx, &c.id, &work::CardRetry::default(), now)?;
             kv_set(tx, &key(c, "infra_streak"), &json!(0), now)
         })?;
         self.git_failures = 0;
         self.probe_after = None;
         self.retry_at.remove(id);
-        self.settle_goals()?;
         Ok(())
     }
 
     /// Idempotent after a crash between a durable MERGED and its follow-up.
-    fn settle_goals(&mut self) -> Result<bool> {
+    fn settle_goals(&mut self, enqueue_e2e: bool) -> Result<bool> {
         let now = self.now();
         let cards = self.cards()?;
         let mut changed = false;
@@ -568,7 +596,7 @@ impl Engine<'_> {
             .filter(|c| c.state == CardState::Pinned && c.spec.kind == CardKind::Test)
         {
             if c.spec.end_to_end {
-                if mergeq::e2e_gate(c, &cards).is_ok_and(|gate| gate.ready) {
+                if enqueue_e2e && mergeq::e2e_gate(c, &cards).is_ok_and(|gate| gate.ready) {
                     write(self.conn, |tx| {
                         work::enqueue_merge(tx, &c.repo_id, &c.id, None, now)?;
                         state(tx, c, "queued", now)
@@ -578,7 +606,10 @@ impl Engine<'_> {
             } else {
                 let builds = rules::build_cards_of(c, &cards);
                 if !builds.is_empty() && builds.iter().all(|b| b.state == CardState::Merged) {
-                    write(self.conn, |tx| state(tx, c, "merged", now))?;
+                    write(self.conn, |tx| {
+                        work::save_card_retry(tx, &c.id, &work::CardRetry::default(), now)?;
+                        state(tx, c, "merged", now)
+                    })?;
                     changed = true;
                 }
             }

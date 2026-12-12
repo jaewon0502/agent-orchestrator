@@ -84,6 +84,7 @@ pub struct Engine<'a> {
     pub(super) ports: Ports<'a>,
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
+    pub(super) recovered: bool,
     pub(super) git_failures: u32,
     pub(super) probe_after: Option<f64>,
 }
@@ -105,6 +106,7 @@ impl<'a> Engine<'a> {
             ports,
             retry_at: BTreeMap::new(),
             stops: Vec::new(),
+            recovered: false,
             git_failures: 0,
             probe_after: None,
         }
@@ -153,7 +155,7 @@ impl<'a> Engine<'a> {
         !self.stopped("card", id) && self.retry_at.get(id).is_none_or(|at| *at <= self.now())
     }
 
-    fn check_repo(&self) -> Result<()> {
+    pub(super) fn check_repo(&self) -> Result<()> {
         let registered = work::get_repo(self.conn, self.repo)?
             .ok_or(Error::Invalid("unregistered repository"))?;
         if std::path::Path::new(&registered.canonical_path) != self.git.path {
@@ -249,11 +251,16 @@ impl<'a> Engine<'a> {
     /// A stop read fails closed. Otherwise the first phase error is returned
     /// after the remaining phases have had a chance to run.
     pub fn tick(&mut self) -> Result<bool> {
-        self.stops = read::active_stops(self.conn)?;
+        let mut progress = if self.recovered {
+            self.stops = read::active_stops(self.conn)?;
+            self.check_repo()?;
+            false
+        } else {
+            self.recover()?
+        };
         if self.stops.iter().any(|s| s.scope == "all") {
-            return Ok(false);
+            return Ok(progress);
         }
-        self.check_repo()?;
         // A repo imported by the manager already has a baseline. For a newly
         // registered local canonical, take it before any worker has run.
         let integrity = format!("repo:{}:integrity", self.repo);
@@ -265,7 +272,6 @@ impl<'a> Engine<'a> {
         let pause = crate::control::paused(self.conn);
         let paused = pause.as_ref().copied().unwrap_or(true);
         let mut first = pause.err().map(Error::Store);
-        let mut progress = false;
         let mut phase = |result| match result {
             Ok(changed) => progress |= changed,
             Err(e) => {
@@ -436,6 +442,24 @@ pub(super) fn key(card: &Card, name: &str) -> String {
 }
 pub(super) fn test_ids(card: &Card) -> &[String] {
     card.spec.acceptance.as_ref().map_or(&[], |a| &a.test_ids)
+}
+
+/// A completed check or counted failure ends infra avoidance. Vendor
+/// refusals and outstanding verifier exclusions have separate lifetimes.
+pub(super) fn reset_infra(
+    tx: &Transaction<'_>,
+    c: &Card,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    kv_set(tx, &key(c, "infra_streak"), &json!(0), now)?;
+    if let Some(mut retry) = work::get_card_retry(tx, &c.id)?
+        && (retry.not_before != 0.0 || !retry.avoid.is_empty())
+    {
+        retry.avoid.clear();
+        retry.not_before = 0.0;
+        work::save_card_retry(tx, &c.id, &retry, now)?;
+    }
+    Ok(())
 }
 
 pub(super) fn last_success(conn: &Connection, id: &str) -> Result<Option<AttemptRow>> {

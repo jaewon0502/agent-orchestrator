@@ -109,6 +109,7 @@ impl Engine<'_> {
             for c in held {
                 if work::unhold_card(tx, &c.id, None, now)? {
                     kv_set(tx, &key(c, "infra_streak"), &json!(0), now)?;
+                    work::save_card_retry(tx, &c.id, &work::CardRetry::default(), now)?;
                     if read::kv_get(tx, &key(c, "hold_lineages"))?.is_some() {
                         kv_set(tx, &key(c, "hold_lineages"), &Value::Null, now)?;
                     }
@@ -183,6 +184,7 @@ pub(super) fn hold(
         },
         now,
     )? {
+        work::save_card_retry(tx, &c.id, &work::CardRetry::default(), now)?;
         let level = if kind == HoldKind::Blocked {
             Level::Warn
         } else {
