@@ -196,6 +196,43 @@ pub struct DetectReport {
     pub blockers: Vec<Blocker>,
 }
 
+/// DESIGN.md §27.10 `DoctorFinding`: one problem the doctor found and how to fix it (`U5`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorFinding {
+    /// A code of `DOCTOR_CHECKS`, the list `Blocker.code` takes its values from.
+    pub code: String,
+    /// The code's level in `DOCTOR_CHECKS`.
+    pub level: Level,
+    /// The `harness` of one `DoctorReport.clis` entry for a per-CLI code, else `None`.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub subject: Option<String>,
+    /// `onboard.check.<code>`.
+    pub message: MessageRef,
+    /// `onboard.fix.<code>` (the `Blocker.fix` key) when the code has a fix, else `None`.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub fix: Option<MessageRef>,
+}
+
+/// DESIGN.md §27.10 `DoctorReport`: the answer of the read-only query `doctor` (`U5`, §22.4),
+/// the last report the engine made. Before `orch doctor` has made one, the query answers as for a
+/// missing target (`ClientError::UnknownQuery`, §27.12).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorReport {
+    /// When the checks ran.
+    #[serde(serialize_with = "crate::json::finite")]
+    pub at: f64,
+    pub clis: Vec<CliDetect>,
+    pub docker: DockerDetect,
+    pub git_ok: bool,
+    pub limits: Vec<LimitRow>,
+    pub skills: Vec<PersonalSkill>,
+    pub idle_rules: Vec<String>,
+    /// Ordered by level (high first), then by `DOCTOR_CHECKS`, then by `clis`.
+    pub findings: Vec<DoctorFinding>,
+}
+
 /// DESIGN.md §27.10 `SettingKey`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -292,9 +329,16 @@ pub struct SettingOption {
     pub value: Scalar,
     pub label: MessageRef,
     pub security: String,
+    /// The map key this option belongs to (`parser.pins`: the role); `None` on the options of a
+    /// scalar or list row.
+    #[serde(default)]
+    pub entry: Option<String>,
 }
 
-/// DESIGN.md §27.10 `SettingRow`.
+/// DESIGN.md §27.10 `SettingRow`. A row carries its value in the field of its key's shape
+/// (`SettingKey::shape()`): `value` for a scalar key, `list` or `map` (with `value` null) for the
+/// others. The decoder does not check this; the engine sends rows of this shape, and the Mock
+/// tests check every scenario row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingRow {
@@ -305,6 +349,13 @@ pub struct SettingRow {
     pub options: Vec<SettingOption>,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub disabled_reason: Option<MessageRef>,
+    /// The value of a list key (`quota.save_order`: vendors, the first is spent first). Empty
+    /// for the other keys.
+    #[serde(default)]
+    pub list: Vec<String>,
+    /// The value of a map key (`parser.pins`: role -> offering id). Empty for the other keys.
+    #[serde(default, deserialize_with = "crate::json::strict_map")]
+    pub map: BTreeMap<String, String>,
 }
 
 /// DESIGN.md §27.10 `PromoteStep`.
