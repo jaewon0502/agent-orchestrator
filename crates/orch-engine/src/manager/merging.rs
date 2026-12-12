@@ -1,0 +1,498 @@
+//! One candidate at a time on canonical main. A queued PASS is only a hint:
+//! re-evaluate the patch, the main it saw, and the lineage's FAILs before CAS.
+
+use std::collections::HashMap;
+
+use orch_mergeq::{CommitOutcome, RecoveryKind};
+use orch_store::read::AttemptRow;
+use orch_store::work::{MergeMove, MergeRow};
+use orch_store::write::kv_set;
+use orch_store::{Connection, StoreError, Transaction, read, work, write};
+use serde_json::json;
+
+use super::attempt::{INFRA_LIMIT, actual_size, goal_inputs};
+use super::engine::{Engine, Error, LOCK, Result, event, key, last_success, state, test_ids};
+use super::holds::{hold, reset_answered, strike};
+use super::ports::{Check, CheckResult};
+use super::{commit, rules};
+use crate::events::Level;
+use crate::gitops::LockError;
+use crate::mergeq::{
+    self, BuildInput, Candidate, CandidateError, E2eInput, MAIN_REF, PassSeen, QueuedMerge,
+    ReuseCode, Stamp, VerdictLookup,
+};
+use crate::model::{Card, CardKind, CardState, HoldKind};
+use crate::redact::redact;
+use crate::sizing::effective_size;
+
+/// The pure queue interface is infallible. Propagate read errors before
+/// acting on its answer so an unreadable FAIL can never authorize a merge.
+struct Lookup<'a> {
+    conn: &'a Connection,
+    error: Option<StoreError>,
+}
+
+impl VerdictLookup for Lookup<'_> {
+    fn last_lineage_fail(&mut self, card: &str, patch: &str, cid: Option<&str>) -> Option<String> {
+        match work::lineage_fails_by_patch_id(self.conn, card, patch, cid) {
+            Ok(mut rows) => rows.pop().map(|r| r.id),
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        }
+    }
+    fn pass(&mut self, card: &str, patch: &str, cid: Option<&str>) -> Option<PassSeen> {
+        match work::find_pass_by_patch_id(self.conn, card, patch, true, cid) {
+            Ok(row) => row.map(|r| PassSeen {
+                verdict_id: r.id,
+                head_sha: r.head_sha,
+            }),
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        }
+    }
+}
+
+fn failed(
+    tx: &Transaction<'_>,
+    row: &MergeRow,
+    reason: &str,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let reason: String = redact(reason).chars().take(300).collect();
+    work::set_merge_status(
+        tx,
+        &row.id,
+        &MergeMove {
+            status: "failed",
+            reason: Some(&reason),
+            ..Default::default()
+        },
+        now,
+    )?;
+    Ok(())
+}
+
+enum Failure<'a> {
+    Hold(HoldKind),
+    Strike(Option<&'a str>),
+    MissingWork,
+}
+
+impl Engine<'_> {
+    pub(super) fn dispatch_merges(&mut self) -> Result<bool> {
+        let now = self.now();
+        let mut progress = false;
+        for row in work::get_committing(self.conn, Some(self.repo))? {
+            let outcome = commit::settle(self.conn, self.git, &row, MAIN_REF, now)?;
+            if outcome == RecoveryKind::Skipped {
+                return Ok(progress);
+            }
+            if outcome == RecoveryKind::Merged {
+                self.after_merge(&row.card_id)?;
+            }
+            progress = true;
+        }
+        progress |= self.settle_goals()?;
+        let rows = work::list_queued_merges(self.conn, self.repo)?;
+        if rows.is_empty() {
+            return Ok(progress);
+        }
+        let cards = self.cards()?;
+        let by_id: HashMap<_, _> = cards.iter().map(|c| (c.id.clone(), c.clone())).collect();
+        let queue: Vec<_> = rows
+            .iter()
+            .map(|r| QueuedMerge {
+                id: r.id.clone(),
+                card_id: r.card_id.clone(),
+                enqueued_at: r.enqueued_at,
+            })
+            .collect();
+        for item in mergeq::order_queue(&queue, &by_id, &HashMap::new()) {
+            let row = rows
+                .iter()
+                .find(|r| r.id == item.id)
+                .ok_or(Error::Invalid("missing queue row"))?;
+            let Some(c) = by_id
+                .get(&row.card_id)
+                .filter(|c| matches!(c.state, CardState::Queued | CardState::Merging))
+            else {
+                write(self.conn, |tx| failed(tx, row, "card left the queue", now))?;
+                progress = true;
+                continue;
+            };
+            if !self.due(&c.id) || !mergeq::merge_blockers(c, &cards).is_empty() {
+                continue;
+            }
+            // MERGING with a still queued row also covers a restart before COMMITTING.
+            if c.state == CardState::Queued {
+                write(self.conn, |tx| state(tx, c, "merging", now))?;
+            }
+            let result = self.start_merge(c, row, &cards);
+            if result.is_err()
+                && work::get_merge(self.conn, &row.id)?.is_some_and(|r| r.status == "queued")
+            {
+                write(self.conn, |tx| state(tx, c, "queued", now))?;
+            }
+            return result.map(|started| progress || started);
+        }
+        Ok(progress)
+    }
+
+    fn start_merge(&mut self, c: &Card, row: &MergeRow, cards: &[Card]) -> Result<bool> {
+        let Some(a) = last_success(self.conn, &c.id)? else {
+            return self.merge_failed(
+                c,
+                row,
+                cards,
+                "no successful work to merge",
+                Failure::MissingWork,
+            );
+        };
+        let pins = match self.pins(c, cards) {
+            Ok(None) if c.spec.kind != CardKind::Build && !c.spec.end_to_end => None,
+            Ok(Some(pins)) => Some(pins),
+            _ => {
+                return self.merge_failed(
+                    c,
+                    row,
+                    cards,
+                    "cannot load pinned acceptance",
+                    Failure::Hold(HoldKind::Infra),
+                );
+            }
+        };
+        let passed = row
+            .patch_id
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(|p| work::find_pass_by_patch_id(self.conn, &c.id, p, true, None))
+            .transpose()?
+            .flatten();
+        let stamp = Stamp {
+            attempt_id: Some(&a.id),
+            verdict_id: passed.as_ref().map(|v| v.id.as_str()),
+            now: Some(self.now()),
+        };
+        let strip = if c.spec.end_to_end {
+            &[][..]
+        } else {
+            pins.as_ref()
+                .map_or(&[][..], |(full, _)| full.paths.as_slice())
+        };
+        let candidate = if c.spec.end_to_end {
+            let (pin, _) = pins
+                .as_ref()
+                .ok_or(Error::Invalid("missing end-to-end pin"))?;
+            mergeq::build_e2e_candidate(
+                self.git,
+                &E2eInput {
+                    card: c,
+                    base_commit: &a.base_sha,
+                    acceptance_commit: Some(&pin.commit),
+                    acceptance_globs: Some(&pin.paths),
+                    main_ref: MAIN_REF,
+                    stamp,
+                    lock_timeout: LOCK,
+                },
+            )
+        } else {
+            mergeq::build_candidate(
+                self.git,
+                &BuildInput {
+                    card: c,
+                    base_commit: &a.base_sha,
+                    start_tree: &a.start_tree,
+                    result_tree: a
+                        .result_tree
+                        .as_deref()
+                        .ok_or(Error::Invalid("missing result tree"))?,
+                    acceptance_globs: strip,
+                    own_globs: pins.as_ref().map(|(_, own)| own.paths.as_slice()),
+                    judged_head: passed.as_ref().map(|v| v.head_sha.as_str()),
+                    main_ref: MAIN_REF,
+                    stamp,
+                    lock_timeout: LOCK,
+                },
+            )
+        };
+        let now = self.now();
+        let cand = match candidate {
+            Ok(cand) => cand,
+            Err(CandidateError::Lock(LockError::Busy(_))) => {
+                write(self.conn, |tx| state(tx, c, "queued", now))?;
+                return Ok(false);
+            }
+            Err(e) => {
+                return self.merge_failed(
+                    c,
+                    row,
+                    cards,
+                    &format!("cannot build merge candidate: {e}"),
+                    Failure::Hold(HoldKind::Infra),
+                );
+            }
+        };
+        let Some(tree) = cand.tree.as_deref() else {
+            let fp = c
+                .spec
+                .end_to_end
+                .then(|| self.fingerprint(c, None))
+                .transpose()?;
+            commit::record_conflict(self.conn, &row.id, &cand, fp.as_ref(), now)?;
+            return Ok(true);
+        };
+        let from = self.git.tree_of(&cand.main_old)?;
+        let size = if cand.empty() {
+            c.spec.size_planned
+        } else {
+            effective_size(
+                c.spec.size_planned,
+                actual_size(self.git, &from, tree, strip)?,
+                c.spec.untrusted_inputs,
+            )
+        };
+        let mut lookup = Lookup {
+            conn: self.conn,
+            error: None,
+        };
+        let reuse = mergeq::reuse_decision(c, &cand, size, &mut lookup)
+            .map_err(|_| Error::Invalid("cannot decide candidate reuse"))?;
+        if let Some(err) = lookup.error {
+            return Err(err.into());
+        }
+        match reuse.code {
+            ReuseCode::Empty if !cand.in_main => {
+                return self.merge_failed(
+                    c,
+                    row,
+                    cards,
+                    "only acceptance files would reach main",
+                    Failure::Hold(HoldKind::CardProblem),
+                );
+            }
+            ReuseCode::BlockedFail => {
+                return self.merge_failed(
+                    c,
+                    row,
+                    cards,
+                    "candidate matches a failed verdict",
+                    Failure::Strike(reuse.prior_verdict_id.as_deref()),
+                );
+            }
+            _ if reuse.needs_fresh_judge => {
+                let target = json!({"tree":tree,"from_tree":from,"head":cand.commit,"patch_id":cand.patch_id});
+                write(self.conn, |tx| {
+                    failed(tx, row, reuse.code.as_str(), now)?;
+                    kv_set(tx, &key(c, "judge_target"), &target, now)?;
+                    state(tx, c, "judging", now)
+                })?;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        let candidate = if let Some(id) = reuse
+            .verdict_id
+            .filter(|id| Some(id) != cand.verdict_id.as_ref())
+        {
+            mergeq::with_verdict(self.git, &cand, &id, Some(now), LOCK)?
+        } else {
+            cand
+        };
+        self.recheck(c, row, cards, &a, &candidate, &from)
+    }
+
+    fn recheck(
+        &mut self,
+        c: &Card,
+        row: &MergeRow,
+        cards: &[Card],
+        a: &AttemptRow,
+        cand: &Candidate,
+        from: &str,
+    ) -> Result<bool> {
+        let (paths, ids) = goal_inputs(c, cards);
+        let check = self.ports.checker.check(Check {
+            git: self.git,
+            card: c,
+            attempt_id: &a.id,
+            from_tree: from,
+            tree: cand
+                .tree
+                .as_deref()
+                .ok_or(Error::Invalid("cannot recheck conflict"))?,
+            recheck: true,
+            acceptance_paths: &paths,
+            test_ids: &ids,
+            required_test_ids: test_ids(c),
+        });
+        match check {
+            CheckResult::CardProblem(s) => {
+                return self.merge_failed(c, row, cards, &s, Failure::Hold(HoldKind::CardProblem));
+            }
+            CheckResult::Infra(s) => return self.merge_infra(c, row, cards, &s),
+            CheckResult::Fail(s) if cand.empty() => {
+                return self.merge_failed(
+                    c,
+                    row,
+                    cards,
+                    &format!("main failed recheck: {s}"),
+                    Failure::Hold(HoldKind::CardProblem),
+                );
+            }
+            CheckResult::Fail(s) => {
+                return self.merge_failed(c, row, cards, &s, Failure::Strike(None));
+            }
+            CheckResult::Pass => {}
+        }
+        let now = self.now();
+        self.stops = read::active_stops(self.conn)?;
+        if self.stopped("card", &c.id) {
+            write(self.conn, |tx| state(tx, c, "queued", now))?;
+            return Ok(false);
+        }
+        let outcome = if cand.empty() {
+            commit::close_in_main(self.conn, self.git, &row.id, cand, now)?
+        } else {
+            commit::commit_merge(self.conn, self.git, &row.id, cand, now)?
+        };
+        match outcome {
+            CommitOutcome::Merged => self.after_merge(&c.id)?,
+            CommitOutcome::Requeued => {}
+            CommitOutcome::Busy => {
+                write(self.conn, |tx| state(tx, c, "queued", now))?;
+                return Ok(false);
+            }
+            CommitOutcome::GitError => {
+                return self.merge_infra(c, row, cards, "git could not update main");
+            }
+        }
+        Ok(true)
+    }
+
+    fn merge_infra(
+        &mut self,
+        c: &Card,
+        row: &MergeRow,
+        cards: &[Card],
+        reason: &str,
+    ) -> Result<bool> {
+        let k = key(c, "infra_streak");
+        let n = read::kv_get(self.conn, &k)?
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(5) as u32
+            + 1;
+        if n >= INFRA_LIMIT {
+            return self.merge_failed(c, row, cards, reason, Failure::Hold(HoldKind::Infra));
+        }
+        let now = self.now();
+        write(self.conn, |tx| {
+            kv_set(tx, &k, &json!(n), now)?;
+            state(tx, c, "queued", now)
+        })?;
+        self.retry_at
+            .insert(c.id.clone(), now + 30.0 * f64::from(1 << (n - 1)));
+        Ok(true)
+    }
+
+    fn merge_failed(
+        &mut self,
+        c: &Card,
+        row: &MergeRow,
+        cards: &[Card],
+        why: &str,
+        action: Failure<'_>,
+    ) -> Result<bool> {
+        let action = match action {
+            Failure::Strike(_) if c.spec.end_to_end => Failure::Hold(HoldKind::CardProblem),
+            other => other,
+        };
+        let fp = matches!(action, Failure::Hold(HoldKind::CardProblem))
+            .then(|| self.fingerprint(c, None))
+            .transpose()?;
+        let now = self.now();
+        write(self.conn, |tx| {
+            failed(tx, row, why, now)?;
+            match action {
+                Failure::Hold(kind) => hold(tx, c, kind, why, fp.as_ref(), None, now),
+                Failure::Strike(id) => strike(tx, c, cards, why, None, id, now),
+                Failure::MissingWork => state(tx, c, "ready", now),
+            }
+        })?;
+        Ok(true)
+    }
+
+    fn after_merge(&mut self, id: &str) -> Result<()> {
+        let cards = self.cards()?;
+        let c = cards
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or(Error::Invalid("missing merged card"))?;
+        let now = self.now();
+        write(self.conn, |tx| {
+            reset_answered(tx, c, &cards, now)?;
+            kv_set(tx, &key(c, "infra_streak"), &json!(0), now)
+        })?;
+        self.retry_at.remove(id);
+        self.settle_goals()?;
+        Ok(())
+    }
+
+    /// Idempotent after a crash between a durable MERGED and its follow-up.
+    fn settle_goals(&mut self) -> Result<bool> {
+        let now = self.now();
+        let cards = self.cards()?;
+        let mut changed = false;
+        for c in cards
+            .iter()
+            .filter(|c| c.state == CardState::Pinned && c.spec.kind == CardKind::Test)
+        {
+            if c.spec.end_to_end {
+                if mergeq::e2e_gate(c, &cards).is_ok_and(|gate| gate.ready) {
+                    write(self.conn, |tx| {
+                        work::enqueue_merge(tx, &c.repo_id, &c.id, None, now)?;
+                        state(tx, c, "queued", now)
+                    })?;
+                    changed = true;
+                }
+            } else {
+                let builds = rules::build_cards_of(c, &cards);
+                if !builds.is_empty() && builds.iter().all(|b| b.state == CardState::Merged) {
+                    write(self.conn, |tx| state(tx, c, "merged", now))?;
+                    changed = true;
+                }
+            }
+        }
+        for goal in read::list_goals(self.conn, Some(self.repo), Some(&["active"]))? {
+            let active: Vec<_> = read::list_cards(
+                self.conn,
+                read::CardFilter {
+                    goal_id: Some(&goal.id),
+                    ..Default::default()
+                },
+            )?
+            .into_iter()
+            .filter(|c| c.state != "cancelled")
+            .collect();
+            if !active.is_empty() && active.iter().all(|c| c.state == "merged") {
+                write(self.conn, |tx| {
+                    work::set_goal_state(tx, &goal.id, "done", now)?;
+                    event(
+                        tx,
+                        "goal_state",
+                        Level::Info,
+                        &[("goal", &goal.id), ("repo", self.repo)],
+                        json!({"state":"done","cards":active.len()}),
+                        now,
+                    )
+                })?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+}

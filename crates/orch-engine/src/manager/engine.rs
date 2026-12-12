@@ -253,6 +253,9 @@ impl<'a> Engine<'a> {
             phase(self.schedule());
         }
         phase(self.dispatch_checks());
+        if !paused {
+            phase(self.dispatch_merges());
+        }
         first.map_or(Ok(progress), Err)
     }
 
