@@ -1,0 +1,338 @@
+//! Parity with the frozen Python reference (`src/orch/adapters/base.py`).
+//!
+//! The same cases go to the reference, through `parity/driver.py`, and to this crate's
+//! helpers: version ranges, forced-upgrade lines, `--help` reading (the recorded help
+//! captures under `tests/fixtures` and made-up ones), workspace rule paths and the home path
+//! lists. Every answer must agree.
+//!
+//! A missing `python3` or an unimportable reference fails the test with the reason: it never
+//! skips.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use orch_harness::launch::{AuthCheckPoint, AuthConcurrency, Capability};
+use orch_harness::paths::{
+    SECRET_HOME_PATHS, TOOLCHAIN_HOME_PATHS, home_secret_paths, home_toolchain_paths,
+    is_workspace_rule_path,
+};
+use orch_harness::version::{
+    commands_from_help, flags_from_help, is_upgrade_required, parse_version, version_allowed,
+    version_in_range,
+};
+use serde_json::{Value, json};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn reference(cases: &[Value]) -> Vec<Value> {
+    let root = repo_root();
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg(root.join("crates/orch-harness/tests/parity/driver.py"))
+        .arg(root.join("src"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("python3 must be on PATH for the parity test");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for c in cases {
+            writeln!(stdin, "{c}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "reference driver failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), cases.len(), "one answer per case");
+    lines
+}
+
+fn leak(v: &[String]) -> &'static [&'static str] {
+    Box::leak(
+        v.iter()
+            .map(|s| &*Box::leak(s.clone().into_boxed_str()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    )
+}
+
+fn cap(names: &[String], roots: &[String]) -> Capability {
+    Capability {
+        harness: "test",
+        auth_check_point: AuthCheckPoint::InitEvent,
+        auth_concurrency: AuthConcurrency::Unknown,
+        credential_delivery: "",
+        serving_model_visible: false,
+        limit_signals: &[],
+        commander_tool_lock: "",
+        halts_without_sandbox: None,
+        cache_ttl_s: None,
+        catalog_cmd: None,
+        tested_versions: "",
+        required_flags: &[],
+        autoupdate_env: &[],
+        workspace_rule_names: leak(names),
+        workspace_rule_root_names: leak(roots),
+        text_chunks: false,
+    }
+}
+
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect()
+}
+
+fn ver(v: &Value) -> Option<(u64, u64, u64)> {
+    v.as_array().map(|a| {
+        (
+            a[0].as_u64().unwrap(),
+            a[1].as_u64().unwrap(),
+            a[2].as_u64().unwrap(),
+        )
+    })
+}
+
+fn paths(v: Vec<PathBuf>) -> Value {
+    json!(
+        v.iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    )
+}
+
+fn ours(c: &Value) -> Value {
+    let s = |k: &str| c[k].as_str().unwrap();
+    match s("op") {
+        "lists" => json!({"secret": SECRET_HOME_PATHS, "toolchain": TOOLCHAIN_HOME_PATHS}),
+        "parse_version" => json!(parse_version(s("text")).map(|(a, b, c)| vec![a, b, c])),
+        "version_in_range" => match version_in_range(ver(&c["version"]), s("spec")) {
+            Ok(b) => json!(b),
+            Err(_) => json!("error"),
+        },
+        "version_allowed" => {
+            let allowed = strs(&c["allowed"]);
+            match version_allowed(
+                ver(&c["version"]),
+                s("spec"),
+                allowed.iter().map(String::as_str),
+            ) {
+                Ok(b) => json!(b),
+                Err(_) => json!("error"),
+            }
+        }
+        "upgrade_required" => json!(is_upgrade_required(s("text"))),
+        "flags" => json!(flags_from_help(s("text"), c["loose"].as_bool().unwrap())),
+        "commands" => json!(commands_from_help(s("text"))),
+        "rule_path" => json!(is_workspace_rule_path(
+            &cap(&strs(&c["names"]), &strs(&c["roots"])),
+            s("path")
+        )),
+        "secret_paths" => {
+            let skip = strs(&c["skip"]);
+            let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
+            let extra: Vec<PathBuf> = strs(&c["extra"]).into_iter().map(PathBuf::from).collect();
+            paths(home_secret_paths(Path::new(s("home")), &skip, &extra))
+        }
+        "toolchain_paths" => {
+            let denied: Vec<PathBuf> = strs(&c["denied"]).into_iter().map(PathBuf::from).collect();
+            paths(home_toolchain_paths(
+                Path::new(s("home")),
+                s("path_env"),
+                &denied,
+            ))
+        }
+        op => panic!("unknown op {op}"),
+    }
+}
+
+fn help_texts() -> Vec<String> {
+    let mut out = Vec::new();
+    for dir in ["tests/fixtures/agy", "tests/fixtures/claude"] {
+        let mut names: Vec<PathBuf> = std::fs::read_dir(repo_root().join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().contains("help"))
+            .collect();
+        names.sort();
+        for p in names {
+            out.push(std::fs::read_to_string(p).unwrap());
+        }
+    }
+    assert!(out.len() >= 3, "the recorded --help captures are missing");
+    out.extend(
+        [
+            "Usage: x [options]\n\nOptions:\n  -p, --print            print\n  --tools <tools...>     tools\n                         --permission-prompt-tool) or \"none\"\n  -h, --help             help\n",
+            "Options:\n  -a\n      --all-long\n  -b, --bee\n          --deep\n",
+            "Options:\n\t-x, --ex\tthing\n  --why  because --not-this\n  foo-bar --no\n",
+            "Commands:\n  plugin|plugins   manage\n  mcp              servers\n      wrapped line\n  Bad              no\n\nOther:\n  zzz  nope\n",
+            "Available subcommands:\n  doctor  check\n  update  update\n",
+            "  Commands:\n  notheader  x\n",
+            "Options:\r\n  --crlf  yes\r\n  -z, --zed  z\u{2028}  --after-sep  y\n",
+            "Options:\n  --ünï  x\n  -é  y\n  x--y  z\n  ---triple  t\n",
+            "",
+        ]
+        .map(String::from),
+    );
+    out
+}
+
+fn cases() -> Vec<Value> {
+    let mut c = vec![json!({"op": "lists"})];
+    for t in [
+        "2.1.336 (Claude Code)",
+        "agy 1.5.24",
+        "v10.20.30-beta",
+        "1.2",
+        "",
+        "0.0.0",
+    ] {
+        c.push(json!({"op": "parse_version", "text": t}));
+    }
+    let versions = [
+        json!(null),
+        json!([1, 5, 24]),
+        json!([1, 6, 0]),
+        json!([2, 1, 336]),
+        json!([0, 9, 9]),
+    ];
+    for spec in [
+        ">=1.5.24,<1.6",
+        "==2.1.336",
+        ">2,<=2.1.336",
+        "",
+        " >= 1 , < 3 ",
+        "~1.5",
+        ">=1.5.24.1",
+        "<1.6,,",
+        ">=a",
+    ] {
+        for v in &versions {
+            c.push(json!({"op": "version_in_range", "version": v, "spec": spec}));
+            c.push(json!({"op": "version_allowed", "version": v, "spec": spec, "allowed": ["2.1.336", "v0.9.9 build", "junk"]}));
+        }
+    }
+    for t in [
+        "This version of agy is no longer supported. Please update to the latest version.",
+        "Please update agy to continue",
+        "Claude Code 2.1.337 is no longer supported. Please update to continue.",
+        "Update required: run claude update",
+        "Update required: run `agy upgrade` now",
+        "You must upgrade the CLI to continue",
+        "Please update your settings.json to continue",
+        "A new version of agy is available. Please update to continue.",
+        "Claude Code update required to use Opus 5 models",
+        "error: upgrade required for this flag",
+        "warning: something\nPlease update agy to continue",
+        "Your client v1.2.3 no longer supported",
+        "CLAUDE CODE IS NO LONGER SUPPORTED",
+        "Node 16 is no longer supported",
+        "update available\nthis cli is no longer supported",
+        "please   upgrade\nto continue",
+        "Update required. run claude update",
+        "",
+    ] {
+        c.push(json!({"op": "upgrade_required", "text": t}));
+    }
+    for h in help_texts() {
+        c.push(json!({"op": "flags", "text": h, "loose": false}));
+        c.push(json!({"op": "flags", "text": h, "loose": true}));
+        c.push(json!({"op": "commands", "text": h}));
+    }
+    let names = json!(["CLAUDE.md", ".claude"]);
+    let roots = json!([".mcp.json", "AGENTS.md"]);
+    for p in [
+        "CLAUDE.md",
+        "docs/claude.md",
+        "a/.Claude/settings.json",
+        ".mcp.json",
+        "sub/.mcp.json",
+        "agents.md",
+        "x/AGENTS.md",
+        "",
+        "/",
+        "//CLAUDE.md//",
+        "src/main.rs",
+    ] {
+        c.push(json!({"op": "rule_path", "path": p, "names": names, "roots": roots}));
+    }
+    c
+}
+
+/// A home with real dirs and links, for the path helpers.
+fn home_cases(tmp: &Path) -> Vec<Value> {
+    let home = tmp.join("home");
+    for d in [
+        ".local/bin",
+        ".cargo/bin",
+        ".rustup/toolchains",
+        "go/bin",
+        "tools/bin",
+        "secret/bin",
+        "real_ssh",
+    ] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    std::os::unix::fs::symlink(home.join("real_ssh"), home.join(".ssh")).unwrap();
+    std::os::unix::fs::symlink(home.join("tools"), home.join(".pyenv")).unwrap();
+    let h = home.to_string_lossy().into_owned();
+    let mut c = vec![
+        json!({"op": "secret_paths", "home": h, "skip": [], "extra": []}),
+        json!({"op": "secret_paths", "home": format!("{h}/./x/.."), "skip": [".claude", ".ssh"], "extra": [format!("{h}/id_ed25519"), format!("{h}/.ssh/key")]}),
+    ];
+    let path_env = format!(
+        "{h}/tools/bin:/usr/bin::relative/bin:{h}/secret/bin:{h}:{h}/missing:{h}/.local/bin"
+    );
+    for denied in [
+        json!([]),
+        json!([format!("{h}/secret")]),
+        json!([format!("{h}/.cargo")]),
+        json!([h]),
+    ] {
+        c.push(json!({"op": "toolchain_paths", "home": h, "path_env": path_env, "denied": denied}));
+    }
+    c
+}
+
+#[test]
+fn helpers_agree_with_the_reference() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut all = cases();
+    all.extend(home_cases(tmp.path()));
+    let want = reference(&all);
+    let mut bad = Vec::new();
+    for (c, w) in all.iter().zip(&want) {
+        let got = ours(c);
+        if &got != w {
+            bad.push(format!("{c}\n  reference: {w}\n  rust:      {got}"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {} cases differ:\n{}",
+        bad.len(),
+        all.len(),
+        bad.join("\n")
+    );
+}
+
+/// The one planned difference: a version part too large for `u64` is no version here, while
+/// Python's integers have no limit. No CLI prints such a version.
+#[test]
+fn oversized_version_parts_are_no_version() {
+    assert_eq!(parse_version("x 99999999999999999999.1.1 1.2.3"), None);
+}
