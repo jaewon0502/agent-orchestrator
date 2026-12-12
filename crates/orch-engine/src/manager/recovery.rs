@@ -1,14 +1,23 @@
-//! Start-up recovery for the synchronous manager (§2.1). The ports
+//! Start-up recovery for the synchronous manager (§2.1, DN-15). The ports
 //! own no long-running subprocesses. Only this repository's rows and refs
 //! belong to this engine.
 
 use std::time::Duration;
 
-use orch_store::{read, work, write};
+use orch_store::read::{self, AttemptRow};
+use orch_store::work::{self, Finish, Usage};
+use orch_store::{write, write::kv_set};
+use serde_json::json;
 
-use super::engine::{Engine, Result, state};
+use super::codec::card_from_row;
+use super::end_mark::{EndMark, Source};
+use super::engine::{Engine, Result, event, key, state};
+use super::snapshot::restart_seed;
 use crate::acceptance;
+use crate::events::Level;
 use crate::model::{Card, CardKind, CardState};
+
+const RESTART: &str = "manager restarted";
 
 impl Engine<'_> {
     /// Settle interrupted work once before dispatch, including during a stop.
@@ -24,10 +33,96 @@ impl Engine<'_> {
         self.check_repo()?;
         self.stops = read::active_stops(self.conn)?;
         let now = self.now();
+        let mut attempts = Vec::new();
+        for a in read::list_running_attempts(self.conn)? {
+            let Some(row) =
+                read::get_card(self.conn, &a.card_id)?.filter(|r| r.repo_id == self.repo)
+            else {
+                continue;
+            };
+            self.recover_attempt(&card_from_row(&row)?, &a, now)?;
+            attempts.push(a.id);
+        }
         let mut changed = self.recover_merges()?;
         changed |= self.recover_cards(now)?;
+        if !attempts.is_empty() {
+            write(self.conn, |tx| {
+                event(
+                    tx,
+                    "manager_started",
+                    Level::Warn,
+                    &[],
+                    json!({"recovered_attempts":attempts}),
+                    now,
+                )
+            })?;
+            changed = true;
+        }
         self.recovered = true;
         Ok(changed)
+    }
+
+    fn recover_attempt(&mut self, c: &Card, a: &AttemptRow, now: f64) -> Result<()> {
+        let running = c.state == CardState::Running;
+        let stopped = self.stopped("card", &c.id);
+        if running
+            && !stopped
+            && let Some(mark) = EndMark::load(self.conn, &a.id)?.filter(EndMark::replayable)
+        {
+            let cards = self.cards()?;
+            write(self.conn, |tx| {
+                mark.apply(tx, c, &cards, &a.id, Source::Restart, now)
+            })?;
+            return Ok(());
+        }
+        // The WIP ref may have been written before classification. Check the
+        // snapshot outside SQLite and save it only for the same start tree.
+        let seed = if running {
+            restart_seed(self.git, a)
+        } else {
+            None
+        };
+        write(self.conn, |tx| {
+            if !work::finish_attempt(
+                tx,
+                &a.id,
+                &Finish {
+                    outcome: "superseded",
+                    reason: Some(RESTART),
+                    result_tree: None,
+                    counts_as_failure: false,
+                    usage: Usage::default(),
+                    ended_at: now,
+                },
+            )? {
+                return Ok(());
+            }
+            event(
+                tx,
+                "attempt_finished",
+                Level::Warn,
+                &[
+                    ("attempt", &a.id),
+                    ("card", &c.id),
+                    ("lineage", &a.lineage_id),
+                ],
+                json!({"outcome":"superseded", "counts":false, "reason":RESTART}),
+                now,
+            )?;
+            if running {
+                if let Some(tree) = seed {
+                    kv_set(
+                        tx,
+                        &key(c, "resume_seed"),
+                        &json!({"attempt":a.id, "start_tree":a.start_tree, "tree":tree}),
+                        now,
+                    )?;
+                }
+                state(tx, c, if stopped { "stopped" } else { "ready" }, now)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     fn recover_cards(&mut self, now: f64) -> Result<bool> {
