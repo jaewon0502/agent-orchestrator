@@ -28,6 +28,11 @@ pub enum StoreError {
     BadId(String),
     /// An argument the query refuses, such as a full stop with a target.
     Invalid(&'static str),
+    /// A row the write needs is not there (the reference's `KeyError`).
+    NotFound {
+        what: &'static str,
+        key: String,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -46,6 +51,7 @@ impl fmt::Display for StoreError {
             }
             Self::BadId(text) => write!(f, "not an id of that kind: {text:?}"),
             Self::Invalid(why) => f.write_str(why),
+            Self::NotFound { what, key } => write!(f, "{what} {key} not found"),
         }
     }
 }
