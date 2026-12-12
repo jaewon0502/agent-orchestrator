@@ -123,7 +123,7 @@ pub(super) fn pending_package(s: &Snapshot, item: &TodoItem, id: &str) -> bool {
 }
 
 impl<C: EngineClient> EngineLink<C> {
-    fn check_displayed(&self, displayed: &TodoItem) -> Result<(), LinkError> {
+    pub(super) fn check_displayed(&self, displayed: &TodoItem) -> Result<(), LinkError> {
         let s = self.snapshot().ok_or(LinkError::Offline)?;
         if validate::item(s, &displayed.item_id) != Some(displayed) {
             return Err(LinkError::InvalidAction);

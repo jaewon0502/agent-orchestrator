@@ -15,7 +15,7 @@ pub(super) struct Pending {
     item: Option<(String, i64, Option<TargetRef>)>,
     via_diagnosis: bool,
     session_goal: Option<String>,
-    landing_goal: Option<String>,
+    reviewed_goal: Option<String>,
     undo: Option<(TargetRef, String)>,
 }
 
@@ -43,8 +43,8 @@ impl Pending {
                     .and_then(|id| item(s, id))
                     .is_some_and(|i| !i.actions.iter().any(|a| a.action == Some(request.action))),
             session_goal: workflow::selected(s, request)?.map(|p| p.goal_id.clone()),
-            landing_goal: match &request.params {
-                P::LandingApply { goal_id, .. } => Some(goal_id.clone()),
+            reviewed_goal: match &request.params {
+                P::LandingApply { goal_id, .. } | P::UndoGoal { goal_id } => Some(goal_id.clone()),
                 _ => None,
             },
             undo: undo_target(&request.params)?.zip(request.expect.merge_id.clone()),
@@ -102,7 +102,7 @@ impl Pending {
                 _ => {}
             }
         }
-        if let Some(id) = &self.landing_goal {
+        if let Some(id) = &self.reviewed_goal {
             // The commit count, destination or completion report may have changed.
             return match event {
                 Event::Landing { goal_id, .. }
@@ -229,10 +229,11 @@ pub(super) fn check(
     let undo = undo_target(&r.params)?;
     let diagnosis_card = diagnosis::action_card(&r.params);
     let subject = match &r.params {
-        P::FeedbackSubmit { goal_id, .. } | P::LandingApply { goal_id, .. } => {
-            Some((Kind::Goal, goal_id))
-        }
+        P::FeedbackSubmit { goal_id, .. }
+        | P::LandingApply { goal_id, .. }
+        | P::UndoGoal { goal_id } => Some((Kind::Goal, goal_id)),
         P::BriefingMarkRead { briefing_id } => Some((Kind::Briefing, briefing_id)),
+        P::SkillSetExcluded { skill_id, .. } => Some((Kind::Skill, skill_id)),
         _ => None,
     };
     if let Some((kind, id)) = subject
@@ -292,6 +293,39 @@ pub(super) fn check(
     let menu = workflow::check(s, r, session)?;
     let specs = [row.map(|(_, spec)| spec), menu, context];
     let valid = match &r.params {
+        P::CliRecheck { harness } => {
+            // A newly installed CLI need not appear in the previous detect report.
+            if !super::inspect::valid_harness(harness)
+                || r.target.is_some()
+                || r.item_id.is_some()
+                || r.expect.blueprint.is_some()
+                || r.expect.merge_id.is_some()
+                || specs
+                    .iter()
+                    .flatten()
+                    .any(|a| a.needs_confirm || a.human_only)
+            {
+                return Err(invalid);
+            }
+            return Ok(Confirmation::Never);
+        }
+        P::SkillsConfirm { skill_ids, .. } => {
+            if r.target.as_ref().is_some_and(|t| {
+                t.kind != Kind::Skill || skill_ids.as_slice() != std::slice::from_ref(&t.id)
+            }) || row.is_some_and(|(i, _)| {
+                i.kind != TodoKind::SkillsConfirm
+                    || i.urgency != orch_contract::Urgency::Fyi
+                    || !s.todo.fyi.contains(i)
+            }) || specs
+                .iter()
+                .flatten()
+                .any(|a| a.needs_confirm || a.human_only)
+            {
+                return Err(invalid);
+            }
+            // The explicit Enter on the reviewed list is the entire confirmation (§27.14).
+            return Ok(Confirmation::Never);
+        }
         P::RecoveryResume { .. } | P::ExitChoice { .. } => return super::session::check(s, r),
         P::TodoDismiss { item_id } => {
             let (item, _) = row.ok_or(invalid)?;
@@ -407,12 +441,22 @@ pub(super) fn check(
                         | (TodoKind::Se4Unknown, "done" | "not_done")
                 )
         }
+        P::UndoGoal { goal_id } => {
+            let mut goals = s.goals.iter().filter(|g| &g.goal_id == goal_id);
+            r.expect.merge_id.is_none()
+                && r.expect.blueprint.is_none()
+                && goals
+                    .next()
+                    .is_some_and(|g| matches!(g.phase, GoalPhase::Briefing | GoalPhase::Landed))
+                && goals.next().is_none()
+        }
         P::UndoLastMerge { .. } => {
             (r.target.is_none() || r.target == undo)
+                && r.expect.blueprint.is_none()
                 && r.expect
                     .merge_id
                     .as_ref()
-                    .is_some_and(|id| !id.trim().is_empty())
+                    .is_some_and(|id| parse_id(id, Some(Kind::Merge)).is_ok())
         }
         _ => true,
     };
@@ -435,6 +479,7 @@ pub(super) fn check(
                 P::Se4Decide { .. }
                     | P::HoldSkipCard { .. }
                     | P::LandingApply { .. }
+                    | P::UndoGoal { .. }
                     | P::UndoLastMerge { .. }
                     | P::BlueprintCancel {}
                     | P::ArenaPick { .. }

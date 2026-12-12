@@ -16,7 +16,7 @@ pub enum ExitChoice {
 }
 
 impl<C: EngineClient> EngineLink<C> {
-    fn session_action(
+    pub(super) fn snapshot_action(
         &mut self,
         request_id: String,
         params: ActionParams,
@@ -48,7 +48,7 @@ impl<C: EngineClient> EngineLink<C> {
             ExitChoice::Pause => "pause",
             ExitChoice::StopAll => "stop_all",
         };
-        self.session_action(
+        self.snapshot_action(
             request_id,
             ActionParams::ExitChoice {
                 choice: choice.into(),
@@ -66,7 +66,7 @@ impl<C: EngineClient> EngineLink<C> {
         if self.snapshot().ok_or(LinkError::Offline)?.recovery.as_ref() != Some(displayed) {
             return Err(LinkError::InvalidAction);
         }
-        self.session_action(
+        self.snapshot_action(
             request_id,
             ActionParams::RecoveryResume {
                 goal_ids: displayed.goal_ids.clone(),
