@@ -3,6 +3,8 @@
 
 #[path = "manager/cli.rs"]
 pub(crate) mod cli;
+#[path = "manager/merge_infra.rs"]
+mod merge_infra;
 
 use std::collections::VecDeque;
 

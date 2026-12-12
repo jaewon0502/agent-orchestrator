@@ -158,10 +158,21 @@ impl Engine<'_> {
                 write(self.conn, |tx| state(tx, c, "merging", now))?;
             }
             let result = self.start_merge(c, row, &cards);
-            if result.is_err()
+            // Only an interrupted pre-commit step can be retried here. A durable
+            // COMMITTING intent must be settled against main before any retry.
+            if let Err(err) = &result
                 && work::get_merge(self.conn, &row.id)?.is_some_and(|r| r.status == "queued")
+                && read::get_card(self.conn, &c.id)?.is_some_and(|r| r.state == "merging")
             {
-                write(self.conn, |tx| state(tx, c, "queued", now))?;
+                if matches!(
+                    err,
+                    Error::Candidate(CandidateError::Lock(LockError::Busy(_)))
+                        | Error::Pin(crate::acceptance::PinError::Lock(LockError::Busy(_)))
+                ) {
+                    write(self.conn, |tx| state(tx, c, "queued", now))?;
+                    return Ok(progress);
+                }
+                self.merge_infra(c, row, &cards, "manager error during merge")?;
             }
             return result.map(|started| progress || started);
         }
