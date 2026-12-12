@@ -403,3 +403,24 @@ fn no_target_picker_does_not_offer_an_unlisted_remote_or_main() {
         ActionStatus::NeedsConfirm
     );
 }
+
+#[test]
+fn a_completion_briefing_cannot_substitute_proof_for_another_goal() {
+    let mut data = scenario("goal_done");
+    data["queries"]["briefing"]["proof"] = json!({
+        "bundle_id":"bundle","goal_id":"G2","card_id":null,"milestone":"M3",
+        "sha":"abc123","playbook":"feature","artifacts":[],
+        "unexercised_transitions":[],"created_at":42.0
+    });
+    assert!(connected(&data).briefing("B7").is_ok());
+    let mut candidate = data.clone();
+    candidate["queries"]["briefing"]["proof"]["card_id"] = json!("C00009");
+    assert_eq!(
+        connected(&candidate).briefing("B7"),
+        Err(LinkError::Protocol)
+    );
+    data["queries"]["briefing"]["proof"]["goal_id"] = json!("G3");
+    let mut link = connected(&data);
+    assert_eq!(link.briefing("B7"), Err(LinkError::Protocol));
+    assert!(link.client_mut().requests().is_empty());
+}

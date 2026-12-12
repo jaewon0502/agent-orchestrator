@@ -1,5 +1,5 @@
 //! Read historical briefings without acknowledging them on behalf of the user (§26.6).
-use super::{EngineLink, LinkError};
+use super::{EngineLink, LinkError, proof};
 use orch_client::EngineClient;
 use orch_contract::{
     ActionKind, ActionParams, ActionResponse, Briefing, BriefingScope, LandingStateKind,
@@ -18,6 +18,14 @@ fn valid_context(briefing: &Briefing) -> bool {
             .undo_merge_id
             .as_ref()
             .is_none_or(|id| parse_id(id, Some(Kind::Merge)).is_ok())
+        && briefing.proof.as_ref().is_none_or(|bundle| {
+            proof::valid_bundle(bundle)
+                && bundle.card_id.is_none()
+                && briefing
+                    .goal_id
+                    .as_ref()
+                    .is_none_or(|id| *id == bundle.goal_id)
+        })
 }
 
 impl<C: EngineClient> EngineLink<C> {
