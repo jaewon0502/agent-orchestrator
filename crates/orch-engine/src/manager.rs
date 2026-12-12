@@ -1,4 +1,4 @@
-//! Manager rules and stored-row conversions for the P1a flow.
+//! Synchronous P1a manager loop, from card intake to a durable main merge.
 
 pub mod codec;
 mod commit;
@@ -6,3 +6,6 @@ pub mod ports;
 pub mod rules;
 
 pub use commit::CommitError;
+mod engine;
+mod holds;
+pub use engine::{Engine, Error};
