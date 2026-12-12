@@ -146,7 +146,10 @@ impl Engine<'_> {
                 progress = true;
                 continue;
             };
-            if !self.due(&c.id) || !mergeq::merge_blockers(c, &cards).is_empty() {
+            if !self.due(&c.id)
+                || work::get_card_retry(self.conn, &c.id)?.is_some_and(|r| r.not_before > now)
+                || !mergeq::merge_blockers(c, &cards).is_empty()
+            {
                 continue;
             }
             // MERGING with a still queued row also covers a restart before COMMITTING.
@@ -528,11 +531,12 @@ impl Engine<'_> {
         }
         let now = self.now();
         write(self.conn, |tx| {
+            let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
+            retry.not_before = retry.not_before.max(now + 30.0 * f64::from(1 << (n - 1)));
+            work::save_card_retry(tx, &c.id, &retry, now)?;
             kv_set(tx, &k, &json!(n), now)?;
             state(tx, c, "queued", now)
         })?;
-        self.retry_at
-            .insert(c.id.clone(), now + 30.0 * f64::from(1 << (n - 1)));
         Ok(true)
     }
 
@@ -572,6 +576,7 @@ impl Engine<'_> {
         let now = self.now();
         write(self.conn, |tx| {
             reset_answered(tx, c, &cards, now)?;
+            work::save_card_retry(tx, &c.id, &work::CardRetry::default(), now)?;
             kv_set(tx, &key(c, "infra_streak"), &json!(0), now)
         })?;
         self.git_failures = 0;
@@ -600,7 +605,10 @@ impl Engine<'_> {
             } else {
                 let builds = rules::build_cards_of(c, &cards);
                 if !builds.is_empty() && builds.iter().all(|b| b.state == CardState::Merged) {
-                    write(self.conn, |tx| state(tx, c, "merged", now))?;
+                    write(self.conn, |tx| {
+                        work::save_card_retry(tx, &c.id, &work::CardRetry::default(), now)?;
+                        state(tx, c, "merged", now)
+                    })?;
                     changed = true;
                 }
             }

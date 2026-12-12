@@ -125,7 +125,7 @@ impl EndMark {
         if self.check() {
             return state(tx, c, "checking", now);
         }
-        kv_set(tx, &key(c, "infra_streak"), &json!(0), now)?;
+        super::engine::reset_infra(tx, c, now)?;
         if self.blocked() {
             let reason = self.blocked_reason.as_deref().unwrap_or_default();
             hold(

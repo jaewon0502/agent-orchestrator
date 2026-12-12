@@ -62,11 +62,16 @@ impl Engine<'_> {
             if lin.held {
                 continue;
             }
+            let retry = work::get_card_retry(self.conn, &card.id)?.unwrap_or_default();
+            if retry.not_before > self.now() {
+                continue;
+            }
             let mut routes: Vec<_> = self
                 .offerings
                 .iter()
                 .filter(|o| {
                     self.available(o)
+                        && !retry.blocked_vendors.contains(&o.model_vendor)
                         && (card.spec.kind != CardKind::Build
                             || self.verifiers.iter().any(|v| {
                                 self.available(v) && !router::same_model(&o.model, &v.model)
@@ -80,6 +85,10 @@ impl Engine<'_> {
                 && routes.iter().any(|o| o.id != author.offering_id)
             {
                 routes.retain(|o| o.id != author.offering_id);
+            }
+            // When both preferences cannot hold, avoid the test author first.
+            if routes.iter().any(|o| !retry.avoid.contains(&o.id)) {
+                routes.retain(|o| !retry.avoid.contains(&o.id));
             }
             let ladder = router::effort_ladder(&routes, card.spec.size_planned);
             if let Some((o, effort)) = router::ladder_step(&ladder, lin.strikes as usize)
@@ -455,7 +464,7 @@ impl Engine<'_> {
         let fp = problem.then(|| self.fingerprint(c, None)).transpose()?;
         write(self.conn, |tx| {
             kv_set(tx, &retry, &Value::Null, now)?;
-            kv_set(tx, &key(c, "infra_streak"), &json!(0), now)?;
+            super::engine::reset_infra(tx, c, now)?;
             if checks != "pass" {
                 event(
                     tx,

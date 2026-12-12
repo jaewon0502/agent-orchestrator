@@ -33,6 +33,7 @@ impl Engine<'_> {
         self.check_repo()?;
         self.stops = read::active_stops(self.conn)?;
         let now = self.now();
+        self.recover_retries(now)?;
         let mut attempts = Vec::new();
         for a in read::list_running_attempts(self.conn)? {
             let Some(row) =
@@ -60,6 +61,28 @@ impl Engine<'_> {
         }
         self.recovered = true;
         Ok(changed)
+    }
+
+    // DN-07: worker and merge backoff use wall-clock deadlines. Discard
+    // expired exclusions without releasing a vendor's content refusal.
+    fn recover_retries(&mut self, now: f64) -> Result<()> {
+        for (id, stored) in work::list_card_retries(self.conn, self.repo)? {
+            let mut live = stored.clone();
+            if read::get_card(self.conn, &id)?
+                .is_none_or(|card| work::TERMINAL_CARD_STATES.contains(&card.state.as_str()))
+            {
+                live = work::CardRetry::default();
+            } else {
+                if live.not_before <= now {
+                    live.not_before = 0.0;
+                }
+                live.judge_excluded.retain(|_, until| *until > now);
+            }
+            if live != stored || live == work::CardRetry::default() {
+                write(self.conn, |tx| work::save_card_retry(tx, &id, &live, now))?;
+            }
+        }
+        Ok(())
     }
 
     fn recover_attempt(&mut self, c: &Card, a: &AttemptRow, now: f64) -> Result<()> {

@@ -1038,3 +1038,101 @@ fn restart_is_scoped_to_the_registered_repository() {
     assert_eq!(read::list_running_attempts(&f.conn).unwrap().len(), 1);
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
 }
+
+#[test]
+fn a_restarted_merge_waits_until_the_original_retry_deadline() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(10.0));
+    f.worker.results.push_back(f.success());
+    f.judge.results.push_back(pass());
+    f.checker.results = [
+        CheckResult::Pass,
+        CheckResult::Infra("runner busy".into()),
+        CheckResult::Pass,
+    ]
+    .into();
+    {
+        let mut e = f.timed(&clock);
+        assert!(e.tick().unwrap());
+        assert!(e.tick().unwrap());
+    }
+    assert_eq!(f.state(CARD), "queued");
+    assert_eq!(
+        work::get_card_retry(&f.conn, CARD)
+            .unwrap()
+            .unwrap()
+            .not_before,
+        40.0
+    );
+    clock.0.set(39.0);
+    let mut restarted = f.timed(&clock);
+    assert!(!restarted.tick().unwrap());
+    clock.0.set(40.0);
+    assert!(restarted.tick().unwrap());
+    assert_eq!(f.state(CARD), "merged");
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+    assert_eq!(f.checker.rechecks.len(), 2);
+    assert_eq!(f.worker.steps.len(), 1);
+    assert!(work::get_verdict(&f.conn, "V2").unwrap().is_none());
+}
+
+#[test]
+fn recovery_expires_deadlines_but_keeps_route_restrictions() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(10.0));
+    let retry = work::CardRetry {
+        blocked_vendors: ["two".to_string()].into(),
+        avoid: [f.offerings[0].id.clone()].into(),
+        not_before: 20.0,
+        judge_excluded: [
+            ("old".into(), 10.0),
+            (f.offerings[0].id.clone(), 30.0),
+            (f.offerings[2].id.clone(), 30.0),
+        ]
+        .into(),
+    };
+    orch_store::write(&mut f.conn, |tx| {
+        work::save_card_retry(tx, CARD, &retry, 1.0)
+    })
+    .unwrap();
+    f.worker.results.push_back(f.success());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge.results.push_back(pass());
+    assert!(f.timed(&clock).tick().unwrap()); // waiting -> ready
+    assert_eq!(f.state(CARD), "ready");
+    let live = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(live.judge_excluded.len(), 2);
+    assert_eq!(live.not_before, 20.0);
+    clock.0.set(20.0);
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_eq!(f.worker.steps[0].0, "blue");
+    let live = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert!(live.avoid.is_empty());
+    assert_eq!(live.not_before, 0.0);
+    assert_eq!(live.blocked_vendors, retry.blocked_vendors);
+    let mut e = f.timed(&clock);
+    assert!(!e.tick().unwrap());
+    clock.0.set(30.0);
+    assert!(e.tick().unwrap());
+    assert_eq!(f.state(CARD), "merged");
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+}
+
+#[test]
+fn a_refused_vendor_is_never_a_fallback_for_an_avoided_worker() {
+    let mut f = Fixture::new(false);
+    let retry = work::CardRetry {
+        blocked_vendors: ["one".to_string()].into(),
+        avoid: [f.offerings[2].id.clone()].into(),
+        ..Default::default()
+    };
+    orch_store::write(&mut f.conn, |tx| {
+        work::save_card_retry(tx, CARD, &retry, 1.0)
+    })
+    .unwrap();
+    f.worker.results.push_back(blocked(None));
+    assert!(f.engine().tick().unwrap());
+    assert_eq!(f.worker.steps[0].0, "cyan");
+    assert_eq!(f.state(CARD), "held");
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+}

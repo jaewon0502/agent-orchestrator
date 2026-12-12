@@ -117,8 +117,14 @@ impl Engine<'_> {
         }
         // A route which actually served the builder's model cannot try the
         // same candidate again. Another verifier may still be available.
+        let retry = work::get_card_retry(self.conn, &c.id)?.unwrap_or_default();
+        let now = self.now();
         let available = self.verifiers.iter().filter(|o| {
             self.available(o)
+                && retry
+                    .judge_excluded
+                    .get(&o.id)
+                    .is_none_or(|until| *until <= now)
                 && !prior.iter().any(|r| {
                     r.attempt_id == a.id
                         && r.head_sha == t.head

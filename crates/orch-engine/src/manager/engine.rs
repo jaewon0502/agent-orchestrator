@@ -444,6 +444,24 @@ pub(super) fn test_ids(card: &Card) -> &[String] {
     card.spec.acceptance.as_ref().map_or(&[], |a| &a.test_ids)
 }
 
+/// A completed check or counted failure ends infra avoidance. Vendor
+/// refusals and outstanding verifier exclusions have separate lifetimes.
+pub(super) fn reset_infra(
+    tx: &Transaction<'_>,
+    c: &Card,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    kv_set(tx, &key(c, "infra_streak"), &json!(0), now)?;
+    if let Some(mut retry) = work::get_card_retry(tx, &c.id)?
+        && (retry.not_before != 0.0 || !retry.avoid.is_empty())
+    {
+        retry.avoid.clear();
+        retry.not_before = 0.0;
+        work::save_card_retry(tx, &c.id, &retry, now)?;
+    }
+    Ok(())
+}
+
 pub(super) fn last_success(conn: &Connection, id: &str) -> Result<Option<AttemptRow>> {
     Ok(read::list_attempts_for_card(conn, id)?
         .into_iter()
