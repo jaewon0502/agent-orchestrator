@@ -1212,21 +1212,64 @@ pub fn detect_report() -> DetectReport {
     }
 }
 
+pub fn doctor_finding() -> DoctorFinding {
+    DoctorFinding {
+        code: "s".to_owned(),
+        level: Level::Warn,
+        subject: Some("s".to_owned()),
+        message: message_ref(),
+        fix: Some(message_ref()),
+    }
+}
+
+pub fn doctor_report() -> DoctorReport {
+    DoctorReport {
+        at: 1.5,
+        clis: vec![cli_detect()],
+        docker: docker_detect(),
+        git_ok: true,
+        limits: vec![limit_row()],
+        skills: vec![personal_skill()],
+        idle_rules: vec!["s".to_owned()],
+        findings: vec![doctor_finding()],
+    }
+}
+
 pub fn setting_option() -> SettingOption {
     SettingOption {
         value: Scalar::Int(1),
         label: message_ref(),
         security: "s".to_owned(),
+        entry: Some("s".to_owned()),
     }
 }
 
+/// A map row (`parser.pins`): its value is in `map`, so the nested duplicate-key check sees it.
 pub fn setting_row() -> SettingRow {
     SettingRow {
-        key: SettingKey::ALL[0],
+        key: SettingKey::ParserPins,
         scope: Some("s".to_owned()),
-        value: Scalar::Int(1),
+        value: Scalar::Null,
         options: vec![setting_option()],
         disabled_reason: Some(message_ref()),
+        list: Vec::new(),
+        map: BTreeMap::from([("s".to_owned(), "s".to_owned())]),
+    }
+}
+
+/// A list row (`quota.save_order`): its value is in `list`.
+pub fn setting_row_list() -> SettingRow {
+    SettingRow {
+        key: SettingKey::QuotaSaveOrder,
+        scope: Some("s".to_owned()),
+        value: Scalar::Null,
+        options: vec![SettingOption {
+            entry: None,
+            ..setting_option()
+        }],
+        disabled_reason: Some(message_ref()),
+        list: vec!["s".to_owned()],
+        map: BTreeMap::new(),
     }
 }
 
@@ -2011,6 +2054,14 @@ pub fn action_params_all() -> Vec<ActionParams> {
             skill_id: "s".to_owned(),
             excluded: true,
         },
+        ActionParams::SettingsSetList {
+            key: SettingKey::QuotaSaveOrder,
+            values: vec!["s".to_owned()],
+        },
+        ActionParams::SettingsPin {
+            role: "s".to_owned(),
+            offering_id: Some("s".to_owned()),
+        },
     ]
 }
 
@@ -2254,6 +2305,11 @@ pub fn check_every_number_field() {
     super::checks::refuses_to_encode("DetectReport.at", &{
         let mut v = detect_report();
         v.at = f64::NAN;
+        v
+    });
+    super::checks::refuses_to_encode("DoctorReport.at", &{
+        let mut v = doctor_report();
+        v.at = f64::INFINITY;
         v
     });
     super::checks::refuses_to_encode("MlBlock.baseline", &{
@@ -2517,9 +2573,12 @@ pub fn check_every_type() {
     super::checks::check_struct::<RouteProposal>(&route_proposal(), &[]);
     super::checks::check_struct::<OnboardProposal>(&onboard_proposal(), &[]);
     super::checks::check_struct::<DetectReport>(&detect_report(), &[]);
+    super::checks::check_struct::<DoctorFinding>(&doctor_finding(), &[]);
+    super::checks::check_struct::<DoctorReport>(&doctor_report(), &[]);
     super::checks::check_enum::<SettingKey>(&SettingKey::ALL.map(|v| (v, v.as_str())));
-    super::checks::check_struct::<SettingOption>(&setting_option(), &[]);
-    super::checks::check_struct::<SettingRow>(&setting_row(), &[]);
+    super::checks::check_struct::<SettingOption>(&setting_option(), &["entry"]);
+    super::checks::check_struct::<SettingRow>(&setting_row(), &["list", "map"]);
+    super::checks::check_struct::<SettingRow>(&setting_row_list(), &["list", "map"]);
     super::checks::check_enum::<PromoteStep>(&PromoteStep::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<PromoteStepState>(&promote_step_state(), &[]);
     super::checks::check_struct::<SettingsView>(&settings_view(), &[]);
@@ -2671,6 +2730,8 @@ pub fn check_every_type() {
             &["target"],
             &["target"],
             &["target"],
+            &[],
+            &[],
             &[],
             &[],
             &[],

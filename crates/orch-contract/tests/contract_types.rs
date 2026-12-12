@@ -12,7 +12,8 @@ mod common;
 use common::checks::{decodes, obj};
 use common::samples;
 use orch_contract::*;
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[test]
@@ -435,12 +436,24 @@ fn the_section_27_14_extensions_exist() {
         "undo_goal",
         "skill_set_excluded",
         "skills_confirm",
+        "settings_set_list",
+        "settings_pin",
     ] {
         assert!(actions.contains(&a), "action {a}");
         if a != "skills_confirm" {
             let kind = *ActionKind::ALL.iter().find(|k| k.as_str() == a).unwrap();
             assert!(!kind.always_human_only(), "{a} is not always human-only");
         }
+        // Every action has its label key (§27.12 `action.<kind>.label`), with no args.
+        let label = format!("action.{a}.label");
+        let key = MessageKey::ALL
+            .into_iter()
+            .find(|m| m.as_str() == label)
+            .unwrap_or_else(|| panic!("{label}"));
+        assert!(
+            key.args().is_empty() && key.text_args().is_empty(),
+            "{label}"
+        );
     }
     let results: Vec<String> = samples::action_result_all()
         .iter()
@@ -507,4 +520,207 @@ fn a_brief_item_kind_is_a_todo_kind_or_another_word() {
         Value::String("weekly_digest".into())
     );
     serde_json::from_value::<BriefItemKind>(Value::Bool(true)).unwrap_err();
+}
+
+/// The message key of this name; panics on a name that is not a key.
+fn key(name: &str) -> MessageKey {
+    MessageKey::ALL
+        .into_iter()
+        .find(|k| k.as_str() == name)
+        .unwrap_or_else(|| panic!("no key {name}"))
+}
+
+/// The part after `prefix` of every key that starts with it.
+fn key_suffixes(prefix: &str) -> BTreeSet<&'static str> {
+    MessageKey::ALL
+        .iter()
+        .filter_map(|k| k.as_str().strip_prefix(prefix))
+        .collect()
+}
+
+#[test]
+fn setting_shapes_follow_the_keys() {
+    // §27.10 '목록·맵 설정 값': `quota.save_order` is the one list key and `parser.pins` the one
+    // map key; every other key holds one `Scalar` in `value`.
+    let of = |shape: SettingShape| -> Vec<&str> {
+        SettingKey::ALL
+            .iter()
+            .filter(|k| k.shape() == shape)
+            .map(|k| k.as_str())
+            .collect()
+    };
+    assert_eq!(of(SettingShape::List), ["quota.save_order"]);
+    assert_eq!(of(SettingShape::Map), ["parser.pins"]);
+    assert_eq!(of(SettingShape::Scalar).len(), SettingKey::ALL.len() - 2);
+}
+
+#[test]
+fn list_and_map_options_are_labelled_without_text() {
+    // §27.10, §27.12: a save-order option is a vendor's name (`value.vendor.<vendor>`, one key per
+    // vendor), a pin option an offering id or the parser's own choice; the role is in the
+    // option's `entry`, never in a label arg.
+    let vendors = key_suffixes("value.vendor.");
+    assert!(!vendors.is_empty());
+    for v in vendors {
+        let k = key(&format!("value.vendor.{v}"));
+        assert!(k.args().is_empty() && k.text_args().is_empty(), "{v}");
+    }
+    let offering = key("value.offering");
+    assert_eq!(
+        (offering.args(), offering.text_args()),
+        (&["offering_id"][..], &[][..])
+    );
+    let auto = key("value.pin_auto");
+    assert!(auto.args().is_empty() && auto.text_args().is_empty());
+    // The confirm title of both actions is the row's name, which takes no args.
+    for k in [SettingKey::QuotaSaveOrder, SettingKey::ParserPins] {
+        let title = key(&format!("setting.{}", k.as_str()));
+        assert!(
+            title.args().is_empty() && title.text_args().is_empty(),
+            "{k:?}"
+        );
+    }
+}
+
+#[test]
+fn settings_requests_and_rows_decode_whatever_the_shape() {
+    // The shape rule is the engine's (it answers `rejected`, `error.bad_request`) and the Mock
+    // tests', not the decoder's, so the change stays additive (note 20261212-setting-lists.md):
+    // a later decode-time refusal of these needs a breaking note.
+    let request = |params: Value| {
+        let mut m = obj(&samples::action_request());
+        m.insert("action".into(), params["kind"].clone());
+        m.insert("params".into(), params);
+        decodes::<ActionRequest>(&m)
+    };
+    let set = request(json!({"kind": "settings_set", "key": "parser.pins", "value": "agy-a"}));
+    assert_eq!(
+        set.unwrap().params,
+        ActionParams::SettingsSet {
+            key: SettingKey::ParserPins,
+            value: Scalar::Str("agy-a".into()),
+        }
+    );
+    let list = request(json!({"kind": "settings_set_list", "key": "ui.mouse", "values": ["s"]}));
+    assert_eq!(
+        list.unwrap().params,
+        ActionParams::SettingsSetList {
+            key: SettingKey::UiMouse,
+            values: vec!["s".into()],
+        }
+    );
+    // A pin names its offering or `null`, which unpins; leaving the key out is refused, so a
+    // request that forgets it cannot unpin silently.
+    let unpin = request(json!({"kind": "settings_pin", "role": "verify", "offering_id": null}));
+    assert_eq!(
+        unpin.unwrap().params,
+        ActionParams::SettingsPin {
+            role: "verify".into(),
+            offering_id: None,
+        }
+    );
+    let err = request(json!({"kind": "settings_pin", "role": "verify"})).unwrap_err();
+    assert!(err.contains("missing field `offering_id`"), "{err}");
+    // A scalar row that also carries a list decodes.
+    let mut row = obj(&samples::setting_row_list());
+    row.insert("key".into(), json!("ui.mouse"));
+    row.insert("value".into(), json!(true));
+    let r = decodes::<SettingRow>(&row).unwrap();
+    assert_eq!((r.key, r.list.len()), (SettingKey::UiMouse, 1));
+    // A row written before `list`, `map` and `entry` decodes with the defaults ...
+    let old = json!({
+        "key": "ui.mouse",
+        "scope": null,
+        "value": true,
+        "options": [{"value": true, "label": {"key": "value.on"}, "security": "neutral"}],
+        "disabled_reason": null,
+    });
+    let r: SettingRow = serde_json::from_value(old).unwrap();
+    assert!(r.list.is_empty() && r.map.is_empty() && r.options[0].entry.is_none());
+    // ... and the encoder writes them, so a scalar row says it has no list and no map.
+    let back = obj(&r);
+    assert_eq!((&back["list"], &back["map"]), (&json!([]), &json!({})));
+    let option = back["options"][0].as_object().unwrap();
+    assert_eq!(option.get("entry"), Some(&Value::Null));
+}
+
+#[test]
+fn the_doctor_answer_and_its_checks() {
+    // §27.10 '감지와 doctor 점검 항목' and §27.14: the read-only query `doctor` answers a
+    // `DoctorReport`; its codes, their levels and fixes are the ones DESIGN lists.
+    assert!(QUERIES.contains(&"doctor"));
+    let table: Vec<(&str, Level, bool)> = DOCTOR_CHECKS
+        .iter()
+        .map(|c| (c.code, c.level, c.has_fix))
+        .collect();
+    use Level::{High, Info, Warn};
+    assert_eq!(
+        table,
+        [
+            ("no_cli", High, true),
+            ("no_route", High, true),
+            ("git_missing", High, true),
+            ("secrets_perms", High, true),
+            ("login_missing", Warn, true),
+            ("credential_expiring", Warn, true),
+            ("cli_untested", Warn, false),
+            ("cli_detect_only", Info, false),
+            ("docker_unavailable", Info, false),
+        ]
+    );
+    // High first, then warn, then info: findings of one level keep this order.
+    let rank = |l: Level| match l {
+        Level::High => 0,
+        Level::Warn => 1,
+        Level::Info => 2,
+        other => panic!("no rank for {other:?}"),
+    };
+    assert!(
+        DOCTOR_CHECKS
+            .windows(2)
+            .all(|w| rank(w[0].level) <= rank(w[1].level))
+    );
+    let codes: BTreeSet<&str> = DOCTOR_CHECKS.iter().map(|c| c.code).collect();
+    assert_eq!(codes.len(), DOCTOR_CHECKS.len(), "a code twice");
+    for c in &codes {
+        for removed in ["isolation", "sandbox", "identity"] {
+            assert!(!c.contains(removed), "{c}: no isolation check (2026-12-09)");
+        }
+    }
+    // Each code has its check line, and its fix line exactly when it has a fix. Every check line
+    // is a doctor code or the blocker-only `agent_terminal`, which has a fix (`Blocker.fix` is
+    // not optional) and is no doctor code: the agent-app terminal cannot ask the doctor (§27.5).
+    let (checks, fixes) = (key_suffixes("onboard.check."), key_suffixes("onboard.fix."));
+    for c in DOCTOR_CHECKS {
+        assert!(checks.contains(c.code), "onboard.check.{}", c.code);
+        assert_eq!(fixes.contains(c.code), c.has_fix, "onboard.fix.{}", c.code);
+    }
+    let mut with_blocker = codes.clone();
+    with_blocker.insert("agent_terminal");
+    assert_eq!(checks, with_blocker);
+    assert!(!codes.contains("agent_terminal") && fixes.contains("agent_terminal"));
+    // Fixed args (§27.12): engine values only, and a line about one CLI names it.
+    let want: [(&str, &[&str]); 9] = [
+        ("no_cli", &[]),
+        ("no_route", &[]),
+        ("git_missing", &["min_version"]),
+        ("secrets_perms", &["account"]),
+        ("login_missing", &["harness"]),
+        ("credential_expiring", &["harness"]),
+        ("cli_untested", &["harness", "version"]),
+        ("cli_detect_only", &["harness"]),
+        ("docker_unavailable", &[]),
+    ];
+    for (code, args) in want {
+        let has_fix = DOCTOR_CHECKS.iter().any(|c| c.code == code && c.has_fix);
+        let lines = [Some("check"), has_fix.then_some("fix")];
+        for family in lines.into_iter().flatten() {
+            let k = key(&format!("onboard.{family}.{code}"));
+            assert_eq!(
+                (k.args(), k.text_args()),
+                (args, &[][..]),
+                "{family} {code}"
+            );
+        }
+    }
 }
