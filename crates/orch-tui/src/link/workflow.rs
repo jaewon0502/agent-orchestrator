@@ -1,0 +1,203 @@
+//! Actions on the current blueprint, preparation failure or launch plan (§25.2–4).
+use super::{EngineLink, LinkError};
+use orch_client::EngineClient;
+use orch_contract::{
+    ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, Blueprint,
+    BlueprintRef, Expect, GoalPhase as Phase, LimitPreset, Phase0Session, Scalar, Snapshot,
+    TargetRef, ids::Kind,
+};
+
+use LinkError::InvalidAction;
+
+impl<C: EngineClient> EngineLink<C> {
+    /// Pin Enter to the exact revision the user saw, even if a poll has since replaced it.
+    pub fn confirm_blueprint(
+        &mut self,
+        request_id: String,
+        displayed: &BlueprintRef,
+    ) -> Result<ActionResponse, LinkError> {
+        let params = P::BlueprintConfirm {};
+        self.act(&ActionRequest {
+            request_id,
+            action: params.action(),
+            item_id: None,
+            target: Some(
+                TargetRef::new(Kind::Goal, &displayed.goal_id).map_err(|_| InvalidAction)?,
+            ),
+            params,
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: Some(displayed.clone()),
+                merge_id: None,
+            },
+        })
+    }
+}
+
+/// The contract permits an omitted target only when the session is unambiguous.
+fn session<'a>(s: &'a Snapshot, r: &ActionRequest, phases: &[Phase]) -> Option<&'a Phase0Session> {
+    let mut sessions = s.phase0.iter().filter(|p| {
+        phases.contains(&p.phase)
+            && s.goals
+                .iter()
+                .any(|g| g.goal_id == p.goal_id && g.phase == p.phase)
+            && r.target
+                .as_ref()
+                .is_none_or(|t| t.kind == Kind::Goal && t.id == p.goal_id)
+            && (p.phase != Phase::Blueprint
+                || r.expect
+                    .blueprint
+                    .as_ref()
+                    .is_none_or(|b| b.goal_id == p.goal_id))
+    });
+    let first = sessions.next()?;
+    sessions.next().is_none().then_some(first)
+}
+
+fn matches_revision(bp: &Blueprint, displayed: &BlueprintRef) -> bool {
+    bp.goal_id == displayed.goal_id
+        && bp.version == displayed.version
+        && !bp.hash.trim().is_empty()
+        && bp.hash == displayed.hash
+}
+
+fn setting(s: &Snapshot, bp: &Blueprint, field: &str, value: &Scalar) -> bool {
+    match (field, value) {
+        ("landing.target", Scalar::Str(v)) => bp
+            .contracts
+            .work
+            .landing
+            .available
+            .iter()
+            .any(|t| t.as_str() == v),
+        ("limits.preset", Scalar::Str(v)) => LimitPreset::ALL.iter().any(|p| p.as_str() == v),
+        ("verification.metric_scoring", Scalar::Str(v)) => {
+            matches!(v.as_str(), "local" | "docker")
+                && s.goals
+                    .iter()
+                    .any(|g| g.goal_id == bp.goal_id && g.metric_scoring.is_some())
+        }
+        ("arena", Scalar::Bool(_)) => bp.arena.is_some(),
+        (_, Scalar::Bool(_)) => field
+            .strip_prefix("guardrails.")
+            .and_then(|f| f.strip_suffix(".enabled"))
+            .is_some_and(|id| bp.guardrails.iter().any(|g| g.rule_id == id)),
+        _ => false,
+    }
+}
+
+fn check_blueprint(s: &Snapshot, p: &Phase0Session, r: &ActionRequest) -> bool {
+    let Some(bp) = &p.blueprint else {
+        return matches!(r.params, P::BlueprintCancel {}) && r.expect.blueprint.is_none();
+    };
+    if bp.goal_id != p.goal_id
+        || bp.confirmed.is_some()
+        || r.expect
+            .blueprint
+            .as_ref()
+            .is_some_and(|b| !matches_revision(bp, b))
+    {
+        return false;
+    }
+    match &r.params {
+        P::BlueprintConfirm {} => r.expect.blueprint.is_some() && bp.violations.is_empty(),
+        P::BlueprintRevise { text } => !text.trim().is_empty(),
+        P::BlueprintReplace {
+            base_version, toml, ..
+        } => *base_version == bp.version && !toml.trim().is_empty(),
+        P::BlueprintSet { field, value } => setting(s, bp, field, value),
+        P::BlueprintExport {} | P::BlueprintSetPlaybook { .. } | P::BlueprintCancel {} => true,
+        _ => false,
+    }
+}
+
+pub(super) fn selected<'a>(
+    s: &'a Snapshot,
+    r: &ActionRequest,
+) -> Result<Option<&'a Phase0Session>, LinkError> {
+    let phases: &[Phase] = match &r.params {
+        P::Phase0QuestionsDone {} | P::Phase0Answer { .. } => &[Phase::Questioning],
+        P::BlueprintConfirm {}
+        | P::BlueprintRevise { .. }
+        | P::BlueprintReplace { .. }
+        | P::BlueprintSet { .. }
+        | P::BlueprintExport {}
+        | P::BlueprintSetPlaybook { .. }
+        | P::BlueprintCancel {} => &[Phase::Blueprint],
+        P::PrepareBackToBlueprint {} => &[Phase::PrepFailed, Phase::Planning],
+        P::PrepareRetry {} | P::PrepareFixAuto {} | P::PrepareCancel {} => &[Phase::PrepFailed],
+        P::LaunchNow {} | P::LaunchHold {} | P::LaunchSeedOnly {} => &[Phase::Launching],
+        P::LaunchRevise { .. } | P::LaunchReplaceCards { .. } => {
+            &[Phase::Planning, Phase::Launching]
+        }
+        _ => return Ok(None),
+    };
+    session(s, r, phases).map(Some).ok_or(InvalidAction)
+}
+
+// Only the engine can offer a recovery action. A todo row alone may be out of date.
+fn menu_spec(p: &Phase0Session, action: ActionKind) -> Result<Option<&ActionSpec>, LinkError> {
+    if p.phase == Phase::Launching
+        && p.failure.is_none()
+        && p.plan.as_ref().is_some_and(|plan| {
+            plan.violations.is_empty()
+                || matches!(
+                    action,
+                    ActionKind::LaunchRevise | ActionKind::LaunchReplaceCards
+                )
+        })
+    {
+        return Ok(None);
+    }
+    let menu = p.failure.as_ref().ok_or(InvalidAction)?;
+    if !matches!(
+        (p.phase, menu.menu.as_str()),
+        (Phase::PrepFailed, "prepare" | "metric_docker_down") | (Phase::Planning, "plan")
+    ) {
+        return Err(InvalidAction);
+    }
+    menu.actions
+        .iter()
+        .find(|a| a.action == Some(action))
+        .map(Some)
+        .ok_or(InvalidAction)
+}
+
+pub(super) fn check<'a>(
+    s: &'a Snapshot,
+    r: &ActionRequest,
+    session: Option<&'a Phase0Session>,
+) -> Result<Option<&'a ActionSpec>, LinkError> {
+    let Some(p) = session.filter(|p| p.phase != Phase::Questioning) else {
+        return Ok(None);
+    };
+    if p.phase == Phase::Blueprint {
+        return check_blueprint(s, p, r)
+            .then_some(None)
+            .ok_or(InvalidAction);
+    }
+    let spec = menu_spec(p, r.action)?;
+    match &r.params {
+        P::LaunchRevise { text } => {
+            let param = spec.and_then(|a| a.params.iter().find(|p| p.name == "text"));
+            if (param.map_or(spec.is_none(), |p| p.required) && text.trim().is_empty())
+                || param
+                    .and_then(|p| p.max_len)
+                    .is_some_and(|max| text.chars().count() as i64 > max)
+            {
+                return Err(InvalidAction);
+            }
+        }
+        P::LaunchReplaceCards { cards_json }
+            if !matches!(
+                serde_json::from_str(cards_json),
+                Ok(serde_json::Value::Array(_))
+            ) =>
+        {
+            return Err(InvalidAction);
+        }
+        _ => {}
+    }
+    Ok(spec)
+}

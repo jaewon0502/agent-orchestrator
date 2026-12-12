@@ -1,0 +1,414 @@
+//! One manager-provisioned ChatGPT login per active CLI (DESIGN.md §6.3, §7.2, §17.6).
+use crate::Failure;
+use rustix::fs::OFlags;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+#[derive(Clone, Copy)]
+pub enum Role {
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+impl Role {
+    pub(crate) fn sandbox(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+        }
+    }
+}
+
+/// Paths come from the manager, never from model text. The login directory must already
+/// exist, be private, and be dedicated to orch. The adapter never reads credential files.
+pub struct LaunchSpec<'a> {
+    pub executable: &'a Path,
+    pub workdir: &'a Path,
+    pub login_home: &'a Path,
+    pub role: Role,
+    pub model: &'a str,
+    pub effort: &'a str,
+}
+
+const CONFIG: &str = r#"forced_login_method = "chatgpt"
+cli_auth_credentials_store = "file"
+model_provider = "openai"
+service_tier = "default"
+approval_policy = "never"
+web_search = "disabled"
+mcp_servers = {}
+
+[shell_environment_policy]
+inherit = "none"
+set = { PATH = "/usr/bin:/bin:/usr/sbin:/sbin" }
+"#;
+
+pub(crate) struct Prepared<'a> {
+    pub spec: &'a LaunchSpec<'a>,
+    pub login: PathBuf,
+    executable: PathBuf,
+    workdir: PathBuf,
+    executable_meta: fs::Metadata,
+    workdir_meta: fs::Metadata,
+    sandbox_home: TempDir,
+    lease: LoginLease,
+}
+
+struct LoginLease(File);
+
+impl LoginLease {
+    fn check(&self, login: &Path) -> Result<(), Failure> {
+        let locked = self.0.metadata().map_err(|_| Failure::InvalidHome)?;
+        let current = login.symlink_metadata().map_err(|_| Failure::InvalidHome)?;
+        if !current.is_dir()
+            || !private(&current)
+            || (current.dev(), current.ino()) != (locked.dev(), locked.ino())
+        {
+            return Err(Failure::InvalidHome);
+        }
+
+        // Two separately locked directories must never share a rotating credential file.
+        // The CLI owns its contents and decides whether an empty home needs a login.
+        match login.join("auth.json").symlink_metadata() {
+            Ok(meta) if meta.is_file() && meta.uid() == locked.uid() && meta.nlink() == 1 => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(Failure::InvalidHome),
+        }
+    }
+}
+
+impl Drop for LoginLease {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly retain the open file description until exec.
+        // Release the lock on our own schedule, even when that descriptor is still open.
+        let _ = self.0.unlock();
+    }
+}
+
+fn private(meta: &fs::Metadata) -> bool {
+    meta.uid() == rustix::process::getuid().as_raw() && meta.mode() & 0o077 == 0
+}
+
+fn is_personal_home(login: &Path, home: &Path) -> bool {
+    [home, &home.join(".codex")]
+        .into_iter()
+        .any(|path| path == login || path.canonicalize().is_ok_and(|target| target == login))
+}
+
+impl<'a> LaunchSpec<'a> {
+    pub(crate) fn prepare(&'a self) -> Result<Prepared<'a>, Failure> {
+        if !self.executable.is_absolute()
+            || !self.login_home.is_absolute()
+            || !self.workdir.is_absolute()
+            || self.model.is_empty()
+            || self.model.starts_with('-')
+            || self.model.len() > 160
+            || !self
+                .model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+            || !matches!(
+                self.effort,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+            )
+        {
+            return Err(Failure::InvalidLaunch);
+        }
+        let login = self
+            .login_home
+            .canonicalize()
+            .map_err(|_| Failure::InvalidHome)?;
+        let workdir = self
+            .workdir
+            .canonicalize()
+            .map_err(|_| Failure::InvalidLaunch)?;
+        let executable = self
+            .executable
+            .canonicalize()
+            .map_err(|_| Failure::InvalidLaunch)?;
+        let workdir_meta = workdir
+            .symlink_metadata()
+            .map_err(|_| Failure::InvalidLaunch)?;
+        let executable_meta = executable
+            .symlink_metadata()
+            .map_err(|_| Failure::InvalidLaunch)?;
+        if !workdir_meta.is_dir()
+            || !executable_meta.is_file()
+            || !login.is_dir()
+            || login.starts_with(&workdir)
+            || workdir.starts_with(&login)
+            || self.login_home.is_symlink()
+            || executable.starts_with(&workdir)
+            || executable.starts_with(&login)
+            || std::env::home_dir().is_some_and(|home| is_personal_home(&login, &home))
+        {
+            return Err(Failure::InvalidLaunch);
+        }
+        let lease = File::open(&login).map_err(|_| Failure::InvalidHome)?;
+        let meta = lease.metadata().map_err(|_| Failure::InvalidHome)?;
+        if !meta.is_dir() || !private(&meta) {
+            return Err(Failure::InvalidHome);
+        }
+        lease.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => Failure::HomeBusy,
+            _ => Failure::InvalidHome,
+        })?;
+        let lease = LoginLease(lease);
+        lease.check(&login)?;
+        let sandbox_home = tempfile::tempdir().map_err(|_| Failure::Io)?;
+        let launch = Prepared {
+            spec: self,
+            login,
+            executable,
+            workdir,
+            executable_meta,
+            workdir_meta,
+            sandbox_home,
+            lease,
+        };
+        launch.ensure_config()?;
+        Ok(launch)
+    }
+}
+
+impl Prepared<'_> {
+    fn ensure_config(&self) -> Result<(), Failure> {
+        let path = self.login.join("config.toml");
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => file.write_all(CONFIG.as_bytes()).map_err(|_| Failure::Io)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(Failure::InvalidHome),
+        }
+        self.check_launch()
+    }
+
+    /// A canonical path can still be replaced between the login probe and exec.
+    /// Directory contents may change normally, but the directory itself must match.
+    pub fn check_launch(&self) -> Result<(), Failure> {
+        self.check_config()?;
+        let program = self
+            .executable
+            .symlink_metadata()
+            .map_err(|_| Failure::Drift)?;
+        let work = self
+            .workdir
+            .symlink_metadata()
+            .map_err(|_| Failure::Drift)?;
+        let identity = |m: &fs::Metadata| (m.dev(), m.ino());
+        let revision = |m: &fs::Metadata| (identity(m), m.len(), m.mtime(), m.mtime_nsec());
+        if !program.is_file()
+            || !work.is_dir()
+            || revision(&program) != revision(&self.executable_meta)
+            || identity(&work) != identity(&self.workdir_meta)
+        {
+            return Err(Failure::Drift);
+        }
+        Ok(())
+    }
+
+    /// Never replace the user's settings, follow a link, or accept MCP/profile additions.
+    pub fn check_config(&self) -> Result<(), Failure> {
+        self.lease.check(&self.login).map_err(|_| Failure::Drift)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+            .open(self.login.join("config.toml"))
+            .map_err(|_| Failure::Drift)?;
+        let meta = file.metadata().map_err(|_| Failure::Drift)?;
+        let mut content = Vec::new();
+        if !meta.is_file()
+            || !private(&meta)
+            || meta.nlink() != 1
+            || file
+                .take(CONFIG.len() as u64 + 1)
+                .read_to_end(&mut content)
+                .is_err()
+            || content != CONFIG.as_bytes()
+        {
+            return Err(Failure::Drift);
+        }
+        Ok(())
+    }
+
+    fn command(&self) -> Command {
+        // The program link can change between the login probe and the worker.
+        let mut cmd = Command::new(&self.executable);
+        cmd.current_dir(&self.workdir)
+            .process_group(0)
+            .env_clear()
+            .env("HOME", self.sandbox_home.path())
+            .env("TMPDIR", self.sandbox_home.path())
+            .env("CODEX_HOME", &self.login)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("LANG", "en_US.UTF-8")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        cmd
+    }
+
+    pub fn status(&self) -> Command {
+        let mut cmd = self.command();
+        cmd.current_dir(self.sandbox_home.path())
+            .args(["login", "status"]);
+        cmd
+    }
+
+    pub fn worker(&self) -> Command {
+        let mut cmd = self.command();
+        cmd.args([
+            "exec",
+            "--json",
+            "--strict-config",
+            "--color",
+            "never",
+            "--sandbox",
+            self.spec.role.sandbox(),
+            "--model",
+            self.spec.model,
+            "-c",
+            &format!("model_reasoning_effort=\"{}\"", self.spec.effort),
+        ]);
+        if matches!(self.spec.role, Role::ReadOnly) {
+            cmd.arg("--skip-git-repo-check");
+        }
+        // Only stdin carries the prompt. Rollout evidence requires a persistent session.
+        cmd.arg("-");
+        cmd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn credential_metadata_excludes_aliases_and_non_files_but_allows_login_rotation() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("seat");
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        let lease = LoginLease(File::open(&login).unwrap());
+        lease.0.try_lock().unwrap();
+        let auth = login.join("auth.json");
+        let other = root.path().join("other");
+        assert_eq!(lease.check(&login), Ok(()));
+        File::create_new(&other).unwrap();
+        symlink(&other, &auth).unwrap();
+        assert_eq!(lease.check(&login), Err(Failure::InvalidHome));
+        fs::remove_file(&auth).unwrap();
+        fs::hard_link(&other, &auth).unwrap();
+        assert_eq!(lease.check(&login), Err(Failure::InvalidHome));
+        fs::remove_file(&auth).unwrap();
+        fs::create_dir(&auth).unwrap();
+        assert_eq!(lease.check(&login), Err(Failure::InvalidHome));
+        fs::remove_dir(&auth).unwrap();
+        File::create_new(&auth).unwrap();
+        assert_eq!(lease.check(&login), Ok(()));
+        fs::rename(&other, &auth).unwrap();
+        assert_eq!(lease.check(&login), Ok(()));
+    }
+
+    #[test]
+    fn replacing_the_locked_directory_invalidates_the_probe_even_with_identical_config() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("seat");
+        let work = root.path().join("work");
+        let program = root.path().join("synthetic-worker");
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&work).unwrap();
+        File::create_new(&program).unwrap();
+        let spec = LaunchSpec {
+            executable: &program,
+            workdir: &work,
+            login_home: &login,
+            role: Role::ReadOnly,
+            model: "test-model",
+            effort: "high",
+        };
+        let original = spec.prepare().unwrap();
+        fs::rename(&login, root.path().join("old-seat")).unwrap();
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        let replacement = spec.prepare().unwrap();
+        assert_eq!(replacement.check_config(), Ok(()));
+        assert_eq!(original.check_config(), Err(Failure::Drift));
+    }
+
+    #[test]
+    fn a_duplicate_descriptor_cannot_delay_the_next_login_lease() {
+        let home = tempfile::tempdir().unwrap();
+        let file = File::open(home.path()).unwrap();
+        file.try_lock().unwrap();
+        let inherited = file.try_clone().unwrap();
+        let lease = LoginLease(file);
+        let next = File::open(home.path()).unwrap();
+        assert!(matches!(
+            next.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(lease);
+        next.try_lock().unwrap();
+        drop(inherited);
+    }
+
+    #[test]
+    fn personal_home_and_default_codex_home_are_protected_through_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("user");
+        let alias = root.path().join("alias");
+        let personal = root.path().join("personal");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&personal).unwrap();
+        symlink(&home, &alias).unwrap();
+        symlink(&personal, home.join(".codex")).unwrap();
+        assert!(is_personal_home(&home.canonicalize().unwrap(), &alias));
+        assert!(is_personal_home(&personal.canonicalize().unwrap(), &alias));
+        assert!(!is_personal_home(
+            &root.path().canonicalize().unwrap(),
+            &alias
+        ));
+    }
+
+    #[test]
+    fn changing_a_program_link_cannot_redirect_the_worker_after_the_probe() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        let login = root.path().join("seat");
+        let program = root.path().join("synthetic-worker");
+        let link = root.path().join("link");
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&program, "").unwrap();
+        symlink(&program, &link).unwrap();
+        let spec = LaunchSpec {
+            executable: &link,
+            workdir: &work,
+            login_home: &login,
+            role: Role::ReadOnly,
+            model: "test-model",
+            effort: "high",
+        };
+        let launch = spec.prepare().unwrap();
+        let expected = program.canonicalize().unwrap();
+        assert_eq!(launch.status().get_program(), expected.as_os_str());
+        fs::remove_file(&link).unwrap();
+        let replacement = work.join("replacement");
+        fs::write(&replacement, "").unwrap();
+        symlink(replacement, &link).unwrap();
+        assert_eq!(launch.worker().get_program(), expected.as_os_str());
+    }
+}
