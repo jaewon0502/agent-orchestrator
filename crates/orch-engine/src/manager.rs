@@ -11,6 +11,7 @@ mod holds;
 mod judging;
 mod kept;
 mod merging;
+pub mod pinned;
 pub mod places;
 pub mod ports;
 mod prompt;
