@@ -574,6 +574,78 @@ mod tests {
     }
 
     #[test]
+    fn restart_finishes_the_landed_goal_without_enqueuing_new_work() -> Test {
+        use crate::manager::{Engine, ports::*};
+
+        struct Idle;
+        impl Clock for Idle {
+            fn now(&self) -> f64 {
+                3.0
+            }
+        }
+        impl Worker for Idle {
+            fn run(&mut self, _: Work<'_>) -> WorkResult {
+                panic!("recovery started a worker")
+            }
+        }
+        impl Checker for Idle {
+            fn check(&mut self, _: Check<'_>) -> CheckResult {
+                panic!("recovery started a recheck")
+            }
+        }
+        impl Judge for Idle {
+            fn judge(&mut self, _: Review<'_>) -> Verdict {
+                panic!("recovery started a judge")
+            }
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let (mut db, git, c) = fixture(tmp.path(), false)?;
+        let change = MergeMove {
+            status: "committing",
+            candidate_sha: c.commit.as_deref(),
+            expected_old_sha: Some(&c.main_old),
+            reason: None,
+        };
+        write(&mut db, |tx| {
+            work::set_merge_status(tx, "M1", &change, 2.0)?;
+            tx.execute(
+                "UPDATE repos SET canonical_path = ? WHERE id = 'R1'",
+                [git.path.to_str().unwrap()],
+            )?;
+            orch_store::write::kv_set(tx, crate::control::PAUSE_KV_KEY, &json!(true), 2.0)?;
+            tx.execute_batch(r#"
+                UPDATE cards SET spec = '{"slug":"a","kind":"chore","title":"A","instructions":"Edit a.txt"}';
+                INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, updated_at)
+                    VALUES ('G2', 'R1', 'next goal', 'active', '[]', 1, 1);
+                INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, acceptance_ref, created_at, updated_at)
+                    VALUES ('C00002', 'G2', 'R1', 'L1', 'b', 'test',
+                            '{"slug":"b","kind":"test","title":"B","instructions":"Test","end_to_end":true}',
+                            'pinned', 'refs/orch/acceptance/C00002', 1, 1);"#)?;
+            Ok(())
+        })?;
+        git.set_ref(MAIN_REF, c.commit.as_ref().unwrap())?;
+        let ports = Ports {
+            worker: &mut Idle,
+            checker: &mut Idle,
+            judge: &mut Idle,
+            clock: &Idle,
+        };
+        let mut engine = Engine::new(&mut db, "R1", &git, &[], ports);
+        assert!(engine.tick()?);
+        assert!(!engine.tick()?);
+        assert_eq!(git.ref_value(MAIN_REF)?, c.commit);
+        assert_eq!(read::get_goal(&db, "G1")?.unwrap().state, "done");
+        assert_eq!(read::get_card(&db, "C00002")?.unwrap().state, "pinned");
+        assert!(work::list_queued_merges(&db, "R1")?.is_empty());
+        let events = read::list_events(&db, None, None, 10)?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].payload["recovered"], true);
+        assert_eq!(events[1].kind, "goal_state");
+        Ok(())
+    }
+
+    #[test]
     fn failed_committing_write_cannot_move_main() -> Test {
         let tmp = tempfile::tempdir()?;
         let (mut db, git, c) = fixture(tmp.path(), false)?;

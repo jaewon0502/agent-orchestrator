@@ -8,6 +8,7 @@ mod holds;
 mod judging;
 mod merging;
 pub mod ports;
+mod recovery;
 pub mod rules;
 
 pub use commit::CommitError;

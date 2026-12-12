@@ -792,3 +792,49 @@ fn a_pin_retry_does_not_repeat_a_recorded_judgment() {
     );
     assert!(work::get_verdict(&f.conn, "V2").unwrap().is_none());
 }
+
+impl Fixture {
+    fn state(&self, id: &str) -> String {
+        read::get_card(&self.conn, id).unwrap().unwrap().state
+    }
+}
+
+#[test]
+fn restart_requeues_only_merges_that_still_have_a_queue_row() {
+    let mut f = Fixture::new(true);
+    orch_store::write(&mut f.conn, |tx| {
+        for id in [CARD, SIBLING] {
+            work::set_card_state(tx, id, "merging", None, Fixed.now())?;
+        }
+        work::enqueue_merge(tx, "R1", CARD, None, Fixed.now())?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(f.engine().recover().unwrap());
+    assert_eq!(f.state(CARD), "queued");
+    assert_eq!(f.state(SIBLING), "ready");
+}
+
+#[test]
+fn restart_retries_red_checks_and_drops_only_unrecorded_test_pins() {
+    let mut test = CardSpec::new("test", CardKind::Test, "Tests", "Add tests");
+    test.owns_paths.push("test_notes.py".into());
+    let mut sibling = test.clone();
+    sibling.slug = "sibling".into();
+    let mut f = Fixture::with_cards(&[(CARD, test), (SIBLING, sibling)]);
+    let orphan = orch_engine::acceptance::pin_ref(CARD).unwrap();
+    let recorded = orch_engine::acceptance::pin_ref(SIBLING).unwrap();
+    let commit = f.next_commit(&one_file(&f.git, "test_notes.py", b"test\n"));
+    f.git.set_ref(&orphan, &commit).unwrap();
+    f.git.set_ref(&recorded, &commit).unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        work::set_card_state(tx, CARD, "red_check", None, Fixed.now())?;
+        work::set_card_state(tx, SIBLING, "pinned", None, Fixed.now())?;
+        work::set_acceptance(tx, SIBLING, &recorded, &[], Fixed.now())
+    })
+    .unwrap();
+    assert!(f.engine().recover().unwrap());
+    assert_eq!(f.state(CARD), "checking");
+    assert_eq!(f.git.ref_value(&orphan).unwrap(), None);
+    assert_eq!(f.git.ref_value(&recorded).unwrap(), Some(commit));
+}

@@ -82,20 +82,40 @@ enum Failure<'a> {
 }
 
 impl Engine<'_> {
-    pub(super) fn dispatch_merges(&mut self) -> Result<bool> {
+    /// Finish durable records and their follow-ups even under a pause or stop.
+    /// Recovery never starts a merge or advances a git ref.
+    pub(super) fn recover_merges(&mut self) -> Result<bool> {
+        let (mut progress, _) = self.settle_committing()?;
+        progress |= self.settle_goals(false)?;
+        Ok(progress)
+    }
+
+    /// (Any row advanced, any row still waiting for the repository lock.)
+    fn settle_committing(&mut self) -> Result<(bool, bool)> {
         let now = self.now();
         let mut progress = false;
+        let mut busy = false;
         for row in work::get_committing(self.conn, Some(self.repo))? {
             let outcome = commit::settle(self.conn, self.git, &row, MAIN_REF, now)?;
             if outcome == RecoveryKind::Skipped {
-                return Ok(progress);
+                busy = true;
+                continue;
             }
             if outcome == RecoveryKind::Merged {
                 self.after_merge(&row.card_id)?;
             }
             progress = true;
         }
-        progress |= self.settle_goals()?;
+        Ok((progress, busy))
+    }
+
+    pub(super) fn dispatch_merges(&mut self) -> Result<bool> {
+        let now = self.now();
+        let (mut progress, busy) = self.settle_committing()?;
+        if busy {
+            return Ok(progress);
+        }
+        progress |= self.settle_goals(true)?;
         if self.probe_after.is_some() && !self.probe_main()? {
             return Ok(progress);
         }
@@ -406,7 +426,10 @@ impl Engine<'_> {
             commit::commit_merge(self.conn, self.git, &row.id, cand, now)?
         };
         match outcome {
-            CommitOutcome::Merged => self.after_merge(&c.id)?,
+            CommitOutcome::Merged => {
+                self.after_merge(&c.id)?;
+                self.settle_goals(true)?;
+            }
             CommitOutcome::Requeued => {}
             CommitOutcome::Busy => {
                 write(self.conn, |tx| state(tx, c, "queued", now))?;
@@ -554,12 +577,11 @@ impl Engine<'_> {
         self.git_failures = 0;
         self.probe_after = None;
         self.retry_at.remove(id);
-        self.settle_goals()?;
         Ok(())
     }
 
     /// Idempotent after a crash between a durable MERGED and its follow-up.
-    fn settle_goals(&mut self) -> Result<bool> {
+    fn settle_goals(&mut self, enqueue_e2e: bool) -> Result<bool> {
         let now = self.now();
         let cards = self.cards()?;
         let mut changed = false;
@@ -568,7 +590,7 @@ impl Engine<'_> {
             .filter(|c| c.state == CardState::Pinned && c.spec.kind == CardKind::Test)
         {
             if c.spec.end_to_end {
-                if mergeq::e2e_gate(c, &cards).is_ok_and(|gate| gate.ready) {
+                if enqueue_e2e && mergeq::e2e_gate(c, &cards).is_ok_and(|gate| gate.ready) {
                     write(self.conn, |tx| {
                         work::enqueue_merge(tx, &c.repo_id, &c.id, None, now)?;
                         state(tx, c, "queued", now)
