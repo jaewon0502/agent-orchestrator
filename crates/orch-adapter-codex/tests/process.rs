@@ -268,6 +268,21 @@ fn retry_notifications_do_not_override_a_completed_turn() {
 }
 
 #[test]
+fn final_diagnostics_can_explain_an_unfinished_reconnect() {
+    let f = Fixture::new();
+    for (mode, expected) in [
+        ("retry-auth", Failure::LoginRequired),
+        ("retry-limit", Failure::LimitReached),
+        ("retry-other", Failure::Transient),
+        ("retry-old-limit", Failure::Transient),
+        ("retry-limit-then-auth", Failure::LoginRequired),
+        ("retry-terminal", Failure::Transient),
+    ] {
+        assert_eq!(f.spec().run(mode, TIME).err(), Some(expected), "{mode}");
+    }
+}
+
+#[test]
 fn a_refusal_preserves_only_observations_from_a_verified_session() {
     let f = Fixture::new();
     let failure = f

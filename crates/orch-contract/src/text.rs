@@ -39,6 +39,13 @@ impl TextOrigin {
 
 /// Text the engine has already cleaned (`session.clean_text`: control, ESC, OSC, direction,
 /// zero-width and tag characters removed, secrets masked) and the screens draw as plain text.
+///
+/// No `JsonSchema` impl, unlike every type that `ActionSpec`, `CommandSpec`, `TargetRef` and
+/// `StatusJson` reach: those derive it under the `schema` feature, so a `DisplayText` anywhere
+/// inside them, in any variant of any enum, does not compile with that feature on (xtask turns
+/// it on, so every workspace build has it). That is the compile-time half of the §31 I4 check.
+/// `tests/contract_types.rs` fails if this type gets an impl, or if a serde `skip` or a
+/// schemars attribute could hide a field from the derive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "DisplayTextWire")]
 pub struct DisplayText {
@@ -216,6 +223,20 @@ impl<'de> Deserialize<'de> for Scalar {
         }
 
         d.deserialize_any(V)
+    }
+}
+
+/// So that the types holding a `Scalar` (`PlainMessageRef`) can derive `JsonSchema` for the
+/// compile-time half of the §31 I4 check. `StatusJson` does not reach it; if it ever does,
+/// `status_schema` stops on the integer without a range, so that its range is decided then.
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Scalar {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Scalar".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": ["string", "integer", "number", "boolean", "null"]})
     }
 }
 

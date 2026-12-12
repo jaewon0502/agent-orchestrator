@@ -2,8 +2,10 @@
 //! set and every list non-empty round-trips unchanged; an unknown key, a missing required key
 //! and a struct field given twice are refused; a key with a default may be left out. Then the
 //! structural checks of §33: no `DisplayText` reachable from `ActionSpec`, `CommandSpec`,
-//! `TargetRef` or `StatusJson`, and the quality-strategy actions, to-do kinds, events and
-//! queries exist.
+//! `TargetRef` or `StatusJson` (in their samples, with no field left empty so that the scan sees
+//! every field, and at compile time, for the variants no sample picks), no contract name for
+//! what the 2026-12-09 isolation decision removed, and the quality-strategy actions, to-do
+//! kinds, events and queries exist.
 
 mod common;
 
@@ -11,6 +13,7 @@ use common::checks::{decodes, obj};
 use common::samples;
 use orch_contract::*;
 use serde_json::Value;
+use std::path::Path;
 
 #[test]
 fn every_contract_type_round_trips_and_refuses_bad_json() {
@@ -25,38 +28,279 @@ fn has_display_text(v: &Value) -> bool {
     }
 }
 
+/// The samples of the types §31 I4 keeps free of `DisplayText`, as JSON, each with the places
+/// (JSON pointers) it may leave empty. An `ActionSpec` holds exactly one of action, query and
+/// copy, so each of its three samples leaves the other two `null`; together they fill all three.
+fn display_text_free() -> [(&'static str, Value, &'static [&'static str]); 7] {
+    fn json<T: serde::Serialize>(v: &T) -> Value {
+        serde_json::to_value(v).unwrap()
+    }
+    [
+        (
+            "ActionSpec",
+            json(&samples::action_spec()),
+            &["/copy", "/query"],
+        ),
+        (
+            "ActionSpec (query)",
+            json(&samples::action_spec_query()),
+            &["/action", "/copy"],
+        ),
+        (
+            "ActionSpec (copy)",
+            json(&samples::action_spec_copy()),
+            &["/action", "/query"],
+        ),
+        ("CommandSpec", json(&samples::command_spec()), &[]),
+        (
+            "TargetRef",
+            json(&TargetRef::new(ids::Kind::Card, "C00001").unwrap()),
+            &[],
+        ),
+        ("StatusJson", json(&samples::status_json()), &[]),
+        ("ChoiceOption", json(&samples::choice_option()), &[]),
+    ]
+}
+
 #[test]
 fn no_display_text_where_the_screens_act_or_scripts_read() {
-    // §27.2 rule (4), §31 I4. The samples fill every optional field and list, so a DisplayText
-    // anywhere inside these types would show up as an object with `tainted`.
+    // §27.2 rule (4), §31 I4. A DisplayText anywhere inside these types would show up as an
+    // object with `tainted`; the next test makes sure the samples leave no field empty. An enum
+    // variant a sample does not pick is left to `display_text_cannot_compile_into_the_four_types`.
     let probe = serde_json::to_value(samples::message_ref()).unwrap();
     assert!(
         has_display_text(&probe),
         "the probe must see a DisplayText where there is one"
     );
-    for (what, v) in [
-        (
-            "ActionSpec",
-            serde_json::to_value(samples::action_spec()).unwrap(),
-        ),
-        (
-            "CommandSpec",
-            serde_json::to_value(samples::command_spec()).unwrap(),
-        ),
-        (
-            "TargetRef",
-            serde_json::to_value(TargetRef::new(ids::Kind::Card, "C00001").unwrap()).unwrap(),
-        ),
-        (
-            "StatusJson",
-            serde_json::to_value(samples::status_json()).unwrap(),
-        ),
-        (
-            "ChoiceOption",
-            serde_json::to_value(samples::choice_option()).unwrap(),
-        ),
-    ] {
+    for (what, v, _) in display_text_free() {
         assert!(!has_display_text(&v), "{what} carries a DisplayText: {v}");
+    }
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn display_text_cannot_compile_into_the_four_types() {
+    // §31 I4 at compile time: every type these four reach derives `JsonSchema` under the
+    // `schema` feature, which every workspace build has (xtask turns it on), and `DisplayText`
+    // has none (next test). So a `DisplayText` anywhere inside them does not compile, in an enum
+    // variant no sample picks too, and this stops compiling if one of them loses the derive.
+    fn i4<T: schemars::JsonSchema>() {}
+    i4::<ActionSpec>();
+    i4::<CommandSpec>();
+    i4::<TargetRef>();
+    i4::<StatusJson>();
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn display_text_has_no_json_schema() {
+    // The check above holds only while `DisplayText` has no `JsonSchema` impl. An inherent
+    // const shadows the trait's default only where its bound holds. Checked when compiling.
+    struct Probe<T: ?Sized>(std::marker::PhantomData<T>);
+    trait Fallback {
+        const HAS: bool = false;
+    }
+    impl<T: ?Sized> Fallback for Probe<T> {}
+    impl<T: ?Sized + schemars::JsonSchema> Probe<T> {
+        const HAS: bool = true;
+    }
+    const {
+        assert!(
+            Probe::<StatusJson>::HAS,
+            "the probe must see an impl where there is one"
+        );
+        assert!(
+            !Probe::<DisplayText>::HAS,
+            "DisplayText has a JsonSchema impl, so the I4 check above passes it"
+        );
+    }
+}
+
+/// The JSON pointers of the `null`s, `[]`s and `{}`s in `v`.
+fn empty_places(v: &Value, at: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Null => out.push(at.to_owned()),
+        Value::Array(a) if a.is_empty() => out.push(at.to_owned()),
+        Value::Object(m) if m.is_empty() => out.push(at.to_owned()),
+        Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                empty_places(x, &format!("{at}/{i}"), out);
+            }
+        }
+        Value::Object(m) => {
+            for (k, x) in m {
+                empty_places(x, &format!("{at}/{k}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every source file of the contract crate (`src/**/*.rs`), by its path in the crate.
+fn contract_sources() -> Vec<(String, String)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let name = p.strip_prefix(root).unwrap().display().to_string();
+                out.push((name, std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out = Vec::new();
+    walk(root, &root.join("src"), &mut out);
+    assert!(
+        out.iter().any(|(name, _)| name.ends_with("lib.rs")),
+        "no contract sources"
+    );
+    out
+}
+
+#[test]
+fn the_display_text_scan_sees_every_field() {
+    // §33: the scan above sees what a field holds only through the sample's value, and `None`,
+    // `[]` and `{}` encode the same whatever they would hold: a new `Option<DisplayText>` field
+    // whose sample is `None` would pass it. Struct literals name every field, so a new field
+    // reaches these samples, and here none may stay empty, the sub-samples inside them
+    // (`ParamSpec`, `ChoiceOption`, `EnvVar`, `EngineHealth`, `LimitRow`, `GoalStatus`,
+    // `TodoBrief`, ...) included.
+    for (what, v, may_be_empty) in display_text_free() {
+        let mut empty = Vec::new();
+        empty_places(&v, "", &mut empty);
+        empty.sort();
+        assert_eq!(
+            empty, may_be_empty,
+            "{what}: the sample leaves these empty, so the DisplayText scan cannot see what \
+             they hold; give each a value"
+        );
+    }
+    // A field must also be on the wire to be scanned: §27.1 writes `None` as `null`, so no serde
+    // attribute in the contract skips a field when encoding or flattens one (a flattened `None`
+    // writes no key at all). Nor one that encodes a field or type through another type (`with`,
+    // `into`): schemars takes that type's schema, so a `DisplayText` behind it would get past the
+    // compile-time check. And no schemars attribute: `skip`, `with` and `schema_with` hide a
+    // field's type from the compile-time check, as a serde `skip` does.
+    const OFF_WIRE: [&str; 6] = [
+        "skip",
+        "skip_serializing",
+        "skip_serializing_if",
+        "flatten",
+        "with",
+        "into",
+    ];
+    let mut seen = 0;
+    for (path, text) in contract_sources() {
+        for (line, attr) in serde_attributes(&text) {
+            seen += 1;
+            assert!(
+                !attr.contains("schemars("),
+                "{path}:{line}: `{attr}`: a schemars attribute can hide a field's type from the \
+                 compile-time check"
+            );
+            let off_wire = attr
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|w| OFF_WIRE.contains(w));
+            assert!(
+                off_wire.is_none(),
+                "{path}:{line}: `{attr}` skips, flattens or re-types a field, so the scan or the \
+                 compile-time check may not see it (§27.1 writes `None` as `null`)"
+            );
+        }
+    }
+    assert!(seen > 0, "the attribute scan found nothing");
+}
+
+/// The serde, schemars and `cfg_attr` attributes of a source file, with their line numbers:
+/// each `#[serde(`, `#[schemars(` and `#[cfg_attr(` before any `//` on its line, up to its `)]`.
+/// String literals are emptied, so that a value (`rename = "skip"`) is not read as a word.
+fn serde_attributes(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        let code = line.find("//").map_or(line, |c| &line[..c]);
+        for (at, _) in code.match_indices("#[") {
+            let rest = &text[start + at..];
+            if !["#[serde(", "#[schemars(", "#[cfg_attr("]
+                .iter()
+                .any(|p| rest.starts_with(p))
+            {
+                continue;
+            }
+            let (mut attr, mut chars, mut quoted) = (String::new(), rest.chars(), false);
+            while let Some(c) = chars.next() {
+                if quoted {
+                    match c {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => {
+                            attr.push(c);
+                            quoted = false;
+                        }
+                        _ => {}
+                    }
+                } else if c == '"' {
+                    attr.push(c);
+                    quoted = true;
+                } else {
+                    attr.push(c);
+                    if attr.ends_with(")]") {
+                        break;
+                    }
+                }
+            }
+            out.push((n + 1, attr));
+        }
+        start += line.len();
+    }
+    out
+}
+
+#[test]
+fn no_contract_name_for_what_the_isolation_decision_removed() {
+    // §33 scope note: the 2026-12-09 isolation decision removed the isolation mode
+    // (`IsolationMode`), the confirmation code (`IdentityChallenge`, `identity_confirm`) and the
+    // Claude sandbox premise, and the contract has no field, enum or value for them. Every
+    // contract name is spelled in its sources (a Rust name, a serde `rename`, an `as_str`
+    // value) and `status_schema.json` is made from them, so each name in a line (a run of
+    // letters, digits and `_.-:`) is folded to lower-case letters and digits and searched:
+    // `IdentityConfirm`, `identity_confirm`, `identity.confirm` and `sandbox_backend` all match,
+    // and so does a comment, but separate words do not run together (`tabs and boxes`). agy's
+    // `--sandbox` flag stays, but in its adapter. Not covered: another word for the same thing,
+    // a name built by a macro or split across lines, and the Mock scenarios (orch-mock's lane).
+    const REMOVED: [&str; 4] = [
+        "isolationmode",
+        "identitychallenge",
+        "identityconfirm",
+        "sandbox",
+    ];
+    let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("status_schema.json");
+    let mut files = contract_sources();
+    files.push((
+        "status_schema.json".to_owned(),
+        std::fs::read_to_string(schema).unwrap(),
+    ));
+    for (path, text) in files {
+        for (n, line) in text.lines().enumerate() {
+            for word in line.split(|c: char| !(c.is_alphanumeric() || "_.-:".contains(c))) {
+                let folded: String = word
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .flat_map(char::to_lowercase)
+                    .collect();
+                for name in REMOVED {
+                    assert!(
+                        !folded.contains(name),
+                        "{path}:{}: names `{name}`, which the 2026-12-09 isolation decision \
+                         removed (DESIGN.md §33): {line}",
+                        n + 1
+                    );
+                }
+            }
+        }
     }
 }
 
