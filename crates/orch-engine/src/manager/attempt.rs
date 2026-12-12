@@ -188,7 +188,11 @@ impl Engine<'_> {
             start_tree: &start,
             seed_tree: seed.as_deref(),
         });
-        if let Err(e) = self.finish(c, cards, &id, &base, &start, result) {
+        let end = match result {
+            WorkResult::Infra(failure) => self.worker_failure(c, cards, &id, o, failure),
+            other => self.finish(c, cards, &id, &base, &start, other),
+        };
+        if let Err(e) = end {
             // A failed store write may leave a live row even without a process restart.
             self.recovered = false;
             return Err(e);
@@ -209,6 +213,7 @@ impl Engine<'_> {
             WorkResult::Succeeded { tree, served_model } => (Some(tree), served_model, None, None),
             WorkResult::Blocked { tree, reason } => (tree, None, Some(redact(&reason)), None),
             WorkResult::Failed(reason) => (None, None, None, Some(redact(&reason))),
+            WorkResult::Infra(_) => unreachable!("infrastructure failure handled at dispatch"),
         };
         // Anchor the snapshot so that git gc cannot remove a pending check or resume seed.
         let snapshot = tree

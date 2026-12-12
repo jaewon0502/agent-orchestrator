@@ -16,6 +16,19 @@ pub struct Work<'a> {
     pub seed_tree: Option<&'a str>,
 }
 
+/// The adapter reports categories only. Never store raw CLI diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerFailure {
+    Transient,
+    Timeout,
+    LoginRequired,
+    Drift,
+    LimitReached,
+    /// Account-wide reset in seconds since the Unix epoch.
+    LimitUntil(i64),
+    Snapshot,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkResult {
     Succeeded {
@@ -28,6 +41,8 @@ pub enum WorkResult {
     },
     /// A counted task failure.
     Failed(String),
+    /// A refusal or infrastructure failure never spends a task strike.
+    Infra(WorkerFailure),
 }
 
 pub trait Worker {

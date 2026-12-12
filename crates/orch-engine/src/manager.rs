@@ -12,6 +12,7 @@ pub mod ports;
 mod recovery;
 pub mod rules;
 mod snapshot;
+mod worker_failure;
 pub mod worker_status;
 
 pub use commit::CommitError;

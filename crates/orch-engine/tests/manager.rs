@@ -7,6 +7,7 @@ use orch_engine::gitops::{Canonical, Git, GitOptions, Run};
 use orch_engine::manager::codec::{spec_sha256, spec_to_value};
 use orch_engine::manager::ports::{
     Check, CheckResult, Checker, Clock, Judge, Ports, Review, Verdict, Work, WorkResult, Worker,
+    WorkerFailure,
 };
 use orch_engine::manager::{Engine, Error};
 use orch_engine::model::{Acceptance, CardKind, CardSpec, kind_str};
@@ -653,6 +654,102 @@ impl Fixture {
             },
         )
     }
+}
+
+#[test]
+fn worker_infra_backs_off_across_restarts_then_holds_only_the_card() {
+    let mut f = Fixture::new(true);
+    let clock = Manual(std::cell::Cell::new(0.0));
+    f.worker.results = (0..5)
+        .map(|_| WorkResult::Infra(WorkerFailure::Transient))
+        .collect();
+    for now in [0., 30., 90., 210., 450.] {
+        clock.0.set(now);
+        assert!(f.timed(&clock).tick().unwrap());
+        assert!(!f.timed(&clock).tick().unwrap());
+    }
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(hold.kind.as_deref(), Some("infra"));
+    assert_eq!(f.state(SIBLING), "waiting");
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+    assert_ne!(f.worker.steps[0].0, f.worker.steps[1].0);
+    assert_eq!(f.timed(&clock).unhold(CARD, false, None).unwrap(), [CARD]);
+    f.worker
+        .results
+        .push_back(WorkResult::Infra(WorkerFailure::Snapshot));
+    assert!(f.timed(&clock).tick().unwrap());
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(retry.not_before, 480.);
+    assert!(retry.avoid.is_empty());
+}
+
+#[test]
+fn worker_timeout_is_uncounted_and_tries_another_offering_after_backoff() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(10.0));
+    f.worker.results = [WorkResult::Infra(WorkerFailure::Timeout), blocked(None)].into();
+    assert!(f.timed(&clock).tick().unwrap());
+    let a = read::get_attempt(&f.conn, "A1").unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("timeout_infra"));
+    assert!(!a.counts_as_failure);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    clock.0.set(39.);
+    assert!(!f.timed(&clock).tick().unwrap());
+    clock.0.set(40.);
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_ne!(f.worker.steps[0].0, f.worker.steps[1].0);
+}
+
+#[test]
+fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
+    for (failure, outcome, next_model) in [
+        (WorkerFailure::LoginRequired, "auth_invalid", "blue"),
+        (WorkerFailure::LimitReached, "quota_exhausted", "cyan"),
+    ] {
+        let mut f = Fixture::new(false);
+        f.worker.results = [WorkResult::Infra(failure), blocked(None)].into();
+        assert!(f.engine().tick().unwrap());
+        let a = read::get_attempt(&f.conn, "A1").unwrap().unwrap();
+        assert_eq!(a.outcome.as_deref(), Some(outcome));
+        assert!(!a.counts_as_failure);
+        assert_eq!(f.state(CARD), "ready");
+        assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert!(f.engine().tick().unwrap());
+        assert_eq!(f.worker.steps[1].0, next_model);
+    }
+}
+
+#[test]
+fn only_repeated_drift_backs_off_the_card() {
+    let mut f = Fixture::new(false);
+    f.offerings[2].harness = "other".into();
+    f.offerings[2].id = Offering::make_id("other", "local", "cyan", Some("high"));
+    f.worker.results = [
+        WorkResult::Infra(WorkerFailure::Drift),
+        WorkResult::Infra(WorkerFailure::Drift),
+    ]
+    .into();
+    assert!(f.engine().tick().unwrap());
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+    assert!(f.engine().tick().unwrap());
+    assert_eq!(f.worker.steps[1].0, "cyan");
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(retry.not_before, Fixed.now() + 30.);
+    assert!(retry.avoid.contains(&f.offerings[2].id));
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn interrupted_infra_mark_is_superseded_without_replaying_retry_side_effects() {
+    let mut f = Fixture::new(false);
+    f.interrupt_finish(WorkResult::Infra(WorkerFailure::Transient));
+    assert!(f.engine().recover().unwrap());
+    assert_eq!(f.recovered_attempt().outcome.as_deref(), Some("superseded"));
+    assert_eq!(f.state(CARD), "ready");
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
 }
 
 #[test]
