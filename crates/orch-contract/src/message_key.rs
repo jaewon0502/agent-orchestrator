@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 /// DESIGN.md §27.12 `MessageKey`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum MessageKey {
     #[serde(rename = "todo.resume_all.title")]

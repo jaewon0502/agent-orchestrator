@@ -198,6 +198,7 @@ impl TodoKind {
 
 /// DESIGN.md §27.4 `ChoiceOption`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ChoiceOption {
     pub value: String,
@@ -206,6 +207,7 @@ pub struct ChoiceOption {
 
 /// DESIGN.md §27.4 `ParamSpec`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ParamSpec {
     pub name: String,
@@ -219,6 +221,7 @@ pub struct ParamSpec {
 
 /// DESIGN.md §27.4 `ActionSpec`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, try_from = "ActionSpecWire")]
 pub struct ActionSpec {
     #[serde(default)]
@@ -237,6 +240,7 @@ pub struct ActionSpec {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ActionSpecWire {
     #[serde(default)]
