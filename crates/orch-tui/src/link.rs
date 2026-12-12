@@ -11,6 +11,7 @@ use serde_json::Value;
 mod briefing;
 mod decisions;
 mod diagnosis;
+mod doctor;
 mod feedback;
 mod folder;
 mod peek;
@@ -260,10 +261,8 @@ impl<C: EngineClient> EngineLink<C> {
         if self.pending.is_some() {
             return Err(LinkError::InvalidAction);
         }
-        let mut confirmation = validate::check(current, request, menu)?;
-        if matches!(request.params, ActionParams::SettingsSet { .. }) {
-            confirmation = self.setting_confirmation(request, confirmation)?;
-        }
+        let minimum = validate::check(current, request, menu)?;
+        let confirmation = self.setting_confirmation(request, minimum)?;
         if let ActionParams::Phase0Start { folder_choice, .. } = &request.params {
             self.check_start_folder(folder_choice)?;
         }
@@ -333,6 +332,7 @@ impl<C: EngineClient> EngineLink<C> {
             || response.challenge.as_ref().is_some_and(|c| {
                 c.op != request.action
                     || c.op == ActionKind::Confirm
+                    || !settings::valid_label(&request.params, &c.op_label)
                     || c.challenge_id.trim().is_empty()
                     || !c.expires_at.is_finite()
             })
