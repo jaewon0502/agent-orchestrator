@@ -783,7 +783,8 @@ fn a_pin_retry_does_not_repeat_a_recorded_judgment() {
         );
     }
     std::fs::remove_file(lock).unwrap();
-    // A restarted manager still has the PASS and pins without another paid run.
+    // Pin the recorded PASS even if the builder route is no longer configured.
+    f.offerings.clear();
     assert!(f.engine().tick().unwrap());
     assert_eq!(
         read::get_card(&f.conn, CARD).unwrap().unwrap().state,

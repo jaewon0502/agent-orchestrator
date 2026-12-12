@@ -94,15 +94,6 @@ impl Engine<'_> {
     }
 
     fn review(&mut self, c: &Card, cards: &[Card], a: &AttemptRow, t: &Target) -> Result<bool> {
-        let Some(builder) = self.offerings.iter().find(|o| o.id == a.offering_id) else {
-            return Ok(false);
-        };
-        let mut builds = vec![(builder.model_vendor.as_str(), builder.model.as_str())];
-        if let Some(m) = a.served_model.as_deref().filter(|m| !m.is_empty()) {
-            builds.push((&builder.model_vendor, m));
-        }
-        // A route which actually served the builder's model cannot try the
-        // same candidate again. Another verifier may still be available.
         let prior = work::verdicts_by_patch_id(self.conn, &c.id, &t.patch_id, Some(&t.cid))?;
         // A durable test PASS survives a lock timeout or a restart before the
         // pin and card state were committed. Retry only the pin, never the judge.
@@ -117,6 +108,15 @@ impl Engine<'_> {
             self.pin_pass(c, cards, a, t, &pass.id)?;
             return Ok(true);
         }
+        let Some(builder) = self.offerings.iter().find(|o| o.id == a.offering_id) else {
+            return Ok(false);
+        };
+        let mut builds = vec![(builder.model_vendor.as_str(), builder.model.as_str())];
+        if let Some(m) = a.served_model.as_deref().filter(|m| !m.is_empty()) {
+            builds.push((&builder.model_vendor, m));
+        }
+        // A route which actually served the builder's model cannot try the
+        // same candidate again. Another verifier may still be available.
         let available = self.verifiers.iter().filter(|o| {
             self.available(o)
                 && !prior.iter().any(|r| {
