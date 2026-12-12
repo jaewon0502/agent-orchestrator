@@ -392,11 +392,17 @@ impl Engine<'_> {
         } else {
             test_ids(c).to_vec()
         };
+        let red_base = if c.spec.end_to_end {
+            self.red_base(c, cards, &a.base_sha)?
+        } else {
+            None
+        };
         let report = self.ports.checker.check(Check {
             git: self.git,
             card: c,
             attempt_id: &a.id,
             base_tree: &self.git.tree_of(&a.base_sha)?,
+            red_base_tree: red_base.as_deref(),
             pin: pins.as_ref().map(|(_, own)| own),
             from_tree: &a.start_tree,
             tree,
@@ -406,6 +412,48 @@ impl Engine<'_> {
             required_test_ids: &required,
         });
         self.checked(c, cards, a, blocked, report)
+    }
+
+    /// Undo only this goal's build paths, newest first. Tests, chores and
+    /// unrelated goals must still be present when the checker looks for red.
+    fn red_base(&self, c: &Card, cards: &[Card], base: &str) -> Result<Option<String>> {
+        use crate::gitops::{CanonicalError, Run, check_oid};
+        let mut tree = None;
+        for row in work::goal_build_merges(self.conn, &c.goal_id)?
+            .into_iter()
+            .rev()
+        {
+            let (Some(head), Some(old)) = (row.candidate_sha, row.expected_old_sha) else {
+                continue;
+            };
+            let result = self
+                .git
+                .run(
+                    &[
+                        "merge-base",
+                        "--is-ancestor",
+                        check_oid(&head).map_err(CanonicalError::from)?,
+                        base,
+                    ],
+                    Run {
+                        ok: &[0, 1, 128],
+                        ..Default::default()
+                    },
+                )
+                .map_err(CanonicalError::from)?;
+            if result.returncode != 0 {
+                continue;
+            }
+            let Some(build) = cards.iter().find(|b| b.id == row.card_id) else {
+                continue;
+            };
+            tree = Some(self.git.overlay(
+                tree.as_deref().unwrap_or(base),
+                &old,
+                &build.spec.owns_paths,
+            )?);
+        }
+        Ok(tree)
     }
 
     fn checked(

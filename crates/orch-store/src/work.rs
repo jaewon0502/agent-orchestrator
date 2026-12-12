@@ -1181,6 +1181,26 @@ pub fn get_merge(
     )
 }
 
+/// Build commits of one goal in merge order. An already-in-main close has
+/// no commit to undo for an end-to-end red check.
+///
+/// # Errors
+/// A database failure.
+pub fn goal_build_merges(
+    conn: &rusqlite::Connection,
+    goal: &str,
+) -> Result<Vec<MergeRow>, StoreError> {
+    query(
+        conn,
+        "SELECT m.* FROM merges m JOIN cards c ON c.id=m.card_id \
+         WHERE c.goal_id=? AND c.kind='build' AND m.status='merged' \
+         AND m.candidate_sha IS NOT NULL AND m.expected_old_sha IS NOT NULL \
+         ORDER BY m.merged_at, m.rowid",
+        &[&goal],
+        merge,
+    )
+}
+
 /// When the card's change first reached main, or `None`.
 ///
 /// # Errors

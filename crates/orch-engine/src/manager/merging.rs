@@ -345,6 +345,7 @@ impl Engine<'_> {
                 .as_deref()
                 .ok_or(Error::Invalid("missing attempt id"))?,
             base_tree: base,
+            red_base_tree: None,
             pin,
             from_tree: &from,
             tree: cand
