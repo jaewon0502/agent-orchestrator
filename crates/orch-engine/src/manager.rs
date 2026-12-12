@@ -17,6 +17,7 @@ pub mod pytest_collect;
 mod recovery;
 pub mod rules;
 mod seed;
+mod setup;
 pub mod setup_checks;
 mod snapshot;
 pub mod watch;

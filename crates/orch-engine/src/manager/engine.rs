@@ -86,6 +86,7 @@ pub struct Engine<'a> {
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
     unavailable: orch_store::routes::Unavailable,
+    pub(super) setup: super::setup::Setup,
     pub(super) recovered: bool,
     pub(super) git_failures: u32,
     pub(super) probe_after: Option<f64>,
@@ -110,6 +111,7 @@ impl<'a> Engine<'a> {
             retry_at: BTreeMap::new(),
             stops: Vec::new(),
             unavailable: Default::default(),
+            setup: Default::default(),
             recovered: false,
             git_failures: 0,
             probe_after: None,
@@ -295,6 +297,7 @@ impl<'a> Engine<'a> {
         if let Some(places) = &mut self.places {
             places.sample(now, &[]);
         }
+        phase(self.setup_tick());
         phase(self.promote());
         if !paused {
             phase(self.dispatch(&[CardState::Judging], Self::dispatch_judge));

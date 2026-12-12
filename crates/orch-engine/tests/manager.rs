@@ -1292,3 +1292,118 @@ fn local_admission_delays_the_attempt_and_reports_each_reason_once() {
     );
     assert_eq!(f.worker.steps.len(), 1);
 }
+
+#[test]
+fn setup_warnings_are_advisory_and_only_changed_results_emit_events() {
+    use orch_engine::state::StatePaths;
+    use orch_store::notices;
+    use std::fs;
+
+    let mut f = Fixture::new(false);
+    let src = f._dir.path().join("source.git");
+    let root = f._dir.path().join("state");
+    fs::create_dir_all(root.join("tmp")).unwrap();
+    let marker = root.join("tmp/AGENTS.md");
+    fs::write(&marker, "not part of any board record").unwrap();
+    let sync = || {
+        let path = src.to_str().unwrap();
+        f.git
+            .git
+            .run(
+                &[
+                    "clone",
+                    "-q",
+                    "--bare",
+                    "--no-hardlinks",
+                    "-b",
+                    "main",
+                    f.git.path.to_str().unwrap(),
+                    path,
+                ],
+                &Run::default(),
+            )
+            .unwrap();
+    };
+    sync();
+    f.conn
+        .execute(
+            "UPDATE repos SET source_path=? WHERE id='R1'",
+            [src.to_str().unwrap()],
+        )
+        .unwrap();
+    let before = f.git.rev_parse(MAIN).unwrap();
+    let source = Canonical::new(f.git.git.clone(), &src);
+    let git = f.git.git.clone();
+    let canonical = f.git.path.clone();
+    f.worker.results.push_back(f.success());
+    f.judge.results.push_back(pass());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    let clock = Manual(std::cell::Cell::new(100.0));
+    let mut engine = f.timed(&clock).with_state_paths(StatePaths::new(&root));
+    for _ in 0..8 {
+        if !engine.tick().unwrap() {
+            break;
+        }
+    }
+    let board = |e: &Engine<'_>, key: &str| notices::get(e.connection(), key).unwrap();
+    let warning = board(&engine, "state_root_instructions").unwrap();
+    assert_eq!(warning.level, "warn");
+    assert!(!warning.text_ko.contains("board record"));
+    assert_eq!(
+        read::get_goal(engine.connection(), "G1")
+            .unwrap()
+            .unwrap()
+            .state,
+        "done"
+    );
+    assert_eq!(source.rev_parse(MAIN).unwrap(), before);
+    assert_eq!(board(&engine, "result_fetch:R1").unwrap().level, "info");
+    assert!(board(&engine, "source_ahead:R1").is_none());
+    engine.request_source_compare();
+    engine.tick().unwrap();
+    let events = read::list_events(engine.connection(), None, None, 100).unwrap();
+    assert_eq!(events.iter().filter(|e| e.kind == "source_repo").count(), 1);
+    // A failed comparison cannot establish that the result was fetched.
+    let moved = root.join("offline");
+    fs::rename(&src, &moved).unwrap();
+    engine.request_source_compare();
+    engine.tick().unwrap();
+    assert!(board(&engine, "result_fetch:R1").is_some());
+    fs::rename(&moved, &src).unwrap();
+    fs::remove_file(&marker).unwrap();
+    git.run(
+        &[
+            "-C",
+            src.to_str().unwrap(),
+            "fetch",
+            "-q",
+            canonical.to_str().unwrap(),
+            "refs/heads/main:refs/heads/main",
+        ],
+        &Run::default(),
+    )
+    .unwrap();
+    clock.0.set(3699.0);
+    engine.tick().unwrap();
+    assert!(board(&engine, "result_fetch:R1").is_some());
+    clock.0.set(3700.0);
+    engine.tick().unwrap();
+    assert!(board(&engine, "result_fetch:R1").is_none());
+    let dirs = ["worktrees", "attempts", "tmp"].map(|part| root.join(part));
+    let inherited = orch_engine::manager::setup_checks::instruction_files(&dirs);
+    assert_eq!(
+        board(&engine, "state_root_instructions").is_none(),
+        inherited.is_empty()
+    );
+    // An independent source commit must never be silently imported.
+    let parent = source.rev_parse(MAIN).unwrap();
+    let ahead = source
+        .commit_for_tree(&source.tree_of(MAIN).unwrap(), Some(&parent))
+        .unwrap();
+    source.set_ref(MAIN, &ahead).unwrap();
+    engine.request_source_compare();
+    engine.tick().unwrap();
+    assert_eq!(board(&engine, "source_ahead:R1").unwrap().level, "warn");
+    assert!(board(&engine, "result_fetch:R1").is_none());
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), parent);
+}

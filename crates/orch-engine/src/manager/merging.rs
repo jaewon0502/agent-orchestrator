@@ -637,6 +637,7 @@ impl Engine<'_> {
                         now,
                     )
                 })?;
+                self.request_source_compare();
                 changed = true;
             }
         }
