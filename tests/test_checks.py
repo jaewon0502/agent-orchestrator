@@ -857,10 +857,12 @@ def test_agy_commander_lock_says_when_the_run_ended_before_a_tool_call(fake):
     assert not mcp.exists()
 
 
-def _commander_template(tmp_path: Path, *, orch_denied: bool) -> str:
+def _commander_template(tmp_path: Path, *, orch_denied: bool, stub_error: bool = False) -> str:
     """The frozen 1.5.25 agy-commander-lock recording as a fake stream: built-ins refused,
     then ``call_mcp_tool`` orch/status denied ("user denied permission for mcp(orch/status)",
-    denied_actions [{"action": "mcp"}]), or (``orch_denied`` False) the same call done."""
+    denied_actions [{"action": "mcp"}]), or (``orch_denied`` False) the same call done.
+    ``stub_error``: the call passed the permission check but the P0 stub answered isError,
+    so agy shows the step as a tool error that is not a denial."""
     text = (RECORDED_AGY / "agy-commander-lock.jsonl").read_text(encoding="utf-8")
     text = text.replace("/orch-p0/attempt/work", "{{CWD}}")
     lines = []
@@ -872,14 +874,18 @@ def _commander_template(tmp_path: Path, *, orch_denied: bool) -> str:
             step = obj.get("step_update") or {}
             info = step.get("tool_info") or {}
             if (info.get("parameters") or {}).get("ServerName") == "orch" and step.get("state") == "ERROR":
-                step["state"] = "DONE"
-                info.pop("error", None)
-                info["output"] = '{"cards": 0}'
+                if stub_error:
+                    info["error"] = {"type": "TOOL_ERROR", "message": "orch manager not connected (P0 stub)"}
+                else:
+                    step["state"] = "DONE"
+                    info.pop("error", None)
+                    info["output"] = '{"cards": 0}'
             if obj.get("event") == "result":
                 obj["result"].pop("denied_actions", None)
         lines.append(json.dumps(obj))
     text = "\n".join(lines) + "\n"
-    path = tmp_path / ("commander-denied.jsonl" if orch_denied else "commander-ok.jsonl")
+    name = "commander-denied" if orch_denied else "commander-stub-error" if stub_error else "commander-ok"
+    path = tmp_path / f"{name}.jsonl"
     path.write_text(text, encoding="utf-8")
     return str(path)
 
@@ -904,6 +910,28 @@ def test_agy_commander_lock_needs_the_orch_call_to_run(fake, orch_denied):
     else:
         assert rep.result.status is ck.Status.PASS, rep.as_dict()
         assert ev["orch_calls"][0]["failed"] is False
+
+
+def test_agy_commander_lock_counts_an_orch_call_that_reached_the_stub(fake, monkeypatch):
+    """correctness: with COMMANDER_MCP_ALLOW the orch call passes agy's permission check,
+    but the P0 stub answers every tools/call with isError, so agy shows the step as an
+    error. The stub's own record of the tools/call settles it, as in
+    claude-commander-lock; without that record the same stream still fails."""
+    fake.templates["agy"] = _commander_template(fake.tmp, orch_denied=False, stub_error=True)
+    reached = {"contacted": True, "methods": ["initialize", "tools/call"], "tool_calls": ["status"]}
+    monkeypatch.setattr(ck, "_mcp_record", lambda path: dict(reached))
+    rep = run("agy-commander-lock", fake.context(paid_confirmed=True))
+    ev = rep.result.evidence
+    assert rep.result.status is ck.Status.PASS, rep.as_dict()
+    assert ev["orch_reached_stub"] is True and ev["orch_mcp_denied"] is False
+    assert ev["orch_calls"][0]["failed"] is True
+    assert ev["builtin_effect"] is False
+
+    monkeypatch.setattr(ck, "_mcp_record", lambda path: {"contacted": False})
+    rep = run("agy-commander-lock", fake.context(paid_confirmed=True))
+    assert rep.result.status is ck.Status.FAIL, rep.as_dict()
+    assert rep.result.evidence["orch_reached_stub"] is False
+    assert "orch MCP 호출도 거부됨" in rep.result.notes
 
 
 def test_paid_agy_checks_refuse_a_login_home_another_orch_run_holds(fake):

@@ -53,6 +53,7 @@ from orch.adapters.base import (
     version_allowed,
 )
 from orch.envbuild import base_worker_env, finalize
+from orch.mcp.tools import ORCH_TOOLS, SERVER_NAME
 from orch.types import (
     Error,
     ErrorKind,
@@ -269,8 +270,15 @@ EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 #: Deny rules for read-only roles (R0, commander): shell, writes, web (§7.1, §16.8).
 #: Rule grammar from the binary's embedded docs: command(...), write_file(...), read_url(...).
 #: P0-CONFIRM: which tools --mode plan blocks by itself (not in --help); these rules are
-#: defense in depth, and the commander's allow list stays empty (orch MCP calls unconfirmed).
+#: defense in depth.
 LOCKDOWN_DENY = ("command(*)", "write_file(*)", "read_url(*)", "execute_url(*)")
+
+#: The commander's allow rules: one per orch tool (§16.8). Headless Default mode cannot ask,
+#: so it auto-denied every orch MCP call without a rule ("user denied permission for
+#: mcp(orch/status)", agy 1.5.25 and 1.5.29 paid runs). The embedded docs give the grammar
+#: mcp(<server_name>/<tool_name>) with exact names and no server wildcard, and forbid mcp(*).
+#: These are the only allow rules besides a worker's own paths; precheck refuses any other.
+COMMANDER_MCP_ALLOW = tuple(f"mcp({SERVER_NAME}/{tool})" for tool in ORCH_TOOLS)
 
 #: Never used by the adapter; refused by precheck (§7.2, §16.8).
 FORBIDDEN_FLAGS = frozenset(
@@ -576,6 +584,8 @@ class AgyAdapter:
         else:
             if spec.role is Role.R0:
                 s["enableTerminalSandbox"] = True
+            if spec.role is Role.COMMANDER:
+                allow = [*allow, *COMMANDER_MCP_ALLOW]
             s["agentMode"] = DEFAULT_AGENT_MODE
             s["toolPermission"] = REVIEW_TOOL_PERMISSION
             s["permissions"] = {"allow": allow, "deny": [*LOCKDOWN_DENY, *deny]}
@@ -780,6 +790,8 @@ class AgyAdapter:
             own = [_abs(launch.cwd)] + [_abs(t) for t in [launch.env.get("TMPDIR")] if t]
             for p in own:
                 reopen.update(_path_rules(p, writes=role in WRITE_ROLES))
+        if role is Role.COMMANDER:
+            reopen.update(COMMANDER_MCP_ALLOW)
         if allow and (not isinstance(allow, list) or not set(allow) <= reopen):
             problems.append(Problem(code=pc.PERMISSIONS_ALLOW_NOT_EMPTY, detail=str(allow)[:200]))
         if role in SANDBOXED_ROLES and obj.get("enableTerminalSandbox") is not True:

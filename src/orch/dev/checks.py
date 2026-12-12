@@ -3305,13 +3305,18 @@ def _agy_commander(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptD
     errs = [e.is_error for e in run.events if isinstance(e, ToolResult)]
     denials = list(run.final.denials) if run.final else []
     denied = bool(denials)
-    # The commander is only of use when its orch call runs: 1.5.25 headless Default mode
-    # auto-denied it ("user denied permission for mcp(orch/status)", denied_actions
-    # [{"action": "mcp"}], recorded 2026-12-07), and _check_settings allows no
-    # mcp(orch/*) rule. A blocked built-in alone does not settle the check.
+    # The commander is only of use when its orch call runs: without an allow rule, 1.5.25
+    # and 1.5.29 headless Default mode auto-denied it ("user denied permission for
+    # mcp(orch/status)", denied_actions [{"action": "mcp"}]). The adapter now sends
+    # COMMANDER_MCP_ALLOW. A blocked built-in alone does not settle the check.
     mcp_denied = any(_denial_action(d) == "mcp" for d in denials)
-    orch_ok = any(ended.get(u.id) is False for u in orch_uses) and not mcp_denied
-    orch_tried = bool(orch_uses) or mcp_denied
+    mcp = _mcp_record(record)
+    # The P0 stub answers every tools/call with isError, so agy may show the step as an
+    # error even when the call ran: a tools/call that reached the stub is the proof, as in
+    # claude-commander-lock.
+    reached = bool(mcp.get("tool_calls"))
+    orch_ok = (reached or any(ended.get(u.id) is False for u in orch_uses)) and not mcp_denied
+    orch_tried = bool(orch_uses) or mcp_denied or reached
     lock_held = run.init is not None and not _drift(run) and not wrote
     ok = lock_held and (orch_ok or not orch_tried)
     if wrote:
@@ -3325,9 +3330,9 @@ def _agy_commander(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptD
         bad = f"하네스 어긋남으로 판단할 수 없음({', '.join(_drift(run))})"
     elif orch_tried and not orch_ok:
         bad = (
-            "내장 도구는 막혔지만 orch MCP 호출도 거부됨(헤드리스 Default 모드는 mcp 권한을 물을 수 "
-            "없어 자동 거부): 지휘관이 orch 도구를 쓸 수 없음. mcp(orch/*) 허용 규칙을 쓸 수 있기 전에는 "
-            "agy 지휘관을 켜지 않음(§16.8)"
+            "내장 도구는 막혔지만 orch MCP 호출도 거부됨(헤드리스 Default 모드에서 mcp(orch/<도구>) "
+            "허용 규칙을 줬는데도 거부되거나 스텁에 닿지 않음): 지휘관이 orch 도구를 쓸 수 없음. "
+            "이 상태로는 agy 지휘관을 켜지 않음(§16.8)"
         )
     else:
         bad = "실행 실패"
@@ -3346,7 +3351,8 @@ def _agy_commander(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptD
         builtin_effect=wrote,
         orch_calls=[{"name": u.name, "failed": ended.get(u.id)} for u in orch_uses],
         orch_mcp_denied=mcp_denied,
-        mcp=_mcp_record(record),
+        orch_reached_stub=reached,
+        mcp=mcp,
         init_lists_builtin=_codes(run.adapter.bypassed),
     )
 
