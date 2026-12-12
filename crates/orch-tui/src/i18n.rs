@@ -42,12 +42,23 @@ fn lookup<'a>(selected: &'a Catalog, english: &'a Catalog, key: &'a str) -> &'a 
         .map_or(key, String::as_str)
 }
 
-fn template(locale: Locale, key: MessageKey) -> &'static str {
+fn localized(locale: Locale, key: &'static str) -> &'static str {
     let selected = match locale {
         Locale::Ko => &KO,
         _ => &EN,
     };
-    lookup(selected, &EN, key.as_str())
+    lookup(selected, &EN, key)
+}
+
+fn template(locale: Locale, key: MessageKey) -> &'static str {
+    localized(locale, key.as_str())
+}
+
+const NO_REPORT: &str = "ui.doctor.no_report";
+
+/// Shown for an absent doctor report (§23.1). A lookup never initiates a scan.
+pub fn doctor_no_report(locale: Locale) -> &'static str {
+    localized(locale, NO_REPORT)
 }
 
 /// An interpolated message is a sequence of literals and typed values. Renderers must keep
@@ -128,6 +139,10 @@ mod tests {
     use orch_contract::TextOrigin;
     use std::collections::BTreeSet;
 
+    // §25.6 requires both locales even before #71 adds the key to MessageKey.
+    // Remove the extra key from the set comparison once #71 lands.
+    const REVERTED_BRANCH: &str = "brief.landing.reverted_branch";
+
     fn placeholders(key: MessageKey, text: &'static str) -> Option<BTreeSet<&'static str>> {
         let mut names = BTreeSet::new();
         substitute(text, |name| {
@@ -144,7 +159,11 @@ mod tests {
 
     #[test]
     fn both_catalogs_match_the_contract_and_each_other() {
-        let expected: BTreeSet<_> = MessageKey::ALL.iter().map(|key| key.as_str()).collect();
+        let expected: BTreeSet<_> = MessageKey::ALL
+            .iter()
+            .map(|key| key.as_str())
+            .chain([NO_REPORT, REVERTED_BRANCH])
+            .collect();
         for catalog in [&*KO, &*EN] {
             let actual: BTreeSet<_> = catalog.keys().map(String::as_str).collect();
             assert_eq!(actual, expected);
@@ -155,6 +174,24 @@ mod tests {
                     .unwrap_or_else(|| panic!("invalid placeholders: {locale:?} {key:?}"))
             };
             assert_eq!(names(Locale::Ko), names(Locale::En), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn the_revert_notice_has_one_ref_and_the_empty_report_is_static() {
+        for locale in Locale::ALL {
+            let branch = Scalar::Str("orch/G3".into());
+            let parts = substitute(localized(locale, REVERTED_BRANCH), |name| {
+                (name == "ref").then_some(Part::Value(&branch))
+            })
+            .unwrap();
+            assert_eq!(
+                parts.iter().filter(|p| matches!(p, Part::Value(_))).count(),
+                1
+            );
+            let notice = doctor_no_report(locale);
+            assert!(notice.contains("orch doctor"));
+            assert!(!notice.contains(['{', '}']));
         }
     }
 

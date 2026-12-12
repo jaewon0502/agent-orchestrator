@@ -184,6 +184,7 @@ brief.banner.goal_done = "Goal {goal_id} complete"
 brief.banner.away = "While you were away"
 brief.banner.morning = "Morning summary"
 brief.landing.done_branch = "Applied to branch {ref} in your repo."
+brief.landing.reverted_branch = "Added a revert commit to branch {ref} in your repo. You can delete the branch if you no longer need it."
 brief.landing.done_main = "Fast-forwarded {ref} in your repo."
 brief.landing.done_draft_pr = "Opened a draft PR from {ref}."
 brief.landing.fallback_dirty = "Applied to {fallback} · Uncommitted files in your working tree ({dirty_files})"
@@ -539,3 +540,5 @@ todo.unhold.human_undo.title = "On hold · {lineage} ({lineage_id}) · {card} ·
 todo.briefing_unread.away.title = "While you were away"
 todo.briefing_unread.morning.title = "Morning summary"
 todo.proof_failed.optional.title = "Optional run evidence · Failed: {failed} · Flaky: {flaky} · Untested transitions: {unexercised}"
+
+ui.doctor.no_report = "No diagnostic report yet. Run orch doctor in a terminal."

@@ -184,6 +184,7 @@ brief.banner.goal_done = "목표 {goal_id} 완료"
 brief.banner.away = "자리를 비운 동안"
 brief.banner.morning = "아침 요약"
 brief.landing.done_branch = "내 저장소의 {ref} 브랜치에 반영했습니다."
+brief.landing.reverted_branch = "내 저장소의 {ref} 브랜치에 되돌림 커밋을 추가했습니다. 이 브랜치가 더 이상 필요하지 않으면 삭제해도 됩니다."
 brief.landing.done_main = "내 저장소의 {ref} 브랜치를 빨리 감기로 갱신했습니다."
 brief.landing.done_draft_pr = "초안 PR을 열었습니다 · {ref}"
 brief.landing.fallback_dirty = "커밋하지 않은 변경이 파일 {dirty_files}개에 있어 {fallback} 브랜치에 반영했습니다."
@@ -539,3 +540,5 @@ todo.unhold.human_undo.title = "보류 · {lineage} ({lineage_id}) · {card} · 
 todo.briefing_unread.away.title = "자리 비운 사이 요약"
 todo.briefing_unread.morning.title = "아침 요약"
 todo.proof_failed.optional.title = "선택 구동 증거 · 실패 {failed}건 · 흔들림 {flaky}건 · 미검증 전이 {unexercised}건"
+
+ui.doctor.no_report = "아직 통합 점검 보고서가 없습니다. 터미널에서 orch doctor를 실행하세요."
