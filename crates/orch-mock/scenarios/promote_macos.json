@@ -236,7 +236,8 @@
                 },
                 "text_args": {}
               },
-              "security": "strengthen"
+              "security": "strengthen",
+              "entry": null
             },
             {
               "value": 5.0,
@@ -247,7 +248,8 @@
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 10.0,
@@ -258,10 +260,13 @@
                 },
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "credits.api_use_when",
@@ -275,7 +280,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "always",
@@ -284,10 +290,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "parser.enabled",
@@ -301,7 +310,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": false,
@@ -310,17 +320,159 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "parser.pins",
           "scope": null,
           "value": null,
-          "options": [],
-          "disabled_reason": null
+          "options": [
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "plan"
+            },
+            {
+              "value": "claude-a",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-a"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "plan"
+            },
+            {
+              "value": "agy-a",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-a"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "plan"
+            },
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "build"
+            },
+            {
+              "value": "claude-b",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-b"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "build"
+            },
+            {
+              "value": "agy-b",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-b"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "build"
+            },
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "test"
+            },
+            {
+              "value": "agy-b",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-b"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "test"
+            },
+            {
+              "value": "claude-b",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-b"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "test"
+            },
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "verify"
+            },
+            {
+              "value": "agy-a",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-a"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "verify"
+            },
+            {
+              "value": "claude-a",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-a"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "verify"
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "approval.default",
@@ -334,7 +486,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "auto",
@@ -343,10 +496,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "run.mode",
@@ -360,7 +516,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "unattended",
@@ -369,10 +526,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "quota.human_reserve_pct",
@@ -388,7 +548,8 @@
                 },
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             },
             {
               "value": 10,
@@ -399,7 +560,8 @@
                 },
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             },
             {
               "value": 20,
@@ -410,7 +572,8 @@
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 30,
@@ -421,7 +584,8 @@
                 },
                 "text_args": {}
               },
-              "security": "strengthen"
+              "security": "strengthen",
+              "entry": null
             },
             {
               "value": 50,
@@ -432,17 +596,43 @@
                 },
                 "text_args": {}
               },
-              "security": "strengthen"
+              "security": "strengthen",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "quota.save_order",
           "scope": null,
           "value": null,
-          "options": [],
-          "disabled_reason": null
+          "options": [
+            {
+              "value": "anthropic",
+              "label": {
+                "key": "value.vendor.anthropic",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "google",
+              "label": {
+                "key": "value.vendor.google",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "credits.allow_api_fallback",
@@ -456,7 +646,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": true,
@@ -465,10 +656,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "skills.auto_scan",
@@ -482,7 +676,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": false,
@@ -491,10 +686,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "landing.default",
@@ -508,7 +706,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "draft_pr",
@@ -517,7 +716,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "main",
@@ -526,10 +726,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "alerts.desktop",
@@ -543,7 +746,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": true,
@@ -552,10 +756,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "ui.locale",
@@ -569,7 +776,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "ko",
@@ -578,7 +786,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "en",
@@ -587,10 +796,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "ui.mouse",
@@ -604,7 +816,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": false,
@@ -613,10 +826,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "seed.guardrails",
@@ -630,7 +846,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "light",
@@ -639,7 +856,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             },
             {
               "value": "off",
@@ -648,10 +866,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "quality.premise_review_after",
@@ -667,7 +888,8 @@
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 0,
@@ -676,10 +898,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "quality.arena",
@@ -693,7 +918,8 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "off",
@@ -702,10 +928,13 @@
                 "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "quality.verify_share_target",
@@ -721,7 +950,8 @@
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 0.6,
@@ -732,7 +962,8 @@
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 0.7,
@@ -743,7 +974,8 @@
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 0.8,
@@ -754,10 +986,13 @@
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         }
       ],
       "clis": [

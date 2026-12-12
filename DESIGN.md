@@ -2244,7 +2244,7 @@ Claude는 세션 초반 한도 이벤트로 첫 응답에 사용률이 실려 �
 - **사람 확인:** 첫 스캔 때와 스킬 내용 해시가 바뀔 때 '참고·정리'에 목록을 한 번 보이고(미리 선택됨) `Enter` 한 번으로 확인한다. 중립 동작이라 보통 확인이고(사람 전용 아님), 에이전트 앱 터미널은 이 동작을 보낼 수 없다(§22.3). 지금 해시가 확인한 해시와 같은 스킬만 전달하고, 도는 시도는 시작 때 스냅숏을 쓴다.
 - **다시 스캔:** `orch` 시작과 `orch doctor` 때. 예전 §34의 "사본 동기화 시점" 질문은 이 규칙으로 닫았다.
 - **자동 제외와 표시:** 비밀값 검사에 걸리는 스킬은 자동으로 뺀다(값은 보이지 않음). 호스트 도구가 뻔히 필요한 스킬(MCP 이름, 망·배포 명령, 자격증명 경로)은 "이 환경에서 못 씀"으로 표시하고 자동으로 고르지 않는다(품질 필터이지 보안 장치가 아니다).
-- **보기와 기록:** 설계안과 카드 상세에 적용 스킬 이름을 작게 보이고(§25.2, §25.4), 끄기·다시 스캔은 설정 `[o]` 7번(§23.3)에서 한다. `attempts.skills_used`에 이름과 sha256을 남긴다(DB는 §32.1).
+- **보기와 기록:** 설계안과 카드 상세에 적용 스킬 이름을 작게 보이고(§25.2, §25.4), 끄기는 설정 `[o]` 6번(§23.3)에서 하고, 다시 스캔은 `orch doctor`로 한다(위 '다시 스캔'). `attempts.skills_used`에 이름과 sha256을 남긴다(DB는 §32.1).
 
 파일 팩(동봉 스크립트·참고 파일 전달), 실행 가능 분류 세부, 실행 중 자동 강등, 숨은 글자 검사 같은 강화는 [보관 문서 B7](docs/archive/SECURITY_BACKLOG_FUTURE.md#b7)로 옮겼다.
 
@@ -3475,7 +3475,9 @@ class ActionResponse:
 | `pause`, `resume` | `scope`, `target?` | v4 `pause`, `resume` | 전체 정지(`scope=all`)를 풀 때 예(§31 I2). 범위 정지 해제는 v4 규칙 그대로 | - |
 | `recovery_resume` | `goal_ids` | 새 `lease` | 아니요(임대 끊김 일시정지만) | - |
 | `exit_choice` | `choice`(background, pause, stop_all) | 새 `lease` / v4 `pause` / v4 `stop` | 아니요 | - |
-| `settings_set` | `key: SettingKey`, `value` | 새 `settings` (v4 `policy_apply`와 같은 DB 반영 경로) | 약화(X8, `seed.guardrails` 낮추기 포함)·실행 방식(`run.mode`) 변경은 예. 전제 재점검·arena 끄기, 검증 몫 목표 낮추기는 아니요(확인 모달) | - |
+| `settings_set` | `key: SettingKey`(값이 `Scalar` 하나인 키만. 목록·맵 키는 아래 두 줄이고, 모양이 다른 키는 엔진이 `rejected`(`error.bad_request`)로 거절한다, §27.10), `value` | 새 `settings` (v4 `policy_apply`와 같은 DB 반영 경로) | 약화(X8, `seed.guardrails` 낮추기 포함)·실행 방식(`run.mode`) 변경은 예. 전제 재점검·arena 끄기, 검증 몫 목표 낮추기는 아니요(확인 모달) | - |
+| `settings_set_list` | `key: SettingKey`(목록 키만. 지금은 `quota.save_order`), `values: tuple[str, ...]`(그 줄 `options`의 값을 겹치지 않게. 빈 목록은 미설정) | 새 `settings` | 아니요(확인 모달). 아낄 순서에는 API 키가 들지 않아 어떤 순서도 중립이다(`U17`) | - |
+| `settings_pin` | `role`, `offering_id`(그 역할 `options`의 값. `None`이면 고정 풀기. 키는 빠질 수 없다) | 새 `settings` | 아니요(확인 모달). 역할 고정은 판정 다양성을 낮춰도 중립이고(§23.3 2번) 판정 배지가 그것을 보인다 | - |
 | `settings_promote` | `step: PromoteStep` | 새 `settings` | 예(실행 방식 전환) | 단계별 안내 |
 | `cred_connect` | `harness` | v4 `cred_add` 확장 | 아니요 | `SuspendCommand{argv, hint}`(TUI가 `safe_suspend` 안에서 실행, 값은 TUI를 거치지 않음) |
 | `cli_recheck` | `harness` | 새 `detect` | 아니요 | `CliDetect` |
@@ -3494,7 +3496,7 @@ class ActionResponse:
 - **`hillclimb_decide`:** `more`는 Planner Lite가 지난 실험 기록으로 새 가설 카드를 만들어 예산을 늘리고, `finish`는 지금까지 채택한 결과로 M3에 간다.
 - **`hold_accept_replan`(`U54`):** 보류를 풀고 `PremiseReport.replan`의 카드를 접수한다. 계보 횟수는 초기화되지 않는다(v4 §5).
 
-**읽기 전용 질의(`ux_query`, 액션 아님):** `snapshot`, `peek{attempt_id, since_index}`, `raw_log{attempt_id, page}`, `diagnosis{card_id}`, `diff{goal_id | card_id, path?}`, `briefing{briefing_id}`, `briefings{limit}`, `detect`, `folder{path}`(화면 0 시작 전 폴더 판정. 답은 `FolderInfo`이고 orch 상태·설정 루트 안이나 그 위면 `kind=refused`, §25.1), `settings`, `blueprint{goal_id, version?}`, `plan{goal_id}`, `orchestration`(`w` 화면, 역할별 시도 목록 포함), `proof{bundle_id | goal_id, milestone? | card_id}`(`ProofBundle`, §27.10), `proof_text{artifact_id}`(글 증거 전문, `DisplayText`), `lesson{lesson_id}`·`lessons{repo_id?}`(`LessonCandidate`와 근거), `arena{goal_id}`(기준별 점수, 두 안의 증거, '가져올 부분'). 에이전트 앱 터미널(v4 `STOP_ONLY_OPS`)은 `ux_hello`, `snapshot`, `ux_subscribe`, `stop`만 쓴다(`confirm`·`skills_confirm` 불가).
+**읽기 전용 질의(`ux_query`, 액션 아님):** `snapshot`, `peek{attempt_id, since_index}`, `raw_log{attempt_id, page}`, `diagnosis{card_id}`, `diff{goal_id | card_id, path?}`, `briefing{briefing_id}`, `briefings{limit}`, `detect`, `doctor`(U5. 답은 엔진이 마지막으로 만든 `DoctorReport`(§27.10)이고, 질의는 감지를 다시 돌리거나 스킬을 다시 훑지 않는다. 새 보고는 `orch doctor` 명령이 만들고, 개인 스킬 다시 훑기는 `orch` 시작과 `orch doctor` 때뿐이다, §24.4. 보고가 아직 없으면 대상이 없는 질의처럼 `UnknownQuery`로 답한다, §27.12 `ClientError`), `folder{path}`(화면 0 시작 전 폴더 판정. 답은 `FolderInfo`이고 orch 상태·설정 루트 안이나 그 위면 `kind=refused`, §25.1), `settings`, `blueprint{goal_id, version?}`, `plan{goal_id}`, `orchestration`(`w` 화면, 역할별 시도 목록 포함), `proof{bundle_id | goal_id, milestone? | card_id}`(`ProofBundle`, §27.10), `proof_text{artifact_id}`(글 증거 전문, `DisplayText`), `lesson{lesson_id}`·`lessons{repo_id?}`(`LessonCandidate`와 근거), `arena{goal_id}`(기준별 점수, 두 안의 증거, '가져올 부분'). 에이전트 앱 터미널(v4 `STOP_ONLY_OPS`)은 `ux_hello`, `snapshot`, `ux_subscribe`, `stop`만 쓴다(`confirm`·`skills_confirm` 불가).
 
 ### 27.6 이벤트 스트림
 
@@ -3984,6 +3986,21 @@ class DetectReport:
     at: float; clis: tuple[CliDetect, ...]; docker: DockerDetect; git_ok: bool; python_ok: bool
     platform: PlatformInfo; terminal: TerminalInfo; folder: FolderInfo
     proposal: OnboardProposal; blockers: tuple[Blocker, ...]
+class DoctorFinding:                  # doctor가 찾은 문제 하나와 고칠 방법(U5). 문제가 없는 항목은 싣지 않는다
+    code: str                         # 점검 코드. Blocker.code와 한 목록(rules.DOCTOR_CHECKS, 아래 '감지와 doctor 점검 항목')
+    level: events.Level               # 코드마다 정해짐(DOCTOR_CHECKS). high: 막는 문제(§23.1), warn: 경고, info: 참고
+    subject: str | None               # 한 CLI에 대한 코드면 그 CLI의 harness(clis의 한 줄), 아니면 None
+    message: MessageRef               # 무엇이 문제인가 한 줄. onboard.check.<code>
+    fix: MessageRef | None            # 고칠 방법 한 줄. onboard.fix.<code>(Blocker.fix와 같은 키). 사람이 할 일이 없는 코드면 None
+class DoctorReport:                   # 질의 doctor의 답(U5, §22.4). 엔진이 마지막으로 만든 보고이고, 새 보고는 orch doctor가 만든다
+    at: float                         # 점검한 시각
+    clis: tuple[CliDetect, ...]       # 연결·로그인·CLI 판. detect·cli_recheck와 같은 감지. CLI만 싣는다(CLI 없는 API 키 연결은 설정 화면)
+    docker: DockerDetect              # 대회용 Docker 채점을 고를 수 있는지만(§27.8 규칙 3)
+    git_ok: bool                      # git 하한 충족. 못 채우면 findings에 git_missing
+    limits: tuple[LimitRow, ...]      # 한도 관측 수준(정확·하한·모름, §27.3). Snapshot.limits와 같은 계산
+    skills: tuple[PersonalSkill, ...] # 개인 스킬 목록. 질의 skills와 같은 모양
+    idle_rules: tuple[str, ...]       # 최근 30개 목표에서 발동하지 않은 규칙 id(§27.8 규칙 16). '정리 후보'로만 보이고 지우지 않음
+    findings: tuple[DoctorFinding, ...]   # level 높은 순, 같은 level 안에서는 DOCTOR_CHECKS 순서, 같은 코드 안에서는 clis 순서
 
 class SettingKey(StrEnum): APPROVAL_DEFAULT = "approval.default"
     RUN_MODE = "run.mode"; HUMAN_RESERVE_PCT = "quota.human_reserve_pct"; ALLOW_API_FALLBACK = "credits.allow_api_fallback"
@@ -3991,7 +4008,10 @@ class SettingKey(StrEnum): APPROVAL_DEFAULT = "approval.default"
     PREMISE_REVIEW_AFTER = "quality.premise_review_after"; VERIFY_SHARE_TARGET = "quality.verify_share_target"   # U54, U56
     ARENA = "quality.arena"; SEED_GUARDRAILS = "seed.guardrails"                                                  # U53, U49
 class SettingOption: value: Scalar; label: MessageRef; security: str ("weaken" | "strengthen" | "neutral")
+                     entry: str | None = None    # 맵 설정에서 이 선택지가 속한 키(parser.pins면 역할). 그 밖은 None
 class SettingRow: key: SettingKey; scope: str | None; value: Scalar; options: tuple[SettingOption, ...]; disabled_reason: MessageRef | None
+                  list: tuple[str, ...] = ()     # 목록 설정(quota.save_order)의 지금 값. value는 None. 그 밖의 키는 빈 값
+                  map: Mapping[str, str] = {}    # 맵 설정(parser.pins: 역할 → offering_id)의 지금 값. value는 None. 그 밖의 키는 빈 값
 class PromoteStep(StrEnum): DAEMON; SETUP_TOKEN; REMOTE; WEBHOOK; FINISH   # §23.2 단계 순서. 예전 ISOLATION(격리 기본값) 단계는 2026-12-09 격리 결정으로 없앴다. SETUP_TOKEN은 그 기계에서 평소 로그인을 쓸 수 없을 때만(선택)
 class PromoteStepState: step: PromoteStep; status: StepStatus; detail: MessageRef | None
 class SettingsView: rows: tuple[SettingRow, ...]; clis: tuple[CliDetect, ...]; promote: tuple[PromoteStepState, ...]
@@ -4126,6 +4146,7 @@ class RawLogPage: attempt_id: str; page: int; pages: int; lines: tuple[DisplayTe
 ```
 
 **감지와 `doctor` 점검 항목:**
+- **`doctor` 답(`U5`):** 질의 `doctor`의 답은 `DoctorReport`다. 질의는 읽기 전용이라 엔진이 마지막으로 만든 보고를 그대로 돌려주고, 새 보고는 `orch doctor` 명령이 만든다(개인 스킬 다시 훑기도 `orch doctor`와 `orch` 시작 때만, §24.4). 보고가 아직 없으면(`orch doctor`를 한 번도 돌리지 않았으면) 돌려줄 보고가 없어, 대상이 없는 질의처럼 `UnknownQuery`로 답한다(§27.12 `ClientError`). 보고는 CLI만 본다. CLI 없이 연결한 API 키는 설정 화면에서 본다. `findings`는 찾은 문제만 싣고 `level` 높은 순(같은 `level` 안에서는 아래 코드 순서, 같은 코드 안에서는 `clis` 순서)이며, 문제마다 `ActionSpec`은 없다(`Blocker`와 같음). `subject`는 한 CLI에 대한 코드(`login_missing`, `credential_expiring`, `cli_untested`, `cli_detect_only`)에만 있고 `clis` 한 줄의 `harness`다. `findings.code`와 `Blocker.code`는 한 목록에서 오고, doctor가 내는 코드마다 `level`과 고칠 방법이 있는지가 정해져 있다(`DOCTOR_CHECKS`). `no_cli`(어댑터 있는 CLI 0개), `no_route`(자격증명이 하나도 없음, "실행 경로 없음"), `git_missing`(하한 미달), `secrets_perms`(권한이 어긋난 비밀값 파일, 계정마다 한 파일이라 인자는 그 `account`다, §27.11)는 `high`, `login_missing`, `credential_expiring`은 `warn`이고 이 여섯은 고칠 방법이 있다. `cli_untested`(시험한 범위 밖 판. 경고만 하고 따라가기 규칙이 따라간다, §4.7)는 `warn`, `cli_detect_only`(감지만 하고 아직 지원 안 함)와 `docker_unavailable`은 `info`이고, 사람이 할 일이 없어 `fix`가 `None`이다. Docker는 대회용 채점을 고를 때만 필요하므로 늘 `info`다(§24.1). `agent_terminal`은 1단 확인 화면의 `Blocker`에만 있다(에이전트 앱 터미널은 질의 `doctor`를 보낼 수 없다, §27.5). 문구 키는 `message`가 `onboard.check.<code>`, `fix`가 `Blocker.fix`와 같은 `onboard.fix.<code>`이고, 키마다 인자가 정해져 있다(§27.12).
 - 격리 쪽 점검은 없다(2026-12-09 격리 결정). `DockerDetect`는 대회용 Docker 채점을 고를 수 있는지만 정한다(§27.8 규칙 3). 호스트 샌드박스 점검과 `PlatformInfo.sandbox_backend`는 [보관 문서 B3](docs/archive/SECURITY_BACKLOG_FUTURE.md#b3)에 있다.
 - `TerminalInfo.select_bypass`는 문구 키다. Terminal.app "`⌘R`(보기 > 마우스 보고 허용 끄기) 또는 `fn`+드래그", iTerm2 "`⌥`+드래그", Ghostty·WezTerm·kitty·Alacritty·GNOME Terminal 등 "보통 `Shift`+드래그"(사람이 바꿔 두었을 수 있음).
 - **Linux의 Claude 작업자 전제:** 없다. Claude 작업자 샌드박스(`bwrap`·`socat`·AppArmor 전제)를 없앴으므로 감지도 막는 문제도 없다(2026-12-09 격리 결정, §34 질문 4).
@@ -4149,6 +4170,11 @@ class RawLogPage: attempt_id: str; page: int; pages: int; lines: tuple[DisplayTe
 **Feature Map 읽기(`U52`):** 파서와 Planner Lite가 다음 목표에서 지도를 읽는다. `FeatureMapRef`는 정본 `main`의 그 SHA에서 읽으므로 `RepoProfile`과 DB에 두지 않는다(프로필 해시가 카드마다 바뀌지 않게, §32.1). TUI는 질의 `feature_maps{repo_id}`로 목록과 `stale`을 받는다(§27.14).
 
 **품질 설정 키(`U49`, `U53`, `U54`, `U56`, §32.2):** `seed.guardrails`를 `light`·`off`로 낮추면 새 Seed의 병합 게이트가 약해지므로 `security="weaken"`(사람 전용 확인)이다. `quality.premise_review_after`(`0`·`2`만), `quality.arena`(`ask`·`off`), `quality.verify_share_target`은 끄거나 낮춰도 중립(`Enter`)이다. 플레이북은 전역 키 없이 목표마다 자동으로 고른다(화면 1의 `k`).
+
+**목록·맵 설정 값(`U6`, `U9`, `U17`, §32.2):** 설정 값은 대부분 `Scalar` 하나지만 `quota.save_order`는 목록(제공사 `vendor` 값, 앞에 있을수록 먼저 쓴다), `parser.pins`는 맵(역할 → `offering_id`)이다(`SettingKey.shape()`). 이 두 줄은 `value`가 `None`이고 지금 값을 `list`·`map`에 싣는다. 다른 줄은 `list`·`map`이 비었고, `entry`는 맵 줄의 선택지에만 있다. 디코더는 이 모양을 검사하지 않는다. 엔진이 이 모양대로 보내고, Mock 시험이 시나리오의 모든 줄을 확인한다.
+- `quota.save_order`: `options`는 순서에 넣을 수 있는 제공사(구독 경로가 연결된 회사)마다 한 줄이고 문구는 회사마다 키가 따로인 `value.vendor.<vendor>`다. 빈 목록은 미설정이라 "한도 아끼기"를 처음 고를 때 묻는다(§23.3 5번). 목록에 없는 제공사(나중에 연결한 회사)는 목록의 회사 뒤, API 키 앞에 쓴다. API 키는 목록에 들지 않고 늘 맨 끝이라(`U17`, §30 X17) 어떤 순서도 약화가 아니다.
+- `parser.pins`: `options`는 역할마다 그 역할의 실행 경로 순서(`RoleRouteView.order`, §27.3)에 있는 offering 한 줄씩(`value.offering{offering_id}`)과 고정을 푸는 `value = None` 한 줄(`value.pin_auto`)이고, 역할은 `entry`에만 있다. 맵에 없는 역할은 파서 자동이다. 목표 하나에만 거는 고정은 `GoalModelOverride.role_pins`(§27.14)이고 여기 값은 전역 고정이다. 판정 역할을 작업 역할과 같은 회사에 고정해 판정 다양성이 낮아져도 거절하지 않고 중립이며, 판정 배지(`JudgeDiversity`)가 그것을 보인다(§23.3 2번).
+- 바꾸기는 목록이면 `settings_set_list{key, values}`로 통째로, 맵이면 `settings_pin{role, offering_id}`로 한 칸씩 보낸다(`None`이면 풀기, §27.5). 모양이 다른 키, 모르는 회사나 겹친 회사, 모르는 역할, 그 역할이 쓰지 않는 offering은 엔진이 `rejected`(`error.bad_request`)로 답한다. 엔진은 `settings_set`처럼 전후를 비교해 등급을 정하고(§23.3), 두 키는 지금 늘 보통 확인 모달(`human_only = false`)이다. 확인 모달의 `op_label`은 `settings_set`처럼 인자 없는 `setting.<key>`다(새 값은 TUI가 보낸 요청에 있다).
 
 ### 27.11 플랫폼 경계 (OS 종속 기능)
 
@@ -4198,7 +4224,8 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 화면·기능 | 필요한 계약 | 시나리오 |
 |---|---|---|
 | 1단 확인 화면 | `DetectReport`, `OnboardProposal`, `Blocker` | `onboard_single_claude`, `onboard_two_clis`, `onboard_no_cli` |
-| 설정 `[o]`, 2단 승격 | `SettingsView`, `settings_set`, `settings_promote`, `NEEDS_CONFIRM` 응답(`human_only`) | `settings_default`, `settings_weaken_human_only`, `promote_macos`, `promote_linux` |
+| 설정 `[o]`, 2단 승격 | `SettingsView`, `SettingRow.list`·`map`, `settings_set`, `settings_set_list`, `settings_pin`, `settings_promote`, `NEEDS_CONFIRM` 응답(`human_only`) | `settings_default`, `settings_weaken_human_only`, `promote_macos`, `promote_linux` |
+| 통합 점검 `doctor`(`U5`) | `DoctorReport`, `DoctorFinding`, `CliDetect`, `LimitRow`, `PersonalSkill` | `doctor_report` |
 | 사람 전용 확인 모달(`Enter`) | `NEEDS_CONFIRM` 응답, `ConfirmChallenge`(`human_only=true`), `confirm` | `confirm_modal_human_only` |
 | 화면 0 입력·역질문 | `Phase0Session`, `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder` |
 | 화면 1 | `Blueprint`, `Violation`, `blueprint_*`, `countdown` | `s1_web`, `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_stale_confirm`, `s1_violations` |
@@ -4210,21 +4237,22 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | M1 미리 보기, 복사 | `PreviewInfo`(`proof`·`arena` 포함), `m1_preview_ready`, `CommandSpec` | `m1_preview_web` |
 | 피드백 영수증 | `feedback_submit`, `receipt` | `feedback_applied`, `feedback_archived` |
 | 패키지 요청 | `TodoItem(package_request)`, `PackageRequest`(`change` 포함), `package_decide` | `package_request_review`, `package_auto_logged` |
-| 개인 스킬 확인 | `PersonalSkill`, `SkillState`, `skills_confirm` | `skills_confirm_batch` |
+| 개인 스킬 확인·자동 매칭(`U35`, `U42`) | `PersonalSkill`(`host_only_hint`), `SkillState`, `skills_confirm`, `Blueprint.applied_skills` | `skills_confirm_batch`, `skills_auto_matched`(지금 내용을 확인한 스킬만 자동 적용), `skills_host_only`(호스트 도구가 필요한 스킬은 확인했어도 "이 환경에서 못 씀"으로 자동 매칭에서 빠짐) |
 | Live Peek | `PeekView`, `RawLogPage` | `peek_testing` |
 | 실행 구성 줄, `w` 화면 | `OrchestrationView`(`verify_share` 포함), `ModelInfo`, `orchestration` 이벤트 | `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet` |
-| 3탭 진단 | `FailureDiagnosis`, `hold_*`, `WorkspacePath` | `hold_three_strikes`, `hold_blocked` |
+| 3탭 진단 | `FailureDiagnosis`(`recommended_route`·`recommended_reason`), `hold_*`, `WorkspacePath`, `CauseExplain` | `hold_three_strikes`, `hold_blocked`, `s4_ask_ai_explain`(`5`를 누를 때만 묻고 답은 보기 전용, 사람이 고친 힌트도 사람 전용 확인), `s4_recommend_unseen_vendor`(카드 작업자가 아직 안 써 본 회사를 추천) |
 | 게이트 약화 감지(3탭 진단, `U55`) | `FailureDiagnosis`, `AttemptBrief.check_stage`(검사 코드 `gate_weakening`·`ratchet_regressed`, 파일·줄 사실) | `s4_gate_weakening` |
 | 전제 재점검(홈, 3탭 진단, `U54`) | `AttemptMode.PREMISE_REVIEW`, `CardRow.attempt_mode`, `premise_review_started`, `PremiseReport`, `PremiseBroken`(`Counterexample`·`weakens_acceptance`), `SpecAmendment`, `FailureDiagnosis.premise_report`, `hold_accept_replan` | `s4_premise_review`, `s4_premise_amendment_weaken`(기준 약화 재계획안이 Auto에서도 자동 적용되지 않고 사람 전용 확인을 기다림) |
 | 구동 증거 실패(`U51`) | `TodoItem(proof_failed)`, `proof_rerun`·`proof_fix_card`, `ProofArtifact`(`status="fail"`, `flaky`) | `s4_proof_failed`(정본 `main`의 필수 M1 증거 실패 → 미리 보기 대신 '지금 결정 필요' 항목) |
 | `hillclimb` 예산 소진(`U53`) | `TodoItem(hillclimb_decision)`, `hillclimb_decide`, `HillclimbStop`, `Outcome.NEGATIVE_RESULT` | `s4_hillclimb_decision` |
 | 되돌리기 어려운 변경(`U57`) | `CardRow.one_way`, `OneWayKind`, `OneWayFlag`, `TodoItem(one_way_review)`, `one_way_approve`·`one_way_hold`, `Briefing.one_way` | `s4_one_way_review` |
-| 화면 5, 착지, 되돌리기 | `Briefing`, `OutputBlock`, `landing`, `undo` | `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`, `s5_undo` |
+| 화면 5, 착지, 되돌리기 | `Briefing`, `OutputBlock`, `landing`, `undo`, `undo_goal` | `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`, `s5_undo`, `s5_undo_goal`(브랜치에 착지한 목표 전체를 역순으로 되돌림. 카드는 모두 `human_undo` 보류. 브랜치 정리 안내 문구 키 없음(계약 빈틈)) |
 | 화면 5 구동 증거(`U51`) | `Briefing.proof`, `ProofBundle`, `ProofArtifact`, `ProofKind`, `MetricValue`, `proof_ready`, `proof_open`, `proof_text`, `VerifyShare` | `s5_proof_web`(스크린샷 + 상태 차트), `s5_proof_cli`, `s5_proof_ml`(`metric` + `limit_check`) |
 | 화면 5 믿는 범위·달라진 점(`U50`, `U51`, `U54`) | `Briefing.trusted_base`(`TrustedBase`, "검사 못 돌림" 포함), `Briefing.amendments`(`SpecAmendment`), `Briefing.idle_rules`, `ProofArtifact.flaky` | `s5_trusted_base` |
 | 실수 구조화 제안(`U50`) | `Briefing.lessons`, `LessonCandidate`(`source`), `GuardKind`, `lesson_suggested`, `lesson_accept`, `lesson_dismiss` | `s5_lesson_suggest` |
 | `[b]` 지난 요약 | `Briefing(away/morning)` | `brief_away`, `brief_morning` |
-| `q` 모달, 복구 배너 | `EngineHealth.lease`, `RecoveryBanner`, `exit_choice`, `recovery_resume` | `exit_foreground_busy`, `recovery_lease_lost`, `recovery_restart` |
+| `q` 모달, 복구 배너 | `EngineHealth.lease`, `RecoveryBanner`, `exit_choice`, `recovery_resume` | `exit_foreground_busy`, `recovery_lease_lost`, `recovery_restart`, `s6_auto_resume_lease`(임대 끊김으로 멈춘 목표 둘을 묻지 않고 재개, 30분이 안 돼도 자리 비움 요약 배너, 보류는 그대로) |
+| 입력 칸 `Tab` 자동완성(`U28`, `U29`) | `autocomplete{prefix}`, `AutocompleteCandidate` | `autocomplete_ghost`(지금 상태에서 규칙으로 만든 후보, 작업자·모델 글 없음). 고스트 그리기와 `Tab` 채우기는 Track B 단위 시험 |
 | 붙여넣기 칩, IME, 클립보드, 마우스 전환(`Ctrl+T`) | 없음(TUI 안에서 끝남) | Track B 단위 시험 |
 
 0-B 완료 기준은 §33이다.
@@ -4305,7 +4333,7 @@ class ArenaOutcome:                                                             
 
 - **`LimitSafety.UNKNOWN`(`U20`, `U44`):** 사용률 모름 계정(§27.3)은 "사용률 모름 · 주의"만 보이고 자동 출발 카운트다운을 멈추지 않는다. 카운트다운은 모름이 아니고 넘침이 예상될 때만 멈춘다.
 - **`SkillState`(`U42`):** `PENDING` 첫 스캔 뒤 확인 전, `CHANGED` 확인 뒤 내용 해시가 바뀌어 다시 확인 대기, `CONFIRMED` 지금 해시가 확인한 해시(DB `personal_skills.confirmed_sha256`)와 같음, `DISABLED` 사람이 제외했거나 비밀값 검사에 걸려 자동으로 빠짐(값은 보이지 않음). 작업자에게는 `CONFIRMED`만 가고, 도는 시도는 시작 때의 사본을 쓴다. 전달 방식은 §24.4다.
-- **액션·질의 확장:** `hold_ask_ai{card_id}`(U27, 보기 전용 `CauseExplain`), `card_set_model{card_id, offering_id}`(U21), `goal_set_models{goal_id, override: GoalModelOverride}`(U14), `undo_goal{goal_id}`(U32), `skill_set_excluded{skill_id, excluded}`(U35, 제외하면 `DISABLED`), `skills_confirm{skill_ids, sha256s}`(U42, 중립이라 목록 화면에서 `Enter` 한 번으로 보내고 사람 전용 확인·별도 확인 모달은 없다. 에이전트 앱 터미널은 보낼 수 없다). `settings_set` 키에 `ui.mouse`(U3, 다음 시작의 기본값. 작업 중 `Ctrl+T`는 저장하지 않는 세션 전환, U47)·`quota.save_order`(U17)·`credits.api_daily_cap_usd`(U11)·`credits.api_use_when`(U11)·`skills.auto_scan`(U35)·`parser.enabled`(U6)·`parser.pins`(U6, U9. 역할 → offering_id, 중립)를 더한다. 읽기 전용 질의에 `doctor`(U5), `skills`(U35), `autocomplete{prefix}`(U28), `feature_maps{repo_id}`(U52, `FeatureMapRef` 목록)를 더한다. 품질 전략 액션(`blueprint_set_playbook`, `lesson_accept`, `lesson_dismiss`, `proof_open`, `proof_rerun`, `proof_fix_card`, `arena_pick`, `arena_drop_graft`, `hold_accept_replan`, `hillclimb_decide`, `one_way_approve`, `one_way_hold`)과 질의(`proof`, `proof_text`, `lesson`, `lessons`, `arena`)는 §27.5에 있다.
+- **액션·질의 확장:** `hold_ask_ai{card_id}`(U27, 보기 전용 `CauseExplain`), `card_set_model{card_id, offering_id}`(U21), `goal_set_models{goal_id, override: GoalModelOverride}`(U14), `undo_goal{goal_id}`(U32), `skill_set_excluded{skill_id, excluded}`(U35, 제외하면 `DISABLED`), `skills_confirm{skill_ids, sha256s}`(U42, 중립이라 목록 화면에서 `Enter` 한 번으로 보내고 사람 전용 확인·별도 확인 모달은 없다. 에이전트 앱 터미널은 보낼 수 없다). `SettingKey`에 `ui.mouse`(U3, 다음 시작의 기본값. 작업 중 `Ctrl+T`는 저장하지 않는 세션 전환, U47)·`quota.save_order`(U17)·`credits.api_daily_cap_usd`(U11)·`credits.api_use_when`(U11)·`skills.auto_scan`(U35)·`parser.enabled`(U6)·`parser.pins`(U6, U9. 역할 → offering_id, 중립)를 더한다. 그중 `quota.save_order`는 목록, `parser.pins`는 맵이라 `settings_set_list`·`settings_pin`(§27.5)으로 바꾸고 `SettingRow.list`·`map`(§27.10)으로 읽는다. 나머지 키는 `settings_set`으로 바꾼다. 읽기 전용 질의에 `doctor`(U5, 답은 `DoctorReport`, §27.10), `skills`(U35), `autocomplete{prefix}`(U28), `feature_maps{repo_id}`(U52, `FeatureMapRef` 목록)를 더한다. 품질 전략 액션(`blueprint_set_playbook`, `lesson_accept`, `lesson_dismiss`, `proof_open`, `proof_rerun`, `proof_fix_card`, `arena_pick`, `arena_drop_graft`, `hold_accept_replan`, `hillclimb_decide`, `one_way_approve`, `one_way_hold`)과 질의(`proof`, `proof_text`, `lesson`, `lessons`, `arena`)는 §27.5에 있다.
 - **`FailureDiagnosis` 확장(장면 4):** `blocked_dependents: int`("이 카드를 기다리는 카드 n장"), `recommended_route: RouteOption | None` + `recommended_reason: MessageRef | None`(U26, 아직 안 써 본 회사 추천 1개). 전제 재점검(`U54`)용으로 `premise_report: PremiseReport | None`(§27.4. 마지막 시도가 전제 재점검이었으면 전제 보고와 재계획안)과 `same_gate: MessageRef | None`(앞 두 실패의 같은 관문, 예: "수락 테스트 test_login_rejects_bad_password 2회")을 더한다. 시도마다의 방식은 `AttemptBrief.mode`(§27.10)다.
 - **`Blueprint`·`PlanPreview` 확장:** `Blueprint`에 값별 `field_origins: Mapping[str, FieldOrigin]`(U12, 키는 `contracts.work.landing.target` 같은 필드 경로), `eta: EtaEstimate`(U13·U16, 화면 1의 임시 추정이라 `provisional=True`), `applied_skills: tuple[str, ...]`(U35, U42. 시도 기록 `attempts.skills_used`에는 이름과 sha256)를 더하고, `PlanPreview`에 `m1_eta: EtaEstimate`·`total_eta: EtaEstimate`(U19, 카드가 정해진 뒤 다시 계산해 `provisional=False`)와 `limit_safety: LimitSafety`(U20·U44, 계획 전체의 판정. 카운트다운을 멈추는 값은 §26.13)를 더한다. 새 필드는 모두 필수 키다.
 - **`MockEngine` 시나리오 보강:** `s4_ask_ai_explain`, `s4_recommend_unseen_vendor`, `s5_undo_goal`, `s6_auto_resume_lease`, `skills_auto_matched`, `skills_host_only`(외부 행동이 필요한 스킬이 "이 환경에서 못 씀"으로 자동 매칭에서 빠짐), `autocomplete_ghost`, `doctor_report`. 품질 전략 시나리오는 §27.13 표에 있다.
