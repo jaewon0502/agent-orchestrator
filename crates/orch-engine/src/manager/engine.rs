@@ -82,6 +82,7 @@ pub struct Engine<'a> {
     pub(super) offerings: &'a [Offering],
     pub(super) verifiers: &'a [Offering],
     pub(super) ports: Ports<'a>,
+    pub(super) places: Option<super::places::Places<'a>>,
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
     unavailable: orch_store::routes::Unavailable,
@@ -105,6 +106,7 @@ impl<'a> Engine<'a> {
             offerings,
             verifiers: offerings,
             ports,
+            places: None,
             retry_at: BTreeMap::new(),
             stops: Vec::new(),
             unavailable: Default::default(),
@@ -289,6 +291,10 @@ impl<'a> Engine<'a> {
                 first.get_or_insert(e);
             }
         };
+        let now = self.now();
+        if let Some(places) = &mut self.places {
+            places.sample(now, &[]);
+        }
         phase(self.promote());
         if !paused {
             phase(self.dispatch(&[CardState::Judging], Self::dispatch_judge));

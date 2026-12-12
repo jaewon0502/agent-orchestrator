@@ -92,9 +92,14 @@ impl Engine<'_> {
                 routes.retain(|o| !retry.avoid.contains(&o.id));
             }
             let ladder = router::effort_ladder(&routes, card.spec.size_planned);
-            if let Some((o, effort)) = router::ladder_step(&ladder, lin.strikes as usize)
-                && self.attempt(card, &cards, o, effort.as_deref())?
-            {
+            let Some((o, effort)) = router::ladder_step(&ladder, lin.strikes as usize) else {
+                continue;
+            };
+            let peak = crate::admission::prior_peak(&o.harness, card.spec.kind, None, None);
+            if !self.may_start_worker(peak)? {
+                break;
+            }
+            if self.attempt(card, &cards, o, effort.as_deref())? {
                 return Ok(true);
             }
         }
@@ -204,7 +209,13 @@ impl Engine<'_> {
             start_tree: &start,
             seed_tree: seed.as_deref(),
         };
+        if let Some(places) = &mut self.places {
+            places.gate.record_admit(&id, now);
+        }
         let result = self.ports.worker.run(job);
+        if let Some(places) = &mut self.places {
+            places.gate.record_ended(&id);
+        }
         if let Err(e) = self.finish(job, result) {
             // A failed store write may leave a live row even without a process restart.
             self.recovered = false;

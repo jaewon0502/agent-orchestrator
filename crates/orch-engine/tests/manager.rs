@@ -1236,3 +1236,59 @@ fn a_refused_vendor_is_never_a_fallback_for_an_avoided_worker() {
     assert_eq!(f.state(CARD), "held");
     assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
 }
+
+#[test]
+fn local_admission_delays_the_attempt_and_reports_each_reason_once() {
+    use orch_engine::admission::{MacPoint, Mode};
+    use orch_engine::manager::places::Places;
+
+    let mut f = Fixture::new(false);
+    f.worker.results.push_back(blocked(None));
+    let clock = Manual(std::cell::Cell::new(100.0));
+    let mut readings = VecDeque::from([
+        None,
+        None,
+        Some(MacPoint {
+            ts: 101.0,
+            h: 64 << 30,
+            pressure: "normal".into(),
+            disk_free: Some(120 << 30),
+            ..MacPoint::default()
+        }),
+    ]);
+    let mut measure = || readings.pop_front().expect("unexpected measurement");
+    let mut engine = f
+        .timed(&clock)
+        .with_places(Places::new(&mut measure, Mode::Max));
+    assert!(engine.tick().unwrap());
+    assert!(!engine.tick().unwrap());
+    assert_eq!(
+        read::get_card(engine.connection(), CARD)
+            .unwrap()
+            .unwrap()
+            .state,
+        "ready"
+    );
+    assert!(
+        read::list_attempts_for_card(engine.connection(), CARD)
+            .unwrap()
+            .is_empty()
+    );
+    let events = read::list_events(engine.connection(), None, None, 100).unwrap();
+    let blocks: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "admission_blocked")
+        .collect();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].subject_ids["host"], "mac");
+    assert!(blocks[0].payload["reasons"][0].is_string());
+    clock.0.set(101.0);
+    assert!(engine.tick().unwrap());
+    assert_eq!(
+        read::list_attempts_for_card(engine.connection(), CARD)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(f.worker.steps.len(), 1);
+}
