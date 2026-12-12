@@ -7681,3 +7681,601 @@ mod hold_diagnosis_quality {
         all_used(&mock);
     }
 }
+
+/// The relay of DESIGN.md §33 item 8: the path screen 0 → 1 → 2 → 3 → M1 preview → feedback
+/// receipt → package request → three-tab diagnosis → completion briefing → one-click landing →
+/// undo → automatic-stop recovery, laid out stop by stop in that order, each stop held against the
+/// phase the stop before it ended in.
+///
+/// Not every stop starts there. Of the eleven pairs of neighbouring stops, eight hand off: the
+/// stop starts in the phase the stop before ended in. The one-click landing does not start where
+/// the completion briefing ended: no scenario starts in `briefing`, so s5_landing_branch starts in
+/// `running` and its script replays s5_web's arrival in `briefing` before the person lands
+/// (`Entry::Replays`). The undo and the automatic-stop recovery are known gaps (`Entry::Gap`).
+///
+/// "Phase" is DESIGN.md §25.0's: the `GoalPhase` of the goal a stop is about, the one state
+/// machine a goal goes through from screen 0 to landing. The §25.0 table gives each phase its
+/// screen and its v4 `goals.state`, and the phases of screens 0 to 3 are also kept in the goal's
+/// phase 0 session, which must agree. Inside `running` the quality steps (card states, attempt
+/// modes, a milestone's end such as the M1 preview) are not phases ("위 그림과 표는 그대로다"),
+/// so the stops inside `running` hand off on `running` alone, and this test does not order the
+/// four of them (M1 preview, feedback receipt, package request, diagnosis): feedback_applied,
+/// package_request_review and the holds all start before m1_preview_web's preview is up. What
+/// makes a scenario show its stop beyond the phases is the stop's `shows`; the rest of what it
+/// shows is its flow test's. Card rows are not compared across scenarios: each scenario is its
+/// own fixture of a goal, not one timeline, and goal ids differ between stops, so only the phase
+/// of the goal each scenario is about is compared, never ids.
+mod hand_off {
+    use super::*;
+
+    /// This file, to find the flow tests the stops name (tests inside the other modules are private
+    /// to them, so a stop cannot hold them as functions).
+    const SOURCE: &str = include_str!("scenarios.rs");
+
+    /// One scenario of a stop.
+    struct Play {
+        scenario: &'static str,
+        /// The goal the stop is about in this scenario.
+        goal: &'static str,
+        /// The flow test of the scenario, in this file.
+        flow: &'static str,
+        /// The person's part of the stop once the script has played: what takes the goal to where
+        /// the stop ends.
+        act: fn(&mut MockEngine),
+    }
+
+    /// How a stop starts against the stop before it.
+    enum Entry {
+        /// The first stop: a new goal in `intake`, the first phase of §25.0.
+        First,
+        /// Its scenarios start in the phase the stop before ended in.
+        Hands,
+        /// Not a hand-off: its scenarios start where the stop before started and their script
+        /// plays that stop's arrival again, so the person acts in the phase the stop before ended
+        /// in. They end in `end`, so a stop that never gets there fails at itself.
+        Replays { end: GoalPhase, why: &'static str },
+        /// A known gap: no scenario of the stop starts, or has the person act, in the phase the
+        /// stop before ended in; the person acts in `acts_in`. The relay fails once the gap closes,
+        /// so that the entry becomes `Hands` or `Replays`.
+        Gap {
+            acts_in: GoalPhase,
+            why: &'static str,
+        },
+    }
+
+    struct Stop {
+        name: &'static str,
+        entry: Entry,
+        /// What every scenario of the stop shows of it beyond the phases, so that neither another
+        /// scenario of the same phases nor a person who does nothing passes for the stop.
+        shows: fn(&Seen) -> bool,
+        plays: &'static [Play],
+    }
+
+    /// The path of DESIGN.md §33 item 8, in order.
+    const STOPS: &[Stop] = &[
+        Stop {
+            name: "screen 0",
+            entry: Entry::First,
+            shows: its_phases,
+            plays: &[Play {
+                scenario: "s0_three_questions",
+                goal: "G1",
+                flow: "s0_three_questions_records_three_kinds_of_answer_then_makes_the_blueprint",
+                act: answer_three_ways,
+            }],
+        },
+        Stop {
+            name: "screen 1",
+            entry: Entry::Hands,
+            shows: its_phases,
+            plays: &[Play {
+                scenario: "s1_web",
+                goal: "G1",
+                flow: "s1_web_confirms_and_moves_to_preparation",
+                act: confirm_blueprint,
+            }],
+        },
+        Stop {
+            name: "screen 2",
+            entry: Entry::Hands,
+            shows: its_phases,
+            plays: &[Play {
+                scenario: "s2_progress_ok",
+                goal: "G1",
+                flow: "s2_progress_ok_runs_six_steps_in_order_then_plans",
+                act: watch,
+            }],
+        },
+        Stop {
+            name: "screen 3",
+            entry: Entry::Hands,
+            shows: its_phases,
+            plays: &[Play {
+                scenario: "s3_launch_countdown",
+                goal: "G1",
+                flow: "s3_launch_countdown_starts_by_itself_after_twenty_seconds",
+                act: watch,
+            }],
+        },
+        Stop {
+            name: "M1 preview",
+            entry: Entry::Hands,
+            shows: m1_preview_comes_up,
+            plays: &[Play {
+                scenario: "m1_preview_web",
+                goal: "G1",
+                flow: "m1_preview_web_follows_the_main_proof_and_shows_it_before_the_command_and_the_diff",
+                act: watch,
+            }],
+        },
+        Stop {
+            name: "feedback receipt",
+            entry: Entry::Hands,
+            shows: feedback_is_applied,
+            plays: &[Play {
+                scenario: "feedback_applied",
+                goal: "G1",
+                flow: "feedback_applied_changes_only_unstarted_cards_and_the_received_receipt_turns_applied",
+                act: give_feedback,
+            }],
+        },
+        Stop {
+            name: "package request",
+            entry: Entry::Hands,
+            shows: package_request_is_decided,
+            plays: &[Play {
+                scenario: "package_request_review",
+                goal: "G1",
+                flow: "package_request_review_waits_for_one_key_approve_or_reject_and_counts_no_strike",
+                act: decide_packages,
+            }],
+        },
+        Stop {
+            name: "three-tab diagnosis (AI cause question, hint, hand fix)",
+            entry: Entry::Hands,
+            shows: hold_is_released,
+            plays: &[
+                Play {
+                    scenario: "hold_three_strikes",
+                    goal: "G1",
+                    flow: "hold_three_strikes_asks_the_ai_read_only_and_unholds_only_through_the_human_only_confirm",
+                    act: ask_the_ai_then_hint,
+                },
+                Play {
+                    scenario: "hold_blocked",
+                    goal: "G1",
+                    flow: "hold_blocked_adds_no_strike_and_a_hand_fix_goes_back_through_the_checks",
+                    act: fix_by_hand,
+                },
+            ],
+        },
+        Stop {
+            name: "completion briefing",
+            entry: Entry::Hands,
+            shows: briefing_is_read,
+            plays: &[Play {
+                scenario: "s5_web",
+                goal: "G3",
+                flow: "s5_web_opens_only_on_request_with_the_proof_inline_and_the_diff_one_key_away",
+                act: read_briefing,
+            }],
+        },
+        Stop {
+            name: "one-click landing",
+            entry: Entry::Replays {
+                end: GoalPhase::Landed,
+                why: "no scenario starts in briefing; s5_landing_branch replays s5_web's arrival \
+                      from running",
+            },
+            shows: its_phases,
+            plays: &[Play {
+                scenario: "s5_landing_branch",
+                goal: "G3",
+                flow: "s5_landing_branch_asks_one_ordinary_confirm_then_lands_on_the_orch_branch",
+                act: land_on_the_branch,
+            }],
+        },
+        Stop {
+            name: "undo",
+            entry: Entry::Gap {
+                acts_in: GoalPhase::Briefing,
+                why: "s5_undo undoes from the briefing before any landing; no scenario undoes a \
+                      landed goal, which §25.6 allows (the revert goes to the landed target too)",
+            },
+            shows: last_merge_is_undone,
+            plays: &[Play {
+                scenario: "s5_undo",
+                goal: "G3",
+                flow: "s5_undo_reverts_the_last_card_once_and_holds_it_without_a_strike",
+                act: undo_the_last_card,
+            }],
+        },
+        Stop {
+            name: "automatic-stop recovery",
+            entry: Entry::Gap {
+                acts_in: GoalPhase::Running,
+                why: "recovery resumes goals stopped in running, launching or preparing (§26.6) and \
+                      both recovery scenarios are of running goals, while the undo leaves its goal \
+                      in briefing with the reverted card held; §25.0 has no way from briefing \
+                      back to running",
+            },
+            shows: goal_is_recovered,
+            plays: &[
+                Play {
+                    scenario: "recovery_restart",
+                    goal: "G3",
+                    flow: "recovery_restart_resumes_by_itself_and_leaves_a_held_card_to_the_person",
+                    act: watch,
+                },
+                Play {
+                    scenario: "recovery_lease_lost",
+                    goal: "G3",
+                    flow: "recovery_lease_lost_resumes_the_banner_goals_without_asking_and_keeps_a_card_stop",
+                    act: resume_the_banner_goals,
+                },
+            ],
+        },
+    ];
+
+    /// Where a scenario starts, where its script leaves the person, and where the stop ends.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Leg {
+        start: GoalPhase,
+        acts_in: GoalPhase,
+        end: GoalPhase,
+    }
+
+    /// The phase of `goal`, which its phase 0 session agrees with: a goal on screens 0 to 3 has one
+    /// in the same phase, a goal past them none (§25.0, `is_phase0`).
+    #[track_caller]
+    fn phase_of(st: &Snapshot, scenario: &str, goal: &str) -> GoalPhase {
+        let row = st
+            .goals
+            .iter()
+            .find(|g| g.goal_id == goal)
+            .unwrap_or_else(|| panic!("{scenario}: no goal {goal} at seq {}", st.seq));
+        let sessions: Vec<GoalPhase> = st
+            .phase0
+            .iter()
+            .filter(|p| p.goal_id == goal)
+            .map(|p| p.phase)
+            .collect();
+        let want = if is_phase0(row.phase) {
+            vec![row.phase]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            sessions, want,
+            "{scenario}: the phase 0 session of {goal} at seq {}",
+            st.seq
+        );
+        row.phase
+    }
+
+    /// The play's flow test is a test in this file that loads the play's scenario, and a scenario
+    /// with scripted responses is one whose flow test acts them all (`ACTED`).
+    #[track_caller]
+    fn has_flow_test(play: &Play, mock: &MockEngine) {
+        let Play { scenario, flow, .. } = play;
+        let at = SOURCE
+            .find(&format!("fn {flow}()"))
+            .unwrap_or_else(|| panic!("{scenario}: no flow test {flow}"));
+        assert!(
+            SOURCE[..at].trim_end().ends_with("#[test]"),
+            "{scenario}: {flow} is not a test"
+        );
+        let body = &SOURCE[at..];
+        let body = &body[..body.find("#[test]").unwrap_or(body.len())];
+        assert!(
+            body.contains(&format!("MockEngine::load(\"{scenario}\")")),
+            "{scenario}: {flow} plays another scenario"
+        );
+        if !mock.unused_responses().is_empty() {
+            assert!(
+                ACTED.contains(scenario),
+                "{scenario}: no flow test acts its responses"
+            );
+        }
+    }
+
+    /// A play as its stop's `shows` sees it: the states where the scenario starts, where its script
+    /// leaves the person and where the stop ends, and what the person's part made the engine send.
+    struct Seen<'a> {
+        goal: &'a str,
+        start: Snapshot,
+        acts_in: Snapshot,
+        end: &'a Snapshot,
+        acted: &'a [UxEvent],
+    }
+
+    /// Play the scenario through the Mock and the reducer, then the person's part of the stop.
+    fn run(stop: &Stop, play: &Play) -> Leg {
+        let Play { scenario, goal, .. } = play;
+        let mut mock = MockEngine::load(scenario).unwrap_or_else(|e| panic!("{scenario}: {e}"));
+        has_flow_test(play, &mock);
+        let first = mock.scenario_start();
+        let start = phase_of(&first, scenario, goal);
+        mock.play_to_end()
+            .unwrap_or_else(|e| panic!("{scenario}: {e}"));
+        let acts_in = phase_of(mock.state(), scenario, goal);
+        let (left, sent) = (mock.state().clone(), mock.sent().len());
+        (play.act)(&mut mock);
+        let end = phase_of(mock.state(), scenario, goal);
+        let seen = Seen {
+            goal,
+            start: first,
+            acts_in: left,
+            end: mock.state(),
+            acted: &mock.sent()[sent..],
+        };
+        assert!(
+            (stop.shows)(&seen),
+            "{scenario} does not show the {}",
+            stop.name
+        );
+        let replayed = reduce_all(&mock.scenario_start(), mock.sent())
+            .unwrap_or_else(|e| panic!("{scenario}: {e}"));
+        assert_eq!(&replayed, mock.state(), "{scenario}");
+        Leg {
+            start,
+            acts_in,
+            end,
+        }
+    }
+
+    #[test]
+    fn the_stops_of_the_path_hand_off_phase_by_phase_except_the_named_replay_and_gaps() {
+        let mut before: Option<(&str, Leg)> = None;
+        for stop in STOPS {
+            let name = stop.name;
+            // The scenarios of a stop are one stop: they start, hand over and end alike.
+            let legs: Vec<(&str, Leg)> = stop
+                .plays
+                .iter()
+                .map(|p| (p.scenario, run(stop, p)))
+                .collect();
+            let (first, leg) = legs[0];
+            for (scenario, l) in &legs {
+                assert_eq!(*l, leg, "{name}: {scenario} against {first}");
+            }
+            match (&stop.entry, before) {
+                (Entry::First, None) => assert_eq!(leg.start, GoalPhase::Intake, "{name}"),
+                (Entry::Hands, Some((prev_name, prev))) => assert_eq!(
+                    leg.start, prev.end,
+                    "{name} starts in {:?}, {prev_name} ended in {:?}",
+                    leg.start, prev.end
+                ),
+                (Entry::Replays { end, why }, Some((prev_name, prev))) => {
+                    assert_eq!(
+                        (leg.start, leg.acts_in),
+                        (prev.start, prev.end),
+                        "{name} does not replay {prev_name} ({why})"
+                    );
+                    assert_eq!(leg.end, *end, "{name}");
+                }
+                (Entry::Gap { acts_in, why }, Some((prev_name, prev))) => {
+                    assert_eq!(leg.acts_in, *acts_in, "{name}");
+                    assert!(
+                        leg.start != prev.end && leg.acts_in != prev.end,
+                        "{name}: the gap after {prev_name} has closed ({why})"
+                    );
+                }
+                _ => panic!("{name}: only the first stop is Entry::First"),
+            }
+            before = Some((name, leg));
+        }
+    }
+
+    /// Enter on the modal a `needs_confirm` answer opened.
+    #[track_caller]
+    fn enter(mock: &mut MockEngine, asked: ActionResponse) -> ActionStatus {
+        assert_eq!(asked.status, ActionStatus::NeedsConfirm);
+        let challenge_id = asked.challenge.expect("a challenge").challenge_id;
+        act_ok(
+            mock,
+            "enter",
+            ActionKind::Confirm,
+            ActionParams::Confirm { challenge_id },
+        )
+    }
+
+    /// Send one action with no item or target.
+    fn ask(mock: &mut MockEngine, params: ActionParams) -> ActionResponse {
+        mock.act(&request("ask", params.action(), None, params))
+            .unwrap()
+    }
+
+    /// Nothing to press: the stop goes on by itself.
+    fn watch(_: &mut MockEngine) {}
+
+    /// Screens 0 to 3 and the landing are phases of their own (§25.0): the leg shows them.
+    fn its_phases(_: &Seen) -> bool {
+        true
+    }
+
+    /// A line of `kind` waits for the person where they act, and their part clears it.
+    fn clears(seen: &Seen, kind: TodoKind) -> bool {
+        let has = |st: &Snapshot| {
+            st.todo
+                .decide_now
+                .iter()
+                .chain(&st.todo.fyi)
+                .any(|i| i.kind == kind)
+        };
+        has(&seen.acts_in) && !has(seen.end)
+    }
+
+    /// The goal's M1 preview is not up when the scenario starts and is up where the person acts.
+    fn m1_preview_comes_up(seen: &Seen) -> bool {
+        let up = |st: &Snapshot| {
+            st.goals
+                .iter()
+                .any(|g| g.goal_id == seen.goal && g.preview_ready)
+        };
+        !up(&seen.start) && up(&seen.acts_in)
+    }
+
+    /// The person's feedback comes back as the goal's receipt, received and then applied.
+    fn feedback_is_applied(seen: &Seen) -> bool {
+        let states: Vec<&str> = seen
+            .acted
+            .iter()
+            .filter_map(|e| match &e.body {
+                UxEventBody::Receipt { goal_id, state, .. } if goal_id == seen.goal => {
+                    Some(state.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        states == ["received", "applied"]
+    }
+
+    /// A package request waits for the person, who decides it.
+    fn package_request_is_decided(seen: &Seen) -> bool {
+        clears(seen, TodoKind::PackageRequest)
+    }
+
+    /// A held card waits for its unhold, and the diagnosis releases it.
+    fn hold_is_released(seen: &Seen) -> bool {
+        clears(seen, TodoKind::Unhold)
+    }
+
+    /// The briefing waits unread, and the person opens it.
+    fn briefing_is_read(seen: &Seen) -> bool {
+        clears(seen, TodoKind::BriefingUnread)
+    }
+
+    /// The person's undo of the goal's last merge is done.
+    fn last_merge_is_undone(seen: &Seen) -> bool {
+        seen.acted.iter().any(|e| {
+            matches!(&e.body, UxEventBody::Undo { goal_id, state, .. }
+                if goal_id == seen.goal && state == "done")
+        })
+    }
+
+    /// The recovery banner names the goal where the person acts, and the engine runs at the end.
+    fn goal_is_recovered(seen: &Seen) -> bool {
+        let named = seen
+            .acts_in
+            .recovery
+            .as_ref()
+            .is_some_and(|r| r.goal_ids.iter().any(|g| g == seen.goal));
+        named && seen.end.engine.state == EngineState::Running
+    }
+
+    /// Screen 0: the three questions answered three ways, then Enter.
+    fn answer_three_ways(mock: &mut MockEngine) {
+        for (qid, choice, free) in [
+            ("q1", AnswerChoice::Opt1, None),
+            ("q2", AnswerChoice::Free, Some("up to 50MB")),
+            ("q3", AnswerChoice::AiDecide, None),
+        ] {
+            let r = mock.act(&answer(qid, qid, choice, free)).unwrap();
+            assert_eq!(r.status, ActionStatus::Done, "{qid}");
+        }
+        let done = ActionParams::Phase0QuestionsDone {};
+        assert_eq!(
+            act_ok(mock, "d", ActionKind::Phase0QuestionsDone, done),
+            ActionStatus::Accepted
+        );
+    }
+
+    /// Screen 1: Enter confirms the blueprint on screen.
+    fn confirm_blueprint(mock: &mut MockEngine) {
+        let bp = blueprint_of(mock);
+        let r = mock.act(&confirm_request("c", &bp)).unwrap();
+        assert_eq!(r.status, ActionStatus::Accepted);
+    }
+
+    /// Feedback on the running goal: its receipt comes back received, then applied.
+    fn give_feedback(mock: &mut MockEngine) {
+        let params = ActionParams::FeedbackSubmit {
+            goal_id: "G1".into(),
+            text: "colour the map pins by rating".into(),
+        };
+        assert_eq!(ask(mock, params).status, ActionStatus::Accepted);
+    }
+
+    /// Enter approves one request, x rejects the other.
+    fn decide_packages(mock: &mut MockEngine) {
+        for (id, decision, status) in [
+            ("D7", "approve", ActionStatus::Accepted),
+            ("D8", "reject", ActionStatus::Done),
+        ] {
+            let params = ActionParams::PackageDecide {
+                request_id: id.into(),
+                decision: decision.into(),
+            };
+            let item = format!("package_request:{id}");
+            let r = request(id, ActionKind::PackageDecide, Some(&item), params);
+            assert_eq!(mock.act(&r).unwrap().status, status, "{id}");
+        }
+    }
+
+    /// 5 asks the AI for the cause (view-only), then 1 a hint, confirmed.
+    fn ask_the_ai_then_hint(mock: &mut MockEngine) {
+        let card_id = || "C00014".to_owned();
+        let r = ask(mock, ActionParams::HoldAskAi { card_id: card_id() });
+        assert_eq!(r.status, ActionStatus::Done);
+        let hint = ActionParams::HoldRetryHint {
+            card_id: card_id(),
+            hint: "check the empty input first".into(),
+        };
+        let asked = ask(mock, hint);
+        assert_eq!(enter(mock, asked), ActionStatus::Done);
+    }
+
+    /// 4 opens the human workspace, then 'done', confirmed.
+    fn fix_by_hand(mock: &mut MockEngine) {
+        let card_id = || "C00012".to_owned();
+        let r = ask(mock, ActionParams::HoldOpenWorkspace { card_id: card_id() });
+        assert_eq!(r.status, ActionStatus::Done);
+        let asked = ask(mock, ActionParams::HoldWorkspaceDone { card_id: card_id() });
+        assert_eq!(enter(mock, asked), ActionStatus::Accepted);
+    }
+
+    /// Opening the briefing from its line marks it read.
+    fn read_briefing(mock: &mut MockEngine) {
+        let params = ActionParams::BriefingMarkRead {
+            briefing_id: "B7".into(),
+        };
+        assert_eq!(ask(mock, params).status, ActionStatus::Done);
+    }
+
+    /// 2 lands on the default target, the orch branch, then Enter.
+    fn land_on_the_branch(mock: &mut MockEngine) {
+        let params = ActionParams::LandingApply {
+            goal_id: "G3".into(),
+            target: LandingTarget::Branch,
+        };
+        let asked = ask(mock, params);
+        assert_eq!(enter(mock, asked), ActionStatus::Accepted);
+    }
+
+    /// 4 undoes the last card's merge, then Enter.
+    fn undo_the_last_card(mock: &mut MockEngine) {
+        let merge_id = mock.sent().iter().rev().find_map(|e| match &e.body {
+            UxEventBody::Merged { merge_id, .. } => Some(merge_id.clone()),
+            _ => None,
+        });
+        let params = ActionParams::UndoLastMerge {
+            goal_id: Some("G3".into()),
+            repo_id: None,
+        };
+        let mut undo = request("u", ActionKind::UndoLastMerge, None, params);
+        undo.expect.merge_id = merge_id;
+        let asked = mock.act(&undo).unwrap();
+        assert_eq!(enter(mock, asked), ActionStatus::Accepted);
+    }
+
+    /// The screen resumes the banner's goals itself, without asking.
+    fn resume_the_banner_goals(mock: &mut MockEngine) {
+        let banner = mock.state().recovery.clone().expect("a recovery banner");
+        let params = ActionParams::RecoveryResume {
+            goal_ids: banner.goal_ids,
+        };
+        assert_eq!(ask(mock, params).status, ActionStatus::Done);
+    }
+}
