@@ -84,6 +84,8 @@ pub struct Engine<'a> {
     pub(super) ports: Ports<'a>,
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
+    pub(super) git_failures: u32,
+    pub(super) probe_after: Option<f64>,
 }
 
 impl<'a> Engine<'a> {
@@ -103,6 +105,8 @@ impl<'a> Engine<'a> {
             ports,
             retry_at: BTreeMap::new(),
             stops: Vec::new(),
+            git_failures: 0,
+            probe_after: None,
         }
     }
 

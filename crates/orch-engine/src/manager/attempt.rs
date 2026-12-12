@@ -34,7 +34,13 @@ impl Engine<'_> {
         for card in ready {
             if !self.due(&card.id)
                 || cards.iter().any(|c| {
-                    c.lineage_id == card.lineage_id
+                    (c.lineage_id == card.lineage_id
+                        || c.spec.owns_paths.iter().any(|p| {
+                            card.spec
+                                .owns_paths
+                                .iter()
+                                .any(|q| crate::protected::globs_may_overlap(p, q, true))
+                        }))
                         && matches!(
                             c.state,
                             CardState::Running
@@ -59,10 +65,10 @@ impl Engine<'_> {
                 .iter()
                 .filter(|o| {
                     self.available(o)
-                        && self
-                            .verifiers
-                            .iter()
-                            .any(|v| !router::same_model(&o.model, &v.model))
+                        && (card.spec.kind != CardKind::Build
+                            || self.verifiers.iter().any(|v| {
+                                self.available(v) && !router::same_model(&o.model, &v.model)
+                            }))
                 })
                 .cloned()
                 .collect();
@@ -74,8 +80,10 @@ impl Engine<'_> {
                 routes.retain(|o| o.id != author.offering_id);
             }
             let ladder = router::effort_ladder(&routes, card.spec.size_planned);
-            if let Some((o, effort)) = router::ladder_step(&ladder, lin.strikes as usize) {
-                return self.attempt(card, &cards, o, effort.as_deref());
+            if let Some((o, effort)) = router::ladder_step(&ladder, lin.strikes as usize)
+                && self.attempt(card, &cards, o, effort.as_deref())?
+            {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -149,7 +157,6 @@ impl Engine<'_> {
                 },
             )?;
             state(tx, c, "running", now)?;
-            kv_set(tx, &key(c, "resume_seed"), &Value::Null, now)?;
             event(
                 tx,
                 "attempt_started",
@@ -241,6 +248,9 @@ impl Engine<'_> {
             "leaked":false,"result_tree":tree,"changed":changed,"claims":null,"at":now});
         write(self.conn, |tx| {
             work::set_attempt_end_mark(tx, id, &mark)?;
+            if tree.is_some() && read::kv_get(tx, &key(c, "resume_seed"))?.is_some() {
+                kv_set(tx, &key(c, "resume_seed"), &Value::Null, now)?;
+            }
             work::finish_attempt(
                 tx,
                 id,
@@ -313,9 +323,9 @@ impl Engine<'_> {
             .result_tree
             .as_deref()
             .ok_or(Error::Invalid("missing worker tree"))?;
-        let globs = if c.spec.kind == CardKind::Build {
+        let pins = if c.spec.kind == CardKind::Build {
             match self.pins(c, cards) {
-                Ok(Some((full, _))) => full.paths,
+                Ok(Some(pins)) => Some(pins),
                 Ok(None) => {
                     write(self.conn, |tx| state(tx, c, "waiting", now))?;
                     return Ok(());
@@ -325,8 +335,11 @@ impl Engine<'_> {
                 }
             }
         } else {
-            vec![]
+            None
         };
+        let globs = pins
+            .as_ref()
+            .map_or(&[][..], |(full, _)| full.paths.as_slice());
         if c.spec.kind == CardKind::Test && c.state == CardState::Checking {
             write(self.conn, |tx| state(tx, c, "red_check", now))?;
         }
@@ -337,11 +350,20 @@ impl Engine<'_> {
             .map(|m| m["blocked_reason"].as_str().unwrap_or(""));
         let cid = self
             .git
-            .diff_text(&a.start_tree, tree, &globs)
+            .diff_text(&a.start_tree, tree, globs)
             .ok()
             .map(|d| content_id(&d))
             .filter(|s| !s.is_empty());
-        let size = actual_size(self.git, &a.start_tree, tree, &globs).ok();
+        let size_globs = pins.as_ref().map_or_else(
+            || {
+                c.spec
+                    .acceptance
+                    .as_ref()
+                    .map_or(&[][..], |a| a.paths.as_slice())
+            },
+            |(_, own)| own.paths.as_slice(),
+        );
+        let size = actual_size(self.git, &a.start_tree, tree, size_globs).ok();
         write(self.conn, |tx| {
             work::set_attempt_content_id(tx, &a.id, cid.as_deref())?;
             work::set_attempt_size(tx, &a.id, size.map(Size::as_str))
@@ -374,6 +396,8 @@ impl Engine<'_> {
             git: self.git,
             card: c,
             attempt_id: &a.id,
+            base_tree: &self.git.tree_of(&a.base_sha)?,
+            pin: pins.as_ref().map(|(_, own)| own),
             from_tree: &a.start_tree,
             tree,
             recheck: false,
@@ -395,7 +419,7 @@ impl Engine<'_> {
         let now = self.now();
         let retry = key(c, "check_infra_streak");
         let (checks, text) = match &report {
-            CheckResult::Pass => ("pass", String::new()),
+            CheckResult::Pass => ("pass", "checks passed".into()),
             CheckResult::CardProblem(s) => ("card_problem", redact(s)),
             CheckResult::Fail(s) => ("fail", redact(s)),
             CheckResult::Infra(s) => {

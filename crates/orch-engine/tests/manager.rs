@@ -322,15 +322,17 @@ fn blocked_changes_are_checked_then_held_with_their_resume_seed() {
         ),
     ] {
         let mut f = Fixture::new(false);
-        f.worker
-            .results
-            .extend([blocked(Some(f.changed.clone())), blocked(None)]);
+        f.worker.results.extend([
+            blocked(Some(f.changed.clone())),
+            blocked(None),
+            blocked(None),
+        ]);
         f.checker.results.push_back(result);
         let mut engine = f.engine();
         let hold = run_to_hold(&mut engine);
         let facts = hold.facts.expect("changed work carries check facts");
         assert_eq!(facts["checks"], checks);
-        assert!(facts["check_report"].is_string());
+        assert!(!facts["check_report"].as_str().unwrap().is_empty());
         if checks == "fail" {
             assert_eq!(facts["test_ids"], serde_json::json!([]));
         }
@@ -363,8 +365,13 @@ fn blocked_changes_are_checked_then_held_with_their_resume_seed() {
             assert_eq!(engine.unhold(CARD, false, None).unwrap(), [CARD]);
         }
         run_to_hold(&mut engine);
+        engine.unhold(CARD, false, None).unwrap();
+        run_to_hold(&mut engine);
         assert!(f.checker.results.is_empty());
-        assert_eq!(f.worker.seeds, [None, Some(f.changed)]);
+        assert_eq!(
+            f.worker.seeds,
+            [None, Some(f.changed.clone()), Some(f.changed)]
+        );
     }
 }
 

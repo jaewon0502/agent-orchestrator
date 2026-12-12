@@ -38,6 +38,9 @@ pub struct Check<'a> {
     pub git: &'a Canonical,
     pub card: &'a Card,
     pub attempt_id: &'a str,
+    /// Main at the start of this attempt or recheck, before laying over the pin.
+    pub base_tree: &'a str,
+    pub pin: Option<&'a crate::acceptance::Pin>,
     pub from_tree: &'a str,
     pub tree: &'a str,
     /// False for an attempt (including a test card's red check), true before a merge.

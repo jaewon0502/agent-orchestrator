@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 
 use orch_mergeq::{CommitOutcome, RecoveryKind};
-use orch_store::read::AttemptRow;
 use orch_store::work::{MergeMove, MergeRow};
 use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, Transaction, read, work, write};
@@ -16,7 +15,7 @@ use super::holds::{hold, reset_answered, strike};
 use super::ports::{Check, CheckResult};
 use super::{commit, rules};
 use crate::events::Level;
-use crate::gitops::LockError;
+use crate::gitops::{LockError, Run};
 use crate::mergeq::{
     self, BuildInput, Candidate, CandidateError, E2eInput, MAIN_REF, PassSeen, QueuedMerge,
     ReuseCode, Stamp, VerdictLookup,
@@ -97,6 +96,9 @@ impl Engine<'_> {
             progress = true;
         }
         progress |= self.settle_goals()?;
+        if self.probe_after.is_some() && !self.probe_main()? {
+            return Ok(progress);
+        }
         let rows = work::list_queued_merges(self.conn, self.repo)?;
         if rows.is_empty() {
             return Ok(progress);
@@ -226,7 +228,7 @@ impl Engine<'_> {
                 write(self.conn, |tx| state(tx, c, "queued", now))?;
                 return Ok(false);
             }
-            Err(e) => {
+            Err(e @ CandidateError::Refused(_)) => {
                 return self.merge_failed(
                     c,
                     row,
@@ -234,6 +236,9 @@ impl Engine<'_> {
                     &format!("cannot build merge candidate: {e}"),
                     Failure::Hold(HoldKind::Infra),
                 );
+            }
+            Err(e) => {
+                return self.merge_infra(c, row, cards, &format!("cannot prepare candidate: {e}"));
             }
         };
         let Some(tree) = cand.tree.as_deref() else {
@@ -302,7 +307,14 @@ impl Engine<'_> {
         } else {
             cand
         };
-        self.recheck(c, row, cards, &a, &candidate, &from)
+        self.recheck(
+            c,
+            row,
+            cards,
+            pins.as_ref().map(|(_, own)| own),
+            &candidate,
+            &from,
+        )
     }
 
     fn recheck(
@@ -310,16 +322,31 @@ impl Engine<'_> {
         c: &Card,
         row: &MergeRow,
         cards: &[Card],
-        a: &AttemptRow,
+        pin: Option<&crate::acceptance::Pin>,
         cand: &Candidate,
-        from: &str,
+        base: &str,
     ) -> Result<bool> {
         let (paths, ids) = goal_inputs(c, cards);
+        let from = if let Some(own) = pin.filter(|_| c.spec.kind == CardKind::Build) {
+            crate::acceptance::build_start_tree(
+                self.git,
+                &cand.main_old,
+                std::slice::from_ref(own),
+                Some(LOCK),
+            )?
+        } else {
+            base.to_owned()
+        };
         let check = self.ports.checker.check(Check {
             git: self.git,
             card: c,
-            attempt_id: &a.id,
-            from_tree: from,
+            attempt_id: cand
+                .attempt_id
+                .as_deref()
+                .ok_or(Error::Invalid("missing attempt id"))?,
+            base_tree: base,
+            pin,
+            from_tree: &from,
             tree: cand
                 .tree
                 .as_deref()
@@ -367,9 +394,71 @@ impl Engine<'_> {
                 return Ok(false);
             }
             CommitOutcome::GitError => {
-                return self.merge_infra(c, row, cards, "git could not update main");
+                self.git_failures = self.git_failures.saturating_add(1);
+                self.probe_after = Some(now + self.probe_delay());
+                let level = if self.git_failures == 1 {
+                    Level::High
+                } else {
+                    Level::Warn
+                };
+                write(self.conn, |tx| {
+                    event(
+                        tx,
+                        "integrity",
+                        level,
+                        &[("repo", self.repo), ("card", &c.id), ("merge", &row.id)],
+                        json!({"ok":false,"note":"git could not update main"}),
+                        now,
+                    )
+                })?;
             }
         }
+        Ok(true)
+    }
+
+    fn probe_delay(&self) -> f64 {
+        (30.0 * f64::from(1 << self.git_failures.saturating_sub(1).min(6))).min(1800.0)
+    }
+
+    /// A failed ref update stops this repository's queue, not the card. Verify
+    /// that git can take the ref lock again, aborting without changing main.
+    fn probe_main(&mut self) -> Result<bool> {
+        let now = self.now();
+        if self.probe_after.is_some_and(|due| now < due) {
+            return Ok(false);
+        }
+        self.probe_after = Some(now + self.probe_delay());
+        let Ok(_lock) = self.git.lock(std::time::Duration::from_secs(1)) else {
+            return Ok(false);
+        };
+        let Ok(Some(old)) = self.git.ref_value(MAIN_REF) else {
+            return Ok(false);
+        };
+        let input = format!("start\nverify {MAIN_REF} {old}\nprepare\nabort\n");
+        if self
+            .git
+            .run(
+                &["update-ref", "--stdin"],
+                Run {
+                    input: Some(input.as_bytes()),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        {
+            return Ok(false);
+        }
+        write(self.conn, |tx| {
+            event(
+                tx,
+                "integrity",
+                Level::Info,
+                &[("repo", self.repo)],
+                json!({"ok":true}),
+                now,
+            )
+        })?;
+        self.probe_after = None;
         Ok(true)
     }
 
@@ -437,6 +526,8 @@ impl Engine<'_> {
             reset_answered(tx, c, &cards, now)?;
             kv_set(tx, &key(c, "infra_streak"), &json!(0), now)
         })?;
+        self.git_failures = 0;
+        self.probe_after = None;
         self.retry_at.remove(id);
         self.settle_goals()?;
         Ok(())
