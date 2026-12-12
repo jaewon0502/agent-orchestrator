@@ -29,7 +29,7 @@ fn row(key: SettingKey, old: Scalar, new: Scalar, security: &str) -> Value {
 }
 
 fn connected(rows: Value, status: &str, human: bool) -> EngineLink<MockEngine> {
-    let snap = MockEngine::load("home_quota_levels")
+    let snap = MockEngine::load("settings_default")
         .unwrap()
         .scenario_start();
     let mut response = json!({"request_id":"","status":status});

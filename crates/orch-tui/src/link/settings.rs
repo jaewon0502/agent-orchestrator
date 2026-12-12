@@ -73,7 +73,7 @@ mod tests {
 
     #[test]
     fn settings_cannot_lower_a_stricter_menu_requirement() {
-        let snapshot = MockEngine::load("home_quota_levels")
+        let snapshot = MockEngine::load("settings_default")
             .unwrap()
             .scenario_start();
         let data = json!({
