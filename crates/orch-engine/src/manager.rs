@@ -14,6 +14,7 @@ mod prompt;
 mod recovery;
 pub mod rules;
 mod seed;
+pub mod setup_checks;
 mod snapshot;
 pub mod watch;
 mod worker_failure;
