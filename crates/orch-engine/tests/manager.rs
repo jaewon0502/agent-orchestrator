@@ -1407,3 +1407,118 @@ fn setup_warnings_are_advisory_and_only_changed_results_emit_events() {
     assert!(board(&engine, "result_fetch:R1").is_none());
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), parent);
 }
+
+fn restart_for_judgment(served_model: Option<&str>) -> Fixture {
+    let mut f = Fixture::new(false);
+    f.worker.results.push_back(WorkResult::Succeeded {
+        tree: f.changed.clone(),
+        served_model: served_model.map(str::to_owned),
+    });
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    assert!(f.engine().tick().unwrap());
+    assert_eq!(f.state(CARD), "judging");
+    assert_eq!(f.worker.steps[0].0, "amber");
+    f.conn = orch_store::open(f._dir.path().join("manager.db")).unwrap();
+    f
+}
+
+#[test]
+fn judgment_remembers_the_requested_builder_after_its_alias_changes() {
+    let mut f = restart_for_judgment(None);
+    f.offerings[0].model = "replacement".into();
+    f.offerings[0].model_vendor = "two".into();
+
+    // A second route now names the original builder. No judge is scripted.
+    let mut verifiers = [offering("one", "amber-2026")];
+    assert!(!f.engine().with_verifiers(&verifiers).tick().unwrap());
+    assert_eq!(f.state(CARD), "judging");
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+
+    verifiers[0].model = "blue".into();
+    f.judge.results.push_back(Verdict {
+        pass: true,
+        served_model: None,
+    });
+    assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.diversity, "same_vendor_diff_model");
+    assert_eq!(f.state(CARD), "merged");
+}
+
+#[test]
+fn judgment_uses_both_builder_names_even_if_the_worker_route_disappeared() {
+    let mut f = restart_for_judgment(Some("helper"));
+    f.offerings.clear();
+    let verifiers = [
+        offering("two", "helper"),
+        offering("two", "amber"),
+        offering("one", "blue"),
+    ];
+    f.judge.results.push_back(Verdict {
+        pass: true,
+        served_model: None,
+    });
+    assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.verifier_offering, verifiers[2].id);
+    assert_eq!(verdict.diversity, "same_vendor_diff_model");
+    assert_eq!(f.state(CARD), "merged");
+}
+
+#[test]
+fn judgment_retries_a_same_model_pass_only_after_the_verifier_alias_changes() {
+    for change_vendor in [false, true] {
+        let mut f = restart_for_judgment(None);
+        let mut verifiers = [offering("two", "cyan")];
+        f.judge.results.push_back(Verdict {
+            pass: true,
+            served_model: Some("amber".into()),
+        });
+        assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+        assert_eq!(f.state(CARD), "judging");
+        f.conn = orch_store::open(f._dir.path().join("manager.db")).unwrap();
+        assert!(!f.engine().with_verifiers(&verifiers).tick().unwrap());
+        assert!(work::get_verdict(&f.conn, "V2").unwrap().is_none());
+
+        if change_vendor {
+            verifiers[0].model_vendor = "one".into();
+        } else {
+            verifiers[0].model = "blue".into();
+        }
+        f.judge.results.push_back(Verdict {
+            pass: true,
+            served_model: None,
+        });
+        assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+        let verdict = work::get_verdict(&f.conn, "V2").unwrap().unwrap();
+        assert_eq!(verdict.verifier_offering, verifiers[0].id);
+        assert_eq!(f.state(CARD), "merged");
+    }
+}
+
+#[test]
+fn judgment_of_a_legacy_attempt_uses_its_live_builder_route() {
+    let mut f = restart_for_judgment(None);
+    f.conn
+        .execute("DELETE FROM kv WHERE key = 'attempt:A1:builder'", [])
+        .unwrap();
+    let verifiers = [offering("two", "amber"), offering("one", "blue")];
+    f.judge.results.push_back(Verdict {
+        pass: true,
+        served_model: None,
+    });
+    assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.verifier_offering, verifiers[1].id);
+    assert_eq!(f.state(CARD), "merged");
+}

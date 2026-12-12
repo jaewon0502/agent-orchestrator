@@ -27,6 +27,13 @@ struct Target {
     cid: String,
 }
 
+fn identity(snapshot: &Value) -> Option<(&str, &str)> {
+    Some((
+        snapshot.get("model_vendor")?.as_str()?,
+        snapshot.get("model")?.as_str()?,
+    ))
+}
+
 impl Engine<'_> {
     pub(super) fn dispatch_judge(
         &mut self,
@@ -108,30 +115,58 @@ impl Engine<'_> {
             self.pin_pass(c, cards, a, t, &pass.id)?;
             return Ok(true);
         }
-        let Some(builder) = self.offerings.iter().find(|o| o.id == a.offering_id) else {
-            return Ok(false);
+        // An alias can change its model or disappear while checks are running.
+        // Only attempts predating the stored request need the live route (S22).
+        let saved = read::kv_get(self.conn, &format!("attempt:{}:builder", a.id))?;
+        let (vendor, requested) = if let Some(saved) = &saved {
+            identity(saved).ok_or(Error::Invalid("invalid builder identity"))?
+        } else {
+            self.offerings
+                .iter()
+                .chain(self.verifiers)
+                .find(|o| o.id == a.offering_id)
+                .map(|o| (o.model_vendor.as_str(), o.model.as_str()))
+                .unwrap_or_default()
         };
-        let mut builds = vec![(builder.model_vendor.as_str(), builder.model.as_str())];
+        let mut builds = Vec::new();
         if let Some(m) = a.served_model.as_deref().filter(|m| !m.is_empty()) {
-            builds.push((&builder.model_vendor, m));
+            builds.push((vendor, m));
         }
-        // A route which actually served the builder's model cannot try the
-        // same candidate again. Another verifier may still be available.
+        if !requested.is_empty() && !builds.contains(&(vendor, requested)) {
+            builds.push((vendor, requested));
+        }
         let retry = work::get_card_retry(self.conn, &c.id)?.unwrap_or_default();
         let now = self.now();
-        let available = self.verifiers.iter().filter(|o| {
-            self.available(o)
-                && retry
+        let mut available = Vec::new();
+        for o in self.verifiers {
+            if !self.available(o)
+                || retry
                     .judge_excluded
                     .get(&o.id)
-                    .is_none_or(|until| *until <= now)
-                && !prior.iter().any(|r| {
-                    r.attempt_id == a.id
-                        && r.head_sha == t.head
-                        && r.diversity == "same_model_fresh"
-                        && r.verifier_offering == o.id
-                })
-        });
+                    .is_some_and(|until| *until > now)
+            {
+                continue;
+            }
+            // A same-model PASS excludes this candidate's verifier until the
+            // alias points to a different vendor or model (DN-01, S23).
+            if let Some(row) = prior.iter().rev().find(|r| {
+                r.attempt_id == a.id
+                    && r.head_sha == t.head
+                    && r.verdict == "PASS"
+                    && r.diversity == "same_model_fresh"
+                    && r.verifier_offering == o.id
+            }) {
+                let saved = read::kv_get(self.conn, &format!("verdict:{}:verifier", row.id))?;
+                if saved
+                    .as_ref()
+                    .and_then(identity)
+                    .is_none_or(|id| id == (o.model_vendor.as_str(), o.model.as_str()))
+                {
+                    continue;
+                }
+            }
+            available.push(o);
+        }
         let Some((o, rank)) = router::select_verify(available, &builds) else {
             return Ok(false);
         };
@@ -194,6 +229,14 @@ impl Engine<'_> {
         };
         let id = write(self.conn, |tx| {
             let id = work::insert_verdict(tx, &verdict, now)?;
+            if v.pass && diversity == Diversity::SameModelFresh {
+                kv_set(
+                    tx,
+                    &format!("verdict:{id}:verifier"),
+                    &json!({"model_vendor":o.model_vendor, "model":o.model}),
+                    now,
+                )?;
+            }
             event(
                 tx,
                 "verdict",
