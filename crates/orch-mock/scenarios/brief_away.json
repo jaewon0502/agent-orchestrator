@@ -1,7 +1,7 @@
 {
   "about": "Coming back after 70 minutes: the engine writes an away briefing from events and the ledger with no model call and the screen shows one banner line, not a modal; b lists past briefings newest first, down to the goal-done briefing of G2, which landed yesterday; the briefing has what happened meanwhile (four merges with the hard-to-undo change marked, a three-strike hold that is also the most urgent decide-now item for the 1 button, the M1 preview, the M1 proof results with a flaky optional check and an unexercised transition, a new lesson, limit use and the verification share) and reading it sends briefing_mark_read, which lets the banner expire (DESIGN.md §26.6, U34).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -1170,9 +1170,18 @@
           "title": {
             "key": "todo.unhold.title",
             "args": {
+              "card": "C00019",
+              "lineage_id": "L19",
               "strikes": 3
             },
-            "text_args": {}
+            "text_args": {
+              "lineage": {
+                "text": "가게 상세 화면",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "detail": null,
           "created_at": 1765398800.0,
@@ -1181,7 +1190,7 @@
               "query": "diagnosis",
               "key": "enter",
               "label": {
-                "key": "todo.unhold.title",
+                "key": "view.diagnosis",
                 "args": {}
               },
               "human_only": false,
@@ -1215,7 +1224,7 @@
               "query": "proof",
               "key": "enter",
               "label": {
-                "key": "action.proof_open.label",
+                "key": "view.proof",
                 "args": {}
               },
               "human_only": false,
@@ -1247,7 +1256,7 @@
               "query": "proof",
               "key": "enter",
               "label": {
-                "key": "action.proof_open.label",
+                "key": "view.proof",
                 "args": {}
               },
               "human_only": false,
@@ -1268,8 +1277,9 @@
             "id": "G3"
           },
           "title": {
-            "key": "todo.proof_failed.title",
+            "key": "todo.proof_failed.optional.title",
             "args": {
+              "failed": 0,
               "flaky": 1,
               "unexercised": 1
             },
@@ -1282,7 +1292,7 @@
               "query": "proof",
               "key": "enter",
               "label": {
-                "key": "action.proof_open.label",
+                "key": "view.proof",
                 "args": {}
               },
               "human_only": false,
@@ -1338,7 +1348,7 @@
               "query": "lesson",
               "key": "d",
               "label": {
-                "key": "todo.lesson_suggest.title",
+                "key": "view.lesson",
                 "args": {}
               },
               "human_only": false,
@@ -1373,10 +1383,8 @@
           "banner_id": "away:B8",
           "kind": "away",
           "message": {
-            "key": "todo.briefing_unread.title",
-            "args": {
-              "scope": "away"
-            },
+            "key": "brief.banner.away",
+            "args": {},
             "text_args": {}
           },
           "expires_at": null
@@ -1403,10 +1411,8 @@
             "banner_id": "away:B8",
             "kind": "away",
             "message": {
-              "key": "todo.briefing_unread.title",
-              "args": {
-                "scope": "away"
-              },
+              "key": "brief.banner.away",
+              "args": {},
               "text_args": {}
             },
             "expires_at": 1765400000.5
@@ -1470,7 +1476,7 @@
             "id": "C00019"
           },
           "message": {
-            "key": "todo.unhold.title",
+            "key": "brief.item.unhold",
             "args": {
               "strikes": 3
             },
@@ -1484,7 +1490,7 @@
             "id": "G3"
           },
           "message": {
-            "key": "todo.m1_preview.title",
+            "key": "brief.item.m1_preview",
             "args": {},
             "text_args": {}
           }
@@ -1496,9 +1502,11 @@
             "id": "G3"
           },
           "message": {
-            "key": "todo.proof_failed.title",
+            "key": "brief.item.proof_failed",
             "args": {
+              "failed": 0,
               "flaky": 1,
+              "not_run": 0,
               "unexercised": 1
             },
             "text_args": {}
@@ -1511,7 +1519,7 @@
             "id": "N3"
           },
           "message": {
-            "key": "todo.lesson_suggest.title",
+            "key": "brief.item.lesson_suggest",
             "args": {},
             "text_args": {}
           }
@@ -1531,11 +1539,18 @@
             "proof_id": "map_first_screen",
             "kind": "screenshot",
             "title": {
-              "key": "proof.screenshot",
+              "key": "proof.title.screenshot",
               "args": {
                 "shots": 1
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "지도 첫 화면",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -1543,10 +1558,9 @@
             "flaky": false,
             "sha": "3e1a7f0",
             "how": {
-              "key": "proof.screenshot",
+              "key": "proof.how.playwright",
               "args": {
-                "sha": "3e1a7f0",
-                "tool": "playwright"
+                "sha": "3e1a7f0"
               },
               "text_args": {}
             },
@@ -1560,11 +1574,25 @@
             "proof_id": "places_list",
             "kind": "http_check",
             "title": {
-              "key": "proof.http_check",
+              "key": "proof.title.http_check",
               "args": {
-                "method": "GET"
+                "method": "GET",
+                "status": 500
               },
-              "text_args": {}
+              "text_args": {
+                "route": {
+                  "text": "/api/places",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "step": {
+                  "text": "places_list",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "fail",
@@ -1572,10 +1600,10 @@
             "flaky": true,
             "sha": "3e1a7f0",
             "how": {
-              "key": "proof.http_check",
+              "key": "proof.how.rerun",
               "args": {
-                "sha": "3e1a7f0",
-                "runs": 2
+                "runs": 2,
+                "sha": "3e1a7f0"
               },
               "text_args": {}
             },
@@ -1605,11 +1633,21 @@
           ],
           "why": {
             "key": "one_way.data_format.why",
-            "args": {
-              "field_from": "category",
-              "field_to": "cat"
-            },
-            "text_args": {}
+            "args": {},
+            "text_args": {
+              "field_from": {
+                "text": "category",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "field_to": {
+                "text": "cat",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "undo": {
             "key": "one_way.data_format.undo",
@@ -1728,7 +1766,7 @@
               "id": "C00019"
             },
             "message": {
-              "key": "todo.unhold.title",
+              "key": "brief.item.unhold",
               "args": {
                 "strikes": 3
               },
@@ -1742,7 +1780,7 @@
               "id": "G3"
             },
             "message": {
-              "key": "todo.m1_preview.title",
+              "key": "brief.item.m1_preview",
               "args": {},
               "text_args": {}
             }
@@ -1754,9 +1792,11 @@
               "id": "G3"
             },
             "message": {
-              "key": "todo.proof_failed.title",
+              "key": "brief.item.proof_failed",
               "args": {
+                "failed": 0,
                 "flaky": 1,
+                "not_run": 0,
                 "unexercised": 1
               },
               "text_args": {}
@@ -1769,7 +1809,7 @@
               "id": "N3"
             },
             "message": {
-              "key": "todo.lesson_suggest.title",
+              "key": "brief.item.lesson_suggest",
               "args": {},
               "text_args": {}
             }
@@ -1789,11 +1829,18 @@
               "proof_id": "map_first_screen",
               "kind": "screenshot",
               "title": {
-                "key": "proof.screenshot",
+                "key": "proof.title.screenshot",
                 "args": {
                   "shots": 1
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "지도 첫 화면",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1801,10 +1848,9 @@
               "flaky": false,
               "sha": "3e1a7f0",
               "how": {
-                "key": "proof.screenshot",
+                "key": "proof.how.playwright",
                 "args": {
-                  "sha": "3e1a7f0",
-                  "tool": "playwright"
+                  "sha": "3e1a7f0"
                 },
                 "text_args": {}
               },
@@ -1818,11 +1864,25 @@
               "proof_id": "places_list",
               "kind": "http_check",
               "title": {
-                "key": "proof.http_check",
+                "key": "proof.title.http_check",
                 "args": {
-                  "method": "GET"
+                  "method": "GET",
+                  "status": 500
                 },
-                "text_args": {}
+                "text_args": {
+                  "route": {
+                    "text": "/api/places",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "step": {
+                    "text": "places_list",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "fail",
@@ -1830,10 +1890,10 @@
               "flaky": true,
               "sha": "3e1a7f0",
               "how": {
-                "key": "proof.http_check",
+                "key": "proof.how.rerun",
                 "args": {
-                  "sha": "3e1a7f0",
-                  "runs": 2
+                  "runs": 2,
+                  "sha": "3e1a7f0"
                 },
                 "text_args": {}
               },
@@ -1863,11 +1923,21 @@
             ],
             "why": {
               "key": "one_way.data_format.why",
-              "args": {
-                "field_from": "category",
-                "field_to": "cat"
-              },
-              "text_args": {}
+              "args": {},
+              "text_args": {
+                "field_from": {
+                  "text": "category",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "field_to": {
+                  "text": "cat",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "undo": {
               "key": "one_way.data_format.undo",
@@ -1997,12 +2067,12 @@
               "id": "G2"
             },
             "message": {
-              "key": "playbook.hillclimb",
+              "key": "brief.item.hillclimb.min_met",
               "args": {
-                "experiments": 7,
                 "adopted": 2,
-                "negative_results": 5,
-                "min_experiments": 5
+                "experiments": 7,
+                "min_experiments": 5,
+                "negative_results": 5
               },
               "text_args": {}
             }
@@ -2023,10 +2093,8 @@
             },
             "key": "c",
             "label": {
-              "key": "action.landing_apply.label",
-              "args": {
-                "target": "branch"
-              }
+              "key": "copy.git_switch",
+              "args": {}
             },
             "human_only": false,
             "needs_confirm": false,
@@ -2071,11 +2139,18 @@
               "proof_id": "confirm_f1",
               "kind": "metric",
               "title": {
-                "key": "proof.metric",
+                "key": "proof.title.metric",
                 "args": {
                   "name": "cv_f1"
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "confirm_f1",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -2083,10 +2158,9 @@
               "flaky": false,
               "sha": "e83f1d4",
               "how": {
-                "key": "proof.metric",
+                "key": "proof.how.scoring_local",
                 "args": {
-                  "sha": "e83f1d4",
-                  "scoring": "local"
+                  "sha": "e83f1d4"
                 },
                 "text_args": {}
               },
@@ -2106,14 +2180,21 @@
               "proof_id": "confirm_limits",
               "kind": "limit_check",
               "title": {
-                "key": "proof.limit_check",
+                "key": "proof.title.limit_check",
                 "args": {
-                  "runtime_s": 95,
-                  "runtime_limit_s": 600,
-                  "memory_mib": 1800,
-                  "memory_limit_mib": 8192
+                  "memory_gb": "1.8",
+                  "memory_limit_gb": "8",
+                  "runtime_limit_h": "0.2",
+                  "runtime_min": "1.6"
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "confirm_limits",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -2121,10 +2202,9 @@
               "flaky": false,
               "sha": "e83f1d4",
               "how": {
-                "key": "proof.limit_check",
+                "key": "proof.how.scoring_local",
                 "args": {
-                  "sha": "e83f1d4",
-                  "scoring": "local"
+                  "sha": "e83f1d4"
                 },
                 "text_args": {}
               },
@@ -2151,11 +2231,13 @@
           ],
           "stubs_assumptions": [
             {
-              "key": "proof.metric",
-              "args": {
-                "scoring": "local",
-                "gpu": "none"
-              },
+              "key": "brief.assume.local_scoring",
+              "args": {},
+              "text_args": {}
+            },
+            {
+              "key": "brief.assume.no_gpu",
+              "args": {},
               "text_args": {}
             }
           ]

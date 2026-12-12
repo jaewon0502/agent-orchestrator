@@ -1,7 +1,7 @@
 {
   "about": "First look after a night (more than six hours unseen): the morning briefing covers the same things as an away one over the longer period (G3, in Auto, finished and landed on its orch/G3 branch overnight, with the data format change it merged without a person, so its goal-done briefing waits unread; a three-strike hold that is the most urgent item; G6's M1 preview with its proof; a new lesson; limit use; the verification share) and adds the goals left for today, one line per open goal with its cards left; one banner line, b lists it before G3's goal-done briefing and the older away briefing, and reading it sends briefing_mark_read (DESIGN.md §26.6 morning, §25.6 landing in Auto).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -922,9 +922,18 @@
           "title": {
             "key": "todo.unhold.title",
             "args": {
+              "card": "C00033",
+              "lineage_id": "L33",
               "strikes": 3
             },
-            "text_args": {}
+            "text_args": {
+              "lineage": {
+                "text": "마감일 정렬",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "detail": null,
           "created_at": 1765391000.0,
@@ -933,7 +942,7 @@
               "query": "diagnosis",
               "key": "enter",
               "label": {
-                "key": "todo.unhold.title",
+                "key": "view.diagnosis",
                 "args": {}
               },
               "human_only": false,
@@ -969,7 +978,7 @@
               "query": "briefing",
               "key": "enter",
               "label": {
-                "key": "todo.briefing_unread.title",
+                "key": "view.briefing",
                 "args": {}
               },
               "human_only": false,
@@ -1025,7 +1034,7 @@
               "query": "lesson",
               "key": "d",
               "label": {
-                "key": "todo.lesson_suggest.title",
+                "key": "view.lesson",
                 "args": {}
               },
               "human_only": false,
@@ -1057,7 +1066,7 @@
               "query": "proof",
               "key": "enter",
               "label": {
-                "key": "action.proof_open.label",
+                "key": "view.proof",
                 "args": {}
               },
               "human_only": false,
@@ -1092,10 +1101,8 @@
           "banner_id": "morning:B9",
           "kind": "morning",
           "message": {
-            "key": "todo.briefing_unread.title",
-            "args": {
-              "scope": "morning"
-            },
+            "key": "brief.banner.morning",
+            "args": {},
             "text_args": {}
           },
           "expires_at": null
@@ -1122,10 +1129,8 @@
             "banner_id": "morning:B9",
             "kind": "morning",
             "message": {
-              "key": "todo.briefing_unread.title",
-              "args": {
-                "scope": "morning"
-              },
+              "key": "brief.banner.morning",
+              "args": {},
               "text_args": {}
             },
             "expires_at": 1765400000.5
@@ -1189,7 +1194,7 @@
             "id": "C00033"
           },
           "message": {
-            "key": "todo.unhold.title",
+            "key": "brief.item.unhold",
             "args": {
               "strikes": 3
             },
@@ -1203,10 +1208,10 @@
             "id": "G3"
           },
           "message": {
-            "key": "todo.briefing_unread.title",
+            "key": "brief.item.landed",
             "args": {
               "goal_id": "G3",
-              "ref": "refs/heads/orch/G3"
+              "ref": "orch/G3"
             },
             "text_args": {}
           }
@@ -1218,7 +1223,7 @@
             "id": "G6"
           },
           "message": {
-            "key": "todo.m1_preview.title",
+            "key": "brief.item.m1_preview",
             "args": {},
             "text_args": {}
           }
@@ -1230,7 +1235,7 @@
             "id": "N5"
           },
           "message": {
-            "key": "todo.lesson_suggest.title",
+            "key": "brief.item.lesson_suggest",
             "args": {},
             "text_args": {}
           }
@@ -1242,7 +1247,7 @@
             "id": "G4"
           },
           "message": {
-            "key": "playbook.feature",
+            "key": "brief.item.goal_open",
             "args": {
               "cards_left": 3
             },
@@ -1256,7 +1261,7 @@
             "id": "G6"
           },
           "message": {
-            "key": "playbook.feature",
+            "key": "brief.item.goal_open",
             "args": {
               "cards_left": 4
             },
@@ -1278,11 +1283,18 @@
             "proof_id": "import_sample",
             "kind": "cli_transcript",
             "title": {
-              "key": "proof.cli_transcript",
+              "key": "proof.title.cli_transcript",
               "args": {
                 "exit": 0
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "ledger import sample.csv",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -1290,10 +1302,10 @@
             "flaky": false,
             "sha": "7f30c2b",
             "how": {
-              "key": "proof.cli_transcript",
+              "key": "proof.how.rerun",
               "args": {
-                "sha": "7f30c2b",
-                "runs": 2
+                "runs": 2,
+                "sha": "7f30c2b"
               },
               "text_args": {}
             },
@@ -1331,11 +1343,21 @@
           ],
           "why": {
             "key": "one_way.data_format.why",
-            "args": {
-              "field_from": "category",
-              "field_to": "cat"
-            },
-            "text_args": {}
+            "args": {},
+            "text_args": {
+              "field_from": {
+                "text": "category",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "field_to": {
+                "text": "cat",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "undo": {
             "key": "one_way.data_format.undo",
@@ -1442,7 +1464,7 @@
               "id": "C00033"
             },
             "message": {
-              "key": "todo.unhold.title",
+              "key": "brief.item.unhold",
               "args": {
                 "strikes": 3
               },
@@ -1456,10 +1478,10 @@
               "id": "G3"
             },
             "message": {
-              "key": "todo.briefing_unread.title",
+              "key": "brief.item.landed",
               "args": {
                 "goal_id": "G3",
-                "ref": "refs/heads/orch/G3"
+                "ref": "orch/G3"
               },
               "text_args": {}
             }
@@ -1471,7 +1493,7 @@
               "id": "G6"
             },
             "message": {
-              "key": "todo.m1_preview.title",
+              "key": "brief.item.m1_preview",
               "args": {},
               "text_args": {}
             }
@@ -1483,7 +1505,7 @@
               "id": "N5"
             },
             "message": {
-              "key": "todo.lesson_suggest.title",
+              "key": "brief.item.lesson_suggest",
               "args": {},
               "text_args": {}
             }
@@ -1495,7 +1517,7 @@
               "id": "G4"
             },
             "message": {
-              "key": "playbook.feature",
+              "key": "brief.item.goal_open",
               "args": {
                 "cards_left": 3
               },
@@ -1509,7 +1531,7 @@
               "id": "G6"
             },
             "message": {
-              "key": "playbook.feature",
+              "key": "brief.item.goal_open",
               "args": {
                 "cards_left": 4
               },
@@ -1531,11 +1553,18 @@
               "proof_id": "import_sample",
               "kind": "cli_transcript",
               "title": {
-                "key": "proof.cli_transcript",
+                "key": "proof.title.cli_transcript",
                 "args": {
                   "exit": 0
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "ledger import sample.csv",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1543,10 +1572,10 @@
               "flaky": false,
               "sha": "7f30c2b",
               "how": {
-                "key": "proof.cli_transcript",
+                "key": "proof.how.rerun",
                 "args": {
-                  "sha": "7f30c2b",
-                  "runs": 2
+                  "runs": 2,
+                  "sha": "7f30c2b"
                 },
                 "text_args": {}
               },
@@ -1584,11 +1613,21 @@
             ],
             "why": {
               "key": "one_way.data_format.why",
-              "args": {
-                "field_from": "category",
-                "field_to": "cat"
-              },
-              "text_args": {}
+              "args": {},
+              "text_args": {
+                "field_from": {
+                  "text": "category",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "field_to": {
+                  "text": "cat",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "undo": {
               "key": "one_way.data_format.undo",
@@ -1725,10 +1764,8 @@
             },
             "key": "c",
             "label": {
-              "key": "action.landing_apply.label",
-              "args": {
-                "target": "branch"
-              }
+              "key": "copy.git_switch",
+              "args": {}
             },
             "human_only": false,
             "needs_confirm": false,
@@ -1773,11 +1810,18 @@
               "proof_id": "map_filter_detail",
               "kind": "screenshot",
               "title": {
-                "key": "proof.screenshot",
+                "key": "proof.title.screenshot",
                 "args": {
                   "shots": 3
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "지도 → 필터 → 상세",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1785,10 +1829,9 @@
               "flaky": false,
               "sha": "9c1e0b2",
               "how": {
-                "key": "proof.screenshot",
+                "key": "proof.how.playwright",
                 "args": {
-                  "sha": "9c1e0b2",
-                  "tool": "playwright"
+                  "sha": "9c1e0b2"
                 },
                 "text_args": {}
               },
@@ -1812,12 +1855,25 @@
               "proof_id": "places_by_category",
               "kind": "http_check",
               "title": {
-                "key": "proof.http_check",
+                "key": "proof.title.http_check",
                 "args": {
                   "method": "GET",
                   "status": 200
                 },
-                "text_args": {}
+                "text_args": {
+                  "route": {
+                    "text": "/api/places?cat=분식",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "step": {
+                    "text": "places_by_category",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1825,10 +1881,10 @@
               "flaky": false,
               "sha": "9c1e0b2",
               "how": {
-                "key": "proof.http_check",
+                "key": "proof.how.rerun",
                 "args": {
-                  "sha": "9c1e0b2",
-                  "runs": 2
+                  "runs": 2,
+                  "sha": "9c1e0b2"
                 },
                 "text_args": {}
               },
@@ -1863,12 +1919,16 @@
           ],
           "stubs_assumptions": [
             {
-              "key": "proof.http_check",
-              "args": {
-                "stub": "map_tiles",
-                "via": "loopback"
-              },
-              "text_args": {}
+              "key": "brief.stub.loopback",
+              "args": {},
+              "text_args": {
+                "stub": {
+                  "text": "지도 타일 API",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             }
           ]
         },
@@ -1881,11 +1941,21 @@
             ],
             "why": {
               "key": "one_way.data_format.why",
-              "args": {
-                "field_from": "category",
-                "field_to": "cat"
-              },
-              "text_args": {}
+              "args": {},
+              "text_args": {
+                "field_from": {
+                  "text": "category",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "field_to": {
+                  "text": "cat",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "undo": {
               "key": "one_way.data_format.undo",

@@ -1,7 +1,7 @@
 {
   "about": "Personal skills after a scan: one fyi line opens the skills list (confirmed, changed, pending, and one disabled by the secret scan), the changed and pending skills are preselected and one Enter sends skills_confirm with their ids and the hashes the person saw, done without any confirm modal (neutral, not human-only); a list whose hash is out of date is stale (DESIGN.md §24.4 person confirm, §26.4 skills_confirm, §27.5 skills_confirm, §27.14 SkillState).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -78,7 +78,7 @@
               "query": "skills",
               "key": "enter",
               "label": {
-                "key": "todo.skills_confirm.title",
+                "key": "view.skills",
                 "args": {}
               },
               "human_only": false,

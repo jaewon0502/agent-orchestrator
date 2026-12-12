@@ -802,7 +802,8 @@ fn s1_playbook_auto_picks_bugfix_from_a_stack_trace_and_k_switches_it() {
         (bp.playbook, bp.playbook_auto),
         (PlaybookKind::Bugfix, true)
     );
-    assert_eq!(bp.playbook_reason.key, MessageKey::PlaybookBugfix);
+    // The reason names the signal the engine found before the plan call (§25.1).
+    assert_eq!(bp.playbook_reason.key, MessageKey::PlaybookSignalStackTrace);
     let k = request(
         "k",
         ActionKind::BlueprintSetPlaybook,
@@ -818,6 +819,11 @@ fn s1_playbook_auto_picks_bugfix_from_a_stack_trace_and_k_switches_it() {
         (2, PlaybookKind::Feature, false)
     );
     assert_eq!(mock.state().goals[0].playbook, PlaybookKind::Feature);
+    // `k` makes it the person's choice (§25.1).
+    assert_eq!(
+        bp2.playbook_reason.key,
+        MessageKey::PlaybookSignalPersonChose
+    );
     all_used(&mock);
 }
 
@@ -1128,9 +1134,13 @@ fn s2_local_fail_shows_the_menu_and_the_ai_fix_prepares_again() {
         !p.steps.iter().any(|(st, _)| *st == PrepareStep::SeedCommit),
         "nothing committed"
     );
+    // The step label stays `prepare.baseline`; the detail says why: a lint guardrail rule, named
+    // by the stack template's stable id (§27.7 `GuardrailSpec.rule_id`).
+    let detail = p.failed_detail.as_ref().unwrap();
+    assert_eq!(detail.key, MessageKey::PrepareDetailGuardrailFailedLint);
     assert_eq!(
-        p.failed_detail.as_ref().unwrap().key,
-        MessageKey::PrepareBaseline
+        detail.args.get("rule_id"),
+        Some(&Scalar::Str("py.ruff.F401".into()))
     );
     assert_eq!(mock.state().todo.decide_now[0].kind, TodoKind::PrepFailed);
     let status = act_ok(
@@ -2158,9 +2168,6 @@ mod screen5 {
     use super::*;
 
     // ---- Screen 5, landing, undo and the past briefings (DESIGN.md §25.6, §26.6, §27.10) ----
-    //
-    // Some message keys these scenarios carry are stand-ins for key families the contract does not
-    // have yet (brief.*, banner and diagnosis lines): the tests read only their args, never the key.
 
     fn query_as<T: serde::de::DeserializeOwned>(mock: &mut MockEngine, name: &str) -> T {
         let v = mock.query(name, &serde_json::Value::Null).unwrap();
@@ -2261,6 +2268,16 @@ mod screen5 {
     fn arg_int(m: &MessageRef, name: &str) -> i64 {
         match m.args.get(name) {
             Some(Scalar::Int(v)) => *v,
+            other => panic!("{:?} arg {name}: {other:?}", m.key),
+        }
+    }
+
+    /// A time or size arg: a numeric string in the unit its name gives (DESIGN.md §27.12).
+    fn arg_num(m: &MessageRef, name: &str) -> f64 {
+        match m.args.get(name) {
+            Some(Scalar::Str(v)) => v
+                .parse()
+                .unwrap_or_else(|e| panic!("{:?} arg {name} {v:?}: {e}", m.key)),
             other => panic!("{:?} arg {name}: {other:?}", m.key),
         }
     }
@@ -2490,9 +2507,9 @@ mod screen5 {
         }
     }
 
-    /// A hillclimb tally (its key is a stand-in; only the args are read) agrees with the goal's M2
-    /// cards: one build card per experiment, the adopted ones merged, the negative results ended
-    /// with no merge (DESIGN.md §25.6 ML, §27.14 NEGATIVE_RESULT).
+    /// A hillclimb tally agrees with the goal's M2 cards: one build card per experiment, the
+    /// adopted ones merged, the negative results ended with no merge (DESIGN.md §25.6 ML, §27.14
+    /// NEGATIVE_RESULT). Whether the minimum is met is in the key, not in an arg (§27.12).
     #[track_caller]
     fn assert_tally_matches_m2(b: &Briefing, st: &Snapshot) {
         let gid = b.goal_id.as_deref().unwrap();
@@ -2519,6 +2536,7 @@ mod screen5 {
             "a negative result leaves no merge"
         );
         assert!(n >= arg_int(tally, "min_experiments"), "minimum met");
+        assert_eq!(tally.key, MessageKey::BriefItemHillclimbMinMet);
     }
 
     #[test]
@@ -3156,6 +3174,12 @@ mod screen5 {
         let ch = r.challenge.unwrap();
         assert!(!ch.human_only, "an ordinary Enter modal");
         assert_eq!(ch.op, ActionKind::LandingApply);
+        // The modal names the target branch and how many commits land (§25.6).
+        assert_eq!(ch.op_label.key, MessageKey::ConfirmLandingBranch);
+        assert_eq!(
+            ch.op_label.args.get("ref"),
+            Some(&Scalar::Str("orch/G3".into()))
+        );
         assert_eq!(
             arg_int(&ch.op_label, "commits"),
             b.stats.merges,
@@ -3201,6 +3225,7 @@ mod screen5 {
         let r = mock.act(&apply).unwrap();
         let ch = r.challenge.unwrap();
         assert!(r.status == ActionStatus::NeedsConfirm && !ch.human_only);
+        assert_eq!(ch.op_label.key, MessageKey::ConfirmLandingMain);
         assert_eq!(
             mock.act(&confirm_of("c", &ch)).unwrap().status,
             ActionStatus::Accepted
@@ -3223,6 +3248,7 @@ mod screen5 {
             .iter()
             .find(|b| b.banner_id == "landing:G3")
             .unwrap();
+        assert_eq!(why.message.key, MessageKey::BriefLandingFallbackDirty);
         assert_eq!(
             arg_int(&why.message, "dirty_files"),
             dirty,
@@ -3488,13 +3514,18 @@ mod screen5 {
             (Some("submission.csv"), Some(true))
         );
         let limits = &artifact_of(&proof, ProofKind::LimitCheck).title;
-        assert!(arg_int(limits, "runtime_s") <= arg_int(limits, "runtime_limit_s"));
-        assert!(arg_int(limits, "memory_mib") <= arg_int(limits, "memory_limit_mib"));
+        assert_eq!(limits.key, MessageKey::ProofTitleLimitCheckSubmission);
+        // Minutes against hours and GB against GB, as the engine formats them (§27.12).
+        assert!(
+            arg_num(limits, "runtime_min") * 60.0 <= arg_num(limits, "runtime_limit_h") * 3600.0
+        );
+        assert!(arg_num(limits, "memory_gb") <= arg_num(limits, "memory_limit_gb"));
         assert!(arg_int(limits, "submissions_left") >= 1);
         assert_eq!(limits.args.get("format_ok"), Some(&Scalar::Bool(true)));
+        // The file name comes from the worker's code: text, never an engine arg.
         assert_eq!(
-            limits.args.get("file"),
-            Some(&Scalar::Str("submission.csv".into()))
+            limits.text_args.get("file"),
+            Some(&DisplayText::new("submission.csv", TextOrigin::Worker))
         );
         assert_tally_matches_m2(&b, &st);
         let transcript: DisplayText = query_as(&mut mock, "proof_text");
@@ -3850,8 +3881,9 @@ mod onboarding_settings_recovery {
         assert_ne!(route(p, "build")[0], route(p, "verify")[0]);
         // The verify role starts with the company's strongest model (§23.1, U56).
         assert_eq!(tier_of(&route(p, "verify")[0]), "a");
-        // One warning that no other company judges (its key is a stand-in until onboard.* exists).
-        assert_eq!(p.warnings.len(), 1);
+        // One warning: no other company judges (§23.1).
+        let warnings: Vec<MessageKey> = p.warnings.iter().map(|w| w.key).collect();
+        assert_eq!(warnings, [MessageKey::OnboardWarnSameVendorJudge]);
         assert_first_run_proposal(&mock, &d);
         // No Docker is information only (§24.1); a Mac keeps secrets in the keychain (§27.11).
         assert!(!d.docker.installed);
@@ -3933,6 +3965,11 @@ mod onboarding_settings_recovery {
         );
         let codes: Vec<&str> = d.blockers.iter().map(|b| b.code.as_str()).collect();
         assert_eq!(codes, ["no_cli"]);
+        // The problem and its fix are named by the code (§27.10 Blocker).
+        assert_eq!(
+            (d.blockers[0].message.key, d.blockers[0].fix.key),
+            (MessageKey::OnboardCheckNoCli, MessageKey::OnboardFixNoCli)
+        );
         assert!(d.proposal.routes.is_empty());
         assert_eq!(d.proposal.judge_diversity, JudgeDiversity::None);
         // The badges show the proposal and no manager runs: Enter is what would start one.
@@ -4201,7 +4238,7 @@ mod onboarding_settings_recovery {
     /// §23.2 from settings [o]: every step waits for the human-only modal, the steps come in their
     /// order, the optional setup token and the remote VM may be skipped, and finish switches to
     /// unattended without the foreground lease. Each platform keeps its own daemon and secret store.
-    fn promote_to_unattended(name: &str, daemon: &str, secrets: SecretsBackend, linger: bool) {
+    fn promote_to_unattended(name: &str, daemon: MessageKey, webhook: MessageKey) {
         let mut mock = MockEngine::load(name).unwrap();
         let view = settings_of(&mut mock);
         let pending: Vec<(PromoteStep, StepStatus)> =
@@ -4231,6 +4268,12 @@ mod onboarding_settings_recovery {
             let c = r.challenge.unwrap();
             assert!(ActionKind::SettingsPromote.always_human_only());
             assert_eq!((c.op, c.human_only), (ActionKind::SettingsPromote, true));
+            // The modal names the step (§23.2), not the action.
+            assert_eq!(
+                c.op_label.key.as_str(),
+                format!("onboard.promote_step.{}", step.as_str()),
+                "{step:?}"
+            );
             assert_eq!(mock.state().seq, seq, "{step:?}: nothing before Enter");
             let done = confirm_challenge(&mut mock, &format!("c{i}"), &c);
             assert_eq!(done.status, ActionStatus::Done);
@@ -4265,20 +4308,21 @@ mod onboarding_settings_recovery {
         use StepStatus as S;
         let status: Vec<StepStatus> = guide.iter().map(|s| s.status).collect();
         assert_eq!(status, [S::Ok, S::Skipped, S::Skipped, S::Ok, S::Ok]);
-        let facts = |step: PromoteStep| {
+        let detail = |step: PromoteStep| {
             let s = guide.iter().find(|s| s.step == step).unwrap();
-            s.detail.clone().unwrap().args
+            s.detail.clone().unwrap()
         };
-        let d = facts(PromoteStep::Daemon);
-        assert_eq!(d.get("backend"), Some(&Scalar::Str(daemon.into())));
-        assert_eq!(d.get("jobs"), Some(&Scalar::Int(2)), "manager and watcher");
+        // The platform's daemon (with linger on Linux) runs two jobs, the manager and the watcher.
+        let d = detail(PromoteStep::Daemon);
         assert_eq!(
-            d.get("linger").cloned(),
-            linger.then_some(Scalar::Bool(true))
+            (d.key, d.args.get("jobs")),
+            (daemon, Some(&Scalar::Int(2))),
+            "manager and watcher"
         );
-        let w = facts(PromoteStep::Webhook);
-        assert_eq!(w.get("store"), Some(&Scalar::Str(secrets.as_str().into())));
-        assert_eq!(w.get("test_sent"), Some(&Scalar::Bool(true)));
+        // The webhook secret is in the platform's store and one test alert went out (§23.2 step 4).
+        let w = detail(PromoteStep::Webhook);
+        assert_eq!(w.key, webhook);
+        assert!(matches!(w.args.get("channel"), Some(Scalar::Str(_))));
         // Finish: the blue 'unattended' badge, no foreground lease, tier 2.
         let st = mock.state();
         assert_eq!(
@@ -4294,7 +4338,11 @@ mod onboarding_settings_recovery {
 
     #[test]
     fn promote_macos_installs_launchd_jobs_and_keeps_the_webhook_secret_in_the_keychain() {
-        promote_to_unattended("promote_macos", "launchd", SecretsBackend::Keychain, false);
+        promote_to_unattended(
+            "promote_macos",
+            MessageKey::OnboardPromoteDaemonLaunchd,
+            MessageKey::OnboardPromoteWebhookTestedKeychain,
+        );
     }
 
     #[test]
@@ -4302,9 +4350,8 @@ mod onboarding_settings_recovery {
      {
         promote_to_unattended(
             "promote_linux",
-            "systemd_user",
-            SecretsBackend::File0600,
-            true,
+            MessageKey::OnboardPromoteDaemonSystemdLinger,
+            MessageKey::OnboardPromoteWebhookTestedFile,
         );
     }
 
@@ -5290,20 +5337,22 @@ mod home_orchestration_peek {
         );
         // The §26 mock-up's engine feed lines (§26.2, U51, U54): a card being checked shows its
         // evidence progress, and a lineage that failed twice at the same gate runs its third attempt
-        // as a premise review. Both are engine stages with no worker text; the stage keys are
-        // stand-ins (D1), so only their presence is checked.
+        // as a premise review by another company's model. Both are engine stages with no worker
+        // text.
         let feed = |id: &str| {
             let c = card_of(&start, id);
             let a = c.activity.as_ref().unwrap();
-            assert!(a.stage.is_some() && a.object.is_none(), "{id} stage");
-            (c.state, a.verb, c.attempt_mode)
+            assert!(a.object.is_none(), "{id} object");
+            let stage = a.stage.as_ref().unwrap_or_else(|| panic!("{id} stage"));
+            (c.state, a.verb, c.attempt_mode, stage.key)
         };
         assert_eq!(
             feed("C00021"),
             (
                 CardState::Checking,
                 ActivityVerb::Proving,
-                Some(AttemptMode::Normal)
+                Some(AttemptMode::Normal),
+                MessageKey::ProofProgressShots
             )
         );
         assert_eq!(
@@ -5311,7 +5360,8 @@ mod home_orchestration_peek {
             (
                 CardState::Running,
                 ActivityVerb::PremiseReview,
-                Some(AttemptMode::PremiseReview)
+                Some(AttemptMode::PremiseReview),
+                MessageKey::PremiseReviewingOtherVendor
             )
         );
 
@@ -6044,15 +6094,23 @@ mod home_orchestration_peek {
         mock.play_to_end().unwrap();
         let st = mock.state().clone();
         let o = &st.orchestration;
-        // Every agy route is skipped; the reason key is a stand-in (no route-skip key family), so
-        // only the routes are checked.
-        let skipped: Vec<&str> = o
+        // Every agy route is skipped because its login is gone (§26.12).
+        let skipped: Vec<(&str, MessageKey)> = o
             .roles
             .iter()
             .flat_map(|r| &r.skipped)
-            .map(|s| s.offering_id.as_str())
+            .map(|s| (s.offering_id.as_str(), s.reason.key))
             .collect();
-        assert_eq!(skipped, ["agy-plan", "agy-test", "agy-build", "agy-verify"]);
+        let login = MessageKey::RouteSkipLoginNeeded;
+        assert_eq!(
+            skipped,
+            [
+                ("agy-plan", login),
+                ("agy-test", login),
+                ("agy-build", login),
+                ("agy-verify", login)
+            ]
+        );
         // Verify falls back to the builders' vendor: the badge turns yellow (§23.1 table).
         assert_eq!(
             st.modes.judge_diversity,
@@ -6259,8 +6317,6 @@ mod hold_diagnosis_quality {
     use super::*;
 
     // Three-tab hold diagnosis and the screen 4 quality-strategy flows (DESIGN.md §25.5, §26.4).
-    // Some message keys these scenarios need do not exist yet (§27.12); the scenarios use existing
-    // keys as stand-ins there, so these tests never read a label's or a summary line's key.
 
     fn card_of<'s>(st: &'s Snapshot, card_id: &str) -> &'s CardRow {
         st.cards
@@ -7156,9 +7212,10 @@ mod hold_diagnosis_quality {
         mock.play_to_end().unwrap();
         let st = mock.state().clone();
         board_agrees(&st);
-        // Each failed check leaves its result line on the attempt it checked (§26.2): the code with
-        // the file and line, or the rule, the file and the counts.
-        let lines: Vec<(String, MessageRef)> = mock
+        // Each failed check leaves its result line on the attempt it checked (§26.2): the key names
+        // the check (and the weakening kind) with the line or the rule and the counts. The file is
+        // worker text, so it rides in `ActivityLine.object`, never in the stage (§26.2).
+        let lines: Vec<(String, MessageRef, Option<DisplayText>)> = mock
             .sent()
             .iter()
             .filter_map(|e| match &e.body {
@@ -7166,32 +7223,41 @@ mod hold_diagnosis_quality {
                     card_id,
                     attempt_id,
                     line,
-                } if card_id == "C00012" => line.stage.clone().map(|s| (attempt_id.clone(), s)),
+                } if card_id == "C00012" => line
+                    .stage
+                    .clone()
+                    .map(|s| (attempt_id.clone(), s, line.object.clone())),
                 _ => None,
             })
             .collect();
         let fact = |m: &MessageRef, k: &str| m.args.get(k).cloned();
         let s = |v: &str| Some(Scalar::Str(v.into()));
         let n = |v: i64| Some(Scalar::Int(v));
+        let file = |v: &str| Some(DisplayText::new(v, TextOrigin::Worker));
         assert_eq!(
             lines
                 .iter()
-                .map(|(a, m)| (
-                    a.as_str(),
-                    fact(m, "check"),
-                    fact(m, "path"),
-                    fact(m, "line")
-                ))
+                .map(|(a, m, object)| (a.as_str(), m.key, object.clone(), fact(m, "line")))
                 .collect::<Vec<_>>(),
             [
                 (
                     "A00051",
-                    s("gate_weakening"),
-                    s("tests/test_orders.py"),
+                    MessageKey::StageGateWeakeningSkipAdded,
+                    file("tests/test_orders.py"),
                     n(42)
                 ),
-                ("A00052", s("ratchet_regressed"), s("src/api.py"), None),
-                ("A00053", s("gate_weakening"), s("src/api.py"), n(58)),
+                (
+                    "A00052",
+                    MessageKey::StageRatchetRegressed,
+                    file("src/api.py"),
+                    None
+                ),
+                (
+                    "A00053",
+                    MessageKey::StageGateWeakeningExceptionSwallowed,
+                    file("src/api.py"),
+                    n(58)
+                ),
             ]
         );
         // The ratchet line counts against the baseline the engine keeps for this repository (§27.8).
@@ -7234,18 +7300,23 @@ mod hold_diagnosis_quality {
         assert_eq!(keys_of(item), [("enter", None, Some("diagnosis"))]);
         let diag = diagnosis(&mut mock, "C00012");
         diagnosis_of_held(&diag, card);
-        // Each attempt's check code (AttemptBrief.check_stage) is the code of its result line.
-        let codes: Vec<(&str, Option<Scalar>)> = diag
+        // Each attempt's check code (AttemptBrief.check_stage) is the code its result line's key
+        // names: `stage.<code>` or `stage.<code>.<kind>`.
+        let codes: Vec<(&str, Option<&str>)> = diag
             .attempts
             .iter()
-            .map(|a| {
-                let code = a.check_stage.clone().map(Scalar::Str);
-                (a.attempt_id.as_str(), code)
-            })
+            .map(|a| (a.attempt_id.as_str(), a.check_stage.as_deref()))
             .collect();
-        let line_codes: Vec<(&str, Option<Scalar>)> = lines
+        let line_codes: Vec<(&str, Option<&str>)> = lines
             .iter()
-            .map(|(a, m)| (a.as_str(), fact(m, "check")))
+            .map(|(a, m, _)| {
+                let code = m
+                    .key
+                    .as_str()
+                    .strip_prefix("stage.")
+                    .map(|rest| rest.split_once('.').map_or(rest, |(code, _)| code));
+                (a.as_str(), code)
+            })
             .collect();
         assert_eq!(codes, line_codes);
         // Non-executing checks: nothing ran after them, so no failed test and no verdict.
@@ -7254,15 +7325,20 @@ mod hold_diagnosis_quality {
             && a.verdict.is_none()
             && a.mode == AttemptMode::Normal));
         assert!(diag.premise_report.is_none() && diag.same_gate.is_none());
-        // The last finding's file and line: in the summary's facts, the diff and the check log.
+        // The last finding's file and line: in the summary line (where the file may be named, as
+        // worker text), the diff and the check log.
         let first = &diag.summary.0;
         assert_eq!(
             (
-                fact(first, "check"),
-                fact(first, "path"),
+                first.key,
+                first.text_args.get("path").cloned(),
                 fact(first, "line")
             ),
-            (s("gate_weakening"), s("src/api.py"), n(58))
+            (
+                MessageKey::DiagnosisCheckGateWeakeningExceptionSwallowed,
+                file("src/api.py"),
+                n(58)
+            )
         );
         assert!(diag.diff.files.iter().any(|f| f.path == "src/api.py"));
         assert!(
@@ -7679,6 +7755,767 @@ mod hold_diagnosis_quality {
         assert_eq!(st.counters.held, 0);
         agrees_throughout(&mock);
         all_used(&mock);
+    }
+}
+
+/// Every message the scenarios send follows its key (DESIGN.md §27.12): exactly the key's
+/// argument names, text arguments as `DisplayText` of the origin their name stands for, a key of
+/// the family its field takes, and the confirm-modal title its operation calls for.
+mod message_refs {
+    use super::*;
+    use orch_mock::{Scenario, scenario_dir};
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// A message field of the contract: the tail of its JSON path in a scenario (`#` is any array
+    /// index), whether it is a `PlainMessageRef`, and the keys it takes (`*` is any run of
+    /// characters). The first row whose tail fits wins. `Notification.title` is the notifier's
+    /// and never in a scenario.
+    struct Field {
+        tail: &'static [&'static str],
+        name: &'static str,
+        plain: bool,
+        keys: &'static [&'static str],
+    }
+
+    const fn field(
+        tail: &'static [&'static str],
+        name: &'static str,
+        keys: &'static [&'static str],
+    ) -> Field {
+        Field {
+            tail,
+            name,
+            plain: false,
+            keys,
+        }
+    }
+
+    const fn plain(
+        tail: &'static [&'static str],
+        name: &'static str,
+        keys: &'static [&'static str],
+    ) -> Field {
+        Field {
+            tail,
+            name,
+            plain: true,
+            keys,
+        }
+    }
+
+    /// `ActivityLine.stage`: engine values only, never worker text (§26.2).
+    const STAGE: &[&str] = &[
+        "stage.*",
+        "proof.progress",
+        "proof.progress_shots",
+        "proof.failed_required",
+        "proof.flaky",
+        "proof.optional_failed",
+        "premise.reviewing.*",
+        "premise.broken.*",
+        "arena.judging",
+        "arena.adopted",
+        "arena.both_failed",
+        "arena.split",
+        "arena.skipped.*",
+        "one_way.waiting",
+    ];
+
+    /// `FailureDiagnosis.summary`: last check, last verdict or premise report, diff size (§25.5).
+    const SUMMARY: &[&str] = &[
+        "diagnosis.test_failed.*",
+        "diagnosis.check.*",
+        "diagnosis.blocked.*",
+        "diagnosis.verdict.*",
+        "diagnosis.diff_*",
+        "diagnosis.human_undo",
+        "diagnosis.revert.*",
+        "premise.report",
+        "premise.report_weakens",
+    ];
+
+    const BANNER: &[&str] = &["brief.banner.*", "brief.landing.*", "receipt.*"];
+
+    const FIELDS: &[Field] = &[
+        plain(
+            &["actions", "#", "label"],
+            "ActionSpec.label",
+            &["action.*.label", "view.*", "copy.*"],
+        ),
+        plain(
+            &["choices", "#", "label"],
+            "ChoiceOption.label",
+            &["value.*", "arena.option", "diagnosis.route_option"],
+        ),
+        field(
+            &["options", "#", "label"],
+            "SettingOption.label",
+            &["value.*"],
+        ),
+        field(
+            &["challenge", "op_label"],
+            "ConfirmChallenge.op_label",
+            &[
+                "action.*.label",
+                "confirm.*",
+                "onboard.promote_step.*",
+                "setting.*",
+            ],
+        ),
+        field(&["receipt", "message"], "Receipt.message", &["receipt.*"]),
+        field(
+            &["event", "message"],
+            "UxEventBody::Receipt.message",
+            &["receipt.*"],
+        ),
+        field(
+            &["events", "#", "message"],
+            "UxEventBody::Receipt.message",
+            &["receipt.*"],
+        ),
+        field(&["banner", "message"], "Banner.message", BANNER),
+        field(&["banners", "#", "message"], "Banner.message", BANNER),
+        field(&["error", "message"], "ActionError.message", &["error.*"]),
+        field(
+            &["result", "hint"],
+            "ActionResult::SuspendCommand.hint",
+            &["onboard.suspend.*"],
+        ),
+        field(
+            &["event", "detail"],
+            "UxEventBody::PrepareProgress.detail",
+            &["prepare.detail.*"],
+        ),
+        field(
+            &["events", "#", "detail"],
+            "UxEventBody::PrepareProgress.detail",
+            &["prepare.detail.*"],
+        ),
+        field(
+            &["failed_detail"],
+            "PrepareProgress.failed_detail",
+            &["prepare.detail.*"],
+        ),
+        field(
+            &["playbook_reason"],
+            "Blueprint.playbook_reason",
+            &["playbook.signal.*"],
+        ),
+        field(
+            &["violations", "#", "message"],
+            "Violation.message",
+            &["violation.*"],
+        ),
+        field(
+            &["one_way", "#", "why"],
+            "OneWayFlag.why",
+            &["one_way.*.why"],
+        ),
+        field(
+            &["one_way", "#", "undo"],
+            "OneWayFlag.undo",
+            &["one_way.*.undo"],
+        ),
+        field(&["stage"], "ActivityLine.stage", STAGE),
+        field(
+            &["blocked_reason"],
+            "PlaceRow.blocked_reason",
+            &["place.blocked.*"],
+        ),
+        field(
+            &["skipped", "#", "reason"],
+            "RouteSkip.reason",
+            &["route.skip.*"],
+        ),
+        field(
+            &["overrun_reason"],
+            "EtaEstimate.overrun_reason",
+            &["eta.overrun.*"],
+        ),
+        field(
+            &["host_only_hint"],
+            "PersonalSkill.host_only_hint",
+            &["skill.host_only.*"],
+        ),
+        field(
+            &["autocomplete", "#", "label"],
+            "AutocompleteCandidate.label",
+            &["autocomplete.*"],
+        ),
+        field(
+            &["select_bypass"],
+            "TerminalInfo.select_bypass",
+            &["onboard.select_bypass.*"],
+        ),
+        field(
+            &["blockers", "#", "message"],
+            "Blocker.message",
+            &["onboard.check.*"],
+        ),
+        field(&["blockers", "#", "fix"], "Blocker.fix", &["onboard.fix.*"]),
+        field(
+            &["warnings", "#"],
+            "OnboardProposal.warnings",
+            &["onboard.warn.*"],
+        ),
+        field(
+            &["disabled_reason"],
+            "SettingRow.disabled_reason",
+            &["disabled.*"],
+        ),
+        field(
+            &["promote", "#", "detail"],
+            "PromoteStepState.detail",
+            &["onboard.promote.*"],
+        ),
+        field(
+            &["steps", "#", "detail"],
+            "PromoteStepState.detail",
+            &["onboard.promote.*"],
+        ),
+        field(
+            &["artifacts", "#", "title"],
+            "ProofArtifact.title",
+            &["proof.title.*"],
+        ),
+        field(
+            &["artifacts", "#", "how"],
+            "ProofArtifact.how",
+            &["proof.how.*"],
+        ),
+        field(&["summary", "#"], "FailureDiagnosis.summary", SUMMARY),
+        field(&["summary"], "LessonCandidate.summary", &["lesson.*"]),
+        field(
+            &["stubs_assumptions", "#"],
+            "TrustedBase.stubs_assumptions",
+            &["brief.stub.*", "brief.assume.*"],
+        ),
+        field(
+            &["items", "#", "message"],
+            "BriefItem.message",
+            &["brief.item.*"],
+        ),
+        field(
+            &["routes", "#", "label"],
+            "RouteOption.label",
+            &["diagnosis.route_option"],
+        ),
+        field(
+            &["recommended_route", "label"],
+            "RouteOption.label",
+            &["diagnosis.route_option"],
+        ),
+        field(
+            &["same_gate"],
+            "FailureDiagnosis.same_gate",
+            &["diagnosis.same_gate.*"],
+        ),
+        field(
+            &["recommended_reason"],
+            "FailureDiagnosis.recommended_reason",
+            &["diagnosis.recommend.*"],
+        ),
+        field(&["title"], "TodoItem.title", &["todo.*.title"]),
+    ];
+
+    /// `*` is any run of characters, at most once in a pattern.
+    fn key_fits(pattern: &str, key: &str) -> bool {
+        match pattern.split_once('*') {
+            Some((pre, post)) => {
+                key.len() >= pre.len() + post.len() && key.starts_with(pre) && key.ends_with(post)
+            }
+            None => key == pattern,
+        }
+    }
+
+    fn tail_fits(path: &[String], tail: &[&str]) -> bool {
+        path.len() >= tail.len()
+            && path[path.len() - tail.len()..]
+                .iter()
+                .zip(tail)
+                .all(|(seg, want)| {
+                    seg == want || (*want == "#" && seg.bytes().all(|b| b.is_ascii_digit()))
+                })
+    }
+
+    fn field_of(path: &[String]) -> Option<&'static Field> {
+        FIELDS.iter().find(|f| tail_fits(path, f.tail))
+    }
+
+    /// Every scenario file, parsed.
+    fn files() -> Vec<(String, Value)> {
+        scenario_names()
+            .unwrap()
+            .into_iter()
+            .map(|name| {
+                let file = format!("{name}.json");
+                let text = std::fs::read_to_string(scenario_dir().join(&file)).unwrap();
+                (file, serde_json::from_str(&text).unwrap())
+            })
+            .collect()
+    }
+
+    /// Every value of the files with its file name and its path.
+    fn every_value(files: &[(String, Value)]) -> Vec<(&str, Vec<String>, &Value)> {
+        fn walk<'a>(
+            file: &'a str,
+            v: &'a Value,
+            path: &mut Vec<String>,
+            out: &mut Vec<(&'a str, Vec<String>, &'a Value)>,
+        ) {
+            out.push((file, path.clone(), v));
+            let children: Vec<(String, &Value)> = match v {
+                Value::Object(m) => m.iter().map(|(k, x)| (k.clone(), x)).collect(),
+                Value::Array(a) => a
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| (i.to_string(), x))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for (seg, x) in children {
+                path.push(seg);
+                walk(file, x, path, out);
+                path.pop();
+            }
+        }
+        let mut out = Vec::new();
+        for (file, v) in files {
+            walk(file, v, &mut Vec::new(), &mut out);
+        }
+        out
+    }
+
+    fn at(file: &str, path: &[String]) -> String {
+        format!("{file} /{}", path.join("/"))
+    }
+
+    /// A message in a scenario: an object of only `key`, `args` and `text_args`, or the bare key
+    /// of `TerminalInfo.select_bypass`.
+    struct Msg {
+        at: String,
+        field: Option<&'static Field>,
+        key: MessageKey,
+        args: BTreeMap<String, Scalar>,
+        text_args: BTreeMap<String, DisplayText>,
+    }
+
+    fn is_message(path: &[String], v: &Value) -> bool {
+        match v {
+            Value::Object(m) => {
+                m.get("key").is_some_and(Value::is_string)
+                    && m.keys()
+                        .all(|k| matches!(k.as_str(), "key" | "args" | "text_args"))
+            }
+            Value::String(_) => path.last().is_some_and(|s| s == "select_bypass"),
+            _ => false,
+        }
+    }
+
+    /// Every message of every scenario, decoded as its field's type; what does not decode is a
+    /// problem.
+    fn messages(problems: &mut Vec<String>) -> Vec<Msg> {
+        let mut out = Vec::new();
+        let files = files();
+        for (file, path, v) in every_value(&files) {
+            if !is_message(&path, v) {
+                continue;
+            }
+            let at = at(file, &path);
+            let field = field_of(&path);
+            let v = v.clone();
+            let decoded = if v.is_string() {
+                serde_json::from_value::<MessageKey>(v)
+                    .map(|key| (key, BTreeMap::new(), BTreeMap::new()))
+            } else if field.is_some_and(|f| f.plain) {
+                serde_json::from_value::<PlainMessageRef>(v)
+                    .map(|m| (m.key, m.args, BTreeMap::new()))
+            } else {
+                serde_json::from_value::<MessageRef>(v).map(|m| (m.key, m.args, m.text_args))
+            };
+            match decoded {
+                Ok((key, args, text_args)) => out.push(Msg {
+                    at,
+                    field,
+                    key,
+                    args,
+                    text_args,
+                }),
+                Err(e) => problems.push(format!("{at}: {e}")),
+            }
+        }
+        out
+    }
+
+    #[track_caller]
+    fn assert_none(problems: &[String]) {
+        assert!(
+            problems.is_empty(),
+            "{} problems:\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+    }
+
+    /// The origin a text argument's name stands for (§27.12): what a person, a model or a
+    /// worker wrote.
+    fn text_origin(key: MessageKey, name: &str) -> Option<TextOrigin> {
+        Some(match name {
+            // A path rule names a file of the person's own repository.
+            "path" if key == MessageKey::PrepareDetailPathRule => TextOrigin::Human,
+            "words" => TextOrigin::Human,
+            "edges" | "lineage" | "route" | "selector" | "states_path" | "step" | "stub" => {
+                TextOrigin::Model
+            }
+            "failed_test" | "field_from" | "field_to" | "file" | "path" => TextOrigin::Worker,
+            _ => return None,
+        })
+    }
+
+    /// A number the engine formats in the key's unit: digits, at most `decimals` decimals, and
+    /// no all-zero fraction ("7", "5.1", never "7.0").
+    fn numeric_string(v: &str, decimals: usize) -> bool {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let (whole, frac) = match v.split_once('.') {
+            Some((w, f)) => (w, Some(f)),
+            None => (v, None),
+        };
+        digits(whole)
+            && (whole == "0" || !whole.starts_with('0'))
+            && frac
+                .is_none_or(|f| digits(f) && f.len() <= decimals && !f.bytes().all(|b| b == b'0'))
+    }
+
+    /// Args whose value has a fixed form (§27.12): time and size numbers as numeric strings, the
+    /// local reset time as HH:MM, and engine id lists joined with ", ".
+    fn arg_form_fits(name: &str, v: &Scalar) -> bool {
+        match (name, v) {
+            (
+                "runtime_min" | "runtime_limit_h" | "memory_gb" | "memory_limit_gb",
+                Scalar::Str(s),
+            ) => numeric_string(s, 1),
+            ("usd", Scalar::Str(s)) => numeric_string(s, 2),
+            ("resets_local", Scalar::Str(s)) => s.split_once(':').is_some_and(|(h, m)| {
+                let two = |x: &str, below: u8| {
+                    x.len() == 2
+                        && x.bytes().all(|b| b.is_ascii_digit())
+                        && x.parse::<u8>().is_ok_and(|n| n < below)
+                };
+                two(h, 24) && two(m, 60)
+            }),
+            ("card_ids" | "kept_ids", Scalar::Str(s)) => s
+                .split(", ")
+                .all(|id| ids::parse_id(id, Some(ids::Kind::Card)).is_ok()),
+            (
+                "runtime_min" | "runtime_limit_h" | "memory_gb" | "memory_limit_gb" | "usd"
+                | "resets_local" | "card_ids" | "kept_ids",
+                _,
+            ) => false,
+            _ => true,
+        }
+    }
+
+    fn scalar_kind(v: &Scalar) -> &'static str {
+        match v {
+            Scalar::Str(_) => "str",
+            Scalar::Int(_) => "int",
+            Scalar::Float(_) => "float",
+            Scalar::Bool(_) => "bool",
+            Scalar::Null => "null",
+        }
+    }
+
+    #[test]
+    fn every_message_sends_exactly_its_keys_argument_names_and_text_of_the_right_origin() {
+        let mut problems = Vec::new();
+        let msgs = messages(&mut problems);
+        assert!(msgs.len() > 1000, "only {} messages found", msgs.len());
+        let mut kinds: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for m in &msgs {
+            let (at, key) = (&m.at, m.key.as_str());
+            let args: Vec<&str> = m.args.keys().map(String::as_str).collect();
+            if args != m.key.args() {
+                problems.push(format!(
+                    "{at}: {key} args {args:?}, want {:?}",
+                    m.key.args()
+                ));
+            }
+            let text: Vec<&str> = m.text_args.keys().map(String::as_str).collect();
+            if text != m.key.text_args() {
+                problems.push(format!(
+                    "{at}: {key} text_args {text:?}, want {:?}",
+                    m.key.text_args()
+                ));
+            }
+            for (name, t) in &m.text_args {
+                let want = text_origin(m.key, name);
+                if want != Some(t.origin) || t.tainted != t.origin.always_tainted() {
+                    problems.push(format!(
+                        "{at}: {key} text arg {name} is {:?} tainted={}, want {want:?}",
+                        t.origin, t.tainted
+                    ));
+                }
+            }
+            for (name, v) in &m.args {
+                if !arg_form_fits(name, v) {
+                    problems.push(format!("{at}: {key} arg {name} = {v:?}"));
+                }
+                kinds
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(scalar_kind(v));
+            }
+        }
+        // One meaning per arg name across all keys: one kind, and null only where a value may be
+        // missing (`version_spec`, a package without a version).
+        for (name, k) in &kinds {
+            let null_ok = name == "version_spec";
+            let solid: Vec<&&str> = k.iter().filter(|k| **k != "null").collect();
+            if solid.len() != 1 || (k.contains("null") && !null_ok) {
+                problems.push(format!("arg {name} has kinds {k:?}"));
+            }
+        }
+        assert_none(&problems);
+    }
+
+    #[test]
+    fn failed_tests_are_worker_text_in_every_scenario() {
+        // §27.10 `AttemptBrief.failed_tests`: a test node id names a file and a test of the
+        // worker's code, like the diagnosis lines' `failed_test` text arg.
+        let mut problems = Vec::new();
+        let mut seen = 0;
+        let files = files();
+        for (file, path, v) in every_value(&files) {
+            if !tail_fits(&path, &["failed_tests", "#"]) {
+                continue;
+            }
+            seen += 1;
+            match serde_json::from_value::<DisplayText>(v.clone()) {
+                Ok(t) if t.origin == TextOrigin::Worker && t.tainted => {}
+                Ok(t) => problems.push(format!(
+                    "{}: {:?} tainted={}, want worker text",
+                    at(file, &path),
+                    t.origin,
+                    t.tainted
+                )),
+                Err(e) => problems.push(format!("{}: {e}", at(file, &path))),
+            }
+        }
+        assert!(seen > 0, "no failed test in any scenario");
+        assert_none(&problems);
+    }
+
+    #[test]
+    fn a_proof_step_left_for_a_later_milestone_says_so_in_its_how_line() {
+        // §27.10 `ProofArtifact.how` says how the proof was made. A step the plan builds in a
+        // later milestone was skipped, not run: its how-line names that milestone, the same one
+        // as its title, and only such a step has that how-line.
+        let mut problems = Vec::new();
+        let mut seen = 0;
+        let files = files();
+        for (file, path, v) in every_value(&files) {
+            let (Some(title), Some(how)) = (v.get("title"), v.get("how")) else {
+                continue;
+            };
+            let key = |m: &Value| m.get("key").and_then(Value::as_str).map(str::to_owned);
+            let later_title = key(title).as_deref() == Some("proof.title.later_milestone");
+            let later_how = key(how).as_deref() == Some("proof.how.later_milestone");
+            if later_title {
+                seen += 1;
+            }
+            if later_title != later_how {
+                problems.push(format!(
+                    "{}: title {:?} with how {:?}",
+                    at(file, &path),
+                    key(title),
+                    key(how)
+                ));
+            } else if later_title {
+                let milestone = |m: &Value| m.pointer("/args/milestone").cloned();
+                if v.get("status").and_then(Value::as_str) != Some("skipped")
+                    || milestone(title) != milestone(how)
+                {
+                    problems.push(format!(
+                        "{}: a later-milestone step is skipped and its how-line names the \
+                         milestone of its title",
+                        at(file, &path)
+                    ));
+                }
+            }
+        }
+        assert!(
+            seen > 0,
+            "no step left for a later milestone in any scenario"
+        );
+        assert_none(&problems);
+    }
+
+    #[test]
+    fn every_message_field_takes_its_key_family_and_labels_name_what_they_open() {
+        // Every pattern of the table names real keys, so a typo cannot let a field take nothing.
+        for f in FIELDS {
+            for p in f.keys {
+                assert!(
+                    MessageKey::ALL.iter().any(|k| key_fits(p, k.as_str())),
+                    "{}: {p} fits no key",
+                    f.name
+                );
+            }
+        }
+        let mut problems = Vec::new();
+        for m in messages(&mut problems) {
+            match m.field {
+                None => problems.push(format!("{}: no message field ends this path", m.at)),
+                Some(f) if !f.keys.iter().any(|p| key_fits(p, m.key.as_str())) => {
+                    problems.push(format!(
+                        "{}: {} takes {:?}, not {}",
+                        m.at,
+                        f.name,
+                        f.keys,
+                        m.key.as_str()
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        let (mut specs, mut items, mut blockers) = (0, 0, 0);
+        let files = files();
+        for (file, path, v) in every_value(&files) {
+            let Value::Object(o) = v else { continue };
+            let at = at(file, &path);
+            let key_of = |m: &str| o[m]["key"].as_str().unwrap_or_default().to_owned();
+            // An ActionSpec's label names what it does: its action, the query it opens or the
+            // command it copies (§27.4).
+            if ["label", "human_only", "needs_confirm", "destructive"]
+                .iter()
+                .all(|k| o.contains_key(*k))
+            {
+                specs += 1;
+                let spec: ActionSpec = match serde_json::from_value(v.clone()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        problems.push(format!("{at}: {e}"));
+                        continue;
+                    }
+                };
+                let label = spec.label.key.as_str();
+                let fits = match (spec.action, spec.query.as_deref(), &spec.copy) {
+                    (Some(kind), None, None) => label == format!("action.{}.label", kind.as_str()),
+                    (None, Some(q), None) => QUERIES.contains(&q) && label == format!("view.{q}"),
+                    (None, None, Some(_)) => label.starts_with("copy."),
+                    _ => false,
+                };
+                if !fits {
+                    problems.push(format!(
+                        "{at}: label {label} for {:?}",
+                        (spec.action, &spec.query, &spec.copy)
+                    ));
+                }
+            }
+            // A to-do title is its kind's, or a variant of it (§26.4).
+            if ["item_id", "kind", "title", "actions"]
+                .iter()
+                .all(|k| o.contains_key(*k))
+            {
+                items += 1;
+                let (kind, title) = (o["kind"].as_str().unwrap_or_default(), key_of("title"));
+                if !(title.starts_with(&format!("todo.{kind}.")) && title.ends_with(".title")) {
+                    problems.push(format!("{at}: a {kind} item titled {title}"));
+                }
+            }
+            // A blocker's problem and fix are named by its code (§27.10 Blocker).
+            if tail_fits(&path, &["blockers", "#"]) {
+                blockers += 1;
+                let code = o["code"].as_str().unwrap_or_default();
+                let found = (key_of("message"), key_of("fix"));
+                if found
+                    != (
+                        format!("onboard.check.{code}"),
+                        format!("onboard.fix.{code}"),
+                    )
+                {
+                    problems.push(format!("{at}: blocker {code} says {found:?}"));
+                }
+            }
+        }
+        assert!(
+            specs > 0 && items > 0 && blockers > 0,
+            "{specs} {items} {blockers}"
+        );
+        assert_none(&problems);
+    }
+
+    #[test]
+    fn every_confirm_modal_title_follows_its_operation() {
+        // §27.5 ConfirmChallenge.op_label: the facts the modal must show, by operation.
+        let mut problems = Vec::new();
+        let mut seen = 0;
+        for (name, v) in files() {
+            let sc: Scenario = serde_json::from_value(v).unwrap();
+            for (i, r) in sc.responses.iter().enumerate() {
+                let Some(c) = &r.response.challenge else {
+                    continue;
+                };
+                seen += 1;
+                let param = |k: &str| r.when.params.as_ref().and_then(|p| p.get(k));
+                let param_str = |k: &str| param(k).and_then(Value::as_str).unwrap_or_default();
+                let (label, args) = (c.op_label.key.as_str(), &c.op_label.args);
+                let fits = match c.op {
+                    // A weakening change says what it gives up (§23.3); any other change is
+                    // the row's name, and the TUI shows the old and new value.
+                    ActionKind::SettingsSet if c.human_only => {
+                        let to: &[&str] = match param("value") {
+                            Some(Value::String(v)) => &[v.as_str()],
+                            Some(Value::Bool(true)) => &["on"],
+                            Some(Value::Bool(false)) => &["off"],
+                            Some(Value::Number(_)) => &["lower", "raise"],
+                            _ => &[],
+                        };
+                        let setting = param_str("key");
+                        to.iter()
+                            .any(|v| label == format!("confirm.setting.{setting}.{v}"))
+                    }
+                    ActionKind::SettingsSet => {
+                        label == format!("setting.{}", param_str("key")) && args.is_empty()
+                    }
+                    ActionKind::SettingsPromote => {
+                        label == format!("onboard.promote_step.{}", param_str("step"))
+                    }
+                    ActionKind::LandingApply => {
+                        label == format!("confirm.landing.{}", param_str("target"))
+                    }
+                    ActionKind::UndoLastMerge => label == "confirm.undo_last_merge",
+                    ActionKind::UndoGoal => label == "confirm.undo_goal",
+                    ActionKind::Resume
+                        if r.when
+                            .item_id
+                            .as_deref()
+                            .is_some_and(|i| i.starts_with("resume_all:")) =>
+                    {
+                        label == "confirm.resume_all"
+                    }
+                    // A human-only unhold names the card it lets go (§27.5).
+                    op if c.human_only && op.as_str().starts_with("hold_") => {
+                        label == "confirm.unhold"
+                            && args.get("card_id")
+                                == param("card_id")
+                                    .and_then(Value::as_str)
+                                    .map(|id| Scalar::Str(id.into()))
+                                    .as_ref()
+                    }
+                    op => label == format!("action.{}.label", op.as_str()),
+                };
+                if !fits {
+                    problems.push(format!(
+                        "{name} response {i}: {:?} human_only={} titled {label} {args:?}",
+                        c.op, c.human_only
+                    ));
+                }
+            }
+        }
+        assert!(seen > 0);
+        assert_none(&problems);
     }
 }
 

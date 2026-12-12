@@ -1,7 +1,7 @@
 {
   "about": "Model trust marks on a running attempt: the card row and the build route first show the requested model with no check mark (and no feed line yet), then the CLI-reported one, then the attempt's result reports a different served model, so the engine sends an orchestration event and card_upsert with served_confirmed and mismatch (the yellow 'requested A, actually B') and a model_plan_changed fyi item whose Enter opens the w query (DESIGN.md §26.12 trust marks and new models, §26.4 model_plan_changed, §27.3 ModelInfo, §27.6 orchestration).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -1105,7 +1105,7 @@
               "query": "orchestration",
               "key": "enter",
               "label": {
-                "key": "todo.model_plan_changed.title",
+                "key": "view.orchestration",
                 "args": {}
               },
               "human_only": false,

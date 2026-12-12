@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 [4] undo, choice 1 (last card): undo_last_merge for the goal with expect.merge_id of the briefing's last merge (M9, the end-to-end acceptance card C00029) asks the ordinary Enter modal, then the engine queues a revert on canonical main, the card goes held as human_undo with no strike (not a lineage failure) and a decide-now item whose Enter opens the three-tab diagnosis; the diagnosis shows the merged attempt that passed, the reverted diff and only hint (human-only) or skip (ordinary confirm); a second undo of the same merge is stale because only one step can be undone (DESIGN.md §25.6 [4 / u], §27.5 undo_last_merge, §27.10 FailureDiagnosis, U32).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -411,7 +411,7 @@
               "query": "proof",
               "key": "enter",
               "label": {
-                "key": "action.proof_open.label",
+                "key": "view.proof",
                 "args": {}
               },
               "human_only": false,
@@ -608,19 +608,15 @@
                     {
                       "value": "branch",
                       "label": {
-                        "key": "setting.landing.default",
-                        "args": {
-                          "target": "branch"
-                        }
+                        "key": "value.landing.branch",
+                        "args": {}
                       }
                     },
                     {
                       "value": "main",
                       "label": {
-                        "key": "setting.landing.default",
-                        "args": {
-                          "target": "main"
-                        }
+                        "key": "value.landing.main",
+                        "args": {}
                       }
                     }
                   ]
@@ -648,7 +644,7 @@
           "banner_id": "briefing:B7",
           "kind": "briefing_ready",
           "message": {
-            "key": "todo.briefing_unread.title",
+            "key": "brief.banner.goal_done",
             "args": {
               "goal_id": "G3"
             },
@@ -686,7 +682,7 @@
               "query": "briefing",
               "key": "enter",
               "label": {
-                "key": "todo.briefing_unread.title",
+                "key": "view.briefing",
                 "args": {}
               },
               "human_only": false,
@@ -714,7 +710,7 @@
           "challenge_id": "ch-undo-1",
           "op": "undo_last_merge",
           "op_label": {
-            "key": "action.undo_last_merge.label",
+            "key": "confirm.undo_last_merge",
             "args": {
               "card_id": "C00029",
               "merge_id": "M9"
@@ -801,11 +797,19 @@
               "id": "C00029"
             },
             "title": {
-              "key": "todo.unhold.title",
+              "key": "todo.unhold.human_undo.title",
               "args": {
-                "hold_kind": "human_undo"
+                "card": "C00029",
+                "lineage_id": "L29"
               },
-              "text_args": {}
+              "text_args": {
+                "lineage": {
+                  "text": "종단 데모 수락 테스트",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "detail": null,
             "created_at": 1765400032.0,
@@ -814,7 +818,7 @@
                 "query": "diagnosis",
                 "key": "enter",
                 "label": {
-                  "key": "todo.unhold.title",
+                  "key": "view.diagnosis",
                   "args": {}
                 },
                 "human_only": false,
@@ -996,19 +1000,15 @@
                 {
                   "value": "branch",
                   "label": {
-                    "key": "setting.landing.default",
-                    "args": {
-                      "target": "branch"
-                    }
+                    "key": "value.landing.branch",
+                    "args": {}
                   }
                 },
                 {
                   "value": "main",
                   "label": {
-                    "key": "setting.landing.default",
-                    "args": {
-                      "target": "main"
-                    }
+                    "key": "value.landing.main",
+                    "args": {}
                   }
                 }
               ]
@@ -1065,11 +1065,18 @@
             "proof_id": "map_filter_detail",
             "kind": "screenshot",
             "title": {
-              "key": "proof.screenshot",
+              "key": "proof.title.screenshot",
               "args": {
                 "shots": 3
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "지도 → 필터 → 상세",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -1077,10 +1084,9 @@
             "flaky": false,
             "sha": "9c1e0b2",
             "how": {
-              "key": "proof.screenshot",
+              "key": "proof.how.playwright",
               "args": {
-                "sha": "9c1e0b2",
-                "tool": "playwright"
+                "sha": "9c1e0b2"
               },
               "text_args": {}
             },
@@ -1104,12 +1110,25 @@
             "proof_id": "places_by_category",
             "kind": "http_check",
             "title": {
-              "key": "proof.http_check",
+              "key": "proof.title.http_check",
               "args": {
                 "method": "GET",
                 "status": 200
               },
-              "text_args": {}
+              "text_args": {
+                "route": {
+                  "text": "/api/places?cat=분식",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "step": {
+                  "text": "places_by_category",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -1117,10 +1136,10 @@
             "flaky": false,
             "sha": "9c1e0b2",
             "how": {
-              "key": "proof.http_check",
+              "key": "proof.how.rerun",
               "args": {
-                "sha": "9c1e0b2",
-                "runs": 2
+                "runs": 2,
+                "sha": "9c1e0b2"
               },
               "text_args": {}
             },
@@ -1155,12 +1174,16 @@
         ],
         "stubs_assumptions": [
           {
-            "key": "proof.http_check",
-            "args": {
-              "stub": "map_tiles",
-              "via": "loopback"
-            },
-            "text_args": {}
+            "key": "brief.stub.loopback",
+            "args": {},
+            "text_args": {
+              "stub": {
+                "text": "지도 타일 API",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           }
         ]
       },
@@ -1173,11 +1196,21 @@
           ],
           "why": {
             "key": "one_way.data_format.why",
-            "args": {
-              "field_from": "category",
-              "field_to": "cat"
-            },
-            "text_args": {}
+            "args": {},
+            "text_args": {
+              "field_from": {
+                "text": "category",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "field_to": {
+                "text": "cat",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "undo": {
             "key": "one_way.data_format.undo",
@@ -1293,19 +1326,15 @@
                   {
                     "value": "branch",
                     "label": {
-                      "key": "setting.landing.default",
-                      "args": {
-                        "target": "branch"
-                      }
+                      "key": "value.landing.branch",
+                      "args": {}
                     }
                   },
                   {
                     "value": "main",
                     "label": {
-                      "key": "setting.landing.default",
-                      "args": {
-                        "target": "main"
-                      }
+                      "key": "value.landing.main",
+                      "args": {}
                     }
                   }
                 ]
@@ -1362,11 +1391,18 @@
               "proof_id": "map_filter_detail",
               "kind": "screenshot",
               "title": {
-                "key": "proof.screenshot",
+                "key": "proof.title.screenshot",
                 "args": {
                   "shots": 3
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "지도 → 필터 → 상세",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1374,10 +1410,9 @@
               "flaky": false,
               "sha": "9c1e0b2",
               "how": {
-                "key": "proof.screenshot",
+                "key": "proof.how.playwright",
                 "args": {
-                  "sha": "9c1e0b2",
-                  "tool": "playwright"
+                  "sha": "9c1e0b2"
                 },
                 "text_args": {}
               },
@@ -1401,12 +1436,25 @@
               "proof_id": "places_by_category",
               "kind": "http_check",
               "title": {
-                "key": "proof.http_check",
+                "key": "proof.title.http_check",
                 "args": {
                   "method": "GET",
                   "status": 200
                 },
-                "text_args": {}
+                "text_args": {
+                  "route": {
+                    "text": "/api/places?cat=분식",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "step": {
+                    "text": "places_by_category",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1414,10 +1462,10 @@
               "flaky": false,
               "sha": "9c1e0b2",
               "how": {
-                "key": "proof.http_check",
+                "key": "proof.how.rerun",
                 "args": {
-                  "sha": "9c1e0b2",
-                  "runs": 2
+                  "runs": 2,
+                  "sha": "9c1e0b2"
                 },
                 "text_args": {}
               },
@@ -1452,12 +1500,16 @@
           ],
           "stubs_assumptions": [
             {
-              "key": "proof.http_check",
-              "args": {
-                "stub": "map_tiles",
-                "via": "loopback"
-              },
-              "text_args": {}
+              "key": "brief.stub.loopback",
+              "args": {},
+              "text_args": {
+                "stub": {
+                  "text": "지도 타일 API",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             }
           ]
         },
@@ -1470,11 +1522,21 @@
             ],
             "why": {
               "key": "one_way.data_format.why",
-              "args": {
-                "field_from": "category",
-                "field_to": "cat"
-              },
-              "text_args": {}
+              "args": {},
+              "text_args": {
+                "field_from": {
+                  "text": "category",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "field_to": {
+                  "text": "cat",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "undo": {
               "key": "one_way.data_format.undo",
@@ -1512,11 +1574,18 @@
           "proof_id": "map_filter_detail",
           "kind": "screenshot",
           "title": {
-            "key": "proof.screenshot",
+            "key": "proof.title.screenshot",
             "args": {
               "shots": 3
             },
-            "text_args": {}
+            "text_args": {
+              "step": {
+                "text": "지도 → 필터 → 상세",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1524,10 +1593,9 @@
           "flaky": false,
           "sha": "9c1e0b2",
           "how": {
-            "key": "proof.screenshot",
+            "key": "proof.how.playwright",
             "args": {
-              "sha": "9c1e0b2",
-              "tool": "playwright"
+              "sha": "9c1e0b2"
             },
             "text_args": {}
           },
@@ -1551,12 +1619,25 @@
           "proof_id": "places_by_category",
           "kind": "http_check",
           "title": {
-            "key": "proof.http_check",
+            "key": "proof.title.http_check",
             "args": {
               "method": "GET",
               "status": 200
             },
-            "text_args": {}
+            "text_args": {
+              "route": {
+                "text": "/api/places?cat=분식",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "step": {
+                "text": "places_by_category",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1564,10 +1645,10 @@
           "flaky": false,
           "sha": "9c1e0b2",
           "how": {
-            "key": "proof.http_check",
+            "key": "proof.how.rerun",
             "args": {
-              "sha": "9c1e0b2",
-              "runs": 2
+              "runs": 2,
+              "sha": "9c1e0b2"
             },
             "text_args": {}
           },
@@ -1598,28 +1679,22 @@
       "strikes": 0,
       "summary": [
         {
-          "key": "todo.unhold.title",
+          "key": "diagnosis.human_undo",
           "args": {
-            "hold_kind": "human_undo",
-            "merge_id": "M9",
-            "by": "human"
+            "merge_id": "M9"
           },
           "text_args": {}
         },
         {
-          "key": "todo.unhold.title",
-          "args": {
-            "revert": "done",
-            "checks": "deterministic_only",
-            "judged": false
-          },
+          "key": "diagnosis.revert.checks_only",
+          "args": {},
           "text_args": {}
         },
         {
-          "key": "todo.unhold.title",
+          "key": "diagnosis.diff_lines",
           "args": {
-            "files": 1,
             "added": 64,
+            "files": 1,
             "removed": 0
           },
           "text_args": {}

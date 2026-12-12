@@ -1,7 +1,7 @@
 {
   "about": "Screen 1 in Auto: a 20-second countdown (deadline from the engine) after the blueprint arrives; nobody presses a key, so the engine confirms it as shown and preparation starts (DESIGN.md §25.2 Auto).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -309,7 +309,7 @@
             "approval_mode": "auto",
             "playbook": "feature",
             "playbook_reason": {
-              "key": "playbook.feature",
+              "key": "playbook.signal.none",
               "args": {},
               "text_args": {}
             },
@@ -557,7 +557,7 @@
             "approval_mode": "auto",
             "playbook": "feature",
             "playbook_reason": {
-              "key": "playbook.feature",
+              "key": "playbook.signal.none",
               "args": {},
               "text_args": {}
             },

@@ -107,6 +107,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-12(0-B 이어 달리기 시험): 브랜치 `c/mock-handoff-test`. §33 항목 8. 화면 0부터 자동 중단 복구까지의 멈춤을 순서대로 놓고, 멈춤마다 시나리오가 리듀서를 지나고 흐름 시험이 있으며 앞 멈춤이 끝난 목표 단계에서 시작하는지 본다. 이어지지 않는 두 곳(되돌리기, 자동 중단 복구)과 다시 재생하는 한 곳(착지)은 시험 안에 까닭과 함께 적었다.
 
+2026-12-12(0-B 문구 키): 브랜치 `c/message-keys`(base `main`). 소유자 결정 1대로 메시지를 싣는 모든 칸에 키 묶음을 채웠다. `MessageKey`에 335개를 더했고(171 → 506), 키마다 보낼 인자 이름을 `MessageKey::args()`·`text_args()`로 정했다. 엔진 값은 `args`, 사람·모델·작업자가 쓴 글은 `text_args`(`DisplayText`, 실제 출처)로 간다. `TodoKind::R2PlaceMissing`과 그 키를 뺀 것과 `AttemptBrief.failed_tests`를 작업자 글(`Vec<DisplayText>`, origin worker)로 바꾼 것을 breaking 메모 하나에 묶어 `CONTRACT_VERSION`이 1.1이 되었고, 시나리오 65개는 모두 `contract_version` 1.0을 적는다. 설계의 시나리오 지도 759줄을 적용해 대역 키를 다 바꿨고, Mock 시험은 모든 메시지가 그 키의 인자 이름과 글 출처를 그대로 보내는지 본다. 팀 B 몫으로 남은 것은 §26.4 L2821에서 `r2_place_missing`을 빼는 것과 새 키 335개의 ko/en 문구다(`todo.r2_place_missing.title`은 넣지 않는다).
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
