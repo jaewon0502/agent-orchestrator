@@ -1,6 +1,9 @@
 //! Exercise the manager's retry and hold decisions against a real store and bare git
 //! repository. Every worker, check and verdict must be explicitly scripted.
 
+#[path = "manager/cli.rs"]
+pub(crate) mod cli;
+
 use std::collections::VecDeque;
 
 use orch_engine::gitops::{Canonical, Git, GitOptions, Run};
