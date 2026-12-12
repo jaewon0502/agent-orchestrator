@@ -1,7 +1,7 @@
 {
   "about": "One-click landing in review mode on the default landing target, the orch/G3 branch: after the briefing a 'for your information' landing item waits; [2] with target branch answers needs_confirm with an ordinary (not human-only) modal naming the branch and the nine commits, Enter lands canonical main on refs/heads/orch/G3 by fetch, the person's work tree untouched, the landing item goes and the goal becomes landed (DESIGN.md §25.6 landing table, §26.4 landing_pending, §27.5 landing_apply).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -411,7 +411,7 @@
               "query": "proof",
               "key": "enter",
               "label": {
-                "key": "action.proof_open.label",
+                "key": "view.proof",
                 "args": {}
               },
               "human_only": false,
@@ -608,19 +608,15 @@
                     {
                       "value": "branch",
                       "label": {
-                        "key": "setting.landing.default",
-                        "args": {
-                          "target": "branch"
-                        }
+                        "key": "value.landing.branch",
+                        "args": {}
                       }
                     },
                     {
                       "value": "main",
                       "label": {
-                        "key": "setting.landing.default",
-                        "args": {
-                          "target": "main"
-                        }
+                        "key": "value.landing.main",
+                        "args": {}
                       }
                     }
                   ]
@@ -648,7 +644,7 @@
           "banner_id": "briefing:B7",
           "kind": "briefing_ready",
           "message": {
-            "key": "todo.briefing_unread.title",
+            "key": "brief.banner.goal_done",
             "args": {
               "goal_id": "G3"
             },
@@ -686,7 +682,7 @@
               "query": "briefing",
               "key": "enter",
               "label": {
-                "key": "todo.briefing_unread.title",
+                "key": "view.briefing",
                 "args": {}
               },
               "human_only": false,
@@ -715,11 +711,10 @@
           "challenge_id": "ch-land-1",
           "op": "landing_apply",
           "op_label": {
-            "key": "action.landing_apply.label",
+            "key": "confirm.landing.branch",
             "args": {
-              "target": "branch",
-              "ref": "orch/G3",
-              "commits": 9
+              "commits": 9,
+              "ref": "orch/G3"
             },
             "text_args": {}
           },
@@ -770,11 +765,9 @@
             "banner_id": "landing:G3",
             "kind": "landing",
             "message": {
-              "key": "todo.briefing_unread.title",
+              "key": "brief.landing.done_branch",
               "args": {
-                "target": "branch",
-                "ref": "orch/G3",
-                "switch": "git switch orch/G3"
+                "ref": "orch/G3"
               },
               "text_args": {}
             },
@@ -876,19 +869,15 @@
                 {
                   "value": "branch",
                   "label": {
-                    "key": "setting.landing.default",
-                    "args": {
-                      "target": "branch"
-                    }
+                    "key": "value.landing.branch",
+                    "args": {}
                   }
                 },
                 {
                   "value": "main",
                   "label": {
-                    "key": "setting.landing.default",
-                    "args": {
-                      "target": "main"
-                    }
+                    "key": "value.landing.main",
+                    "args": {}
                   }
                 }
               ]
@@ -933,11 +922,18 @@
             "proof_id": "map_filter_detail",
             "kind": "screenshot",
             "title": {
-              "key": "proof.screenshot",
+              "key": "proof.title.screenshot",
               "args": {
                 "shots": 3
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "지도 → 필터 → 상세",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -945,10 +941,9 @@
             "flaky": false,
             "sha": "9c1e0b2",
             "how": {
-              "key": "proof.screenshot",
+              "key": "proof.how.playwright",
               "args": {
-                "sha": "9c1e0b2",
-                "tool": "playwright"
+                "sha": "9c1e0b2"
               },
               "text_args": {}
             },
@@ -972,12 +967,25 @@
             "proof_id": "places_by_category",
             "kind": "http_check",
             "title": {
-              "key": "proof.http_check",
+              "key": "proof.title.http_check",
               "args": {
                 "method": "GET",
                 "status": 200
               },
-              "text_args": {}
+              "text_args": {
+                "route": {
+                  "text": "/api/places?cat=분식",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "step": {
+                  "text": "places_by_category",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -985,10 +993,10 @@
             "flaky": false,
             "sha": "9c1e0b2",
             "how": {
-              "key": "proof.http_check",
+              "key": "proof.how.rerun",
               "args": {
-                "sha": "9c1e0b2",
-                "runs": 2
+                "runs": 2,
+                "sha": "9c1e0b2"
               },
               "text_args": {}
             },
@@ -1023,12 +1031,16 @@
         ],
         "stubs_assumptions": [
           {
-            "key": "proof.http_check",
-            "args": {
-              "stub": "map_tiles",
-              "via": "loopback"
-            },
-            "text_args": {}
+            "key": "brief.stub.loopback",
+            "args": {},
+            "text_args": {
+              "stub": {
+                "text": "지도 타일 API",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           }
         ]
       },
@@ -1041,11 +1053,21 @@
           ],
           "why": {
             "key": "one_way.data_format.why",
-            "args": {
-              "field_from": "category",
-              "field_to": "cat"
-            },
-            "text_args": {}
+            "args": {},
+            "text_args": {
+              "field_from": {
+                "text": "category",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "field_to": {
+                "text": "cat",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "undo": {
             "key": "one_way.data_format.undo",
@@ -1161,19 +1183,15 @@
                   {
                     "value": "branch",
                     "label": {
-                      "key": "setting.landing.default",
-                      "args": {
-                        "target": "branch"
-                      }
+                      "key": "value.landing.branch",
+                      "args": {}
                     }
                   },
                   {
                     "value": "main",
                     "label": {
-                      "key": "setting.landing.default",
-                      "args": {
-                        "target": "main"
-                      }
+                      "key": "value.landing.main",
+                      "args": {}
                     }
                   }
                 ]
@@ -1218,11 +1236,18 @@
               "proof_id": "map_filter_detail",
               "kind": "screenshot",
               "title": {
-                "key": "proof.screenshot",
+                "key": "proof.title.screenshot",
                 "args": {
                   "shots": 3
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "지도 → 필터 → 상세",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1230,10 +1255,9 @@
               "flaky": false,
               "sha": "9c1e0b2",
               "how": {
-                "key": "proof.screenshot",
+                "key": "proof.how.playwright",
                 "args": {
-                  "sha": "9c1e0b2",
-                  "tool": "playwright"
+                  "sha": "9c1e0b2"
                 },
                 "text_args": {}
               },
@@ -1257,12 +1281,25 @@
               "proof_id": "places_by_category",
               "kind": "http_check",
               "title": {
-                "key": "proof.http_check",
+                "key": "proof.title.http_check",
                 "args": {
                   "method": "GET",
                   "status": 200
                 },
-                "text_args": {}
+                "text_args": {
+                  "route": {
+                    "text": "/api/places?cat=분식",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "step": {
+                    "text": "places_by_category",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1270,10 +1307,10 @@
               "flaky": false,
               "sha": "9c1e0b2",
               "how": {
-                "key": "proof.http_check",
+                "key": "proof.how.rerun",
                 "args": {
-                  "sha": "9c1e0b2",
-                  "runs": 2
+                  "runs": 2,
+                  "sha": "9c1e0b2"
                 },
                 "text_args": {}
               },
@@ -1308,12 +1345,16 @@
           ],
           "stubs_assumptions": [
             {
-              "key": "proof.http_check",
-              "args": {
-                "stub": "map_tiles",
-                "via": "loopback"
-              },
-              "text_args": {}
+              "key": "brief.stub.loopback",
+              "args": {},
+              "text_args": {
+                "stub": {
+                  "text": "지도 타일 API",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             }
           ]
         },
@@ -1326,11 +1367,21 @@
             ],
             "why": {
               "key": "one_way.data_format.why",
-              "args": {
-                "field_from": "category",
-                "field_to": "cat"
-              },
-              "text_args": {}
+              "args": {},
+              "text_args": {
+                "field_from": {
+                  "text": "category",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "field_to": {
+                  "text": "cat",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "undo": {
               "key": "one_way.data_format.undo",
@@ -1368,11 +1419,18 @@
           "proof_id": "map_filter_detail",
           "kind": "screenshot",
           "title": {
-            "key": "proof.screenshot",
+            "key": "proof.title.screenshot",
             "args": {
               "shots": 3
             },
-            "text_args": {}
+            "text_args": {
+              "step": {
+                "text": "지도 → 필터 → 상세",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1380,10 +1438,9 @@
           "flaky": false,
           "sha": "9c1e0b2",
           "how": {
-            "key": "proof.screenshot",
+            "key": "proof.how.playwright",
             "args": {
-              "sha": "9c1e0b2",
-              "tool": "playwright"
+              "sha": "9c1e0b2"
             },
             "text_args": {}
           },
@@ -1407,12 +1464,25 @@
           "proof_id": "places_by_category",
           "kind": "http_check",
           "title": {
-            "key": "proof.http_check",
+            "key": "proof.title.http_check",
             "args": {
               "method": "GET",
               "status": 200
             },
-            "text_args": {}
+            "text_args": {
+              "route": {
+                "text": "/api/places?cat=분식",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "step": {
+                "text": "places_by_category",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1420,10 +1490,10 @@
           "flaky": false,
           "sha": "9c1e0b2",
           "how": {
-            "key": "proof.http_check",
+            "key": "proof.how.rerun",
             "args": {
-              "sha": "9c1e0b2",
-              "runs": 2
+              "runs": 2,
+              "sha": "9c1e0b2"
             },
             "text_args": {}
           },

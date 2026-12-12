@@ -1,7 +1,7 @@
 {
   "about": "Feedback on a running goal: feedback_submit is accepted with receipt F12, and the receipt event and banner say received. Planner Lite changes only a card that has not started (the ready test card C00016 takes the rating colours on and keeps its lineage) and adds the build card C00018, which shares that test card and waits for it. The running C00013, its pinned test card and the merged M1 cards stay as they are, and the same banner turns into applied with the affected cards (DESIGN.md §25.5 feedback, §3.2 rule 3, §27.5 feedback_submit, §27.6 receipt).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -463,10 +463,9 @@
         "receipt": {
           "receipt_id": "F12",
           "message": {
-            "key": "action.feedback_submit.label",
+            "key": "receipt.received",
             "args": {
-              "receipt_id": "F12",
-              "state": "received"
+              "receipt_id": "F12"
             },
             "text_args": {}
           }
@@ -480,10 +479,9 @@
           "state": "received",
           "affected_cards": [],
           "message": {
-            "key": "action.feedback_submit.label",
+            "key": "receipt.received",
             "args": {
-              "receipt_id": "F12",
-              "state": "received"
+              "receipt_id": "F12"
             },
             "text_args": {}
           }
@@ -494,10 +492,9 @@
             "banner_id": "receipt:F12",
             "kind": "receipt",
             "message": {
-              "key": "action.feedback_submit.label",
+              "key": "receipt.received",
               "args": {
-                "receipt_id": "F12",
-                "state": "received"
+                "receipt_id": "F12"
               },
               "text_args": {}
             },
@@ -635,11 +632,11 @@
             "C00018"
           ],
           "message": {
-            "key": "action.feedback_submit.label",
+            "key": "receipt.applied_kept",
             "args": {
-              "receipt_id": "F12",
-              "state": "applied",
-              "kept": "C00013"
+              "card_ids": "C00016, C00018",
+              "kept_ids": "C00013",
+              "receipt_id": "F12"
             },
             "text_args": {}
           }
@@ -650,11 +647,11 @@
             "banner_id": "receipt:F12",
             "kind": "receipt",
             "message": {
-              "key": "action.feedback_submit.label",
+              "key": "receipt.applied_kept",
               "args": {
-                "receipt_id": "F12",
-                "state": "applied",
-                "kept": "C00013"
+                "card_ids": "C00016, C00018",
+                "kept_ids": "C00013",
+                "receipt_id": "F12"
               },
               "text_args": {}
             },

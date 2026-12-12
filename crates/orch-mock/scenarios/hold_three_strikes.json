@@ -1,7 +1,7 @@
 {
   "about": "Three-tab hold after three counted failures at three different gates (acceptance test, judge FAIL, full test), so the v4 ladder ran (effort, then another model) and no premise review: the card is held with a decide-now unhold item whose Enter opens the diagnosis; the diagnosis lists the three attempts with their gates, recommends the vendor the card has not tried and offers the 1-5 menu; asking the AI (5) is view-only and changes nothing, another model (2) and a hint (1) each open a human-only challenge, and confirming the hint releases the hold (DESIGN.md §25.5 three-tab table, §26.4, §27.5, §27.10, §27.14 U26 and hold_ask_ai).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -484,7 +484,7 @@
             "key": "todo.unhold.title",
             "args": {
               "card": "C00014",
-              "hold_kind": "strikes",
+              "lineage_id": "L14",
               "strikes": 3
             },
             "text_args": {
@@ -503,7 +503,7 @@
               "query": "diagnosis",
               "key": "enter",
               "label": {
-                "key": "todo.unhold.title",
+                "key": "view.diagnosis",
                 "args": {}
               },
               "human_only": false,
@@ -603,25 +603,29 @@
       "strikes": 3,
       "summary": [
         {
-          "key": "todo.unhold.title",
+          "key": "diagnosis.test_failed.full_test",
           "args": {
-            "attempt": 3,
-            "check_stage": "full_test",
-            "failed_test": "tests/test_notes.py::test_notes_require_login"
+            "attempt": 3
           },
-          "text_args": {}
+          "text_args": {
+            "failed_test": {
+              "text": "tests/test_notes.py::test_notes_require_login",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            }
+          }
         },
         {
-          "key": "todo.unhold.title",
+          "key": "diagnosis.verdict.fail",
           "args": {
             "attempt": 2,
-            "verdict": "FAIL",
             "findings": 2
           },
           "text_args": {}
         },
         {
-          "key": "todo.unhold.title",
+          "key": "diagnosis.diff_size",
           "args": {
             "files": 3,
             "protected_edits": 0
@@ -658,7 +662,12 @@
           "outcome": "task_fail",
           "check_stage": "acceptance",
           "failed_tests": [
-            "tests/test_login.py::test_login_rejects_bad_password"
+            {
+              "text": "tests/test_login.py::test_login_rejects_bad_password",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            }
           ],
           "verdict": null,
           "verdict_model": null,
@@ -727,7 +736,12 @@
           "outcome": "task_fail",
           "check_stage": "full_test",
           "failed_tests": [
-            "tests/test_notes.py::test_notes_require_login"
+            {
+              "text": "tests/test_notes.py::test_notes_require_login",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            }
           ],
           "verdict": null,
           "verdict_model": null,
@@ -802,7 +816,7 @@
           "offering_id": "offering-a",
           "vendor": "anthropic",
           "label": {
-            "key": "action.hold_retry_route.label",
+            "key": "diagnosis.route_option",
             "args": {
               "offering_id": "offering-a",
               "vendor": "anthropic"
@@ -814,7 +828,7 @@
           "offering_id": "offering-c",
           "vendor": "anthropic",
           "label": {
-            "key": "action.hold_retry_route.label",
+            "key": "diagnosis.route_option",
             "args": {
               "offering_id": "offering-c",
               "vendor": "anthropic"
@@ -826,7 +840,7 @@
           "offering_id": "offering-b",
           "vendor": "google",
           "label": {
-            "key": "action.hold_retry_route.label",
+            "key": "diagnosis.route_option",
             "args": {
               "offering_id": "offering-b",
               "vendor": "google"
@@ -876,27 +890,30 @@
                 {
                   "value": "offering-a",
                   "label": {
-                    "key": "action.hold_retry_route.label",
+                    "key": "diagnosis.route_option",
                     "args": {
-                      "offering_id": "offering-a"
+                      "offering_id": "offering-a",
+                      "vendor": "anthropic"
                     }
                   }
                 },
                 {
                   "value": "offering-c",
                   "label": {
-                    "key": "action.hold_retry_route.label",
+                    "key": "diagnosis.route_option",
                     "args": {
-                      "offering_id": "offering-c"
+                      "offering_id": "offering-c",
+                      "vendor": "anthropic"
                     }
                   }
                 },
                 {
                   "value": "offering-b",
                   "label": {
-                    "key": "action.hold_retry_route.label",
+                    "key": "diagnosis.route_option",
                     "args": {
-                      "offering_id": "offering-b"
+                      "offering_id": "offering-b",
+                      "vendor": "google"
                     }
                   }
                 }
@@ -978,7 +995,7 @@
         "offering_id": "offering-b",
         "vendor": "google",
         "label": {
-          "key": "action.hold_retry_route.label",
+          "key": "diagnosis.route_option",
           "args": {
             "offering_id": "offering-b",
             "vendor": "google"
@@ -987,10 +1004,9 @@
         }
       },
       "recommended_reason": {
-        "key": "action.hold_retry_route.label",
+        "key": "diagnosis.recommend.vendor_untried",
         "args": {
-          "vendor": "google",
-          "why": "vendor_untried"
+          "vendor": "google"
         },
         "text_args": {}
       },
@@ -1058,8 +1074,10 @@
           "challenge_id": "ch-1",
           "op": "hold_retry_route",
           "op_label": {
-            "key": "action.hold_retry_route.label",
-            "args": {},
+            "key": "confirm.unhold",
+            "args": {
+              "card_id": "C00014"
+            },
             "text_args": {}
           },
           "human_only": true,
@@ -1081,8 +1099,10 @@
           "challenge_id": "ch-2",
           "op": "hold_retry_hint",
           "op_label": {
-            "key": "action.hold_retry_hint.label",
-            "args": {},
+            "key": "confirm.unhold",
+            "args": {
+              "card_id": "C00014"
+            },
             "text_args": {}
           },
           "human_only": true,

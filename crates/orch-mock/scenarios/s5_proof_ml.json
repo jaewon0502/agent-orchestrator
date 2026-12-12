@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 proof block for a competition ML goal scored in Docker (U51): the required M3 proofs are the confirm-fold metric (AUC with its baseline and seed noise band, beyond the band so it counts as an improvement) and the submission limit check (run time, memory, file format, submissions left against the declared limits), plus the predict transcript; the MlBlock repeats the score and the checked submission file and the hillclimb tally shows nine experiments, two adopted (the M2 row's merged experiments), seven negative results with no commit, minimum eight met (DESIGN.md §25.6 ML example, §27.8 playbook table, §27.14 NEGATIVE_RESULT).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -759,19 +759,15 @@
                     {
                       "value": "branch",
                       "label": {
-                        "key": "setting.landing.default",
-                        "args": {
-                          "target": "branch"
-                        }
+                        "key": "value.landing.branch",
+                        "args": {}
                       }
                     },
                     {
                       "value": "main",
                       "label": {
-                        "key": "setting.landing.default",
-                        "args": {
-                          "target": "main"
-                        }
+                        "key": "value.landing.main",
+                        "args": {}
                       }
                     }
                   ]
@@ -799,7 +795,7 @@
           "banner_id": "briefing:B12",
           "kind": "briefing_ready",
           "message": {
-            "key": "todo.briefing_unread.title",
+            "key": "brief.banner.goal_done",
             "args": {
               "goal_id": "G5"
             },
@@ -837,7 +833,7 @@
               "query": "briefing",
               "key": "enter",
               "label": {
-                "key": "todo.briefing_unread.title",
+                "key": "view.briefing",
                 "args": {}
               },
               "human_only": false,
@@ -922,12 +918,12 @@
             "id": "G5"
           },
           "message": {
-            "key": "playbook.hillclimb",
+            "key": "brief.item.hillclimb.min_met",
             "args": {
-              "experiments": 9,
               "adopted": 2,
-              "negative_results": 7,
-              "min_experiments": 8
+              "experiments": 9,
+              "min_experiments": 8,
+              "negative_results": 7
             },
             "text_args": {}
           }
@@ -954,19 +950,15 @@
                 {
                   "value": "branch",
                   "label": {
-                    "key": "setting.landing.default",
-                    "args": {
-                      "target": "branch"
-                    }
+                    "key": "value.landing.branch",
+                    "args": {}
                   }
                 },
                 {
                   "value": "main",
                   "label": {
-                    "key": "setting.landing.default",
-                    "args": {
-                      "target": "main"
-                    }
+                    "key": "value.landing.main",
+                    "args": {}
                   }
                 }
               ]
@@ -1011,11 +1003,18 @@
             "proof_id": "confirm_auc",
             "kind": "metric",
             "title": {
-              "key": "proof.metric",
+              "key": "proof.title.metric",
               "args": {
                 "name": "auc"
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "confirm_auc",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -1023,10 +1022,9 @@
             "flaky": false,
             "sha": "4b7d2e0",
             "how": {
-              "key": "proof.metric",
+              "key": "proof.how.scoring_docker",
               "args": {
-                "sha": "4b7d2e0",
-                "scoring": "docker"
+                "sha": "4b7d2e0"
               },
               "text_args": {}
             },
@@ -1046,17 +1044,29 @@
             "proof_id": "submission_limits",
             "kind": "limit_check",
             "title": {
-              "key": "proof.limit_check",
+              "key": "proof.title.limit_check_submission",
               "args": {
-                "runtime_s": 420,
-                "runtime_limit_s": 32400,
-                "memory_mib": 5222,
-                "memory_limit_mib": 16384,
-                "file": "submission.csv",
                 "format_ok": true,
+                "memory_gb": "5.1",
+                "memory_limit_gb": "16",
+                "runtime_limit_h": "9",
+                "runtime_min": "7",
                 "submissions_left": 4
               },
-              "text_args": {}
+              "text_args": {
+                "file": {
+                  "text": "submission.csv",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "step": {
+                  "text": "submission_limits",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -1064,10 +1074,9 @@
             "flaky": false,
             "sha": "4b7d2e0",
             "how": {
-              "key": "proof.limit_check",
+              "key": "proof.how.scoring_docker",
               "args": {
-                "sha": "4b7d2e0",
-                "scoring": "docker"
+                "sha": "4b7d2e0"
               },
               "text_args": {}
             },
@@ -1081,11 +1090,18 @@
             "proof_id": "predict_confirm",
             "kind": "cli_transcript",
             "title": {
-              "key": "proof.cli_transcript",
+              "key": "proof.title.cli_transcript",
               "args": {
                 "exit": 0
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "python -m src.predict --fold confirm",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -1093,10 +1109,10 @@
             "flaky": false,
             "sha": "4b7d2e0",
             "how": {
-              "key": "proof.cli_transcript",
+              "key": "proof.how.rerun",
               "args": {
-                "sha": "4b7d2e0",
-                "runs": 2
+                "runs": 2,
+                "sha": "4b7d2e0"
               },
               "text_args": {}
             },
@@ -1222,12 +1238,12 @@
               "id": "G5"
             },
             "message": {
-              "key": "playbook.hillclimb",
+              "key": "brief.item.hillclimb.min_met",
               "args": {
-                "experiments": 9,
                 "adopted": 2,
-                "negative_results": 7,
-                "min_experiments": 8
+                "experiments": 9,
+                "min_experiments": 8,
+                "negative_results": 7
               },
               "text_args": {}
             }
@@ -1254,19 +1270,15 @@
                   {
                     "value": "branch",
                     "label": {
-                      "key": "setting.landing.default",
-                      "args": {
-                        "target": "branch"
-                      }
+                      "key": "value.landing.branch",
+                      "args": {}
                     }
                   },
                   {
                     "value": "main",
                     "label": {
-                      "key": "setting.landing.default",
-                      "args": {
-                        "target": "main"
-                      }
+                      "key": "value.landing.main",
+                      "args": {}
                     }
                   }
                 ]
@@ -1311,11 +1323,18 @@
               "proof_id": "confirm_auc",
               "kind": "metric",
               "title": {
-                "key": "proof.metric",
+                "key": "proof.title.metric",
                 "args": {
                   "name": "auc"
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "confirm_auc",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1323,10 +1342,9 @@
               "flaky": false,
               "sha": "4b7d2e0",
               "how": {
-                "key": "proof.metric",
+                "key": "proof.how.scoring_docker",
                 "args": {
-                  "sha": "4b7d2e0",
-                  "scoring": "docker"
+                  "sha": "4b7d2e0"
                 },
                 "text_args": {}
               },
@@ -1346,17 +1364,29 @@
               "proof_id": "submission_limits",
               "kind": "limit_check",
               "title": {
-                "key": "proof.limit_check",
+                "key": "proof.title.limit_check_submission",
                 "args": {
-                  "runtime_s": 420,
-                  "runtime_limit_s": 32400,
-                  "memory_mib": 5222,
-                  "memory_limit_mib": 16384,
-                  "file": "submission.csv",
                   "format_ok": true,
+                  "memory_gb": "5.1",
+                  "memory_limit_gb": "16",
+                  "runtime_limit_h": "9",
+                  "runtime_min": "7",
                   "submissions_left": 4
                 },
-                "text_args": {}
+                "text_args": {
+                  "file": {
+                    "text": "submission.csv",
+                    "origin": "worker",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "step": {
+                    "text": "submission_limits",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1364,10 +1394,9 @@
               "flaky": false,
               "sha": "4b7d2e0",
               "how": {
-                "key": "proof.limit_check",
+                "key": "proof.how.scoring_docker",
                 "args": {
-                  "sha": "4b7d2e0",
-                  "scoring": "docker"
+                  "sha": "4b7d2e0"
                 },
                 "text_args": {}
               },
@@ -1381,11 +1410,18 @@
               "proof_id": "predict_confirm",
               "kind": "cli_transcript",
               "title": {
-                "key": "proof.cli_transcript",
+                "key": "proof.title.cli_transcript",
                 "args": {
                   "exit": 0
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "python -m src.predict --fold confirm",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1393,10 +1429,10 @@
               "flaky": false,
               "sha": "4b7d2e0",
               "how": {
-                "key": "proof.cli_transcript",
+                "key": "proof.how.rerun",
                 "args": {
-                  "sha": "4b7d2e0",
-                  "runs": 2
+                  "runs": 2,
+                  "sha": "4b7d2e0"
                 },
                 "text_args": {}
               },
@@ -1464,11 +1500,18 @@
           "proof_id": "confirm_auc",
           "kind": "metric",
           "title": {
-            "key": "proof.metric",
+            "key": "proof.title.metric",
             "args": {
               "name": "auc"
             },
-            "text_args": {}
+            "text_args": {
+              "step": {
+                "text": "confirm_auc",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1476,10 +1519,9 @@
           "flaky": false,
           "sha": "4b7d2e0",
           "how": {
-            "key": "proof.metric",
+            "key": "proof.how.scoring_docker",
             "args": {
-              "sha": "4b7d2e0",
-              "scoring": "docker"
+              "sha": "4b7d2e0"
             },
             "text_args": {}
           },
@@ -1499,17 +1541,29 @@
           "proof_id": "submission_limits",
           "kind": "limit_check",
           "title": {
-            "key": "proof.limit_check",
+            "key": "proof.title.limit_check_submission",
             "args": {
-              "runtime_s": 420,
-              "runtime_limit_s": 32400,
-              "memory_mib": 5222,
-              "memory_limit_mib": 16384,
-              "file": "submission.csv",
               "format_ok": true,
+              "memory_gb": "5.1",
+              "memory_limit_gb": "16",
+              "runtime_limit_h": "9",
+              "runtime_min": "7",
               "submissions_left": 4
             },
-            "text_args": {}
+            "text_args": {
+              "file": {
+                "text": "submission.csv",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "step": {
+                "text": "submission_limits",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1517,10 +1571,9 @@
           "flaky": false,
           "sha": "4b7d2e0",
           "how": {
-            "key": "proof.limit_check",
+            "key": "proof.how.scoring_docker",
             "args": {
-              "sha": "4b7d2e0",
-              "scoring": "docker"
+              "sha": "4b7d2e0"
             },
             "text_args": {}
           },
@@ -1534,11 +1587,18 @@
           "proof_id": "predict_confirm",
           "kind": "cli_transcript",
           "title": {
-            "key": "proof.cli_transcript",
+            "key": "proof.title.cli_transcript",
             "args": {
               "exit": 0
             },
-            "text_args": {}
+            "text_args": {
+              "step": {
+                "text": "python -m src.predict --fold confirm",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1546,10 +1606,10 @@
           "flaky": false,
           "sha": "4b7d2e0",
           "how": {
-            "key": "proof.cli_transcript",
+            "key": "proof.how.rerun",
             "args": {
-              "sha": "4b7d2e0",
-              "runs": 2
+              "runs": 2,
+              "sha": "4b7d2e0"
             },
             "text_args": {}
           },

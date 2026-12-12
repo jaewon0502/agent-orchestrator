@@ -1,7 +1,7 @@
 {
   "about": "Screen 1 with violations: overlapping zones and a bugfix blueprint without a reproduction; the engine refuses Enter with the violations, a revision request makes version 2 without them (DESIGN.md §25.2 engine checks).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -297,9 +297,16 @@
             "approval_mode": "review_important",
             "playbook": "bugfix",
             "playbook_reason": {
-              "key": "playbook.bugfix",
+              "key": "playbook.signal.error_words",
               "args": {},
-              "text_args": {}
+              "text_args": {
+                "words": {
+                  "text": "깨져요",
+                  "origin": "human",
+                  "tainted": false,
+                  "truncated": false
+                }
+              }
             },
             "playbook_auto": true,
             "arena": null,
@@ -316,7 +323,7 @@
                 "field_path": "contracts.work.zones[0].owns_paths",
                 "code": "zones_overlap",
                 "message": {
-                  "key": "error.bad_request",
+                  "key": "violation.zones_overlap",
                   "args": {},
                   "text_args": {}
                 }
@@ -325,7 +332,7 @@
                 "field_path": "contracts.verification.checks",
                 "code": "bugfix_needs_repro",
                 "message": {
-                  "key": "error.bad_request",
+                  "key": "violation.bugfix_needs_repro",
                   "args": {},
                   "text_args": {}
                 }
@@ -380,7 +387,7 @@
               "field_path": "contracts.work.zones[0].owns_paths",
               "code": "zones_overlap",
               "message": {
-                "key": "error.bad_request",
+                "key": "violation.zones_overlap",
                 "args": {},
                 "text_args": {}
               }
@@ -389,7 +396,7 @@
               "field_path": "contracts.verification.checks",
               "code": "bugfix_needs_repro",
               "message": {
-                "key": "error.bad_request",
+                "key": "violation.bugfix_needs_repro",
                 "args": {},
                 "text_args": {}
               }
@@ -598,9 +605,16 @@
               "approval_mode": "review_important",
               "playbook": "bugfix",
               "playbook_reason": {
-                "key": "playbook.bugfix",
+                "key": "playbook.signal.error_words",
                 "args": {},
-                "text_args": {}
+                "text_args": {
+                  "words": {
+                    "text": "깨져요",
+                    "origin": "human",
+                    "tainted": false,
+                    "truncated": false
+                  }
+                }
               },
               "playbook_auto": true,
               "arena": null,

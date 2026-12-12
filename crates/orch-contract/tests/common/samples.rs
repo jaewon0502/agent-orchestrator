@@ -1487,7 +1487,7 @@ pub fn attempt_brief() -> AttemptBrief {
         model: model_info(),
         outcome: Outcome::Succeeded,
         check_stage: Some("s".to_owned()),
-        failed_tests: vec!["s".to_owned()],
+        failed_tests: vec![DisplayText::new("t", TextOrigin::Worker)],
         verdict: Some(VerdictValue::Pass),
         verdict_model: Some(model_info()),
         diversity: Some(JudgeDiversity::ALL[0]),

@@ -827,7 +827,8 @@ pub struct AttemptBrief {
     pub outcome: Outcome,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub check_stage: Option<String>,
-    pub failed_tests: Vec<String>,
+    /// Test node ids from the worker's test code: `origin = worker`.
+    pub failed_tests: Vec<DisplayText>,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub verdict: Option<VerdictValue>,
     #[serde(deserialize_with = "crate::json::nullable")]

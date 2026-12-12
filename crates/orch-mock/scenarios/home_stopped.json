@@ -1,7 +1,7 @@
 {
   "about": "Home and the stops: ! sends stop{scope=all} with no modal and the engine answers done, every running card stops, the engine pauses for the person and the red full-stop badge shows beside an earlier card stop, with one resume item per stop; only the full stop needs the human-only Enter modal, and lifting it keeps the card stop; a queue pause added afterwards and the card stop are each lifted with an ordinary Enter and no confirm (DESIGN.md §26.1, §26.4, §26.6, §26.11 !, §27.5 pause and resume, §11.2, §31 I2 and I3).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -1030,7 +1030,7 @@
           "challenge_id": "ch-1",
           "op": "resume",
           "op_label": {
-            "key": "action.resume.label",
+            "key": "confirm.resume_all",
             "args": {},
             "text_args": {}
           },

@@ -1,7 +1,7 @@
 {
   "about": "Resuming after a full stop is human-only: the engine answers needs_confirm with a human_only challenge, the TUI shows the Enter modal, confirm runs the resume (DESIGN.md §27.5, §31 I2).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -110,7 +110,7 @@
           "challenge_id": "ch-1",
           "op": "resume",
           "op_label": {
-            "key": "action.resume.label",
+            "key": "confirm.resume_all",
             "args": {},
             "text_args": {}
           },

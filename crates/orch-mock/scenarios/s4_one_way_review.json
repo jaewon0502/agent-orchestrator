@@ -1,7 +1,7 @@
 {
   "about": "Hard-to-undo changes in review mode: a DB migration card and a public API card, tagged by the classifier before they are judged, pass the gate and wait before the merge queue in decide-now with the three-line OneWayFlag (what, why hard to undo, how to undo, plus the judge's note); d shows the diff, Enter approves one into the merge queue with one key, x holds the other as a one_way hold that adds no strike, and releasing that hold asks the normal confirm, not the human-only one (DESIGN.md §24.3, §25.5 U57, §26.4, §27.4, §27.5).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -488,7 +488,7 @@
               "query": "diff",
               "key": "d",
               "label": {
-                "key": "todo.one_way_review.title",
+                "key": "view.diff",
                 "args": {}
               },
               "human_only": false,
@@ -592,7 +592,7 @@
               "query": "diff",
               "key": "d",
               "label": {
-                "key": "todo.one_way_review.title",
+                "key": "view.diff",
                 "args": {}
               },
               "human_only": false,
@@ -838,10 +838,10 @@
               "id": "C00017"
             },
             "title": {
-              "key": "todo.unhold.title",
+              "key": "todo.unhold.one_way.title",
               "args": {
                 "card": "C00017",
-                "hold_kind": "one_way"
+                "lineage_id": "L17"
               },
               "text_args": {
                 "lineage": {

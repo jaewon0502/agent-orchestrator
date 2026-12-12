@@ -1,7 +1,7 @@
 {
   "about": "Run-configuration line and the w screen with two vendors' models: plan on one vendor's strongest model (requested), build on both vendors (the claude route confirmed by earlier results, the agy route CLI-reported; running cards CLI-reported), verify on the other vendor's strongest model first, workers counted per model and the verification share as target 70% and now 64%; orchestration and goal events follow a card leaving for judging, and the share alone moves them at most every 30 seconds; the w query answers the same view (DESIGN.md §26.12, §27.3 OrchestrationView, VerifyShare and ModelInfo, §27.6 orchestration).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

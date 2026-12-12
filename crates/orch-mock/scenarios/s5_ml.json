@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 for an ML goal in Auto (hillclimb, local metric scoring, so the goal keeps the weak-metric-isolation badge): of the seven M2 experiments two were adopted and merged and five ended as negative results with no commit, so the M2 row and the merge count hold only the adopted ones; Auto lands on the planned orch/G2 branch by itself before the briefing, so screen 5 only shows the result with the git switch command to copy (U31); the quick-check block is an MlBlock (confirm-fold F1 mean and seed spread against the baseline, no submission file) and the hillclimb tally says the minimum experiments were met (DESIGN.md §25.6 ML, landing in Auto, §27.14 NEGATIVE_RESULT).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -701,7 +701,7 @@
           "banner_id": "briefing:B5",
           "kind": "briefing_ready",
           "message": {
-            "key": "todo.briefing_unread.title",
+            "key": "brief.banner.goal_done",
             "args": {
               "goal_id": "G2"
             },
@@ -739,7 +739,7 @@
               "query": "briefing",
               "key": "enter",
               "label": {
-                "key": "todo.briefing_unread.title",
+                "key": "view.briefing",
                 "args": {}
               },
               "human_only": false,
@@ -819,12 +819,12 @@
             "id": "G2"
           },
           "message": {
-            "key": "playbook.hillclimb",
+            "key": "brief.item.hillclimb.min_met",
             "args": {
-              "experiments": 7,
               "adopted": 2,
-              "negative_results": 5,
-              "min_experiments": 5
+              "experiments": 7,
+              "min_experiments": 5,
+              "negative_results": 5
             },
             "text_args": {}
           }
@@ -845,10 +845,8 @@
           },
           "key": "c",
           "label": {
-            "key": "action.landing_apply.label",
-            "args": {
-              "target": "branch"
-            }
+            "key": "copy.git_switch",
+            "args": {}
           },
           "human_only": false,
           "needs_confirm": false,
@@ -893,11 +891,18 @@
             "proof_id": "confirm_f1",
             "kind": "metric",
             "title": {
-              "key": "proof.metric",
+              "key": "proof.title.metric",
               "args": {
                 "name": "cv_f1"
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "confirm_f1",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -905,10 +910,9 @@
             "flaky": false,
             "sha": "e83f1d4",
             "how": {
-              "key": "proof.metric",
+              "key": "proof.how.scoring_local",
               "args": {
-                "sha": "e83f1d4",
-                "scoring": "local"
+                "sha": "e83f1d4"
               },
               "text_args": {}
             },
@@ -928,14 +932,21 @@
             "proof_id": "confirm_limits",
             "kind": "limit_check",
             "title": {
-              "key": "proof.limit_check",
+              "key": "proof.title.limit_check",
               "args": {
-                "runtime_s": 95,
-                "runtime_limit_s": 600,
-                "memory_mib": 1800,
-                "memory_limit_mib": 8192
+                "memory_gb": "1.8",
+                "memory_limit_gb": "8",
+                "runtime_limit_h": "0.2",
+                "runtime_min": "1.6"
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "confirm_limits",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -943,10 +954,9 @@
             "flaky": false,
             "sha": "e83f1d4",
             "how": {
-              "key": "proof.limit_check",
+              "key": "proof.how.scoring_local",
               "args": {
-                "sha": "e83f1d4",
-                "scoring": "local"
+                "sha": "e83f1d4"
               },
               "text_args": {}
             },
@@ -973,11 +983,13 @@
         ],
         "stubs_assumptions": [
           {
-            "key": "proof.metric",
-            "args": {
-              "scoring": "local",
-              "gpu": "none"
-            },
+            "key": "brief.assume.local_scoring",
+            "args": {},
+            "text_args": {}
+          },
+          {
+            "key": "brief.assume.no_gpu",
+            "args": {},
             "text_args": {}
           }
         ]
@@ -1058,12 +1070,12 @@
               "id": "G2"
             },
             "message": {
-              "key": "playbook.hillclimb",
+              "key": "brief.item.hillclimb.min_met",
               "args": {
-                "experiments": 7,
                 "adopted": 2,
-                "negative_results": 5,
-                "min_experiments": 5
+                "experiments": 7,
+                "min_experiments": 5,
+                "negative_results": 5
               },
               "text_args": {}
             }
@@ -1084,10 +1096,8 @@
             },
             "key": "c",
             "label": {
-              "key": "action.landing_apply.label",
-              "args": {
-                "target": "branch"
-              }
+              "key": "copy.git_switch",
+              "args": {}
             },
             "human_only": false,
             "needs_confirm": false,
@@ -1132,11 +1142,18 @@
               "proof_id": "confirm_f1",
               "kind": "metric",
               "title": {
-                "key": "proof.metric",
+                "key": "proof.title.metric",
                 "args": {
                   "name": "cv_f1"
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "confirm_f1",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1144,10 +1161,9 @@
               "flaky": false,
               "sha": "e83f1d4",
               "how": {
-                "key": "proof.metric",
+                "key": "proof.how.scoring_local",
                 "args": {
-                  "sha": "e83f1d4",
-                  "scoring": "local"
+                  "sha": "e83f1d4"
                 },
                 "text_args": {}
               },
@@ -1167,14 +1183,21 @@
               "proof_id": "confirm_limits",
               "kind": "limit_check",
               "title": {
-                "key": "proof.limit_check",
+                "key": "proof.title.limit_check",
                 "args": {
-                  "runtime_s": 95,
-                  "runtime_limit_s": 600,
-                  "memory_mib": 1800,
-                  "memory_limit_mib": 8192
+                  "memory_gb": "1.8",
+                  "memory_limit_gb": "8",
+                  "runtime_limit_h": "0.2",
+                  "runtime_min": "1.6"
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "confirm_limits",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1182,10 +1205,9 @@
               "flaky": false,
               "sha": "e83f1d4",
               "how": {
-                "key": "proof.limit_check",
+                "key": "proof.how.scoring_local",
                 "args": {
-                  "sha": "e83f1d4",
-                  "scoring": "local"
+                  "sha": "e83f1d4"
                 },
                 "text_args": {}
               },
@@ -1212,11 +1234,13 @@
           ],
           "stubs_assumptions": [
             {
-              "key": "proof.metric",
-              "args": {
-                "scoring": "local",
-                "gpu": "none"
-              },
+              "key": "brief.assume.local_scoring",
+              "args": {},
+              "text_args": {}
+            },
+            {
+              "key": "brief.assume.no_gpu",
+              "args": {},
               "text_args": {}
             }
           ]
@@ -1244,11 +1268,18 @@
           "proof_id": "confirm_f1",
           "kind": "metric",
           "title": {
-            "key": "proof.metric",
+            "key": "proof.title.metric",
             "args": {
               "name": "cv_f1"
             },
-            "text_args": {}
+            "text_args": {
+              "step": {
+                "text": "confirm_f1",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1256,10 +1287,9 @@
           "flaky": false,
           "sha": "e83f1d4",
           "how": {
-            "key": "proof.metric",
+            "key": "proof.how.scoring_local",
             "args": {
-              "sha": "e83f1d4",
-              "scoring": "local"
+              "sha": "e83f1d4"
             },
             "text_args": {}
           },
@@ -1279,14 +1309,21 @@
           "proof_id": "confirm_limits",
           "kind": "limit_check",
           "title": {
-            "key": "proof.limit_check",
+            "key": "proof.title.limit_check",
             "args": {
-              "runtime_s": 95,
-              "runtime_limit_s": 600,
-              "memory_mib": 1800,
-              "memory_limit_mib": 8192
+              "memory_gb": "1.8",
+              "memory_limit_gb": "8",
+              "runtime_limit_h": "0.2",
+              "runtime_min": "1.6"
             },
-            "text_args": {}
+            "text_args": {
+              "step": {
+                "text": "confirm_limits",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1294,10 +1331,9 @@
           "flaky": false,
           "sha": "e83f1d4",
           "how": {
-            "key": "proof.limit_check",
+            "key": "proof.how.scoring_local",
             "args": {
-              "sha": "e83f1d4",
-              "scoring": "local"
+              "sha": "e83f1d4"
             },
             "text_args": {}
           },

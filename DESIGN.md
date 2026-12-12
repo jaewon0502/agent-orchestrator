@@ -3297,6 +3297,7 @@ v4 `human/render.py`의 `TopView`는 `orch top`·`orch status`용으로 두고, 
 class Urgency(StrEnum): DECIDE_NOW = "decide_now"; FYI = "fyi"
 class TodoKind(StrEnum): ...        # §26.4 표의 값 전부 + 품질 전략 항목(아래 표): lesson_suggest, proof_failed, arena_result,
                                     # one_way_review, hillclimb_decision. PR #15 C1의 contract/home.py TodoKind는 이것을 가져다 쓴다
+                                    # v4의 R2 장소 알림은 옮기지 않는다(R2를 없앤 2026-12-09 격리 결정, §0. r2_place_missing은 2026-12-12에 뺐다)
 
 class ChoiceOption: value: str; label: PlainMessageRef
 class ParamSpec:
@@ -3971,8 +3972,8 @@ class PlatformInfo:
     daemon_backend: str ("launchd" | "systemd_user" | "none")
 class TerminalInfo:
     program: str | None; truecolor: bool; clipboard: str ("osc52" | "native" | "none")
-    select_bypass: MessageKey         # 마우스가 켜져 있을 때 터미널 자체 드래그 선택법 힌트(§26.13, U47). TERM_PROGRAM으로 고름
-class Blocker: code: str; message: MessageRef; fix: MessageRef     # code 예: "git_missing", "no_cli"
+    select_bypass: MessageKey         # 마우스가 켜져 있을 때 터미널 자체 드래그 선택법 힌트(§26.13, U47). `onboard.select_bypass.*`. TERM_PROGRAM이나 TERM으로 고르고, 모르는 터미널은 `unknown`
+class Blocker: code: str; message: MessageRef; fix: MessageRef     # code 예: "git_missing", "no_cli". message는 onboard.check.<code>, fix는 onboard.fix.<code>
 class RouteProposal: role: str; offering_ids: tuple[str, ...]
 class OnboardProposal:
     routes: tuple[RouteProposal, ...]; judge_diversity: JudgeDiversity
@@ -4102,7 +4103,7 @@ class Briefing:
     verify_share: VerifyShare        # U56, §27.3. 이 목표의 검증 몫(목표값, 상한 아님)
 
 class AttemptBrief: attempt_id: str; route: str; model: ModelInfo; outcome: types.Outcome; check_stage: str | None
-                    failed_tests: tuple[str, ...]; verdict: VerdictValue | None; verdict_model: ModelInfo | None
+                    failed_tests: tuple[DisplayText, ...]; verdict: VerdictValue | None; verdict_model: ModelInfo | None   # failed_tests origin=WORKER(시험 이름)
                     diversity: JudgeDiversity | None; started_at: float; duration_s: int
                     mode: AttemptMode   # §27.14. 전제 재점검·arena 시도 표시(U53, U54)
 class DiffFile: path: str; status: str; added: int; removed: int; hunks: DisplayText; truncated: bool   # hunks origin=WORKER
@@ -4179,7 +4180,14 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 
 ### 27.12 문구 키와 엔진 클라이언트 경계
 
-- `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부(`todo.*`, `action.*`, `error.*`, `badge.*`, `prepare.*`, `brief.*`, `onboard.*`, `setting.*`, 품질 전략의 `playbook.*`, `proof.*`, `lesson.*`, `premise.*`, `arena.*`, `one_way.*`). 새 키는 열거형 멤버 추가라 additive 변경이다.
+- `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부. 묶음은 `todo.*`(할 일 제목, 보류 종류별 `todo.unhold.<종류>.title`), `action.*`(동작 이름), `view.*`·`copy.*`(질의를 여는 동작과 복사 동작 이름), `value.*`(설정 값과 선택지 이름, 목록·맵 설정의 `value.vendor.<회사>`·`value.offering`·`value.pin_auto`), `confirm.*`(사실을 보여야 하는 확인 모달 제목, 기준을 낮추는 설정 변경 `confirm.setting.*`), `error.*`, `prepare.*`(Seed 단계 이름, 실패 사유 `prepare.detail.*`), `setting.*`(설정 줄 이름), `disabled.*`(설정 줄이 꺼진 이유), `playbook.*`(플레이북 이름, 고른 이유 `playbook.signal.*`), `violation.*`(설계안·계획 검사 위반), `stage.*`(카드 단계 이름과 결과 한 줄), `proof.*`(증거 종류 이름, `proof.title.*` 제목, `proof.how.*` 돌린 방법, 진행·결과 줄), `premise.*`, `arena.*`, `one_way.*`, `lesson.*`(교훈 요약, 설정에서 나온 교훈 `lesson.setup.*`), `diagnosis.*`(3탭 진단 요약 줄, 같은 관문, 추천 이유, 경로 선택지), `route.*`(건너뛴 실행 경로 이유), `receipt.*`(피드백 영수증), `brief.*`(배너, 브리핑 항목, 착지 결과, '이 결과가 기대는 것'), `onboard.*`(감지, 점검 줄과 막는 문제 `onboard.check.<코드>`, 해결 안내 `onboard.fix.<코드>`(`Blocker`와 `doctor`가 같은 키를 쓴다), 제안 경고, 승격 단계, 터미널 넘기기 안내), `eta.*`, `skill.*`, `autocomplete.*`, `place.*`, `notify.*`(알림 제목)다. 새 키는 열거형 멤버 추가라 additive 변경이고, 키를 빼는 것은 breaking 변경이다.
+- **키마다 인자가 정해져 있다.** `MessageKey::args()`·`text_args()`가 키마다 보낼 인자 이름을 돌려주고, 엔진은 그 이름을 빠짐없이 그대로 보낸다. 로케일 문구는 그 가운데 일부만 써도 된다. 단순 치환은 값을 그대로 찍으므로 값에 따라 문장이 달라지면(승인·거절, 최소 횟수 채움 여부, 막힌 이유, 검사 단계, 가드레일 종류, 판정 값) 그 값을 인자로 넘기지 않고 키를 나눈다. 열거형 값을 사실로 함께 보낼 수는 있지만 문구에 찍지 않는다.
+- **`args`에는 엔진 값만 싣는다:** id, 설정 이름, 수, 수 문자열(§27.2). 경로, 명령, 경로 주소(route), 선택자, 시험 이름, 데이터 필드 이름, 스텁 이름, 작업 줄기 이름, 사람 입력에서 찾은 낱말처럼 사람·모델·작업자가 쓴 글은 `text_args`(`DisplayText`, 실제 출처)로 보낸다. `ActivityLine.stage`와 `Notification.title`의 키에는 `text_args`가 없다. 결과 줄이 가리키는 파일은 `ActivityLine.object`에 싣는다. `PlainMessageRef`를 쓰는 `ActionSpec.label`·`ChoiceOption.label`의 키에도 `text_args`가 없다.
+- **목록:** 엔진이 발급한 id 목록은 엔진이 ", "로 이어 str 인자 하나로 보낸다(`receipt.applied`의 `card_ids`). 동작이 쓰는 목록은 같은 이벤트나 뷰의 타입 필드(`affected_cards`)뿐이다. 모델·작업자 글의 목록은 `DisplayText` 하나로 잇는다. 그 밖에는 수를 보낸다.
+- **시간과 크기는 키가 정한 단위의 수 문자열이다:** `resets_local`("14:00", 그 컴퓨터의 시각), `runtime_min`(분), `runtime_limit_h`(시간), `memory_gb`·`memory_limit_gb`(GB), `usd`(달러). 소수는 한 자리(달러는 두 자리)까지이고 끝의 ".0"은 뺀다. 단위 낱말은 로케일 문구가 쓴다. §26.5의 '서식 지정자 없음'은 그대로다.
+- **키 이름 규칙:** 어떤 키도 다른 키의 점 앞부분이 될 수 없다(`proof.screenshot`가 있으므로 증거 제목은 `proof.title.screenshot`). 로케일 TOML의 점 키는 표로 풀리기 때문이다. 기존 묶음의 뜻은 그대로다: `playbook.<종류>`·`prepare.<단계>`·`setting.<키>`·`proof.<종류>`는 그 값의 이름이고 문장으로 쓰지 않는다. `setting.<키>`는 확인 모달 제목으로 쓸 때도 인자가 없다.
+- **TUI가 그리는 글은 문구 키가 아니다.** 상단 배지(§26.1), 중단 목표 복구 배너(`Snapshot.recovery`), 플레이북 칩, 'A안·B안' 줄 머리, §26.5 라벨표, "처음이라 대략"은 TUI가 `Snapshot`의 타입 필드로 그리고 로케일 파일의 TUI 키를 쓴다. 그래서 `badge.*`는 `MessageKey`에 없다.
+- 0-B 시험: Mock 시나리오의 모든 `MessageRef`·`PlainMessageRef`가 그 키의 `args()`·`text_args()`와 이름이 같고, 어떤 키도 다른 키의 점 앞부분이 아니다. `args()`에는 경로·주소·선택자·시험 이름 같은 글 인자 이름이 없다. 동작 `ActionSpec`의 라벨은 `action.<종류>.label`, 질의는 `view.<질의>`(`QUERIES` 하나마다 하나), 복사는 `copy.*`다. 로케일 파일 시험은 §26.5 그대로다.
 - `EngineClient`(trait, 동기식): `hello() -> contract_version`(주 번호 비교는 `same_major`), `snapshot()`, `events(since_seq) -> Vec<UxEvent>`(기다리지 않고 지금까지 온 이벤트), `act(&ActionRequest) -> ActionResponse`, `query(name, args: JSON) -> JSON`(질의마다 답의 타입이 달라 부르는 쪽이 디코드). 오류는 `ClientError`(`Offline`, `Protocol`, `UnknownQuery`)이고, 거절된 액션은 오류가 아니라 `rejected`·`stale` 응답이다. TUI의 EngineLink 작업이 자기 스레드에서 부르므로 비동기 런타임을 쓰지 않는다. trait과 소켓 구현은 `orch-client`, 가짜 구현은 `orch-mock`의 `MockEngine`이다.
 - **TUI 진입점:** 실행 파일 `orch`가 진짜 `EngineClient`(소켓 구현)를 만들어 `orch-tui`의 진입 함수(`run(client, locale, terminal)`)에 넘긴다. 그래서 `orch-tui`는 엔진 크레이트에 의존하지 않고, 이 방향은 `xtask` 의존 검사가 지킨다(§29).
 

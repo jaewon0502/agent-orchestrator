@@ -1,7 +1,7 @@
 {
   "about": "Home limit badges: exact (observed 5 min ago), lower bound (2 h ago, before the reset) and unknown (no observation, careful start at 1); after 25 more minutes the exact row becomes a lower bound (DESIGN.md §26.1 U44, §27.3).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

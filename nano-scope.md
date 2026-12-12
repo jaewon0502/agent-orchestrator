@@ -101,6 +101,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-12(0-B 범위 조정): 브랜치 `c/zero-b-scope`. 소유자 결정대로 DESIGN §33을 고쳐, 팀 B 첫 산출물(팀 B 크레이트 뼈대, 문구 파일과 그 시험, `Ctrl+T` PTY 시험, 화면 순서)과 엔진 이식 결합 지점의 일(`orch-client` 소켓 구현과 경로 시험은 S2b, 시나리오 결합 시험은 S5b)을 0-B 밖으로 옮겼다. 완주 확인 방법(멈춤별 시나리오와 이어 달리기 시험), CI의 흔들리는 Python 시험 처리, 품질 전략 범위 메모의 빠진 항목도 적었다. §29 경계 시험의 들어오는 때도 맞췄다.
 
+2026-12-12(0-B 문구 키): 브랜치 `c/message-keys`(base `main`). 소유자 결정 1대로 메시지를 싣는 모든 칸에 키 묶음을 채웠다. `MessageKey`에 335개를 더했고(171 → 506), 키마다 보낼 인자 이름을 `MessageKey::args()`·`text_args()`로 정했다. 엔진 값은 `args`, 사람·모델·작업자가 쓴 글은 `text_args`(`DisplayText`, 실제 출처)로 간다. `TodoKind::R2PlaceMissing`과 그 키를 뺀 것과 `AttemptBrief.failed_tests`를 작업자 글(`Vec<DisplayText>`, origin worker)로 바꾼 것을 breaking 메모 하나에 묶어 `CONTRACT_VERSION`이 1.1이 되었고, 시나리오 65개는 모두 `contract_version` 1.0을 적는다. 설계의 시나리오 지도 759줄을 적용해 대역 키를 다 바꿨고, Mock 시험은 모든 메시지가 그 키의 인자 이름과 글 출처를 그대로 보내는지 본다. 팀 B 몫으로 남은 것은 §26.4 L2821에서 `r2_place_missing`을 빼는 것과 새 키 335개의 ko/en 문구다(`todo.r2_place_missing.title`은 넣지 않는다).
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 

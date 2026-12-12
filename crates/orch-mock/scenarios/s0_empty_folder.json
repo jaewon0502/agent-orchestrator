@@ -1,7 +1,7 @@
 {
   "about": "Screen 0 in an empty folder, review mode: the parser guesses prototype from 'hackathon' and 'demo', asks two questions with three options each (the first recommended); one answer, then Enter makes the blueprint with the rest decided by the AI (DESIGN.md §25.1, U12, U53).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
