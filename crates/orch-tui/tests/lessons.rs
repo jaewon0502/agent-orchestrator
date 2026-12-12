@@ -101,12 +101,73 @@ fn raw_lesson_requests_must_match_the_displayed_version_target_and_lesson() {
     rowless.expect.item_version = None;
     let mut wrong_version = good.clone();
     wrong_version.expect.item_version = Some(row.version + 1);
+    let mut target_only = good.clone();
+    target_only.item_id = None;
+    target_only.expect.item_version = None;
+    let mut mismatched_action = good.clone();
+    mismatched_action.action = ActionKind::LessonDismiss;
     let mut missing_target = good;
     missing_target.target = None;
-    for invalid in [crossed, rowless, wrong_version, missing_target] {
+    for invalid in [
+        crossed,
+        rowless,
+        wrong_version,
+        target_only,
+        mismatched_action,
+        missing_target,
+    ] {
         assert_eq!(link.act(&invalid), Err(LinkError::InvalidAction));
     }
     assert_eq!(link.client_mut().requests().len(), 1);
+}
+
+#[test]
+fn a_lesson_requires_its_human_confirmation_and_retires_it_when_the_row_changes() {
+    let mut snapshot = MockEngine::load("s5_lesson_suggest")
+        .unwrap()
+        .scenario_start();
+    let row = snapshot
+        .todo
+        .fyi
+        .iter_mut()
+        .find(|i| i.kind == TodoKind::LessonSuggest)
+        .unwrap();
+    let dismiss = row
+        .actions
+        .iter_mut()
+        .find(|a| a.action == Some(ActionKind::LessonDismiss))
+        .unwrap();
+    dismiss.needs_confirm = true;
+    dismiss.human_only = true;
+    let mut revised = row.clone();
+    revised.version += 1;
+    for human_only in [false, true] {
+        let data = json!({
+            "about":"Revising a lesson while its confirmation is open", "snapshot":snapshot,
+            "responses":[{"match":{"action":"lesson_dismiss"},
+                "response":{"request_id":"","status":"needs_confirm","challenge":{
+                    "challenge_id":"lesson","op":"lesson_dismiss","human_only":human_only,
+                    "op_label":{"key":"action.lesson_dismiss.label"}, "expires_at":snapshot.at + 60.0
+                }}, "events":[{"kind":"todo_upsert","item":revised}]}]
+        });
+        let mut link = connected(MockEngine::from_json(&data.to_string()).unwrap());
+        let displayed = lesson(&link, "N3");
+        let response = link.decide_lesson("dismiss".into(), &displayed, LessonDecision::Dismiss);
+        if human_only {
+            assert_eq!(response.unwrap().status, ActionStatus::NeedsConfirm);
+            assert!(link.challenge().unwrap().human_only);
+            link.poll().unwrap();
+            assert_eq!(lesson(&link, "N3").version, revised.version);
+            assert_eq!(
+                link.confirm("lesson", "late".into(), snapshot.at),
+                Err(LinkError::NoConfirmation)
+            );
+        } else {
+            assert_eq!(response, Err(LinkError::Protocol));
+        }
+        assert!(link.challenge().is_none());
+        assert_eq!(link.client_mut().requests().len(), 1);
+    }
 }
 
 #[test]

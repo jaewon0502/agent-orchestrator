@@ -252,9 +252,6 @@ pub(super) fn check(
             Some((Kind::Goal, goal_id))
         }
         P::BriefingMarkRead { briefing_id } => Some((Kind::Briefing, briefing_id)),
-        P::LessonAccept { lesson_id } | P::LessonDismiss { lesson_id } => {
-            Some((Kind::Lesson, lesson_id))
-        }
         _ => None,
     };
     if let Some((kind, id)) = subject
@@ -319,9 +316,13 @@ pub(super) fn check(
         P::HillclimbDecide { goal_id, .. } => {
             decisions::hillclimb_goal(s, row.ok_or(invalid)?.0) == Some(goal_id.as_str())
         }
-        P::LessonAccept { .. } | P::LessonDismiss { .. } => {
+        P::LessonAccept { lesson_id } | P::LessonDismiss { lesson_id } => {
             let (item, _) = row.ok_or(invalid)?;
-            item.kind == TodoKind::LessonSuggest
+            let target = item.target.as_ref().ok_or(invalid)?;
+            target.kind == Kind::Lesson
+                && target.id == *lesson_id
+                && parse_id(lesson_id, Some(Kind::Lesson)).is_ok()
+                && item.kind == TodoKind::LessonSuggest
                 && item.urgency == orch_contract::Urgency::Fyi
                 && s.todo.fyi.iter().any(|i| i.item_id == item.item_id)
                 && item
