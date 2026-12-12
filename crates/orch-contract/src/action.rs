@@ -146,6 +146,7 @@ pub struct ActionResponse {
 
 /// DESIGN.md §27.5 `ActionKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum ActionKind {
     #[serde(rename = "phase0_start")]
