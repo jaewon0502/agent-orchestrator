@@ -22,6 +22,7 @@ pub mod protected;
 mod pyjson;
 mod pystr;
 pub mod redact;
+pub mod router;
 pub mod sizing;
 pub mod state;
 pub mod testfiles;
