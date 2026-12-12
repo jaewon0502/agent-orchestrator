@@ -378,26 +378,30 @@ impl Engine<'_> {
         } else {
             base.to_owned()
         };
-        let check = self.ports.checker.check(Check {
-            git: self.git,
-            card: c,
-            attempt_id: cand
-                .attempt_id
-                .as_deref()
-                .ok_or(Error::Invalid("missing attempt id"))?,
-            base_tree: base,
-            red_base_tree: None,
-            pin,
-            from_tree: &from,
-            tree: cand
-                .tree
-                .as_deref()
-                .ok_or(Error::Invalid("cannot recheck conflict"))?,
-            recheck: true,
-            acceptance_paths: &paths,
-            test_ids: &ids,
-            required_test_ids: test_ids(c),
-        });
+        let check = self
+            .checker
+            .as_deref_mut()
+            .ok_or(Error::Invalid("checker is not connected"))?
+            .check(Check {
+                git: self.git,
+                card: c,
+                attempt_id: cand
+                    .attempt_id
+                    .as_deref()
+                    .ok_or(Error::Invalid("missing attempt id"))?,
+                base_tree: base,
+                red_base_tree: None,
+                pin,
+                from_tree: &from,
+                tree: cand
+                    .tree
+                    .as_deref()
+                    .ok_or(Error::Invalid("cannot recheck conflict"))?,
+                recheck: true,
+                acceptance_paths: &paths,
+                test_ids: &ids,
+                required_test_ids: test_ids(c),
+            });
         match check {
             CheckResult::CardProblem(s) => {
                 return self.merge_failed(c, row, cards, &s, Failure::Hold(HoldKind::CardProblem));
