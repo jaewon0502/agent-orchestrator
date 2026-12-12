@@ -8,6 +8,12 @@ use orch_contract::{
 };
 use serde_json::Value;
 
+// Read-only views that share the typed query checks below.
+mod history;
+mod insights;
+mod planning;
+pub use history::DiffTarget;
+
 mod briefing;
 mod decisions;
 mod diagnosis;
@@ -157,6 +163,21 @@ impl<C: EngineClient> EngineLink<C> {
         }
         let reply = self.client.query(name, args);
         self.receive(reply)
+    }
+
+    // Missing queries leave the subscription intact. A bad reply invalidates it,
+    // including any confirmation tied to the previous state.
+    fn checked_query<T>(
+        &mut self,
+        name: &str,
+        args: &Value,
+        decode: impl FnOnce(Value) -> Option<T>,
+    ) -> Result<T, LinkError> {
+        let value = self.query(name, args)?;
+        decode(value).ok_or_else(|| {
+            self.disconnect();
+            LinkError::Protocol
+        })
     }
 
     /// Never derive a target or an operation from a displayed label. Confirmations are

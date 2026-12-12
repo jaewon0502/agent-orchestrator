@@ -9,7 +9,7 @@ use orch_contract::{
 use serde_json::json;
 
 // A past goal need not be in the current snapshot. Its identity must still be valid.
-fn valid_context(briefing: &Briefing) -> bool {
+pub(super) fn valid_context(briefing: &Briefing) -> bool {
     briefing
         .goal_id
         .as_ref()
