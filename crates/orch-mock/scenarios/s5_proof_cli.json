@@ -1,0 +1,1320 @@
+{
+  "about": "Screen 5 proof block for a CLI goal (U51): three CLI transcripts made on canonical main, each with its structured command (copyable with c, never run by the screens), the worker program's output as a tainted excerpt and the same result on both runs; the error path (a bad date, exit 2) is a proof too; Enter shows a whole transcript through proof_text, and the quick-check block is the same list command with its expected output (DESIGN.md §25.6, §26.11, §27.10).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765395800.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": 0.71
+      }
+    },
+    "counters": {
+      "merged_today": 4,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 1,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G4",
+        "repo_id": "R1",
+        "title": {
+          "text": "할 일 목록 CLI에 마감일을 더해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": "cli",
+        "playbook": "feature",
+        "verify_share": {
+          "target": 0.7,
+          "actual": 0.71
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 2,
+            "merged": 2,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M2",
+            "total": 2,
+            "merged": 2,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M3",
+            "total": 1,
+            "merged": 0,
+            "running": 1,
+            "held": 0
+          }
+        ],
+        "cards_total": 5,
+        "cards_merged": 4,
+        "started_at": 1765396400.0,
+        "updated_at": 1765399940.0,
+        "interrupted": false,
+        "preview_ready": true,
+        "briefing_id": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00030",
+        "goal_id": "G4",
+        "lineage_id": "L30",
+        "lineage_name": {
+          "text": "마감일 저장 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "마감일 저장 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00031",
+        "goal_id": "G4",
+        "lineage_id": "L31",
+        "lineage_name": {
+          "text": "마감일 저장",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "마감일 저장",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00032",
+        "goal_id": "G4",
+        "lineage_id": "L32",
+        "lineage_name": {
+          "text": "마감일 정렬 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "마감일 정렬 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00033",
+        "goal_id": "G4",
+        "lineage_id": "L33",
+        "lineage_name": {
+          "text": "마감일 정렬",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "마감일 정렬",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "feature",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00034",
+        "goal_id": "G4",
+        "lineage_id": "L34",
+        "lineage_name": {
+          "text": "종단 수락: add → list",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "종단 수락: add → list",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "feature",
+        "milestone": "M3",
+        "state": "merging",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      }
+    ],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00034",
+          "goal_id": "G4",
+          "lineage_id": "L34",
+          "lineage_name": {
+            "text": "종단 수락: add → list",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "종단 수락: add → list",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "test",
+          "playbook": "feature",
+          "milestone": "M3",
+          "state": "merged",
+          "activity": null,
+          "attempt_id": null,
+          "attempt_mode": null,
+          "arena_peer": null,
+          "one_way": [],
+          "route": null,
+          "model": null,
+          "place": null,
+          "elapsed_s": null,
+          "hold": null
+        }
+      }
+    },
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "merged",
+        "merge_id": "M14",
+        "card_id": "C00034",
+        "goal_id": "G4",
+        "repo_id": "R1",
+        "short_sha": "5d21c8a"
+      }
+    },
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G4",
+          "repo_id": "R1",
+          "title": {
+            "text": "할 일 목록 CLI에 마감일을 더해 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": null,
+          "landing_target": "branch",
+          "form": "cli",
+          "playbook": "feature",
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.71
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 2,
+              "merged": 2,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M2",
+              "total": 2,
+              "merged": 2,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 1,
+              "merged": 1,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 5,
+          "cards_merged": 5,
+          "started_at": 1765396400.0,
+          "updated_at": 1765400002.0,
+          "interrupted": false,
+          "preview_ready": true,
+          "briefing_id": null
+        }
+      }
+    },
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 5,
+          "running": 0,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 0
+        }
+      }
+    },
+    {
+      "after_s": 30,
+      "event": {
+        "kind": "proof_ready",
+        "goal_id": "G4",
+        "milestone": "M3",
+        "bundle_id": "pb-g4-m3",
+        "card_id": null
+      }
+    },
+    {
+      "after_s": 31,
+      "event": {
+        "kind": "goal_phase",
+        "goal_id": "G4",
+        "phase": "briefing",
+        "prev": "running"
+      }
+    },
+    {
+      "after_s": 31,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "landing_pending:G4",
+          "version": 1,
+          "kind": "landing_pending",
+          "urgency": "fyi",
+          "level": "info",
+          "target": {
+            "kind": "G",
+            "id": "G4"
+          },
+          "title": {
+            "key": "todo.landing_pending.title",
+            "args": {},
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400031.0,
+          "actions": [
+            {
+              "action": "landing_apply",
+              "key": "enter",
+              "label": {
+                "key": "action.landing_apply.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": true,
+              "destructive": false,
+              "params": [
+                {
+                  "name": "target",
+                  "type": "choice",
+                  "required": true,
+                  "max_len": null,
+                  "choices": [
+                    {
+                      "value": "branch",
+                      "label": {
+                        "key": "setting.landing.default",
+                        "args": {
+                          "target": "branch"
+                        }
+                      }
+                    },
+                    {
+                      "value": "main",
+                      "label": {
+                        "key": "setting.landing.default",
+                        "args": {
+                          "target": "main"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_s": 32,
+      "event": {
+        "kind": "briefing_ready",
+        "briefing_id": "B11",
+        "scope": "goal_done",
+        "goal_id": "G4"
+      }
+    },
+    {
+      "after_s": 32,
+      "event": {
+        "kind": "banner",
+        "banner": {
+          "banner_id": "briefing:B11",
+          "kind": "briefing_ready",
+          "message": {
+            "key": "todo.briefing_unread.title",
+            "args": {
+              "goal_id": "G4"
+            },
+            "text_args": {}
+          },
+          "expires_at": null
+        }
+      }
+    },
+    {
+      "after_s": 32,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "briefing_unread:B11",
+          "version": 1,
+          "kind": "briefing_unread",
+          "urgency": "fyi",
+          "level": "info",
+          "target": {
+            "kind": "B",
+            "id": "B11"
+          },
+          "title": {
+            "key": "todo.briefing_unread.title",
+            "args": {
+              "goal_id": "G4"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400032.0,
+          "actions": [
+            {
+              "query": "briefing",
+              "key": "enter",
+              "label": {
+                "key": "todo.briefing_unread.title",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "queries": {
+    "briefing": {
+      "briefing_id": "B11",
+      "scope": "goal_done",
+      "goal_id": "G4",
+      "period_from": 1765396400.0,
+      "period_to": 1765400032.0,
+      "stats": {
+        "cards_done": 5,
+        "cards_total": 5,
+        "checks_passed": 23,
+        "merges": 5,
+        "holds_new": 0,
+        "duration_s": 3632,
+        "limits": [
+          {
+            "account": "acct-a",
+            "vendor": "anthropic",
+            "used_pct_delta": 18.0
+          },
+          {
+            "account": "acct-b",
+            "vendor": "google",
+            "used_pct_delta": 6.0
+          }
+        ],
+        "api_usd_est": null,
+        "models": [
+          {
+            "label": "model-a",
+            "vendor": "anthropic",
+            "attempts": 5,
+            "verdicts": 0,
+            "confirmed": true
+          },
+          {
+            "label": "model-b",
+            "vendor": "google",
+            "attempts": 0,
+            "verdicts": 5,
+            "confirmed": true
+          }
+        ]
+      },
+      "outputs": [
+        {
+          "kind": "cli",
+          "run": {
+            "argv": [
+              "todo",
+              "list",
+              "--sort",
+              "due"
+            ],
+            "cwd": ".",
+            "env": [],
+            "timeout_s": 60,
+            "display": "todo list --sort due"
+          },
+          "example_stdin": null,
+          "expect": "#1 우유 2026-12-20"
+        }
+      ],
+      "landing": {
+        "target": "branch",
+        "state": "not_landed",
+        "ref": null,
+        "sha_short": null,
+        "at": null
+      },
+      "undo_merge_id": "M14",
+      "items": [],
+      "actions": [
+        {
+          "action": "landing_apply",
+          "key": "2",
+          "label": {
+            "key": "action.landing_apply.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": [
+            {
+              "name": "target",
+              "type": "choice",
+              "required": true,
+              "max_len": null,
+              "choices": [
+                {
+                  "value": "branch",
+                  "label": {
+                    "key": "setting.landing.default",
+                    "args": {
+                      "target": "branch"
+                    }
+                  }
+                },
+                {
+                  "value": "main",
+                  "label": {
+                    "key": "setting.landing.default",
+                    "args": {
+                      "target": "main"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "action": "goal_followup",
+          "key": "3",
+          "label": {
+            "key": "action.goal_followup.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": false,
+          "destructive": false,
+          "params": []
+        },
+        {
+          "action": "undo_last_merge",
+          "key": "4",
+          "label": {
+            "key": "action.undo_last_merge.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": true,
+          "destructive": true,
+          "params": []
+        }
+      ],
+      "proof": {
+        "bundle_id": "pb-g4-m3",
+        "goal_id": "G4",
+        "milestone": "M3",
+        "card_id": null,
+        "sha": "5d21c8a",
+        "playbook": "feature",
+        "artifacts": [
+          {
+            "artifact_id": "pa-41",
+            "proof_id": "add_with_due",
+            "kind": "cli_transcript",
+            "title": {
+              "key": "proof.cli_transcript",
+              "args": {
+                "exit": 0
+              },
+              "text_args": {}
+            },
+            "path": "success",
+            "status": "pass",
+            "required": true,
+            "flaky": false,
+            "sha": "5d21c8a",
+            "how": {
+              "key": "proof.cli_transcript",
+              "args": {
+                "sha": "5d21c8a",
+                "runs": 2
+              },
+              "text_args": {}
+            },
+            "command": {
+              "argv": [
+                "todo",
+                "add",
+                "우유",
+                "--due",
+                "2026-12-20"
+              ],
+              "cwd": ".",
+              "env": [],
+              "timeout_s": 60,
+              "display": "todo add 우유 --due 2026-12-20"
+            },
+            "file": "proofs/G4/add-with-due.txt",
+            "excerpt": {
+              "text": "added #1 우유 (due 2026-12-20)\n[exit 0]",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "metric": null
+          },
+          {
+            "artifact_id": "pa-42",
+            "proof_id": "list_sorted",
+            "kind": "cli_transcript",
+            "title": {
+              "key": "proof.cli_transcript",
+              "args": {
+                "exit": 0
+              },
+              "text_args": {}
+            },
+            "path": "success",
+            "status": "pass",
+            "required": true,
+            "flaky": false,
+            "sha": "5d21c8a",
+            "how": {
+              "key": "proof.cli_transcript",
+              "args": {
+                "sha": "5d21c8a",
+                "runs": 2
+              },
+              "text_args": {}
+            },
+            "command": {
+              "argv": [
+                "todo",
+                "list",
+                "--sort",
+                "due"
+              ],
+              "cwd": ".",
+              "env": [],
+              "timeout_s": 60,
+              "display": "todo list --sort due"
+            },
+            "file": "proofs/G4/list-sorted.txt",
+            "excerpt": {
+              "text": "#1 우유 2026-12-20\n#2 빵   2026-12-24\n[exit 0]",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "metric": null
+          },
+          {
+            "artifact_id": "pa-43",
+            "proof_id": "bad_due",
+            "kind": "cli_transcript",
+            "title": {
+              "key": "proof.cli_transcript",
+              "args": {
+                "exit": 2
+              },
+              "text_args": {}
+            },
+            "path": "error",
+            "status": "pass",
+            "required": false,
+            "flaky": false,
+            "sha": "5d21c8a",
+            "how": {
+              "key": "proof.cli_transcript",
+              "args": {
+                "sha": "5d21c8a",
+                "runs": 2
+              },
+              "text_args": {}
+            },
+            "command": {
+              "argv": [
+                "todo",
+                "add",
+                "빵",
+                "--due",
+                "내일"
+              ],
+              "cwd": ".",
+              "env": [],
+              "timeout_s": 60,
+              "display": "todo add 빵 --due 내일"
+            },
+            "file": "proofs/G4/bad-due.txt",
+            "excerpt": {
+              "text": "error: --due expects YYYY-MM-DD\n[exit 2]",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "metric": null
+          }
+        ],
+        "unexercised_transitions": [],
+        "created_at": 1765400030.0
+      },
+      "trusted_base": {
+        "acceptance_ref": "77ab210",
+        "acceptance_count": 6,
+        "checks": [
+          "lint",
+          "unit",
+          "acceptance",
+          "smoke_cli",
+          "red_on_base"
+        ],
+        "judge_vendors": [
+          "google"
+        ],
+        "stubs_assumptions": []
+      },
+      "amendments": [],
+      "one_way": [],
+      "lessons": [],
+      "idle_rules": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": 0.71
+      }
+    },
+    "briefings": [
+      {
+        "briefing_id": "B11",
+        "scope": "goal_done",
+        "goal_id": "G4",
+        "period_from": 1765396400.0,
+        "period_to": 1765400032.0,
+        "stats": {
+          "cards_done": 5,
+          "cards_total": 5,
+          "checks_passed": 23,
+          "merges": 5,
+          "holds_new": 0,
+          "duration_s": 3632,
+          "limits": [
+            {
+              "account": "acct-a",
+              "vendor": "anthropic",
+              "used_pct_delta": 18.0
+            },
+            {
+              "account": "acct-b",
+              "vendor": "google",
+              "used_pct_delta": 6.0
+            }
+          ],
+          "api_usd_est": null,
+          "models": [
+            {
+              "label": "model-a",
+              "vendor": "anthropic",
+              "attempts": 5,
+              "verdicts": 0,
+              "confirmed": true
+            },
+            {
+              "label": "model-b",
+              "vendor": "google",
+              "attempts": 0,
+              "verdicts": 5,
+              "confirmed": true
+            }
+          ]
+        },
+        "outputs": [
+          {
+            "kind": "cli",
+            "run": {
+              "argv": [
+                "todo",
+                "list",
+                "--sort",
+                "due"
+              ],
+              "cwd": ".",
+              "env": [],
+              "timeout_s": 60,
+              "display": "todo list --sort due"
+            },
+            "example_stdin": null,
+            "expect": "#1 우유 2026-12-20"
+          }
+        ],
+        "landing": {
+          "target": "branch",
+          "state": "not_landed",
+          "ref": null,
+          "sha_short": null,
+          "at": null
+        },
+        "undo_merge_id": "M14",
+        "items": [],
+        "actions": [
+          {
+            "action": "landing_apply",
+            "key": "2",
+            "label": {
+              "key": "action.landing_apply.label",
+              "args": {}
+            },
+            "human_only": false,
+            "needs_confirm": true,
+            "destructive": false,
+            "params": [
+              {
+                "name": "target",
+                "type": "choice",
+                "required": true,
+                "max_len": null,
+                "choices": [
+                  {
+                    "value": "branch",
+                    "label": {
+                      "key": "setting.landing.default",
+                      "args": {
+                        "target": "branch"
+                      }
+                    }
+                  },
+                  {
+                    "value": "main",
+                    "label": {
+                      "key": "setting.landing.default",
+                      "args": {
+                        "target": "main"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "action": "goal_followup",
+            "key": "3",
+            "label": {
+              "key": "action.goal_followup.label",
+              "args": {}
+            },
+            "human_only": false,
+            "needs_confirm": false,
+            "destructive": false,
+            "params": []
+          },
+          {
+            "action": "undo_last_merge",
+            "key": "4",
+            "label": {
+              "key": "action.undo_last_merge.label",
+              "args": {}
+            },
+            "human_only": false,
+            "needs_confirm": true,
+            "destructive": true,
+            "params": []
+          }
+        ],
+        "proof": {
+          "bundle_id": "pb-g4-m3",
+          "goal_id": "G4",
+          "milestone": "M3",
+          "card_id": null,
+          "sha": "5d21c8a",
+          "playbook": "feature",
+          "artifacts": [
+            {
+              "artifact_id": "pa-41",
+              "proof_id": "add_with_due",
+              "kind": "cli_transcript",
+              "title": {
+                "key": "proof.cli_transcript",
+                "args": {
+                  "exit": 0
+                },
+                "text_args": {}
+              },
+              "path": "success",
+              "status": "pass",
+              "required": true,
+              "flaky": false,
+              "sha": "5d21c8a",
+              "how": {
+                "key": "proof.cli_transcript",
+                "args": {
+                  "sha": "5d21c8a",
+                  "runs": 2
+                },
+                "text_args": {}
+              },
+              "command": {
+                "argv": [
+                  "todo",
+                  "add",
+                  "우유",
+                  "--due",
+                  "2026-12-20"
+                ],
+                "cwd": ".",
+                "env": [],
+                "timeout_s": 60,
+                "display": "todo add 우유 --due 2026-12-20"
+              },
+              "file": "proofs/G4/add-with-due.txt",
+              "excerpt": {
+                "text": "added #1 우유 (due 2026-12-20)\n[exit 0]",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "metric": null
+            },
+            {
+              "artifact_id": "pa-42",
+              "proof_id": "list_sorted",
+              "kind": "cli_transcript",
+              "title": {
+                "key": "proof.cli_transcript",
+                "args": {
+                  "exit": 0
+                },
+                "text_args": {}
+              },
+              "path": "success",
+              "status": "pass",
+              "required": true,
+              "flaky": false,
+              "sha": "5d21c8a",
+              "how": {
+                "key": "proof.cli_transcript",
+                "args": {
+                  "sha": "5d21c8a",
+                  "runs": 2
+                },
+                "text_args": {}
+              },
+              "command": {
+                "argv": [
+                  "todo",
+                  "list",
+                  "--sort",
+                  "due"
+                ],
+                "cwd": ".",
+                "env": [],
+                "timeout_s": 60,
+                "display": "todo list --sort due"
+              },
+              "file": "proofs/G4/list-sorted.txt",
+              "excerpt": {
+                "text": "#1 우유 2026-12-20\n#2 빵   2026-12-24\n[exit 0]",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "metric": null
+            },
+            {
+              "artifact_id": "pa-43",
+              "proof_id": "bad_due",
+              "kind": "cli_transcript",
+              "title": {
+                "key": "proof.cli_transcript",
+                "args": {
+                  "exit": 2
+                },
+                "text_args": {}
+              },
+              "path": "error",
+              "status": "pass",
+              "required": false,
+              "flaky": false,
+              "sha": "5d21c8a",
+              "how": {
+                "key": "proof.cli_transcript",
+                "args": {
+                  "sha": "5d21c8a",
+                  "runs": 2
+                },
+                "text_args": {}
+              },
+              "command": {
+                "argv": [
+                  "todo",
+                  "add",
+                  "빵",
+                  "--due",
+                  "내일"
+                ],
+                "cwd": ".",
+                "env": [],
+                "timeout_s": 60,
+                "display": "todo add 빵 --due 내일"
+              },
+              "file": "proofs/G4/bad-due.txt",
+              "excerpt": {
+                "text": "error: --due expects YYYY-MM-DD\n[exit 2]",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "metric": null
+            }
+          ],
+          "unexercised_transitions": [],
+          "created_at": 1765400030.0
+        },
+        "trusted_base": {
+          "acceptance_ref": "77ab210",
+          "acceptance_count": 6,
+          "checks": [
+            "lint",
+            "unit",
+            "acceptance",
+            "smoke_cli",
+            "red_on_base"
+          ],
+          "judge_vendors": [
+            "google"
+          ],
+          "stubs_assumptions": []
+        },
+        "amendments": [],
+        "one_way": [],
+        "lessons": [],
+        "idle_rules": [],
+        "verify_share": {
+          "target": 0.7,
+          "actual": 0.71
+        }
+      }
+    ],
+    "proof": {
+      "bundle_id": "pb-g4-m3",
+      "goal_id": "G4",
+      "milestone": "M3",
+      "card_id": null,
+      "sha": "5d21c8a",
+      "playbook": "feature",
+      "artifacts": [
+        {
+          "artifact_id": "pa-41",
+          "proof_id": "add_with_due",
+          "kind": "cli_transcript",
+          "title": {
+            "key": "proof.cli_transcript",
+            "args": {
+              "exit": 0
+            },
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "pass",
+          "required": true,
+          "flaky": false,
+          "sha": "5d21c8a",
+          "how": {
+            "key": "proof.cli_transcript",
+            "args": {
+              "sha": "5d21c8a",
+              "runs": 2
+            },
+            "text_args": {}
+          },
+          "command": {
+            "argv": [
+              "todo",
+              "add",
+              "우유",
+              "--due",
+              "2026-12-20"
+            ],
+            "cwd": ".",
+            "env": [],
+            "timeout_s": 60,
+            "display": "todo add 우유 --due 2026-12-20"
+          },
+          "file": "proofs/G4/add-with-due.txt",
+          "excerpt": {
+            "text": "added #1 우유 (due 2026-12-20)\n[exit 0]",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "metric": null
+        },
+        {
+          "artifact_id": "pa-42",
+          "proof_id": "list_sorted",
+          "kind": "cli_transcript",
+          "title": {
+            "key": "proof.cli_transcript",
+            "args": {
+              "exit": 0
+            },
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "pass",
+          "required": true,
+          "flaky": false,
+          "sha": "5d21c8a",
+          "how": {
+            "key": "proof.cli_transcript",
+            "args": {
+              "sha": "5d21c8a",
+              "runs": 2
+            },
+            "text_args": {}
+          },
+          "command": {
+            "argv": [
+              "todo",
+              "list",
+              "--sort",
+              "due"
+            ],
+            "cwd": ".",
+            "env": [],
+            "timeout_s": 60,
+            "display": "todo list --sort due"
+          },
+          "file": "proofs/G4/list-sorted.txt",
+          "excerpt": {
+            "text": "#1 우유 2026-12-20\n#2 빵   2026-12-24\n[exit 0]",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "metric": null
+        },
+        {
+          "artifact_id": "pa-43",
+          "proof_id": "bad_due",
+          "kind": "cli_transcript",
+          "title": {
+            "key": "proof.cli_transcript",
+            "args": {
+              "exit": 2
+            },
+            "text_args": {}
+          },
+          "path": "error",
+          "status": "pass",
+          "required": false,
+          "flaky": false,
+          "sha": "5d21c8a",
+          "how": {
+            "key": "proof.cli_transcript",
+            "args": {
+              "sha": "5d21c8a",
+              "runs": 2
+            },
+            "text_args": {}
+          },
+          "command": {
+            "argv": [
+              "todo",
+              "add",
+              "빵",
+              "--due",
+              "내일"
+            ],
+            "cwd": ".",
+            "env": [],
+            "timeout_s": 60,
+            "display": "todo add 빵 --due 내일"
+          },
+          "file": "proofs/G4/bad-due.txt",
+          "excerpt": {
+            "text": "error: --due expects YYYY-MM-DD\n[exit 2]",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "metric": null
+        }
+      ],
+      "unexercised_transitions": [],
+      "created_at": 1765400030.0
+    },
+    "proof_text": {
+      "text": "$ todo add 우유 --due 2026-12-20\nadded #1 우유 (due 2026-12-20)\n[exit 0]\n-- run 2 on the same sha --\nadded #1 우유 (due 2026-12-20)\n[exit 0]",
+      "origin": "worker",
+      "tainted": true,
+      "truncated": false
+    }
+  }
+}

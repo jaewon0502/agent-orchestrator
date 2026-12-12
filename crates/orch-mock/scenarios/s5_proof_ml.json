@@ -1,0 +1,1589 @@
+{
+  "about": "Screen 5 proof block for a competition ML goal scored in Docker (U51): the required M3 proofs are the confirm-fold metric (AUC with its baseline and seed noise band, beyond the band so it counts as an improvement) and the submission limit check (run time, memory, file format, submissions left against the declared limits), plus the predict transcript; the MlBlock repeats the score and the checked submission file and the hillclimb tally shows nine experiments, two adopted (the M2 row's merged experiments), seven negative results with no commit, minimum eight met (DESIGN.md §25.6 ML example, §27.8 playbook table, §27.14 NEGATIVE_RESULT).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765377800.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": 0.69
+      }
+    },
+    "counters": {
+      "merged_today": 7,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 1,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G5",
+        "repo_id": "R1",
+        "title": {
+          "text": "고객 이탈 예측 대회 AUC 올리기",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": "docker",
+        "landing_target": "branch",
+        "form": "ml_pipeline",
+        "playbook": "hillclimb",
+        "verify_share": {
+          "target": 0.7,
+          "actual": 0.69
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 2,
+            "merged": 2,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M2",
+            "total": 10,
+            "merged": 3,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M3",
+            "total": 3,
+            "merged": 2,
+            "running": 1,
+            "held": 0
+          }
+        ],
+        "cards_total": 15,
+        "cards_merged": 7,
+        "started_at": 1765378400.0,
+        "updated_at": 1765399940.0,
+        "interrupted": false,
+        "preview_ready": true,
+        "briefing_id": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00036",
+        "goal_id": "G5",
+        "lineage_id": "L36",
+        "lineage_name": {
+          "text": "데이터 적재와 기준 모델",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "데이터 적재와 기준 모델",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00037",
+        "goal_id": "G5",
+        "lineage_id": "L37",
+        "lineage_name": {
+          "text": "기준 모델 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "기준 모델 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "hillclimb",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00038",
+        "goal_id": "G5",
+        "lineage_id": "L38",
+        "lineage_name": {
+          "text": "실험 채택 기준: 잡음 폭을 넘는 AUC",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 채택 기준: 잡음 폭을 넘는 AUC",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00039",
+        "goal_id": "G5",
+        "lineage_id": "L39",
+        "lineage_name": {
+          "text": "실험 1: 범주 빈도 인코딩",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 1: 범주 빈도 인코딩",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00040",
+        "goal_id": "G5",
+        "lineage_id": "L40",
+        "lineage_name": {
+          "text": "실험 2: 가입 기간 구간화",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 2: 가입 기간 구간화",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00041",
+        "goal_id": "G5",
+        "lineage_id": "L41",
+        "lineage_name": {
+          "text": "실험 3: LightGBM 잎 63",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 3: LightGBM 잎 63",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00042",
+        "goal_id": "G5",
+        "lineage_id": "L42",
+        "lineage_name": {
+          "text": "실험 4: 최근 30일 사용량",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 4: 최근 30일 사용량",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00043",
+        "goal_id": "G5",
+        "lineage_id": "L43",
+        "lineage_name": {
+          "text": "실험 5: 결측 표시 열",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 5: 결측 표시 열",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00044",
+        "goal_id": "G5",
+        "lineage_id": "L44",
+        "lineage_name": {
+          "text": "실험 6: 학습률 0.03",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 6: 학습률 0.03",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00045",
+        "goal_id": "G5",
+        "lineage_id": "L45",
+        "lineage_name": {
+          "text": "실험 7: 요금제 교차 특성",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 7: 요금제 교차 특성",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00046",
+        "goal_id": "G5",
+        "lineage_id": "L46",
+        "lineage_name": {
+          "text": "실험 8: 타깃 인코딩",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 8: 타깃 인코딩",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00047",
+        "goal_id": "G5",
+        "lineage_id": "L47",
+        "lineage_name": {
+          "text": "실험 9: 초기 멈춤 200",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실험 9: 초기 멈춤 200",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00048",
+        "goal_id": "G5",
+        "lineage_id": "L48",
+        "lineage_name": {
+          "text": "제출 파일 만들기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "제출 파일 만들기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "hillclimb",
+        "milestone": "M3",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00049",
+        "goal_id": "G5",
+        "lineage_id": "L49",
+        "lineage_name": {
+          "text": "제출 파일 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "제출 파일 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "hillclimb",
+        "milestone": "M3",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00050",
+        "goal_id": "G5",
+        "lineage_id": "L50",
+        "lineage_name": {
+          "text": "확인용 fold로 제출 파일 검사",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "확인용 fold로 제출 파일 검사",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "hillclimb",
+        "milestone": "M3",
+        "state": "merging",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      }
+    ],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00050",
+          "goal_id": "G5",
+          "lineage_id": "L50",
+          "lineage_name": {
+            "text": "확인용 fold로 제출 파일 검사",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "확인용 fold로 제출 파일 검사",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "test",
+          "playbook": "hillclimb",
+          "milestone": "M3",
+          "state": "merged",
+          "activity": null,
+          "attempt_id": null,
+          "attempt_mode": null,
+          "arena_peer": null,
+          "one_way": [],
+          "route": null,
+          "model": null,
+          "place": null,
+          "elapsed_s": null,
+          "hold": null
+        }
+      }
+    },
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "merged",
+        "merge_id": "M33",
+        "card_id": "C00050",
+        "goal_id": "G5",
+        "repo_id": "R1",
+        "short_sha": "4b7d2e0"
+      }
+    },
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G5",
+          "repo_id": "R1",
+          "title": {
+            "text": "고객 이탈 예측 대회 AUC 올리기",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": "docker",
+          "landing_target": "branch",
+          "form": "ml_pipeline",
+          "playbook": "hillclimb",
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.69
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 2,
+              "merged": 2,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M2",
+              "total": 10,
+              "merged": 3,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 3,
+              "merged": 3,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 15,
+          "cards_merged": 8,
+          "started_at": 1765378400.0,
+          "updated_at": 1765400002.0,
+          "interrupted": false,
+          "preview_ready": true,
+          "briefing_id": null
+        }
+      }
+    },
+    {
+      "after_s": 2,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 8,
+          "running": 0,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 0
+        }
+      }
+    },
+    {
+      "after_s": 30,
+      "event": {
+        "kind": "proof_ready",
+        "goal_id": "G5",
+        "milestone": "M3",
+        "bundle_id": "pb-g5-m3",
+        "card_id": null
+      }
+    },
+    {
+      "after_s": 31,
+      "event": {
+        "kind": "goal_phase",
+        "goal_id": "G5",
+        "phase": "briefing",
+        "prev": "running"
+      }
+    },
+    {
+      "after_s": 31,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "landing_pending:G5",
+          "version": 1,
+          "kind": "landing_pending",
+          "urgency": "fyi",
+          "level": "info",
+          "target": {
+            "kind": "G",
+            "id": "G5"
+          },
+          "title": {
+            "key": "todo.landing_pending.title",
+            "args": {},
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400031.0,
+          "actions": [
+            {
+              "action": "landing_apply",
+              "key": "enter",
+              "label": {
+                "key": "action.landing_apply.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": true,
+              "destructive": false,
+              "params": [
+                {
+                  "name": "target",
+                  "type": "choice",
+                  "required": true,
+                  "max_len": null,
+                  "choices": [
+                    {
+                      "value": "branch",
+                      "label": {
+                        "key": "setting.landing.default",
+                        "args": {
+                          "target": "branch"
+                        }
+                      }
+                    },
+                    {
+                      "value": "main",
+                      "label": {
+                        "key": "setting.landing.default",
+                        "args": {
+                          "target": "main"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_s": 32,
+      "event": {
+        "kind": "briefing_ready",
+        "briefing_id": "B12",
+        "scope": "goal_done",
+        "goal_id": "G5"
+      }
+    },
+    {
+      "after_s": 32,
+      "event": {
+        "kind": "banner",
+        "banner": {
+          "banner_id": "briefing:B12",
+          "kind": "briefing_ready",
+          "message": {
+            "key": "todo.briefing_unread.title",
+            "args": {
+              "goal_id": "G5"
+            },
+            "text_args": {}
+          },
+          "expires_at": null
+        }
+      }
+    },
+    {
+      "after_s": 32,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "briefing_unread:B12",
+          "version": 1,
+          "kind": "briefing_unread",
+          "urgency": "fyi",
+          "level": "info",
+          "target": {
+            "kind": "B",
+            "id": "B12"
+          },
+          "title": {
+            "key": "todo.briefing_unread.title",
+            "args": {
+              "goal_id": "G5"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400032.0,
+          "actions": [
+            {
+              "query": "briefing",
+              "key": "enter",
+              "label": {
+                "key": "todo.briefing_unread.title",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "queries": {
+    "briefing": {
+      "briefing_id": "B12",
+      "scope": "goal_done",
+      "goal_id": "G5",
+      "period_from": 1765378400.0,
+      "period_to": 1765400032.0,
+      "stats": {
+        "cards_done": 15,
+        "cards_total": 15,
+        "checks_passed": 77,
+        "merges": 8,
+        "holds_new": 0,
+        "duration_s": 21632,
+        "limits": [
+          {
+            "account": "acct-a",
+            "vendor": "anthropic",
+            "used_pct_delta": 18.0
+          },
+          {
+            "account": "acct-b",
+            "vendor": "google",
+            "used_pct_delta": 6.0
+          }
+        ],
+        "api_usd_est": null,
+        "models": [
+          {
+            "label": "model-a",
+            "vendor": "anthropic",
+            "attempts": 15,
+            "verdicts": 0,
+            "confirmed": true
+          },
+          {
+            "label": "model-b",
+            "vendor": "google",
+            "attempts": 0,
+            "verdicts": 8,
+            "confirmed": true
+          }
+        ]
+      },
+      "outputs": [
+        {
+          "kind": "ml",
+          "metric_name": "auc",
+          "baseline": 0.8291,
+          "score_mean": 0.8412,
+          "score_std": 0.0021,
+          "seeds": 5,
+          "submission_path": "submission.csv",
+          "submission_ok": true
+        }
+      ],
+      "landing": {
+        "target": "branch",
+        "state": "not_landed",
+        "ref": null,
+        "sha_short": null,
+        "at": null
+      },
+      "undo_merge_id": "M33",
+      "items": [
+        {
+          "kind": "hillclimb",
+          "target": {
+            "kind": "G",
+            "id": "G5"
+          },
+          "message": {
+            "key": "playbook.hillclimb",
+            "args": {
+              "experiments": 9,
+              "adopted": 2,
+              "negative_results": 7,
+              "min_experiments": 8
+            },
+            "text_args": {}
+          }
+        }
+      ],
+      "actions": [
+        {
+          "action": "landing_apply",
+          "key": "2",
+          "label": {
+            "key": "action.landing_apply.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": true,
+          "destructive": false,
+          "params": [
+            {
+              "name": "target",
+              "type": "choice",
+              "required": true,
+              "max_len": null,
+              "choices": [
+                {
+                  "value": "branch",
+                  "label": {
+                    "key": "setting.landing.default",
+                    "args": {
+                      "target": "branch"
+                    }
+                  }
+                },
+                {
+                  "value": "main",
+                  "label": {
+                    "key": "setting.landing.default",
+                    "args": {
+                      "target": "main"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "action": "goal_followup",
+          "key": "3",
+          "label": {
+            "key": "action.goal_followup.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": false,
+          "destructive": false,
+          "params": []
+        },
+        {
+          "action": "undo_last_merge",
+          "key": "4",
+          "label": {
+            "key": "action.undo_last_merge.label",
+            "args": {}
+          },
+          "human_only": false,
+          "needs_confirm": true,
+          "destructive": true,
+          "params": []
+        }
+      ],
+      "proof": {
+        "bundle_id": "pb-g5-m3",
+        "goal_id": "G5",
+        "milestone": "M3",
+        "card_id": null,
+        "sha": "4b7d2e0",
+        "playbook": "hillclimb",
+        "artifacts": [
+          {
+            "artifact_id": "pa-61",
+            "proof_id": "confirm_auc",
+            "kind": "metric",
+            "title": {
+              "key": "proof.metric",
+              "args": {
+                "name": "auc"
+              },
+              "text_args": {}
+            },
+            "path": "success",
+            "status": "pass",
+            "required": true,
+            "flaky": false,
+            "sha": "4b7d2e0",
+            "how": {
+              "key": "proof.metric",
+              "args": {
+                "sha": "4b7d2e0",
+                "scoring": "docker"
+              },
+              "text_args": {}
+            },
+            "command": null,
+            "file": "proofs/G5/metric-confirm.json",
+            "excerpt": null,
+            "metric": {
+              "name": "auc",
+              "value": 0.8412,
+              "baseline": 0.8291,
+              "noise_band": 0.0042,
+              "fold": "confirm"
+            }
+          },
+          {
+            "artifact_id": "pa-62",
+            "proof_id": "submission_limits",
+            "kind": "limit_check",
+            "title": {
+              "key": "proof.limit_check",
+              "args": {
+                "runtime_s": 420,
+                "runtime_limit_s": 32400,
+                "memory_mib": 5222,
+                "memory_limit_mib": 16384,
+                "file": "submission.csv",
+                "format_ok": true,
+                "submissions_left": 4
+              },
+              "text_args": {}
+            },
+            "path": "success",
+            "status": "pass",
+            "required": true,
+            "flaky": false,
+            "sha": "4b7d2e0",
+            "how": {
+              "key": "proof.limit_check",
+              "args": {
+                "sha": "4b7d2e0",
+                "scoring": "docker"
+              },
+              "text_args": {}
+            },
+            "command": null,
+            "file": "proofs/G5/limits.json",
+            "excerpt": null,
+            "metric": null
+          },
+          {
+            "artifact_id": "pa-63",
+            "proof_id": "predict_confirm",
+            "kind": "cli_transcript",
+            "title": {
+              "key": "proof.cli_transcript",
+              "args": {
+                "exit": 0
+              },
+              "text_args": {}
+            },
+            "path": "success",
+            "status": "pass",
+            "required": false,
+            "flaky": false,
+            "sha": "4b7d2e0",
+            "how": {
+              "key": "proof.cli_transcript",
+              "args": {
+                "sha": "4b7d2e0",
+                "runs": 2
+              },
+              "text_args": {}
+            },
+            "command": {
+              "argv": [
+                "python",
+                "-m",
+                "src.predict",
+                "--fold",
+                "confirm"
+              ],
+              "cwd": ".",
+              "env": [],
+              "timeout_s": 32400,
+              "display": "python -m src.predict --fold confirm"
+            },
+            "file": "proofs/G5/predict.txt",
+            "excerpt": {
+              "text": "wrote submission.csv (50000 rows)\n[exit 0]",
+              "origin": "worker",
+              "tainted": true,
+              "truncated": false
+            },
+            "metric": null
+          }
+        ],
+        "unexercised_transitions": [],
+        "created_at": 1765400030.0
+      },
+      "trusted_base": {
+        "acceptance_ref": "5e9a0c7",
+        "acceptance_count": 5,
+        "checks": [
+          "lint",
+          "unit",
+          "auc",
+          "submission_format",
+          "red_on_base"
+        ],
+        "judge_vendors": [
+          "google"
+        ],
+        "stubs_assumptions": []
+      },
+      "amendments": [],
+      "one_way": [],
+      "lessons": [],
+      "idle_rules": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": 0.69
+      }
+    },
+    "briefings": [
+      {
+        "briefing_id": "B12",
+        "scope": "goal_done",
+        "goal_id": "G5",
+        "period_from": 1765378400.0,
+        "period_to": 1765400032.0,
+        "stats": {
+          "cards_done": 15,
+          "cards_total": 15,
+          "checks_passed": 77,
+          "merges": 8,
+          "holds_new": 0,
+          "duration_s": 21632,
+          "limits": [
+            {
+              "account": "acct-a",
+              "vendor": "anthropic",
+              "used_pct_delta": 18.0
+            },
+            {
+              "account": "acct-b",
+              "vendor": "google",
+              "used_pct_delta": 6.0
+            }
+          ],
+          "api_usd_est": null,
+          "models": [
+            {
+              "label": "model-a",
+              "vendor": "anthropic",
+              "attempts": 15,
+              "verdicts": 0,
+              "confirmed": true
+            },
+            {
+              "label": "model-b",
+              "vendor": "google",
+              "attempts": 0,
+              "verdicts": 8,
+              "confirmed": true
+            }
+          ]
+        },
+        "outputs": [
+          {
+            "kind": "ml",
+            "metric_name": "auc",
+            "baseline": 0.8291,
+            "score_mean": 0.8412,
+            "score_std": 0.0021,
+            "seeds": 5,
+            "submission_path": "submission.csv",
+            "submission_ok": true
+          }
+        ],
+        "landing": {
+          "target": "branch",
+          "state": "not_landed",
+          "ref": null,
+          "sha_short": null,
+          "at": null
+        },
+        "undo_merge_id": "M33",
+        "items": [
+          {
+            "kind": "hillclimb",
+            "target": {
+              "kind": "G",
+              "id": "G5"
+            },
+            "message": {
+              "key": "playbook.hillclimb",
+              "args": {
+                "experiments": 9,
+                "adopted": 2,
+                "negative_results": 7,
+                "min_experiments": 8
+              },
+              "text_args": {}
+            }
+          }
+        ],
+        "actions": [
+          {
+            "action": "landing_apply",
+            "key": "2",
+            "label": {
+              "key": "action.landing_apply.label",
+              "args": {}
+            },
+            "human_only": false,
+            "needs_confirm": true,
+            "destructive": false,
+            "params": [
+              {
+                "name": "target",
+                "type": "choice",
+                "required": true,
+                "max_len": null,
+                "choices": [
+                  {
+                    "value": "branch",
+                    "label": {
+                      "key": "setting.landing.default",
+                      "args": {
+                        "target": "branch"
+                      }
+                    }
+                  },
+                  {
+                    "value": "main",
+                    "label": {
+                      "key": "setting.landing.default",
+                      "args": {
+                        "target": "main"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "action": "goal_followup",
+            "key": "3",
+            "label": {
+              "key": "action.goal_followup.label",
+              "args": {}
+            },
+            "human_only": false,
+            "needs_confirm": false,
+            "destructive": false,
+            "params": []
+          },
+          {
+            "action": "undo_last_merge",
+            "key": "4",
+            "label": {
+              "key": "action.undo_last_merge.label",
+              "args": {}
+            },
+            "human_only": false,
+            "needs_confirm": true,
+            "destructive": true,
+            "params": []
+          }
+        ],
+        "proof": {
+          "bundle_id": "pb-g5-m3",
+          "goal_id": "G5",
+          "milestone": "M3",
+          "card_id": null,
+          "sha": "4b7d2e0",
+          "playbook": "hillclimb",
+          "artifacts": [
+            {
+              "artifact_id": "pa-61",
+              "proof_id": "confirm_auc",
+              "kind": "metric",
+              "title": {
+                "key": "proof.metric",
+                "args": {
+                  "name": "auc"
+                },
+                "text_args": {}
+              },
+              "path": "success",
+              "status": "pass",
+              "required": true,
+              "flaky": false,
+              "sha": "4b7d2e0",
+              "how": {
+                "key": "proof.metric",
+                "args": {
+                  "sha": "4b7d2e0",
+                  "scoring": "docker"
+                },
+                "text_args": {}
+              },
+              "command": null,
+              "file": "proofs/G5/metric-confirm.json",
+              "excerpt": null,
+              "metric": {
+                "name": "auc",
+                "value": 0.8412,
+                "baseline": 0.8291,
+                "noise_band": 0.0042,
+                "fold": "confirm"
+              }
+            },
+            {
+              "artifact_id": "pa-62",
+              "proof_id": "submission_limits",
+              "kind": "limit_check",
+              "title": {
+                "key": "proof.limit_check",
+                "args": {
+                  "runtime_s": 420,
+                  "runtime_limit_s": 32400,
+                  "memory_mib": 5222,
+                  "memory_limit_mib": 16384,
+                  "file": "submission.csv",
+                  "format_ok": true,
+                  "submissions_left": 4
+                },
+                "text_args": {}
+              },
+              "path": "success",
+              "status": "pass",
+              "required": true,
+              "flaky": false,
+              "sha": "4b7d2e0",
+              "how": {
+                "key": "proof.limit_check",
+                "args": {
+                  "sha": "4b7d2e0",
+                  "scoring": "docker"
+                },
+                "text_args": {}
+              },
+              "command": null,
+              "file": "proofs/G5/limits.json",
+              "excerpt": null,
+              "metric": null
+            },
+            {
+              "artifact_id": "pa-63",
+              "proof_id": "predict_confirm",
+              "kind": "cli_transcript",
+              "title": {
+                "key": "proof.cli_transcript",
+                "args": {
+                  "exit": 0
+                },
+                "text_args": {}
+              },
+              "path": "success",
+              "status": "pass",
+              "required": false,
+              "flaky": false,
+              "sha": "4b7d2e0",
+              "how": {
+                "key": "proof.cli_transcript",
+                "args": {
+                  "sha": "4b7d2e0",
+                  "runs": 2
+                },
+                "text_args": {}
+              },
+              "command": {
+                "argv": [
+                  "python",
+                  "-m",
+                  "src.predict",
+                  "--fold",
+                  "confirm"
+                ],
+                "cwd": ".",
+                "env": [],
+                "timeout_s": 32400,
+                "display": "python -m src.predict --fold confirm"
+              },
+              "file": "proofs/G5/predict.txt",
+              "excerpt": {
+                "text": "wrote submission.csv (50000 rows)\n[exit 0]",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              },
+              "metric": null
+            }
+          ],
+          "unexercised_transitions": [],
+          "created_at": 1765400030.0
+        },
+        "trusted_base": {
+          "acceptance_ref": "5e9a0c7",
+          "acceptance_count": 5,
+          "checks": [
+            "lint",
+            "unit",
+            "auc",
+            "submission_format",
+            "red_on_base"
+          ],
+          "judge_vendors": [
+            "google"
+          ],
+          "stubs_assumptions": []
+        },
+        "amendments": [],
+        "one_way": [],
+        "lessons": [],
+        "idle_rules": [],
+        "verify_share": {
+          "target": 0.7,
+          "actual": 0.69
+        }
+      }
+    ],
+    "proof": {
+      "bundle_id": "pb-g5-m3",
+      "goal_id": "G5",
+      "milestone": "M3",
+      "card_id": null,
+      "sha": "4b7d2e0",
+      "playbook": "hillclimb",
+      "artifacts": [
+        {
+          "artifact_id": "pa-61",
+          "proof_id": "confirm_auc",
+          "kind": "metric",
+          "title": {
+            "key": "proof.metric",
+            "args": {
+              "name": "auc"
+            },
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "pass",
+          "required": true,
+          "flaky": false,
+          "sha": "4b7d2e0",
+          "how": {
+            "key": "proof.metric",
+            "args": {
+              "sha": "4b7d2e0",
+              "scoring": "docker"
+            },
+            "text_args": {}
+          },
+          "command": null,
+          "file": "proofs/G5/metric-confirm.json",
+          "excerpt": null,
+          "metric": {
+            "name": "auc",
+            "value": 0.8412,
+            "baseline": 0.8291,
+            "noise_band": 0.0042,
+            "fold": "confirm"
+          }
+        },
+        {
+          "artifact_id": "pa-62",
+          "proof_id": "submission_limits",
+          "kind": "limit_check",
+          "title": {
+            "key": "proof.limit_check",
+            "args": {
+              "runtime_s": 420,
+              "runtime_limit_s": 32400,
+              "memory_mib": 5222,
+              "memory_limit_mib": 16384,
+              "file": "submission.csv",
+              "format_ok": true,
+              "submissions_left": 4
+            },
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "pass",
+          "required": true,
+          "flaky": false,
+          "sha": "4b7d2e0",
+          "how": {
+            "key": "proof.limit_check",
+            "args": {
+              "sha": "4b7d2e0",
+              "scoring": "docker"
+            },
+            "text_args": {}
+          },
+          "command": null,
+          "file": "proofs/G5/limits.json",
+          "excerpt": null,
+          "metric": null
+        },
+        {
+          "artifact_id": "pa-63",
+          "proof_id": "predict_confirm",
+          "kind": "cli_transcript",
+          "title": {
+            "key": "proof.cli_transcript",
+            "args": {
+              "exit": 0
+            },
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "pass",
+          "required": false,
+          "flaky": false,
+          "sha": "4b7d2e0",
+          "how": {
+            "key": "proof.cli_transcript",
+            "args": {
+              "sha": "4b7d2e0",
+              "runs": 2
+            },
+            "text_args": {}
+          },
+          "command": {
+            "argv": [
+              "python",
+              "-m",
+              "src.predict",
+              "--fold",
+              "confirm"
+            ],
+            "cwd": ".",
+            "env": [],
+            "timeout_s": 32400,
+            "display": "python -m src.predict --fold confirm"
+          },
+          "file": "proofs/G5/predict.txt",
+          "excerpt": {
+            "text": "wrote submission.csv (50000 rows)\n[exit 0]",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "metric": null
+        }
+      ],
+      "unexercised_transitions": [],
+      "created_at": 1765400030.0
+    },
+    "proof_text": {
+      "text": "$ python -m src.predict --fold confirm\nloading model (fold confirm)\nwrote submission.csv (50000 rows)\n[exit 0]",
+      "origin": "worker",
+      "tainted": true,
+      "truncated": false
+    }
+  }
+}

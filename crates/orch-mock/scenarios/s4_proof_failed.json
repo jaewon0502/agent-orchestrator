@@ -1,0 +1,835 @@
+{
+  "about": "A required M1 proof fails on the canonical main: proof_ready arrives but no M1 preview; proof_failed goes to decide-now with Enter add a fix card, r rerun and d the proof (a required HTTP check failed, a required DOM check of the M1 map is flaky, the M2 filter check is skipped) and no key passes over the proof; its title counts the failed and the flaky required proofs; rerunning after the environment is fixed is no longer flaky but still fails, then Enter adds a fix card to M1 with its acceptance test card and the preview keeps waiting (DESIGN.md §25.5 M1 preview, §26.4, §27.4, §27.5 U51, §27.8 rule 15).",
+  "snapshot": {
+    "contract_version": "0.6",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [
+        {
+          "role": "build",
+          "order": [
+            "offering-a"
+          ],
+          "active": [
+            "offering-a"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "1.0.0",
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-a",
+              "reported": "model-a",
+              "served": [
+                "model-a"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 1
+        }
+      ],
+      "workers_by_model": [
+        {
+          "label": "model-a",
+          "vendor": "anthropic",
+          "running": 1
+        }
+      ],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 2,
+      "running": 1,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": "web_app",
+        "playbook": "prototype",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 2,
+            "merged": 2,
+            "running": 0,
+            "held": 0
+          },
+          {
+            "milestone": "M2",
+            "total": 2,
+            "merged": 0,
+            "running": 1,
+            "held": 0
+          },
+          {
+            "milestone": "M3",
+            "total": 1,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          }
+        ],
+        "cards_total": 5,
+        "cards_merged": 2,
+        "started_at": 1765396400.0,
+        "updated_at": 1765396400.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00011",
+        "goal_id": "G1",
+        "lineage_id": "L11",
+        "lineage_name": {
+          "text": "지도 화면 뼈대",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "지도 화면 뼈대",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00012",
+        "goal_id": "G1",
+        "lineage_id": "L12",
+        "lineage_name": {
+          "text": "지도 화면 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "지도 화면 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00013",
+        "goal_id": "G1",
+        "lineage_id": "L13",
+        "lineage_name": {
+          "text": "필터",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "필터",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "running",
+        "activity": {
+          "at": 1765399996.0,
+          "verb": "editing",
+          "object": {
+            "text": "src/ui/Filter.tsx",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 0
+        },
+        "attempt_id": "A00041",
+        "attempt_mode": "normal",
+        "arena_peer": null,
+        "one_way": [],
+        "route": "offering-a",
+        "model": {
+          "harness": "claude",
+          "cli_version": "1.0.0",
+          "vendor": "anthropic",
+          "alias": null,
+          "requested": "model-a",
+          "reported": "model-a",
+          "served": [
+            "model-a"
+          ],
+          "confidence": "cli_reported",
+          "effort": null,
+          "mismatch": false
+        },
+        "place": "local",
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00014",
+        "goal_id": "G1",
+        "lineage_id": "L14",
+        "lineage_name": {
+          "text": "필터 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "필터 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "pinned",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00015",
+        "goal_id": "G1",
+        "lineage_id": "L15",
+        "lineage_name": {
+          "text": "종단 데모: 지도 → 필터 → 상세",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "종단 데모: 지도 → 필터 → 상세",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M3",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      }
+    ],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 20,
+      "event": {
+        "kind": "proof_ready",
+        "goal_id": "G1",
+        "milestone": "M1",
+        "bundle_id": "b1",
+        "card_id": null
+      }
+    },
+    {
+      "after_s": 20,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "proof_failed:G1",
+          "version": 1,
+          "kind": "proof_failed",
+          "urgency": "decide_now",
+          "level": "high",
+          "target": {
+            "kind": "G",
+            "id": "G1"
+          },
+          "title": {
+            "key": "todo.proof_failed.title",
+            "args": {
+              "milestone": "M1",
+              "failed": 1,
+              "flaky": 1,
+              "total": 3
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400020.0,
+          "actions": [
+            {
+              "action": "proof_fix_card",
+              "key": "enter",
+              "label": {
+                "key": "action.proof_fix_card.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            },
+            {
+              "action": "proof_rerun",
+              "key": "r",
+              "label": {
+                "key": "action.proof_rerun.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            },
+            {
+              "query": "proof",
+              "key": "d",
+              "label": {
+                "key": "action.proof_open.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        }
+      }
+    },
+    {
+      "after_s": 20,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 2,
+          "running": 1,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 1
+        }
+      }
+    }
+  ],
+  "queries": {
+    "proof": {
+      "bundle_id": "b1",
+      "goal_id": "G1",
+      "milestone": "M1",
+      "card_id": null,
+      "sha": "3f2a1c9",
+      "playbook": "prototype",
+      "artifacts": [
+        {
+          "artifact_id": "41",
+          "proof_id": "map_first_screen",
+          "kind": "screenshot",
+          "title": {
+            "key": "proof.screenshot",
+            "args": {},
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "pass",
+          "required": true,
+          "flaky": false,
+          "sha": "3f2a1c9",
+          "how": {
+            "key": "proof.screenshot",
+            "args": {
+              "sha": "3f2a1c9"
+            },
+            "text_args": {}
+          },
+          "command": null,
+          "file": "proofs/G1/b1/map.png",
+          "excerpt": null,
+          "metric": null
+        },
+        {
+          "artifact_id": "42",
+          "proof_id": "places_api",
+          "kind": "http_check",
+          "title": {
+            "key": "proof.http_check",
+            "args": {},
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "fail",
+          "required": true,
+          "flaky": false,
+          "sha": "3f2a1c9",
+          "how": {
+            "key": "proof.http_check",
+            "args": {
+              "sha": "3f2a1c9"
+            },
+            "text_args": {}
+          },
+          "command": {
+            "argv": [
+              "npm",
+              "run",
+              "start"
+            ],
+            "cwd": ".",
+            "env": [],
+            "timeout_s": 60,
+            "display": "npm run start"
+          },
+          "file": null,
+          "excerpt": {
+            "text": "GET /api/places → 500 Internal Server Error",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "metric": null
+        },
+        {
+          "artifact_id": "43",
+          "proof_id": "map_markers",
+          "kind": "dom_check",
+          "title": {
+            "key": "proof.dom_check",
+            "args": {},
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "fail",
+          "required": true,
+          "flaky": true,
+          "sha": "3f2a1c9",
+          "how": {
+            "key": "proof.dom_check",
+            "args": {
+              "sha": "3f2a1c9"
+            },
+            "text_args": {}
+          },
+          "command": null,
+          "file": null,
+          "excerpt": {
+            "text": "1회: 지도 마커 30개 · 2회: 지도 마커 0개",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "metric": null
+        },
+        {
+          "artifact_id": "44",
+          "proof_id": "filter_button",
+          "kind": "dom_check",
+          "title": {
+            "key": "proof.dom_check",
+            "args": {},
+            "text_args": {}
+          },
+          "path": "success",
+          "status": "skipped",
+          "required": false,
+          "flaky": false,
+          "sha": "3f2a1c9",
+          "how": {
+            "key": "proof.dom_check",
+            "args": {
+              "sha": "3f2a1c9"
+            },
+            "text_args": {}
+          },
+          "command": null,
+          "file": null,
+          "excerpt": null,
+          "metric": null
+        },
+        {
+          "artifact_id": "45",
+          "proof_id": null,
+          "kind": "state_chart",
+          "title": {
+            "key": "proof.state_chart",
+            "args": {},
+            "text_args": {}
+          },
+          "path": null,
+          "status": "pass",
+          "required": false,
+          "flaky": false,
+          "sha": "3f2a1c9",
+          "how": {
+            "key": "proof.state_chart",
+            "args": {
+              "sha": "3f2a1c9"
+            },
+            "text_args": {}
+          },
+          "command": null,
+          "file": "proofs/G1/b1/states.mmd",
+          "excerpt": null,
+          "metric": null
+        }
+      ],
+      "unexercised_transitions": [
+        "loading->error"
+      ],
+      "created_at": 1765400020.0
+    }
+  },
+  "responses": [
+    {
+      "match": {
+        "action": "proof_rerun",
+        "item_id": "proof_failed:G1",
+        "params": {
+          "bundle_id": "b1"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "proof_ready",
+          "goal_id": "G1",
+          "milestone": "M1",
+          "bundle_id": "b2",
+          "card_id": null
+        },
+        {
+          "kind": "todo_upsert",
+          "item": {
+            "item_id": "proof_failed:G1",
+            "version": 2,
+            "kind": "proof_failed",
+            "urgency": "decide_now",
+            "level": "high",
+            "target": {
+              "kind": "G",
+              "id": "G1"
+            },
+            "title": {
+              "key": "todo.proof_failed.title",
+              "args": {
+                "milestone": "M1",
+                "failed": 1,
+                "flaky": 0,
+                "total": 3
+              },
+              "text_args": {}
+            },
+            "detail": null,
+            "created_at": 1765400020.0,
+            "actions": [
+              {
+                "action": "proof_fix_card",
+                "key": "enter",
+                "label": {
+                  "key": "action.proof_fix_card.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": false,
+                "destructive": false,
+                "params": []
+              },
+              {
+                "action": "proof_rerun",
+                "key": "r",
+                "label": {
+                  "key": "action.proof_rerun.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": false,
+                "destructive": false,
+                "params": []
+              },
+              {
+                "query": "proof",
+                "key": "d",
+                "label": {
+                  "key": "action.proof_open.label",
+                  "args": {}
+                },
+                "human_only": false,
+                "needs_confirm": false,
+                "destructive": false,
+                "params": []
+              }
+            ],
+            "premise_report": null,
+            "one_way": [],
+            "package": null
+          }
+        }
+      ]
+    },
+    {
+      "match": {
+        "action": "proof_fix_card",
+        "item_id": "proof_failed:G1",
+        "params": {
+          "bundle_id": "b2"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "todo_removed",
+          "item_id": "proof_failed:G1"
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00020",
+            "goal_id": "G1",
+            "lineage_id": "L20",
+            "lineage_name": {
+              "text": "장소 API 수락 테스트",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "장소 API 수락 테스트",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "test",
+            "playbook": "prototype",
+            "milestone": "M1",
+            "state": "ready",
+            "activity": null,
+            "attempt_id": null,
+            "attempt_mode": null,
+            "arena_peer": null,
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": null,
+            "elapsed_s": null,
+            "hold": null
+          }
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00019",
+            "goal_id": "G1",
+            "lineage_id": "L19",
+            "lineage_name": {
+              "text": "장소 API 500 고치기",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "장소 API 500 고치기",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "build",
+            "playbook": "prototype",
+            "milestone": "M1",
+            "state": "waiting",
+            "activity": null,
+            "attempt_id": null,
+            "attempt_mode": null,
+            "arena_peer": null,
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": null,
+            "elapsed_s": null,
+            "hold": null
+          }
+        },
+        {
+          "kind": "goal_upsert",
+          "goal": {
+            "goal_id": "G1",
+            "repo_id": "R1",
+            "title": {
+              "text": "주말 해커톤용 동네 맛집 지도 데모",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "phase": "running",
+            "approval_mode": "review_important",
+            "metric_scoring": null,
+            "landing_target": "branch",
+            "form": "web_app",
+            "playbook": "prototype",
+            "verify_share": {
+              "target": 0.7,
+              "actual": null
+            },
+            "milestones": [
+              {
+                "milestone": "M1",
+                "total": 4,
+                "merged": 2,
+                "running": 0,
+                "held": 0
+              },
+              {
+                "milestone": "M2",
+                "total": 2,
+                "merged": 0,
+                "running": 1,
+                "held": 0
+              },
+              {
+                "milestone": "M3",
+                "total": 1,
+                "merged": 0,
+                "running": 0,
+                "held": 0
+              }
+            ],
+            "cards_total": 7,
+            "cards_merged": 2,
+            "started_at": 1765396400.0,
+            "updated_at": 1765400020.0,
+            "interrupted": false,
+            "preview_ready": false,
+            "briefing_id": null
+          }
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "merged_today": 2,
+            "running": 1,
+            "judging": 0,
+            "merge_queue": 0,
+            "held": 0,
+            "waiting_human": 0
+          }
+        }
+      ]
+    }
+  ]
+}
