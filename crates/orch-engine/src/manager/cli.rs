@@ -24,6 +24,27 @@ pub struct Workspace {
     pub refuse_links_into: Vec<PathBuf>,
 }
 
+/// Bind the selected harness's workspace policy without exposing the harness
+/// registry to the executable.
+///
+/// # Errors
+/// Refuse an offering that belongs to a different adapter.
+pub fn workspace_for(
+    adapter: &impl orch_harness::WorkerAdapter,
+    offering: &Offering,
+    refuse_links_into: Vec<PathBuf>,
+) -> Result<Workspace, WorkerFailure> {
+    let cap = adapter.capability();
+    if offering.harness != cap.harness {
+        return Err(WorkerFailure::Transient);
+    }
+    Ok(Workspace {
+        rule_names: cap.workspace_rule_names,
+        root_rule_names: cap.workspace_rule_root_names,
+        refuse_links_into,
+    })
+}
+
 impl Workspace {
     fn hidden(&self, path: &OsStr) -> bool {
         glob_text(path).split('/').enumerate().any(|(i, part)| {
