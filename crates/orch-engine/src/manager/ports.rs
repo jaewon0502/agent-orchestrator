@@ -1,0 +1,93 @@
+//! Synchronous boundaries of the manager. Implementations do not own the database.
+//! The worker and checker exchange git tree ids with the manager, never working directories.
+
+use crate::{gitops::Canonical, model::Card, router::Offering};
+
+pub struct Work<'a> {
+    pub git: &'a Canonical,
+    pub card: &'a Card,
+    pub attempt_id: &'a str,
+    pub offering: &'a Offering,
+    pub effort: Option<&'a str>,
+    pub base_sha: &'a str,
+    /// Main with the build's own acceptance files. Checks always compare against this.
+    pub start_tree: &'a str,
+    /// Continue blocked work only when the original start tree still matches.
+    pub seed_tree: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkResult {
+    Succeeded {
+        tree: String,
+        served_model: Option<String>,
+    },
+    Blocked {
+        tree: Option<String>,
+        reason: String,
+    },
+    /// A counted task failure.
+    Failed(String),
+}
+
+pub trait Worker {
+    fn run(&mut self, job: Work<'_>) -> WorkResult;
+}
+
+pub struct Check<'a> {
+    pub git: &'a Canonical,
+    pub card: &'a Card,
+    pub attempt_id: &'a str,
+    pub from_tree: &'a str,
+    pub tree: &'a str,
+    /// False for an attempt (including a test card's red check), true before a merge.
+    pub recheck: bool,
+    pub acceptance_paths: &'a [String],
+    pub test_ids: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckResult {
+    Pass,
+    Fail(String),
+    CardProblem(String),
+    Infra(String),
+}
+
+pub trait Checker {
+    fn check(&mut self, job: Check<'_>) -> CheckResult;
+}
+
+pub struct Review<'a> {
+    pub git: &'a Canonical,
+    pub card: &'a Card,
+    pub goal_prompt: &'a str,
+    pub attempt_id: &'a str,
+    pub offering: &'a Offering,
+    pub from_tree: &'a str,
+    pub tree: &'a str,
+    /// The exact patch being judged, with the build's pinned tests left out.
+    pub diff: &'a [u8],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub pass: bool,
+    pub served_model: Option<String>,
+}
+
+pub trait Judge {
+    fn judge(&mut self, job: Review<'_>) -> Verdict;
+}
+
+pub trait Clock {
+    /// Seconds since the Unix epoch.
+    fn now(&self) -> f64;
+}
+
+pub struct Ports<'a> {
+    pub worker: &'a mut dyn Worker,
+    pub checker: &'a mut dyn Checker,
+    pub judge: &'a mut dyn Judge,
+    pub clock: &'a dyn Clock,
+}
