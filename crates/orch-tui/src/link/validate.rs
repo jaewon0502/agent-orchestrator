@@ -441,7 +441,15 @@ pub(super) fn check(
                         | (TodoKind::Se4Unknown, "done" | "not_done")
                 )
         }
-        P::UndoGoal { .. } => r.expect.merge_id.is_none() && r.expect.blueprint.is_none(),
+        P::UndoGoal { goal_id } => {
+            let mut goals = s.goals.iter().filter(|g| &g.goal_id == goal_id);
+            r.expect.merge_id.is_none()
+                && r.expect.blueprint.is_none()
+                && goals
+                    .next()
+                    .is_some_and(|g| matches!(g.phase, GoalPhase::Briefing | GoalPhase::Landed))
+                && goals.next().is_none()
+        }
         P::UndoLastMerge { .. } => {
             (r.target.is_none() || r.target == undo)
                 && r.expect.blueprint.is_none()
@@ -471,6 +479,7 @@ pub(super) fn check(
                 P::Se4Decide { .. }
                     | P::HoldSkipCard { .. }
                     | P::LandingApply { .. }
+                    | P::UndoGoal { .. }
                     | P::UndoLastMerge { .. }
                     | P::BlueprintCancel {}
                     | P::ArenaPick { .. }
