@@ -11,6 +11,8 @@
 //! The reference raises `KeyError` where a row must exist; here that is
 //! [`StoreError::NotFound`].
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1311,6 +1313,101 @@ pub fn list_queued_merges(
     )
 }
 
+// ------------------------------------------------------------------------- card retries
+
+/// Retry state that survives a manager restart (DN-07). Deadlines use the manager clock.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct CardRetry {
+    pub blocked_vendors: BTreeSet<String>,
+    pub avoid: BTreeSet<String>,
+    pub not_before: f64,
+    pub judge_excluded: BTreeMap<String, f64>,
+}
+
+fn card_retry(row: &Row<'_>) -> Result<CardRetry, StoreError> {
+    let id: String = row.get("card_id")?;
+    let text = |name| row.get::<_, String>(name);
+    Ok(CardRetry {
+        blocked_vendors: json(
+            &text("blocked_vendors")?,
+            "card_retry",
+            "blocked_vendors",
+            &id,
+        )?,
+        avoid: json(&text("avoid")?, "card_retry", "avoid", &id)?,
+        not_before: row.get("not_before")?,
+        judge_excluded: json(
+            &text("judge_excluded")?,
+            "card_retry",
+            "judge_excluded",
+            &id,
+        )?,
+    })
+}
+
+/// # Errors
+/// A database failure or unreadable retry state.
+pub fn get_card_retry(
+    conn: &rusqlite::Connection,
+    card_id: &str,
+) -> Result<Option<CardRetry>, StoreError> {
+    query_one(
+        conn,
+        "SELECT * FROM card_retry WHERE card_id = ?",
+        &[&card_id],
+        card_retry,
+    )
+}
+
+/// Replace the card's retry state, deleting the row when no restrictions remain.
+///
+/// # Errors
+/// A database failure.
+pub fn save_card_retry(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    retry: &CardRetry,
+    now: f64,
+) -> Result<(), StoreError> {
+    if retry == &CardRetry::default() {
+        tx.execute("DELETE FROM card_retry WHERE card_id = ?", [card_id])?;
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO card_retry(card_id, blocked_vendors, avoid, not_before, judge_excluded, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(card_id) DO UPDATE SET \
+         blocked_vendors = excluded.blocked_vendors, avoid = excluded.avoid, \
+         not_before = excluded.not_before, judge_excluded = excluded.judge_excluded, \
+         updated_at = excluded.updated_at",
+        params![
+            card_id,
+            dumps(&serde_json::json!(retry.blocked_vendors)),
+            dumps(&serde_json::json!(retry.avoid)),
+            retry.not_before,
+            dumps(&serde_json::json!(retry.judge_excluded)),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// Retry rows of one repository in insertion order.
+///
+/// # Errors
+/// A database failure or unreadable retry state.
+pub fn list_card_retries(
+    conn: &rusqlite::Connection,
+    repo_id: &str,
+) -> Result<Vec<(String, CardRetry)>, StoreError> {
+    query(
+        conn,
+        "SELECT r.* FROM card_retry r JOIN cards c ON c.id = r.card_id \
+         WHERE c.repo_id = ? ORDER BY r.rowid",
+        &[&repo_id],
+        |row| Ok((row.get("card_id")?, card_retry(row)?)),
+    )
+}
+
 // -------------------------------------------------------------------------- manager inputs
 
 /// The applied control snapshot's part of a card-problem hold (DN-02).
@@ -1389,6 +1486,43 @@ pub fn attempt_end_mark(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_are_scoped_replaced_and_cleared() -> Result<(), StoreError> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::migrate(&mut db)?;
+        crate::write(&mut db, |tx| {
+            tx.execute_batch(
+                "INSERT INTO repos(id, source_path, canonical_path, default_branch, created_at)
+                     VALUES ('R1', 'src', 'r.git', 'main', 1);
+                 INSERT INTO goals(id, repo_id, prompt, state, allowed_effects, created_at, updated_at)
+                     VALUES ('G1', 'R1', 'goal', 'active', '[]', 1, 1);
+                 INSERT INTO lineages(id, repo_id, owns_paths, test_ids, created_at, updated_at)
+                     VALUES ('L1', 'R1', '[]', '[]', 1, 1);
+                 INSERT INTO cards(id, goal_id, repo_id, lineage_id, slug, kind, spec, state, created_at, updated_at)
+                     VALUES ('C00001', 'G1', 'R1', 'L1', 'a', 'chore', '{}', 'ready', 1, 1);",
+            )?;
+            let mut retry = CardRetry {
+                blocked_vendors: BTreeSet::from(["z".into(), "a".into()]),
+                avoid: BTreeSet::from(["first".into()]),
+                not_before: 12.5,
+                judge_excluded: BTreeMap::from([("second".into(), 33.0)]),
+            };
+            save_card_retry(tx, "C00001", &retry, 1.0)?;
+            assert_eq!(
+                list_card_retries(tx, "R1")?,
+                [("C00001".into(), retry.clone())]
+            );
+            assert!(list_card_retries(tx, "R2")?.is_empty());
+            retry.avoid.clear();
+            retry.not_before = 0.0;
+            save_card_retry(tx, "C00001", &retry, 2.0)?;
+            assert_eq!(get_card_retry(tx, "C00001")?, Some(retry));
+            save_card_retry(tx, "C00001", &CardRetry::default(), 3.0)?;
+            assert_eq!(get_card_retry(tx, "C00001")?, None);
+            Ok(())
+        })
+    }
 
     #[test]
     fn union_keeps_the_first_place_of_each_item() {
