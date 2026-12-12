@@ -1,10 +1,11 @@
 //! DN-33: remove changes the resumed worker cannot undo under its write restrictions.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 
 use super::attempt::goal_inputs;
 use super::ports::Work;
+use super::pytest_collect;
 use crate::gitops::{CanonicalError, TreeEntry, glob_text};
 use crate::model::CardKind;
 use crate::{protected, testfiles};
@@ -25,22 +26,20 @@ fn prepare_seed(job: &Work<'_>, seed: &str) -> Result<(String, Vec<String>), Can
     let start = job.git.ls_tree(job.start_tree)?;
     let (acceptance, _) = goal_inputs(job.card, job.cards);
 
-    // Without a root pytest config the whole tree is searched. Until the
-    // pipeline supplies pytest_collect, use the unread-config fallback for
-    // possible custom roots (a product module may live at myfw/test/client.py).
-    let config = [
-        "pytest.ini",
-        ".pytest.ini",
-        "tox.ini",
-        "setup.cfg",
-        "pytest.toml",
-        ".pytest.toml",
-        "pyproject.toml",
-    ]
-    .iter()
-    .any(|name| start.contains_key(OsStr::new(name)));
-    let roots = if config { None } else { Some(&[][..]) };
-    let globs = write_deny_globs(job.card.spec.kind, &acceptance, &[], roots);
+    // A config read failure leaves only the independent restrictions in
+    // force. Doctest text globs alone are never enough to deny a write.
+    let collect = if job.card.spec.kind == CardKind::Build {
+        let criteria = job.card.spec.done_criteria.iter().chain(job.full_test);
+        pytest_collect::from_entries(job.git, &start, criteria).ok()
+    } else {
+        None
+    };
+    let globs = write_deny_globs(
+        job.card.spec.kind,
+        &acceptance,
+        collect.as_ref().map_or(&[], |c| c.test_globs.as_slice()),
+        collect.as_ref().map(|c| c.test_roots.as_slice()),
+    );
     let reset = restore(&mut entries, &start, &globs);
     if reset.is_empty() {
         return Ok((seed.to_owned(), reset));
@@ -178,5 +177,93 @@ mod tests {
         let mut expected = start;
         expected.insert("notes.txt".into(), entry("draft"));
         assert_eq!(seed, expected);
+    }
+
+    #[test]
+    fn build_resets_files_collected_by_start_config_card_and_full_test()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::gitops::{CollectOpts, Git, GitOptions, Run};
+        use crate::model::{Card, CardSpec, CardState, DoneCriterion, Expect};
+        use crate::router::Offering;
+        use std::fs;
+
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo.git");
+        let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default())?;
+        git.run(
+            &["init", "--bare", "-q", repo.to_str().unwrap()],
+            &Run::default(),
+        )?;
+        let git = crate::gitops::Canonical::new(git, &repo);
+        let files = tmp.path().join("work");
+        for dir in ["qa/unit", "card", "full", "src/myfw/test"] {
+            fs::create_dir_all(files.join(dir))?;
+            fs::write(files.join(dir).join("existing.py"), "")?;
+        }
+        fs::write(
+            files.join("pytest.ini"),
+            "[pytest]\ntestpaths=qa/./unit\npython_files=check_*.py\naddopts=--doctest-glob=*.rst\n",
+        )?;
+        let snapshot = || git.collect_tree(&files, &CollectOpts::default());
+        let start = snapshot()?;
+
+        // Product modules outside test roots and prose survive even if the
+        // doctest plugin would inspect the prose for examples.
+        fs::write(files.join("src/myfw/test/client.py"), "product")?;
+        fs::write(files.join("qa/unit/guide.rst"), "documentation")?;
+        let expected = snapshot()?;
+        fs::write(files.join("pytest.ini"), "[pytest]\n")?;
+        for dir in ["qa/unit", "card", "full"] {
+            fs::write(files.join(dir).join("check_x.py"), "changed")?;
+        }
+        let seed = snapshot()?;
+        let criterion = |dir: &str| DoneCriterion {
+            runner: "pytest".into(),
+            argv: vec!["pytest".into(), dir.into()],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        let mut spec = CardSpec::new("app", CardKind::Build, "Build", "Implement");
+        spec.done_criteria.push(criterion("card"));
+        let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Running);
+        let job = Work {
+            git: &git,
+            card: &card,
+            cards: std::slice::from_ref(&card),
+            goal_prompt: "Build",
+            full_test: Some(&criterion("full")),
+            handoff: None,
+            e2e_after_build: false,
+            attempt_id: "A1",
+            offering: &Offering {
+                id: "fake".into(),
+                harness: "fake".into(),
+                route: "local".into(),
+                model_alias: "fake".into(),
+                model: "fake".into(),
+                effort: None,
+                model_vendor: "fake".into(),
+                limit_owner: "fake".into(),
+            },
+            effort: None,
+            base_sha: &start,
+            start_tree: &start,
+            seed_tree: Some(&seed),
+        };
+        let (tree, paths) = prepare(&job);
+        assert_eq!(
+            paths,
+            [
+                "card/check_x.py",
+                "full/check_x.py",
+                "pytest.ini",
+                "qa/unit/check_x.py"
+            ]
+        );
+        assert_eq!(tree, expected);
+        Ok(())
     }
 }

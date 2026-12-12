@@ -11,6 +11,7 @@ mod judging;
 mod merging;
 pub mod ports;
 mod prompt;
+pub mod pytest_collect;
 mod recovery;
 pub mod rules;
 mod seed;
