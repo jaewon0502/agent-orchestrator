@@ -1,12 +1,18 @@
 //! The acceptance/build pair of tests/e2e/test_e2e_flow.py, plus the goal's required
 //! end-to-end card. Only the Rust test executable acts as a worker or judge.
 
-use std::{env, fs, path::Path, process::Command};
+use std::io::{self, Write};
+use std::process::{Command, Stdio};
+use std::{env, fs, path::Path};
 
 use orch_engine::{
     cards::parse_cards,
     gitops::{Canonical, CollectOpts, Git, GitOptions, Run},
-    manager::{Engine, ports::*},
+    manager::{
+        Engine,
+        cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace},
+        ports::*,
+    },
     mergeq::MAIN_REF,
     router::Offering,
 };
@@ -30,6 +36,7 @@ const CARDS: &str = r#"[
 
 const BEFORE: &str = "def add(a, b): return a + b\ndef mul(a, b): return 0\n";
 const AFTER: &str = "def add(a, b): return a + b\ndef mul(a, b): return a * b\n";
+const RULE: &str = "Preserve the project rules.\n";
 const TEST: &str = "tests/acceptance/test_mul.py";
 const FLOW: &str = "tests/e2e/test_flow.py";
 const MUL: &str = "from unittest import TestCase
@@ -49,30 +56,55 @@ class Flow(TestCase):
 
 // Run in a materialized worktree or a read-only judge snapshot, never the source repo.
 fn fake_cli(role: &str) {
-    let (path, body) = match env::var("FLOW_CARD").unwrap().as_str() {
-        "T1" => (TEST, MUL),
-        "B1" => {
+    let input = io::read_to_string(io::stdin()).unwrap();
+    let id = if role == "worker" {
+        // The worker knows its task only through the real manager prompt.
+        assert!(input.contains(r#""status":"done""#));
+        assert!(input.contains("Fix multiplication"));
+        input
+            .strip_prefix("Task card ")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+    } else {
+        input.as_str()
+    };
+    let (path, body) = match id {
+        "C00001" => (TEST, MUL),
+        "C00002" => {
             // The implementation worker must already see the exact pinned test.
             assert_eq!(fs::read_to_string(TEST).unwrap(), MUL);
             ("calc.py", AFTER)
         }
-        "E2E" => (FLOW, COMBINED),
+        "C00003" => (FLOW, COMBINED),
         other => panic!("unexpected card {other}"),
     };
     match role {
         "worker" => {
             assert!(Path::new(".git").is_dir());
-            if path != FLOW {
-                assert_eq!(fs::read_to_string("calc.py").unwrap(), BEFORE);
+            assert!(!Path::new("AGENTS.md").exists());
+            let calc = fs::read_to_string("calc.py").unwrap();
+            if path == FLOW {
+                assert!(input.contains("tests/e2e/**"));
+                assert_eq!(input.contains("pre-merge versions"), calc == AFTER);
+            } else {
+                assert_eq!(calc, BEFORE);
+                assert!(input.contains("tests/acceptance/**") && input.contains("test_mul"));
             }
             if path != "calc.py" {
                 fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
             }
             fs::write(path, body).unwrap();
-            println!("reply writer-1");
+            let report = serde_json::json!({
+                "status": "done",
+                "claims": {"done": path, "remaining": "", "caution": "", "ruled_out": []}
+            });
+            println!("reply writer-1 {report}");
         }
         "judge" => {
             assert!(!Path::new(".git").exists());
+            assert_eq!(fs::read_to_string("AGENTS.md").unwrap(), RULE);
             assert_eq!(fs::read_to_string(path).unwrap(), body);
             println!("reply PASS reviewer-1");
         }
@@ -80,18 +112,27 @@ fn fake_cli(role: &str) {
     }
 }
 
-fn invoke(dir: &Path, role: &str, slug: &str) -> String {
-    let out = Command::new(env::current_exe().unwrap())
+fn invoke(dir: &Path, role: &str, input: &str) -> String {
+    let mut child = Command::new(env::current_exe().unwrap())
         .args(["--exact", "core_flow", "--nocapture"])
         .current_dir(dir)
         .env_clear()
         .env("ORCH_TEST_FLOW_ROLE", role)
-        .env("FLOW_CARD", slug)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
-        "{role} {slug}: {}",
+        "{role} failed with {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout)
@@ -104,23 +145,29 @@ fn invoke(dir: &Path, role: &str, slug: &str) -> String {
 
 struct Fake;
 
-impl Worker for Fake {
-    fn run(&mut self, job: Work<'_>) -> WorkResult {
-        assert_eq!(job.offering.model, "writer");
-        let dir = tempdir().unwrap();
-        job.git
-            .materialize(job.start_tree, dir.path(), "work", None)
-            .unwrap();
-        let model = invoke(dir.path(), "worker", &job.card.spec.slug);
-        let opts = CollectOpts {
-            base_tree: Some(job.start_tree),
-            ..CollectOpts::default()
-        };
-        let tree = job.git.collect_tree(dir.path(), &opts).unwrap();
-        WorkResult::Succeeded {
-            tree,
-            served_model: Some(model),
-        }
+impl Adapter for Fake {
+    fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure> {
+        assert_eq!(offering.model, "writer");
+        Ok(Workspace {
+            rule_names: &["AGENTS.md"],
+            root_rule_names: &[],
+            refuse_links_into: vec![],
+        })
+    }
+
+    fn invoke(&mut self, request: Request<'_>) -> Result<Response, Failure> {
+        let reply = invoke(request.workdir, "worker", request.prompt);
+        let (model, message) = reply.split_once(' ').unwrap();
+        Ok(Response {
+            message: message.into(),
+            usage: Usage {
+                served_model: Some(model.into()),
+                input: 11,
+                output: 7,
+                cache_read: 3,
+                ..Usage::default()
+            },
+        })
     }
 }
 
@@ -135,7 +182,7 @@ impl Judge for Fake {
         job.git
             .archive_snapshot(job.tree, dir.path(), None)
             .unwrap();
-        let reply = invoke(dir.path(), "judge", &job.card.spec.slug);
+        let reply = invoke(dir.path(), "judge", &job.card.id);
         let (decision, model) = reply.split_once(' ').unwrap();
         Verdict {
             pass: decision == "PASS",
@@ -148,6 +195,10 @@ impl Judge for Fake {
 fn run_suite(repo: &Canonical, tree: &str, suite: &str, red: bool) {
     let dir = tempdir().unwrap();
     repo.archive_snapshot(tree, dir.path(), None).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(),
+        RULE
+    );
     let out = Command::new("python3")
         .env_clear()
         .env("PATH", env::var_os("PATH").unwrap())
@@ -241,6 +292,7 @@ fn setup(root: &Path) -> (Canonical, Connection, String) {
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("calc.py"), BEFORE).unwrap();
+    fs::write(source.join("AGENTS.md"), RULE).unwrap();
     let tree = repo.collect_tree(&source, &CollectOpts::default()).unwrap();
     let base = repo.commit_for_tree(&tree, None).unwrap();
     repo.set_ref(MAIN_REF, &base).unwrap();
@@ -294,10 +346,15 @@ fn run_flow(late: bool) {
     let root = tempdir().unwrap();
     let (git, mut conn, base) = setup(root.path());
     let routes = [offering("one", "writer"), offering("two", "reviewer")];
+    let worktrees = tempdir().unwrap();
+    let mut worker = CliWorker {
+        adapter: Fake,
+        worktrees: worktrees.path().to_owned(),
+    };
     let mut checks = Checks::default();
     {
         let ports = Ports {
-            worker: &mut Fake,
+            worker: &mut worker,
             checker: &mut checks,
             judge: &mut Fake,
             clock: &Fake,
@@ -326,9 +383,14 @@ fn run_flow(late: bool) {
         }
     }
 
+    assert_eq!(fs::read_dir(worktrees.path()).unwrap().count(), 0);
     assert_eq!(checks.late_red, late);
-    checks.attempts.sort();
-    assert_eq!(checks.attempts, ["B1", "E2E", "T1"]);
+    let order = if late {
+        ["T1", "B1", "E2E"]
+    } else {
+        ["T1", "E2E", "B1"]
+    };
+    assert_eq!(checks.attempts, order);
     assert_eq!(checks.merges, ["B1", "E2E"]);
     assert_eq!(read::get_goal(&conn, "G1").unwrap().unwrap().state, "done");
     let cards = read::list_cards(&conn, read::CardFilter::default()).unwrap();
@@ -337,9 +399,27 @@ fn run_flow(late: bool) {
         assert_eq!(card.state, "merged", "{}", card.slug);
         let attempts = read::list_attempts_for_card(&conn, &card.id).unwrap();
         assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0].outcome.as_deref(), Some("succeeded"));
-        assert_eq!(attempts[0].offering_id, routes[0].id);
-        assert_eq!(attempts[0].served_model.as_deref(), Some("writer-1"));
+        let attempt = &attempts[0];
+        assert_eq!(attempt.outcome.as_deref(), Some("succeeded"));
+        assert_eq!(attempt.offering_id, routes[0].id);
+        assert_eq!(attempt.served_model.as_deref(), Some("writer-1"));
+        assert_eq!(
+            (
+                attempt.tokens_in,
+                attempt.tokens_out,
+                attempt.cache_read_tokens
+            ),
+            (11, 7, 3)
+        );
+        let mark = work::attempt_end_mark(&conn, &attempt.id).unwrap().unwrap();
+        assert_eq!(mark["worker_status"], "done");
+        let expected = match card.slug.as_str() {
+            "T1" => TEST,
+            "B1" => "calc.py",
+            "E2E" => FLOW,
+            _ => unreachable!(),
+        };
+        assert_eq!(mark["claims"]["done"], expected);
         assert_eq!(
             work::card_merged_at(&conn, &card.id).unwrap().is_some(),
             card.slug != "T1"
@@ -371,7 +451,7 @@ fn run_flow(late: bool) {
     // Exactly two commits. T1 rides with B1 and E2E lands last.
     assert_eq!(git.rev_parse("refs/heads/main~2").unwrap(), base);
     let build = git.rev_parse("refs/heads/main~1").unwrap();
-    assert_eq!(git.ls_tree(&build).unwrap().len(), 2);
+    assert_eq!(git.ls_tree(&build).unwrap().len(), 3);
     for rev in [build.as_str(), MAIN_REF] {
         run_suite(&git, rev, "tests/acceptance", false);
     }
