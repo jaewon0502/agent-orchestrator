@@ -107,7 +107,7 @@ fn int(v: &Value, key: &str) -> Result<i64, String> {
     v.as_i64().ok_or_else(|| format!("{key}: not an integer"))
 }
 
-fn criterion(v: &Value) -> Result<DoneCriterion, String> {
+pub(super) fn criterion(v: &Value) -> Result<DoneCriterion, String> {
     let get = |k: &str| v.get(k).ok_or_else(|| format!("done_criteria: no {k}"));
     let mut expect = Expect {
         tests_min: 1,

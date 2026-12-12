@@ -151,6 +151,12 @@ impl Engine<'_> {
             return Ok(true);
         }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
+        let full_test = read::kv_get(self.conn, &format!("repo:{}:full_test", self.repo))?
+            .filter(Value::is_object)
+            .as_ref()
+            .map(super::codec::criterion)
+            .transpose()
+            .map_err(|_| Error::Invalid("invalid full test criterion"))?;
         let handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
         let e2e_after_build =
             c.spec.end_to_end && self.red_base(c, cards, &base).ok().flatten().is_some();
@@ -186,6 +192,7 @@ impl Engine<'_> {
         let job = Work {
             cards,
             goal_prompt: &goal.prompt,
+            full_test: full_test.as_ref(),
             handoff: handoff.as_ref(),
             e2e_after_build,
             git: self.git,

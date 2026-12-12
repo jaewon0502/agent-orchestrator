@@ -9,6 +9,7 @@ pub struct Work<'a> {
     pub card: &'a Card,
     pub cards: &'a [Card],
     pub goal_prompt: &'a str,
+    pub full_test: Option<&'a crate::model::DoneCriterion>,
     pub handoff: Option<&'a serde_json::Value>,
     pub e2e_after_build: bool,
     pub attempt_id: &'a str,
