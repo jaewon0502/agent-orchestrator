@@ -382,6 +382,24 @@ impl Engine<'_> {
             write(self.conn, |tx| state(tx, c, "queued", now))?;
             return Ok(false);
         }
+        let baseline = read::kv_get(self.conn, &format!("repo:{}:integrity", self.repo))?
+            .filter(|v| v.is_object())
+            .ok_or(Error::Invalid("missing repository integrity baseline"))?;
+        if !self.git.check_integrity(&baseline)?.is_empty() {
+            write(self.conn, |tx| {
+                state(tx, c, "queued", now)?;
+                event(
+                    tx,
+                    "integrity",
+                    Level::High,
+                    &[("repo", self.repo)],
+                    json!({"ok":false,"note":"canonical repository changed"}),
+                    now,
+                )
+            })?;
+            self.probe_after = Some(now + 30.0);
+            return Ok(false);
+        }
         let outcome = if cand.empty() {
             commit::close_in_main(self.conn, self.git, &row.id, cand, now)?
         } else {
@@ -429,6 +447,12 @@ impl Engine<'_> {
             return Ok(false);
         }
         self.probe_after = Some(now + self.probe_delay());
+        let baseline = read::kv_get(self.conn, &format!("repo:{}:integrity", self.repo))?
+            .filter(|v| v.is_object())
+            .ok_or(Error::Invalid("missing repository integrity baseline"))?;
+        if !self.git.check_integrity(&baseline)?.is_empty() {
+            return Ok(false);
+        }
         let Ok(_lock) = self.git.lock(std::time::Duration::from_secs(1)) else {
             return Ok(false);
         };

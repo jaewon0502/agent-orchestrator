@@ -7,7 +7,7 @@ use orch_store::{write, write::kv_set};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::engine::{Engine, Error, LOCK, Result, event, key, last_success, state};
+use super::engine::{Engine, Error, LOCK, Result, event, key, state};
 use super::holds::{reset_answered, strike};
 use super::ports::Review;
 use super::rules;
@@ -15,7 +15,7 @@ use crate::acceptance::{self, PinError, PinInput};
 use crate::events::Level;
 use crate::gitops::{WIP_PREFIX, content_id};
 use crate::mergeq;
-use crate::model::{Card, CardKind, CardState, HoldKind};
+use crate::model::{Card, CardKind, HoldKind};
 use crate::router::{self, Diversity};
 
 struct Target {
@@ -28,39 +28,29 @@ struct Target {
 }
 
 impl Engine<'_> {
-    pub(super) fn dispatch_judges(&mut self) -> Result<bool> {
-        let cards = self.cards()?;
-        let mut changed = false;
-        for card in cards.iter().filter(|c| c.state == CardState::Judging) {
-            if !self.due(&card.id) {
-                continue;
-            }
-            let Some(att) = last_success(self.conn, &card.id)? else {
-                let now = self.now();
-                write(self.conn, |tx| state(tx, card, "ready", now))?;
-                changed = true;
-                continue;
-            };
-            let globs = if card.spec.kind == CardKind::Build {
-                match self.pins(card, &cards) {
-                    Ok(Some((full, _))) => full.paths,
-                    _ => {
-                        self.hold(
-                            card,
-                            HoldKind::Infra,
-                            "cannot verify pinned tests for judgment",
-                        )?;
-                        changed = true;
-                        continue;
-                    }
+    pub(super) fn dispatch_judge(
+        &mut self,
+        card: &Card,
+        cards: &[Card],
+        att: &AttemptRow,
+    ) -> Result<bool> {
+        let globs = if card.spec.kind == CardKind::Build {
+            match self.pins(card, cards) {
+                Ok(Some((full, _))) => full.paths,
+                _ => {
+                    self.hold(
+                        card,
+                        HoldKind::Infra,
+                        "cannot verify pinned tests for judgment",
+                    )?;
+                    return Ok(true);
                 }
-            } else {
-                vec![]
-            };
-            let target = self.target(card, &att, &globs)?;
-            changed |= self.review(card, &cards, &att, &target)?;
-        }
-        Ok(changed)
+            }
+        } else {
+            vec![]
+        };
+        let target = self.target(card, att, &globs)?;
+        self.review(card, cards, att, &target)
     }
 
     fn target(&self, c: &Card, a: &AttemptRow, globs: &[String]) -> Result<Target> {

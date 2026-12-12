@@ -153,12 +153,24 @@ impl<'a> Engine<'a> {
         !self.stopped("card", id) && self.retry_at.get(id).is_none_or(|at| *at <= self.now())
     }
 
+    fn check_repo(&self) -> Result<()> {
+        let registered = work::get_repo(self.conn, self.repo)?
+            .ok_or(Error::Invalid("unregistered repository"))?;
+        if std::path::Path::new(&registered.canonical_path) != self.git.path {
+            return Err(Error::Invalid(
+                "canonical repository does not match registration",
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate a parsed card file and insert the whole batch, including dependencies
     /// and lineage attachments. A refused file has errors and consumes no ids.
     ///
     /// # Errors
     /// An unknown goal, an unreadable row or a store failure.
     pub fn add_cards(&mut self, goal_id: &str, specs: &[CardSpec]) -> Result<IntakeResult> {
+        self.check_repo()?;
         let row = read::get_goal(self.conn, goal_id)?
             .filter(|g| g.repo_id == self.repo)
             .ok_or(Error::Invalid("unknown goal in this repository"))?;
@@ -241,6 +253,15 @@ impl<'a> Engine<'a> {
         if self.stops.iter().any(|s| s.scope == "all") {
             return Ok(false);
         }
+        self.check_repo()?;
+        // A repo imported by the manager already has a baseline. For a newly
+        // registered local canonical, take it before any worker has run.
+        let integrity = format!("repo:{}:integrity", self.repo);
+        if read::kv_get(self.conn, &integrity)?.is_none() {
+            let baseline = self.git.integrity_baseline()?;
+            let now = self.now();
+            write(self.conn, |tx| kv_set(tx, &integrity, &baseline, now))?;
+        }
         let pause = crate::control::paused(self.conn);
         let paused = pause.as_ref().copied().unwrap_or(true);
         let mut first = pause.err().map(Error::Store);
@@ -253,14 +274,50 @@ impl<'a> Engine<'a> {
         };
         phase(self.promote());
         if !paused {
-            phase(self.dispatch_judges());
+            phase(self.dispatch(&[CardState::Judging], Self::dispatch_judge));
             phase(self.schedule());
         }
-        phase(self.dispatch_checks());
+        phase(self.dispatch(
+            &[CardState::Checking, CardState::RedCheck],
+            Self::dispatch_check,
+        ));
         if !paused {
             phase(self.dispatch_merges());
         }
         first.map_or(Ok(progress), Err)
+    }
+
+    /// Keep unrelated cards moving when one card's git or store read fails.
+    pub(super) fn dispatch(
+        &mut self,
+        states: &[CardState],
+        run: fn(&mut Self, &Card, &[Card], &AttemptRow) -> Result<bool>,
+    ) -> Result<bool> {
+        let cards = self.cards()?;
+        let mut first = None;
+        let mut changed = false;
+        for c in cards.iter().filter(|c| states.contains(&c.state)) {
+            if !self.due(&c.id) {
+                continue;
+            }
+            let result = match last_success(self.conn, &c.id) {
+                Ok(Some(a)) => run(self, c, &cards, &a),
+                Ok(None) => {
+                    let now = self.now();
+                    write(self.conn, |tx| state(tx, c, "ready", now))
+                        .map(|()| true)
+                        .map_err(Error::from)
+                }
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(done) => changed |= done,
+                Err(err) => {
+                    first.get_or_insert(err);
+                }
+            }
+        }
+        first.map_or(Ok(changed), Err)
     }
 
     fn promote(&mut self) -> Result<bool> {

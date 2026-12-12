@@ -296,25 +296,14 @@ impl Engine<'_> {
         Ok(())
     }
 
-    pub(super) fn dispatch_checks(&mut self) -> Result<bool> {
-        let cards = self.cards()?;
-        let mut changed = false;
-        for c in cards
-            .iter()
-            .filter(|c| matches!(c.state, CardState::Checking | CardState::RedCheck))
-        {
-            if !self.due(&c.id) {
-                continue;
-            }
-            let now = self.now();
-            if let Some(att) = last_success(self.conn, &c.id)? {
-                self.check_attempt(c, &cards, &att)?;
-            } else {
-                write(self.conn, |tx| state(tx, c, "ready", now))?;
-            }
-            changed = true;
-        }
-        Ok(changed)
+    pub(super) fn dispatch_check(
+        &mut self,
+        c: &Card,
+        cards: &[Card],
+        a: &AttemptRow,
+    ) -> Result<bool> {
+        self.check_attempt(c, cards, a)?;
+        Ok(true)
     }
 
     fn check_attempt(&mut self, c: &Card, cards: &[Card], a: &AttemptRow) -> Result<()> {
