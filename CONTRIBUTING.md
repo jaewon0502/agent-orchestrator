@@ -132,3 +132,4 @@ python3 scripts/lane_guard.py owner crates/orch-tui/src/lib.rs DESIGN.md:2040
 
 - 팀 B: 저장소 초대를 받아들이고 GitHub 로그인을 팀 A에 알립니다(`lanes.toml`과 CODEOWNERS의 자리표시자를 바꾸는 `c/` PR). 맥에서 `./verify.sh`를 돌려 결과를 알리고, Python 판 실제 CLI 첫 실행을 합니다. 0-B PR을 검토하고 `orch-tui`·`orch-adapter-codex` 뼈대를 올리며, 화면 장(DESIGN.md §22.2·§23·§25·§26)을 읽습니다.
 - 팀 A: 0-B PR을 씁니다. 소유자 설정(브랜치 규칙, 라벨)을 하고, 팀 B 로그인이 들어가면 `lane-guard`를 켭니다.
+- `lane-guard`는 `pull_request_target`으로 돕니다. GitHub은 공개 저장소에서 이 이벤트를 Actions 정책이 허용할 때만 돌리므로, 저장소 설정 Actions > Policies에 `guard.yml` 한 파일에만 이 이벤트를 허용하는 정책을 둡니다(정책 내용은 `guard.yml` 머리말). 정책이 없으면 실행마다 작업 없이 `startup_failure`로 끝납니다.
