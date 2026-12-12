@@ -271,7 +271,13 @@ impl Engine<'_> {
                 .end_to_end
                 .then(|| self.fingerprint(c, None))
                 .transpose()?;
-            commit::record_conflict(self.conn, &row.id, &cand, fp.as_ref(), now)?;
+            let handoff = if cand.end_to_end {
+                None
+            } else {
+                let judged = passed.as_ref().map(|v| v.head_sha.as_str());
+                Some(self.conflict_handoff(c, &a, &cand.conflicts, judged)?)
+            };
+            commit::record_conflict(self.conn, &row.id, &cand, fp.as_ref(), handoff, now)?;
             return Ok(true);
         };
         let from = self.git.tree_of(&cand.main_old)?;

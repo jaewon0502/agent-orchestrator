@@ -198,6 +198,19 @@ pub(crate) fn exercise<A: Adapter>(worker: &mut CliWorker<A>) {
                 let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
                 assert_eq!(hold.kind.as_deref(), Some("blocked"));
                 assert_eq!(mark["blocked_reason"], "missing_env");
+                let h = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(h["blocked_reason"], "missing_env");
+                assert_eq!(h["worker_claims"]["mark"], "unverified");
+                assert_eq!(h["worker_claims"]["done"], mark["claims"]["done"]);
+                assert_eq!(h["check_report"], "test red");
+                assert_eq!(h["last_outcome"]["outcome"], "succeeded");
+                assert_eq!(h["attempt"], 1);
+                assert_eq!(
+                    f.git.tree_of(h["head_sha"].as_str().unwrap()).unwrap(),
+                    a.result_tree.clone().unwrap()
+                );
                 assert_eq!(hold.facts.unwrap()["checks"], "fail");
                 assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
                 assert!(
@@ -357,6 +370,8 @@ impl Adapter for Resume {
             );
             assert!(!req.workdir.join("conftest.py").exists());
             assert!(req.prompt.contains("conftest.py"));
+            assert!(req.prompt.contains("from=handoff"));
+            assert!(req.prompt.contains("needs input") && req.prompt.contains("red"));
         }
         fs::write(req.workdir.join("notes.txt"), "finished").unwrap();
         Ok(Response {
@@ -500,4 +515,80 @@ fn a_resume_starts_from_the_draft_and_restores_protected_paths() {
     assert!(!files.contains_key(OsStr::new("conftest.py")));
     assert!(files.contains_key(OsStr::new("AGENTS.md")));
     assert_eq!(f.state(CARD), "judging");
+}
+
+#[test]
+fn retry_after_main_moves_keeps_feedback_even_without_a_seed() {
+    struct Feedback;
+    impl Worker for Feedback {
+        fn run(&mut self, job: Work<'_>) -> WorkResult {
+            assert!(job.seed_tree.is_none());
+            let h = job.handoff.unwrap();
+            assert_eq!(h["blocked_reason"], "needs input");
+            assert_eq!(h["check_report"], "the test failed");
+            assert!(h["head_sha"].is_string());
+            assert_eq!(h["last_outcome"]["reason"], "blocked: needs input");
+            blocked(None)
+        }
+    }
+    let mut f = Fixture::new(false);
+    f.worker.results.push_back(blocked(Some(f.changed.clone())));
+    f.checker
+        .results
+        .push_back(CheckResult::Fail("the test failed".into()));
+    run_to_hold(&mut f.engine());
+    f.engine().unhold(CARD, false, None).unwrap();
+    let other = one_file(&f.git, "other.txt", b"new main");
+    f.git.set_ref(MAIN, &f.next_commit(&other)).unwrap();
+    let mut feedback = Feedback;
+    let mut engine = Engine::new(
+        &mut f.conn,
+        "R1",
+        &f.git,
+        &f.offerings,
+        Ports {
+            worker: &mut feedback,
+            checker: &mut f.checker,
+            judge: &mut f.judge,
+            clock: &Fixed,
+        },
+    );
+    run_to_hold(&mut engine);
+    assert_eq!(
+        read::list_attempts_for_card(engine.connection(), CARD)
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn merge_conflict_returns_the_reviewed_diff_for_rework_without_a_strike() {
+    let mut f = Fixture::new(false);
+    let other = one_file(&f.git, "notes.txt", b"other change\n");
+    f.judge.concurrent_main = Some(f.next_commit(&other));
+    f.worker.results.push_back(f.success());
+    f.judge.results.push_back(pass());
+    f.checker.results.push_back(CheckResult::Pass);
+    let mut e = f.engine();
+    for _ in 0..5 {
+        if work::get_merge(e.connection(), "M1")
+            .unwrap()
+            .is_some_and(|m| m.status == "conflict")
+        {
+            break;
+        }
+        assert!(e.tick().unwrap());
+    }
+    let key = format!("card:{CARD}:handoff");
+    let h = read::kv_get(e.connection(), &key).unwrap().unwrap();
+    assert_eq!(h["last_outcome"]["outcome"], "merge_conflict");
+    let facts = &h["merge_conflict"];
+    assert_eq!(facts["paths"], json!(["notes.txt"]));
+    assert_eq!(facts["judged_tree"], f.changed);
+    let diff = facts["diff"].as_str().unwrap();
+    assert!(diff.contains("+draft"));
+    assert!(!diff.contains("other change"));
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert_eq!(f.state(CARD), "ready");
 }

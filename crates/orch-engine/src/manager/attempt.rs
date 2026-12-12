@@ -400,10 +400,7 @@ impl Engine<'_> {
             write(self.conn, |tx| state(tx, c, "red_check", now))?;
         }
         let mark = EndMark::load(self.conn, &a.id)?;
-        let blocked = mark
-            .as_ref()
-            .filter(|m| m.blocked())
-            .map(|m| m.blocked_reason.as_deref().unwrap_or_default());
+        let blocked = mark.as_ref().filter(|m| m.blocked());
         let cid = self
             .git
             .diff_text(&a.start_tree, tree, globs)
@@ -467,7 +464,7 @@ impl Engine<'_> {
             test_ids: &ids,
             required_test_ids: &required,
         });
-        self.checked(c, cards, a, blocked, report)
+        self.checked(c, cards, a, mark.as_ref(), report)
     }
 
     /// Undo only this goal's build paths, newest first. Tests, chores and
@@ -517,7 +514,7 @@ impl Engine<'_> {
         c: &Card,
         cards: &[Card],
         a: &AttemptRow,
-        blocked: Option<&str>,
+        mark: Option<&EndMark>,
         report: CheckResult,
     ) -> Result<()> {
         let now = self.now();
@@ -544,7 +541,28 @@ impl Engine<'_> {
                 ("infra", redact(s))
             }
         };
+        let blocked = mark.filter(|m| m.blocked());
         let problem = matches!(report, CheckResult::CardProblem(_));
+        let feedback = if let Some(mark) = blocked {
+            let mut h = self.handoff(c, a, "succeeded")?;
+            h.check(
+                &text,
+                Some(mark.blocked_reason.as_deref().unwrap_or_default()),
+                Some(&mark.claims),
+            );
+            Some(h)
+        } else if checks == "fail" {
+            let mut h = self.handoff(c, a, "task_fail")?;
+            let empty = Value::Null;
+            h.check(
+                &text,
+                None,
+                mark.filter(|m| m.worker_status.is_none()).map(|_| &empty),
+            );
+            Some(h)
+        } else {
+            None
+        };
         let fp = problem.then(|| self.fingerprint(c, None)).transpose()?;
         write(self.conn, |tx| {
             kv_set(tx, &retry, &Value::Null, now)?;
@@ -559,7 +577,18 @@ impl Engine<'_> {
                     now,
                 )?;
             }
-            if let Some(reason) = blocked {
+            if let Some(feedback) = feedback {
+                let reason = match blocked {
+                    Some(m) if !problem => format!(
+                        "blocked: {}",
+                        m.blocked_reason.as_deref().unwrap_or_default()
+                    ),
+                    _ => text.clone(),
+                };
+                feedback.save(tx, &reason, now)?;
+            }
+            if let Some(mark) = blocked {
+                let reason = mark.blocked_reason.as_deref().unwrap_or_default();
                 let mut facts = json!({"checks":checks,"check_report":text.chars().take(4000).collect::<String>()});
                 if checks == "fail" {
                     facts["test_ids"] = json!(test_ids(c));
