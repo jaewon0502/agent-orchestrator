@@ -19,6 +19,10 @@ mod settings;
 mod validate;
 mod watch;
 mod workflow;
+
+mod models;
+mod providers;
+
 pub use decisions::{PackageDecision, Se4Decision};
 pub use diagnosis::Diagnosis;
 pub use feedback::{FeedbackState, FeedbackUpdate};
@@ -336,6 +340,7 @@ impl<C: EngineClient> EngineLink<C> {
                     || c.challenge_id.trim().is_empty()
                     || !c.expires_at.is_finite()
             })
+            || !providers::valid_response(request, &response)
         {
             self.disconnect();
             return Err(LinkError::Protocol);
