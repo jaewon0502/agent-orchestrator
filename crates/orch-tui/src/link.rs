@@ -14,6 +14,8 @@ mod diagnosis;
 mod feedback;
 mod folder;
 mod peek;
+mod proof;
+mod proof_failure;
 mod screenshot;
 mod session;
 mod settings;
@@ -24,6 +26,8 @@ pub use decisions::{PackageDecision, Se4Decision};
 pub use diagnosis::Diagnosis;
 pub use feedback::{FeedbackState, FeedbackUpdate};
 pub use peek::LivePeek;
+pub use proof::ProofTarget;
+pub use proof_failure::ProofDecision;
 pub use session::ExitChoice;
 use validate::{Confirmation, Pending};
 pub use watch::{ForegroundFrame, ForegroundWatch};
@@ -51,6 +55,7 @@ pub struct EngineLink<C> {
     writable: bool,
     pending: Option<Pending>,
     feedback: feedback::FeedbackLog,
+    proofs: proof_failure::Failures,
 }
 
 impl<C: EngineClient> EngineLink<C> {
@@ -61,6 +66,7 @@ impl<C: EngineClient> EngineLink<C> {
             writable: false,
             pending: None,
             feedback: feedback::FeedbackLog::default(),
+            proofs: proof_failure::Failures::default(),
         }
     }
 
@@ -89,6 +95,7 @@ impl<C: EngineClient> EngineLink<C> {
         self.state = None;
         self.writable = false;
         self.feedback = feedback::FeedbackLog::default();
+        self.proofs = proof_failure::Failures::default();
         self.cancel();
     }
 
@@ -134,6 +141,10 @@ impl<C: EngineClient> EngineLink<C> {
                     .is_some_and(|s| pending.superseded(s, &event.body))
             {
                 self.pending = None;
+            }
+            // Use the previous row version. A failed reduction reconnects and clears the binding.
+            if let Some(snapshot) = state.current() {
+                self.proofs.observe(snapshot, &event.body);
             }
             if let Update::RequestSnapshot(_) = state.apply(&stream, event) {
                 // A fresh snapshot replaces the whole batch, including its unused tail.
@@ -277,6 +288,11 @@ impl<C: EngineClient> EngineLink<C> {
         }
         if let ActionParams::Phase0Start { folder_choice, .. } = &request.params {
             self.check_start_folder(folder_choice)?;
+        }
+        if let ActionParams::ProofRerun { bundle_id } | ActionParams::ProofFixCard { bundle_id } =
+            &request.params
+        {
+            return self.send_proof_decision(request, bundle_id, confirmation);
         }
         if let Some(expected) = screenshot {
             let response = self.send(request, Confirmation::Never, None)?;

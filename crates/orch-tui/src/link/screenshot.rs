@@ -1,10 +1,9 @@
 //! Bind proof_open to the screenshot the person selected (§27.5, §31 I5).
-use super::{EngineLink, LinkError};
+use super::{EngineLink, LinkError, proof};
 use orch_client::EngineClient;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, Expect,
     ProofBundle, ProofKind,
-    ids::{Kind, parse_id},
 };
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -55,16 +54,8 @@ impl<C: EngineClient> EngineLink<C> {
 }
 
 fn selected_file<'a>(bundle: &'a ProofBundle, id: &str) -> Option<&'a str> {
-    parse_id(&bundle.goal_id, Some(Kind::Goal)).ok()?;
-    let mut matches = bundle.artifacts.iter().filter(|a| a.artifact_id == id);
-    let artifact = matches.next()?;
-    if id.trim().is_empty()
-        || id.chars().any(char::is_control)
-        || matches.next().is_some()
-        || artifact.kind != ProofKind::Screenshot
-        || bundle.sha.trim().is_empty()
-        || artifact.sha != bundle.sha
-    {
+    let artifact = proof::selected_artifact(bundle, id)?;
+    if artifact.kind != ProofKind::Screenshot {
         return None;
     }
     let file = artifact.file.as_deref()?;
