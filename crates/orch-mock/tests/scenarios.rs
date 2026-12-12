@@ -5567,7 +5567,164 @@ mod home_orchestration_peek {
         assert!(st.todo.decide_now.is_empty());
         let agy_row = st.limits.iter().find(|l| l.account == "acct-agy").unwrap();
         assert_eq!(agy_row.knowledge, QuotaKnowledge::Unknown);
+        // The row stays as the clock moves the other rows (past 30 minutes the claude row is
+        // only a lower bound), and it is the row derive_limit_row gives for an account with no
+        // observation yet, with the quota source the recheck reported (DESIGN.md §33).
+        mock.advance(1800.0).unwrap();
+        let st = mock.state();
+        let claude_row = st.limits.iter().find(|l| l.account == "acct-claude");
+        assert_eq!(claude_row.unwrap().knowledge, QuotaKnowledge::LowerBound);
+        let agy = LimitAccount {
+            account: "acct-agy",
+            vendor: "google",
+            unobserved_source: detect.quota_source,
+        };
+        let agy_rows: Vec<&LimitRow> = st
+            .limits
+            .iter()
+            .filter(|l| l.account == "acct-agy")
+            .collect();
+        assert_eq!(
+            agy_rows,
+            [&derive_limit_row(&agy, None, Some(1), mock.now())]
+        );
         all_used(&mock);
+    }
+
+    /// The agy row the recheck of home_single_judge sends.
+    const AGY_ROW: &str = "/responses/2/events/0/limit";
+
+    /// home_single_judge with `edit` applied to its JSON.
+    fn single_judge_with(
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<MockEngine, ScenarioError> {
+        let path = orch_mock::scenario_dir().join("home_single_judge.json");
+        let mut s: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        edit(&mut s);
+        MockEngine::from_json(&s.to_string())
+    }
+
+    #[track_caller]
+    fn refused_row(edit: impl FnOnce(&mut serde_json::Value)) -> String {
+        match single_judge_with(edit) {
+            Err(ScenarioError::LimitRow {
+                scenario: None,
+                account,
+                ..
+            }) => account,
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("the scenario loads"),
+        }
+    }
+
+    #[test]
+    fn a_limit_row_the_mock_would_not_derive_does_not_load() {
+        // A usage share with no observation behind it.
+        let account = refused_row(|s| s.pointer_mut(AGY_ROW).unwrap()["used_pct"] = 10.into());
+        assert_eq!(account, "acct-agy");
+        // An observed row: observations go in `quota`, where the clock moves them.
+        let account = refused_row(|s| {
+            let row = s.pointer_mut(AGY_ROW).unwrap();
+            row["window"] = "weekly".into();
+            row["observed_at"] = 1765399990.0.into();
+            row["used_pct"] = 10.into();
+            row["knowledge"] = "exact".into();
+            row["concurrency_cap"] = serde_json::Value::Null;
+        });
+        assert_eq!(account, "acct-agy");
+        // The same in a `limits` set of the script.
+        let account = refused_row(|s| {
+            let mut row = s.pointer(AGY_ROW).unwrap().clone();
+            row["used_pct"] = 10.into();
+            s["script"] = serde_json::json!([
+                {"after_s": 1, "event": {"kind": "limits", "limits": [row]}}
+            ]);
+        });
+        assert_eq!(account, "acct-agy");
+        // One account twice in a `limits` set: the Mock derives one row for it.
+        let account = refused_row(|s| {
+            let row = s.pointer(AGY_ROW).unwrap().clone();
+            s["script"] = serde_json::json!([
+                {"after_s": 1, "event": {"kind": "limits", "limits": [row, row]}}
+            ]);
+        });
+        assert_eq!(account, "acct-agy");
+        // A row with no observation for an account `quota` observes.
+        let claude = serde_json::json!({
+            "account": "acct-claude", "vendor": "anthropic", "used_pct": null, "window": null,
+            "resets_at": null, "source": "passive", "knowledge": "unknown", "observed_at": null,
+            "concurrency_cap": null
+        });
+        let account = refused_row(|s| *s.pointer_mut(AGY_ROW).unwrap() = claude.clone());
+        assert_eq!(account, "acct-claude");
+        // A `quota` account under another vendor.
+        let account = refused_row(|s| {
+            s["quota"][0]["observations"] = serde_json::json!([]);
+            let mut row = claude.clone();
+            row["vendor"] = "google".into();
+            *s.pointer_mut(AGY_ROW).unwrap() = row;
+        });
+        assert_eq!(account, "acct-claude");
+        // A start row of its own: the start rows come from `quota`.
+        let account = refused_row(|s| {
+            let row = s.pointer(AGY_ROW).unwrap().clone();
+            s["snapshot"]["limits"] = serde_json::json!([row]);
+        });
+        assert_eq!(account, "acct-agy");
+    }
+
+    #[test]
+    fn a_scripted_limit_row_updates_its_quota_account_and_a_limits_set_replaces_them() {
+        let agy = |source, cap, now| {
+            let account = LimitAccount {
+                account: "acct-agy",
+                vendor: "google",
+                unobserved_source: source,
+            };
+            derive_limit_row(&account, None, cap, now)
+        };
+        let agy_rows = |m: &MockEngine| -> Vec<LimitRow> {
+            m.state()
+                .limits
+                .iter()
+                .filter(|l| l.account == "acct-agy")
+                .cloned()
+                .collect()
+        };
+        // agy is a quota account the engine knows nothing of yet; the recheck tells its quota
+        // source and concurrency cap, and the Mock derives the row from them from then on.
+        let mut mock = single_judge_with(|s| {
+            s["quota"].as_array_mut().unwrap().push(serde_json::json!({
+                "account": "acct-agy", "vendor": "google", "unobserved_source": "none",
+                "concurrency_cap": null, "observations": []
+            }));
+        })
+        .unwrap();
+        assert_eq!(agy_rows(&mock), [agy(QuotaSource::None, None, mock.now())]);
+        let recheck = ActionParams::CliRecheck {
+            harness: "agy".into(),
+        };
+        act_item(&mut mock, "k", ActionKind::CliRecheck, None, recheck);
+        mock.advance(1800.0).unwrap();
+        assert_eq!(
+            agy_rows(&mock),
+            [agy(QuotaSource::Probe, Some(1), mock.now())]
+        );
+
+        // A `limits` set is the whole set from then on: the claude row does not come back.
+        let mut mock = single_judge_with(|s| {
+            let row = s.pointer(AGY_ROW).unwrap().clone();
+            s["script"] = serde_json::json!([
+                {"after_s": 1, "event": {"kind": "limits", "limits": [row]}}
+            ]);
+        })
+        .unwrap();
+        mock.advance(1800.0).unwrap();
+        assert_eq!(
+            mock.state().limits,
+            [agy(QuotaSource::Probe, Some(1), mock.now())]
+        );
     }
 
     #[test]
