@@ -14,6 +14,7 @@ pub mod gitops;
 pub mod human;
 pub mod intake;
 pub mod junit;
+pub mod manager;
 pub mod mergeq;
 pub mod model;
 pub mod peercheck;
