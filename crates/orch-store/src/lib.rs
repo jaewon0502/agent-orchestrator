@@ -10,6 +10,7 @@ pub mod canon;
 pub mod db;
 pub mod error;
 pub mod read;
+pub mod routes;
 pub mod work;
 pub mod write;
 
