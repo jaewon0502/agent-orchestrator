@@ -2818,7 +2818,7 @@ ML 목표의 구동 증거 블록 예:
 | `prep_failed`, `plan_failed` | 지금 결정 | `Enter` 복구 메뉴 | 새 항목 |
 | `se4_approval`, `se4_unknown`(P1b 창구, P3 브로커) | 지금 결정 | `Enter` 대상·해시 보기(승인은 사람 전용 확인) | v4 같음 |
 | `credential_missing`, `token_age`, `agy_login`, `offering_token` | 지금 결정 | `Enter` 연결 단계 | v4 `token_*`, `agy_login`, `offering_token` |
-| `r2_place_missing`, `no_cross_verifier`, `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
+| `no_cross_verifier`, `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
 | `control_apply`(손으로 고친 TOML) | 지금 결정 | `Enter` 바뀐 내용과 반영 | v4 `policy_apply` |
 | `commander_mass_action`, `decision_confirm`(P1b, P2) | 지금 결정 | 첫 판 TUI에는 없음. CLI(`orch veto`·`undo`·`decision confirm`)는 v4 그대로(결정 확정은 tty에서 `Enter` 사람 확인, §30 X25) | v4 지휘관 대량 조치 대기(§16.7)·`orch decision confirm` |
 | `daemon_missing`(무인 상주인데 데몬이 내려감) | 지금 결정 | `Enter` 다시 등록 | v4 `launchd` |

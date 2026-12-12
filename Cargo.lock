@@ -364,6 +364,7 @@ dependencies = [
  "orch-contract",
  "orch-mock",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
