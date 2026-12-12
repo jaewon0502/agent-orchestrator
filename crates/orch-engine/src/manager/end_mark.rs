@@ -7,12 +7,15 @@ use orch_store::{Connection, StoreError, Transaction, read, write::kv_set};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::attempt::INFRA_LIMIT;
 use super::codec::enum_text;
 use super::engine::{event, key, state};
 use super::holds::{hold, strike};
 use crate::events::Level;
 use crate::model::{Card, HoldKind};
 use crate::redact::redact;
+
+pub(super) const SNAPSHOT_FAILED: &str = "cannot collect result tree";
 
 /// The complete V3 record. A nullable field must still be present, as in
 /// `get_attempt_end_mark` in the reference.
@@ -35,7 +38,7 @@ pub(super) struct EndMark {
 }
 
 pub(super) enum Source<'a> {
-    Worker(Option<&'a str>),
+    Worker(Usage<'a>),
     Restart,
 }
 
@@ -77,14 +80,14 @@ impl EndMark {
             .as_deref()
             .map(|s| redact(s).chars().take(500).collect::<String>());
         let outcome = enum_text(&self.outcome);
-        let (served_model, level, payload) = match source {
+        let (usage, level, payload) = match source {
             Source::Worker(served) => (
                 served,
                 Level::Info,
                 json!({"outcome":outcome,"changed":self.changed}),
             ),
             Source::Restart => (
-                None,
+                Usage::default(),
                 Level::Warn,
                 json!({
                     "outcome":outcome, "counts":self.counts_as_failure, "recovered":true,
@@ -100,10 +103,7 @@ impl EndMark {
                 reason: reason.as_deref(),
                 result_tree: self.result_tree.as_deref(),
                 counts_as_failure: self.counts_as_failure,
-                usage: Usage {
-                    served_model,
-                    ..Usage::default()
-                },
+                usage,
                 ended_at: now,
             },
         )? {
@@ -125,6 +125,9 @@ impl EndMark {
         if self.check() {
             return state(tx, c, "checking", now);
         }
+        if !self.blocked() && !self.counts_as_failure {
+            return self.infra(tx, c, id, now);
+        }
         super::engine::reset_infra(tx, c, now)?;
         if self.blocked() {
             let reason = self.blocked_reason.as_deref().unwrap_or_default();
@@ -137,7 +140,7 @@ impl EndMark {
                 None,
                 now,
             )
-        } else if self.counts_as_failure {
+        } else {
             strike(
                 tx,
                 c,
@@ -147,8 +150,57 @@ impl EndMark {
                 None,
                 now,
             )
-        } else {
-            Err(StoreError::Invalid("unhandled attempt end mark"))
         }
+    }
+
+    /// The router handles unavailable offerings separately. Transient failures
+    /// also back off the card, without moving its lineage up the effort ladder.
+    fn infra(&self, tx: &Transaction<'_>, c: &Card, id: &str, now: f64) -> Result<(), StoreError> {
+        match self.outcome {
+            Outcome::AuthInvalid | Outcome::QuotaExhausted => return state(tx, c, "ready", now),
+            Outcome::HarnessDrift => {
+                let repeated = read::list_attempts_for_card(tx, &c.id)?
+                    .iter()
+                    .any(|a| a.id != id && a.outcome.as_deref() == Some("harness_drift"));
+                if !repeated {
+                    return state(tx, c, "ready", now);
+                }
+            }
+            Outcome::Transient | Outcome::TimeoutInfra => {}
+            _ => return Err(StoreError::Invalid("unhandled attempt end mark")),
+        }
+        let streak = key(c, "infra_streak");
+        let n = read::kv_get(tx, &streak)?
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .saturating_add(1);
+        if n >= u64::from(INFRA_LIMIT) {
+            kv_set(tx, &streak, &json!(0), now)?;
+            let reason = self.reason.as_deref().unwrap_or_default();
+            return hold(
+                tx,
+                c,
+                HoldKind::Infra,
+                &format!("repeated infrastructure failure: {reason}"),
+                None,
+                None,
+                now,
+            );
+        }
+        kv_set(tx, &streak, &json!(n), now)?;
+        if self.leaked {
+            // A dropped result never becomes a seed and reveals no worker text.
+            return state(tx, c, "ready", now);
+        }
+        let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
+        retry.not_before = retry.not_before.max(now + 30.0 * f64::from(1 << (n - 1)));
+        // A failed local snapshot says nothing about the offering.
+        if self.reason.as_deref() != Some(SNAPSHOT_FAILED) {
+            let attempt =
+                read::get_attempt(tx, id)?.ok_or(StoreError::Invalid("missing attempt"))?;
+            retry.avoid.insert(attempt.offering_id);
+        }
+        work::save_card_retry(tx, &c.id, &retry, now)?;
+        state(tx, c, "ready", now)
     }
 }

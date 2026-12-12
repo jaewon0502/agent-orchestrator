@@ -82,8 +82,11 @@ pub struct Engine<'a> {
     pub(super) offerings: &'a [Offering],
     pub(super) verifiers: &'a [Offering],
     pub(super) ports: Ports<'a>,
+    pub(super) places: Option<super::places::Places<'a>>,
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
+    unavailable: orch_store::routes::Unavailable,
+    pub(super) setup: super::setup::Setup,
     pub(super) recovered: bool,
     pub(super) git_failures: u32,
     pub(super) probe_after: Option<f64>,
@@ -104,8 +107,11 @@ impl<'a> Engine<'a> {
             offerings,
             verifiers: offerings,
             ports,
+            places: None,
             retry_at: BTreeMap::new(),
             stops: Vec::new(),
+            unavailable: Default::default(),
+            setup: Default::default(),
             recovered: false,
             git_failures: 0,
             probe_after: None,
@@ -148,7 +154,15 @@ impl<'a> Engine<'a> {
     }
 
     pub(super) fn available(&self, o: &Offering) -> bool {
-        !self.stopped("offering", &o.id) && !self.stopped("vendor", &o.model_vendor)
+        !self.stopped("offering", &o.id)
+            && !self.stopped("vendor", &o.model_vendor)
+            && !self.unavailable.disabled.contains(&o.id)
+            && !self.unavailable.exhausted.contains(&o.limit_owner)
+            && !self
+                .unavailable
+                .models
+                .get(&o.limit_owner)
+                .is_some_and(|m| m.contains(&o.model))
     }
 
     pub(super) fn due(&self, id: &str) -> bool {
@@ -269,6 +283,7 @@ impl<'a> Engine<'a> {
             let now = self.now();
             write(self.conn, |tx| kv_set(tx, &integrity, &baseline, now))?;
         }
+        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
         let pause = crate::control::paused(self.conn);
         let paused = pause.as_ref().copied().unwrap_or(true);
         let mut first = pause.err().map(Error::Store);
@@ -278,6 +293,11 @@ impl<'a> Engine<'a> {
                 first.get_or_insert(e);
             }
         };
+        let now = self.now();
+        if let Some(places) = &mut self.places {
+            places.sample(now, &[]);
+        }
+        phase(self.setup_tick());
         phase(self.promote());
         if !paused {
             phase(self.dispatch(&[CardState::Judging], Self::dispatch_judge));
@@ -327,6 +347,7 @@ impl<'a> Engine<'a> {
     }
 
     fn promote(&mut self) -> Result<bool> {
+        self.sweep_kept_worktrees(false)?;
         let cards = self.cards()?;
         let mut advanced = false;
         for c in cards.iter().filter(|c| c.state == CardState::Waiting) {

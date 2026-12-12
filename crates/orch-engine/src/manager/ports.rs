@@ -3,9 +3,15 @@
 
 use crate::{gitops::Canonical, model::Card, router::Offering};
 
+#[derive(Clone, Copy)]
 pub struct Work<'a> {
     pub git: &'a Canonical,
     pub card: &'a Card,
+    pub cards: &'a [Card],
+    pub goal_prompt: &'a str,
+    pub full_test: Option<&'a crate::model::DoneCriterion>,
+    pub handoff: Option<&'a serde_json::Value>,
+    pub e2e_after_build: bool,
     pub attempt_id: &'a str,
     pub offering: &'a Offering,
     pub effort: Option<&'a str>,
@@ -16,8 +22,24 @@ pub struct Work<'a> {
     pub seed_tree: Option<&'a str>,
 }
 
+/// The adapter reports categories only. Never store raw CLI diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerFailure {
+    Transient,
+    Timeout,
+    LoginRequired,
+    Drift,
+    LimitReached,
+    /// Account-wide reset in seconds since the Unix epoch.
+    LimitUntil(i64),
+    Snapshot,
+    SensitiveOutput,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkResult {
+    /// A CLI turn, with validated status (if any) and independent usage evidence.
+    Collected(Box<super::cli::Collected>),
     Succeeded {
         tree: String,
         served_model: Option<String>,
@@ -28,9 +50,16 @@ pub enum WorkResult {
     },
     /// A counted task failure.
     Failed(String),
+    /// A refusal or infrastructure failure never spends a task strike.
+    Infra(WorkerFailure),
 }
 
 pub trait Worker {
+    /// The manager-owned directory for retained CLI attempts, if any.
+    fn worktree_root(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     fn run(&mut self, job: Work<'_>) -> WorkResult;
 }
 

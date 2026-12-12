@@ -32,34 +32,51 @@ static BREAKS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\r\n?|\n|\\r(?:\\n)?|\\n").expect("real or escaped line breaks"));
 
 fn safe_snapshot(git: &Canonical, start: &str, tree: &str) -> Result<bool, CanonicalError> {
+    safe_output(git, start, tree, "")
+}
+
+fn collect_findings(text: &str, pieces: &mut Vec<String>) -> bool {
+    let text = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    let clean = CONTROLS.replace_all(&text, "");
+    for hit in redact::find(&clean) {
+        let before = pieces.len();
+        pieces.extend(
+            BREAKS
+                .split(&clean[hit.start..hit.end])
+                .map(py_strip)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned),
+        );
+        if hit.registered || pieces.len() == before {
+            return false;
+        }
+    }
+    true
+}
+
+/// Scan the final response and changed files together so that both use
+/// the same start-tree exception for examples already checked in.
+pub(super) fn safe_output(
+    git: &Canonical,
+    start: &str,
+    tree: &str,
+    message: &str,
+) -> Result<bool, CanonicalError> {
     let mut pieces = Vec::new();
+    if !collect_findings(message, &mut pieces) {
+        return Ok(false);
+    }
     for change in git.changes::<&str>(start, tree, &[])? {
         let Some(oid) = change.new_blob else { continue };
         if change.is_symlink || change.status == "D" {
             continue;
         }
         let blob = git.blob_text(&oid, DEFAULT_TEXT_LIMIT)?;
-        if blob.binary {
-            continue;
-        }
-        let text = blob
-            .text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', "    ");
-        let clean = CONTROLS.replace_all(&text, "");
-        for hit in redact::find(&clean) {
-            let before = pieces.len();
-            pieces.extend(
-                BREAKS
-                    .split(&clean[hit.start..hit.end])
-                    .map(py_strip)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_owned),
-            );
-            if hit.registered || pieces.len() == before {
-                return Ok(false);
-            }
+        if !blob.binary && !collect_findings(&blob.text, &mut pieces) {
+            return Ok(false);
         }
     }
     if pieces.is_empty() {
@@ -126,6 +143,13 @@ mod tests {
         fs::write(files.join("copy"), &copy)?;
         let known = git.collect_tree(&files, &CollectOpts::default())?;
         assert!(safe_snapshot(&git, &start, &known)?);
+        assert!(safe_output(&git, &start, &known, &copy)?);
+        assert!(!safe_output(
+            &git,
+            &start,
+            &known,
+            &copy.replace("example only", "changed example")
+        )?);
         fs::write(
             files.join("copy"),
             copy.replace("example only", "changed example"),

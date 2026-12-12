@@ -158,10 +158,21 @@ impl Engine<'_> {
                 write(self.conn, |tx| state(tx, c, "merging", now))?;
             }
             let result = self.start_merge(c, row, &cards);
-            if result.is_err()
+            // Only an interrupted pre-commit step can be retried here. A durable
+            // COMMITTING intent must be settled against main before any retry.
+            if let Err(err) = &result
                 && work::get_merge(self.conn, &row.id)?.is_some_and(|r| r.status == "queued")
+                && read::get_card(self.conn, &c.id)?.is_some_and(|r| r.state == "merging")
             {
-                write(self.conn, |tx| state(tx, c, "queued", now))?;
+                if matches!(
+                    err,
+                    Error::Candidate(CandidateError::Lock(LockError::Busy(_)))
+                        | Error::Pin(crate::acceptance::PinError::Lock(LockError::Busy(_)))
+                ) {
+                    write(self.conn, |tx| state(tx, c, "queued", now))?;
+                    return Ok(progress);
+                }
+                self.merge_infra(c, row, &cards, "manager error during merge")?;
             }
             return result.map(|started| progress || started);
         }
@@ -271,7 +282,13 @@ impl Engine<'_> {
                 .end_to_end
                 .then(|| self.fingerprint(c, None))
                 .transpose()?;
-            commit::record_conflict(self.conn, &row.id, &cand, fp.as_ref(), now)?;
+            let handoff = if cand.end_to_end {
+                None
+            } else {
+                let judged = passed.as_ref().map(|v| v.head_sha.as_str());
+                Some(self.conflict_handoff(c, &a, &cand.conflicts, judged)?)
+            };
+            commit::record_conflict(self.conn, &row.id, &cand, fp.as_ref(), handoff, now)?;
             return Ok(true);
         };
         let from = self.git.tree_of(&cand.main_old)?;
@@ -637,6 +654,7 @@ impl Engine<'_> {
                         now,
                     )
                 })?;
+                self.request_source_compare();
                 changed = true;
             }
         }

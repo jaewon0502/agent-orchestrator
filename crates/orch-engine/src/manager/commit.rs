@@ -104,6 +104,7 @@ pub(super) fn record_conflict(
     merge_id: &str,
     candidate: &Candidate,
     fingerprint: Option<&HoldFingerprint>,
+    handoff: Option<super::handoff::Handoff>,
     now: f64,
 ) -> Result<()> {
     if candidate.ok() {
@@ -134,6 +135,9 @@ pub(super) fn record_conflict(
                 Level::Info,
             )
         };
+        if let Some(h) = handoff {
+            h.save(tx, &reason, now)?;
+        }
         let change = MergeMove {
             status: "conflict",
             reason: Some(&reason),
@@ -736,7 +740,7 @@ mod tests {
             c.end_to_end = e2e;
             c.conflicts = vec!["a.txt".into()];
             let fp = HoldFingerprint::new("spec".into(), None, None, None, vec![]);
-            record_conflict(&mut db, "M1", &c, Some(&fp), 2.0)?;
+            record_conflict(&mut db, "M1", &c, Some(&fp), None, 2.0)?;
             assert_eq!(work::get_merge(&db, "M1")?.unwrap().status, "conflict");
             assert_eq!(read::get_lineage(&db, "L1")?.unwrap().strikes, 0);
             let card = read::get_card(&db, "C00001")?.unwrap();

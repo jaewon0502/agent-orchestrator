@@ -1,12 +1,18 @@
 //! Exercise the manager's retry and hold decisions against a real store and bare git
 //! repository. Every worker, check and verdict must be explicitly scripted.
 
+#[path = "manager/cli.rs"]
+pub(crate) mod cli;
+#[path = "manager/merge_infra.rs"]
+mod merge_infra;
+
 use std::collections::VecDeque;
 
 use orch_engine::gitops::{Canonical, Git, GitOptions, Run};
 use orch_engine::manager::codec::{spec_sha256, spec_to_value};
 use orch_engine::manager::ports::{
     Check, CheckResult, Checker, Clock, Judge, Ports, Review, Verdict, Work, WorkResult, Worker,
+    WorkerFailure,
 };
 use orch_engine::manager::{Engine, Error};
 use orch_engine::model::{Acceptance, CardKind, CardSpec, kind_str};
@@ -656,6 +662,102 @@ impl Fixture {
 }
 
 #[test]
+fn worker_infra_backs_off_across_restarts_then_holds_only_the_card() {
+    let mut f = Fixture::new(true);
+    let clock = Manual(std::cell::Cell::new(0.0));
+    f.worker.results = (0..5)
+        .map(|_| WorkResult::Infra(WorkerFailure::Transient))
+        .collect();
+    for now in [0., 30., 90., 210., 450.] {
+        clock.0.set(now);
+        assert!(f.timed(&clock).tick().unwrap());
+        assert!(!f.timed(&clock).tick().unwrap());
+    }
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(hold.kind.as_deref(), Some("infra"));
+    assert_eq!(f.state(SIBLING), "waiting");
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+    assert_ne!(f.worker.steps[0].0, f.worker.steps[1].0);
+    assert_eq!(f.timed(&clock).unhold(CARD, false, None).unwrap(), [CARD]);
+    f.worker
+        .results
+        .push_back(WorkResult::Infra(WorkerFailure::Snapshot));
+    assert!(f.timed(&clock).tick().unwrap());
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(retry.not_before, 480.);
+    assert!(retry.avoid.is_empty());
+}
+
+#[test]
+fn worker_timeout_is_uncounted_and_tries_another_offering_after_backoff() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(10.0));
+    f.worker.results = [WorkResult::Infra(WorkerFailure::Timeout), blocked(None)].into();
+    assert!(f.timed(&clock).tick().unwrap());
+    let a = read::get_attempt(&f.conn, "A1").unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("timeout_infra"));
+    assert!(!a.counts_as_failure);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    clock.0.set(39.);
+    assert!(!f.timed(&clock).tick().unwrap());
+    clock.0.set(40.);
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_ne!(f.worker.steps[0].0, f.worker.steps[1].0);
+}
+
+#[test]
+fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
+    for (failure, outcome, next_model) in [
+        (WorkerFailure::LoginRequired, "auth_invalid", "blue"),
+        (WorkerFailure::LimitReached, "quota_exhausted", "cyan"),
+    ] {
+        let mut f = Fixture::new(false);
+        f.worker.results = [WorkResult::Infra(failure), blocked(None)].into();
+        assert!(f.engine().tick().unwrap());
+        let a = read::get_attempt(&f.conn, "A1").unwrap().unwrap();
+        assert_eq!(a.outcome.as_deref(), Some(outcome));
+        assert!(!a.counts_as_failure);
+        assert_eq!(f.state(CARD), "ready");
+        assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert!(f.engine().tick().unwrap());
+        assert_eq!(f.worker.steps[1].0, next_model);
+    }
+}
+
+#[test]
+fn only_repeated_drift_backs_off_the_card() {
+    let mut f = Fixture::new(false);
+    f.offerings[2].harness = "other".into();
+    f.offerings[2].id = Offering::make_id("other", "local", "cyan", Some("high"));
+    f.worker.results = [
+        WorkResult::Infra(WorkerFailure::Drift),
+        WorkResult::Infra(WorkerFailure::Drift),
+    ]
+    .into();
+    assert!(f.engine().tick().unwrap());
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+    assert!(f.engine().tick().unwrap());
+    assert_eq!(f.worker.steps[1].0, "cyan");
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(retry.not_before, Fixed.now() + 30.);
+    assert!(retry.avoid.contains(&f.offerings[2].id));
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn interrupted_infra_mark_is_superseded_without_replaying_retry_side_effects() {
+    let mut f = Fixture::new(false);
+    f.interrupt_finish(WorkResult::Infra(WorkerFailure::Transient));
+    assert!(f.engine().recover().unwrap());
+    assert_eq!(f.recovered_attempt().outcome.as_deref(), Some("superseded"));
+    assert_eq!(f.state(CARD), "ready");
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
 fn blocked_infra_retries_the_same_snapshot_then_holds_without_a_strike() {
     let mut f = Fixture::new(false);
     f.worker.results.push_back(blocked(Some(f.changed.clone())));
@@ -1135,4 +1237,290 @@ fn a_refused_vendor_is_never_a_fallback_for_an_avoided_worker() {
     assert_eq!(f.worker.steps[0].0, "cyan");
     assert_eq!(f.state(CARD), "held");
     assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+}
+
+#[test]
+fn local_admission_delays_the_attempt_and_reports_each_reason_once() {
+    use orch_engine::admission::{MacPoint, Mode};
+    use orch_engine::manager::places::Places;
+
+    let mut f = Fixture::new(false);
+    f.worker.results.push_back(blocked(None));
+    let clock = Manual(std::cell::Cell::new(100.0));
+    let mut readings = VecDeque::from([
+        None,
+        None,
+        Some(MacPoint {
+            ts: 101.0,
+            h: 64 << 30,
+            pressure: "normal".into(),
+            disk_free: Some(120 << 30),
+            ..MacPoint::default()
+        }),
+    ]);
+    let mut measure = || readings.pop_front().expect("unexpected measurement");
+    let mut engine = f
+        .timed(&clock)
+        .with_places(Places::new(&mut measure, Mode::Max));
+    assert!(engine.tick().unwrap());
+    assert!(!engine.tick().unwrap());
+    assert_eq!(
+        read::get_card(engine.connection(), CARD)
+            .unwrap()
+            .unwrap()
+            .state,
+        "ready"
+    );
+    assert!(
+        read::list_attempts_for_card(engine.connection(), CARD)
+            .unwrap()
+            .is_empty()
+    );
+    let events = read::list_events(engine.connection(), None, None, 100).unwrap();
+    let blocks: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "admission_blocked")
+        .collect();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].subject_ids["host"], "mac");
+    assert!(blocks[0].payload["reasons"][0].is_string());
+    clock.0.set(101.0);
+    assert!(engine.tick().unwrap());
+    assert_eq!(
+        read::list_attempts_for_card(engine.connection(), CARD)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(f.worker.steps.len(), 1);
+}
+
+#[test]
+fn setup_warnings_are_advisory_and_only_changed_results_emit_events() {
+    use orch_engine::state::StatePaths;
+    use orch_store::notices;
+    use std::fs;
+
+    let mut f = Fixture::new(false);
+    let src = f._dir.path().join("source.git");
+    let root = f._dir.path().join("state");
+    fs::create_dir_all(root.join("tmp")).unwrap();
+    let marker = root.join("tmp/AGENTS.md");
+    fs::write(&marker, "not part of any board record").unwrap();
+    let sync = || {
+        let path = src.to_str().unwrap();
+        f.git
+            .git
+            .run(
+                &[
+                    "clone",
+                    "-q",
+                    "--bare",
+                    "--no-hardlinks",
+                    "-b",
+                    "main",
+                    f.git.path.to_str().unwrap(),
+                    path,
+                ],
+                &Run::default(),
+            )
+            .unwrap();
+    };
+    sync();
+    f.conn
+        .execute(
+            "UPDATE repos SET source_path=? WHERE id='R1'",
+            [src.to_str().unwrap()],
+        )
+        .unwrap();
+    let before = f.git.rev_parse(MAIN).unwrap();
+    let source = Canonical::new(f.git.git.clone(), &src);
+    let git = f.git.git.clone();
+    let canonical = f.git.path.clone();
+    f.worker.results.push_back(f.success());
+    f.judge.results.push_back(pass());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    let clock = Manual(std::cell::Cell::new(100.0));
+    let mut engine = f.timed(&clock).with_state_paths(StatePaths::new(&root));
+    for _ in 0..8 {
+        if !engine.tick().unwrap() {
+            break;
+        }
+    }
+    let board = |e: &Engine<'_>, key: &str| notices::get(e.connection(), key).unwrap();
+    let warning = board(&engine, "state_root_instructions").unwrap();
+    assert_eq!(warning.level, "warn");
+    assert!(!warning.text_ko.contains("board record"));
+    assert_eq!(
+        read::get_goal(engine.connection(), "G1")
+            .unwrap()
+            .unwrap()
+            .state,
+        "done"
+    );
+    assert_eq!(source.rev_parse(MAIN).unwrap(), before);
+    assert_eq!(board(&engine, "result_fetch:R1").unwrap().level, "info");
+    assert!(board(&engine, "source_ahead:R1").is_none());
+    engine.request_source_compare();
+    engine.tick().unwrap();
+    let events = read::list_events(engine.connection(), None, None, 100).unwrap();
+    assert_eq!(events.iter().filter(|e| e.kind == "source_repo").count(), 1);
+    // A failed comparison cannot establish that the result was fetched.
+    let moved = root.join("offline");
+    fs::rename(&src, &moved).unwrap();
+    engine.request_source_compare();
+    engine.tick().unwrap();
+    assert!(board(&engine, "result_fetch:R1").is_some());
+    fs::rename(&moved, &src).unwrap();
+    fs::remove_file(&marker).unwrap();
+    git.run(
+        &[
+            "-C",
+            src.to_str().unwrap(),
+            "fetch",
+            "-q",
+            canonical.to_str().unwrap(),
+            "refs/heads/main:refs/heads/main",
+        ],
+        &Run::default(),
+    )
+    .unwrap();
+    clock.0.set(3699.0);
+    engine.tick().unwrap();
+    assert!(board(&engine, "result_fetch:R1").is_some());
+    clock.0.set(3700.0);
+    engine.tick().unwrap();
+    assert!(board(&engine, "result_fetch:R1").is_none());
+    let dirs = ["worktrees", "attempts", "tmp"].map(|part| root.join(part));
+    let inherited = orch_engine::manager::setup_checks::instruction_files(&dirs);
+    assert_eq!(
+        board(&engine, "state_root_instructions").is_none(),
+        inherited.is_empty()
+    );
+    // An independent source commit must never be silently imported.
+    let parent = source.rev_parse(MAIN).unwrap();
+    let ahead = source
+        .commit_for_tree(&source.tree_of(MAIN).unwrap(), Some(&parent))
+        .unwrap();
+    source.set_ref(MAIN, &ahead).unwrap();
+    engine.request_source_compare();
+    engine.tick().unwrap();
+    assert_eq!(board(&engine, "source_ahead:R1").unwrap().level, "warn");
+    assert!(board(&engine, "result_fetch:R1").is_none());
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), parent);
+}
+
+fn restart_for_judgment(served_model: Option<&str>) -> Fixture {
+    let mut f = Fixture::new(false);
+    f.worker.results.push_back(WorkResult::Succeeded {
+        tree: f.changed.clone(),
+        served_model: served_model.map(str::to_owned),
+    });
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    assert!(f.engine().tick().unwrap());
+    assert_eq!(f.state(CARD), "judging");
+    assert_eq!(f.worker.steps[0].0, "amber");
+    f.conn = orch_store::open(f._dir.path().join("manager.db")).unwrap();
+    f
+}
+
+#[test]
+fn judgment_remembers_the_requested_builder_after_its_alias_changes() {
+    let mut f = restart_for_judgment(None);
+    f.offerings[0].model = "replacement".into();
+    f.offerings[0].model_vendor = "two".into();
+
+    // A second route now names the original builder. No judge is scripted.
+    let mut verifiers = [offering("one", "amber-2026")];
+    assert!(!f.engine().with_verifiers(&verifiers).tick().unwrap());
+    assert_eq!(f.state(CARD), "judging");
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+
+    verifiers[0].model = "blue".into();
+    f.judge.results.push_back(Verdict {
+        pass: true,
+        served_model: None,
+    });
+    assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.diversity, "same_vendor_diff_model");
+    assert_eq!(f.state(CARD), "merged");
+}
+
+#[test]
+fn judgment_uses_both_builder_names_even_if_the_worker_route_disappeared() {
+    let mut f = restart_for_judgment(Some("helper"));
+    f.offerings.clear();
+    let verifiers = [
+        offering("two", "helper"),
+        offering("two", "amber"),
+        offering("one", "blue"),
+    ];
+    f.judge.results.push_back(Verdict {
+        pass: true,
+        served_model: None,
+    });
+    assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.verifier_offering, verifiers[2].id);
+    assert_eq!(verdict.diversity, "same_vendor_diff_model");
+    assert_eq!(f.state(CARD), "merged");
+}
+
+#[test]
+fn judgment_retries_a_same_model_pass_only_after_the_verifier_alias_changes() {
+    for change_vendor in [false, true] {
+        let mut f = restart_for_judgment(None);
+        let mut verifiers = [offering("two", "cyan")];
+        f.judge.results.push_back(Verdict {
+            pass: true,
+            served_model: Some("amber".into()),
+        });
+        assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+        assert_eq!(f.state(CARD), "judging");
+        f.conn = orch_store::open(f._dir.path().join("manager.db")).unwrap();
+        assert!(!f.engine().with_verifiers(&verifiers).tick().unwrap());
+        assert!(work::get_verdict(&f.conn, "V2").unwrap().is_none());
+
+        if change_vendor {
+            verifiers[0].model_vendor = "one".into();
+        } else {
+            verifiers[0].model = "blue".into();
+        }
+        f.judge.results.push_back(Verdict {
+            pass: true,
+            served_model: None,
+        });
+        assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+        let verdict = work::get_verdict(&f.conn, "V2").unwrap().unwrap();
+        assert_eq!(verdict.verifier_offering, verifiers[0].id);
+        assert_eq!(f.state(CARD), "merged");
+    }
+}
+
+#[test]
+fn judgment_of_a_legacy_attempt_uses_its_live_builder_route() {
+    let mut f = restart_for_judgment(None);
+    f.conn
+        .execute("DELETE FROM kv WHERE key = 'attempt:A1:builder'", [])
+        .unwrap();
+    let verifiers = [offering("two", "amber"), offering("one", "blue")];
+    f.judge.results.push_back(Verdict {
+        pass: true,
+        served_model: None,
+    });
+    assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.verifier_offering, verifiers[1].id);
+    assert_eq!(f.state(CARD), "merged");
 }
