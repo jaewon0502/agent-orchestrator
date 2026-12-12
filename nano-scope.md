@@ -111,6 +111,8 @@ DESIGN.md §14 P1a: 예제 저장소에서 수동 작업 카드 5개가 수락 �
 
 2026-12-12(0-B 목록·맵 설정과 doctor 답): 브랜치 `c/setting-lists-doctor`(base `main`, #61 뒤). `quota.save_order`(목록)와 `parser.pins`(맵)를 `SettingRow.list`·`map`, `SettingOption.entry`, 액션 `settings_set_list`·`settings_pin`으로 싣고, 질의 `doctor`의 답 `DoctorReport`·`DoctorFinding`과 점검 표 `DOCTOR_CHECKS`를 더했다. additive 메모 둘이라 `CONTRACT_VERSION`은 1.4다. 새 문구 키는 두 액션 이름 둘뿐이고(506 → 508), 선택지·점검 줄 키는 `c/message-keys`의 것을 쓴다. 소유자 결정대로 판정 다양성을 낮추는 역할 고정도 중립이고, 아낄 순서에 없는 회사는 목록 뒤·API 키 앞에 쓰며, 질의 `doctor`는 마지막 보고를 돌려주고 새 보고와 스킬 다시 훑기는 `orch doctor` 몫이다. 설정 시나리오 넷을 새 모양으로 바꾸고 `doctor_report`를 더했다. 보고가 아직 없으면 질의는 대상이 없는 질의처럼 `UnknownQuery`로 답한다. §24.4 L2247(a2)도 같은 규칙으로 고쳤다(끄기는 설정 `[o]` 6번, 다시 스캔은 `orch doctor`). 팀 B 몫은 §23.1 L2075, §23.3 L2133·L2138·L2143 네 줄(설정 `[o]` 1번은 마지막 보고를 보이고 새 점검과 스킬 다시 스캔은 `orch doctor`)과 새 키 둘의 ko/en 문구, 보고가 없을 때 `[o]` 1번에 보일 글이다. 관리 프로그램 없이 `orch doctor`가 도는 방법은 엔진 이식(S2b) 몫으로 남긴다.
 
+2026-12-12(0-B §27.14 시나리오): 브랜치 `c/mock-27-14`. §27.14가 요구하는 Mock 시나리오 일곱(`s4_ask_ai_explain`, `s4_recommend_unseen_vendor`, `s5_undo_goal`, `s6_auto_resume_lease`, `skills_auto_matched`, `skills_host_only`, `autocomplete_ghost`)과 흐름 시험을 더했다(`doctor_report`는 `c/setting-lists-doctor`). 계약은 바꾸지 않았다. 이어 달리기 시험의 빈틈 둘(되돌리기, 자동 중단 복구)이 `s5_undo_goal`과 `s6_auto_resume_lease`로 이어져, 열한 쌍 가운데 열 쌍이 이어지고 착지만 다시 재생한다. 소유자 결정을 기다리는 해석 둘은 시나리오 설명과 시험 주석에만 적었다: `undo_goal` 뒤 착지한 목표는 `running`으로 돌아간다(#42 질문 1의 추천), 카드에서 판정만 한 회사는 아직 안 써 본 회사로 친다(U26). 브랜치에 착지한 목표를 되돌린 뒤의 브랜치 정리 안내는 문구 키가 없어(계약 빈틈) 보이지 않는다.
+
 ## declared deviation
 지휘관(P1b)과 한도·원격 실행(P1c)은 P1a 다음 단계로 둔다. v1의 P1 하나를 셋으로 나눈 것이다.
 
