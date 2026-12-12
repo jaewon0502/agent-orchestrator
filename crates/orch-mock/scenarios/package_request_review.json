@@ -1,7 +1,7 @@
 {
   "about": "Package requests in review mode: two workers ask for dependency changes instead of editing the dependency files (pandas>=2 add on C00013, numpy>=2 upgrade on C00015); each card waits in waiting_env without a strike or hold, and each request shows in decide-now with Enter approve and x reject, no confirm modal. Approving D7 and rejecting D8 both send the card back to ready, and nothing is installed without the person (DESIGN.md §25.5 package request, §26.4, §27.5 package_decide, §27.9 PackageRequest).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -580,10 +580,8 @@
                     {
                       "value": "approve",
                       "label": {
-                        "key": "action.package_decide.label",
-                        "args": {
-                          "decision": "approve"
-                        }
+                        "key": "value.package.approve",
+                        "args": {}
                       }
                     }
                   ]
@@ -610,10 +608,8 @@
                     {
                       "value": "reject",
                       "label": {
-                        "key": "action.package_decide.label",
-                        "args": {
-                          "decision": "reject"
-                        }
+                        "key": "value.package.reject",
+                        "args": {}
                       }
                     }
                   ]
@@ -937,10 +933,8 @@
                     {
                       "value": "approve",
                       "label": {
-                        "key": "action.package_decide.label",
-                        "args": {
-                          "decision": "approve"
-                        }
+                        "key": "value.package.approve",
+                        "args": {}
                       }
                     }
                   ]
@@ -967,10 +961,8 @@
                     {
                       "value": "reject",
                       "label": {
-                        "key": "action.package_decide.label",
-                        "args": {
-                          "decision": "reject"
-                        }
+                        "key": "value.package.reject",
+                        "args": {}
                       }
                     }
                   ]

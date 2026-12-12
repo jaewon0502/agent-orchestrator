@@ -1,7 +1,7 @@
 {
   "about": "Live Peek on a card whose attempt is testing: Enter on the card row asks peek{attempt_id, since_index} and gets the attempt's timeline from its start (time, kind, name, summary, error flag; as many tool calls as the feed line counts, the last test run failed) with the CLI, model and effort in its head, and r asks raw_log{attempt_id, page} and gets cleaned worker log lines, never a file path; Peek is a read-only query (DESIGN.md §26.3, §26.12 Live Peek head, §27.10 PeekView and RawLogPage).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
