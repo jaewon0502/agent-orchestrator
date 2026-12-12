@@ -4210,21 +4210,22 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | M1 미리 보기, 복사 | `PreviewInfo`(`proof`·`arena` 포함), `m1_preview_ready`, `CommandSpec` | `m1_preview_web` |
 | 피드백 영수증 | `feedback_submit`, `receipt` | `feedback_applied`, `feedback_archived` |
 | 패키지 요청 | `TodoItem(package_request)`, `PackageRequest`(`change` 포함), `package_decide` | `package_request_review`, `package_auto_logged` |
-| 개인 스킬 확인 | `PersonalSkill`, `SkillState`, `skills_confirm` | `skills_confirm_batch` |
+| 개인 스킬 확인·자동 매칭(`U35`, `U42`) | `PersonalSkill`(`host_only_hint`), `SkillState`, `skills_confirm`, `Blueprint.applied_skills` | `skills_confirm_batch`, `skills_auto_matched`(지금 내용을 확인한 스킬만 자동 적용), `skills_host_only`(호스트 도구가 필요한 스킬은 확인했어도 "이 환경에서 못 씀"으로 자동 매칭에서 빠짐) |
 | Live Peek | `PeekView`, `RawLogPage` | `peek_testing` |
 | 실행 구성 줄, `w` 화면 | `OrchestrationView`(`verify_share` 포함), `ModelInfo`, `orchestration` 이벤트 | `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet` |
-| 3탭 진단 | `FailureDiagnosis`, `hold_*`, `WorkspacePath` | `hold_three_strikes`, `hold_blocked` |
+| 3탭 진단 | `FailureDiagnosis`(`recommended_route`·`recommended_reason`), `hold_*`, `WorkspacePath`, `CauseExplain` | `hold_three_strikes`, `hold_blocked`, `s4_ask_ai_explain`(`5`를 누를 때만 묻고 답은 보기 전용, 사람이 고친 힌트도 사람 전용 확인), `s4_recommend_unseen_vendor`(카드 작업자가 아직 안 써 본 회사를 추천) |
 | 게이트 약화 감지(3탭 진단, `U55`) | `FailureDiagnosis`, `AttemptBrief.check_stage`(검사 코드 `gate_weakening`·`ratchet_regressed`, 파일·줄 사실) | `s4_gate_weakening` |
 | 전제 재점검(홈, 3탭 진단, `U54`) | `AttemptMode.PREMISE_REVIEW`, `CardRow.attempt_mode`, `premise_review_started`, `PremiseReport`, `PremiseBroken`(`Counterexample`·`weakens_acceptance`), `SpecAmendment`, `FailureDiagnosis.premise_report`, `hold_accept_replan` | `s4_premise_review`, `s4_premise_amendment_weaken`(기준 약화 재계획안이 Auto에서도 자동 적용되지 않고 사람 전용 확인을 기다림) |
 | 구동 증거 실패(`U51`) | `TodoItem(proof_failed)`, `proof_rerun`·`proof_fix_card`, `ProofArtifact`(`status="fail"`, `flaky`) | `s4_proof_failed`(정본 `main`의 필수 M1 증거 실패 → 미리 보기 대신 '지금 결정 필요' 항목) |
 | `hillclimb` 예산 소진(`U53`) | `TodoItem(hillclimb_decision)`, `hillclimb_decide`, `HillclimbStop`, `Outcome.NEGATIVE_RESULT` | `s4_hillclimb_decision` |
 | 되돌리기 어려운 변경(`U57`) | `CardRow.one_way`, `OneWayKind`, `OneWayFlag`, `TodoItem(one_way_review)`, `one_way_approve`·`one_way_hold`, `Briefing.one_way` | `s4_one_way_review` |
-| 화면 5, 착지, 되돌리기 | `Briefing`, `OutputBlock`, `landing`, `undo` | `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`, `s5_undo` |
+| 화면 5, 착지, 되돌리기 | `Briefing`, `OutputBlock`, `landing`, `undo`, `undo_goal` | `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`, `s5_undo`, `s5_undo_goal`(브랜치에 착지한 목표 전체를 역순으로 되돌림. 카드는 모두 `human_undo` 보류. 브랜치 정리 안내 문구 키 없음(계약 빈틈)) |
 | 화면 5 구동 증거(`U51`) | `Briefing.proof`, `ProofBundle`, `ProofArtifact`, `ProofKind`, `MetricValue`, `proof_ready`, `proof_open`, `proof_text`, `VerifyShare` | `s5_proof_web`(스크린샷 + 상태 차트), `s5_proof_cli`, `s5_proof_ml`(`metric` + `limit_check`) |
 | 화면 5 믿는 범위·달라진 점(`U50`, `U51`, `U54`) | `Briefing.trusted_base`(`TrustedBase`, "검사 못 돌림" 포함), `Briefing.amendments`(`SpecAmendment`), `Briefing.idle_rules`, `ProofArtifact.flaky` | `s5_trusted_base` |
 | 실수 구조화 제안(`U50`) | `Briefing.lessons`, `LessonCandidate`(`source`), `GuardKind`, `lesson_suggested`, `lesson_accept`, `lesson_dismiss` | `s5_lesson_suggest` |
 | `[b]` 지난 요약 | `Briefing(away/morning)` | `brief_away`, `brief_morning` |
-| `q` 모달, 복구 배너 | `EngineHealth.lease`, `RecoveryBanner`, `exit_choice`, `recovery_resume` | `exit_foreground_busy`, `recovery_lease_lost`, `recovery_restart` |
+| `q` 모달, 복구 배너 | `EngineHealth.lease`, `RecoveryBanner`, `exit_choice`, `recovery_resume` | `exit_foreground_busy`, `recovery_lease_lost`, `recovery_restart`, `s6_auto_resume_lease`(임대 끊김으로 멈춘 목표 둘을 묻지 않고 재개, 30분이 안 돼도 자리 비움 요약 배너, 보류는 그대로) |
+| 입력 칸 `Tab` 자동완성(`U28`, `U29`) | `autocomplete{prefix}`, `AutocompleteCandidate` | `autocomplete_ghost`(지금 상태에서 규칙으로 만든 후보, 작업자·모델 글 없음). 고스트 그리기와 `Tab` 채우기는 Track B 단위 시험 |
 | 붙여넣기 칩, IME, 클립보드, 마우스 전환(`Ctrl+T`) | 없음(TUI 안에서 끝남) | Track B 단위 시험 |
 
 0-B 완료 기준은 §33이다.
