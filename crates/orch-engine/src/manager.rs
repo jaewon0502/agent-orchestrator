@@ -18,6 +18,7 @@ mod prompt;
 pub mod pytest_collect;
 mod recovery;
 pub mod rules;
+pub mod sample;
 mod seed;
 mod setup;
 pub mod setup_checks;
