@@ -1291,27 +1291,6 @@ pub fn list_queued_merges(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn union_keeps_the_first_place_of_each_item() {
-        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            union(&s(&["a", "b"]), &s(&["b", "c", "a", "d"])),
-            s(&["a", "b", "c", "d"])
-        );
-    }
-
-    #[test]
-    fn a_zero_creation_time_means_now() {
-        assert!((or_now(Some(0.0), 5.0) - 5.0).abs() < f64::EPSILON);
-        assert!((or_now(None, 5.0) - 5.0).abs() < f64::EPSILON);
-        assert!((or_now(Some(2.0), 5.0) - 2.0).abs() < f64::EPSILON);
-    }
-}
-
 // -------------------------------------------------------------------------- manager inputs
 
 /// The applied control snapshot's part of a card-problem hold (DN-02).
@@ -1385,4 +1364,25 @@ pub fn attempt_end_mark(
         .flatten();
     mark.map(|s| json(&s, "attempts", "end_mark", attempt_id))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn union_keeps_the_first_place_of_each_item() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            union(&s(&["a", "b"]), &s(&["b", "c", "a", "d"])),
+            s(&["a", "b", "c", "d"])
+        );
+    }
+
+    #[test]
+    fn a_zero_creation_time_means_now() {
+        assert!((or_now(Some(0.0), 5.0) - 5.0).abs() < f64::EPSILON);
+        assert!((or_now(None, 5.0) - 5.0).abs() < f64::EPSILON);
+        assert!((or_now(Some(2.0), 5.0) - 2.0).abs() < f64::EPSILON);
+    }
 }
