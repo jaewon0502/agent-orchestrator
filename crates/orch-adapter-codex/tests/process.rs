@@ -68,6 +68,8 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
     fs::write(&git_config, "").unwrap();
     // The standalone preflight provisions the same managed config the engine checks.
     f.spec().check_login(TIME).unwrap();
+    // Simulate a concurrent fork retaining the directory descriptor past the next launch.
+    let mut inherited = Vec::new();
     for (role, prompt) in [(WorkerRole::R0, "judge"), (WorkerRole::R1, "build\n한글")] {
         let mut spec = orch_harness::LaunchSpec::new(
             role,
@@ -88,6 +90,7 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
         let launch = adapter.build_launch(&spec).unwrap();
         let lease = File::open(launch.home_lock.as_ref().unwrap()).unwrap();
         lease.try_lock().unwrap();
+        inherited.push(lease.try_clone().unwrap());
         assert_eq!(f.spec().check_login(TIME), Err(Failure::HomeBusy));
         assert!(adapter.precheck(&launch).is_empty());
         for path in &launch.home_files {
@@ -137,7 +140,10 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
         assert!(text.text.contains("UsageLimitReached"));
         assert!(!result.is_error);
         assert_eq!(result.usage.unwrap().input_tokens, 12);
+        // Match LoginLease::drop even when another process holds a duplicate descriptor.
+        lease.unlock().unwrap();
     }
+    drop(inherited);
     for name in ["AGENTS.md", "AGENTS.override.md"] {
         let path = f.login.join(name);
         fs::write(&path, "unexpected instructions").unwrap();
