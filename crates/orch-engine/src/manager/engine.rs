@@ -249,6 +249,7 @@ impl<'a> Engine<'a> {
         };
         phase(self.promote());
         if !paused {
+            phase(self.dispatch_judges());
             phase(self.schedule());
         }
         phase(self.dispatch_checks());

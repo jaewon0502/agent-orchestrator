@@ -9,4 +9,5 @@ pub use commit::CommitError;
 mod attempt;
 mod engine;
 mod holds;
+mod judging;
 pub use engine::{Engine, Error};

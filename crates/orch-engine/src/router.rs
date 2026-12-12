@@ -121,6 +121,19 @@ pub fn least_diversity(builds: &[(&str, &str)], verifier: (&str, &str)) -> Optio
     builds.iter().map(|b| diversity(*b, verifier)).min()
 }
 
+/// First available offering at the best diversity rank (router._select_verify).
+/// Callers must wait when even this choice is same-model.
+#[must_use]
+pub fn select_verify<'a>(
+    available: impl IntoIterator<Item = &'a Offering>,
+    builds: &[(&str, &str)],
+) -> Option<(&'a Offering, Diversity)> {
+    available
+        .into_iter()
+        .filter_map(|o| least_diversity(builds, (&o.model_vendor, &o.model)).map(|rank| (o, rank)))
+        .min_by_key(|(_, rank)| std::cmp::Reverse(*rank))
+}
+
 /// Sizes that start one effort step below the offering's effort (`LOW_START_SIZES`).
 fn low_start(size: Size) -> bool {
     matches!(size, Size::Trivial | Size::Small)
