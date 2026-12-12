@@ -16,7 +16,7 @@ use crate::error::StoreError;
 
 /// A column added by a later schema version: `None` on an older database, as the
 /// reference's `_col`.
-fn opt_col<T: FromSql>(row: &Row<'_>, name: &str) -> rusqlite::Result<Option<T>> {
+pub(crate) fn opt_col<T: FromSql>(row: &Row<'_>, name: &str) -> rusqlite::Result<Option<T>> {
     match row.as_ref().column_index(name) {
         Ok(i) => row.get(i),
         Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
@@ -24,7 +24,7 @@ fn opt_col<T: FromSql>(row: &Row<'_>, name: &str) -> rusqlite::Result<Option<T>>
     }
 }
 
-fn json<T: serde::de::DeserializeOwned>(
+pub(crate) fn json<T: serde::de::DeserializeOwned>(
     text: &str,
     table: &'static str,
     column: &'static str,
@@ -42,7 +42,7 @@ fn json_or_none(text: Option<String>) -> Option<Value> {
     text.and_then(|t| serde_json::from_str(&t).ok())
 }
 
-fn placeholders(n: usize) -> String {
+pub(crate) fn placeholders(n: usize) -> String {
     let mut s = String::from("(");
     for i in 0..n {
         if i > 0 {
@@ -54,7 +54,7 @@ fn placeholders(n: usize) -> String {
     s
 }
 
-fn query<T>(
+pub(crate) fn query<T>(
     conn: &Connection,
     sql: &str,
     args: &[&dyn ToSql],
@@ -69,7 +69,7 @@ fn query<T>(
     Ok(out)
 }
 
-fn query_one<T>(
+pub(crate) fn query_one<T>(
     conn: &Connection,
     sql: &str,
     args: &[&dyn ToSql],
@@ -300,7 +300,7 @@ pub struct LineageRow {
     pub updated_at: f64,
 }
 
-fn lineage(row: &Row<'_>) -> Result<LineageRow, StoreError> {
+pub(crate) fn lineage(row: &Row<'_>) -> Result<LineageRow, StoreError> {
     let id: String = row.get("id")?;
     let owns: String = row.get("owns_paths")?;
     let tests: String = row.get("test_ids")?;

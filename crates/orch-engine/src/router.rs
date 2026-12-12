@@ -1,0 +1,272 @@
+//! The pure parts of `router.py`: model-name comparison, verdict diversity (§8.4) and the
+//! escalation ladder of one card (§4.3 item 4, owner decision 2026-12-07, DN-23).
+//!
+//! Choosing an offering against quota and harness state (`router.select`) needs the
+//! harness contract and comes with it. [`Offering`] here holds only what the ladder reads.
+
+use std::collections::HashSet;
+
+use crate::sizing::Size;
+
+/// Effort steps from lowest to highest (`router.EFFORT_LADDER`).
+pub const EFFORT_LADDER: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// A (harness, route, model, effort) bundle (`model.Offering`, §4.2), role independent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offering {
+    /// `<harness>.<route>.<model_alias>.<effort>`.
+    pub id: String,
+    pub harness: String,
+    pub route: String,
+    pub model_alias: String,
+    /// What the CLI gets.
+    pub model: String,
+    pub effort: Option<String>,
+    pub model_vendor: String,
+    pub limit_owner: String,
+}
+
+impl Offering {
+    /// The id of a bundle (`Offering.make_id`).
+    #[must_use]
+    pub fn make_id(harness: &str, route: &str, model_alias: &str, effort: Option<&str>) -> String {
+        format!(
+            "{harness}.{route}.{model_alias}.{}",
+            effort.unwrap_or("none")
+        )
+    }
+}
+
+/// Verdict diversity (§8.4), from least to most diverse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Diversity {
+    SameModelFresh,
+    SameVendorDiffModel,
+    CrossVendor,
+}
+
+impl Diversity {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SameModelFresh => "same_model_fresh",
+            Self::SameVendorDiffModel => "same_vendor_diff_model",
+            Self::CrossVendor => "cross_vendor",
+        }
+    }
+}
+
+fn norm(s: &str) -> String {
+    // Python's str.strip() and str.lower(): Unicode whitespace and full lowercase.
+    s.trim().to_lowercase()
+}
+
+fn parts(s: &str) -> Vec<&str> {
+    s.split(['-', '@', '/', ':'])
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Whether two model names name the same model, erring towards "same" (`router.same_model`).
+///
+/// One name being the other plus a `-` or `@` suffix is the same model ("x-4-5" and
+/// "x-4-5-20251101"), and so is a CLI alias found as whole name parts in a served id
+/// ("sonnet" and "claude-sonnet-5-20260101"). Erring this way can only downgrade a verdict
+/// to same-model, never fake diversity.
+#[must_use]
+pub fn same_model(a: &str, b: &str) -> bool {
+    let (x, y) = (norm(a), norm(b));
+    if x.is_empty() || y.is_empty() {
+        return x == y;
+    }
+    if x == y {
+        return true;
+    }
+    // Python compares lengths in code points.
+    let (short, long) = if x.chars().count() < y.chars().count() {
+        (x.as_str(), y.as_str())
+    } else {
+        (y.as_str(), x.as_str())
+    };
+    if let Some(rest) = long.strip_prefix(short)
+        && rest.starts_with(['-', '@'])
+    {
+        return true;
+    }
+    let (s, l) = (parts(short), parts(long));
+    let n = s.len();
+    0 < n && n < l.len() && l.windows(n).any(|w| w == s.as_slice())
+}
+
+/// The diversity of a verdict from (vendor, model) of the build and of the verifier
+/// (`router.diversity`). The model is compared first, so the same model is same-model
+/// whatever vendor each side names (DN-04). An empty vendor is never cross-vendor.
+#[must_use]
+pub fn diversity(build: (&str, &str), verifier: (&str, &str)) -> Diversity {
+    let ((bv, bm), (vv, vm)) = (build, verifier);
+    if same_model(bm, vm) {
+        return Diversity::SameModelFresh;
+    }
+    let (bv, vv) = (norm(bv), norm(vv));
+    if !bv.is_empty() && !vv.is_empty() && bv != vv {
+        return Diversity::CrossVendor;
+    }
+    Diversity::SameVendorDiffModel
+}
+
+/// The least diversity over every name the build model may go by
+/// (`router.least_diversity`); `None` with no build identity.
+#[must_use]
+pub fn least_diversity(builds: &[(&str, &str)], verifier: (&str, &str)) -> Option<Diversity> {
+    builds.iter().map(|b| diversity(*b, verifier)).min()
+}
+
+/// Sizes that start one effort step below the offering's effort (`LOW_START_SIZES`).
+fn low_start(size: Size) -> bool {
+    matches!(size, Size::Trivial | Size::Small)
+}
+
+fn efforts(o: &Offering, start_lower: bool) -> Vec<Option<String>> {
+    let Some(i) = o
+        .effort
+        .as_deref()
+        .and_then(|e| EFFORT_LADDER.iter().position(|x| *x == e))
+    else {
+        return vec![o.effort.clone()];
+    };
+    let start = if start_lower { i.saturating_sub(1) } else { i };
+    EFFORT_LADDER[start..]
+        .iter()
+        .map(|e| Some((*e).to_string()))
+        .collect()
+}
+
+/// Escalation steps of one card, step k used after k counted task failures
+/// (`router.effort_ladder`).
+///
+/// Order: effort, then model, then vendor, shaped so that another model sees the card
+/// within the three strikes of §5 (owner decision 2026-12-07, DN-23):
+/// - step 0: the first offering at its start effort (one step lower for trivial and small
+///   cards, never below `low`);
+/// - step 1: the same offering one effort step up;
+/// - then the first offering of the same vendor with another model, at its own effort,
+///   then the first offering of another vendor, at its own effort;
+/// - then the rest in the old order, each offering from its start effort to the top;
+/// - an offering whose effort is off the ladder (or none) is one step, and a (harness,
+///   route, model, effort) already on the ladder is not repeated.
+#[must_use]
+pub fn effort_ladder(available: &[Offering], size: Size) -> Vec<(Offering, Option<String>)> {
+    let Some(_) = available.first() else {
+        return Vec::new();
+    };
+    let mut vendors: Vec<&str> = Vec::new();
+    for o in available {
+        if !vendors.contains(&o.model_vendor.as_str()) {
+            vendors.push(&o.model_vendor);
+        }
+    }
+    let ordered: Vec<&Offering> = vendors
+        .iter()
+        .flat_map(|v| available.iter().filter(move |o| o.model_vendor == *v))
+        .collect();
+    let mut steps = Vec::new();
+    let mut seen: HashSet<(String, String, String, Option<String>)> = HashSet::new();
+    let mut add = |o: &Offering, effort: Option<String>| {
+        let key = (
+            o.harness.clone(),
+            o.route.clone(),
+            o.model.clone(),
+            effort.clone(),
+        );
+        if seen.insert(key) {
+            steps.push((o.clone(), effort));
+        }
+    };
+    let first = ordered[0];
+    let low = low_start(size);
+    for effort in efforts(first, low).into_iter().take(2) {
+        add(first, effort);
+    }
+    let other_model = ordered
+        .iter()
+        .find(|o| o.model_vendor == first.model_vendor && !same_model(&o.model, &first.model));
+    let other_vendor = ordered
+        .iter()
+        .find(|o| o.model_vendor != first.model_vendor);
+    for o in [other_model, other_vendor].into_iter().flatten() {
+        let effort = efforts(o, false).into_iter().next().flatten();
+        add(o, effort);
+    }
+    for (idx, o) in ordered.iter().enumerate() {
+        for effort in efforts(o, idx == 0 && low) {
+            add(o, effort);
+        }
+    }
+    steps
+}
+
+/// The ladder step after `failures` counted task failures: the last step once the ladder
+/// runs out, `None` with no offering.
+#[must_use]
+pub fn ladder_step(
+    ladder: &[(Offering, Option<String>)],
+    failures: usize,
+) -> Option<&(Offering, Option<String>)> {
+    ladder.get(failures.min(ladder.len().checked_sub(1)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn off(vendor: &str, model: &str, effort: Option<&str>) -> Offering {
+        Offering {
+            id: Offering::make_id("h", "r", model, effort),
+            harness: "h".into(),
+            route: "r".into(),
+            model_alias: model.into(),
+            model: model.into(),
+            effort: effort.map(str::to_string),
+            model_vendor: vendor.into(),
+            limit_owner: format!("{vendor}:subscription"),
+        }
+    }
+
+    #[test]
+    fn another_model_comes_within_three_strikes() {
+        let ladder = effort_ladder(
+            &[
+                off("anthropic", "opus", Some("high")),
+                off("anthropic", "sonnet", Some("medium")),
+                off("google", "gemini", Some("high")),
+            ],
+            Size::Standard,
+        );
+        let models: Vec<(&str, Option<&str>)> = ladder
+            .iter()
+            .map(|(o, e)| (o.model.as_str(), e.as_deref()))
+            .collect();
+        assert_eq!(
+            &models[..4],
+            &[
+                ("opus", Some("high")),
+                ("opus", Some("xhigh")),
+                ("sonnet", Some("medium")),
+                ("gemini", Some("high"))
+            ]
+        );
+        assert_eq!(ladder_step(&ladder, 99), ladder.last());
+        assert!(ladder_step(&[], 0).is_none());
+    }
+
+    #[test]
+    fn alias_and_dated_names_are_the_same_model() {
+        assert!(same_model("sonnet", "claude-sonnet-5-20260101"));
+        assert!(same_model("x-4-5", "X-4-5@001"));
+        assert!(!same_model("x-4", "x-45"));
+        assert_eq!(
+            diversity(("anthropic", "opus"), ("google", "opus-2026")),
+            Diversity::SameModelFresh
+        );
+    }
+}

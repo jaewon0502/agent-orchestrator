@@ -15,6 +15,8 @@ Commands:
                  it back; print the version and the goal id
   ops <db>       migrate a new database and run the write ops given as JSON on stdin
                  (counters, events, stops, kv); print each op's result
+  work <db>      the same for the manager loop's writes (repos, goals, cards, holds,
+                 lineages, strikes, attempts, verdicts, merges)
 """
 
 from __future__ import annotations
@@ -38,14 +40,19 @@ try:
         CardKind,
         CardSpec,
         CardState,
+        Diversity,
         Effect,
+        Finding,
         Goal,
         GoalState,
         HoldFingerprint,
         HoldKind,
+        MergeStatus,
         Repo,
         RoleName,
         Size,
+        Verdict,
+        VerdictValue,
     )
     from orch.store import db
     from orch.store import repo as store
@@ -401,6 +408,277 @@ def ops(conn: store.Connection, script: list[list]) -> list:
     return out
 
 
+def work(conn: store.Connection, script: list[list]) -> list:
+    """Run the manager-loop write ops the Rust test lists; return each one's result.
+
+    KeyError answers "not_found", ValueError "invalid" and sqlite3.IntegrityError
+    "integrity"; a failed op leaves nothing behind (its ``with conn:`` rolls back).
+    """
+    db.migrate(conn)
+    out: list = []
+
+    def fp(d: dict | None) -> HoldFingerprint | None:
+        if d is None:
+            return None
+        return HoldFingerprint(
+            spec_sha256=d["spec_sha256"],
+            base_tree=d["base_tree"],
+            policy_hash=d["policy_hash"],
+            acceptance_ref=d["acceptance_ref"],
+            r2_images=tuple((h, i) for h, i in d["r2_images"]),
+        )
+
+    def run(op: str, a: dict) -> object:
+        now = a.get("now")
+        if op == "insert_repo":
+            store.insert_repo(
+                conn,
+                Repo(
+                    id=a["id"],
+                    source_path=a["source_path"],
+                    canonical_path=a["canonical_path"],
+                    default_branch=a["default_branch"],
+                    remote_url=a["remote_url"],
+                    public=a["public"],
+                ),
+                now=now,
+            )
+            return None
+        if op == "get_repo":
+            r = store.get_repo(conn, a["id"])
+            return None if r is None else asdict(r)
+        if op == "list_repos":
+            return [r.id for r in store.list_repos(conn)]
+        if op == "insert_goal":
+            g = Goal(
+                id=a["id"],
+                repo_id=a["repo_id"],
+                prompt=a["prompt"],
+                state=GoalState(a["state"]),
+                milestone=a["milestone"],
+                allowed_effects=tuple(Effect(e) for e in a["allowed_effects"]),
+                created_at=a["created_at"] or 0.0,
+            )
+            store.insert_goal(conn, g, now=now)
+            return None
+        if op == "set_goal_state":
+            store.set_goal_state(conn, a["goal_id"], GoalState(a["state"]), now=now)
+            return None
+        if op == "create_lineage":
+            return store.create_lineage(
+                conn, a["repo_id"], owns_paths=a["owns_paths"], test_ids=a["test_ids"], now=now
+            )
+        if op == "insert_lineage":
+            from orch.manager.repos import insert_lineage
+
+            with conn:
+                insert_lineage(
+                    conn,
+                    a["lineage_id"],
+                    a["repo_id"],
+                    owns_paths=a["owns_paths"],
+                    test_ids=a["test_ids"],
+                    now=now,
+                )
+            return None
+        if op == "extend_lineage":
+            ln = store.extend_lineage(
+                conn, a["lineage_id"], owns_paths=a["owns_paths"], test_ids=a["test_ids"], now=now
+            )
+            return asdict(ln)
+        if op == "insert_cards":
+            cards = [
+                Card(
+                    id=c["id"],
+                    goal_id=c["goal_id"],
+                    repo_id=c["repo_id"],
+                    lineage_id=c["lineage_id"],
+                    spec=store.spec_from_dict(c["spec"]),
+                    state=CardState(c["state"]),
+                    acceptance_ref=c["acceptance_ref"],
+                    acceptance_hashes=tuple((p, h) for p, h in c["acceptance_hashes"]),
+                    hold_reason=c["hold_reason"],
+                    created_at=c["created_at"] or 0.0,
+                    hold_kind=None if c["hold_kind"] is None else HoldKind(c["hold_kind"]),
+                )
+                for c in a["cards"]
+            ]
+            store.insert_cards(conn, cards, now=now)
+            return None
+        if op == "set_card_state":
+            exp = a["expect"]
+            return store.set_card_state(
+                conn,
+                a["card_id"],
+                CardState(a["state"]),
+                expect=None if exp is None else [CardState(s) for s in exp],
+                now=now,
+            )
+        if op == "set_acceptance":
+            store.set_acceptance(conn, a["card_id"], a["ref"], [tuple(p) for p in a["hashes"]], now=now)
+            return None
+        if op == "hold_card":
+            return store.hold_card(
+                conn,
+                a["card_id"],
+                a["reason"],
+                kind=None if a["kind"] is None else HoldKind(a["kind"]),
+                fingerprint=fp(a["fingerprint"]),
+                facts=a["facts"],
+                now=now,
+            )
+        if op == "unhold_card":
+            to = a["to_state"]
+            return store.unhold_card(
+                conn, a["card_id"], to_state=None if to is None else CardState(to), now=now
+            )
+        if op == "card_hold":
+            h = store.card_hold(conn, a["card_id"])
+            if h is None:
+                return None
+            return {
+                "kind": None if h.kind is None else h.kind.value,
+                "reason": h.reason,
+                "fingerprint": None if h.fingerprint is None else store._fingerprint_to_dict(h.fingerprint),
+                "facts": h.facts,
+            }
+        if op == "add_strike":
+            return store.add_strike(
+                conn,
+                a["lineage_id"],
+                card_id=a["card_id"],
+                test_ids=a["test_ids"],
+                attempt_id=a["attempt_id"],
+                verdict_id=a["verdict_id"],
+                reason=a["reason"],
+                now=now,
+            )
+        if op == "reset_strikes":
+            store.reset_strikes(conn, a["lineage_id"], now=now)
+            return None
+        if op == "clear_strikes":
+            return store.clear_strikes(conn, a["lineage_id"], a["ids"], now=now)
+        if op == "open_strikes":
+            return [asdict(s) for s in store.open_strikes(conn, a["lineage_id"])]
+        if op == "add_superseded":
+            return store.add_superseded(conn, a["lineage_id"], now=now)
+        if op == "reset_superseded":
+            store.reset_superseded(conn, a["lineage_id"], now=now)
+            return None
+        if op == "hold_lineage":
+            store.hold_lineage(conn, a["lineage_id"], a["reason"], now=now)
+            return None
+        if op == "unhold_lineage":
+            store.unhold_lineage(conn, a["lineage_id"], now=now)
+            return None
+        if op == "insert_attempt":
+            store.insert_attempt(
+                conn,
+                AttemptRecord(
+                    id=a["id"],
+                    card_id=a["card_id"],
+                    lineage_id=a["lineage_id"],
+                    role=RoleName(a["role"]),
+                    offering_id=a["offering_id"],
+                    host_id=a["host_id"],
+                    base_sha=a["base_sha"],
+                    start_tree=a["start_tree"],
+                    started_at=a["started_at"],
+                    pgid=a["pgid"],
+                ),
+            )
+            return None
+        if op == "set_attempt_pgid":
+            store.set_attempt_pgid(conn, a["attempt_id"], a["pgid"])
+            return None
+        if op == "finish_attempt":
+            u = a["usage"]
+            return store.finish_attempt(
+                conn,
+                a["attempt_id"],
+                outcome=Outcome(a["outcome"]),
+                reason=a["reason"],
+                result_tree=a["result_tree"],
+                counts_as_failure=a["counts_as_failure"],
+                usage=store.AttemptUsage(**u),
+                ended_at=a["ended_at"],
+            )
+        if op == "set_attempt_content_id":
+            store.set_attempt_content_id(conn, a["attempt_id"], a["content_id"])
+            return None
+        if op == "set_attempt_size":
+            size = a["size"]
+            store.set_attempt_size(conn, a["attempt_id"], None if size is None else Size(size))
+            return None
+        if op == "insert_verdict":
+            v = Verdict(
+                card_id=a["card_id"],
+                attempt_id=a["attempt_id"],
+                head_sha=a["head_sha"],
+                patch_id=a["patch_id"],
+                diff_sha256=a["diff_sha256"],
+                verifier_offering=a["verifier_offering"],
+                served_model=a["served_model"],
+                diversity=Diversity(a["diversity"]),
+                rubric_version=a["rubric_version"],
+                verdict=VerdictValue(a["verdict"]),
+                findings=tuple(Finding(**f) for f in a["findings"]),
+                repro_tests=tuple(a["repro_tests"]),
+            )
+            return store.insert_verdict(conn, v, cost_usd=a["cost_usd"], now=now, content_id=a["content_id"])
+        if op == "find_pass":
+            r = store.find_pass_by_patch_id(
+                conn,
+                a["card_id"],
+                a["patch_id"],
+                merge_eligible=a["merge_eligible"],
+                content_id=a["content_id"],
+            )
+            return None if r is None else r.id
+        if op == "verdicts_by_patch_id":
+            rs = store.verdicts_by_patch_id(conn, a["card_id"], a["patch_id"], content_id=a["content_id"])
+            return [r.id for r in rs]
+        if op == "lineage_fails":
+            rs = store.lineage_fails_by_patch_id(
+                conn, a["card_id"], a["patch_id"], content_id=a["content_id"]
+            )
+            return [r.id for r in rs]
+        if op == "latest_verdict":
+            r = store.latest_verdict_for_card(conn, a["card_id"])
+            return None if r is None else r.id
+        if op == "enqueue_merge":
+            return store.enqueue_merge(conn, a["repo_id"], a["card_id"], patch_id=a["patch_id"], now=now)
+        if op == "set_merge_status":
+            m = store.set_merge_status(
+                conn,
+                a["merge_id"],
+                MergeStatus(a["status"]),
+                candidate_sha=a["candidate_sha"],
+                expected_old_sha=a["expected_old_sha"],
+                reason=a["reason"],
+                now=now,
+            )
+            return asdict(m)
+        if op == "list_queued_merges":
+            return [m.id for m in store.list_queued_merges(conn, a["repo_id"])]
+        if op == "get_committing":
+            return [m.id for m in store.get_committing(conn, a["repo_id"])]
+        if op == "card_merged_at":
+            return store.card_merged_at(conn, a["card_id"])
+        sys.exit(f"unknown op {op!r}")
+
+    for op, a in script:
+        try:
+            out.append(run(op, a))
+        except KeyError:
+            out.append("not_found")
+        except ValueError:
+            out.append("invalid")
+        except sqlite3.IntegrityError:
+            out.append("integrity")
+    return out
+
+
 cmd, path = sys.argv[2], sys.argv[3]
 if cmd == "schema":
     conn = db.open_db(path)
@@ -417,6 +695,8 @@ elif cmd == "dump":
     result = dump(db.open_db(path, readonly=True))
 elif cmd == "ops":
     result = ops(db.open_db(path), json.load(sys.stdin))
+elif cmd == "work":
+    result = work(db.open_db(path), json.load(sys.stdin))
 elif cmd == "write":
     conn = db.open_db(path)
     v = db.migrate(conn)
