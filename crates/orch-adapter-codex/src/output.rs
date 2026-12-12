@@ -215,10 +215,27 @@ impl Turn {
         stderr: &[u8],
         evidence: Rollout,
     ) -> Result<Report, RunFailure> {
-        let failure = self
-            .failure
-            .or_else(|| (self.reconnecting && !self.completed).then_some(Failure::Transient))
-            .or_else(|| (!success).then(|| classify(&String::from_utf8_lossy(stderr))));
+        let failure = self.failure.or_else(|| {
+            let interrupted = self.reconnecting && !self.completed;
+            if success {
+                return interrupted.then_some(Failure::Transient);
+            }
+            let diagnostics = String::from_utf8_lossy(stderr);
+            if !interrupted {
+                return Some(classify(&diagnostics));
+            }
+            // The stderr tail can include diagnostics from earlier retries. Only
+            // its last nonblank line can explain why the process finally exited.
+            let last = diagnostics
+                .trim_end()
+                .lines()
+                .next_back()
+                .unwrap_or_default();
+            Some(match classify(last) {
+                Failure::TaskFailed => Failure::Transient,
+                reason => reason,
+            })
+        });
         if let Some(reason) = failure {
             // A refusal can arrive before thread.started or turn_context. Keep
             // the refusal, but never attribute unverifiable windows to this run.

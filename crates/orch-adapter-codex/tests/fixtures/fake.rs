@@ -229,8 +229,23 @@ fn main() {
         println!(r#"{{"type":"turn.failed","error":{{"message":"UsageLimitReached"}}}}"#);
         exit(1);
     }
-    if mode == "retry" {
+    if mode == "retry" || mode.starts_with("retry-") {
         println!(r#"{{"type":"error","message":"Reconnecting... stream disconnected"}}"#);
+        match mode.as_str() {
+            "retry" => eprintln!("earlier attempt: unauthorized"),
+            "retry-auth" => eprintln!("unauthorized"),
+            "retry-limit" => eprintln!("UsageLimitReached"),
+            "retry-old-limit" => eprintln!("UsageLimitReached\nworker exited\n"),
+            "retry-limit-then-auth" => eprintln!("UsageLimitReached\nunauthorized\n"),
+            "retry-terminal" => {
+                println!(r#"{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}"#);
+                eprintln!("UsageLimitReached");
+            }
+            _ => eprintln!("worker exited"),
+        }
+        if mode != "retry" {
+            exit(1);
+        }
     }
     if mode == "terminal" {
         println!(r#"{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}"#);
