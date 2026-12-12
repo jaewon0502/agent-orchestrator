@@ -41,6 +41,21 @@ ROOT = Path(sys.argv[2]).absolute()
 SOURCE = ROOT / "source.git"
 SIDE = ROOT / "py"
 
+
+def takes_raw_names() -> bool:
+    """Whether the file system takes a name that is not UTF-8 (APFS refuses one)."""
+    probe = os.fsencode(ROOT) + b"/probe\xff"
+    try:
+        os.close(os.open(probe, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600))
+    except OSError:
+        return False
+    os.unlink(probe)
+    return True
+
+
+#: The names that are not UTF-8 are left out where the file system refuses them.
+RAW_NAMES = takes_raw_names()
+
 # ---------------------------------------------------------------------------
 # The source repository
 
@@ -101,6 +116,8 @@ BASE: dict[bytes, tuple[str, bytes | str]] = {
     b"docs/subst.txt": ("100644", b"$Format:%H$\n"),
     b"docs/guide.md": ("100644", b"guide\n"),
 }
+if not RAW_NAMES:
+    del BASE[b"odd\xff.txt"]
 
 
 def build_source() -> str:
@@ -198,7 +215,8 @@ def build_ops(c0: str) -> list[dict[str, Any]]:
     put("@S/w1/src/app.py", b"changed app\n")
     op("unlink", path=ph(b"@S/w1/README.md"))
     put("@S/w1/new.txt", b"new file\n")
-    op("write_file", path=ph(b"@S/w1/new\xfe.txt"), data=b"odd new\n".hex())
+    if RAW_NAMES:
+        op("write_file", path=ph(b"@S/w1/new\xfe.txt"), data=b"odd new\n".hex())
     put("@S/w1/copy.txt", b"changed app\n")
     put("@S/w1/app.log", b"log line\n")
     op("mkdir", path=ph(b"@S/w1/build"))
@@ -223,8 +241,9 @@ def build_ops(c0: str) -> list[dict[str, Any]]:
     # limits
     op("collect", workdir="@S/w1", base=c0, max_file_bytes=10)
     op("collect", workdir="@S/w1", base=c0, max_files=3)
-    op("collect", workdir="@S/w5", base=c0, max_files=14)
-    op("collect", workdir="@S/w5", base=c0, max_files=15)
+    files = sum(1 for mode, _ in BASE.values() if mode != gitops.GITLINK_MODE)  # 15 with RAW_NAMES
+    op("collect", workdir="@S/w5", base=c0, max_files=files - 1)
+    op("collect", workdir="@S/w5", base=c0, max_files=files)
     op("collect", workdir="@S/w1", base=c0, max_files=20)
     put("@S/w1/fresh1.txt", b"fresh content one\n")
     put("@S/w1/fresh2.txt", b"fresh content two!\n")
@@ -459,17 +478,19 @@ def call(name: str, a: dict[str, Any]) -> Any:
         case "walk":
             return walk(Path(a["path"]))
         case "status":
-            out = subprocess.run(
+            res = subprocess.run(
                 ["git", "-C", a["path"], "status", "--porcelain=v1", "-z", "--untracked-files=all"],
                 env={
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "GIT_CONFIG_NOSYSTEM": "1",
                     "HOME": str(ROOT),
                 },
-                check=True,
                 capture_output=True,
-            ).stdout
-            return out.hex()
+            )
+            if res.returncode != 0:
+                listing = sorted(os.listdir(os.fsencode(a["path"])))
+                raise AssertionError(f"git status failed: {res.stderr!r}; top level: {listing!r}")
+            return res.stdout.hex()
         case "same_commit":
             return a["a"]["commit"] == a["b"]["commit"]
     assert r is not None

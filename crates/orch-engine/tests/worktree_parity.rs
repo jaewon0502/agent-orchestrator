@@ -289,7 +289,11 @@ impl Side {
                     .env("GIT_CONFIG_NOSYSTEM", "1")
                     .env("HOME", &self.root)
                     .output()?;
-                assert!(out.status.success(), "git status");
+                assert!(
+                    out.status.success(),
+                    "git status failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
                 Value::from(hex(&out.stdout))
             }
             "same_commit" => Value::from(a["a"]["commit"] == a["b"]["commit"]),
