@@ -1311,3 +1311,78 @@ mod tests {
         assert!((or_now(Some(2.0), 5.0) - 2.0).abs() < f64::EPSILON);
     }
 }
+
+// -------------------------------------------------------------------------- manager inputs
+
+/// The applied control snapshot's part of a card-problem hold (DN-02).
+///
+/// # Errors
+/// A database failure.
+pub fn policy_hash(conn: &rusqlite::Connection) -> Result<Option<String>, StoreError> {
+    query_one(
+        conn,
+        "SELECT hash FROM policy_snapshots ORDER BY id DESC LIMIT 1",
+        &[],
+        |r| Ok(r.get(0)?),
+    )
+}
+
+/// Images observed at the enabled check places, falling back to the configured tags.
+/// Empty for installations using only the local runner.
+///
+/// # Errors
+/// A database failure or malformed host configuration.
+pub fn check_images(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError> {
+    query(
+        conn,
+        "SELECT h.id, p.image_id, h.config FROM hosts h LEFT JOIN r2_places p ON p.host_id=h.id \
+         WHERE h.enabled AND h.in_config AND h.kind IN ('docker_local','docker_remote') ORDER BY h.id",
+        &[],
+        |r| {
+            let id: String = r.get(0)?;
+            let image: Option<String> = r.get(1)?;
+            let config: Value = json(&r.get::<_, String>(2)?, "hosts", "config", &id)?;
+            Ok((
+                id,
+                image
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| config["r2_image"].as_str().unwrap_or_default().to_owned()),
+            ))
+        },
+    )
+}
+
+/// Keep the worker's end mark alongside the attempt. In particular, a successful
+/// CLI exit with a blocked report must survive until checks finish (DN-17).
+///
+/// # Errors
+/// A missing attempt or a database failure.
+pub fn set_attempt_end_mark(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    mark: &Value,
+) -> Result<(), StoreError> {
+    let n = tx.execute(
+        "UPDATE attempts SET end_mark=? WHERE id=?",
+        params![dumps(mark), attempt_id],
+    )?;
+    require(n, "attempt", attempt_id)
+}
+
+/// # Errors
+/// A database failure or unreadable end mark.
+pub fn attempt_end_mark(
+    conn: &rusqlite::Connection,
+    attempt_id: &str,
+) -> Result<Option<Value>, StoreError> {
+    let mark: Option<String> = conn
+        .query_row(
+            "SELECT end_mark FROM attempts WHERE id=?",
+            [attempt_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    mark.map(|s| json(&s, "attempts", "end_mark", attempt_id))
+        .transpose()
+}
