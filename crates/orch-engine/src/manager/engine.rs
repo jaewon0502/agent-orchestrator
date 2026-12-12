@@ -226,6 +226,35 @@ impl<'a> Engine<'a> {
         })?)
     }
 
+    /// Run each phase once. Returns whether any work advanced. A pause still
+    /// allows deterministic checks, but no new worker, judge or merge.
+    ///
+    /// # Errors
+    /// A stop read fails closed. Otherwise the first phase error is returned
+    /// after the remaining phases have had a chance to run.
+    pub fn tick(&mut self) -> Result<bool> {
+        self.stops = read::active_stops(self.conn)?;
+        if self.stops.iter().any(|s| s.scope == "all") {
+            return Ok(false);
+        }
+        let pause = crate::control::paused(self.conn);
+        let paused = pause.as_ref().copied().unwrap_or(true);
+        let mut first = pause.err().map(Error::Store);
+        let mut progress = false;
+        let mut phase = |result| match result {
+            Ok(changed) => progress |= changed,
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        };
+        phase(self.promote());
+        if !paused {
+            phase(self.schedule());
+        }
+        phase(self.dispatch_checks());
+        first.map_or(Ok(progress), Err)
+    }
+
     fn promote(&mut self) -> Result<bool> {
         let cards = self.cards()?;
         let mut advanced = false;

@@ -44,6 +44,7 @@ pub struct Check<'a> {
     pub recheck: bool,
     pub acceptance_paths: &'a [String],
     pub test_ids: &'a [String],
+    pub required_test_ids: &'a [String],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
