@@ -1,0 +1,624 @@
+//! Exercise the manager's retry and hold decisions against a real store and bare git
+//! repository. Every worker, check and verdict must be explicitly scripted.
+
+use std::collections::VecDeque;
+
+use orch_engine::gitops::{Canonical, Git, GitOptions, Run};
+use orch_engine::manager::codec::{spec_sha256, spec_to_value};
+use orch_engine::manager::ports::{
+    Check, CheckResult, Checker, Clock, Judge, Ports, Review, Verdict, Work, WorkResult, Worker,
+};
+use orch_engine::manager::{Engine, Error};
+use orch_engine::model::{Acceptance, CardKind, CardSpec, kind_str};
+use orch_engine::router::Offering;
+use orch_store::{Connection, read, work};
+use tempfile::TempDir;
+
+const MAIN: &str = "refs/heads/main";
+const CARD: &str = "C00001";
+const SIBLING: &str = "C00002";
+
+struct Fixed;
+
+impl Clock for Fixed {
+    fn now(&self) -> f64 {
+        1234.0
+    }
+}
+
+#[derive(Default)]
+struct Workers {
+    results: VecDeque<WorkResult>,
+    steps: Vec<(String, String)>,
+    seeds: Vec<Option<String>>,
+}
+
+impl Worker for Workers {
+    fn run(&mut self, job: Work<'_>) -> WorkResult {
+        assert!(job.card.id == CARD || job.card.spec.kind == CardKind::Test);
+        self.steps
+            .push((job.offering.model.clone(), job.effort.unwrap().into()));
+        self.seeds.push(job.seed_tree.map(str::to_owned));
+        self.results.pop_front().expect("unexpected attempt")
+    }
+}
+
+#[derive(Default)]
+struct Checks {
+    results: VecDeque<CheckResult>,
+    rechecks: Vec<String>,
+}
+
+impl Checker for Checks {
+    fn check(&mut self, job: Check<'_>) -> CheckResult {
+        if job.recheck {
+            self.rechecks.push(job.tree.to_owned());
+        } else {
+            assert_ne!(job.tree, job.from_tree);
+        }
+        self.results.pop_front().expect("unexpected check")
+    }
+}
+
+#[derive(Default)]
+struct Judges {
+    results: VecDeque<Verdict>,
+    concurrent_main: Option<String>,
+}
+
+impl Judge for Judges {
+    fn judge(&mut self, job: Review<'_>) -> Verdict {
+        assert!(!job.diff.is_empty());
+        if job.card.id == CARD
+            && let Some(commit) = self.concurrent_main.take()
+        {
+            // Another change landed between the attempt and queueing its PASS.
+            job.git.set_ref(MAIN, &commit).unwrap();
+        }
+        self.results.pop_front().expect("unexpected judgment")
+    }
+}
+
+fn offering(vendor: &str, model: &str) -> Offering {
+    let effort = Some("high");
+    Offering {
+        id: Offering::make_id("fake", "local", model, effort),
+        harness: "fake".into(),
+        route: "local".into(),
+        model_alias: model.into(),
+        model: model.into(),
+        effort: effort.map(str::to_owned),
+        model_vendor: vendor.into(),
+        limit_owner: vendor.into(),
+    }
+}
+
+fn chore(id: &str) -> CardSpec {
+    let mut spec = CardSpec::new(id, CardKind::Chore, "Update notes", "Write notes");
+    spec.owns_paths.push("notes.txt".into());
+    if id == SIBLING {
+        spec.depends_on.push(CARD.into());
+    }
+    spec
+}
+
+fn seed(conn: &mut Connection, repo: &str, cards: &[(&str, CardSpec)]) {
+    orch_store::write(conn, |tx| {
+        let now = Fixed.now();
+        work::insert_repo(
+            tx,
+            &work::RepoRow {
+                id: "R1".into(),
+                source_path: "source".into(),
+                canonical_path: repo.into(),
+                default_branch: "main".into(),
+                remote_url: None,
+                public: None,
+            },
+            now,
+        )?;
+        work::insert_goal(
+            tx,
+            &work::NewGoal {
+                id: "G1",
+                repo_id: "R1",
+                prompt: "Document the work",
+                state: "active",
+                milestone: None,
+                allowed_effects: &["SE0".into(), "SE1".into()],
+                created_at: None,
+            },
+            now,
+        )?;
+        let paths: Vec<_> = cards
+            .iter()
+            .flat_map(|(_, c)| c.owns_paths.clone())
+            .collect();
+        work::insert_lineage(tx, "L1", "R1", &paths, &[], now)?;
+        for (id, spec) in cards {
+            work::insert_cards(
+                tx,
+                &[work::NewCard {
+                    id,
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: &spec.slug,
+                    kind: kind_str(spec.kind),
+                    spec: &spec_to_value(spec),
+                    depends_on: &spec.depends_on,
+                    state: "waiting",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: None,
+                }],
+                now,
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn one_file(git: &Canonical, path: &str, contents: &[u8]) -> String {
+    let write = |args: &[&str], data: &[u8]| {
+        let result = git
+            .run(
+                args,
+                Run {
+                    input: Some(data),
+                    ..Run::default()
+                },
+            )
+            .unwrap();
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    let blob = write(&["hash-object", "-w", "--stdin"], contents);
+    write(
+        &["mktree"],
+        format!("100644 blob {blob}\t{path}\n").as_bytes(),
+    )
+}
+
+struct Fixture {
+    conn: Connection,
+    git: Canonical,
+    base: String,
+    changed: String,
+    offerings: Vec<Offering>,
+    worker: Workers,
+    checker: Checks,
+    judge: Judges,
+    _dir: TempDir,
+}
+
+impl Fixture {
+    fn new(siblings: bool) -> Self {
+        let mut cards = vec![(CARD, chore(CARD))];
+        if siblings {
+            cards.push((SIBLING, chore(SIBLING)));
+        }
+        Self::with_cards(&cards)
+    }
+
+    fn with_cards(cards: &[(&str, CardSpec)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r.git");
+        let git = Git::new(&dir.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", repo.to_str().unwrap()],
+            &Run::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &repo);
+        let base = git.write_tree(&Default::default()).unwrap();
+        git.set_ref(MAIN, &git.commit_for_tree(&base, None).unwrap())
+            .unwrap();
+        let changed = one_file(&git, "notes.txt", b"draft\n");
+        let mut conn = orch_store::open(dir.path().join("manager.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        seed(&mut conn, repo.to_str().unwrap(), cards);
+        Self {
+            conn,
+            git,
+            base,
+            changed,
+            offerings: vec![
+                offering("one", "amber"),
+                offering("one", "blue"),
+                offering("two", "cyan"),
+            ],
+            worker: Workers::default(),
+            checker: Checks::default(),
+            judge: Judges::default(),
+            _dir: dir,
+        }
+    }
+
+    fn engine(&mut self) -> Engine<'_> {
+        Engine::new(
+            &mut self.conn,
+            "R1",
+            &self.git,
+            &self.offerings,
+            Ports {
+                worker: &mut self.worker,
+                checker: &mut self.checker,
+                judge: &mut self.judge,
+                clock: &Fixed,
+            },
+        )
+    }
+
+    fn success(&self) -> WorkResult {
+        WorkResult::Succeeded {
+            tree: self.changed.clone(),
+            served_model: None,
+        }
+    }
+
+    fn next_commit(&self, tree: &str) -> String {
+        let parent = self.git.rev_parse(MAIN).unwrap();
+        self.git.commit_for_tree(tree, Some(&parent)).unwrap()
+    }
+
+    fn concurrent_main(&mut self) -> String {
+        let commit = self.next_commit(&self.changed);
+        self.judge.concurrent_main = Some(commit.clone());
+        commit
+    }
+}
+
+fn run_to_hold(engine: &mut Engine<'_>) -> read::CardHoldRow {
+    for _ in 0..12 {
+        assert!(
+            engine.tick().unwrap(),
+            "manager stalled before holding the card"
+        );
+        if let Some(hold) = read::card_hold(engine.connection(), CARD).unwrap() {
+            return hold;
+        }
+    }
+    panic!("expected the manager to hold the card");
+}
+
+fn blocked(tree: Option<String>) -> WorkResult {
+    WorkResult::Blocked {
+        tree,
+        reason: "needs input".into(),
+    }
+}
+
+#[test]
+fn blocked_without_a_change_skips_checks_and_judgment() {
+    for same_tree in [false, true] {
+        let mut f = Fixture::new(false);
+        f.worker
+            .results
+            .push_back(blocked(same_tree.then(|| f.base.clone())));
+        let mut engine = f.engine();
+        let hold = run_to_hold(&mut engine);
+        assert_eq!(hold.kind.as_deref(), Some("blocked"));
+        assert!(hold.facts.is_none());
+        assert!(
+            work::open_strikes(engine.connection(), "L1")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(engine.unhold(CARD, false, None).unwrap(), [CARD]);
+    }
+}
+
+#[test]
+fn blocked_changes_are_checked_then_held_with_their_resume_seed() {
+    for (result, checks) in [
+        (CheckResult::Pass, "pass"),
+        (CheckResult::Fail("red".into()), "fail"),
+        (
+            CheckResult::CardProblem("bad criteria".into()),
+            "card_problem",
+        ),
+    ] {
+        let mut f = Fixture::new(false);
+        f.worker
+            .results
+            .extend([blocked(Some(f.changed.clone())), blocked(None)]);
+        f.checker.results.push_back(result);
+        let mut engine = f.engine();
+        let hold = run_to_hold(&mut engine);
+        let facts = hold.facts.expect("changed work carries check facts");
+        assert_eq!(facts["checks"], checks);
+        assert!(facts["check_report"].is_string());
+        if checks == "fail" {
+            assert_eq!(facts["test_ids"], serde_json::json!([]));
+        }
+        let db = engine.connection();
+        assert!(work::open_strikes(db, "L1").unwrap().is_empty());
+        assert!(work::latest_verdict_for_card(db, CARD).unwrap().is_none());
+        let attempts = read::list_attempts_for_card(db, CARD).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome.as_deref(), Some("succeeded"));
+        assert!(!attempts[0].counts_as_failure);
+        if checks == "card_problem" {
+            assert_eq!(hold.kind.as_deref(), Some("card_problem"));
+            assert_eq!(facts["blocked_reason"], "needs input");
+            assert!(matches!(
+                engine.unhold(CARD, false, None),
+                Err(Error::Unchanged)
+            ));
+            assert!(matches!(
+                engine.unhold(CARD, true, None),
+                Err(Error::NoteRequired)
+            ));
+            assert_eq!(
+                engine
+                    .unhold(CARD, true, Some("retry after review"))
+                    .unwrap(),
+                [CARD]
+            );
+        } else {
+            assert_eq!(hold.kind.as_deref(), Some("blocked"));
+            assert_eq!(engine.unhold(CARD, false, None).unwrap(), [CARD]);
+        }
+        run_to_hold(&mut engine);
+        assert!(f.checker.results.is_empty());
+        assert_eq!(f.worker.seeds, [None, Some(f.changed)]);
+    }
+}
+
+#[test]
+fn a_card_problem_compares_main_trees_not_commit_ids() {
+    let mut f = Fixture::new(false);
+    f.worker.results.push_back(f.success());
+    f.checker
+        .results
+        .push_back(CheckResult::CardProblem("bad criteria".into()));
+    let hold = run_to_hold(&mut f.engine());
+    let fp = work::HoldFingerprint::from_value(&hold.fingerprint.unwrap()).unwrap();
+    assert_eq!(fp.spec_sha256, spec_sha256(&chore(CARD)));
+    assert_eq!(fp.base_tree.as_ref(), Some(&f.base));
+    f.git.set_ref(MAIN, &f.next_commit(&f.base)).unwrap();
+    assert!(matches!(
+        f.engine().unhold("L1", false, None),
+        Err(Error::Unchanged)
+    ));
+    f.git.set_ref(MAIN, &f.next_commit(&f.changed)).unwrap();
+    assert_eq!(f.engine().unhold(CARD, false, None).unwrap(), [CARD]);
+    assert_eq!(
+        read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+        "waiting"
+    );
+}
+
+#[test]
+fn worker_check_and_verdict_strikes_escalate_then_hold_the_lineage() {
+    let mut f = Fixture::new(true);
+    f.worker.results = [
+        WorkResult::Failed("task failed".into()),
+        f.success(),
+        f.success(),
+    ]
+    .into();
+    f.checker.results = [CheckResult::Fail("red".into()), CheckResult::Pass].into();
+    f.judge.results.push_back(Verdict {
+        pass: false,
+        served_model: Some("cyan-1".into()),
+    });
+    let cross_vendor = f.offerings[2].id.clone();
+    let mut engine = f.engine();
+    assert_eq!(run_to_hold(&mut engine).kind.as_deref(), Some("strikes"));
+    let db = engine.connection();
+    let lineage = read::get_lineage(db, "L1").unwrap().unwrap();
+    assert!(lineage.held);
+    assert_eq!(lineage.strikes, 3);
+    assert_eq!(
+        read::card_hold(db, SIBLING)
+            .unwrap()
+            .unwrap()
+            .kind
+            .as_deref(),
+        Some("strikes")
+    );
+    let strikes = work::open_strikes(db, "L1").unwrap();
+    assert_eq!(strikes.len(), 3);
+    let verdict = work::latest_verdict_for_card(db, CARD).unwrap().unwrap();
+    assert_eq!(verdict.verdict, "FAIL");
+    assert_eq!(verdict.verifier_offering, cross_vendor);
+    assert_eq!(verdict.diversity, "cross_vendor");
+    assert_eq!(strikes[2].verdict_id.as_ref(), Some(&verdict.id));
+    assert_eq!(engine.unhold("L1", false, None).unwrap(), [CARD, SIBLING]);
+    assert!(
+        work::open_strikes(engine.connection(), "L1")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !read::get_lineage(engine.connection(), "L1")
+            .unwrap()
+            .unwrap()
+            .held
+    );
+    assert_eq!(
+        f.worker.steps,
+        [
+            ("amber".into(), "medium".into()),
+            ("amber".into(), "high".into()),
+            ("blue".into(), "high".into())
+        ]
+    );
+}
+
+#[test]
+fn a_cross_vendor_route_serving_the_build_model_cannot_authorize_a_merge() {
+    let mut f = Fixture::new(false);
+    f.worker.results.push_back(f.success());
+    f.checker.results.push_back(CheckResult::Pass);
+    f.judge.results.push_back(Verdict {
+        pass: true,
+        served_model: Some("amber-2026".into()),
+    });
+    let cross_vendor = f.offerings[2].id.clone();
+    let mut engine = f.engine();
+    for _ in 0..5 {
+        engine.tick().unwrap();
+        if work::latest_verdict_for_card(engine.connection(), CARD)
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+    }
+    let db = engine.connection();
+    let verdict = work::latest_verdict_for_card(db, CARD).unwrap().unwrap();
+    assert_eq!(verdict.verdict, "PASS");
+    assert_eq!(verdict.verifier_offering, cross_vendor);
+    assert_eq!(verdict.diversity, "same_model_fresh");
+    assert_eq!(read::get_card(db, CARD).unwrap().unwrap().state, "judging");
+    assert!(work::list_queued_merges(db, "R1").unwrap().is_empty());
+    assert!(work::open_strikes(db, "L1").unwrap().is_empty());
+    assert_eq!(f.git.tree_of(MAIN).unwrap(), f.base);
+}
+
+#[test]
+fn a_new_policy_or_rebuilt_check_image_releases_a_card_problem() {
+    let mut f = Fixture::new(false);
+    // These are applied configuration rows, including the observed id behind a stable tag.
+    let apply = |conn: &mut Connection, sql: &str| {
+        orch_store::write(conn, |tx| {
+            tx.execute_batch(sql)?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    apply(
+        &mut f.conn,
+        r#"
+        INSERT INTO policy_snapshots(hash, files, applied_at) VALUES ('original', '{}', 1);
+        INSERT INTO hosts(id, kind, enabled, config, updated_at)
+            VALUES ('local', 'docker_local', 1, '{"r2_image":"checks:latest"}', 1);
+        INSERT INTO r2_places(host_id, image_id, updated_at) VALUES ('local', 'first', 1);
+    "#,
+    );
+    for change in [
+        "UPDATE r2_places SET image_id = 'rebuilt' WHERE host_id = 'local'",
+        "INSERT INTO policy_snapshots(hash, files, applied_at) VALUES ('next', '{}', 2)",
+    ] {
+        f.worker.results.push_back(f.success());
+        f.checker
+            .results
+            .push_back(CheckResult::CardProblem("bad criteria".into()));
+        run_to_hold(&mut f.engine());
+        assert!(matches!(
+            f.engine().unhold(CARD, false, None),
+            Err(Error::Unchanged)
+        ));
+        apply(&mut f.conn, change);
+        assert_eq!(f.engine().unhold(CARD, false, None).unwrap(), [CARD]);
+    }
+}
+
+fn pass() -> Verdict {
+    Verdict {
+        pass: true,
+        served_model: Some("cyan-1".into()),
+    }
+}
+
+#[test]
+fn an_empty_candidate_already_on_main_needs_a_passing_recheck_to_close() {
+    for succeeds in [true, false] {
+        let mut f = Fixture::new(false);
+        let main = f.concurrent_main();
+        f.judge.results.push_back(pass());
+        f.worker.results.push_back(f.success());
+        f.checker.results.push_back(CheckResult::Pass);
+        if succeeds {
+            // Closing without a commit still answers the card's earlier strike (DN-30).
+            f.worker
+                .results
+                .push_front(WorkResult::Failed("first attempt".into()));
+            f.checker.results.push_back(CheckResult::Pass);
+            let mut engine = f.engine();
+            for _ in 0..8 {
+                if !engine.tick().unwrap() {
+                    break;
+                }
+            }
+            let db = engine.connection();
+            assert_eq!(read::get_card(db, CARD).unwrap().unwrap().state, "merged");
+            assert_eq!(work::get_merge(db, "M1").unwrap().unwrap().status, "merged");
+            let event = read::list_events(db, None, None, 100)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.kind == "merged" && e.subject_ids["card"] == CARD)
+                .expect("merged event");
+            assert_eq!(event.payload["already_in_main"], true);
+            assert_eq!(event.payload["commit"], main);
+        } else {
+            f.checker
+                .results
+                .push_back(CheckResult::Fail("main is red".into()));
+            let hold = run_to_hold(&mut f.engine());
+            assert_eq!(hold.kind.as_deref(), Some("card_problem"));
+            assert_eq!(
+                work::get_merge(&f.conn, "M1").unwrap().unwrap().status,
+                "failed"
+            );
+        }
+        assert_eq!(f.checker.rechecks, [f.changed]);
+        assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn an_empty_patch_that_would_land_only_acceptance_files_is_held_without_rechecking() {
+    let mut test = CardSpec::new("tests", CardKind::Test, "Test notes", "Add a red test");
+    test.owns_paths.push("test_notes.py".into());
+    let mut build = CardSpec::new("build", CardKind::Build, "Notes", "Write notes");
+    build.owns_paths.push("notes.txt".into());
+    build.acceptance = Some(Acceptance {
+        card: SIBLING.into(),
+        paths: test.owns_paths.clone(),
+        test_ids: vec!["test_notes".into()],
+    });
+    let mut f = Fixture::with_cards(&[(SIBLING, test), (CARD, build)]);
+    // The competing commit has notes.txt. The build has both notes.txt and its pinned test.
+    let main = f.concurrent_main();
+    let tests = one_file(
+        &f.git,
+        "test_notes.py",
+        b"def test_notes():\n    assert open('notes.txt').read().strip() == 'draft'\n",
+    );
+    let both = f
+        .git
+        .overlay(&f.changed, &tests, &["test_notes.py"])
+        .unwrap();
+    f.worker.results = [tests.clone(), both]
+        .map(|tree| WorkResult::Succeeded {
+            tree,
+            served_model: None,
+        })
+        .into();
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge.results = [pass(), pass()].into();
+    let hold = run_to_hold(&mut f.engine());
+    assert_eq!(hold.kind.as_deref(), Some("card_problem"));
+    assert_eq!(
+        work::get_merge(&f.conn, "M1").unwrap().unwrap().status,
+        "failed"
+    );
+    assert_eq!(
+        read::list_attempts_for_card(&f.conn, CARD).unwrap()[0].start_tree,
+        tests
+    );
+    assert!(f.checker.rechecks.is_empty());
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    let fp = work::HoldFingerprint::from_value(&hold.fingerprint.unwrap()).unwrap();
+    let pinned = read::get_card(&f.conn, SIBLING).unwrap().unwrap();
+    assert!(pinned.acceptance_ref.is_some());
+    assert_eq!(fp.acceptance_ref, pinned.acceptance_ref);
+}
