@@ -1,7 +1,7 @@
 {
   "about": "Screen 2 for an ML goal that chose competition Docker scoring while Docker is off: the environment step fails with the metric_docker_down menu ([1] start Docker and retry, [2] score locally this time, which goes back to the blueprint); [1] after Docker is up finishes preparation. Checks themselves never need Docker (DESIGN.md §25.3).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -282,9 +282,16 @@
           "approval_mode": "review_important",
           "playbook": "hillclimb",
           "playbook_reason": {
-            "key": "playbook.hillclimb",
+            "key": "playbook.signal.metric_words",
             "args": {},
-            "text_args": {}
+            "text_args": {
+              "words": {
+                "text": "F1 · 0.85 · 올려",
+                "origin": "human",
+                "tainted": false,
+                "truncated": false
+              }
+            }
           },
           "playbook_auto": true,
           "arena": null,
@@ -387,10 +394,8 @@
         "step": "environment",
         "status": "failed",
         "detail": {
-          "key": "prepare.environment",
-          "args": {
-            "reason": "docker_down"
-          },
+          "key": "prepare.detail.docker_down",
+          "args": {},
           "text_args": {}
         }
       }
@@ -594,9 +599,16 @@
             "approval_mode": "review_important",
             "playbook": "hillclimb",
             "playbook_reason": {
-              "key": "playbook.hillclimb",
+              "key": "playbook.signal.metric_words",
               "args": {},
-              "text_args": {}
+              "text_args": {
+                "words": {
+                  "text": "F1 · 0.85 · 올려",
+                  "origin": "human",
+                  "tainted": false,
+                  "truncated": false
+                }
+              }
             },
             "playbook_auto": true,
             "arena": null,
@@ -646,10 +658,8 @@
               ]
             ],
             "failed_detail": {
-              "key": "prepare.environment",
-              "args": {
-                "reason": "docker_down"
-              },
+              "key": "prepare.detail.docker_down",
+              "args": {},
               "text_args": {}
             },
             "log_tail": []
@@ -905,9 +915,16 @@
               "approval_mode": "review_important",
               "playbook": "hillclimb",
               "playbook_reason": {
-                "key": "playbook.hillclimb",
+                "key": "playbook.signal.metric_words",
                 "args": {},
-                "text_args": {}
+                "text_args": {
+                  "words": {
+                    "text": "F1 · 0.85 · 올려",
+                    "origin": "human",
+                    "tainted": false,
+                    "truncated": false
+                  }
+                }
               },
               "playbook_auto": true,
               "arena": null,

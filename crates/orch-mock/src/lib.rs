@@ -23,12 +23,20 @@
 //! `orch_contract::derive_limit_row` at the current time (DESIGN.md §33), and a row whose
 //! derivation changes as time passes is sent as `limit_upsert`.
 //!
+//! Every limit row is derived, or the scenario does not load: the snapshot's `limits` is empty
+//! (the start rows come from `quota`), and a `limits` or `limit_upsert` row in the script or a
+//! response (an account the engine has just learned of, such as after `cli_recheck`) is the row
+//! `derive_limit_row` gives for its account with no observation yet. A `quota` account of that
+//! name has the same vendor and no observations (observations go in `quota`), and a `limits`
+//! set names an account once. The Mock then keeps deriving that account: a `limit_upsert` adds
+//! it to the quota accounts or updates the one of that name, and a `limits` set replaces them.
+//!
 //! A response with a `challenge` (`needs_confirm`) opens that challenge; `confirm{challenge_id}`
 //! then answers only for an open challenge, once, before its `expires_at` (DESIGN.md §27.5):
 //! an id the Mock never gave is `rejected` with `challenge_unknown`, a used or late one with
 //! `confirm_expired`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -114,6 +122,13 @@ pub enum ScenarioError {
         event: Box<UxEvent>,
         error: ReduceError,
     },
+    /// A limit row the scenario writes that the Mock would not derive (DESIGN.md §33).
+    LimitRow {
+        /// The scenario file's name; `None` for a scenario not loaded by name.
+        scenario: Option<String>,
+        account: String,
+        reason: String,
+    },
 }
 
 impl fmt::Display for ScenarioError {
@@ -128,6 +143,16 @@ impl fmt::Display for ScenarioError {
                 event.seq,
                 serde_json::to_string(&event.body).unwrap_or_default()
             ),
+            Self::LimitRow {
+                scenario,
+                account,
+                reason,
+            } => {
+                if let Some(name) = scenario {
+                    write!(f, "scenario {name}: ")?;
+                }
+                write!(f, "the limit row of account {account} {reason}")
+            }
         }
     }
 }
@@ -173,6 +198,9 @@ pub struct MockEngine {
     requests: Vec<ActionRequest>,
     /// Challenges the Mock gave: id to (`expires_at`, used).
     challenges: BTreeMap<String, (f64, bool)>,
+    /// The accounts whose limit rows the Mock derives: the scenario's `quota`, changed by the
+    /// scripted limit rows sent so far.
+    quota: Vec<QuotaAccount>,
 }
 
 impl MockEngine {
@@ -181,16 +209,28 @@ impl MockEngine {
         let path = scenario_dir().join(format!("{name}.json"));
         let text = std::fs::read_to_string(&path)
             .map_err(|e| ScenarioError::Read(format!("{}: {e}", path.display())))?;
-        Self::from_json(&text)
+        Self::from_named(&text, name)
+    }
+
+    /// The scenario `text` of the file `name`: its errors name the scenario.
+    fn from_named(text: &str, name: &str) -> Result<Self, ScenarioError> {
+        Self::build(parse(text)?, Some(name))
     }
 
     pub fn from_json(text: &str) -> Result<Self, ScenarioError> {
-        let scenario: Scenario =
-            serde_json::from_str(text).map_err(|e| ScenarioError::Parse(e.to_string()))?;
-        Self::new(scenario)
+        Self::new(parse(text)?)
     }
 
     pub fn new(scenario: Scenario) -> Result<Self, ScenarioError> {
+        Self::build(scenario, None)
+    }
+
+    fn build(scenario: Scenario, name: Option<&str>) -> Result<Self, ScenarioError> {
+        check_limit_rows(&scenario).map_err(|(account, reason)| ScenarioError::LimitRow {
+            scenario: name.map(str::to_owned),
+            account,
+            reason,
+        })?;
         let mut last = 0.0;
         for step in &scenario.script {
             if !step.after_s.is_finite() || step.after_s < last {
@@ -216,6 +256,7 @@ impl MockEngine {
             state.limits = quota_rows(&scenario.quota, start);
         }
         let used = vec![false; scenario.responses.len()];
+        let quota = scenario.quota.clone();
         let mut mock = Self {
             scenario,
             start,
@@ -227,6 +268,7 @@ impl MockEngine {
             sent: Vec::new(),
             requests: Vec::new(),
             challenges: BTreeMap::new(),
+            quota,
         };
         mock.advance(0.0)?;
         Ok(mock)
@@ -294,10 +336,10 @@ impl MockEngine {
             }
             let body = step.event.clone();
             self.next_step += 1;
-            self.send(body, at)?;
+            self.send_scripted(body, at)?;
         }
-        if !self.scenario.quota.is_empty() {
-            let rows = quota_rows(&self.scenario.quota, self.now);
+        if !self.quota.is_empty() {
+            let rows = quota_rows(&self.quota, self.now);
             let key = |r: &LimitRow| (r.account.clone(), r.window.clone());
             let same_keys = rows.len() == self.state.limits.len()
                 && rows
@@ -357,6 +399,34 @@ impl MockEngine {
         self.advance(rest)
     }
 
+    /// Send an event of the script or of a response. Its limit rows are the rows the Mock
+    /// derives for their accounts (checked at load), so it keeps deriving those accounts.
+    fn send_scripted(&mut self, body: UxEventBody, at: f64) -> Result<(), ScenarioError> {
+        let (replace, rows) = match &body {
+            UxEventBody::Limits { limits } => (true, limits.clone()),
+            UxEventBody::LimitUpsert { limit } => (false, vec![limit.clone()]),
+            _ => return self.send(body, at),
+        };
+        self.send(body, at)?;
+        if replace {
+            self.quota.clear();
+        }
+        for row in rows {
+            let account = QuotaAccount {
+                account: row.account,
+                vendor: row.vendor,
+                unobserved_source: row.source,
+                concurrency_cap: row.concurrency_cap,
+                observations: Vec::new(),
+            };
+            match self.quota.iter_mut().find(|a| a.account == account.account) {
+                Some(known) => *known = account,
+                None => self.quota.push(account),
+            }
+        }
+        Ok(())
+    }
+
     fn send(&mut self, body: UxEventBody, at: f64) -> Result<(), ScenarioError> {
         let event = UxEvent {
             run_id: self.state.run_id.clone(),
@@ -384,6 +454,69 @@ impl MockEngine {
             Ok(())
         }
     }
+}
+
+fn parse(text: &str) -> Result<Scenario, ScenarioError> {
+    serde_json::from_str(text).map_err(|e| ScenarioError::Parse(e.to_string()))
+}
+
+/// The first limit row the scenario writes that the Mock would not derive, as (account, why):
+/// any row in the snapshot (the start rows come from `quota`), a second row for one account in
+/// a scripted `limits` set, or a scripted `limits` or `limit_upsert` row that is not the row
+/// `derive_limit_row` gives for its account with no observation yet, or that names a `quota`
+/// account of another vendor or with observations.
+fn check_limit_rows(scenario: &Scenario) -> Result<(), (String, String)> {
+    if let Some(row) = scenario.snapshot.limits.first() {
+        let why = "is in the snapshot: the start rows come from `quota`";
+        return Err((row.account.clone(), why.into()));
+    }
+    let scripted = scenario
+        .script
+        .iter()
+        .map(|s| &s.event)
+        .chain(scenario.responses.iter().flat_map(|r| &r.events));
+    for body in scripted {
+        let rows = match body {
+            UxEventBody::Limits { limits } => limits.as_slice(),
+            UxEventBody::LimitUpsert { limit } => std::slice::from_ref(limit),
+            _ => continue,
+        };
+        let mut seen = BTreeSet::new();
+        for row in rows {
+            let account = LimitAccount {
+                account: &row.account,
+                vendor: &row.vendor,
+                unobserved_source: row.source,
+            };
+            let derived =
+                derive_limit_row(&account, None, row.concurrency_cap, scenario.snapshot.at);
+            let quota = scenario.quota.iter().find(|q| q.account == row.account);
+            let why = if !seen.insert(row.account.as_str()) {
+                "is in the `limits` set twice: the Mock derives one row for an account with no \
+                 observation"
+                    .into()
+            } else if *row != derived {
+                format!(
+                    "is not the row derive_limit_row gives for it with no observation yet ({}); \
+                     observations go in `quota`",
+                    serde_json::to_string(&derived).unwrap_or_default()
+                )
+            } else if let Some(q) = quota.filter(|q| q.vendor != row.vendor) {
+                format!(
+                    "has vendor {}, but `quota` gives it {}",
+                    row.vendor, q.vendor
+                )
+            } else if quota.is_some_and(|q| !q.observations.is_empty()) {
+                "has no observation, but `quota` observes the account: its rows come from those \
+                 observations"
+                    .into()
+            } else {
+                continue;
+            };
+            return Err((row.account.clone(), why));
+        }
+    }
+    Ok(())
 }
 
 /// The limit rows of every account at `now`: one per observed window (the latest observation
@@ -494,7 +627,7 @@ impl EngineClient for MockEngine {
                 .insert(c.challenge_id.clone(), (c.expires_at, false));
         }
         for body in events {
-            self.send(body, self.now)
+            self.send_scripted(body, self.now)
                 .map_err(|e| ClientError::Protocol(e.to_string()))?;
         }
         Ok(ActionResponse {
@@ -533,5 +666,24 @@ fn rejected(request_id: &str, code: &str, key: MessageKey) -> ActionResponse {
         challenge: None,
         effects: Vec::new(),
         result: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MockEngine, scenario_dir};
+
+    #[test]
+    fn a_named_scenario_names_itself_and_the_account_of_a_refused_limit_row() {
+        let text = std::fs::read_to_string(scenario_dir().join("home_single_judge.json")).unwrap();
+        let mut scenario: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // The agy row the recheck sends, with a usage share no observation gives.
+        scenario.pointer_mut("/responses/2/events/0/limit").unwrap()["used_pct"] = 10.into();
+        let err = MockEngine::from_named(&scenario.to_string(), "home_single_judge").unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("scenario home_single_judge: the limit row of account acct-agy "),
+            "{err}"
+        );
     }
 }

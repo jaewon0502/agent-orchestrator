@@ -73,8 +73,6 @@ pub enum TodoKind {
     AgyLogin,
     #[serde(rename = "offering_token")]
     OfferingToken,
-    #[serde(rename = "r2_place_missing")]
-    R2PlaceMissing,
     #[serde(rename = "no_cross_verifier")]
     NoCrossVerifier,
     #[serde(rename = "baseline_blocked")]
@@ -114,7 +112,7 @@ pub enum TodoKind {
 }
 
 impl TodoKind {
-    pub const ALL: [TodoKind; 36] = [
+    pub const ALL: [TodoKind; 35] = [
         TodoKind::ResumeAll,
         TodoKind::ResumePause,
         TodoKind::ResumeScope,
@@ -132,7 +130,6 @@ impl TodoKind {
         TodoKind::TokenAge,
         TodoKind::AgyLogin,
         TodoKind::OfferingToken,
-        TodoKind::R2PlaceMissing,
         TodoKind::NoCrossVerifier,
         TodoKind::BaselineBlocked,
         TodoKind::CliStopped,
@@ -173,7 +170,6 @@ impl TodoKind {
             TodoKind::TokenAge => "token_age",
             TodoKind::AgyLogin => "agy_login",
             TodoKind::OfferingToken => "offering_token",
-            TodoKind::R2PlaceMissing => "r2_place_missing",
             TodoKind::NoCrossVerifier => "no_cross_verifier",
             TodoKind::BaselineBlocked => "baseline_blocked",
             TodoKind::CliStopped => "cli_stopped",
@@ -198,6 +194,7 @@ impl TodoKind {
 
 /// DESIGN.md §27.4 `ChoiceOption`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ChoiceOption {
     pub value: String,
@@ -206,6 +203,7 @@ pub struct ChoiceOption {
 
 /// DESIGN.md §27.4 `ParamSpec`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ParamSpec {
     pub name: String,
@@ -219,6 +217,7 @@ pub struct ParamSpec {
 
 /// DESIGN.md §27.4 `ActionSpec`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, try_from = "ActionSpecWire")]
 pub struct ActionSpec {
     #[serde(default)]
@@ -237,6 +236,7 @@ pub struct ActionSpec {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ActionSpecWire {
     #[serde(default)]

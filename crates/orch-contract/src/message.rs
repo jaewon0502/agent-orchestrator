@@ -24,6 +24,7 @@ pub struct MessageRef {
 
 /// DESIGN.md §27.2 `PlainMessageRef`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PlainMessageRef {
     pub key: MessageKey,
