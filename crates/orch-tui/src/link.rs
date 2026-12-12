@@ -44,6 +44,20 @@ pub enum Sync {
     Events(usize),
 }
 
+/// The two choices after a hillclimb goal exhausts its experiment budget (§25.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HillclimbChoice {
+    More,
+    Finish,
+}
+
+/// Accept the suggested gardening work or dismiss the lesson (§26.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LessonDecision {
+    Accept,
+    Dismiss,
+}
+
 pub struct EngineLink<C> {
     client: C,
     state: Option<ScreenState>,
@@ -194,6 +208,16 @@ impl<C: EngineClient> EngineLink<C> {
         params: ActionParams,
         menu: Option<&ActionSpec>,
     ) -> Result<ActionResponse, LinkError> {
+        let request = self.request_on(request_id, target, params)?;
+        self.act_from(&request, menu)
+    }
+
+    fn request_on(
+        &self,
+        request_id: String,
+        target: TargetRef,
+        params: ActionParams,
+    ) -> Result<ActionRequest, LinkError> {
         let board = &self.snapshot().ok_or(LinkError::Offline)?.todo;
         let action = params.action();
         let mut rows = board.decide_now.iter().chain(&board.fyi).filter(|item| {
@@ -204,22 +228,19 @@ impl<C: EngineClient> EngineLink<C> {
         if rows.next().is_some() {
             return Err(LinkError::InvalidAction);
         }
-        self.act_from(
-            &ActionRequest {
-                request_id,
-                action,
-                item_id: row.map(|item| item.item_id.clone()),
-                target: Some(target),
-                params,
-                expect: Expect {
-                    snapshot_seq: None,
-                    item_version: row.map(|item| item.version),
-                    blueprint: None,
-                    merge_id: None,
-                },
+        Ok(ActionRequest {
+            request_id,
+            action,
+            item_id: row.map(|item| item.item_id.clone()),
+            target: Some(target),
+            params,
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: row.map(|item| item.version),
+                blueprint: None,
+                merge_id: None,
             },
-            menu,
-        )
+        })
     }
 
     fn act_from(

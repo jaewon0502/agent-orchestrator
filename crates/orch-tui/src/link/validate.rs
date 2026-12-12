@@ -128,6 +128,20 @@ impl Pending {
                     || (target.kind == Kind::Repo && &target.id == repo_id)
             }
             (Some((_, id)), Event::Undo { merge_id, .. }) => id == merge_id,
+            (
+                Some((target, _)),
+                Event::BriefingReady {
+                    goal_id: Some(id), ..
+                },
+            ) => target.kind == Kind::Goal && target.id == *id,
+            (Some((target, _)), Event::GoalUpsert { goal })
+                if target.kind == Kind::Goal && target.id == goal.goal_id =>
+            {
+                s.goals
+                    .iter()
+                    .find(|old| old.goal_id == goal.goal_id)
+                    .is_some_and(|old| old.briefing_id != goal.briefing_id)
+            }
             _ => false,
         }
     }
@@ -149,6 +163,11 @@ impl Pending {
         }
         if self.via_diagnosis {
             return diagnosis::offers_diagnosis(row);
+        }
+        if self.challenge.op == ActionKind::HillclimbDecide
+            && decisions::hillclimb_goal(s, row).is_none()
+        {
+            return false;
         }
         if self.challenge.op == ActionKind::PackageDecide
             && !row
@@ -252,6 +271,7 @@ pub(super) fn check(
             return Err(invalid);
         }
         let spec = match &r.params {
+            P::HillclimbDecide { choice, .. } => decisions::hillclimb_spec(item, choice),
             P::Se4Decide { decision, .. } | P::PackageDecide { decision, .. } => {
                 decisions::decision_spec(item, &r.params, decision)
             }
@@ -293,6 +313,25 @@ pub(super) fn check(
     let specs = [row.map(|(_, spec)| spec), menu, context];
     let valid = match &r.params {
         P::RecoveryResume { .. } | P::ExitChoice { .. } => return super::session::check(s, r),
+        P::HillclimbDecide { goal_id, .. } => {
+            decisions::hillclimb_goal(s, row.ok_or(invalid)?.0) == Some(goal_id.as_str())
+        }
+        P::LessonAccept { lesson_id } | P::LessonDismiss { lesson_id } => {
+            let (item, _) = row.ok_or(invalid)?;
+            let target = item.target.as_ref().ok_or(invalid)?;
+            target.kind == Kind::Lesson
+                && target.id == *lesson_id
+                && parse_id(lesson_id, Some(Kind::Lesson)).is_ok()
+                && item.kind == TodoKind::LessonSuggest
+                && item.urgency == orch_contract::Urgency::Fyi
+                && s.todo.fyi.iter().any(|i| i.item_id == item.item_id)
+                && item
+                    .actions
+                    .iter()
+                    .filter(|a| a.action == Some(r.action))
+                    .count()
+                    == 1
+        }
         P::TodoDismiss { item_id } => {
             let (item, _) = row.ok_or(invalid)?;
             item_id == &item.item_id
@@ -412,7 +451,7 @@ pub(super) fn check(
                 && r.expect
                     .merge_id
                     .as_ref()
-                    .is_some_and(|id| !id.trim().is_empty())
+                    .is_some_and(|id| parse_id(id, Some(Kind::Merge)).is_ok())
         }
         _ => true,
     };
