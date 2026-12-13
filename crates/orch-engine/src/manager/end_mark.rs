@@ -84,9 +84,14 @@ impl EndMark {
             .map(|s| redact(s).chars().take(500).collect::<String>());
         let outcome = enum_text(&self.outcome);
         let (usage, level, payload) = match source {
+            // `_after_attempt`: a counted failure or a dropped leak is a warning.
             Source::Worker(served) => (
                 served,
-                Level::Info,
+                if self.leaked || self.counts_as_failure {
+                    Level::Warn
+                } else {
+                    Level::Info
+                },
                 json!({"outcome":outcome,"changed":self.changed}),
             ),
             Source::Restart => (

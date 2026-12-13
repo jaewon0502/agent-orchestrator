@@ -130,7 +130,26 @@ impl Engine<'_> {
                 Source::Worker(work::Usage::default()),
                 handoff,
                 now,
-            )
+            )?;
+            if mark.leaked {
+                // `_on_leak`: any secret in the output is a high event. The engine
+                // registers no credential values, so `registered` is always false
+                // here and the offering stays on.
+                event(
+                    tx,
+                    "leak_detected",
+                    Level::High,
+                    &[
+                        ("card", &c.id),
+                        ("lineage", &c.lineage_id),
+                        ("attempt", id),
+                        ("offering", &used.id),
+                    ],
+                    json!({"registered": false}),
+                    now,
+                )?;
+            }
+            Ok(())
         })?;
         Ok(())
     }

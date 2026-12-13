@@ -1133,6 +1133,40 @@ fn every_ended_attempt_that_is_not_checked_leaves_a_handoff() {
 }
 
 #[test]
+fn a_dropped_leak_is_a_high_event_and_its_end_a_warning() {
+    // `_on_leak` and `_after_attempt` in the reference.
+    let finished_and_leak = |result: WorkResult| {
+        let mut f = Fixture::new(false);
+        f.worker.results.push_back(result);
+        assert!(f.engine().tick().unwrap());
+        let events = read::list_events(&f.conn, None, None, 100).unwrap();
+        let finished = events
+            .iter()
+            .find(|e| e.kind == "attempt_finished")
+            .unwrap()
+            .clone();
+        let leak = events.iter().find(|e| e.kind == "leak_detected").cloned();
+        (f.offerings[0].id.clone(), finished, leak)
+    };
+    let (offering, finished, leak) =
+        finished_and_leak(WorkResult::Infra(WorkerFailure::SensitiveOutput));
+    assert_eq!(finished.level, "warn");
+    let leak = leak.expect("a leak is reported");
+    assert_eq!(leak.level, "high");
+    assert_eq!(leak.payload["registered"], false);
+    assert_eq!(leak.subject_ids["offering"], offering);
+    assert_eq!(leak.subject_ids["card"], CARD);
+    assert!(leak.n > finished.n);
+
+    let (_, finished, leak) = finished_and_leak(WorkResult::Failed("bad result".into()));
+    assert_eq!(finished.level, "warn");
+    assert!(leak.is_none());
+    let (_, finished, leak) = finished_and_leak(WorkResult::Infra(WorkerFailure::Transient));
+    assert_eq!(finished.level, "info");
+    assert!(leak.is_none());
+}
+
+#[test]
 fn restart_leaves_a_handoff_for_a_replayed_strike_and_a_resumed_snapshot() {
     // Review #77-1: `_recover_marked` and `_save_restart_seed` in the reference.
     let mut f = Fixture::new(false);
