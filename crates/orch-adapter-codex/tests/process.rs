@@ -70,7 +70,8 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
     f.spec().check_login(TIME).unwrap();
     // Simulate a concurrent fork retaining the directory descriptor past the next launch.
     let mut inherited = Vec::new();
-    for (role, prompt) in [(WorkerRole::R0, "judge"), (WorkerRole::R1, "build\n한글")] {
+    // R0 stays refused until DESIGN decides Codex's R0 tool lock (§7.2).
+    for (role, prompt) in [(WorkerRole::R1, "build"), (WorkerRole::R1, "build\n한글")] {
         let mut spec = orch_harness::LaunchSpec::new(
             role,
             &f.cli,
@@ -127,6 +128,8 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
             .lines()
             .flat_map(|line| adapter.parse_stdout_line(line))
             .map(|event| event.body)
+            // Lines without a normalized event carry only their raw object (leak scan).
+            .filter(|body| *body != EventBody::Unknown)
             .collect();
         let [
             EventBody::Init(init),

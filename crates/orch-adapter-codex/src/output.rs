@@ -15,7 +15,7 @@ pub struct Usage {
 impl Usage {
     pub(crate) fn parse(v: &Value) -> Result<Self, Failure> {
         let number = |k: &str| v[k].as_u64().ok_or(Failure::MalformedOutput);
-        Ok(Self {
+        let usage = Self {
             input: number("input_tokens")?,
             cached_input: number("cached_input_tokens")?,
             output: number("output_tokens")?,
@@ -24,7 +24,12 @@ impl Usage {
                 .filter(|v| !v.is_null())
                 .map(|_| number("reasoning_output_tokens"))
                 .transpose()?,
-        })
+        };
+        // Codex counts cached input inside the input total. Shared by both parsers.
+        if usage.cached_input > usage.input {
+            return Err(Failure::MalformedOutput);
+        }
+        Ok(usage)
     }
 }
 
@@ -351,6 +356,25 @@ mod tests {
                 r#"{"code":"billing_error","status":429}"#,
                 Failure::LimitReached,
             ),
+            // Since the shared `stream_error` (d4ef097) the standalone runner also reads a
+            // bare status and prefers a specific vendor code over a message. Before it:
+            // 503 and 401 were TaskFailed, the two coded cases LoginRequired and Transient.
+            (r#"{"status":503}"#, Failure::Transient),
+            (r#"{"http_status":502}"#, Failure::Transient),
+            (r#"{"status":401}"#, Failure::LoginRequired),
+            (
+                r#"{"code":"model_not_found","message":"unauthorized"}"#,
+                Failure::TaskFailed,
+            ),
+            (
+                r#"{"code":"invalid_request_error","message":"stream disconnected"}"#,
+                Failure::TaskFailed,
+            ),
+            // Quota in the message still wins over any code.
+            (
+                r#"{"code":"invalid_request_error","message":"usage limit"}"#,
+                Failure::LimitReached,
+            ),
         ] {
             let mut turn = Turn::default();
             let input = format!(
@@ -418,6 +442,80 @@ mod tests {
             Turn::default().feed(&vec![b'x'; 4 * 1024 * 1024 + 1], false),
             Err(Failure::OutputTooLarge)
         );
+    }
+
+    /// `Turn` (standalone runner) and `CodexAdapter::parse_stdout_line` (engine) read the
+    /// same JSONL. On well-ordered streams of known types they must agree on rejection,
+    /// final text, usage, terminal failure and completion. Ordering and unknown types are
+    /// stateful checks only `Turn` makes. `web_search` is left out until the runner's
+    /// handling lands separately (#38).
+    #[test]
+    fn engine_and_runner_parsers_agree_on_shared_streams() {
+        use crate::CodexAdapter;
+        use orch_harness::{EventBody, WorkerAdapter};
+        let usage = r#"{"type":"turn.completed","usage":{"input_tokens":42,"cached_input_tokens":12,"output_tokens":10,"reasoning_output_tokens":3}}"#;
+        let message = |text: &str| {
+            format!(
+                r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{text}"}}}}"#
+            )
+        };
+        let streams = [
+            format!("{}\n{}\n{usage}", message("first"), message("last")),
+            r#"{"type":"turn.completed"}"#.to_owned(),
+            r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":2,"output_tokens":0}}"#.to_owned(),
+            r#"{"type":"turn.completed","usage":{"input_tokens":-1}}"#.to_owned(),
+            r#"{"type":"item.started","item":{"type":"mcp_tool_call"}}"#.to_owned(),
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":42}}"#.to_owned(),
+            r#"{"type":"item.completed","item":{}}"#.to_owned(),
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"ls"}}"#
+                .to_owned(),
+            r#"{"type":"error","status":503}"#.to_owned() + "\n" + usage,
+            r#"{"type":"error","status":401}"#.to_owned(),
+            r#"{"type":"turn.failed","error":{"code":"usage_limit_reached"}}"#.to_owned(),
+            r#"{"type":"turn.failed","error":{"code":"model_not_found","message":"unauthorized"}}"#
+                .to_owned(),
+            r#"{"type":"turn.failed","error":{"status":529}}"#.to_owned() + "\n" + usage,
+        ];
+        for body in streams {
+            let input = format!("{BEGIN}{body}");
+            let mut turn = Turn::default();
+            let fed = turn.feed(input.as_bytes(), true);
+            let events: Vec<_> = input
+                .lines()
+                .flat_map(|line| CodexAdapter.parse_stdout_line(line))
+                .collect();
+            let rejected = events
+                .iter()
+                .any(|e| matches!(&e.body, EventBody::Error(e) if e.kind == ErrorKind::Harness));
+            assert_eq!(fed.is_err(), rejected, "{body}");
+            if rejected {
+                continue;
+            }
+            let text = events.iter().rev().find_map(|e| match &e.body {
+                EventBody::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            });
+            assert_eq!(turn.text.as_deref(), text, "{body}");
+            let counts = events.iter().find_map(|e| match &e.body {
+                EventBody::Result(r) => r.usage,
+                _ => None,
+            });
+            assert_eq!(
+                turn.usage
+                    .map(|u| (u.input - u.cached_input, u.cached_input, u.output)),
+                counts.map(|u| (u.input_tokens, u.cache_read_tokens, u.output_tokens)),
+                "{body}"
+            );
+            let failed = events.iter().find_map(|e| match &e.body {
+                EventBody::Error(e) => Some(failure(e.kind)),
+                _ => None,
+            });
+            assert_eq!(turn.failure, failed, "{body}");
+            let completed = events
+                .iter()
+                .any(|e| matches!(&e.body, EventBody::Result(r) if !r.is_error));
+            assert_eq!(turn.completed, completed, "{body}");
+        }
     }
 
     #[test]
