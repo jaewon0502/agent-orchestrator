@@ -28,6 +28,8 @@ pub use session::ExitChoice;
 use validate::{Confirmation, Pending};
 pub use watch::{ForegroundFrame, ForegroundWatch};
 
+pub use screenshot::{ProofOpen, VerifiedProofPath};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkError {
     Offline,

@@ -1,10 +1,9 @@
 //! Opening screenshots uses an engine-issued ID, never a displayed command or path.
 use orch_contract::{
-    ActionKind, ActionParams, ActionRequest, ActionResult, ActionStatus, Expect, ProofBundle,
-    ProofKind,
+    ActionKind, ActionParams, ActionRequest, ActionStatus, Expect, ProofBundle, ProofKind,
 };
 use orch_mock::MockEngine;
-use orch_tui::link::{EngineLink, LinkError};
+use orch_tui::link::{EngineLink, LinkError, ProofOpen};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -37,6 +36,14 @@ fn done(path: &str) -> Value {
     json!({"status":"done","result":{"kind":"proof_file_path","path":path}})
 }
 
+// Return the text, not a `Path`: `Path` equality would hide a noncanonical spelling.
+fn opened(outcome: &ProofOpen) -> &str {
+    match outcome {
+        ProofOpen::File(file) => file.as_path().to_str().unwrap(),
+        other => panic!("no file: {other:?}"),
+    }
+}
+
 #[test]
 fn the_preview_and_completion_screens_request_only_the_selected_id() {
     for (name, id, path) in [
@@ -52,11 +59,7 @@ fn the_preview_and_completion_screens_request_only_the_selected_id() {
         let reply = link
             .proof_open("open".into(), Path::new(STATE), &bundle, id)
             .unwrap();
-        assert_eq!(reply.status, ActionStatus::Done);
-        assert_eq!(
-            reply.result,
-            Some(ActionResult::ProofFilePath { path: path.into() })
-        );
+        assert_eq!(opened(&reply), path);
         let sent = link.client_mut().requests();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].expect.snapshot_seq, Some(seq));
@@ -74,7 +77,7 @@ fn a_jpg_under_a_state_directory_with_spaces_retains_the_exact_name() {
     bundle.artifacts[0].file = Some("proofs/G3/preview one.jpg".into());
     let path = "/work/orch state/proofs/G3/preview one.jpg";
     let mut link = replying("proof_open", done(path));
-    let response = link
+    let reply = link
         .proof_open(
             "open".into(),
             Path::new("/work/orch state"),
@@ -82,10 +85,7 @@ fn a_jpg_under_a_state_directory_with_spaces_retains_the_exact_name() {
             "pa-31",
         )
         .unwrap();
-    assert_eq!(
-        response.result,
-        Some(ActionResult::ProofFilePath { path: path.into() })
-    );
+    assert_eq!(opened(&reply), path);
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn redundant_separators_in_the_local_root_do_not_break_a_clean_reply() {
         let reply = link
             .proof_open("open".into(), Path::new(root), &bundle, "pa-31")
             .unwrap();
-        assert_eq!(reply.status, ActionStatus::Done);
+        assert_eq!(opened(&reply), FILE);
         assert!(link.writable());
     }
 }
@@ -182,6 +182,10 @@ fn a_different_path_kind_or_incomplete_success_disconnects() {
         done("/work/orch-state/proofs/G3/other.png"),
         done("/work/orch-state/proofs/G3/./map-filter-detail.png"),
         done("/work/orch-state/proofs/G3//map-filter-detail.png"),
+        done("/work/orch-state/proofs/G3/map-filter-detail.png/"),
+        json!({"status":"done","result":{"kind":"proof_file_path","path":FILE},
+            "error":{"code":"refused","message":{"key":"error.refused"}}}),
+        json!({"status":"stale","result":{"kind":"proof_file_path","path":FILE}}),
         json!({"status":"done","result":{"kind":"workspace_path","path":FILE}}),
         json!({"status":"done"}),
         json!({"status":"accepted"}),
@@ -205,12 +209,24 @@ fn a_rejection_or_stale_selection_never_opens_or_replays() {
     let (_, bundle) = scenario("s5_proof_web");
     for status in [ActionStatus::Rejected, ActionStatus::Stale] {
         let mut link = replying("proof_open", json!({"status":status}));
-        let reply = link
-            .proof_open("open".into(), Path::new(STATE), &bundle, "pa-31")
-            .unwrap();
-        assert_eq!(reply.status, status);
-        assert!(reply.result.is_none());
+        assert_eq!(
+            link.proof_open("open".into(), Path::new(STATE), &bundle, "pa-31"),
+            Ok(ProofOpen::NotOpened(status))
+        );
         assert!(link.writable());
         assert_eq!(link.client_mut().requests().len(), 1);
     }
+}
+
+#[test]
+fn a_refusal_that_carries_a_reason_is_not_opened() {
+    // No scripted answer matches, so the Mock rejects with `error.refused`.
+    let (_, bundle) = scenario("s5_proof_web");
+    let mut link = replying("stop", done(FILE));
+    assert_eq!(
+        link.proof_open("open".into(), Path::new(STATE), &bundle, "pa-31"),
+        Ok(ProofOpen::NotOpened(ActionStatus::Rejected))
+    );
+    assert!(link.writable());
+    assert_eq!(link.client_mut().requests().len(), 1);
 }
