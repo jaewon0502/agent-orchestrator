@@ -287,9 +287,14 @@ impl<'a, P: Pool> Resident<'a, P> {
             });
         }
         let paused = crate::control::paused(&self.conn)?;
-        let mut engine =
-            Engine::for_phase(&mut self.conn, &self.repo, &self.git, &[], None, self.clock);
-        engine.worktrees = Some(&self.worktrees);
+        let mut engine = step_engine(
+            &mut self.conn,
+            &self.repo,
+            &self.git,
+            &self.worktrees,
+            None,
+            self.clock,
+        );
         engine.refresh_routes()?;
         if !work::get_committing(engine.conn, Some(&self.repo))?.is_empty() {
             changed |= engine.recover_merges()?.0;
@@ -445,17 +450,15 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn finish(&mut self, running: &Running, result: WorkResult) -> Result<()> {
-        let mut engine = Engine::for_phase(
+        step_engine(
             &mut self.conn,
             &self.repo,
             &self.git,
-            &running.config.workers,
-            None,
+            &self.worktrees,
+            Some(&running.config),
             self.clock,
         )
-        .with_verifiers(&running.config.verifiers);
-        engine.worktrees = Some(&self.worktrees);
-        engine.finish_claim(&running.claim, result)
+        .finish_claim(&running.claim, result)
     }
 
     fn resume(&mut self, cards: &[Card], judge: &mut dyn LiveJudge, paused: bool) -> Result<bool> {
@@ -591,17 +594,15 @@ impl<'a, P: Pool> Resident<'a, P> {
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
             self.places.set_mode(config.mode);
             self.sample(self.clock.now())?;
-            let mut engine = Engine::for_phase(
+            let mut engine = step_engine(
                 &mut self.conn,
                 &self.repo,
                 &self.git,
-                &config.workers,
-                None,
+                &self.worktrees,
+                Some(&config),
                 self.clock,
-            )
-            .with_verifiers(&config.verifiers);
+            );
             engine.admission = Some(&mut self.places);
-            engine.worktrees = Some(&self.worktrees);
             let mut bound = None;
             let mut unavailable = None;
             let claim = engine.claim_worker(&self.git, &card.id, |route| {
@@ -675,4 +676,24 @@ fn recoverable(error: &Error) -> bool {
         error,
         Error::Git(_) | Error::Pin(_) | Error::Candidate(_) | Error::Commit(_)
     )
+}
+
+/// The engine for one resident step. It never runs a worker itself: workers are
+/// claimed and finished here, and each keeps its work under `worktrees`. With a
+/// policy snapshot it uses that snapshot's worker and verifier routes.
+fn step_engine<'a>(
+    conn: &'a mut Connection,
+    repo: &'a str,
+    git: &'a Canonical,
+    worktrees: &'a Path,
+    config: Option<&'a Config>,
+    clock: &'a dyn Clock,
+) -> Engine<'a> {
+    let (workers, verifiers) = config.map_or((&[][..], &[][..]), |c| {
+        (c.workers.as_slice(), c.verifiers.as_slice())
+    });
+    let mut engine =
+        Engine::for_phase(conn, repo, git, workers, None, clock).with_verifiers(verifiers);
+    engine.worktrees = Some(worktrees);
+    engine
 }
