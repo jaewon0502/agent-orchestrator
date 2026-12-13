@@ -57,7 +57,7 @@ Git 트리에서 소유 범위, 보호된 파일, 테스트 경로와 추가된 
 
 ### 로컬 결합 시험
 
-아래 명령은 시험용 임시 저장소, 합성 작업자와 판정기, 실제 pytest를 사용한다. `ORCH_TEST_PYTHON`이 없으면 GitHub Actions에서만 실제 pytest 시험을 자동으로 켠다.
+아래 명령은 시험용 임시 저장소, 합성 작업자와 판정기, 실제 pytest를 사용한다. `ORCH_TEST_PYTHON`이 없으면 pytest가 설치된 `python3`로 개인 가상환경을 만들어 쓴다. pytest가 없으면 이 시험들은 실패한다. 건너뛰려면 `ORCH_SKIP_PYTEST_TESTS=1`을 지정한다.
 
 ```bash
 export ORCH_TEST_PYTHON="$(python3 -c 'import sys, pytest; print(sys.executable)')"
