@@ -7,7 +7,7 @@
 //! byte that is not UTF-8, as the reference's `os.fsdecode` does.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -15,7 +15,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use regex::Regex;
@@ -369,7 +369,21 @@ pub struct Canonical {
     pub git: Git,
     pub path: PathBuf,
     format: OnceLock<ObjectFormat>,
+    memo: Mutex<Memo>,
 }
+
+/// Answers that a full object id fixes for good: the tree a commit or tree names, and a
+/// tree's recursive listing. Only successes are kept, keyed by the full id given, and
+/// [`Canonical::reclaim`] forgets them all, since it is the one place objects go away.
+/// The Python reference runs git for each call; this only removes repeated runs.
+#[derive(Debug, Default)]
+struct Memo {
+    trees: HashMap<String, String>,
+    listings: HashMap<String, BTreeMap<OsString, TreeEntry>>,
+}
+
+const MEMO_TREES: usize = 4096;
+const MEMO_LISTINGS: usize = 16;
 
 impl Canonical {
     #[must_use]
@@ -378,7 +392,12 @@ impl Canonical {
             git,
             path: absolute(path),
             format: OnceLock::new(),
+            memo: Mutex::default(),
         }
+    }
+
+    fn memo(&self) -> std::sync::MutexGuard<'_, Memo> {
+        self.memo.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// git with `--git-dir` set to this repository.
@@ -512,7 +531,20 @@ impl Canonical {
     /// # Errors
     /// As [`Self::rev_parse`].
     pub fn tree_of(&self, rev: &str) -> Result<String> {
-        self.rev_parse(&format!("{}^{{tree}}", check_rev(rev)?))
+        let fixed = check_oid(rev).is_ok();
+        if fixed && let Some(t) = self.memo().trees.get(rev) {
+            return Ok(t.clone());
+        }
+        let tree = self.rev_parse(&format!("{}^{{tree}}", check_rev(rev)?))?;
+        if fixed {
+            let mut memo = self.memo();
+            if memo.trees.len() >= MEMO_TREES {
+                memo.trees.clear();
+            }
+            memo.trees.insert(rev.to_owned(), tree.clone());
+            memo.trees.insert(tree.clone(), tree.clone());
+        }
+        Ok(tree)
     }
 
     /// # Errors
@@ -719,7 +751,9 @@ impl Canonical {
         let expire_arg = format!("--expire={expire}");
         let mut args = vec!["prune", expire_arg.as_str(), "--"];
         args.extend(heads);
-        self.run(&args, slow)?;
+        let pruned = self.run(&args, slow);
+        *self.memo() = Memo::default();
+        pruned?;
         Ok(())
     }
 
@@ -755,6 +789,22 @@ impl Canonical {
     /// # Errors
     /// A bad revision, or git failed.
     pub fn ls_tree(&self, tree: &str) -> Result<BTreeMap<OsString, TreeEntry>> {
+        let fixed = check_oid(tree).is_ok();
+        if fixed && let Some(l) = self.memo().listings.get(tree) {
+            return Ok(l.clone());
+        }
+        let entries = self.list_tree(tree)?;
+        if fixed {
+            let mut memo = self.memo();
+            if memo.listings.len() >= MEMO_LISTINGS {
+                memo.listings.clear();
+            }
+            memo.listings.insert(tree.to_owned(), entries.clone());
+        }
+        Ok(entries)
+    }
+
+    fn list_tree(&self, tree: &str) -> Result<BTreeMap<OsString, TreeEntry>> {
         let res = self.run(
             &["ls-tree", "-r", "-z", "--full-tree", check_rev(tree)?],
             Run::default(),
@@ -1759,6 +1809,70 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_ids_reuse_tree_answers_until_reclaim() {
+        use super::super::runner::GitOptions;
+        let root = tempfile::tempdir().expect("temp dir");
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("find git");
+        let real = String::from_utf8(real.stdout).expect("utf8");
+        let log = root.path().join("calls");
+        let wrapper = root.path().join("git");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                real.trim()
+            ),
+        )
+        .expect("wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let git = Git::new(
+            &root.path().join("gitconfig"),
+            GitOptions {
+                binary: Some(wrapper),
+                ..GitOptions::default()
+            },
+        )
+        .expect("git");
+        let bare = root.path().join("bare.git");
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().expect("path")],
+            &Run::default(),
+        )
+        .expect("init");
+        let repo = Canonical::new(git, &bare);
+        let source = root.path().join("source");
+        fs::create_dir_all(source.join("pkg")).expect("source");
+        fs::write(source.join("pkg/a.py"), "a = 1\n").expect("file");
+        fs::write(source.join("b.txt"), "b\n").expect("file");
+        let tree = repo
+            .collect_tree(&source, &CollectOpts::default())
+            .expect("tree");
+        let calls = || fs::read_to_string(&log).map_or(0, |s| s.lines().count());
+
+        let before = calls();
+        let listing = repo.ls_tree(&tree).expect("listing");
+        for _ in 0..3 {
+            assert_eq!(repo.tree_of(&tree).expect("tree"), tree);
+            assert_eq!(repo.ls_tree(&tree).expect("listing"), listing);
+        }
+        assert_eq!(calls() - before, 2, "one rev-parse and one ls-tree");
+        let short = &tree[..12];
+        let before = calls();
+        assert_eq!(repo.tree_of(short).expect("tree"), tree);
+        assert_eq!(repo.tree_of(short).expect("tree"), tree);
+        assert_eq!(calls() - before, 2, "an abbreviated id is asked each time");
+
+        // The tree is unreachable, so reclaim removes it, and the memo must not hide that.
+        repo.reclaim(&[], "now").expect("reclaim");
+        assert!(repo.tree_of(&tree).is_err());
+        assert!(repo.ls_tree(&tree).is_err());
+    }
 
     #[test]
     fn temp_index_dirs_are_ones_the_sweep_knows() {
