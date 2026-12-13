@@ -220,7 +220,18 @@ def far_pem() -> list[str]:
 def failing_runs() -> list[str]:
     """Texts where a look-behind or an END search fails many times in a row: runs of token
     characters full of pattern prefixes, and many PEM heads before one far END line."""
-    prefixes = ("sk-ant-", "sk-ant-oat01-", "sk-proj-", "sk-", "ghp_", "hf_", "ya29.", "AKIA", "xoxb-", "glpat-")
+    prefixes = (
+        "sk-ant-",
+        "sk-ant-oat01-",
+        "sk-proj-",
+        "sk-",
+        "ghp_",
+        "hf_",
+        "ya29.",
+        "AKIA",
+        "xoxb-",
+        "glpat-",
+    )
     out = []
     for _ in range(400):
         parts = [
@@ -231,7 +242,8 @@ def failing_runs() -> list[str]:
     out.append("x" + "sk-ant-" * 300)
     out.append("a" + ("ya29." + "A" * 20 + ".") * 100)
     out.append("-----BEGIN RSA PRIVATE KEY-----" * 50 + "x" * 100 + "-----END RSA PRIVATE KEY-----")
-    out.append(("-----BEGIN PRIVATE KEY----- " + "A" * 20 + "\n") * 30 + " " * 16_390 + "-----END PRIVATE KEY-----")
+    heads = ("-----BEGIN PRIVATE KEY----- " + "A" * 20 + "\n") * 30
+    out.append(heads + " " * 16_390 + "-----END PRIVATE KEY-----")
     return out
 
 
