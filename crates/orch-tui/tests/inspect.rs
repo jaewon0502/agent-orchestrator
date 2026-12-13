@@ -1,5 +1,7 @@
 //! Installation and runtime checks use only contract data.
-use orch_contract::{ActionParams, ActionRequest, ActionResult, ActionStatus, Expect, LoginState};
+use orch_contract::{
+    ActionParams, ActionRequest, ActionResult, ActionStatus, Expect, LoginState, MessageKey,
+};
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, LinkError};
 use serde_json::{Value, json};
@@ -24,7 +26,7 @@ fn scenario() -> Value {
             "git_ok":true,"python_ok":true,
             "platform":{"os":"macos","arch":"arm64","apple_silicon":true,"gpu":"mps",
                 "secrets_backend":"keychain","daemon_backend":"launchd"},
-            "terminal":{"program":null,"truecolor":true,"clipboard":"none","select_bypass":"action.cli_recheck.label"},
+            "terminal":{"program":null,"truecolor":true,"clipboard":"none","select_bypass":"onboard.select_bypass.unknown"},
             "folder":{"path_display":".","kind":"empty","default_branch":null,"dirty_files":null,"manifests":[],"languages":[]},
             "proposal":{"routes":[],"judge_diversity":snapshot.modes.judge_diversity,"run_mode":snapshot.modes.run_mode,
                 "approval":snapshot.modes.approval_default,"human_reserve_pct":20,"allow_api_fallback":false,
@@ -99,6 +101,11 @@ fn reports_are_read_only_and_rechecking_only_updates_the_requested_cli() {
     let mut link = connected(scenario());
     let report = link.detect().unwrap();
     assert_eq!(report.clis[0].login, LoginState::Missing);
+    // §27.10 `TerminalInfo.select_bypass` carries an `onboard.select_bypass.*` key.
+    assert_eq!(
+        report.terminal.select_bypass,
+        MessageKey::OnboardSelectBypassUnknown
+    );
     assert_eq!(
         link.orchestration().unwrap(),
         link.snapshot().unwrap().orchestration
