@@ -10,6 +10,7 @@ pub mod claim;
 pub mod cli;
 pub mod codec;
 mod commit;
+pub mod diff_view;
 mod end_mark;
 mod engine;
 mod execution;

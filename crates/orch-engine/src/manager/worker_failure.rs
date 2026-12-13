@@ -19,6 +19,7 @@ impl WorkerFailure {
             Self::Transient => (Outcome::Transient, "temporary worker failure"),
             Self::Snapshot => (Outcome::Transient, SNAPSHOT_FAILED),
             Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),
+            Self::Unverified => (Outcome::VerifierError, "judge pass left cut files unread"),
             Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
             Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
             Self::Drift => (Outcome::HarnessDrift, "unexpected CLI behavior"),

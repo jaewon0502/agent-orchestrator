@@ -65,6 +65,7 @@ impl LiveJudge for ReviewScript {
         assert_eq!(job.offering.id, CRITIC);
         assert!(!job.diff.is_empty());
         assert!(summary.contains("passed"));
+        assert_eq!(job.rubric, RUBRIC);
         if job.card.spec.kind == CardKind::Build {
             assert!(!String::from_utf8_lossy(job.diff).contains("test_calc.py"));
         }
@@ -208,6 +209,19 @@ fn verifier_transport_failure_is_retryable_and_a_real_rejection_strikes_once() {
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
     judge.verdict = Some(false);
     assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+    // control/schema.py `rubric_version`: the rubric's name and digest.
+    let digest: String = Sha256::digest(RUBRIC.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .unwrap()
+            .rubric_version,
+        format!("default@{digest}")
+    );
     assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Idle);
     assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), start);
@@ -308,6 +322,42 @@ fn stale_check_and_wrong_offering_do_not_authorize_review() {
     assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
     assert_eq!(judge.calls, 1);
     assert_ne!(f.git.rev_parse(MAIN).unwrap(), before);
+}
+
+struct Unread(usize);
+
+impl LiveJudge for Unread {
+    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        self.0 += 1;
+        Err(WorkerFailure::Unverified)
+    }
+}
+
+#[test]
+fn an_unverified_pass_or_a_missing_rubric_holds_the_card_without_a_strike() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for with_rubric in [true, false] {
+        let f = Registered::new();
+        if !with_rubric {
+            apply_files(&f.conn, "", 2, false);
+        }
+        assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+        let mut judge = Unread(0);
+        let _ = finish(&f, &python, CARD, &mut judge);
+        let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
+        assert_eq!(card.state, "held", "{with_rubric}");
+        assert_eq!(card.hold_kind.as_deref(), Some("infra"));
+        // The judge is not paid for when the rubric is missing.
+        assert_eq!(judge.0, usize::from(with_rubric));
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert!(
+            work::latest_verdict_for_card(&f.conn, CARD)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 struct StopAtReview<'a>(&'a StatePaths);

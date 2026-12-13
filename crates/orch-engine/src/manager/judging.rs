@@ -288,6 +288,29 @@ impl Engine<'_> {
                 return Err(Error::Invalid("missing check summary"));
             }
         }
+        // judge.py: the judge reads the applied default rubric, and the
+        // verdict records which one (control/schema.py `rubric_version`).
+        let rubric = super::applied::snapshot_of(self.conn)
+            .and_then(|s| s.files.get("rubrics/default.md").cloned());
+        if self.live_judge.is_some() && rubric.is_none() {
+            self.hold(
+                c,
+                HoldKind::Infra,
+                "the applied policy has no default rubric",
+            )?;
+            return Ok(true);
+        }
+        let rubric_version = rubric.as_deref().map_or_else(
+            || "default".to_owned(),
+            |text| {
+                let digest: String = Sha256::digest(text.as_bytes())
+                    .iter()
+                    .take(6)
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                format!("default@{digest}")
+            },
+        );
         let review = Review {
             git: self.git,
             card: c,
@@ -297,6 +320,7 @@ impl Engine<'_> {
             from_tree: &t.from,
             tree: &t.tree,
             diff: &t.diff,
+            rubric: rubric.as_deref().unwrap_or_default(),
         };
         let (outcome, (findings, repro_tests)) = if let Some(judge) = self.live_judge.as_deref_mut()
         {
@@ -322,6 +346,21 @@ impl Engine<'_> {
         // turn a transport failure into a negative verdict.
         let v = match outcome {
             Ok(verdict) => verdict,
+            Err(WorkerFailure::Unverified) => {
+                // judge.py DN-26 makes this an uncounted ERROR and holds the
+                // card on a repeat. This adapter can never show the reads, so
+                // the change goes to a person at once.
+                let now = self.now();
+                write(self.conn, |tx| {
+                    kv_set(tx, &key(c, "judge_target"), &Value::Null, now)
+                })?;
+                self.hold(
+                    c,
+                    HoldKind::Infra,
+                    "the judge passed a change cut from its prompt without showing it read the rest",
+                )?;
+                return Ok(true);
+            }
             Err(failure) if self.admission.is_some() => {
                 let now = self.now();
                 let mut retry = retry;
@@ -391,7 +430,7 @@ impl Engine<'_> {
             verifier_offering: &o.id,
             served_model: v.served_model.as_deref(),
             diversity: diversity.as_str(),
-            rubric_version: "default",
+            rubric_version: &rubric_version,
             verdict: if v.pass { "PASS" } else { "FAIL" },
             findings: &findings,
             repro_tests: &repro_tests,

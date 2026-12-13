@@ -48,6 +48,9 @@ pub enum WorkerFailure {
     LimitUntil(i64),
     Snapshot,
     SensitiveOutput,
+    /// A judge's pass that cannot be shown to cover the whole change: the
+    /// prompt left files out and the adapter reports no reads (DN-26).
+    Unverified,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +124,8 @@ pub struct Review<'a> {
     pub tree: &'a str,
     /// The exact patch being judged, with the build's pinned tests left out.
     pub diff: &'a [u8],
+    /// The applied default rubric (control `rubrics/default.md`).
+    pub rubric: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

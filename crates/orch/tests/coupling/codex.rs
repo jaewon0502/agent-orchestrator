@@ -249,6 +249,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         from_tree: &start,
         tree: &tree,
         diff: &diff,
+        rubric: "Block a change that breaks the card.",
     };
     assert_eq!(
         judge.try_judge(job(), "passed"),
