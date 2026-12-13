@@ -45,6 +45,11 @@ fn invalid_ids_never_leave_the_client_and_unknown_queries_keep_the_snapshot() {
     assert_eq!(link.lessons(Some("")), Err(LinkError::InvalidAction));
     assert_eq!(link.arena("N3"), Err(LinkError::InvalidAction));
     assert_eq!(link.feature_maps("../R1"), Err(LinkError::InvalidAction));
+    // Aliases would be echoed back under the canonical spelling and look foreign.
+    assert_eq!(link.lesson("N03"), Err(LinkError::InvalidAction));
+    assert_eq!(link.lessons(Some("R01")), Err(LinkError::InvalidAction));
+    assert_eq!(link.arena("G01"), Err(LinkError::InvalidAction));
+    assert_eq!(link.feature_maps("R01"), Err(LinkError::InvalidAction));
     assert!(link.client_mut().sent.is_empty());
     assert_eq!(link.feature_maps("R1"), Err(LinkError::UnknownQuery));
     assert!(link.snapshot().is_some());
@@ -60,6 +65,24 @@ fn dismissed_lessons_remain_readable_after_the_count_is_reset() {
     assert_eq!(link.lesson("N3").unwrap(), link.lessons(None).unwrap()[0]);
 }
 
+// The recurrence threshold is engine policy. Only the shape of the count is checked here.
+#[test]
+fn any_non_negative_recurrence_count_is_accepted_in_every_state() {
+    let mut link = record(MockEngine::load("s5_lesson_suggest").unwrap());
+    let item = json!(link.lesson("N3").unwrap());
+    assert_eq!(item["source"], "recurrence");
+    for state in ["suggested", "accepted", "dismissed"] {
+        for count in [0, 1, 2, 50] {
+            let mut item = item.clone();
+            item["state"] = json!(state);
+            item["occurrences"] = json!(count);
+            let mut link = with_queries(json!({"lesson":item, "lessons":[item]}));
+            assert_eq!(json!(link.lesson("N3").unwrap()), item, "{state} {count}");
+            assert_eq!(json!(link.lessons(None).unwrap()), json!([item]));
+        }
+    }
+}
+
 #[test]
 fn duplicates_and_invalid_lesson_states_reject_the_whole_list() {
     let mut link = record(MockEngine::load("s5_lesson_suggest").unwrap());
@@ -69,7 +92,6 @@ fn duplicates_and_invalid_lesson_states_reject_the_whole_list() {
         (1, "lesson_id", json!("N03")),
         (1, "occurrences", json!(1)),
         (0, "occurrences", json!(-1)),
-        (0, "occurrences", json!(1)),
         (0, "source", json!("unknown")),
         (0, "state", json!("invalid")),
     ] {
@@ -140,15 +162,39 @@ fn arena_identity_options_and_scores_are_checked() {
     }
 }
 
+// Build the visible card here so the result does not depend on another scenario's IDs.
+fn with_visible_card(card_id: &str, goal_id: &str) -> EngineLink<Recorder> {
+    let mut mock = MockEngine::load("m1_preview_web").unwrap();
+    mock.play_to_end().unwrap();
+    let mut card = json!(mock.state().cards[0]);
+    card["card_id"] = json!(card_id);
+    card["goal_id"] = json!(goal_id);
+    let mut snapshot = json!(
+        MockEngine::load("settings_default")
+            .unwrap()
+            .scenario_start()
+    );
+    snapshot["cards"] = json!([card]);
+    let data = json!({"about":"Visible arena card", "snapshot":snapshot,
+        "queries":{"arena":preview_arena()}});
+    record(MockEngine::from_json(&data.to_string()).unwrap())
+}
+
 #[test]
 fn visible_card_must_belong_to_the_arena_goal() {
-    let snapshot = MockEngine::load("exit_foreground_busy")
-        .unwrap()
-        .scenario_start();
-    let data = json!({"about":"Reassigned arena", "snapshot":snapshot, "queries":{"arena":preview_arena()}});
-    let mut link = record(MockEngine::from_json(&data.to_string()).unwrap());
-    assert_eq!(link.arena("G1"), Err(LinkError::Protocol));
-    assert!(link.snapshot().is_none());
+    let arena = preview_arena();
+    let card = arena["card_id"].as_str().unwrap();
+    assert_eq!(arena["goal_id"], "G1");
+    let mut link = with_visible_card(card, "G1");
+    assert_eq!(json!(link.arena("G1").unwrap()), arena);
+    assert!(link.snapshot().is_some());
+
+    // A padded spelling of the same card in the snapshot is still the same card.
+    for row in [card.to_owned(), format!("C0{}", &card[1..])] {
+        let mut link = with_visible_card(&row, "G2");
+        assert_eq!(link.arena("G1"), Err(LinkError::Protocol), "{row}");
+        assert!(link.snapshot().is_none());
+    }
 }
 
 #[test]
@@ -171,5 +217,26 @@ fn feature_maps_are_references_and_preserve_the_stale_flag() {
         changed[field] = json!(bad);
         let mut link = with_queries(json!({"feature_maps":[changed]}));
         assert_eq!(link.feature_maps("R1"), Err(LinkError::Protocol), "{field}");
+    }
+}
+
+// Areas follow the same unresolved-path rule as diff paths: names are kept exactly.
+#[test]
+fn feature_map_areas_use_the_shared_relative_path_rule() {
+    let map = |area: &str| {
+        json!({"area":area, "path":format!(".orch/features/{area}.md"), "sha256":"b".repeat(64),
+            "updated_by_card":null, "stale":false})
+    };
+    let kept = map("화면 지도/ 목록");
+    let mut link = with_queries(json!({"feature_maps":[kept]}));
+    assert_eq!(json!(link.feature_maps("R1").unwrap()), json!([kept]));
+    for area in ["", "a//b", "./ui", "ui/..", "/ui", "u\ni"] {
+        let mut link = with_queries(json!({"feature_maps":[map(area)]}));
+        assert_eq!(
+            link.feature_maps("R1"),
+            Err(LinkError::Protocol),
+            "{area:?}"
+        );
+        assert!(link.snapshot().is_none());
     }
 }

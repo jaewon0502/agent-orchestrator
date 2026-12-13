@@ -58,7 +58,12 @@ fn a_single_file_request_keeps_its_exact_path_and_plain_text() {
             Err(LinkError::InvalidAction)
         );
     }
-    for invalid in [DiffTarget::Goal("C00002"), DiffTarget::Card("G3")] {
+    for invalid in [
+        DiffTarget::Goal("C00002"),
+        DiffTarget::Card("G3"),
+        DiffTarget::Goal("G03"),
+        DiffTarget::Card("C000016"),
+    ] {
         assert_eq!(link.diff(invalid, None), Err(LinkError::InvalidAction));
     }
     let file = &link.diff(target, Some(path)).unwrap().files[0];

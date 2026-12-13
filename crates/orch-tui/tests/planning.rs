@@ -16,7 +16,12 @@ fn scenario() -> Scenario {
 fn blueprint_uses_only_the_goal_and_optional_revision() {
     let mut link = record(MockEngine::load("s4_gate_weakening").unwrap());
     let before = link.snapshot().unwrap().clone();
-    for (id, version) in [("C00011", None), ("G1", Some(0)), ("G1", Some(-1))] {
+    for (id, version) in [
+        ("C00011", None),
+        ("G01", None),
+        ("G1", Some(0)),
+        ("G1", Some(-1)),
+    ] {
         assert_eq!(link.blueprint(id, version), Err(LinkError::InvalidAction));
     }
     let bp = link.blueprint("G1", None).unwrap();
@@ -66,6 +71,8 @@ fn plan_is_read_only_and_preserves_unissued_ids_and_violation_details() {
         let mut link = record(MockEngine::new(data).unwrap());
         assert!(!link.writable());
         assert_eq!(link.plan("C00011"), Err(LinkError::InvalidAction));
+        // An alias would make the goal's own cards look foreign and disconnect.
+        assert_eq!(link.plan("G01"), Err(LinkError::InvalidAction));
         let plan = link.plan("G1").unwrap();
         assert!(plan.cards[0].card_id.is_none());
         assert_eq!(!plan.violations.is_empty(), failed);

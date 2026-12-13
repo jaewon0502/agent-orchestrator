@@ -1,35 +1,26 @@
 //! Read lesson evidence, comparison outcomes and feature maps (§27.5, §27.10, §27.14).
-use super::{EngineLink, LinkError};
+use super::{EngineLink, LinkError, id_number, require_id, valid_relative_path};
 use orch_client::EngineClient;
-use orch_contract::{
-    ArenaOutcome, FeatureMapRef, LessonCandidate, TextOrigin,
-    ids::{Kind, parse_id},
-};
+use orch_contract::{ArenaOutcome, FeatureMapRef, LessonCandidate, TextOrigin, ids::Kind};
 use serde_json::json;
 use std::collections::HashSet;
 
-fn require_id(id: &str, kind: Kind) -> Result<(), LinkError> {
-    parse_id(id, Some(kind))
-        .map(|_| ())
-        .map_err(|_| LinkError::InvalidAction)
-}
-
+// Check structure only. The recurrence threshold for suggesting a lesson is engine policy.
 fn valid_lesson(item: &LessonCandidate) -> bool {
     matches!(item.state.as_str(), "suggested" | "accepted" | "dismissed")
+        && item.occurrences >= 0
         && match item.source.as_str() {
             "setup" => item.occurrences == 0,
-            // Dismissal resets the recurrence counter without deleting the lesson (§32.1).
-            "recurrence" if item.state == "dismissed" => item.occurrences >= 0,
-            "recurrence" => item.occurrences >= 2,
+            "recurrence" => true,
             _ => false,
         }
 }
 
 fn valid_arena(view: &ArenaOutcome) -> bool {
     let (left, right) = &view.attempt_ids;
-    let (Ok(a), Ok(b)) = (
-        parse_id(left, Some(Kind::Attempt)),
-        parse_id(right, Some(Kind::Attempt)),
+    let (Some(a), Some(b)) = (
+        id_number(left, Kind::Attempt),
+        id_number(right, Kind::Attempt),
     ) else {
         return false;
     };
@@ -40,7 +31,7 @@ fn valid_arena(view: &ArenaOutcome) -> bool {
         Some(_) => (3..=6).contains(&view.rubric.len()),
     };
     a != b
-        && parse_id(&view.card_id, Some(Kind::Card)).is_ok()
+        && id_number(&view.card_id, Kind::Card).is_some()
         && first != second
         && [first, second]
             .iter()
@@ -62,18 +53,14 @@ fn valid_arena(view: &ArenaOutcome) -> bool {
 }
 
 fn valid_map(map: &FeatureMapRef) -> bool {
-    !map.area.chars().any(char::is_control)
-        && map
-            .area
-            .split('/')
-            .all(|part| !matches!(part.trim(), "" | "." | ".."))
+    valid_relative_path(&map.area)
         && map.path == format!(".orch/features/{}.md", map.area)
         && map.sha256.len() == 64
         && map.sha256.bytes().all(|b| b.is_ascii_hexdigit())
         && map
             .updated_by_card
             .as_deref()
-            .is_none_or(|id| parse_id(id, Some(Kind::Card)).is_ok())
+            .is_none_or(|id| id_number(id, Kind::Card).is_some())
 }
 
 impl<C: EngineClient> EngineLink<C> {
@@ -100,24 +87,25 @@ impl<C: EngineClient> EngineLink<C> {
                 .iter()
                 .all(|item| {
                     valid_lesson(item)
-                        && parse_id(&item.lesson_id, Some(Kind::Lesson))
-                            .is_ok_and(|id| ids.insert(id))
+                        && id_number(&item.lesson_id, Kind::Lesson).is_some_and(|id| ids.insert(id))
                 })
                 .then_some(items)
         })
     }
 
     pub fn arena(&mut self, goal_id: &str) -> Result<ArenaOutcome, LinkError> {
-        require_id(goal_id, Kind::Goal)?;
+        let goal = require_id(goal_id, Kind::Goal)?;
         let view = self.checked_query("arena", &json!({"goal_id":goal_id}), |value| {
             let view = serde_json::from_value::<ArenaOutcome>(value).ok()?;
             (view.goal_id == goal_id && valid_arena(&view)).then_some(view)
         })?;
         // Historical cards may be absent. A visible card cannot belong to a different goal.
+        // Snapshot rows match by number, so an alias cannot hide a conflict.
         let snapshot = self.snapshot().ok_or(LinkError::Offline)?;
-        let issued = parse_id(&view.card_id, Some(Kind::Card));
+        let issued = id_number(&view.card_id, Kind::Card);
         if snapshot.cards.iter().any(|card| {
-            card.goal_id != goal_id && parse_id(&card.card_id, Some(Kind::Card)) == issued
+            id_number(&card.card_id, Kind::Card) == issued
+                && id_number(&card.goal_id, Kind::Goal) != Some(goal)
         }) {
             self.disconnect();
             return Err(LinkError::Protocol);

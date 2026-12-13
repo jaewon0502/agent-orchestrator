@@ -1,10 +1,7 @@
 //! Read goal or card changes and browse past briefings without acknowledging them (§26.6).
-use super::{EngineLink, LinkError, briefing};
+use super::{EngineLink, LinkError, briefing, id_number, require_id, valid_relative_path};
 use orch_client::EngineClient;
-use orch_contract::{
-    Briefing, DiffView, TextOrigin,
-    ids::{Kind, parse_id},
-};
+use orch_contract::{Briefing, DiffView, TextOrigin, ids::Kind};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -14,18 +11,12 @@ pub enum DiffTarget<'a> {
     Card(&'a str),
 }
 
-// Keep the repository-relative name unchanged. Never resolve paths on the TUI host.
-fn valid_path(path: &str) -> bool {
-    !path.chars().any(char::is_control)
-        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
-}
-
 fn valid_diff(view: &DiffView, path: Option<&str>) -> bool {
     let mut paths = HashSet::new();
     !view.base_short.trim().is_empty()
         && !view.head_short.trim().is_empty()
         && view.files.iter().all(|file| {
-            valid_path(&file.path)
+            valid_relative_path(&file.path)
                 && path.is_none_or(|name| name == file.path)
                 && paths.insert(&file.path)
                 && file.added >= 0
@@ -42,16 +33,17 @@ impl<C: EngineClient> EngineLink<C> {
         path: Option<&str>,
     ) -> Result<DiffView, LinkError> {
         let mut args = match target {
-            DiffTarget::Goal(id) if parse_id(id, Some(Kind::Goal)).is_ok() => {
+            DiffTarget::Goal(id) => {
+                require_id(id, Kind::Goal)?;
                 json!({"goal_id": id})
             }
-            DiffTarget::Card(id) if parse_id(id, Some(Kind::Card)).is_ok() => {
+            DiffTarget::Card(id) => {
+                require_id(id, Kind::Card)?;
                 json!({"card_id": id})
             }
-            _ => return Err(LinkError::InvalidAction),
         };
         if let Some(path) = path {
-            if !valid_path(path) {
+            if !valid_relative_path(path) {
                 return Err(LinkError::InvalidAction);
             }
             args["path"] = json!(path);
@@ -73,8 +65,8 @@ impl<C: EngineClient> EngineLink<C> {
             let valid = list.len() <= limit
                 && list.iter().all(|b| {
                     b.period_from <= b.period_to
-                        && parse_id(&b.briefing_id, Some(Kind::Briefing))
-                            .is_ok_and(|id| ids.insert(id))
+                        && id_number(&b.briefing_id, Kind::Briefing)
+                            .is_some_and(|id| ids.insert(id))
                         && briefing::valid_context(b)
                 });
             valid.then_some(list)

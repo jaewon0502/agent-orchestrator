@@ -5,8 +5,30 @@ use orch_client::{ClientError, EngineClient, same_major};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
     CONTRACT_VERSION, ConfirmChallenge, Expect, QUERIES, Snapshot, TargetRef,
+    ids::{Kind, format_id, parse_id},
 };
 use serde_json::Value;
+
+/// Refuse a malformed request id, or an alias such as `G01`, before anything is sent.
+/// Replies echo the request and are compared as strings, so only the `format_id` spelling
+/// avoids a false mismatch. Returns the id's number for matching snapshot rows.
+fn require_id(id: &str, kind: Kind) -> Result<u64, LinkError> {
+    match parse_id(id, Some(kind)) {
+        Ok((_, n)) if format_id(kind, n).as_deref() == Some(id) => Ok(n),
+        _ => Err(LinkError::InvalidAction),
+    }
+}
+
+/// The number of a well-formed id in a reply or snapshot row.
+fn id_number(id: &str, kind: Kind) -> Option<u64> {
+    parse_id(id, Some(kind)).ok().map(|(_, n)| n)
+}
+
+/// A repository-relative name, kept and compared unchanged. Never resolved on this host.
+fn valid_relative_path(path: &str) -> bool {
+    !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
 
 // Read-only views that share the typed query checks below.
 mod history;

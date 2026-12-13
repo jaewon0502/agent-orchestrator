@@ -1,10 +1,7 @@
 //! Read planning evidence without confirming a revision or launching a goal (§27.5, §27.7).
-use super::{EngineLink, LinkError};
+use super::{EngineLink, LinkError, id_number, require_id};
 use orch_client::EngineClient;
-use orch_contract::{
-    Blueprint, PlanPreview,
-    ids::{Kind, parse_id},
-};
+use orch_contract::{Blueprint, PlanPreview, ids::Kind};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -15,7 +12,7 @@ impl<C: EngineClient> EngineLink<C> {
         goal_id: &str,
         version: Option<i64>,
     ) -> Result<Blueprint, LinkError> {
-        parse_id(goal_id, Some(Kind::Goal)).map_err(|_| LinkError::InvalidAction)?;
+        require_id(goal_id, Kind::Goal)?;
         let mut args = json!({"goal_id":goal_id});
         if let Some(v) = version {
             if v <= 0 {
@@ -36,7 +33,7 @@ impl<C: EngineClient> EngineLink<C> {
 
     /// A rejected plan is still useful: preserve the engine's violations for review.
     pub fn plan(&mut self, goal_id: &str) -> Result<PlanPreview, LinkError> {
-        parse_id(goal_id, Some(Kind::Goal)).map_err(|_| LinkError::InvalidAction)?;
+        let goal = require_id(goal_id, Kind::Goal)?;
         let plan = self.checked_query("plan", &json!({"goal_id":goal_id}), |reply| {
             let plan = serde_json::from_value::<PlanPreview>(reply).ok()?;
             (plan.review_rounds >= 0).then_some(plan)
@@ -49,13 +46,13 @@ impl<C: EngineClient> EngineLink<C> {
             .cards
             .iter()
             .filter_map(|card| card.card_id.as_deref())
-            .all(|id| parse_id(id, Some(Kind::Card)).is_ok_and(|id| issued.insert(id)));
+            .all(|id| id_number(id, Kind::Card).is_some_and(|id| issued.insert(id)));
         let snapshot = self.snapshot().ok_or(LinkError::Offline)?;
         if !valid
             || snapshot.cards.iter().any(|card| {
-                card.goal_id != goal_id
-                    && parse_id(&card.card_id, Some(Kind::Card))
-                        .is_ok_and(|id| issued.contains(&id))
+                // Snapshot rows match by number, so an alias cannot hide a conflict.
+                id_number(&card.card_id, Kind::Card).is_some_and(|n| issued.contains(&n))
+                    && id_number(&card.goal_id, Kind::Goal) != Some(goal)
             })
         {
             self.disconnect();
