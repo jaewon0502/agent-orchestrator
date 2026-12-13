@@ -116,9 +116,6 @@ impl Engine<'_> {
             return Ok(progress);
         }
         progress |= self.settle_goals(true, None)?;
-        if self.probe_after.is_some() && !self.probe_main()? {
-            return Ok(progress);
-        }
         self.advance_queue(None, progress)
     }
 
@@ -127,6 +124,9 @@ impl Engine<'_> {
         target: Option<&str>,
         mut progress: bool,
     ) -> Result<bool> {
+        if self.probe_after.is_some() && !self.probe_main()? {
+            return Ok(progress);
+        }
         let now = self.now();
         let rows = work::list_queued_merges(self.conn, self.repo)?;
         if rows.is_empty() {

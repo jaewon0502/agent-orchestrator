@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::engine::{Engine, Error, LOCK, Result, event, key, state};
 use super::holds::{reset_answered, strike};
-use super::ports::Review;
+use super::ports::{Review, WorkerFailure};
 use super::rules;
 use crate::acceptance::{self, PinError, PinInput};
 use crate::events::Level;
@@ -310,8 +310,43 @@ impl Engine<'_> {
                 return Ok(false);
             }
         }
-        let v =
-            outcome.map_err(|_| Error::Invalid("verifier did not return a trusted decision"))?;
+        // An unavailable verifier must not shut down the supervisor or
+        // turn a transport failure into a negative verdict.
+        let v = match outcome {
+            Ok(verdict) => verdict,
+            Err(failure) if self.admission.is_some() => {
+                let now = self.now();
+                let mut retry = retry;
+                write(self.conn, |tx| {
+                    match failure {
+                        WorkerFailure::LimitReached | WorkerFailure::LimitUntil(_) => {
+                            failure.apply_route(tx, o, self.verifiers.iter(), now)?;
+                        }
+                        WorkerFailure::Drift
+                        | WorkerFailure::LoginRequired
+                        | WorkerFailure::Timeout
+                        | WorkerFailure::SensitiveOutput => {
+                            // A verifier can fail before launch. Exclude its route
+                            // for this review without disabling unrelated workers.
+                            retry.judge_excluded.insert(o.id.clone(), now + 900.0);
+                            work::save_card_retry(tx, &c.id, &retry, now)?;
+                        }
+                        _ => {}
+                    }
+                    event(
+                        tx,
+                        "verdict",
+                        Level::Warn,
+                        &[("card", &c.id), ("attempt", &a.id), ("offering", &o.id)],
+                        json!({"verdict":null,"reason":"verifier unavailable"}),
+                        now,
+                    )
+                })?;
+                self.retry_at.insert(c.id.clone(), now + 60.0);
+                return Ok(false);
+            }
+            Err(_) => return Err(Error::Invalid("verifier did not return a trusted decision")),
+        };
         let served = v
             .served_model
             .as_deref()

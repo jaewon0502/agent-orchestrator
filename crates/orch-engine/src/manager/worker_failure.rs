@@ -28,7 +28,7 @@ impl WorkerFailure {
         }
     }
 
-    fn apply_route<'a>(
+    pub(super) fn apply_route<'a>(
         self,
         tx: &Transaction<'_>,
         used: &Offering,

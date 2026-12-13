@@ -90,6 +90,8 @@ pub struct Engine<'a> {
     pub(super) expected_verifier: Option<&'a str>,
     clock: &'a dyn Clock,
     pub(super) places: Option<super::places::Places<'a>>,
+    pub(super) admission: Option<&'a mut dyn super::places::Admission>,
+    pub(super) worktrees: Option<&'a std::path::Path>,
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
     unavailable: orch_store::routes::Unavailable,
@@ -136,6 +138,8 @@ impl<'a> Engine<'a> {
             expected_verifier: None,
             clock,
             places: None,
+            admission: None,
+            worktrees: None,
             retry_at: BTreeMap::new(),
             stops: Vec::new(),
             unavailable: Default::default(),
@@ -410,7 +414,7 @@ impl<'a> Engine<'a> {
         first.map_or(Ok(changed), Err)
     }
 
-    fn promote(&mut self, target: Option<&str>) -> Result<bool> {
+    pub(super) fn promote(&mut self, target: Option<&str>) -> Result<bool> {
         if target.is_none() {
             self.sweep_kept_worktrees(false)?;
         }
