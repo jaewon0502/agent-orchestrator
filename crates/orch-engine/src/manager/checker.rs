@@ -88,12 +88,7 @@ fn scan(
             // A coding cookie can change the meaning of even the line rules.
             // Leave such a change for the whole-source reader.
             complete = false;
-            if head
-                .text
-                .lines()
-                .take(2)
-                .any(|line| line.contains("coding"))
-            {
+            if super::python::cookie(&head.text) == super::python::Cookie::Other {
                 continue;
             }
         }

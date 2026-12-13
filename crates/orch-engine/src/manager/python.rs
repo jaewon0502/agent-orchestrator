@@ -36,15 +36,11 @@ pub(super) fn inspect(
         let file = job
             .git
             .blob_text(&oid, super::added::MAX_SCAN_CHARS as u64)?;
-        // The added-line scan only covers UTF-8 without a coding cookie.
+        // The added-line scan only covers UTF-8.
         if file.truncated
             || file.binary
             || file.text.contains('\u{fffd}')
-            || file
-                .text
-                .lines()
-                .take(2)
-                .any(|line| line.contains("coding"))
+            || cookie(&file.text) == Cookie::Other
         {
             return Ok(Decision::Pending);
         }
@@ -57,6 +53,43 @@ pub(super) fn inspect(
         }
     }
     Ok(Decision::Clean)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Cookie {
+    None,
+    Utf8,
+    /// Another encoding, or one this reader cannot tell apart from it.
+    Other,
+}
+
+/// The PEP 263 coding declaration, found as `tokenize.detect_encoding` finds it:
+/// on the first line, or on the second after a blank or comment first line.
+pub(super) fn cookie(text: &str) -> Cookie {
+    static COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A[ \t\x0c]*#.*?coding[:=][ \t]*([-A-Za-z0-9_.]+)").expect("static pattern")
+    });
+    static BLANK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\A[ \t\x0c]*(?:[#\r\n]|\z)").expect("static pattern"));
+    let mut lines = text.split_inclusive('\n');
+    for (index, line) in lines.by_ref().take(2).enumerate() {
+        if line.contains('\r') && line.contains("coding") {
+            // A lone CR ends a line for some readers and not for others.
+            return Cookie::Other;
+        }
+        if let Some(found) = COOKIE.captures(line) {
+            let name = found[1].to_ascii_lowercase().replace('_', "-");
+            return if name == "utf-8" || name.starts_with("utf-8-") {
+                Cookie::Utf8
+            } else {
+                Cookie::Other
+            };
+        }
+        if index == 0 && !BLANK.is_match(line) {
+            break;
+        }
+    }
+    Cookie::None
 }
 
 // Match AST node names outside string literals. Only direct function calls,
@@ -168,6 +201,27 @@ fn supported(dump: &str, test: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_coding_declarations_as_python_does() {
+        for (text, want) in [
+            ("\"\"\"Decoding helpers.\"\"\"\nx = 1\n", Cookie::None),
+            ("import encodings\n# coding: latin-1\n", Cookie::None),
+            ("x = 1  # transcoding: done\n", Cookie::None),
+            ("# -*- coding: utf-8 -*-\nx = 1\n", Cookie::Utf8),
+            (
+                "#!/usr/bin/env python\n# vim: set fileencoding=UTF_8 :\n",
+                Cookie::Utf8,
+            ),
+            ("# coding=utf-8-sig\n", Cookie::Utf8),
+            ("\n# -*- coding: latin-1 -*-\n", Cookie::Other),
+            ("# coding: cp1252\n", Cookie::Other),
+            ("# a\r# coding: latin-1\n", Cookie::Other),
+            ("# a\n# b\n# coding: latin-1\n", Cookie::None),
+        ] {
+            assert_eq!(cookie(text), want, "{text:?}");
+        }
+    }
 
     #[test]
     fn requires_recognized_nodes_and_rejects_dynamic_access() {

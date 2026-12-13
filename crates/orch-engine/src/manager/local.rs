@@ -26,7 +26,24 @@ use crate::{cards, protected};
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const TAIL: usize = 8 * 1024;
-const AST_LIMIT: usize = 4 * 1024 * 1024;
+/// Bytes of a source the scan reads whole (up to four bytes per scanned character).
+const AST_LIMIT: usize = 4 * super::added::MAX_SCAN_CHARS;
+/// The node kinds and distinct strings of a parsed source, in the token shape of
+/// `ast.dump`, which grows about twenty times larger than the source.
+const AST_SUMMARY: &str = r#"import ast, sys
+tree = ast.parse(open(sys.argv[1], "rb").read(), type_comments=False)
+kinds, texts = set(), set()
+for node in ast.walk(tree):
+    kind = type(node).__name__
+    if kind == "Call" and isinstance(node.func, ast.Name):
+        kind = "Call(func=Name"
+    kinds.add(kind + "(")
+    for _, value in ast.iter_fields(node):
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, (str, bytes)):
+                texts.add(repr(item))
+sys.stdout.write(" ".join(["Module("] + sorted(kinds) + sorted(texts)))
+"#;
 const MAX_TREE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -401,16 +418,9 @@ impl Local {
         fs::write(dir.work.join("input.py"), source)?;
         let mut cmd = dir.command(&self.python)?;
         // ast.parse(data) in the reference does not enable type comments.
-        cmd.args([
-            "-I",
-            "-S",
-            "-B",
-            "-m",
-            "ast",
-            "--no-type-comments",
-            "input.py",
-        ]);
-        let output = self.execute(cmd, PROBE_TIMEOUT, AST_LIMIT)?;
+        cmd.args(["-I", "-S", "-B", "-c", AST_SUMMARY, "input.py"]);
+        // Each distinct string once, escaped at most four characters a byte.
+        let output = self.execute(cmd, PROBE_TIMEOUT, 4 * source.len() + 4096)?;
         if output.exit != 0 {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let syntax = stderr.lines().last().is_some_and(|line| {
@@ -627,6 +637,17 @@ mod tests {
         assert_eq!(dir.report(&path, tail, true).unwrap().deselected, 3);
         fs::write(&path, "<not-a-report/>").unwrap();
         assert_eq!(dir.report(&path, tail, true), Err(Problem::Failed));
+    }
+
+    #[test]
+    fn a_large_source_parses_within_the_scan_limit() {
+        let Some(local) = test_local() else { return };
+        // About 1.2 MB, whose full dump would be twenty times larger.
+        let source = "x = 1\nprint(x)\n".repeat(80_000);
+        let summary = local.parse_ast(source.as_bytes()).unwrap();
+        assert!(summary.starts_with("Module(") && summary.contains(" Assign("));
+        assert!(summary.contains("Call(func=Name(") && summary.contains("'print'"));
+        assert!(summary.len() < 1024);
     }
 
     #[test]
