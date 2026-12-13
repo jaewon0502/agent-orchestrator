@@ -150,9 +150,24 @@ impl Codex {
         Ok(false)
     }
 
+    pub(crate) fn invoke_verifier(&self, req: Request<'_>) -> Result<Response, Failure> {
+        self.invoke_role(req, Role::ReadOnly)
+    }
+
+    fn invoke_role(&self, req: Request<'_>, role: Role) -> Result<Response, Failure> {
+        let start = Instant::now();
+        self.run(
+            req,
+            role,
+            || start.elapsed(),
+            |spec, prompt, remaining| spec.run_with_limits(prompt, remaining),
+        )
+    }
+
     fn run(
         &self,
         req: Request<'_>,
+        role: Role,
         mut elapsed: impl FnMut() -> Duration,
         mut launch: impl FnMut(LaunchSpec<'_>, &str, Duration) -> Result<Report, RunFailure>,
     ) -> Result<Response, Failure> {
@@ -179,7 +194,7 @@ impl Codex {
                 executable: &self.executable,
                 workdir: &workdir,
                 login_home: &seat.path,
-                role: Role::WorkspaceWrite,
+                role,
                 model: &self.offering.model,
                 effort,
             };
@@ -203,12 +218,7 @@ impl Adapter for Codex {
     }
 
     fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
-        let start = Instant::now();
-        self.run(
-            req,
-            || start.elapsed(),
-            |spec, prompt, remaining| spec.run_with_limits(prompt, remaining),
-        )
+        self.invoke_role(req, Role::WorkspaceWrite)
     }
 }
 
@@ -370,6 +380,7 @@ mod tests {
         let refused = |request| {
             binding.run(
                 request,
+                Role::WorkspaceWrite,
                 || Duration::ZERO,
                 |_, _, _| panic!("unexpected launch"),
             )
@@ -416,6 +427,7 @@ mod tests {
             let mut times = [0, elapsed].into_iter();
             let result = binding.run(
                 f.request(),
+                Role::WorkspaceWrite,
                 || Duration::from_secs(times.next().unwrap()),
                 |spec, prompt, remaining| {
                     assert!(spec.login_home == f.seats[n]);
