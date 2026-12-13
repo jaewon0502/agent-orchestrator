@@ -8,14 +8,14 @@ use std::sync::Arc;
 use orch_store::{Connection, read, work};
 
 use super::applied::{self, Config};
-use super::claim::Claim;
+use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{Engine, Error, Result};
 use super::places::Places;
 use super::ports::{Clock, LiveJudge, WorkResult, WorkerFailure};
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, rules};
-use crate::admission::{MacPoint, Mode, Reservation, prior_peak};
+use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
 use crate::model::{Card, CardKind, CardState, kind_str};
@@ -67,9 +67,17 @@ pub trait Pool {
         Vec::new()
     }
 
-    /// A person stopped all work (§11.2): end this attempt's worker process group
-    /// now. The claim is already marked; the completion still arrives through
-    /// [`Self::try_join`] and keeps the partial work for the next attempt.
+    /// Attempts whose CLI started and passed its init check since the last call: the
+    /// §17.3 "stable" signal. Until a new worker is stable for 30 s (or 2 minutes
+    /// passed), the next admission waits.
+    fn initialized(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// A person stopped all work (§11.2) or memory pressure shed this attempt (§17.5):
+    /// end its worker process group now. The claim is already marked; the completion
+    /// still arrives through [`Self::try_join`] and keeps the partial work for the
+    /// next attempt.
     fn cancel(&mut self, _attempt_id: &str) {}
 }
 
@@ -243,6 +251,11 @@ impl<'a, P: Pool> Resident<'a, P> {
         let stopped = record_stop(&self.paths, &mut self.conn, now);
         let mut changed = self.collect()?;
         self.record_groups()?;
+        for id in self.pool.initialized() {
+            if self.running.contains_key(&id) {
+                self.places.gate.record_stable(&id, now);
+            }
+        }
         let stopped = stopped?;
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
@@ -251,8 +264,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         if full_stop {
             // A full stop ends every worker; any other stop lets them finish.
             for (id, running) in &self.running {
-                if !running.claim.stop_requested() {
-                    running.claim.request_stop();
+                if running.claim.stop_kind() != Some(StopKind::All) {
+                    running.claim.request_stop(StopKind::All);
                     self.pool.cancel(id);
                 }
             }
@@ -286,7 +299,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         let mut cards = engine.cards()?;
         cards.sort_by(|a, b| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
         self.delays.later.retain(|_, deadline| *deadline > now);
-        self.sample(now);
+        self.sample(now)?;
         // Local pytest and blind reviews are synchronous. Prioritize draining
         // parallel workers over blocking their completion on a long check.
         if self.running.is_empty() {
@@ -331,7 +344,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(())
     }
 
-    fn sample(&mut self, now: f64) {
+    // §17.5: at stage 3, shed one attempt every 20 s. It is stopped like a full stop,
+    // but its card is ready again and the attempt does not count.
+    fn sample(&mut self, now: f64) -> Result<()> {
         let measured: BTreeMap<_, _> = self.pool.measurements().into_iter().collect();
         let reservations = self
             .running
@@ -343,7 +358,54 @@ impl<'a, P: Pool> Resident<'a, P> {
                 memory_max: None,
             })
             .collect::<Vec<_>>();
-        self.places.sample(now, &reservations);
+        let Some(state) = self.places.sample(now, &reservations).cloned() else {
+            return Ok(());
+        };
+        if !state.shed_now {
+            return Ok(());
+        }
+        let candidates: Vec<_> = self
+            .running
+            .iter()
+            .filter(|(_, r)| !r.claim.stop_requested())
+            .map(|(id, r)| ShedCandidate {
+                attempt_id: id.clone(),
+                started_at: r.claim.inputs.started_at,
+                priority: 0,
+                recent_progress: 0.0,
+                duplicate_suspect: false,
+                merging: false,
+                judge: false,
+                broker_action: false,
+                commander: false,
+            })
+            .collect();
+        let Some(victim) = pick_victim(&candidates) else {
+            return Ok(());
+        };
+        let id = victim.attempt_id.clone();
+        let running = &self.running[&id];
+        running.claim.request_stop(StopKind::Shed);
+        self.pool.cancel(&id);
+        self.places.record_shed(now);
+        let card = running.claim.work().card.id.clone();
+        let reasons: Vec<_> = state
+            .reasons
+            .iter()
+            .map(super::places::reason)
+            .take(5)
+            .collect();
+        orch_store::write(&mut self.conn, |tx| {
+            super::engine::event(
+                tx,
+                "shed",
+                crate::events::Level::Warn,
+                &[("attempt", &id), ("card", &card), ("host", "mac")],
+                serde_json::json!({"stage": state.stage, "reasons": reasons}),
+                now,
+            )
+        })?;
+        Ok(())
     }
 
     fn collect(&mut self) -> Result<bool> {
@@ -516,7 +578,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
             self.places.set_mode(config.mode);
-            self.sample(self.clock.now());
+            self.sample(self.clock.now())?;
             let mut engine = Engine::for_phase(
                 &mut self.conn,
                 &self.repo,

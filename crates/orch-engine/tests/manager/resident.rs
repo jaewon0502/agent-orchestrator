@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use orch_engine::admission::{MAX_WAIT_S, Mode, prior_peak};
+use orch_engine::admission::{MAC_PERIOD_S, MAX_WAIT_S, Mode, STABLE_S, prior_peak};
 use orch_engine::criteria::{DoneCriterion, Expect};
 use orch_engine::manager::claim::Claim;
 use orch_engine::manager::cli::CliWorker;
@@ -22,6 +22,7 @@ struct Script {
     samples: RefCell<Vec<(String, i64)>>,
     groups: RefCell<Vec<(String, i64)>>,
     cancelled: RefCell<Vec<String>>,
+    initialized: RefCell<Vec<String>>,
 }
 
 impl Pool for &Script {
@@ -60,6 +61,10 @@ impl Pool for &Script {
 
     fn spawned(&mut self) -> Vec<(String, i64)> {
         std::mem::take(&mut *self.groups.borrow_mut())
+    }
+
+    fn initialized(&mut self) -> Vec<String> {
+        std::mem::take(&mut *self.initialized.borrow_mut())
     }
 
     fn cancel(&mut self, attempt_id: &str) {
@@ -782,6 +787,93 @@ fn a_busy_seat_issues_nothing_and_a_failed_spawn_releases_its_reservation() {
     assert_eq!(resident.active(), 0);
     assert_eq!(row(&f, CARD).hold_kind.as_deref(), Some("blocked"));
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn a_stable_worker_lets_the_next_one_in_after_thirty_seconds() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    // The CLI passed its init check: the gate waits 30 s from here, not 2 minutes.
+    let first = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    pool.initialized.borrow_mut().push(first);
+    clock.0.set(Fixed.now() + 1.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    clock.0.set(Fixed.now() + STABLE_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    clock.0.set(Fixed.now() + 1. + STABLE_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 2);
+    assert!(Fixed.now() + 1. + STABLE_S < Fixed.now() + MAX_WAIT_S);
+}
+
+#[test]
+fn critical_memory_pressure_sheds_a_worker_without_counting_it() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let critical = Cell::new(false);
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            pressure: if critical.get() { "critical" } else { "normal" }.into(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    critical.set(true);
+    clock.0.set(Fixed.now() + MAC_PERIOD_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(*pool.cancelled.borrow(), std::slice::from_ref(&attempt));
+    assert!(pool.starts.borrow()[0].stop_requested());
+    let shed: i64 = f
+        .conn
+        .query_row("SELECT count(*) FROM events WHERE kind='shed'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(shed, 1);
+    let result = pool.run(0, &f, Action::Killed("notes.txt", "partial\n"));
+    let partial = one_file(&f.git, "notes.txt", b"partial\n");
+    pool.finish(0, result);
+    clock.0.set(Fixed.now() + 2. * MAC_PERIOD_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 0);
+    // The card is ready again; admission waits while the place recovers.
+    assert_eq!(row(&f, CARD).state, "ready");
+    let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("resource_pressure"));
+    assert!(!a.counts_as_failure);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    let seed = read::kv_get(&f.conn, &format!("card:{CARD}:resume_seed"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(seed["tree"], partial.as_str());
+    assert_eq!(pool.starts.borrow().len(), 1);
 }
 
 fn competing_cards() -> Registered {

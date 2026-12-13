@@ -2,7 +2,7 @@
 //! connection, live scheduler or adapter crosses this boundary.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde_json::Value;
 
@@ -16,7 +16,16 @@ use crate::router::Offering;
 pub struct Claim {
     pub(super) git: Arc<Canonical>,
     pub(super) inputs: Box<Inputs>,
-    pub(super) stop: AtomicBool,
+    pub(super) stop: AtomicU8,
+}
+
+/// Why the manager ended a running attempt (the reference's `stop_kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StopKind {
+    /// A person stopped all work (§11.2).
+    All = 1,
+    /// Memory pressure shed the attempt (§17.5).
+    Shed = 2,
 }
 
 impl Claim {
@@ -29,16 +38,27 @@ impl Claim {
         }
     }
 
-    /// Whether a person's full stop reached this attempt.
+    /// Whether the manager ended this attempt: a full stop or memory shedding.
     #[must_use]
     pub fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+        self.stop.load(Ordering::Acquire) != 0
     }
 
-    /// Mark the attempt as stopped. The pool ends the worker's process group; the
-    /// worker then hands back its partial work as [`super::ports::WorkResult::Stopped`].
-    pub(super) fn request_stop(&self) {
-        self.stop.store(true, Ordering::Release);
+    pub(super) fn stop_kind(&self) -> Option<StopKind> {
+        match self.stop.load(Ordering::Acquire) {
+            1 => Some(StopKind::All),
+            2 => Some(StopKind::Shed),
+            _ => None,
+        }
+    }
+
+    /// Mark the attempt as stopped; the first reason stays. The pool ends the worker's
+    /// process group, and the worker hands back its partial work as
+    /// [`super::ports::WorkResult::Stopped`].
+    pub(super) fn request_stop(&self, kind: StopKind) {
+        let _ = self
+            .stop
+            .compare_exchange(0, kind as u8, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 

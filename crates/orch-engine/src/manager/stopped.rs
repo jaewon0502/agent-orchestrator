@@ -1,13 +1,14 @@
-//! An attempt that a person's full stop ended (§11.2: continue from the snapshot and
-//! the handoff). The attempt closes as superseded without a strike, the next
-//! attempt hears that this one was stopped and where its snapshot is, and its worktree
-//! starts from that snapshot.
+//! An attempt the manager ended: a person's full stop (§11.2: continue from the
+//! snapshot and the handoff) or memory shedding (§17.5). The attempt closes without a
+//! strike, the next attempt hears that this one was stopped and where its snapshot is,
+//! and its worktree starts from that snapshot.
 
 use orch_store::read;
 use orch_store::work::{Finish, Usage, finish_attempt};
 use orch_store::{write, write::kv_set};
 use serde_json::json;
 
+use super::claim::StopKind;
 use super::engine::{Engine, LOCK, Result, event, key, state};
 use crate::events::Level;
 use crate::gitops::WIP_PREFIX;
@@ -15,6 +16,7 @@ use crate::model::Card;
 
 /// The attempt's reason, and the handoff's account of its end.
 pub(super) const STOPPED_REASON: &str = "stopped by a person";
+pub(super) const SHED_REASON: &str = "shed under memory pressure (not counted)";
 
 impl Engine<'_> {
     pub(super) fn finish_stopped(
@@ -23,7 +25,12 @@ impl Engine<'_> {
         id: &str,
         base: &str,
         tree: Option<String>,
+        kind: StopKind,
     ) -> Result<()> {
+        let (outcome, reason) = match kind {
+            StopKind::All => ("superseded", STOPPED_REASON),
+            StopKind::Shed => ("resource_pressure", SHED_REASON),
+        };
         let a = read::get_attempt(self.conn, id)?
             .ok_or(super::engine::Error::Invalid("stale worker completion"))?;
         // A stop must not fail on its snapshot: without one, the earlier snapshot is
@@ -38,7 +45,7 @@ impl Engine<'_> {
             self.record_kept_worktree(c, id)?;
         }
         let changed = tree.as_deref().is_some_and(|t| t != a.start_tree);
-        let mut handoff = self.handoff(c, &a, "superseded")?;
+        let mut handoff = self.handoff(c, &a, outcome)?;
         if let Some(prev) = read::kv_get(self.conn, &key(c, "handoff"))? {
             handoff.carry(&prev);
         }
@@ -53,8 +60,8 @@ impl Engine<'_> {
                 tx,
                 id,
                 &Finish {
-                    outcome: "superseded",
-                    reason: Some(STOPPED_REASON),
+                    outcome,
+                    reason: Some(reason),
                     result_tree: tree.as_deref(),
                     counts_as_failure: false,
                     usage: Usage::default(),
@@ -68,10 +75,10 @@ impl Engine<'_> {
                 "attempt_finished",
                 Level::Warn,
                 &[("card", &c.id), ("attempt", id), ("lineage", &c.lineage_id)],
-                json!({"outcome":"superseded", "counts":false, "reason":STOPPED_REASON, "changed":changed}),
+                json!({"outcome":outcome, "counts":false, "reason":reason, "changed":changed}),
                 now,
             )?;
-            handoff.save(tx, STOPPED_REASON, now)?;
+            handoff.save(tx, reason, now)?;
             if let Some(tree) = tree.as_deref().filter(|_| changed) {
                 kv_set(
                     tx,

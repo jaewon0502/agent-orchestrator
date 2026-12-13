@@ -2,7 +2,7 @@
 //! Hold blocked changes only after their checks and retain the snapshot for resume.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 
 use orch_contract::Outcome;
 use orch_store::read::{self, AttemptRow};
@@ -12,7 +12,7 @@ use orch_store::write::{IdKind, kv_set};
 use serde_json::{Value, json};
 
 use super::checker::{Checks, Evidence};
-use super::claim::{Claim, Inputs};
+use super::claim::{Claim, Inputs, StopKind};
 use super::cli::Usage;
 use super::end_mark::{EndMark, Source};
 use super::engine::{
@@ -109,7 +109,7 @@ impl Engine<'_> {
             Scheduled::Issued(inputs) => Some(Claim {
                 git: Arc::clone(git),
                 inputs,
-                stop: AtomicBool::new(false),
+                stop: AtomicU8::new(0),
             }),
             Scheduled::Idle | Scheduled::Held => None,
         })
@@ -360,14 +360,19 @@ impl Engine<'_> {
         {
             return Err(stale());
         }
-        // A worker ended by a person's full stop may report the kill as a failure; it
-        // is never the card's fault (§11.2), as the reference treats an external stop.
-        let result = match result {
-            WorkResult::Infra(_) | WorkResult::Failed(_) if claim.stop_requested() => {
-                WorkResult::Stopped { tree: None }
+        // A worker the manager ended may report the kill as a failure; it is never the
+        // card's fault (§11.2, §17.5), as the reference treats an external stop.
+        if let Some(kind) = claim.stop_kind() {
+            match result {
+                WorkResult::Stopped { tree } => {
+                    return self.finish_stopped(card, &a.id, job.base_sha, tree, kind);
+                }
+                WorkResult::Infra(_) | WorkResult::Failed(_) => {
+                    return self.finish_stopped(card, &a.id, job.base_sha, None, kind);
+                }
+                _ => {}
             }
-            other => other,
-        };
+        }
         // The worker's immutable input may predate changes to siblings. Use
         // their current states when a strike could hold a whole lineage.
         self.finish(
@@ -414,7 +419,9 @@ impl Engine<'_> {
                 None
             }
             WorkResult::Infra(failure) => return infra(self, failure),
-            WorkResult::Stopped { tree } => return self.finish_stopped(c, id, base, tree),
+            WorkResult::Stopped { tree } => {
+                return self.finish_stopped(c, id, base, tree, StopKind::All);
+            }
             WorkResult::Collected(turn) => {
                 usage = turn.usage;
                 if let Some(report) = turn.status {

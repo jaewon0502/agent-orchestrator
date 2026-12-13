@@ -1,7 +1,7 @@
 //! Synchronous boundaries of the manager. Implementations do not own the database.
 //! The worker and checker exchange git tree ids with the manager, never working directories.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::{gitops::Canonical, model::Card, router::Offering};
 
@@ -22,15 +22,17 @@ pub struct Work<'a> {
     pub start_tree: &'a str,
     /// Continue blocked work only when the original start tree still matches.
     pub seed_tree: Option<&'a str>,
-    /// Set by the manager when a person stops all work while this attempt runs.
-    pub stop: Option<&'a AtomicBool>,
+    /// Set by the manager when it ends this attempt: a person's full stop or memory
+    /// shedding. Zero while the attempt may run.
+    pub stop: Option<&'a AtomicU8>,
 }
 
 impl Work<'_> {
-    /// Whether a person's full stop reached this attempt (§11.2).
+    /// Whether the manager ended this attempt (§11.2, §17.5).
     #[must_use]
     pub fn stop_requested(&self) -> bool {
-        self.stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+        self.stop
+            .is_some_and(|flag| flag.load(Ordering::Acquire) != 0)
     }
 }
 
@@ -64,8 +66,9 @@ pub enum WorkResult {
     Failed(String),
     /// A refusal or infrastructure failure never spends a task strike.
     Infra(WorkerFailure),
-    /// A person's full stop ended the turn. The tree is the final snapshot of the
-    /// partial work, if one could be taken; the next attempt continues from it.
+    /// The manager ended the turn (a full stop or memory shedding). The tree is the
+    /// final snapshot of the partial work, if one could be taken; the next attempt
+    /// continues from it.
     Stopped { tree: Option<String> },
 }
 
