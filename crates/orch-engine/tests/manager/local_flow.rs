@@ -298,9 +298,9 @@ fn stale_check_and_wrong_offering_do_not_authorize_review() {
         .unwrap(),
         Turn::Judging
     );
-    f.conn
-        .execute("UPDATE check_results SET config_key='old'", [])
-        .unwrap();
+    // Change the applied policy between commands without changing the
+    // worker tree, verifier route or the stored check result.
+    apply_policy(&f.conn, "[memory]\nmode='normal'\n", 2);
     assert_eq!(
         finish(&f, &python, CARD, &mut judge).unwrap(),
         Turn::Checking

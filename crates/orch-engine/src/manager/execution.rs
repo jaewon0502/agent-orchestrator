@@ -13,7 +13,7 @@ use crate::acceptance::{self, Pin};
 use crate::criteria::{self, DoneCriterion, FlakyDecision, Reason};
 use crate::gitops::{self, Canonical, CanonicalError, glob_text};
 use crate::junit::{self, CaseStatus, JunitReport, PYTEST};
-use crate::model::{Acceptance, Card, CardKind};
+use crate::model::{Card, CardKind, CardState};
 use crate::pystr::py_strip;
 use crate::{protected, testfiles};
 
@@ -417,7 +417,7 @@ fn red(
     check_red(&spec.done_criteria, &runs, job.required_test_ids)?;
 
     let changes = job.git.changes::<&str>(base, &tree, &[])?;
-    if !builds.is_empty() {
+    if builds.iter().any(|b| b.state != CardState::Cancelled) {
         let written = changes
             .iter()
             .filter(|c| c.new_blob.is_some())
@@ -428,11 +428,7 @@ fn red(
             .acceptance
             .as_ref()
             .map_or(&[][..], |a| a.paths.as_slice());
-        let targets = builds
-            .iter()
-            .filter_map(|b| b.spec.acceptance.as_ref())
-            .collect::<Vec<_>>();
-        placement(&runs, &written, own, &targets, |path| {
+        placement(&runs, &written, own, builds, |path| {
             entries.contains_key(OsStr::new(path))
         })?;
         previews(local, job, builds, &runs, &written)?;
@@ -447,29 +443,54 @@ fn red(
             .map(|c| glob_text(&c.path).into_owned())
             .collect();
         if !touched.is_empty() {
-            let base_run = execute(local, job.git, base, full, RED, true)?;
-            let mut wanted = base_run
-                .report
-                .cases
-                .iter()
-                .filter(|c| c.status == CaseStatus::Passed && touched.contains(file(&c.id)))
-                .peekable();
-            if wanted.peek().is_some() {
-                let candidate = execute(local, job.git, &tree, full, RED, false)?;
-                let by_id = candidate.report.by_id();
-                if wanted.any(|c| {
-                    by_id
-                        .get(c.id.as_str())
-                        .is_none_or(|c| c.status == CaseStatus::Skipped)
-                }) {
-                    return Err(failed(
-                        RED,
-                        "a previously passing test was removed or skipped",
-                        1,
-                    ));
-                }
+            if full.runner != PYTEST {
+                return Err(Stop::Pending);
             }
+            check_removed(&touched, |baseline| {
+                local.run(job.git, if baseline { base } else { &tree }, full, baseline)
+            })?;
         }
+    }
+    Ok(())
+}
+
+// pipeline._removed_base_tests. Only this auxiliary comparison can be
+// unmeasurable. A build must still pass the mandatory full suite.
+fn check_removed(
+    touched: &HashSet<String>,
+    mut run: impl FnMut(bool) -> Result<Run, Problem>,
+) -> Checked<()> {
+    let mut measure = |baseline| match run(baseline) {
+        Ok(run) => Ok(Some(run.report)),
+        Err(Problem::Failed) => Ok(None),
+        Err(Problem::Infra) => Err(infra(RED)),
+        Err(Problem::Invalid) => Err(problem(RED, "invalid local test command")),
+    };
+    let Some(base) = measure(true)? else {
+        return Ok(());
+    };
+    let mut wanted = base
+        .cases
+        .iter()
+        .filter(|c| c.status == CaseStatus::Passed && touched.contains(file(&c.id)))
+        .peekable();
+    if wanted.peek().is_none() {
+        return Ok(());
+    }
+    let Some(candidate) = measure(false)? else {
+        return Ok(());
+    };
+    let by_id = candidate.by_id();
+    if wanted.any(|c| {
+        by_id
+            .get(c.id.as_str())
+            .is_none_or(|c| c.status == CaseStatus::Skipped)
+    }) {
+        return Err(failed(
+            RED,
+            "a previously passing test was removed or skipped",
+            1,
+        ));
     }
     Ok(())
 }
@@ -499,13 +520,17 @@ fn placement(
     runs: &[Run],
     written: &HashSet<String>,
     own: &[String],
-    targets: &[&Acceptance],
+    builds: &[&Card],
     exists: impl Fn(&str) -> bool,
 ) -> Checked<()> {
-    if !targets.iter().any(|a| !a.test_ids.is_empty()) {
+    let active = builds
+        .iter()
+        .filter(|b| b.state != CardState::Cancelled)
+        .filter_map(|b| b.spec.acceptance.as_ref());
+    if !active.clone().any(|a| !a.test_ids.is_empty()) {
         return Ok(());
     }
-    for target in targets {
+    for target in active {
         for id in &target.test_ids {
             let mut files = runs
                 .iter()
@@ -528,8 +553,9 @@ fn placement(
     }
     let shared = |f: &str| {
         protected::matches_any(f, own, false)
-            && !targets
+            && !builds
                 .iter()
+                .filter_map(|b| b.spec.acceptance.as_ref())
                 .any(|a| protected::matches_any(f, &a.paths, false))
     };
     let mut seen = HashSet::new();
@@ -590,7 +616,7 @@ fn previews(
         },
     )
     .map_err(|_| infra(RED))?;
-    for build in builds {
+    for build in rules::build_cards_of(job.card, &cards) {
         let criteria = &build.spec.done_criteria;
         let tests = build.spec.acceptance.as_ref().ok_or(Stop::Pending)?;
         if criteria.is_empty() {
@@ -728,6 +754,7 @@ mod tests {
     use super::*;
     use crate::junit::CaseResult;
     use crate::junit::CaseStatus::{Error, Failed, Passed, Skipped};
+    use crate::model::{Acceptance, CardSpec};
 
     fn criterion(min: i64) -> DoneCriterion {
         DoneCriterion {
@@ -840,13 +867,55 @@ mod tests {
         assert!(task_failure(check_red(&cs, &runs, &required), RED));
     }
 
+    fn dependent(id: &str, path: &str, test: &str, state: CardState) -> Card {
+        let mut spec = CardSpec::new(id, CardKind::Build, "Build", "Implement");
+        spec.acceptance = Some(Acceptance {
+            card: "C1".into(),
+            paths: vec![path.into()],
+            test_ids: vec![test.into()],
+        });
+        Card::new(id, "G1", "R1", "L1", spec, state)
+    }
+
+    #[test]
+    fn a_missing_report_cannot_prove_a_test_was_removed() {
+        let touched = HashSet::from(["test_calc.py".into()]);
+        let id = "test_calc.py::test_add";
+        for missing_base in [true, false] {
+            let result = check_removed(&touched, |base| {
+                if base == missing_base {
+                    Err(Problem::Failed)
+                } else {
+                    Ok(sample(&[(id, Passed)]))
+                }
+            });
+            assert!(result.is_ok());
+        }
+        for status in [None, Some(Skipped), Some(Failed)] {
+            let result = check_removed(&touched, |base| {
+                if base {
+                    return Ok(sample(&[(id, Passed)]));
+                }
+                Ok(status.map_or_else(|| sample(&[]), |s| sample(&[(id, s)])))
+            });
+            if status == Some(Failed) {
+                assert!(result.is_ok());
+            } else {
+                assert!(task_failure(result, RED));
+            }
+        }
+        assert!(matches!(
+            check_removed(&touched, |_| Err(Problem::Infra)),
+            Err(Stop::Report(Report {
+                result: CheckResult::Infra(_),
+                ..
+            }))
+        ));
+    }
+
     #[test]
     fn placement_checks_written_files_only_and_distinguishes_helpers() {
-        let mut build = Acceptance {
-            card: "C1".into(),
-            paths: vec!["src/**".into()],
-            test_ids: vec!["test_one".into()],
-        };
+        let build = dependent("B1", "src/**", "test_one", CardState::Waiting);
         let own = ["tests/**".into()];
         let runs = [sample(&[("tests/foo.py::test_one", Failed)])];
         let mut written = HashSet::new();
@@ -856,13 +925,52 @@ mod tests {
             placement(&runs, &written, &own, &[&build], |_| true),
             RED
         ));
-        build.paths = vec!["tests/foo.py".into()];
+        let build = dependent("B1", "tests/foo.py", "test_one", CardState::Waiting);
         assert!(placement(&runs, &written, &own, &[&build], |_| true).is_ok());
         written.insert("tests/test_data.py".into());
         assert!(task_failure(
             placement(&runs, &written, &own, &[&build], |_| true),
             RED
         ));
+    }
+
+    #[test]
+    fn cancelled_siblings_reserve_paths_without_requiring_tests_or_previews() {
+        // test_review3_integ.test_rule_b_counts_a_cancelled_build_cards_paths_like_build_card_pin
+        let test = Card::new(
+            "C1",
+            "G1",
+            "R1",
+            "L1",
+            CardSpec::new("test", CardKind::Test, "Test", "Specify"),
+            CardState::RedCheck,
+        );
+        let cards = [
+            dependent("B1", "tests/a/**", "test_a", CardState::Waiting),
+            dependent("B2", "tests/b/**", "test_b", CardState::Cancelled),
+        ];
+        let runs = [sample(&[
+            ("tests/a/test_a.py::test_a", Failed),
+            ("tests/b/check_b.py::test_b", Failed),
+        ])];
+        let mut written = HashSet::from(["tests/a/test_a.py".into(), "tests/b/check_b.py".into()]);
+        let own = ["tests/**".into()];
+        let all = rules::red_check_builds(&test, &cards);
+        let active = rules::build_cards_of(&test, &cards);
+        assert_eq!(all.len(), 2);
+        assert_eq!(active.len(), 1);
+        assert_eq!(rules::test_card_ids(&test, &cards), ["test_a"]);
+        assert!(placement(&runs, &written, &own, &all, |_| true).is_ok());
+        assert!(task_failure(
+            placement(&runs, &written, &own, &active, |_| true),
+            RED
+        ));
+        written.insert("tests/common/test_unused.py".into());
+        assert!(task_failure(
+            placement(&runs, &written, &own, &all, |_| true),
+            RED
+        ));
+        assert!(placement(&runs, &written, &own, &all[1..], |_| true).is_ok());
     }
 
     #[test]
@@ -997,7 +1105,6 @@ mod tests {
     #[test]
     fn real_pytest_runs_the_pin_and_detects_a_regression_outside_acceptance() {
         use crate::gitops::{CollectOpts, Git, GitOptions};
-        use crate::model::{CardSpec, CardState};
         use std::fs;
 
         let Some(local) = super::super::local::test_local() else {

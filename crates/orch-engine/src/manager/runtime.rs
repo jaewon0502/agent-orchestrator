@@ -538,9 +538,12 @@ fn resume(
         .transpose()?;
     let full_test = full_test(&conn, repo)?;
     let local = python.map(|path| runner(paths, path)).transpose()?;
-    let place = match &local {
-        Some(local) => Some(readiness::Place::local(local)),
-        None => applied::snapshot_of(&conn).and_then(|s| readiness::place(&conn, &s, epoch_now())),
+    let place = match (&local, &config) {
+        (Some(local), Some(config)) => Some(readiness::Place::local(local, &config.snapshot)),
+        (None, None) => {
+            applied::snapshot_of(&conn).and_then(|s| readiness::place(&conn, &s, epoch_now()))
+        }
+        _ => return Err(Error::Invalid("missing local check configuration")),
     };
     let checks = super::checker::Checks {
         paths,

@@ -522,7 +522,7 @@ impl Engine<'_> {
             let Some(place) = checks.place.as_ref() else {
                 return Ok(());
             };
-            let builds = rules::build_cards_of(c, cards);
+            let builds = rules::red_check_builds(c, cards);
             let outcome = checks.run(&job, place, &builds);
             if super::runtime::pending_stop(checks.paths) {
                 return Ok(());
@@ -646,7 +646,7 @@ impl Engine<'_> {
         let key = place.check_key(
             &job,
             checks.full_test.as_ref(),
-            &rules::build_cards_of(c, cards),
+            &rules::red_check_builds(c, cards),
         );
         self.conn
             .query_row(
