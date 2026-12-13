@@ -1,9 +1,18 @@
 //! Home subscription with an independent emergency stop. Only the transport can renew a lease.
 //! No terminal input or draw call is required to drive this loop (DESIGN.md §27.6).
-use super::{EngineLink, ExitChoice, FeedbackUpdate, LinkError, Sync, feedback::FeedbackLog};
+use super::{
+    Diagnosis, EngineLink, ExitChoice, FeedbackUpdate, LinkError, LivePeek, Sync,
+    feedback::FeedbackLog,
+};
+use crate::state::StreamId;
 use orch_client::{ClientError, EngineClient};
-use orch_contract::{ActionResponse, ActionStatus, EngineState, LeaseState, RunMode, Snapshot};
-use std::sync::{Arc, Mutex, mpsc};
+use orch_contract::{
+    ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, EngineState, LeaseState,
+    RunMode, Snapshot, TodoItem,
+};
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,15 +22,164 @@ const POLL: Duration = Duration::from_millis(200);
 
 type View = Result<ForegroundFrame, LinkError>;
 type Answer = Result<ActionResponse, LinkError>;
+type Reply<T> = mpsc::Sender<Result<T, LinkError>>;
+type Clock = Arc<dyn Fn() -> Tick + Send + std::marker::Sync>;
 
+/// Each request names one typed EngineLink operation. There is no general access to the link.
 enum Command {
-    StopAll,
-    Exit(ExitChoice),
+    StopAll(String, Reply<ActionResponse>),
+    Exit(String, ExitChoice, Reply<ActionResponse>),
+    Act(Box<ActionRequest>, Reply<ActionResponse>),
+    Confirm {
+        displayed: String,
+        request_id: String,
+        now: f64,
+        /// When the request was accepted. Time spent in the queue counts toward expiry.
+        queued: Tick,
+        reply: Reply<ActionResponse>,
+    },
+    Cancel,
+    Query(String, Value, Reply<Value>),
+    Peek {
+        card: String,
+        attempt: String,
+        now: Instant,
+        reply: Reply<LivePeek>,
+    },
+    Diagnosis(Box<TodoItem>, Reply<Diagnosis>),
 }
 
-enum Control {
-    Close,
-    Request(String, Command, mpsc::Sender<Answer>),
+impl Command {
+    /// Answer without contacting the engine. The request was never sent.
+    fn refuse(self, error: LinkError) {
+        match self {
+            Self::StopAll(_, reply)
+            | Self::Exit(_, _, reply)
+            | Self::Act(_, reply)
+            | Self::Confirm { reply, .. } => drop(reply.send(Err(error))),
+            Self::Query(_, _, reply) => drop(reply.send(Err(error))),
+            Self::Peek { reply, .. } => drop(reply.send(Err(error))),
+            Self::Diagnosis(_, reply) => drop(reply.send(Err(error))),
+            Self::Cancel => {}
+        }
+    }
+
+    /// A write that must not reach the engine once a later emergency stop is accepted.
+    fn is_write(&self) -> bool {
+        matches!(self, Self::Act(..) | Self::Exit(..) | Self::Confirm { .. })
+    }
+
+    /// Withdraw a write unsent so it cannot act on the state after the stop. The stop
+    /// retires any open challenge, so a queued confirmation has nothing left to confirm.
+    fn withdraw(self) {
+        let error = match self {
+            Self::Confirm { .. } => LinkError::NoConfirmation,
+            _ => LinkError::InvalidAction,
+        };
+        self.refuse(error);
+    }
+}
+
+/// Requests waiting for the subscription task. Stops wait apart so they always go next.
+#[derive(Default)]
+struct Inbox {
+    stops: VecDeque<Command>,
+    queue: VecDeque<Command>,
+    /// The handle is being dropped: send the stops already accepted, refuse the rest.
+    closing: bool,
+    /// The task takes no more requests. Everything accepted before this was answered.
+    shut: bool,
+}
+
+/// A queue shared with the subscription task. The lock is never held across engine I/O
+/// or an answer to a caller; a condition variable wakes the task without polling.
+#[derive(Default)]
+struct Mailbox {
+    inbox: Mutex<Inbox>,
+    wake: Condvar,
+}
+
+impl Mailbox {
+    fn lock(&self) -> MutexGuard<'_, Inbox> {
+        // An Inbox is consistent after every statement, so a poisoned lock is still usable.
+        self.inbox.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Accept a request, or refuse it with `Offline` once the task has shut the inbox.
+    fn submit(&self, command: Command) -> Result<(), LinkError> {
+        let withdrawn = {
+            let mut inbox = self.lock();
+            if inbox.shut {
+                return Err(LinkError::Offline);
+            }
+            if matches!(command, Command::StopAll(..)) {
+                let (writes, rest) = inbox.queue.drain(..).partition(Command::is_write);
+                inbox.queue = rest;
+                inbox.stops.push_back(command);
+                writes
+            } else {
+                inbox.queue.push_back(command);
+                VecDeque::new()
+            }
+        };
+        self.wake.notify_one();
+        withdrawn.into_iter().for_each(Command::withdraw);
+        Ok(())
+    }
+
+    /// At most one command per turn, so every turn also reaches the poll and the lease.
+    /// Waits up to `wait` only when nothing is queued. `None` ends the task.
+    fn take(&self, wait: Duration) -> Option<Option<Command>> {
+        let mut inbox = self.lock();
+        if inbox.stops.is_empty() && inbox.queue.is_empty() && !inbox.closing {
+            inbox = self
+                .wake
+                .wait_timeout(inbox, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if let Some(stop) = inbox.stops.pop_front() {
+            return Some(Some(stop));
+        }
+        (!inbox.closing).then(|| inbox.queue.pop_front())
+    }
+
+    fn close(&self) {
+        self.lock().closing = true;
+        self.wake.notify_one();
+    }
+
+    /// Refuse every later request and return the ones still waiting, to answer `Offline`.
+    fn shut(&self) -> Vec<Command> {
+        let mut inbox = self.lock();
+        inbox.shut = true;
+        let Inbox { stops, queue, .. } = &mut *inbox;
+        stops.drain(..).chain(queue.drain(..)).collect()
+    }
+}
+
+/// The loop publishes any frame change first and delivers the typed answer last.
+struct Handled {
+    error: Option<LinkError>,
+    closes: bool,
+    deliver: Box<dyn FnOnce()>,
+}
+
+fn answer<T: 'static>(reply: Reply<T>, result: Result<T, LinkError>) -> Handled {
+    Handled {
+        error: result.as_ref().err().copied(),
+        closes: false,
+        deliver: Box::new(move || drop(reply.send(result))),
+    }
+}
+
+/// Only the dedicated entries may send these: an exit closes the watch once it completes,
+/// and a full stop runs before the backlog. The test matches `EngineLink::act`'s full-stop
+/// branch exactly, so a scoped stop stays an ordinary action.
+fn dedicated(r: &ActionRequest) -> bool {
+    r.action == ActionKind::ExitChoice
+        || matches!(r.params, ActionParams::ExitChoice { .. })
+        || matches!(&r.params, ActionParams::Stop { scope, .. } if scope == "all")
 }
 
 /// The snapshot and feedback signals observed at the same event cursor.
@@ -39,37 +197,115 @@ impl ForegroundFrame {
 
 /// The render thread reads just the newest snapshot. A suspended UI cannot build up a
 /// backlog of stale frames. Dropping the handle ends the subscription and joins its task.
+///
+/// Requests run in order on the subscription task, one per turn and each followed by a
+/// poll, so input cannot starve the lease or delay an emergency stop. Each receiver gets
+/// the link's typed answer after any frame change it caused has been published. Every
+/// accepted request is answered: one still queued when the watch goes offline, completes
+/// its exit or is dropped gets `Offline` (an accepted stop is still sent on drop).
 pub struct ForegroundWatch {
     latest: Arc<Mutex<View>>,
-    control: mpsc::Sender<Control>,
+    mailbox: Arc<Mailbox>,
+    clock: Clock,
     task: Option<JoinHandle<()>>,
 }
 
 impl ForegroundWatch {
     /// Wake the subscription task without waiting for a redraw or the next poll.
     /// The receiver reports the engine's answer, not just that the request was queued.
+    /// The stop runs next, before every queued request, and is still sent if the handle is
+    /// dropped first. Writes queued before it are withdrawn unsent: `act` and
+    /// `exit_choice` with `InvalidAction`, `confirm` with `NoConfirmation`.
     pub fn stop_all(&self, request_id: String) -> Result<mpsc::Receiver<Answer>, LinkError> {
-        self.request(request_id, Command::StopAll)
+        self.request(|reply| Command::StopAll(request_id, reply))
     }
 
     /// Release the subscription only once the engine has completed the explicit exit.
+    /// Requests queued behind a completed exit get `Offline`.
     pub fn exit_choice(
         &self,
         request_id: String,
         choice: ExitChoice,
     ) -> Result<mpsc::Receiver<Answer>, LinkError> {
-        self.request(request_id, Command::Exit(choice))
+        self.request(|reply| Command::Exit(request_id, choice, reply))
     }
 
-    fn request(
+    /// `EngineLink::act` on the subscription task, with the same validation. An exit
+    /// choice or a full stop is refused here with `InvalidAction` and never queued: use
+    /// `exit_choice` and `stop_all`. A scoped stop is an ordinary action.
+    pub fn act(&self, request: ActionRequest) -> Result<mpsc::Receiver<Answer>, LinkError> {
+        if dedicated(&request) {
+            return Err(LinkError::InvalidAction);
+        }
+        self.request(|reply| Command::Act(Box::new(request), reply))
+    }
+
+    /// `EngineLink::confirm`: the displayed challenge, once, before `now` reaches its expiry.
+    /// `now` is the session clock at this call. The time the request then waits in the queue
+    /// is added before the check, so waiting never makes an expired challenge valid.
+    pub fn confirm(
         &self,
+        displayed_id: &str,
         request_id: String,
-        command: Command,
+        now: f64,
     ) -> Result<mpsc::Receiver<Answer>, LinkError> {
+        let displayed = displayed_id.to_owned();
+        let queued = (self.clock)();
+        self.request(|reply| Command::Confirm {
+            displayed,
+            request_id,
+            now,
+            queued,
+            reply,
+        })
+    }
+
+    /// `EngineLink::cancel`, in order with the requests queued before it.
+    pub fn cancel(&self) -> Result<(), LinkError> {
+        self.mailbox.submit(Command::Cancel)
+    }
+
+    /// `EngineLink::query`: one of the contract's read-only queries.
+    pub fn query(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> Result<mpsc::Receiver<Result<Value, LinkError>>, LinkError> {
+        let name = name.to_owned();
+        self.request(|reply| Command::Query(name, args, reply))
+    }
+
+    /// `EngineLink::peek` with the caller's monotonic clock.
+    pub fn peek(
+        &self,
+        card: &str,
+        attempt: &str,
+        now: Instant,
+    ) -> Result<mpsc::Receiver<Result<LivePeek, LinkError>>, LinkError> {
+        let (card, attempt) = (card.to_owned(), attempt.to_owned());
+        self.request(|reply| Command::Peek {
+            card,
+            attempt,
+            now,
+            reply,
+        })
+    }
+
+    /// `EngineLink::diagnosis` for the displayed row.
+    pub fn diagnosis(
+        &self,
+        displayed: &TodoItem,
+    ) -> Result<mpsc::Receiver<Result<Diagnosis, LinkError>>, LinkError> {
+        let item = Box::new(displayed.clone());
+        self.request(|reply| Command::Diagnosis(item, reply))
+    }
+
+    fn request<T>(
+        &self,
+        command: impl FnOnce(Reply<T>) -> Command,
+    ) -> Result<mpsc::Receiver<Result<T, LinkError>>, LinkError> {
         let (reply, answer) = mpsc::channel();
-        self.control
-            .send(Control::Request(request_id, command, reply))
-            .map_err(|_| LinkError::Offline)?;
+        self.mailbox.submit(command(reply))?;
         Ok(answer)
     }
 
@@ -88,7 +324,7 @@ impl ForegroundWatch {
 
 impl Drop for ForegroundWatch {
     fn drop(&mut self) {
-        let _ = self.control.send(Control::Close);
+        self.mailbox.close();
         if let Some(task) = self.task.take() {
             let _ = task.join();
         }
@@ -101,6 +337,64 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
             snapshot: Arc::new(self.snapshot().ok_or(LinkError::Offline)?.clone()),
             feedback: self.feedback.clone(),
         })
+    }
+
+    fn mark(&self) -> (Option<StreamId>, Arc<Vec<FeedbackUpdate>>) {
+        let stream = self.state.as_ref().map(|s| s.stream_id());
+        (stream, Arc::clone(&self.feedback.0))
+    }
+
+    /// A reconnect (such as after `stale`) or an acknowledged receipt needs a new frame
+    /// even when no event arrived.
+    fn moved(&self, (stream, feedback): &(Option<StreamId>, Arc<Vec<FeedbackUpdate>>)) -> bool {
+        let same_stream = match (&self.state, stream) {
+            (Some(state), Some(stream)) => state.on_stream(stream),
+            (None, None) => true,
+            _ => false,
+        };
+        !same_stream || !Arc::ptr_eq(&self.feedback.0, feedback)
+    }
+
+    fn handle(&mut self, command: Command, clock: &dyn Fn() -> Tick) -> Handled {
+        match command {
+            Command::StopAll(id, reply) => answer(reply, self.stop_all(id)),
+            Command::Exit(id, choice, reply) => {
+                let result = self.exit_choice(id, choice);
+                let closes = matches!(&result, Ok(r) if r.status == ActionStatus::Done);
+                Handled {
+                    closes,
+                    ..answer(reply, result)
+                }
+            }
+            Command::Act(request, reply) => answer(reply, self.act(&request)),
+            Command::Confirm {
+                displayed,
+                request_id,
+                now,
+                queued,
+                reply,
+            } => {
+                // `since` never runs backwards, so the queue can only bring expiry closer.
+                let now = now + clock().since(queued).as_secs_f64();
+                answer(reply, self.confirm(&displayed, request_id, now))
+            }
+            Command::Cancel => {
+                self.cancel();
+                Handled {
+                    error: None,
+                    closes: false,
+                    deliver: Box::new(|| ()),
+                }
+            }
+            Command::Query(name, args, reply) => answer(reply, self.query(&name, &args)),
+            Command::Peek {
+                card,
+                attempt,
+                now,
+                reply,
+            } => answer(reply, self.peek(&card, &attempt, now)),
+            Command::Diagnosis(item, reply) => answer(reply, self.diagnosis(&item)),
+        }
     }
 
     /// Start immediately after connecting a lease=true subscription. The callback must
@@ -116,70 +410,70 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
     fn watch_with_clock(
         mut self,
         mut renew: impl FnMut(&mut C) -> Result<(), ClientError> + Send + 'static,
-        clock: impl Fn() -> Tick + Send + 'static,
+        clock: impl Fn() -> Tick + Send + std::marker::Sync + 'static,
     ) -> Result<ForegroundWatch, LinkError> {
         if self.challenge().is_some() {
             return Err(LinkError::InvalidAction);
         }
         let latest = Arc::new(Mutex::new(Ok(self.frame()?)));
         let shared = Arc::clone(&latest);
-        let (control, rx) = mpsc::channel();
+        let mailbox = Arc::new(Mailbox::default());
+        let inbox = Arc::clone(&mailbox);
+        let clock: Clock = Arc::new(clock);
+        let tick = Arc::clone(&clock);
         let mut lease = Lease::new(&self, clock());
         let task = thread::Builder::new()
             .name("orch-home".into())
             .spawn(move || {
-                loop {
-                    let wait = lease.wait(clock());
-                    let command = match rx.recv_timeout(wait) {
-                        Ok(Control::Request(id, command, reply)) => {
-                            let result = match command {
-                                Command::StopAll => self.stop_all(id),
-                                Command::Exit(choice) => self.exit_choice(id, choice),
-                            };
-                            let outcome = result.as_ref().map(|r| r.status).map_err(|e| *e);
-                            if matches!(command, Command::Exit(_))
-                                && outcome == Ok(ActionStatus::Done)
-                            {
-                                // No final poll or heartbeat on a relinquished subscription.
-                                drop(rx);
-                                if let Ok(mut view) = shared.lock() {
-                                    *view = Err(LinkError::Offline);
-                                }
-                                let _ = reply.send(result);
-                                return;
-                            }
-                            let _ = reply.send(result);
-                            Some(outcome)
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => None,
-                        Ok(Control::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                let clock = &*tick;
+                while let Some(command) = inbox.take(lease.wait(clock())) {
+                    let mark = self.mark();
+                    let handled = command.map(|command| self.handle(command, clock));
+                    let (error, closes, deliver) = match handled {
+                        Some(h) => (h.error, h.closes, Some(h.deliver)),
+                        None => (None, false, None),
                     };
-                    // Poll even after a command so repeated input cannot starve the lease.
-                    let next = if let Some(Err(e)) = command
+                    // No final poll or heartbeat on a relinquished subscription. Otherwise
+                    // poll even after a command so repeated input cannot starve the lease.
+                    let next = if closes {
+                        Some(Err(LinkError::Offline))
+                    } else if let Some(e) = error
                         && self.snapshot().is_none()
                     {
-                        Err(e)
+                        Some(Err(e))
                     } else {
-                        match lease.step(&mut self, &mut renew, &clock) {
-                            Ok(Sync::Events(0)) if command != Some(Ok(ActionStatus::Stale)) => {
-                                continue;
-                            }
-                            Ok(_) => self.frame(),
-                            Err(e) => Err(e),
+                        match lease.step(&mut self, &mut renew, clock) {
+                            Ok(Sync::Events(0)) if !self.moved(&mark) => None,
+                            Ok(_) => Some(self.frame()),
+                            Err(e) => Some(Err(e)),
                         }
                     };
-                    let failed = next.is_err();
-                    let Ok(mut view) = shared.lock() else { break };
-                    *view = next;
-                    if failed {
+                    let last = matches!(next, Some(Err(_)));
+                    // Refuse later requests before this answer arrives. Answer the ones
+                    // already accepted behind it explicitly, never by a dropped channel.
+                    let behind = if last { inbox.shut() } else { Vec::new() };
+                    if let Some(next) = next {
+                        *shared.lock().unwrap_or_else(PoisonError::into_inner) = next;
+                    }
+                    for command in behind {
+                        command.refuse(LinkError::Offline);
+                    }
+                    if let Some(deliver) = deliver {
+                        deliver();
+                    }
+                    if last {
                         break;
                     }
+                }
+                for command in inbox.shut() {
+                    command.refuse(LinkError::Offline);
                 }
             })
             .map_err(|_| LinkError::Offline)?;
         Ok(ForegroundWatch {
             latest,
-            control,
+            mailbox,
+            clock,
             task: Some(task),
         })
     }
@@ -269,6 +563,7 @@ mod tests {
     use crate::state::ScreenState;
     use orch_mock::MockEngine;
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     fn connected() -> EngineLink<MockEngine> {
         let mut link = EngineLink::new(MockEngine::load("home_quota_levels").unwrap());
@@ -319,6 +614,220 @@ mod tests {
                 watch.stop_all("late".into()).unwrap_err(),
                 LinkError::Offline
             );
+        }
+    }
+
+    // A bound on a missing answer, not a delay: every answer awaited here is already due.
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    // Records action request ids, `?query` names and renewals in order. Holds the n-th
+    // recorded call until the test releases it.
+    struct Gated {
+        mock: MockEngine,
+        sent: Arc<Mutex<Vec<String>>>,
+        hold: Option<(usize, mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    impl Gated {
+        fn record(&mut self, entry: String) {
+            let n = {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push(entry);
+                sent.len()
+            };
+            if self.hold.as_ref().is_some_and(|(at, ..)| *at == n)
+                && let Some((_, entered, release)) = self.hold.take()
+            {
+                entered.send(()).unwrap();
+                release.recv_timeout(LIMIT).unwrap();
+            }
+        }
+    }
+
+    struct Rig {
+        link: EngineLink<Gated>,
+        sent: Arc<Mutex<Vec<String>>>,
+        entered: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl Rig {
+        fn new(mock: MockEngine, hold_at: usize) -> Self {
+            let (entered_tx, entered) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut link = EngineLink::new(Gated {
+                mock,
+                sent: Arc::clone(&sent),
+                hold: Some((hold_at, entered_tx, gate)),
+            });
+            link.connect().unwrap();
+            Self {
+                link,
+                sent,
+                entered,
+                release,
+            }
+        }
+    }
+
+    impl EngineClient for Gated {
+        fn hello(&mut self) -> Result<String, ClientError> {
+            self.mock.hello()
+        }
+        fn snapshot(&mut self) -> Result<Snapshot, ClientError> {
+            self.mock.snapshot()
+        }
+        fn events(&mut self, seq: i64) -> Result<Vec<orch_contract::UxEvent>, ClientError> {
+            self.mock.events(seq)
+        }
+        fn act(&mut self, r: &ActionRequest) -> Result<ActionResponse, ClientError> {
+            self.record(r.request_id.clone());
+            self.mock.act(r)
+        }
+        fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+            self.record(format!("?{name}"));
+            self.mock.query(name, args)
+        }
+    }
+
+    /// A test clock that moves only when the test says so.
+    fn manual_clock() -> (
+        Arc<AtomicU64>,
+        impl Fn() -> Tick + Send + std::marker::Sync + 'static,
+    ) {
+        let start = Tick::now();
+        let millis = Arc::new(AtomicU64::new(0));
+        let read = Arc::clone(&millis);
+        (millis, move || {
+            start.after(Duration::from_millis(read.load(Ordering::SeqCst)))
+        })
+    }
+
+    #[test]
+    fn closing_sends_an_accepted_stop_and_refuses_the_rest() {
+        let rig = Rig::new(MockEngine::load("home_quota_levels").unwrap(), 1);
+        let now = Tick::now();
+        let watch = rig
+            .link
+            .watch_with_clock(|_| panic!("unexpected renewal"), move || now)
+            .unwrap();
+        let held = watch.stop_all("held".into()).unwrap();
+        rig.entered.recv_timeout(LIMIT).unwrap();
+        let reads: Vec<_> = (0..8)
+            .map(|_| watch.query("settings", Value::Null).unwrap())
+            .collect();
+        let exit = watch
+            .exit_choice("exit".into(), ExitChoice::Background)
+            .unwrap();
+        let stop = watch.stop_all("last".into()).unwrap();
+        // The handle closes before the call in flight returns, as when it drops then.
+        watch.mailbox.close();
+        rig.release.send(()).unwrap();
+        drop(watch);
+        for reply in [held, stop] {
+            let reply = reply.recv_timeout(LIMIT).unwrap().unwrap();
+            assert_eq!(reply.status, ActionStatus::Rejected);
+        }
+        assert_eq!(
+            exit.recv_timeout(LIMIT).unwrap().unwrap_err(),
+            LinkError::InvalidAction
+        );
+        for read in reads {
+            assert_eq!(read.recv_timeout(LIMIT).unwrap(), Err(LinkError::Offline));
+        }
+        assert_eq!(*rig.sent.lock().unwrap(), ["held", "last"]);
+    }
+
+    #[test]
+    fn a_backlog_delays_neither_a_stop_nor_the_lease_renewal() {
+        let rig = Rig::new(MockEngine::load("home_quota_levels").unwrap(), 1);
+        let (millis, clock) = manual_clock();
+        let log = Arc::clone(&rig.sent);
+        let watch = rig
+            .link
+            .watch_with_clock(
+                move |_| {
+                    log.lock().unwrap().push("renew".into());
+                    Ok(())
+                },
+                clock,
+            )
+            .unwrap();
+        let first = watch.query("settings", Value::Null).unwrap();
+        rig.entered.recv_timeout(LIMIT).unwrap();
+        millis.store(PERIOD.as_millis() as u64, Ordering::SeqCst);
+        let reads: Vec<_> = (0..32)
+            .map(|_| watch.query("settings", Value::Null).unwrap())
+            .collect();
+        let stop = watch.stop_all("stop".into()).unwrap();
+        rig.release.send(()).unwrap();
+        assert!(stop.recv_timeout(LIMIT).unwrap().is_ok());
+        // The scenario has no such query; each read is still answered, not dropped.
+        for read in std::iter::once(first).chain(reads) {
+            assert_eq!(
+                read.recv_timeout(LIMIT).unwrap(),
+                Err(LinkError::UnknownQuery)
+            );
+        }
+        let sent = rig.sent.lock().unwrap().clone();
+        assert_eq!(sent[..3], ["?settings", "renew", "stop"]);
+        assert_eq!(sent[3..], vec!["?settings".to_owned(); 32]);
+        assert!(watch.latest().is_ok());
+    }
+
+    #[test]
+    fn waiting_in_the_queue_never_extends_a_confirmation() {
+        for waited in [false, true] {
+            let mut rig = Rig::new(MockEngine::load("confirm_modal_human_only").unwrap(), 2);
+            let (millis, clock) = manual_clock();
+            let now = rig.link.client_mut().mock.now();
+            let watch = rig.link.watch_with_clock(|_| Ok(()), clock).unwrap();
+            let s = watch.latest().unwrap();
+            let row = &s.todo.decide_now[0];
+            let resume = ActionRequest {
+                request_id: "req-1".into(),
+                action: ActionKind::Resume,
+                item_id: Some(row.item_id.clone()),
+                target: row.target.clone(),
+                params: ActionParams::Resume {
+                    scope: "all".into(),
+                    target: None,
+                },
+                expect: orch_contract::Expect {
+                    snapshot_seq: Some(s.seq),
+                    item_version: Some(row.version),
+                    blueprint: None,
+                    merge_id: None,
+                },
+            };
+            let reply = watch.act(resume).unwrap().recv_timeout(LIMIT).unwrap();
+            let challenge = reply.unwrap().challenge.unwrap();
+            assert!(now + 1.0 < challenge.expires_at);
+            let in_flight = watch.query("settings", Value::Null).unwrap();
+            rig.entered.recv_timeout(LIMIT).unwrap();
+            // Valid by one second when it was requested.
+            let confirm = watch
+                .confirm(
+                    &challenge.challenge_id,
+                    "c1".into(),
+                    challenge.expires_at - 1.0,
+                )
+                .unwrap();
+            if waited {
+                millis.store(1_000, Ordering::SeqCst);
+            }
+            rig.release.send(()).unwrap();
+            assert!(in_flight.recv_timeout(LIMIT).unwrap().is_err());
+            let confirm = confirm.recv_timeout(LIMIT).unwrap();
+            let sent = rig.sent.lock().unwrap().clone();
+            if waited {
+                assert_eq!(confirm.unwrap_err(), LinkError::Expired);
+                assert_eq!(sent, ["req-1", "?settings"]);
+            } else {
+                assert_eq!(confirm.unwrap().status, ActionStatus::Done);
+                assert_eq!(sent, ["req-1", "?settings", "c1"]);
+            }
         }
     }
 
@@ -453,10 +962,9 @@ mod tests {
         link.client_mut().advance(1501.0).unwrap();
         let expected = link.client_mut().state().seq;
         let start = Tick::now();
-        let calls = Cell::new(0u32);
+        let calls = AtomicU32::new(0);
         let clock = move || {
-            let n = calls.get();
-            calls.set(n + 1);
+            let n = calls.fetch_add(1, Ordering::SeqCst);
             start.after(PERIOD * n.div_ceil(2))
         };
         let (ready, events) = mpsc::channel();

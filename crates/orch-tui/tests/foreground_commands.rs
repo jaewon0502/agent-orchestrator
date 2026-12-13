@@ -1,0 +1,493 @@
+//! Typed commands on the foreground watch share its single subscription task (§26.11, §27.6).
+//! Contract-only: Team A's scenario engine behind a recording client. The client can hold one
+//! call so a backlog builds up deterministically; nothing waits on wall-clock time.
+use orch_client::{ClientError, EngineClient};
+use orch_contract::{
+    ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, CardState, EngineState,
+    Expect, HoldBrief, HoldKind, Snapshot, TodoItem, UxEvent,
+};
+use orch_mock::MockEngine;
+use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, LinkError};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+// A bound on a missing answer, not a delay: every answer here is already due.
+const LIMIT: Duration = Duration::from_secs(3);
+const CARD: &str = "C00011";
+const ATTEMPT: &str = "A00021";
+
+// Records action request ids and `?query` names in the order the engine received them.
+struct Client {
+    mock: MockEngine,
+    sent: Arc<Mutex<Vec<String>>>,
+    hold: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+}
+
+impl Client {
+    fn record(&mut self, entry: String) {
+        self.sent.lock().unwrap().push(entry);
+        if let Some((entered, release)) = self.hold.take() {
+            entered.send(()).unwrap();
+            release.recv_timeout(LIMIT).unwrap();
+        }
+    }
+}
+
+impl EngineClient for Client {
+    fn hello(&mut self) -> Result<String, ClientError> {
+        self.mock.hello()
+    }
+    fn snapshot(&mut self) -> Result<Snapshot, ClientError> {
+        self.mock.snapshot()
+    }
+    fn events(&mut self, seq: i64) -> Result<Vec<UxEvent>, ClientError> {
+        self.mock.events(seq)
+    }
+    fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
+        self.record(request.request_id.clone());
+        self.mock.act(request)
+    }
+    fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+        self.record(format!("?{name}"));
+        self.mock.query(name, args)
+    }
+}
+
+struct Started {
+    watch: ForegroundWatch,
+    sent: Arc<Mutex<Vec<String>>>,
+    /// The scenario clock, for confirmations.
+    now: f64,
+    entered: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+impl Started {
+    fn sent(&self) -> Vec<String> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    /// Wait until the first engine call is in flight and blocked.
+    fn held(&self) {
+        self.entered.recv_timeout(LIMIT).unwrap();
+    }
+}
+
+/// With `hold`, the first action or query blocks until `release`.
+fn start(data: &Value, hold: bool) -> Started {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut link = EngineLink::new(Client {
+        mock: MockEngine::from_json(&data.to_string()).unwrap(),
+        sent: Arc::clone(&sent),
+        hold: hold.then_some((entered_tx, gate)),
+    });
+    link.connect().unwrap();
+    let now = link.client_mut().mock.now();
+    Started {
+        watch: link.watch_foreground(|_| Ok(())).unwrap(),
+        sent,
+        now,
+        entered,
+        release,
+    }
+}
+
+fn answer<T>(rx: Result<mpsc::Receiver<Result<T, LinkError>>, LinkError>) -> Result<T, LinkError> {
+    rx.unwrap().recv_timeout(LIMIT).unwrap()
+}
+
+fn status(
+    rx: Result<mpsc::Receiver<Result<ActionResponse, LinkError>>, LinkError>,
+) -> ActionStatus {
+    answer(rx).unwrap().status
+}
+
+fn no_expect() -> Expect {
+    Expect {
+        snapshot_seq: None,
+        item_version: None,
+        blueprint: None,
+        merge_id: None,
+    }
+}
+
+fn resume(s: &Snapshot, id: &str) -> ActionRequest {
+    let row = &s.todo.decide_now[0];
+    ActionRequest {
+        request_id: id.into(),
+        action: ActionKind::Resume,
+        item_id: Some(row.item_id.clone()),
+        target: row.target.clone(),
+        params: ActionParams::Resume {
+            scope: "all".into(),
+            target: None,
+        },
+        expect: Expect {
+            snapshot_seq: Some(s.seq),
+            item_version: Some(row.version),
+            ..no_expect()
+        },
+    }
+}
+
+/// The human-only resume scenario, plus a stop, a background exit and one query.
+fn base() -> Value {
+    let path = orch_mock::scenario_dir().join("confirm_modal_human_only.json");
+    let mut data: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let responses = data["responses"].as_array_mut().unwrap();
+    responses.push(json!({"match":{"action":"stop","params":{"scope":"all"}},
+        "response":{"request_id":"","status":"done"}}));
+    responses.push(
+        json!({"match":{"action":"exit_choice","params":{"choice":"background"}},
+        "response":{"request_id":"","status":"done"}}),
+    );
+    data["queries"] = json!({"settings": {"shown": true}});
+    data
+}
+
+#[test]
+fn act_and_confirm_share_the_subscription_and_a_challenge_is_used_once() {
+    let h = start(&base(), false);
+    let s = h.watch.latest().unwrap();
+    let reply = answer(h.watch.act(resume(&s, "req-1"))).unwrap();
+    assert_eq!(reply.status, ActionStatus::NeedsConfirm);
+    let id = reply.challenge.unwrap().challenge_id;
+    // An open challenge blocks other actions; only the displayed id can be confirmed.
+    assert_eq!(
+        answer(h.watch.act(resume(&s, "req-2"))),
+        Err(LinkError::InvalidAction)
+    );
+    assert_eq!(
+        answer(h.watch.confirm("previous-dialog", "c0".into(), h.now)),
+        Err(LinkError::NoConfirmation)
+    );
+    assert_eq!(
+        status(h.watch.confirm(&id, "c1".into(), h.now)),
+        ActionStatus::Done
+    );
+    // The confirmation's events are on screen by the time its answer arrives.
+    let after = h.watch.latest().unwrap();
+    assert_eq!(after.engine.state, EngineState::Running);
+    assert!(after.todo.decide_now.is_empty());
+    assert_eq!(
+        answer(h.watch.confirm(&id, "c2".into(), h.now)),
+        Err(LinkError::NoConfirmation)
+    );
+    assert_eq!(status(h.watch.stop_all("stop".into())), ActionStatus::Done);
+    assert!(h.watch.latest().is_ok());
+    assert_eq!(h.sent(), ["req-1", "c1", "stop"]);
+}
+
+#[test]
+fn cancelled_or_expired_challenges_are_never_sent_and_the_next_action_is() {
+    for reason in ["cancel", "expired"] {
+        let h = start(&base(), false);
+        let s = h.watch.latest().unwrap();
+        let reply = answer(h.watch.act(resume(&s, "req-1"))).unwrap();
+        let challenge = reply.challenge.unwrap();
+        if reason == "cancel" {
+            h.watch.cancel().unwrap();
+        } else {
+            let late =
+                h.watch
+                    .confirm(&challenge.challenge_id, "late".into(), challenge.expires_at);
+            assert_eq!(answer(late), Err(LinkError::Expired));
+        }
+        assert_eq!(
+            answer(h.watch.confirm(&challenge.challenge_id, "c1".into(), h.now)),
+            Err(LinkError::NoConfirmation)
+        );
+        // The scenario has one resume answer, so the engine refuses the second resume.
+        assert_eq!(
+            status(h.watch.act(resume(&s, "again"))),
+            ActionStatus::Rejected
+        );
+        assert_eq!(h.sent(), ["req-1", "again"], "{reason}");
+    }
+}
+
+#[test]
+fn a_stale_answer_arrives_after_the_refreshed_frame() {
+    let mut data = base();
+    let stale = json!({"match":{"action":"resume"}, "response":{"request_id":"","status":"stale"},
+        "events":[{"kind":"heartbeat"}]});
+    data["responses"].as_array_mut().unwrap().insert(0, stale);
+    let h = start(&data, false);
+    let before = h.watch.latest().unwrap();
+    assert_eq!(
+        status(h.watch.act(resume(&before, "req-1"))),
+        ActionStatus::Stale
+    );
+    let after = h.watch.latest().unwrap();
+    assert_eq!(after.seq, before.seq + 1);
+    // The next action is checked against the refreshed snapshot.
+    assert_eq!(
+        answer(h.watch.act(resume(&before, "old-seq"))),
+        Err(LinkError::InvalidAction)
+    );
+    assert_eq!(
+        status(h.watch.act(resume(&after, "req-2"))),
+        ActionStatus::NeedsConfirm
+    );
+    assert_eq!(h.sent(), ["req-1", "req-2"]);
+}
+
+#[test]
+fn a_failed_call_takes_the_watch_offline_before_its_answer() {
+    let mut data = base();
+    // A challenge for another operation is a protocol violation.
+    data["responses"][0]["response"]["challenge"]["op"] = json!("stop");
+    let h = start(&data, true);
+    let s = h.watch.latest().unwrap();
+    let failing = h.watch.act(resume(&s, "req-1"));
+    h.held();
+    // Accepted while the failing call is in flight: answered, not dropped.
+    let read = h.watch.query("settings", json!({}));
+    h.release.send(()).unwrap();
+    assert_eq!(answer(failing), Err(LinkError::Protocol));
+    assert_eq!(answer(read), Err(LinkError::Offline));
+    assert_eq!(h.watch.latest().unwrap_err(), LinkError::Protocol);
+    assert_eq!(
+        h.watch.stop_all("late".into()).unwrap_err(),
+        LinkError::Offline
+    );
+    assert_eq!(h.sent(), ["req-1"]);
+}
+
+#[test]
+fn queries_keep_the_contract_list_and_an_unknown_one_leaves_the_watch_open() {
+    let h = start(&base(), false);
+    assert_eq!(
+        answer(h.watch.query("anything", json!({}))),
+        Err(LinkError::UnknownQuery)
+    );
+    assert_eq!(
+        answer(h.watch.query("briefings", json!({}))),
+        Err(LinkError::UnknownQuery)
+    );
+    assert!(h.watch.latest().is_ok());
+    assert_eq!(
+        answer(h.watch.query("settings", json!({}))),
+        Ok(json!({"shown": true}))
+    );
+    assert_eq!(h.sent(), ["?briefings", "?settings"]);
+}
+
+fn launched_arena() -> Snapshot {
+    let mut mock = MockEngine::load("s3_arena").unwrap();
+    mock.play_to_end().unwrap();
+    mock.act(&ActionRequest {
+        request_id: "launch".into(),
+        action: ActionKind::LaunchNow,
+        item_id: None,
+        target: None,
+        params: ActionParams::LaunchNow {},
+        expect: no_expect(),
+    })
+    .unwrap();
+    mock.state().clone()
+}
+
+#[test]
+fn peek_opens_only_a_current_attempt() {
+    let batch = json!({"attempt_id":ATTEMPT,"card_id":CARD,"model":null,"entries":[],
+        "next_index":0,"raw_pages":1});
+    let data = json!({"about":"Peek through the watch", "snapshot":launched_arena(),
+        "queries":{"peek":batch}});
+    let h = start(&data, false);
+    let now = Instant::now();
+    assert!(matches!(
+        answer(h.watch.peek(CARD, "A00099", now)),
+        Err(LinkError::InvalidAction)
+    ));
+    let peek = answer(h.watch.peek(CARD, ATTEMPT, now)).unwrap();
+    assert_eq!(peek.view().attempt_id, ATTEMPT);
+    assert_eq!(peek.view().raw_pages, 1);
+    assert_eq!(h.sent(), ["?peek"]);
+}
+
+// A held card whose unhold row offers the diagnosis query, as in tests/diagnosis.rs.
+fn held_card() -> Value {
+    let mut snapshot = launched_arena();
+    let now = snapshot.at;
+    let card = &mut snapshot.cards[0];
+    assert_eq!(card.card_id, CARD);
+    card.state = CardState::Held;
+    card.hold = Some(HoldBrief {
+        hold_kind: HoldKind::Strikes,
+        strikes: 3,
+        since: now,
+    });
+    card.attempt_id = None;
+    card.attempt_mode = None;
+    card.arena_peer = None;
+    let title = json!({"key":"todo.unhold.title"});
+    let report = json!({
+        "card_id":CARD,"lineage_id":card.lineage_id,"lineage_name":card.lineage_name,
+        "hold_kind":"strikes","strikes":3,"summary":[title,title,title],
+        "judge_notes":[],"attempts":[],"log_tail":[],
+        "diff":{"base_short":"aaa","head_short":"bbb","files":[],"truncated":false},
+        "routes":[],"actions":[],"blocked_dependents":0,"recommended_route":null,
+        "recommended_reason":null,"premise_report":null,"same_gate":null
+    });
+    snapshot.todo.decide_now = vec![
+        serde_json::from_value(json!({
+            "item_id":"unhold:C00011","version":4,"kind":"unhold","urgency":"decide_now",
+            "level":"warn","target":{"kind":"C","id":CARD},"created_at":now,"title":title,
+            "detail":null,"actions":[{"query":"diagnosis","key":"enter","label":title,
+                "human_only":false,"needs_confirm":false,"destructive":false}]
+        }))
+        .unwrap(),
+    ];
+    json!({"about":"Diagnosis through the watch", "snapshot":snapshot,
+        "queries":{"diagnosis":report}})
+}
+
+#[test]
+fn diagnosis_opens_only_the_displayed_row() {
+    let h = start(&held_card(), false);
+    let item: TodoItem = h.watch.latest().unwrap().todo.decide_now[0].clone();
+    let mut old = item.clone();
+    old.version -= 1;
+    assert!(matches!(
+        answer(h.watch.diagnosis(&old)),
+        Err(LinkError::InvalidAction)
+    ));
+    let diagnosis = answer(h.watch.diagnosis(&item)).unwrap();
+    assert_eq!(diagnosis.report().card_id, CARD);
+    assert_eq!(diagnosis.report().strikes, 3);
+    assert_eq!(h.sent(), ["?diagnosis"]);
+}
+
+#[test]
+fn an_emergency_stop_overtakes_queued_writes_and_later_commands_still_run() {
+    let h = start(&base(), true);
+    let s = h.watch.latest().unwrap();
+    let in_flight = h.watch.query("settings", json!({}));
+    h.held();
+    let act = h.watch.act(resume(&s, "queued-act"));
+    let confirm = h.watch.confirm("ch-1", "queued-confirm".into(), h.now);
+    let reads: Vec<_> = (0..16)
+        .map(|_| h.watch.query("settings", json!({})))
+        .collect();
+    let exit = h
+        .watch
+        .exit_choice("queued-exit".into(), ExitChoice::Background);
+    let stop = h.watch.stop_all("stop".into());
+    h.release.send(()).unwrap();
+    assert!(answer(in_flight).is_ok());
+    assert_eq!(status(stop), ActionStatus::Done);
+    // Writes queued before the stop are withdrawn unsent; reads still run after it.
+    assert_eq!(answer(act), Err(LinkError::InvalidAction));
+    assert_eq!(answer(exit), Err(LinkError::InvalidAction));
+    assert_eq!(answer(confirm), Err(LinkError::NoConfirmation));
+    for read in reads {
+        assert!(answer(read).is_ok());
+    }
+    let sent = h.sent();
+    assert_eq!(sent[..2], ["?settings", "stop"]);
+    assert_eq!(sent[2..], vec!["?settings".to_owned(); 16]);
+    // The watch stays open for what the person does next.
+    assert_eq!(
+        status(h.watch.act(resume(&s, "after"))),
+        ActionStatus::NeedsConfirm
+    );
+    assert!(h.watch.latest().is_ok());
+}
+
+#[test]
+fn a_completed_exit_refuses_the_requests_queued_behind_it() {
+    let h = start(&base(), true);
+    let s = h.watch.latest().unwrap();
+    let in_flight = h.watch.query("settings", json!({}));
+    h.held();
+    let exit = h.watch.exit_choice("exit".into(), ExitChoice::Background);
+    let act = h.watch.act(resume(&s, "behind"));
+    let read = h.watch.query("settings", json!({}));
+    h.release.send(()).unwrap();
+    assert!(answer(in_flight).is_ok());
+    assert_eq!(status(exit), ActionStatus::Done);
+    assert_eq!(h.watch.latest().unwrap_err(), LinkError::Offline);
+    assert_eq!(answer(act), Err(LinkError::Offline));
+    assert_eq!(answer(read), Err(LinkError::Offline));
+    assert_eq!(
+        h.watch.stop_all("late".into()).unwrap_err(),
+        LinkError::Offline
+    );
+    assert_eq!(h.sent(), ["?settings", "exit"]);
+}
+
+#[test]
+fn requests_accepted_while_the_exit_is_in_flight_get_offline() {
+    let h = start(&base(), true);
+    let exit = h.watch.exit_choice("exit".into(), ExitChoice::Background);
+    // The exit itself is the call held at the engine.
+    h.held();
+    assert_eq!(h.sent(), ["exit"]);
+    let read = h.watch.query("settings", json!({}));
+    let stop = h.watch.stop_all("stop".into());
+    h.release.send(()).unwrap();
+    assert_eq!(status(exit), ActionStatus::Done);
+    // Explicit answers, not a disconnected channel (`answer` unwraps the receive).
+    assert_eq!(answer(read), Err(LinkError::Offline));
+    assert_eq!(answer(stop), Err(LinkError::Offline));
+    assert_eq!(h.watch.latest().unwrap_err(), LinkError::Offline);
+    assert_eq!(h.sent(), ["exit"]);
+}
+
+fn session_request(s: &Snapshot, id: &str, params: ActionParams) -> ActionRequest {
+    ActionRequest {
+        request_id: id.into(),
+        action: params.action(),
+        item_id: None,
+        target: None,
+        params,
+        expect: Expect {
+            snapshot_seq: Some(s.seq),
+            ..no_expect()
+        },
+    }
+}
+
+#[test]
+fn the_generic_entry_refuses_exits_and_full_stops_but_not_scoped_stops() {
+    let h = start(&base(), false);
+    let s = h.watch.latest().unwrap();
+    let exit = ActionParams::ExitChoice {
+        choice: "background".into(),
+    };
+    let all = ActionParams::Stop {
+        scope: "all".into(),
+        target: None,
+    };
+    let mut kind_only = session_request(&s, "kind-only", all.clone());
+    kind_only.action = ActionKind::ExitChoice;
+    for request in [
+        session_request(&s, "exit", exit),
+        session_request(&s, "all", all),
+        kind_only,
+    ] {
+        // Refused before it is queued: there is no receiver to wait on.
+        assert_eq!(h.watch.act(request).unwrap_err(), LinkError::InvalidAction);
+    }
+    // A scoped stop keeps `EngineLink::act`'s own validation and answer.
+    let scoped = session_request(
+        &s,
+        "scoped",
+        ActionParams::Stop {
+            scope: "goal".into(),
+            target: Some("G1".into()),
+        },
+    );
+    let mut direct = EngineLink::new(MockEngine::from_json(&base().to_string()).unwrap());
+    direct.connect().unwrap();
+    let expected = direct.act(&scoped).map(|r| r.status);
+    // It passes validation and reaches the engine, which has no answer for it.
+    assert_eq!(expected, Ok(ActionStatus::Rejected));
+    assert_eq!(answer(h.watch.act(scoped)).map(|r| r.status), expected);
+    assert_eq!(h.sent(), ["scoped"]);
+    assert!(h.watch.latest().is_ok());
+}
