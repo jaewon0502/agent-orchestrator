@@ -233,12 +233,53 @@ fn screen(ui: &Maedeup, w: u16, h: u16) -> String {
 }
 
 #[test]
+fn compact_review_keeps_the_current_subject_and_risk_through_the_last_page() {
+    let mut ui = Maedeup::demo();
+    press(&mut ui, Enter);
+    let home = screen(&ui, 100, 30);
+    assert!(home.contains("작업 중 7장") && home.contains("결정 대기 별도"));
+    press(&mut ui, Enter);
+    for diff in [false, true] {
+        if diff {
+            press(&mut ui, Char('d'));
+        }
+        let mut finished = false;
+        for _ in 0..16 {
+            let page = screen(&ui, 48, 14);
+            assert!(
+                page.lines()
+                    .any(|l| l.contains("C0045") && l.contains("되돌리기 어려움"))
+            );
+            if page.contains("시연 승인") {
+                if diff {
+                    assert!(page.contains("UPDATE events"));
+                } else {
+                    assert!(page.contains("복구 방법") && page.contains("승인 후"));
+                }
+                finished = true;
+                break;
+            }
+            press(&mut ui, KeyCode::PageDown);
+        }
+        assert!(finished);
+    }
+    press(&mut ui, KeyCode::Right);
+    let next = screen(&ui, 48, 14);
+    assert!(
+        next.lines()
+            .any(|l| l.contains("시간대") && l.contains("검사 3회 실패"))
+    );
+    assert!(!next.contains("C0045"));
+}
+
+#[test]
 fn approval_requires_the_displayed_end_of_the_current_review() {
     let mut ui = Maedeup::demo();
     press(&mut ui, Enter);
     let small = screen(&ui, 48, 14);
     assert!(small.contains("DB 마이그레이션 병합 허락"));
     assert!(small.contains("대기 2장"));
+    assert!(small.contains("램 예시 GiB C1 2.5 C2 2.3 X1 2.1 G1 1.9 G2 1.6"));
     press(&mut ui, Enter);
     press(&mut ui, Enter);
     assert_eq!(
@@ -535,8 +576,10 @@ fn snapshot_origin_and_card_group_are_explicit_in_the_terminal() {
     let home = screen(&ui, 80, 24);
     assert!(home.contains("모의") && home.contains("병목 1건"));
     let mini = screen(&ui, 48, 14);
+    assert!(mini.contains("모의 · 읽기 전용"));
     assert!(mini.contains("정지 해제 검토") && mini.contains("PgDn"));
     press(&mut ui, Char('t'));
+    assert!(screen(&ui, 48, 14).contains("모의 · 읽기 전용"));
     let details = screen(&ui, 80, 24);
     assert_eq!(details.matches("C00024").count(), 1);
     ui.refresh(None);

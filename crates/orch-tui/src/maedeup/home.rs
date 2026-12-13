@@ -18,14 +18,7 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     let a = area(outer, (outer.width - width) / 2, 0, width, outer.height);
     let mut heading = brand();
     heading.push_span(span("  ", WHITE));
-    heading.push_span(
-        if ui.simulated_source && ui.source == Source::Snapshot && a.width < 60 {
-            badge(" 모의 ", CODEX)
-        } else {
-            ui.source_tag()
-        },
-    );
-    heading.push_span(span(format!("  {}", data.project), WHITE));
+    heading.push_span(ui.source_tag());
     let state = if data.stopped && ui.source == Source::Demo {
         "멈춤"
     } else {
@@ -42,8 +35,11 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
             ),
         ])
     };
-    if right.width() + 22 > usize::from(a.width) {
-        right = Line::from(span(format!("엔진 {state} "), MUTED));
+    if right.width() + heading.width() + 8 > usize::from(a.width) {
+        right = Line::from(span(
+            format!("엔진 {state} "),
+            if data.stopped { RED } else { MUTED },
+        ));
     }
     let rw = right.width() as u16;
     bar(b, a, 0, Line::default());
@@ -55,7 +51,12 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
             Line::from(vec![ui.source_tag(), span(format!("  {notice}"), GOLD)]),
         );
     } else {
+        let x = heading.width() as u16 + 2;
         row(b, area(a, 0, 0, a.width - rw - 1, 1), 0, heading);
+        let available = a.width.saturating_sub(rw + x + 1);
+        if available >= 4 {
+            clipped(b, area(a, x, 0, available, 1), 0, &data.project, WHITE);
+        }
         row(b, area(a, a.width - rw, 0, rw, 1), 0, right);
     }
     if ui.source == Source::Offline {
@@ -369,7 +370,7 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     } else if data.stopped {
         format!("멈춘 카드 {cards}장")
     } else {
-        format!("열린 카드 {cards}장")
+        format!("작업 중 {cards}장")
     };
     if ui.prefs.blockers {
         summary.push_str(&format!(" · 병목 {}건", data.blockers.len()));
@@ -461,7 +462,7 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         let risk = if ui.prefs.expanded {
             item.risk.as_str()
         } else {
-            item.risk.split(" · ").next().unwrap_or(&item.risk)
+            item.warning()
         };
         clipped(b, r, 1, risk, GOLD);
     }
@@ -526,10 +527,15 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
             a,
             span(
                 format!(
-                    " 카드 {}–{} / {}  ·  문제 카드 우선 ",
+                    " 카드 {}–{} / {}  ·  {} ",
                     start + 1,
                     total.min(start + visible),
-                    total
+                    total,
+                    if ui.source == Source::Demo {
+                        "결정 대기 별도"
+                    } else {
+                        "문제 카드 우선"
+                    }
                 ),
                 TEXT,
             ),
@@ -662,15 +668,15 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         panel(b, a, span(header, TEXT), EDGE)
     } else {
         let label = if local {
-            "실측  "
+            "메모리 실측  "
         } else if demo {
-            if a.width >= 62 {
+            if a.width >= 53 {
                 "메모리 예시 · GiB  "
             } else {
-                "예시 GiB "
+                "램 예시 GiB "
             }
         } else {
-            "호스트 "
+            "호스트 메모리 "
         };
         let x = Line::from(label).width() as u16;
         bar(b, a, 0, Line::from(span(label, MUTED)));
@@ -711,7 +717,8 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         .iter()
         .filter_map(|r| r.used_gib)
         .fold(0.0_f64, f64::max);
-    let width = r.width / data.len() as u16;
+    // The final sample doesn't need a trailing separator at the right edge.
+    let width = (r.width + 1) / data.len() as u16;
     for (i, res) in data.iter().enumerate() {
         let c = agent_color(&res.name);
         let x = i as u16 * width;

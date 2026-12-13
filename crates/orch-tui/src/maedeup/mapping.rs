@@ -161,6 +161,7 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     };
     Decision {
         identity: Some((item.item_id.clone(), item.version)),
+        subject: plain(affected_card(item).unwrap_or(id)),
         title,
         detail,
         age,

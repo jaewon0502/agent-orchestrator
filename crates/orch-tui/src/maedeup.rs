@@ -58,6 +58,7 @@ struct Job {
 #[derive(Default, Clone, Debug)]
 struct Decision {
     identity: Option<(String, i64)>,
+    subject: String,
     title: String,
     age: String,
     detail: String,
@@ -67,6 +68,15 @@ struct Decision {
     deferred: bool,
     preview_merge: bool,
 }
+
+impl Decision {
+    fn warning(&self) -> &str {
+        self.risk
+            .split_once(" · ")
+            .map_or(&self.risk, |(warning, _)| warning)
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 struct Resource {
     name: String,

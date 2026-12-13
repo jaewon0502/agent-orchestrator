@@ -36,11 +36,7 @@ pub(super) fn draw(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         span("  orch   /   ", MUTED),
         span(title, WHITE),
         span("   ", TEXT),
-        if a.width < 54 && ui.simulated_source && ui.source == Source::Snapshot {
-            badge(" 모의 ", CODEX)
-        } else {
-            ui.source_tag()
-        },
+        ui.source_tag(),
     ]);
     bar(b, frame, 0, head);
     let r = area(frame, 2, 2, w - 4, h - 4);

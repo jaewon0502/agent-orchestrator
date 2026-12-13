@@ -42,21 +42,32 @@ fn body(ui: &Maedeup, r: Rect, b: &mut Buffer, lines: Vec<Line<'_>>, review: boo
 pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     let d = &ui.board.decisions[ui.selected];
     let title = if d.deferred { "보류 중" } else { "결정" };
-    line(
-        b,
-        r,
-        0,
-        format!(
-            "◆  {title} {}/{}   ·   {} 대기",
-            ui.selected + 1,
-            ui.board.decisions.len(),
-            d.age
-        ),
-        GOLD,
+    // Keep the reviewed target and its risk pinned even on the last page of a diff.
+    let prefix = format!(
+        "◆ {title} {}/{} · ",
+        ui.selected + 1,
+        ui.board.decisions.len()
     );
+    let suffix = format!(" · {}", d.warning());
+    let x = Line::from(prefix.as_str()).width() as u16;
+    let available = r
+        .width
+        .saturating_sub(x + Line::from(suffix.as_str()).width() as u16);
+    let width = available.min(
+        Line::from(d.subject.as_str())
+            .width()
+            .min(u16::MAX as usize) as u16,
+    );
+    line(b, r, 0, prefix, GOLD);
+    clipped(b, area(r, x, 0, width, 1), 0, &d.subject, WHITE);
+    line(b, area(r, x + width, 0, r.width, 1), 0, suffix, GOLD);
+    let mut timing = format!("{} 대기", d.age);
+    if let Some((_, context)) = d.risk.split_once(" · ") {
+        timing.push_str(&format!(" · {context}"));
+    }
     let mut lines = vec![
         Line::from(span(d.title.as_str(), WHITE)),
-        Line::from(span(d.risk.as_str(), GOLD)),
+        Line::from(span(timing, MUTED)),
         Line::default(),
         Line::from(span(d.detail.as_str(), TEXT)),
     ];
