@@ -12,6 +12,7 @@ use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, 
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
 pub use orch_engine::manager::resident::Completion;
 use orch_engine::manager::resident::Pool;
+use orch_engine::manager::turn::{Google, Login, Subscription, google_seats};
 use orch_engine::manager::{pinned, runtime};
 use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
@@ -39,14 +40,56 @@ fn codex(paths: &StatePaths, card: &str, offering: &Offering) -> BindingResult {
     Ok(worker.try_reserve_home()?.map(|w| Box::new(w) as _))
 }
 
+fn account() -> Result<std::path::PathBuf, WorkerFailure> {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .ok_or(LoginRequired)
+}
+
+fn claude(paths: &StatePaths, card: &str, offering: &Offering) -> BindingResult {
+    Ok(Subscription::bind(
+        paths,
+        card,
+        offering,
+        orch_adapter_claude::ClaudeAdapter,
+        &account()?,
+        Login::Claude,
+        orch_client::local::observe_agent,
+    )?
+    .map(|worker| Box::new(worker) as _))
+}
+
+fn agy(paths: &StatePaths, card: &str, offering: &Offering) -> BindingResult {
+    let login = Login::Google {
+        slots: google_seats(paths)?,
+        adapter: Google {
+            prepare: orch_adapter_agy::prepare_home,
+            finish: orch_adapter_agy::finish_home,
+            usage_ready: orch_adapter_agy::usage_ready,
+            usage_auth_error: orch_adapter_agy::usage_auth_error,
+            quota_headroom: orch_adapter_agy::quota_headroom,
+        },
+    };
+    Ok(Subscription::bind(
+        paths,
+        card,
+        offering,
+        orch_adapter_agy::AgyAdapter,
+        &account()?,
+        login,
+        orch_client::local::observe_agent,
+    )?
+    .map(|worker| Box::new(worker) as _))
+}
+
 impl Bindings {
-    /// Keep unimplemented harnesses unavailable until their pinned launchers
-    /// can enforce the same account, timeout and workspace rules.
+    /// Resolve only pinned copies under the selected installation.
     #[must_use]
     pub fn managed() -> Self {
         Self {
-            claude: None,
-            agy: None,
+            claude: Some(claude),
+            agy: Some(agy),
             codex: Some(codex),
         }
     }
@@ -98,6 +141,20 @@ pub struct Bound {
     adapter: Option<Box<dyn Adapter + Send>>,
 }
 
+impl Bound {
+    fn take(&mut self, offering: &Offering) -> Result<Box<dyn Adapter + Send>, Failure> {
+        let adapter = self.adapter.take().ok_or(Failure::Infra(Drift))?;
+        if offering != &self.offering {
+            return Err(Failure::Infra(Drift));
+        }
+        // Materialization can outlast an intervening stop request.
+        if runtime::pending_stop(&self.paths) {
+            return Err(Failure::Infra(Transient));
+        }
+        Ok(adapter)
+    }
+}
+
 impl Adapter for Bound {
     fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure> {
         if offering != &self.offering {
@@ -107,15 +164,11 @@ impl Adapter for Bound {
     }
 
     fn invoke(&mut self, request: Request<'_>) -> Result<Response, Failure> {
-        let mut adapter = self.adapter.take().ok_or(Failure::Infra(Drift))?;
-        if request.offering != &self.offering {
-            return Err(Failure::Infra(Drift));
-        }
-        // Materialization can outlast an intervening stop request.
-        if runtime::pending_stop(&self.paths) {
-            return Err(Failure::Infra(Transient));
-        }
-        adapter.invoke(request)
+        self.take(request.offering)?.invoke(request)
+    }
+
+    fn invoke_verifier(&mut self, request: Request<'_>) -> Result<Response, Failure> {
+        self.take(request.offering)?.invoke_verifier(request)
     }
 }
 

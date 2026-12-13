@@ -4,44 +4,14 @@
 use std::process::ExitCode;
 use std::{env, ffi::OsString};
 
+use orch::verifier::ManagedJudge;
 use orch::workers::{Bindings, ManagedPool};
-use orch_adapter_codex::CodexAdapter;
-use orch_engine::manager::blind::Details;
-use orch_engine::manager::ports::{LiveJudge, Review, Verdict, WorkerFailure};
 use orch_engine::manager::resident::{Resident, Step};
 use orch_engine::manager::runtime::{self, Turn};
-use orch_engine::manager::{Error, pinned, sample};
+use orch_engine::manager::{Error, sample};
 use orch_engine::state::StatePaths;
 use orch_tui::maedeup::terminal;
 use std::path::Path;
-
-struct ManagedJudge<'a> {
-    paths: &'a StatePaths,
-    details: Details,
-}
-
-impl LiveJudge for ManagedJudge<'_> {
-    fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
-        let o = job.offering;
-        if o.harness != "codex"
-            || o.route != "codex_chatgpt"
-            || o.limit_owner != "openai:subscription"
-            || o.model_vendor != "openai"
-        {
-            return Err(WorkerFailure::Drift);
-        }
-        let slots = runtime::codex_homes(self.paths).map_err(|_| WorkerFailure::LoginRequired)?;
-        let exe = pinned::resolve(self.paths, &CodexAdapter)?;
-        let mut judge = orch::verifier::Verifier::new(&exe, &slots).with_stop(self.paths);
-        let verdict = judge.try_judge(job, summary)?;
-        self.details = judge.details();
-        Ok(verdict)
-    }
-
-    fn details(&self) -> Details {
-        self.details.clone()
-    }
-}
 
 fn state_paths() -> Result<StatePaths, Error> {
     // A malformed override must never select a different installation.
@@ -73,10 +43,7 @@ fn dispatch(
             return runtime::check_local(&paths, repo, card, expected, python);
         }
         if action == "--finish-once" {
-            let mut judge = ManagedJudge {
-                paths: &paths,
-                details: Details::default(),
-            };
+            let mut judge = ManagedJudge::new(&paths);
             return runtime::finish_once(
                 &paths,
                 repo,
@@ -108,10 +75,7 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
     use std::time::Duration;
     runtime::install_stop_handlers()?;
     let paths = state_paths()?;
-    let mut judge = ManagedJudge {
-        paths: &paths,
-        details: Details::default(),
-    };
+    let mut judge = ManagedJudge::new(&paths);
     let mut measure = sample::local;
     let mut manager = Resident::open(
         &paths,

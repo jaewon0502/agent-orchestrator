@@ -78,6 +78,7 @@ fn invoke(worker: &mut Bound, offering: &Offering) -> Result<Response, Failure> 
         offering,
         effort: Some("low"),
         prompt: "fixture",
+        write_deny: &[],
         timeout: LIMIT,
     })
 }
@@ -87,9 +88,18 @@ fn no_fallback_on_missing_busy_or_mismatched_routes() {
     let Scratch(ref paths) = Scratch::new();
     let [claude, mut agy, codex] = offerings();
     let bind = |registry: &Bindings, o| registry.bind(paths, "C00001", o);
-    for offering in [&claude, &agy] {
-        assert!(matches!(bind(&Bindings::managed(), offering), Err(Drift)));
-    }
+    assert!(matches!(
+        bind(&Bindings::managed(), &claude),
+        Err(Transient)
+    ));
+    assert!(matches!(bind(&Bindings::managed(), &agy), Err(Drift)));
+    let absent = Bindings {
+        claude: None,
+        agy: None,
+        codex: None,
+    };
+    assert!(matches!(bind(&absent, &claude), Err(Drift)));
+    assert!(matches!(bind(&absent, &agy), Err(Drift)));
     let mut registry = fakes();
     registry.codex = Some(|_, _, _| Ok(None));
     assert!(matches!(bind(&registry, &codex), Ok(None)));
