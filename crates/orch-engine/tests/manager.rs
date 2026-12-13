@@ -965,11 +965,16 @@ fn restart_supersedes_unmarked_work_and_resumes_only_a_usable_snapshot() {
             Ok(())
         })
         .unwrap();
-        if !leaked {
-            f.git
-                .set_ref("refs/orch/wip/A1", &f.next_commit(&f.changed))
-                .unwrap();
-        }
+        // Review #77-4: the leaked case needs a snapshot to refuse, or the seed check
+        // below passes without one.
+        let tree = if leaked {
+            one_file(&f.git, "notes.txt", b"key = AKIAABCDEFGHIJKLMNOP\n")
+        } else {
+            f.changed.clone()
+        };
+        f.git
+            .set_ref("refs/orch/wip/A1", &f.next_commit(&tree))
+            .unwrap();
 
         assert!(f.engine().recover().unwrap());
         let a = f.recovered_attempt();
@@ -977,6 +982,12 @@ fn restart_supersedes_unmarked_work_and_resumes_only_a_usable_snapshot() {
         assert!(!a.counts_as_failure);
         assert_eq!(f.state(CARD), "ready");
         assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert_eq!(
+            read::kv_get(&f.conn, &format!("card:{CARD}:resume_seed"))
+                .unwrap()
+                .is_some_and(|v| !v.is_null()),
+            !leaked
+        );
         f.worker.results.push_back(blocked(None));
         assert!(f.engine().tick().unwrap());
         assert_eq!(f.worker.seeds, [(!leaked).then_some(f.changed)]);
@@ -1160,6 +1171,68 @@ fn restart_leaves_a_handoff_for_a_replayed_strike_and_a_resumed_snapshot() {
     assert_eq!(h["last_outcome"]["outcome"], "superseded");
     assert_eq!(h["last_outcome"]["reason"], "manager restarted");
     assert_eq!(h["head_sha"], wip.as_str());
+}
+
+fn strike(f: &mut Fixture, card: &str, reason: &str) {
+    orch_store::write(&mut f.conn, |tx| {
+        work::add_strike(
+            tx,
+            "L1",
+            &work::Strike {
+                card_id: Some(card),
+                test_ids: &[],
+                attempt_id: None,
+                verdict_id: None,
+                reason: Some(reason),
+            },
+            1.0,
+        )
+        .map(drop)
+    })
+    .unwrap();
+}
+
+fn merge_card(f: &mut Fixture) {
+    f.worker.results.push_back(f.success());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge.results.push_back(pass());
+    for _ in 0..8 {
+        if f.state(CARD) == "merged" {
+            return;
+        }
+        f.engine().tick().unwrap();
+    }
+    panic!("not merged: {}", f.state(CARD));
+}
+
+#[test]
+fn a_merge_clears_only_the_strikes_it_answers() {
+    // Review #77-4, from test_manager_holds.py: a merge clears its own strikes and those
+    // of a merged or cancelled card, never a live sibling's (DN-30), and the lineage
+    // counter follows the rows.
+    for sibling in ["stopped", "cancelled"] {
+        let mut f = Fixture::new(true);
+        orch_store::write(&mut f.conn, |tx| {
+            work::set_card_state(tx, SIBLING, sibling, None, 1.0)
+        })
+        .unwrap();
+        strike(&mut f, CARD, "own");
+        strike(&mut f, SIBLING, "sibling");
+        merge_card(&mut f);
+        let left: Vec<_> = work::open_strikes(&f.conn, "L1")
+            .unwrap()
+            .into_iter()
+            .map(|s| s.reason.unwrap())
+            .collect();
+        let lineage = read::get_lineage(&f.conn, "L1").unwrap().unwrap();
+        if sibling == "stopped" {
+            assert_eq!(left, ["sibling"]);
+            assert_eq!(lineage.strikes, 1);
+        } else {
+            assert!(left.is_empty());
+            assert_eq!(lineage.strikes, 0);
+        }
+    }
 }
 
 #[test]
