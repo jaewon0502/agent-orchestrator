@@ -4,9 +4,12 @@
 use std::fs::{File, TryLockError};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use orch_adapter_codex::{CodexAdapter, Failure as Refusal, LaunchSpec, Report, Role, RunFailure};
+use orch_adapter_codex::{
+    CodexAdapter, Failure as Refusal, LaunchSpec, LoginLease, Report, Role, RunFailure,
+};
 use orch_engine::manager::cli::{
     Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
 };
@@ -22,6 +25,7 @@ pub struct Codex {
     executable: PathBuf,
     revision: Revision,
     seats: Vec<Seat>,
+    reservation: Mutex<Option<(usize, LoginLease)>>,
     monitor: Option<(PathBuf, String)>,
 }
 
@@ -107,6 +111,7 @@ impl Codex {
             executable,
             revision,
             seats,
+            reservation: Mutex::new(None),
             monitor: None,
         })
     }
@@ -134,8 +139,34 @@ impl Codex {
         Ok(())
     }
 
-    /// Probe immediately before scheduling. Release the probe even if another
-    /// thread is forking. The adapter owns the actual lease during execution.
+    /// Reserve one home for the next worker or verifier. A busy account
+    /// defers admission. Dropping the binding cancels an unused reservation.
+    pub fn try_reserve_home(mut self) -> Result<Option<Self>, WorkerFailure> {
+        self.check(&self.offering)?;
+        let reservation = self.reservation.get_mut().map_err(|_| Transient)?;
+        if reservation.is_some() {
+            return Ok(Some(self));
+        }
+        for (index, seat) in self.seats.iter().enumerate() {
+            match LoginLease::try_reserve(&seat.path, seat.identity) {
+                Ok(lease) => {
+                    *reservation = Some((index, lease));
+                    return Ok(Some(self));
+                }
+                Err(Refusal::HomeBusy) => continue,
+                Err(_) => return Err(LoginRequired),
+            }
+        }
+        Ok(None)
+    }
+
+    // The verifier invokes through a shared reference. Take ownership before
+    // validation so every exit releases the lease, even if the binding survives.
+    fn take_reservation(&self) -> Result<Option<(usize, LoginLease)>, WorkerFailure> {
+        Ok(self.reservation.lock().map_err(|_| Transient)?.take())
+    }
+
+    /// An availability probe only. To claim a seat use try_reserve_home.
     pub fn has_free_home(&self) -> Result<bool, WorkerFailure> {
         self.check(&self.offering)?;
         for seat in &self.seats {
@@ -170,9 +201,9 @@ impl Codex {
             req,
             role,
             || start.elapsed(),
-            |spec, prompt, remaining| match role {
-                Role::ReadOnly => spec.run_with_limits(prompt, remaining),
-                Role::WorkspaceWrite => spec.run_observed(prompt, remaining, |pid| {
+            |spec, lease, prompt, remaining| match role {
+                Role::ReadOnly => spec.run_reserved(lease, prompt, remaining, |_| ()),
+                Role::WorkspaceWrite => spec.run_reserved(lease, prompt, remaining, |pid| {
                     self.monitor.as_ref().and_then(|(root, card)| {
                         orch_client::local::observe_worker(root, card, spec.workdir, pid)
                     })
@@ -186,8 +217,10 @@ impl Codex {
         req: Request<'_>,
         role: Role,
         mut elapsed: impl FnMut() -> Duration,
-        mut launch: impl FnMut(LaunchSpec<'_>, &str, Duration) -> Result<Report, RunFailure>,
+        mut launch: impl FnMut(LaunchSpec<'_>, LoginLease, &str, Duration) -> Result<Report, RunFailure>,
     ) -> Result<Response, Failure> {
+        let mut reservation = self.take_reservation().map_err(Failure::Infra)?;
+        let selected = reservation.as_ref().map(|(index, _)| *index);
         // The effort ladder can change the selected effort without changing
         // the configured offering or its quota owner.
         let effort = req.effort.ok_or(Failure::Infra(Drift))?;
@@ -201,8 +234,15 @@ impl Codex {
         {
             return Err(Failure::Infra(Drift));
         }
-        for seat in &self.seats {
+        for (index, seat) in self.seats.iter().enumerate() {
+            if selected.is_some_and(|i| i != index) {
+                continue;
+            }
             self.check(req.offering).map_err(Failure::Infra)?;
+            let lease = match reservation.take() {
+                Some((_, lease)) => Ok(lease),
+                None => LoginLease::try_reserve(&seat.path, seat.identity),
+            };
             let remaining = req.timeout.saturating_sub(elapsed());
             if remaining.is_zero() {
                 return Err(Failure::Infra(Timeout));
@@ -215,11 +255,14 @@ impl Codex {
                 model: &self.offering.model,
                 effort,
             };
-            match launch(spec, req.prompt, remaining) {
+            match lease
+                .map_err(RunFailure::from)
+                .and_then(|lease| launch(spec, lease, req.prompt, remaining))
+            {
                 Ok(report) => return response(report),
                 // HomeBusy precedes any process launch. Never replay a turn
                 // on another seat after an execution failure.
-                Err(e) if e.reason == Refusal::HomeBusy => continue,
+                Err(e) if e.reason == Refusal::HomeBusy && selected.is_none() => continue,
                 Err(e) => return Err(classify(e)),
             }
         }
@@ -229,9 +272,14 @@ impl Codex {
 
 impl Adapter for Codex {
     fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure> {
-        self.check(offering)?;
-        let roots = self.seats.iter().map(|s| s.path.clone()).collect();
-        workspace_for(&CodexAdapter, offering, roots)
+        let result = self.check(offering).and_then(|()| {
+            let roots = self.seats.iter().map(|s| s.path.clone()).collect();
+            workspace_for(&CodexAdapter, offering, roots)
+        });
+        if result.is_err() {
+            drop(self.take_reservation()?);
+        }
+        result
     }
 
     fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
@@ -370,6 +418,71 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_admissions_cannot_claim_the_same_home() {
+        let f = Fixture::new();
+        let bind = || Codex::new(&f.exe, &f.route, &f.seats[..1]).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let contenders = [(), ()].map(|()| {
+                scope.spawn(|| {
+                    let binding = bind();
+                    gate.wait();
+                    binding.try_reserve_home().unwrap()
+                })
+            });
+            // Each handle owns its reservation until the other attempt finishes.
+            contenders.map(|handle| handle.join().unwrap())
+        });
+        let mut winners = results.into_iter().flatten();
+        let mut winner = winners.next().unwrap();
+        assert!(winners.next().is_none());
+        assert!(bind().try_reserve_home().unwrap().is_none());
+        assert!(!f.seats[0].join("config.toml").exists());
+        assert!(matches!(
+            winner.invoke(Request {
+                timeout: Duration::ZERO,
+                ..f.request()
+            }),
+            Err(Failure::Infra(Timeout))
+        ));
+        // The binding is still alive. Timeout and cancellation both free its seat.
+        let next = bind().try_reserve_home().unwrap().unwrap();
+        drop(next);
+        assert_eq!(winner.has_free_home(), Ok(true));
+    }
+
+    #[test]
+    fn admission_sticks_to_the_selected_seat_and_releases_on_refusal() {
+        let f = Fixture::new();
+        let first = File::open(&f.seats[0]).unwrap();
+        first.try_lock().unwrap();
+        let reserved = f.bind().try_reserve_home().unwrap().unwrap();
+        assert!(f.bind().try_reserve_home().unwrap().is_none());
+        first.unlock().unwrap();
+        let second = File::open(&f.seats[1]).unwrap();
+        let workspace = reserved.workspace(&f.route).unwrap();
+        assert_eq!(workspace.refuse_links_into, f.seats);
+        let result = reserved.run(
+            f.request(),
+            Role::ReadOnly,
+            || Duration::ZERO,
+            |spec, _lease, _, _| {
+                assert!(matches!(spec.role, Role::ReadOnly));
+                assert_eq!(spec.login_home, f.seats[1]);
+                assert!(matches!(second.try_lock(), Err(TryLockError::WouldBlock)));
+                Err(Refusal::LoginRequired.into())
+            },
+        );
+        assert!(matches!(result, Err(Failure::Infra(LoginRequired))));
+        second.try_lock().unwrap();
+        let mut wrong = f.route.clone();
+        wrong.limit_owner = "another".into();
+        let cancelled = f.bind().try_reserve_home().unwrap().unwrap();
+        assert!(cancelled.workspace(&wrong).is_err());
+        first.try_lock().unwrap();
+    }
+
+    #[test]
     fn guard_every_seat_and_refuse_aliases_overlaps_and_shared_directories() {
         let f = Fixture::new();
         let workspace = f.bind().workspace(&f.route).unwrap();
@@ -399,7 +512,7 @@ mod tests {
                 request,
                 Role::WorkspaceWrite,
                 || Duration::ZERO,
-                |_, _, _| panic!("unexpected launch"),
+                |_, _, _, _| panic!("unexpected launch"),
             )
         };
         assert!(matches!(
@@ -446,7 +559,7 @@ mod tests {
                 f.request(),
                 Role::WorkspaceWrite,
                 || Duration::from_secs(times.next().unwrap()),
-                |spec, prompt, remaining| {
+                |spec, _lease, prompt, remaining| {
                     assert!(spec.login_home == f.seats[n]);
                     assert!(matches!(spec.role, Role::WorkspaceWrite));
                     assert_eq!(

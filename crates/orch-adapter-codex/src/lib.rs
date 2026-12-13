@@ -8,7 +8,7 @@ mod rollout;
 mod run;
 mod worker;
 
-pub use launch::{LaunchSpec, Role};
+pub use launch::{LaunchSpec, LoginLease, Role};
 pub use output::{Report, Usage};
 pub use rollout::Limit;
 pub use worker::CodexAdapter;

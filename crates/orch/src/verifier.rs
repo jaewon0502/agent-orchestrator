@@ -44,9 +44,9 @@ impl LiveJudge for Verifier {
         }
         let binding = Codex::new(&self.executable, job.offering, &self.homes)?;
         let workspace = binding.workspace(job.offering)?;
-        if !binding.has_free_home()? {
-            return Err(WorkerFailure::Transient);
-        }
+        let binding = binding
+            .try_reserve_home()?
+            .ok_or(WorkerFailure::Transient)?;
         let (verdict, details) = blind::run(job, summary, &workspace, |req| {
             if self
                 .stop

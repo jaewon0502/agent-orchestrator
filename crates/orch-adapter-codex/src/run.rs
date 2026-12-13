@@ -1,6 +1,7 @@
 //! The status probe and one worker share the same exclusive login-home lease.
 use crate::{
-    Failure, LaunchSpec, Report, RunFailure, launch::Prepared, output::Turn, rollout::Rollout,
+    Failure, LaunchSpec, LoginLease, Report, RunFailure, launch::Prepared, output::Turn,
+    rollout::Rollout,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -37,11 +38,33 @@ impl LaunchSpec<'_> {
         timeout: Duration,
         observe: impl FnOnce(u32) -> G,
     ) -> Result<Report, RunFailure> {
+        self.run_with_lease(None, prompt, timeout, observe)
+    }
+
+    /// Consume an admission reservation. No second lock is acquired and a
+    /// different login directory is rejected before writing settings.
+    pub fn run_reserved<G>(
+        &self,
+        lease: LoginLease,
+        prompt: &str,
+        timeout: Duration,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report, RunFailure> {
+        self.run_with_lease(Some(lease), prompt, timeout, observe)
+    }
+
+    fn run_with_lease<G>(
+        &self,
+        lease: Option<LoginLease>,
+        prompt: &str,
+        timeout: Duration,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report, RunFailure> {
         let until = deadline(timeout)?;
         if prompt.trim().is_empty() {
             return Err(Failure::InvalidLaunch.into());
         }
-        let launch = self.prepare()?;
+        let launch = self.prepare_with_lease(lease)?;
         login(&launch, until)?;
         let mut turn = Turn::default();
         let mut rollout = Rollout::default();

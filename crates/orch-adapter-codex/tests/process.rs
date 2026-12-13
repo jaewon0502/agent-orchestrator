@@ -1,8 +1,8 @@
 //! Only a locally compiled Rust fake is executed. No user login is required or opened.
-use orch_adapter_codex::{Failure, LaunchSpec, Role};
+use orch_adapter_codex::{Failure, LaunchSpec, LoginLease, Role};
 use std::{
     fs::{self, File, Permissions},
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -53,6 +53,54 @@ impl Fixture {
             effort: "high",
         }
     }
+}
+
+#[test]
+fn reservation_pins_the_registered_directory_before_any_config_write() {
+    let f = Fixture::new();
+    let meta = f.login.metadata().unwrap();
+    let identity = (meta.dev(), meta.ino());
+    let reserve = || LoginLease::try_reserve(&f.login, identity);
+    let lease = reserve().unwrap();
+    let old = f.login.with_extension("old");
+    fs::rename(&f.login, &old).unwrap();
+    fs::create_dir(&f.login).unwrap();
+    fs::set_permissions(&f.login, Permissions::from_mode(0o700)).unwrap();
+    // Changing the path before admission or before launching must fail closed.
+    assert!(matches!(reserve(), Err(Failure::InvalidHome)));
+    let result = f
+        .spec()
+        .run_reserved(lease, "build", TIME, |_| panic!("worker started"));
+    assert_eq!(result.err().unwrap().reason, Failure::InvalidHome);
+    assert!(!f.login.join("config.toml").exists());
+    assert!(!old.join("config.toml").exists());
+    File::open(old).unwrap().try_lock().unwrap();
+}
+
+#[test]
+fn a_reserved_home_stays_locked_until_the_fake_worker_finishes() {
+    let f = Fixture::new();
+    let meta = f.login.metadata().unwrap();
+    let reserve = || LoginLease::try_reserve(&f.login, (meta.dev(), meta.ino()));
+    let spec = f.spec();
+    let lease = reserve().unwrap();
+    assert_eq!(spec.check_login(TIME), Err(Failure::HomeBusy));
+    assert!(!f.login.join("config.toml").exists());
+    let mut observed = false;
+    let result = spec
+        .run_reserved(lease, "build", TIME, |_| {
+            assert!(matches!(reserve(), Err(Failure::HomeBusy)));
+            observed = true;
+        })
+        .unwrap();
+    assert!(observed);
+    assert_eq!(result.usage.unwrap().input, 12);
+    fs::write(f.login.join("other-route"), "").unwrap();
+    let rejected = spec.run_reserved(reserve().unwrap(), "build", TIME, |_| {
+        panic!("worker started")
+    });
+    assert_eq!(rejected.err().unwrap().reason, Failure::LoginRequired);
+    assert!(reserve().is_ok());
 }
 
 #[test]

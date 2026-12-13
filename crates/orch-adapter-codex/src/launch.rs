@@ -1,9 +1,9 @@
 //! One manager-provisioned ChatGPT login per active CLI (DESIGN.md §6.3, §7.2, §17.6).
 use crate::Failure;
-use rustix::fs::OFlags;
-use std::fs::{self, File, OpenOptions};
+use rustix::fs::{Mode, OFlags, open, openat};
+use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,9 +60,39 @@ pub(crate) struct Prepared<'a> {
     lease: LoginLease,
 }
 
-struct LoginLease(File);
+/// A single managed login directory, held from admission through child cleanup.
+/// Move it into `LaunchSpec::run_reserved` or drop it to cancel admission.
+#[must_use]
+pub struct LoginLease(File);
 
 impl LoginLease {
+    /// Reserve the registered (device, inode) without waiting, writing settings
+    /// or starting a CLI. An occupied seat is the only retryable alternative.
+    pub fn try_reserve(login: &Path, expected: (u64, u64)) -> Result<Self, Failure> {
+        if !login.is_absolute() {
+            return Err(Failure::InvalidHome);
+        }
+        let file = File::from(
+            open(
+                login,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| Failure::InvalidHome)?,
+        );
+        let meta = file.metadata().map_err(|_| Failure::InvalidHome)?;
+        if !private(&meta) || (meta.dev(), meta.ino()) != expected {
+            return Err(Failure::InvalidHome);
+        }
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => Failure::HomeBusy,
+            _ => Failure::InvalidHome,
+        })?;
+        let lease = Self(file);
+        lease.check(login)?;
+        Ok(lease)
+    }
+
     fn check(&self, login: &Path) -> Result<(), Failure> {
         let locked = self.0.metadata().map_err(|_| Failure::InvalidHome)?;
         let current = login.symlink_metadata().map_err(|_| Failure::InvalidHome)?;
@@ -155,6 +185,13 @@ pub(crate) const FIXED_ENV: [(&str, &str); 4] = [
 
 impl<'a> LaunchSpec<'a> {
     pub(crate) fn prepare(&'a self) -> Result<Prepared<'a>, Failure> {
+        self.prepare_with_lease(None)
+    }
+
+    pub(crate) fn prepare_with_lease(
+        &'a self,
+        reservation: Option<LoginLease>,
+    ) -> Result<Prepared<'a>, Failure> {
         if !self.executable.is_absolute()
             || !self.login_home.is_absolute()
             || !self.workdir.is_absolute()
@@ -192,17 +229,14 @@ impl<'a> LaunchSpec<'a> {
         {
             return Err(Failure::InvalidLaunch);
         }
-        let lease = File::open(&login).map_err(|_| Failure::InvalidHome)?;
-        let meta = lease.metadata().map_err(|_| Failure::InvalidHome)?;
-        if !meta.is_dir() || !private(&meta) {
-            return Err(Failure::InvalidHome);
-        }
-        lease.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => Failure::HomeBusy,
-            _ => Failure::InvalidHome,
-        })?;
-        let lease = LoginLease(lease);
-        lease.check(&login)?;
+        let lease = if let Some(lease) = reservation {
+            // The directory or its contents may have changed since admission.
+            lease.check(&login)?;
+            lease
+        } else {
+            let meta = login.symlink_metadata().map_err(|_| Failure::InvalidHome)?;
+            LoginLease::try_reserve(&login, (meta.dev(), meta.ino()))?
+        };
         let sandbox_home = tempfile::tempdir().map_err(|_| Failure::Io)?;
         let launch = Prepared {
             spec: self,
@@ -221,15 +255,18 @@ impl<'a> LaunchSpec<'a> {
 
 impl Prepared<'_> {
     fn ensure_config(&self) -> Result<(), Failure> {
-        let path = self.login.join("config.toml");
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => file.write_all(CONFIG.as_bytes()).map_err(|_| Failure::Io)?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        // Create only in the directory we actually locked, even if a path
+        // component is renamed between validation and the write.
+        match openat(
+            &self.lease.0,
+            "config.toml",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(file) => File::from(file)
+                .write_all(CONFIG.as_bytes())
+                .map_err(|_| Failure::Io)?,
+            Err(rustix::io::Errno::EXIST) => {}
             Err(_) => return Err(Failure::InvalidHome),
         }
         self.check_launch()
@@ -262,11 +299,15 @@ impl Prepared<'_> {
     /// Never replace the user's settings, follow a link, or accept MCP/profile additions.
     pub fn check_config(&self) -> Result<(), Failure> {
         self.lease.check(&self.login).map_err(|_| Failure::Drift)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-            .open(self.login.join("config.toml"))
-            .map_err(|_| Failure::Drift)?;
+        let file = File::from(
+            openat(
+                &self.lease.0,
+                "config.toml",
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| Failure::Drift)?,
+        );
         let meta = file.metadata().map_err(|_| Failure::Drift)?;
         let mut content = Vec::new();
         if !meta.is_file()
