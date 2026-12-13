@@ -187,6 +187,7 @@ pub(super) struct Config {
     pub snapshot: Snapshot,
 }
 
+#[derive(PartialEq)]
 pub(super) struct Snapshot {
     pub files: Files,
     pub applied_at: f64,

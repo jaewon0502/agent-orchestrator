@@ -69,9 +69,28 @@ pub(super) fn place(conn: &Connection, config: &Snapshot, now: f64) -> Option<Pl
 const CHECK_RULES_VERSION: u32 = 1;
 
 impl Place {
+    pub(super) fn local(runner: &super::local::Local) -> Self {
+        Self {
+            id: "local".into(),
+            image: String::new(),
+            image_id: runner.identity().into(),
+            shadows: runner.shadows().to_vec(),
+        }
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.image.is_empty()
+    }
+
     fn parts(&self) -> Value {
         let mut shadows: Vec<_> = self.shadows.iter().map(String::as_str).collect();
         shadows.sort_unstable();
+        if self.is_local() {
+            return json!({
+                "runner": "local-pytest-v1", "environment": self.image_id,
+                "shadows": digest(&shadows.join("\n")),
+            });
+        }
         json!({
             "host": self.id, "image": self.image, "image_id": self.image_id,
             "memory_mb": 2048, "cpus": 2.0, "pids": 512, "timeout_s": 1800.0,
@@ -81,13 +100,18 @@ impl Place {
 
     // r2places.check_key: red checks of a test card and candidate rechecks
     // are distinct. Other cards may share a result across phases.
-    pub(super) fn check_key(&self, job: &Check<'_>, full: Option<&DoneCriterion>) -> String {
+    pub(super) fn check_key(
+        &self,
+        job: &Check<'_>,
+        full: Option<&DoneCriterion>,
+        builds: &[&crate::model::Card],
+    ) -> String {
         let phase = match (job.card.spec.kind, job.recheck) {
             (CardKind::Test, true) => "merge",
             (CardKind::Test, false) => "attempt",
             _ => "",
         };
-        let inputs = json!({
+        let mut inputs = json!({
             "spec": codec::spec_sha256(&job.card.spec),
             "phase": phase,
             "base_tree": job.red_base_tree.unwrap_or(job.base_tree),
@@ -100,6 +124,14 @@ impl Place {
             "place": self.parts(),
             "rules": CHECK_RULES_VERSION,
         });
+        if self.is_local() && job.card.spec.kind == CardKind::Test {
+            let mut previews: Vec<_> = builds
+                .iter()
+                .map(|b| (&b.id, codec::spec_sha256(&b.spec)))
+                .collect();
+            previews.sort_unstable();
+            inputs["build_previews"] = json!(previews);
+        }
         format!("ck1:{}", digest(&dumps(&inputs)))
     }
 }

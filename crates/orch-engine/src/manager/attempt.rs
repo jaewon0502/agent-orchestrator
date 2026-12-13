@@ -522,7 +522,8 @@ impl Engine<'_> {
             let Some(place) = checks.place.as_ref() else {
                 return Ok(());
             };
-            let outcome = checks.run(&job, place);
+            let builds = rules::build_cards_of(c, cards);
+            let outcome = checks.run(&job, place, &builds);
             if super::runtime::pending_stop(checks.paths) {
                 return Ok(());
             }
@@ -531,7 +532,8 @@ impl Engine<'_> {
                     return Ok(());
                 }
                 Ok(Some(report)) => {
-                    let evidence = Evidence::new(&report, &job, place, checks.full_test.as_ref());
+                    let evidence =
+                        Evidence::new(&report, &job, place, checks.full_test.as_ref(), &builds);
                     (Ok(report.result), evidence)
                 }
                 Err(error) => (Err(error), None),
@@ -596,6 +598,65 @@ impl Engine<'_> {
             )?);
         }
         Ok(tree)
+    }
+
+    /// A delayed review may only consume the success recorded for these
+    /// exact immutable trees, pin, criteria, complete goal and local interpreter.
+    pub(super) fn has_local_pass(
+        &self,
+        c: &Card,
+        cards: &[Card],
+        a: &AttemptRow,
+        checks: &Checks<'_>,
+    ) -> Result<bool> {
+        let Some(place) = checks.place.as_ref().filter(|p| p.is_local()) else {
+            return Ok(false);
+        };
+        let pins = if c.spec.kind == CardKind::Build {
+            let Some(pins) = self.pins(c, cards)? else {
+                return Ok(false);
+            };
+            Some(pins)
+        } else {
+            None
+        };
+        let (paths, ids) = goal_inputs(c, cards);
+        let red_base = if c.spec.end_to_end {
+            self.red_base(c, cards, &a.base_sha)?
+        } else {
+            None
+        };
+        let job = Check {
+            git: self.git,
+            card: c,
+            attempt_id: &a.id,
+            base_tree: &self.git.tree_of(&a.base_sha)?,
+            red_base_tree: red_base.as_deref(),
+            pin: pins.as_ref().map(|(_, own)| own),
+            from_tree: &a.start_tree,
+            tree: a
+                .result_tree
+                .as_deref()
+                .ok_or(Error::Invalid("missing result tree"))?,
+            recheck: false,
+            acceptance_paths: &paths,
+            test_ids: &ids,
+            required_test_ids: test_ids(c),
+        };
+        let key = place.check_key(
+            &job,
+            checks.full_test.as_ref(),
+            &rules::build_cards_of(c, cards),
+        );
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM check_results WHERE repo_id=? AND card_id=?
+             AND attempt_id=? AND from_tree=? AND tree=? AND config_key=?
+             AND purpose='attempt' AND outcome='pass')",
+                (&c.repo_id, &c.id, &a.id, job.from_tree, job.tree, key),
+                |row| row.get(0),
+            )
+            .map_err(|_| Error::Invalid("cannot validate local check evidence"))
     }
 
     fn checked(
@@ -667,9 +728,15 @@ impl Engine<'_> {
             if let Some(evidence) = &evidence {
                 evidence.store(tx, c, a, now)?;
                 if checks == "pass" && blocked.is_none() {
-                    let mut summary = String::from(
-                        "Path and static checks passed. No criteria or full test configured.",
-                    );
+                    let mut summary = String::from(if evidence.executed {
+                        if c.spec.kind == CardKind::Test {
+                            "Path, static and red checks passed on a disposable local copy."
+                        } else {
+                            "Path and static checks and all configured local tests passed."
+                        }
+                    } else {
+                        "Path and static checks passed. No criteria or full test configured."
+                    });
                     if mark.is_some_and(|m| m.worker_status.is_none()) {
                         summary.push_str(" The worker did not provide a structured status.");
                     }
