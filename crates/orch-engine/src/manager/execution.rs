@@ -443,29 +443,54 @@ fn red(
             .map(|c| glob_text(&c.path).into_owned())
             .collect();
         if !touched.is_empty() {
-            let base_run = execute(local, job.git, base, full, RED, true)?;
-            let mut wanted = base_run
-                .report
-                .cases
-                .iter()
-                .filter(|c| c.status == CaseStatus::Passed && touched.contains(file(&c.id)))
-                .peekable();
-            if wanted.peek().is_some() {
-                let candidate = execute(local, job.git, &tree, full, RED, false)?;
-                let by_id = candidate.report.by_id();
-                if wanted.any(|c| {
-                    by_id
-                        .get(c.id.as_str())
-                        .is_none_or(|c| c.status == CaseStatus::Skipped)
-                }) {
-                    return Err(failed(
-                        RED,
-                        "a previously passing test was removed or skipped",
-                        1,
-                    ));
-                }
+            if full.runner != PYTEST {
+                return Err(Stop::Pending);
             }
+            check_removed(&touched, |baseline| {
+                local.run(job.git, if baseline { base } else { &tree }, full, baseline)
+            })?;
         }
+    }
+    Ok(())
+}
+
+// pipeline._removed_base_tests. Only this auxiliary comparison can be
+// unmeasurable. A build must still pass the mandatory full suite.
+fn check_removed(
+    touched: &HashSet<String>,
+    mut run: impl FnMut(bool) -> Result<Run, Problem>,
+) -> Checked<()> {
+    let mut measure = |baseline| match run(baseline) {
+        Ok(run) => Ok(Some(run.report)),
+        Err(Problem::Failed) => Ok(None),
+        Err(Problem::Infra) => Err(infra(RED)),
+        Err(Problem::Invalid) => Err(problem(RED, "invalid local test command")),
+    };
+    let Some(base) = measure(true)? else {
+        return Ok(());
+    };
+    let mut wanted = base
+        .cases
+        .iter()
+        .filter(|c| c.status == CaseStatus::Passed && touched.contains(file(&c.id)))
+        .peekable();
+    if wanted.peek().is_none() {
+        return Ok(());
+    }
+    let Some(candidate) = measure(false)? else {
+        return Ok(());
+    };
+    let by_id = candidate.by_id();
+    if wanted.any(|c| {
+        by_id
+            .get(c.id.as_str())
+            .is_none_or(|c| c.status == CaseStatus::Skipped)
+    }) {
+        return Err(failed(
+            RED,
+            "a previously passing test was removed or skipped",
+            1,
+        ));
     }
     Ok(())
 }
@@ -850,6 +875,42 @@ mod tests {
             test_ids: vec![test.into()],
         });
         Card::new(id, "G1", "R1", "L1", spec, state)
+    }
+
+    #[test]
+    fn a_missing_report_cannot_prove_a_test_was_removed() {
+        let touched = HashSet::from(["test_calc.py".into()]);
+        let id = "test_calc.py::test_add";
+        for missing_base in [true, false] {
+            let result = check_removed(&touched, |base| {
+                if base == missing_base {
+                    Err(Problem::Failed)
+                } else {
+                    Ok(sample(&[(id, Passed)]))
+                }
+            });
+            assert!(result.is_ok());
+        }
+        for status in [None, Some(Skipped), Some(Failed)] {
+            let result = check_removed(&touched, |base| {
+                if base {
+                    return Ok(sample(&[(id, Passed)]));
+                }
+                Ok(status.map_or_else(|| sample(&[]), |s| sample(&[(id, s)])))
+            });
+            if status == Some(Failed) {
+                assert!(result.is_ok());
+            } else {
+                assert!(task_failure(result, RED));
+            }
+        }
+        assert!(matches!(
+            check_removed(&touched, |_| Err(Problem::Infra)),
+            Err(Stop::Report(Report {
+                result: CheckResult::Infra(_),
+                ..
+            }))
+        ));
     }
 
     #[test]
