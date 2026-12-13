@@ -1483,9 +1483,110 @@ pub fn attempt_end_mark(
         .transpose()
 }
 
+/// A completed, reproducible check. Infrastructure errors and card problems
+/// have no result to reuse (store.repo.put_check_result, DN-13).
+pub struct CheckRecord<'a> {
+    pub repo_id: &'a str,
+    pub purpose: &'a str,
+    pub from_tree: &'a str,
+    pub tree: &'a str,
+    pub config_key: &'a str,
+    pub outcome: &'a str,
+    pub report: &'a Value,
+    pub card_id: Option<&'a str>,
+    pub attempt_id: Option<&'a str>,
+    pub checked_at: f64,
+}
+
+/// Refresh the evidence for the same inputs without changing its row id.
+///
+/// # Errors
+/// A database failure.
+pub fn put_check_result(tx: &Transaction<'_>, r: &CheckRecord<'_>) -> Result<i64, StoreError> {
+    Ok(tx.query_row(
+        "INSERT INTO check_results(repo_id, purpose, from_tree, tree, config_key, outcome, report,
+             card_id, attempt_id, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(repo_id, purpose, from_tree, tree, config_key) DO UPDATE SET
+             outcome = excluded.outcome, report = excluded.report, card_id = excluded.card_id,
+             attempt_id = excluded.attempt_id, checked_at = excluded.checked_at RETURNING id",
+        params![
+            r.repo_id,
+            r.purpose,
+            r.from_tree,
+            r.tree,
+            r.config_key,
+            r.outcome,
+            dumps(r.report),
+            r.card_id,
+            r.attempt_id,
+            r.checked_at
+        ],
+        |row| row.get(0),
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_replace_only_the_exact_input_key() -> Result<(), StoreError> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::migrate(&mut db)?;
+        crate::write(&mut db, |tx| {
+            tx.execute_batch(
+                "INSERT INTO repos(id, source_path, canonical_path, default_branch, created_at)
+                     VALUES ('R1', 'src', 'r.git', 'main', 1);",
+            )?;
+            let mut row = CheckRecord {
+                repo_id: "R1",
+                purpose: "attempt",
+                from_tree: "base",
+                tree: "candidate",
+                config_key: "ck1:first",
+                outcome: "pass",
+                report: &serde_json::json!({"stage": "done"}),
+                card_id: Some("C00001"),
+                attempt_id: Some("A1"),
+                checked_at: 1.,
+            };
+            let first = put_check_result(tx, &row)?;
+            row.outcome = "fail";
+            row.attempt_id = Some("A2");
+            row.checked_at = 2.;
+            let report = serde_json::json!({"stage": "nonexec", "failures": 2});
+            row.report = &report;
+            assert_eq!(put_check_result(tx, &row)?, first);
+            for other in [
+                CheckRecord {
+                    from_tree: "other",
+                    ..row
+                },
+                CheckRecord {
+                    tree: "other",
+                    ..row
+                },
+                CheckRecord {
+                    config_key: "ck1:second",
+                    ..row
+                },
+                CheckRecord {
+                    purpose: "recheck",
+                    ..row
+                },
+            ] {
+                assert_ne!(put_check_result(tx, &other)?, first);
+            }
+            let changed: bool = tx.query_row(
+                "SELECT outcome='fail' AND attempt_id='A2' AND checked_at=2 AND report=?
+                 FROM check_results WHERE id=?",
+                (dumps(&report), first),
+                |r| r.get(0),
+            )?;
+            assert!(changed);
+            Ok(())
+        })
+    }
 
     #[test]
     fn retries_are_scoped_replaced_and_cleared() -> Result<(), StoreError> {
