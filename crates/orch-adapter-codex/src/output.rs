@@ -33,10 +33,33 @@ impl Usage {
     }
 }
 
-/// The text is untrusted. It has no Debug implementation and must be redacted by the
-/// manager before display. Codex does not attest the serving model in this stream.
+/// Model-written text. The adapter cannot depend on the contract's sanitizer
+/// (docs/RUST_ARCHITECTURE.md §5), so this type has no `Debug` or `Display`: printing or
+/// formatting it needs an explicit, greppable `as_untrusted`/`into_untrusted` call, whose
+/// result must pass the manager's sanitizer before display or logging.
+#[derive(Clone)]
+pub struct UntrustedText(String);
+
+impl UntrustedText {
+    pub fn as_untrusted(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_untrusted(self) -> String {
+        self.0
+    }
+}
+
+impl From<String> for UntrustedText {
+    fn from(text: String) -> Self {
+        Self(text)
+    }
+}
+
+/// The report has no Debug implementation because its text is untrusted.
+/// Codex does not attest the serving model in this stream.
 pub struct Report {
-    pub text: String,
+    pub text: UntrustedText,
     /// Per-turn counts, falling back to rollout totals only for this new, one-shot thread.
     pub usage: Option<Usage>,
     pub rollout_usage: Option<Usage>,
@@ -232,7 +255,10 @@ impl Turn {
                     "agent_message" if v["type"] == "item.completed" => {
                         self.text = Some(item["text"].as_str().ok_or(bad)?.into())
                     }
-                    "mcp_tool_call" => return Err(Failure::Drift),
+                    // The managed config disables both (`mcp_servers = {}`,
+                    // `web_search = "disabled"`). Seeing either means it did not
+                    // apply: stop and report drift (DESIGN.md §7.2).
+                    "mcp_tool_call" | "web_search" => return Err(Failure::Drift),
                     _ => {}
                 }
             }
@@ -300,7 +326,7 @@ impl Turn {
             .ok_or(Failure::MalformedOutput)?;
         evidence.verify()?;
         Ok(Report {
-            text,
+            text: UntrustedText(text),
             usage: self.usage.or(evidence.usage),
             rollout_usage: evidence.usage,
             limits: evidence.limits,
@@ -519,15 +545,25 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_mcp_calls_are_rejected() {
-        let mut turn = Turn::default();
-        turn.feed(BEGIN.as_bytes(), false).unwrap();
-        assert_eq!(
-            turn.feed(
-                br#"{"type":"item.started","item":{"type":"mcp_tool_call"}}"#,
-                true
-            ),
-            Err(Failure::Drift)
-        );
+    fn unexpected_mcp_calls_and_web_searches_are_rejected() {
+        for tool in ["mcp_tool_call", "web_search"] {
+            for phase in ["item.started", "item.updated", "item.completed"] {
+                let mut turn = Turn::default();
+                turn.feed(BEGIN.as_bytes(), false).unwrap();
+                let event = format!(r#"{{"type":"{phase}","item":{{"type":"{tool}"}}}}"#);
+                assert_eq!(
+                    turn.feed(event.as_bytes(), true),
+                    Err(Failure::Drift),
+                    "{tool} {phase}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn untrusted_text_is_only_reachable_through_explicit_accessors() {
+        let text = UntrustedText::from("model output".to_owned());
+        assert_eq!(text.as_untrusted(), "model output");
+        assert_eq!(text.into_untrusted(), "model output");
     }
 }
