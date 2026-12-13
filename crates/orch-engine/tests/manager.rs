@@ -1062,6 +1062,106 @@ fn restart_counts_a_failure_once_unless_stopped() {
     }
 }
 
+fn handoff(f: &Fixture) -> serde_json::Value {
+    read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap_or_default()
+}
+
+#[test]
+fn every_ended_attempt_that_is_not_checked_leaves_a_handoff() {
+    // Review #77-1: a counted failure, an infrastructure outcome and a dropped result
+    // hand the next worker this attempt's outcome, as `_after_attempt` does.
+    for (result, outcome, reason) in [
+        (
+            WorkResult::Failed("bad result".into()),
+            "task_fail",
+            "bad result",
+        ),
+        (
+            WorkResult::Infra(WorkerFailure::Transient),
+            "transient",
+            "temporary worker failure",
+        ),
+    ] {
+        let mut f = Fixture::new(false);
+        f.worker.results.push_back(result);
+        assert!(f.engine().tick().unwrap());
+        let h = handoff(&f);
+        assert_eq!(h["last_outcome"]["outcome"], outcome);
+        assert_eq!(h["last_outcome"]["reason"], reason);
+        assert_eq!(h["attempt"], 1);
+    }
+
+    let mut f = Fixture::new(false);
+    let earlier = f.next_commit(&f.changed);
+    let key = format!("card:{CARD}:handoff");
+    let prev = serde_json::json!({"head_sha": earlier, "check_report": "red: test_a"});
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::write::kv_set(tx, &key, &prev, 1.0)
+    })
+    .unwrap();
+    f.git.set_ref("refs/orch/wip/A1", &earlier).unwrap();
+    f.worker
+        .results
+        .push_back(WorkResult::Infra(WorkerFailure::SensitiveOutput));
+    assert!(f.engine().tick().unwrap());
+    let h = handoff(&f);
+    assert!(
+        h["head_sha"].is_null(),
+        "a dropped result is never pointed at"
+    );
+    assert!(h["worker_claims"].is_null());
+    assert_eq!(h["check_report"], "red: test_a");
+    assert!(
+        h["last_outcome"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Secret-shaped text")
+    );
+}
+
+#[test]
+fn restart_leaves_a_handoff_for_a_replayed_strike_and_a_resumed_snapshot() {
+    // Review #77-1: `_recover_marked` and `_save_restart_seed` in the reference.
+    let mut f = Fixture::new(false);
+    f.interrupt_finish(WorkResult::Failed("bad result".into()));
+    assert!(f.engine().recover().unwrap());
+    let h = handoff(&f);
+    assert_eq!(h["last_outcome"]["outcome"], "task_fail");
+    assert_eq!(h["last_outcome"]["reason"], "bad result");
+
+    let mut f = Fixture::new(false);
+    let base = f.git.rev_parse(MAIN).unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        let id = work::issue_id(tx, orch_store::write::IdKind::Attempt)?;
+        work::insert_attempt(
+            tx,
+            &work::NewAttempt {
+                id: &id,
+                card_id: CARD,
+                lineage_id: "L1",
+                role: "chore",
+                offering_id: &f.offerings[0].id,
+                host_id: "local",
+                base_sha: &base,
+                start_tree: &f.base,
+                started_at: 1000.0,
+                pgid: None,
+            },
+        )?;
+        work::set_card_state(tx, CARD, "running", None, 1000.0)
+    })
+    .unwrap();
+    let wip = f.next_commit(&f.changed);
+    f.git.set_ref("refs/orch/wip/A1", &wip).unwrap();
+    assert!(f.engine().recover().unwrap());
+    let h = handoff(&f);
+    assert_eq!(h["last_outcome"]["outcome"], "superseded");
+    assert_eq!(h["last_outcome"]["reason"], "manager restarted");
+    assert_eq!(h["head_sha"], wip.as_str());
+}
+
 #[test]
 fn restart_requeues_only_merges_that_still_have_a_queue_row() {
     let mut f = Fixture::new(true);

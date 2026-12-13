@@ -8,11 +8,17 @@ use orch_store::{
 };
 use serde_json::{Value, json};
 
+use super::codec::enum_text;
+use super::end_mark::EndMark;
 use super::engine::{Engine, Result, key};
 use super::worker_status::clean_text;
 use crate::gitops::WIP_PREFIX;
 use crate::model::Card;
 use crate::redact::redact;
+
+/// Told to the next worker after its result was dropped for a leak (§6.4, §10).
+const LEAK_HANDOFF: &str = "Secret-shaped text appeared in the output or the changed files, \
+so the result was dropped. Do not print secret-shaped strings or write them to files.";
 
 pub(super) struct Handoff {
     key: String,
@@ -27,13 +33,18 @@ impl Handoff {
             self.data["blocked_reason"] = json!(blocked);
         }
         if let Some(claims) = claims {
-            let field = |name: &str| claims[name].as_str().unwrap_or_default();
-            let ruled = claims["ruled_out"].as_array().cloned().unwrap_or_default();
-            self.data["worker_claims"] = json!({
-                "mark":"unverified", "done":field("done"), "remaining":field("remaining"),
-                "caution":field("caution"), "ruled_out":ruled,
-            });
+            self.claims(claims);
         }
+    }
+
+    /// The worker's own words, marked unverified (§10).
+    pub fn claims(&mut self, claims: &Value) {
+        let field = |name: &str| claims[name].as_str().unwrap_or_default();
+        let ruled = claims["ruled_out"].as_array().cloned().unwrap_or_default();
+        self.data["worker_claims"] = json!({
+            "mark":"unverified", "done":field("done"), "remaining":field("remaining"),
+            "caution":field("caution"), "ruled_out":ruled,
+        });
     }
 
     pub fn save(
@@ -51,6 +62,13 @@ impl Handoff {
     /// and check report still in force, a fix list and a merge conflict (DN-31). Without
     /// a snapshot of this attempt, the earlier one is still the work to continue from.
     pub fn carry(&mut self, prev: &Value) {
+        self.keep(prev);
+        self.earlier_head(prev);
+    }
+
+    /// The facts of `carry` without the earlier snapshot, as `_carry_handoff` in the
+    /// reference.
+    pub fn keep(&mut self, prev: &Value) {
         for name in [
             "checks",
             "last_verdict",
@@ -71,6 +89,9 @@ impl Handoff {
                 self.data[name] = kept.clone();
             }
         }
+    }
+
+    fn earlier_head(&mut self, prev: &Value) {
         if self.data["head_sha"].is_null() && prev["head_sha"].is_string() {
             self.data["head_sha"] = prev["head_sha"].clone();
         }
@@ -79,12 +100,16 @@ impl Handoff {
 
 impl Engine<'_> {
     pub(super) fn handoff(&self, card: &Card, a: &AttemptRow, outcome: &str) -> Result<Handoff> {
+        self.attempt_handoff(card, &a.id, outcome)
+    }
+
+    fn attempt_handoff(&self, card: &Card, id: &str, outcome: &str) -> Result<Handoff> {
         let n = read::list_attempts_for_card(self.conn, &card.id)?
             .len()
             .max(1);
         let head = self
             .git
-            .ref_value(&format!("{WIP_PREFIX}{}", a.id))
+            .ref_value(&format!("{WIP_PREFIX}{id}"))
             .ok()
             .flatten();
         Ok(Handoff {
@@ -96,6 +121,52 @@ impl Engine<'_> {
                 "last_outcome":{"outcome": outcome}
             }),
         })
+    }
+
+    /// The handoff an ended attempt leaves when it goes neither to checks nor to a
+    /// blocked hold: a counted failure, an infrastructure outcome or a dropped result
+    /// (`_after_attempt` and `_recover_marked` in the reference). `recovered` names
+    /// the earlier snapshot when this attempt has no result tree. Read git before the
+    /// transaction that applies the mark.
+    pub(super) fn end_handoff(
+        &self,
+        card: &Card,
+        id: &str,
+        mark: &EndMark,
+        recovered: bool,
+    ) -> Result<Option<(Handoff, String)>> {
+        if mark.check() || mark.blocked() {
+            return Ok(None);
+        }
+        let mut h = self.attempt_handoff(card, id, &enum_text(&mark.outcome))?;
+        let prev = read::kv_get(self.conn, &h.key)?.unwrap_or(Value::Null);
+        if mark.leaked {
+            // The dropped result is never pointed at and the worker's words may hold
+            // the secret (§6.4).
+            h.data["head_sha"] = Value::Null;
+            h.keep(&prev);
+            return Ok(Some((h, LEAK_HANDOFF.into())));
+        }
+        if !mark.claims.is_null() {
+            h.claims(&mark.claims);
+        }
+        if recovered {
+            if mark.result_tree.is_none() {
+                h.data["head_sha"] = Value::Null;
+            }
+            h.earlier_head(&prev);
+        }
+        Ok(Some((h, mark.reason.clone().unwrap_or_default())))
+    }
+
+    /// The handoff of an attempt a restart superseded with a usable snapshot
+    /// (`_save_restart_seed` in the reference).
+    pub(super) fn restart_handoff(&self, card: &Card, id: &str) -> Result<Handoff> {
+        let mut h = self.attempt_handoff(card, id, "superseded")?;
+        if let Some(prev) = read::kv_get(self.conn, &h.key)? {
+            h.keep(&prev);
+        }
+        Ok(h)
     }
 
     pub(super) fn conflict_handoff(

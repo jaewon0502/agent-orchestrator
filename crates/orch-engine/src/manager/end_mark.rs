@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::attempt::INFRA_LIMIT;
 use super::codec::enum_text;
 use super::engine::{event, key, state};
+use super::handoff::Handoff;
 use super::holds::{hold, strike};
 use crate::events::Level;
 use crate::model::{Card, HoldKind};
@@ -51,7 +52,7 @@ impl EndMark {
         }
     }
 
-    fn check(&self) -> bool {
+    pub fn check(&self) -> bool {
         self.outcome == Outcome::Succeeded
             && self.changed
             && self.result_tree.as_ref().is_some_and(|s| !s.is_empty())
@@ -65,7 +66,8 @@ impl EndMark {
         !self.leaked && (self.check() || self.blocked() || self.counts_as_failure)
     }
 
-    /// The end, its event, and the card/strike change are one transaction.
+    /// The end, its event, the handoff and the card/strike change are one transaction.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &self,
         tx: &Transaction<'_>,
@@ -73,6 +75,7 @@ impl EndMark {
         cards: &[Card],
         id: &str,
         source: Source<'_>,
+        handoff: Option<(Handoff, String)>,
         now: f64,
     ) -> Result<(), StoreError> {
         let reason = self
@@ -124,6 +127,9 @@ impl EndMark {
         )?;
         if self.check() {
             return state(tx, c, "checking", now);
+        }
+        if let Some((h, why)) = handoff {
+            h.save(tx, &why, now)?;
         }
         if !self.blocked() && !self.counts_as_failure {
             return self.infra(tx, c, id, now);
