@@ -82,6 +82,16 @@ impl LiveJudge for ReviewScript {
             (Vec::new(), Vec::new())
         }
     }
+
+    fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
+        Some(orch_engine::manager::cli::Usage {
+            served_model: Some("other-model".into()),
+            input: 30,
+            output: 4,
+            cache_read: 0,
+            cache_write: 0,
+        })
+    }
 }
 
 fn criterion() -> DoneCriterion {
@@ -229,6 +239,16 @@ fn verifier_transport_failure_is_retryable_and_a_real_rejection_strikes_once() {
         serde_json::json!(["add ignores b"])
     );
     assert_eq!(h["last_outcome"]["outcome"], "verifier_fail");
+    // §12: each verifier run that answered has a ledger row with no attempt.
+    let runs: Vec<(String, i64)> = f
+        .conn
+        .prepare("SELECT offering_id, tokens_in FROM ledger WHERE attempt_id IS NULL")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(runs, vec![(CRITIC.to_owned(), 30)]);
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), start);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.calls.get(), 1);

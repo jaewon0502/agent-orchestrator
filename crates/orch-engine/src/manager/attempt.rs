@@ -489,8 +489,9 @@ impl Engine<'_> {
         write(self.conn, |tx| {
             work::set_attempt_end_mark(tx, id, &json!(mark))
         })?;
+        let feedback = self.end_handoff(c, id, &mark)?;
         write(self.conn, |tx| {
-            mark.apply(tx, c, cards, id, Source::Worker(usage), now)
+            mark.apply(tx, c, cards, id, Source::Worker(usage), feedback, now)
         })?;
         Ok(())
     }

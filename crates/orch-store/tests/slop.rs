@@ -157,3 +157,41 @@ fn a_window_and_an_empty_database_give_no_ratios() -> Result<(), StoreError> {
     assert_eq!(late.waste_share(), Some(1.0));
     Ok(())
 }
+
+#[test]
+fn judge_runs_are_a_separate_total_from_the_ledger() -> Result<(), StoreError> {
+    use orch_store::work::{LedgerRow, Usage, ledger_append};
+    let mut db = db()?;
+    write(&mut db, |tx| {
+        let judge = |tokens_in, ts| {
+            let row = LedgerRow {
+                attempt_id: None,
+                offering_id: "judge",
+                usage: Usage {
+                    tokens_in,
+                    tokens_out: 5,
+                    cache_read_tokens: 7,
+                    cache_write_tokens: 1,
+                    usd_est: Some(0.25),
+                    ..Usage::default()
+                },
+                duration_s: Some(3.0),
+            };
+            ledger_append(tx, &row, ts)
+        };
+        judge(100, 10.0)?;
+        judge(40, 50.0)?;
+        Ok(())
+    })?;
+    let all = report(&db, None)?;
+    assert_eq!(all.judge.attempts, 2);
+    assert_eq!(all.judge.tokens, 100 + 5 + 1 + 40 + 5 + 1);
+    assert_eq!(all.judge.cache_read, 14);
+    assert!((all.judge.usd_est - 0.5).abs() < 1e-9);
+    // Worker totals never include verifier rows.
+    assert_eq!(all.total, Spend::default());
+    let late = report(&db, Some(20.0))?;
+    assert_eq!(late.judge.attempts, 1);
+    assert_eq!(late.judge.tokens, 46);
+    Ok(())
+}

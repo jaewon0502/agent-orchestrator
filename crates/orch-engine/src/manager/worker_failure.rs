@@ -116,6 +116,7 @@ impl Engine<'_> {
         write(self.conn, |tx| {
             work::set_attempt_end_mark(tx, id, &json!(mark))
         })?;
+        let feedback = self.end_handoff(c, id, &mark)?;
         let all = self.offerings.iter().chain(self.verifiers);
         write(self.conn, |tx| {
             failure.apply_route(tx, used, all, now)?;
@@ -125,6 +126,7 @@ impl Engine<'_> {
                 cards,
                 id,
                 Source::Worker(work::Usage::default()),
+                feedback,
                 now,
             )
         })?;

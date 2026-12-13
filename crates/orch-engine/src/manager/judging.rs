@@ -290,16 +290,36 @@ impl Engine<'_> {
             tree: &t.tree,
             diff: &t.diff,
         };
-        let (outcome, (findings, repro_tests)) = if let Some(judge) = self.live_judge.as_deref_mut()
+        let started = std::time::Instant::now();
+        let (outcome, (findings, repro_tests), spend) =
+            if let Some(judge) = self.live_judge.as_deref_mut() {
+                let outcome = judge.try_judge(review, summary);
+                (outcome, judge.details(), judge.spend())
+            } else {
+                let judge = self
+                    .judge
+                    .as_deref_mut()
+                    .ok_or(Error::Invalid("judge is not connected"))?;
+                (Ok(judge.judge(review)), Default::default(), None)
+            };
+        // Judge runs have no attempt row: the ledger keeps the usage of a run that
+        // answered, whatever happens to the card next (as `_record_judge_run`).
+        if let Some(usage) = spend
+            .as_ref()
+            .filter(|_| outcome.is_ok())
+            .and_then(super::cli::Usage::ledger)
         {
-            (judge.try_judge(review, summary), judge.details())
-        } else {
-            let judge = self
-                .judge
-                .as_deref_mut()
-                .ok_or(Error::Invalid("judge is not connected"))?;
-            (Ok(judge.judge(review)), Default::default())
-        };
+            let row = work::LedgerRow {
+                attempt_id: None,
+                offering_id: &o.id,
+                usage,
+                duration_s: Some(started.elapsed().as_secs_f64()),
+            };
+            let now = self.now();
+            write(self.conn, |tx| {
+                work::ledger_append(tx, &row, now).map(|_| ())
+            })?;
+        }
         if self.local.is_some() {
             self.refresh_routes()?;
             if self.interrupted()
@@ -486,17 +506,14 @@ impl Engine<'_> {
             Err(PinError::Canonical(_) | PinError::Lock(_)) => {
                 self.retry_at.insert(c.id.clone(), now + 60.0);
             }
-            Err(e) => write(self.conn, |tx| {
-                strike(
-                    tx,
-                    c,
-                    cards,
-                    &format!("cannot pin acceptance: {e}"),
-                    Some(&a.id),
-                    Some(verdict),
-                    now,
-                )
-            })?,
+            Err(e) => {
+                let why = format!("cannot pin acceptance: {e}");
+                let feedback = self.handoff(c, a, "task_fail")?;
+                write(self.conn, |tx| {
+                    feedback.save(tx, &why, now)?;
+                    strike(tx, c, cards, &why, Some(&a.id), Some(verdict), now)
+                })?;
+            }
         }
         Ok(())
     }

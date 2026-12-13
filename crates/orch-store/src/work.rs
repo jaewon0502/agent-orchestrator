@@ -878,6 +878,46 @@ pub fn finish_attempt(
     )? == 1)
 }
 
+/// One model call in the §12 ledger: a worker turn (`attempt_id` set) or a judge run
+/// (no attempt row; its verdict keeps the cost), as `ledger_append` in the reference.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LedgerRow<'a> {
+    pub attempt_id: Option<&'a str>,
+    pub offering_id: &'a str,
+    pub usage: Usage<'a>,
+    pub duration_s: Option<f64>,
+}
+
+/// Append a ledger row; returns its id.
+///
+/// # Errors
+/// A database failure.
+pub fn ledger_append(
+    tx: &Transaction<'_>,
+    row: &LedgerRow<'_>,
+    ts: f64,
+) -> Result<i64, StoreError> {
+    let u = &row.usage;
+    tx.execute(
+        "INSERT INTO ledger(ts, attempt_id, offering_id, served_model, tokens_in, tokens_out, \
+         cache_read_tokens, cache_write_tokens, usd_est, duration_s) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            ts,
+            row.attempt_id,
+            row.offering_id,
+            u.served_model,
+            u.tokens_in,
+            u.tokens_out,
+            u.cache_read_tokens,
+            u.cache_write_tokens,
+            u.usd_est,
+            row.duration_s
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
 /// Record the attempt's `content_id` (an empty id is stored as NULL).
 ///
 /// # Errors

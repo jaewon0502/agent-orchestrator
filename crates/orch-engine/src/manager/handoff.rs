@@ -4,6 +4,7 @@
 use orch_store::{
     StoreError, Transaction,
     read::{self, AttemptRow},
+    work::Usage,
     write::kv_set,
 };
 use serde_json::{Value, json};
@@ -18,10 +19,67 @@ use crate::redact::redact;
 const FINDINGS_MAX: usize = 20;
 const FINDING_MAX_CHARS: usize = 1000;
 const REPRO_MAX: usize = 5;
+/// Earlier attempts kept in `history`, newest last, and the size of each summary field.
+const HISTORY_MAX: usize = 3;
+const HISTORY_TEXT_CHARS: usize = 200;
+const HISTORY_FINDINGS: usize = 2;
+/// Facts of the previous handoff that a dropped result does not change (DN-31).
+const CARRIED: [&str; 5] = [
+    "checks",
+    "last_verdict",
+    "check_report",
+    "fix_list",
+    "merge_conflict",
+];
 
 pub(super) struct Handoff {
     key: String,
     data: Value,
+    prev: Option<Value>,
+}
+
+/// `usd_est` as the reference writes it: four decimals, or "0" when not known.
+fn usd(usd_est: Option<f64>) -> String {
+    usd_est.map_or_else(|| "0".into(), |v| format!("{v:.4}"))
+}
+
+fn short(v: &Value) -> Value {
+    v.as_str().map_or(Value::Null, |s| {
+        json!(s.chars().take(HISTORY_TEXT_CHARS).collect::<String>())
+    })
+}
+
+/// One line of `history` from a stored handoff: what the attempt was, how it ended and
+/// the first verifier findings. All text is already cleaned and redacted.
+fn summary(prev: &Value) -> Value {
+    let findings: Vec<Value> = prev["last_verdict"]["findings"]
+        .as_array()
+        .map(|items| items.iter().take(HISTORY_FINDINGS).map(short).collect())
+        .unwrap_or_default();
+    json!({
+        "attempt":prev["attempt"], "outcome":prev["last_outcome"]["outcome"],
+        "reason":short(&prev["last_outcome"]["reason"]),
+        "verdict":prev["last_verdict"]["verdict"], "findings":findings,
+        "check_report":short(&prev["check_report"]),
+    })
+}
+
+/// The previous attempts' summaries for the next handoff: the stored history, plus the
+/// stored handoff itself when it was written for an earlier attempt than `attempt`.
+fn history(prev: Option<&Value>, attempt: usize) -> Vec<Value> {
+    let Some(prev) = prev.filter(|p| p.is_object()) else {
+        return Vec::new();
+    };
+    let mut out = prev["history"].as_array().cloned().unwrap_or_default();
+    let earlier = prev["attempt"]
+        .as_u64()
+        .is_some_and(|n| usize::try_from(n).is_ok_and(|n| n < attempt));
+    if earlier && !prev["last_outcome"]["outcome"].is_null() {
+        out.push(summary(prev));
+    }
+    let drop = out.len().saturating_sub(HISTORY_MAX);
+    out.drain(..drop);
+    out
 }
 
 impl Handoff {
@@ -32,13 +90,18 @@ impl Handoff {
             self.data["blocked_reason"] = json!(blocked);
         }
         if let Some(claims) = claims {
-            let field = |name: &str| claims[name].as_str().unwrap_or_default();
-            let ruled = claims["ruled_out"].as_array().cloned().unwrap_or_default();
-            self.data["worker_claims"] = json!({
-                "mark":"unverified", "done":field("done"), "remaining":field("remaining"),
-                "caution":field("caution"), "ruled_out":ruled,
-            });
+            self.set_claims(claims);
         }
+    }
+
+    /// As the reference: a present claims value always replaces the field, even empty.
+    fn set_claims(&mut self, claims: &Value) {
+        let field = |name: &str| claims[name].as_str().unwrap_or_default();
+        let ruled = claims["ruled_out"].as_array().cloned().unwrap_or_default();
+        self.data["worker_claims"] = json!({
+            "mark":"unverified", "done":field("done"), "remaining":field("remaining"),
+            "caution":field("caution"), "ruled_out":ruled,
+        });
     }
 
     /// The verifier's decision on the attempt, in the §10 shape: finding texts and repro
@@ -59,6 +122,55 @@ impl Handoff {
         let repro: Vec<String> = repro_tests.iter().take(REPRO_MAX).map(|t| cut(t)).collect();
         self.data["last_verdict"] =
             json!({"verdict":verdict, "findings":texts, "repro_tests":repro});
+    }
+
+    /// The usage of the attempt when its row does not hold it yet (before it is finished).
+    pub fn spent(&mut self, usage: &Usage<'_>) {
+        self.data["spent"]["tokens_in"] = json!(usage.tokens_in);
+        self.data["spent"]["tokens_out"] = json!(usage.tokens_out);
+        self.data["spent"]["cache_read"] = json!(usage.cache_read_tokens);
+        self.data["spent"]["usd_est"] = json!(usd(usage.usd_est));
+    }
+
+    /// Keep the verdict, checks, fix list and merge conflict still in force, for an end
+    /// that drops the attempt's result (as `_carry_handoff` in the reference).
+    pub fn carry(&mut self) {
+        let Some(prev) = self.prev.as_ref() else {
+            return;
+        };
+        for k in CARRIED {
+            let v = &prev[k];
+            let set = match v {
+                Value::Null | Value::Bool(false) => false,
+                Value::String(s) => !s.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(o) => !o.is_empty(),
+                _ => true,
+            };
+            if set {
+                self.data[k] = v.clone();
+            }
+        }
+    }
+
+    pub fn no_head(&mut self) {
+        self.data["head_sha"] = Value::Null;
+    }
+
+    /// Name the earlier snapshot when this attempt left none.
+    pub fn keep_head(&mut self) {
+        if self.data["head_sha"].is_null()
+            && let Some(prev) = self.prev.as_ref()
+        {
+            self.data["head_sha"] = prev["head_sha"].clone();
+        }
+    }
+
+    /// The worker's own report of a failed attempt; nothing when it wrote none.
+    pub fn claims(&mut self, claims: &Value) {
+        if claims.is_object() {
+            self.set_claims(claims);
+        }
     }
 
     pub fn save(
@@ -83,15 +195,22 @@ impl Engine<'_> {
             .ref_value(&format!("{WIP_PREFIX}{}", a.id))
             .ok()
             .flatten();
-        Ok(Handoff {
-            key: key(card, "handoff"),
-            data: json!({
-                "card":card.id, "attempt":n, "head_sha":head, "checks":[],
-                "last_verdict":null, "worker_claims":null,
-                "spent":{"tokens_in":0,"tokens_out":0,"cache_read":0,"usd_est":"0","quota_pct":{}},
-                "last_outcome":{"outcome": outcome}
-            }),
-        })
+        let key = key(card, "handoff");
+        let prev = read::kv_get(self.conn, &key)?;
+        let mut data = json!({
+            "card":card.id, "attempt":n, "head_sha":head, "checks":[],
+            "last_verdict":null, "worker_claims":null,
+            "spent":{
+                "tokens_in":a.tokens_in, "tokens_out":a.tokens_out,
+                "cache_read":a.cache_read_tokens, "usd_est":usd(a.usd_est), "quota_pct":{}
+            },
+            "last_outcome":{"outcome": outcome}
+        });
+        let past = history(prev.as_ref(), n);
+        if !past.is_empty() {
+            data["history"] = json!(past);
+        }
+        Ok(Handoff { key, data, prev })
     }
 
     pub(super) fn conflict_handoff(
@@ -102,7 +221,7 @@ impl Engine<'_> {
         judged_head: Option<&str>,
     ) -> Result<Handoff> {
         let mut h = self.handoff(card, a, "merge_conflict")?;
-        if let Some(prev) = read::kv_get(self.conn, &h.key)?
+        if let Some(prev) = h.prev.as_ref()
             && prev["fix_list"]
                 .as_array()
                 .is_some_and(|items| !items.is_empty())

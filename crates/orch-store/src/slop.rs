@@ -78,6 +78,9 @@ pub struct SlopReport {
     pub merged_cards: i64,
     /// Every attempt of the merged cards, failed ones included.
     pub merged_card_spend: Spend,
+    /// Verifier runs recorded at or after `since` (`attempts` counts runs). A verdict's
+    /// ledger row names no attempt, so this is a total, not split by bucket.
+    pub judge: Spend,
 }
 
 impl SlopReport {
@@ -177,5 +180,20 @@ pub fn report(conn: &Connection, since: Option<f64>) -> Result<SlopReport, Store
     out.by_bucket = buckets.into_iter().collect();
     out.by_outcome = outcomes.into_iter().collect();
     out.merged_cards = i64::try_from(merged.len()).unwrap_or(i64::MAX);
+    out.judge = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(tokens_in + tokens_out + cache_write_tokens), 0), \
+                COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(usd_est), 0) \
+         FROM ledger WHERE attempt_id IS NULL AND ts >= ?",
+        params![since.unwrap_or(f64::NEG_INFINITY)],
+        |r| {
+            Ok(Spend {
+                attempts: r.get(0)?,
+                tokens: r.get(1)?,
+                cache_read: r.get(2)?,
+                usd_est: r.get(3)?,
+                unmeasured: 0,
+            })
+        },
+    )?;
     Ok(out)
 }
