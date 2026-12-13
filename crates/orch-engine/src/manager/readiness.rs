@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{applied::Snapshot, codec, ports::Check};
-use crate::model::{CardKind, DoneCriterion};
+use crate::model::{CardKind, CardState, DoneCriterion};
 use crate::{gitops::Canonical, mergeq::MAIN_REF};
 
 fn digest(s: &str) -> String {
@@ -127,7 +127,13 @@ impl Place {
         if self.is_local() && job.card.spec.kind == CardKind::Test {
             let mut previews: Vec<_> = builds
                 .iter()
-                .map(|b| (&b.id, codec::spec_sha256(&b.spec)))
+                .map(|b| {
+                    (
+                        &b.id,
+                        b.state == CardState::Cancelled,
+                        codec::spec_sha256(&b.spec),
+                    )
+                })
                 .collect();
             previews.sort_unstable();
             inputs["build_previews"] = json!(previews);

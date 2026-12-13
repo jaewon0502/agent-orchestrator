@@ -26,6 +26,15 @@ pub fn build_cards_of<'a>(test_card: &Card, repo_cards: &'a [Card]) -> Vec<&'a C
         .collect()
 }
 
+/// Placement and pin narrowing still need a cancelled sibling's paths.
+/// Its test IDs and preview are inactive (checking.red_check_builds).
+pub(super) fn red_check_builds<'a>(test: &Card, cards: &'a [Card]) -> Vec<&'a Card> {
+    cards
+        .iter()
+        .filter(|c| build_acceptance(c, test).is_some())
+        .collect()
+}
+
 fn test_acceptances<'a>(
     card: &'a Card,
     repo_cards: &'a [Card],
