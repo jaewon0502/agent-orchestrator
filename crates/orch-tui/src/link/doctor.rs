@@ -83,7 +83,7 @@ fn valid_findings(report: &DoctorReport) -> bool {
         }
         previous = Some(order);
     }
-    let has = |code: &str| report.findings.iter().any(|f| f.code == code);
-    let docker_up = report.docker.installed && report.docker.running;
-    report.git_ok != has("git_missing") && docker_up != has("docker_unavailable")
+    // §27.10 ties only `git_ok` to its finding. When `docker_unavailable` is raised is the
+    // engine's rule (it may also check e.g. memory), so the TUI does not re-derive it.
+    report.git_ok != report.findings.iter().any(|f| f.code == "git_missing")
 }

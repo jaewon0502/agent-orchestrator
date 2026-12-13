@@ -81,14 +81,17 @@ fn valid_row(row: &SettingRow) -> bool {
     }
 }
 
-// These two prompts identify the setting. Their proposed values come from the request.
+// These two prompts name the requested setting as `setting.<key>`. Their proposed
+// values come from the request.
 pub(super) fn valid_label(params: &ActionParams, label: &MessageRef) -> bool {
-    let expected = match params {
-        ActionParams::SettingsSetList { .. } => MessageKey::SettingQuotaSaveOrder,
-        ActionParams::SettingsPin { .. } => MessageKey::SettingParserPins,
+    let key = match params {
+        ActionParams::SettingsSetList { key, .. } => *key,
+        ActionParams::SettingsPin { .. } => SettingKey::ParserPins,
         _ => return true,
     };
-    label.key == expected && label.args.is_empty() && label.text_args.is_empty()
+    label.key.as_str().strip_prefix("setting.") == Some(key.as_str())
+        && label.args.is_empty()
+        && label.text_args.is_empty()
 }
 
 impl<C: EngineClient> EngineLink<C> {
@@ -194,6 +197,44 @@ mod tests {
     use super::*;
     use orch_contract::{ActionKind, ActionSpec, Expect};
     use orch_mock::MockEngine;
+
+    fn setting_label(key: SettingKey) -> Option<MessageRef> {
+        serde_json::from_value(json!({"key": format!("setting.{}", key.as_str())})).ok()
+    }
+
+    // A prompt must name the requested key, so a second list key needs no change here.
+    #[test]
+    fn collection_prompts_must_name_the_requested_key() {
+        let labelled: Vec<_> = SettingKey::ALL
+            .iter()
+            .filter_map(|k| Some((*k, setting_label(*k)?)))
+            .collect();
+        assert!(labelled.len() > 2);
+        for &requested in &SettingKey::ALL {
+            let mut params = vec![ActionParams::SettingsSetList {
+                key: requested,
+                values: vec![],
+            }];
+            if requested == SettingKey::ParserPins {
+                params.push(ActionParams::SettingsPin {
+                    role: "verify".into(),
+                    offering_id: None,
+                });
+            }
+            for params in &params {
+                for (key, label) in &labelled {
+                    assert_eq!(
+                        valid_label(params, label),
+                        *key == requested,
+                        "{params:?} {key:?}"
+                    );
+                    let mut with_arg = label.clone();
+                    with_arg.args.insert("value".into(), Scalar::Bool(true));
+                    assert!(!valid_label(params, &with_arg));
+                }
+            }
+        }
+    }
 
     #[test]
     fn settings_cannot_lower_a_stricter_menu_requirement() {
