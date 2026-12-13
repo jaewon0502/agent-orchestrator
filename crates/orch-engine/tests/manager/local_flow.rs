@@ -73,6 +73,15 @@ impl LiveJudge for ReviewScript {
             served_model: Some("other-model".into()),
         })
     }
+
+    fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
+        if self.verdict == Some(false) {
+            let finding = serde_json::json!({"text":"add ignores b","severity":"high"});
+            (vec![finding], vec!["test_calc.py::test_add".into()])
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
 }
 
 fn criterion() -> DoneCriterion {
@@ -210,6 +219,16 @@ fn verifier_transport_failure_is_retryable_and_a_real_rejection_strikes_once() {
     assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
     assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Idle);
     assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+    // The rejection's findings wait in the handoff for the next attempt (§10).
+    let h = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(h["last_verdict"]["verdict"], "FAIL");
+    assert_eq!(
+        h["last_verdict"]["findings"],
+        serde_json::json!(["add ignores b"])
+    );
+    assert_eq!(h["last_outcome"]["outcome"], "verifier_fail");
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), start);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.calls.get(), 1);

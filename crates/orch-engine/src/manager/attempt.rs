@@ -606,10 +606,14 @@ impl Engine<'_> {
             && let Some(fail) = work::lineage_fails_by_patch_id(self.conn, &c.id, "", cid.as_deref())?
                 .into_iter().rev().find(|v| v.content_id == cid)
         {
+            // Hand over the earlier FAIL's findings: the worker repeated that change (DN-01).
+            let mut feedback = self.handoff(c, a, "verifier_fail")?;
+            feedback.verdict(&fail.verdict, &fail.findings, &fail.repro_tests);
             write(self.conn, |tx| {
                 if local.is_some_and(|checks| super::runtime::pending_stop(checks.paths)) {
                     return Ok(());
                 }
+                feedback.save(tx, "same change as a failed verdict", now)?;
                 strike(
                     tx,
                     c,
