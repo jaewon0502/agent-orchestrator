@@ -77,8 +77,16 @@ impl Engine<'_> {
         let Some(target) = read::kv_get(self.conn, &key)?.filter(|v| !v.is_null()) else {
             return Ok(true);
         };
-        if c.spec.kind == CardKind::Test || target["attempt_id"] != a.id {
+        if c.spec.kind == CardKind::Test {
             return Err(Error::Invalid("unexpected judgment target"));
+        }
+        if target["attempt_id"] != a.id {
+            // Left over from an earlier attempt (a hold or a strike that did not clear
+            // it). The reference judges the attempt then; an error here would stop the
+            // manager for every card.
+            let now = self.now();
+            write(self.conn, |tx| kv_set(tx, &key, &Value::Null, now))?;
+            return Ok(true);
         }
         let parent = target["main"]
             .as_str()

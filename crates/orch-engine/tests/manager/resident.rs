@@ -469,6 +469,44 @@ fn a_merge_error_backs_the_card_off_and_keeps_the_manager_admitting_work() {
 }
 
 #[test]
+fn a_judge_target_left_by_an_earlier_attempt_is_dropped_not_fatal() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let head = f.git.rev_parse(MAIN).unwrap();
+    let tree = f.git.tree_of(&head).unwrap();
+    let stale = serde_json::json!({"tree":tree,"from_tree":tree,"head":head,"patch_id":"",
+        "attempt_id":"A99999","main":head});
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::write::kv_set(
+            tx,
+            &format!("card:{CARD}:judge_target"),
+            &stale,
+            Fixed.now(),
+        )
+    })
+    .unwrap();
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert!(!resident.stopping());
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(
+        read::kv_get(&f.conn, &format!("card:{CARD}:judge_target")).unwrap(),
+        Some(serde_json::Value::Null)
+    );
+}
+
+#[test]
 fn an_unavailable_binding_allows_the_next_policy_route_without_a_failed_attempt() {
     let Some(python) = pytest::python() else {
         return;

@@ -7,7 +7,7 @@ use orch_mergeq::{CommitOutcome, RecoveryKind};
 use orch_store::work::{MergeMove, MergeRow};
 use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, Transaction, read, work, write};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::attempt::{INFRA_LIMIT, actual_size, goal_inputs};
 use super::engine::{Engine, Error, LOCK, Result, event, key, last_success, state, test_ids};
@@ -628,7 +628,11 @@ impl Engine<'_> {
             failed(tx, row, why, now)?;
             match action {
                 Failure::Hold(kind) => hold(tx, c, kind, why, fp.as_ref(), None, now),
-                Failure::Strike(id) => strike(tx, c, cards, why, None, id, now),
+                Failure::Strike(id) => {
+                    // A struck card is judged afresh on its next attempt.
+                    kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
+                    strike(tx, c, cards, why, None, id, now)
+                }
                 Failure::MissingWork => state(tx, c, "ready", now),
             }
         })?;
@@ -645,6 +649,7 @@ impl Engine<'_> {
         write(self.conn, |tx| {
             reset_answered(tx, c, &cards, now)?;
             work::save_card_retry(tx, &c.id, &work::CardRetry::default(), now)?;
+            kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
             kv_set(tx, &key(c, "infra_streak"), &json!(0), now)
         })?;
         self.git_failures = 0;
