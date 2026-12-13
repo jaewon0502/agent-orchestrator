@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use orch_engine::manager::blind::{self, Details};
-use orch_engine::manager::cli::Adapter;
+use orch_engine::manager::cli::{Adapter, Usage};
 use orch_engine::manager::ports::{LiveJudge, Review, Verdict, WorkerFailure};
 
 use crate::codex::Codex;
@@ -14,6 +14,7 @@ pub struct Verifier {
     executable: PathBuf,
     homes: Vec<PathBuf>,
     details: Details,
+    spend: Option<Usage>,
     stop: Option<orch_engine::state::StatePaths>,
 }
 
@@ -25,6 +26,7 @@ impl Verifier {
             executable: executable.to_owned(),
             homes: homes.to_vec(),
             details: Details::default(),
+            spend: None,
             stop: None,
         }
     }
@@ -39,6 +41,7 @@ impl Verifier {
 impl LiveJudge for Verifier {
     fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
         self.details = Details::default();
+        self.spend = None;
         if job.offering.harness != "codex" || job.offering.route != "codex_chatgpt" {
             return Err(WorkerFailure::Drift);
         }
@@ -47,7 +50,7 @@ impl LiveJudge for Verifier {
         let binding = binding
             .try_reserve_home()?
             .ok_or(WorkerFailure::Transient)?;
-        let (verdict, details) = blind::run(job, summary, &workspace, |req| {
+        let (verdict, details, usage) = blind::run_measured(job, summary, &workspace, |req| {
             if self
                 .stop
                 .as_ref()
@@ -60,10 +63,15 @@ impl LiveJudge for Verifier {
             binding.invoke_verifier(req)
         })?;
         self.details = details;
+        self.spend = Some(usage);
         Ok(verdict)
     }
 
     fn details(&self) -> Details {
         self.details.clone()
+    }
+
+    fn spend(&self) -> Option<Usage> {
+        self.spend.clone()
     }
 }
