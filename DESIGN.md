@@ -2875,7 +2875,7 @@ ML 목표의 구동 증거 블록 예:
 | state chart, unexercised transition | 상태 차트, 미검증 전이 | state chart, untested transition |
 | feature map | 기능 지도 | feature map |
 | regression sweep | 회귀 스윕 | regression sweep |
-| attempt mode `premise_review` / `arena` | 전제 다시 보기 / 2안 비교 | premise review / side-by-side |
+| attempt mode `premise_review` / `arena` | 전제 다시 보기 / 2안 비교 | assumption review / side-by-side |
 | lesson | 실수 고정 제안 | lock in a lesson |
 | `test_passes_on_base` (red-on-base) | 가짜 테스트(구현 없이도 통과) | test passes without the change |
 | guardrails | 기본 가드레일 | default guardrails |
