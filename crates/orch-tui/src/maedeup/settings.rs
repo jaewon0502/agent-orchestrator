@@ -1,5 +1,5 @@
 //! Local presentation choices. The terminal owner decides if and where to persist them.
-use super::theme::*;
+use super::{Maedeup, layout::Layout, theme::*};
 use ratatui::{buffer::Buffer, crossterm::event::KeyCode, layout::Rect, text::Line};
 use serde_json::{Value, json};
 
@@ -30,10 +30,10 @@ impl Default for Preferences {
             character: true,
             goals: true,
             details: true,
-            timeline: true,
+            timeline: false,
             memory: true,
             blockers: true,
-            legend: true,
+            legend: false,
             animate: true,
             expanded: true,
             density: Density::Auto,
@@ -116,7 +116,7 @@ impl Preferences {
         ]
     }
 
-    fn presets() -> [Self; 3] {
+    fn presets() -> [Self; 4] {
         [
             Self::default(),
             Self {
@@ -135,6 +135,11 @@ impl Preferences {
                 density: Density::Roomy,
                 ..Self::default()
             },
+            Self {
+                timeline: true,
+                legend: true,
+                ..Self::default()
+            },
         ]
     }
 
@@ -146,7 +151,7 @@ impl Preferences {
         match code {
             Up => *selected = (*selected + count - 1) % count,
             Down => *selected = (*selected + 1) % count,
-            Char(key @ '1'..='3') => *self = Self::presets()[key as usize - '1' as usize],
+            Char(key @ '1'..='4') => *self = Self::presets()[key as usize - '1' as usize],
             Enter | Char(' ') | Left | Right => {
                 if let Some(s) = self.switches().get_mut(*selected) {
                     *s.value = match code {
@@ -213,6 +218,14 @@ impl Preferences {
     /// Ten rows stay visible at 48 x 14. A narrow view uses the line above the
     /// footer for the selected explanation instead of truncating a third column.
     pub fn draw(&self, bounds: Rect, buf: &mut Buffer, selected: usize) {
+        self.draw_settings(bounds, buf, selected, None);
+    }
+
+    pub(super) fn draw_home(&self, bounds: Rect, buf: &mut Buffer, selected: usize, ui: &Maedeup) {
+        self.draw_settings(bounds, buf, selected, Some(Layout::home(ui, bounds.height)));
+    }
+
+    fn draw_settings(&self, bounds: Rect, buf: &mut Buffer, selected: usize, plan: Option<Layout>) {
         if bounds.width < 48 || bounds.height < 14 {
             return;
         }
@@ -239,7 +252,7 @@ impl Preferences {
         }
         let mut choices = Line::default();
         let current = Self::presets().iter().position(|p| p == self);
-        for (i, name) in [" 1 기본 ", " 2 집중 ", " 3 여유 "].iter().enumerate() {
+        for (i, name) in ["1 기본", "2 집중", "3 여유", "4 전체"].iter().enumerate() {
             choices.push_span(span("  ", MUTED));
             choices.push_span(if Some(i) == current {
                 badge(name, GOLD)
@@ -264,7 +277,17 @@ impl Preferences {
         let selected = selected % (switches.len() + 1);
         for i in 0..=switches.len() {
             let (name, value, hint, color) = if let Some(s) = switches.get(i) {
-                let (value, color) = if *s.value {
+                let folded = plan.is_some_and(|layout| match s.key {
+                    "character" => layout.hero < 6,
+                    "animate" => !self.character || layout.hero < 6,
+                    "goals" => bounds.width < 77 && layout.hero < 3,
+                    "timeline" => layout.timeline_width(bounds.width, *self) == 0,
+                    "legend" => !layout.legend,
+                    _ => false,
+                }) && *s.value;
+                let (value, color) = if folded {
+                    ("켬·접힘", GOLD)
+                } else if *s.value {
                     ("● 켬", WHITE)
                 } else {
                     ("○ 끔", MUTED)
@@ -272,6 +295,7 @@ impl Preferences {
                 let hint = match s.key {
                     "timeline" | "legend" if !self.details => "작업 카드가 꺼져 있습니다.",
                     "animate" if !self.character => "누리가 꺼져 있습니다.",
+                    _ if folded => "홈에 공간이 생기면 다시 표시합니다.",
                     _ => s.hint,
                 };
                 (s.name, value, hint, color)
@@ -280,6 +304,11 @@ impl Preferences {
                     Density::Auto => ("자동", "창 크기에 맞춰 간격을 조절합니다."),
                     Density::Compact => ("좁게", "간격을 좁혀 더 많은 정보를 봅니다."),
                     Density::Roomy => ("넓게", "정보 사이에 여백을 더 둡니다."),
+                };
+                let hint = if plan.is_some() && bounds.height <= 15 && self.details {
+                    "작은 창에서는 필수 정보가 우선입니다."
+                } else {
+                    hint
                 };
                 ("간격", value, hint, WHITE)
             };
@@ -298,10 +327,10 @@ impl Preferences {
                 name,
                 if focus { GOLD } else { TEXT },
             );
-            let x = if wide { 20 } else { w - 9 };
+            let x = if wide { 19 } else { w - 10 };
             line(
                 buf,
-                area(frame, x, y, 7, 1),
+                area(frame, x, y, 8, 1),
                 0,
                 value,
                 if focus { GOLD } else { color },
@@ -332,14 +361,17 @@ mod tests {
         let switch_count = prefs.switches().len();
         for i in 0..switch_count {
             assert_eq!(selected, i);
+            let mut initial = original;
+            let before = initial.switches();
             prefs.key(&mut selected, Enter);
             for (j, switch) in prefs.switches().iter().enumerate() {
-                assert_eq!(*switch.value, i != j);
+                assert_eq!(*switch.value, *before[j].value ^ (i == j));
             }
             prefs.key(&mut selected, Left);
-            assert_ne!(prefs, original);
+            assert!(!*prefs.switches()[i].value);
             prefs.key(&mut selected, Right);
-            assert_eq!(prefs, original);
+            assert!(*prefs.switches()[i].value);
+            prefs = original;
             prefs.key(&mut selected, Down);
         }
         for (key, expected) in [
@@ -360,7 +392,7 @@ mod tests {
     fn presets_and_custom_layouts_round_trip_and_invalid_values_fail_closed() {
         let mut selected = 0;
         let mut prefs = Preferences::default();
-        for key in ['2', '3', '1'] {
+        for key in ['2', '3', '4', '1'] {
             prefs.key(&mut selected, Char(key));
             if key == '2' {
                 assert!(!prefs.details && prefs.blockers && prefs.expanded);

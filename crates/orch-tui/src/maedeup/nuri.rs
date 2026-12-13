@@ -124,24 +124,26 @@ impl Nuri {
         self.mood == Mood::Turn && (3..=8).contains(&(self.tick % 20))
     }
 
-    // At 12 × 12 half-cells, sample the visible arcs by hand. The brass
-    // pivots stay fixed as the light travels around the three hoops.
+    // At 12 × 12 half-cells the empty spaces between the rings carry
+    // just as much of the silhouette as the brass pivots. Tilt the polar
+    // shaft from upper left to lower right instead of filling the centre.
     fn compact(self, pixels: &mut Pixels) {
-        let rest = self.mood == Mood::Rest;
-        let merged = self.mood == Mood::Merged;
-        let pulse = self.pulse();
-        let step = (self.tick / 2 % 16) as usize;
+        let [shaft, equator, meridian] = match self.mood {
+            Mood::Rest => [BRONZE, dim(RINGS[1]), dim(RINGS[2])],
+            Mood::Merged => [BRASS, STEEL, Color::Reset],
+            Mood::Working | Mood::Turn => RINGS,
+        };
         let armature = [
-            b"....sBBs....",
-            b"..saa.bbbs..",
-            b".sa......bs.",
-            b"s.cc....cc.s",
-            b"Bca......bcB",
-            b"wca......acw",
-            b"d.cc....cc.d",
-            b".d.bcccca.d.",
-            b"..ddbbaadd..",
-            b"....dwwd....",
+            b"..B.ssss....",
+            b"..sa.CC.ss..",
+            b".s.a........",
+            b"d...........",
+            b"B.c........B",
+            b"w.c........w",
+            b"dc.........d",
+            b"..c.....a.d.",
+            b".......cad..",
+            b"....dddd.B..",
             b".....sd.....",
             b"...BBwwww...",
         ];
@@ -152,50 +154,73 @@ impl Nuri {
                     b'd' => SHADE,
                     b'B' => BRASS,
                     b'w' => BRONZE,
-                    b'c' if merged && y == 3 => STEEL,
-                    b'c' if merged => WHITE,
-                    b'a'..=b'c' if !merged => {
-                        let color = RINGS[usize::from(token - b'a')];
-                        let phase = if x < 6 { y } else { 16 - y };
-                        if rest || (step + phase) % 16 < 4 {
-                            dim(color)
-                        } else {
-                            color
-                        }
-                    }
+                    b'a' => shaft,
+                    b'C' => dim(meridian),
+                    b'c' => meridian,
                     _ => Color::Reset,
                 };
             }
         }
 
-        // Draw the face last. Its opaque centre protects the eyes while
-        // the lower rim remains visible as the orb rises to request input.
         let face: &[&[u8; 6]] = match self.mood {
             Mood::Rest => &[b".ffff.", b"ffffff", b"iiffii", b"ffffFF", b".fFFF."],
-            Mood::Merged => &[b".ffff.", b"ffffff", b"fiffif", b"iffffi", b"fffFFf"],
+            Mood::Merged => &[b".ffff.", b"ffffff", b"fiffif", b"iffffi", b"fffFFF"],
             _ => &[
-                b".ffff.", b"ffffff", b"fiffif", b"fiffif", b"pffffp", b".ffFF.",
+                b".hfff.", b"ffffff", b"fiffif", b"piffip", b"ffffFF", b".ffFF.",
             ],
         };
-        let top = 2 + usize::from(rest) - usize::from(pulse);
+        let top = 2 + usize::from(self.mood == Mood::Rest);
         for (y, line) in face.iter().enumerate() {
             for (x, token) in line.iter().enumerate() {
                 pixels[top + y][3 + x] = match token {
                     b'i' => INK,
                     b'p' => self.mood.cheek(),
-                    b'f' => self.mood.face(),
+                    b'h' if self.mood == Mood::Turn => Color::from_u32(0xffefa7),
+                    b'h' | b'f' => self.mood.face(),
                     b'F' => self.mood.shadow(),
-                    _ => Color::Reset,
+                    _ => continue,
                 };
             }
         }
-        if merged {
-            pixels[1][1] = WHITE;
+
+        // Trace the inclined equator in order, passing below both eyes.
+        // One glint moves around the rim and disappears behind the orb
+        // for four beats. The face stays still next to the decision text.
+        let arc = [
+            (0, 7),
+            (0, 8),
+            (1, 8),
+            (2, 8),
+            (3, 8),
+            (4, 8),
+            (5, 7),
+            (6, 7),
+            (7, 6),
+            (8, 6),
+            (9, 5),
+            (10, 4),
+            (11, 3),
+            (11, 2),
+            (10, 2),
+            (9, 2),
+        ];
+        let pace = if self.mood == Mood::Turn { 3 } else { 2 };
+        let step = (self.tick / pace % (arc.len() as u64 + 4)) as usize;
+        for (i, &(x, y)) in arc.iter().enumerate() {
+            pixels[y][x] = match self.mood {
+                Mood::Rest | Mood::Merged => equator,
+                _ if i == step => WHITE,
+                _ if i + 1 == step => Color::from_u32(0xe9d9ff),
+                _ => equator,
+            };
+        }
+        if self.mood == Mood::Merged {
+            pixels[1][0] = WHITE;
         } else if self.mood == Mood::Turn {
-            pixels[1][10] = GOLD;
-            if pulse {
-                pixels[0][10] = GOLD;
-                pixels[1][11] = GOLD;
+            pixels[0][10] = GOLD;
+            if self.pulse() {
+                pixels[1][10] = GOLD;
+                pixels[0][11] = GOLD;
             }
         }
     }
@@ -389,10 +414,9 @@ mod tests {
     fn moving_hoops_never_hide_either_eye_or_the_fixed_pivots() {
         for (w, h) in [(12, 6), (28, 15), (44, 24)] {
             for mood in [Mood::Working, Mood::Turn, Mood::Merged, Mood::Rest] {
-                // The banner light repeats every 32 ticks, the raised orb
-                // every 20. The larger orbit repeats in at most 120 ticks.
-                let period = if w == 12 { 160 } else { 120 };
-                for tick in 0..period {
+                // Both compact glint speeds and the full-size orbits
+                // repeat after 120 ticks. Cover both sides of the loop.
+                for tick in 0..=120 {
                     let buf = frame(w, h, mood, tick);
                     let mut eyes = [0; 2];
                     for (index, cell) in buf.content.iter().enumerate() {
@@ -416,6 +440,38 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_glint_moves_without_shaking_the_face_or_polar_axis() {
+        for (mood, period) in [(Mood::Working, 40), (Mood::Turn, 60)] {
+            let first = frame(12, 6, mood, 0);
+            assert_eq!(first, frame(12, 6, mood, period));
+            let (x, y) = (first.area.x, first.area.y);
+            assert_eq!(first[(x + 2, y)].fg, BRASS);
+            assert_eq!(first[(x + 9, y + 4)].bg, BRASS);
+            for eye in [x + 4, x + 7] {
+                assert_eq!(first[(eye, y + 2)].fg, INK);
+                assert_eq!(first[(eye, y + 2)].bg, INK);
+            }
+            for tick in 0..period {
+                let current = frame(12, 6, mood, tick);
+                // The two brass endpoints and the eyes in between them.
+                for (x, y) in [(2, 0), (9, 4), (4, 2), (7, 2)] {
+                    let p = (first.area.x + x, first.area.y + y);
+                    assert_eq!(first[p], current[p]);
+                }
+                let next = frame(12, 6, mood, tick + 1);
+                let changed = current
+                    .content
+                    .iter()
+                    .zip(&next.content)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                // Three glint cells and at most two for the attention star.
+                assert!(changed <= 5, "{changed} changed cells at {mood:?} {tick}");
             }
         }
     }

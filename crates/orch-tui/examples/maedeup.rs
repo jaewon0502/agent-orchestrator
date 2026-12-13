@@ -1,4 +1,6 @@
-//! Offline design preview and read-only views of the official mock scenarios.
+//! Offline design preview and read-only socket or scenario monitoring.
+#[path = "maedeup/live.rs"]
+mod live;
 use orch_mock::{MockEngine, scenario_names};
 use orch_tui::{
     link::{EngineLink, LinkError, Sync},
@@ -19,6 +21,8 @@ use std::{
 };
 
 const HELP: &str = "cargo run --locked -p orch-tui --example maedeup -- [옵션]
+  --socket 경로              로컬 엔진의 상태를 읽기 전용으로 주기적으로 확인
+  --agent-map 경로           런처의 실행·시도별 PID 파일과 연결 (--socket 전용)
   --scenario home_running   공식 모의 시나리오의 첫 상태를 읽기 전용으로 표시
   --at 15                   모의 시나리오의 15초 시점에서 시작
   --play                    모의 이벤트를 시간 순서대로 재생
@@ -166,6 +170,7 @@ fn run(
     save: bool,
     still: bool,
     mut replay: Option<EngineLink<MockEngine>>,
+    observer: Option<live::Observer>,
 ) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other(
@@ -188,6 +193,10 @@ fn run(
         animate: initial.animate && !still,
         ..initial
     });
+    let mut feed = observer.map(live::Observer::start).transpose()?;
+    if feed.is_some() {
+        ui.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
     let mut temporary_still = still;
     let start = Instant::now();
     let tick = || (start.elapsed().as_millis() / 100) as u64;
@@ -195,6 +204,9 @@ fn run(
     let mut elapsed = 0;
     ratatui::run(|terminal| -> io::Result<()> {
         loop {
+            if let Some(feed) = feed.as_mut() {
+                feed.poll(&mut ui);
+            }
             if next.is_some_and(|deadline| deadline <= Instant::now()) {
                 ui.set_local_memory(agents.sample());
                 next = Some(Instant::now() + Duration::from_secs(2));
@@ -221,6 +233,12 @@ fn run(
                 let until = (start + Duration::from_secs(elapsed + 1))
                     .saturating_duration_since(Instant::now());
                 Some(wait.unwrap_or(until).min(until))
+            } else {
+                wait
+            };
+            let wait = if feed.is_some() {
+                let quantum = Duration::from_millis(250);
+                Some(wait.unwrap_or(quantum).min(quantum))
             } else {
                 wait
             };
@@ -260,6 +278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let (mut scenario, mut size, mut still) = (None, None, false);
     let mut agents = LocalAgents::default();
+    let (mut socket, mut map) = (None, None);
     let mut save = true;
     let (mut at, mut play) = (None, false);
     while let Some(arg) = args.next() {
@@ -284,6 +303,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .next()
                     .ok_or("X1=1234 형식의 이름과 PID가 필요합니다.")?,
             )?,
+            "--socket" if socket.is_none() => {
+                socket = Some(PathBuf::from(
+                    args.next().ok_or("엔진 소켓 경로를 지정하세요.")?,
+                ))
+            }
+            "--agent-map" if map.is_none() => {
+                map = Some(PathBuf::from(
+                    args.next().ok_or("런처의 PID 파일 경로를 지정하세요.")?,
+                ))
+            }
             "--scenario" if scenario.is_none() => {
                 let name = args.next().ok_or("시나리오 이름이 필요합니다.")?;
                 if !scenario_names()?.contains(&name) {
@@ -308,12 +337,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if size.is_some() && play {
         return Err("정적 출력에는 --play 대신 --at으로 시점을 선택하세요.".into());
     }
+    if socket.is_some() && (!cfg!(unix) || scenario.is_some()) {
+        return Err("--socket은 Unix에서 시나리오와 별도로 사용하세요.".into());
+    }
+    if map.is_some() && (socket.is_none() || !agents.is_empty()) {
+        return Err(
+            "--agent-map은 --socket과 함께 사용하며 --agent-pid와 함께 쓸 수 없습니다.".into(),
+        );
+    }
+    let observer = socket.map(|path| live::Observer::new(path, map));
     let mut replay = None;
-    let mut ui = if let Some(name) = scenario {
+    let mut ui = if observer.is_some() {
+        Maedeup::from_snapshot(None)
+    } else if let Some(name) = scenario {
         let mut link = EngineLink::new(MockEngine::load(&name)?);
         match link.connect() {
             Ok(_) => {
-                let mut view = Maedeup::from_snapshot(link.snapshot());
+                let mut view = Maedeup::scenario(link.snapshot());
                 if let Some(secs) = at {
                     advance(&mut link, &mut view, f64::from(secs))?;
                 }
@@ -322,7 +362,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 view
             }
-            Err(LinkError::Offline) => Maedeup::from_snapshot(None),
+            Err(LinkError::Offline) => Maedeup::scenario(None),
             Err(e) => return Err(format!("모의 상태를 읽을 수 없습니다 ({e:?}).").into()),
         }
     } else {
@@ -330,12 +370,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     match size {
         Some(size) => {
+            if let Some(mut client) = observer {
+                client.sample().apply(&mut ui);
+            }
             if !agents.is_empty() {
                 ui.set_local_memory(agents.sample());
             }
             dump(ui, size)?;
         }
-        None => run(ui, &agents, save, still, replay)?,
+        None => run(ui, &agents, save, still, replay, observer)?,
     }
     Ok(())
 }

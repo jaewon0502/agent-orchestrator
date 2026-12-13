@@ -36,7 +36,11 @@ pub(super) fn draw(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         span("  orch   /   ", MUTED),
         span(title, WHITE),
         span("   ", TEXT),
-        tag(ui.source),
+        if a.width < 54 && ui.simulated_source && ui.source == Source::Snapshot {
+            badge(" 모의 ", CODEX)
+        } else {
+            ui.source_tag()
+        },
     ]);
     bar(b, frame, 0, head);
     let r = area(frame, 2, 2, w - 4, h - 4);
@@ -63,7 +67,7 @@ pub(super) fn draw(ui: &Maedeup, a: Rect, b: &mut Buffer) {
 fn welcome(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let mut first = brand();
     first.push_span(span("   /   매듭    ", WHITE));
-    first.push_span(tag(ui.source));
+    first.push_span(ui.source_tag());
     bar(b, a, 0, first);
     let size = if a.height >= 34 && a.width >= 88 {
         24
@@ -174,7 +178,7 @@ fn goal(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
 
 fn guide(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     let keys = [
-        ("o", "화면 설정 · 1 기본 2 집중 3 여유"),
+        ("o", "1 기본 2 집중 3 여유 4 전체"),
         ("↑ ↓", "홈 선택 · 검토와 병목 스크롤"),
         ("← →", "검토 중 이전 결정과 다음 결정"),
         ("PgUp PgDn", "카드 목록 · 긴 설명 이동"),

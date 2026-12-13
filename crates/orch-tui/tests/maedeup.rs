@@ -325,6 +325,14 @@ fn preferences_change_the_rendered_home_without_losing_decisions() {
         press(&mut ui, code);
     }
     assert_eq!(screen(&ui, 100, 30), full);
+    assert!(!ui.preferences().timeline && !ui.preferences().legend);
+    assert!(!full.contains("계획 수락") && !full.contains("C Claude"));
+    for code in [Char('o'), Char('4'), Esc] {
+        press(&mut ui, code);
+    }
+    let all = ui.preferences();
+    let full = screen(&ui, 100, 30);
+    assert!(all.timeline && all.legend);
     for (name, flag) in [
         ("5/7", 0),
         ("계획 수락", 1),
@@ -333,7 +341,7 @@ fn preferences_change_the_rendered_home_without_losing_decisions() {
         ("C Claude", 4),
         ("막힌 카드 2장", 5),
     ] {
-        let mut p = Preferences::default();
+        let mut p = all;
         match flag {
             0 => p.goals = false,
             1 => p.timeline = false,
@@ -344,7 +352,11 @@ fn preferences_change_the_rendered_home_without_losing_decisions() {
         }
         ui.set_preferences(p);
         assert!(full.contains(name), "{name}");
-        assert!(!screen(&ui, 100, 30).contains(name), "{name}");
+        let current = screen(&ui, 100, 30);
+        assert!(!current.contains(name), "{name}");
+        if flag == 5 {
+            assert!(current.contains("되돌리기 어려움"));
+        }
     }
 }
 
@@ -444,4 +456,105 @@ fn stopped_demo_instructions_match_the_actual_enter_action() {
     let resources = screen(&ui, 100, 30);
     assert!(resources.contains("정지 중") && !resources.contains("Enter로 C0045 검토"));
     assert!(resources.contains("메모리 예시"));
+}
+
+#[test]
+fn more_height_never_hides_a_previously_visible_card() {
+    let mut ui = Maedeup::demo();
+    press(&mut ui, Enter);
+    let prefs = Preferences::default();
+    let count = |text: &str| {
+        [
+            "C0043", "C0052", "C0040", "C0042", "C0044", "C0046", "C0041",
+        ]
+        .into_iter()
+        .filter(|id| text.contains(id))
+        .count()
+    };
+    for w in [48, 80, 100] {
+        for density in [Density::Compact, Density::Auto, Density::Roomy] {
+            for full in [false, true] {
+                ui.set_preferences(Preferences {
+                    density,
+                    timeline: full,
+                    legend: full,
+                    ..prefs
+                });
+                let mut previous = 0;
+                for h in 14..=35 {
+                    let home = screen(&ui, w, h);
+                    let visible = count(&home);
+                    assert!(
+                        visible >= previous && visible >= 3,
+                        "{w}×{h} {density:?} {full}"
+                    );
+                    if visible < 7 {
+                        assert!(home.contains("PgDn"), "{w}×{h}");
+                    }
+                    previous = visible;
+                }
+            }
+        }
+    }
+    ui.set_preferences(prefs);
+    for (height, want) in [(24, 6), (26, 7), (27, 7)] {
+        assert_eq!(count(&screen(&ui, 80, height)), want);
+    }
+}
+
+#[test]
+fn small_home_exposes_card_paging_and_explains_folded_settings() {
+    let mut ui = Maedeup::demo();
+    press(&mut ui, Enter);
+    let first = screen(&ui, 48, 14);
+    assert!(first.contains("1–3 / 7") && first.contains("PgDn") && first.contains("엔진 정상"));
+    press(&mut ui, KeyCode::PageDown);
+    let middle = screen(&ui, 48, 14);
+    assert!(middle.contains("4–6 / 7") && middle.contains("PgUp/Dn"));
+    press(&mut ui, KeyCode::PageDown);
+    let end = screen(&ui, 48, 14);
+    assert!(end.contains("5–7 / 7") && end.contains("PgUp") && end.contains("C0041"));
+    press(&mut ui, Char('o'));
+    press(&mut ui, Char('4'));
+    assert!(screen(&ui, 48, 14).matches("켬·접힘").count() >= 4);
+    assert!(!screen(&ui, 100, 30).contains("켬·접힘"));
+    press(&mut ui, Esc);
+    let mid = screen(&ui, 80, 24);
+    assert!(mid.contains("진행 단계") && mid.contains("검사  4/7"));
+    assert!(!mid.contains("계 수 구 검 증 판 병"));
+    let full = screen(&ui, 100, 30);
+    assert!(full.contains("계획 수락 구현 검사") && full.contains("최댓값 기준"));
+    assert_eq!(full.matches("재시도 2/3").count(), 1);
+}
+
+#[test]
+fn snapshot_origin_and_card_group_are_explicit_in_the_terminal() {
+    let engine = MockEngine::load("home_stopped").unwrap();
+    let mut ui = Maedeup::scenario(Some(engine.state()));
+    press(&mut ui, Enter);
+    let home = screen(&ui, 80, 24);
+    assert!(home.contains("모의") && home.contains("병목 1건"));
+    let mini = screen(&ui, 48, 14);
+    assert!(mini.contains("정지 해제 검토") && mini.contains("PgDn"));
+    press(&mut ui, Char('t'));
+    let details = screen(&ui, 80, 24);
+    assert_eq!(details.matches("C00024").count(), 1);
+    ui.refresh(None);
+    assert!(!screen(&ui, 80, 24).contains("C00024"));
+}
+
+#[test]
+fn offline_state_inside_a_snapshot_also_invalidates_the_review() {
+    let mut snapshot = MockEngine::load("home_running").unwrap().state().clone();
+    let mut ui = Maedeup::from_snapshot(Some(&snapshot));
+    press(&mut ui, Enter);
+    press(&mut ui, Enter);
+    assert_eq!(ui.page(), Page::Review);
+    snapshot.engine.state = orch_contract::EngineState::Offline;
+    ui.refresh(Some(&snapshot));
+    let page = screen(&ui, 80, 24);
+    assert_eq!(ui.page(), Page::Home);
+    assert!(page.contains("연결 대기") && !page.contains("C00014"));
+    press(&mut ui, Enter);
+    assert_eq!(ui.page(), Page::Home);
 }

@@ -3,6 +3,7 @@
 //! Rendering and navigation never perform I/O. Real snapshots are read-only;
 //! the simulated approval and pause paths are confined to the design preview.
 mod home;
+mod layout;
 pub mod metrics;
 mod review;
 mod settings;
@@ -32,6 +33,7 @@ struct Board {
     merged: i64,
     goals: Vec<Goal>,
     running: Option<i64>,
+    heartbeat_age: Option<u64>,
     decisions: Vec<Decision>,
     jobs: Vec<Job>,
     resources: Vec<Resource>,
@@ -120,6 +122,8 @@ pub struct Maedeup {
     option: usize,
     goal: String,
     local: Vec<metrics::AgentMemory>,
+    simulated_source: bool,
+    connection_notice: Option<&'static str>,
     tick: u64,
     celebration: Option<u64>,
 }
@@ -141,6 +145,8 @@ impl Maedeup {
             option: 0,
             goal: String::new(),
             local: Vec::new(),
+            simulated_source: false,
+            connection_notice: None,
             tick: 0,
             celebration: None,
         }
@@ -159,8 +165,27 @@ impl Maedeup {
         ui
     }
 
+    /// Project official scenario data through the same read-only paths, while
+    /// keeping the origin explicit even during replay.
+    pub fn scenario(snapshot: Option<&Snapshot>) -> Self {
+        let mut ui = Self::from_snapshot(snapshot);
+        ui.simulated_source = true;
+        ui
+    }
+
+    fn source_tag(&self) -> ratatui::text::Span<'static> {
+        if self.simulated_source && self.source == Source::Snapshot {
+            theme::badge(" 모의 · 읽기 전용 ", theme::CODEX)
+        } else {
+            theme::tag(self.source)
+        }
+    }
+
     /// Replace all visible rows as a unit and close a stale detail view.
     pub fn refresh(&mut self, snapshot: Option<&Snapshot>) {
+        self.connection_notice = None;
+        // A final offline snapshot can still contain the previous run's rows.
+        let snapshot = snapshot.filter(|s| s.engine.state != orch_contract::EngineState::Offline);
         self.source = if snapshot.is_some() {
             Source::Snapshot
         } else {
@@ -185,9 +210,9 @@ impl Maedeup {
         if !same_run {
             self.job_offset = 0;
         }
-        if keep.is_some() {
-            // The same version is still pending, even if another item was
-            // promoted. A refresh can change its rank, never its source.
+        if keep.is_some() || (same_run && self.page == Page::Bottlenecks) {
+            // Preserve a review of the same version, or the position in a
+            // long resource list during periodic read-only updates.
             return;
         }
         self.reset_scroll();
@@ -204,6 +229,12 @@ impl Maedeup {
         if self.previous == Page::Review {
             self.previous = Page::Home;
         }
+    }
+
+    /// Only fixed, application-provided labels are accepted; socket error text
+    /// must never reach the terminal. Cleared on each new snapshot.
+    pub fn set_connection_notice(&mut self, notice: Option<&'static str>) {
+        self.connection_notice = notice;
     }
 
     pub fn preferences(&self) -> Preferences {
@@ -262,7 +293,11 @@ impl Maedeup {
             || (self.prefs.animate
                 && match self.page {
                     Page::Welcome => self.prefs.character,
-                    Page::Home => self.prefs.character && self.mood() != Mood::Rest,
+                    Page::Home => {
+                        self.prefs.character
+                            && self.mood() != Mood::Rest
+                            && layout::Layout::home(self, self.view.get().height).hero == 6
+                    }
                     _ => false,
                 })
     }
@@ -451,9 +486,9 @@ impl Maedeup {
                 let end = usize::from(view.max_scroll);
                 let at = self.job_offset.min(end);
                 self.job_offset = if key.code == PageDown {
-                    (at + 1).min(end)
+                    (at + usize::from(view.page_rows.max(1))).min(end)
                 } else {
-                    at.saturating_sub(1)
+                    at.saturating_sub(usize::from(view.page_rows.max(1)))
                 };
             }
             Char('!') if self.source == Source::Demo => {
@@ -525,7 +560,7 @@ impl Widget for &Maedeup {
             return;
         }
         match self.page {
-            Page::Settings => self.prefs.draw(area, buf, self.option),
+            Page::Settings => self.prefs.draw_home(area, buf, self.option, self),
             Page::Home => home::draw(self, area, buf),
             _ => screens::draw(self, area, buf),
         }

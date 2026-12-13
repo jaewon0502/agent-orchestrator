@@ -123,13 +123,13 @@ fn header(label: &str) -> Line<'_> {
 
 pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     let board = &ui.board;
-    line(
-        b,
-        r,
-        0,
-        format!("대기 원인 {}건  ·  자원 현황", board.blockers.len()),
-        WHITE,
-    );
+    let total = board.blockers.len();
+    let title = match ui.source {
+        Source::Snapshot => format!("병목 {total}건 · 같은 카드는 한 건으로 표시"),
+        Source::Offline => "병목 미확인 · 자원 현황".into(),
+        Source::Demo => format!("대기 원인 {total}건  ·  자원 현황"),
+    };
+    line(b, r, 0, title, WHITE);
     let demo = ui.source == Source::Demo;
     let mut lines = Vec::new();
     if board.stopped && demo {
@@ -146,10 +146,14 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
         }));
     }
     for (i, reason) in board.blockers.iter().enumerate() {
-        lines.push(Line::from(span(
-            format!("◆ {}  {reason}", i + 1),
-            if i == 0 { GOLD } else { TEXT },
-        )));
+        // Snapshot rows already point at the matching decision number.
+        // A second number would conflict as soon as two decisions share a card.
+        let label = if ui.source == Source::Snapshot {
+            format!("◆ {reason}")
+        } else {
+            format!("◆ {}  {reason}", i + 1)
+        };
+        lines.push(Line::from(span(label, if i == 0 { GOLD } else { TEXT })));
         if demo && !board.stopped {
             let next = if reason.starts_with("결정") {
                 "Enter로 C0045 검토 · 승인하면 뒤의 두 카드가 시작됩니다."
@@ -162,9 +166,16 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
         }
         lines.push(Line::default());
     }
+    if let Some(seconds) = board.heartbeat_age {
+        lines.push(Line::from(span(
+            format!("엔진 응답 신호 · {seconds}초 전 (상태 수신 시점)"),
+            MUTED,
+        )));
+        lines.push(Line::default());
+    }
     if !ui.local.is_empty() {
         lines.push(Line::from(span(
-            format!("지정한 로컬 프로세스 · {} · 단일 PID", metrics::METRIC),
+            format!("로컬 프로세스 · {} · 단일 PID", metrics::METRIC),
             WHITE,
         )));
         for item in &ui.local {
@@ -203,7 +214,34 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
     }
     if ui.can_review_blocker() {
         "↑↓ 스크롤   Enter 결정 검토   Esc 홈"
+    } else if ui.source == Source::Snapshot && !board.decisions.is_empty() {
+        "↑↓ 스크롤   Esc 홈 → 결정 선택 → Enter"
     } else {
         "↑↓ 스크롤    t / Esc 홈"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_mock::MockEngine;
+
+    #[test]
+    fn compact_stopped_card_points_to_the_decision_on_one_line() {
+        let engine = MockEngine::load("home_stopped").unwrap();
+        let ui = Maedeup::from_snapshot(Some(engine.state()));
+        let area = Rect::new(0, 0, 44, 10);
+        let mut buffer = Buffer::empty(area);
+        let footer = bottlenecks(&ui, area, &mut buffer);
+        let row = |y: u16| {
+            (0..area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .replace(' ', "")
+        };
+        assert!(row(0).ends_with("표시"));
+        assert!(row(2).ends_with("결정1번"));
+        assert!(row(3).is_empty());
+        assert!(Line::from(footer).width() <= usize::from(area.width));
     }
 }
