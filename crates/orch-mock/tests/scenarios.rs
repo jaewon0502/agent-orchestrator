@@ -6115,6 +6115,11 @@ mod home_orchestration_peek {
         let mut marks = BTreeSet::new();
         for m in o.roles.iter().flat_map(|r| &r.models) {
             marks.insert(m.confidence);
+            // agy reports a selection at startup but never attests the serving model.
+            if m.harness == "agy" {
+                assert!(m.served.is_empty());
+                assert_ne!(m.confidence, ModelConfidence::ServedConfirmed);
+            }
             match m.confidence {
                 ModelConfidence::Requested => assert!(m.reported.is_none() && m.served.is_empty()),
                 ModelConfidence::CliReported => {

@@ -48,7 +48,7 @@
           "models": [
             {
               "harness": "claude",
-              "cli_version": "2.1.0",
+              "cli_version": "2.1.337",
               "vendor": "anthropic",
               "alias": "default",
               "requested": "model-strong-a",
@@ -60,7 +60,7 @@
             },
             {
               "harness": "agy",
-              "cli_version": "1.5.0",
+              "cli_version": "1.5.25",
               "vendor": "google",
               "alias": "default",
               "requested": "model-strong-g",
@@ -87,7 +87,7 @@
           "models": [
             {
               "harness": "agy",
-              "cli_version": "1.5.0",
+              "cli_version": "1.5.25",
               "vendor": "google",
               "alias": "alt_tier",
               "requested": "model-g",
@@ -99,7 +99,7 @@
             },
             {
               "harness": "claude",
-              "cli_version": "2.1.0",
+              "cli_version": "2.1.337",
               "vendor": "anthropic",
               "alias": "alt_tier",
               "requested": "model-b",
@@ -126,7 +126,7 @@
           "models": [
             {
               "harness": "claude",
-              "cli_version": "2.1.0",
+              "cli_version": "2.1.337",
               "vendor": "anthropic",
               "alias": "alt_tier",
               "requested": "model-b",
@@ -140,7 +140,7 @@
             },
             {
               "harness": "agy",
-              "cli_version": "1.5.0",
+              "cli_version": "1.5.25",
               "vendor": "google",
               "alias": "alt_tier",
               "requested": "model-g",
@@ -167,21 +167,19 @@
           "models": [
             {
               "harness": "agy",
-              "cli_version": "1.5.0",
+              "cli_version": "1.5.25",
               "vendor": "google",
               "alias": "default",
               "requested": "model-strong-g",
               "reported": "model-strong-g",
-              "served": [
-                "model-strong-g"
-              ],
-              "confidence": "served_confirmed",
+              "served": [],
+              "confidence": "cli_reported",
               "effort": "high",
               "mismatch": false
             },
             {
               "harness": "claude",
-              "cli_version": "2.1.0",
+              "cli_version": "2.1.337",
               "vendor": "anthropic",
               "alias": "default",
               "requested": "model-strong-a",
@@ -355,7 +353,7 @@
         "route": "claude-build",
         "model": {
           "harness": "claude",
-          "cli_version": "2.1.0",
+          "cli_version": "2.1.337",
           "vendor": "anthropic",
           "alias": "alt_tier",
           "requested": "model-b",
@@ -440,7 +438,7 @@
         "route": "agy-build",
         "model": {
           "harness": "agy",
-          "cli_version": "1.5.0",
+          "cli_version": "1.5.25",
           "vendor": "google",
           "alias": "alt_tier",
           "requested": "model-g",
@@ -494,7 +492,7 @@
         "route": "claude-build",
         "model": {
           "harness": "claude",
-          "cli_version": "2.1.0",
+          "cli_version": "2.1.337",
           "vendor": "anthropic",
           "alias": "alt_tier",
           "requested": "model-b",
@@ -685,15 +683,13 @@
           "route": "agy-build",
           "model": {
             "harness": "agy",
-            "cli_version": "1.5.0",
+            "cli_version": "1.5.25",
             "vendor": "google",
             "alias": "alt_tier",
             "requested": "model-g",
             "reported": "model-g",
-            "served": [
-              "model-g"
-            ],
-            "confidence": "served_confirmed",
+            "served": [],
+            "confidence": "cli_reported",
             "effort": "high",
             "mismatch": false
           },
@@ -803,7 +799,7 @@
               "models": [
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "default",
                   "requested": "model-strong-a",
@@ -815,7 +811,7 @@
                 },
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "default",
                   "requested": "model-strong-g",
@@ -842,7 +838,7 @@
               "models": [
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "alt_tier",
                   "requested": "model-g",
@@ -854,7 +850,7 @@
                 },
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "alt_tier",
                   "requested": "model-b",
@@ -881,7 +877,7 @@
               "models": [
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "alt_tier",
                   "requested": "model-b",
@@ -895,7 +891,7 @@
                 },
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "alt_tier",
                   "requested": "model-g",
@@ -922,21 +918,19 @@
               "models": [
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "default",
                   "requested": "model-strong-g",
                   "reported": "model-strong-g",
-                  "served": [
-                    "model-strong-g"
-                  ],
-                  "confidence": "served_confirmed",
+                  "served": [],
+                  "confidence": "cli_reported",
                   "effort": "high",
                   "mismatch": false
                 },
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "default",
                   "requested": "model-strong-a",
@@ -1051,7 +1045,7 @@
               "models": [
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "default",
                   "requested": "model-strong-a",
@@ -1063,7 +1057,7 @@
                 },
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "default",
                   "requested": "model-strong-g",
@@ -1090,7 +1084,7 @@
               "models": [
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "alt_tier",
                   "requested": "model-g",
@@ -1102,7 +1096,7 @@
                 },
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "alt_tier",
                   "requested": "model-b",
@@ -1129,7 +1123,7 @@
               "models": [
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "alt_tier",
                   "requested": "model-b",
@@ -1143,7 +1137,7 @@
                 },
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "alt_tier",
                   "requested": "model-g",
@@ -1170,21 +1164,19 @@
               "models": [
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "default",
                   "requested": "model-strong-g",
                   "reported": "model-strong-g",
-                  "served": [
-                    "model-strong-g"
-                  ],
-                  "confidence": "served_confirmed",
+                  "served": [],
+                  "confidence": "cli_reported",
                   "effort": "high",
                   "mismatch": false
                 },
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "default",
                   "requested": "model-strong-a",
@@ -1299,7 +1291,7 @@
               "models": [
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "default",
                   "requested": "model-strong-a",
@@ -1311,7 +1303,7 @@
                 },
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "default",
                   "requested": "model-strong-g",
@@ -1338,7 +1330,7 @@
               "models": [
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "alt_tier",
                   "requested": "model-g",
@@ -1350,7 +1342,7 @@
                 },
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "alt_tier",
                   "requested": "model-b",
@@ -1377,7 +1369,7 @@
               "models": [
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "alt_tier",
                   "requested": "model-b",
@@ -1391,7 +1383,7 @@
                 },
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "alt_tier",
                   "requested": "model-g",
@@ -1418,21 +1410,19 @@
               "models": [
                 {
                   "harness": "agy",
-                  "cli_version": "1.5.0",
+                  "cli_version": "1.5.25",
                   "vendor": "google",
                   "alias": "default",
                   "requested": "model-strong-g",
                   "reported": "model-strong-g",
-                  "served": [
-                    "model-strong-g"
-                  ],
-                  "confidence": "served_confirmed",
+                  "served": [],
+                  "confidence": "cli_reported",
                   "effort": "high",
                   "mismatch": false
                 },
                 {
                   "harness": "claude",
-                  "cli_version": "2.1.0",
+                  "cli_version": "2.1.337",
                   "vendor": "anthropic",
                   "alias": "default",
                   "requested": "model-strong-a",
@@ -1489,7 +1479,7 @@
           "models": [
             {
               "harness": "claude",
-              "cli_version": "2.1.0",
+              "cli_version": "2.1.337",
               "vendor": "anthropic",
               "alias": "default",
               "requested": "model-strong-a",
@@ -1501,7 +1491,7 @@
             },
             {
               "harness": "agy",
-              "cli_version": "1.5.0",
+              "cli_version": "1.5.25",
               "vendor": "google",
               "alias": "default",
               "requested": "model-strong-g",
@@ -1528,7 +1518,7 @@
           "models": [
             {
               "harness": "agy",
-              "cli_version": "1.5.0",
+              "cli_version": "1.5.25",
               "vendor": "google",
               "alias": "alt_tier",
               "requested": "model-g",
@@ -1540,7 +1530,7 @@
             },
             {
               "harness": "claude",
-              "cli_version": "2.1.0",
+              "cli_version": "2.1.337",
               "vendor": "anthropic",
               "alias": "alt_tier",
               "requested": "model-b",
@@ -1567,7 +1557,7 @@
           "models": [
             {
               "harness": "claude",
-              "cli_version": "2.1.0",
+              "cli_version": "2.1.337",
               "vendor": "anthropic",
               "alias": "alt_tier",
               "requested": "model-b",
@@ -1581,7 +1571,7 @@
             },
             {
               "harness": "agy",
-              "cli_version": "1.5.0",
+              "cli_version": "1.5.25",
               "vendor": "google",
               "alias": "alt_tier",
               "requested": "model-g",
@@ -1608,21 +1598,19 @@
           "models": [
             {
               "harness": "agy",
-              "cli_version": "1.5.0",
+              "cli_version": "1.5.25",
               "vendor": "google",
               "alias": "default",
               "requested": "model-strong-g",
               "reported": "model-strong-g",
-              "served": [
-                "model-strong-g"
-              ],
-              "confidence": "served_confirmed",
+              "served": [],
+              "confidence": "cli_reported",
               "effort": "high",
               "mismatch": false
             },
             {
               "harness": "claude",
-              "cli_version": "2.1.0",
+              "cli_version": "2.1.337",
               "vendor": "anthropic",
               "alias": "default",
               "requested": "model-strong-a",
