@@ -580,6 +580,7 @@ dependencies = [
 name = "orch-client"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "orch-contract",
  "orch-store",
  "rustix",

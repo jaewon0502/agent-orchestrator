@@ -36,6 +36,7 @@ pub struct Observer {
 struct Installation {
     root: PathBuf,
     socket_seen: bool,
+    p0: bool,
 }
 
 #[cfg(unix)]
@@ -51,6 +52,25 @@ impl Installation {
     }
 
     fn local_frame(&mut self, socket: &Path) -> io::Result<Option<Frame>> {
+        if !self.p0 && !self.socket_seen && !self.use_local(socket)? {
+            self.p0 = orch_client::local::has_p0_worker(&self.root);
+        }
+        if self.p0 {
+            self.socket_seen = true;
+            return Ok(Some(match self.socket_present(socket)? {
+                false => Frame::unavailable(DISCONNECTED, true),
+                true => match orch_client::local::read_p0(&self.root, socket) {
+                    Ok(status) => Frame {
+                        state: Some(State::Local(Box::new(status))),
+                        memory: None,
+                        notice: None,
+                        at: Instant::now(),
+                    },
+                    Err(ClientError::Offline(_)) => Frame::unavailable(DISCONNECTED, true),
+                    Err(_) => Frame::unavailable(INVALID, true),
+                },
+            }));
+        }
         if !self.use_local(socket)? {
             return Ok(None);
         }
@@ -163,9 +183,18 @@ impl Observer {
             installation: Some(Installation {
                 root,
                 socket_seen: false,
+                p0: false,
             }),
             ..Self::new(socket, None)
         }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn p0(mut self) -> Self {
+        if let Some(i) = &mut self.installation {
+            i.p0 = true;
+        }
+        self
     }
 
     fn managed(&self) -> bool {
@@ -243,9 +272,13 @@ impl Observer {
             self.installation.as_ref().map(|i| {
                 orch_client::local::registered(&i.root, &state)
                     .into_iter()
-                    .map(|(card, attempt, bytes)| AgentMemory {
-                        label: format!("X·{card}·{attempt}"),
-                        bytes: Some(bytes),
+                    .map(|r| AgentMemory {
+                        label: super::metrics::worker_label(
+                            super::metrics::agent_code(&r.harness),
+                            &r.card,
+                            &r.attempt,
+                        ),
+                        bytes: r.bytes,
                     })
                     .collect()
             })

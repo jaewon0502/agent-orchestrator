@@ -136,6 +136,7 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
     let board = &ui.board;
     let total = board.blockers.len();
     let title = match ui.source {
+        Source::Snapshot if board.partial => format!("병목 {total}건 · P0 실행·대기 현황"),
         Source::Snapshot => format!("병목 {total}건 · 같은 카드는 한 건으로 표시"),
         Source::Offline => "병목 미확인 · 자원 현황".into(),
         Source::Demo => format!("대기 원인 {total}건  ·  자원 현황"),
@@ -204,11 +205,15 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
     }
     if !ui.local.is_empty() {
         lines.push(Line::from(span(
-            format!("로컬 메모리 · {} · 단일 PID", metrics::METRIC),
+            format!("로컬 메모리 · {} · 하위 프로세스 포함", metrics::METRIC),
             WHITE,
         )));
-        if board.single_turn {
-            lines.push(Line::from(span("X = Codex · 카드 번호 · 시도 번호", MUTED)));
+        if board.single_turn || board.jobs.iter().any(|job| job.memory_key.is_some()) {
+            lines.push(Line::from(vec![
+                span("C Claude   ", CLAUDE),
+                span("X Codex   ", CODEX),
+                span("G agy (Gemini 등)", GEMINI),
+            ]));
         }
         for item in &ui.local {
             lines.push(Line::from(vec![

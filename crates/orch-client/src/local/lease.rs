@@ -53,7 +53,7 @@ fn record(path: &Path) -> Option<(File, String)> {
     (content.len() <= 256 && content.ends_with('\n')).then_some((file, content))
 }
 
-fn manager(root: &Path) -> Option<u32> {
+pub(super) fn manager(root: &Path) -> Option<u32> {
     let (_file, text) = record(&root.join("manager.lock"))?;
     text.trim().parse().ok()
 }
@@ -68,7 +68,21 @@ pub fn observe_worker(
     workdir: &Path,
     pid: u32,
 ) -> Option<impl Drop + use<>> {
-    if !valid(card, Kind::Card)
+    observe_agent(root, "codex", card, workdir, pid)
+}
+
+/// Install a worker-only pin for the harness selected by the trusted launcher.
+/// Legacy seven-field records are reserved for the original Codex path.
+#[must_use]
+pub fn observe_agent(
+    root: &Path,
+    harness: &str,
+    card: &str,
+    workdir: &Path,
+    pid: u32,
+) -> Option<impl Drop + use<>> {
+    if !matches!(harness, "codex" | "claude" | "agy")
+        || !valid(card, Kind::Card)
         || !private(&root.symlink_metadata().ok()?, true)
         || manager(root)? != std::process::id()
     {
@@ -92,9 +106,14 @@ pub fn observe_worker(
         .ok()?;
     let mut lease = Lease { file, path: dest };
     lease.file.try_lock().ok()?;
+    let suffix = if harness == "codex" {
+        String::new()
+    } else {
+        format!(" {harness}")
+    };
     writeln!(
         lease.file,
-        "{} {card} {attempt} {pid} {born} {dev} {ino}",
+        "{} {card} {attempt} {pid} {born} {dev} {ino}{suffix}",
         std::process::id()
     )
     .ok()?;
@@ -108,7 +127,20 @@ fn database(root: &Path) -> Option<(u64, u64)> {
 
 /// Check the locked record, card, attempt, manager generation and process
 /// birth time before charging any bytes. A file left by a crash has no lock.
-pub(super) fn sample(root: &Path, card: &str, attempt: &str) -> Option<u64> {
+pub(super) struct Pin {
+    pub(super) process: Process,
+    file: File,
+    owner: u32,
+    db: (u64, u64),
+}
+
+impl Pin {
+    pub(super) fn live(&self, root: &Path) -> bool {
+        locked(&self.file) && manager(root) == Some(self.owner) && database(root) == Some(self.db)
+    }
+}
+
+pub(super) fn pin(root: &Path, card: &str, attempt: &str, harness: &str) -> Option<Pin> {
     let (file, text) = record(&path(root, attempt)?)?;
     let mut parts = text.split_ascii_whitespace();
     let owner = parts.next()?.parse::<u32>().ok()?;
@@ -121,15 +153,24 @@ pub(super) fn sample(root: &Path, card: &str, attempt: &str) -> Option<u64> {
         parts.next()?.parse::<u64>().ok()?,
         parts.next()?.parse::<u64>().ok()?,
     );
-    if pid <= 0 || parts.next().is_some() || database(root)? != db {
+    if parts.next().unwrap_or("codex") != harness
+        || pid <= 0
+        || parts.next().is_some()
+        || database(root)? != db
+    {
         return None;
     }
     let p = Process::open(pid)?;
     if p.started()? != started {
         return None;
     }
-    let bytes = p.bytes()?;
-    (locked(&file) && manager(root) == Some(owner)).then_some(bytes)
+    let pin = Pin {
+        process: p,
+        file,
+        owner,
+        db,
+    };
+    pin.live(root).then_some(pin)
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -165,7 +206,7 @@ mod tests {
             .open(&dest)
             .unwrap();
         file.try_lock().unwrap();
-        let read = || sample(root, "C00001", "A1");
+        let read = || pin(root, "C00001", "A1", "codex").and_then(|p| p.process.bytes());
         let record = |start| format!("{owner} C00001 A1 {owner} {start} {dev} {ino}\n");
         fs::write(&dest, record(born + 1)).unwrap();
         assert_eq!(read(), None);

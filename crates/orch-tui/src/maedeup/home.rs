@@ -107,7 +107,9 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         if !p.details && p.expanded && count > 0 {
             focused(ui, rows, b, decision.saturating_sub(5) as usize);
         }
-        let msg = if data.jobs.is_empty() {
+        let msg = if data.partial && data.jobs.is_empty() {
+            "  현재 표시할 실행·대기 카드가 없습니다."
+        } else if data.jobs.is_empty() {
             "  열린 카드가 없습니다."
         } else {
             "  d 카드 펼치기   o 화면 설정"
@@ -369,7 +371,13 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     };
     row(b, r, y, Line::from(vec![span(name, c), span(state, WHITE)]));
     let cards = data.jobs.len();
-    let mut summary = if data.single_turn && data.unconfirmed != 0 && data.running == Some(0) {
+    let mut summary = if data.partial {
+        match data.running {
+            Some(0) if data.unconfirmed != 0 => format!("표시 {cards}장"),
+            Some(n) => format!("실행 {n} · 표시 {cards}장"),
+            None => format!("표시 {cards}장"),
+        }
+    } else if data.single_turn && data.unconfirmed != 0 && data.running == Some(0) {
         format!("열린 카드 {cards}장")
     } else if let Some(running) = data.running {
         if r.width < 38 {
@@ -564,7 +572,20 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
     };
     let w = inner.width;
     let timeline = plan.timeline_width(a.width + 2, ui.prefs);
-    let title = ((w - 12 - timeline) / 2).min(38);
+    // Labels supplied by --agent-pid cannot contain the middle dot. Only a
+    // current, validated card + attempt pair can produce a row key.
+    let reading = |job: &super::Job| {
+        let key = job.memory_key.as_ref()?;
+        ui.local.iter().find(|sample| &sample.label == key)
+    };
+    let memory =
+        if ui.prefs.memory && !ui.local.is_empty() && jobs.iter().any(|job| reading(job).is_some())
+        {
+            11
+        } else {
+            0
+        };
+    let title = ((w - 12 - timeline - memory) / 2).min(38);
     let flow = 12 + title;
     let status = if !framed {
         format!("{}–{} / {}", start + 1, (start + visible).min(total), total)
@@ -585,7 +606,22 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
             MUTED,
         );
     }
-    line(b, area(inner, flow + timeline, 0, w, 1), 0, status, MUTED);
+    let memory_column = |y| area(inner, w - memory, y, memory, 1);
+    clipped(
+        b,
+        area(inner, flow + timeline, 0, w - memory - flow - timeline, 1),
+        0,
+        &status,
+        MUTED,
+    );
+    if memory > 0 {
+        row(
+            b,
+            memory_column(0),
+            0,
+            Line::from(span("메모리", MUTED)).right_aligned(),
+        );
+    }
     if legend {
         let mut key = Line::from(vec![span(
             if timeline == 35 {
@@ -597,7 +633,14 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
         )]);
         key.push_span(span("C Claude   ", CLAUDE));
         key.push_span(span("X Codex   ", CODEX));
-        key.push_span(span("G Gemini", GEMINI));
+        key.push_span(span(
+            if ui.source == Source::Demo {
+                "G Gemini"
+            } else {
+                "G agy"
+            },
+            GEMINI,
+        ));
         row(b, inner, inner.height - 1, key);
     }
     for (i, j) in jobs.iter().skip(start).take(visible).enumerate() {
@@ -664,7 +707,32 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
         } else {
             detail
         };
-        paint(b, flow + timeline, w, status, tint);
+        let mut available = w - flow - timeline;
+        if memory > 0
+            && let Some(sample) = reading(j)
+        {
+            available -= memory;
+            let value = measurement(sample.bytes);
+            let tint = if sample.bytes.is_some() { WHITE } else { MUTED };
+            row(
+                b,
+                memory_column(y),
+                0,
+                Line::from(span(value, tint)).right_aligned(),
+            );
+        }
+        let status = if available < 16 && !j.issue && memory > 0 {
+            if status.ends_with("연결 미확인") {
+                "연결 미확인"
+            } else {
+                status
+                    .split_once(" · ")
+                    .map_or(status, |(action, _)| action)
+            }
+        } else {
+            status
+        };
+        paint(b, flow + timeline, available, status, tint);
     }
 }
 
@@ -677,7 +745,7 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
             " 로컬 프로세스 · 메모리 측정 불가 ".into()
         } else {
             format!(
-                " 로컬 메모리 · {} · 실측 {measured}/{} ",
+                " 메모리 · {} · 하위 포함 · 실측 {measured}/{} ",
                 metrics::METRIC,
                 ui.local.len()
             )

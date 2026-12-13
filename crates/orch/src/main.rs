@@ -52,19 +52,21 @@ fn dispatch(action: &str, repo: &str, card: &str, expected: &str) -> Result<Turn
     )
 }
 
-const MAEDEUP_USAGE: &str = "orch maedeup [--dump 100x30] [--still] [--no-save]";
+const MAEDEUP_USAGE: &str = "orch maedeup [--p0] [--dump 100x30] [--still] [--no-save]";
 
 fn maedeup(args: &[OsString]) -> ExitCode {
+    let mut p0 = false;
     let mut options = terminal::Options::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
                 println!(
-                    "{MAEDEUP_USAGE}\n매듭 읽기 전용 화면을 엽니다. --dump는 한 화면만 출력합니다.\n--still은 움직임을 끄고 --no-save는 저장된 화면 설정을 읽거나 쓰지 않습니다."
+                    "{MAEDEUP_USAGE}\n매듭 읽기 전용 화면을 엽니다. --dump는 한 화면만 출력합니다.\n--p0는 기존 병렬 매니저의 상태 소켓에 연결합니다.\n--still은 움직임을 끄고 --no-save는 저장된 화면 설정을 읽거나 쓰지 않습니다."
                 );
                 return ExitCode::SUCCESS;
             }
+            Some("--p0") if !p0 => p0 = true,
             Some("--still") if !options.still => options.still = true,
             Some("--no-save") if !options.no_save => options.no_save = true,
             Some("--dump") if options.dump.is_none() => {
@@ -89,7 +91,7 @@ fn maedeup(args: &[OsString]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let socket = paths.human_socket();
-    match terminal::watch(paths.root, socket, options) {
+    match terminal::watch(paths.root, socket, options, p0) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

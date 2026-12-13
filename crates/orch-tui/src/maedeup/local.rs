@@ -1,6 +1,10 @@
-//! Project genuine single-turn rows separately from the resident UX protocol.
+//! Project local and P0 status separately from the resident UX protocol.
 //! No synthetic decisions or demo counters are added to the installation.
-use super::{Board, Goal, Job, Maedeup, Source, mapping::plain, metrics::AgentMemory};
+use super::{
+    Board, Goal, Job, Maedeup, Source,
+    mapping::{plain, worker_card},
+    metrics::{self, AgentMemory},
+};
 use orch_client::local::{Card, Status};
 use orch_contract::{CardState, HoldKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +56,7 @@ impl Maedeup {
         let (device, inode) = status.installation;
         let mut board = Board {
             single_turn: true,
+            partial: status.p0.is_some(),
             run_id: Some(format!("local-{device}-{inode}")),
             stopped: status.stopped,
             ..Board::default()
@@ -76,6 +81,19 @@ impl Maedeup {
                 .blockers
                 .push(format!("실행 경로 {}개 정지", status.stopped_offerings));
         }
+        if let Some(summary) = &status.p0 {
+            if summary.host_pressure {
+                board.blockers.push("호스트 자원 확인 필요".into());
+            }
+            if summary.agy_login {
+                board.blockers.push("G agy · 로그인 필요".into());
+            }
+            if summary.held_lineages > 0 {
+                board
+                    .blockers
+                    .push(format!("계보 {}건 보류", summary.held_lineages));
+            }
+        }
         if let Some(d) = &status.last_denial {
             let mut causes = Vec::new();
             for s in &d.reasons {
@@ -99,22 +117,22 @@ impl Maedeup {
                 .push(format!("{age} 전 보류 · {}", causes.join(" / ")))
         }
         for c in &status.cards {
-            repos.insert(c.repo.as_str());
-            if c.state == Cancelled {
-                continue;
-            }
-            let goal = goals.entry(c.goal.clone()).or_insert_with(|| Goal {
-                title: format!("{} · {}", c.goal, c.repo),
-                ..Goal::default()
-            });
-            goal.total += 1;
-            let (stage, action) = match c.state {
-                Merged => {
-                    goal.merged += 1;
-                    board.merged += 1;
-                    continue;
+            if !board.partial {
+                repos.insert(c.repo.as_str());
+                if c.state != Cancelled {
+                    let goal = goals.entry(c.goal.clone()).or_insert_with(|| Goal {
+                        title: format!("{} · {}", c.goal, c.repo),
+                        ..Goal::default()
+                    });
+                    goal.total += 1;
+                    if c.state == Merged {
+                        goal.merged += 1;
+                        board.merged += 1;
+                    }
                 }
-                Pinned => continue,
+            }
+            let (stage, action) = match c.state {
+                Merged | Cancelled | Pinned => continue,
                 Waiting => (7, "대기"),
                 Ready => (7, "시작 준비"),
                 Running => {
@@ -127,6 +145,7 @@ impl Maedeup {
                     (step, "실행 중")
                 }
                 Checking | RedCheck => (3, "검사 단계"),
+                Judging if board.partial => (5, "교차 판정 대기"),
                 Judging => {
                     judging += 1;
                     (5, "판정 단계")
@@ -144,23 +163,28 @@ impl Maedeup {
                 Held => (7, reason(c)),
                 _ => (7, "단계 미상"),
             };
-            let issue = matches!(c.state, Held | WaitingEnv | Stopped);
+            let issue = matches!(c.state, Held | WaitingEnv | Stopped)
+                || (board.partial && c.state == Judging);
+            let agent = c.harness.as_deref().map_or("—", metrics::agent_code);
             if issue {
-                board.blockers.push(format!("{} · {action}", c.id))
+                board
+                    .blockers
+                    .push(format!("{} · {action}", worker_card(agent, &c.id)))
             }
-            let mut agent = "—";
+            let mut memory_key = None;
             let mut detail = action.to_owned();
             if c.state == Running {
                 if let Some(w) = &c.worker {
                     if w.bytes.is_some() {
                         running += 1;
-                        agent = "X";
                         detail = format!("실행 중 · {}초", w.seconds);
                     } else {
                         detail = "실행 기록 · 연결 미확인".into();
                     }
+                    let label = metrics::worker_label(agent, &c.id, &w.attempt);
+                    memory_key = Some(label.clone());
                     memory.push(AgentMemory {
-                        label: format!("{agent}·{}·{}", c.id, w.attempt),
+                        label,
                         bytes: w.bytes,
                     });
                 } else {
@@ -171,7 +195,20 @@ impl Maedeup {
             }
             board.jobs.push(Job {
                 id: c.id.clone(),
-                title: plain(&c.title),
+                memory_key,
+                title: if board.partial {
+                    match c.kind.as_str() {
+                        "plan" => "계획",
+                        "test" => "테스트",
+                        "build" => "구현",
+                        "chore" => "일반 작업",
+                        "verify" => "검증",
+                        _ => "—",
+                    }
+                    .into()
+                } else {
+                    plain(&c.title)
+                },
                 agent: agent.into(),
                 stage,
                 issue,
@@ -184,12 +221,18 @@ impl Maedeup {
             .filter(|c| c.state == Running && c.worker.as_ref().is_none_or(|w| w.bytes.is_none()))
             .count();
         board.running = Some(running);
-        board.queue = Some((judging, queued));
-        board.project = match repos.len() {
-            0 => "로컬".into(),
-            1 => repos.first().unwrap().to_string(),
-            n => format!("저장소 {n}개"),
-        };
+        if let Some(summary) = &status.p0 {
+            board.project = "P0 · 실행 및 대기".into();
+            board.merged = summary.merged;
+            board.queue = Some((summary.judging, summary.queued));
+        } else {
+            board.queue = Some((judging, queued));
+            board.project = match repos.len() {
+                0 => "로컬".into(),
+                1 => repos.first().unwrap().to_string(),
+                n => format!("저장소 {n}개"),
+            };
+        }
         board.status = if status.stopped {
             "멈춤"
         } else if status.paused {

@@ -28,13 +28,14 @@ pub type Replay = Box<dyn FnMut(&mut Maedeup, f64) -> io::Result<bool>>;
 /// Open the configured installation in read-only mode. The manual PID and
 /// scenario controls are intentionally confined to the example.
 #[cfg(unix)]
-pub fn watch(root: PathBuf, socket: PathBuf, options: Options) -> io::Result<()> {
+pub fn watch(root: PathBuf, socket: PathBuf, options: Options, p0: bool) -> io::Result<()> {
+    let observer = Observer::installation(root, socket);
     run(
         Maedeup::from_snapshot(None),
         &LocalAgents::default(),
         options,
         None,
-        Some(Observer::installation(root, socket)),
+        Some(if p0 { observer.p0() } else { observer }),
     )
 }
 

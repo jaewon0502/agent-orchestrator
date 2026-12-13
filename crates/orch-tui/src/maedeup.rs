@@ -32,6 +32,7 @@ use ratatui::{
 struct Board {
     run_id: Option<String>,
     single_turn: bool,
+    partial: bool,
     unconfirmed: usize,
     project: String,
     status: String,
@@ -56,6 +57,7 @@ struct Goal {
 #[derive(Default, Clone, Debug)]
 struct Job {
     id: String,
+    memory_key: Option<String>,
     agent: String,
     title: String,
     stage: usize,
@@ -211,9 +213,9 @@ impl Maedeup {
             Source::Offline
         };
         let board = snapshot.map(mapping::project).unwrap_or_default();
-        if self.board.single_turn {
-            self.local.clear();
-        }
+        // A new snapshot must receive a fresh set of per-attempt readings.
+        // Explicit standalone --agent-pid labels never contain a middle dot.
+        self.local.retain(|row| !row.label.contains('·'));
         self.replace_board(board);
     }
 
@@ -271,8 +273,8 @@ impl Maedeup {
         self.prefs = prefs;
     }
 
-    /// Optional, separately labelled local measurements. Replace unavailable
-    /// readings with None on each sample; never assign them to snapshot rows.
+    /// Replace all local measurements. Only exact worker keys are eligible
+    /// for the per-card column. Standalone PID labels remain separate.
     pub fn set_local_memory(&mut self, samples: Vec<metrics::AgentMemory>) {
         self.local = samples
             .into_iter()

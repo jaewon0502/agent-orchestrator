@@ -1,8 +1,11 @@
-//! Read-only view of single-turn installations without a resident manager.
+//! Read-only local views. Resident managers authorize their own socket views.
+//! Only an installation without a socket can use the single-transaction reader.
 mod lease;
+mod manager;
+pub use manager::{has_p0_worker, read_p0};
 #[cfg(test)]
 mod tests;
-pub use lease::observe_worker;
+pub use lease::{observe_agent, observe_worker};
 use orch_contract::ids::{self, Kind};
 use std::{fs::Metadata, os::unix::fs::MetadataExt};
 
@@ -20,6 +23,7 @@ use std::{
 /// Snapshot between turns. Do not invent approvals, host counters or PGIDs.
 #[derive(Debug)]
 pub struct Status {
+    pub p0: Option<ManagerSummary>,
     pub installation: (u64, u64),
     pub cards: Vec<Card>,
     pub paused: bool,
@@ -31,6 +35,7 @@ pub struct Status {
 
 #[derive(Debug)]
 pub struct Card {
+    pub harness: Option<String>,
     pub id: String,
     pub repo: String,
     pub goal: String,
@@ -50,9 +55,47 @@ pub struct Worker {
 }
 
 #[derive(Debug)]
+pub struct ManagerSummary {
+    pub merged: i64,
+    pub queued: i64,
+    pub judging: i64,
+    pub host_pressure: bool,
+    pub agy_login: bool,
+    pub held_lineages: usize,
+}
+
+#[derive(Debug)]
 pub struct Denial {
     pub seconds: u64,
     pub reasons: Vec<String>,
+}
+
+// Offering.make_id uses a fixed harness and route followed by alias and effort.
+// Never display an arbitrary prefix from the store or a manager response.
+fn harness(offering: &str) -> Option<&'static str> {
+    let mut parts = offering.split('.');
+    let vendor = match (parts.next()?, parts.next()?) {
+        ("claude", "claude_plan") => "claude",
+        ("agy", "google_plan") => "agy",
+        ("codex", "codex_chatgpt") => "codex",
+        _ => return None,
+    };
+    let alias = parts.next()?;
+    let effort = parts.next()?;
+    (!alias.is_empty() && !effort.is_empty() && parts.all(|part| !part.is_empty()))
+        .then_some(vendor)
+}
+
+fn blocked(reason: Option<&str>) -> Option<String> {
+    reason?
+        .strip_prefix("blocked: ")
+        .filter(|v| {
+            matches!(
+                *v,
+                "spec_conflict" | "needs_contract_change" | "missing_env" | "missing_subtask"
+            )
+        })
+        .map(str::to_owned)
 }
 
 fn valid(id: &str, kind: Kind) -> bool {
@@ -127,7 +170,10 @@ fn project(
     };
     let mut attempts = HashMap::new();
     for attempt in inspect(read::list_running_attempts(conn))? {
-        if attempt.host_id != "local" || attempt.ended_at.is_some() || attempt.outcome.is_some() {
+        if !matches!(attempt.host_id.as_str(), "local" | "mac")
+            || attempt.ended_at.is_some()
+            || attempt.outcome.is_some()
+        {
             continue;
         }
         if !valid(&attempt.id, Kind::Attempt)
@@ -137,6 +183,7 @@ fn project(
         }
     }
     let mut cards = Vec::new();
+    let mut targets = Vec::new();
     let mut oldest_ready: Option<f64> = None;
     for row in inspect(read::list_cards(conn, read::CardFilter::default()))? {
         if !valid(&row.id, Kind::Card)
@@ -158,49 +205,65 @@ fn project(
         if state == CardState::Ready {
             oldest_ready = Some(oldest_ready.map_or(row.updated_at, |t| t.min(row.updated_at)));
         }
+        let mut vendor = None;
         let worker = if state == CardState::Running
             && let Some(a) = attempts.remove(&row.id)
         {
-            let bytes = lease::sample(root, &row.id, &a.id);
+            vendor = harness(&a.offering_id);
+            if let Some(h) = vendor {
+                let source = if a.host_id == "mac" {
+                    manager::Source::P0Store(a.pgid)
+                } else if let Some(group) = a.pgid {
+                    manager::Source::Persisted(group)
+                } else {
+                    manager::Source::Registered
+                };
+                targets.push(manager::Target::new(cards.len(), &row.id, &a.id, h, source));
+            }
             Some(Worker {
                 attempt: a.id,
                 seconds: (now - a.started_at).max(0.) as u64,
-                bytes,
+                bytes: None,
             })
         } else {
             None
         };
+        if matches!(
+            state,
+            CardState::Held | CardState::Stopped | CardState::WaitingEnv
+        ) {
+            let last = inspect(conn.query_row(
+                "SELECT (SELECT offering_id FROM attempts WHERE card_id=?1 \
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1)",
+                [&row.id],
+                |r| r.get::<_, Option<String>>(0),
+            ))?;
+            vendor = last.as_deref().and_then(harness);
+        }
         let title = row
             .spec
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or(&row.slug);
         cards.push(Card {
+            harness: vendor.map(str::to_owned),
             id: row.id,
             goal: row.goal_id,
             repo: row.repo_id,
             kind: row.kind,
             title: DisplayText::new(title.to_owned(), TextOrigin::External).text,
             state,
-            blocked: row
-                .hold_reason
-                .as_deref()
-                .and_then(|s| s.strip_prefix("blocked: "))
-                .filter(|v| {
-                    matches!(
-                        *v,
-                        "spec_conflict"
-                            | "needs_contract_change"
-                            | "missing_env"
-                            | "missing_subtask"
-                    )
-                })
-                .map(str::to_owned),
+            blocked: blocked(row.hold_reason.as_deref()),
             hold: row
                 .hold_kind
                 .and_then(|v| serde_json::from_value(Value::String(v)).ok()),
             worker,
         });
+    }
+    for (i, bytes) in manager::measure(root, &targets) {
+        if let Some(worker) = &mut cards[i].worker {
+            worker.bytes = Some(bytes);
+        }
     }
     // An admission refusal is a historical host decision, not a current
     // measurement or a card-level cause. A later start supersedes it.
@@ -238,6 +301,7 @@ fn project(
             .len()
     };
     Ok(Status {
+        p0: None,
         installation,
         stopped_vendors: count_stops("vendor"),
         stopped_offerings: count_stops("offering"),
@@ -248,11 +312,21 @@ fn project(
     })
 }
 
-/// A compatible resident snapshot can name an active local Codex attempt.
+/// One card-scoped reading. A missing value retains the denominator without
+/// inventing a zero or showing the previous worker's reading.
+#[derive(Debug)]
+pub struct Reading {
+    pub card: String,
+    pub attempt: String,
+    pub harness: String,
+    pub bytes: Option<u64>,
+}
+
+/// A compatible resident snapshot can name an active local attempt.
 /// Read only that launcher's locked registration. Never open the store or
 /// accept a PID from the socket. A duplicate identity invalidates the join.
 #[must_use]
-pub fn registered(root: &Path, snapshot: &orch_contract::Snapshot) -> Vec<(String, String, u64)> {
+pub fn registered(root: &Path, snapshot: &orch_contract::Snapshot) -> Vec<Reading> {
     if !root.symlink_metadata().is_ok_and(|m| private(&m, true))
         || snapshot.run_id.is_empty()
         || snapshot.run_id != snapshot.engine.run_id
@@ -275,17 +349,32 @@ pub fn registered(root: &Path, snapshot: &orch_contract::Snapshot) -> Vec<(Strin
             return Vec::new();
         }
         if c.state == CardState::Running
-            && c.place.as_deref() == Some("local")
-            && c.model.as_ref().is_some_and(|m| m.harness == "codex")
+            && matches!(c.place.as_deref(), Some("local" | "mac"))
+            && let Some(model) = &c.model
+            && matches!(model.harness.as_str(), "codex" | "claude" | "agy")
             && valid(&c.card_id, Kind::Card)
             && valid(id, Kind::Attempt)
         {
-            live.push((&c.card_id, id));
+            live.push(manager::Target::new(
+                live.len(),
+                &c.card_id,
+                id,
+                &model.harness,
+                manager::Source::Registered,
+            ));
         }
     }
+    let mut result = vec![None; live.len()];
+    for (index, bytes) in manager::measure(root, &live) {
+        result[index] = Some(bytes);
+    }
     live.into_iter()
-        .filter_map(|(card, id)| {
-            lease::sample(root, card, id).map(|bytes| (card.clone(), id.clone(), bytes))
+        .zip(result)
+        .map(|(t, bytes)| Reading {
+            card: t.card,
+            attempt: t.id,
+            harness: t.harness,
+            bytes,
         })
         .collect()
 }

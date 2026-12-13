@@ -84,8 +84,8 @@ fn live_workers_are_matched_independently_by_card_and_attempt() {
     db.execute_batch(
         "UPDATE cards SET state='running';
          INSERT INTO attempts(id,card_id,lineage_id,role,offering_id,host_id,base_sha,start_tree,started_at)
-         VALUES ('A1','C00001','L1','build','o','local','base','tree',1),
-                ('A2','C00002','L2','build','o','local','base','tree',1);",
+         VALUES ('A1','C00001','L1','build','claude.claude_plan.test.none','local','base','tree',1),
+                ('A2','C00002','L2','build','agy.google_plan.test.none','local','base','tree',1);",
     ).unwrap();
     let mut lock = fs::OpenOptions::new()
         .write(true)
@@ -127,8 +127,17 @@ fn live_workers_are_matched_independently_by_card_and_attempt() {
             observe_worker(&root, "C00002", &work.join("A3"), second.id()).unwrap();
         assert_eq!(samples(), [None, None]);
     }
-    let lease = observe_worker(&root, "C00001", &work.join("A1"), first.id()).unwrap();
-    let _other = observe_worker(&root, "C00002", &work.join("A2"), second.id()).unwrap();
+    {
+        let _wrong_harness = observe_worker(&root, "C00001", &work.join("A1"), first.id()).unwrap();
+        assert_eq!(samples(), [None, None]);
+    }
+    let lease =
+        super::observe_agent(&root, "claude", "C00001", &work.join("A1"), first.id()).unwrap();
+    let _other =
+        super::observe_agent(&root, "agy", "C00002", &work.join("A2"), second.id()).unwrap();
+    let rows = read(&root).unwrap().cards;
+    assert_eq!(rows[0].harness.as_deref(), Some("claude"));
+    assert_eq!(rows[1].harness.as_deref(), Some("agy"));
     assert!(
         samples()
             .into_iter()
@@ -141,4 +150,113 @@ fn live_workers_are_matched_independently_by_card_and_attempt() {
     assert!(first.try_wait().unwrap().is_none());
     assert_eq!(samples(), [None, None]);
     assert!(first.wait().unwrap().success());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn concurrent_manager_binds_only_live_supervisors_and_never_needs_a_database() {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::{
+            fs::{DirBuilderExt, OpenOptionsExt},
+            net::UnixListener,
+            process::CommandExt,
+        },
+        process::{Command, Stdio},
+    };
+    let base = tempfile::Builder::new()
+        .prefix("md")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = base.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    for path in ["worktrees/A1", "attempts/A1", "sockets/human"] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root.join(path))
+            .unwrap();
+    }
+    let mut lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("manager.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    writeln!(lock, "{}", std::process::id()).unwrap();
+    let mut leader = Command::new("/bin/sh")
+        .args(["-c", "exec 3<&0; /bin/cat <&3 & echo $!; wait"])
+        .current_dir(root.join("worktrees/A1"))
+        .env_clear()
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut buf = String::new();
+    BufReader::new(leader.stdout.as_mut().unwrap())
+        .read_line(&mut buf)
+        .unwrap();
+    let child: i32 = buf.trim().parse().unwrap();
+    let socket = root.join("sockets/human/orch.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let reply = |data: Value| {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap(),
+                    json!({"v":1,"id":"status","op":"status","args":{}})
+                );
+                writeln!(stream, "{data}").unwrap();
+            });
+            super::read_p0(&root, &socket)
+        })
+    };
+    let mut data = json!({"v":1,"id":"status","ok":true,"result":{"view":{
+       "now":32,"merged":4,"judging":1,"merge_queue":2,"places":[],"stops":[],"paused":false,
+       "attempts":[{"attempt_id":"A1","card_id":"C00001","card_state":"running","role":"build",
+           "host_id":"mac","offering_id":"agy.google_plan.default.high","started_at":22}],
+       "decisions":[{"kind":"card_held","target_id":"C00002","reason":"blocked: missing_env","hold_kind":"blocked"},
+          {"kind":"judge_waiting","target_id":"C00003"}]
+    }}});
+    let report = root.join("attempts/A1/selfdeadline.json");
+    let write_report = |pid: i32| {
+        fs::write(
+            &report,
+            json!({"version":1,"reason":"running","wrapper_pid":leader.id(),"child_pid":pid,
+              "child_exit":null,"signal":null})
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&report, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let bytes = |s: &super::Status| s.cards[0].worker.as_ref().unwrap().bytes;
+    write_report(child + 1);
+    assert!(!super::has_p0_worker(&root));
+    assert!(bytes(&reply(data.clone()).unwrap()).is_none());
+    write_report(child);
+    assert!(super::has_p0_worker(&root));
+    let s = reply(data.clone()).unwrap();
+    assert!(bytes(&s).is_some());
+    assert_eq!(s.cards[0].harness.as_deref(), Some("agy"));
+    assert_eq!(s.cards[1].blocked.as_deref(), Some("missing_env"));
+    assert_eq!(s.cards[2].state, orch_contract::CardState::Judging);
+    let mut repeated = data.clone();
+    let a = &mut repeated["result"]["view"]["attempts"];
+    *a = json!([a[0], a[0]]);
+    assert!(reply(repeated).is_err());
+    data["result"]["view"]["attempts"][0]["offering_id"] = json!("claude.google_plan.test.none");
+    assert!(bytes(&reply(data).unwrap()).is_none());
+    assert!(
+        reply(json!({"v":1,"id":"status","ok":false,"error":{"code":"denied","message_ko":"no"}}))
+            .is_err()
+    );
+    assert!(!root.join("orch.db").exists());
+    assert!(leader.wait().unwrap().success());
+    assert!(!super::has_p0_worker(&root));
 }

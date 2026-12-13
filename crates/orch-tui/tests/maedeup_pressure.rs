@@ -166,32 +166,45 @@ fn a_second_decision_can_explain_the_same_card_status() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_worker_exit_clears_the_previous_attempt_and_a_hold_is_one_blocker() {
-    use orch_client::local::{Card, Denial, Status, Worker};
-    let mut status = Status {
+fn active(n: u32, harness: &str, mib: u64) -> orch_client::local::Card {
+    use orch_client::local::{Card, Worker};
+    Card {
+        id: format!("C{n:05}"),
+        harness: Some(harness.into()),
+        goal: "G1".into(),
+        repo: "R1".into(),
+        title: "Test".into(),
+        kind: "plan".into(),
+        state: CardState::Running,
+        worker: Some(Worker {
+            attempt: format!("A{n}"),
+            seconds: 5,
+            bytes: Some(mib << 20),
+        }),
+        hold: None,
+        blocked: None,
+    }
+}
+
+#[cfg(unix)]
+fn local_status() -> orch_client::local::Status {
+    orch_client::local::Status {
         installation: (1, 2),
+        p0: None,
         paused: false,
         stopped: false,
         stopped_vendors: 0,
         stopped_offerings: 0,
         last_denial: None,
-        cards: vec![Card {
-            id: "C00001".into(),
-            goal: "G1".into(),
-            repo: "R1".into(),
-            title: "Test".into(),
-            kind: "plan".into(),
-            state: CardState::Running,
-            worker: Some(Worker {
-                attempt: "A1".into(),
-                seconds: 5,
-                bytes: Some(17 << 20),
-            }),
-            hold: None,
-            blocked: None,
-        }],
-    };
+        cards: vec![active(1, "codex", 17)],
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_worker_exit_clears_the_previous_attempt_and_a_hold_is_one_blocker() {
+    use orch_client::local::{Denial, Worker};
+    let mut status = local_status();
     let mut ui = Maedeup::from_snapshot(None);
     press(&mut ui, KeyCode::Enter);
     ui.refresh_local(&status);
@@ -246,4 +259,130 @@ fn a_worker_exit_clears_the_previous_attempt_and_a_hold_is_one_blocker() {
     assert!(restart.contains("X·C00001·A2 26.0 MiB") && !restart.contains("A1"));
     ui.refresh(None);
     assert!(!screen(&ui, 80, 24).contains("26.0 MiB"));
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_workers_keep_their_own_tree_total_and_blocker() {
+    let mut status = local_status();
+    status
+        .cards
+        .extend([active(2, "claude", 33), active(3, "agy", 65)]);
+    let mut ui = Maedeup::from_snapshot(None);
+    press(&mut ui, KeyCode::Enter);
+    ui.refresh_local(&status);
+
+    for (w, h) in [(48, 14), (48, 24), (80, 24), (100, 30), (148, 45)] {
+        let page = screen(&ui, w, h);
+        assert!(
+            page.contains("실행 3") && page.contains("병목 0건"),
+            "{page}"
+        );
+        for (id, value) in [
+            ("C00001  X", "17.0 MiB"),
+            ("C00002  C", "33.0 MiB"),
+            ("C00003  G", "65.0 MiB"),
+        ] {
+            assert!(
+                page.lines()
+                    .any(|row| row.contains(id) && row.contains(value)),
+                "{page}"
+            );
+        }
+    }
+    let compact = screen(&ui, 48, 14);
+    assert!(compact.contains("G·C00003·A3 65.0 MiB") && compact.contains("+2 t"));
+    press(&mut ui, KeyCode::Char('m'));
+    assert!(!screen(&ui, 100, 30).contains("MiB"));
+    press(&mut ui, KeyCode::Char('m'));
+
+    let claude = &mut status.cards[1];
+    claude.state = CardState::Held;
+    claude.worker = None;
+    claude.hold = Some(orch_contract::HoldKind::Blocked);
+    claude.blocked = Some("missing_env".into());
+    ui.refresh_local(&status);
+    let home = screen(&ui, 48, 14);
+    assert!(
+        home.contains("C·C00002 · 실행 환경 부족") && home.contains("병목 1건"),
+        "{home}"
+    );
+    press(&mut ui, KeyCode::Char('t'));
+    let t = screen(&ui, 100, 30);
+    assert!(t.contains("하위 프로세스 포함") && t.contains("G agy"));
+    assert!(t.contains("X·C00001·A1   17.0 MiB") && t.contains("G·C00003·A3   65.0 MiB"));
+    assert!(!t.contains("33.0 MiB") && !t.contains("A2"));
+    status.cards[1] = active(2, "agy", 11);
+    status.cards[1].worker.as_mut().unwrap().attempt = "A42".into();
+    ui.refresh_local(&status);
+    let next = screen(&ui, 100, 30);
+    assert!(next.contains("G·C00002·A42   11.0 MiB") && next.contains("병목 0건"));
+    assert!(!next.contains("실행 환경 부족") && !next.contains("C·C00002"));
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_summary_is_explicitly_partial_and_shows_only_known_waits() {
+    let mut status = local_status();
+    status.p0 = Some(orch_client::local::ManagerSummary {
+        merged: 7,
+        judging: 4,
+        queued: 2,
+        host_pressure: true,
+        agy_login: true,
+        held_lineages: 3,
+    });
+    let mut waiting = active(2, "claude", 57);
+    waiting.state = CardState::Judging;
+    waiting.harness = None;
+    waiting.worker = None;
+    status.cards.push(waiting);
+    let mut ui = Maedeup::from_snapshot(None);
+    press(&mut ui, KeyCode::Enter);
+    ui.refresh_local(&status);
+    let page = screen(&ui, 100, 30);
+    assert!(
+        page.contains("P0 · 실행 및 대기") && page.contains("병합 7") && page.contains("표시 2장"),
+        "{page}"
+    );
+    assert!(!page.contains("열린 카드") && !page.contains("G1 · R1"));
+    press(&mut ui, KeyCode::Char('t'));
+    let t = screen(&ui, 100, 30);
+    for line in [
+        "호스트 자원 확인 필요",
+        "G agy · 로그인 필요",
+        "계보 3건 보류",
+        "C00002 · 교차 판정 대기",
+        "판정 중 4장 · 병합 대기열 2장",
+    ] {
+        assert!(t.contains(line), "{t}");
+    }
+    assert!(!t.contains("57.0 MiB") && !t.contains("C·C00002"));
+}
+
+#[test]
+fn a_socket_reading_needs_the_same_agent_card_and_attempt_for_the_card_column() {
+    let mut s = MockEngine::load("home_running").unwrap().state().clone();
+    let idx = s.cards.iter().position(|c| c.card_id == "C00012").unwrap();
+    s.cards[idx].activity.as_mut().unwrap().verb = ActivityVerb::WaitingLimit;
+    let mut ui = home(&s);
+    // Same card id is insufficient if the harness or attempt has changed.
+    ui.set_local_memory(vec![
+        sample("G·C00012·A31", Some(23)),
+        sample("C·C00012·A17", Some(37)),
+        sample("C·C00012·A31", Some(89)),
+    ]);
+    let page = screen(&ui, 100, 30);
+    assert!(
+        page.lines()
+            .any(|r| r.contains("C00012  C") && r.contains("한도 대기") && r.contains("89.0 MiB")),
+        "{page}"
+    );
+    press(&mut ui, KeyCode::Char('t'));
+    assert!(screen(&ui, 100, 30).contains("C·C00012 · 한도 대기"));
+    press(&mut ui, KeyCode::Esc);
+    s.cards[idx].attempt_id = Some("A180".into());
+    ui.refresh(Some(&s));
+    let fresh = screen(&ui, 100, 30);
+    assert!(!fresh.contains("89.0 MiB"));
 }

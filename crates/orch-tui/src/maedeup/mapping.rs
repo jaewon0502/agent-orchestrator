@@ -1,5 +1,5 @@
 //! Read-only projection of the current contract snapshot. No display string is an action.
-use super::{Board, Decision, Goal, Job, Resource};
+use super::{Board, Decision, Goal, Job, Resource, metrics};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, EngineState, Level, MessageKey, Scalar, Snapshot,
     TodoItem, TodoKind, ids::Kind,
@@ -217,14 +217,23 @@ fn job(card: &CardRow) -> Option<Job> {
         Merging => (6, "병합 중"),
         _ => (7, "단계 미상"),
     };
-    let agent = match card.model.as_ref().map(|m| m.harness.as_str()) {
-        Some("claude") => "C",
-        Some("codex") => "X",
-        Some("agy") => "G",
-        _ => "—",
-    };
+    let agent = card
+        .model
+        .as_ref()
+        .map_or("—", |m| metrics::agent_code(&m.harness));
+    let memory_key = card
+        .attempt_id
+        .as_deref()
+        .filter(|id| {
+            card.state == Running
+                && matches!(card.place.as_deref(), Some("local" | "mac"))
+                && metrics::valid_id(&card.card_id, Kind::Card)
+                && metrics::valid_id(id, Kind::Attempt)
+        })
+        .map(|id| metrics::worker_label(agent, &card.card_id, id));
     Some(Job {
         id: plain(&card.card_id),
+        memory_key,
         title: plain(&card.title.text),
         agent: agent.into(),
         stage,
@@ -234,6 +243,14 @@ fn job(card: &CardRow) -> Option<Job> {
             .elapsed_s
             .map_or_else(|| action.into(), |s| format!("{action} · {s}초")),
     })
+}
+
+pub(super) fn worker_card(agent: &str, id: &str) -> String {
+    if matches!(agent, "C" | "X" | "G") {
+        format!("{agent}·{id}")
+    } else {
+        id.to_owned()
+    }
 }
 
 // Count affected cards once and preserve every pending decision in its
@@ -277,15 +294,20 @@ fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow]) {
     }
     for card in cards {
         let Some(row) = job(card) else { continue };
-        if row.issue {
-            if let Some(&index) = by_card.get(card.card_id.as_str()) {
-                // A second decision may already explain the card status.
-                if !explained.contains(&(card.card_id.as_str(), card.state)) {
-                    blockers[index].push_str(&format!(" · {}", row.detail));
-                }
-            } else {
-                blockers.push(format!("{} · {}", row.id, row.detail));
+        if let Some(&index) = by_card.get(card.card_id.as_str()) {
+            if row.agent != "—" {
+                blockers[index] = worker_card(&row.agent, &blockers[index]);
             }
+            // A second decision may already explain the card status.
+            if row.issue && !explained.contains(&(card.card_id.as_str(), card.state)) {
+                blockers[index].push_str(&format!(" · {}", row.detail));
+            }
+        } else if row.issue {
+            blockers.push(format!(
+                "{} · {}",
+                worker_card(&row.agent, &row.id),
+                row.detail
+            ));
         }
         board.jobs.push(row);
     }
