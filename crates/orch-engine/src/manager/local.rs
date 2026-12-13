@@ -2,7 +2,7 @@
 //! The interpreter is operator-selected. No executable, environment, or output
 //! path comes from a worker. The copy is disposable, not an OS sandbox.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -12,6 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -44,6 +45,11 @@ for node in ast.walk(tree):
                 texts.add(repr(item))
 sys.stdout.write(" ".join(["Module("] + sorted(kinds) + sorted(texts)))
 "#;
+/// Preflight results by the hash of the interpreter and its installed
+/// modules, so that a manager does not repeat the pytest runs every tick.
+type Probe = (Vec<String>, String);
+static PROBES: Mutex<BTreeMap<[u8; 32], Probe>> = Mutex::new(BTreeMap::new());
+const PROBE_CACHE_MAX: usize = 16;
 const MAX_TREE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -441,7 +447,7 @@ impl Local {
         // Measure this interpreter, never the repository's Python. The fixture
         // reports the modules visible before and after pytest adds src/ to
         // sys.path. Keep built-in protections even on a narrower installation.
-        let mut names: BTreeSet<String> = protected::builtin_shadow_names().into_iter().collect();
+        let names: BTreeSet<String> = protected::builtin_shadow_names().into_iter().collect();
         let mut identity = Sha256::new();
         identity.update(b"local-pytest-v1\0");
         identity.update(self.python.as_os_str().as_encoded_bytes());
@@ -476,6 +482,38 @@ impl Local {
             .ok_or(Problem::Infra)?
             .split_ascii_whitespace()
             .collect();
+        // The pytest runs below depend only on what is hashed so far: this
+        // interpreter file and the modules and distributions it reports.
+        let key: [u8; 32] = identity.clone().finalize().into();
+        let cached = PROBES
+            .lock()
+            .map_err(|_| Problem::Infra)?
+            .get(&key)
+            .cloned();
+        let (shadows, identity) = match cached {
+            Some(found) => found,
+            None => {
+                let found = self.probe_pytest(names, &startup, identity)?;
+                let mut probes = PROBES.lock().map_err(|_| Problem::Infra)?;
+                if probes.len() >= PROBE_CACHE_MAX {
+                    probes.clear();
+                }
+                probes.insert(key, found.clone());
+                found
+            }
+        };
+        self.shadows = shadows;
+        self.identity = identity;
+        Ok(())
+    }
+
+    /// The three pytest runs of the preflight, which take most of its time.
+    fn probe_pytest(
+        &self,
+        mut names: BTreeSet<String>,
+        startup: &BTreeSet<&str>,
+        mut identity: Sha256,
+    ) -> Result<(Vec<String>, String), Problem> {
         for (name, config) in [
             ("pytest.ini", "[pytest]\npythonpath = src\n"),
             (
@@ -549,14 +587,14 @@ def test_red():
                     .map(|n| format!("src/{n}")),
             );
         }
-        self.shadows = names.into_iter().collect();
-        identity.update(self.shadows.join("\n"));
-        self.identity = identity
+        let shadows: Vec<String> = names.into_iter().collect();
+        identity.update(shadows.join("\n"));
+        let identity = identity
             .finalize()
             .iter()
             .map(|v| format!("{v:02x}"))
             .collect();
-        Ok(())
+        Ok((shadows, identity))
     }
 }
 
@@ -671,6 +709,42 @@ mod tests {
             Err(Problem::Infra)
         ));
         assert!(before.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_second_preflight_of_one_interpreter_skips_the_pytest_runs() {
+        let Some(python) = test_python::python() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let wrapper = dir.path().join("python3");
+        let script = |extra: &str| {
+            format!(
+                "#!/bin/sh\n# {extra}\necho run >> '{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                python.display()
+            )
+        };
+        fs::write(&wrapper, script("first")).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let calls = || fs::read_to_string(&log).unwrap().lines().count();
+        let started = Instant::now();
+        let first = Local::new(&wrapper).unwrap();
+        let cold = started.elapsed();
+        assert_eq!(calls(), 4);
+        let started = Instant::now();
+        let second = Local::new(&wrapper).unwrap();
+        let warm = started.elapsed();
+        assert_eq!(calls(), 5);
+        assert_eq!(first.identity(), second.identity());
+        assert_eq!(first.shadows(), second.shadows());
+        eprintln!("preflight cold {cold:?}, warm {warm:?}");
+        // A changed interpreter file is measured again in full.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&wrapper, script("second")).unwrap();
+        Local::new(&wrapper).unwrap();
+        assert_eq!(calls(), 9);
     }
 
     #[test]
