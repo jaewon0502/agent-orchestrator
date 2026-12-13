@@ -157,6 +157,7 @@ fn codex_worker_snapshots_only_completed_turns() {
             base_sha: &base,
             start_tree: &start,
             seed_tree: None,
+            stop: None,
         })
     };
 

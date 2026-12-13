@@ -2,6 +2,7 @@
 //! Hold blocked changes only after their checks and retain the snapshot for resume.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use orch_contract::Outcome;
 use orch_store::read::{self, AttemptRow};
@@ -108,6 +109,7 @@ impl Engine<'_> {
             Scheduled::Issued(inputs) => Some(Claim {
                 git: Arc::clone(git),
                 inputs,
+                stop: AtomicBool::new(false),
             }),
             Scheduled::Idle | Scheduled::Held => None,
         })
@@ -358,6 +360,14 @@ impl Engine<'_> {
         {
             return Err(stale());
         }
+        // A worker ended by a person's full stop may report the kill as a failure; it
+        // is never the card's fault (§11.2), as the reference treats an external stop.
+        let result = match result {
+            WorkResult::Infra(_) | WorkResult::Failed(_) if claim.stop_requested() => {
+                WorkResult::Stopped { tree: None }
+            }
+            other => other,
+        };
         // The worker's immutable input may predate changes to siblings. Use
         // their current states when a strike could hold a whole lineage.
         self.finish(
@@ -404,6 +414,7 @@ impl Engine<'_> {
                 None
             }
             WorkResult::Infra(failure) => return infra(self, failure),
+            WorkResult::Stopped { tree } => return self.finish_stopped(c, id, base, tree),
             WorkResult::Collected(turn) => {
                 usage = turn.usage;
                 if let Some(report) = turn.status {
@@ -495,7 +506,7 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn record_kept_worktree(&mut self, card: &Card, id: &str) -> Result<()> {
+    pub(super) fn record_kept_worktree(&mut self, card: &Card, id: &str) -> Result<()> {
         use super::kept::KEPT;
         let now = self.now();
         write(self.conn, |tx| {

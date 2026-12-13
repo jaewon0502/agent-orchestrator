@@ -46,6 +46,35 @@ impl Handoff {
         self.data["last_outcome"]["reason"] = json!(why);
         kv_set(tx, &self.key, &self.data, now)
     }
+
+    /// Keep what a stop does not change from the stored handoff: the checks, the verdict
+    /// and check report still in force, a fix list and a merge conflict (DN-31). Without
+    /// a snapshot of this attempt, the earlier one is still the work to continue from.
+    pub fn carry(&mut self, prev: &Value) {
+        for name in [
+            "checks",
+            "last_verdict",
+            "check_report",
+            "fix_list",
+            "merge_conflict",
+        ] {
+            let kept = &prev[name];
+            let present = match kept {
+                Value::Null | Value::Bool(false) => false,
+                Value::String(s) => !s.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(o) => !o.is_empty(),
+                Value::Number(n) => n.as_f64() != Some(0.0),
+                Value::Bool(true) => true,
+            };
+            if present {
+                self.data[name] = kept.clone();
+            }
+        }
+        if self.data["head_sha"].is_null() && prev["head_sha"].is_string() {
+            self.data["head_sha"] = prev["head_sha"].clone();
+        }
+    }
 }
 
 impl Engine<'_> {

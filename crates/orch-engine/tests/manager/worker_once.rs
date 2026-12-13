@@ -218,6 +218,8 @@ enum Action {
     Block,
     Retry,
     StopOnWorkspace(StatePaths),
+    /// Write a file, then fail as a worker whose process group was killed.
+    Killed(&'static str, &'static str),
 }
 
 struct Fake<'a> {
@@ -265,6 +267,10 @@ impl Adapter for Fake<'_> {
             })
             .to_string(),
             Action::Retry => return Err(Failure::Infra(WorkerFailure::Transient)),
+            Action::Killed(name, content) => {
+                fs::write(req.workdir.join(name), content).unwrap();
+                return Err(Failure::Infra(WorkerFailure::Transient));
+            }
         };
         Ok(Response {
             message,

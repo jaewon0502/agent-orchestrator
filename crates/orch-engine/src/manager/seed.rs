@@ -252,6 +252,7 @@ mod tests {
             base_sha: &start,
             start_tree: &start,
             seed_tree: Some(&seed),
+            stop: None,
         };
         let (tree, paths) = prepare(&job);
         assert_eq!(

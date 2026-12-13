@@ -2,6 +2,7 @@
 //! connection, live scheduler or adapter crosses this boundary.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
@@ -15,13 +16,29 @@ use crate::router::Offering;
 pub struct Claim {
     pub(super) git: Arc<Canonical>,
     pub(super) inputs: Box<Inputs>,
+    pub(super) stop: AtomicBool,
 }
 
 impl Claim {
     /// Borrow the same snapshot and route the manager used for admission.
     #[must_use]
     pub fn work(&self) -> Work<'_> {
-        self.inputs.work(&self.git)
+        Work {
+            stop: Some(&self.stop),
+            ..self.inputs.work(&self.git)
+        }
+    }
+
+    /// Whether a person's full stop reached this attempt.
+    #[must_use]
+    pub fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Mark the attempt as stopped. The pool ends the worker's process group; the
+    /// worker then hands back its partial work as [`super::ports::WorkResult::Stopped`].
+    pub(super) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
     }
 }
 
@@ -59,6 +76,7 @@ impl Inputs {
             base_sha: &self.base_sha,
             start_tree: &self.start_tree,
             seed_tree: self.seed_tree.as_deref(),
+            stop: None,
         }
     }
 }

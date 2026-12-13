@@ -21,6 +21,7 @@ struct Script {
     done: RefCell<VecDeque<Completion>>,
     samples: RefCell<Vec<(String, i64)>>,
     groups: RefCell<Vec<(String, i64)>>,
+    cancelled: RefCell<Vec<String>>,
 }
 
 impl Pool for &Script {
@@ -59,6 +60,10 @@ impl Pool for &Script {
 
     fn spawned(&mut self) -> Vec<(String, i64)> {
         std::mem::take(&mut *self.groups.borrow_mut())
+    }
+
+    fn cancel(&mut self, attempt_id: &str) {
+        self.cancelled.borrow_mut().push(attempt_id.to_owned());
     }
 }
 
@@ -216,6 +221,11 @@ fn stop_drains_the_worker_and_restart_checks_reviews_and_merges_exactly_once() {
     assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
     assert!(f.paths.stop_request().is_file());
     assert_eq!(read::active_stops(&f.conn).unwrap()[0].scope, "all");
+    // The full stop ends the worker once; a turn that had already finished is kept.
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    assert_eq!(*pool.cancelled.borrow(), std::slice::from_ref(&attempt));
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    assert_eq!(*pool.cancelled.borrow(), [attempt]);
     pool.finish(0, result);
     assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
     assert_eq!(resident.active(), 0);
@@ -277,6 +287,97 @@ fn stop_drains_the_worker_and_restart_checks_reviews_and_merges_exactly_once() {
     assert_eq!(row(&f, SIBLING).hold_kind.as_deref(), Some("blocked"));
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn a_full_stop_ends_the_worker_and_the_next_attempt_continues_its_snapshot() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "running");
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    assert_eq!(*pool.cancelled.borrow(), std::slice::from_ref(&attempt));
+    // The killed CLI reports a failure; the partial file is still collected.
+    let result = pool.run(0, &f, Action::Killed("notes.txt", "partial\n"));
+    let partial = one_file(&f.git, "notes.txt", b"partial\n");
+    assert_eq!(
+        result,
+        WorkResult::Stopped {
+            tree: Some(partial.clone())
+        }
+    );
+    pool.finish(0, result);
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert_eq!(row(&f, CARD).state, "stopped");
+    let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("superseded"));
+    assert!(!a.counts_as_failure);
+    assert_eq!(a.result_tree.as_deref(), Some(partial.as_str()));
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    let handoff = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(handoff["last_outcome"]["outcome"], "superseded");
+    let head = handoff["head_sha"].as_str().unwrap();
+    assert_eq!(f.git.tree_of(head).unwrap(), partial);
+    drop(resident);
+
+    // After the stop is lifted, the next attempt starts from the stopped snapshot.
+    orch_store::write(&mut f.conn, |tx| {
+        clear_stop(tx, StopScope::All, None, Fixed.now())
+    })
+    .unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        tx.execute("UPDATE cards SET state='ready' WHERE id=?", [CARD])
+            .map(|_| ())
+            .map_err(Into::into)
+    })
+    .unwrap();
+    let mut resumed = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resumed.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow().len(), 2);
+    assert_eq!(
+        pool.starts.borrow()[1].work().seed_tree,
+        Some(partial.as_str())
+    );
+}
+
+#[test]
+fn a_failure_reported_by_a_stopped_worker_is_not_counted_against_the_card() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    pool.finish(0, WorkResult::Failed("killed".into()));
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert_eq!(row(&f, CARD).state, "stopped");
+    let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("superseded"));
+    assert!(!a.counts_as_failure);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert!(
+        read::kv_get(&f.conn, &format!("card:{CARD}:resume_seed"))
+            .unwrap()
+            .is_none_or(|v| v.is_null())
+    );
 }
 
 #[test]

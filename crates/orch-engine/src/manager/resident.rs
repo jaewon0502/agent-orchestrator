@@ -66,6 +66,11 @@ pub trait Pool {
     fn spawned(&mut self) -> Vec<(String, i64)> {
         Vec::new()
     }
+
+    /// A person stopped all work (§11.2): end this attempt's worker process group
+    /// now. The claim is already marked; the completion still arrives through
+    /// [`Self::try_join`] and keeps the partial work for the next attempt.
+    fn cancel(&mut self, _attempt_id: &str) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,7 +246,17 @@ impl<'a, P: Pool> Resident<'a, P> {
         let stopped = stopped?;
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
-        self.stopping |= stopped || runtime::pending_stop(&self.paths);
+        let full_stop = stopped || runtime::pending_stop(&self.paths);
+        self.stopping |= full_stop;
+        if full_stop {
+            // A full stop ends every worker; any other stop lets them finish.
+            for (id, running) in &self.running {
+                if !running.claim.stop_requested() {
+                    running.claim.request_stop();
+                    self.pool.cancel(id);
+                }
+            }
+        }
         if self.stopping {
             return Ok(if self.running.is_empty() {
                 if stopped {

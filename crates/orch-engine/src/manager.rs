@@ -37,6 +37,7 @@ mod seed;
 mod setup;
 pub mod setup_checks;
 mod snapshot;
+mod stopped;
 pub mod watch;
 mod worker_failure;
 pub mod worker_status;
