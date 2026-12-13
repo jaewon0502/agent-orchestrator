@@ -15,6 +15,7 @@ mod holds;
 mod judging;
 mod kept;
 mod line_checks;
+pub mod local;
 mod merging;
 mod nonexec;
 pub mod pinned;

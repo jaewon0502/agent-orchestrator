@@ -77,7 +77,9 @@ pub fn install_stop_handlers() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn pending_stop(paths: &StatePaths) -> bool {
+/// Recheck immediately before a supervised child is handed to an adapter.
+#[must_use]
+pub fn pending_stop(paths: &StatePaths) -> bool {
     STOPPING.load(Ordering::Relaxed)
         || !matches!(paths.stop_request().symlink_metadata(), Err(e) if e.kind()==io::ErrorKind::NotFound)
 }

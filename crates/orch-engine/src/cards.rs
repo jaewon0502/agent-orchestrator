@@ -857,7 +857,7 @@ pub fn validate_spec(spec: &CardSpec) -> Vec<IntakeError> {
     errs
 }
 
-fn criterion_problems(crit: &DoneCriterion, kind: CardKind) -> Vec<(Code, Why)> {
+pub(crate) fn criterion_problems(crit: &DoneCriterion, kind: CardKind) -> Vec<(Code, Why)> {
     let mut out = Vec::new();
     let Some(prefixes) = runner_prefixes(&crit.runner) else {
         out.push((Code::Runner, Why::UnknownRunner(crit.runner.clone())));
