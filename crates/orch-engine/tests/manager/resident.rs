@@ -1163,9 +1163,11 @@ fn a_worker_group_left_by_a_crashed_manager_is_stopped_and_recovered() {
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
     let dir = f.paths.root.join("worktrees").join(&attempt);
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-    // A worker of this attempt, in its own group, naming its worktree.
+    // A worker of this attempt, in its own group, naming its worktree. The trailing `:`
+    // keeps the shell alive: bash, macOS's /bin/sh, would exec a lone `sleep` and drop
+    // the worktree from the command line, so the group would read as another program's.
     let mut child = std::process::Command::new("/bin/sh")
-        .args(["-c", "sleep 300", dir.to_str().unwrap()])
+        .args(["-c", "sleep 300; :", dir.to_str().unwrap()])
         .process_group(0)
         .spawn()
         .unwrap();
