@@ -1,0 +1,177 @@
+//! One worker's process group, shared by the thread that runs the CLI and the
+//! manager that may have to end it (§7.3, §11.2, §17.5).
+//!
+//! The launcher enters the group right after spawn and leaves it before it reaps
+//! the leader. Every signal is sent while holding the same lock, so a signal can
+//! only reach a leader that has not been reaped yet and whose id therefore
+//! cannot have been reused.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use orch_client::process::{Stop, signal_worker};
+
+/// The reference's stop sequence (proc.terminate): SIGINT to the leader and
+/// 30 s, SIGTERM to the group and 10 s, then SIGKILL to the group.
+pub const INTERRUPT_GRACE: Duration = Duration::from_secs(30);
+pub const TERMINATE_GRACE: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct State {
+    leader: Option<i32>,
+    first: Option<i32>,
+    reported: bool,
+    stop: bool,
+}
+
+pub struct Group {
+    state: Mutex<State>,
+    left: Condvar,
+    graces: (Duration, Duration),
+}
+
+impl Default for Group {
+    fn default() -> Self {
+        Self::with_graces(INTERRUPT_GRACE, TERMINATE_GRACE)
+    }
+}
+
+/// Held by the launcher while its leader is unreaped. Dropping it leaves the group.
+pub struct Entered {
+    group: Arc<Group>,
+    leader: i32,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        let mut state = self.group.lock();
+        if state.leader == Some(self.leader) {
+            state.leader = None;
+        }
+        drop(state);
+        self.group.left.notify_all();
+    }
+}
+
+impl Group {
+    #[must_use]
+    pub fn with_graces(interrupt: Duration, terminate: Duration) -> Self {
+        Self {
+            state: Mutex::default(),
+            left: Condvar::new(),
+            graces: (interrupt, terminate),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Call right after spawning a leader with `process_group(0)`, before reaping it.
+    /// A stop requested earlier starts at once.
+    #[must_use]
+    pub fn enter(self: &Arc<Self>, leader: u32) -> Option<Entered> {
+        let leader = i32::try_from(leader).ok().filter(|&id| id > 1)?;
+        let mut state = self.lock();
+        state.leader = Some(leader);
+        state.first.get_or_insert(leader);
+        let stop = state.stop;
+        drop(state);
+        if stop {
+            self.spawn_stop(leader);
+        }
+        Some(Entered {
+            group: Arc::clone(self),
+            leader,
+        })
+    }
+
+    /// The first leader's group, reported once, for orphan cleanup after a crash.
+    pub fn take_spawned(&self) -> Option<i64> {
+        let mut state = self.lock();
+        if state.reported {
+            return None;
+        }
+        let first = state.first?;
+        state.reported = true;
+        Some(i64::from(first))
+    }
+
+    #[must_use]
+    pub fn stop_requested(&self) -> bool {
+        self.lock().stop
+    }
+
+    /// End the running leader's group and any leader that enters later. Never
+    /// blocks the caller: the sequence runs on its own short-lived thread.
+    pub fn stop(self: &Arc<Self>) {
+        let mut state = self.lock();
+        if std::mem::replace(&mut state.stop, true) {
+            return;
+        }
+        let leader = state.leader;
+        drop(state);
+        if let Some(leader) = leader {
+            self.spawn_stop(leader);
+        }
+    }
+
+    fn spawn_stop(self: &Arc<Self>, leader: i32) {
+        let group = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("orch-stop".into())
+            .spawn(move || group.run_stop(leader));
+        if spawned.is_err() {
+            // No thread to wait with: skip the graces rather than leave it running.
+            self.signal(leader, Stop::Kill);
+        }
+    }
+
+    fn run_stop(&self, leader: i32) {
+        let (interrupt, terminate) = self.graces;
+        for (stop, grace) in [
+            (Stop::Interrupt, Some(interrupt)),
+            (Stop::Terminate, Some(terminate)),
+            (Stop::Kill, None),
+        ] {
+            if !self.signal(leader, stop) {
+                return;
+            }
+            if let Some(grace) = grace
+                && self.wait_left(leader, grace)
+            {
+                return;
+            }
+        }
+    }
+
+    // False when the leader already left, so nothing may be signalled.
+    fn signal(&self, leader: i32, stop: Stop) -> bool {
+        let state = self.lock();
+        if state.leader != Some(leader) {
+            return false;
+        }
+        let _ = signal_worker(leader, stop);
+        true
+    }
+
+    fn wait_left(&self, leader: i32, grace: Duration) -> bool {
+        let until = Instant::now() + grace;
+        let mut state = self.lock();
+        while state.leader == Some(leader) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .left
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;

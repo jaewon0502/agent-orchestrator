@@ -17,12 +17,16 @@ use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
 
 use crate::codex::Codex;
+
+pub mod group;
 use WorkerFailure::{Drift, LoginRequired, Transient};
+use group::Group;
 
 /// A busy seat defers a claim. Missing implementations and invalid pins are
 /// errors. A factory never launches a process just to check capacity.
 pub type BindingResult = Result<Option<Box<dyn Adapter + Send>>, WorkerFailure>;
-pub type Factory = fn(&StatePaths, &str, &Offering) -> BindingResult;
+/// The group records the launched turn's process group (see [`group`]).
+pub type Factory = fn(&StatePaths, &str, &Offering, &Arc<Group>) -> BindingResult;
 
 /// Only trusted executable code supplies factories. Neither worker output nor
 /// configuration can nominate a binary, a factory, or an alternate account.
@@ -32,10 +36,12 @@ pub struct Bindings {
     pub codex: Option<Factory>,
 }
 
-fn codex(paths: &StatePaths, card: &str, offering: &Offering) -> BindingResult {
+fn codex(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) -> BindingResult {
     let homes = runtime::codex_homes(paths).map_err(|_| LoginRequired)?;
     let exe = pinned::resolve(paths, &CodexAdapter)?;
-    let worker = Codex::new(&exe, offering, &homes)?.with_monitor(&paths.root, card);
+    let worker = Codex::new(&exe, offering, &homes)?
+        .with_monitor(&paths.root, card)
+        .with_group(Arc::clone(group));
     Ok(worker.try_reserve_home()?.map(|w| Box::new(w) as _))
 }
 
@@ -80,11 +86,13 @@ impl Bindings {
         if runtime::pending_stop(paths) {
             return Ok(None);
         }
-        Ok(factory(paths, card, o)?.map(|adapter| Bound {
+        let group = Arc::new(Group::default());
+        Ok(factory(paths, card, o, &group)?.map(|adapter| Bound {
             paths: paths.clone(),
             card: card.to_owned(),
             offering: o.clone(),
             adapter: Some(adapter),
+            group,
         }))
     }
 }
@@ -96,6 +104,7 @@ pub struct Bound {
     card: String,
     offering: Offering,
     adapter: Option<Box<dyn Adapter + Send>>,
+    group: Arc<Group>,
 }
 
 impl Adapter for Bound {
@@ -112,7 +121,7 @@ impl Adapter for Bound {
             return Err(Failure::Infra(Drift));
         }
         // Materialization can outlast an intervening stop request.
-        if runtime::pending_stop(&self.paths) {
+        if runtime::pending_stop(&self.paths) || self.group.stop_requested() {
             return Err(Failure::Infra(Transient));
         }
         adapter.invoke(request)
@@ -124,6 +133,7 @@ struct Active {
     attempt_id: String,
     offering_id: String,
     harness: String,
+    group: Arc<Group>,
     thread: JoinHandle<WorkResult>,
 }
 
@@ -187,6 +197,14 @@ impl Pool for ManagedPool {
 
     fn try_join(&mut self) -> Option<Completion> {
         self.running.try_join()
+    }
+
+    fn spawned(&mut self) -> Vec<(String, i64)> {
+        self.running.spawned()
+    }
+
+    fn cancel(&mut self, attempt_id: &str) {
+        self.running.cancel(attempt_id);
     }
 
     #[cfg(target_os = "macos")]
@@ -273,6 +291,7 @@ impl InFlight {
         let card_id = bound.card.clone();
         let offering_id = bound.offering.id.clone();
         let harness = bound.offering.harness.clone();
+        let group = Arc::clone(&bound.group);
         let id = attempt_id.to_owned();
         let thread = Builder::new()
             .name("orch-worker".into())
@@ -283,6 +302,7 @@ impl InFlight {
             attempt_id: attempt_id.to_owned(),
             offering_id,
             harness,
+            group,
             thread,
         });
         Ok(())
@@ -312,6 +332,22 @@ impl InFlight {
                 bytes,
             })
             .collect()
+    }
+
+    /// Each started worker's process group, once, for orphan cleanup (§7.3).
+    pub fn spawned(&mut self) -> Vec<(String, i64)> {
+        self.active
+            .iter()
+            .filter_map(|a| Some((a.attempt_id.clone(), a.group.take_spawned()?)))
+            .collect()
+    }
+
+    /// End this attempt's worker with the reference's stop sequence. The
+    /// completion still arrives through [`Self::try_join`].
+    pub fn cancel(&mut self, attempt_id: &str) {
+        if let Some(active) = self.active.iter().find(|a| a.attempt_id == attempt_id) {
+            active.group.stop();
+        }
     }
 
     /// A slow first worker cannot prevent collection of another worker.
