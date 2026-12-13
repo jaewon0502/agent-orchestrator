@@ -153,6 +153,50 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
 }
 
 #[test]
+fn only_the_worker_is_observed_and_its_pid_is_still_reserved_on_release() {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    use std::cell::Cell;
+
+    struct Observation<'a>(Pid, &'a Cell<bool>);
+
+    impl Drop for Observation<'_> {
+        fn drop(&mut self) {
+            let flags = WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT | WaitIdOptions::EXITED;
+            let result = loop {
+                match waitid(WaitId::Pid(self.0), flags) {
+                    Err(rustix::io::Errno::INTR) => continue,
+                    result => break result,
+                }
+            };
+            // Both a running child and an unreaped exit still belong to us.
+            self.1.set(result.is_ok());
+        }
+    }
+
+    let f = Fixture::new();
+    let spec = f.spec();
+    fs::write(f.login.join("other-route"), "").unwrap();
+    let rejected = spec.run_observed("build", TIME, |_| panic!("observed a login probe"));
+    assert_eq!(rejected.err().unwrap().reason, Failure::LoginRequired);
+    fs::remove_file(f.login.join("other-route")).unwrap();
+    assert!(spec.run_observed("build", TIME, |_| None::<()>).is_ok());
+    for (mode, expected) in [
+        ("build\n한글", None),
+        ("malformed", Some(Failure::MalformedOutput)),
+        ("auth", Some(Failure::LoginRequired)),
+        // The live worker is killed on a periodic configuration check.
+        ("drift-silent", Some(Failure::Drift)),
+    ] {
+        let released = Cell::new(false);
+        let result = spec.run_observed(mode, TIME, |pid| {
+            Observation(Pid::from_raw(pid.try_into().unwrap()).unwrap(), &released)
+        });
+        assert_eq!(result.err().map(|e| e.reason), expected, "{mode}");
+        assert!(released.get(), "{mode}");
+    }
+}
+
+#[test]
 fn worker_and_read_only_roles_use_stdin_and_rollout_accounting() {
     let f = Fixture::new();
     for (role, prompt) in [

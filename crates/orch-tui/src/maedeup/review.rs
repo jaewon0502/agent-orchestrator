@@ -177,6 +177,24 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
         }
         lines.push(Line::default());
     }
+    // The counters describe work in progress, not independent failures.
+    if let Some((judging, queued)) = board.queue
+        && (judging > 0 || queued > 0)
+    {
+        lines.push(Line::from(span(
+            format!("판정 중 {judging}장 · 병합 대기열 {queued}장"),
+            MUTED,
+        )));
+    }
+    if board.unconfirmed > 0 {
+        lines.push(Line::from(span(
+            format!(
+                "실행 기록 {}건은 프로세스가 확인되지 않아 실측에서 제외했습니다.",
+                board.unconfirmed
+            ),
+            GOLD,
+        )));
+    }
     if let Some(seconds) = board.heartbeat_age {
         lines.push(Line::from(span(
             format!("엔진 응답 신호 · {seconds}초 전 (상태 수신 시점)"),
@@ -186,13 +204,20 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
     }
     if !ui.local.is_empty() {
         lines.push(Line::from(span(
-            format!("로컬 프로세스 · {} · 단일 PID", metrics::METRIC),
+            format!("로컬 메모리 · {} · 단일 PID", metrics::METRIC),
             WHITE,
         )));
+        if board.single_turn {
+            lines.push(Line::from(span("X = Codex · 카드 번호 · 시도 번호", MUTED)));
+        }
         for item in &ui.local {
             lines.push(Line::from(vec![
                 span(item.label.as_str(), agent_color(&item.label)),
-                span(format!("   {}", measurement(item.bytes)), TEXT),
+                if item.bytes.is_some() {
+                    span(format!("   {}", measurement(item.bytes)), TEXT)
+                } else {
+                    span("   측정 불가", MUTED)
+                },
             ]));
         }
         lines.push(Line::default());

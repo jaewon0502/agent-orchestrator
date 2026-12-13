@@ -22,6 +22,7 @@ pub struct Codex {
     executable: PathBuf,
     revision: Revision,
     seats: Vec<Seat>,
+    monitor: Option<(PathBuf, String)>,
 }
 
 struct Seat {
@@ -106,7 +107,16 @@ impl Codex {
             executable,
             revision,
             seats,
+            monitor: None,
         })
+    }
+
+    /// Bind only manager-owned state and the explicitly dispatched card.
+    /// Observability is optional and cannot select a different seat or turn.
+    #[must_use]
+    pub fn with_monitor(mut self, root: &Path, card: &str) -> Self {
+        self.monitor = Some((root.to_owned(), card.to_owned()));
+        self
     }
 
     fn check(&self, offering: &Offering) -> Result<(), WorkerFailure> {
@@ -207,7 +217,13 @@ impl Adapter for Codex {
         self.run(
             req,
             || start.elapsed(),
-            |spec, prompt, remaining| spec.run_with_limits(prompt, remaining),
+            |spec, prompt, remaining| {
+                spec.run_observed(prompt, remaining, |pid| {
+                    self.monitor.as_ref().and_then(|(root, card)| {
+                        orch_client::local::observe_worker(root, card, spec.workdir, pid)
+                    })
+                })
+            },
         )
     }
 }

@@ -25,6 +25,18 @@ impl LaunchSpec<'_> {
     /// Keep the original refusal and its observed windows separate. The engine
     /// chooses the retry policy, including the fallback when no reset was reported.
     pub fn run_with_limits(&self, prompt: &str, timeout: Duration) -> Result<Report, RunFailure> {
+        self.run_observed(prompt, timeout, |_| ())
+    }
+
+    /// Open a best-effort observation for the actual worker, never the login probe.
+    /// The callback runs before the first stdin write. Its guard is released
+    /// before reaping the child, while the system still reserves that PID.
+    pub fn run_observed<G>(
+        &self,
+        prompt: &str,
+        timeout: Duration,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report, RunFailure> {
         let until = deadline(timeout)?;
         if prompt.trim().is_empty() {
             return Err(Failure::InvalidLaunch.into());
@@ -33,17 +45,23 @@ impl LaunchSpec<'_> {
         login(&launch, until)?;
         let mut turn = Turn::default();
         let mut rollout = Rollout::default();
-        let result = pump(launch.worker(), prompt.as_bytes(), until, |data, eof| {
-            // Empty non-final reads are periodic ticks, even before thread.started.
-            if data.is_empty() && !eof {
-                launch.check_config()?;
-            }
-            turn.feed(data, eof)?;
-            if let Some(id) = turn.thread_id() {
-                rollout.observe(&launch, id, eof)?;
-            }
-            Ok(())
-        });
+        let result = pump(
+            launch.worker(),
+            prompt.as_bytes(),
+            until,
+            observe,
+            |data, eof| {
+                // Empty non-final reads are periodic ticks, even before thread.started.
+                if data.is_empty() && !eof {
+                    launch.check_config()?;
+                }
+                turn.feed(data, eof)?;
+                if let Some(id) = turn.thread_id() {
+                    rollout.observe(&launch, id, eof)?;
+                }
+                Ok(())
+            },
+        );
         let (exit, stderr) = result?;
         launch.check_config()?;
         turn.finish(exit.success(), &stderr, rollout)
@@ -58,14 +76,20 @@ fn deadline(timeout: Duration) -> Result<Instant, Failure> {
 
 fn login(launch: &Prepared<'_>, until: Instant) -> Result<(), Failure> {
     let mut stdout = Vec::new();
-    let (status, stderr) = pump(launch.status(), &[], until, |bytes, eof| {
-        if bytes.is_empty() && !eof {
-            // Keep observing a silent login probe.
-            launch.check_launch()
-        } else {
-            append(&mut stdout, bytes)
-        }
-    })?;
+    let (status, stderr) = pump(
+        launch.status(),
+        &[],
+        until,
+        |_| (),
+        |bytes, eof| {
+            if bytes.is_empty() && !eof {
+                // Keep observing a silent login probe.
+                launch.check_launch()
+            } else {
+                append(&mut stdout, bytes)
+            }
+        },
+    )?;
     // Wait for process exit even when it printed a valid status earlier.
     launch.check_launch()?;
     // Either stream can report the route. Never prefer one over a conflicting report.
@@ -94,12 +118,13 @@ fn nonblocking(fd: &impl AsFd) -> Result<(), Failure> {
     fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(|_| Failure::Io)
 }
 
-struct Worker {
+struct Worker<G> {
     child: Child,
     exit: Option<ExitStatus>,
+    observation: Option<G>,
 }
 
-impl Worker {
+impl<G> Worker<G> {
     fn reap_if_done(&mut self) -> Result<(), Failure> {
         if self.exit.is_some() {
             return Ok(());
@@ -110,6 +135,7 @@ impl Worker {
             Ok(Some(_)) => {
                 // The unreaped leader still owns its PID, so the group cannot have been reused.
                 let _ = kill_process_group(pid, Signal::KILL);
+                self.observation = None;
                 self.exit = Some(self.child.wait().map_err(|_| Failure::Io)?);
             }
             Ok(None) | Err(rustix::io::Errno::INTR) => {}
@@ -119,21 +145,23 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
+impl<G> Drop for Worker<G> {
     fn drop(&mut self) {
         if self.exit.is_some() {
             return;
         }
         let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
         let _ = self.child.kill();
+        self.observation = None;
         let _ = self.child.wait();
     }
 }
 
-fn pump(
+fn pump<G>(
     mut command: Command,
     mut input: &[u8],
     until: Instant,
+    observe: impl FnOnce(u32) -> G,
     mut consume: impl FnMut(&[u8], bool) -> Result<(), Failure>,
 ) -> Result<(ExitStatus, Vec<u8>), Failure> {
     if Instant::now() >= until {
@@ -145,7 +173,12 @@ fn pump(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| Failure::Io)?;
-    let mut worker = Worker { child, exit: None };
+    let mut worker = Worker {
+        child,
+        exit: None,
+        observation: None,
+    };
+    worker.observation = Some(observe(worker.child.id()));
     let mut stdin = worker.child.stdin.take();
     let mut stdout = worker.child.stdout.take().ok_or(Failure::Io)?;
     let mut stderr = worker.child.stderr.take().ok_or(Failure::Io)?;

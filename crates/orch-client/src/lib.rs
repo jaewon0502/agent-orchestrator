@@ -7,6 +7,9 @@
 //! (`orch-mock`, DESIGN.md §27.12).
 
 #[cfg(unix)]
+pub mod local;
+pub mod process;
+#[cfg(unix)]
 mod socket;
 #[cfg(unix)]
 pub use socket::read_snapshot;

@@ -1,8 +1,8 @@
 //! Single-phase commands. Only explicit worker dispatch may
 //! initialize account slots, read a pin or perform a probe.
 
-use std::env;
 use std::process::ExitCode;
+use std::{env, ffi::OsString};
 
 use orch::codex::Codex;
 use orch_adapter_codex::CodexAdapter;
@@ -10,9 +10,9 @@ use orch_engine::manager::ports::WorkerFailure;
 use orch_engine::manager::runtime::{self, Turn};
 use orch_engine::manager::{Error, pinned, sample};
 use orch_engine::state::StatePaths;
+use orch_tui::maedeup::terminal;
 
-fn dispatch(action: &str, repo: &str, card: &str, expected: &str) -> Result<Turn, Error> {
-    runtime::install_stop_handlers()?;
+fn state_paths() -> Result<StatePaths, Error> {
     // A malformed override must never select a different installation.
     for key in [orch_engine::state::STATE_ENV, "HOME"] {
         if matches!(env::var(key), Err(env::VarError::NotUnicode(_))) {
@@ -20,8 +20,13 @@ fn dispatch(action: &str, repo: &str, card: &str, expected: &str) -> Result<Turn
         }
     }
     let cwd = env::current_dir().map_err(|_| Error::Invalid("working directory unavailable"))?;
-    let paths = StatePaths::from_env(|name| env::var(name).ok(), &cwd, None)
-        .ok_or(Error::Invalid("manager state unavailable"))?;
+    StatePaths::from_env(|name| env::var(name).ok(), &cwd, None)
+        .ok_or(Error::Invalid("manager state unavailable"))
+}
+
+fn dispatch(action: &str, repo: &str, card: &str, expected: &str) -> Result<Turn, Error> {
+    runtime::install_stop_handlers()?;
+    let paths = state_paths()?;
     if action == "--check-once" {
         return runtime::check_once(&paths, repo, card, expected);
     }
@@ -41,19 +46,66 @@ fn dispatch(action: &str, repo: &str, card: &str, expected: &str) -> Result<Turn
             }
             let slots = runtime::codex_homes(&paths).map_err(|_| WorkerFailure::LoginRequired)?;
             let exe = pinned::resolve(&paths, &CodexAdapter)?;
-            let binding = Codex::new(&exe, offering, &slots)?;
+            let binding = Codex::new(&exe, offering, &slots)?.with_monitor(&paths.root, card);
             Ok(binding.has_free_home()?.then_some(binding))
         },
     )
+}
+
+const MAEDEUP_USAGE: &str = "orch maedeup [--dump 100x30] [--still] [--no-save]";
+
+fn maedeup(args: &[OsString]) -> ExitCode {
+    let mut options = terminal::Options::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                println!(
+                    "{MAEDEUP_USAGE}\n매듭 읽기 전용 화면을 엽니다. --dump는 한 화면만 출력합니다.\n--still은 움직임을 끄고 --no-save는 저장된 화면 설정을 읽거나 쓰지 않습니다."
+                );
+                return ExitCode::SUCCESS;
+            }
+            Some("--still") if !options.still => options.still = true,
+            Some("--no-save") if !options.no_save => options.no_save = true,
+            Some("--dump") if options.dump.is_none() => {
+                let Some(size) = args
+                    .next()
+                    .and_then(|s| s.to_str())
+                    .and_then(terminal::dimensions)
+                else {
+                    eprintln!("{MAEDEUP_USAGE}");
+                    return ExitCode::from(2);
+                };
+                options.dump = Some(size);
+            }
+            _ => {
+                eprintln!("{MAEDEUP_USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let Ok(paths) = state_paths() else {
+        eprintln!("매듭 설치 경로를 확인할 수 없습니다.");
+        return ExitCode::FAILURE;
+    };
+    let socket = paths.human_socket();
+    match terminal::watch(paths.root, socket, options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => ExitCode::SUCCESS,
+        [command, args @ ..] if command == "maedeup" => maedeup(args),
         [opt] if opt == "--help" || opt == "-h" => {
             println!(
-                "orch — agent orchestrator\nInternal manager dispatch is available to configured installations."
+                "orch — agent orchestrator\n{MAEDEUP_USAGE}\nInternal manager dispatch is available to configured installations."
             );
             ExitCode::SUCCESS
         }
