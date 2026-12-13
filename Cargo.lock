@@ -440,6 +440,8 @@ version = "0.0.1"
 dependencies = [
  "orch-contract",
  "orch-store",
+ "rustix",
+ "serde",
  "serde_json",
 ]
 
@@ -499,6 +501,7 @@ dependencies = [
  "orch-contract",
  "orch-mock",
  "ratatui",
+ "serde",
  "serde_json",
 ]
 

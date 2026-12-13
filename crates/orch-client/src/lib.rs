@@ -2,9 +2,14 @@
 //! `orch stop` and `orch status` (which open the store read-only when no manager runs). These
 //! paths call neither the TUI nor the engine (docs/RUST_ARCHITECTURE.md §4).
 //!
-//! The socket implementation comes with the engine's `uxview` (Track A, DESIGN.md §28.4). The
-//! Mock engine (`orch-mock`) implements the same trait, so the TUI is written against this trait
-//! only (DESIGN.md §27.12).
+//! On Unix, [`read_snapshot`] performs one read-only transaction. Full subscriptions
+//! and actions use the client trait, also implemented by the Mock engine
+//! (`orch-mock`, DESIGN.md §27.12).
+
+#[cfg(unix)]
+mod socket;
+#[cfg(unix)]
+pub use socket::read_snapshot;
 
 use std::fmt;
 
@@ -63,15 +68,16 @@ pub trait EngineClient {
     ) -> Result<serde_json::Value, ClientError>;
 }
 
+fn major(v: &str) -> Option<u32> {
+    let (major, minor) = v.split_once('.')?;
+    minor.parse::<u32>().ok()?;
+    major.parse().ok()
+}
+
 /// Whether two contract versions `<major>.<minor>` share the major number. An unreadable version
 /// does not match.
 #[must_use]
 pub fn same_major(a: &str, b: &str) -> bool {
-    fn major(v: &str) -> Option<u32> {
-        let (major, minor) = v.split_once('.')?;
-        minor.parse::<u32>().ok()?;
-        major.parse().ok()
-    }
     matches!((major(a), major(b)), (Some(x), Some(y)) if x == y)
 }
 
