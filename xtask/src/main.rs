@@ -1,16 +1,26 @@
 //! Repository tools. `cargo run -p xtask -- check-deps` reads `cargo metadata` and checks the
 //! crate graph against docs/RUST_ARCHITECTURE.md §5. `cargo run -p xtask -- schema [--check]`
 //! writes or checks the committed JSON Schema of `orch status --json`.
+//! `checks` inspects the P0 catalog and runs only in-process, synthetic checks.
 
+mod checks;
 mod deps;
 mod schema;
 
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo run -p xtask -- check-deps | schema [--check]";
+const USAGE: &str = "usage: cargo run -p xtask -- check-deps | schema [--check] | checks --help";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Do not let args() panic and echo a malformed path or identifier.
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|s| s.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
     match args
         .iter()
         .map(String::as_str)
@@ -20,6 +30,7 @@ fn main() -> ExitCode {
         ["check-deps"] => check_deps(),
         ["schema"] => report(schema::run(false)),
         ["schema", "--check"] => report(schema::run(true)),
+        ["checks", args @ ..] => checks::command(args),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
