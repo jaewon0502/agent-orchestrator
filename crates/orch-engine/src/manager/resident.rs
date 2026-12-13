@@ -1,0 +1,538 @@
+//! One installation lock, one database writer, and owned claims for local
+//! workers. Only the manager thread may apply a completion or advance main.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use orch_store::{Connection, read, work};
+
+use super::applied::{self, Config};
+use super::claim::Claim;
+use super::end_mark::EndMark;
+use super::engine::{Engine, Error, Result};
+use super::places::Places;
+use super::ports::{Clock, LiveJudge, WorkResult, WorkerFailure};
+use super::runtime::{self, PhaseContext, ReviewMode, Turn};
+use super::{backpressure, rules};
+use crate::admission::{MacPoint, Mode, Reservation, prior_peak};
+use crate::criteria::DoneCriterion;
+use crate::gitops::Canonical;
+use crate::model::{Card, CardKind, CardState, kind_str};
+use crate::router::Offering;
+use crate::state::{ManagerLock, StatePaths, write_heartbeat};
+
+/// Identifiers are copied from the issued claim by the supervisor.
+#[must_use]
+pub struct Completion {
+    pub card_id: String,
+    pub attempt_id: String,
+    pub offering_id: String,
+    pub result: WorkResult,
+}
+
+/// The application owns the threads and account leases. A pool must join
+/// outstanding threads on drop, before the installation lock is released.
+pub trait Pool {
+    type Bound;
+
+    /// Reserve a seat on this exact route. None means it is currently busy.
+    ///
+    /// # Errors
+    /// An unusable binding must never be substituted with a different account.
+    fn bind(
+        &mut self,
+        card: &str,
+        offering: &Offering,
+    ) -> std::result::Result<Option<Self::Bound>, WorkerFailure>;
+
+    /// # Errors
+    /// No thread was started. The manager closes the attempt as infrastructure.
+    fn start(
+        &mut self,
+        bound: Self::Bound,
+        claim: Arc<Claim>,
+    ) -> std::result::Result<(), WorkerFailure>;
+
+    fn try_join(&mut self) -> Option<Completion>;
+
+    /// Physical footprint by attempt. Absent measurements reserve the full peak.
+    fn measurements(&self) -> Vec<(String, i64)> {
+        Vec::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Progress,
+    Idle,
+    Draining,
+    Stopped,
+}
+
+struct Running {
+    claim: Arc<Claim>,
+    config: Config,
+    peak: i64,
+}
+
+// Only a collectable pre-dispatch baseline can be shared by waiting
+// workers. Neither acceptance nor the merge recheck uses this shortcut.
+#[derive(PartialEq)]
+struct Baseline {
+    tree: String,
+    environment: String,
+    policy: String,
+    full: DoneCriterion,
+}
+
+// Persist the human request before recovery or completion processing. Keep
+// the file visible to already issued claims until the final handoff has ended.
+fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bool> {
+    let stopped = read::active_stops(conn)?.iter().any(|s| s.scope == "all");
+    match paths.stop_request().symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stopped),
+        _ => return Err(Error::Invalid("invalid stop request")),
+    }
+    if !stopped {
+        let running = read::list_running_attempts(conn)?.len() as i64;
+        orch_store::write(conn, |tx| {
+            crate::control::stop(tx, "all", None, running, now)
+                .map(|_| ())
+                .map_err(|_| orch_store::StoreError::Invalid("cannot record manager stop"))
+        })?;
+    }
+    Ok(true)
+}
+
+/// A foreground supervisor for one registered repository. The pool is
+/// deliberately dropped first and the installation lock last.
+pub struct Resident<'a, P> {
+    pool: P,
+    running: BTreeMap<String, Running>,
+    conn: Connection,
+    git: Arc<Canonical>,
+    paths: StatePaths,
+    repo: String,
+    python: PathBuf,
+    worktrees: PathBuf,
+    clock: &'a dyn Clock,
+    places: Places<'a>,
+    delays: runtime::Delays,
+    baseline: Option<Baseline>,
+    baseline_retry: Option<f64>,
+    binding_retry: BTreeMap<String, f64>,
+    stopping: bool,
+    _lock: ManagerLock,
+}
+
+impl<'a, P: Pool> Resident<'a, P> {
+    /// Recover committed work before allowing any new dispatch. A possibly
+    /// live child of a previous manager must be reconciled by its supervisor.
+    ///
+    /// # Errors
+    /// A busy or invalid installation, an unresolved process, or failed recovery.
+    pub fn open(
+        paths: &StatePaths,
+        repo: &str,
+        python: &Path,
+        pool: P,
+        measure: &'a mut dyn FnMut() -> Option<MacPoint>,
+        clock: &'a dyn Clock,
+    ) -> Result<Self> {
+        if !python.is_absolute() {
+            return Err(Error::Invalid("an absolute Python executable is required"));
+        }
+        let (lock, mut conn) = runtime::lock_state(paths)?;
+        let stopping = record_stop(paths, &mut conn, clock.now())?;
+        let git = Arc::new(runtime::registered(paths, &conn, repo)?);
+        if work::get_committing(&conn, None)?
+            .iter()
+            .any(|row| row.repo_id != repo)
+        {
+            return Err(Error::Invalid("another repository needs merge recovery"));
+        }
+        let worktrees = paths.root.join("worktrees");
+        for attempt in read::list_running_attempts(&conn)? {
+            if crate::gitops::check_attempt_id(&attempt.id).is_err()
+                || !read::get_card(&conn, &attempt.card_id)?.is_some_and(|c| c.repo_id == repo)
+                || attempt.pgid.is_some_and(|id| !runtime::group_gone(id))
+                || (attempt.pgid.is_none()
+                    && EndMark::load(&conn, &attempt.id)?.is_none()
+                    && !matches!(worktrees.join(&attempt.id).symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+            {
+                return Err(Error::Invalid("unresolved worker from an earlier manager"));
+            }
+        }
+        Engine::for_phase(&mut conn, repo, &git, &[], None, clock).recover()?;
+        Ok(Self {
+            pool,
+            running: BTreeMap::new(),
+            conn,
+            git,
+            paths: paths.clone(),
+            repo: repo.into(),
+            python: python.into(),
+            worktrees,
+            clock,
+            places: Places::new(measure, Mode::Max),
+            delays: runtime::Delays::default(),
+            baseline: None,
+            baseline_retry: None,
+            binding_retry: BTreeMap::new(),
+            stopping,
+            _lock: lock,
+        })
+    }
+
+    #[must_use]
+    pub fn active(&self) -> usize {
+        self.running.len()
+    }
+
+    /// Stop admitting work and finish collecting already issued claims.
+    pub fn request_stop(&mut self) {
+        self.stopping = true;
+    }
+
+    /// Collect every available completion and advance the next eligible card.
+    /// Call again after a short wait on Idle or Draining.
+    ///
+    /// # Errors
+    /// Refuse further dispatch on an inconsistent completion, a changed
+    /// installation or a store error. Outstanding claims may still be drained.
+    pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
+        let result = self.tick(judge);
+        if result.is_err() {
+            self.stopping = true;
+        }
+        result
+    }
+
+    fn tick(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
+        let now = self.clock.now();
+        let stopped = record_stop(&self.paths, &mut self.conn, now);
+        let mut changed = self.collect()?;
+        let stopped = stopped?;
+        write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
+            .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
+        self.stopping |= stopped || runtime::pending_stop(&self.paths);
+        if self.stopping {
+            return Ok(if self.running.is_empty() {
+                if stopped {
+                    let path = self.paths.stop_request();
+                    if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                Step::Stopped
+            } else {
+                Step::Draining
+            });
+        }
+        let paused = crate::control::paused(&self.conn)?;
+        let mut engine =
+            Engine::for_phase(&mut self.conn, &self.repo, &self.git, &[], None, self.clock);
+        engine.worktrees = Some(&self.worktrees);
+        engine.refresh_routes()?;
+        if !work::get_committing(engine.conn, Some(&self.repo))?.is_empty() {
+            changed |= engine.recover_merges()?.0;
+            if !work::get_committing(engine.conn, Some(&self.repo))?.is_empty() {
+                return Ok(Step::Idle);
+            }
+        }
+        changed |= engine.settle_goals(!paused, None)?;
+        changed |= engine.promote(None)?;
+        let mut cards = engine.cards()?;
+        cards.sort_by(|a, b| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        self.delays.later.retain(|_, deadline| *deadline > now);
+        self.sample(now);
+        // Local pytest and blind reviews are synchronous. Prioritize draining
+        // parallel workers over blocking their completion on a long check.
+        if self.running.is_empty() {
+            if self.resume(&cards, judge, paused)? {
+                return Ok(Step::Progress);
+            }
+        } else if cards.iter().any(|c| {
+            matches!(
+                c.state,
+                CardState::Checking
+                    | CardState::RedCheck
+                    | CardState::Judging
+                    | CardState::Queued
+                    | CardState::Merging
+            ) && !self.delays.later.contains_key(&c.id)
+        }) {
+            // Finish the current batch before admitting more. A steady
+            // backlog must not prevent a completed card from being reviewed.
+            return Ok(if changed { Step::Progress } else { Step::Idle });
+        }
+        if !paused && !runtime::pending_stop(&self.paths) && self.places.gate.may_decide(now) {
+            changed |= self.dispatch(&cards)?;
+        }
+        Ok(if changed { Step::Progress } else { Step::Idle })
+    }
+
+    fn sample(&mut self, now: f64) {
+        let measured: BTreeMap<_, _> = self.pool.measurements().into_iter().collect();
+        let reservations = self
+            .running
+            .iter()
+            .map(|(id, running)| Reservation {
+                attempt_id: id.clone(),
+                expected_peak: running.peak,
+                current: measured.get(id).copied().unwrap_or(0).max(0),
+                memory_max: None,
+            })
+            .collect::<Vec<_>>();
+        self.places.sample(now, &reservations);
+    }
+
+    fn collect(&mut self) -> Result<bool> {
+        let mut changed = false;
+        let mut first_error = None;
+        while let Some(done) = self.pool.try_join() {
+            // A completed earlier generation cannot consume a current claim.
+            let Some(running) = self.running.remove(&done.attempt_id) else {
+                continue;
+            };
+            self.places.gate.record_ended(&done.attempt_id);
+            let job = running.claim.work();
+            if job.card.id != done.card_id || job.offering.id != done.offering_id {
+                first_error.get_or_insert(Error::Invalid("worker completion identity mismatch"));
+                continue;
+            }
+            match self.finish(&running, done.result) {
+                Ok(()) => changed = true,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        first_error.map_or(Ok(changed), Err)
+    }
+
+    fn finish(&mut self, running: &Running, result: WorkResult) -> Result<()> {
+        let mut engine = Engine::for_phase(
+            &mut self.conn,
+            &self.repo,
+            &self.git,
+            &running.config.workers,
+            None,
+            self.clock,
+        )
+        .with_verifiers(&running.config.verifiers);
+        engine.worktrees = Some(&self.worktrees);
+        engine.finish_claim(&running.claim, result)
+    }
+
+    fn resume(&mut self, cards: &[Card], judge: &mut dyn LiveJudge, paused: bool) -> Result<bool> {
+        for card in cards {
+            let previous = match card.state {
+                CardState::Checking | CardState::RedCheck => Turn::Checking,
+                CardState::Judging if !paused => Turn::Judging,
+                CardState::Queued | CardState::Merging if !paused => Turn::Queued,
+                _ => continue,
+            };
+            if self.delays.later.contains_key(&card.id)
+                || (previous == Turn::Queued
+                    && self
+                        .delays
+                        .probe_after
+                        .is_some_and(|at| self.clock.now() < at))
+                || !self.eligible(card)?
+            {
+                continue;
+            }
+            let attempt = read::list_attempts_for_card(&self.conn, &card.id)?
+                .pop()
+                .ok_or(Error::Invalid("missing saved worker attempt"))?;
+            let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            self.places.set_mode(config.mode);
+            runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+            let turn = runtime::advance(
+                PhaseContext {
+                    paths: &self.paths,
+                    conn: &mut self.conn,
+                    canonical: &self.git,
+                    clock: self.clock,
+                },
+                card,
+                &attempt.id,
+                Some(&self.python),
+                Some(ReviewMode::Resident {
+                    judge,
+                    places: &mut self.places,
+                    delays: &mut self.delays,
+                }),
+            )?;
+            if turn != previous && turn != Turn::Idle {
+                return Ok(true);
+            }
+            // Unsupported criteria and temporary verifier failures leave the
+            // original result in place. Do not spin or starve independent work.
+            let delay = if turn == Turn::Judging { 60.0 } else { 10.0 };
+            self.delays
+                .later
+                .entry(card.id.clone())
+                .or_insert(self.clock.now() + delay);
+        }
+        Ok(false)
+    }
+
+    fn eligible(&self, c: &Card) -> Result<bool> {
+        Ok(!runtime::pending_stop(&self.paths)
+            && !read::active_stops(&self.conn)?.iter().any(|s| {
+                s.scope == "all" || (s.scope == "card" && s.target.as_deref() == Some(&c.id))
+            })
+            && read::get_goal(&self.conn, &c.goal_id)?
+                .is_some_and(|g| g.state == "active" && g.repo_id == self.repo)
+            && work::get_card_retry(&self.conn, &c.id)?
+                .is_none_or(|r| r.not_before <= self.clock.now()))
+    }
+
+    fn ready(&mut self, config: &Config) -> Result<bool> {
+        let runner = runtime::runner(&self.paths, &self.python)?;
+        let Some(full) = runtime::full_test(&self.conn, &self.repo)? else {
+            return Ok(true);
+        };
+        let input = Baseline {
+            tree: self.git.tree_of(crate::mergeq::MAIN_REF)?,
+            environment: runner.identity().to_owned(),
+            policy: config.snapshot.hash.clone(),
+            full,
+        };
+        if self.baseline.as_ref() == Some(&input) {
+            return Ok(true);
+        }
+        if !runner
+            .run(&self.git, &input.tree, &input.full, true)
+            .is_ok_and(|run| run.usable_baseline())
+            || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree
+        {
+            return Ok(false);
+        }
+        self.baseline = Some(input);
+        Ok(true)
+    }
+
+    fn dispatch(&mut self, cards: &[Card]) -> Result<bool> {
+        let now = self.clock.now();
+        if self.baseline_retry.is_some_and(|until| now < until) {
+            return Ok(false);
+        }
+        self.binding_retry.retain(|_, until| now < *until);
+        let mut checked = false;
+        for card in cards.iter().filter(|c| c.state == CardState::Ready) {
+            if self.delays.later.contains_key(&card.id)
+                || !self.eligible(card)?
+                || !rules::deps_ready(card, cards)
+            {
+                continue;
+            }
+            let mut config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            config
+                .workers
+                .retain(|o| !self.binding_retry.contains_key(&o.id));
+            if config.workers.is_empty() {
+                continue;
+            }
+            let policy = config
+                .snapshot
+                .files
+                .get("policy.toml")
+                .map_or("", String::as_str);
+            if card.spec.kind == CardKind::Build
+                && backpressure::blocked(&self.conn, &self.repo, policy) != Some(false)
+            {
+                continue;
+            }
+            if !checked {
+                runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+                if !self.ready(&config)? {
+                    self.baseline_retry = Some(self.clock.now() + 30.0);
+                    return Ok(false);
+                }
+                self.baseline_retry = None;
+                checked = true;
+            }
+            runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+            self.places.set_mode(config.mode);
+            self.sample(self.clock.now());
+            let mut engine = Engine::for_phase(
+                &mut self.conn,
+                &self.repo,
+                &self.git,
+                &config.workers,
+                None,
+                self.clock,
+            )
+            .with_verifiers(&config.verifiers);
+            engine.admission = Some(&mut self.places);
+            engine.worktrees = Some(&self.worktrees);
+            let mut bound = None;
+            let mut unavailable = None;
+            let claim = engine.claim_worker(&self.git, &card.id, |route| {
+                if runtime::pending_stop(&self.paths) {
+                    return false;
+                }
+                match self.pool.bind(&card.id, route) {
+                    Ok(seat) => bound = seat,
+                    Err(failure) => unavailable = Some((failure, route.clone())),
+                }
+                bound.is_some() && !runtime::pending_stop(&self.paths)
+            })?;
+            if let Some((failure, route)) = unavailable {
+                let now = self.clock.now();
+                let (reason, delay) = match failure {
+                    WorkerFailure::LoginRequired => ("worker login required", 60.0),
+                    WorkerFailure::Drift => ("worker binding unavailable", 60.0),
+                    _ => ("temporary worker binding failure", 30.0),
+                };
+                // A missing local adapter must not keep winning the ladder
+                // or permanently disable routes used by another installation.
+                self.binding_retry.insert(route.id.clone(), now + delay);
+                orch_store::write(&mut self.conn, |tx| {
+                    if matches!(
+                        failure,
+                        WorkerFailure::LimitReached | WorkerFailure::LimitUntil(_)
+                    ) {
+                        failure.apply_route(tx, &route, config.workers.iter(), now)?;
+                    }
+                    super::engine::event(
+                        tx,
+                        "admission_blocked",
+                        crate::events::Level::Warn,
+                        &[("host", "mac")],
+                        serde_json::json!({"reasons":[reason]}),
+                        now,
+                    )
+                })?;
+            }
+            let Some(claim) = claim else { continue };
+            let claim = Arc::new(claim);
+            let job = claim.work();
+            let id = job.attempt_id.to_owned();
+            let peak = prior_peak(&job.offering.harness, card.spec.kind, None, None);
+            let running = Running {
+                claim,
+                config,
+                peak,
+            };
+            self.places.gate.record_admit(&id, self.clock.now());
+            let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;
+            match self.pool.start(seat, Arc::clone(&running.claim)) {
+                Ok(()) => {
+                    self.running.insert(id, running);
+                }
+                Err(failure) => {
+                    self.places.gate.record_ended(&id);
+                    self.finish(&running, WorkResult::Infra(failure))?;
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}

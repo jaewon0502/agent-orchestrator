@@ -1,6 +1,5 @@
-//! A single named worker turn or check for an existing manager installation.
-//! The command takes IDs only. A tick cannot be substituted here: it can
-//! also run checks, consume a verdict and merge unrelated work.
+//! Named commands and the installation and continuation checks they share
+//! with the resident manager. A named request never advances another card.
 
 use std::fs;
 use std::io;
@@ -33,7 +32,7 @@ pub enum Turn {
     Retry,
 }
 
-struct WallClock;
+pub struct WallClock;
 impl Clock for WallClock {
     fn now(&self) -> f64 {
         epoch_now()
@@ -61,7 +60,7 @@ extern "C" fn request_stop(_: libc::c_int) {
     STOPPING.store(true, Ordering::Relaxed);
 }
 
-/// For the standalone worker command only. Before dispatch, decline a new
+/// For a standalone manager process. Before dispatch, decline a new
 /// launch on interruption. Once inside the adapter, let it drain or time out
 /// and reap its process group before releasing the manager lock.
 ///
@@ -179,20 +178,10 @@ fn open_phase(
             "invalid check request"
         }));
     }
-    let root = &paths.root;
-    let worktrees = root.join("worktrees");
-    if !owned(root, true) || !owned(&paths.db(), false) || !owned(&worktrees, true) {
-        return Err(Error::Invalid("manager state is missing or not private"));
-    }
     if pending_stop(paths) {
         return Ok(None);
     }
-    let _lock = ManagerLock::acquire(&paths.manager_lock(), std::process::id())
-        .map_err(|_| Error::Invalid("manager lock unavailable"))?;
-    let conn = orch_store::open(paths.db())?;
-    if orch_store::user_version(&conn)? != orch_store::SCHEMA_VERSION {
-        return Err(Error::Invalid("manager schema mismatch"));
-    }
+    let (_lock, conn) = lock_state(paths)?;
     if (worker && crate::control::paused(&conn)?)
         || read::active_stops(&conn)?
             .iter()
@@ -215,27 +204,58 @@ fn open_phase(
         return Ok(None);
     }
     let c = codec::card_from_row(&row)?;
-    let path = root.join("repos").join(format!("{repo}.git"));
-    if !owned(&root.join("repos"), true)
-        || !path.symlink_metadata().is_ok_and(|m| m.is_dir())
-        || !work::get_repo(&conn, repo)?.is_some_and(|r| Path::new(&r.canonical_path) == path)
-    {
-        return Err(Error::Invalid("unexpected canonical repository"));
-    }
-    let git = Git::new(&root.join("gitconfig"), GitOptions::default())
-        .map_err(|_| Error::Invalid("local git unavailable"))?;
-    let canonical = Canonical::new(git, &path);
-    let baseline = read::kv_get(&conn, &format!("repo:{repo}:integrity"))?
-        .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-    if !canonical.check_integrity(&baseline)?.is_empty() {
-        return Err(Error::Invalid("canonical repository changed"));
-    }
+    let canonical = registered(paths, &conn, repo)?;
     Ok(Some(Installation {
         conn,
         canonical,
         card: c,
         _lock,
     }))
+}
+
+pub(super) fn lock_state(paths: &StatePaths) -> Result<(ManagerLock, orch_store::Connection)> {
+    let root = &paths.root;
+    if !root.is_absolute()
+        || !owned(root, true)
+        || !owned(&paths.db(), false)
+        || !owned(&root.join("worktrees"), true)
+    {
+        return Err(Error::Invalid("manager state is missing or not private"));
+    }
+    let lock = ManagerLock::acquire(&paths.manager_lock(), std::process::id())
+        .map_err(|_| Error::Invalid("manager lock unavailable"))?;
+    let conn = orch_store::open(paths.db())?;
+    if orch_store::user_version(&conn)? != orch_store::SCHEMA_VERSION {
+        return Err(Error::Invalid("manager schema mismatch"));
+    }
+    Ok((lock, conn))
+}
+
+pub(super) fn registered(
+    paths: &StatePaths,
+    conn: &orch_store::Connection,
+    repo: &str,
+) -> Result<Canonical> {
+    if parse_id(repo, Some(Kind::Repo)).is_err() {
+        return Err(Error::Invalid("invalid repository"));
+    }
+    let root = &paths.root;
+    let path = root.join("repos").join(format!("{repo}.git"));
+    if !owned(&root.join("repos"), true)
+        || !path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !work::get_repo(conn, repo)?.is_some_and(|r| Path::new(&r.canonical_path) == path)
+    {
+        return Err(Error::Invalid("unexpected canonical repository"));
+    }
+    let git = Git::new(&root.join("gitconfig"), GitOptions::default())
+        .map_err(|_| Error::Invalid("local git unavailable"))?;
+    let canonical = Canonical::new(git, &path);
+    let baseline = read::kv_get(conn, &format!("repo:{repo}:integrity"))?
+        .ok_or(Error::Invalid("missing repository integrity baseline"))?;
+    if !canonical.check_integrity(&baseline)?.is_empty() {
+        return Err(Error::Invalid("canonical repository changed"));
+    }
+    Ok(canonical)
 }
 
 /// Run at most one explicitly named worker. Recheck the full ordered role
@@ -296,17 +316,7 @@ pub fn worker_with_environment<A: Adapter>(
         .get("policy.toml")
         .map_or("", String::as_str);
     let ready = if let Some(python) = python {
-        let local = runner(paths, python)?;
-        match full_test(&conn, repo)? {
-            None => true,
-            Some(criterion) => {
-                let base = canonical.tree_of(crate::mergeq::MAIN_REF)?;
-                local
-                    .run(&canonical, &base, &criterion, true)
-                    .is_ok_and(|run| run.usable_baseline())
-                    && canonical.tree_of(crate::mergeq::MAIN_REF)? == base
-            }
-        }
+        local_ready(paths, &conn, repo, &canonical, python)?
     } else {
         readiness::ready(&conn, &config.snapshot, &canonical, repo, epoch_now())
     };
@@ -412,13 +422,31 @@ pub fn finish_once(
     resume(paths, repo, card, attempt, Some(python), Some(finish))
 }
 
-fn runner(paths: &StatePaths, python: &Path) -> Result<super::local::Local> {
+fn local_ready(
+    paths: &StatePaths,
+    conn: &orch_store::Connection,
+    repo: &str,
+    canonical: &Canonical,
+    python: &Path,
+) -> Result<bool> {
+    let local = runner(paths, python)?;
+    let Some(criterion) = full_test(conn, repo)? else {
+        return Ok(true);
+    };
+    let base = canonical.tree_of(crate::mergeq::MAIN_REF)?;
+    Ok(local
+        .run(canonical, &base, &criterion, true)
+        .is_ok_and(|run| run.usable_baseline())
+        && canonical.tree_of(crate::mergeq::MAIN_REF)? == base)
+}
+
+pub(super) fn runner(paths: &StatePaths, python: &Path) -> Result<super::local::Local> {
     super::local::Local::new(python)
         .map(|runner| runner.with_stop(paths))
         .map_err(|_| Error::Invalid("local pytest preflight failed"))
 }
 
-fn full_test(
+pub(super) fn full_test(
     conn: &orch_store::Connection,
     repo: &str,
 ) -> Result<Option<crate::criteria::DoneCriterion>> {
@@ -431,7 +459,7 @@ fn full_test(
 }
 
 // A baseline or a test can run for a long time. Revalidate before dispatch.
-fn validate_environment(
+pub(super) fn validate_environment(
     conn: &orch_store::Connection,
     git: &Canonical,
     card: &crate::model::Card,
@@ -446,7 +474,7 @@ fn validate_environment(
     Ok(())
 }
 
-fn group_gone(pgid: i64) -> bool {
+pub(super) fn group_gone(pgid: i64) -> bool {
     let Ok(id) = i32::try_from(pgid) else {
         return false;
     };
@@ -484,13 +512,71 @@ fn resume(
     else {
         return Ok(Turn::Idle);
     };
-    let Some(a) = read::list_attempts_for_card(&conn, card)?
+    advance(
+        PhaseContext {
+            paths,
+            conn: &mut conn,
+            canonical: &canonical,
+            clock: &WallClock,
+        },
+        &c,
+        attempt,
+        python,
+        finish.map(ReviewMode::Named),
+    )
+}
+
+pub(super) struct PhaseContext<'a> {
+    pub paths: &'a StatePaths,
+    pub conn: &'a mut orch_store::Connection,
+    pub canonical: &'a Canonical,
+    pub clock: &'a dyn Clock,
+}
+
+/// Deadlines survive the short-lived engines used for different card roles.
+#[derive(Default)]
+pub(super) struct Delays {
+    pub later: std::collections::BTreeMap<String, f64>,
+    git_failures: u32,
+    pub probe_after: Option<f64>,
+}
+
+pub(super) enum ReviewMode<'a> {
+    Named(Finish<'a>),
+    Resident {
+        judge: &'a mut dyn super::ports::LiveJudge,
+        places: &'a mut dyn super::places::Admission,
+        delays: &'a mut Delays,
+    },
+}
+
+// Both command modes must validate the same durable worker classification,
+// Git objects, local evidence and candidate before any judgment or merge.
+pub(super) fn advance(
+    context: PhaseContext<'_>,
+    c: &crate::model::Card,
+    attempt: &str,
+    python: Option<&Path>,
+    finish: Option<ReviewMode<'_>>,
+) -> Result<Turn> {
+    let PhaseContext {
+        paths,
+        conn,
+        canonical,
+        clock,
+    } = context;
+    let card = c.id.as_str();
+    let repo = c.repo_id.as_str();
+    if parse_id(attempt, Some(Kind::Attempt)).is_err() {
+        return Err(Error::Invalid("invalid saved attempt"));
+    }
+    let Some(a) = read::list_attempts_for_card(conn, card)?
         .pop()
         .filter(|a| a.id == attempt)
     else {
         return Ok(Turn::Idle);
     };
-    let mark = super::end_mark::EndMark::load(&conn, attempt)?
+    let mark = super::end_mark::EndMark::load(conn, attempt)?
         .ok_or(Error::Invalid("missing worker classification"))?;
     let tree = a
         .result_tree
@@ -534,14 +620,14 @@ fn resume(
         return Err(Error::Invalid("blocked attempt cannot be reviewed"));
     }
     let config = python
-        .map(|_| applied::routes(&conn, kind_str(c.spec.kind)))
+        .map(|_| applied::routes(conn, kind_str(c.spec.kind)))
         .transpose()?;
-    let full_test = full_test(&conn, repo)?;
+    let full_test = full_test(conn, repo)?;
     let local = python.map(|path| runner(paths, path)).transpose()?;
     let place = match (&local, &config) {
         (Some(local), Some(config)) => Some(readiness::Place::local(local, &config.snapshot)),
         (None, None) => {
-            applied::snapshot_of(&conn).and_then(|s| readiness::place(&conn, &s, epoch_now()))
+            applied::snapshot_of(conn).and_then(|s| readiness::place(conn, &s, epoch_now()))
         }
         _ => return Err(Error::Invalid("missing local check configuration")),
     };
@@ -552,21 +638,39 @@ fn resume(
         local,
     };
     let workers = config.as_ref().map_or(&[][..], |c| &c.workers);
-    let mut engine = Engine::for_phase(&mut conn, repo, &canonical, workers, None, &WallClock);
+    let mut engine = Engine::for_phase(conn, repo, canonical, workers, None, clock);
     if pending_stop(paths) {
         return Ok(Turn::Idle);
     }
     if matches!(c.state, CardState::Checking | CardState::RedCheck) {
-        engine.check_attempt(&c, &engine.cards()?, &a, Some(&checks))?;
+        engine.check_attempt(c, &engine.cards()?, &a, Some(&checks))?;
     }
     if let (Some(finish), Some(config)) = (finish, &config) {
-        validate_environment(engine.conn, engine.git, &c, config)?;
+        validate_environment(engine.conn, engine.git, c, config)?;
         engine.local = Some(&checks);
-        engine.expected_verifier = Some(finish.expected_verifier);
-        engine.live_judge = Some(finish.judge);
+        let mut deadlines = None;
+        match finish {
+            ReviewMode::Named(finish) => {
+                engine.expected_verifier = Some(finish.expected_verifier);
+                engine.live_judge = Some(finish.judge);
+                let mut places = Places::new(finish.measure, config.mode);
+                places.sample(engine.now(), &[]);
+                engine.places = Some(places);
+            }
+            ReviewMode::Resident {
+                judge,
+                places,
+                delays,
+            } => {
+                engine.live_judge = Some(judge);
+                engine.admission = Some(places);
+                engine.git_failures = delays.git_failures;
+                engine.probe_after = delays.probe_after;
+                deadlines = Some(delays);
+            }
+        }
         engine.verifiers = &config.verifiers;
         engine.refresh_routes()?;
-        let mut places = Places::new(finish.measure, config.mode);
         if !pending_stop(paths) && !crate::control::paused(engine.conn)? && engine.due(card) {
             let cards = engine.cards()?;
             let current = cards
@@ -582,8 +686,6 @@ fn resume(
                     })?;
                     return Ok(Turn::Checking);
                 }
-                places.sample(engine.now(), &[]);
-                engine.places = Some(places);
                 engine.dispatch_judge(current, &cards, &a)?;
                 if current.spec.end_to_end
                     && !engine.interrupted()
@@ -602,8 +704,13 @@ fn resume(
                 engine.advance_queue(Some(card), false)?;
             }
         }
+        if let Some(delays) = deadlines {
+            delays.git_failures = engine.git_failures;
+            delays.probe_after = engine.probe_after;
+            delays.later.append(&mut engine.retry_at);
+        }
     }
-    let row = read::get_card(&conn, card)?.ok_or(Error::Invalid("card disappeared"))?;
+    let row = read::get_card(conn, card)?.ok_or(Error::Invalid("card disappeared"))?;
     match row.state.as_str() {
         "checking" | "red_check" => Ok(Turn::Checking),
         "judging" => Ok(Turn::Judging),

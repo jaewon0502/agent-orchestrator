@@ -1,6 +1,8 @@
 //! READY -> RUNNING -> CHECKING (or RED_CHECK) -> JUDGING.
 //! Hold blocked changes only after their checks and retain the snapshot for resume.
 
+use std::sync::Arc;
+
 use orch_contract::Outcome;
 use orch_store::read::{self, AttemptRow};
 use orch_store::work::{self, NewAttempt};
@@ -9,6 +11,7 @@ use orch_store::write::{IdKind, kv_set};
 use serde_json::{Value, json};
 
 use super::checker::{Checks, Evidence};
+use super::claim::{Claim, Inputs};
 use super::cli::Usage;
 use super::end_mark::{EndMark, Source};
 use super::engine::{
@@ -33,15 +36,98 @@ struct Completion<'a> {
     paths: Option<&'a crate::state::StatePaths>,
 }
 
+enum Scheduled {
+    Idle,
+    Held,
+    Issued(Box<Inputs>),
+}
+
 impl Engine<'_> {
     pub(super) fn schedule(&mut self, target: Option<(&str, &str)>) -> Result<bool> {
+        let scheduled = self.issue_worker(
+            self.cards()?,
+            target.map(|(card, _)| card),
+            target.map(|(_, offering)| offering),
+            |_| true,
+        )?;
+        let inputs = match scheduled {
+            Scheduled::Idle => return Ok(false),
+            Scheduled::Held => return Ok(true),
+            Scheduled::Issued(inputs) => inputs,
+        };
+        let job = inputs.work(self.git);
+        let result = self
+            .worker
+            .as_deref_mut()
+            .ok_or(Error::Invalid("worker is not connected"))?
+            .run(job);
+        if let Some(places) = &mut self.places {
+            places.gate.record_ended(job.attempt_id);
+        }
+        if let Err(e) = self.finish(job, result) {
+            // A failed store write may leave a live row even without a process restart.
+            self.recovered = false;
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Reserve the selected route before issuing an attempt. A busy seat
+    /// consumes no id, admission or retry budget.
+    pub(super) fn claim_worker(
+        &mut self,
+        git: &Arc<Canonical>,
+        card: &str,
+        bind: impl FnMut(&Offering) -> bool,
+    ) -> Result<Option<Claim>> {
+        self.check_repo()?;
+        if !std::ptr::eq(self.git, git.as_ref()) {
+            return Err(Error::Invalid("claim repository mismatch"));
+        }
+        self.refresh_routes()?;
+        if !self.due(card) || self.interrupted() || crate::control::paused(self.conn)? {
+            return Ok(None);
+        }
         let cards = self.cards()?;
+        let Some(c) = cards
+            .iter()
+            .find(|c| c.id == card && c.state == CardState::Ready)
+        else {
+            return Ok(None);
+        };
+        if !rules::deps_ready(c, &cards)
+            || !read::get_goal(self.conn, &c.goal_id)?
+                .is_some_and(|g| g.repo_id == self.repo && g.state == "active")
+            || read::list_running_attempts(self.conn)?
+                .iter()
+                .any(|a| a.card_id == card)
+        {
+            return Ok(None);
+        }
+        Ok(match self.issue_worker(cards, Some(card), None, bind)? {
+            Scheduled::Issued(inputs) => Some(Claim {
+                git: Arc::clone(git),
+                inputs,
+            }),
+            Scheduled::Idle | Scheduled::Held => None,
+        })
+    }
+
+    fn issue_worker(
+        &mut self,
+        cards: Vec<Card>,
+        target: Option<&str>,
+        expected: Option<&str>,
+        mut bind: impl FnMut(&Offering) -> bool,
+    ) -> Result<Scheduled> {
+        let cards: Arc<[Card]> = cards.into();
         let mut ready: Vec<_> = cards
             .iter()
-            .filter(|c| c.state == CardState::Ready && target.is_none_or(|(id, _)| id == c.id))
+            .enumerate()
+            .filter(|(_, c)| c.state == CardState::Ready && target.is_none_or(|id| id == c.id))
             .collect();
-        ready.sort_by(|a, b| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
-        for card in ready {
+        ready.sort_by(|(_, a), (_, b)| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        for (index, card) in ready {
             if !self.due(&card.id)
                 || cards.iter().any(|c| {
                     (c.lineage_id == card.lineage_id
@@ -104,38 +190,41 @@ impl Engine<'_> {
             };
             // The requested id is an assertion about the normal scheduler's
             // choice, never an override of policy, blocked routes or effort.
-            if target.is_some_and(|(_, expected)| expected != o.id) {
-                return Ok(false);
+            if expected.is_some_and(|id| id != o.id) {
+                return Ok(Scheduled::Idle);
             }
             let peak = crate::admission::prior_peak(&o.harness, card.spec.kind, None, None);
             if !self.may_start_worker(peak)? {
                 break;
             }
-            if self.attempt(card, &cards, o, effort.as_deref())? {
-                return Ok(true);
+            match self.attempt(index, &cards, o, effort.as_deref(), &mut bind)? {
+                Scheduled::Idle => continue,
+                issued => return Ok(issued),
             }
         }
-        Ok(false)
+        Ok(Scheduled::Idle)
     }
 
     fn attempt(
         &mut self,
-        c: &Card,
-        cards: &[Card],
+        index: usize,
+        cards: &Arc<[Card]>,
         o: &Offering,
         effort: Option<&str>,
-    ) -> Result<bool> {
+        bind: &mut impl FnMut(&Offering) -> bool,
+    ) -> Result<Scheduled> {
+        let c = &cards[index];
         if cards::placement_problem(&c.spec, cards::WORKER_RUNNERS).is_some() {
             self.hold(c, HoldKind::CardProblem, "no supported worker placement")?;
-            return Ok(true);
+            return Ok(Scheduled::Held);
         }
         let pins = if c.spec.kind == CardKind::Build {
             match self.pins(c, cards) {
                 Ok(Some((_, own))) => vec![own],
-                Ok(None) => return Ok(false),
+                Ok(None) => return Ok(Scheduled::Idle),
                 Err(e) => {
                     self.hold(c, HoldKind::Infra, &format!("cannot load acceptance: {e}"))?;
-                    return Ok(true);
+                    return Ok(Scheduled::Held);
                 }
             }
         } else {
@@ -144,7 +233,7 @@ impl Engine<'_> {
         let (base, start, seed) = {
             let _lock = match self.git.lock(LOCK) {
                 Ok(l) => l,
-                Err(LockError::Busy(_)) => return Ok(false),
+                Err(LockError::Busy(_)) => return Ok(Scheduled::Idle),
                 Err(e) => return Err(Error::Candidate(e.into())),
             };
             let base = self.git.rev_parse(MAIN_REF)?;
@@ -165,7 +254,7 @@ impl Engine<'_> {
                 HoldKind::CardProblem,
                 &format!("invalid start tree: {problems:?}"),
             )?;
-            return Ok(true);
+            return Ok(Scheduled::Held);
         }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
         let full_test = read::kv_get(self.conn, &format!("repo:{}:full_test", self.repo))?
@@ -177,6 +266,9 @@ impl Engine<'_> {
         let handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
         let e2e_after_build =
             c.spec.end_to_end && self.red_base(c, cards, &base).ok().flatten().is_some();
+        if self.interrupted() || !bind(o) || self.interrupted() {
+            return Ok(Scheduled::Idle);
+        }
         let now = self.now();
         let id = write(self.conn, |tx| {
             let id = work::issue_id(tx, IdKind::Attempt)?;
@@ -212,38 +304,70 @@ impl Engine<'_> {
             )?;
             Ok(id)
         })?;
-        let job = Work {
-            cards,
-            goal_prompt: &goal.prompt,
-            full_test: full_test.as_ref(),
-            handoff: handoff.as_ref(),
-            e2e_after_build,
-            git: self.git,
-            card: c,
-            attempt_id: &id,
-            offering: o,
-            effort,
-            base_sha: &base,
-            start_tree: &start,
-            seed_tree: seed.as_deref(),
-        };
         if let Some(places) = &mut self.places {
             places.gate.record_admit(&id, now);
         }
-        let result = self
-            .worker
-            .as_deref_mut()
-            .ok_or(Error::Invalid("worker is not connected"))?
-            .run(job);
-        if let Some(places) = &mut self.places {
-            places.gate.record_ended(&id);
+        Ok(Scheduled::Issued(Box::new(Inputs {
+            cards: Arc::clone(cards),
+            index,
+            goal_prompt: goal.prompt,
+            full_test,
+            handoff,
+            e2e_after_build,
+            attempt_id: id,
+            started_at: now,
+            offering: o.clone(),
+            effort: effort.map(str::to_owned),
+            base_sha: base,
+            start_tree: start,
+            seed_tree: seed,
+        })))
+    }
+
+    /// Only a still-current running attempt can consume a completion. An
+    /// existing end mark belongs to recovery, even if the row is still open.
+    pub(super) fn finish_claim(&mut self, claim: &Claim, result: WorkResult) -> Result<()> {
+        let job = claim.work();
+        let stale = || Error::Invalid("stale worker completion");
+        if !std::ptr::eq(self.git, job.git) || job.card.repo_id != self.repo {
+            return Err(stale());
         }
-        if let Err(e) = self.finish(job, result) {
-            // A failed store write may leave a live row even without a process restart.
-            self.recovered = false;
-            return Err(e);
+        let cards = self.cards()?;
+        let card = cards
+            .iter()
+            .find(|c| c.id == job.card.id)
+            .ok_or_else(stale)?;
+        let mut attempts = read::list_attempts_for_card(self.conn, &card.id)?;
+        let a = attempts.pop().ok_or_else(stale)?;
+        if card.state != CardState::Running
+            || card.goal_id != job.card.goal_id
+            || card.lineage_id != job.card.lineage_id
+            || card.spec != job.card.spec
+            || a.id != job.attempt_id
+            || a.lineage_id != card.lineage_id
+            || a.role != kind_str(card.spec.kind)
+            || a.offering_id != job.offering.id
+            || a.host_id != "local"
+            || a.base_sha != job.base_sha
+            || a.start_tree != job.start_tree
+            || a.started_at != claim.inputs.started_at
+            || a.ended_at.is_some()
+            || a.outcome.is_some()
+            || attempts.iter().any(|other| other.ended_at.is_none())
+            || work::attempt_end_mark(self.conn, job.attempt_id)?.is_some()
+        {
+            return Err(stale());
         }
-        Ok(true)
+        // The worker's immutable input may predate changes to siblings. Use
+        // their current states when a strike could hold a whole lineage.
+        self.finish(
+            Work {
+                card,
+                cards: &cards,
+                ..job
+            },
+            result,
+        )
     }
 
     fn finish(&mut self, job: Work<'_>, result: WorkResult) -> Result<()> {
@@ -288,7 +412,12 @@ impl Engine<'_> {
                     blocked = report.blocked_reason;
                 }
                 if turn.tree.is_none() {
-                    self.record_kept_worktree(c, id)?;
+                    if self.worktrees.is_none_or(|root| {
+                        root.symlink_metadata().is_ok_and(|m| m.is_dir())
+                            && root.join(id).symlink_metadata().is_ok_and(|m| m.is_dir())
+                    }) {
+                        self.record_kept_worktree(c, id)?;
+                    }
                     if blocked.is_none() {
                         if turn.refused {
                             failed = Some("worker tree refused".into());
