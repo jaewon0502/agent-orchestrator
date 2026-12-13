@@ -1228,8 +1228,10 @@ mod tests {
         );
         let v = ask(&mut c, &mut r, r#"{"v":1,"id":"l","op":"ux_lease"}"#);
         assert_eq!(v["error"]["code"], "conflict");
-        // A line over the cap ends the connection.
-        c.write_all(&vec![b'a'; MAX_MESSAGE_BYTES + 1]).unwrap();
+        // A line over the cap ends the connection. Exactly the cap with no newline is
+        // already over it, and the server reads every byte before it closes, so the
+        // write cannot race the close (macOS fails a write after it).
+        c.write_all(&vec![b'a'; MAX_MESSAGE_BYTES]).unwrap();
         let v = read(&mut r);
         assert_eq!(v["error"]["code"], "too_large");
         assert!(at_eof(&mut r));
