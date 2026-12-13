@@ -670,7 +670,10 @@ impl Engine<'_> {
                 return Ok(());
             };
             let builds = rules::red_check_builds(c, cards);
+            checks.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
             let outcome = checks.run(&job, place, &builds);
+            let now = self.now();
+            checks.save_baselines(self.conn, &c.repo_id, now)?;
             if super::runtime::pending_stop(checks.paths) {
                 return Ok(());
             }

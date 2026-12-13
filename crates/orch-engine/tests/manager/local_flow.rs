@@ -1,4 +1,6 @@
 //! Synthetic worker and judge around real Git, local pytest and JUnit.
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use orch_engine::criteria::{DoneCriterion, Expect};
@@ -231,6 +233,87 @@ fn verifier_transport_failure_is_retryable_and_a_real_rejection_strikes_once() {
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), start);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.calls.get(), 1);
+}
+
+#[test]
+fn main_full_test_baseline_is_measured_once_and_then_read_from_the_store() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pytest_runs");
+    let wrapper = dir.path().join("python3");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *'-m pytest -q'*) echo run >> '{}';; esac\nexec '{}' \"$@\"\n",
+            log.display(),
+            python.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let runs = || fs::read_to_string(&log).map_or(0, |s| s.lines().count());
+    let mut f = pair();
+    orch_store::write(&mut f.conn, |tx| {
+        kv_set(
+            tx,
+            "repo:R1:full_test",
+            &json!({"runner":"pytest","argv":["pytest","-q"]}),
+            Fixed.now(),
+        )
+    })
+    .unwrap();
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    assert_eq!(
+        local_worker(
+            &f,
+            &wrapper,
+            CARD,
+            Action::Change("test_calc.py", TEST, false)
+        )
+        .unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(
+        finish(&f, &wrapper, CARD, &mut judge).unwrap(),
+        Turn::Pinned
+    );
+    // The first dispatch measured main's full suite and stored it (DN-13).
+    let stored: (String, String) = f
+        .conn
+        .query_row(
+            "SELECT tree, outcome FROM check_results WHERE purpose='baseline'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored.0, f.git.tree_of(MAIN).unwrap());
+    assert_eq!(stored.1, "pass");
+    let before = runs();
+    let code = "def add(a, b):\n    return a + b\n";
+    assert_eq!(
+        local_worker(
+            &f,
+            &wrapper,
+            SIBLING,
+            Action::Change("calc.py", code, false)
+        )
+        .unwrap(),
+        Turn::Checking
+    );
+    // The next dispatch on the same main reads it instead of running it.
+    assert_eq!(runs(), before);
+    let build = attempt(&f, SIBLING);
+    assert_eq!(
+        check_local(&f.paths, "R1", SIBLING, &build, &wrapper).unwrap(),
+        Turn::Judging
+    );
+    // The check reads main's side from the store too: only the candidate ran.
+    assert_eq!(runs(), before + 1);
 }
 
 #[test]

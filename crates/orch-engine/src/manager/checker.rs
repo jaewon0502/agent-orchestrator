@@ -128,6 +128,7 @@ pub(super) struct Checks<'a> {
     pub local: Option<super::local::Local>,
     pub full_test: Option<DoneCriterion>,
     pub paths: &'a crate::state::StatePaths,
+    pub baselines: super::baseline::Baselines,
 }
 
 pub(super) struct Report {
@@ -150,6 +151,39 @@ impl Inspection {
 }
 
 impl Checks<'_> {
+    fn baseline_key(&self) -> Option<String> {
+        Some(super::readiness::full_test_key(
+            self.place.as_ref()?,
+            self.full_test.as_ref()?,
+        ))
+    }
+
+    /// r2places `load_baseline`, before a check job: main's stored full-test
+    /// runs of `tree`, so the job does not run them again (DN-13).
+    pub fn load_baseline(
+        &self,
+        conn: &orch_store::Connection,
+        repo: &str,
+        tree: &str,
+    ) -> Result<()> {
+        match self.baseline_key() {
+            Some(key) => self.baselines.load(conn, repo, tree, &key),
+            None => Ok(()),
+        }
+    }
+
+    /// r2places `save_baselines`, after a check job: store what it measured.
+    pub fn save_baselines(
+        &self,
+        conn: &mut orch_store::Connection,
+        repo: &str,
+        now: f64,
+    ) -> std::result::Result<(), orch_store::StoreError> {
+        match self.baseline_key() {
+            Some(key) => self.baselines.save(conn, repo, &key, now),
+            None => Ok(()),
+        }
+    }
     /// With no check place, only a non-executing failure can be applied (DN-19).
     pub fn early_failure(
         &self,
@@ -263,6 +297,7 @@ impl Checks<'_> {
                 job,
                 self.full_test.as_ref(),
                 builds,
+                &self.baselines,
             ));
         }
         // Only the reference's no-criteria, no-full-test case is complete

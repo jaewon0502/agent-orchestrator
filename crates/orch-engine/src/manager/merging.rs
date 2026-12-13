@@ -510,7 +510,11 @@ impl Engine<'_> {
                     flaky: 0,
                 })
             } else {
-                local.run(&job, place, &[])?
+                local.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
+                let outcome = local.run(&job, place, &[]);
+                let now = self.now();
+                local.save_baselines(self.conn, &c.repo_id, now)?;
+                outcome?
             };
             self.stops = read::active_stops(self.conn)?;
             if self.interrupted()

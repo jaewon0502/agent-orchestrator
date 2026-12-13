@@ -4,6 +4,7 @@ mod added;
 mod applied;
 mod attempt;
 mod backpressure;
+mod baseline;
 pub mod blind;
 pub mod checker;
 pub mod claim;

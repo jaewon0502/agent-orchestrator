@@ -316,7 +316,7 @@ pub fn worker_with_environment<A: Adapter>(
         .get("policy.toml")
         .map_or("", String::as_str);
     let ready = if let Some(python) = python {
-        local_ready(paths, &conn, repo, &canonical, python)?
+        local_ready(paths, &mut conn, repo, &canonical, python, &config.snapshot)?
     } else {
         readiness::ready(&conn, &config.snapshot, &canonical, repo, epoch_now())
     };
@@ -424,20 +424,41 @@ pub fn finish_once(
 
 fn local_ready(
     paths: &StatePaths,
-    conn: &orch_store::Connection,
+    conn: &mut orch_store::Connection,
     repo: &str,
     canonical: &Canonical,
     python: &Path,
+    policy: &applied::Snapshot,
 ) -> Result<bool> {
     let local = runner(paths, python)?;
     let Some(criterion) = full_test(conn, repo)? else {
         return Ok(true);
     };
     let base = canonical.tree_of(crate::mergeq::MAIN_REF)?;
-    Ok(local
-        .run(canonical, &base, &criterion, true)
-        .is_ok_and(|run| run.usable_baseline())
-        && canonical.tree_of(crate::mergeq::MAIN_REF)? == base)
+    let key = readiness::full_test_key(&readiness::Place::local(&local, policy), &criterion);
+    // r2places `_baseline_tick` and `load_baseline`: a stored collectable
+    // baseline of this main tree, interpreter and policy is enough (DN-13).
+    if super::baseline::stored(conn, repo, &base, &key)?.is_some() {
+        return Ok(true);
+    }
+    let Ok(run) = local.run(canonical, &base, &criterion, true) else {
+        return Ok(false);
+    };
+    if !run.usable_baseline() || canonical.tree_of(crate::mergeq::MAIN_REF)? != base {
+        return Ok(false);
+    }
+    let now = epoch_now();
+    orch_store::write(conn, |tx| {
+        super::baseline::save(
+            tx,
+            repo,
+            &base,
+            &key,
+            std::slice::from_ref(&run.report),
+            now,
+        )
+    })?;
+    Ok(true)
 }
 
 pub(super) fn runner(paths: &StatePaths, python: &Path) -> Result<super::local::Local> {
@@ -675,6 +696,7 @@ pub(super) fn advance(
         place,
         full_test,
         local,
+        baselines: super::baseline::Baselines::default(),
     };
     let workers = config.as_ref().map_or(&[][..], |c| &c.workers);
     let mut engine = Engine::for_phase(conn, repo, canonical, workers, None, clock);

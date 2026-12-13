@@ -148,12 +148,17 @@ impl Place {
 
 fn baseline_key(place: Place, criterion: &Value) -> Option<String> {
     let c = codec::criterion(criterion).ok()?;
+    Some(full_test_key(&place, &c))
+}
+
+/// r2places `_baseline_key`: the stored baseline's config key.
+pub(super) fn full_test_key(place: &Place, c: &DoneCriterion) -> String {
     let inputs = json!({
-        "full_test": codec::criterion_value(&c),
+        "full_test": codec::criterion_value(c),
         "place": place.parts(),
         "rules": CHECK_RULES_VERSION,
     });
-    Some(format!("ck1:{}", digest(&dumps(&inputs))))
+    format!("ck1:{}", digest(&dumps(&inputs)))
 }
 
 fn usable(raw: &str) -> Option<bool> {
