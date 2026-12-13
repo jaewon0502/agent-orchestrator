@@ -18,7 +18,7 @@ use orch_engine::router::Offering;
 
 const RULES: [&str; 3] = ["AGENTS.md", "nested/AgEntS.md", ".codex/config.toml"];
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -26,12 +26,12 @@ impl Drop for Scratch {
     }
 }
 
-fn private_dir(path: PathBuf) -> PathBuf {
+pub(super) fn private_dir(path: PathBuf) -> PathBuf {
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
     path.canonicalize().unwrap()
 }
 
-fn compile_fake(root: &Path, fixture: &str) -> PathBuf {
+pub(super) fn compile_fake(root: &Path, fixture: &str) -> PathBuf {
     let exe = root.join("fake-cli");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture);
     assert!(
@@ -47,7 +47,7 @@ fn compile_fake(root: &Path, fixture: &str) -> PathBuf {
     exe
 }
 
-fn repository(root: &Path) -> (Canonical, String, String) {
+pub(super) fn repository(root: &Path) -> (Canonical, String, String) {
     let git = Git::new(&root.join("global"), GitOptions::default()).unwrap();
     let repo = Canonical::new(git, &root.join("canonical.git"));
     repo.run(

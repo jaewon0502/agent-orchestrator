@@ -1,0 +1,384 @@
+//! Both subscription paths use real pins, process supervision and git snapshots.
+//! Bind only synthetic accounts and slot counts. No live detection or DB lookup.
+
+use super::codex::{Scratch, compile_fake, private_dir, repository};
+use WorkerFailure::{AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient};
+use orch::workers::{BindingResult, Bindings, Bound};
+use orch_adapter_agy::AgyAdapter;
+use orch_adapter_claude::ClaudeAdapter;
+use orch_engine::gitops::WIP_PREFIX;
+use orch_engine::manager::blind;
+use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
+use orch_engine::manager::ports::{Review, Verdict, Work, WorkResult, Worker, WorkerFailure};
+use orch_engine::manager::turn::{Google, Login, Subscription};
+use orch_engine::manager::worker_status::parse_worker_status;
+use orch_engine::mergeq::MAIN_REF;
+use orch_engine::model::{Card, CardKind, CardSpec, CardState};
+use orch_engine::router::Offering;
+use orch_engine::state::StatePaths;
+use std::ffi::OsStr;
+use std::fs;
+use std::hash::{BuildHasher, RandomState};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn install(paths: &StatePaths, harness: &str, version: &str) -> PathBuf {
+    let cli = private_dir(paths.root.join("cli"));
+    let directory = private_dir(cli.join(harness));
+    let bin = private_dir(directory.join(version));
+    let exe = compile_fake(&bin, "tests/coupling/subscription_fixture.rs");
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let stat = exe.metadata().unwrap();
+    let modified = stat.mtime() * 1_000_000_000 + stat.mtime_nsec();
+    // Use the platform checksum command so the fixture is independent of
+    // the resolver's own hash implementation.
+    #[cfg(target_os = "macos")]
+    let result = Command::new("shasum")
+        .args(["-a", "256"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    #[cfg(not(target_os = "macos"))]
+    let result = Command::new("sha256sum").arg(&exe).output().unwrap();
+    assert!(result.status.success());
+    let output = String::from_utf8(result.stdout).unwrap();
+    let hash = output.split_whitespace().next().unwrap();
+    let state = format!(
+        r#"{{"v":1,"harness":"{harness}","current":"{version}","versions":{{"{version}":{{"mode":"copy","exe":{exe:?},"size":{},"mtime_ns":{modified},"sha256":"sha256:{hash}"}}}}}}"#,
+        stat.len()
+    );
+    let pin = directory.join("state.json");
+    fs::write(&pin, state).unwrap();
+    fs::set_permissions(pin, fs::Permissions::from_mode(0o600)).unwrap();
+    exe
+}
+
+fn observe(root: &Path, harness: &str, card: &str, workdir: &Path, pid: u32) -> Option<()> {
+    assert!(matches!(harness, "claude" | "agy") && pid > 0);
+    assert_eq!(card, "C1");
+    assert!(workdir.starts_with(root.join("work")));
+    fs::write(root.join("observed"), harness).unwrap();
+    Some(())
+}
+
+fn bind(paths: &StatePaths, card: &str, offering: &Offering) -> BindingResult {
+    let account = paths.root.join("account");
+    if offering.harness == "claude" {
+        Ok(Subscription::bind(
+            paths,
+            card,
+            offering,
+            ClaudeAdapter,
+            &account,
+            Login::Claude,
+            observe,
+        )?
+        .map(|turn| Box::new(turn) as _))
+    } else {
+        let login = Login::Google {
+            slots: 2,
+            adapter: Google {
+                prepare: orch_adapter_agy::prepare_home,
+                finish: orch_adapter_agy::finish_home,
+                usage_ready: orch_adapter_agy::usage_ready,
+                usage_auth_error: orch_adapter_agy::usage_auth_error,
+                quota_headroom: orch_adapter_agy::quota_headroom,
+            },
+        };
+        Ok(
+            Subscription::bind(paths, card, offering, AgyAdapter, &account, login, observe)?
+                .map(|turn| Box::new(turn) as _),
+        )
+    }
+}
+
+struct Observe(Bound);
+
+impl Adapter for Observe {
+    fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure> {
+        self.0.workspace(offering)
+    }
+
+    fn invoke(&mut self, request: Request<'_>) -> Result<Response, Failure> {
+        let offering = request.offering;
+        let blocked = request.prompt.contains("BLOCKED_CASE");
+        let response = self.0.invoke(request)?;
+        assert!(matches!(self.0.workspace(offering), Err(Drift)));
+        let status = parse_worker_status(&response.message.as_str().into()).unwrap();
+        assert_eq!(status.status, if blocked { "blocked" } else { "done" });
+        assert_eq!(
+            status.blocked_reason.as_deref(),
+            blocked.then_some("missing_env")
+        );
+        assert_eq!(
+            response.usage,
+            Usage {
+                input: 100,
+                output: 20,
+                cache_read: 10,
+                cache_write: 0,
+                served_model: (offering.harness == "claude").then(|| offering.model.clone()),
+            }
+        );
+        Ok(response)
+    }
+}
+
+fn google_admission(paths: &StatePaths, offering: &Offering) {
+    let reserve = || bind(paths, "C1", offering);
+    assert!(matches!(reserve(), Err(LoginRequired)));
+    let home = private_dir(private_dir(paths.root.join("agy-homes")).join("1"));
+    let mode = paths.root.join("fixture-mode");
+    fs::write(home.join("memory"), "old").unwrap();
+    let seat = reserve().unwrap().unwrap();
+    assert!(reserve().unwrap().is_none());
+    // Admission takes a lease, but never starts the probe or prepares a home
+    // on the manager's dispatch thread.
+    assert!(home.join("memory").exists());
+    drop(seat);
+    let directory = private_dir(paths.root.join("preflight"));
+    let invoke = || {
+        let mut seat = reserve().unwrap().unwrap();
+        seat.invoke(Request {
+            workdir: &directory,
+            offering,
+            effort: offering.effort.as_deref(),
+            prompt: "must not reach a worker",
+            write_deny: &[],
+            timeout: std::time::Duration::from_secs(60),
+        })
+    };
+    for (case, reason) in [
+        ("signed-out", LoginRequired),
+        ("empty", Transient),
+        ("exhausted", LimitReached),
+    ] {
+        fs::write(&mode, case).unwrap();
+        assert!(
+            matches!(invoke(), Err(Failure::Infra(e)) if e == reason),
+            "{case}"
+        );
+        assert!(!home.join("memory").exists());
+    }
+    fs::write(&mode, "ready").unwrap();
+    let rules = home.join(".agents");
+    fs::create_dir(&rules).unwrap();
+    assert!(matches!(invoke(), Err(Failure::Infra(Drift))));
+    fs::remove_dir(rules).unwrap();
+    assert!(!paths.root.join("observed").exists());
+}
+
+fn exercise(harness: &str) {
+    let id = RandomState::new().hash_one(());
+    let root = Scratch(private_dir(
+        std::env::temp_dir().join(format!("orch-turn-{id:016x}")),
+    ));
+    let paths = StatePaths::new(private_dir(root.0.join("state")));
+    private_dir(private_dir(paths.root.join("account")).join(".claude"));
+    let mode = paths.root.join("fixture-mode");
+    fs::write(&mode, "ready").unwrap();
+    let claude = harness == "claude";
+    let (version, route, vendor) = if claude {
+        ("2.1.337", "claude_plan", "anthropic")
+    } else {
+        ("1.5.25", "google_plan", "google")
+    };
+    let offering = Offering {
+        id: Offering::make_id(harness, route, "writer", Some("high")),
+        harness: harness.into(),
+        route: route.into(),
+        model_alias: "writer".into(),
+        model: "test-model".into(),
+        effort: Some("high".into()),
+        model_vendor: vendor.into(),
+        limit_owner: format!("{vendor}:subscription"),
+    };
+    let bindings = Bindings {
+        claude: Some(bind),
+        agy: Some(bind),
+        codex: None,
+    };
+    let reserve = || bindings.bind(&paths, "C1", &offering);
+    assert!(matches!(reserve(), Err(Transient)));
+    let exe = install(&paths, harness, version);
+    let mut other = offering.clone();
+    other.limit_owner = "other:subscription".into();
+    assert!(matches!(bind(&paths, "C1", &other), Err(Drift)));
+    fs::write(paths.stop_request(), "").unwrap();
+    assert!(reserve().unwrap().is_none());
+    fs::remove_file(paths.stop_request()).unwrap();
+    if !claude {
+        google_admission(&paths, &offering);
+    }
+
+    let (git, base, start) = repository(&root.0);
+    let worktrees = private_dir(paths.root.join("work"));
+    let worker = |attempt: &str, case: &str| {
+        let mut spec = CardSpec::new(
+            "hidden-slug",
+            CardKind::Chore,
+            "Notes",
+            &format!("Write notes.txt {case}"),
+        );
+        spec.owns_paths.push("notes.txt".into());
+        let card = Card::new("C1", "G1", "R1", "hidden-lineage", spec, CardState::Running);
+        let mut worker = CliWorker {
+            adapter: Observe(reserve().unwrap().unwrap()),
+            worktrees: worktrees.clone(),
+        };
+        worker.run(Work {
+            git: &git,
+            card: &card,
+            cards: std::slice::from_ref(&card),
+            goal_prompt: "Document the work",
+            full_test: None,
+            handoff: None,
+            e2e_after_build: false,
+            attempt_id: attempt,
+            offering: &offering,
+            effort: offering.effort.as_deref(),
+            base_sha: &base,
+            start_tree: &start,
+            seed_tree: None,
+        })
+    };
+    let wip = |attempt: &str| git.ref_value(&format!("{WIP_PREFIX}{attempt}")).unwrap();
+    for (attempt, case) in [("A1", "DONE_CASE"), ("A2", "BLOCKED_CASE")] {
+        let result = worker(attempt, case);
+        assert!(
+            matches!(result, WorkResult::Collected(_)),
+            "{case}: {result:?}"
+        );
+        let mut files = git.ls_tree(&wip(attempt).unwrap()).unwrap();
+        assert_eq!(
+            files.remove(OsStr::new("notes.txt")).unwrap().oid,
+            git.blob_id(b"new notes\n").unwrap()
+        );
+        assert_eq!(files, git.ls_tree(&start).unwrap());
+        assert_eq!(
+            fs::read_to_string(paths.root.join("observed")).unwrap(),
+            harness
+        );
+    }
+    for (attempt, case, reason) in [
+        ("A3", "AUTH_FAILURE", LoginRequired),
+        ("A4", "TAMPER", Drift),
+        ("A5", "BAD_INIT", Drift),
+        (
+            "A6",
+            "QUOTA",
+            if claude {
+                LimitUntil(1_950_000_000)
+            } else {
+                LimitReached
+            },
+        ),
+    ] {
+        assert_eq!(worker(attempt, case), WorkResult::Infra(reason), "{case}");
+        assert!(wip(attempt).is_none());
+    }
+    if !claude {
+        fs::write(&mode, "ready").unwrap();
+        assert_eq!(worker("A7", "THROTTLED"), WorkResult::Infra(AgyQuotaLeft));
+        assert!(wip("A7").is_none());
+        assert_eq!(
+            worker("A8", "MAPPED_QUOTA"),
+            WorkResult::Infra(LimitReached)
+        );
+        assert!(wip("A8").is_none());
+        assert!(paths.root.join("catalog-probed").exists());
+        // A signed-out first slot may be replaced under the same deadline.
+        // The fixture requires a new probe and a lock on the second slot.
+        let second = private_dir(paths.root.join("agy-homes/2"));
+        fs::write(&mode, "fallback").unwrap();
+        assert!(matches!(worker("A9", "FALLBACK"), WorkResult::Collected(_)));
+        assert!(wip("A9").is_some());
+        assert!(!second.join("memory").exists());
+        assert!(paths.root.join("second-probed").exists());
+        fs::write(&mode, "ready").unwrap();
+    }
+    assert_eq!(fs::read_dir(&worktrees).unwrap().count(), 0);
+
+    // Judge the actual WIP tree. The fake rejects visible lineage, worker
+    // claims, command access, unhidden rules or a writable snapshot.
+    fs::remove_file(paths.root.join("observed")).unwrap();
+    let tree = git.tree_of(&wip("A1").unwrap()).unwrap();
+    let diff = git.diff_text::<&str>(&start, &tree, &[]).unwrap();
+    let card = Card::new(
+        "C1",
+        "G1",
+        "R1",
+        "hidden-lineage",
+        CardSpec::new("hidden-slug", CardKind::Chore, "Review", "Check notes"),
+        CardState::Judging,
+    );
+    let review = |case: &str| {
+        let job = Review {
+            git: &git,
+            card: &card,
+            goal_prompt: "Document the work",
+            attempt_id: "hidden-attempt",
+            offering: &offering,
+            from_tree: &start,
+            tree: &tree,
+            diff: &diff,
+        };
+        let mut bound = reserve().unwrap().unwrap();
+        let workspace = bound.workspace(&offering).unwrap();
+        blind::run(job, &format!("passed {case}"), &workspace, |req| {
+            bound.invoke_verifier(req)
+        })
+    };
+    let served_model = claude.then(|| offering.model.clone());
+    assert_eq!(
+        review(""),
+        Ok((
+            Verdict {
+                pass: true,
+                served_model: served_model.clone()
+            },
+            Default::default()
+        ))
+    );
+    let (verdict, (findings, tests)) = review("FAIL_CASE").unwrap();
+    assert_eq!(
+        verdict,
+        Verdict {
+            pass: false,
+            served_model
+        }
+    );
+    assert_eq!(findings[0]["path"], "notes.txt");
+    assert_eq!(tests, ["assert False"]);
+    assert_eq!(review("OUTSIDE"), Err(Drift));
+    assert_eq!(review("WRITER_TOOL"), Err(Drift));
+    for case in [
+        "PROSE_ONLY",
+        "DUPLICATE_OBJECT",
+        "DUPLICATE_STRING",
+        "BAD_DENIALS",
+        "BAD_STATUS",
+    ] {
+        assert_eq!(review(case), Err(Transient), "{case}");
+    }
+    if claude {
+        assert_eq!(review("WRONG_MODEL"), Err(Drift));
+    } else {
+        assert!(!paths.root.join("agy-homes/1/memory").exists());
+    }
+    assert!(!paths.root.join("observed").exists());
+    assert_eq!(git.rev_parse(MAIN_REF).unwrap(), base);
+    fs::write(exe, "changed").unwrap();
+    assert!(matches!(reserve(), Err(Drift)));
+}
+
+#[test]
+fn claude_managed_worker_and_blind_review() {
+    exercise("claude");
+}
+
+#[test]
+fn gemini_managed_worker_and_blind_review() {
+    exercise("agy");
+}

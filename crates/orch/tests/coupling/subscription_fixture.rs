@@ -1,0 +1,297 @@
+//! Standalone rustc fixture. Only the private copy under a synthetic installation runs.
+use std::env;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+fn probe(mode: &Path) -> io::Result<()> {
+    let (label, fraction) = match fs::read_to_string(mode)?.as_str() {
+        "empty" => {
+            println!(
+                r#"{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[]}}}}}}"#
+            );
+            return Ok(());
+        }
+        "signed-out" => {
+            eprintln!("Authentication required");
+            std::process::exit(3);
+        }
+        "exhausted" => ("test-model", 0),
+        "mapped" => ("Classic Flash", 0),
+        "ready" | "fallback" => ("test-model", 1),
+        _ => panic!("unexpected fixture mode"),
+    };
+    let group = format!(
+        r#"{{"description":"Models within this group: {label}","buckets":[{{"remaining_fraction":{fraction}}}]}}"#
+    );
+    println!(
+        r#"{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{group}]}}}}}}"#
+    );
+    Ok(())
+}
+
+fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
+    let cwd = env::current_dir()?;
+    if claude {
+        let source = if bad { "unexpected" } else { "none" };
+        let tools = if judge {
+            r#""Read","Glob","Grep""#
+        } else {
+            r#""Bash","Read","Write","Edit","Glob","Grep""#
+        };
+        println!(
+            r#"{{"type":"system","subtype":"init","cwd":{cwd:?},"model":"test-model","claude_code_version":"2.1.337","permissionMode":"default","tools":[{tools},"StructuredOutput"],"apiKeySource":"{source}","mcp_servers":[]}}"#
+        );
+    } else {
+        let mode = if bad {
+            "auto"
+        } else if judge {
+            "request-review"
+        } else {
+            "accept-edits"
+        };
+        println!(
+            r#"{{"event":"init","init":{{"cwd":{cwd:?},"model":"test-model","version":"1.5.25","permission_mode":"{mode}","sandbox_available":true}}}}"#
+        );
+    }
+    Ok(())
+}
+
+fn review(claude: bool, prompt: &str) -> io::Result<&'static str> {
+    assert!(!Path::new(".git").exists());
+    assert_eq!(fs::read_to_string("notes.txt")?, "new notes\n");
+    assert_eq!(
+        fs::metadata("notes.txt")?.permissions().mode() & 0o777,
+        0o444
+    );
+    for expected in [
+        "from=goal",
+        "from=diff",
+        "from=check_summary",
+        "+new notes",
+        "passed",
+    ] {
+        assert!(prompt.contains(expected));
+    }
+    for hidden in [
+        "test-model",
+        "hidden-attempt",
+        "hidden-slug",
+        "hidden-lineage",
+        "builder-claims",
+    ] {
+        assert!(!prompt.contains(hidden));
+    }
+    let file = if prompt.contains("OUTSIDE") {
+        "../outside"
+    } else {
+        "notes.txt"
+    };
+    let tool = match (claude, prompt.contains("WRITER_TOOL")) {
+        (true, false) => "Read",
+        (true, true) => "Write",
+        (false, false) => "view_file",
+        (false, true) => "run_command",
+    };
+    if claude {
+        println!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"{tool}","input":{{"file_path":"{file}"}}}}]}}}}"#
+        );
+    } else {
+        println!(
+            r#"{{"event":"step_update","step_update":{{"status":"done","tool_info":{{"name":"{tool}","parameters":{{"AbsolutePath":"{file}"}}}}}}}}"#
+        );
+    }
+    Ok(if prompt.contains("FAIL_CASE") {
+        r#"{"verdict":"FAIL","findings":[{"text":"Missing edge case","path":"notes.txt","severity":"high"}],"repro_tests":["assert False"]}"#
+    } else {
+        r#"{"verdict":"PASS","findings":[],"repro_tests":[]}"#
+    })
+}
+
+fn main() -> io::Result<()> {
+    let exe = env::current_exe()?;
+    let root = exe.ancestors().nth(4).unwrap();
+    let cli = exe.ancestors().nth(2).unwrap();
+    let claude = cli == root.join("cli/claude");
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    let mode = root.join("fixture-mode");
+    assert!(mode.is_file());
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GIT_ASKPASS",
+        "SSH_AUTH_SOCK",
+    ] {
+        assert!(env::var_os(key).is_none());
+    }
+    let args: Vec<_> = env::args().skip(1).collect();
+    if claude {
+        assert!(
+            env::var_os("CLAUDE_CONFIG_DIR")
+                .is_some_and(|s| Path::new(&s) == root.join("account/.claude"))
+        );
+        assert!(home.starts_with(root) && !home.starts_with(root.join("account")));
+        assert!(env::var("DISABLE_AUTOUPDATER").as_deref() == Ok("1"));
+    } else {
+        assert!(cli == root.join("cli/agy"));
+        let fallback = fs::read_to_string(&mode)? == "fallback";
+        let first = home == root.join("agy-homes/1");
+        assert!(first || (fallback && home == root.join("agy-homes/2")));
+        assert!(env::var("AGY_CLI_DISABLE_AUTO_UPDATE").as_deref() == Ok("true"));
+        // Both the usage command and the turn need a lease. Neither can
+        // inherit a previous turn's conversation, even for the same card.
+        assert!(
+            fs::File::open(home.with_extension("lock"))?
+                .try_lock()
+                .is_err()
+        );
+        assert!(!home.join("memory").exists());
+        fs::write(home.join("memory"), "synthetic carryover")?;
+        if args == ["usage", "--output-format", "json"] {
+            if fallback && first {
+                eprintln!("Authentication required");
+                std::process::exit(3);
+            }
+            if fallback {
+                fs::write(root.join("second-probed"), "")?;
+            }
+            return probe(&mode);
+        }
+        assert_eq!(first, !fallback);
+        if args == ["models"] {
+            assert_eq!(fs::read_to_string(&mode)?, "mapped");
+            fs::write(root.join("catalog-probed"), "")?;
+            println!("test-model\tClassic Flash");
+            return Ok(());
+        }
+    }
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    let option = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).unwrap()[1].as_str();
+    assert_eq!(option("--model"), "test-model");
+    assert_eq!(option("--effort"), "high");
+    assert_eq!(option("--input-format"), "stream-json");
+    assert_eq!(option("--output-format"), "stream-json");
+    let judge = option("--json-schema").contains("\"verdict\"");
+    let settings = Path::new(option("--settings"));
+    assert!(settings.starts_with(root));
+    let config = fs::read_to_string(settings)?;
+    if claude {
+        assert!(has("--safe-mode") && has("--strict-mcp-config"));
+        assert_eq!(has("--restricted"), judge);
+        assert_eq!(option("--permission-prompts"), "none");
+        assert_eq!(
+            option("--tools"),
+            if judge {
+                "Read,Glob,Grep"
+            } else {
+                "Bash,Read,Edit,Write,Glob,Grep"
+            }
+        );
+    } else {
+        assert!(has("--sandbox") && has("--disable-slash-commands"));
+        assert_eq!(has("--mode"), !judge);
+        if !judge {
+            assert_eq!(option("--mode"), "accept-edits");
+        }
+        assert!(config.contains(r#""useG1Credits":false"#));
+        assert!(config.contains(if judge {
+            "request-review"
+        } else {
+            "proceed-in-sandbox"
+        }));
+    }
+    assert!(!Path::new("AGENTS.md").exists() && !Path::new("nested/AgEntS.md").exists());
+    let mut prompt = String::new();
+    io::stdin().read_to_string(&mut prompt)?;
+    assert_eq!(prompt.lines().count(), 1);
+    assert!(prompt.ends_with('\n'));
+    assert!(prompt.contains(if claude {
+        r#""client_composed":true"#
+    } else {
+        r#""event":"user""#
+    }));
+    assert!(!args.iter().any(|a| a.contains("Write notes.txt")));
+    init(claude, judge, prompt.contains("BAD_INIT"))?;
+    if prompt.contains("AUTH_FAILURE") {
+        if claude {
+            println!(r#"{{"type":"assistant","error":"authentication_failed"}}"#);
+        } else {
+            eprintln!(r#"AGY_ERROR: {{"http_status":401}}"#);
+        }
+        std::process::exit(3);
+    }
+    if prompt.contains("QUOTA") || prompt.contains("THROTTLED") {
+        if claude {
+            println!(
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":1950000000}}}}"#
+            );
+        } else {
+            if prompt.contains("MAPPED_QUOTA") {
+                fs::write(&mode, "mapped")?;
+            } else if prompt.contains("QUOTA") {
+                fs::write(&mode, "exhausted")?;
+            }
+            eprintln!(r#"AGY_ERROR: {{"http_status":429}}"#);
+        }
+        std::process::exit(3);
+    }
+    if prompt.contains("TAMPER") {
+        fs::write(settings, "{}")?;
+    }
+    let report = if judge {
+        review(claude, &prompt)?
+    } else {
+        assert!(prompt.contains("Write notes.txt"));
+        fs::write("notes.txt", "new notes\n")?;
+        if prompt.contains("BLOCKED_CASE") {
+            r#"{"status":"blocked","blocked_reason":"missing_env","claims":{"done":"builder-claims","remaining":"waiting","caution":"","ruled_out":[]}}"#
+        } else {
+            r#"{"status":"done","claims":{"done":"builder-claims","remaining":"","caution":"","ruled_out":[]}}"#
+        }
+    };
+    let duplicate = r#"{"verdict":"FAIL","verdict":"PASS","findings":[],"repro_tests":[]}"#;
+    let answer = if prompt.contains("DUPLICATE_OBJECT") {
+        format!(r#""structured_output":{duplicate}"#)
+    } else if prompt.contains("DUPLICATE_STRING") {
+        format!(r#""structured_output":{duplicate:?}"#)
+    } else if prompt.contains("BAD_DENIALS") {
+        let field = if claude {
+            "permission_denials"
+        } else {
+            "denied_actions"
+        };
+        format!(r#""{field}":false,"structured_output":{report}"#)
+    } else if prompt.contains("PROSE_ONLY") {
+        format!(r#""result":{report:?}"#)
+    } else {
+        format!(r#""structured_output":{report}"#)
+    };
+    if claude {
+        let served = if prompt.contains("WRONG_MODEL") {
+            "other"
+        } else {
+            "test-model"
+        };
+        let flag = if prompt.contains("BAD_STATUS") {
+            r#""false""#
+        } else {
+            "false"
+        };
+        println!(
+            r#"{{"type":"result","subtype":"success","is_error":{flag},{answer},"modelUsage":{{"{served}":{{"inputTokens":100,"outputTokens":20,"cacheReadInputTokens":10}}}}}}"#
+        );
+    } else {
+        let status = if prompt.contains("BAD_STATUS") {
+            "FAILED"
+        } else {
+            "SUCCESS"
+        };
+        println!(
+            r#"{{"event":"result","result":{{"status":"{status}",{answer},"usage":{{"input_tokens":100,"output_tokens":20,"cache_read_tokens":10}}}}}}"#
+        );
+    }
+    Ok(())
+}
