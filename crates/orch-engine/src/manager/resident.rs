@@ -196,15 +196,25 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.stopping = true;
     }
 
+    /// Whether the manager has stopped admitting work, after a stop request or an
+    /// error that [`Self::step`] does not recover from.
+    #[must_use]
+    pub fn stopping(&self) -> bool {
+        self.stopping
+    }
+
     /// Collect every available completion and advance the next eligible card.
     /// Call again after a short wait on Idle or Draining.
     ///
     /// # Errors
-    /// Refuse further dispatch on an inconsistent completion, a changed
-    /// installation or a store error. Outstanding claims may still be drained.
+    /// Every failed tick. Like the reference, a git, pin, candidate or commit failure
+    /// leaves the manager running: the card it concerned was already backed off or held,
+    /// so call again. An inconsistent completion, a changed installation or a store
+    /// error refuses further dispatch ([`Self::stopping`]); outstanding claims may still
+    /// be drained.
     pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
         let result = self.tick(judge);
-        if result.is_err() {
+        if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.stopping = true;
         }
         result
@@ -535,4 +545,13 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         Ok(false)
     }
+}
+
+/// A tick failure that concerns one card's git work, which the next tick retries or has
+/// already held, rather than the manager's own state.
+fn recoverable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Git(_) | Error::Pin(_) | Error::Candidate(_) | Error::Commit(_)
+    )
 }

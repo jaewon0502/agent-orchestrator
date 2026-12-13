@@ -423,6 +423,52 @@ fn a_failed_main_probe_defers_merge_even_after_the_lock_is_gone() {
 }
 
 #[test]
+fn a_merge_error_backs_the_card_off_and_keeps_the_manager_admitting_work() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    // A busy main ref keeps the judged card in the queue; then break its merge.
+    let lock = f.git.path.join("refs/heads/main.lock");
+    fs::write(&lock, b"").unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "queued");
+    fs::remove_file(lock).unwrap();
+    // Refuse the step that records the commit intent, once the card is already merging.
+    f.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_commit BEFORE UPDATE OF status ON merges \
+             WHEN NEW.status = 'committing' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    clock.0.set(Fixed.now() + 60.);
+    // The queue backs the card off as an infrastructure failure and the tick reports the
+    // error, like the reference. The manager keeps admitting work afterwards.
+    let error = resident.step(&mut judge).unwrap_err();
+    assert!(error.to_string().contains("refused"), "{error}");
+    assert!(!resident.stopping());
+    assert_eq!(row(&f, CARD).state, "queued");
+    assert_eq!(
+        read::kv_get(&f.conn, &format!("card:{CARD}:infra_streak")).unwrap(),
+        Some(serde_json::json!(1))
+    );
+    f.conn.execute_batch("DROP TRIGGER refuse_commit;").unwrap();
+    clock.0.set(Fixed.now() + 600.);
+    assert_ne!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(f.records(), 1);
+}
+
+#[test]
 fn an_unavailable_binding_allows_the_next_policy_route_without_a_failed_attempt() {
     let Some(python) = pytest::python() else {
         return;
