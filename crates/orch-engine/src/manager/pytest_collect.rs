@@ -311,7 +311,7 @@ fn plugins(args: &[String]) -> impl Iterator<Item = String> {
     })
 }
 
-fn stops_early(args: &[String], mut stops: bool) -> bool {
+pub(super) fn stops_early(args: &[String], mut stops: bool) -> bool {
     let args = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
     for (i, arg) in args.iter().enumerate() {
         let next = args.get(i + 1).map_or("", String::as_str);

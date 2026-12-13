@@ -87,7 +87,7 @@ impl Engine<'_> {
     pub(super) fn recover_merges(&mut self) -> Result<(bool, Vec<String>)> {
         let actions = self.settle_committing()?;
         let mut changed = actions.iter().any(|(_, k)| *k != RecoveryKind::Skipped);
-        changed |= self.settle_goals(false)?;
+        changed |= self.settle_goals(false, None)?;
         let summary = actions
             .into_iter()
             .take(20)
@@ -110,16 +110,24 @@ impl Engine<'_> {
     }
 
     pub(super) fn dispatch_merges(&mut self) -> Result<bool> {
-        let now = self.now();
         let actions = self.settle_committing()?;
         let mut progress = actions.iter().any(|(_, k)| *k != RecoveryKind::Skipped);
         if actions.iter().any(|(_, k)| *k == RecoveryKind::Skipped) {
             return Ok(progress);
         }
-        progress |= self.settle_goals(true)?;
+        progress |= self.settle_goals(true, None)?;
         if self.probe_after.is_some() && !self.probe_main()? {
             return Ok(progress);
         }
+        self.advance_queue(None, progress)
+    }
+
+    pub(super) fn advance_queue(
+        &mut self,
+        target: Option<&str>,
+        mut progress: bool,
+    ) -> Result<bool> {
+        let now = self.now();
         let rows = work::list_queued_merges(self.conn, self.repo)?;
         if rows.is_empty() {
             return Ok(progress);
@@ -143,6 +151,9 @@ impl Engine<'_> {
                 .get(&row.card_id)
                 .filter(|c| matches!(c.state, CardState::Queued | CardState::Merging))
             else {
+                if target.is_some() {
+                    continue;
+                }
                 write(self.conn, |tx| failed(tx, row, "card left the queue", now))?;
                 progress = true;
                 continue;
@@ -152,6 +163,10 @@ impl Engine<'_> {
                 || !mergeq::merge_blockers(c, &cards).is_empty()
             {
                 continue;
+            }
+            // Respect queue order without advancing a different request.
+            if target.is_some_and(|id| id != c.id) || self.interrupted() {
+                return Ok(progress);
             }
             // MERGING with a still queued row also covers a restart before COMMITTING.
             if c.state == CardState::Queued {
@@ -330,7 +345,8 @@ impl Engine<'_> {
                 );
             }
             _ if reuse.needs_fresh_judge => {
-                let target = json!({"tree":tree,"from_tree":from,"head":cand.commit,"patch_id":cand.patch_id});
+                let target = json!({"tree":tree,"from_tree":from,"head":cand.commit,"patch_id":cand.patch_id,
+                    "attempt_id":a.id,"main":cand.main_old});
                 write(self.conn, |tx| {
                     failed(tx, row, reuse.code.as_str(), now)?;
                     kv_set(tx, &key(c, "judge_target"), &target, now)?;
@@ -378,30 +394,56 @@ impl Engine<'_> {
         } else {
             base.to_owned()
         };
-        let check = self
-            .checker
-            .as_deref_mut()
-            .ok_or(Error::Invalid("checker is not connected"))?
-            .check(Check {
-                git: self.git,
-                card: c,
-                attempt_id: cand
-                    .attempt_id
-                    .as_deref()
-                    .ok_or(Error::Invalid("missing attempt id"))?,
-                base_tree: base,
-                red_base_tree: None,
-                pin,
-                from_tree: &from,
-                tree: cand
-                    .tree
-                    .as_deref()
-                    .ok_or(Error::Invalid("cannot recheck conflict"))?,
-                recheck: true,
-                acceptance_paths: &paths,
-                test_ids: &ids,
-                required_test_ids: test_ids(c),
-            });
+        let job = Check {
+            git: self.git,
+            card: c,
+            attempt_id: cand
+                .attempt_id
+                .as_deref()
+                .ok_or(Error::Invalid("missing attempt id"))?,
+            base_tree: base,
+            red_base_tree: None,
+            pin,
+            from_tree: &from,
+            tree: cand
+                .tree
+                .as_deref()
+                .ok_or(Error::Invalid("cannot recheck conflict"))?,
+            recheck: true,
+            acceptance_paths: &paths,
+            test_ids: &ids,
+            required_test_ids: test_ids(c),
+        };
+        let check = if let Some(local) = self.local {
+            let place = local
+                .place
+                .as_ref()
+                .ok_or(Error::Invalid("missing local environment"))?;
+            let outcome = local.run(&job, place, &[])?;
+            self.stops = read::active_stops(self.conn)?;
+            if self.interrupted()
+                || self.stopped("card", &c.id)
+                || crate::control::paused(self.conn)?
+                || outcome.is_none()
+            {
+                let now = self.now();
+                write(self.conn, |tx| state(tx, c, "queued", now))?;
+                return Ok(false);
+            }
+            let report = outcome.expect("checked above");
+            if let Some(evidence) =
+                super::checker::Evidence::new(&report, &job, place, local.full_test.as_ref(), &[])
+            {
+                let now = self.now();
+                write(self.conn, |tx| evidence.recheck(tx, &job, now))?;
+            }
+            report.result
+        } else {
+            self.checker
+                .as_deref_mut()
+                .ok_or(Error::Invalid("checker is not connected"))?
+                .check(job)
+        };
         match check {
             CheckResult::CardProblem(s) => {
                 return self.merge_failed(c, row, cards, &s, Failure::Hold(HoldKind::CardProblem));
@@ -423,7 +465,7 @@ impl Engine<'_> {
         }
         let now = self.now();
         self.stops = read::active_stops(self.conn)?;
-        if self.stopped("card", &c.id) {
+        if self.stopped("card", &c.id) || self.interrupted() || crate::control::paused(self.conn)? {
             write(self.conn, |tx| state(tx, c, "queued", now))?;
             return Ok(false);
         }
@@ -445,6 +487,10 @@ impl Engine<'_> {
             self.probe_after = Some(now + 30.0);
             return Ok(false);
         }
+        if self.interrupted() {
+            write(self.conn, |tx| state(tx, c, "queued", now))?;
+            return Ok(false);
+        }
         let outcome = if cand.empty() {
             commit::close_in_main(self.conn, self.git, &row.id, cand, now)?
         } else {
@@ -453,7 +499,7 @@ impl Engine<'_> {
         match outcome {
             CommitOutcome::Merged => {
                 self.after_merge(&c.id)?;
-                self.settle_goals(true)?;
+                self.settle_goals(true, self.local.map(|_| c.goal_id.as_str()))?;
             }
             CommitOutcome::Requeued => {}
             CommitOutcome::Busy => {
@@ -608,14 +654,19 @@ impl Engine<'_> {
     }
 
     /// Idempotent after a crash between a durable MERGED and its follow-up.
-    fn settle_goals(&mut self, enqueue_e2e: bool) -> Result<bool> {
+    pub(super) fn settle_goals(
+        &mut self,
+        enqueue_e2e: bool,
+        only_goal: Option<&str>,
+    ) -> Result<bool> {
         let now = self.now();
         let cards = self.cards()?;
         let mut changed = false;
-        for c in cards
-            .iter()
-            .filter(|c| c.state == CardState::Pinned && c.spec.kind == CardKind::Test)
-        {
+        for c in cards.iter().filter(|c| {
+            c.state == CardState::Pinned
+                && c.spec.kind == CardKind::Test
+                && only_goal.is_none_or(|id| c.goal_id == id)
+        }) {
             if c.spec.end_to_end {
                 if enqueue_e2e && mergeq::e2e_gate(c, &cards).is_ok_and(|gate| gate.ready) {
                     write(self.conn, |tx| {
@@ -636,6 +687,9 @@ impl Engine<'_> {
             }
         }
         for goal in read::list_goals(self.conn, Some(self.repo), Some(&["active"]))? {
+            if only_goal.is_some_and(|id| goal.id != id) {
+                continue;
+            }
             let active: Vec<_> = read::list_cards(
                 self.conn,
                 read::CardFilter {

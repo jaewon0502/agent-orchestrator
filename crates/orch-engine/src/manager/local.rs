@@ -1,0 +1,759 @@
+//! Local pytest on a fresh copy of one immutable tree (§7.2, §8.1, §24.2).
+//! The interpreter is operator-selected. No executable, environment, or output
+//! path comes from a worker. The copy is disposable, not an OS sandbox.
+
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use crate::criteria::{self, DoneCriterion};
+use crate::gitops::{Canonical, check_oid};
+use crate::junit::{self, JunitReport, MAX_JUNIT_BYTES, PYTEST};
+use crate::model::CardKind;
+use crate::state::StatePaths;
+use crate::{cards, protected};
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+const TAIL: usize = 8 * 1024;
+const AST_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_TREE_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Local {
+    python: PathBuf,
+    identity: String,
+    shadows: Vec<String>,
+    stop: Option<StatePaths>,
+}
+
+/// Only these categories cross the execution boundary. Discard raw diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    Infra,
+    Invalid,
+    Failed,
+}
+
+impl From<io::Error> for Problem {
+    fn from(_: io::Error) -> Self {
+        Self::Infra
+    }
+}
+
+pub struct Run {
+    pub exit: i32,
+    pub report: JunitReport,
+}
+
+impl Run {
+    /// A new repository with no tests has a valid empty baseline (pytest 5).
+    /// A red but collectable base can still be compared with a candidate.
+    pub(super) fn usable_baseline(&self) -> bool {
+        !matches!(self.exit, 126 | 127) && self.report.collection_errors.is_empty()
+    }
+}
+
+struct CopyDir {
+    _root: tempfile::TempDir,
+    work: PathBuf,
+    out: File,
+}
+
+impl CopyDir {
+    fn new() -> Result<Self, Problem> {
+        let root = tempfile::Builder::new()
+            .prefix("orch-check-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let private = fs::canonicalize(root.path())?;
+        for name in ["home", "tmp", "out", "work"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(private.join(name))?;
+        }
+        Ok(Self {
+            _root: root,
+            work: private.join("work"),
+            out: File::open(private.join("out"))?,
+        })
+    }
+
+    fn export(&self, git: &Canonical, tree: &str) -> Result<(), Problem> {
+        check_oid(tree).map_err(|_| Problem::Invalid)?;
+        if git.tree_of(tree).map_err(|_| Problem::Infra)? != tree {
+            return Err(Problem::Invalid);
+        }
+        // Cap the sum of uncompressed blob sizes before writing the first file.
+        let sizes = git
+            .run(
+                &["ls-tree", "-r", "--format=%(objectsize)", tree],
+                Default::default(),
+            )
+            .map_err(|_| Problem::Infra)?;
+        let mut remaining = MAX_TREE_BYTES;
+        for size in std::str::from_utf8(&sizes.stdout)
+            .map_err(|_| Problem::Infra)?
+            .lines()
+        {
+            if size != "-" {
+                remaining = remaining
+                    .checked_sub(size.parse().map_err(|_| Problem::Infra)?)
+                    .ok_or(Problem::Infra)?;
+            }
+        }
+        // materialize uses raw blobs, preserving mode bits, gitlinks and links
+        // without honoring export-ignore, export-subst, or checkout filters.
+        git.materialize(tree, &self.work, "check", None)
+            .map_err(|_| Problem::Infra)?;
+        fs::remove_dir_all(self.work.join(".git"))?;
+        Ok(())
+    }
+
+    fn junit_path(&self) -> Result<String, Problem> {
+        criteria::random_junit_path(
+            self.work
+                .with_file_name("out")
+                .to_str()
+                .ok_or(Problem::Infra)?,
+        )
+        .ok_or(Problem::Infra)
+    }
+
+    fn command(&self, python: &Path) -> Result<Command, Problem> {
+        let path = std::env::join_paths([
+            python.parent().ok_or(Problem::Invalid)?,
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ])
+        .map_err(|_| Problem::Invalid)?;
+        let mut cmd = Command::new(python);
+        cmd.current_dir(&self.work)
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", self.work.with_file_name("home"))
+            .env("TMPDIR", self.work.with_file_name("tmp"))
+            .env("LANG", "C.UTF-8")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+            .stdin(Stdio::null())
+            .process_group(0);
+        Ok(cmd)
+    }
+
+    fn report(&self, path: &str, stdout: &[u8], baseline: bool) -> Result<JunitReport, Problem> {
+        let file = Path::new(path)
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or(Problem::Invalid)?;
+        let name = CString::new(file).map_err(|_| Problem::Invalid)?;
+        // SAFETY: the pre-spawn directory handle and single-component name
+        // stay live for openat. The returned fd has a single owner.
+        let fd = unsafe {
+            libc::openat(
+                self.out.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(Problem::Failed);
+        }
+        // SAFETY: openat returned a valid new fd and transfers ownership here.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_JUNIT_BYTES as u64 {
+            return Err(Problem::Failed);
+        }
+        let mut data = Vec::new();
+        file.take(MAX_JUNIT_BYTES as u64 + 1)
+            .read_to_end(&mut data)?;
+        let mut report = junit::parse_junit(&data, Some(PYTEST), MAX_JUNIT_BYTES)
+            .map_err(|_| Problem::Failed)?;
+        let output = String::from_utf8_lossy(stdout);
+        if !baseline && junit::pytest_output_problem(&report, &output).is_some() {
+            return Err(Problem::Failed);
+        }
+        report.deselected = junit::pytest_deselected(&output);
+        Ok(report)
+    }
+}
+
+// Keep only a tail for pytest. For AST and probe data a cut must never be
+// interpreted as a complete answer. Nonblocking reads also bound the wait
+// when a background descendant inherits a descriptor.
+struct Pipe {
+    read: UnixStream,
+    buf: Vec<u8>,
+    limit: usize,
+    cut: bool,
+}
+
+impl Pipe {
+    fn new(limit: usize) -> io::Result<(Self, Stdio)> {
+        let (read, write) = UnixStream::pair()?;
+        read.set_nonblocking(true)?;
+        Ok((
+            Self {
+                read,
+                buf: Vec::new(),
+                limit,
+                cut: false,
+            },
+            Stdio::from(OwnedFd::from(write)),
+        ))
+    }
+
+    fn drain(&mut self) -> io::Result<bool> {
+        let mut chunk = [0; TAIL];
+        for _ in 0..16 {
+            match self.read.read(&mut chunk) {
+                Ok(0) => return Ok(false),
+                Ok(n) => {
+                    let excess = (self.buf.len() + n).saturating_sub(self.limit);
+                    if excess != 0 {
+                        self.cut = true;
+                        self.buf.drain(..excess);
+                    }
+                    self.buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+}
+
+struct Output {
+    exit: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl Local {
+    /// Select a trusted Python environment and verify pytest, JUnit and the
+    /// imports of the local test runner against synthetic files only.
+    ///
+    /// # Errors
+    /// Returns a refusal for a relative interpreter or an unusable environment.
+    pub fn new(python: &Path) -> Result<Self, Problem> {
+        if !python.is_absolute() {
+            return Err(Problem::Invalid);
+        }
+        let meta = python.metadata()?;
+        if !meta.is_file() || meta.mode() & 0o111 == 0 || meta.mode() & 0o022 != 0 {
+            return Err(Problem::Invalid);
+        }
+        // Do not resolve the last symlink: the venv containing it selects pytest.
+        let python = python
+            .parent()
+            .ok_or(Problem::Invalid)?
+            .canonicalize()?
+            .join(python.file_name().ok_or(Problem::Invalid)?);
+        let mut local = Self {
+            python,
+            identity: String::new(),
+            shadows: vec![],
+            stop: None,
+        };
+        local.probe().map_err(|_| Problem::Infra)?;
+        Ok(local)
+    }
+
+    #[must_use]
+    pub fn with_stop(mut self, paths: &StatePaths) -> Self {
+        self.stop = Some(paths.clone());
+        self
+    }
+
+    #[must_use]
+    pub fn interrupted(&self) -> bool {
+        self.stop.as_ref().is_some_and(super::runtime::pending_stop)
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    #[must_use]
+    pub fn shadows(&self) -> &[String] {
+        &self.shadows
+    }
+
+    #[must_use]
+    pub fn python(&self) -> &Path {
+        &self.python
+    }
+
+    fn execute(
+        &self,
+        mut cmd: Command,
+        timeout: Duration,
+        limit: usize,
+    ) -> Result<Output, Problem> {
+        let (mut out, stdout) = Pipe::new(limit)?;
+        let (mut err, stderr) = Pipe::new(TAIL)?;
+        if self.interrupted() {
+            return Err(Problem::Infra);
+        }
+        let mut child = cmd.stdout(stdout).stderr(stderr).spawn()?;
+        let pgid = child.id() as libc::pid_t;
+        drop(cmd);
+        let start = Instant::now();
+        let result = (|| {
+            loop {
+                if self.interrupted() || start.elapsed() >= timeout {
+                    return Err(Problem::Infra);
+                }
+                let busy = out.drain()? | err.drain()?;
+                if out.cut && limit > TAIL {
+                    return Err(Problem::Infra);
+                }
+                if let Some(status) = child.try_wait()? {
+                    return status.code().ok_or(Problem::Infra);
+                }
+                if !busy {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        })();
+        // SAFETY: process_group(0) assigned this child its own process group.
+        // Reap on every exit path, including timeout and stop.
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+        child.wait()?;
+        let exit = result?;
+        for _ in 0..16 {
+            if !(out.drain()? | err.drain()?) {
+                if out.cut && limit > TAIL {
+                    break;
+                }
+                return Ok(Output {
+                    exit,
+                    stdout: out.buf,
+                    stderr: err.buf,
+                });
+            }
+        }
+        Err(Problem::Infra)
+    }
+
+    /// Execute exactly one pytest criterion on a fresh copy of the checked tree.
+    ///
+    /// # Errors
+    /// Malformed commands are refused. Infrastructure errors do not count as
+    /// worker failures. A missing or inconsistent candidate report does.
+    pub fn run(
+        &self,
+        git: &Canonical,
+        tree: &str,
+        criterion: &DoneCriterion,
+        baseline: bool,
+    ) -> Result<Run, Problem> {
+        if criterion.runner != PYTEST
+            || !cards::criterion_problems(criterion, CardKind::Chore).is_empty()
+        {
+            return Err(Problem::Invalid);
+        }
+        let dir = CopyDir::new()?;
+        let plan =
+            criteria::inject_junit(criterion, &dir.junit_path()?).map_err(|_| Problem::Invalid)?;
+        let prefix = match plan.argv.first().map(String::as_str) {
+            Some("pytest" | "py.test") => 1,
+            Some("python" | "python3") => 3,
+            _ => return Err(Problem::Invalid),
+        };
+        dir.export(git, tree)?;
+        let mut cmd = dir.command(&self.python)?;
+        cmd.args(["-B", "-m", "pytest"])
+            .args(&plan.argv[prefix..])
+            .envs(plan.env);
+        let output = self.execute(cmd, CHECK_TIMEOUT, TAIL)?;
+        let report = dir.report(&plan.junit_path, &output.stdout, baseline)?;
+        Ok(Run {
+            exit: output.exit,
+            report,
+        })
+    }
+
+    pub(super) fn parse_ast(&self, source: &[u8]) -> Result<String, Problem> {
+        if source.len() > AST_LIMIT {
+            return Err(Problem::Infra);
+        }
+        let dir = CopyDir::new()?;
+        fs::write(dir.work.join("input.py"), source)?;
+        let mut cmd = dir.command(&self.python)?;
+        // ast.parse(data) in the reference does not enable type comments.
+        cmd.args([
+            "-I",
+            "-S",
+            "-B",
+            "-m",
+            "ast",
+            "--no-type-comments",
+            "input.py",
+        ]);
+        let output = self.execute(cmd, PROBE_TIMEOUT, AST_LIMIT)?;
+        if output.exit != 0 {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let syntax = stderr.lines().last().is_some_and(|line| {
+                ["SyntaxError:", "IndentationError:", "TabError:"]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+            });
+            return Err(if syntax {
+                Problem::Failed
+            } else {
+                Problem::Infra
+            });
+        }
+        String::from_utf8(output.stdout).map_err(|_| Problem::Infra)
+    }
+
+    fn probe(&mut self) -> Result<(), Problem> {
+        // Measure this interpreter, never the repository's Python. The fixture
+        // reports the modules visible before and after pytest adds src/ to
+        // sys.path. Keep built-in protections even on a narrower installation.
+        let mut names: BTreeSet<String> = protected::builtin_shadow_names().into_iter().collect();
+        let mut identity = Sha256::new();
+        identity.update(b"local-pytest-v1\0");
+        identity.update(self.python.as_os_str().as_encoded_bytes());
+        let meta = self.python.metadata()?;
+        identity.update(meta.dev().to_le_bytes());
+        identity.update(meta.ino().to_le_bytes());
+        identity.update(meta.mtime().to_le_bytes());
+        identity.update(meta.mtime_nsec().to_le_bytes());
+        // Modules present before -m cannot be replaced by a file in the copy.
+        // Include installed versions in the evidence key, never in diagnostics.
+        let blank = CopyDir::new()?;
+        let mut cmd = blank.command(&self.python)?;
+        cmd.args([
+            "-I",
+            "-B",
+            "-c",
+            concat!(
+                "import sys\nprint(*sorted(sys.modules))\n",
+                "from importlib.metadata import distributions\n",
+                "print(sorted((d.name, d.version) for d in distributions()))"
+            ),
+        ]);
+        let env = self.execute(cmd, PROBE_TIMEOUT, 256 * 1024)?;
+        if env.exit != 0 {
+            return Err(Problem::Infra);
+        }
+        identity.update(&env.stdout);
+        let startup: BTreeSet<_> = std::str::from_utf8(&env.stdout)
+            .map_err(|_| Problem::Infra)?
+            .lines()
+            .next()
+            .ok_or(Problem::Infra)?
+            .split_ascii_whitespace()
+            .collect();
+        for (name, config) in [
+            ("pytest.ini", "[pytest]\npythonpath = src\n"),
+            (
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\npythonpath = [\"src\"]\n",
+            ),
+            ("pytest.toml", "[pytest]\npythonpath = [\"src\"]\n"),
+        ] {
+            let dir = CopyDir::new()?;
+            fs::create_dir(dir.work.join("src"))?;
+            fs::write(dir.work.join(name), config)?;
+            fs::write(
+                dir.work.join("conftest.py"),
+                "import sys\ninitial = set(sys.modules)\n",
+            )?;
+            fs::write(
+                dir.work.join("test_probe.py"),
+                r#"import conftest, pytest, sys
+
+def test_ready():
+    print("\nVERSIONS", sys.version.split()[0], pytest.__version__)
+    names = sys.stdlib_module_names.difference(sys.builtin_module_names)
+    print("ROOT", *sorted(names.intersection(sys.modules)))
+    print("SRC", *sorted(names.intersection(sys.modules).difference(conftest.initial)))
+
+def test_red():
+    assert {"a": 1} == {"a": 2}
+"#,
+            )?;
+            let path = dir.junit_path()?;
+            let mut cmd = dir.command(&self.python)?;
+            cmd.args([
+                "-B",
+                "-m",
+                "pytest",
+                "-qs",
+                "-p",
+                "no:cacheprovider",
+                "-o",
+                "junit_family=xunit1",
+            ])
+            .arg(format!("--junitxml={path}"));
+            let result = self.execute(cmd, PROBE_TIMEOUT, 64 * 1024)?;
+            let report = dir.report(&path, &result.stdout, false)?;
+            if result.exit != 1
+                || report.passed() != 1
+                || report.failed() != 1
+                || report.collected() != 2
+            {
+                return Err(Problem::Infra);
+            }
+            let data = std::str::from_utf8(&result.stdout).map_err(|_| Problem::Infra)?;
+            let field = |key: &str| {
+                data.lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .ok_or(Problem::Infra)
+            };
+            identity.update(field("VERSIONS ")?);
+            let root = field("ROOT ")?;
+            if root.is_empty() {
+                return Err(Problem::Infra);
+            }
+            names.extend(
+                root.split_ascii_whitespace()
+                    .filter(|n| !startup.contains(n))
+                    .map(String::from),
+            );
+            names.extend(
+                field("SRC")?
+                    .split_ascii_whitespace()
+                    .map(|n| format!("src/{n}")),
+            );
+        }
+        self.shadows = names.into_iter().collect();
+        identity.update(self.shadows.join("\n"));
+        self.identity = identity
+            .finalize()
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/pytest.rs"]
+pub(super) mod test_python;
+
+#[cfg(test)]
+pub(super) struct TestLocal {
+    runner: Local,
+    _python: test_python::Python,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestLocal {
+    type Target = Local;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runner
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_local() -> Option<TestLocal> {
+    let python = test_python::python()?;
+    Some(TestLocal {
+        runner: Local::new(&python).expect("local pytest preflight"),
+        _python: python,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::criteria::Expect;
+    use crate::gitops::{CollectOpts, Git, GitOptions};
+    use std::os::unix::fs::symlink;
+
+    const PASS: &str =
+        r#"<testsuite name="pytest"><testcase classname="t" name="a" file="t.py"/></testsuite>"#;
+
+    #[test]
+    fn only_original_directory_regular_single_link_bounded_reports_are_trusted() {
+        let dir = CopyDir::new().unwrap();
+        let path = dir.junit_path().unwrap();
+        assert_ne!(path, dir.junit_path().unwrap());
+        let read = || dir.report(&path, &[], false);
+        assert_eq!(read(), Err(Problem::Failed));
+        let real = dir.work.join("forged.xml");
+        fs::write(&real, PASS).unwrap();
+        symlink(&real, &path).unwrap();
+        assert_eq!(read(), Err(Problem::Failed));
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&real, &path).unwrap();
+        assert_eq!(read(), Err(Problem::Failed));
+        fs::remove_file(&path).unwrap();
+        File::create(&path)
+            .unwrap()
+            .set_len(MAX_JUNIT_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(read(), Err(Problem::Failed));
+        fs::remove_file(&path).unwrap();
+        let out = dir.work.with_file_name("out");
+        fs::rename(&out, dir.work.with_file_name("old")).unwrap();
+        fs::create_dir(&out).unwrap();
+        fs::write(&path, PASS).unwrap();
+        assert_eq!(read(), Err(Problem::Failed));
+    }
+
+    #[test]
+    fn summary_mismatch_is_fatal_only_for_candidate_runs() {
+        let dir = CopyDir::new().unwrap();
+        let path = dir.junit_path().unwrap();
+        fs::write(&path, PASS).unwrap();
+        let tail =
+            b"1 passed, 3 deselected\n=== short test summary info ===\nFAILED t.py::a - boom\n";
+        assert_eq!(dir.report(&path, tail, false), Err(Problem::Failed));
+        assert_eq!(dir.report(&path, tail, true).unwrap().deselected, 3);
+        fs::write(&path, "<not-a-report/>").unwrap();
+        assert_eq!(dir.report(&path, tail, true), Err(Problem::Failed));
+    }
+
+    #[test]
+    fn relative_interpreters_are_refused_and_timeout_reaps_the_child() {
+        assert!(matches!(
+            Local::new(Path::new("python3")),
+            Err(Problem::Invalid)
+        ));
+        let dir = CopyDir::new().unwrap();
+        let local = Local {
+            python: "/bin/sleep".into(),
+            identity: String::new(),
+            shadows: Vec::new(),
+            stop: None,
+        };
+        let mut command = dir.command(local.python()).unwrap();
+        command.arg("30");
+        let before = Instant::now();
+        assert!(matches!(
+            local.execute(command, Duration::from_millis(60), TAIL),
+            Err(Problem::Infra)
+        ));
+        assert!(before.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn fresh_preflight_repeats_the_same_identity_and_bounded_pipes_do_not_deadlock() {
+        let Some(local) = test_local() else { return };
+        let other = Local::new(local.python()).unwrap();
+        assert_eq!(local.identity(), other.identity());
+        let dir = CopyDir::new().unwrap();
+        let mut cmd = dir.command(local.python()).unwrap();
+        cmd.args([
+            "-I",
+            "-S",
+            "-c",
+            concat!(
+                "import sys\n",
+                "sys.stderr.buffer.write(b'e'*1048576)\n",
+                "sys.stdout.buffer.write(b'o'*1048576 + b'end')"
+            ),
+        ]);
+        let result = local.execute(cmd, PROBE_TIMEOUT, TAIL).unwrap();
+        assert_eq!(result.exit, 0);
+        assert_eq!(result.stdout.len(), TAIL);
+        assert!(result.stdout.ends_with(b"end"));
+        assert_eq!(result.stderr.len(), TAIL);
+    }
+
+    #[test]
+    fn real_pytest_gets_only_the_git_tree_and_a_private_environment() {
+        let Some(local) = test_local() else { return };
+        assert_eq!(local.identity().len(), 64);
+        assert!(local.shadows().iter().any(|s| s == "pytest"));
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join(".gitattributes"), "test_run.py export-ignore\n").unwrap();
+        fs::write(
+            source.join("test_run.py"),
+            r#"import os
+from pathlib import Path
+
+def test_ok():
+    assert not Path('.git').exists()
+    assert not Path('seen').exists()
+    assert Path.home().parent == Path.cwd().parent
+    assert os.getenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD') == '1'
+    assert os.getenv('GIT_TERMINAL_PROMPT') == '0'
+    assert 'ORCH_TEST_PYTHON' not in os.environ
+    assert 'CARGO_MANIFEST_DIR' not in os.environ
+    Path('seen').touch()
+
+def test_red():
+    assert False
+"#,
+        )
+        .unwrap();
+        let tree = git.collect_tree(&source, &CollectOpts::default()).unwrap();
+        fs::remove_dir_all(&source).unwrap();
+        let mut check = DoneCriterion {
+            runner: PYTEST.into(),
+            argv: vec!["pytest".into(), "-k".into(), "test_ok".into()],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        let run = local.run(&git, &tree, &check, false).unwrap();
+        assert_eq!(
+            (run.exit, run.report.passed(), run.report.deselected),
+            (0, 1, 1)
+        );
+        check.argv = vec!["python3".into(), "-m".into(), "pytest".into()];
+        let run = local.run(&git, &tree, &check, false).unwrap();
+        assert_eq!(
+            (run.exit, run.report.passed(), run.report.failed()),
+            (1, 1, 1)
+        );
+        for arg in ["--junitxml=own.xml", "../other", "-pfoo", "-c"] {
+            check.argv = vec!["pytest".into(), arg.into()];
+            assert!(matches!(
+                local.run(&git, &tree, &check, false),
+                Err(Problem::Invalid)
+            ));
+        }
+        assert!(
+            local
+                .parse_ast(b"raise RuntimeError('not executed')")
+                .unwrap()
+                .contains("Raise")
+        );
+        assert!(local.parse_ast(b"# type: ignored\nx = 1").is_ok());
+        assert_eq!(local.parse_ast(b"def broken("), Err(Problem::Failed));
+        let paths = StatePaths::new(root.path().to_owned());
+        fs::write(paths.stop_request(), []).unwrap();
+        let local = local.clone().with_stop(&paths);
+        assert!(local.interrupted());
+        assert_eq!(local.parse_ast(b"pass"), Err(Problem::Infra));
+    }
+}

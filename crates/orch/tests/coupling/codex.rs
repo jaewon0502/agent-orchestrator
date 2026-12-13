@@ -31,10 +31,9 @@ fn private_dir(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap()
 }
 
-fn compile_fake(root: &Path) -> PathBuf {
-    let exe = root.join("fake-worker");
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../orch-engine/tests/fixtures/fake_codex.rs");
+fn compile_fake(root: &Path, fixture: &str) -> PathBuf {
+    let exe = root.join("fake-cli");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture);
     assert!(
         Command::new("rustc")
             .args(["--edition=2024", "-Dwarnings"])
@@ -108,7 +107,7 @@ fn codex_worker_snapshots_only_completed_turns() {
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-coupling-{id:016x}")),
     ));
-    let exe = compile_fake(&root.0);
+    let exe = compile_fake(&root.0, "../orch-engine/tests/fixtures/fake_codex.rs");
     let (git, base, start) = repository(&root.0);
     let original = git.ls_tree(&start).unwrap();
     assert_eq!(original.len(), RULES.len());
@@ -198,4 +197,93 @@ fn codex_worker_snapshots_only_completed_turns() {
     first.unlock().unwrap();
     assert_eq!(fs::read_dir(worker.worktrees).unwrap().count(), 0);
     assert_eq!(git.rev_parse(MAIN_REF).unwrap(), base);
+}
+
+#[test]
+fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
+    use orch::verifier::Verifier;
+    use orch_engine::manager::ports::{LiveJudge, Review, Verdict};
+    use std::os::unix::fs::symlink;
+
+    let id = RandomState::new().hash_one(());
+    let root = Scratch(private_dir(
+        std::env::temp_dir().join(format!("orch-review-{id:016x}")),
+    ));
+    let exe = compile_fake(&root.0, "tests/coupling/fake_verifier.rs");
+    let (git, base, start) = repository(&root.0);
+    let source = root.0.join("source");
+    fs::write(source.join("notes.txt"), "new notes\n").unwrap();
+    symlink("notes.txt", source.join("shortcut")).unwrap();
+    let tree = git.collect_tree(&source, &CollectOpts::default()).unwrap();
+    let diff = git.diff_text::<&str>(&start, &tree, &[]).unwrap();
+    let offering = Offering {
+        id: Offering::make_id("codex", "codex_chatgpt", "critic", Some("high")),
+        harness: "codex".into(),
+        route: "codex_chatgpt".into(),
+        model_alias: "critic".into(),
+        model: "test-critic".into(),
+        effort: Some("high".into()),
+        model_vendor: "openai".into(),
+        limit_owner: "openai:subscription".into(),
+    };
+    let seats = ["first", "second"].map(|name| private_dir(root.0.join(name)));
+    let mut judge = Verifier::new(&exe, &seats);
+    let [first, second] = seats.each_ref().map(|p| File::open(p).unwrap());
+    first.try_lock().unwrap();
+    second.try_lock().unwrap();
+    let card = Card::new(
+        "C1",
+        "G1",
+        "R1",
+        "hidden-lineage",
+        CardSpec::new("hidden-slug", CardKind::Chore, "Review", "Check notes"),
+        CardState::Judging,
+    );
+    let job = || Review {
+        git: &git,
+        card: &card,
+        goal_prompt: "Check notes",
+        attempt_id: "hidden-attempt",
+        offering: &offering,
+        from_tree: &start,
+        tree: &tree,
+        diff: &diff,
+    };
+    assert_eq!(
+        judge.try_judge(job(), "passed"),
+        Err(WorkerFailure::Transient)
+    );
+    second.unlock().unwrap();
+    assert_eq!(
+        judge.try_judge(job(), "passed"),
+        Ok(Verdict {
+            pass: true,
+            served_model: None
+        })
+    );
+    assert_eq!(judge.details(), Default::default());
+    assert_eq!(
+        judge.try_judge(job(), "passed FAIL_CASE"),
+        Ok(Verdict {
+            pass: false,
+            served_model: None
+        })
+    );
+    let (findings, repro) = judge.details();
+    assert_eq!(findings[0]["path"], "notes.txt");
+    assert_eq!(repro, ["assert False"]);
+    assert_eq!(
+        judge.try_judge(job(), "passed INVALID"),
+        Err(WorkerFailure::Transient)
+    );
+    assert_eq!(judge.details(), Default::default());
+    assert_eq!(
+        judge.try_judge(job(), "passed DRIFT"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(git.rev_parse(MAIN_REF).unwrap(), base);
+    assert_eq!(
+        fs::read_to_string(source.join("notes.txt")).unwrap(),
+        "new notes\n"
+    );
 }

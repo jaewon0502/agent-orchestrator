@@ -56,8 +56,85 @@ impl Engine<'_> {
         } else {
             vec![]
         };
+        if self.local.is_some() && !self.current_target(card, att, cards, &globs)? {
+            return Ok(false);
+        }
         let target = self.target(card, att, &globs)?;
         self.review(card, cards, att, &target)
+    }
+
+    // Only a merge candidate may replace the original judgment target. A
+    // pin must always describe the tested worker tree. Rebuild from the
+    // attempt instead of trusting a delayed target from the card's KV row.
+    fn current_target(
+        &mut self,
+        c: &Card,
+        a: &AttemptRow,
+        cards: &[Card],
+        globs: &[String],
+    ) -> Result<bool> {
+        let key = key(c, "judge_target");
+        let Some(target) = read::kv_get(self.conn, &key)?.filter(|v| !v.is_null()) else {
+            return Ok(true);
+        };
+        if c.spec.kind == CardKind::Test || target["attempt_id"] != a.id {
+            return Err(Error::Invalid("unexpected judgment target"));
+        }
+        let parent = target["main"]
+            .as_str()
+            .ok_or(Error::Invalid("missing target base"))?;
+        let head = target["head"]
+            .as_str()
+            .ok_or(Error::Invalid("missing target head"))?;
+        crate::gitops::check_oid(head).map_err(|_| Error::Invalid("invalid target head"))?;
+        if self.git.rev_parse(&format!("{head}^"))? != parent {
+            return Err(Error::Invalid("invalid target parent"));
+        }
+        let tree = a
+            .result_tree
+            .as_deref()
+            .ok_or(Error::Invalid("missing result tree"))?;
+        if self.git.rev_parse(mergeq::MAIN_REF)? != parent {
+            // Main moved again during the wait. Re-enter the queue with the
+            // original patch and let reuse_decision choose the next target.
+            let (patch, _) =
+                mergeq::verdict_patch_id(self.git, &a.start_tree, tree, globs, Some(LOCK))?;
+            let now = self.now();
+            write(self.conn, |tx| {
+                kv_set(tx, &key, &Value::Null, now)?;
+                work::enqueue_merge(tx, &c.repo_id, &c.id, Some(&patch), now)?;
+                state(tx, c, "queued", now)
+            })?;
+            return Ok(false);
+        }
+        let pins = self.pins(c, cards)?;
+        let candidate = mergeq::build_candidate(
+            self.git,
+            &mergeq::BuildInput {
+                card: c,
+                base_commit: &a.base_sha,
+                start_tree: &a.start_tree,
+                result_tree: tree,
+                acceptance_globs: globs,
+                own_globs: pins.as_ref().map(|(_, own)| own.paths.as_slice()),
+                judged_head: None,
+                main_ref: mergeq::MAIN_REF,
+                stamp: mergeq::Stamp {
+                    attempt_id: Some(&a.id),
+                    ..Default::default()
+                },
+                lock_timeout: LOCK,
+            },
+        )?;
+        if candidate.main_old != parent
+            || target["from_tree"] != self.git.tree_of(parent)?
+            || candidate.tree.is_none()
+            || target["tree"].as_str() != candidate.tree.as_deref()
+            || target["patch_id"] != candidate.patch_id
+        {
+            return Err(Error::Invalid("stale candidate for judgment"));
+        }
+        Ok(true)
     }
 
     fn target(&self, c: &Card, a: &AttemptRow, globs: &[String]) -> Result<Target> {
@@ -88,6 +165,19 @@ impl Engine<'_> {
                     mergeq::verdict_patch_id(self.git, &a.start_tree, &tree, globs, Some(LOCK))?;
                 (a.start_tree.clone(), tree, head, patch)
             };
+        if self.local.is_some() {
+            for oid in [&from, &tree, &head] {
+                crate::gitops::check_oid(oid)
+                    .map_err(|_| Error::Invalid("invalid judgment target"))?;
+            }
+            if self.git.tree_of(&head)? != tree
+                || self.git.tree_of(&from)? != from
+                || mergeq::verdict_patch_id(self.git, &from, &tree, globs, Some(LOCK))?.0
+                    != patch_id
+            {
+                return Err(Error::Invalid("inconsistent judgment target"));
+            }
+        }
         let diff = self.git.diff_text(&from, &tree, globs)?;
         let cid = content_id(&diff);
         Ok(Target {
@@ -170,24 +260,58 @@ impl Engine<'_> {
         let Some((o, rank)) = router::select_verify(available, &builds) else {
             return Ok(false);
         };
-        if rank == Diversity::SameModelFresh {
+        if rank == Diversity::SameModelFresh || self.expected_verifier.is_some_and(|id| id != o.id)
+        {
             return Ok(false);
         }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
-        let v = self
-            .judge
-            .as_deref_mut()
-            .ok_or(Error::Invalid("judge is not connected"))?
-            .judge(Review {
-                git: self.git,
-                card: c,
-                goal_prompt: &goal.prompt,
-                attempt_id: &a.id,
-                offering: o,
-                from_tree: &t.from,
-                tree: &t.tree,
-                diff: &t.diff,
-            });
+        let summary = read::kv_get(self.conn, &key(c, "check_summary"))?;
+        let summary = summary.as_ref().and_then(Value::as_str).unwrap_or_default();
+        if self.local.is_some() {
+            let peak =
+                crate::admission::prior_peak(&o.harness, c.spec.kind, Some(false), Some(false));
+            if !self.may_start_worker(peak)?
+                || self.interrupted()
+                || crate::control::paused(self.conn)?
+            {
+                return Ok(false);
+            }
+            if summary.is_empty() {
+                return Err(Error::Invalid("missing check summary"));
+            }
+        }
+        let review = Review {
+            git: self.git,
+            card: c,
+            goal_prompt: &goal.prompt,
+            attempt_id: &a.id,
+            offering: o,
+            from_tree: &t.from,
+            tree: &t.tree,
+            diff: &t.diff,
+        };
+        let (outcome, (findings, repro_tests)) = if let Some(judge) = self.live_judge.as_deref_mut()
+        {
+            (judge.try_judge(review, summary), judge.details())
+        } else {
+            let judge = self
+                .judge
+                .as_deref_mut()
+                .ok_or(Error::Invalid("judge is not connected"))?;
+            (Ok(judge.judge(review)), Default::default())
+        };
+        if self.local.is_some() {
+            self.refresh_routes()?;
+            if self.interrupted()
+                || !self.due(&c.id)
+                || !self.available(o)
+                || crate::control::paused(self.conn)?
+            {
+                return Ok(false);
+            }
+        }
+        let v =
+            outcome.map_err(|_| Error::Invalid("verifier did not return a trusted decision"))?;
         let served = v
             .served_model
             .as_deref()
@@ -226,8 +350,8 @@ impl Engine<'_> {
             diversity: diversity.as_str(),
             rubric_version: "default",
             verdict: if v.pass { "PASS" } else { "FAIL" },
-            findings: &[],
-            repro_tests: &[],
+            findings: &findings,
+            repro_tests: &repro_tests,
             cost_usd: None,
             content_id: Some(&t.cid),
         };

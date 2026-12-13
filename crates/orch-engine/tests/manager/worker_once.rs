@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
+#[path = "local_flow.rs"]
+mod local_flow;
+
 const WRITER: &str = "codex.codex_chatgpt.writer.high";
 const SECOND: &str = "codex.codex_chatgpt.other.high";
 

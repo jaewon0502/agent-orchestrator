@@ -26,6 +26,9 @@ pub enum Turn {
     Idle,
     Checking,
     Judging,
+    Pinned,
+    Queued,
+    Merged,
     Held,
     Retry,
 }
@@ -77,7 +80,9 @@ pub fn install_stop_handlers() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn pending_stop(paths: &StatePaths) -> bool {
+/// Recheck immediately before a supervised child is handed to an adapter.
+#[must_use]
+pub fn pending_stop(paths: &StatePaths) -> bool {
     STOPPING.load(Ordering::Relaxed)
         || !matches!(paths.stop_request().symlink_metadata(), Err(e) if e.kind()==io::ErrorKind::NotFound)
 }
@@ -134,6 +139,7 @@ pub fn codex_homes(paths: &StatePaths) -> Result<Vec<PathBuf>> {
 enum Phase {
     Worker,
     Check,
+    Finish,
 }
 
 impl Phase {
@@ -141,6 +147,10 @@ impl Phase {
         match self {
             Self::Worker => matches!(state, "waiting" | "ready"),
             Self::Check => matches!(state, "checking" | "red_check"),
+            Self::Finish => matches!(
+                state,
+                "checking" | "red_check" | "judging" | "queued" | "merging"
+            ),
         }
     }
 }
@@ -244,6 +254,23 @@ pub fn worker_once<A: Adapter>(
     measure: &mut dyn FnMut() -> Option<MacPoint>,
     bind: impl FnOnce(&Offering) -> std::result::Result<Option<A>, WorkerFailure>,
 ) -> Result<Turn> {
+    worker_with_environment(paths, repo, card, expected, None, measure, bind)
+}
+
+/// Like worker_once, but optionally require a live local preflight and a
+/// collectable baseline on current main before any account can be bound.
+///
+/// # Errors
+/// Refuses invalid registrations, policy, interpreter and worker requests.
+pub fn worker_with_environment<A: Adapter>(
+    paths: &StatePaths,
+    repo: &str,
+    card: &str,
+    expected: &str,
+    python: Option<&Path>,
+    measure: &mut dyn FnMut() -> Option<MacPoint>,
+    bind: impl FnOnce(&Offering) -> std::result::Result<Option<A>, WorkerFailure>,
+) -> Result<Turn> {
     if expected.is_empty() {
         return Err(Error::Invalid("invalid worker request"));
     }
@@ -268,12 +295,30 @@ pub fn worker_once<A: Adapter>(
         .files
         .get("policy.toml")
         .map_or("", String::as_str);
-    if !readiness::ready(&conn, &config.snapshot, &canonical, repo, epoch_now())
+    let ready = if let Some(python) = python {
+        let local = runner(paths, python)?;
+        match full_test(&conn, repo)? {
+            None => true,
+            Some(criterion) => {
+                let base = canonical.tree_of(crate::mergeq::MAIN_REF)?;
+                local
+                    .run(&canonical, &base, &criterion, true)
+                    .is_ok_and(|run| run.usable_baseline())
+                    && canonical.tree_of(crate::mergeq::MAIN_REF)? == base
+            }
+        }
+    } else {
+        readiness::ready(&conn, &config.snapshot, &canonical, repo, epoch_now())
+    };
+    if !ready
         || (c.spec.kind == CardKind::Build
             && backpressure::blocked(&conn, repo, policy) != Some(false))
         || pending_stop(paths)
     {
         return Ok(Turn::Idle);
+    }
+    if python.is_some() {
+        validate_environment(&conn, &canonical, &c, &config)?;
     }
     let Some(adapter) = bind(selected).map_err(|e| {
         Error::Invalid(match e {
@@ -322,6 +367,111 @@ pub fn worker_once<A: Adapter>(
 /// Refuses unregistered repositories, inconsistent attempt state and read
 /// failures. No worker, judge, merge or repository command is dispatched.
 pub fn check_once(paths: &StatePaths, repo: &str, card: &str, attempt: &str) -> Result<Turn> {
+    resume(paths, repo, card, attempt, None, None)
+}
+
+/// Run the named attempt's checks on disposable local copies with the operator's
+/// explicit Python executable. This command never calls a model or merges.
+///
+/// # Errors
+/// Requires a valid registered installation and a working local pytest.
+pub fn check_local(
+    paths: &StatePaths,
+    repo: &str,
+    card: &str,
+    attempt: &str,
+    python: &Path,
+) -> Result<Turn> {
+    resume(paths, repo, card, attempt, Some(python), None)
+}
+
+/// An operator names the expected verifier. It cannot override routing.
+pub struct Finish<'a> {
+    pub expected_verifier: &'a str,
+    pub judge: &'a mut dyn super::ports::LiveJudge,
+    pub measure: &'a mut dyn FnMut() -> Option<MacPoint>,
+}
+
+/// Advance this result through checks, at most one blind judgment, and at
+/// most one merge of that same card. May be resumed after a queue wait.
+///
+/// # Errors
+/// Invalid state, unusable tools or a missing trusted verdict. A transport
+/// failure must leave the completed worker result available to retry.
+pub fn finish_once(
+    paths: &StatePaths,
+    repo: &str,
+    card: &str,
+    attempt: &str,
+    python: &Path,
+    finish: Finish<'_>,
+) -> Result<Turn> {
+    if finish.expected_verifier.is_empty() {
+        return Err(Error::Invalid("missing verifier offering"));
+    }
+    resume(paths, repo, card, attempt, Some(python), Some(finish))
+}
+
+fn runner(paths: &StatePaths, python: &Path) -> Result<super::local::Local> {
+    super::local::Local::new(python)
+        .map(|runner| runner.with_stop(paths))
+        .map_err(|_| Error::Invalid("local pytest preflight failed"))
+}
+
+fn full_test(
+    conn: &orch_store::Connection,
+    repo: &str,
+) -> Result<Option<crate::criteria::DoneCriterion>> {
+    read::kv_get(conn, &format!("repo:{repo}:full_test"))?
+        .filter(|v| !v.is_null())
+        .as_ref()
+        .map(codec::criterion)
+        .transpose()
+        .map_err(|_| Error::Invalid("invalid full test criterion"))
+}
+
+// A baseline or a test can run for a long time. Revalidate before dispatch.
+fn validate_environment(
+    conn: &orch_store::Connection,
+    git: &Canonical,
+    card: &crate::model::Card,
+    config: &applied::Config,
+) -> Result<()> {
+    let active = applied::routes(conn, kind_str(card.spec.kind))?;
+    let baseline = read::kv_get(conn, &format!("repo:{}:integrity", card.repo_id))?
+        .ok_or(Error::Invalid("missing repository integrity baseline"))?;
+    if config.snapshot != active.snapshot || !git.check_integrity(&baseline)?.is_empty() {
+        return Err(Error::Invalid("repository or applied policy changed"));
+    }
+    Ok(())
+}
+
+fn group_gone(pgid: i64) -> bool {
+    let Ok(id) = i32::try_from(pgid) else {
+        return false;
+    };
+    if id <= 1 {
+        return false;
+    }
+    // SAFETY: signal zero only checks existence. Fail closed on permission errors.
+    unsafe {
+        libc::kill(-id, 0) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+}
+
+fn resume(
+    paths: &StatePaths,
+    repo: &str,
+    card: &str,
+    attempt: &str,
+    python: Option<&Path>,
+    finish: Option<Finish<'_>>,
+) -> Result<Turn> {
+    let phase = if finish.is_some() {
+        Phase::Finish
+    } else {
+        Phase::Check
+    };
     if parse_id(attempt, Some(Kind::Attempt)).is_err() {
         return Err(Error::Invalid("invalid check request"));
     }
@@ -330,7 +480,7 @@ pub fn check_once(paths: &StatePaths, repo: &str, card: &str, attempt: &str) -> 
         canonical,
         card: c,
         _lock,
-    }) = open_phase(paths, repo, card, Phase::Check)?
+    }) = open_phase(paths, repo, card, phase)?
     else {
         return Ok(Turn::Idle);
     };
@@ -377,27 +527,86 @@ pub fn check_once(paths: &StatePaths, repo: &str, card: &str, attempt: &str) -> 
     {
         return Err(Error::Invalid("inconsistent worker classification"));
     }
-    let full_test = read::kv_get(&conn, &format!("repo:{repo}:full_test"))?
-        .filter(|v| !v.is_null())
-        .as_ref()
-        .map(codec::criterion)
-        .transpose()
-        .map_err(|_| Error::Invalid("invalid full test criterion"))?;
+    if a.pgid.is_some_and(|id| !group_gone(id)) || pending_stop(paths) {
+        return Ok(Turn::Idle);
+    }
+    if !matches!(c.state, CardState::Checking | CardState::RedCheck) && mark.blocked() {
+        return Err(Error::Invalid("blocked attempt cannot be reviewed"));
+    }
+    let config = python
+        .map(|_| applied::routes(&conn, kind_str(c.spec.kind)))
+        .transpose()?;
+    let full_test = full_test(&conn, repo)?;
+    let local = python.map(|path| runner(paths, path)).transpose()?;
+    let place = match &local {
+        Some(local) => Some(readiness::Place::local(local)),
+        None => applied::snapshot_of(&conn).and_then(|s| readiness::place(&conn, &s, epoch_now())),
+    };
     let checks = super::checker::Checks {
         paths,
-        place: applied::snapshot_of(&conn).and_then(|s| readiness::place(&conn, &s, epoch_now())),
+        place,
         full_test,
+        local,
     };
-    let mut engine = Engine::for_phase(&mut conn, repo, &canonical, &[], None, &WallClock);
-    let cards = engine.cards()?;
+    let workers = config.as_ref().map_or(&[][..], |c| &c.workers);
+    let mut engine = Engine::for_phase(&mut conn, repo, &canonical, workers, None, &WallClock);
     if pending_stop(paths) {
         return Ok(Turn::Idle);
     }
-    engine.check_attempt(&c, &cards, &a, Some(&checks))?;
+    if matches!(c.state, CardState::Checking | CardState::RedCheck) {
+        engine.check_attempt(&c, &engine.cards()?, &a, Some(&checks))?;
+    }
+    if let (Some(finish), Some(config)) = (finish, &config) {
+        validate_environment(engine.conn, engine.git, &c, config)?;
+        engine.local = Some(&checks);
+        engine.expected_verifier = Some(finish.expected_verifier);
+        engine.live_judge = Some(finish.judge);
+        engine.verifiers = &config.verifiers;
+        engine.refresh_routes()?;
+        let mut places = Places::new(finish.measure, config.mode);
+        if !pending_stop(paths) && !crate::control::paused(engine.conn)? && engine.due(card) {
+            let cards = engine.cards()?;
+            let current = cards
+                .iter()
+                .find(|c| c.id == card)
+                .ok_or(Error::Invalid("card disappeared"))?;
+            if current.state == CardState::Judging {
+                if !engine.has_local_pass(current, &cards, &a, &checks)? {
+                    // Prior check evidence is stale or from the non-executing command.
+                    let now = engine.now();
+                    orch_store::write(engine.conn, |tx| {
+                        super::engine::state(tx, current, "checking", now)
+                    })?;
+                    return Ok(Turn::Checking);
+                }
+                places.sample(engine.now(), &[]);
+                engine.places = Some(places);
+                engine.dispatch_judge(current, &cards, &a)?;
+                if current.spec.end_to_end
+                    && !engine.interrupted()
+                    && !crate::control::paused(engine.conn)?
+                {
+                    engine.settle_goals(true, Some(&current.goal_id))?;
+                }
+            }
+            let row =
+                read::get_card(engine.conn, card)?.ok_or(Error::Invalid("card disappeared"))?;
+            if matches!(row.state.as_str(), "queued" | "merging")
+                && !pending_stop(paths)
+                && !crate::control::paused(engine.conn)?
+            {
+                engine.refresh_routes()?;
+                engine.advance_queue(Some(card), false)?;
+            }
+        }
+    }
     let row = read::get_card(&conn, card)?.ok_or(Error::Invalid("card disappeared"))?;
     match row.state.as_str() {
         "checking" | "red_check" => Ok(Turn::Checking),
         "judging" => Ok(Turn::Judging),
+        "queued" | "merging" => Ok(Turn::Queued),
+        "pinned" => Ok(Turn::Pinned),
+        "merged" => Ok(Turn::Merged),
         "held" => Ok(Turn::Held),
         "ready" | "waiting" => Ok(Turn::Retry),
         _ => Err(Error::Invalid("unexpected check transition")),

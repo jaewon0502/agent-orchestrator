@@ -84,6 +84,10 @@ pub struct Engine<'a> {
     pub(super) worker: Option<&'a mut dyn Worker>,
     pub(super) checker: Option<&'a mut dyn Checker>,
     pub(super) judge: Option<&'a mut dyn Judge>,
+    pub(super) live_judge: Option<&'a mut dyn super::ports::LiveJudge>,
+    /// Explicit local turns must not pick another card or verifier.
+    pub(super) local: Option<&'a super::checker::Checks<'a>>,
+    pub(super) expected_verifier: Option<&'a str>,
     clock: &'a dyn Clock,
     pub(super) places: Option<super::places::Places<'a>>,
     pub(super) retry_at: BTreeMap<String, f64>,
@@ -127,6 +131,9 @@ impl<'a> Engine<'a> {
             worker,
             checker: None,
             judge: None,
+            live_judge: None,
+            local: None,
+            expected_verifier: None,
             clock,
             places: None,
             retry_at: BTreeMap::new(),
@@ -172,6 +179,17 @@ impl<'a> Engine<'a> {
         self.stops
             .iter()
             .any(|s| s.scope == "all" || (s.scope == scope && s.target.as_deref() == Some(id)))
+    }
+
+    pub(super) fn refresh_routes(&mut self) -> Result<()> {
+        self.stops = read::active_stops(self.conn)?;
+        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
+        Ok(())
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.local
+            .is_some_and(|checks| super::runtime::pending_stop(checks.paths))
     }
 
     pub(super) fn available(&self, o: &Offering) -> bool {

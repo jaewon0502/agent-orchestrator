@@ -20,7 +20,7 @@ fn clean(path: &str) -> bool {
 
 // A doctest removed from the candidate still counts as a modified test.
 // Treat a blob that cannot be inspected faithfully as containing an example.
-fn doctest(git: &Canonical, change: &Change) -> Result<bool, CanonicalError> {
+pub(super) fn doctest(git: &Canonical, change: &Change) -> Result<bool, CanonicalError> {
     for (mode, oid) in [
         (change.old_mode.as_str(), &change.old_blob),
         (change.new_mode.as_str(), &change.new_blob),

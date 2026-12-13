@@ -130,6 +130,7 @@ fn scan(
 
 pub(super) struct Checks<'a> {
     pub place: Option<Place>,
+    pub local: Option<super::local::Local>,
     pub full_test: Option<DoneCriterion>,
     pub paths: &'a crate::state::StatePaths,
 }
@@ -138,6 +139,7 @@ pub(super) struct Report {
     pub result: CheckResult,
     pub stage: &'static str,
     pub failures: usize,
+    pub flaky: usize,
 }
 
 impl Inspection {
@@ -146,6 +148,7 @@ impl Inspection {
         Some(Report {
             result: CheckResult::Fail(format!("non-executing check failed ({code})")),
             stage: "nonexec",
+            flaky: 0,
             failures: self.failures.len(),
         })
     }
@@ -171,7 +174,12 @@ impl Checks<'_> {
             .map(|r| r.result))
     }
 
-    pub fn run(&self, job: &Check<'_>, place: &Place) -> Result<Option<Report>> {
+    pub fn run(
+        &self,
+        job: &Check<'_>,
+        place: &Place,
+        builds: &[&crate::model::Card],
+    ) -> Result<Option<Report>> {
         let spec = &job.card.spec;
         let git = job.git;
         let entries = git.ls_tree(job.from_tree)?;
@@ -206,6 +214,7 @@ impl Checks<'_> {
                                 "criterion names a test missing from the start tree".into(),
                             ),
                             stage: "acceptance",
+                            flaky: 0,
                             failures: 0,
                         }));
                     }
@@ -224,8 +233,22 @@ impl Checks<'_> {
         if let Some(report) = inspection.failure() {
             return Ok(Some(report));
         }
-        if !inspection.complete || spec.kind == CardKind::Test {
-            return Ok(None);
+        if !inspection.complete {
+            let Some(local) = &self.local else {
+                return Ok(None);
+            };
+            match super::python::inspect(local, job, &collect)? {
+                super::python::Decision::Pending => return Ok(None),
+                super::python::Decision::Failed => {
+                    return Ok(Some(Report {
+                        result: CheckResult::Fail("Python source could not be parsed".into()),
+                        stage: "nonexec",
+                        flaky: 0,
+                        failures: 1,
+                    }));
+                }
+                super::python::Decision::Clean => {}
+            }
         }
         if let Some(pin) = job.pin {
             let problems =
@@ -234,21 +257,31 @@ impl Checks<'_> {
                 return Ok(Some(Report {
                     result: CheckResult::Fail("acceptance files differ from the pin".into()),
                     stage: "acceptance",
+                    flaky: 0,
                     failures: problems.len(),
                 }));
             }
+        }
+        if let Some(local) = &self.local {
+            return Ok(super::execution::run(
+                local,
+                job,
+                self.full_test.as_ref(),
+                builds,
+            ));
         }
         // Only the reference's no-criteria, no-full-test case is complete
         // here. Never infer the result of an unexecuted runner or red check.
         if !spec.done_criteria.is_empty()
             || self.full_test.is_some()
-            || spec.kind == CardKind::Build
+            || matches!(spec.kind, CardKind::Build | CardKind::Test)
         {
             return Ok(None);
         }
         Ok(Some(Report {
             result: CheckResult::Pass,
             stage: "done",
+            flaky: 0,
             failures: 0,
         }))
     }
@@ -257,9 +290,11 @@ impl Checks<'_> {
 // Commit DN-13 evidence in the same write as the card transition.
 pub(super) struct Evidence {
     key: String,
+    pub executed: bool,
     outcome: &'static str,
     pub stage: &'static str,
     pub failures: usize,
+    pub flaky: usize,
 }
 
 impl Evidence {
@@ -268,6 +303,7 @@ impl Evidence {
         job: &Check<'_>,
         place: &Place,
         full_test: Option<&DoneCriterion>,
+        builds: &[&crate::model::Card],
     ) -> Option<Self> {
         let outcome = match report.result {
             CheckResult::Pass => "pass",
@@ -275,10 +311,12 @@ impl Evidence {
             CheckResult::CardProblem(_) | CheckResult::Infra(_) => return None,
         };
         Some(Self {
-            key: place.check_key(job, full_test),
+            key: place.check_key(job, full_test, builds),
+            executed: place.is_local(),
             outcome,
             stage: report.stage,
             failures: report.failures,
+            flaky: report.flaky,
         })
     }
 
@@ -289,19 +327,57 @@ impl Evidence {
         attempt: &orch_store::read::AttemptRow,
         now: f64,
     ) -> std::result::Result<(), orch_store::StoreError> {
+        self.save(
+            tx,
+            card,
+            &attempt.id,
+            (
+                &attempt.start_tree,
+                attempt.result_tree.as_deref().expect("checked result"),
+            ),
+            "attempt",
+            now,
+        )
+    }
+
+    pub fn recheck(
+        &self,
+        tx: &orch_store::Transaction<'_>,
+        job: &Check<'_>,
+        now: f64,
+    ) -> std::result::Result<(), orch_store::StoreError> {
+        self.save(
+            tx,
+            job.card,
+            job.attempt_id,
+            (job.from_tree, job.tree),
+            "recheck",
+            now,
+        )
+    }
+
+    fn save(
+        &self,
+        tx: &orch_store::Transaction<'_>,
+        card: &crate::model::Card,
+        attempt_id: &str,
+        trees: (&str, &str),
+        purpose: &str,
+        now: f64,
+    ) -> std::result::Result<(), orch_store::StoreError> {
         use orch_store::work::{CheckRecord, put_check_result};
         put_check_result(
             tx,
             &CheckRecord {
                 repo_id: &card.repo_id,
-                purpose: "attempt",
-                from_tree: &attempt.start_tree,
-                tree: attempt.result_tree.as_deref().expect("checked result"),
+                purpose,
+                from_tree: trees.0,
+                tree: trees.1,
                 config_key: &self.key,
                 outcome: self.outcome,
-                report: &serde_json::json!({"stage":self.stage,"failures":self.failures,"flaky":0}),
+                report: &serde_json::json!({"stage":self.stage,"failures":self.failures,"flaky": self.flaky}),
                 card_id: Some(&card.id),
-                attempt_id: Some(&attempt.id),
+                attempt_id: Some(attempt_id),
                 checked_at: now,
             },
         )?;

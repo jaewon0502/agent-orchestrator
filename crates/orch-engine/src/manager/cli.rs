@@ -46,7 +46,7 @@ pub fn workspace_for(
 }
 
 impl Workspace {
-    fn hidden(&self, path: &OsStr) -> bool {
+    pub(super) fn hidden(&self, path: &OsStr) -> bool {
         glob_text(path).split('/').enumerate().any(|(i, part)| {
             let name = casefold(part);
             self.rule_names.iter().any(|n| casefold(n) == name)

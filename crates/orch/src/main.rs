@@ -1,16 +1,46 @@
-//! Single-phase commands. Only explicit worker dispatch may
-//! initialize account slots, read a pin or perform a probe.
+//! Explicit internal commands. Bind a managed CLI only on a selected
+//! worker or verifier dispatch. Local checks never need an account.
 
 use std::process::ExitCode;
 use std::{env, ffi::OsString};
 
 use orch::codex::Codex;
 use orch_adapter_codex::CodexAdapter;
-use orch_engine::manager::ports::WorkerFailure;
+use orch_engine::manager::blind::Details;
+use orch_engine::manager::ports::{LiveJudge, Review, Verdict, WorkerFailure};
 use orch_engine::manager::runtime::{self, Turn};
 use orch_engine::manager::{Error, pinned, sample};
 use orch_engine::state::StatePaths;
 use orch_tui::maedeup::terminal;
+use std::path::Path;
+
+struct ManagedJudge<'a> {
+    paths: &'a StatePaths,
+    details: Details,
+}
+
+impl LiveJudge for ManagedJudge<'_> {
+    fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+        let o = job.offering;
+        if o.harness != "codex"
+            || o.route != "codex_chatgpt"
+            || o.limit_owner != "openai:subscription"
+            || o.model_vendor != "openai"
+        {
+            return Err(WorkerFailure::Drift);
+        }
+        let slots = runtime::codex_homes(self.paths).map_err(|_| WorkerFailure::LoginRequired)?;
+        let exe = pinned::resolve(self.paths, &CodexAdapter)?;
+        let mut judge = orch::verifier::Verifier::new(&exe, &slots).with_stop(self.paths);
+        let verdict = judge.try_judge(job, summary)?;
+        self.details = judge.details();
+        Ok(verdict)
+    }
+
+    fn details(&self) -> Details {
+        self.details.clone()
+    }
+}
 
 fn state_paths() -> Result<StatePaths, Error> {
     // A malformed override must never select a different installation.
@@ -24,17 +54,50 @@ fn state_paths() -> Result<StatePaths, Error> {
         .ok_or(Error::Invalid("manager state unavailable"))
 }
 
-fn dispatch(action: &str, repo: &str, card: &str, expected: &str) -> Result<Turn, Error> {
+fn dispatch(
+    action: &str,
+    repo: &str,
+    card: &str,
+    expected: &str,
+    extra: &[OsString],
+) -> Result<Turn, Error> {
     runtime::install_stop_handlers()?;
     let paths = state_paths()?;
     if action == "--check-once" {
         return runtime::check_once(&paths, repo, card, expected);
     }
-    runtime::worker_once(
+    let python = extra.first().map(Path::new);
+    if let Some(python) = python {
+        if action == "--check-local" {
+            return runtime::check_local(&paths, repo, card, expected, python);
+        }
+        if action == "--finish-once" {
+            let mut judge = ManagedJudge {
+                paths: &paths,
+                details: Details::default(),
+            };
+            return runtime::finish_once(
+                &paths,
+                repo,
+                card,
+                expected,
+                python,
+                runtime::Finish {
+                    expected_verifier: extra[1]
+                        .to_str()
+                        .ok_or(Error::Invalid("invalid verifier offering"))?,
+                    judge: &mut judge,
+                    measure: &mut sample::local,
+                },
+            );
+        }
+    }
+    runtime::worker_with_environment(
         &paths,
         repo,
         card,
         expected,
+        python,
         &mut sample::local,
         |offering| {
             if offering.harness != "codex"
@@ -111,8 +174,14 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        [cmd, action, repo, card, expected]
-            if cmd == "__manager" && (action == "--worker-once" || action == "--check-once") =>
+        [cmd, action, repo, card, expected, extra @ ..]
+            if cmd == "__manager"
+                && matches!(
+                    (action.to_str(), extra.len()),
+                    (Some("--worker-once" | "--check-once"), 0)
+                        | (Some("--worker-local" | "--check-local"), 1)
+                        | (Some("--finish-once"), 2)
+                ) =>
         {
             let (Some(action), Some(repo), Some(card), Some(expected)) = (
                 action.to_str(),
@@ -122,7 +191,7 @@ fn main() -> ExitCode {
             ) else {
                 return ExitCode::from(2);
             };
-            match dispatch(action, repo, card, expected) {
+            match dispatch(action, repo, card, expected, extra) {
                 Ok(turn) => {
                     println!(
                         "{}",
@@ -130,6 +199,9 @@ fn main() -> ExitCode {
                             Turn::Idle => "idle",
                             Turn::Checking => "checking",
                             Turn::Judging => "judging",
+                            Turn::Pinned => "pinned",
+                            Turn::Queued => "queued",
+                            Turn::Merged => "merged",
                             Turn::Held => "held",
                             Turn::Retry => "retry",
                         }
