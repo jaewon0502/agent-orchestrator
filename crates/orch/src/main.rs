@@ -1,4 +1,4 @@
-//! The manager's worker-only entry point. Other subcommands must never
+//! Single-phase commands. Only explicit worker dispatch may
 //! initialize account slots, read a pin or perform a probe.
 
 use std::env;
@@ -11,7 +11,7 @@ use orch_engine::manager::runtime::{self, Turn};
 use orch_engine::manager::{Error, pinned, sample};
 use orch_engine::state::StatePaths;
 
-fn dispatch(repo: &str, card: &str, expected: &str) -> Result<Turn, Error> {
+fn dispatch(action: &str, repo: &str, card: &str, expected: &str) -> Result<Turn, Error> {
     runtime::install_stop_handlers()?;
     // A malformed override must never select a different installation.
     for key in [orch_engine::state::STATE_ENV, "HOME"] {
@@ -22,6 +22,9 @@ fn dispatch(repo: &str, card: &str, expected: &str) -> Result<Turn, Error> {
     let cwd = env::current_dir().map_err(|_| Error::Invalid("working directory unavailable"))?;
     let paths = StatePaths::from_env(|name| env::var(name).ok(), &cwd, None)
         .ok_or(Error::Invalid("manager state unavailable"))?;
+    if action == "--check-once" {
+        return runtime::check_once(&paths, repo, card, expected);
+    }
     runtime::worker_once(
         &paths,
         repo,
@@ -54,19 +57,25 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        [cmd, action, repo, card, route] if cmd == "__manager" && action == "--worker-once" => {
-            let (Some(repo), Some(card), Some(route)) =
-                (repo.to_str(), card.to_str(), route.to_str())
-            else {
+        [cmd, action, repo, card, expected]
+            if cmd == "__manager" && (action == "--worker-once" || action == "--check-once") =>
+        {
+            let (Some(action), Some(repo), Some(card), Some(expected)) = (
+                action.to_str(),
+                repo.to_str(),
+                card.to_str(),
+                expected.to_str(),
+            ) else {
                 return ExitCode::from(2);
             };
-            match dispatch(repo, card, route) {
+            match dispatch(action, repo, card, expected) {
                 Ok(turn) => {
                     println!(
                         "{}",
                         match turn {
                             Turn::Idle => "idle",
                             Turn::Checking => "checking",
+                            Turn::Judging => "judging",
                             Turn::Held => "held",
                             Turn::Retry => "retry",
                         }
@@ -78,7 +87,7 @@ fn main() -> ExitCode {
                 Err(error) => {
                     let message = match error {
                         Error::Invalid(reason) => reason,
-                        _ => "manager worker dispatch failed",
+                        _ => "manager dispatch failed",
                     };
                     eprintln!("{message}");
                     ExitCode::FAILURE
