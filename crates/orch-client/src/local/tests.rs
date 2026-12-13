@@ -60,15 +60,26 @@ fn a_newer_start_supersedes_the_last_admission_denial() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn live_workers_are_matched_independently_by_card_and_attempt() {
-    use super::observe_worker;
+    use super::{observe_agent, observe_worker};
     use std::{
         io::{Read, Write},
-        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        os::unix::{
+            fs::{DirBuilderExt, OpenOptionsExt},
+            process::CommandExt,
+        },
+        path::Path,
         process::{Child, Command, Stdio},
     };
-    fn child() -> Child {
-        // The echo confirms that the child is ready and will block on stdin.
-        let mut child = Command::new("/bin/cat")
+    fn child(dir: &Path, own_group: bool) -> Child {
+        // The echo confirms that the worker's child is ready and will
+        // block on stdin. Keep the shell alive as the process group leader.
+        let mut command = Command::new("/bin/sh");
+        if own_group {
+            command.process_group(0);
+        }
+        let mut child = command
+            .args(["-c", "/bin/cat; :"])
+            .current_dir(dir)
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -82,10 +93,15 @@ fn live_workers_are_matched_independently_by_card_and_attempt() {
     let db = store(&dir);
     let root = dir.path().canonicalize().unwrap();
     db.execute_batch(
-        "UPDATE cards SET state='running';
+        "INSERT INTO lineages(id,repo_id,owns_paths,test_ids,created_at,updated_at)
+         VALUES ('L3','R1','[]','[]',1,1);
+         INSERT INTO cards(id,goal_id,repo_id,lineage_id,slug,kind,spec,state,created_at,updated_at)
+         VALUES ('C00003','G1','R1','L3','third','build','{}','ready',1,1);
+         UPDATE cards SET state='running';
          INSERT INTO attempts(id,card_id,lineage_id,role,offering_id,host_id,base_sha,start_tree,started_at)
          VALUES ('A1','C00001','L1','build','claude.claude_plan.test.none','local','base','tree',1),
-                ('A2','C00002','L2','build','agy.google_plan.test.none','local','base','tree',1);",
+                ('A2','C00002','L2','build','agy.google_plan.test.none','local','base','tree',1),
+                ('A3','C00003','L3','build','codex.codex_chatgpt.test.high','local','base','tree',1);",
     ).unwrap();
     let mut lock = fs::OpenOptions::new()
         .write(true)
@@ -105,7 +121,7 @@ fn live_workers_are_matched_independently_by_card_and_attempt() {
     }
     let samples = || {
         let status = read(&root).unwrap();
-        [("C00001", "A1"), ("C00002", "A2")].map(|(card, attempt)| {
+        [("C00001", "A1"), ("C00002", "A2"), ("C00003", "A3")].map(|(card, attempt)| {
             let w = status
                 .cards
                 .iter()
@@ -119,37 +135,59 @@ fn live_workers_are_matched_independently_by_card_and_attempt() {
         })
     };
 
-    let mut first = child();
-    let mut second = child();
+    let (a, b, c) = (work.join("A1"), work.join("A2"), work.join("A3"));
+    let mut first = child(&a, true);
+    let mut second = child(&b, true);
+    let mut third = child(&c, true);
     {
-        let _wrong_card = observe_worker(&root, "C00002", &work.join("A1"), first.id()).unwrap();
-        let _wrong_attempt =
-            observe_worker(&root, "C00002", &work.join("A3"), second.id()).unwrap();
-        assert_eq!(samples(), [None, None]);
+        let mut ungrouped = child(&a, false);
+        assert!(observe_agent(&root, "claude", "C00001", &a, ungrouped.id()).is_none());
+        assert!(ungrouped.wait().unwrap().success());
+        assert!(observe_agent(&root, "claude", "C00001", &a, second.id()).is_none());
+        assert!(observe_agent(&root, "agy", "C00002", &b, first.id()).is_none());
+        assert!(observe_worker(&root, "C00003", &c, std::process::id()).is_none());
+        let _wrong_card = observe_agent(&root, "claude", "C00002", &a, first.id()).unwrap();
+        let _wrong_harness = observe_worker(&root, "C00002", &b, second.id()).unwrap();
+        assert_eq!(samples(), [None, None, None]);
     }
-    {
-        let _wrong_harness = observe_worker(&root, "C00001", &work.join("A1"), first.id()).unwrap();
-        assert_eq!(samples(), [None, None]);
-    }
-    let lease =
-        super::observe_agent(&root, "claude", "C00001", &work.join("A1"), first.id()).unwrap();
-    let _other =
-        super::observe_agent(&root, "agy", "C00002", &work.join("A2"), second.id()).unwrap();
+    let lease = observe_agent(&root, "claude", "C00001", &a, first.id()).unwrap();
+    let _other = observe_agent(&root, "agy", "C00002", &b, second.id()).unwrap();
+    let codex = observe_worker(&root, "C00003", &c, third.id()).unwrap();
+    let keys = [
+        ("C00003", "A3", "codex"),
+        ("C00001", "A1", "claude"),
+        ("C00002", "A2", "agy"),
+    ];
+    let direct = || super::registered_memory(&root, &keys);
+    assert!(direct().iter().all(|bytes| bytes.is_some_and(|b| b > 0)));
+    assert_eq!(
+        super::registered_memory(&root, &[keys[0], keys[0]]),
+        [None, None]
+    );
+    assert_eq!(
+        super::registered_memory(&root, &[("C00002", "A2", "claude")]),
+        [None]
+    );
     let rows = read(&root).unwrap().cards;
     assert_eq!(rows[0].harness.as_deref(), Some("claude"));
     assert_eq!(rows[1].harness.as_deref(), Some("agy"));
-    assert!(
-        samples()
-            .into_iter()
-            .all(|bytes| bytes.is_some_and(|n| n > 0))
-    );
+    assert_eq!(rows[2].harness.as_deref(), Some("codex"));
+    for (bytes, worker) in samples().into_iter().zip([&first, &second, &third]) {
+        let process = crate::process::Process::open(worker.id() as i32).unwrap();
+        assert!(bytes.unwrap() > process.bytes().unwrap());
+    }
     // A stale lease alone cannot keep reporting a child that has exited.
     assert!(second.wait().unwrap().success());
-    assert!(matches!(samples(), [Some(_), None]));
+    assert!(matches!(samples(), [Some(_), None, Some(_)]));
+    assert!(matches!(direct().as_slice(), [Some(_), Some(_), None]));
     drop(lease);
     assert!(first.try_wait().unwrap().is_none());
-    assert_eq!(samples(), [None, None]);
+    assert!(matches!(samples(), [None, None, Some(_)]));
+    drop(codex);
+    assert_eq!(direct(), [None, None, None]);
+    assert_eq!(samples(), [None, None, None]);
     assert!(first.wait().unwrap().success());
+    assert!(third.wait().unwrap().success());
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

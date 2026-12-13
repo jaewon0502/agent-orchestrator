@@ -168,6 +168,14 @@ struct Leader {
     dir: Directory,
 }
 
+// The managed launcher knows the exact PID at spawn. Verify it against the
+// same OS evidence as a P0 supervisor before publishing a registration.
+pub(super) fn launched_worker(root: &Path, id: &str, pid: i32) -> Option<Process> {
+    let manager = std::process::id().try_into().ok()?;
+    let leader = Leader::open(pid, manager)?;
+    leader.live(manager, root, id).then_some(leader.process)
+}
+
 impl Leader {
     fn open(pid: i32, manager: i32) -> Option<Self> {
         let process = Process::open(pid)?;
