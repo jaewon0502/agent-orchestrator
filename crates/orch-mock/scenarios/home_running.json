@@ -1,7 +1,7 @@
 {
   "about": "Home while a goal runs (screen 4): badges from modes, the run-configuration line from orchestration, and card rows each with an activity line and the model's short name, among them a card being checked that shows its evidence progress (proving) and a lineage that failed twice at the same gate running its third attempt as a premise review on the other vendor's model, both lines as engine stages; activity events move the feed with worker paths and commands as tainted text at most twice a second per card, a card goes to judging and merges while the counters, worker counts, goal and milestone rows follow, and the to-do board (two holds and a package request in decide-now, a CLI update and an unread briefing in fyi) is split into the two columns numbered across both (DESIGN.md §25.5, §26, §26.1, §26.2, §26.4).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -585,11 +585,11 @@
           "verb": "proving",
           "object": null,
           "stage": {
-            "key": "proof.screenshot",
+            "key": "proof.progress_shots",
             "args": {
               "done": 3,
-              "total": 4,
-              "screenshots": 2
+              "screenshots": 2,
+              "total": 4
             },
             "text_args": {}
           },
@@ -644,10 +644,8 @@
           "verb": "premise_review",
           "object": null,
           "stage": {
-            "key": "setting.quality.premise_review_after",
-            "args": {
-              "same_vendor": false
-            },
+            "key": "premise.reviewing.other_vendor",
+            "args": {},
             "text_args": {}
           },
           "idle_s": 0,
@@ -800,8 +798,19 @@
           },
           "title": {
             "key": "todo.unhold.title",
-            "args": {},
-            "text_args": {}
+            "args": {
+              "card": "C00014",
+              "lineage_id": "L14",
+              "strikes": 3
+            },
+            "text_args": {
+              "lineage": {
+                "text": "로그인 화면",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "detail": null,
           "created_at": 1765399700.0,
@@ -810,7 +819,7 @@
               "query": "diagnosis",
               "key": "enter",
               "label": {
-                "key": "todo.unhold.title",
+                "key": "view.diagnosis",
                 "args": {}
               },
               "human_only": false,
@@ -864,10 +873,8 @@
                     {
                       "value": "approve",
                       "label": {
-                        "key": "action.package_decide.label",
-                        "args": {
-                          "decision": "approve"
-                        }
+                        "key": "value.package.approve",
+                        "args": {}
                       }
                     }
                   ]
@@ -894,10 +901,8 @@
                     {
                       "value": "reject",
                       "label": {
-                        "key": "action.package_decide.label",
-                        "args": {
-                          "decision": "reject"
-                        }
+                        "key": "value.package.reject",
+                        "args": {}
                       }
                     }
                   ]
@@ -935,9 +940,19 @@
             "id": "C00019"
           },
           "title": {
-            "key": "todo.unhold.title",
-            "args": {},
-            "text_args": {}
+            "key": "todo.unhold.blocked.title",
+            "args": {
+              "card": "C00019",
+              "lineage_id": "L19"
+            },
+            "text_args": {
+              "lineage": {
+                "text": "장소 사진 가져오기",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "detail": null,
           "created_at": 1765399300.0,
@@ -946,7 +961,7 @@
               "query": "diagnosis",
               "key": "enter",
               "label": {
-                "key": "todo.unhold.title",
+                "key": "view.diagnosis",
                 "args": {}
               },
               "human_only": false,
@@ -977,7 +992,7 @@
               "query": "detect",
               "key": "enter",
               "label": {
-                "key": "todo.cli_followed.title",
+                "key": "view.detect",
                 "args": {}
               },
               "human_only": false,
@@ -998,7 +1013,7 @@
             "id": "B7"
           },
           "title": {
-            "key": "todo.briefing_unread.title",
+            "key": "todo.briefing_unread.away.title",
             "args": {},
             "text_args": {}
           },
@@ -1009,7 +1024,7 @@
               "query": "briefing",
               "key": "enter",
               "label": {
-                "key": "todo.briefing_unread.title",
+                "key": "view.briefing",
                 "args": {}
               },
               "human_only": false,

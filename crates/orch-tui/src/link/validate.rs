@@ -459,10 +459,15 @@ pub(super) fn check(
         return Err(invalid);
     }
 
+    // Only lifting a full stop is human-only (§26.4, §27.5); an ordinary queue pause is not.
+    // Trust neither a row's flags nor the reply to lower it while the snapshot shows the stop.
+    let lifts_full_stop = matches!(&r.params, P::Resume { scope, .. } if scope == "all")
+        && (s.engine.stops.iter().any(|stop| stop.scope == "all")
+            || row.is_some_and(|(i, _)| i.kind == TodoKind::ResumeAll));
     Ok(
         if r.action.always_human_only()
             || specs.iter().flatten().any(|a| a.human_only)
-            || matches!(&r.params, P::Resume { scope, .. } if scope == "all")
+            || lifts_full_stop
             || matches!(&r.params, P::Se4Decide { decision, .. } if decision != "reject")
         {
             Confirmation::Human
@@ -479,10 +484,81 @@ pub(super) fn check(
                     | P::ArenaPick { .. }
                     | P::ArenaDropGraft { .. }
             )
+            || confirm_modal(&r.params)
         {
             Confirmation::Required
         } else {
             Confirmation::Optional
         },
     )
+}
+
+/// §27.5 'no (confirm modal)': these actions always need a confirmation, whatever a row or
+/// menu says. Until this table lives in the contract beside `ActionKind::always_human_only`,
+/// keep it in step by hand. A separate predicate, so the rule is testable without a valid
+/// request and other confirmation lists in `check` may overlap it.
+fn confirm_modal(params: &P) -> bool {
+    matches!(
+        params,
+        P::GoalSetApprovalMode { .. }
+            | P::SettingsSetList { .. }
+            | P::SettingsPin { .. }
+            | P::OfferingEnable { .. }
+            | P::OfferingDisable { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_contract::{ApprovalMode, SettingKey};
+    use serde_json::json;
+
+    fn reply(challenge: Option<bool>) -> ActionResponse {
+        serde_json::from_value(match challenge {
+            None => json!({"request_id": "", "status": "done"}),
+            Some(human_only) => json!({"request_id": "", "status": "needs_confirm",
+                "challenge": {"challenge_id": "ch-x", "op": "settings_pin",
+                    "op_label": {"key": "action.settings_pin.label", "args": {}, "text_args": {}},
+                    "human_only": human_only, "expires_at": 1765400120.0}}),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn section_27_5_confirm_modal_actions_cannot_skip_their_confirmation() {
+        for params in [
+            P::GoalSetApprovalMode {
+                goal_id: "G1".into(),
+                mode: ApprovalMode::Auto,
+            },
+            P::SettingsSetList {
+                key: SettingKey::QuotaSaveOrder,
+                values: vec![],
+            },
+            P::SettingsPin {
+                role: "plan".into(),
+                offering_id: None,
+            },
+            P::OfferingEnable {
+                offering_id: "claude-plan".into(),
+            },
+            P::OfferingDisable {
+                offering_id: "claude-plan".into(),
+            },
+        ] {
+            let op = params.action();
+            // A confirm modal, not a human-only one.
+            assert!(confirm_modal(&params) && !op.always_human_only(), "{op:?}");
+            // `check` maps the predicate to `Required`: a reply that skips the challenge is
+            // refused, an ordinary challenge is accepted.
+            assert!(!Confirmation::Required.allows(&reply(None)), "{op:?}");
+            assert!(Confirmation::Required.allows(&reply(Some(false))), "{op:?}");
+        }
+        let plain = P::Pause {
+            scope: "all".into(),
+            target: None,
+        };
+        assert!(!confirm_modal(&plain));
+    }
 }

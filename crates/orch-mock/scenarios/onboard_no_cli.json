@@ -1,7 +1,7 @@
 {
   "about": "Tier-1 confirmation with no usable CLI, before any manager starts: gemini is found but detect-only, so the no_cli blocker replaces Enter with install guidance and there is no route and no judge; after claude is installed a recheck finds it without a login, l hands the terminal to claude's own login flow and a second recheck finds it logged in, and nothing is created meanwhile (DESIGN.md §23.1 exceptions, §27.5 cli_recheck, cred_connect).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -99,7 +99,7 @@
         "program": "Apple_Terminal",
         "truecolor": false,
         "clipboard": "native",
-        "select_bypass": "todo.resume_all.title"
+        "select_bypass": "onboard.select_bypass.terminal_app"
       },
       "folder": {
         "path_display": "/work/demo",
@@ -123,17 +123,13 @@
         {
           "code": "no_cli",
           "message": {
-            "key": "error.not_found",
-            "args": {
-              "what": "cli"
-            },
+            "key": "onboard.check.no_cli",
+            "args": {},
             "text_args": {}
           },
           "fix": {
-            "key": "action.cli_recheck.label",
-            "args": {
-              "harness": "claude"
-            },
+            "key": "onboard.fix.no_cli",
+            "args": {},
             "text_args": {}
           }
         }
@@ -184,7 +180,7 @@
             "claude"
           ],
           "hint": {
-            "key": "action.cred_connect.label",
+            "key": "onboard.suspend.login",
             "args": {
               "harness": "claude"
             },

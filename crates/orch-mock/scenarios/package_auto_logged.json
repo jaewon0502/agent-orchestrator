@@ -1,7 +1,7 @@
 {
   "about": "Package requests in Auto: pandas>=2 from PyPI (public registry, not denied, inside the blueprint's ecosystem) is installed without asking and logged as one package_auto_installed line in fyi (approved by auto_rule), its card C00013 going waiting_env then ready. A system package (libomp for LightGBM on C00015) still needs the person's one-key approval in decide-now even in Auto, with no confirm modal (DESIGN.md §25.5 package request step 3, §26.4 package_auto_installed, §27.9 SYSTEM rule).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -926,10 +926,8 @@
                     {
                       "value": "approve",
                       "label": {
-                        "key": "action.package_decide.label",
-                        "args": {
-                          "decision": "approve"
-                        }
+                        "key": "value.package.approve",
+                        "args": {}
                       }
                     }
                   ]
@@ -956,10 +954,8 @@
                     {
                       "value": "reject",
                       "label": {
-                        "key": "action.package_decide.label",
-                        "args": {
-                          "decision": "reject"
-                        }
+                        "key": "value.package.reject",
+                        "args": {}
                       }
                     }
                   ]

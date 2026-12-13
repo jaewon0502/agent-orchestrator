@@ -1,7 +1,7 @@
 {
   "about": "Reopening after the foreground lease was lost: new attempts had stopped (paused for the lost lease) and the banner names the goal and its cards left; taking the lease back does not resume by itself, so the screen sends recovery_resume for the banner's goals without asking, new attempts start again, and the card the person stopped stays stopped with its plain-Enter resume item still in decide-now (DESIGN.md §22.3, §26.4, §26.6, §27.5 recovery_resume).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

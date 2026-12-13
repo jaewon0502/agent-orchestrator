@@ -1,7 +1,7 @@
 {
   "about": "Before P1b there is no commander: the run-configuration line and the w screen show it as 'from P1b' (commander not_yet with no generation, route, model, context or last turn), no commander route is listed and no commander to-do item appears, and the engine schedules on rules alone, sending card, goal, counter and orchestration events as another card starts while the commander stays not_yet (DESIGN.md §26.12 commander, §26.4 commander_mass_action and decision_confirm not in the first TUI, §27.3 CommanderView).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

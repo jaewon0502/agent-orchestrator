@@ -1,7 +1,7 @@
 {
   "about": "The q modal in foreground mode with attempts running, answered three ways over one evening: [1] keep going in the background releases the lease while the engine keeps its workers; reopening takes the lease back; [2] pause and exit stops new attempts, lets the running ones finish, releases the lease and puts the plain-Enter resume item for the pause in decide-now, and reopening keeps that pause; [3] stop everything (= orch stop) ends the running attempts under a full stop whose resume item needs the human-only Enter (DESIGN.md §26.7, §22.3, §26.4, §26.6, §27.5 exit_choice).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

@@ -1,7 +1,7 @@
 {
   "about": "Tier-1 confirmation on Linux with claude and agy both logged in (the person's usual claude login, and agy's orch-only login home that already holds its one login made with l), before Enter starts the foreground manager: every role gets both CLIs, the verify role is led by the strongest tier of the other company than build, so judging is cross-vendor (the green badge); claude's usage comes from its run stream and its model list is observed while agy has the free usage probe and model list, secrets go to 0600 files, the daemon backend is systemd and Docker is information only (DESIGN.md §23.1, §27.10).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -111,7 +111,7 @@
         "program": null,
         "truecolor": true,
         "clipboard": "osc52",
-        "select_bypass": "todo.resume_all.title"
+        "select_bypass": "onboard.select_bypass.unknown"
       },
       "folder": {
         "path_display": "/work/demo",

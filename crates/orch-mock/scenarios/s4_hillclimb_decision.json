@@ -1,7 +1,7 @@
 {
   "about": "A hillclimb goal spends its experiment budget (max_experiments of the blueprint's HillclimbStop on the cv_f1 metric check) with the best cv_f1 below the target: of the twelve M2 experiments four were adopted and eight ended as negative results, none held; hillclimb_decision in decide-now offers 1 more experiments and 2 finish with the current result through one choice, and 2 makes the M3 confirm card ready (DESIGN.md §25.4, §26.4, §27.4, §27.5, §27.7, §27.14 NEGATIVE_RESULT).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -624,19 +624,15 @@
                     {
                       "value": "more",
                       "label": {
-                        "key": "action.hillclimb_decide.label",
-                        "args": {
-                          "choice": "more"
-                        }
+                        "key": "value.hillclimb.more",
+                        "args": {}
                       }
                     },
                     {
                       "value": "finish",
                       "label": {
-                        "key": "action.hillclimb_decide.label",
-                        "args": {
-                          "choice": "finish"
-                        }
+                        "key": "value.hillclimb.finish",
+                        "args": {}
                       }
                     }
                   ]
@@ -955,9 +951,16 @@
       "approval_mode": "review_important",
       "playbook": "hillclimb",
       "playbook_reason": {
-        "key": "playbook.hillclimb",
+        "key": "playbook.signal.metric_words",
         "args": {},
-        "text_args": {}
+        "text_args": {
+          "words": {
+            "text": "F1 · 0.85 · 올려",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          }
+        }
       },
       "playbook_auto": true,
       "arena": null,

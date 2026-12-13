@@ -1,7 +1,7 @@
 {
   "about": "Home with only one model connected: the judge badge is the red single judge (modes.judge_diversity single_model), the goal lands on its branch only and decide-now offers to connect a second CLI; switching to unattended mode is refused (code refused, a policy refusal), and once agy is connected and rechecked its account appears with unknown usage, the next verdicts are cross-vendor, so the badge turns green and the item goes (DESIGN.md §23.1 judge table, §26.1, §26.4 no_cross_verifier, §34 answer 2).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -444,7 +444,7 @@
                     {
                       "value": "agy",
                       "label": {
-                        "key": "action.cred_connect.label",
+                        "key": "value.connect",
                         "args": {
                           "harness": "agy"
                         }
@@ -453,7 +453,7 @@
                     {
                       "value": "codex",
                       "label": {
-                        "key": "action.cred_connect.label",
+                        "key": "value.connect",
                         "args": {
                           "harness": "codex"
                         }
@@ -530,7 +530,7 @@
             "agy"
           ],
           "hint": {
-            "key": "action.cred_connect.label",
+            "key": "onboard.suspend.login",
             "args": {
               "harness": "agy"
             },

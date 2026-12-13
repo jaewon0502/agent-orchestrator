@@ -1,7 +1,7 @@
 {
-  "about": "Settings changes graded by the engine: turning premise review off is neutral and gets only the plain Enter modal, while switching the approval default to Auto and then, already in Auto, lowering the seed guardrails to light weaken, so each waits for the human-only Enter modal before anything changes, and Auto shows on the badge once confirmed (DESIGN.md §23.3, §27.5, §31 I2, §30 X8).",
+  "about": "Settings changes graded by the engine: turning premise review off is neutral and gets only the plain Enter modal, while switching the approval default to Auto and then, already in Auto, lowering the seed guardrails to light weaken, so each waits for the human-only Enter modal before anything changes, and Auto shows on the badge once confirmed; the save order, sent whole with settings_set_list, and a role pin, sent with settings_pin, are neutral and get the plain Enter modal titled with the row's name, and settings_set naming the pin map is refused as a bad request (DESIGN.md §23.3, §27.5, §27.10, §31 I2, §30 X8).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -230,38 +230,43 @@
             {
               "value": 2.0,
               "label": {
-                "key": "setting.credits.api_daily_cap_usd",
+                "key": "value.usd",
                 "args": {
-                  "value": 2.0
+                  "usd": "2"
                 },
                 "text_args": {}
               },
-              "security": "strengthen"
+              "security": "strengthen",
+              "entry": null
             },
             {
               "value": 5.0,
               "label": {
-                "key": "setting.credits.api_daily_cap_usd",
+                "key": "value.usd",
                 "args": {
-                  "value": 5.0
+                  "usd": "5"
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 10.0,
               "label": {
-                "key": "setting.credits.api_daily_cap_usd",
+                "key": "value.usd",
                 "args": {
-                  "value": 10.0
+                  "usd": "10"
                 },
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "credits.api_use_when",
@@ -271,27 +276,27 @@
             {
               "value": "after_subscription",
               "label": {
-                "key": "setting.credits.api_use_when",
-                "args": {
-                  "value": "after_subscription"
-                },
+                "key": "value.api_use_when.after_subscription",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "always",
               "label": {
-                "key": "setting.credits.api_use_when",
-                "args": {
-                  "value": "always"
-                },
+                "key": "value.api_use_when.always",
+                "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "parser.enabled",
@@ -301,34 +306,173 @@
             {
               "value": true,
               "label": {
-                "key": "setting.parser.enabled",
-                "args": {
-                  "value": true
-                },
+                "key": "value.on",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": false,
               "label": {
-                "key": "setting.parser.enabled",
-                "args": {
-                  "value": false
-                },
+                "key": "value.off",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "parser.pins",
           "scope": null,
           "value": null,
-          "options": [],
-          "disabled_reason": null
+          "options": [
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "plan"
+            },
+            {
+              "value": "claude-a",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-a"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "plan"
+            },
+            {
+              "value": "agy-a",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-a"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "plan"
+            },
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "build"
+            },
+            {
+              "value": "claude-b",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-b"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "build"
+            },
+            {
+              "value": "agy-b",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-b"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "build"
+            },
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "test"
+            },
+            {
+              "value": "agy-b",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-b"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "test"
+            },
+            {
+              "value": "claude-b",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-b"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "test"
+            },
+            {
+              "value": null,
+              "label": {
+                "key": "value.pin_auto",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "verify"
+            },
+            {
+              "value": "agy-a",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "agy-a"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "verify"
+            },
+            {
+              "value": "claude-a",
+              "label": {
+                "key": "value.offering",
+                "args": {
+                  "offering_id": "claude-a"
+                },
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": "verify"
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "approval.default",
@@ -338,27 +482,27 @@
             {
               "value": "review_important",
               "label": {
-                "key": "setting.approval.default",
-                "args": {
-                  "value": "review_important"
-                },
+                "key": "value.approval.review_important",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "auto",
               "label": {
-                "key": "setting.approval.default",
-                "args": {
-                  "value": "auto"
-                },
+                "key": "value.approval.auto",
+                "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "run.mode",
@@ -368,27 +512,27 @@
             {
               "value": "foreground",
               "label": {
-                "key": "setting.run.mode",
-                "args": {
-                  "value": "foreground"
-                },
+                "key": "value.run_mode.foreground",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "unattended",
               "label": {
-                "key": "setting.run.mode",
-                "args": {
-                  "value": "unattended"
-                },
+                "key": "value.run_mode.unattended",
+                "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "quota.human_reserve_pct",
@@ -398,67 +542,97 @@
             {
               "value": 0,
               "label": {
-                "key": "setting.quota.human_reserve_pct",
+                "key": "value.percent",
                 "args": {
                   "value": 0
                 },
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             },
             {
               "value": 10,
               "label": {
-                "key": "setting.quota.human_reserve_pct",
+                "key": "value.percent",
                 "args": {
                   "value": 10
                 },
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             },
             {
               "value": 20,
               "label": {
-                "key": "setting.quota.human_reserve_pct",
+                "key": "value.percent",
                 "args": {
                   "value": 20
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 30,
               "label": {
-                "key": "setting.quota.human_reserve_pct",
+                "key": "value.percent",
                 "args": {
                   "value": 30
                 },
                 "text_args": {}
               },
-              "security": "strengthen"
+              "security": "strengthen",
+              "entry": null
             },
             {
               "value": 50,
               "label": {
-                "key": "setting.quota.human_reserve_pct",
+                "key": "value.percent",
                 "args": {
                   "value": 50
                 },
                 "text_args": {}
               },
-              "security": "strengthen"
+              "security": "strengthen",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "quota.save_order",
           "scope": null,
           "value": null,
-          "options": [],
-          "disabled_reason": null
+          "options": [
+            {
+              "value": "anthropic",
+              "label": {
+                "key": "value.vendor.anthropic",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            },
+            {
+              "value": "google",
+              "label": {
+                "key": "value.vendor.google",
+                "args": {},
+                "text_args": {}
+              },
+              "security": "neutral",
+              "entry": null
+            }
+          ],
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "credits.allow_api_fallback",
@@ -468,27 +642,27 @@
             {
               "value": false,
               "label": {
-                "key": "setting.credits.allow_api_fallback",
-                "args": {
-                  "value": false
-                },
+                "key": "value.off",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": true,
               "label": {
-                "key": "setting.credits.allow_api_fallback",
-                "args": {
-                  "value": true
-                },
+                "key": "value.on",
+                "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "skills.auto_scan",
@@ -498,27 +672,27 @@
             {
               "value": true,
               "label": {
-                "key": "setting.skills.auto_scan",
-                "args": {
-                  "value": true
-                },
+                "key": "value.on",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": false,
               "label": {
-                "key": "setting.skills.auto_scan",
-                "args": {
-                  "value": false
-                },
+                "key": "value.off",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "landing.default",
@@ -528,38 +702,37 @@
             {
               "value": "branch",
               "label": {
-                "key": "setting.landing.default",
-                "args": {
-                  "value": "branch"
-                },
+                "key": "value.landing.branch",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "draft_pr",
               "label": {
-                "key": "setting.landing.default",
-                "args": {
-                  "value": "draft_pr"
-                },
+                "key": "value.landing.draft_pr",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "main",
               "label": {
-                "key": "setting.landing.default",
-                "args": {
-                  "value": "main"
-                },
+                "key": "value.landing.main",
+                "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "alerts.desktop",
@@ -569,27 +742,27 @@
             {
               "value": false,
               "label": {
-                "key": "setting.alerts.desktop",
-                "args": {
-                  "value": false
-                },
+                "key": "value.off",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": true,
               "label": {
-                "key": "setting.alerts.desktop",
-                "args": {
-                  "value": true
-                },
+                "key": "value.on",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "ui.locale",
@@ -599,38 +772,37 @@
             {
               "value": "auto",
               "label": {
-                "key": "setting.ui.locale",
-                "args": {
-                  "value": "auto"
-                },
+                "key": "value.locale.auto",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "ko",
               "label": {
-                "key": "setting.ui.locale",
-                "args": {
-                  "value": "ko"
-                },
+                "key": "value.locale.ko",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "en",
               "label": {
-                "key": "setting.ui.locale",
-                "args": {
-                  "value": "en"
-                },
+                "key": "value.locale.en",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "ui.mouse",
@@ -640,27 +812,27 @@
             {
               "value": true,
               "label": {
-                "key": "setting.ui.mouse",
-                "args": {
-                  "value": true
-                },
+                "key": "value.on",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": false,
               "label": {
-                "key": "setting.ui.mouse",
-                "args": {
-                  "value": false
-                },
+                "key": "value.off",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "seed.guardrails",
@@ -670,38 +842,37 @@
             {
               "value": "strict",
               "label": {
-                "key": "setting.seed.guardrails",
-                "args": {
-                  "value": "strict"
-                },
+                "key": "value.guardrails.strict",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "light",
               "label": {
-                "key": "setting.seed.guardrails",
-                "args": {
-                  "value": "light"
-                },
+                "key": "value.guardrails.light",
+                "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             },
             {
               "value": "off",
               "label": {
-                "key": "setting.seed.guardrails",
-                "args": {
-                  "value": "off"
-                },
+                "key": "value.off",
+                "args": {},
                 "text_args": {}
               },
-              "security": "weaken"
+              "security": "weaken",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "quality.premise_review_after",
@@ -711,27 +882,29 @@
             {
               "value": 2,
               "label": {
-                "key": "setting.quality.premise_review_after",
+                "key": "value.premise_review.after",
                 "args": {
                   "value": 2
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 0,
               "label": {
-                "key": "setting.quality.premise_review_after",
-                "args": {
-                  "value": 0
-                },
+                "key": "value.off",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "quality.arena",
@@ -741,27 +914,27 @@
             {
               "value": "ask",
               "label": {
-                "key": "setting.quality.arena",
-                "args": {
-                  "value": "ask"
-                },
+                "key": "value.arena.ask",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": "off",
               "label": {
-                "key": "setting.quality.arena",
-                "args": {
-                  "value": "off"
-                },
+                "key": "value.off",
+                "args": {},
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         },
         {
           "key": "quality.verify_share_target",
@@ -771,49 +944,55 @@
             {
               "value": 0.5,
               "label": {
-                "key": "setting.quality.verify_share_target",
+                "key": "value.percent",
                 "args": {
-                  "value": 0.5
+                  "value": 50
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 0.6,
               "label": {
-                "key": "setting.quality.verify_share_target",
+                "key": "value.percent",
                 "args": {
-                  "value": 0.6
+                  "value": 60
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 0.7,
               "label": {
-                "key": "setting.quality.verify_share_target",
+                "key": "value.percent",
                 "args": {
-                  "value": 0.7
+                  "value": 70
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             },
             {
               "value": 0.8,
               "label": {
-                "key": "setting.quality.verify_share_target",
+                "key": "value.percent",
                 "args": {
-                  "value": 0.8
+                  "value": 80
                 },
                 "text_args": {}
               },
-              "security": "neutral"
+              "security": "neutral",
+              "entry": null
             }
           ],
-          "disabled_reason": null
+          "disabled_reason": null,
+          "list": [],
+          "map": {}
         }
       ],
       "clis": [
@@ -888,9 +1067,7 @@
           "op": "settings_set",
           "op_label": {
             "key": "setting.quality.premise_review_after",
-            "args": {
-              "value": 0
-            },
+            "args": {},
             "text_args": {}
           },
           "human_only": false,
@@ -926,10 +1103,8 @@
           "challenge_id": "ch-s2",
           "op": "settings_set",
           "op_label": {
-            "key": "setting.approval.default",
-            "args": {
-              "value": "auto"
-            },
+            "key": "confirm.setting.approval.default.auto",
+            "args": {},
             "text_args": {}
           },
           "human_only": true,
@@ -977,10 +1152,8 @@
           "challenge_id": "ch-s3",
           "op": "settings_set",
           "op_label": {
-            "key": "setting.seed.guardrails",
-            "args": {
-              "value": "light"
-            },
+            "key": "confirm.setting.seed.guardrails.light",
+            "args": {},
             "text_args": {}
           },
           "human_only": true,
@@ -1000,6 +1173,104 @@
         "status": "done"
       },
       "events": []
+    },
+    {
+      "match": {
+        "action": "settings_set_list",
+        "params": {
+          "key": "quota.save_order",
+          "values": [
+            "google",
+            "anthropic"
+          ]
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-s4",
+          "op": "settings_set_list",
+          "op_label": {
+            "key": "setting.quota.save_order",
+            "args": {},
+            "text_args": {}
+          },
+          "human_only": false,
+          "expires_at": 1765400120.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-s4"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done"
+      },
+      "events": []
+    },
+    {
+      "match": {
+        "action": "settings_pin",
+        "params": {
+          "role": "verify",
+          "offering_id": "agy-a"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-s5",
+          "op": "settings_pin",
+          "op_label": {
+            "key": "setting.parser.pins",
+            "args": {},
+            "text_args": {}
+          },
+          "human_only": false,
+          "expires_at": 1765400120.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-s5"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done"
+      },
+      "events": []
+    },
+    {
+      "match": {
+        "action": "settings_set",
+        "params": {
+          "key": "parser.pins",
+          "value": "agy-a"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "rejected",
+        "error": {
+          "code": "bad_request",
+          "message": {
+            "key": "error.bad_request",
+            "args": {},
+            "text_args": {}
+          }
+        }
+      }
     }
   ]
 }

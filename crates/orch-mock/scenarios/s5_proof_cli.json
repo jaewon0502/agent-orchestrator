@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 proof block for a CLI goal (U51): three CLI transcripts made on canonical main, each with its structured command (copyable with c, never run by the screens), the worker program's output as a tainted excerpt and the same result on both runs; the error path (a bad date, exit 2) is a proof too; Enter shows a whole transcript through proof_text, and the quick-check block is the same list command with its expected output (DESIGN.md §25.6, §26.11, §27.10).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -449,19 +449,15 @@
                     {
                       "value": "branch",
                       "label": {
-                        "key": "setting.landing.default",
-                        "args": {
-                          "target": "branch"
-                        }
+                        "key": "value.landing.branch",
+                        "args": {}
                       }
                     },
                     {
                       "value": "main",
                       "label": {
-                        "key": "setting.landing.default",
-                        "args": {
-                          "target": "main"
-                        }
+                        "key": "value.landing.main",
+                        "args": {}
                       }
                     }
                   ]
@@ -489,7 +485,7 @@
           "banner_id": "briefing:B11",
           "kind": "briefing_ready",
           "message": {
-            "key": "todo.briefing_unread.title",
+            "key": "brief.banner.goal_done",
             "args": {
               "goal_id": "G4"
             },
@@ -527,7 +523,7 @@
               "query": "briefing",
               "key": "enter",
               "label": {
-                "key": "todo.briefing_unread.title",
+                "key": "view.briefing",
                 "args": {}
               },
               "human_only": false,
@@ -633,19 +629,15 @@
                 {
                   "value": "branch",
                   "label": {
-                    "key": "setting.landing.default",
-                    "args": {
-                      "target": "branch"
-                    }
+                    "key": "value.landing.branch",
+                    "args": {}
                   }
                 },
                 {
                   "value": "main",
                   "label": {
-                    "key": "setting.landing.default",
-                    "args": {
-                      "target": "main"
-                    }
+                    "key": "value.landing.main",
+                    "args": {}
                   }
                 }
               ]
@@ -690,11 +682,18 @@
             "proof_id": "add_with_due",
             "kind": "cli_transcript",
             "title": {
-              "key": "proof.cli_transcript",
+              "key": "proof.title.cli_transcript",
               "args": {
                 "exit": 0
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "todo add 우유 --due 2026-12-20",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -702,10 +701,10 @@
             "flaky": false,
             "sha": "5d21c8a",
             "how": {
-              "key": "proof.cli_transcript",
+              "key": "proof.how.rerun",
               "args": {
-                "sha": "5d21c8a",
-                "runs": 2
+                "runs": 2,
+                "sha": "5d21c8a"
               },
               "text_args": {}
             },
@@ -736,11 +735,18 @@
             "proof_id": "list_sorted",
             "kind": "cli_transcript",
             "title": {
-              "key": "proof.cli_transcript",
+              "key": "proof.title.cli_transcript",
               "args": {
                 "exit": 0
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "todo list --sort due",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "success",
             "status": "pass",
@@ -748,10 +754,10 @@
             "flaky": false,
             "sha": "5d21c8a",
             "how": {
-              "key": "proof.cli_transcript",
+              "key": "proof.how.rerun",
               "args": {
-                "sha": "5d21c8a",
-                "runs": 2
+                "runs": 2,
+                "sha": "5d21c8a"
               },
               "text_args": {}
             },
@@ -781,11 +787,18 @@
             "proof_id": "bad_due",
             "kind": "cli_transcript",
             "title": {
-              "key": "proof.cli_transcript",
+              "key": "proof.title.cli_transcript",
               "args": {
                 "exit": 2
               },
-              "text_args": {}
+              "text_args": {
+                "step": {
+                  "text": "todo add 빵 --due 내일",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                }
+              }
             },
             "path": "error",
             "status": "pass",
@@ -793,10 +806,10 @@
             "flaky": false,
             "sha": "5d21c8a",
             "how": {
-              "key": "proof.cli_transcript",
+              "key": "proof.how.rerun",
               "args": {
-                "sha": "5d21c8a",
-                "runs": 2
+                "runs": 2,
+                "sha": "5d21c8a"
               },
               "text_args": {}
             },
@@ -943,19 +956,15 @@
                   {
                     "value": "branch",
                     "label": {
-                      "key": "setting.landing.default",
-                      "args": {
-                        "target": "branch"
-                      }
+                      "key": "value.landing.branch",
+                      "args": {}
                     }
                   },
                   {
                     "value": "main",
                     "label": {
-                      "key": "setting.landing.default",
-                      "args": {
-                        "target": "main"
-                      }
+                      "key": "value.landing.main",
+                      "args": {}
                     }
                   }
                 ]
@@ -1000,11 +1009,18 @@
               "proof_id": "add_with_due",
               "kind": "cli_transcript",
               "title": {
-                "key": "proof.cli_transcript",
+                "key": "proof.title.cli_transcript",
                 "args": {
                   "exit": 0
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "todo add 우유 --due 2026-12-20",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1012,10 +1028,10 @@
               "flaky": false,
               "sha": "5d21c8a",
               "how": {
-                "key": "proof.cli_transcript",
+                "key": "proof.how.rerun",
                 "args": {
-                  "sha": "5d21c8a",
-                  "runs": 2
+                  "runs": 2,
+                  "sha": "5d21c8a"
                 },
                 "text_args": {}
               },
@@ -1046,11 +1062,18 @@
               "proof_id": "list_sorted",
               "kind": "cli_transcript",
               "title": {
-                "key": "proof.cli_transcript",
+                "key": "proof.title.cli_transcript",
                 "args": {
                   "exit": 0
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "todo list --sort due",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "success",
               "status": "pass",
@@ -1058,10 +1081,10 @@
               "flaky": false,
               "sha": "5d21c8a",
               "how": {
-                "key": "proof.cli_transcript",
+                "key": "proof.how.rerun",
                 "args": {
-                  "sha": "5d21c8a",
-                  "runs": 2
+                  "runs": 2,
+                  "sha": "5d21c8a"
                 },
                 "text_args": {}
               },
@@ -1091,11 +1114,18 @@
               "proof_id": "bad_due",
               "kind": "cli_transcript",
               "title": {
-                "key": "proof.cli_transcript",
+                "key": "proof.title.cli_transcript",
                 "args": {
                   "exit": 2
                 },
-                "text_args": {}
+                "text_args": {
+                  "step": {
+                    "text": "todo add 빵 --due 내일",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
               },
               "path": "error",
               "status": "pass",
@@ -1103,10 +1133,10 @@
               "flaky": false,
               "sha": "5d21c8a",
               "how": {
-                "key": "proof.cli_transcript",
+                "key": "proof.how.rerun",
                 "args": {
-                  "sha": "5d21c8a",
-                  "runs": 2
+                  "runs": 2,
+                  "sha": "5d21c8a"
                 },
                 "text_args": {}
               },
@@ -1174,11 +1204,18 @@
           "proof_id": "add_with_due",
           "kind": "cli_transcript",
           "title": {
-            "key": "proof.cli_transcript",
+            "key": "proof.title.cli_transcript",
             "args": {
               "exit": 0
             },
-            "text_args": {}
+            "text_args": {
+              "step": {
+                "text": "todo add 우유 --due 2026-12-20",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1186,10 +1223,10 @@
           "flaky": false,
           "sha": "5d21c8a",
           "how": {
-            "key": "proof.cli_transcript",
+            "key": "proof.how.rerun",
             "args": {
-              "sha": "5d21c8a",
-              "runs": 2
+              "runs": 2,
+              "sha": "5d21c8a"
             },
             "text_args": {}
           },
@@ -1220,11 +1257,18 @@
           "proof_id": "list_sorted",
           "kind": "cli_transcript",
           "title": {
-            "key": "proof.cli_transcript",
+            "key": "proof.title.cli_transcript",
             "args": {
               "exit": 0
             },
-            "text_args": {}
+            "text_args": {
+              "step": {
+                "text": "todo list --sort due",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1232,10 +1276,10 @@
           "flaky": false,
           "sha": "5d21c8a",
           "how": {
-            "key": "proof.cli_transcript",
+            "key": "proof.how.rerun",
             "args": {
-              "sha": "5d21c8a",
-              "runs": 2
+              "runs": 2,
+              "sha": "5d21c8a"
             },
             "text_args": {}
           },
@@ -1265,11 +1309,18 @@
           "proof_id": "bad_due",
           "kind": "cli_transcript",
           "title": {
-            "key": "proof.cli_transcript",
+            "key": "proof.title.cli_transcript",
             "args": {
               "exit": 2
             },
-            "text_args": {}
+            "text_args": {
+              "step": {
+                "text": "todo add 빵 --due 내일",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "error",
           "status": "pass",
@@ -1277,10 +1328,10 @@
           "flaky": false,
           "sha": "5d21c8a",
           "how": {
-            "key": "proof.cli_transcript",
+            "key": "proof.how.rerun",
             "args": {
-              "sha": "5d21c8a",
-              "runs": 2
+              "runs": 2,
+              "sha": "5d21c8a"
             },
             "text_args": {}
           },

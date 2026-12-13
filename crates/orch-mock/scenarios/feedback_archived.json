@@ -1,7 +1,7 @@
 {
   "about": "Feedback when no card is waiting or ready: receipt F13 is received, but Planner Lite may not touch the running, judging, pinned or merged cards, so the receipt ends archived with no affected card and the banner says it is kept as a memo for the next goal; no card or goal row changes (DESIGN.md §25.5 feedback steps 3-4, §27.6 receipt).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -483,10 +483,9 @@
         "receipt": {
           "receipt_id": "F13",
           "message": {
-            "key": "action.feedback_submit.label",
+            "key": "receipt.received",
             "args": {
-              "receipt_id": "F13",
-              "state": "received"
+              "receipt_id": "F13"
             },
             "text_args": {}
           }
@@ -500,10 +499,9 @@
           "state": "received",
           "affected_cards": [],
           "message": {
-            "key": "action.feedback_submit.label",
+            "key": "receipt.received",
             "args": {
-              "receipt_id": "F13",
-              "state": "received"
+              "receipt_id": "F13"
             },
             "text_args": {}
           }
@@ -514,10 +512,9 @@
             "banner_id": "receipt:F13",
             "kind": "receipt",
             "message": {
-              "key": "action.feedback_submit.label",
+              "key": "receipt.received",
               "args": {
-                "receipt_id": "F13",
-                "state": "received"
+                "receipt_id": "F13"
               },
               "text_args": {}
             },
@@ -531,10 +528,9 @@
           "state": "archived",
           "affected_cards": [],
           "message": {
-            "key": "action.feedback_submit.label",
+            "key": "receipt.archived",
             "args": {
-              "receipt_id": "F13",
-              "state": "archived"
+              "receipt_id": "F13"
             },
             "text_args": {}
           }
@@ -545,10 +541,9 @@
             "banner_id": "receipt:F13",
             "kind": "receipt",
             "message": {
-              "key": "action.feedback_submit.label",
+              "key": "receipt.archived",
               "args": {
-                "receipt_id": "F13",
-                "state": "archived"
+                "receipt_id": "F13"
               },
               "text_args": {}
             },

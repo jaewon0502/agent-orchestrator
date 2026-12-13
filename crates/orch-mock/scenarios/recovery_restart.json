@@ -1,7 +1,7 @@
 {
   "about": "Reopening after the manager restarted: a new run whose own recovery made the interrupted attempts' cards ready and resumed the interrupted running goals, so the banner names both goals and their cards left and new attempts start with no request from the screen, while the card held after three failures stays held in decide-now (DESIGN.md §26.6 U34, §22.3).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-2",
     "seq": 0,
     "at": 1765400000.0,
@@ -826,8 +826,19 @@
           },
           "title": {
             "key": "todo.unhold.title",
-            "args": {},
-            "text_args": {}
+            "args": {
+              "card": "C00015",
+              "lineage_id": "L15",
+              "strikes": 3
+            },
+            "text_args": {
+              "lineage": {
+                "text": "지도 마커",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "detail": null,
           "created_at": 1765392800.0,
@@ -836,7 +847,7 @@
               "query": "diagnosis",
               "key": "enter",
               "label": {
-                "key": "todo.unhold.title",
+                "key": "view.diagnosis",
                 "args": {}
               },
               "human_only": false,

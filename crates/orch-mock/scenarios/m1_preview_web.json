@@ -1,7 +1,7 @@
 {
   "about": "M1 preview of a web prototype: the last M1 build card (C00013) merges together with its pinned acceptance-test card, the manager's own M1 proof on the canonical main passes (proof_ready), then m1_preview_ready carries that same bundle first, then the run command (a CommandSpec to copy, never run by orch), the 127.0.0.1 URL and the arena outcome. A non-blocking fyi line opens the proof first, with the diff one key behind; o opens the screenshot by its artifact id, and the M2 build card C00015 keeps running (DESIGN.md §25.5 M1 preview, §26.4 m1_preview, §27.6 proof order, §27.10 PreviewInfo, §33).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -648,11 +648,22 @@
                 "proof_id": "map_first_screen",
                 "kind": "screenshot",
                 "title": {
-                  "key": "proof.screenshot",
-                  "args": {
-                    "route": "/"
-                  },
-                  "text_args": {}
+                  "key": "proof.title.screenshot_route",
+                  "args": {},
+                  "text_args": {
+                    "route": {
+                      "text": "/",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "step": {
+                      "text": "지도 첫 화면",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
                 },
                 "path": "success",
                 "status": "pass",
@@ -660,7 +671,7 @@
                 "flaky": false,
                 "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
                 "how": {
-                  "key": "proof.screenshot",
+                  "key": "proof.how.playwright",
                   "args": {
                     "sha": "3f2a1c9"
                   },
@@ -676,11 +687,25 @@
                 "proof_id": null,
                 "kind": "state_chart",
                 "title": {
-                  "key": "proof.state_chart",
+                  "key": "proof.title.state_chart",
                   "args": {
+                    "states": 4,
                     "unexercised": 1
                   },
-                  "text_args": {}
+                  "text_args": {
+                    "edges": {
+                      "text": "로딩 → 오류",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "states_path": {
+                      "text": "빈 목록 → 로딩 → 결과",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
                 },
                 "path": null,
                 "status": "pass",
@@ -688,7 +713,7 @@
                 "flaky": false,
                 "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
                 "how": {
-                  "key": "proof.state_chart",
+                  "key": "proof.how.state_chart",
                   "args": {
                     "sha": "3f2a1c9"
                   },
@@ -704,9 +729,25 @@
                 "proof_id": "places_api",
                 "kind": "http_check",
                 "title": {
-                  "key": "proof.http_check",
-                  "args": {},
-                  "text_args": {}
+                  "key": "proof.title.http_check",
+                  "args": {
+                    "method": "GET",
+                    "status": 200
+                  },
+                  "text_args": {
+                    "route": {
+                      "text": "/api/places",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "step": {
+                      "text": "places_api",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
                 },
                 "path": "success",
                 "status": "pass",
@@ -714,7 +755,7 @@
                 "flaky": false,
                 "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
                 "how": {
-                  "key": "proof.http_check",
+                  "key": "proof.how.ran",
                   "args": {
                     "sha": "3f2a1c9"
                   },
@@ -748,11 +789,18 @@
                 "proof_id": "filter_button",
                 "kind": "dom_check",
                 "title": {
-                  "key": "proof.dom_check",
+                  "key": "proof.title.later_milestone",
                   "args": {
                     "milestone": "M2"
                   },
-                  "text_args": {}
+                  "text_args": {
+                    "step": {
+                      "text": "필터 버튼",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
                 },
                 "path": null,
                 "status": "skipped",
@@ -760,9 +808,9 @@
                 "flaky": false,
                 "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
                 "how": {
-                  "key": "proof.dom_check",
+                  "key": "proof.how.later_milestone",
                   "args": {
-                    "sha": "3f2a1c9"
+                    "milestone": "M2"
                   },
                   "text_args": {}
                 },
@@ -869,10 +917,7 @@
           },
           "title": {
             "key": "todo.m1_preview.title",
-            "args": {
-              "passed": 2,
-              "required": 2
-            },
+            "args": {},
             "text_args": {}
           },
           "detail": null,
@@ -882,7 +927,7 @@
               "query": "proof",
               "key": "enter",
               "label": {
-                "key": "action.proof_open.label",
+                "key": "view.proof",
                 "args": {}
               },
               "human_only": false,
@@ -904,7 +949,7 @@
               },
               "key": "c",
               "label": {
-                "key": "todo.m1_preview.title",
+                "key": "copy.run_command",
                 "args": {}
               },
               "human_only": false,
@@ -916,7 +961,7 @@
               "query": "diff",
               "key": "d",
               "label": {
-                "key": "todo.m1_preview.title",
+                "key": "view.diff",
                 "args": {}
               },
               "human_only": false,
@@ -985,11 +1030,22 @@
           "proof_id": "map_first_screen",
           "kind": "screenshot",
           "title": {
-            "key": "proof.screenshot",
-            "args": {
-              "route": "/"
-            },
-            "text_args": {}
+            "key": "proof.title.screenshot_route",
+            "args": {},
+            "text_args": {
+              "route": {
+                "text": "/",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "step": {
+                "text": "지도 첫 화면",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -997,7 +1053,7 @@
           "flaky": false,
           "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
           "how": {
-            "key": "proof.screenshot",
+            "key": "proof.how.playwright",
             "args": {
               "sha": "3f2a1c9"
             },
@@ -1013,11 +1069,25 @@
           "proof_id": null,
           "kind": "state_chart",
           "title": {
-            "key": "proof.state_chart",
+            "key": "proof.title.state_chart",
             "args": {
+              "states": 4,
               "unexercised": 1
             },
-            "text_args": {}
+            "text_args": {
+              "edges": {
+                "text": "로딩 → 오류",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "states_path": {
+                "text": "빈 목록 → 로딩 → 결과",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": null,
           "status": "pass",
@@ -1025,7 +1095,7 @@
           "flaky": false,
           "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
           "how": {
-            "key": "proof.state_chart",
+            "key": "proof.how.state_chart",
             "args": {
               "sha": "3f2a1c9"
             },
@@ -1041,9 +1111,25 @@
           "proof_id": "places_api",
           "kind": "http_check",
           "title": {
-            "key": "proof.http_check",
-            "args": {},
-            "text_args": {}
+            "key": "proof.title.http_check",
+            "args": {
+              "method": "GET",
+              "status": 200
+            },
+            "text_args": {
+              "route": {
+                "text": "/api/places",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "step": {
+                "text": "places_api",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": "success",
           "status": "pass",
@@ -1051,7 +1137,7 @@
           "flaky": false,
           "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
           "how": {
-            "key": "proof.http_check",
+            "key": "proof.how.ran",
             "args": {
               "sha": "3f2a1c9"
             },
@@ -1085,11 +1171,18 @@
           "proof_id": "filter_button",
           "kind": "dom_check",
           "title": {
-            "key": "proof.dom_check",
+            "key": "proof.title.later_milestone",
             "args": {
               "milestone": "M2"
             },
-            "text_args": {}
+            "text_args": {
+              "step": {
+                "text": "필터 버튼",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "path": null,
           "status": "skipped",
@@ -1097,9 +1190,9 @@
           "flaky": false,
           "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
           "how": {
-            "key": "proof.dom_check",
+            "key": "proof.how.later_milestone",
             "args": {
-              "sha": "3f2a1c9"
+              "milestone": "M2"
             },
             "text_args": {}
           },
