@@ -1099,7 +1099,11 @@ mod tests {
 
     fn at_eof(r: &mut BufReader<UnixStream>) -> bool {
         let mut s = String::new();
-        matches!(r.read_line(&mut s), Ok(0))
+        // A close with our unread bytes still queued resets the socket instead.
+        match r.read_line(&mut s) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+        }
     }
 
     #[test]
