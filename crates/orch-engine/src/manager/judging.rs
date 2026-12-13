@@ -314,6 +314,43 @@ impl Engine<'_> {
         // turn a transport failure into a negative verdict.
         let v = match outcome {
             Ok(verdict) => verdict,
+            Err(failure @ (WorkerFailure::AgyQuotaLeft | WorkerFailure::PolicyBlock)) => {
+                let now = self.now();
+                let mut retry = retry;
+                write(self.conn, |tx| {
+                    let classified = failure.for_card(tx, &c.id, None)?;
+                    let (outcome, reason) = if classified == WorkerFailure::PolicyBlock {
+                        ("policy_block", "provider refused the content")
+                    } else {
+                        ("transient", "agy 429 with quota left")
+                    };
+                    let mut payload = json!({"verdict":null,"outcome":outcome,"reason":reason});
+                    if failure == WorkerFailure::AgyQuotaLeft {
+                        // Only a merge recheck has a candidate SHA. A worker's
+                        // own head is already identified by the attempt.
+                        let target = read::kv_get(tx, &key(c, "judge_target"))?;
+                        let candidate = target.as_ref().and_then(|v| v["head"].as_str());
+                        work::record_judge_agy_429(
+                            tx, &c.id, &a.id, candidate, &o.id, outcome, now,
+                        )?;
+                        payload["problems"] =
+                            json!([crate::problem_codes::JUDGE_AGY_429_QUOTA_LEFT]);
+                    }
+                    // A judge refusal is not a verdict. Exclude only this
+                    // verifier for the card, leaving the tested tree intact.
+                    retry.judge_excluded.insert(o.id.clone(), now + 900.0);
+                    work::save_card_retry(tx, &c.id, &retry, now)?;
+                    event(
+                        tx,
+                        "verdict",
+                        Level::Info,
+                        &[("card", &c.id), ("attempt", &a.id), ("offering", &o.id)],
+                        payload,
+                        now,
+                    )
+                })?;
+                return Ok(false);
+            }
             Err(failure) if self.admission.is_some() => {
                 let now = self.now();
                 let mut retry = retry;

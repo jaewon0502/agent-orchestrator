@@ -32,6 +32,11 @@ pub enum WorkerFailure {
     LimitReached,
     /// Account-wide reset in seconds since the Unix epoch.
     LimitUntil(i64),
+    /// A 429 with an affirmative quota probe. The manager counts prior
+    /// worker and judge refusals for this card before choosing the retry.
+    AgyQuotaLeft,
+    /// Explicit provider content refusal. Never counts as a task strike.
+    PolicyBlock,
     Snapshot,
     SensitiveOutput,
 }

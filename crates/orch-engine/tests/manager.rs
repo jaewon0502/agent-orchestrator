@@ -709,6 +709,86 @@ fn worker_timeout_is_uncounted_and_tries_another_offering_after_backoff() {
 }
 
 #[test]
+fn agy_429_retry_counts_earlier_workers_across_restarts_and_changes_vendor() {
+    let mut f = Fixture::new(true);
+    for o in &mut f.offerings[..2] {
+        o.harness = "agy".into();
+        o.route = "google_plan".into();
+        o.id = Offering::make_id(&o.harness, &o.route, &o.model, Some("high"));
+    }
+    f.worker.results = [
+        WorkResult::Infra(WorkerFailure::AgyQuotaLeft),
+        WorkResult::Infra(WorkerFailure::AgyQuotaLeft),
+        blocked(None),
+    ]
+    .into();
+    let clock = Manual(std::cell::Cell::new(0.0));
+    assert!(f.timed(&clock).tick().unwrap());
+    let first = read::get_attempt(&f.conn, "A1").unwrap().unwrap();
+    assert_eq!(first.outcome.as_deref(), Some("transient"));
+    assert_eq!(first.agy_429_quota_left, Some(true));
+    assert!(!first.counts_as_failure);
+    assert!(!f.timed(&clock).tick().unwrap());
+    clock.0.set(30.);
+    assert!(f.timed(&clock).tick().unwrap());
+    let second = read::get_attempt(&f.conn, "A2").unwrap().unwrap();
+    assert_eq!(second.outcome.as_deref(), Some("policy_block"));
+    assert_eq!(second.agy_429_quota_left, Some(true));
+    assert!(!second.counts_as_failure);
+    assert_eq!(
+        work::agy_429_quota_left_count(&f.conn, CARD, Some("A2")).unwrap(),
+        1
+    );
+    assert_eq!(
+        work::agy_429_quota_left_count(&f.conn, SIBLING, None).unwrap(),
+        0
+    );
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert!(retry.blocked_vendors.contains("one"));
+    assert!(retry.not_before <= clock.now());
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_eq!(f.worker.steps[2].0, "cyan");
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn content_refusals_without_another_vendor_hold_only_the_card() {
+    for refusal in [WorkerFailure::PolicyBlock, WorkerFailure::AgyQuotaLeft] {
+        let mut f = Fixture::new(true);
+        f.offerings.truncate(2);
+        let earlier = refusal == WorkerFailure::AgyQuotaLeft;
+        if earlier {
+            orch_store::write(&mut f.conn, |tx| {
+                work::record_judge_agy_429(
+                    tx,
+                    CARD,
+                    "A0",
+                    Some("candidate"),
+                    "critic",
+                    "transient",
+                    1.,
+                )
+            })
+            .unwrap();
+        }
+        f.worker.results.push_back(WorkResult::Infra(refusal));
+        assert!(f.engine().tick().unwrap());
+        let attempt = read::get_attempt(&f.conn, "A1").unwrap().unwrap();
+        assert_eq!(attempt.outcome.as_deref(), Some("policy_block"));
+        assert_eq!(attempt.agy_429_quota_left, earlier.then_some(true));
+        assert_eq!(
+            work::agy_429_quota_left_count(&f.conn, CARD, None).unwrap(),
+            if earlier { 2 } else { 0 }
+        );
+        let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+        assert_eq!(hold.kind.as_deref(), Some("infra"));
+        assert_eq!(f.state(SIBLING), "waiting");
+        assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    }
+}
+
+#[test]
 fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
     for (failure, outcome, next_model) in [
         (WorkerFailure::LoginRequired, "auth_invalid", "blue"),

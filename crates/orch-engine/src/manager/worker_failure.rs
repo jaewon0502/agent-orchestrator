@@ -14,9 +14,27 @@ use crate::model::Card;
 use crate::router::Offering;
 
 impl WorkerFailure {
+    /// DN-12 counts earlier positive probes on this card, even if the
+    /// earlier refusal came from the other role or another agy model.
+    pub(super) fn for_card(
+        self,
+        conn: &orch_store::Connection,
+        card: &str,
+        before_attempt: Option<&str>,
+    ) -> std::result::Result<Self, StoreError> {
+        if self == Self::AgyQuotaLeft
+            && work::agy_429_quota_left_count(conn, card, before_attempt)? > 0
+        {
+            return Ok(Self::PolicyBlock);
+        }
+        Ok(self)
+    }
+
     fn classification(self) -> (Outcome, &'static str) {
         match self {
             Self::Transient => (Outcome::Transient, "temporary worker failure"),
+            Self::AgyQuotaLeft => (Outcome::Transient, "agy 429 with quota left"),
+            Self::PolicyBlock => (Outcome::PolicyBlock, "provider refused the content"),
             Self::Snapshot => (Outcome::Transient, SNAPSHOT_FAILED),
             Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),
             Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
@@ -100,6 +118,8 @@ impl Engine<'_> {
         failure: WorkerFailure,
     ) -> Result<()> {
         let now = self.now();
+        let quota_left = failure == WorkerFailure::AgyQuotaLeft;
+        let failure = failure.for_card(self.conn, &c.id, Some(id))?;
         let (outcome, reason) = failure.classification();
         let mark = EndMark {
             outcome,
@@ -114,19 +134,20 @@ impl Engine<'_> {
             at: now,
         };
         write(self.conn, |tx| {
+            if quota_left {
+                work::set_attempt_agy_429(tx, id, Some(true))?;
+            }
             work::set_attempt_end_mark(tx, id, &json!(mark))
         })?;
         let all = self.offerings.iter().chain(self.verifiers);
         write(self.conn, |tx| {
             failure.apply_route(tx, used, all, now)?;
-            mark.apply(
-                tx,
-                c,
-                cards,
-                id,
-                Source::Worker(work::Usage::default()),
-                now,
-            )
+            let source = if failure == WorkerFailure::PolicyBlock {
+                Source::PolicyBlock(&used.model_vendor, self.offerings)
+            } else {
+                Source::Worker(work::Usage::default())
+            };
+            mark.apply(tx, c, cards, id, source, now)
         })?;
         Ok(())
     }

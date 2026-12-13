@@ -351,6 +351,99 @@ fn verifier_quota_defers_the_original_attempt_without_a_strike() {
 }
 
 #[test]
+fn agy_429_judge_evidence_survives_restart_without_a_verdict_or_strike() {
+    struct Refusal(WorkerFailure);
+    impl orch_engine::manager::ports::LiveJudge for Refusal {
+        fn try_judge(&mut self, job: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            assert_eq!(job.offering.harness, "agy");
+            Err(self.0)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    // Keep the same reviewer model but route it through the Google plan.
+    let files: String = f
+        .conn
+        .query_row("SELECT files FROM policy_snapshots", [], |r| r.get(0))
+        .unwrap();
+    let files = files
+        .replace("claude_plan", "google_plan")
+        .replace("claude", "agy");
+    let bundle: std::collections::BTreeMap<String, String> = serde_json::from_str(&files).unwrap();
+    let pairs = serde_json::to_vec(&bundle.iter().collect::<Vec<_>>()).unwrap();
+    let hash: String = Sha256::digest(pairs)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    f.conn
+        .execute("UPDATE policy_snapshots SET files=?, hash=?", [files, hash])
+        .unwrap();
+    let id = "agy.google_plan.critic.none";
+    f.conn
+        .execute(
+            "UPDATE offerings SET id=?, harness='agy', route='google_plan', \
+        limit_owner='google:subscription' WHERE model_alias='critic'",
+            [id],
+        )
+        .unwrap();
+
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = available;
+    let mut judge = Refusal(WorkerFailure::AgyQuotaLeft);
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut judge).unwrap();
+    drop(resident);
+    assert_eq!(
+        work::agy_429_quota_left_count(&f.conn, CARD, None).unwrap(),
+        1
+    );
+    let mut resumed = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    clock.0.set(clock.now() + 840.);
+    resumed.step(&mut judge).unwrap();
+    assert_eq!(
+        work::agy_429_quota_left_count(&f.conn, CARD, None).unwrap(),
+        1
+    );
+    clock.0.set(clock.now() + 60.);
+    resumed.step(&mut judge).unwrap();
+    let details: String = f
+        .conn
+        .query_row(
+            "SELECT group_concat(detail) FROM (SELECT detail FROM judge_problems WHERE \
+         candidate_sha IS NULL AND verdict_id IS NULL AND offering_id=? ORDER BY id)",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(details, "transient,policy_block");
+    clock.0.set(clock.now() + 900.);
+    resumed
+        .step(&mut Refusal(WorkerFailure::PolicyBlock))
+        .unwrap();
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(retry.judge_excluded[id], clock.now() + 900.);
+    assert!(retry.blocked_vendors.is_empty());
+    assert_eq!(
+        work::agy_429_quota_left_count(&f.conn, CARD, None).unwrap(),
+        2
+    );
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert_eq!(f.records(), 1);
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
 fn verifier_timeout_excludes_only_that_route_across_restart() {
     struct Timeout;
     impl orch_engine::manager::ports::LiveJudge for Timeout {
