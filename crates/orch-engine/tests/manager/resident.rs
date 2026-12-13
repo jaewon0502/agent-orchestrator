@@ -295,15 +295,18 @@ fn stop_drains_the_worker_and_restart_checks_reviews_and_merges_exactly_once() {
     assert_eq!(row(&f, CARD).state, "merged");
     assert_eq!(f.git.rev_parse("refs/heads/main^").unwrap(), initial);
     let main = f.git.rev_parse(MAIN).unwrap();
-    let recheck: String = f
+    // The merge reused the attempt's PASS of the same inputs (DN-13).
+    let (checked, reused): (String, i64) = f
         .conn
         .query_row(
-            "SELECT tree FROM check_results WHERE purpose='recheck' AND outcome='pass'",
+            "SELECT (SELECT tree FROM check_results WHERE purpose='attempt' AND outcome='pass'),
+                    (SELECT count(*) FROM events WHERE kind='recheck_reused')",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(recheck, f.git.tree_of(&main).unwrap());
+    assert_eq!(checked, f.git.tree_of(&main).unwrap());
+    assert_eq!(reused, 1);
     assert_eq!(f.records(), 1);
     restarted.step(&mut judge).unwrap();
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);

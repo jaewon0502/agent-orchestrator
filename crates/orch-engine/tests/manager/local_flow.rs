@@ -171,11 +171,15 @@ fn red_pin_build_acceptance_and_exact_candidate_recheck_reach_main() {
     assert_eq!(f.calls.get(), 2);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.records(), 2);
+    // Main did not move since the attempt's own PASS, so the merge recheck
+    // reuses it instead of running the same inputs again (DN-13).
     let checked_tree: String = f.conn.query_row(
-        "SELECT tree FROM check_results WHERE purpose='recheck' AND attempt_id=? AND outcome='pass'",
-        [build], |r| r.get(0)
+        "SELECT tree FROM check_results WHERE purpose='attempt' AND attempt_id=? AND outcome='pass'",
+        [&build], |r| r.get(0)
     ).unwrap();
     assert_eq!(checked_tree, f.git.tree_of(&merged).unwrap());
+    assert_eq!(rechecks(&f), 0);
+    assert_eq!(reused(&f), vec![build]);
     assert_eq!(
         read::get_goal(&f.conn, "G1").unwrap().unwrap().state,
         "done"
@@ -363,6 +367,96 @@ fn a_flaky_pass_still_authorizes_its_own_review() {
     assert_eq!(changed, 1);
     assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
     assert_eq!(judge.calls, 1);
+    // A flaky pass is never reused: the merge ran its own recheck.
+    assert_eq!(rechecks(&f), 1);
+    assert!(reused(&f).is_empty());
+}
+
+#[test]
+fn an_earlier_recheck_pass_is_reused_only_from_the_same_from_tree() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for same_from in [true, false] {
+        let f = Registered::new();
+        let mut judge = ReviewScript {
+            calls: 0,
+            verdict: Some(true),
+        };
+        assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+        let id = attempt(&f, CARD);
+        assert_eq!(
+            finish_once(
+                &f.paths,
+                "R1",
+                CARD,
+                &id,
+                &python,
+                Finish {
+                    expected_verifier: WRITER,
+                    judge: &mut judge,
+                    measure: &mut available
+                }
+            )
+            .unwrap(),
+            Turn::Judging
+        );
+        // The attempt's own pass is flaky, so only an earlier recheck of
+        // this tree and key could stand in for the merge recheck.
+        let from = if same_from { "from_tree" } else { "'0'" };
+        let copied = f
+            .conn
+            .execute(
+                &format!(
+                    "INSERT INTO check_results (repo_id, purpose, from_tree, tree, config_key,
+                     outcome, report, card_id, attempt_id, checked_at)
+                     SELECT repo_id, 'recheck', {from}, tree, config_key, 'pass', report,
+                     card_id, attempt_id, checked_at FROM check_results
+                     WHERE purpose='attempt' AND attempt_id=?"
+                ),
+                [&id],
+            )
+            .unwrap();
+        assert_eq!(copied, 1);
+        f.conn
+            .execute(
+                "UPDATE check_results SET outcome='flaky' WHERE purpose='attempt' AND attempt_id=?",
+                [&id],
+            )
+            .unwrap();
+        assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
+        if same_from {
+            assert_eq!(rechecks(&f), 1);
+            assert_eq!(reused(&f), vec![id]);
+        } else {
+            assert_eq!(rechecks(&f), 2);
+            assert!(reused(&f).is_empty());
+        }
+    }
+}
+
+fn rechecks(f: &Registered) -> i64 {
+    f.conn
+        .query_row(
+            "SELECT count(*) FROM check_results WHERE purpose='recheck'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn reused(f: &Registered) -> Vec<String> {
+    let mut q = f
+        .conn
+        .prepare("SELECT payload FROM events WHERE kind='recheck_reused' ORDER BY n")
+        .unwrap();
+    q.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|p| {
+            let p: serde_json::Value = serde_json::from_str(&p.unwrap()).unwrap();
+            p["from_attempt"].as_str().unwrap().to_owned()
+        })
+        .collect()
 }
 
 struct Unread(usize);
