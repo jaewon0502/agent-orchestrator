@@ -1,0 +1,642 @@
+//! Normalize a single stream-json turn without retaining raw CLI diagnostics.
+
+use std::io::ErrorKind::NotFound;
+use std::path::Path;
+use std::process::ExitStatus;
+use std::time::Duration;
+
+use orch_harness::{
+    ErrorKind, EventBody, Launch, RateStatus, ResultEvent, Role, ToolUse, WorkerAdapter,
+};
+use serde_json::{Value, json};
+
+use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerFailure};
+use crate::manager::cli::Usage;
+use crate::manager::worker_status::{BLOCKED_REASONS, parse_worker_status};
+use crate::router::same_model;
+
+// Match the worker report and the subset of verdicts accepted by blind::run.
+pub(super) fn schema(role: Role) -> String {
+    let string = json!({"type":"string"});
+    if role == Role::R1 {
+        json!({
+            "type":"object","additionalProperties":false,"required":["status","claims"],
+            "properties":{
+                "status":{"type":"string","enum":["done","blocked"]},
+                "blocked_reason":{"type":"string","enum":BLOCKED_REASONS},
+                "claims":{"type":"object","additionalProperties":false,
+                    "required":["done","remaining","caution","ruled_out"],
+                    "properties":{"done":string,"remaining":string,"caution":string,
+                        "ruled_out":{"type":"array","items":string}}}
+            }
+        })
+    } else {
+        let text = |max| json!({"type":"string","minLength":1,"maxLength":max});
+        json!({
+            "type":"object","additionalProperties":false,"required":["verdict","findings","repro_tests"],
+            "properties":{
+                "verdict":{"type":"string","enum":["PASS","FAIL"]},
+                "findings":{"type":"array","maxItems":100,"items":{
+                    "type":"object","additionalProperties":false,"required":["text","severity"],
+                    "properties":{"text":text(4000),"path":text(1000),
+                        "severity":{"type":"string","enum":["high","medium","low"]}}}},
+                "repro_tests":{"type":"array","maxItems":20,"items":text(20000)}
+            }
+        })
+    }.to_string()
+}
+
+// A glob or a missing file may have no canonical path. Resolve the longest
+// existing prefix, rejecting dangling links and unreadable ancestors. Let
+// the OS process ".." after following symlinks, never normalize it first.
+fn contained(root: &Path, item: &str) -> bool {
+    let Ok(base) = root.canonicalize() else {
+        return false;
+    };
+    for path in root.join(item).ancestors() {
+        match path.canonicalize() {
+            Ok(real) => return real.starts_with(base),
+            Err(e)
+                if e.kind() == NotFound
+                    && path.file_name().is_some()
+                    && path.symlink_metadata().is_err_and(|e| e.kind() == NotFound) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn inside(root: &Path, obj: &Value, glob: bool, path: bool) -> bool {
+    match obj {
+        Value::String(s) if path && !s.is_empty() => {
+            let item = s.strip_prefix("file://").unwrap_or(s);
+            if item.starts_with('~') || item.contains("://") || item.contains('\0') {
+                return false;
+            }
+            contained(root, item)
+        }
+        Value::Object(fields) => fields.iter().all(|(k, v)| {
+            let key = k.to_ascii_lowercase();
+            let is_path = (glob && key == "pattern")
+                || [
+                    "path", "dir", "file", "folder", "cwd", "root", "uri", "target",
+                ]
+                .iter()
+                .any(|p| key.contains(p));
+            inside(root, v, glob, is_path)
+        }),
+        Value::Array(items) => items.iter().all(|v| inside(root, v, glob, path)),
+        _ => true,
+    }
+}
+
+fn read_only(launch: &Launch, t: &ToolUse) -> bool {
+    if launch.expected_tools.is_some() && t.name == "StructuredOutput" {
+        return true;
+    }
+    let permitted = match &launch.expected_tools {
+        Some(tools) => tools.contains(&t.name),
+        None => matches!(
+            t.name.as_str(),
+            "view_file"
+                | "view_file_outline"
+                | "view_code_item"
+                | "view_content_chunk"
+                | "list_dir"
+                | "list_directory"
+                | "grep_search"
+                | "find_by_name"
+                | "codebase_search"
+                | "read_file"
+        ),
+    };
+    permitted && inside(&launch.cwd, &t.input, t.name == "Glob", false)
+}
+
+// A Value parser keeps only the last occurrence of a repeated key. Check
+// the original frame as well as a string-encoded report before trusting it.
+fn unambiguous(line: &str, agy: bool) -> Result<(), WorkerFailure> {
+    use crate::pyjson::{Json, loads};
+    let frame = loads(line).map_err(|_| Transient)?;
+    let mut body = &frame;
+    if agy && let Some(nested @ Json::Object(_)) = frame.get("result") {
+        for key in [
+            "status",
+            "finished_reason",
+            "denied_actions",
+            "structured_output",
+        ] {
+            if frame.get(key).is_some() && nested.get(key).is_some() {
+                return Err(Transient);
+            }
+        }
+        if nested.get("structured_output").is_some() {
+            body = nested;
+        }
+    }
+    if let Some(Json::Str(text)) = body.get("structured_output")
+        && !matches!(loads(text), Ok(Json::Object(_)))
+    {
+        return Err(Transient);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Stream {
+    pub initialized: bool,
+    result: Option<ResultEvent>,
+    upgrade: bool,
+    auth: bool,
+    unavailable: bool,
+    billing: bool,
+    limit: Option<WorkerFailure>,
+    blocked: bool,
+    rate: bool,
+    transient: bool,
+    timed_out: bool,
+    tools: u64,
+    tool_limit: u64,
+}
+
+impl Stream {
+    pub fn new(role: Role, timeout: Duration) -> Self {
+        // attempt.tool_call_cap and judge.JUDGE_MAX_TOOL_CALLS (§7.2).
+        let minutes = timeout
+            .as_nanos()
+            .div_ceil(Duration::from_secs(60).as_nanos()) as u64;
+        Self {
+            tool_limit: if role == Role::R0 {
+                200
+            } else {
+                500.max(minutes * 12)
+            },
+            ..Self::default()
+        }
+    }
+
+    fn refusal(&self) -> Option<WorkerFailure> {
+        self.auth
+            .then_some(LoginRequired)
+            .or(self.unavailable.then_some(WorkerFailure::ModelUnavailable))
+            .or(self.limit)
+            .or(self.billing.then_some(WorkerFailure::BillingBlocked))
+            .or(self.blocked.then_some(WorkerFailure::PolicyBlock))
+    }
+
+    pub fn failure(&self, error: WorkerFailure) -> Failure {
+        // The process supervisor interrupts both deadlines and runaway
+        // turns with SIGINT. Neither a pre-init timeout nor a zero-tool
+        // timeout counts as a task failure.
+        if error == Timeout {
+            if let Some(reason) = self.refusal() {
+                return Failure::Infra(reason);
+            }
+            if self.tools != 0 {
+                return Failure::Task;
+            }
+        }
+        Failure::Infra(error)
+    }
+
+    fn tool(&mut self, launch: &Launch, tool: &ToolUse) -> Result<(), WorkerFailure> {
+        if !self.initialized
+            || self.result.is_some()
+            || (launch.role == Some(Role::R0) && !read_only(launch, tool))
+        {
+            return Err(Drift);
+        }
+        self.tools += 1;
+        if self.tools > self.tool_limit {
+            return Err(Timeout);
+        }
+        Ok(())
+    }
+
+    pub fn line(
+        &mut self,
+        adapter: &impl WorkerAdapter,
+        launch: &Launch,
+        line: &str,
+    ) -> Result<(), WorkerFailure> {
+        if !crate::redact::find(line).is_empty() {
+            return Err(WorkerFailure::SensitiveOutput);
+        }
+        for event in adapter.parse_stdout_line(line) {
+            match event.body {
+                EventBody::Init(init) => {
+                    if self.initialized
+                        || self.result.is_some()
+                        || !adapter.check_init(&init, launch).is_empty()
+                    {
+                        return Err(Drift);
+                    }
+                    self.initialized = true;
+                }
+                EventBody::ToolUse(tool) => self.tool(launch, &tool)?,
+                EventBody::Result(result) => {
+                    if result.structured.is_some() {
+                        unambiguous(line, adapter.harness() == "agy")?;
+                    }
+                    if self.result.replace(result).is_some() {
+                        return Err(Drift);
+                    }
+                }
+                event => self.signal(event)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn signal(&mut self, event: EventBody) -> Result<(), WorkerFailure> {
+        match event {
+            EventBody::RateLimit(rate)
+                if rate.status == RateStatus::Rejected
+                    || (rate.utilization.is_some_and(|u| u >= 1.)
+                        && rate.using_overage != Some(true)) =>
+            {
+                self.limit = Some(
+                    rate.resets_at
+                        .filter(|t| t.is_finite() && *t > 0. && *t < i64::MAX as f64)
+                        .map_or(WorkerFailure::LimitReached, |t| {
+                            WorkerFailure::LimitUntil(t.ceil() as i64)
+                        }),
+                );
+            }
+            EventBody::Error(error) => match error.kind {
+                ErrorKind::Harness => return Err(Drift),
+                ErrorKind::Auth => self.auth = true,
+                ErrorKind::ModelNotFound => self.unavailable = true,
+                ErrorKind::Billing => self.billing = true,
+                ErrorKind::UpgradeRequired => self.upgrade = true,
+                ErrorKind::ContentBlocked => self.blocked = true,
+                ErrorKind::Quota | ErrorKind::CreditsRequired => {
+                    self.limit.get_or_insert(WorkerFailure::LimitReached);
+                }
+                ErrorKind::Timeout => self.timed_out = true,
+                _ => {
+                    self.rate |=
+                        error.kind == ErrorKind::RateLimit || error.http_status == Some(429);
+                    self.transient |= matches!(
+                        error.kind,
+                        ErrorKind::Server | ErrorKind::Network | ErrorKind::Overloaded
+                    ) || error.http_status == Some(529);
+                }
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn finish(
+        mut self,
+        adapter: &impl WorkerAdapter,
+        launch: &Launch,
+        model: &str,
+        status: ExitStatus,
+        stderr: &str,
+        headroom: impl FnOnce() -> Option<bool>,
+    ) -> Result<Response, Failure> {
+        for event in adapter.parse_stderr(stderr) {
+            self.signal(event.body).map_err(Failure::Infra)?;
+        }
+        self.classify(adapter.harness() == "agy", launch, model, status, headroom)
+    }
+
+    fn classify(
+        mut self,
+        agy: bool,
+        launch: &Launch,
+        model: &str,
+        status: ExitStatus,
+        headroom: impl FnOnce() -> Option<bool>,
+    ) -> Result<Response, Failure> {
+        let success = status.success();
+        let missing = self.result.is_none();
+        let subtype = self.result.as_ref().and_then(|r| r.subtype.as_deref());
+        let runaway = matches!(subtype, Some("error_max_turns" | "error_max_budget_usd"));
+        let ok = self.result.as_ref().is_some_and(|r| !r.is_error)
+            && matches!(subtype, None | Some("success"));
+        self.timed_out |= subtype == Some("print_timeout");
+        if self.upgrade && !ok {
+            return Err(Failure::Infra(Transient));
+        }
+        if success && !self.initialized {
+            return Err(Failure::Infra(Drift));
+        }
+        // Only a clean exit can make notices informational. On failure,
+        // classify account evidence before tool denials or a runaway.
+        if success && let Some(result) = self.result.take() {
+            if !result.denials.is_empty() && (agy || launch.role == Some(Role::R0)) {
+                return Err(Failure::Task);
+            }
+            if ok {
+                // No free-form fallback. A report must be the final structured
+                // answer, not an intermediate tool message or model prose.
+                let report = result.structured.ok_or(Failure::Task)?;
+                if launch.role == Some(Role::R1) && parse_worker_status(&report).is_none() {
+                    return Err(Failure::Task);
+                }
+                let message = match report {
+                    Value::String(s) => s,
+                    obj => obj.to_string(),
+                };
+                let served = &result.served_models;
+                let served_model = served
+                    .iter()
+                    .find(|m| m.as_str() == model)
+                    .or_else(|| served.iter().find(|m| same_model(m, model)))
+                    .or_else(|| served.first())
+                    .cloned();
+                let u = result.usage.unwrap_or_default();
+                let usage = Usage {
+                    served_model,
+                    input: u.input_tokens,
+                    output: u.output_tokens,
+                    cache_read: u.cache_read_tokens,
+                    cache_write: u.cache_write_tokens,
+                };
+                if usage.ledger().is_none() {
+                    return Err(Failure::Infra(Drift));
+                }
+                return Ok(Response { message, usage });
+            }
+        }
+        Err(Failure::Infra(if let Some(reason) = self.refusal() {
+            reason
+        } else if agy && self.rate {
+            match headroom() {
+                Some(true) => WorkerFailure::AgyQuotaLeft,
+                Some(false) => WorkerFailure::LimitReached,
+                None => Transient,
+            }
+        } else if self.timed_out {
+            return Err(self.failure(Timeout));
+        } else if runaway {
+            return Err(Failure::Task);
+        } else if self.rate || self.transient || matches!(status.code(), None | Some(129..=159)) {
+            Transient
+        } else if !self.initialized || (success && missing) {
+            Drift
+        } else {
+            Transient
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use WorkerFailure::{AgyQuotaLeft, LimitReached, LimitUntil, PolicyBlock};
+    use orch_harness::{ApiRetry, ErrorEvent, ErrorSource, RateLimit};
+    use std::fs;
+    use std::os::unix::{fs::symlink, process::ExitStatusExt};
+
+    fn launch(role: Role) -> Launch {
+        let mut launch = Launch::new(Vec::new(), Default::default(), ".");
+        launch.role = Some(role);
+        launch
+    }
+
+    fn stream() -> Stream {
+        let mut events = Stream::new(Role::R1, Duration::from_secs(600));
+        events.initialized = true;
+        events
+    }
+
+    fn error(kind: ErrorKind, http_status: Option<u16>) -> EventBody {
+        EventBody::Error(ErrorEvent {
+            kind,
+            source: ErrorSource::Stderr,
+            http_status,
+            message: String::new(),
+        })
+    }
+
+    fn classify(s: Stream, exit: i32) -> Result<Response, Failure> {
+        s.classify(
+            true,
+            &launch(Role::R1),
+            "model",
+            ExitStatus::from_raw(exit << 8),
+            || panic!("unexpected quota probe"),
+        )
+    }
+
+    #[test]
+    fn pre_init_vendor_outage_and_external_signals_do_not_disable_the_harness() {
+        for body in [
+            error(ErrorKind::Network, None),
+            error(ErrorKind::Server, None),
+            error(ErrorKind::Overloaded, None),
+            error(ErrorKind::Unknown, Some(529)),
+            error(ErrorKind::UpgradeRequired, None),
+        ] {
+            let mut s = Stream::default();
+            s.signal(body).unwrap();
+            assert!(matches!(classify(s, 1), Err(Failure::Infra(Transient))));
+        }
+        assert!(matches!(
+            classify(Stream::default(), 137),
+            Err(Failure::Infra(Transient))
+        ));
+        assert!(matches!(
+            classify(Stream::default(), 1),
+            Err(Failure::Infra(Drift))
+        ));
+    }
+
+    #[test]
+    fn account_and_policy_evidence_outrank_denials_on_a_failed_exit() {
+        for (events, expected) in [
+            (vec![ErrorKind::ContentBlocked], PolicyBlock),
+            (vec![ErrorKind::Billing], WorkerFailure::BillingBlocked),
+            (
+                vec![ErrorKind::ModelNotFound],
+                WorkerFailure::ModelUnavailable,
+            ),
+            (vec![ErrorKind::Billing, ErrorKind::Quota], LimitReached),
+            (
+                vec![ErrorKind::ContentBlocked, ErrorKind::Quota],
+                LimitReached,
+            ),
+            (vec![ErrorKind::Auth, ErrorKind::Quota], LoginRequired),
+            (vec![ErrorKind::CreditsRequired], LimitReached),
+            (vec![ErrorKind::UpgradeRequired], Transient),
+        ] {
+            let mut s = stream();
+            s.result = Some(ResultEvent {
+                denials: vec![json!({})],
+                is_error: true,
+                subtype: Some("error_max_turns".into()),
+                ..ResultEvent::default()
+            });
+            for kind in events {
+                s.signal(error(kind, Some(429))).unwrap();
+            }
+            assert!(matches!(classify(s, 3), Err(Failure::Infra(reason)) if reason == expected));
+        }
+    }
+
+    #[test]
+    fn a_clean_structured_success_wins_over_notices() {
+        let mut s = stream();
+        for kind in [
+            ErrorKind::Auth,
+            ErrorKind::UpgradeRequired,
+            ErrorKind::RateLimit,
+        ] {
+            s.signal(error(kind, None)).unwrap();
+        }
+        s.result = Some(ResultEvent {
+            structured: Some(json!({
+                "status":"done", "claims":{"done":"","remaining":"","caution":"","ruled_out":[]}
+            })),
+            ..ResultEvent::default()
+        });
+        assert!(classify(s, 0).is_ok());
+    }
+
+    #[test]
+    fn only_an_ending_429_needs_the_agy_probe() {
+        let mut s = stream();
+        s.signal(EventBody::ApiRetry(ApiRetry {
+            http_status: Some(429),
+            error_kind: ErrorKind::RateLimit,
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(matches!(classify(s, 3), Err(Failure::Infra(Transient))));
+        for (remaining, expected) in [
+            (Some(false), LimitReached),
+            (Some(true), AgyQuotaLeft),
+            (None, Transient),
+        ] {
+            for body in [
+                error(ErrorKind::RateLimit, None),
+                error(ErrorKind::Unknown, Some(429)),
+            ] {
+                let mut s = stream();
+                s.signal(body).unwrap();
+                let outcome = s.classify(
+                    true,
+                    &launch(Role::R1),
+                    "model",
+                    ExitStatus::from_raw(3 << 8),
+                    || remaining,
+                );
+                assert!(matches!(outcome, Err(Failure::Infra(reason)) if reason == expected));
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_or_uncovered_full_windows_exhaust_quota() {
+        for (status, utilization, overage, expected) in [
+            (RateStatus::Warning, 0.99, false, Transient),
+            (RateStatus::Allowed, 1., true, Transient),
+            (RateStatus::Warning, 1., false, LimitUntil(42)),
+            (RateStatus::Rejected, 0.2, true, LimitUntil(42)),
+        ] {
+            let mut s = stream();
+            s.signal(EventBody::RateLimit(RateLimit {
+                status,
+                utilization: Some(utilization),
+                using_overage: Some(overage),
+                resets_at: Some(41.5),
+                window: None,
+                overage_enabled: None,
+            }))
+            .unwrap();
+            assert!(matches!(classify(s, 1), Err(Failure::Infra(reason)) if reason == expected));
+        }
+    }
+
+    fn read(input: Value) -> ToolUse {
+        ToolUse {
+            id: None,
+            name: "read_file".into(),
+            input,
+        }
+    }
+
+    #[test]
+    fn tool_caps_count_started_minutes_for_workers_and_stay_fixed_for_verifiers() {
+        for (role, timeout, calls) in [
+            (Role::R1, Duration::from_secs(60), 500),
+            (Role::R1, Duration::from_secs(3600), 720),
+            (
+                Role::R1,
+                Duration::from_secs(3600) + Duration::from_nanos(1),
+                732,
+            ),
+            (Role::R0, Duration::from_secs(3600), 200),
+        ] {
+            let mut s = Stream::new(role, timeout);
+            s.initialized = true;
+            let launch = launch(role);
+            let tool = read(json!({}));
+            for _ in 0..calls {
+                assert_eq!(s.tool(&launch, &tool), Ok(()));
+            }
+            let reason = s.tool(&launch, &tool).unwrap_err();
+            assert!(matches!(s.failure(reason), Failure::Task));
+        }
+    }
+
+    #[test]
+    fn cli_and_manager_deadlines_share_the_tool_activity_rule() {
+        for active in [false, true] {
+            let mut s = stream();
+            if active {
+                s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
+            }
+            let manager = s.failure(Timeout);
+            s.signal(error(ErrorKind::Timeout, None)).unwrap();
+            let cli = classify(s, 3);
+            if active {
+                assert!(matches!(
+                    (manager, cli),
+                    (Failure::Task, Err(Failure::Task))
+                ));
+            } else {
+                assert!(matches!(
+                    (manager, cli),
+                    (Failure::Infra(Timeout), Err(Failure::Infra(Timeout)))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn judge_reads_resolve_links_before_traversal_and_glob_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir(&launch.cwd).unwrap();
+        fs::create_dir(dir.path().join("outside")).unwrap();
+        symlink("../outside", launch.cwd.join("escape")).unwrap();
+        symlink("../missing", launch.cwd.join("dangling")).unwrap();
+        symlink(".", launch.cwd.join("local")).unwrap();
+        for item in [
+            "escape",
+            "escape/item",
+            "escape/../other",
+            "dangling/a",
+            "../outside",
+        ] {
+            assert!(!read_only(
+                &launch,
+                &read(json!({"TargetDirectories":[item]}))
+            ));
+        }
+        assert!(read_only(&launch, &read(json!({"path":"local/missing"}))));
+        launch.expected_tools = Some(["Glob".into()].into());
+        let glob = |pattern: &str| ToolUse {
+            name: "Glob".into(),
+            ..read(json!({"pattern":pattern}))
+        };
+        assert!(read_only(&launch, &glob("local/**/*.rs")));
+        assert!(!read_only(&launch, &glob("escape/**/*.rs")));
+    }
+}

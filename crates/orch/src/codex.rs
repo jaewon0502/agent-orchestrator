@@ -191,10 +191,6 @@ impl Codex {
         Ok(false)
     }
 
-    pub(crate) fn invoke_verifier(&self, req: Request<'_>) -> Result<Response, Failure> {
-        self.invoke_role(req, Role::ReadOnly)
-    }
-
     fn invoke_role(&self, req: Request<'_>, role: Role) -> Result<Response, Failure> {
         let start = Instant::now();
         self.run(
@@ -284,6 +280,10 @@ impl Adapter for Codex {
 
     fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
         self.invoke_role(req, Role::WorkspaceWrite)
+    }
+
+    fn invoke_verifier(&mut self, req: Request<'_>) -> Result<Response, Failure> {
+        self.invoke_role(req, Role::ReadOnly)
     }
 }
 
@@ -389,6 +389,7 @@ mod tests {
                 offering: &self.route,
                 effort: Some("medium"),
                 prompt: "task",
+                write_deny: &[],
                 timeout: Duration::from_secs(10),
             }
         }

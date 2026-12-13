@@ -39,7 +39,7 @@ impl Clock for WallClock {
     }
 }
 
-fn owned(path: &Path, directory: bool) -> bool {
+pub(super) fn owned(path: &Path, directory: bool) -> bool {
     let Ok(meta) = path.symlink_metadata() else {
         return false;
     };

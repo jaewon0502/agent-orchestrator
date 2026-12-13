@@ -292,6 +292,7 @@ pub fn run(
         offering: job.offering,
         effort: job.offering.effort.as_deref(),
         prompt: &prompt,
+        write_deny: &[],
         timeout: Duration::from_secs(20 * 60),
     });
     if snapshot.fingerprint(false).map_err(|_| Drift)? != before {
