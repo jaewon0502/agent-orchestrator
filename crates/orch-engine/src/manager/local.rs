@@ -555,13 +555,27 @@ def test_red():
 pub(super) mod test_python;
 
 #[cfg(test)]
-pub(super) fn test_local() -> Option<Local> {
-    static LOCAL: std::sync::OnceLock<Option<Local>> = std::sync::OnceLock::new();
-    LOCAL
-        .get_or_init(|| {
-            test_python::python().map(|p| Local::new(&p).expect("local pytest preflight"))
-        })
-        .clone()
+pub(super) struct TestLocal {
+    runner: Local,
+    _python: test_python::Python,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestLocal {
+    type Target = Local;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runner
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_local() -> Option<TestLocal> {
+    let python = test_python::python()?;
+    Some(TestLocal {
+        runner: Local::new(&python).expect("local pytest preflight"),
+        _python: python,
+    })
 }
 
 #[cfg(test)]
@@ -738,7 +752,7 @@ def test_red():
         assert_eq!(local.parse_ast(b"def broken("), Err(Problem::Failed));
         let paths = StatePaths::new(root.path().to_owned());
         fs::write(paths.stop_request(), []).unwrap();
-        let local = local.with_stop(&paths);
+        let local = local.clone().with_stop(&paths);
         assert!(local.interrupted());
         assert_eq!(local.parse_ast(b"pass"), Err(Problem::Infra));
     }
