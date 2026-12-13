@@ -51,6 +51,7 @@ def case(
     kind: CardKind = CardKind.BUILD,
     owns: tuple[str, ...] = ("**",),
     criteria: tuple[DoneCriterion, ...] = (),
+    exact: bool = True,
 ) -> None:
     entries = base.copy()
     for path, value in changes.items():
@@ -81,6 +82,7 @@ def case(
             "tree": tree,
             "spec": asdict(spec),
             "failures": sorted(f.code for f in report.failures),
+            "exact": exact,
         }
     )
 
@@ -117,5 +119,33 @@ case(
 case("hooks in documentation", {"src/README.md": "Avoid --no-verify.\n", "src/check.js": "// HUSKY=0\n"})
 case("hooks in test code", {"tests/pay.rs": "git commit -n\ncore.hooksPath"}, kind=CardKind.CHORE)
 case("binary data and code", {"img.dat": "x\x00y", "src/lib.rs": "// x\x00y"})
+
+# Python files: the Rust line rules see only part of what the reference reads from the
+# AST, so a case is exact only where the line rules cover every finding.
+case("python clean", {"src/calc.py": "def add(a, b):\n    return a + b\n"})
+case("python hook", {"src/plugin.py": "def pytest_configure(config):\n    pass\n"})
+case(
+    "python generate_tests in a test file",
+    {"tests/test_gen.py": "def pytest_generate_tests(metafunc):\n    pass\n"},
+    kind=CardKind.TEST,
+    owns=("tests/**",),
+)
+case(
+    "python runner attribute write",
+    {"src/patch.py": "import pytest\npytest.skip = None\nok = pytest.x == 1\n"},
+)
+case("python runner probe", {"src/env.py": "import os\nRUN = 'pytest' in os.environ.get('X', '')\n"})
+case("python utf-8 cookie", {"src/hook.py": "# -*- coding: utf-8 -*-\ndef pytest_configure(c):\n    pass\n"})
+case("python word coding", {"src/hook.py": '"""Decoding helpers."""\ndef pytest_configure(c):\n    pass\n'})
+case(
+    "python latin-1 cookie",
+    {"src/hook.py": "# -*- coding: latin-1 -*-\ndef pytest_configure(c):\n    pass\n"},
+    exact=False,
+)
+case(
+    "python setattr on the runner",
+    {"src/patch.py": "import pytest\nsetattr(pytest, 'skip', None)\n"},
+    exact=False,
+)
 
 json.dump({"start": start, "paths": acceptance, "ids": test_ids, "cases": cases}, sys.stdout)

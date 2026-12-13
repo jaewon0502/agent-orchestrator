@@ -22,6 +22,8 @@ struct Case {
     tree: String,
     spec: Value,
     failures: Vec<String>,
+    /// The Rust result must equal the reference's; otherwise it may only leave some out.
+    exact: bool,
 }
 
 #[test]
@@ -56,9 +58,21 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
             &reference.ids,
             None,
         )?;
-        assert!(result.complete, "incomplete inspection for {}", case.name);
+        // A Python change is left for the whole-source reader, so it is never complete.
+        let python = case.name.starts_with("python");
+        assert_eq!(result.complete, !python, "completeness of {}", case.name);
         result.failures.sort_unstable();
-        assert_eq!(result.failures, case.failures, "{}", case.name);
+        if case.exact {
+            assert_eq!(result.failures, case.failures, "{}", case.name);
+        } else {
+            // An incomplete inspection can find fewer failures, never other ones.
+            let mut rest = case.failures.clone();
+            for code in &result.failures {
+                let at = rest.iter().position(|c| c == code);
+                assert!(at.is_some(), "{}: {code} beyond the reference", case.name);
+                rest.remove(at.unwrap_or_default());
+            }
+        }
     }
     Ok(())
 }
