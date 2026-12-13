@@ -196,6 +196,13 @@ fn changing_blueprint_models_honors_a_supplied_revision_without_confirming() {
         .hash
         .clone_from(&bp.hash);
     assert_eq!(link.act(&change).unwrap().status, ActionStatus::Done);
-    assert_eq!(link.client_mut().requests(), &[change]);
+    assert_eq!(link.client_mut().requests(), std::slice::from_ref(&change));
     assert_eq!(link.snapshot(), Some(s));
+
+    // A second matching session makes the displayed revision ambiguous.
+    let mut duplicated = s.clone();
+    duplicated.phase0.push(duplicated.phase0[0].clone());
+    let mut link = connected(&duplicated);
+    assert_eq!(link.act(&change), Err(LinkError::InvalidAction));
+    assert!(link.client_mut().requests().is_empty());
 }

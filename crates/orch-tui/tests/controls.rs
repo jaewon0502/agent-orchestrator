@@ -1,4 +1,5 @@
-//! Global pause and human-only application of a pending settings change.
+//! Global pause. Applying a pending settings change stays closed until the contract
+//! says how a row supplies its plan hash (§27.4–5).
 use orch_contract::{ActionParams as P, ActionRequest, ActionStatus, Expect, TargetRef, ids::Kind};
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, LinkError};
@@ -94,7 +95,18 @@ fn challenge(human_only: bool) -> Value {
 }
 
 #[test]
-fn control_apply_requires_an_actionable_version_and_a_plan_hash() {
+fn control_apply_is_refused_even_with_a_proposed_choice_row() {
+    // Whatever the engine would answer, nothing is sent and nothing counts as success.
+    for reply in [challenge(true), challenge(false), json!({"status":"done"})] {
+        let mut link = connected(reply);
+        assert_eq!(link.act(&apply("abc")), Err(LinkError::InvalidAction));
+        assert!(link.client_mut().requests().is_empty());
+        assert!(link.challenge().is_none() && link.writable());
+    }
+}
+
+#[test]
+fn control_apply_stays_closed_when_unbound_or_invalid() {
     let mut link = connected(challenge(true));
     let mut stale = apply("abc");
     stale.expect.item_version = Some(2);
@@ -115,15 +127,5 @@ fn control_apply_requires_an_actionable_version_and_a_plan_hash() {
         assert_eq!(link.act(&bad), Err(LinkError::InvalidAction));
     }
     assert!(link.client_mut().requests().is_empty());
-    let reply = link.act(&apply("abc")).unwrap();
-    assert!(reply.challenge.unwrap().human_only);
-}
-
-#[test]
-fn control_changes_cannot_skip_or_downgrade_human_confirmation() {
-    for reply in [challenge(false), json!({"status":"done"})] {
-        let mut link = connected(reply);
-        assert_eq!(link.act(&apply("abc")), Err(LinkError::Protocol));
-        assert!(link.challenge().is_none());
-    }
+    assert!(link.challenge().is_none() && link.writable());
 }

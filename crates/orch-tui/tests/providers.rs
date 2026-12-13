@@ -1,7 +1,7 @@
 //! A login command is only inspected as data. These tests never hand it to a terminal.
 use orch_contract::{
     ActionParams as P, ActionRequest, ActionResult, ActionStatus, Expect, Locale, PromoteStep,
-    RunMode, UxEventBody,
+    RunMode, Snapshot, UxEventBody,
 };
 use orch_mock::{MockEngine, Scenario, ScriptStep};
 use orch_tui::link::{EngineLink, LinkError, Sync};
@@ -72,7 +72,7 @@ fn a_direct_login_and_a_row_choice_only_return_the_selected_command() {
     let login = |harness: &str| P::CredConnect {
         harness: harness.into(),
     };
-    for invalid in ["", "gemini", "claude\n"] {
+    for invalid in ["", " ", "claude\n", "cla\u{7}ude"] {
         assert_eq!(
             onboard.act(&request(login(invalid))),
             Err(LinkError::InvalidAction)
@@ -99,27 +99,170 @@ fn a_direct_login_and_a_row_choice_only_return_the_selected_command() {
     );
 }
 
+fn login_reply(harness: &str, argv: &[&str]) -> Value {
+    json!({"status":"done","result":{"kind":"suspend_command","argv":argv,
+        "hint":{"key":"onboard.suspend.login","args":{"harness":harness}}}})
+}
+
 #[test]
-fn mismatched_login_hints_and_invalid_commands_do_not_reach_the_screen() {
+fn a_custom_harness_keeps_direct_and_wrapped_login_commands_exactly() {
+    let req = request(P::CredConnect {
+        harness: "custom-cli".into(),
+    });
+    let commands: [&[&str]; 3] = [
+        &["custom-cli", "login"],
+        &["env", "CLI_MODE=", "custom-cli", "--label", "two words", ""],
+        &["orch", "helper", "login", "custom-cli"],
+    ];
+    for command in commands {
+        let mut link = responding(&req, login_reply("custom-cli", command));
+        let reply = link.act(&req).unwrap();
+        assert!(
+            matches!(reply.result, Some(ActionResult::SuspendCommand { argv, .. }) if argv == command)
+        );
+        assert!(link.writable());
+        assert_eq!(link.client_mut().requests(), std::slice::from_ref(&req));
+    }
+    // A refusal or a stale reply carries no command to run.
+    for status in ["rejected", "stale"] {
+        let mut link = responding(&req, json!({ "status": status }));
+        assert!(link.act(&req).unwrap().result.is_none());
+        assert!(link.writable());
+    }
+}
+
+#[test]
+fn login_rows_keep_their_ambiguity_and_multiplicity_rules() {
+    let file =
+        std::fs::File::open(orch_mock::scenario_dir().join("home_single_judge.json")).unwrap();
+    let mut snapshot = serde_json::from_reader::<_, Scenario>(file)
+        .unwrap()
+        .snapshot;
+    snapshot.todo.decide_now[0].target = None;
+    let connect = |snapshot: &Snapshot| {
+        let data = json!({"about":"Ambiguous login rows", "snapshot":snapshot,
+            "responses":[{"match":{"action":"cred_connect"},"response":{"status":"rejected","request_id":""}}]});
+        connected(MockEngine::from_json(&data.to_string()).unwrap())
+    };
+    let direct = |harness: &str| {
+        request(P::CredConnect {
+            harness: harness.into(),
+        })
+    };
+    let bound = |snapshot: &Snapshot, harness: &str| {
+        let row = &snapshot.todo.decide_now[0];
+        let mut r = direct(harness);
+        r.item_id = Some(row.item_id.clone());
+        r.expect.item_version = Some(row.version);
+        r
+    };
+    let row_spec = |s: &Snapshot| {
+        s.todo.decide_now[0]
+            .actions
+            .iter()
+            .position(|a| a.params.iter().any(|p| p.name == "harness"))
+            .unwrap()
+    };
+
+    // A choice listed twice does not identify one button.
+    let mut duplicated = snapshot.clone();
+    let i = row_spec(&duplicated);
+    let choices = &mut duplicated.todo.decide_now[0].actions[i].params[0].choices;
+    let agy = choices.iter().find(|c| c.value == "agy").unwrap().clone();
+    choices.push(agy);
+    let mut link = connect(&duplicated);
+    assert_eq!(
+        link.act(&bound(&duplicated, "agy")),
+        Err(LinkError::InvalidAction)
+    );
+    assert!(link.client_mut().requests().is_empty());
+
+    // Two pickers, or one without choices, may mean any CLI. The row cannot be omitted.
+    let mut two_pickers = snapshot.clone();
+    let i = row_spec(&two_pickers);
+    let params = &mut two_pickers.todo.decide_now[0].actions[i].params;
+    let second = params[0].clone();
+    params.push(second);
+    let mut no_choices = snapshot.clone();
+    let i = row_spec(&no_choices);
+    no_choices.todo.decide_now[0].actions[i].params[0]
+        .choices
+        .clear();
+    for ambiguous in [two_pickers, no_choices] {
+        let mut link = connect(&ambiguous);
+        for req in [direct("custom-cli"), bound(&ambiguous, "agy")] {
+            assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
+        }
+        assert!(link.client_mut().requests().is_empty());
+    }
+
+    // A custom CLI that the row does offer is bound to the row and its version.
+    let mut custom = snapshot.clone();
+    let i = row_spec(&custom);
+    custom.todo.decide_now[0].actions[i].params[0].choices[0].value = "custom-cli".into();
+    let mut stale = bound(&custom, "custom-cli");
+    stale.expect.item_version = Some(custom.todo.decide_now[0].version + 1);
+    let mut link = connect(&custom);
+    for req in [direct("custom-cli"), stale] {
+        assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
+    }
+    assert!(link.client_mut().requests().is_empty());
+    assert_eq!(
+        link.act(&bound(&custom, "custom-cli")).unwrap().status,
+        ActionStatus::Rejected
+    );
+}
+
+#[test]
+fn malformed_or_unrelated_login_replies_do_not_reach_the_screen() {
     let req = request(P::CredConnect {
         harness: "agy".into(),
     });
-    let login = json!({"kind":"suspend_command","argv":["agy"],
-        "hint":{"key":"onboard.suspend.login","args":{"harness":"agy"}}});
     for issue in [
-        "wrong command",
         "missing argv",
-        "wrong hint",
+        "empty program",
+        "blank program",
+        "control in program",
+        "control in argument",
+        "wrong hint key",
+        "hint for another harness",
+        "missing hint argument",
+        "extra hint argument",
+        "hint text argument",
         "missing result",
-        "rejected",
+        "unrelated result",
+        "conflicting error",
+        "accepted",
+        "rejected with a command",
+        "stale with a command",
     ] {
-        let mut reply = json!({"status":"done","result":login});
+        let mut reply = login_reply("agy", &["env", "agy"]);
         match issue {
-            "wrong command" => reply["result"]["argv"] = json!(["claude"]),
             "missing argv" => reply["result"]["argv"] = json!([]),
-            "wrong hint" => reply["result"]["hint"]["args"]["harness"] = json!("claude"),
+            "empty program" => reply["result"]["argv"] = json!(["", "agy"]),
+            "blank program" => reply["result"]["argv"] = json!(["  ", "agy"]),
+            "control in program" => reply["result"]["argv"] = json!(["env\n", "agy"]),
+            "control in argument" => reply["result"]["argv"] = json!(["env", "agy\u{1b}[2J"]),
+            "wrong hint key" => {
+                reply["result"]["hint"]["key"] = json!("onboard.promote_step.daemon")
+            }
+            "hint for another harness" => {
+                reply["result"]["hint"]["args"]["harness"] = json!("claude")
+            }
+            "missing hint argument" => reply["result"]["hint"]["args"] = json!({}),
+            "extra hint argument" => reply["result"]["hint"]["args"]["extra"] = json!("x"),
+            "hint text argument" => {
+                reply["result"]["hint"]["text_args"] =
+                    json!({"note":{"text":"x","origin":"engine","tainted":false}})
+            }
             "missing result" => reply["result"] = Value::Null,
-            _ => reply["status"] = json!("rejected"),
+            "unrelated result" => reply["result"] = json!({"kind":"goal","goal_id":"G1"}),
+            "conflicting error" => {
+                reply["error"] = json!({"code":"refused","message":{"key":"error.refused"}})
+            }
+            "accepted" => reply["status"] = json!("accepted"),
+            "rejected with a command" => reply["status"] = json!("rejected"),
+            _ => reply["status"] = json!("stale"),
         }
         let mut link = responding(&req, reply);
         assert_eq!(link.act(&req), Err(LinkError::Protocol), "{issue}");
@@ -128,7 +271,7 @@ fn mismatched_login_hints_and_invalid_commands_do_not_reach_the_screen() {
 }
 
 #[test]
-fn promotion_requires_the_selected_step_and_a_separate_human_confirmation() {
+fn promotion_requires_a_separate_human_confirmation_but_no_fixed_label() {
     let req = request(P::SettingsPromote {
         step: PromoteStep::Daemon,
     });
@@ -145,15 +288,60 @@ fn promotion_requires_the_selected_step_and_a_separate_human_confirmation() {
             Some(ActionResult::PromoteGuide { .. })
         ));
     }
-    for (key, human) in [
-        ("onboard.promote_step.finish", true),
-        ("onboard.promote_step.daemon", false),
+
+    // The label only names the change in the modal. Another one opens the same
+    // human-only dialog, and only the separate confirmation returns the guide.
+    let file = std::fs::File::open(orch_mock::scenario_dir().join("promote_linux.json")).unwrap();
+    let mut data: Value = serde_json::from_reader(file).unwrap();
+    let mut relabelled = 0;
+    for entry in data["responses"].as_array_mut().unwrap() {
+        if let Some(key) = entry.pointer_mut("/response/challenge/op_label/key")
+            && *key == "onboard.promote_step.daemon"
+        {
+            *key = json!("action.settings_promote.label");
+            relabelled += 1;
+        }
+    }
+    assert_eq!(relabelled, 1);
+    let mut link = connected(MockEngine::from_json(&data.to_string()).unwrap());
+    let now = link.snapshot().unwrap().at;
+    let challenge = link.act(&req).unwrap().challenge.unwrap();
+    assert_eq!(
+        challenge.op_label.key.as_str(),
+        "action.settings_promote.label"
+    );
+    assert!(challenge.human_only);
+    assert_eq!(link.client_mut().requests().len(), 1);
+    let reply = link
+        .confirm(&challenge.challenge_id, "ack".into(), now)
+        .unwrap();
+    assert!(matches!(
+        reply.result,
+        Some(ActionResult::PromoteGuide { .. })
+    ));
+}
+
+#[test]
+fn promotion_rejects_a_weak_mismatched_or_skipped_confirmation() {
+    let req = request(P::SettingsPromote {
+        step: PromoteStep::Daemon,
+    });
+    let challenge = |op: &str, human: bool| {
+        json!({"status":"needs_confirm","challenge":{"challenge_id":"next","op":op,
+            "human_only":human,"op_label":{"key":"action.settings_promote.label"}}})
+    };
+    let mut early_guide = challenge("settings_promote", true);
+    early_guide["result"] = json!({"kind":"promote_guide","steps":[]});
+    for (issue, reply) in [
+        ("ordinary modal", challenge("settings_promote", false)),
+        ("another op", challenge("settings_pin", true)),
+        ("no challenge", json!({"status":"needs_confirm"})),
+        ("skipped", json!({"status":"done"})),
+        ("guide before confirming", early_guide),
     ] {
-        let reply = json!({"status":"needs_confirm","challenge":{"challenge_id":"next",
-            "op":"settings_promote","human_only":human,"op_label":{"key":key}}});
         let mut link = responding(&req, reply);
-        assert_eq!(link.act(&req), Err(LinkError::Protocol));
-        assert!(link.challenge().is_none());
+        assert_eq!(link.act(&req), Err(LinkError::Protocol), "{issue}");
+        assert!(link.challenge().is_none() && link.snapshot().is_none());
     }
 }
 

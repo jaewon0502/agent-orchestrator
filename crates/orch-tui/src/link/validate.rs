@@ -3,8 +3,8 @@
 use super::{LinkError, decisions, diagnosis, workflow};
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
-    AnswerChoice, BlueprintRef, ConfirmChallenge, GoalPhase, Snapshot, TargetRef, TodoItem,
-    TodoKind, UxEventBody as Event,
+    AnswerChoice, BlueprintRef, ConfirmChallenge, GoalPhase, ParamSpec, Snapshot, TargetRef,
+    TodoItem, TodoKind, UxEventBody as Event,
     ids::{Kind, parse_id},
 };
 
@@ -219,6 +219,12 @@ fn items(s: &Snapshot) -> impl Iterator<Item = &TodoItem> {
     s.todo.decide_now.iter().chain(&s.todo.fyi)
 }
 
+/// Only a choice parameter offers a value. Each caller still decides how many parameters
+/// or matching choices are unambiguous.
+pub(super) fn offers(p: &ParamSpec, value: &str) -> bool {
+    p.r#type == "choice" && p.choices.iter().any(|c| c.value == value)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Confirmation {
     Never,
@@ -355,32 +361,9 @@ pub(super) fn check(
                 && r.expect.blueprint.is_none()
                 && r.expect.merge_id.is_none()
         }
-        P::ControlApply { plan_hash } => {
-            // The hash must be supplied by the current row, never its title or detail.
-            let (item, action) = row.ok_or(invalid)?;
-            let mut hashes = action.params.iter().filter(|p| p.name == "plan_hash");
-            item.kind == TodoKind::ControlApply
-                && decisions::actionable(s, item)
-                && item
-                    .actions
-                    .iter()
-                    .filter(|a| a.action == Some(r.action))
-                    .count()
-                    == 1
-                && hashes.next().is_some_and(|p| {
-                    p.r#type == "choice"
-                        && p.required
-                        && p.choices.len() == 1
-                        && &p.choices[0].value == plan_hash
-                })
-                && hashes.next().is_none()
-                && !plan_hash.is_empty()
-                && !plan_hash
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control())
-                && r.expect.blueprint.is_none()
-                && r.expect.merge_id.is_none()
-        }
+        // Fail closed: §27.4–5 do not yet say how a row supplies `plan_hash`, and no
+        // official scenario shows it. Nothing is sent until the contract defines it.
+        P::ControlApply { .. } => false,
         P::GoalSetApprovalMode { .. } | P::GoalFollowup { .. } => workflow::valid_goal_action(s, r),
         P::CardSetModel { .. } | P::GoalSetModels { .. } => super::models::valid(s, r),
         P::SettingsPromote { .. }
@@ -416,9 +399,7 @@ pub(super) fn check(
             let available = if pickers.peek().is_none() {
                 *target == goal.landing_target
             } else {
-                pickers.all(|p| {
-                    p.r#type == "choice" && p.choices.iter().any(|c| c.value == target.as_str())
-                })
+                pickers.all(|p| offers(p, target.as_str()))
             };
             available
                 && (offered || (row.is_none() && context.is_some()))
@@ -469,11 +450,11 @@ pub(super) fn check(
                     1 => "1",
                     _ => return Err(invalid),
                 };
-                if !spec.params.iter().any(|p| {
-                    p.name == "option"
-                        && p.r#type == "choice"
-                        && p.choices.iter().any(|c| c.value == value)
-                }) {
+                if !spec
+                    .params
+                    .iter()
+                    .any(|p| p.name == "option" && offers(p, value))
+                {
                     return Err(invalid);
                 }
             }

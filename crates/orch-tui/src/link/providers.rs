@@ -1,10 +1,9 @@
 //! Provider actions carry identifiers, never credentials (§23.1–3, §27.5).
-use super::validate;
+use super::{models, validate};
 use orch_contract::{
     ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionSpec, ActionStatus,
     MessageKey, Scalar, Snapshot,
 };
-use std::path::Path;
 
 // A versioned login row for one CLI must not block another CLI's onboarding.
 // Ambiguous rows still require a versioned request.
@@ -19,12 +18,13 @@ pub(super) fn covers(spec: &ActionSpec, params: &P) -> bool {
     selectors.next().is_some()
         || p.r#type != "choice"
         || p.choices.is_empty()
-        || p.choices.iter().any(|c| &c.value == harness)
+        || validate::offers(p, harness)
 }
 
 fn selected_harness(s: &Snapshot, r: &ActionRequest, harness: &str) -> bool {
-    // §23.1: gemini is detect-only. A login can also start directly during onboarding.
-    if !matches!(harness, "claude" | "agy" | "codex") {
+    // A login can also start directly during onboarding. Which CLIs can log in is the
+    // engine's decision, so there is no client list of names.
+    if !models::identifier(harness) {
         return false;
     }
     let Some(id) = &r.item_id else {
@@ -57,7 +57,7 @@ pub(super) fn valid(s: &Snapshot, r: &ActionRequest) -> bool {
         P::SettingsPromote { .. } => settings,
         // The current routes need not contain a disabled offering.
         P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
-            settings && !offering_id.trim().is_empty() && !offering_id.chars().any(char::is_control)
+            settings && models::identifier(offering_id)
         }
         _ => false,
     }
@@ -69,11 +69,9 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
         P::CredConnect { harness } => match (response.status, &response.result) {
             (ActionStatus::Done, Some(ActionResult::SuspendCommand { argv, hint })) => {
                 response.error.is_none()
-                    && argv.first().is_some_and(|exe| {
-                        Path::new(exe)
-                            .file_name()
-                            .is_some_and(|name| name == harness.as_str())
-                    })
+                    // The engine may wrap the CLI (env, an orch helper), so the program
+                    // need not be named after the harness. argv is passed on unchanged.
+                    && argv.first().is_some_and(|exe| !exe.trim().is_empty())
                     && argv.iter().all(|arg| !arg.chars().any(char::is_control))
                     && hint.key == MessageKey::OnboardSuspendLogin
                     && hint.args.len() == 1
@@ -83,16 +81,12 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
             (ActionStatus::Rejected | ActionStatus::Stale, None) => true,
             _ => false,
         },
-        P::SettingsPromote { step } => {
-            // The guide belongs to the subsequent confirm reply. The modal names this step.
+        // The promotion guide belongs to the later confirm reply. `op_label` is display
+        // text, not authority: `send` binds the challenge to the op and requires the
+        // separate human-only confirmation.
+        P::SettingsPromote { .. } | P::OfferingEnable { .. } | P::OfferingDisable { .. } => {
             response.result.is_none()
-                && response.challenge.as_ref().is_none_or(|c| {
-                    c.op_label.key.as_str() == format!("onboard.promote_step.{}", step.as_str())
-                        && c.op_label.args.is_empty()
-                        && c.op_label.text_args.is_empty()
-                })
         }
-        P::OfferingEnable { .. } | P::OfferingDisable { .. } => response.result.is_none(),
         _ => true,
     }
 }

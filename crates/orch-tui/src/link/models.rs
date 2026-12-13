@@ -1,36 +1,9 @@
 //! Model changes use contract IDs and routes, never plan slugs or display labels (§27.14).
-use super::workflow;
+use super::workflow::current_goal;
 use orch_contract::{
-    ActionParams as P, ActionRequest, CardKind, CardState, GoalModelOverride, GoalPhase,
-    ModelPreset, RoleRouteView, Snapshot,
+    ActionParams as P, ActionRequest, CardKind, CardState, GoalModelOverride, ModelPreset,
+    RoleRouteView, Snapshot,
 };
-
-fn current_goal(s: &Snapshot, r: &ActionRequest, id: &str) -> Option<GoalPhase> {
-    let mut goals = s.goals.iter().filter(|g| g.goal_id == id);
-    let phase = goals.next()?.phase;
-    if goals.next().is_some()
-        || matches!(
-            phase,
-            GoalPhase::Cancelled | GoalPhase::Done | GoalPhase::Landed | GoalPhase::SeedOnly
-        )
-    {
-        return None;
-    }
-    if let Some(revision) = &r.expect.blueprint {
-        let mut sessions = s
-            .phase0
-            .iter()
-            .filter(|p| p.goal_id == id && p.phase == phase);
-        let bp = sessions.next()?.blueprint.as_ref()?;
-        if sessions.next().is_some()
-            || revision.goal_id != id
-            || !workflow::matches_revision(bp, revision)
-        {
-            return None;
-        }
-    }
-    Some(phase)
-}
 
 // An issued ID can be visible both in the plan and in the card table during launch.
 fn card_kind(s: &Snapshot, r: &ActionRequest, id: &str) -> Option<CardKind> {
@@ -71,7 +44,7 @@ fn route<'a>(s: &'a Snapshot, role: &str) -> Option<&'a RoleRouteView> {
     routes.next().is_none().then_some(route)
 }
 
-fn identifier(id: &str) -> bool {
+pub(super) fn identifier(id: &str) -> bool {
     !id.trim().is_empty() && !id.chars().any(char::is_control)
 }
 

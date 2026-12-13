@@ -138,39 +138,48 @@ pub(super) fn selected<'a>(
     session(s, r, phases).map(Some).ok_or(InvalidAction)
 }
 
+/// The phase of a unique goal that can still change. A supplied revision must match the
+/// blueprint of that goal's only session in the same phase.
+pub(super) fn current_goal(s: &Snapshot, r: &ActionRequest, id: &str) -> Option<Phase> {
+    let mut goals = s.goals.iter().filter(|g| g.goal_id == id);
+    let phase = goals.next()?.phase;
+    if goals.next().is_some()
+        || matches!(
+            phase,
+            Phase::Cancelled | Phase::Done | Phase::Landed | Phase::SeedOnly
+        )
+    {
+        return None;
+    }
+    if let Some(revision) = &r.expect.blueprint {
+        let mut sessions = s
+            .phase0
+            .iter()
+            .filter(|p| p.goal_id == id && p.phase == phase);
+        let bp = sessions.next()?.blueprint.as_ref()?;
+        if sessions.next().is_some() || revision.goal_id != id || !matches_revision(bp, revision) {
+            return None;
+        }
+    }
+    Some(phase)
+}
+
 /// The goal menu can change the approval mode after planning (§24.3).
 /// Follow-up starts a new intake from a completed goal's briefing (§25.6).
 pub(super) fn valid_goal_action(s: &Snapshot, r: &ActionRequest) -> bool {
-    let (P::GoalSetApprovalMode { goal_id, .. } | P::GoalFollowup { goal_id }) = &r.params else {
-        return false;
-    };
-    let mut goals = s.goals.iter().filter(|g| g.goal_id == *goal_id);
-    let Some(goal) = goals.next() else {
-        return false;
-    };
-    if goals.next().is_some() || r.expect.merge_id.is_some() {
+    if r.expect.merge_id.is_some() {
         return false;
     }
     match &r.params {
-        P::GoalFollowup { .. } => {
-            matches!(goal.phase, Phase::Briefing | Phase::Landed | Phase::Done)
+        P::GoalFollowup { goal_id } => {
+            let mut goals = s.goals.iter().filter(|g| g.goal_id == *goal_id);
+            matches!(
+                goals.next().map(|g| g.phase),
+                Some(Phase::Briefing | Phase::Landed | Phase::Done)
+            ) && goals.next().is_none()
                 && r.expect.blueprint.is_none()
         }
-        P::GoalSetApprovalMode { .. } => {
-            !matches!(
-                goal.phase,
-                Phase::Cancelled | Phase::Done | Phase::Landed | Phase::SeedOnly
-            ) && r.expect.blueprint.as_ref().is_none_or(|revision| {
-                revision.goal_id == *goal_id
-                    && s.phase0.iter().any(|p| {
-                        p.goal_id == *goal_id
-                            && p.phase == goal.phase
-                            && p.blueprint
-                                .as_ref()
-                                .is_some_and(|bp| matches_revision(bp, revision))
-                    })
-            })
-        }
+        P::GoalSetApprovalMode { goal_id, .. } => current_goal(s, r, goal_id).is_some(),
         _ => false,
     }
 }

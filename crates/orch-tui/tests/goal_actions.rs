@@ -177,6 +177,85 @@ fn a_supplied_blueprint_revision_cannot_drift_across_goals() {
 }
 
 #[test]
+fn approval_rejects_duplicate_goals_duplicate_sessions_and_closed_goals() {
+    let mut mock = MockEngine::load("s1_web").unwrap();
+    mock.play_to_end().unwrap();
+    let snapshot = mock.state().clone();
+    let bp = snapshot.phase0[0].blueprint.as_ref().unwrap();
+    let mut req = approval(&bp.goal_id);
+    req.expect.blueprint = Some(BlueprintRef {
+        goal_id: bp.goal_id.clone(),
+        version: bp.version,
+        hash: bp.hash.clone(),
+    });
+    let mut unrevised = req.clone();
+    unrevised.expect.blueprint = None;
+    let refused = |s: &Snapshot, req: &ActionRequest| {
+        let mut link = approval_dialog(s, json!([]));
+        assert_eq!(link.act(req), Err(LinkError::InvalidAction));
+        assert!(link.client_mut().requests().is_empty());
+    };
+    assert_eq!(
+        approval_dialog(&snapshot, json!([]))
+            .act(&req)
+            .unwrap()
+            .status,
+        ActionStatus::NeedsConfirm
+    );
+
+    // Two sessions that both match the displayed revision do not identify one blueprint.
+    let mut sessions = snapshot.clone();
+    sessions.phase0.push(sessions.phase0[0].clone());
+    refused(&sessions, &req);
+
+    let mut goals = snapshot.clone();
+    goals.goals.push(goals.goals[0].clone());
+    refused(&goals, &req);
+    refused(&goals, &unrevised);
+
+    for phase in [
+        GoalPhase::Cancelled,
+        GoalPhase::Done,
+        GoalPhase::Landed,
+        GoalPhase::SeedOnly,
+    ] {
+        let mut closed = snapshot.clone();
+        closed.goals[0].phase = phase;
+        refused(&closed, &unrevised);
+    }
+}
+
+#[test]
+fn followup_rejects_a_duplicated_goal_or_a_blueprint_revision() {
+    let mut mock = MockEngine::load("s5_web").unwrap();
+    mock.play_to_end().unwrap();
+    let mut snapshot = mock.state().clone();
+    // The Mock derives quota rows on load. This fixture does not replay quota.
+    snapshot.limits.clear();
+    let followup = request(P::GoalFollowup {
+        goal_id: "G3".into(),
+    });
+    let accepting = |s: &Snapshot| replying(s, "goal_followup", json!({"status":"accepted"}));
+    let mut revised = followup.clone();
+    revised.expect.blueprint = Some(BlueprintRef {
+        goal_id: "G3".into(),
+        version: 1,
+        hash: "shown".into(),
+    });
+    let mut link = accepting(&snapshot);
+    assert_eq!(link.act(&revised), Err(LinkError::InvalidAction));
+    assert!(link.client_mut().requests().is_empty());
+    assert_eq!(link.act(&followup).unwrap().status, ActionStatus::Accepted);
+
+    let goal = snapshot.goals.iter().find(|g| g.goal_id == "G3").unwrap();
+    let duplicate = goal.clone();
+    snapshot.goals.push(duplicate);
+    let mut link = accepting(&snapshot);
+    assert_eq!(link.act(&followup), Err(LinkError::InvalidAction));
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
 fn followup_of_a_completed_goal_opens_a_fresh_intake() {
     let mut link = connected(MockEngine::load("s5_web").unwrap());
     let followup = request(P::GoalFollowup {
