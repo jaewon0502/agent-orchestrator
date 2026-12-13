@@ -72,7 +72,7 @@ title = "commander core (Python reference; the Rust commander comes with P1b): v
 
 [lanes.a2]
 team = "a"
-title = "engine and docs: Rust engine, store, merge queue, claude/agy adapters, Mock scenarios, coupling tests; Python manager; real runs, measurement, perf, P1c, DESIGN"
+title = "Python manager, real runs, measurement, perf, P1c, DESIGN and default ownership"
 
 [lanes.b1]
 team = "b"
@@ -86,6 +86,10 @@ title = "Codex harness: Rust orch-adapter-codex and the Python adapter, ChatGPT 
 team = "b"
 title = "human surfaces and UX: the Rust TUI (orch-tui: screens, locales, key map, input box, screen snapshots, walkthroughs); Python message catalog and input interpretation"
 
+[lanes.b4]
+team = "b"
+title = "Rust engine, store except migrations, merge queue and model, Claude/agy adapters, Mock scenarios and coupling tests"
+
 # ------------------------------------------------------------------ default: Team A runtime
 # Includes src/orch/mcp/server.py (today's stub MCP server, server_config(), --record), which
 # the dev checks and recorded fixtures use; the commander's proxy is b1's new mcp/proxy.py.
@@ -93,12 +97,10 @@ title = "human surfaces and UX: the Rust TUI (orch-tui: screens, locales, key ma
 pattern = "**"
 lane = "a2"
 
-# ------------------------------------------------------------------ a2 Rust engine (reserved until 0-B creates the crates)
-# DESIGN §29 Track A and docs/RUST_ARCHITECTURE.md §3 (owner decision 2026-12-10: engine Team A,
-# screens Team B). The Mock scenarios and coupling tests inside shared crates are Team A's too;
-# those rules sit at the end of this file because the last match wins.
+# ------------------------------------------------------------------ b4 Rust engine
+# The contract rule below takes precedence for store migrations.
 [[rule]]
-lane = "a2"
+lane = "b4"
 patterns = [
   "crates/orch-engine/**",
   "crates/orch-store/**",
@@ -281,13 +283,11 @@ patterns = [
   "crates/orch-store/migrations/**",
 ]
 
-# ------------------------------------------------------------------ a2 inside shared crates (Rust)
-# A Mock scenario shows what the real engine does, so the engine owner changes it in the same
-# PR that changes that behaviour, and the coupling tests that replay the scenarios on the real
-# engine are Team A's (CONTRIBUTING.md 'Mock과 결합 시험'). Team B builds other screen states
-# inside its own orch-tui tests. Last match wins: keep this block after the infra rules.
+# ------------------------------------------------------------------ b4 inside shared crates (Rust)
+# Keep scenarios and real-engine coupling tests with the engine owner. Last match wins:
+# this block must follow the infra rules for orch-mock and orch.
 [[rule]]
-lane = "a2"
+lane = "b4"
 patterns = [
   "crates/orch-mock/scenarios/**",
   "crates/orch/tests/coupling*.rs",

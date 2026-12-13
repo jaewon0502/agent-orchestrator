@@ -16,12 +16,11 @@ anything here.
   (docs/DECISIONS_2026-12-09.md). Crate boundaries and dependency rules are in
   docs/RUST_ARCHITECTURE.md; the Cargo workspace is created in step 0-B
   (DESIGN.md §33). Do not add new features to the Python code.
-- Teams (owner decision 2026-12-10): Team A owns the engine (`orch-engine`, `orch-store`,
-  `orch-mergeq` and its model, the claude/agy adapters, the Mock scenarios and the coupling
-  tests) and DESIGN.md except the screen chapters. Team B owns the Ratatui TUI (`orch-tui`,
-  screen snapshots included), the screen chapters (DESIGN.md §22.2, §23, §25, §26) and the
-  Codex adapter. Contract and shared crates change on `c/` branches. The crate paths are
-  already reserved in `.github/lanes.toml`; CONTRIBUTING.md has the full rules.
+- Team B owns the Rust engine port (b4: `orch-engine`, `orch-store` except migrations,
+  `orch-mergeq` and its model, the Claude/agy adapters, Mock scenarios and coupling tests),
+  the Ratatui TUI and screen chapters (b3), and the Codex adapter (b2). Team A retains
+  default ownership (a2), including most of DESIGN.md. Python ownership is unchanged.
+  Contract and shared files require a `c/` branch. See `.github/lanes.toml` and CONTRIBUTING.md.
 - `src/orch/` (Python >= 3.12, standard library only) is the frozen reference implementation
   of P0/P1a: the answer key for behavior, deleted in a separate PR once the Rust version passes
   the same e2e scenarios. Do not add third-party imports under `src/`, and change it only to
@@ -102,11 +101,11 @@ anything here.
 
 - Tests use fakes (`tests/fakes/`, `tests/cli_fakes.py`; fake CLIs in Rust) and an injected
   clock. Never call a real `claude`, `codex` or `agy` from a test.
-- Rust: Team B's tests use the Mock engine and the contract types only. Tests against the real
-  engine (coupling tests in `crates/orch/tests/coupling*`, end-to-end tests) are Team A's and
-  land with the feature they test.
-- Rust: the Mock scenarios (`crates/orch-mock/scenarios/`) are Team A's. A PR that changes
-  engine behaviour updates the scenarios that show that behaviour in the same PR.
+- Rust: TUI tests use the Mock engine and contract types only. Team B (b4) tests the real
+  engine with fake CLIs in `crates/orch/tests/coupling*.rs` and `crates/orch/tests/coupling/**`.
+  Include coupling and end-to-end tests with the feature they cover.
+- Rust: Team B (b4) updates Mock scenarios (`crates/orch-mock/scenarios/`) in the same PR
+  as the engine behaviour they show. The Mock engine implementation stays shared.
 - Rust: screen snapshots (`insta` `.snap` files in `orch-tui`) are Team B's. Only Team B
   accepts a changed snapshot. CI never writes snapshots (`INSTA_UPDATE=no`); never commit a
   `.snap.new`. If your change alters a snapshot, say which test and why under "Requests to
