@@ -799,7 +799,7 @@ impl Engine<'_> {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM check_results WHERE repo_id=? AND card_id=?
              AND attempt_id=? AND from_tree=? AND tree=? AND config_key=?
-             AND purpose='attempt' AND outcome='pass')",
+             AND purpose='attempt' AND outcome IN ('pass', 'flaky'))",
                 (&c.repo_id, &c.id, &a.id, job.from_tree, job.tree, key),
                 |row| row.get(0),
             )

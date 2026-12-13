@@ -282,6 +282,17 @@ impl Checks<'_> {
     }
 }
 
+/// r2places `_store_check`: PASS only when no test flipped on a rerun, so a
+/// later recheck never reuses a flaky result as a clean one (DN-13).
+fn stored_outcome(result: &CheckResult, flaky: usize) -> Option<&'static str> {
+    match result {
+        CheckResult::Pass if flaky > 0 => Some("flaky"),
+        CheckResult::Pass => Some("pass"),
+        CheckResult::Fail(_) => Some("fail"),
+        CheckResult::CardProblem(_) | CheckResult::Infra(_) => None,
+    }
+}
+
 // Commit DN-13 evidence in the same write as the card transition.
 pub(super) struct Evidence {
     key: String,
@@ -300,11 +311,7 @@ impl Evidence {
         full_test: Option<&DoneCriterion>,
         builds: &[&crate::model::Card],
     ) -> Option<Self> {
-        let outcome = match report.result {
-            CheckResult::Pass => "pass",
-            CheckResult::Fail(_) => "fail",
-            CheckResult::CardProblem(_) | CheckResult::Infra(_) => return None,
-        };
+        let outcome = stored_outcome(&report.result, report.flaky)?;
         Some(Self {
             key: place.check_key(job, full_test, builds),
             executed: place.is_local(),
@@ -377,5 +384,25 @@ impl Evidence {
             },
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_with_flipped_tests_is_stored_as_flaky() {
+        assert_eq!(stored_outcome(&CheckResult::Pass, 0), Some("pass"));
+        assert_eq!(stored_outcome(&CheckResult::Pass, 2), Some("flaky"));
+        assert_eq!(
+            stored_outcome(&CheckResult::Fail("x".into()), 1),
+            Some("fail")
+        );
+        assert_eq!(stored_outcome(&CheckResult::Infra("x".into()), 0), None);
+        assert_eq!(
+            stored_outcome(&CheckResult::CardProblem("x".into()), 0),
+            None
+        );
     }
 }

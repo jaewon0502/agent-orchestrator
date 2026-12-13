@@ -324,6 +324,47 @@ fn stale_check_and_wrong_offering_do_not_authorize_review() {
     assert_ne!(f.git.rev_parse(MAIN).unwrap(), before);
 }
 
+#[test]
+fn a_flaky_pass_still_authorizes_its_own_review() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let id = attempt(&f, CARD);
+    assert_eq!(
+        finish_once(
+            &f.paths,
+            "R1",
+            CARD,
+            &id,
+            &python,
+            Finish {
+                expected_verifier: WRITER,
+                judge: &mut judge,
+                measure: &mut available
+            }
+        )
+        .unwrap(),
+        Turn::Judging
+    );
+    // The check passed after a test flipped on a rerun (r2places FLAKY).
+    let changed = f
+        .conn
+        .execute(
+            "UPDATE check_results SET outcome='flaky' WHERE purpose='attempt' AND attempt_id=?",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
+    assert_eq!(judge.calls, 1);
+}
+
 struct Unread(usize);
 
 impl LiveJudge for Unread {
