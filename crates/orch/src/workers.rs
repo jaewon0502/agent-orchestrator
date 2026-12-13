@@ -7,8 +7,11 @@ use std::thread::{Builder, JoinHandle};
 
 use orch_adapter_codex::CodexAdapter;
 use orch_engine::gitops::check_attempt_id;
+use orch_engine::manager::claim::Claim;
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Workspace};
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
+pub use orch_engine::manager::resident::Completion;
+use orch_engine::manager::resident::Pool;
 use orch_engine::manager::{pinned, runtime};
 use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
@@ -150,14 +153,55 @@ impl Sample<'_> {
     }
 }
 
-/// Keys come from the manager, never a CLI response. The manager must match
-/// these to its still-running claim before applying the result exactly once.
-#[must_use]
-pub struct Completion {
-    pub card_id: String,
-    pub attempt_id: String,
-    pub offering_id: String,
-    pub result: WorkResult,
+/// One installation's resident worker bindings and running turns.
+pub struct ManagedPool {
+    bindings: Bindings,
+    running: InFlight,
+}
+
+impl ManagedPool {
+    #[must_use]
+    pub fn new(paths: &StatePaths) -> Self {
+        Self::with_bindings(paths, Bindings::managed())
+    }
+
+    #[must_use]
+    pub fn with_bindings(paths: &StatePaths, bindings: Bindings) -> Self {
+        Self {
+            bindings,
+            running: InFlight::new(paths),
+        }
+    }
+}
+
+impl Pool for ManagedPool {
+    type Bound = Bound;
+
+    fn bind(&mut self, card: &str, offering: &Offering) -> Result<Option<Bound>, WorkerFailure> {
+        self.bindings.bind(&self.running.paths, card, offering)
+    }
+
+    fn start(&mut self, bound: Bound, claim: Arc<Claim>) -> Result<(), WorkerFailure> {
+        self.running.start(bound, claim, Claim::work)
+    }
+
+    fn try_join(&mut self) -> Option<Completion> {
+        self.running.try_join()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn measurements(&self) -> Vec<(String, i64)> {
+        self.running
+            .samples()
+            .into_iter()
+            .filter_map(|sample| {
+                // The engine retains the admitted peak. Report only current
+                // footprints so missing evidence leaves that peak reserved.
+                let r = sample.mac_reservation(0);
+                (r.current > 0).then_some((r.attempt_id, r.current))
+            })
+            .collect()
+    }
 }
 
 /// One instance per manager lock. Start each job as admission permits, poll

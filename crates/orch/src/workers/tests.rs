@@ -168,15 +168,45 @@ impl Adapter for Gated {
     }
 }
 
-fn next(pool: &mut InFlight) -> Completion {
+fn next(mut poll: impl FnMut() -> Option<Completion>) -> Completion {
     let deadline = Instant::now() + LIMIT;
     loop {
-        if let Some(done) = pool.try_join() {
+        if let Some(done) = poll() {
             return done;
         }
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn resident_pool_preserves_busy_seats_and_forwards_each_result_once() {
+    let Scratch(ref paths) = Scratch::new();
+    let [claude, _, codex] = offerings();
+    let mut bindings = fakes();
+    bindings.codex = Some(|_, _, _| Ok(None));
+    let mut pool = ManagedPool::with_bindings(paths, bindings);
+    assert!(matches!(pool.bind("C00001", &codex), Ok(None)));
+    assert!(pool.try_join().is_none());
+    let worker = pool.bind("C00002", &claude).unwrap().unwrap();
+    let (send, recv) = mpsc::channel();
+    pool.running
+        .launch(worker, "A2", move |_, _| {
+            recv.recv_timeout(LIMIT).unwrap();
+            WorkResult::Infra(WorkerFailure::Timeout)
+        })
+        .unwrap();
+    assert!(pool.try_join().is_none());
+    // No registered process was spawned for this worker.
+    assert!(pool.measurements().is_empty());
+    send.send(()).unwrap();
+    let done = next(|| pool.try_join());
+    assert_eq!(done.card_id, "C00002");
+    assert_eq!(done.attempt_id, "A2");
+    assert_eq!(done.offering_id, claude.id);
+    assert_eq!(done.result, WorkResult::Infra(WorkerFailure::Timeout));
+    assert!(pool.try_join().is_none());
+    assert!(pool.measurements().is_empty());
 }
 
 #[test]
@@ -235,7 +265,7 @@ fn three_overlapping_invocations_finish_independently_and_match_their_claims() {
     }
     for index in [1, 2, 0] {
         releases[index].send(()).unwrap();
-        let done = next(&mut pool);
+        let done = next(|| pool.try_join());
         assert_eq!(done.card_id, format!("C{:05}", index + 1));
         assert_eq!(done.attempt_id, format!("A{}", index + 1));
         assert_eq!(done.offering_id, routes[index].id);
@@ -275,7 +305,10 @@ fn refuse_cross_installation_and_join_failed_threads_before_reusing_a_card() {
     );
     pool.launch(bind(paths), "A1", |_, _| panic!("fake failure"))
         .unwrap();
-    assert_eq!(next(&mut pool).result, WorkResult::Infra(Transient));
+    assert_eq!(
+        next(|| pool.try_join()).result,
+        WorkResult::Infra(Transient)
+    );
     let (sent, received) = mpsc::channel();
     pool.launch(bind(paths), "A2", move |_, _| {
         sent.send(()).unwrap();

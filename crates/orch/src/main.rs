@@ -4,10 +4,11 @@
 use std::process::ExitCode;
 use std::{env, ffi::OsString};
 
-use orch::workers::Bindings;
+use orch::workers::{Bindings, ManagedPool};
 use orch_adapter_codex::CodexAdapter;
 use orch_engine::manager::blind::Details;
 use orch_engine::manager::ports::{LiveJudge, Review, Verdict, WorkerFailure};
+use orch_engine::manager::resident::{Resident, Step};
 use orch_engine::manager::runtime::{self, Turn};
 use orch_engine::manager::{Error, pinned, sample};
 use orch_engine::state::StatePaths;
@@ -103,6 +104,44 @@ fn dispatch(
     )
 }
 
+fn resident(repo: &str, python: &Path) -> Result<(), Error> {
+    use std::time::Duration;
+    runtime::install_stop_handlers()?;
+    let paths = state_paths()?;
+    let mut judge = ManagedJudge {
+        paths: &paths,
+        details: Details::default(),
+    };
+    let mut measure = sample::local;
+    let mut manager = Resident::open(
+        &paths,
+        repo,
+        python,
+        ManagedPool::new(&paths),
+        &mut measure,
+        &runtime::WallClock,
+    )?;
+    let mut failure = None;
+    loop {
+        match manager.step(&mut judge) {
+            Ok(Step::Stopped) => break,
+            Ok(Step::Progress) => continue,
+            Ok(Step::Idle | Step::Draining) => {}
+            Err(error) => {
+                // step latches shutdown first. Keep collecting other workers
+                // before the lock goes away, even if a result failed to save.
+                failure.get_or_insert(error);
+                if manager.active() == 0 {
+                    break;
+                }
+            }
+        }
+        let ms = if manager.active() == 0 { 1000 } else { 250 };
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 const MAEDEUP_USAGE: &str = "orch maedeup [--p0] [--dump 100x30] [--still] [--no-save]";
 
 fn maedeup(args: &[OsString]) -> ExitCode {
@@ -161,6 +200,25 @@ fn main() -> ExitCode {
                 "orch — agent orchestrator\n{MAEDEUP_USAGE}\nInternal manager dispatch is available to configured installations."
             );
             ExitCode::SUCCESS
+        }
+        [cmd, action, repo, python] if cmd == "__manager" && action == "--resident-local" => {
+            let Some(repo) = repo.to_str().filter(|s| !s.is_empty()) else {
+                return ExitCode::from(2);
+            };
+            if !Path::new(python).is_absolute() {
+                return ExitCode::from(2);
+            }
+            match resident(repo, Path::new(python)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    let message = match error {
+                        Error::Invalid(reason) => reason,
+                        _ => "resident manager failed",
+                    };
+                    eprintln!("{message}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         [cmd, action, repo, card, expected, extra @ ..]
             if cmd == "__manager"
