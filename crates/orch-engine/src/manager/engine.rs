@@ -81,7 +81,7 @@ pub struct Engine<'a> {
     pub(super) git: &'a Canonical,
     pub(super) offerings: &'a [Offering],
     pub(super) verifiers: &'a [Offering],
-    pub(super) worker: &'a mut dyn Worker,
+    pub(super) worker: Option<&'a mut dyn Worker>,
     pub(super) checker: Option<&'a mut dyn Checker>,
     pub(super) judge: Option<&'a mut dyn Judge>,
     clock: &'a dyn Clock,
@@ -103,18 +103,19 @@ impl<'a> Engine<'a> {
         offerings: &'a [Offering],
         ports: Ports<'a>,
     ) -> Self {
-        let mut engine = Self::worker_only(conn, repo, git, offerings, ports.worker, ports.clock);
+        let mut engine =
+            Self::for_phase(conn, repo, git, offerings, Some(ports.worker), ports.clock);
         engine.checker = Some(ports.checker);
         engine.judge = Some(ports.judge);
         engine
     }
 
-    pub(super) fn worker_only(
+    pub(super) fn for_phase(
         conn: &'a mut Connection,
         repo: &'a str,
         git: &'a Canonical,
         offerings: &'a [Offering],
-        worker: &'a mut dyn Worker,
+        worker: Option<&'a mut dyn Worker>,
         clock: &'a dyn Clock,
     ) -> Self {
         Self {

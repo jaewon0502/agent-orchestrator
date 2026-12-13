@@ -1,8 +1,10 @@
 //! Synchronous P1a manager loop, from card intake to a durable main merge.
 
+mod added;
 mod applied;
 mod attempt;
 mod backpressure;
+pub mod checker;
 pub mod cli;
 pub mod codec;
 mod commit;
@@ -12,7 +14,9 @@ mod handoff;
 mod holds;
 mod judging;
 mod kept;
+mod line_checks;
 mod merging;
+mod nonexec;
 pub mod pinned;
 pub mod places;
 pub mod ports;
