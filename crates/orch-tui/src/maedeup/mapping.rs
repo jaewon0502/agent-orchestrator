@@ -1,12 +1,12 @@
 //! Read-only projection of the current contract snapshot. No display string is an action.
-use super::{Board, Decision, Job, Resource};
+use super::{Board, Decision, Goal, Job, Resource};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, EngineState, Level, Scalar, Snapshot, TodoItem,
     TodoKind,
 };
 
 // §27.2: sanitize again at the screen boundary, including identifiers and model fields.
-fn plain(value: &str) -> String {
+pub(super) fn plain(value: &str) -> String {
     value
         .chars()
         .filter(|c| {
@@ -18,7 +18,34 @@ fn plain(value: &str) -> String {
         .collect()
 }
 
-fn decision(item: &TodoItem, now: f64) -> Decision {
+fn notice(key: &str) -> String {
+    match key {
+        "one_way.db_migration.why" => {
+            "데이터를 변환하면 이전 구조로 복귀할 때 값이 유실될 수 있습니다."
+        }
+        "one_way.db_migration.undo" => "역방향 마이그레이션과 백업 복원 가능 여부를 확인하세요.",
+        "one_way.public_api.why" => "기존 호출자가 이전 규격에 의존할 수 있습니다.",
+        "one_way.public_api.undo" => "이전 API와 호환되는 경로를 확인하세요.",
+        "one_way.dependency_major.why" => {
+            "주 버전이 달라지면 기존 코드와 호환되지 않을 수 있습니다."
+        }
+        "one_way.dependency_major.undo" => "이전 버전과 잠금 파일로 복구 가능한지 확인하세요.",
+        "one_way.data_format.why" => "기존 데이터의 형식이 달라집니다.",
+        "one_way.data_format.undo" => "기존 형식으로 역변환할 수 있는지 확인하세요.",
+        "one_way.auth_permission.why" => "인증 절차나 접근 권한이 변경됩니다.",
+        "one_way.auth_permission.undo" => "변경 전 권한 설정과 복구 절차를 확인하세요.",
+        "one_way.destructive_data.why" => "삭제한 데이터를 복구하지 못할 수 있습니다.",
+        "one_way.destructive_data.undo" => "백업과 복원 절차를 확인하세요.",
+        "one_way.license.why" => "배포 조건이 변경될 수 있습니다.",
+        "one_way.license.undo" => "기존 라이선스와 배포 기록을 확인하세요.",
+        "one_way.ci_release.why" => "빌드 및 배포 경로가 변경됩니다.",
+        "one_way.ci_release.undo" => "직전 배포 설정으로 되돌릴 수 있는지 확인하세요.",
+        other => other,
+    }
+    .into()
+}
+
+fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     use TodoKind::*;
     let kind = match item.kind {
         ResumeAll => "전체 정지 해제",
@@ -57,17 +84,76 @@ fn decision(item: &TodoItem, now: f64) -> Decision {
     if let Some(text) = &item.detail {
         detail.push_str(&format!(" · {}", plain(&text.text)));
     }
-    let seconds = (now - item.created_at).max(0.) as u64;
+    let mut fields = vec![];
+    for flag in &item.one_way {
+        fields.push((
+            "변경 경로",
+            flag.paths
+                .iter()
+                .map(|v| plain(v))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ));
+        fields.push(("위험", notice(flag.why.key.as_str())));
+        fields.push(("복구 확인", notice(flag.undo.key.as_str())));
+        if let Some(note) = &flag.judge_note {
+            fields.push(("판정 의견", plain(&note.text)));
+        }
+    }
+    if let Some(package) = &item.package {
+        fields.push((
+            "요청",
+            format!(
+                "{} · {} {}",
+                plain(&package.card_id),
+                plain(&package.name),
+                plain(package.version_spec.as_deref().unwrap_or(""))
+            ),
+        ));
+        fields.push(("요청 이유", plain(&package.reason.text)));
+    }
+    if let Some(card) = snapshot.cards.iter().find(|card| card.card_id == *id) {
+        fields.push((
+            "관련 카드",
+            format!("{} · {}", plain(&card.goal_id), plain(&card.title.text)),
+        ));
+        if let Some(hold) = &card.hold {
+            use orch_contract::HoldKind::*;
+            let why = match hold.hold_kind {
+                Strikes => format!("실패 {}회", hold.strikes),
+                Blocked => "작업자가 진행할 수 없는 상태를 보고했습니다.".into(),
+                Overlap => "이전 보류 작업과 범위가 겹칩니다.".into(),
+                OneWay => "되돌리기 어려운 변경입니다.".into(),
+                HumanUndo => "병합이 취소되었습니다.".into(),
+                Infra => "실행 환경에 문제가 있습니다.".into(),
+                _ => "카드 상태를 확인하세요.".into(),
+            };
+            fields.push(("보류 원인", why));
+        }
+    }
+    let seconds = (snapshot.at - item.created_at).max(0.) as u64;
     let age = if seconds < 60 {
         format!("{seconds}초")
     } else {
         format!("{}분", seconds / 60)
     };
     Decision {
+        identity: Some((item.item_id.clone(), item.version)),
         title,
         detail,
         age,
-        preview_merge: false,
+        risk: if !item.one_way.is_empty() {
+            "되돌리기 어려움"
+        } else {
+            match item.level {
+                Level::High => "우선 검토",
+                Level::Warn => "주의",
+                _ => "확인 필요",
+            }
+        }
+        .into(),
+        fields,
+        ..Decision::default()
     }
 }
 
@@ -154,6 +240,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
             .then_with(|| a.created_at.total_cmp(&b.created_at))
     });
     let mut board = Board {
+        run_id: Some(snapshot.run_id.clone()),
         project: plain(
             snapshot
                 .goals
@@ -163,22 +250,19 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
         status: status.into(),
         stopped,
         merged: snapshot.counters.merged_today,
+        running: Some(snapshot.counters.running),
         goals: snapshot
             .goals
             .iter()
-            .map(|g| {
-                format!(
-                    "{} {} {}/{}",
-                    plain(&g.goal_id),
-                    plain(&g.title.text),
-                    g.cards_merged,
-                    g.cards_total
-                )
+            .map(|g| Goal {
+                title: format!("{}  {}", plain(&g.goal_id), plain(&g.title.text)),
+                merged: g.cards_merged,
+                total: g.cards_total,
             })
             .collect(),
         decisions: todos
             .into_iter()
-            .map(|item| decision(item, snapshot.at))
+            .map(|item| decision(item, snapshot))
             .collect(),
         jobs: snapshot.cards.iter().filter_map(job).collect(),
         ..Board::default()
@@ -207,7 +291,13 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
             .filter(|g| g.is_finite() && *g >= 0.)
             .map_or_else(|| "여유 미상".into(), |g| format!("여유 {g:.1} GiB"));
         if let Some(pressure) = &p.pressure {
-            note.push_str(&format!(" · {}", plain(pressure)))
+            let level = match pressure.as_str() {
+                "normal" => "정상",
+                "warning" | "warn" => "주의",
+                "critical" => "위험",
+                value => value,
+            };
+            note.push_str(&format!(" · {}", plain(level)))
         }
         // Place memory is free host capacity, never per-agent RSS.
         board.resources.push(Resource {
@@ -235,6 +325,14 @@ mod tests {
         assert_eq!(board.resources[0].used_gib, None);
         assert!(board.resources[0].note.contains("182.0 GiB"));
         assert!(!board.blockers.is_empty());
+        assert_eq!(board.running, Some(4));
+        assert_eq!(board.jobs.len(), 10);
+        assert_eq!((board.goals[0].merged, board.goals[0].total), (1, 12));
+        assert!(board.decisions.iter().any(|d| {
+            d.fields
+                .iter()
+                .any(|(k, v)| *k == "요청" && v.contains("leaflet"))
+        }));
     }
 
     #[test]

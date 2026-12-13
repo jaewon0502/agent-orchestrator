@@ -3,6 +3,11 @@
 //! Rendering and navigation never perform I/O. Real snapshots are read-only;
 //! the simulated approval and pause paths are confined to the design preview.
 mod home;
+pub mod metrics;
+mod review;
+mod settings;
+pub use settings::{Density, Preferences};
+use std::cell::Cell;
 mod mapping;
 pub mod nuri;
 mod preview;
@@ -20,16 +25,25 @@ use ratatui::{
 
 #[derive(Default, Clone, Debug)]
 struct Board {
+    run_id: Option<String>,
     project: String,
     status: String,
     stopped: bool,
     merged: i64,
-    goals: Vec<String>,
+    goals: Vec<Goal>,
+    running: Option<i64>,
     decisions: Vec<Decision>,
     jobs: Vec<Job>,
     resources: Vec<Resource>,
     blockers: Vec<String>,
 }
+#[derive(Default, Clone, Debug)]
+struct Goal {
+    title: String,
+    merged: i64,
+    total: i64,
+}
+
 #[derive(Default, Clone, Debug)]
 struct Job {
     id: String,
@@ -41,9 +55,14 @@ struct Job {
 }
 #[derive(Default, Clone, Debug)]
 struct Decision {
+    identity: Option<(String, i64)>,
     title: String,
     age: String,
     detail: String,
+    risk: String,
+    fields: Vec<(&'static str, String)>,
+    diff: Option<&'static str>,
+    deferred: bool,
     preview_merge: bool,
 }
 #[derive(Default, Clone, Debug)]
@@ -60,6 +79,8 @@ pub enum Page {
     Review,
     Bottlenecks,
     Guide,
+    Settings,
+    NewGoal,
     Exit,
 }
 
@@ -68,6 +89,18 @@ enum Source {
     Demo,
     Snapshot,
     Offline,
+}
+
+/// Input is constrained by what was last rendered, including a nested or
+/// clipped viewport. Review authorization is reset on every navigation.
+#[derive(Default, Clone, Copy)]
+struct View {
+    small: bool,
+    width: u16,
+    height: u16,
+    max_scroll: u16,
+    page_rows: u16,
+    review_finished: bool,
 }
 
 /// The owner supplies a monotonic, decisecond clock. Input cannot send
@@ -80,11 +113,13 @@ pub struct Maedeup {
     source: Source,
     selected: usize,
     job_offset: usize,
-    blocker_offset: usize,
-    details: bool,
-    memory: bool,
-    character: bool,
-    animate: bool,
+    view: Cell<View>,
+    scroll: Cell<u16>,
+    show_diff: bool,
+    prefs: Preferences,
+    option: usize,
+    goal: String,
+    local: Vec<metrics::AgentMemory>,
     tick: u64,
     celebration: Option<u64>,
 }
@@ -99,11 +134,13 @@ impl Maedeup {
             before_exit: Page::Home,
             selected: 0,
             job_offset: 0,
-            blocker_offset: 0,
-            details: true,
-            memory: true,
-            character: true,
-            animate: true,
+            view: Cell::default(),
+            scroll: Cell::new(0),
+            show_diff: false,
+            prefs: Preferences::default(),
+            option: 0,
+            goal: String::new(),
+            local: Vec::new(),
             tick: 0,
             celebration: None,
         }
@@ -129,11 +166,35 @@ impl Maedeup {
         } else {
             Source::Offline
         };
-        self.board = snapshot.map(mapping::project).unwrap_or_default();
+        let board = snapshot.map(mapping::project).unwrap_or_default();
+        let same_run = board.run_id.is_some() && board.run_id == self.board.run_id;
+        let keep = self
+            .board
+            .decisions
+            .get(self.selected)
+            .filter(|_| same_run)
+            .and_then(|prior| {
+                board
+                    .decisions
+                    .iter()
+                    .position(|d| d.identity == prior.identity)
+            });
+        self.board = board;
         self.celebration = None;
-        self.selected = 0;
-        self.job_offset = 0;
-        self.blocker_offset = 0;
+        self.selected = keep.unwrap_or(0);
+        if !same_run {
+            self.job_offset = 0;
+        }
+        if keep.is_some() {
+            // The same version is still pending, even if another item was
+            // promoted. A refresh can change its rank, never its source.
+            return;
+        }
+        self.reset_scroll();
+        self.goal.clear();
+        if self.page == Page::NewGoal {
+            self.page = Page::Home;
+        }
         if self.before_exit == Page::Review {
             self.before_exit = Page::Home;
         }
@@ -143,6 +204,26 @@ impl Maedeup {
         if self.previous == Page::Review {
             self.previous = Page::Home;
         }
+    }
+
+    pub fn preferences(&self) -> Preferences {
+        self.prefs
+    }
+
+    pub fn set_preferences(&mut self, prefs: Preferences) {
+        self.prefs = prefs;
+    }
+
+    /// Optional, separately labelled local measurements. Replace unavailable
+    /// readings with None on each sample; never assign them to snapshot rows.
+    pub fn set_local_memory(&mut self, samples: Vec<metrics::AgentMemory>) {
+        self.local = samples
+            .into_iter()
+            .map(|mut sample| {
+                sample.label = mapping::plain(&sample.label);
+                sample
+            })
+            .collect();
     }
 
     pub fn page(&self) -> Page {
@@ -172,39 +253,71 @@ impl Maedeup {
     }
 
     fn frame(&self) -> u64 {
-        if self.animate { self.tick } else { 0 }
+        if self.prefs.animate { self.tick } else { 0 }
     }
 
     /// Whether the view needs a timed redraw even without input.
     pub fn moving(&self) -> bool {
         self.celebration.is_some()
-            || (self.animate
+            || (self.prefs.animate
                 && match self.page {
-                    Page::Welcome => self.character,
-                    Page::Home => self.character && self.mood() != Mood::Rest,
+                    Page::Welcome => self.prefs.character,
+                    Page::Home => self.prefs.character && self.mood() != Mood::Rest,
                     _ => false,
                 })
     }
 
-    fn step(&mut self, forward: bool) {
-        let (cursor, len) = match self.page {
-            Page::Home | Page::Review => (&mut self.selected, self.board.decisions.len()),
-            Page::Bottlenecks => (
-                &mut self.blocker_offset,
-                self.board.blockers.len() + self.board.resources.len(),
-            ),
-            _ => return,
-        };
-        *cursor = if forward {
-            cursor.saturating_add(1).min(len.saturating_sub(1))
-        } else {
-            cursor.saturating_sub(1)
-        };
+    fn can_review_blocker(&self) -> bool {
+        !self.board.stopped && self.board.decisions.iter().any(|d| d.preview_merge)
+    }
+
+    fn reset_scroll(&mut self) {
+        self.scroll.set(0);
+        self.show_diff = false;
+        self.view.set(View {
+            small: self.view.get().small,
+            ..View::default()
+        });
+    }
+
+    fn select(&mut self, index: usize) {
+        self.selected = index.min(self.board.decisions.len().saturating_sub(1));
+        self.reset_scroll();
+    }
+
+    fn enter_goal(&mut self, code: KeyCode) {
+        use KeyCode::{Backspace, Char, Enter, Esc};
+        match code {
+            Esc => self.page = Page::Home,
+            Backspace => {
+                self.goal.pop();
+            }
+            Enter if !self.goal.trim().is_empty() => {
+                let id = self.board.goals.len() + 7;
+                self.board.goals.insert(
+                    0,
+                    Goal {
+                        title: format!("G{id}  {}", self.goal.trim()),
+                        merged: 0,
+                        total: 1,
+                    },
+                );
+                // The preview goal is local; keep the user's layout unchanged.
+                self.page = Page::Home;
+            }
+            Char(c) if self.goal.len() < 240 && !mapping::plain(&c.to_string()).is_empty() => {
+                self.goal.push(c)
+            }
+            _ => {}
+        }
+        if self.page == Page::Home {
+            self.goal.clear();
+        }
     }
 
     /// Returns true only when the terminal owner should exit.
     pub fn key(&mut self, key: KeyEvent) -> bool {
-        use KeyCode::{Char, Down, Enter, Esc, PageDown, PageUp, Up};
+        use KeyCode::{Backspace, Char, Down, Enter, Esc, Left, PageDown, PageUp, Right, Up};
         use Page::*;
         if key.kind == KeyEventKind::Release {
             return false;
@@ -215,10 +328,17 @@ impl Maedeup {
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+            || (key.kind == KeyEventKind::Repeat
+                && !matches!(key.code, Up | Down | PageDown | PageUp | Backspace))
         {
             return false;
         }
-        if key.kind == KeyEventKind::Repeat && !matches!(key.code, Up | Down | PageDown | PageUp) {
+        let view = self.view.get();
+        if view.small {
+            return key.code == Char('q') && self.page != NewGoal;
+        }
+        if self.page == NewGoal {
+            self.enter_goal(key.code);
             return false;
         }
         if self.page == Exit {
@@ -230,37 +350,110 @@ impl Maedeup {
             }
             return false;
         }
+        if key.code == Char('q') {
+            self.before_exit = self.page;
+            self.page = Exit;
+            self.view.set(View {
+                review_finished: false,
+                ..view
+            });
+            return false;
+        }
+        if matches!(self.page, Settings | Guide) {
+            if matches!(key.code, Esc | Char('o') | Char('?')) {
+                self.page = self.previous;
+            } else if self.page == Settings {
+                self.prefs.key(&mut self.option, key.code);
+            }
+            return false;
+        }
         match key.code {
-            Char('q') => {
-                self.before_exit = self.page;
-                self.page = Exit;
-            }
-            Esc if self.page == Guide => self.page = self.previous,
-            Esc | Char('x') => self.page = Home,
-            Char('?') if self.page != Guide => {
+            Esc => self.page = Home,
+            Char('?') | Char('o') => {
                 self.previous = self.page;
-                self.page = Guide;
+                self.page = if key.code == Char('o') {
+                    Settings
+                } else {
+                    Guide
+                };
+                self.view.set(View {
+                    review_finished: false,
+                    ..view
+                });
             }
-            Char('n') => self.character = !self.character,
-            Char('m') => self.memory = !self.memory,
-            Char('d') => self.details = !self.details,
-            Char(' ') => self.animate = !self.animate,
+            Char('n') => self.prefs.character = !self.prefs.character,
+            Char('m') => self.prefs.memory = !self.prefs.memory,
+            Char('d') if self.page == Home => self.prefs.details = !self.prefs.details,
+            Char(' ') => self.prefs.animate = !self.prefs.animate,
+            Char('/')
+                if self.page == Home && self.source == Source::Demo && !self.board.stopped =>
+            {
+                self.page = NewGoal
+            }
             Char('t') => {
-                self.blocker_offset = 0;
+                self.reset_scroll();
                 self.page = if self.page == Bottlenecks {
                     Home
                 } else {
                     Bottlenecks
                 };
             }
-            Up | Down => self.step(key.code == Down),
-            PageDown | PageUp if self.page == Home => {
-                self.job_offset = if key.code == PageDown {
-                    self.job_offset
-                        .saturating_add(1)
-                        .min(self.board.jobs.len().saturating_sub(1))
+            Char('d')
+                if self.page == Review && self.board.decisions[self.selected].diff.is_some() =>
+            {
+                let expand = !self.show_diff;
+                self.reset_scroll();
+                self.show_diff = expand;
+            }
+            Char('x') if self.page == Review && self.source == Source::Demo => {
+                let item = &mut self.board.decisions[self.selected];
+                item.deferred = !item.deferred;
+                self.page = Home;
+            }
+            Up | Down | PageDown | PageUp if matches!(self.page, Review | Bottlenecks) => {
+                let by = if matches!(key.code, PageDown | PageUp) {
+                    view.page_rows.max(1)
                 } else {
-                    self.job_offset.saturating_sub(1)
+                    1
+                };
+                let last = self.scroll.get().min(view.max_scroll);
+                self.scroll.set(if matches!(key.code, Down | PageDown) {
+                    last.saturating_add(by).min(view.max_scroll)
+                } else {
+                    last.saturating_sub(by)
+                });
+                self.view.set(View {
+                    review_finished: false,
+                    ..view
+                });
+            }
+            Up | Down if self.page == Home => {
+                self.select(if key.code == Down {
+                    self.selected + 1
+                } else {
+                    self.selected.saturating_sub(1)
+                });
+            }
+            Left | Right if self.page == Review => {
+                self.select(if key.code == Right {
+                    self.selected + 1
+                } else {
+                    self.selected.saturating_sub(1)
+                });
+            }
+            Char(c @ '1'..='9')
+                if self.page == Home
+                    && (c as usize - '0' as usize) <= self.board.decisions.len() =>
+            {
+                self.select(c as usize - '1' as usize);
+            }
+            PageDown | PageUp if self.page == Home && self.prefs.details => {
+                let end = usize::from(view.max_scroll);
+                let at = self.job_offset.min(end);
+                self.job_offset = if key.code == PageDown {
+                    (at + 1).min(end)
+                } else {
+                    at.saturating_sub(1)
                 };
             }
             Char('!') if self.source == Source::Demo => {
@@ -270,7 +463,7 @@ impl Maedeup {
             }
             Char('r') if self.source == Source::Demo => {
                 self.board = preview::sample();
-                self.selected = 0;
+                self.select(0);
                 self.job_offset = 0;
                 self.celebration = None;
                 self.page = Welcome;
@@ -278,9 +471,25 @@ impl Maedeup {
             Enter if self.page == Home && self.source == Source::Demo && self.board.stopped => {
                 self.board.stopped = false
             }
-            Enter if self.page == Home && !self.board.decisions.is_empty() => self.page = Review,
-            Enter if self.page == Review && self.source == Source::Demo => self.resolve_preview(),
-            Enter if self.page == Welcome || self.page == Bottlenecks => self.page = Home,
+            Enter if self.page == Home && !self.board.decisions.is_empty() => {
+                self.reset_scroll();
+                self.page = Review;
+            }
+            Enter
+                if self.page == Review
+                    && self.source == Source::Demo
+                    && view.review_finished
+                    && !self.board.decisions[self.selected].deferred =>
+            {
+                self.resolve_preview()
+            }
+            Enter if self.page == Bottlenecks && self.can_review_blocker() => {
+                if let Some(i) = self.board.decisions.iter().position(|d| d.preview_merge) {
+                    self.select(i);
+                    self.page = Review;
+                }
+            }
+            Enter if matches!(self.page, Welcome | Bottlenecks) => self.page = Home,
             _ => {}
         }
         false
@@ -290,11 +499,21 @@ impl Maedeup {
 impl Widget for &Maedeup {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let area = area.intersection(buf.area);
+        let small = area.width < 48 || area.height < 14;
+        let previous = self.view.replace(View {
+            small,
+            width: area.width,
+            height: area.height,
+            ..View::default()
+        });
+        if previous.width != area.width || previous.height != area.height || small {
+            self.scroll.set(0);
+        }
         if area.is_empty() {
             return;
         }
         theme::background(area, buf);
-        if area.width < 48 || area.height < 14 {
+        if small {
             theme::line(
                 buf,
                 area,
@@ -306,6 +525,7 @@ impl Widget for &Maedeup {
             return;
         }
         match self.page {
+            Page::Settings => self.prefs.draw(area, buf, self.option),
             Page::Home => home::draw(self, area, buf),
             _ => screens::draw(self, area, buf),
         }

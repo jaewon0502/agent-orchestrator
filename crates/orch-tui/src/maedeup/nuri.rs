@@ -19,11 +19,12 @@ pub struct Nuri {
 
 const WHITE: Color = Color::from_u32(0xf4f6f9);
 const GOLD: Color = Color::from_u32(0xffd75f);
-const ASLEEP: Color = Color::from_u32(0x7d8696);
-const INK: Color = Color::from_u32(0x1a2030);
-const STEEL: Color = Color::from_u32(0x8a93a3);
-const SHADE: Color = Color::from_u32(0x555d6c);
-const WOOD: Color = Color::from_u32(0x8a6a55);
+const ASLEEP: Color = Color::from_u32(0x8391a7);
+const INK: Color = Color::from_u32(0x151b2a);
+const STEEL: Color = Color::from_u32(0x98aac2);
+const SHADE: Color = Color::from_u32(0x67778e);
+const BRASS: Color = Color::from_u32(0xffd6a2);
+const BRONZE: Color = Color::from_u32(0xa46d4e);
 const RINGS: [Color; 3] = [
     Color::from_u32(0xe08a62),
     Color::from_u32(0xd5b8ff),
@@ -43,10 +44,18 @@ fn dim(color: Color) -> Color {
 impl Mood {
     fn shadow(self) -> Color {
         Color::from_u32(match self {
-            Self::Rest => 0x616875,
-            Self::Turn => 0xc2a54d,
-            _ => 0xbabcc1,
+            Self::Rest => 0x545f75,
+            Self::Turn => 0xebad43,
+            _ => 0xc0cce2,
         })
+    }
+
+    fn cheek(self) -> Color {
+        if self == Self::Turn {
+            Color::from_u32(0xed8261)
+        } else {
+            Color::from_u32(0xee9cb3)
+        }
     }
 
     fn face(self) -> Color {
@@ -111,75 +120,80 @@ impl Widget for Nuri {
 }
 
 impl Nuri {
-    // The six-row banner needs a dedicated silhouette. Scaling the larger
-    // orbit down loses both the eyes and the distinction between the rings.
+    fn pulse(self) -> bool {
+        self.mood == Mood::Turn && (3..=8).contains(&(self.tick % 20))
+    }
+
+    // At 12 × 12 half-cells, sample the visible arcs by hand. The brass
+    // pivots stay fixed as the light travels around the three hoops.
     fn compact(self, pixels: &mut Pixels) {
-        let face = self.mood.face();
         let rest = self.mood == Mood::Rest;
         let merged = self.mood == Mood::Merged;
-        let stencil = [
-            b"....ssss....",
-            b"...s.a..s...",
-            b"..sbffffas..",
-            b".sbffffffas.",
-            b".scffffffbs.",
-            b".daffffffcd.",
-            b".daffffFbbd.",
-            b"..dbfFFFcd..",
-            b"...d.cc.d...",
-            b"....dddd....",
-            b".....ds.....",
-            b"..wwwwwwww..",
+        let pulse = self.pulse();
+        let step = (self.tick / 2 % 16) as usize;
+        let armature = [
+            b"....sBBs....",
+            b"..saa.bbbs..",
+            b".sa......bs.",
+            b"s.cc....cc.s",
+            b"Bca......bcB",
+            b"wca......acw",
+            b"d.cc....cc.d",
+            b".d.bcccca.d.",
+            b"..ddbbaadd..",
+            b"....dwwd....",
+            b".....sd.....",
+            b"...BBwwww...",
         ];
-        for (y, line) in stencil.iter().enumerate() {
+        for (y, line) in armature.iter().enumerate() {
             for (x, token) in line.iter().enumerate() {
                 pixels[y][x] = match token {
                     b's' => STEEL,
                     b'd' => SHADE,
-                    b'w' => WOOD,
-                    b'f' => face,
-                    b'F' => self.mood.shadow(),
+                    b'B' => BRASS,
+                    b'w' => BRONZE,
+                    b'c' if merged && y == 3 => STEEL,
+                    b'c' if merged => WHITE,
                     b'a'..=b'c' if !merged => {
-                        let col = RINGS[(token - b'a') as usize];
-                        if rest || (x + y + (self.tick / 3 % 5) as usize).is_multiple_of(5) {
-                            dim(col)
+                        let color = RINGS[usize::from(token - b'a')];
+                        let phase = if x < 6 { y } else { 16 - y };
+                        if rest || (step + phase) % 16 < 4 {
+                            dim(color)
                         } else {
-                            col
+                            color
                         }
                     }
                     _ => Color::Reset,
                 };
             }
         }
-        for (x, outer) in [(4, 3), (7, 8)] {
-            pixels[4][x] = INK;
-            if rest {
-                pixels[4][outer] = INK;
-            } else if merged {
-                pixels[5][outer] = INK;
-            } else {
-                pixels[5][x] = INK;
+
+        // Draw the face last. Its opaque centre protects the eyes while
+        // the lower rim remains visible as the orb rises to request input.
+        let face: &[&[u8; 6]] = match self.mood {
+            Mood::Rest => &[b".ffff.", b"ffffff", b"iiffii", b"ffffFF", b".fFFF."],
+            Mood::Merged => &[b".ffff.", b"ffffff", b"fiffif", b"iffffi", b"fffFFf"],
+            _ => &[
+                b".ffff.", b"ffffff", b"fiffif", b"fiffif", b"pffffp", b".ffFF.",
+            ],
+        };
+        let top = 2 + usize::from(rest) - usize::from(pulse);
+        for (y, line) in face.iter().enumerate() {
+            for (x, token) in line.iter().enumerate() {
+                pixels[top + y][3 + x] = match token {
+                    b'i' => INK,
+                    b'p' => self.mood.cheek(),
+                    b'f' => self.mood.face(),
+                    b'F' => self.mood.shadow(),
+                    _ => Color::Reset,
+                };
             }
         }
         if merged {
-            for (x, y) in [
-                (0, 0),
-                (0, 4),
-                (1, 5),
-                (2, 5),
-                (1, 3),
-                (2, 3),
-                (9, 3),
-                (10, 3),
-                (9, 5),
-                (10, 5),
-                (11, 4),
-            ] {
-                pixels[y][x] = WHITE;
-            }
+            pixels[1][1] = WHITE;
         } else if self.mood == Mood::Turn {
-            pixels[0][11] = GOLD;
-            if self.tick % 10 < 5 {
+            pixels[1][10] = GOLD;
+            if pulse {
                 pixels[0][10] = GOLD;
                 pixels[1][11] = GOLD;
             }
@@ -196,9 +210,14 @@ impl Nuri {
             dot(-1, y, SHADE);
             dot(0, y, STEEL);
         }
-        let foot = if large { 10 } else { 7 };
+        let foot: i32 = if large { 10 } else { 7 };
+        if large {
+            for x in -6..=6 {
+                dot(x, base - 1, BRONZE);
+            }
+        }
         for x in -foot..=foot {
-            dot(x, base, WOOD);
+            dot(x, base, if x.abs() < foot / 2 { BRASS } else { BRONZE });
             dot(x, base + 1, Color::from_u32(0x5c4638));
         }
         let r = f64::from(radius);
@@ -215,45 +234,63 @@ impl Nuri {
             }
         }
 
+        // Copper end caps mark the fixed horizontal axis and the pole.
+        let half = if large { 2 } else { 1 };
+        for (cap_x, cap_y) in [(-radius, 0), (radius, 0), (0, -radius)] {
+            for y in -1..=half {
+                for x in -1..=1 {
+                    dot(
+                        cap_x + x,
+                        cap_y + y,
+                        if x == 0 && y <= 0 { BRASS } else { BRONZE },
+                    );
+                }
+            }
+        }
+
         let merged = self.mood == Mood::Merged;
         let rest = self.mood == Mood::Rest;
         let time = match self.mood {
-            Mood::Rest => 0.7,
-            Mood::Turn => 2.73 + self.tick as f64 * 0.045,
-            _ => 2.73 + self.tick as f64 * 0.1,
+            Mood::Rest | Mood::Merged => 0.0,
+            Mood::Turn => (self.tick % 120) as f64 * TAU / 120.0,
+            Mood::Working => (self.tick % 60) as f64 * TAU / 60.0,
         };
-        let planes = [(1.05, 0.9, 0.0), (1.38, -0.62, 2.1), (0.55, 0.42, 4.2)];
+        // Let the two meridians tilt in opposite directions. Bound their
+        // inclination so each remains distinguishable from the equator.
+        let (swing, cross) = time.sin_cos();
+        let hoops = [
+            (0.82 + 0.30 * swing, 0.43 + 0.10 * cross),
+            (-0.96 + 0.30 * cross, 0.43 - 0.10 * swing),
+            (0.16 * swing, 0.38 + 0.11 * cross),
+        ];
         let orbit = if large { 16.0 } else { 10.0 };
-        // Project each tilted circle onto the screen, painting its rear
-        // arc first. A successful merge shares one white equatorial orbit.
         for front in [false, true] {
-            for (i, (tilt, rate, phase)) in planes.iter().copied().enumerate() {
-                let (sin_tilt, cos_tilt, sin_phi, cos_phi, color) = if merged {
-                    (0.28, 0.96, 1.0, 0.0, WHITE)
+            for (i, &(angle, ratio)) in hoops.iter().enumerate() {
+                let (angle, ratio, color) = if merged {
+                    (0.0, 0.50, WHITE)
                 } else {
-                    let (s, c) = f64::sin_cos(tilt);
-                    let (sp, cp) = (phase + rate * time).sin_cos();
-                    (s, c, sp, cp, RINGS[i])
+                    (angle, ratio, RINGS[i])
                 };
+                let (sin, cos) = angle.sin_cos();
                 let color = if rest { dim(color) } else { color };
                 let color = if front { color } else { dim(color) };
-                for j in 0..256 {
-                    let (s, c) = (TAU * f64::from(j) / 256.0).sin_cos();
-                    let z = -cos_phi * c - cos_tilt * sin_phi * s;
-                    if (z >= 0.0) == front {
-                        let x = orbit * (sin_phi * c - cos_tilt * cos_phi * s);
-                        let y = -orbit * sin_tilt * s;
-                        dot(x.round() as i32, y.round() as i32, color);
-                    }
+                // Project each circle as two halves, back then front.
+                let start = if front { 0 } else { 96 };
+                for j in start..=start + 96 {
+                    let (y, x) = (TAU * f64::from(j) / 192.0).sin_cos();
+                    let x1 = orbit * (x * cos - ratio * y * sin);
+                    let y1 = orbit * (x * sin + ratio * y * cos);
+                    dot(x1.round() as i32, y1.round() as i32, color);
                 }
                 if merged {
                     break;
                 }
             }
         }
-        // Keep the central orb in front of the moving rings so both eyes stay legible.
-        let pulse = self.mood == Mood::Turn && self.tick % 10 < 5;
-        let size = if large { 8 } else { 5 } + i32::from(pulse);
+
+        let pulse = self.pulse();
+        let size = if large { 8 } else { 5 };
+        let lift = i32::from(pulse) * half - i32::from(rest);
         let face = self.mood.face();
         let shadow = self.mood.shadow();
         for y in -size..=size {
@@ -261,7 +298,7 @@ impl Nuri {
                 if x * x + y * y <= size * size + size / 2 {
                     dot(
                         x,
-                        y,
+                        y - lift,
                         if (x + y) * 10 > 7 * size {
                             shadow
                         } else {
@@ -271,39 +308,43 @@ impl Nuri {
                 }
             }
         }
-        let offset = (size + 1) * 4 / 9;
+        let offset = if large { 3 } else { 2 };
         for side in [-1, 1] {
             let eye = side * offset;
-            dot(eye, 0, INK);
             if rest {
-                dot(eye + side, 0, INK);
-                if large {
-                    dot(eye + 2 * side, 0, INK);
+                for x in 0..=half {
+                    dot(eye + side * x, -lift, INK);
                 }
             } else if merged {
                 dot(eye, -1, INK);
                 dot(eye + side, 0, INK);
                 if large {
-                    dot(eye, 0, face);
+                    dot(eye + side, -1, INK);
                     dot(eye - side, 0, INK);
+                    dot(eye + side * 2, 0, INK);
                 }
-            } else if large {
-                dot(eye + side, 0, INK);
-                dot(eye, -1, INK);
-                dot(eye + side, -1, INK);
+            } else {
+                for dy in -half..half {
+                    dot(eye, dy - lift, INK);
+                    if large {
+                        dot(eye + side, dy - lift, INK);
+                    }
+                }
             }
-            if !rest && size >= 6 {
-                dot(eye + side * 2, 2, Color::from_u32(0xe88dbf));
+            if !rest {
+                dot(eye + side * half, half - lift, self.mood.cheek());
             }
         }
         if rest {
             for (dx, dy) in [(0, 0), (1, 0), (2, 0), (1, 1), (0, 2), (1, 2), (2, 2)] {
                 dot(radius - 2 + dx, -radius - 1 + dy, ASLEEP);
             }
-        } else if merged || pulse {
+        } else if merged || self.mood == Mood::Turn {
             let x = if merged { 1 - radius } else { radius - 1 };
             for (dx, dy) in [(0, 0), (1, 0), (-1, 0), (0, -1), (0, 1)] {
-                dot(x + dx, 1 - radius + dy, face);
+                if merged || pulse || (dx == 0 && dy == 0) {
+                    dot(x + dx, 1 - radius + dy, face);
+                }
             }
         }
     }
@@ -340,6 +381,41 @@ mod tests {
             for color in RINGS {
                 assert!(has(&working, color));
                 assert!(!has(&merged, color));
+            }
+        }
+    }
+
+    #[test]
+    fn moving_hoops_never_hide_either_eye_or_the_fixed_pivots() {
+        for (w, h) in [(12, 6), (28, 15), (44, 24)] {
+            for mood in [Mood::Working, Mood::Turn, Mood::Merged, Mood::Rest] {
+                // The banner light repeats every 32 ticks, the raised orb
+                // every 20. The larger orbit repeats in at most 120 ticks.
+                let period = if w == 12 { 160 } else { 120 };
+                for tick in 0..period {
+                    let buf = frame(w, h, mood, tick);
+                    let mut eyes = [0; 2];
+                    for (index, cell) in buf.content.iter().enumerate() {
+                        let x = index % usize::from(w);
+                        let side = usize::from(x >= usize::from(w / 2));
+                        eyes[side] += [cell.fg, cell.bg].iter().filter(|&&c| c == INK).count();
+                    }
+                    assert!(eyes[0] >= 2 && eyes[0] == eyes[1], "{w} {mood:?} {tick}");
+                    let (xs, y) = match w {
+                        12 => ([0, 11], 2),
+                        28 => ([2, 26], 6),
+                        _ => ([3, 41], 10),
+                    };
+                    for x in xs {
+                        let cap = &buf[(buf.area.x + x, buf.area.y + y)];
+                        assert!(cap.fg == BRASS || cap.bg == BRASS);
+                    }
+                    if matches!(mood, Mood::Working | Mood::Turn) {
+                        for color in RINGS {
+                            assert!(has(&buf, color), "{w} {mood:?} {tick} {color:?}");
+                        }
+                    }
+                }
             }
         }
     }

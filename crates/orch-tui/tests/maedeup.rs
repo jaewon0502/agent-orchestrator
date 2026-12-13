@@ -2,7 +2,7 @@
 use orch_mock::MockEngine;
 use orch_tui::{
     link::EngineLink,
-    maedeup::{Maedeup, Page, nuri::Mood},
+    maedeup::{Density, Maedeup, Page, Preferences, metrics::AgentMemory, nuri::Mood},
 };
 use ratatui::{
     Terminal,
@@ -51,8 +51,19 @@ fn every_panel_respects_an_offset_viewport_even_when_too_small() {
         let mut ui = Maedeup::demo();
         assert_eq!(ui.page(), Welcome);
         draw(&ui, w, h);
+        if w < 48 || h < 14 {
+            for key in [Enter, Enter, Enter, Char('!'), Char('o')] {
+                press(&mut ui, key);
+                assert_eq!(ui.page(), Welcome);
+            }
+            continue;
+        }
         for (key, expected) in [
             (Enter, Home),
+            (Char('o'), Settings),
+            (Esc, Home),
+            (Char('/'), NewGoal),
+            (Esc, Home),
             (Enter, Review),
             (Esc, Home),
             (Char('t'), Bottlenecks),
@@ -80,6 +91,7 @@ fn read_only_snapshot_cannot_simulate_actions_and_resync_discards_old_rows() {
     assert_eq!(ui.page(), Page::Home);
     assert_eq!(draw(&ui, 100, 30), original);
     press(&mut ui, Enter);
+    draw(&ui, 100, 30);
     press(&mut ui, Enter);
     assert_eq!(ui.page(), Page::Review);
     assert_eq!(ui.mood(), Mood::Turn);
@@ -121,6 +133,7 @@ fn preview_changes_only_on_explicit_keys_and_injected_time() {
     press(&mut ui, Enter);
     assert_eq!(ui.mood(), Mood::Turn);
     press(&mut ui, Enter);
+    draw(&ui, 100, 30);
     press(&mut ui, Enter);
     assert_eq!(ui.page(), Page::Home);
     assert_eq!(ui.mood(), Mood::Merged);
@@ -131,6 +144,7 @@ fn preview_changes_only_on_explicit_keys_and_injected_time() {
     for _ in 0..2 {
         press(&mut ui, Enter);
         assert_eq!(ui.page(), Page::Review);
+        draw(&ui, 100, 30);
         press(&mut ui, Enter);
     }
     assert_eq!(ui.mood(), Mood::Working);
@@ -145,21 +159,25 @@ fn preview_changes_only_on_explicit_keys_and_injected_time() {
 fn cancelling_exit_from_help_preserves_the_panel_and_its_position() {
     let mut ui = Maedeup::demo();
     press(&mut ui, Enter);
+    let first = draw(&ui, 80, 18);
     press(&mut ui, KeyCode::PageDown);
-    let scrolled = draw(&ui, 80, 24);
+    let scrolled = draw(&ui, 80, 18);
+    assert_ne!(first, scrolled);
     press(&mut ui, Char('t'));
+    let top = draw(&ui, 80, 18);
     press(&mut ui, KeyCode::Down);
     press(&mut ui, KeyCode::Down);
-    let resources = draw(&ui, 80, 24);
+    let resources = draw(&ui, 80, 18);
+    assert_ne!(resources, top);
     press(&mut ui, Char('?'));
     press(&mut ui, Char('q'));
     press(&mut ui, Esc);
     assert_eq!(ui.page(), Page::Guide);
     press(&mut ui, Esc);
     assert_eq!(ui.page(), Page::Bottlenecks);
-    assert_eq!(resources, draw(&ui, 80, 24));
+    assert_eq!(resources, draw(&ui, 80, 18));
     press(&mut ui, Esc);
-    assert_eq!(scrolled, draw(&ui, 80, 24));
+    assert_eq!(scrolled, draw(&ui, 80, 18));
 }
 
 #[test]
@@ -168,10 +186,12 @@ fn only_the_database_decision_triggers_the_sample_merge() {
     press(&mut ui, Enter);
     press(&mut ui, KeyCode::Down);
     press(&mut ui, Enter);
+    draw(&ui, 100, 30);
     press(&mut ui, Enter);
     assert_eq!(ui.mood(), Mood::Turn);
     press(&mut ui, KeyCode::Up);
     press(&mut ui, Enter);
+    draw(&ui, 100, 30);
     press(&mut ui, Enter);
     assert_eq!(ui.mood(), Mood::Merged);
     ui.set_tick(28);
@@ -194,4 +214,234 @@ fn a_refresh_during_exit_confirmation_cannot_reopen_a_stale_review() {
     press(&mut ui, Esc);
     assert_eq!(ui.page(), Page::Home);
     draw(&ui, 80, 24);
+}
+
+// Read the actual cell contents, skipping continuations of double-width Hangul.
+fn screen(ui: &Maedeup, w: u16, h: u16) -> String {
+    let b = draw(ui, w, h);
+    let mut text = String::new();
+    for y in 2..h + 2 {
+        let mut x = 3;
+        while x < w + 3 {
+            let symbol = b[(x, y)].symbol();
+            text.push_str(symbol);
+            x += ratatui::text::Span::raw(symbol).width().max(1) as u16;
+        }
+        text.push('\n');
+    }
+    text
+}
+
+#[test]
+fn approval_requires_the_displayed_end_of_the_current_review() {
+    let mut ui = Maedeup::demo();
+    press(&mut ui, Enter);
+    let small = screen(&ui, 48, 14);
+    assert!(small.contains("DB 마이그레이션 병합 허락"));
+    assert!(small.contains("대기 2장"));
+    press(&mut ui, Enter);
+    press(&mut ui, Enter);
+    assert_eq!(
+        ui.page(),
+        Page::Review,
+        "a second key without a frame cannot approve"
+    );
+    let first = screen(&ui, 48, 14);
+    assert!(first.contains("더 보기"));
+    assert!(!first.contains("시연 승인"));
+    press(&mut ui, Enter);
+    assert_eq!(ui.page(), Page::Review);
+    let mut seen = first;
+    for _ in 0..8 {
+        press(&mut ui, KeyCode::PageDown);
+        seen += &screen(&ui, 48, 14);
+        if seen.contains("시연 승인") {
+            break;
+        }
+    }
+    assert!(seen.contains("복구 방법") && seen.contains("시연 승인"));
+    press(&mut ui, Char('d'));
+    press(&mut ui, Enter);
+    assert_eq!(ui.page(), Page::Review);
+    assert!(screen(&ui, 100, 30).contains("ALTER TABLE"));
+    draw(&ui, 40, 12);
+    press(&mut ui, Enter);
+    assert_eq!(ui.page(), Page::Review);
+    assert!(screen(&ui, 48, 14).contains("더 보기"));
+    draw(&ui, 100, 30);
+    press(&mut ui, KeyCode::Right);
+    press(&mut ui, Enter);
+    assert_eq!(ui.page(), Page::Review);
+    press(&mut ui, KeyCode::Left);
+    draw(&ui, 100, 30);
+    press(&mut ui, Enter);
+    assert_eq!(ui.mood(), Mood::Merged);
+}
+
+#[test]
+fn a_hold_is_visible_and_reversible_and_does_not_release_blocked_work() {
+    let mut ui = Maedeup::demo();
+    for code in [Enter, Char('t'), Enter, Char('x')] {
+        press(&mut ui, code);
+    }
+    let held = screen(&ui, 100, 30);
+    assert!(held.contains("보류") && held.contains("막힌 카드 2장"));
+    press(&mut ui, Enter);
+    assert!(screen(&ui, 100, 30).contains("보류 해제"));
+    press(&mut ui, Enter);
+    assert_eq!(ui.page(), Page::Review);
+    press(&mut ui, Char('x'));
+    assert_eq!(ui.page(), Page::Home);
+    press(&mut ui, Enter);
+    draw(&ui, 100, 30);
+    press(&mut ui, Enter);
+    assert_eq!(ui.mood(), Mood::Merged);
+}
+
+#[test]
+fn preferences_change_the_rendered_home_without_losing_decisions() {
+    let mut ui = Maedeup::demo();
+    press(&mut ui, Enter);
+    let full = screen(&ui, 100, 30);
+    assert!(full.contains("G7") && full.contains("7") && full.contains("막힌 카드"));
+    for code in [Char('o'), Char('2'), Esc] {
+        press(&mut ui, code);
+    }
+    let focus = screen(&ui, 100, 30);
+    assert!(!focus.contains("알림 스케줄러"));
+    assert!(
+        !focus.contains("G7")
+            && !focus.contains("GiB")
+            && !focus.contains("누리  결정")
+            && focus.contains("현황")
+    );
+    assert!(focus.contains("막힌 카드 2장"));
+    assert_eq!(ui.preferences().density, Density::Compact);
+    for code in [Char('o'), Char('3'), Char('o')] {
+        press(&mut ui, code);
+    }
+    assert_ne!(screen(&ui, 100, 30), full);
+    for code in [Char('o'), Char('1'), Char('o')] {
+        press(&mut ui, code);
+    }
+    assert_eq!(screen(&ui, 100, 30), full);
+    for (name, flag) in [
+        ("5/7", 0),
+        ("계획 수락", 1),
+        ("에이전트 메모리", 2),
+        ("결정 대기 18분", 3),
+        ("C Claude", 4),
+        ("막힌 카드 2장", 5),
+    ] {
+        let mut p = Preferences::default();
+        match flag {
+            0 => p.goals = false,
+            1 => p.timeline = false,
+            2 => p.memory = false,
+            3 => p.blockers = false,
+            4 => p.legend = false,
+            _ => p.expanded = false,
+        }
+        ui.set_preferences(p);
+        assert!(full.contains(name), "{name}");
+        assert!(!screen(&ui, 100, 30).contains(name), "{name}");
+    }
+}
+
+#[test]
+fn snapshots_keep_counts_and_progress_visible_and_local_samples_separate() {
+    let engine = MockEngine::load("home_running").unwrap();
+    let mut ui = Maedeup::from_snapshot(Some(engine.state()));
+    press(&mut ui, Enter);
+    let home = screen(&ui, 100, 30);
+    assert!(home.contains("실행 4 · 열린 카드 10"));
+    assert!(home.contains("1/12") && home.contains("182.0 GiB"));
+    assert!(!home.contains("C1 2.5"));
+    ui.set_local_memory(vec![AgentMemory {
+        label: "Worker".into(),
+        bytes: Some(32 * 1024 * 1024),
+    }]);
+    let local = screen(&ui, 100, 30);
+    assert!(local.contains("실측") && local.contains("Worker 32.0 MiB"));
+    press(&mut ui, Char('t'));
+    let drill = screen(&ui, 100, 30);
+    assert!(drill.contains("호스트별") && drill.contains("32.0 MiB"));
+    ui.set_local_memory(vec![AgentMemory {
+        label: "Worker".into(),
+        bytes: None,
+    }]);
+    assert!(!screen(&ui, 100, 30).contains("32.0 MiB"));
+    ui.refresh(None);
+    press(&mut ui, Esc);
+    let offline = screen(&ui, 80, 24);
+    assert!(offline.contains("연결") && !offline.contains("병합 0"));
+}
+
+#[test]
+fn a_demo_goal_is_local_and_typed_shortcuts_are_literal() {
+    let mut ui = Maedeup::demo();
+    press(&mut ui, Enter);
+    press(&mut ui, Char('/'));
+    for c in "주간 요약 q!r".chars() {
+        press(&mut ui, Char(c));
+    }
+    press(&mut ui, Enter);
+    assert!(screen(&ui, 100, 30).contains("주간 요약 q!r"));
+    press(&mut ui, Char('r'));
+    press(&mut ui, Enter);
+    assert!(!screen(&ui, 100, 30).contains("주간 요약"));
+}
+
+#[test]
+fn a_live_update_preserves_the_same_decision_but_closes_a_replaced_version() {
+    let mock = MockEngine::load("home_running").unwrap();
+    let mut snap = mock.state().clone();
+    let mut ui = Maedeup::from_snapshot(Some(&snap));
+    for k in [Enter, KeyCode::Down, Enter] {
+        press(&mut ui, k);
+    }
+    let before = screen(&ui, 100, 30);
+    assert!(before.contains("로그인 화면") && before.contains("실패 3회"));
+    snap.seq += 1;
+    snap.todo.decide_now.reverse();
+    ui.refresh(Some(&snap));
+    assert_eq!(ui.page(), Page::Review);
+    assert_eq!(screen(&ui, 100, 30), before);
+    for d in &mut snap.todo.decide_now {
+        d.version += 1;
+    }
+    ui.refresh(Some(&snap));
+    assert_eq!(ui.page(), Page::Home);
+    assert!(!screen(&ui, 100, 30).contains("시연 승인"));
+}
+
+#[test]
+fn review_of_a_real_one_way_flag_shows_recovery_and_never_simulates_approval() {
+    let mut link = EngineLink::new(MockEngine::load("s4_one_way_review").unwrap());
+    link.connect().unwrap();
+    let mut ui = Maedeup::from_snapshot(link.snapshot());
+    link.client_mut().advance(15.).unwrap();
+    link.poll().unwrap();
+    ui.refresh(link.snapshot());
+    press(&mut ui, Enter);
+    press(&mut ui, Enter);
+    let doc = screen(&ui, 100, 30);
+    assert!(doc.contains("복구 확인") && doc.contains("변경 경로") && doc.contains("위험"));
+    for k in [Char('d'), Char('x'), Enter] {
+        press(&mut ui, k);
+    }
+    assert_eq!(screen(&ui, 100, 30), doc);
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn stopped_demo_instructions_match_the_actual_enter_action() {
+    let mut ui = Maedeup::demo();
+    press(&mut ui, Char('!'));
+    let home = screen(&ui, 100, 30);
+    assert!(home.contains("Enter 재개") && !home.contains("Enter 검토"));
+    press(&mut ui, Char('t'));
+    let resources = screen(&ui, 100, 30);
+    assert!(resources.contains("정지 중") && !resources.contains("Enter로 C0045 검토"));
+    assert!(resources.contains("메모리 예시"));
 }
