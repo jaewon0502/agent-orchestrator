@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::engine::LOCK;
 use super::ports::{Work, WorkResult, Worker, WorkerFailure};
 use super::worker_status::{WorkerStatus, parse_worker_status};
 use super::{prompt, seed, snapshot};
 use crate::casefold::casefold;
-use crate::gitops::{CanonicalError, CollectOpts, LockError, check_attempt_id, glob_text};
+use crate::gitops::{
+    CanonicalError, CollectOpts, DEFAULT_LOCK_TIMEOUT, LockError, check_attempt_id, glob_text,
+};
 use crate::router::Offering;
 
 /// Per-adapter rule files to omit from a worker's view. Sensitive directory
@@ -170,9 +171,11 @@ impl<A: Adapter> CliWorker<A> {
         let workdir = tmp.path();
         let hide = |path: &OsStr| workspace.hidden(path);
         let (seed, reset) = {
+            // A worker thread waits as long as the reference does: the manager is not
+            // blocked, and a short wait failed attempts while a merge held the lock.
             let _lock = job
                 .git
-                .lock(LOCK)
+                .lock(DEFAULT_LOCK_TIMEOUT)
                 .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
             let seed = seed::prepare(&job);
             job.git
@@ -247,7 +250,7 @@ fn final_snapshot(
     }
     // A busy lock is retried without re-reading a potentially large tree.
     for _ in 0..5 {
-        let _guard = match job.git.lock(LOCK) {
+        let _guard = match job.git.lock(DEFAULT_LOCK_TIMEOUT) {
             Ok(lock) => lock,
             Err(LockError::Busy(_)) => continue,
             Err(_) => break,

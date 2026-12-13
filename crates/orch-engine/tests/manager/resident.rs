@@ -507,6 +507,33 @@ fn a_judge_target_left_by_an_earlier_attempt_is_dropped_not_fatal() {
 }
 
 #[test]
+fn a_worker_waits_out_a_repository_lock_held_past_two_seconds() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    // A merge on the manager thread can hold the lock while the worker thread starts.
+    let (taken, wait) = std::sync::mpsc::channel();
+    let repo = f.git.path.clone();
+    let holder = std::thread::spawn(move || {
+        let _lock =
+            orch_engine::gitops::repo_lock(&repo, std::time::Duration::from_secs(5)).unwrap();
+        taken.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    });
+    wait.recv().unwrap();
+    let result = pool.run(0, &f, Action::Write);
+    holder.join().unwrap();
+    assert!(!matches!(result, WorkResult::Infra(_)), "{result:?}");
+}
+
+#[test]
 fn an_unavailable_binding_allows_the_next_policy_route_without_a_failed_attempt() {
     let Some(python) = pytest::python() else {
         return;
