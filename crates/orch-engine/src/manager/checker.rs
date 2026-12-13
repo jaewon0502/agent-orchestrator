@@ -24,10 +24,12 @@ pub struct Inspection {
     pub complete: bool,
 }
 
-/// Inspect the change against the exact start tree, including its pytest settings.
+/// Inspect the change against the exact start tree, including its pytest settings
+/// and those of the repository's full test, as `early_failure` does.
 ///
 /// # Errors
 /// Propagates Git failures. An unreadable tree must not count against the worker.
+#[allow(clippy::too_many_arguments)]
 pub fn inspect(
     git: &Canonical,
     spec: &CardSpec,
@@ -35,9 +37,14 @@ pub fn inspect(
     tree: &str,
     acceptance_paths: &[String],
     test_ids: &[String],
+    full_test: Option<&DoneCriterion>,
     shadow_names: Option<&[String]>,
 ) -> std::result::Result<Inspection, CanonicalError> {
-    let collect = pytest_collect::pytest_collect(git, start_tree, &spec.done_criteria)?;
+    let collect = pytest_collect::from_entries(
+        git,
+        &git.ls_tree(start_tree)?,
+        spec.done_criteria.iter().chain(full_test),
+    )?;
     scan(
         git,
         spec,
@@ -193,14 +200,17 @@ impl Checks<'_> {
         acceptance: &[String],
         ids: &[String],
     ) -> Result<Option<CheckResult>> {
-        let collect = pytest_collect::from_entries(
+        let found = inspect(
             git,
-            &git.ls_tree(trees.0)?,
-            spec.done_criteria.iter().chain(&self.full_test),
+            spec,
+            trees.0,
+            trees.1,
+            acceptance,
+            ids,
+            self.full_test.as_ref(),
+            None,
         )?;
-        Ok(scan(git, spec, trees, acceptance, ids, &collect, None)?
-            .failure()
-            .map(|r| r.result))
+        Ok(found.failure().map(|r| r.result))
     }
 
     pub fn run(

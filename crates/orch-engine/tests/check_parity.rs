@@ -21,6 +21,10 @@ struct Case {
     name: String,
     tree: String,
     spec: Value,
+    /// The repository's full test, which `Checks::early_failure` adds to the criteria.
+    full_test: Option<Value>,
+    /// Import-shadow names measured on the check image (DN-32).
+    shadows: Option<Vec<String>>,
     failures: Vec<String>,
     /// The Rust result must equal the reference's; otherwise it may only leave some out.
     exact: bool,
@@ -47,8 +51,18 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
     let repo = Canonical::new(git, &tmp.path().join("canon.git"));
     assert!(reference.cases.iter().any(|c| c.failures.is_empty()));
     assert!(reference.cases.iter().any(|c| c.failures.len() > 1));
+    assert!(reference.cases.iter().any(|c| c.full_test.is_some()));
+    assert!(reference.cases.iter().any(|c| c.shadows.is_some()));
     for case in reference.cases {
         let spec = spec_from_value(&case.spec)?;
+        let full_test = match &case.full_test {
+            Some(criterion) => {
+                let mut v = case.spec.clone();
+                v["done_criteria"] = serde_json::json!([criterion]);
+                spec_from_value(&v)?.done_criteria.pop()
+            }
+            None => None,
+        };
         let mut result = inspect(
             &repo,
             &spec,
@@ -56,7 +70,8 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
             &case.tree,
             &reference.paths,
             &reference.ids,
-            None,
+            full_test.as_ref(),
+            case.shadows.as_deref(),
         )?;
         // A Python change is left for the whole-source reader, so it is never complete.
         let python = case.name.starts_with("python");

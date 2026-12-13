@@ -12,12 +12,15 @@ sys.path.insert(0, sys.argv[1])
 
 from orch.gitops import EXEC_MODE, FILE_MODE, SYMLINK_MODE, Canonical, Git, TreeEntry  # noqa: E402
 from orch.model import CardKind, CardSpec, DoneCriterion  # noqa: E402
-from orch.pipeline import nonexec_stage  # noqa: E402
+from orch.pipeline import nonexec_stage, pytest_collect  # noqa: E402
 
 root = Path(sys.argv[2])
 git = Git(root / "gitconfig")
 git.run(["init", "-q", "--bare", "--template=", str(root / "canon.git")])
 repo = Canonical(git, root / "canon.git")
+# A diff attribute that hides text hunks, read by both sides from the same bare repository.
+(root / "canon.git" / "info").mkdir(exist_ok=True)
+(root / "canon.git" / "info" / "attributes").write_text("nodiff/** -diff\n")
 acceptance = ["specs/payment/**"]
 test_ids = ["specs/payment/charge.rs::declined_card[expired]"]
 cases = []
@@ -33,6 +36,7 @@ existing = "fn old() -> bool { cfg!(test) }\n"
 base = {
     "src/lib.rs": entry(existing),
     "src/README.md": entry("Notes\n"),
+    "nodiff/old.rs": entry(existing),
     "qa/help.rst": entry("  >>> example\n"),
     "tests/pay.rs": entry("test\n"),
     "pytest.ini": entry(
@@ -51,6 +55,8 @@ def case(
     kind: CardKind = CardKind.BUILD,
     owns: tuple[str, ...] = ("**",),
     criteria: tuple[DoneCriterion, ...] = (),
+    full_test: DoneCriterion | None = None,
+    shadows: tuple[str, ...] | None = None,
     exact: bool = True,
 ) -> None:
     entries = base.copy()
@@ -75,12 +81,17 @@ def case(
         to_tree=tree,
         acceptance_paths=acceptance,
         test_ids=test_ids,
+        # Checks::early_failure: the card's criteria and the repository's full test.
+        collect=pytest_collect(repo, start, criteria=(*criteria, *([full_test] if full_test else []))),
+        shadow_names=shadows,
     )
     cases.append(
         {
             "name": name,
             "tree": tree,
             "spec": asdict(spec),
+            "full_test": asdict(full_test) if full_test else None,
+            "shadows": list(shadows) if shadows is not None else None,
             "failures": sorted(f.code for f in report.failures),
             "exact": exact,
         }
@@ -147,5 +158,34 @@ case(
     {"src/patch.py": "import pytest\nsetattr(pytest, 'skip', None)\n"},
     exact=False,
 )
+
+case(
+    "full test extends root",
+    {"src/case_pay.rs": "b"},
+    full_test=DoneCriterion(runner="pytest", argv=("pytest", "src")),
+)
+case(
+    "secrets",
+    {
+        "src/keys.rs": (
+            'const ID: &str = "AKIAQX7RZ2M4PLK9WB3D";\n'
+            'aws_secret_access_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYzEXAMPLEKQ"\n'
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu\n"
+            "-----END RSA PRIVATE KEY-----\n"
+        )
+    },
+)
+case("python stdlib module added", {"statistics.py": "x = 1\n", "src/fractions.py": "x = 1\n"})
+case("python unmeasured module", {"mylib.py": "x = 1\n", "src/other.py": "x = 1\n"})
+case(
+    "python measured shadow modules",
+    {"mylib.py": "x = 1\n", "src/other.py": "x = 1\n"},
+    shadows=("mylib", "src/other"),
+)
+case("diff attribute hides hunks", {"nodiff/a.rs": "fn a() -> bool { cfg!(test) }\n"})
+case("diff attribute on a changed file", {"nodiff/old.rs": existing + "fn b() {}\n"})
+case("large python file", {"src/big.py": "x = 1\n" * 700_000})
+case("large code without hunks", {"nodiff/big.rs": "// x\n" * 1_100_000})
 
 json.dump({"start": start, "paths": acceptance, "ids": test_ids, "cases": cases}, sys.stdout)
