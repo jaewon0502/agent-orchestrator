@@ -139,9 +139,8 @@ mod tests {
     use orch_contract::TextOrigin;
     use std::collections::BTreeSet;
 
-    // §25.6 requires both locales even before #71 adds the key to MessageKey.
-    // Remove the extra key from the set comparison once #71 lands.
-    const REVERTED_BRANCH: &str = "brief.landing.reverted_branch";
+    /// Keys owned by the TUI. They live under `ui.*`, which no `MessageKey` may use (§26.5).
+    const TUI_KEYS: [&str; 1] = [NO_REPORT];
 
     fn placeholders(key: MessageKey, text: &'static str) -> Option<BTreeSet<&'static str>> {
         let mut names = BTreeSet::new();
@@ -159,13 +158,18 @@ mod tests {
 
     #[test]
     fn both_catalogs_match_the_contract_and_each_other() {
-        let expected: BTreeSet<_> = MessageKey::ALL
+        // A list, not a set: a contract key equal to a TUI key must fail here, not collapse.
+        let mut expected: Vec<_> = MessageKey::ALL
             .iter()
             .map(|key| key.as_str())
-            .chain([NO_REPORT, REVERTED_BRANCH])
+            .chain(TUI_KEYS)
             .collect();
+        expected.sort_unstable();
+        for pair in expected.windows(2) {
+            assert_ne!(pair[0], pair[1], "duplicate message key");
+        }
         for catalog in [&*KO, &*EN] {
-            let actual: BTreeSet<_> = catalog.keys().map(String::as_str).collect();
+            let actual: Vec<_> = catalog.keys().map(String::as_str).collect();
             assert_eq!(actual, expected);
         }
         for key in MessageKey::ALL {
@@ -178,17 +182,43 @@ mod tests {
     }
 
     #[test]
-    fn the_revert_notice_has_one_ref_and_the_empty_report_is_static() {
+    fn contract_keys_never_use_the_tui_namespace() {
+        for key in TUI_KEYS {
+            assert!(key.starts_with("ui."), "{key}");
+        }
+        for key in MessageKey::ALL {
+            let name = key.as_str();
+            assert!(!name.starts_with("ui."), "{key:?} uses the TUI-only ui.*");
+            assert!(!TUI_KEYS.contains(&name), "{key:?} collides with a TUI key");
+        }
+    }
+
+    #[test]
+    fn the_revert_notice_shows_the_branch_once_as_a_value() {
+        // The value looks like the placeholder; it must stay a value and never be re-expanded.
+        let msg = MessageRef {
+            key: MessageKey::BriefLandingRevertedBranch,
+            args: BTreeMap::from([("ref".into(), Scalar::Str("{ref}".into()))]),
+            text_args: BTreeMap::new(),
+        };
         for locale in Locale::ALL {
-            let branch = Scalar::Str("orch/G3".into());
-            let parts = substitute(localized(locale, REVERTED_BRANCH), |name| {
-                (name == "ref").then_some(Part::Value(&branch))
-            })
-            .unwrap();
-            assert_eq!(
-                parts.iter().filter(|p| matches!(p, Part::Value(_))).count(),
-                1
-            );
+            let parts = message(locale, &msg).unwrap();
+            let values: Vec<_> = parts
+                .iter()
+                .filter(|part| !matches!(part, Part::Literal(_)))
+                .collect();
+            assert_eq!(values, [&Part::Value(&msg.args["ref"])], "{locale:?}");
+            for part in &parts {
+                if let Part::Literal(text) = part {
+                    assert!(!text.contains(['{', '}']), "{locale:?} {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_empty_report_is_static() {
+        for locale in Locale::ALL {
             let notice = doctor_no_report(locale);
             assert!(notice.contains("orch doctor"));
             assert!(!notice.contains(['{', '}']));
