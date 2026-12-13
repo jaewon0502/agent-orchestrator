@@ -885,8 +885,7 @@ fn clean_test_card_waits_for_red_execution_across_restarts() {
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
 }
 
-#[test]
-fn build_with_a_missing_doctest_target_is_a_card_problem() {
+fn registered_build() -> Registered {
     use orch_engine::acceptance::{PinInput, pin};
     use orch_engine::criteria::{DoneCriterion, Expect};
 
@@ -937,11 +936,69 @@ fn build_with_a_missing_doctest_target_is_a_card_problem() {
         work::set_card_state(tx, SIBLING, "pinned", None, Fixed.now())
     })
     .unwrap();
+    f
+}
 
+#[test]
+fn build_with_a_missing_doctest_target_is_a_card_problem() {
+    let f = registered_build();
     assert_eq!(f.dispatch().unwrap(), Turn::Checking);
     assert_eq!(f.check().unwrap(), Turn::Held);
     let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
     assert_eq!(hold.kind.as_deref(), Some("card_problem"));
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
     assert_eq!(f.records(), 0);
+}
+
+#[test]
+fn check_error_preserves_blocked_work_and_backs_off_other_builds() {
+    for blocked in [true, false] {
+        let f = registered_build();
+        assert_eq!(
+            f.run(
+                WRITER,
+                Action::Change("notes.txt", "partial", blocked),
+                &mut available
+            )
+            .unwrap(),
+            Turn::Checking
+        );
+        // Simulate a saved build start tree that lacks the pinned tests.
+        let start = f.git.tree_of(MAIN).unwrap();
+        f.conn
+            .execute("UPDATE attempts SET start_tree=?", [&start])
+            .unwrap();
+        let a = read::list_attempts_for_card(&f.conn, CARD)
+            .unwrap()
+            .pop()
+            .unwrap();
+        if blocked {
+            assert_eq!(f.check().unwrap(), Turn::Held);
+            let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+            assert_eq!(hold.kind.as_deref(), Some("blocked"));
+            let facts = hold.facts.unwrap();
+            assert_eq!(facts["checks"], "error");
+            assert_eq!(facts["check_report"], "");
+            assert_eq!(
+                read::kv_get(&f.conn, "card:C00001:resume_seed")
+                    .unwrap()
+                    .unwrap(),
+                json!({"attempt":a.id, "start_tree":start, "tree":a.result_tree})
+            );
+        } else {
+            let now = epoch_now();
+            assert_eq!(f.check().unwrap(), Turn::Retry);
+            let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+            assert!(retry.not_before >= now + 30.0);
+            assert!(retry.avoid.is_empty());
+        }
+        assert_eq!(f.check().unwrap(), Turn::Idle);
+        assert_eq!(f.records(), 0);
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert!(
+            work::latest_verdict_for_card(&f.conn, CARD)
+                .unwrap()
+                .is_none()
+        );
+    }
 }

@@ -28,7 +28,7 @@ use crate::{acceptance, cards, intake, sizing};
 pub(super) const INFRA_LIMIT: u32 = 5;
 
 struct Completion<'a> {
-    result: CheckResult,
+    result: Result<CheckResult>,
     evidence: Option<Evidence>,
     paths: Option<&'a crate::state::StatePaths>,
 }
@@ -405,8 +405,9 @@ impl Engine<'_> {
             && checks.place.is_none()
         {
             let (paths, ids) = goal_inputs(c, cards);
-            if let Some(fail) =
-                checks.early_failure(self.git, &c.spec, (&a.start_tree, tree), &paths, &ids)?
+            // A failed preliminary scan defers to the full check when a place is ready.
+            if let Ok(Some(fail)) =
+                checks.early_failure(self.git, &c.spec, (&a.start_tree, tree), &paths, &ids)
                 && !super::runtime::pending_stop(checks.paths)
             {
                 let mark = EndMark::load(self.conn, &a.id)?;
@@ -416,7 +417,7 @@ impl Engine<'_> {
                     a,
                     mark.as_ref(),
                     Completion {
-                        result: fail,
+                        result: Ok(fail),
                         evidence: None,
                         paths: Some(checks.paths),
                     },
@@ -521,20 +522,26 @@ impl Engine<'_> {
             let Some(place) = checks.place.as_ref() else {
                 return Ok(());
             };
-            let Some(report) = checks.run(&job, place)? else {
-                return Ok(());
-            };
+            let outcome = checks.run(&job, place);
             if super::runtime::pending_stop(checks.paths) {
                 return Ok(());
             }
-            let evidence = Evidence::new(&report, &job, place, checks.full_test.as_ref());
-            (report.result, evidence)
+            match outcome {
+                Ok(None) | Err(Error::Pin(acceptance::PinError::Lock(LockError::Busy(_)))) => {
+                    return Ok(());
+                }
+                Ok(Some(report)) => {
+                    let evidence = Evidence::new(&report, &job, place, checks.full_test.as_ref());
+                    (Ok(report.result), evidence)
+                }
+                Err(error) => (Err(error), None),
+            }
         } else {
             let checker = self
                 .checker
                 .as_deref_mut()
                 .ok_or(Error::Invalid("checker is not connected"))?;
-            (checker.check(job), None)
+            (Ok(checker.check(job)), None)
         };
         self.checked(
             c,
@@ -607,10 +614,11 @@ impl Engine<'_> {
         let now = self.now();
         let retry = key(c, "check_infra_streak");
         let (checks, text) = match &report {
-            CheckResult::Pass => ("pass", "checks passed".into()),
-            CheckResult::CardProblem(s) => ("card_problem", redact(s)),
-            CheckResult::Fail(s) => ("fail", redact(s)),
-            CheckResult::Infra(s) => {
+            Err(_) => ("error", String::new()),
+            Ok(CheckResult::Pass) => ("pass", "checks passed".into()),
+            Ok(CheckResult::CardProblem(s)) => ("card_problem", redact(s)),
+            Ok(CheckResult::Fail(s)) => ("fail", redact(s)),
+            Ok(CheckResult::Infra(s)) => {
                 let n = read::kv_get(self.conn, &retry)?
                     .filter(|p| p["attempt"] == a.id)
                     .and_then(|p| p["n"].as_u64())
@@ -629,7 +637,7 @@ impl Engine<'_> {
             }
         };
         let blocked = mark.filter(|m| m.blocked());
-        let problem = matches!(report, CheckResult::CardProblem(_));
+        let problem = matches!(report, Ok(CheckResult::CardProblem(_)));
         let feedback = if let Some(mark) = blocked {
             let mut h = self.handoff(c, a, "succeeded")?;
             h.check(
@@ -668,9 +676,20 @@ impl Engine<'_> {
                     kv_set(tx, &key(c, "check_summary"), &json!(summary), now)?;
                 }
             }
-            kv_set(tx, &retry, &Value::Null, now)?;
-            super::engine::reset_infra(tx, c, now)?;
-            if checks != "pass" {
+            if report.is_ok() || blocked.is_some() {
+                kv_set(tx, &retry, &Value::Null, now)?;
+                super::engine::reset_infra(tx, c, now)?;
+            }
+            if report.is_err() {
+                event(
+                    tx,
+                    "check_failed",
+                    Level::Warn,
+                    &[("card", &c.id), ("attempt", &a.id)],
+                    json!({"stage":"manager","reason":"manager error during checks"}),
+                    now,
+                )?;
+            } else if checks != "pass" {
                 event(
                     tx,
                     "check_failed",
@@ -728,12 +747,15 @@ impl Engine<'_> {
                 );
             }
             match report {
-                CheckResult::Pass => state(tx, c, "judging", now),
-                CheckResult::CardProblem(_) => {
+                Err(_) => {
+                    super::end_mark::retry_infra(tx, c, now, "manager error during checks", None)
+                }
+                Ok(CheckResult::Pass) => state(tx, c, "judging", now),
+                Ok(CheckResult::CardProblem(_)) => {
                     hold(tx, c, HoldKind::CardProblem, &text, fp.as_ref(), None, now)
                 }
-                CheckResult::Fail(_) => strike(tx, c, cards, &text, Some(&a.id), None, now),
-                CheckResult::Infra(_) => hold(tx, c, HoldKind::Infra, &text, None, None, now),
+                Ok(CheckResult::Fail(_)) => strike(tx, c, cards, &text, Some(&a.id), None, now),
+                Ok(CheckResult::Infra(_)) => hold(tx, c, HoldKind::Infra, &text, None, None, now),
             }
         })?;
         Ok(())
