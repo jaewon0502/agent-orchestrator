@@ -60,6 +60,12 @@ pub trait Pool {
     fn measurements(&self) -> Vec<(String, i64)> {
         Vec::new()
     }
+
+    /// Process groups of workers that started since the last call, by attempt. The
+    /// manager records them so a restart after a crash can stop the orphans.
+    fn spawned(&mut self) -> Vec<(String, i64)> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,9 +161,16 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         let worktrees = paths.root.join("worktrees");
         for attempt in read::list_running_attempts(&conn)? {
+            let marks = [
+                paths.root.join("attempts").join(&attempt.id),
+                worktrees.join(&attempt.id),
+            ]
+            .map(|p| p.to_string_lossy().into_owned());
             if crate::gitops::check_attempt_id(&attempt.id).is_err()
                 || !read::get_card(&conn, &attempt.card_id)?.is_some_and(|c| c.repo_id == repo)
-                || attempt.pgid.is_some_and(|id| !runtime::group_gone(id))
+                || attempt
+                    .pgid
+                    .is_some_and(|id| !runtime::stop_orphan(id, &marks))
                 || (attempt.pgid.is_none()
                     && EndMark::load(&conn, &attempt.id)?.is_none()
                     && !matches!(worktrees.join(&attempt.id).symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound))
@@ -224,6 +237,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         let now = self.clock.now();
         let stopped = record_stop(&self.paths, &mut self.conn, now);
         let mut changed = self.collect()?;
+        self.record_groups()?;
         let stopped = stopped?;
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
@@ -282,6 +296,24 @@ impl<'a, P: Pool> Resident<'a, P> {
             changed |= self.dispatch(&cards)?;
         }
         Ok(if changed { Step::Progress } else { Step::Idle })
+    }
+
+    fn record_groups(&mut self) -> Result<()> {
+        let groups: Vec<_> = self
+            .pool
+            .spawned()
+            .into_iter()
+            .filter(|(id, pgid)| *pgid > 1 && self.running.contains_key(id))
+            .collect();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        orch_store::write(&mut self.conn, |tx| {
+            groups
+                .iter()
+                .try_for_each(|(id, pgid)| work::set_attempt_pgid(tx, id, *pgid))
+        })?;
+        Ok(())
     }
 
     fn sample(&mut self, now: f64) {

@@ -20,6 +20,7 @@ struct Script {
     starts: RefCell<Vec<Arc<Claim>>>,
     done: RefCell<VecDeque<Completion>>,
     samples: RefCell<Vec<(String, i64)>>,
+    groups: RefCell<Vec<(String, i64)>>,
 }
 
 impl Pool for &Script {
@@ -54,6 +55,10 @@ impl Pool for &Script {
 
     fn measurements(&self) -> Vec<(String, i64)> {
         self.samples.borrow().clone()
+    }
+
+    fn spawned(&mut self) -> Vec<(String, i64)> {
+        std::mem::take(&mut *self.groups.borrow_mut())
     }
 }
 
@@ -910,4 +915,83 @@ fn restart_replays_the_durable_end_mark_after_a_failed_close() {
         1
     );
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn a_worker_group_left_by_a_crashed_manager_is_stopped_and_recovered() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    let dir = f.paths.root.join("worktrees").join(&attempt);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // A worker of this attempt, in its own group, naming its worktree.
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 300", dir.to_str().unwrap()])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = i64::from(child.id());
+    pool.groups.borrow_mut().push((attempt.clone(), pgid));
+    resident.step(&mut judge).unwrap();
+    let row = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(row.pgid, Some(pgid));
+    // The manager dies; its worker lives on. Reap it as init would.
+    drop(resident);
+    let reaper = std::thread::spawn(move || child.wait().unwrap());
+
+    pool.busy.set(true);
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    assert_eq!(reaper.join().unwrap().signal(), Some(libc::SIGKILL));
+    restarted.step(&mut judge).unwrap();
+    let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("superseded"));
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn a_reused_group_id_is_left_alone_and_does_not_block_recovery() {
+    use std::os::unix::process::CommandExt;
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    // Another program now holds the recorded group id.
+    let mut stranger = std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 300"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = i64::from(stranger.id());
+    pool.groups.borrow_mut().push((attempt.clone(), pgid));
+    resident.step(&mut judge).unwrap();
+    drop(resident);
+
+    pool.busy.set(true);
+    let opened = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed);
+    let alive = stranger.try_wait().unwrap().is_none();
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
+    assert!(alive);
+    opened.unwrap().step(&mut judge).unwrap();
+    let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("superseded"));
 }

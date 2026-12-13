@@ -474,6 +474,43 @@ pub(super) fn validate_environment(
     Ok(())
 }
 
+/// Stop a worker's group left by an earlier manager, as the reference's recovery does:
+/// SIGKILL only when one of its processes is ours (same uid) and names `mark` in its
+/// command line, since group ids are reused. True when no such group is left. Unlike
+/// the reference, an unreadable process table keeps the group unresolved.
+pub(super) fn stop_orphan(pgid: i64, marks: &[String]) -> bool {
+    if group_gone(pgid) {
+        return true;
+    }
+    let Ok(table) = crate::peercheck::process_table() else {
+        return false;
+    };
+    // SAFETY: getuid cannot fail.
+    let uid = i64::from(unsafe { libc::getuid() });
+    let ours = table.values().any(|row| {
+        row.pgid == pgid && row.uid == uid && marks.iter().any(|m| row.args.contains(m.as_str()))
+    });
+    if !ours {
+        // Another program took the id: the worker itself is gone.
+        return true;
+    }
+    let Ok(id) = i32::try_from(pgid) else {
+        return false;
+    };
+    // SAFETY: a plain signal to a group confirmed above as this user's worker.
+    unsafe {
+        libc::killpg(id, libc::SIGKILL);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if group_gone(pgid) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
 pub(super) fn group_gone(pgid: i64) -> bool {
     let Ok(id) = i32::try_from(pgid) else {
         return false;
