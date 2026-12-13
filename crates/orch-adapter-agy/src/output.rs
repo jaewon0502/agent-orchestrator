@@ -143,9 +143,12 @@ fn step(body: &Value) -> Vec<EventBody> {
 }
 
 fn result(obj: &Value) -> Vec<EventBody> {
-    let status_error = obj["status"]
-        .as_str()
-        .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"));
+    // Only an explicit successful completion can carry a trusted report.
+    let status_error = obj["status"] != "SUCCESS"
+        || obj.get("denied_actions").is_some_and(|v| !v.is_array())
+        || obj
+            .get("finished_reason")
+            .is_some_and(|v| !v.is_null() && !v.is_string());
     let subtype = field(obj, &["finished_reason"]);
     let usage = obj.get("usage").filter(|u| u.is_object()).map(|u| Usage {
         input_tokens: u["input_tokens"].as_u64().unwrap_or(0),

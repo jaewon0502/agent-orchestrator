@@ -275,9 +275,9 @@ fn result(obj: &Value) -> Vec<EventBody> {
         (!errors.is_empty()).then(|| errors.join("; "))
     });
     events.push(EventBody::Result(ResultEvent {
-        is_error: obj["is_error"]
-            .as_bool()
-            .unwrap_or(subtype.as_deref() != Some("success")),
+        is_error: obj["is_error"] != false
+            || subtype.as_deref() != Some("success")
+            || obj.get("permission_denials").is_some_and(|v| !v.is_array()),
         subtype,
         num_turns: count(&obj["num_turns"]),
         usage: usage(obj),
