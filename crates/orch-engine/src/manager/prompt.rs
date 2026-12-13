@@ -24,7 +24,7 @@ const DONE: &str =
     r#"{"status":"done","claims":{"done":"","remaining":"","caution":"","ruled_out":[]}}"#;
 const BLOCKED: &str = r#"{"status":"blocked","blocked_reason":"missing_env","claims":{"done":"","remaining":"","caution":"","ruled_out":[]}}"#;
 
-fn marker() -> String {
+pub(super) fn marker() -> String {
     let mut bytes = [0; 8];
     if std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))

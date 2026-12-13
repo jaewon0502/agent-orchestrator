@@ -115,6 +115,29 @@ pub trait Judge {
     fn judge(&mut self, job: Review<'_>) -> Verdict;
 }
 
+pub trait LiveJudge {
+    /// Infrastructure failure is never a negative verdict.
+    ///
+    /// # Errors
+    /// The verifier failed to produce a trusted decision.
+    fn try_judge(&mut self, job: Review<'_>, check_summary: &str)
+    -> Result<Verdict, WorkerFailure>;
+
+    fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
+}
+
+impl<T: Judge + ?Sized> LiveJudge for T {
+    fn try_judge(
+        &mut self,
+        job: Review<'_>,
+        _check_summary: &str,
+    ) -> Result<Verdict, WorkerFailure> {
+        Ok(self.judge(job))
+    }
+}
+
 pub trait Clock {
     /// Seconds since the Unix epoch.
     fn now(&self) -> f64;
