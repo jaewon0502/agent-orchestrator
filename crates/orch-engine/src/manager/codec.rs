@@ -34,6 +34,18 @@ fn strs(v: &[String]) -> Value {
     Value::Array(v.iter().cloned().map(Value::String).collect())
 }
 
+pub(super) fn criterion_value(c: &DoneCriterion) -> Value {
+    json!({
+        "runner": c.runner,
+        "argv": strs(&c.argv),
+        "expect": {
+            "tests_min": c.expect.tests_min,
+            "failed": c.expect.failed,
+            "skipped": c.expect.skipped,
+        },
+    })
+}
+
 /// `asdict(spec)`: the `cards.spec` column.
 #[must_use]
 pub fn spec_to_value(spec: &CardSpec) -> Value {
@@ -41,21 +53,7 @@ pub fn spec_to_value(spec: &CardSpec) -> Value {
         Value::Null,
         |a| json!({"card": a.card, "paths": strs(&a.paths), "test_ids": strs(&a.test_ids)}),
     );
-    let criteria: Vec<Value> = spec
-        .done_criteria
-        .iter()
-        .map(|c| {
-            json!({
-                "runner": c.runner,
-                "argv": strs(&c.argv),
-                "expect": {
-                    "tests_min": c.expect.tests_min,
-                    "failed": c.expect.failed,
-                    "skipped": c.expect.skipped,
-                },
-            })
-        })
-        .collect();
+    let criteria: Vec<Value> = spec.done_criteria.iter().map(criterion_value).collect();
     json!({
         "slug": spec.slug,
         "kind": kind_str(spec.kind),
