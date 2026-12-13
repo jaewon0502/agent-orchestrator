@@ -231,8 +231,14 @@ fn check_ids(card: &Card, stamp: &Stamp<'_>) -> Result<(), Refused> {
 pub fn one_line_title(title: &str) -> Result<String, Refused> {
     let clean = clean_text_ascii(title).ok_or(Refused::TitleNotAscii)?;
     let mut flat = clean.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.len() > TITLE_MAX {
-        flat.truncate(TITLE_MAX - 1);
+    // Count and cut in characters like the reference: cleaning turns `<` and `>` into
+    // three-byte guillemets, so a byte cut could land inside one.
+    if flat.chars().nth(TITLE_MAX).is_some() {
+        let keep = flat
+            .char_indices()
+            .nth(TITLE_MAX - 1)
+            .map_or(flat.len(), |(i, _)| i);
+        flat.truncate(keep);
         flat.truncate(flat.trim_end().len());
         flat.push('\u{2026}');
     }
@@ -734,4 +740,30 @@ pub fn predict_conflicts(
         paths.push((id.clone(), set));
     }
     Ok(conflict_counts(&paths))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_line_title;
+
+    /// Expected values come from `orch.mergeq.one_line_title` under Python 3.13.
+    #[test]
+    fn titles_are_cut_in_characters_like_the_reference() {
+        let a = |n| "a".repeat(n);
+        let cases = [
+            (
+                format!("{}{}", a(60), "<".repeat(10)),
+                format!("{}{}", a(60), "\u{2039}".repeat(10)),
+            ),
+            (
+                format!("{}<<<<", a(70)),
+                format!("{}\u{2039}\u{2026}", a(70)),
+            ),
+            ("<".repeat(80), format!("{}\u{2026}", "\u{2039}".repeat(71))),
+            ("ab ".repeat(40), format!("{}ab\u{2026}", "ab ".repeat(23))),
+        ];
+        for (title, want) in cases {
+            assert_eq!(one_line_title(&title).unwrap(), want, "{title}");
+        }
+    }
 }
