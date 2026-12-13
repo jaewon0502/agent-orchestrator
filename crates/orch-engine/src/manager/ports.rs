@@ -28,6 +28,8 @@ pub enum WorkerFailure {
     Transient,
     Timeout,
     LoginRequired,
+    ModelUnavailable,
+    BillingBlocked,
     Drift,
     LimitReached,
     /// Account-wide reset in seconds since the Unix epoch.

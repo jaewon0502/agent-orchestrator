@@ -356,7 +356,10 @@ impl Engine<'_> {
                 let mut retry = retry;
                 write(self.conn, |tx| {
                     match failure {
-                        WorkerFailure::LimitReached | WorkerFailure::LimitUntil(_) => {
+                        WorkerFailure::LimitReached
+                        | WorkerFailure::LimitUntil(_)
+                        | WorkerFailure::BillingBlocked
+                        | WorkerFailure::ModelUnavailable => {
                             failure.apply_route(tx, o, self.verifiers.iter(), now)?;
                         }
                         WorkerFailure::Drift

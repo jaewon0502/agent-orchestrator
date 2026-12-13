@@ -39,6 +39,8 @@ impl WorkerFailure {
             Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),
             Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
             Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
+            Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
+            Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
             Self::Drift => (Outcome::HarnessDrift, "unexpected CLI behavior"),
             Self::LimitReached | Self::LimitUntil(_) => {
                 (Outcome::QuotaExhausted, "worker quota exhausted")
@@ -55,7 +57,7 @@ impl WorkerFailure {
     ) -> std::result::Result<(), StoreError> {
         let (_, reason) = self.classification();
         match self {
-            Self::LimitReached | Self::LimitUntil(_) => {
+            Self::LimitReached | Self::LimitUntil(_) | Self::BillingBlocked => {
                 let reset = match self {
                     Self::LimitUntil(t) if t as f64 > now => t as f64,
                     _ => now + 3600.,
@@ -70,7 +72,7 @@ impl WorkerFailure {
                     now,
                 )?;
             }
-            Self::LoginRequired | Self::Drift => {
+            Self::LoginRequired | Self::ModelUnavailable | Self::Drift => {
                 let mut seen = BTreeSet::new();
                 for o in all {
                     if (o.id == used.id || (self == Self::Drift && o.harness == used.harness))

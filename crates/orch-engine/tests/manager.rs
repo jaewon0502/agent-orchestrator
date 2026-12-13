@@ -792,6 +792,8 @@ fn content_refusals_without_another_vendor_hold_only_the_card() {
 fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
     for (failure, outcome, next_model) in [
         (WorkerFailure::LoginRequired, "auth_invalid", "blue"),
+        (WorkerFailure::ModelUnavailable, "model_unavailable", "blue"),
+        (WorkerFailure::BillingBlocked, "billing_blocked", "cyan"),
         (WorkerFailure::LimitReached, "quota_exhausted", "cyan"),
     ] {
         let mut f = Fixture::new(false);

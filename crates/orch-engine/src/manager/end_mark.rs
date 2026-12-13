@@ -183,7 +183,10 @@ impl EndMark {
     /// also back off the card, without moving its lineage up the effort ladder.
     fn infra(&self, tx: &Transaction<'_>, c: &Card, id: &str, now: f64) -> Result<(), StoreError> {
         match self.outcome {
-            Outcome::AuthInvalid | Outcome::QuotaExhausted => return state(tx, c, "ready", now),
+            Outcome::AuthInvalid
+            | Outcome::QuotaExhausted
+            | Outcome::ModelUnavailable
+            | Outcome::BillingBlocked => return state(tx, c, "ready", now),
             Outcome::HarnessDrift => {
                 let repeated = read::list_attempts_for_card(tx, &c.id)?
                     .iter()
