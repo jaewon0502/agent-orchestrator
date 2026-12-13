@@ -44,10 +44,6 @@ impl Failures {
                 card_id: None,
                 bundle_id,
             } => {
-                let prior = self.0.remove(goal_id);
-                if !proof::valid_id(bundle_id) {
-                    return;
-                }
                 // Ready is not a failure verdict. A signal while a decision is open may
                 // refer to a passing milestone. Only our own rerun can replace that row.
                 let mut open = before
@@ -55,7 +51,25 @@ impl Failures {
                     .decide_now
                     .iter()
                     .filter(|row| failed_goal(row) == Some(goal_id));
-                if let Some(row) = open.next() {
+                let row = open.next();
+                // Neither an unrelated nor a malformed signal changes a bound row, so the
+                // association stays; a refreshed or removed row still drops it.
+                if row.is_some()
+                    && matches!(
+                        self.0.get(goal_id),
+                        Some(Signal {
+                            stage: Stage::Bound(..),
+                            ..
+                        })
+                    )
+                {
+                    return;
+                }
+                let prior = self.0.remove(goal_id);
+                if !proof::valid_id(bundle_id) {
+                    return;
+                }
+                if let Some(row) = row {
                     let Some(Signal {
                         stage: Stage::Rerunning(id, version),
                         milestone: old,

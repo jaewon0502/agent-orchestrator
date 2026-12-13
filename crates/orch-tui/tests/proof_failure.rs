@@ -171,6 +171,48 @@ fn an_unrelated_ready_event_cannot_authorize_a_refreshed_failure() {
 }
 
 #[test]
+fn an_unrelated_ready_event_keeps_a_bound_failure_usable() {
+    for issue in ["other milestone", "malformed bundle"] {
+        let mut data = scenario();
+        let mut ready = data.responses[0].events[0].clone();
+        let UxEventBody::ProofReady {
+            milestone,
+            bundle_id,
+            ..
+        } = &mut ready
+        else {
+            panic!()
+        };
+        match issue {
+            "other milestone" => *milestone = Milestone::M2,
+            _ => *bundle_id = String::new(),
+        }
+        // The M1 row stays as it is: no row refresh follows the signal.
+        data.script.push(ScriptStep {
+            after_s: 21.,
+            event: ready,
+        });
+        let mut link = failure(MockEngine::new(data).unwrap());
+        let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(link.failed_proof_id(&row), Some("b1"));
+        link.client_mut().advance(1.).unwrap();
+        link.poll().unwrap();
+        assert_eq!(link.snapshot().unwrap().todo.decide_now[0], row, "{issue}");
+        assert_eq!(link.failed_proof_id(&row), Some("b1"), "{issue}");
+        assert_eq!(
+            link.act(&rerun(&row, "b2")),
+            Err(LinkError::InvalidAction),
+            "{issue}"
+        );
+        let reply = link
+            .decide_proof("retry".into(), &row, "b1", Rerun)
+            .unwrap();
+        assert_eq!(reply.status, ActionStatus::Accepted, "{issue}");
+        assert_eq!(link.client_mut().requests().len(), 1, "{issue}");
+    }
+}
+
+#[test]
 fn a_rerun_needs_one_new_signal_for_the_same_milestone() {
     for issue in [
         "missing",
