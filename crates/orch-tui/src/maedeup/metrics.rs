@@ -279,6 +279,50 @@ impl AttemptMap {
     }
 }
 
+// The parallel test runner starts and retires threads while /proc is being
+// walked. Pin a dedicated, ready child with a stable tree instead.
+#[cfg(test)]
+pub(super) struct TestWorker(std::process::Child);
+
+#[cfg(test)]
+impl TestWorker {
+    pub(super) fn ready() -> Self {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        let mut worker = Self(
+            Command::new("/bin/cat")
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        worker.0.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        let mut ack = [0];
+        worker
+            .0
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ack)
+            .unwrap();
+        assert_eq!(&ack, b"x");
+        worker
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestWorker {
+    fn drop(&mut self) {
+        // wait closes the input pipe, so even a failed assertion reaps cat.
+        let _ = self.0.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,12 +412,13 @@ mod tests {
     fn pins_survive_stale_files_and_rotations_without_returning_stale_samples() {
         let snap = running();
         let mut map = AttemptMap::default();
-        let current = worker(std::process::id());
+        let child = TestWorker::ready();
+        let current = worker(child.pid());
         let actual = map.sample(&snap, &current).unwrap();
         assert_eq!(actual[0].label, "C·C00012·A31");
         assert!(actual[0].bytes.is_some_and(|n| n > 0));
         // Model a PID becoming unreadable. Reopening the same number would
-        // incorrectly pick up a different process (our test runner here).
+        // incorrectly pick up a process after its identity was lost.
         map.pins[0].process = None;
         assert!(map.sample(&snap, "{}").is_err());
         assert!(
@@ -430,13 +475,12 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn reads_the_current_test_process_without_invoking_an_agent() {
+    fn reads_a_live_child_then_discards_its_measurement_after_exit() {
+        let child = TestWorker::ready();
         let mut agents = LocalAgents::default();
         // A missing root must not shift the next tree onto its label.
         agents.add("missing=2147483647").unwrap();
-        agents
-            .add(&format!("probe={}", std::process::id()))
-            .unwrap();
+        agents.add(&format!("probe={}", child.pid())).unwrap();
         for _ in 0..2 {
             let sample = agents.sample();
             assert_eq!(sample[0].label, "missing");
@@ -444,5 +488,7 @@ mod tests {
             assert_eq!(sample[1].label, "probe");
             assert!(sample[1].bytes.is_some_and(|n| n > 0));
         }
+        drop(child);
+        assert_eq!(agents.sample()[1].bytes, None);
     }
 }
