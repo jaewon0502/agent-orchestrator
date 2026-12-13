@@ -135,11 +135,11 @@ impl CopyDir {
                     .ok_or(Problem::Infra)?;
             }
         }
-        // materialize uses raw blobs, preserving mode bits, gitlinks and links
-        // without honoring export-ignore, export-subst, or checkout filters.
-        git.materialize(tree, &self.work, "check", None)
+        // Raw blobs, preserving mode bits, gitlinks and links without honoring
+        // export-ignore, export-subst, or checkout filters. The copy needs no
+        // repository, so none is built and then removed.
+        git.write_files(tree, &self.work)
             .map_err(|_| Problem::Infra)?;
-        fs::remove_dir_all(self.work.join(".git"))?;
         Ok(())
     }
 
