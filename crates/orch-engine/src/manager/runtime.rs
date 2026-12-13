@@ -707,44 +707,52 @@ pub(super) fn advance(
             }
         }
         engine.verifiers = &config.verifiers;
-        engine.refresh_routes()?;
-        if !pending_stop(paths) && !crate::control::paused(engine.conn)? && engine.due(card) {
-            let cards = engine.cards()?;
-            let current = cards
-                .iter()
-                .find(|c| c.id == card)
-                .ok_or(Error::Invalid("card disappeared"))?;
-            if current.state == CardState::Judging {
-                if !engine.has_local_pass(current, &cards, &a, &checks)? {
-                    // Prior check evidence is stale or from the non-executing command.
-                    let now = engine.now();
-                    orch_store::write(engine.conn, |tx| {
-                        super::engine::state(tx, current, "checking", now)
-                    })?;
-                    return Ok(Turn::Checking);
+        // Keep the backoffs this pass set even when it ends early or fails.
+        let mut review = || -> Result<Option<Turn>> {
+            engine.refresh_routes()?;
+            if !pending_stop(paths) && !crate::control::paused(engine.conn)? && engine.due(card) {
+                let cards = engine.cards()?;
+                let current = cards
+                    .iter()
+                    .find(|c| c.id == card)
+                    .ok_or(Error::Invalid("card disappeared"))?;
+                if current.state == CardState::Judging {
+                    if !engine.has_local_pass(current, &cards, &a, &checks)? {
+                        // Prior check evidence is stale or from the non-executing command.
+                        let now = engine.now();
+                        orch_store::write(engine.conn, |tx| {
+                            super::engine::state(tx, current, "checking", now)
+                        })?;
+                        return Ok(Some(Turn::Checking));
+                    }
+                    engine.dispatch_judge(current, &cards, &a)?;
+                    if current.spec.end_to_end
+                        && !engine.interrupted()
+                        && !crate::control::paused(engine.conn)?
+                    {
+                        engine.settle_goals(true, Some(&current.goal_id))?;
+                    }
                 }
-                engine.dispatch_judge(current, &cards, &a)?;
-                if current.spec.end_to_end
-                    && !engine.interrupted()
+                let row =
+                    read::get_card(engine.conn, card)?.ok_or(Error::Invalid("card disappeared"))?;
+                if matches!(row.state.as_str(), "queued" | "merging")
+                    && !pending_stop(paths)
                     && !crate::control::paused(engine.conn)?
                 {
-                    engine.settle_goals(true, Some(&current.goal_id))?;
+                    engine.refresh_routes()?;
+                    engine.advance_queue(Some(card), false)?;
                 }
             }
-            let row =
-                read::get_card(engine.conn, card)?.ok_or(Error::Invalid("card disappeared"))?;
-            if matches!(row.state.as_str(), "queued" | "merging")
-                && !pending_stop(paths)
-                && !crate::control::paused(engine.conn)?
-            {
-                engine.refresh_routes()?;
-                engine.advance_queue(Some(card), false)?;
-            }
-        }
+            Ok(None)
+        };
+        let reviewed = review();
         if let Some(delays) = deadlines {
             delays.git_failures = engine.git_failures;
             delays.probe_after = engine.probe_after;
             delays.later.append(&mut engine.retry_at);
+        }
+        if let Some(turn) = reviewed? {
+            return Ok(turn);
         }
     }
     let row = read::get_card(conn, card)?.ok_or(Error::Invalid("card disappeared"))?;
