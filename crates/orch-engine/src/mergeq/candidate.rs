@@ -25,7 +25,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orch_contract::ids::{Kind, parse_id};
 use regex::Regex;
-use sha2::{Digest, Sha256};
 
 use super::{Candidate, conflict_counts, sensitive_reason};
 use crate::events::clean_text_ascii;
@@ -348,14 +347,6 @@ fn sensitive_hits(canonical: &Canonical, changes: &[Change]) -> Result<Vec<Strin
     Ok(out)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
 /// (patch-id, sha256 of the diff text, content id) of `tree_a -> tree_b`. A diff without
 /// hunks gets `diff-sha256:<hex>` as its patch-id; an empty diff gives `("", sha256 of
 /// nothing, "")`. Caller holds the lock.
@@ -366,7 +357,7 @@ fn patch_and_sha<S: AsRef<str>>(
     exclude: &[S],
 ) -> Result<(String, String, String)> {
     let diff = canonical.diff_text(tree_a, tree_b, exclude)?;
-    let digest = hex(&Sha256::digest(&diff));
+    let digest = crate::hex::sha256(&diff);
     if diff.is_empty() {
         return Ok((String::new(), digest, String::new()));
     }

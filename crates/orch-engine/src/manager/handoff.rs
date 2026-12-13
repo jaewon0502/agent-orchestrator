@@ -14,6 +14,7 @@ use super::engine::{Engine, Result, key};
 use super::worker_status::clean_text;
 use crate::gitops::WIP_PREFIX;
 use crate::model::Card;
+use crate::pystr::py_prefix;
 use crate::redact::redact;
 
 /// Told to the next worker after its result was dropped for a leak (§6.4, §10).
@@ -27,8 +28,7 @@ pub(super) struct Handoff {
 
 impl Handoff {
     pub fn check(&mut self, report: &str, blocked: Option<&str>, claims: Option<&Value>) {
-        self.data["check_report"] =
-            json!(clean_text(report).chars().take(4000).collect::<String>());
+        self.data["check_report"] = json!(py_prefix(&clean_text(report), 4000));
         if let Some(blocked) = blocked {
             self.data["blocked_reason"] = json!(blocked);
         }
@@ -53,7 +53,7 @@ impl Handoff {
         reason: &str,
         now: f64,
     ) -> std::result::Result<(), StoreError> {
-        let why: String = clean_text(reason).chars().take(4000).collect();
+        let why = py_prefix(&clean_text(reason), 4000).to_owned();
         self.data["last_outcome"]["reason"] = json!(why);
         kv_set(tx, &self.key, &self.data, now)
     }
@@ -198,7 +198,7 @@ impl Engine<'_> {
             })
             .unwrap_or_default();
         let text = clean_text(&String::from_utf8_lossy(&diff));
-        let mut excerpt: String = text.chars().take(6000).collect();
+        let mut excerpt = py_prefix(&text, 6000).to_owned();
         let more = text.chars().count().saturating_sub(6000);
         if more > 0 {
             excerpt.push_str(&format!("\n... ({more} characters omitted)"));

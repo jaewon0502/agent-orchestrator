@@ -14,6 +14,7 @@ use super::handoff::Handoff;
 use super::holds::{hold, strike};
 use crate::events::Level;
 use crate::model::{Card, HoldKind};
+use crate::pystr::py_prefix;
 use crate::redact::redact;
 
 pub(super) const SNAPSHOT_FAILED: &str = "cannot collect result tree";
@@ -81,7 +82,7 @@ impl EndMark {
         let reason = self
             .reason
             .as_deref()
-            .map(|s| redact(s).chars().take(500).collect::<String>());
+            .map(|s| py_prefix(&redact(s), 500).to_owned());
         let outcome = enum_text(&self.outcome);
         let (usage, level, payload) = match source {
             // `_after_attempt`: a counted failure or a dropped leak is a warning.
@@ -99,7 +100,7 @@ impl EndMark {
                 Level::Warn,
                 json!({
                     "outcome":outcome, "counts":self.counts_as_failure, "recovered":true,
-                    "reason":reason.as_deref().filter(|s| s.is_ascii()).map(|s| s.chars().take(300).collect::<String>())
+                    "reason":reason.as_deref().filter(|s| s.is_ascii()).map(|s| py_prefix(s, 300))
                 }),
             ),
         };

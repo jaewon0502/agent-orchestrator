@@ -223,7 +223,7 @@ pub fn clean_text_ascii(text: &str) -> Option<String> {
 fn clean_string(text: &str) -> Result<String, EmitError> {
     let mut text = clean_text_ascii(text).ok_or(EmitError::NotAscii)?;
     if text.chars().count() > PAYLOAD_STR_MAX {
-        text = text.chars().take(PAYLOAD_STR_MAX).collect();
+        text = crate::pystr::py_prefix(&text, PAYLOAD_STR_MAX).to_owned();
         text.push('\u{2026}');
     }
     Ok(text)

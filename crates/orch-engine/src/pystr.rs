@@ -15,6 +15,14 @@ pub(crate) fn py_space(c: char) -> bool {
 }
 
 /// Python's `str.strip()`.
+/// `text[:chars]`: the first `chars` characters, never cutting one.
+pub(crate) fn py_prefix(text: &str, chars: usize) -> &str {
+    match text.char_indices().nth(chars) {
+        Some((at, _)) => &text[..at],
+        None => text,
+    }
+}
+
 pub(crate) fn py_strip(text: &str) -> &str {
     text.trim_matches(py_space)
 }

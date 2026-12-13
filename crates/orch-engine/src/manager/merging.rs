@@ -21,6 +21,7 @@ use crate::mergeq::{
     ReuseCode, Stamp, VerdictLookup,
 };
 use crate::model::{Card, CardKind, CardState, HoldKind};
+use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::sizing::effective_size;
 
@@ -61,7 +62,7 @@ fn failed(
     reason: &str,
     now: f64,
 ) -> std::result::Result<(), StoreError> {
-    let reason: String = redact(reason).chars().take(300).collect();
+    let reason = py_prefix(&redact(reason), 300).to_owned();
     work::set_merge_status(
         tx,
         &row.id,

@@ -57,11 +57,7 @@ const RANK_REGISTERED: u8 = 3;
 #[must_use]
 pub fn fingerprint(secret: &str) -> String {
     let digest = Sha256::digest(secret.as_bytes());
-    let mut out = String::from("sha256:");
-    for b in &digest[..8] {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    format!("sha256:{}", crate::hex::encode(&digest[..8]))
 }
 
 // ------------------------------------------------------------------ pattern pieces

@@ -22,7 +22,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::blobhash::{ObjectFormat, blob_id, hex};
+use super::blobhash::{ObjectFormat, blob_id};
 use super::check::{
     BadArg, CommitIdentity, FIXED_DATE, IMPORT_PREFIX, MANAGED_REF_NAMESPACES, SOURCE_PREFIX,
     WIP_PREFIX, check_attempt_id, check_oid, check_ref, check_rev,
@@ -32,6 +32,7 @@ use super::runner::{Git, GitError, GitNote, GitResult, Run, SLOW_TIMEOUT, absolu
 use super::stream::{GitPipe, Stream};
 use super::worktree::{CollectError, SnapshotError};
 use super::{BadGlob, SYMLINK_MODE, matches_any};
+use crate::hex::encode as hex;
 use crate::pystr::{py_repr, py_split};
 
 mod collect;

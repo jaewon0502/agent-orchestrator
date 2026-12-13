@@ -4,17 +4,13 @@
 
 use orch_store::{Connection, canon::dumps, read};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{applied::Snapshot, codec, ports::Check};
 use crate::model::{CardKind, CardState, DoneCriterion};
 use crate::{gitops::Canonical, mergeq::MAIN_REF};
 
 fn digest(s: &str) -> String {
-    Sha256::digest(s)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::hex::sha256(s)
 }
 
 pub(super) struct Place {

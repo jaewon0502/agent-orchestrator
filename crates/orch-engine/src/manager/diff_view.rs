@@ -4,6 +4,7 @@
 //! base85, and it would only cost budget.
 
 use super::worker_status::clean_text;
+use crate::pystr::py_prefix;
 
 /// judge.py `DIFF_PARTIAL_MIN_BYTES`: below this many bytes left, a cut file
 /// is listed by its header only.
@@ -159,7 +160,7 @@ fn header_of(chunk: &[u8], marker: &str) -> String {
     let text = clean(&String::from_utf8_lossy(first), marker);
     let text = text.trim();
     let text = if text.is_empty() { "(no header)" } else { text };
-    text.chars().take(HEADER_MAX_CHARS).collect()
+    py_prefix(text, HEADER_MAX_CHARS).to_owned()
 }
 
 fn push_unique(list: &mut Vec<String>, item: String) {

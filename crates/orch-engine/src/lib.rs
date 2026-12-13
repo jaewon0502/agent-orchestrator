@@ -11,6 +11,7 @@ pub mod control;
 pub mod criteria;
 pub mod events;
 pub mod gitops;
+mod hex;
 pub mod human;
 pub mod intake;
 pub mod junit;
