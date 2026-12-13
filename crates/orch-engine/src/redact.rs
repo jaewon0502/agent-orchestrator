@@ -196,34 +196,41 @@ impl Pattern {
     }
 
     /// Every match as Python's `finditer` gives them, in text order.
+    ///
+    /// The scan stays linear in the text. Python checks its look-behind before the rest of
+    /// the pattern; here the core runs first, so when the look-behind fails at `start` the
+    /// scan skips the whole run of look-behind characters there: a start inside that run has
+    /// one of them before it and fails the same way.
     fn matches(&self, text: &str) -> Vec<Span> {
         let mut out = Vec::new();
         let mut pos = 0;
+        let mut pem_end = PemEnd::default();
         while pos <= text.len() {
-            let Some((start, span)) = self.match_from(text, pos) else {
+            let Some((start, step)) = self.match_from(text, pos, &mut pem_end) else {
                 break;
             };
-            match span {
-                Some(span) => {
+            let next = start + next_char(text, start).map_or(1, char::len_utf8);
+            pos = match step {
+                Step::Match(span) => {
                     out.push(span);
-                    pos = if span.end > start {
-                        span.end
-                    } else {
-                        start + next_char(text, start).map_or(1, char::len_utf8)
-                    };
+                    if span.end > start { span.end } else { next }
                 }
-                // The whole pattern fails at `start`: the scan goes on at the next character.
-                None => pos = start + next_char(text, start).map_or(1, char::len_utf8),
-            }
+                Step::Fail => next,
+                Step::FailBefore(class) => text[start..]
+                    .char_indices()
+                    .find(|&(_, c)| !class(c))
+                    .map_or(text.len() + 1, |(i, _)| start + i)
+                    .max(next),
+            };
         }
         out
     }
 
-    /// The first start at or after `pos` where the core matches, and the match if the whole
+    /// The first start at or after `pos` where the core matches, and whether the whole
     /// pattern holds there.
-    fn match_from(&self, text: &str, pos: usize) -> Option<(usize, Option<Span>)> {
+    fn match_from(&self, text: &str, pos: usize, pem_end: &mut PemEnd) -> Option<(usize, Step)> {
         match &self.core {
-            Core::Pem => pem_from(text, pos),
+            Core::Pem => pem_from(text, pos, pem_end),
             Core::Regex {
                 re,
                 not_after,
@@ -231,21 +238,35 @@ impl Pattern {
             } => {
                 let caps = re.captures_at(text, pos)?;
                 let m = caps.get(0).expect("group 0");
-                let ok = not_after.is_none_or(|f| !prev_char(text, m.start()).is_some_and(f))
-                    && after_holds(text, &caps, *after);
-                let span = ok.then(|| {
-                    let g = caps
-                        .get(self.group)
-                        .map_or((m.end(), m.end()), |g| (g.start(), g.end()));
-                    Span {
-                        end: m.end(),
-                        secret: g,
-                    }
-                });
-                Some((m.start(), span))
+                if let Some(f) = not_after
+                    && prev_char(text, m.start()).is_some_and(f)
+                {
+                    return Some((m.start(), Step::FailBefore(*f)));
+                }
+                if !after_holds(text, &caps, *after) {
+                    return Some((m.start(), Step::Fail));
+                }
+                let g = caps
+                    .get(self.group)
+                    .map_or((m.end(), m.end()), |g| (g.start(), g.end()));
+                let span = Span {
+                    end: m.end(),
+                    secret: g,
+                };
+                Some((m.start(), Step::Match(span)))
             }
         }
     }
+}
+
+/// What a pattern does at one start of its core.
+#[derive(Clone, Copy)]
+enum Step {
+    Match(Span),
+    /// The pattern fails at this start only.
+    Fail,
+    /// The look-behind fails: the character before the start is in this class.
+    FailBefore(fn(char) -> bool),
 }
 
 fn after_holds(text: &str, caps: &Captures<'_>, after: After) -> bool {
@@ -277,19 +298,43 @@ static PEM_LINES: LazyLock<Regex> = LazyLock::new(|| {
     .expect("pem")
 });
 
+/// The first END line at or after some offset, kept across the heads of one scan so that
+/// many heads before one far END line do not each search the rest of the text.
+#[derive(Default)]
+struct PemEnd {
+    /// The offset searched from and the first END match (start, end) at or after it.
+    found: Option<(usize, Option<(usize, usize)>)>,
+}
+
+impl PemEnd {
+    fn first_at(&mut self, text: &str, at: usize) -> Option<(usize, usize)> {
+        // A match found from an earlier offset that still starts at or after `at` is also
+        // the first one from `at`: nothing matched between the two.
+        if let Some((from, hit)) = self.found
+            && from <= at
+            && hit.is_none_or(|(s, _)| s >= at)
+        {
+            return hit;
+        }
+        let hit = PEM_END.find_at(text, at).map(|m| (m.start(), m.end()));
+        self.found = Some((at, hit));
+        hit
+    }
+}
+
 /// `HEAD(?:[\s\S]{0,PEM_MAX_CHARS}?END|LINES)`: the whole block when an END line starts
 /// within reach of the head, else the head and the lines after it.
-fn pem_from(text: &str, pos: usize) -> Option<(usize, Option<Span>)> {
+fn pem_from(text: &str, pos: usize, pem_end: &mut PemEnd) -> Option<(usize, Step)> {
     let head = PEM_HEAD.find_at(text, pos)?;
     let start = head.start();
-    if let Some(end) = PEM_END.find_at(text, head.end())
-        && text[head.end()..end.start()].chars().count() <= PEM_MAX_CHARS
+    if let Some((end_start, end_end)) = pem_end.first_at(text, head.end())
+        && within_chars(&text[head.end()..end_start], PEM_MAX_CHARS)
     {
         let span = Span {
-            end: end.end(),
-            secret: (start, end.end()),
+            end: end_end,
+            secret: (start, end_end),
         };
-        return Some((start, Some(span)));
+        return Some((start, Step::Match(span)));
     }
     let lines = PEM_LINES.find_at(text, start)?;
     debug_assert_eq!(lines.start(), start);
@@ -297,7 +342,12 @@ fn pem_from(text: &str, pos: usize) -> Option<(usize, Option<Span>)> {
         end: lines.end(),
         secret: (start, lines.end()),
     };
-    Some((start, Some(span)))
+    Some((start, Step::Match(span)))
+}
+
+/// Whether `s` has at most `max` characters, looking at no more than `max + 1` of them.
+fn within_chars(s: &str, max: usize) -> bool {
+    s.len() <= max || s.chars().nth(max).is_none()
 }
 
 /// The reference's `PATTERNS`, in its order.
@@ -811,6 +861,25 @@ mod tests {
         );
         let open = "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\nxyz";
         assert_eq!(redact(open), "[REDACTED:private_key]\\nxyz");
+    }
+
+    #[test]
+    fn failing_look_behind_runs_scan_in_linear_time() {
+        // Each prefix sits right after a token character, so every candidate fails its
+        // look-behind; a rescan from each one made this quadratic.
+        let runs = [
+            format!("x{}", "sk-ant-".repeat(40_000)),
+            format!("a{}", format!("ya29.{}.", "A".repeat(20)).repeat(8_000)),
+        ];
+        for text in &runs {
+            let started = std::time::Instant::now();
+            assert!(find(text).is_empty());
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "{}",
+                text.len()
+            );
+        }
     }
 
     #[test]

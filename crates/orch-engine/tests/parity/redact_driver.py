@@ -217,6 +217,24 @@ def far_pem() -> list[str]:
     return out
 
 
+def failing_runs() -> list[str]:
+    """Texts where a look-behind or an END search fails many times in a row: runs of token
+    characters full of pattern prefixes, and many PEM heads before one far END line."""
+    prefixes = ("sk-ant-", "sk-ant-oat01-", "sk-proj-", "sk-", "ghp_", "hf_", "ya29.", "AKIA", "xoxb-", "glpat-")
+    out = []
+    for _ in range(400):
+        parts = [
+            RNG.choice(prefixes) if RNG.random() < 0.5 else run(RNG.choice((B62, B64URL)), RNG.randint(1, 30))
+            for _ in range(RNG.randint(2, 12))
+        ]
+        out.append(RNG.choice(("", "x", "_", "-", " ", ".", "/")) + "".join(parts))
+    out.append("x" + "sk-ant-" * 300)
+    out.append("a" + ("ya29." + "A" * 20 + ".") * 100)
+    out.append("-----BEGIN RSA PRIVATE KEY-----" * 50 + "x" * 100 + "-----END RSA PRIVATE KEY-----")
+    out.append(("-----BEGIN PRIVATE KEY----- " + "A" * 20 + "\n") * 30 + " " * 16_390 + "-----END PRIVATE KEY-----")
+    return out
+
+
 def finding(f: redact.Finding) -> list[object]:
     return [f.kind, f.start, f.end, f.fingerprint, f.registered]
 
@@ -285,6 +303,8 @@ def main() -> None:
         short_refused = False
     except ValueError:
         short_refused = True
+    # Drawn last so the earlier seeded cases stay as they were.
+    texts += failing_runs()
     out = {
         "texts": [[t, [finding(f) for f in redact.find(t)], redact.redact(t)] for t in texts],
         "secrets": secrets,
