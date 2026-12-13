@@ -1,0 +1,802 @@
+//! Drive real manager transitions while the test controls when each worker returns.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use orch_engine::admission::{MAX_WAIT_S, Mode, prior_peak};
+use orch_engine::criteria::{DoneCriterion, Expect};
+use orch_engine::manager::claim::Claim;
+use orch_engine::manager::cli::CliWorker;
+use orch_engine::manager::resident::{Completion, Pool, Resident, Step};
+
+use super::*;
+
+#[derive(Default)]
+struct Script {
+    busy: Cell<bool>,
+    bind_error: Cell<Option<WorkerFailure>>,
+    binds: Cell<usize>,
+    spawn_error: Cell<Option<WorkerFailure>>,
+    starts: RefCell<Vec<Arc<Claim>>>,
+    done: RefCell<VecDeque<Completion>>,
+    samples: RefCell<Vec<(String, i64)>>,
+}
+
+impl Pool for &Script {
+    type Bound = (String, Offering);
+
+    fn bind(
+        &mut self,
+        card: &str,
+        offering: &Offering,
+    ) -> Result<Option<Self::Bound>, WorkerFailure> {
+        self.binds.set(self.binds.get() + 1);
+        if let Some(error) = self.bind_error.take() {
+            return Err(error);
+        }
+        Ok((!self.busy.get()).then(|| (card.to_owned(), offering.clone())))
+    }
+
+    fn start(&mut self, bound: Self::Bound, claim: Arc<Claim>) -> Result<(), WorkerFailure> {
+        let job = claim.work();
+        assert_eq!(bound.0, job.card.id);
+        assert_eq!(&bound.1, job.offering);
+        self.starts.borrow_mut().push(claim);
+        match self.spawn_error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn try_join(&mut self) -> Option<Completion> {
+        self.done.borrow_mut().pop_front()
+    }
+
+    fn measurements(&self) -> Vec<(String, i64)> {
+        self.samples.borrow().clone()
+    }
+}
+
+impl Script {
+    fn run(&self, index: usize, f: &Registered, action: Action) -> WorkResult {
+        CliWorker {
+            adapter: Fake {
+                calls: &f.calls,
+                action,
+            },
+            worktrees: f.paths.root.join("worktrees"),
+        }
+        .run(self.starts.borrow()[index].work())
+    }
+
+    fn completion(&self, index: usize, result: WorkResult) -> Completion {
+        let starts = self.starts.borrow();
+        let job = starts[index].work();
+        Completion {
+            card_id: job.card.id.clone(),
+            attempt_id: job.attempt_id.into(),
+            offering_id: job.offering.id.clone(),
+            result,
+        }
+    }
+
+    fn finish(&self, index: usize, result: WorkResult) {
+        self.done
+            .borrow_mut()
+            .push_back(self.completion(index, result));
+    }
+}
+
+fn blocked() -> WorkResult {
+    WorkResult::Blocked {
+        tree: None,
+        reason: "missing_env".into(),
+    }
+}
+
+fn row(f: &Registered, id: &str) -> read::CardRow {
+    read::get_card(&f.conn, id).unwrap().unwrap()
+}
+
+#[test]
+fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
+    use super::local_flow::{ReviewScript, TEST, pair};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pair();
+    let initial = f.git.rev_parse(MAIN).unwrap();
+    let pool = Script::default();
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    assert_eq!(pool.starts.borrow()[0].work().card.id, CARD);
+    assert_eq!(row(&f, SIBLING).state, "waiting");
+    pool.finish(
+        0,
+        pool.run(0, &f, Action::Change("test_calc.py", TEST, false)),
+    );
+    for _ in 0..6 {
+        resident.step(&mut judge).unwrap();
+        if pool.starts.borrow().len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(row(&f, CARD).state, "pinned");
+    assert_eq!(judge.calls, 1);
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), initial);
+    let code = "def add(a, b):\n    return a + b\n";
+    {
+        let starts = pool.starts.borrow();
+        let job = starts[1].work();
+        assert_eq!(job.card.id, SIBLING);
+        let pinned = f
+            .git
+            .run(
+                &["show", &format!("{}:test_calc.py", job.start_tree)],
+                Run::default(),
+            )
+            .unwrap();
+        assert_eq!(pinned.stdout, TEST.as_bytes());
+    }
+    pool.finish(1, pool.run(1, &f, Action::Change("calc.py", code, false)));
+    for _ in 0..6 {
+        resident.step(&mut judge).unwrap();
+        if read::get_goal(&f.conn, "G1").unwrap().unwrap().state == "done" {
+            break;
+        }
+    }
+    assert_eq!(
+        read::get_goal(&f.conn, "G1").unwrap().unwrap().state,
+        "done"
+    );
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Idle);
+    assert_eq!(resident.active(), 0);
+    assert_eq!(f.calls.get(), 2);
+    assert_eq!(judge.calls, 2);
+    assert_eq!(f.records(), 2);
+    assert_eq!(f.git.rev_parse("refs/heads/main^").unwrap(), initial);
+    for (path, expected) in [("calc.py", code), ("test_calc.py", TEST)] {
+        let blob = f
+            .git
+            .run(&["show", &format!("main:{path}")], Run::default())
+            .unwrap();
+        assert_eq!(blob.stdout, expected.as_bytes());
+    }
+}
+
+#[test]
+fn stop_drains_the_worker_and_restart_checks_reviews_and_merges_exactly_once() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_notes.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let mut f = Registered::with_card(spec);
+    let tree = one_file(
+        &f.git,
+        "test_notes.py",
+        b"def test_notes():\n    assert open('notes.txt').read() == 'draft\\n'\n",
+    );
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    assert!(f.dispatch().is_err());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    assert_eq!(row(&f, CARD).state, "running");
+    assert_eq!(row(&f, SIBLING).state, "waiting");
+    assert!(f.check().is_err());
+    let result = pool.run(0, &f, Action::Change("notes.txt", "draft\n", false));
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    assert!(f.paths.stop_request().is_file());
+    assert_eq!(read::active_stops(&f.conn).unwrap()[0].scope, "all");
+    pool.finish(0, result);
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert_eq!(resident.active(), 0);
+    assert_eq!(row(&f, CARD).state, "checking");
+    assert_eq!(f.records(), 0);
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), initial);
+    drop(resident);
+
+    assert!(!f.paths.stop_request().exists());
+    let mut stopped = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    assert_eq!(stopped.step(&mut judge).unwrap(), Step::Stopped);
+    assert_eq!(row(&f, CARD).state, "checking");
+    drop(stopped);
+    orch_store::write(&mut f.conn, |tx| {
+        clear_stop(tx, StopScope::All, None, Fixed.now())
+    })
+    .unwrap();
+    pool.busy.set(true);
+    pool.finish(0, WorkResult::Failed("late result".into()));
+    judge.results.push_back(pass());
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    for _ in 0..6 {
+        restarted.step(&mut judge).unwrap();
+        if row(&f, CARD).state == "merged" {
+            break;
+        }
+    }
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(f.git.rev_parse("refs/heads/main^").unwrap(), initial);
+    let main = f.git.rev_parse(MAIN).unwrap();
+    let recheck: String = f
+        .conn
+        .query_row(
+            "SELECT tree FROM check_results WHERE purpose='recheck' AND outcome='pass'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recheck, f.git.tree_of(&main).unwrap());
+    assert_eq!(f.records(), 1);
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
+    assert!(judge.results.is_empty());
+    assert_eq!(f.calls.get(), 1);
+    assert_eq!(pool.starts.borrow().len(), 1);
+    assert_eq!(
+        read::list_attempts_for_card(&f.conn, CARD).unwrap().len(),
+        1
+    );
+    // The dependent card now runs on the new main without an explicit dispatch.
+    pool.busy.set(false);
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(restarted.active(), 1);
+    assert_eq!(pool.starts.borrow()[1].work().card.id, SIBLING);
+    assert_eq!(pool.starts.borrow()[1].work().base_sha, main);
+    pool.finish(1, blocked());
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(row(&f, SIBLING).hold_kind.as_deref(), Some("blocked"));
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn startup_records_a_pending_stop_before_any_worker_can_run() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut judge = Judges::default();
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    assert_eq!(read::active_stops(&f.conn).unwrap()[0].scope, "all");
+    fs::remove_file(f.paths.stop_request()).unwrap();
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert_eq!(pool.binds.get(), 0);
+    f.untouched();
+}
+
+#[test]
+fn verifier_quota_defers_the_original_attempt_without_a_strike() {
+    struct Limited(usize);
+    impl orch_engine::manager::ports::LiveJudge for Limited {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.0 += 1;
+            Err(WorkerFailure::LimitUntil(1400))
+        }
+    }
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Limited(0);
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert_eq!(judge.0, 1);
+    assert!(
+        orch_store::routes::unavailable(&f.conn, clock.now())
+            .unwrap()
+            .exhausted
+            .contains("anthropic:subscription")
+    );
+    clock.0.set(1300.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(judge.0, 1);
+    assert_eq!(f.records(), 1);
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    clock.0.set(1401.);
+    let mut ready = Judges::default();
+    ready.results.push_back(pass());
+    resident.step(&mut ready).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .unwrap()
+            .verdict,
+        "PASS"
+    );
+    assert_eq!(f.records(), 1);
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn verifier_timeout_excludes_only_that_route_across_restart() {
+    struct Timeout;
+    impl orch_engine::manager::ports::LiveJudge for Timeout {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            Err(WorkerFailure::Timeout)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut Timeout).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut Timeout).unwrap();
+    drop(resident);
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(
+        retry.judge_excluded["claude.claude_plan.critic.none"],
+        Fixed.now() + 900.
+    );
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    let mut judge = Judges::default();
+    clock.0.set(Fixed.now() + 800.);
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "judging");
+    clock.0.set(Fixed.now() + 900.);
+    judge.results.push_back(pass());
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn a_failed_main_probe_defers_merge_even_after_the_lock_is_gone() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let lock = f.git.path.join("refs/heads/main.lock");
+    fs::write(&lock, b"").unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "queued");
+    clock.0.set(Fixed.now() + 30.);
+    resident.step(&mut judge).unwrap();
+    fs::remove_file(lock).unwrap();
+    clock.0.set(Fixed.now() + 40.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "queued");
+    clock.0.set(Fixed.now() + 60.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(f.records(), 1);
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn an_unavailable_binding_allows_the_next_policy_route_without_a_failed_attempt() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    pool.bind_error.set(Some(WorkerFailure::Drift));
+    resident.step(&mut judge).unwrap();
+    f.untouched();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    assert_eq!(pool.starts.borrow()[0].work().offering.id, SECOND);
+    resident.request_stop();
+    pool.finish(0, blocked());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert!(read::active_stops(&f.conn).unwrap().is_empty());
+    assert_eq!(
+        read::list_attempts_for_card(&f.conn, CARD).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn a_failed_baseline_delays_all_ready_cards_and_requires_fresh_integrity() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = competing_cards();
+    let broken = one_file(&f.git, "test_broken.py", b"def test_broken(:\n");
+    f.git
+        .set_ref(MAIN, &f.git.commit_for_tree(&broken, None).unwrap())
+        .unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        kv_set(
+            tx,
+            "repo:R1:full_test",
+            &json!({"runner":"pytest","argv":["pytest","-q"]}),
+            Fixed.now(),
+        )
+    })
+    .unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    f.untouched();
+    f.conn
+        .execute("DELETE FROM kv WHERE key = 'repo:R1:integrity'", [])
+        .unwrap();
+    clock.0.set(Fixed.now() + 29.);
+    resident.step(&mut judge).unwrap();
+    clock.0.set(Fixed.now() + 30.);
+    assert!(matches!(
+        resident.step(&mut judge),
+        Err(Error::Invalid("missing repository integrity baseline"))
+    ));
+    assert_eq!(pool.binds.get(), 0);
+    f.untouched();
+}
+
+#[test]
+fn startup_refuses_another_repositorys_pending_commit_and_releases_the_lock() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    f.conn.execute_batch(
+        "INSERT INTO repos (id,source_path,canonical_path,default_branch,created_at)
+             VALUES ('R2','other','other.git','main',0);
+         INSERT INTO goals (id,repo_id,prompt,state,milestone,allowed_effects,created_at,updated_at)
+             SELECT 'G2','R2',prompt,state,milestone,allowed_effects,created_at,updated_at FROM goals WHERE id='G1';
+         INSERT INTO lineages (id,repo_id,owns_paths,test_ids,created_at,updated_at)
+             VALUES ('L2','R2','[]','[]',0,0);
+         INSERT INTO cards (id,goal_id,repo_id,lineage_id,slug,kind,spec,state,created_at,updated_at)
+             SELECT 'C00003','G2','R2','L2',slug,kind,spec,'merging',0,0 FROM cards WHERE id='C00001';
+         INSERT INTO merges (id,repo_id,card_id,status,enqueued_at,updated_at)
+             VALUES ('M1','R2','C00003','committing',0,0);"
+    ).unwrap();
+    let pool = Script::default();
+    let mut measure = available;
+    assert!(matches!(
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed),
+        Err(Error::Invalid("another repository needs merge recovery"))
+    ));
+    let _lock = ManagerLock::acquire(&f.paths.manager_lock(), std::process::id()).unwrap();
+    assert_eq!(work::get_committing(&f.conn, Some("R2")).unwrap().len(), 1);
+    f.untouched();
+}
+
+#[test]
+fn a_busy_seat_issues_nothing_and_a_failed_spawn_releases_its_reservation() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    pool.busy.set(true);
+    resident.step(&mut judge).unwrap();
+    assert!(pool.binds.get() > 0);
+    f.untouched();
+    pool.busy.set(false);
+    pool.spawn_error.set(Some(WorkerFailure::Transient));
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 0);
+    let attempts = read::list_attempts_for_card(&f.conn, CARD).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].outcome.as_deref(), Some("transient"));
+    assert!(!attempts[0].counts_as_failure);
+    let deadline = work::get_card_retry(&f.conn, CARD)
+        .unwrap()
+        .unwrap()
+        .not_before;
+    assert_eq!(deadline, clock.now() + 30.);
+    clock.0.set(deadline - 1.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow().len(), 1);
+    clock.0.set(deadline);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    assert_eq!(pool.starts.borrow().len(), 2);
+
+    pool.finish(0, WorkResult::Failed("superseded".into()));
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    assert_eq!(row(&f, CARD).state, "running");
+    pool.finish(1, blocked());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 0);
+    assert_eq!(row(&f, CARD).hold_kind.as_deref(), Some("blocked"));
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+fn competing_cards() -> Registered {
+    let mut sibling = chore(SIBLING);
+    sibling.depends_on.clear();
+    sibling.owns_paths = vec!["sibling.txt".into()];
+    let mut f = Registered::with_cards(chore(CARD), sibling);
+    orch_store::write(&mut f.conn, |tx| {
+        for (id, lineage, path) in [
+            ("C00003", "L3", "three.txt"),
+            ("C00004", "L4", "four.txt"),
+            ("C00005", "L5", "notes.txt"),
+        ] {
+            let mut spec = chore(id);
+            spec.owns_paths = vec![path.into()];
+            let now = Fixed.now();
+            work::insert_lineage(tx, lineage, "R1", &spec.owns_paths, &[], now)?;
+            work::insert_cards(
+                tx,
+                &[work::NewCard {
+                    id,
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: lineage,
+                    slug: id,
+                    kind: kind_str(spec.kind),
+                    spec: &spec_to_value(&spec),
+                    depends_on: &[],
+                    state: "waiting",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: None,
+                }],
+                now,
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    f
+}
+
+#[test]
+fn parallel_admission_accounts_for_unmeasured_peaks_and_drains_out_of_order() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let peak = prior_peak("codex", CardKind::Chore, None, None);
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            h: 2 * peak + Mode::Max.reserve(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    clock.0.set(Fixed.now() + MAX_WAIT_S - 1.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    clock.0.set(Fixed.now() + MAX_WAIT_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 2);
+    clock.0.set(Fixed.now() + 2. * MAX_WAIT_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 2);
+
+    let first = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    pool.samples.borrow_mut().push((first, peak));
+    clock.0.set(clock.now() + 3.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 3);
+    let ids: Vec<_> = pool
+        .starts
+        .borrow()
+        .iter()
+        .map(|c| c.work().card.id.clone())
+        .collect();
+    // The sibling shares a lineage and C00005 shares the first worker's path.
+    assert_eq!(ids, [CARD, "C00003", "C00004"]);
+    pool.finish(2, blocked());
+    pool.finish(1, WorkResult::Infra(WorkerFailure::Timeout));
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    assert_eq!(row(&f, CARD).state, "running");
+    assert_eq!(row(&f, "C00003").state, "ready");
+    assert_eq!(row(&f, "C00004").hold_kind.as_deref(), Some("blocked"));
+    assert!(
+        read::list_attempts_for_card(&f.conn, SIBLING)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        read::list_attempts_for_card(&f.conn, "C00005")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(control::write_stop_file(&f.paths.stop_request(), clock.now()).unwrap());
+    pool.finish(0, blocked());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert!(read::list_running_attempts(&f.conn).unwrap().is_empty());
+}
+
+#[test]
+fn a_completion_must_match_both_the_claim_and_the_stored_attempt() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for changed_db in [false, true] {
+        let f = Registered::new();
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut measure = available;
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        resident.step(&mut judge).unwrap();
+        let mut done = pool.completion(0, WorkResult::Failed("stale".into()));
+        if changed_db {
+            assert_eq!(
+                f.conn
+                    .execute(
+                        "UPDATE attempts SET offering_id=? WHERE id=?",
+                        (SECOND, &done.attempt_id)
+                    )
+                    .unwrap(),
+                1
+            );
+        } else {
+            done.card_id = SIBLING.into();
+        }
+        let before = read::list_running_attempts(&f.conn).unwrap();
+        assert_eq!(before.len(), 1);
+        pool.done.borrow_mut().push_back(done);
+        assert!(resident.step(&mut judge).is_err());
+        assert_eq!(row(&f, CARD).state, "running");
+        assert_eq!(row(&f, SIBLING).state, "waiting");
+        assert_eq!(read::list_running_attempts(&f.conn).unwrap(), before);
+        assert!(
+            work::attempt_end_mark(&f.conn, &before[0].id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn unresolved_worker_directory_prevents_recovery_from_sending_a_second_attempt() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    let dir = f.paths.root.join("worktrees").join(&attempt);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    drop(resident);
+    assert!(Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).is_err());
+    assert!(dir.is_dir());
+    assert_eq!(row(&f, CARD).state, "running");
+    assert!(
+        read::get_attempt(&f.conn, &attempt)
+            .unwrap()
+            .unwrap()
+            .ended_at
+            .is_none()
+    );
+    assert_eq!(pool.starts.borrow().len(), 1);
+
+    fs::remove_dir(dir).unwrap();
+    pool.busy.set(true);
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    restarted.step(&mut judge).unwrap();
+    let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("superseded"));
+    assert!(!old.counts_as_failure);
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn restart_replays_the_durable_end_mark_after_a_failed_close() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    // DN-15. The end mark commits first. Only the close transaction aborts.
+    f.conn
+        .execute_batch(
+            "CREATE TRIGGER reject_close BEFORE UPDATE OF ended_at ON attempts
+         BEGIN SELECT RAISE(ABORT, 'failed close'); END;",
+        )
+        .unwrap();
+    pool.finish(0, blocked());
+    assert!(resident.step(&mut judge).is_err());
+    drop(resident);
+    let pending = read::list_running_attempts(&f.conn).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(row(&f, CARD).state, "running");
+    let mark = work::attempt_end_mark(&f.conn, &pending[0].id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mark["blocked_reason"], "missing_env");
+    f.conn.execute_batch("DROP TRIGGER reject_close").unwrap();
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    restarted.step(&mut judge).unwrap();
+    assert!(read::list_running_attempts(&f.conn).unwrap().is_empty());
+    assert_eq!(row(&f, CARD).hold_kind.as_deref(), Some("blocked"));
+    assert_eq!(pool.starts.borrow().len(), 1);
+    assert_eq!(
+        read::list_attempts_for_card(&f.conn, CARD).unwrap().len(),
+        1
+    );
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}

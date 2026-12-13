@@ -7,9 +7,6 @@ use orch_engine::manager::runtime::{Finish, check_local, finish_once, worker_wit
 
 use super::*;
 
-#[path = "../support/pytest.rs"]
-mod pytest;
-
 const CRITIC: &str = "claude.claude_plan.critic.none";
 
 fn attempt(f: &Registered, card: &str) -> String {
@@ -57,9 +54,9 @@ fn local_worker(f: &Registered, python: &Path, id: &str, action: Action) -> Resu
     )
 }
 
-struct ReviewScript {
-    calls: usize,
-    verdict: Option<bool>,
+pub(super) struct ReviewScript {
+    pub(super) calls: usize,
+    pub(super) verdict: Option<bool>,
 }
 
 impl LiveJudge for ReviewScript {
@@ -90,7 +87,7 @@ fn criterion() -> DoneCriterion {
     }
 }
 
-fn pair() -> Registered {
+pub(super) fn pair() -> Registered {
     let mut test = CardSpec::new(CARD, CardKind::Test, "Addition test", "Specify addition");
     test.owns_paths = vec!["test_calc.py".into()];
     test.done_criteria.push(criterion());
@@ -114,7 +111,8 @@ fn pair() -> Registered {
     f
 }
 
-const TEST: &str = "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n";
+pub(super) const TEST: &str =
+    "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n";
 
 #[test]
 fn red_pin_build_acceptance_and_exact_candidate_recheck_reach_main() {

@@ -19,6 +19,10 @@ use super::*;
 
 #[path = "local_flow.rs"]
 mod local_flow;
+#[path = "../support/pytest.rs"]
+mod pytest;
+#[path = "resident.rs"]
+mod resident;
 
 const WRITER: &str = "codex.codex_chatgpt.writer.high";
 const SECOND: &str = "codex.codex_chatgpt.other.high";
