@@ -4,7 +4,7 @@
 use std::process::ExitCode;
 use std::{env, ffi::OsString};
 
-use orch::codex::Codex;
+use orch::workers::Bindings;
 use orch_adapter_codex::CodexAdapter;
 use orch_engine::manager::blind::Details;
 use orch_engine::manager::ports::{LiveJudge, Review, Verdict, WorkerFailure};
@@ -99,19 +99,7 @@ fn dispatch(
         expected,
         python,
         &mut sample::local,
-        |offering| {
-            if offering.harness != "codex"
-                || offering.route != "codex_chatgpt"
-                || offering.limit_owner != "openai:subscription"
-                || offering.model_vendor != "openai"
-            {
-                return Err(WorkerFailure::Drift);
-            }
-            let slots = runtime::codex_homes(&paths).map_err(|_| WorkerFailure::LoginRequired)?;
-            let exe = pinned::resolve(&paths, &CodexAdapter)?;
-            let binding = Codex::new(&exe, offering, &slots)?.with_monitor(&paths.root, card);
-            Ok(binding.has_free_home()?.then_some(binding))
-        },
+        |offering| Bindings::managed().bind(&paths, card, offering),
     )
 }
 

@@ -2,3 +2,4 @@
 
 pub mod codex;
 pub mod verifier;
+pub mod workers;
