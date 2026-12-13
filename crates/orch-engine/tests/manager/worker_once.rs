@@ -23,7 +23,7 @@ mod local_flow;
 const WRITER: &str = "codex.codex_chatgpt.writer.high";
 const SECOND: &str = "codex.codex_chatgpt.other.high";
 
-fn policy(conn: &Connection) {
+fn apply_policy(conn: &Connection, policy: &str, at: i64) {
     let files = std::collections::BTreeMap::from([
         (
             "routes.toml",
@@ -66,8 +66,21 @@ fn policy(conn: &Connection) {
             r2_image = 'fixture'
         "#,
         ),
-        ("policy.toml", ""),
+        ("policy.toml", policy),
     ]);
+    let pairs = serde_json::to_vec(&files.iter().collect::<Vec<_>>()).unwrap();
+    let hash: String = Sha256::digest(pairs)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    conn.execute(
+        "INSERT INTO policy_snapshots(hash, files, applied_at) VALUES (?, ?, ?)",
+        (hash, serde_json::to_string(&files).unwrap(), at),
+    )
+    .unwrap();
+}
+
+fn policy(conn: &Connection) {
     conn.execute_batch(
         r#"
         INSERT INTO hosts(id,kind,enabled,config,updated_at)
@@ -79,16 +92,7 @@ fn policy(conn: &Connection) {
     "#,
     )
     .unwrap();
-    let pairs = serde_json::to_vec(&files.iter().collect::<Vec<_>>()).unwrap();
-    let hash: String = Sha256::digest(pairs)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    conn.execute(
-        "INSERT INTO policy_snapshots(hash, files, applied_at) VALUES (?, ?, 1)",
-        (hash, serde_json::to_string(&files).unwrap()),
-    )
-    .unwrap();
+    apply_policy(conn, "", 1);
     conn.execute(
         "INSERT INTO offerings
             (id,harness,route,model_alias,model,effort,model_vendor,limit_owner,updated_at)

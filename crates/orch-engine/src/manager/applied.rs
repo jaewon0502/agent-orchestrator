@@ -189,6 +189,7 @@ pub(super) struct Config {
 
 #[derive(PartialEq)]
 pub(super) struct Snapshot {
+    pub hash: String,
     pub files: Files,
     pub applied_at: f64,
 }
@@ -203,7 +204,11 @@ pub(super) fn snapshot_of(conn: &Connection) -> Option<Snapshot> {
         )
         .ok()?;
     let files: Files = serde_json::from_str(&raw).ok()?;
-    (hash == bundle_hash(&files)?).then_some(Snapshot { files, applied_at })
+    (hash == bundle_hash(&files)?).then_some(Snapshot {
+        hash,
+        files,
+        applied_at,
+    })
 }
 
 fn applied(conn: &Connection, role: &str) -> Option<Config> {

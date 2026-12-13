@@ -21,6 +21,7 @@ pub(super) struct Place {
     id: String,
     image: String,
     image_id: String,
+    local_policy: Option<String>,
     pub shadows: Vec<String>,
 }
 
@@ -60,6 +61,7 @@ pub(super) fn place(conn: &Connection, config: &Snapshot, now: f64) -> Option<Pl
             id,
             image: image.into(),
             image_id: row.get(3).ok()?,
+            local_policy: None,
             shadows: serde_json::from_str(&row.get::<_, String>(4).ok()?).ok()?,
         });
     }
@@ -69,25 +71,27 @@ pub(super) fn place(conn: &Connection, config: &Snapshot, now: f64) -> Option<Pl
 const CHECK_RULES_VERSION: u32 = 1;
 
 impl Place {
-    pub(super) fn local(runner: &super::local::Local) -> Self {
+    pub(super) fn local(runner: &super::local::Local, policy: &Snapshot) -> Self {
         Self {
             id: "local".into(),
             image: String::new(),
             image_id: runner.identity().into(),
+            local_policy: Some(policy.hash.clone()),
             shadows: runner.shadows().to_vec(),
         }
     }
 
     pub(super) fn is_local(&self) -> bool {
-        self.image.is_empty()
+        self.local_policy.is_some()
     }
 
     fn parts(&self) -> Value {
         let mut shadows: Vec<_> = self.shadows.iter().map(String::as_str).collect();
         shadows.sort_unstable();
-        if self.is_local() {
+        if let Some(policy) = &self.local_policy {
             return json!({
                 "runner": "local-pytest-v1", "environment": self.image_id,
+                "policy": policy,
                 "shadows": digest(&shadows.join("\n")),
             });
         }
