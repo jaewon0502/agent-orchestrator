@@ -18,6 +18,9 @@ use crate::mergeq;
 use crate::model::{Card, CardKind, HoldKind};
 use crate::router::{self, Diversity};
 
+/// judging.py: the second self-contradicting verdict on one candidate holds the card.
+const JUDGE_RULE_ERRORS_HOLD: u64 = 2;
+
 struct Target {
     head: String,
     from: String,
@@ -346,6 +349,43 @@ impl Engine<'_> {
         // turn a transport failure into a negative verdict.
         let v = match outcome {
             Ok(verdict) => verdict,
+            Err(WorkerFailure::PassWithHigh) => {
+                // judge.py DN-08: an uncounted error, judged again. The
+                // manager holds the card on the second for one candidate
+                // (judging.py JUDGE_RULE_ERRORS_HOLD).
+                let now = self.now();
+                let seen_key = key(c, "judge_pass_high");
+                let seen = read::kv_get(self.conn, &seen_key)?
+                    .filter(|v| v["head"].as_str() == Some(t.head.as_str()))
+                    .and_then(|v| v["count"].as_u64())
+                    .unwrap_or(0)
+                    + 1;
+                if seen >= JUDGE_RULE_ERRORS_HOLD {
+                    write(self.conn, |tx| {
+                        kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
+                        kv_set(tx, &seen_key, &Value::Null, now)
+                    })?;
+                    self.hold(
+                        c,
+                        HoldKind::Infra,
+                        "the judge passed this change again while listing a high finding",
+                    )?;
+                    return Ok(true);
+                }
+                write(self.conn, |tx| {
+                    kv_set(tx, &seen_key, &json!({"head": t.head, "count": seen}), now)?;
+                    event(
+                        tx,
+                        "verdict",
+                        Level::Warn,
+                        &[("card", &c.id), ("attempt", &a.id), ("offering", &o.id)],
+                        json!({"verdict":null,"reason":"pass with a high finding"}),
+                        now,
+                    )
+                })?;
+                self.retry_at.insert(c.id.clone(), now + 60.0);
+                return Ok(false);
+            }
             Err(WorkerFailure::Unverified) => {
                 // judge.py DN-26 makes this an uncounted ERROR and holds the
                 // card on a repeat. This adapter can never show the reads, so

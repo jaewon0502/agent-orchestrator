@@ -360,6 +360,40 @@ fn an_unverified_pass_or_a_missing_rubric_holds_the_card_without_a_strike() {
     }
 }
 
+struct Contradicted(usize);
+
+impl LiveJudge for Contradicted {
+    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        self.0 += 1;
+        Err(WorkerFailure::PassWithHigh)
+    }
+}
+
+#[test]
+fn a_pass_with_a_high_finding_is_judged_again_and_held_on_the_second() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let mut judge = Contradicted(0);
+    let _ = finish(&f, &python, CARD, &mut judge);
+    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(judge.0, 1);
+    assert_eq!(card.state, "judging");
+    let _ = finish(&f, &python, CARD, &mut judge);
+    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(judge.0, 2);
+    assert_eq!(card.state, "held");
+    assert_eq!(card.hold_kind.as_deref(), Some("infra"));
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+}
+
 struct StopAtReview<'a>(&'a StatePaths);
 
 impl LiveJudge for StopAtReview<'_> {

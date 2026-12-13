@@ -19,7 +19,7 @@ use super::worker_status::clean_text;
 use crate::model::{CardSpec, kind_str};
 use crate::router::same_model;
 
-use WorkerFailure::{Drift, Transient, Unverified};
+use WorkerFailure::{Drift, PassWithHigh, Transient, Unverified};
 
 /// Cleaned findings and reproductions. Reproductions are evidence only.
 pub type Details = (Vec<Value>, Vec<String>);
@@ -239,12 +239,12 @@ fn parse(text: &str, root: &Path) -> Result<(bool, Details), WorkerFailure> {
         return Err(Transient);
     }
     let mut findings = Vec::new();
+    let mut high = false;
     for f in parsed.findings {
-        if !matches!(f.severity.as_str(), "high" | "medium" | "low")
-            || (pass && f.severity == "high")
-        {
+        if !matches!(f.severity.as_str(), "high" | "medium" | "low") {
             return Err(Transient);
         }
+        high |= f.severity == "high";
         let mut finding = json!({"text":checked(&f.text, 4_000)?, "severity":f.severity});
         if let Some(path) = f.path {
             let path = checked(&path, 1_000)?;
@@ -268,6 +268,11 @@ fn parse(text: &str, root: &Path) -> Result<(bool, Details), WorkerFailure> {
         .iter()
         .map(|s| checked(s, 20_000))
         .collect::<Result<_, _>>()?;
+    // judge.py DN-08: a PASS its own high finding contradicts is an error,
+    // judged again, never a decision.
+    if pass && high {
+        return Err(PassWithHigh);
+    }
     Ok((pass, (findings, tests)))
 }
 
@@ -416,13 +421,16 @@ pub fn run(
     {
         return Err(Drift);
     }
-    let (pass, details) = parse(&response.message, snapshot.0.path())?;
+    let parsed = parse(&response.message, snapshot.0.path());
     // This adapter reports no file reads, so a pass over a view that left a
     // text file out cannot show it judged the whole change (DN-26). A FAIL
-    // stands on its own evidence.
-    if pass && !must_read(&view, snapshot.0.path()).is_empty() {
+    // stands on its own evidence. As in judge.py, DN-26 comes before DN-08.
+    if matches!(parsed, Ok((true, _)) | Err(PassWithHigh))
+        && !must_read(&view, snapshot.0.path()).is_empty()
+    {
         return Err(Unverified);
     }
+    let (pass, details) = parsed?;
     Ok((Verdict { pass, served_model }, details))
 }
 
@@ -445,8 +453,8 @@ mod tests {
             r#"{"verdict":"PASS","verdict":"FAIL","findings":[],"repro_tests":[]}"#,
             r#"{"verdict":"PASS","findings":[],"repro_tests":[],"model":"other"}"#,
             r#"{"verdict":"FAIL","findings":[],"repro_tests":[]}"#,
-            r#"{"verdict":"PASS","findings":[{"severity":"high","text":"bad"}],"repro_tests":[]}"#,
             r#"{"verdict":"PASS","findings":[{"severity":"low","text":"ok","path":null}],"repro_tests":[]}"#,
+            r#"{"verdict":"PASS","findings":[{"severity":"high","text":"bad"},{"severity":"x","text":"y"}],"repro_tests":[]}"#,
             r#"{"verdict":"PASS","findings":[["note","low",null]],"repro_tests":[]}"#,
             r#"{"verdict":"FAIL","findings":[{"text":"no severity"}],"repro_tests":[]}"#,
             r#"{"verdict":"FAIL","findings":[{"severity":"low","text":"\u200b"}],"repro_tests":[]}"#,
@@ -456,6 +464,10 @@ mod tests {
         ] {
             assert_eq!(parse(text, root), Err(Transient));
         }
+        // judge.py DN-08: a well-formed PASS with a high finding is its own error.
+        let contradicted =
+            r#"{"verdict":"PASS","findings":[{"severity":"high","text":"bad"}],"repro_tests":[]}"#;
+        assert_eq!(parse(contradicted, root), Err(PassWithHigh));
         let decision = r#"{"verdict":"FAIL","findings":[{"severity":"high","text":"bad\u202e case","path":"/snapshot/notes.txt"}],"repro_tests":["assert False"]}"#;
         let (pass, (findings, tests)) = parse(decision, root).unwrap();
         assert!(!pass);
@@ -620,10 +632,14 @@ GIT binary patch\nliteral 5\nMcmZ?wbhEHbM\n\nliteral 0\nHcmV?d00001\n\n";
             d
         };
         let fail = r#"{"verdict":"FAIL","findings":[{"severity":"medium","text":"too big"}],"repro_tests":[]}"#;
+        let high = r#"{"verdict":"PASS","findings":[{"severity":"high","text":"too big"}],"repro_tests":[]}"#;
         for (diff, reply, expected) in [
             (&diff, PASS, Err(Unverified)),
             (&diff, fail, Ok(false)),
             (&lock_only, PASS, Ok(true)),
+            // As in judge.py, an unread cut file comes before DN-08.
+            (&diff, high, Err(Unverified)),
+            (&lock_only, high, Err(PassWithHigh)),
         ] {
             let review = Review {
                 git: &git,
