@@ -139,6 +139,8 @@ pub struct Resident<'a, P> {
     clock: &'a dyn Clock,
     places: Places<'a>,
     delays: runtime::Delays,
+    /// Hourly board checks and source comparisons (core.py `_setup_tick`).
+    setup: super::setup::Setup,
     baseline: Option<Baseline>,
     baseline_retry: Option<f64>,
     binding_retry: BTreeMap<String, f64>,
@@ -204,6 +206,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             clock,
             places: Places::new(measure, Mode::Max),
             delays: runtime::Delays::default(),
+            setup: super::setup::Setup::for_state(paths),
             baseline: None,
             baseline_retry: None,
             binding_retry: BTreeMap::new(),
@@ -295,6 +298,15 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         changed |= engine.settle_goals(!paused, None)?;
+        // core.py runs the setup phase every tick. The engine is new each
+        // tick, so its setup state lives here between ticks.
+        engine.setup = std::mem::take(&mut self.setup);
+        if std::mem::take(&mut self.delays.source_due) {
+            engine.request_source_compare();
+        }
+        let setup = engine.setup_tick();
+        self.setup = std::mem::take(&mut engine.setup);
+        changed |= setup?;
         changed |= engine.promote(None)?;
         let mut cards = engine.cards()?;
         cards.sort_by(|a, b| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));

@@ -576,6 +576,8 @@ pub(super) struct Delays {
     pub later: std::collections::BTreeMap<String, f64>,
     git_failures: u32,
     pub probe_after: Option<f64>,
+    /// A review turn finished a goal: compare the source repository (DN-09).
+    pub source_due: bool,
 }
 
 pub(super) enum ReviewMode<'a> {
@@ -750,6 +752,7 @@ pub(super) fn advance(
             delays.git_failures = engine.git_failures;
             delays.probe_after = engine.probe_after;
             delays.later.append(&mut engine.retry_at);
+            delays.source_due |= engine.setup.source_due();
         }
         if let Some(turn) = reviewed? {
             return Ok(turn);

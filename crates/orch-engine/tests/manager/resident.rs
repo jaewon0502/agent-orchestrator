@@ -122,6 +122,33 @@ fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
     };
     let f = pair();
     let initial = f.git.rev_parse(MAIN).unwrap();
+    // core.py runs the setup phase every tick: an inherited instruction file
+    // warns, and a finished goal compares the source repository (DN-06, DN-09).
+    std::fs::create_dir_all(f.paths.root.join("tmp")).unwrap();
+    std::fs::write(f.paths.root.join("tmp/AGENTS.md"), "inherited").unwrap();
+    let source = f._dir.path().join("source.git");
+    f.git
+        .git
+        .run(
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--no-hardlinks",
+                "-b",
+                "main",
+                f.git.path.to_str().unwrap(),
+                source.to_str().unwrap(),
+            ],
+            &Run::default(),
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE repos SET source_path=? WHERE id='R1'",
+            [source.to_str().unwrap()],
+        )
+        .unwrap();
     let pool = Script::default();
     let mut judge = ReviewScript {
         calls: 0,
@@ -131,6 +158,9 @@ fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
     let mut resident =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
     resident.step(&mut judge).unwrap();
+    let notice = |key: &str| orch_store::notices::get(&f.conn, key).unwrap();
+    assert_eq!(notice("state_root_instructions").unwrap().level, "warn");
+    assert!(notice("result_fetch:R1").is_none());
     assert_eq!(resident.active(), 1);
     assert_eq!(pool.starts.borrow()[0].work().card.id, CARD);
     assert_eq!(row(&f, SIBLING).state, "waiting");
@@ -172,6 +202,9 @@ fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
         read::get_goal(&f.conn, "G1").unwrap().unwrap().state,
         "done"
     );
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Progress);
+    // The goal's result is on canonical main and not yet in the source.
+    assert_eq!(notice("result_fetch:R1").unwrap().level, "info");
     assert_eq!(resident.step(&mut judge).unwrap(), Step::Idle);
     assert_eq!(resident.active(), 0);
     assert_eq!(f.calls.get(), 2);
