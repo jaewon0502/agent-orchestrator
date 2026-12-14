@@ -195,3 +195,20 @@ fn judge_runs_are_a_separate_total_from_the_ledger() -> Result<(), StoreError> {
     assert_eq!(late.judge.tokens, 46);
     Ok(())
 }
+
+#[test]
+fn a_window_that_is_not_a_number_is_refused_not_reported_empty() -> Result<(), StoreError> {
+    let mut db = db()?;
+    add(
+        &mut db,
+        &[("A1", "M1", "succeeded", 0, Some(100), 0, 0, 1.0, Some(2.0))],
+    )?;
+    // NaN binds as NULL: unguarded, the report would say nothing was spent.
+    assert!(matches!(
+        report(&db, Some(f64::NAN)),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(report(&db, Some(f64::NEG_INFINITY))?.total.attempts, 1);
+    assert_eq!(report(&db, Some(f64::INFINITY))?.total.attempts, 0);
+    Ok(())
+}

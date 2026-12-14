@@ -38,9 +38,12 @@ pub(super) struct Handoff {
     prev: Option<Value>,
 }
 
-/// `usd_est` as the reference writes it: four decimals, or "0" when not known.
+/// `usd_est` as the reference writes it: four decimals, or "0" when not known. A cost that
+/// is not a finite number is not known either, so the handoff never says "NaN" or "inf".
 fn usd(usd_est: Option<f64>) -> String {
-    usd_est.map_or_else(|| "0".into(), |v| format!("{v:.4}"))
+    usd_est
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "0".into(), |v| format!("{v:.4}"))
 }
 
 fn short(v: &Value) -> Value {
@@ -327,5 +330,27 @@ mod tests {
         assert_eq!(stored["merge_conflict"]["paths"], json!(["calc.py"]));
         assert_eq!(stored["history"][0]["attempt"], 1);
         assert_eq!(stored["last_outcome"]["outcome"], "superseded");
+    }
+
+    #[test]
+    fn a_cost_that_is_not_a_number_is_written_as_unknown() {
+        let mut h = Handoff {
+            key: "card:C1:handoff".into(),
+            data: json!({}),
+            prev: None,
+        };
+        for (cost, want) in [
+            (Some(f64::NAN), "0"),
+            (Some(f64::INFINITY), "0"),
+            (Some(f64::NEG_INFINITY), "0"),
+            (None, "0"),
+            (Some(0.125), "0.1250"),
+        ] {
+            h.spent(&Usage {
+                usd_est: cost,
+                ..Usage::default()
+            });
+            assert_eq!(h.data["spent"]["usd_est"], want, "{cost:?}");
+        }
     }
 }
