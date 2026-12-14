@@ -43,7 +43,7 @@ file may only gain enum members, with an additive note (the guard checks the AST
 
 | File | Content |
 |---|---|
-| `.github/workflows/guard.yml` | `lane-guard` on `pull_request_target` only (types opened, synchronize, reopened, ready_for_review): base-branch script and map, PR read as data, no secrets |
+| `.github/workflows/guard.yml` | `lane-guard` on `pull_request_target` only, for PRs into main (types opened, synchronize, reopened, ready_for_review, edited; no `if:`): main's script and map, PR head fetched by the event's SHA and read as data, no secrets |
 | `.github/workflows/ci.yml` | `lint`, `test` (ubuntu 3.12, ubuntu 3.x, macOS 3.x) on pull_request/push/dispatch with no event-switched required job; advisory `ux` (macOS, `ORCH_UX_TESTS=1`) and `docker` (repo variable `ORCH_R2_IMAGE`) |
 | `.github/lanes.toml` | lanes contract, infra, a1, a2, b1, b2, b3; real logins replace `TEAM_A_LOGIN`/`TEAM_B_LOGIN` before merge; emails only GitHub no-reply addresses (the guard refuses others) |
 | `.github/CODEOWNERS` | generated (`python3 scripts/lane_guard.py codeowners`) |
