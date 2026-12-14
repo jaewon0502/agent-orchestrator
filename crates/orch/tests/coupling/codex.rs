@@ -281,6 +281,15 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     assert_eq!(judge.details(), Default::default());
     // The CLI answered: the refused decision still spent tokens for the ledger (§12).
     assert!(judge.spend().is_some());
+    // A later run with no seat reports nothing, not the earlier usage, which the engine
+    // would otherwise write to the ledger a second time.
+    second.try_lock().unwrap();
+    assert_eq!(
+        judge.try_judge(job(), "passed"),
+        Err(WorkerFailure::Transient)
+    );
+    assert_eq!(judge.spend(), None);
+    second.unlock().unwrap();
     assert_eq!(
         judge.try_judge(job(), "passed DRIFT"),
         Err(WorkerFailure::Drift)
