@@ -83,7 +83,7 @@ impl LiveJudge for Verifier {
 
 /// A review runs on the manager thread. Without this watch, `orch stop` would
 /// wait for the whole review instead of ending it (§11.2), as the reference's
-/// stop of side jobs does. The watch ends as soon as `run` returns.
+/// stop of side jobs does. The watch ends as soon as `run` returns or panics.
 fn while_watching<T>(
     stopped: Option<&(dyn Fn() -> bool + Sync)>,
     group: &Arc<Group>,
@@ -103,11 +103,20 @@ fn while_watching<T>(
                 std::thread::park_timeout(STOP_POLL);
             }
         });
-        let result = run();
-        done.store(true, Ordering::Release);
-        watch.thread().unpark();
-        result
+        // The scope joins the watch before it passes a panic of `run` on, so
+        // only a guard can end the watch then; otherwise the manager hangs.
+        let _end = EndWatch(&done, watch.thread());
+        run()
     })
+}
+
+struct EndWatch<'a>(&'a AtomicBool, &'a std::thread::Thread);
+
+impl Drop for EndWatch<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+        self.1.unpark();
+    }
 }
 
 #[cfg(test)]
@@ -154,5 +163,21 @@ mod tests {
         assert!(fastest < STOP_POLL * 3 / 4, "fastest call took {fastest:?}");
         assert!(!group.stop_requested());
         assert_eq!(while_watching(None, &group, || 8), 8);
+    }
+
+    #[test]
+    fn a_review_that_panics_ends_the_watch_and_passes_the_panic_on() {
+        let (sent, received) = std::sync::mpsc::channel();
+        // A hung scope never returns, so the call runs on its own thread.
+        std::thread::spawn(move || {
+            let group = Arc::new(Group::default());
+            let stopped = || false;
+            let review = || -> u8 { panic!("the review failed") };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while_watching(Some(&stopped), &group, review)
+            }));
+            let _ = sent.send(outcome.is_err());
+        });
+        assert_eq!(received.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 }
