@@ -66,26 +66,162 @@ fn contained(root: &Path, item: &str) -> bool {
     false
 }
 
-fn inside(root: &Path, obj: &Value, glob: bool, path: bool) -> bool {
-    match obj {
-        Value::String(s) if path && !s.is_empty() => {
-            let item = s.strip_prefix("file://").unwrap_or(s);
-            if item.starts_with('~') || item.contains("://") || item.contains('\0') {
-                return false;
-            }
-            contained(root, item)
+// Strict percent decoding. None for a malformed escape or non-UTF-8 bytes.
+fn decode(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
         }
+        let digits = [bytes.next()?, bytes.next()?];
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        out.push(u8::from_str_radix(std::str::from_utf8(&digits).ok()?, 16).ok()?);
+    }
+    String::from_utf8(out).ok()
+}
+
+// Every way a read-only tool may resolve a path argument: as written and
+// percent-decoded. A file URI names a local path only with an empty host.
+// None marks an unrecognised form, which never counts as allowed.
+fn forms(raw: &str) -> Option<Vec<String>> {
+    let uri = raw.strip_prefix("file://");
+    let path = match uri {
+        Some(rest) if rest.starts_with('/') => rest,
+        Some(_) => return None,
+        None => raw,
+    };
+    let decoded = decode(path);
+    if uri.is_some() && decoded.is_none() {
+        return None;
+    }
+    let mut forms = vec![path.to_owned()];
+    forms.extend(decoded.filter(|d| d != path));
+    forms
+        .iter()
+        .all(|p| {
+            !(p.starts_with('~')
+                || p.contains("://")
+                || p.contains('\0')
+                || p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")))
+        })
+        .then_some(forms)
+}
+
+// Brace alternatives as a glob tool expands them (bash and brace-expansion
+// rules), nested ones included. An unmatched brace stays literal while later
+// groups still expand. Escapes, sequences such as {a..z}, long patterns and
+// too many alternatives are unrecognised and fail closed.
+fn alternatives(glob: &str, out: &mut Vec<String>) -> bool {
+    if !glob.contains('{') {
+        out.push(glob.to_owned());
+        return out.len() <= 256;
+    }
+    !glob.contains('\\')
+        && glob.len() <= 4096
+        && glob.matches('{').count() <= 64
+        && expand(glob, 0, out)
+}
+
+fn expand(glob: &str, from: usize, out: &mut Vec<String>) -> bool {
+    let Some(open) = glob[from..].find('{').map(|i| from + i) else {
+        out.push(glob.to_owned());
+        return out.len() <= 256;
+    };
+    let (mut depth, mut start, mut parts) = (0, open + 1, Vec::new());
+    for (i, c) in glob[open..].char_indices() {
+        let i = open + i;
+        match c {
+            '{' => depth += 1,
+            ',' if depth == 1 => {
+                parts.push(&glob[start..i]);
+                start = i + 1;
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let last = &glob[start..i];
+                    if parts.is_empty() && last.contains("..") {
+                        return false;
+                    }
+                    parts.push(last);
+                    let (head, tail) = (&glob[..open], &glob[i + 1..]);
+                    return parts
+                        .iter()
+                        .all(|part| expand(&format!("{head}{part}{tail}"), open, out));
+                }
+            }
+            _ => {}
+        }
+    }
+    expand(glob, open + 1, out)
+}
+
+// Argument names that mark a path, matched as substrings so that matching
+// errs towards "path" (judge._PATH_KEY_PARTS).
+fn path_key(key: &str) -> bool {
+    [
+        "path", "dir", "file", "folder", "cwd", "root", "uri", "target",
+    ]
+    .iter()
+    .any(|p| key.contains(p))
+}
+
+// File patterns a search tool expands like paths: Claude Glob `pattern` and
+// Grep `glob`, agy find_by_name `Pattern` and grep_search `Includes`. A
+// Grep `pattern` is a regular expression over contents and names no file.
+fn glob_key(tool: &str, key: &str) -> bool {
+    matches!(
+        (tool, key),
+        ("Glob" | "find_by_name", "pattern") | ("Grep", "glob") | ("grep_search", "includes")
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Arg {
+    Other,
+    Path,
+    Glob,
+}
+
+// Blind judging: a judge argument counts only when every form a tool may
+// resolve stays in the snapshot. A form that leaves it (`..`, a link, an
+// absolute path, a decoded escape, a brace alternative) is a read outside
+// the allowed scope. A form with no single local meaning (a URI host,
+// another scheme, `~`, an escaped or sequence brace) is an unrecognised
+// read. Both fail closed.
+fn inside(root: &Path, tool: &str, obj: &Value, arg: Arg) -> bool {
+    match obj {
+        Value::String(s) if arg != Arg::Other && !s.is_empty() => {
+            let Some(forms) = forms(s) else {
+                return false;
+            };
+            let mut items = Vec::new();
+            if arg == Arg::Glob {
+                if !forms.iter().all(|f| alternatives(f, &mut items)) {
+                    return false;
+                }
+            } else {
+                items = forms;
+            }
+            items.iter().all(|item| contained(root, item))
+        }
+        // Fields of an object under a path argument stay path arguments.
         Value::Object(fields) => fields.iter().all(|(k, v)| {
             let key = k.to_ascii_lowercase();
-            let is_path = (glob && key == "pattern")
-                || [
-                    "path", "dir", "file", "folder", "cwd", "root", "uri", "target",
-                ]
-                .iter()
-                .any(|p| key.contains(p));
-            inside(root, v, glob, is_path)
+            let arg = if glob_key(tool, &key) {
+                Arg::Glob
+            } else if path_key(&key) {
+                Arg::Path
+            } else {
+                arg
+            };
+            inside(root, tool, v, arg)
         }),
-        Value::Array(items) => items.iter().all(|v| inside(root, v, glob, path)),
+        Value::Array(items) => items.iter().all(|v| inside(root, tool, v, arg)),
         _ => true,
     }
 }
@@ -110,7 +246,8 @@ fn read_only(launch: &Launch, t: &ToolUse) -> bool {
                 | "read_file"
         ),
     };
-    permitted && inside(&launch.cwd, &t.input, t.name == "Glob", false)
+    // An input that is not an object has no recognised arguments.
+    permitted && t.input.is_object() && inside(&launch.cwd, &t.name, &t.input, Arg::Other)
 }
 
 // A Value parser keeps only the last occurrence of a repeated key. Check
@@ -638,5 +775,98 @@ mod tests {
         };
         assert!(read_only(&launch, &glob("local/**/*.rs")));
         assert!(!read_only(&launch, &glob("escape/**/*.rs")));
+    }
+
+    #[test]
+    fn judge_paths_fail_closed_on_hosts_escapes_braces_search_patterns_and_bare_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir(&launch.cwd).unwrap();
+        fs::create_dir(dir.path().join("outside")).unwrap();
+        fs::write(launch.cwd.join("notes.txt"), "x").unwrap();
+        let root = launch.cwd.to_str().unwrap().to_owned();
+        let outside = dir.path().join("outside").to_str().unwrap().to_owned();
+        let call = |name: &str, input: Value| ToolUse {
+            id: None,
+            name: name.into(),
+            input,
+        };
+        launch.expected_tools = None;
+        for path in [
+            format!("file://localhost{outside}/x"),
+            format!("file://host{outside}"),
+            format!("file:{outside}"),
+            "%2e%2e/outside/x".to_owned(),
+            format!("file://{root}/%2e%2e/outside"),
+            format!("file://{root}/bad%zz"),
+        ] {
+            assert!(!read_only(&launch, &read(json!({"Path": path}))), "{path}");
+        }
+        for (name, input) in [
+            (
+                "find_by_name",
+                json!({"SearchDirectory": root, "Pattern": "../outside/*"}),
+            ),
+            (
+                "find_by_name",
+                json!({"SearchDirectory": root, "Pattern": format!("{outside}/*")}),
+            ),
+            (
+                "grep_search",
+                json!({"SearchPath": root, "Query": "x", "Includes": [outside]}),
+            ),
+            ("read_file", json!(format!("{outside}/x"))),
+            ("read_file", json!([format!("{outside}/x")])),
+            ("read_file", Value::Null),
+            (
+                "read_file",
+                json!({"Path": {"name": format!("{outside}/x")}}),
+            ),
+        ] {
+            assert!(!read_only(&launch, &call(name, input.clone())), "{input}");
+        }
+        for path in [
+            format!("file://{root}/notes.txt"),
+            "a%20b.txt".to_owned(),
+            "100%.txt".to_owned(),
+        ] {
+            assert!(read_only(&launch, &read(json!({"Path": path}))), "{path}");
+        }
+        assert!(read_only(
+            &launch,
+            &call(
+                "find_by_name",
+                json!({"SearchDirectory": root, "Pattern": "*.{rs,md}"})
+            )
+        ));
+        launch.expected_tools = Some(["Glob".into(), "Grep".into()].into());
+        // Outside the scope after expansion, then unrecognised forms: an
+        // escape, a sequence and too many alternatives.
+        for pattern in [
+            "{../outside,local}/*",
+            "src/{a,{b,../../outside}}/*",
+            &format!("{{src,{outside}}}/*.rs"),
+            "{q/.{.,y}/.{.,y}/outside/*",
+            "\\{a,b}/*",
+            ".{-..0}/outside/*",
+            &"{a,b}".repeat(9),
+        ] {
+            assert!(
+                !read_only(&launch, &call("Glob", json!({"pattern": pattern}))),
+                "{pattern}"
+            );
+            let grep = json!({"pattern": "x", "path": ".", "glob": pattern});
+            assert!(!read_only(&launch, &call("Grep", grep)), "{pattern}");
+        }
+        for pattern in ["**/*.{rs,toml}", "local/{a,b}/*.rs", "src/{a"] {
+            assert!(
+                read_only(&launch, &call("Glob", json!({"pattern": pattern}))),
+                "{pattern}"
+            );
+        }
+        // A Grep pattern is a regular expression over contents, not a path.
+        let grep = json!({"pattern": "https://|^/etc|\\.\\./", "path": "."});
+        assert!(read_only(&launch, &call("Grep", grep)));
     }
 }
