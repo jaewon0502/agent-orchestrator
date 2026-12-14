@@ -117,8 +117,8 @@ pub enum ScenarioError {
     /// name.
     Read(String),
     Parse(String),
-    /// The script cannot play: `after_s` goes back or is not finite, or `seq` is negative or
-    /// would pass `i64::MAX`.
+    /// The script or the clock cannot play: `after_s` goes back, a time is not finite, or
+    /// `seq` is negative or would pass `i64::MAX`.
     Script(String),
     /// The reducer refused an event of the scenario.
     Reduce {
@@ -241,6 +241,12 @@ impl MockEngine {
             account,
             reason,
         })?;
+        let start = scenario.snapshot.at;
+        if !start.is_finite() {
+            return Err(ScenarioError::Script(format!(
+                "the snapshot's at {start} is not a finite time"
+            )));
+        }
         if scenario.snapshot.seq < 0 {
             return Err(ScenarioError::Script(format!(
                 "the snapshot's seq {} is negative",
@@ -255,7 +261,26 @@ impl MockEngine {
                     step.after_s
                 )));
             }
+            if !(start + step.after_s).is_finite() {
+                return Err(ScenarioError::Script(format!(
+                    "after_s {} from {start} is not a finite time",
+                    step.after_s
+                )));
+            }
             last = step.after_s;
+        }
+        // The Mock compares its clock with these; JSON cannot carry a non-finite number, but a
+        // scenario built in code can.
+        if let Some(c) = scenario
+            .responses
+            .iter()
+            .filter_map(|r| r.response.challenge.as_ref())
+            .find(|c| !c.expires_at.is_finite())
+        {
+            return Err(ScenarioError::Script(format!(
+                "challenge {} expires at {}, not a finite time",
+                c.challenge_id, c.expires_at
+            )));
         }
         if let Some(name) = scenario
             .queries
@@ -266,7 +291,6 @@ impl MockEngine {
                 "query `{name}` is not one of the §27.5 queries"
             )));
         }
-        let start = scenario.snapshot.at;
         let mut state = scenario.snapshot.clone();
         if !scenario.quota.is_empty() {
             state.limits = quota_rows(&scenario.quota, start);
@@ -337,14 +361,17 @@ impl MockEngine {
     }
 
     /// Move the clock forward and send what is due: script steps up to the new time, then the
-    /// limit rows whose derivation changed.
+    /// limit rows whose derivation changed. A clock that would pass the largest finite time
+    /// does not move.
     pub fn advance(&mut self, seconds: f64) -> Result<(), ScenarioError> {
-        if !seconds.is_finite() || seconds < 0.0 {
+        let now = self.now + seconds;
+        if !seconds.is_finite() || seconds < 0.0 || !now.is_finite() {
             return Err(ScenarioError::Script(format!(
-                "cannot advance by {seconds}"
+                "cannot advance the clock at {} by {seconds}",
+                self.now
             )));
         }
-        self.now += seconds;
+        self.now = now;
         while let Some(step) = self.scenario.script.get(self.next_step) {
             let at = self.start + step.after_s;
             if at > self.now {

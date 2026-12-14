@@ -3,7 +3,7 @@
 
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{ActionKind, ActionParams, ActionRequest, Expect};
-use orch_mock::{MockEngine, ScenarioError, scenario_dir};
+use orch_mock::{MockEngine, Scenario, ScenarioError, scenario_dir};
 use serde_json::{Value, json};
 
 fn text(name: &str) -> String {
@@ -120,4 +120,50 @@ fn a_start_snapshot_with_a_negative_seq_does_not_load() {
         matches!(&err, Some(ScenarioError::Script(m)) if m.contains("seq")),
         "{err:?}"
     );
+}
+
+// ---------------------------------------------------------------- clock
+
+#[test]
+fn the_clock_stops_at_the_last_finite_time() {
+    let mut mock = MockEngine::load("home_running").unwrap();
+    mock.advance(f64::MAX).unwrap();
+    let now = mock.now();
+    assert!(now.is_finite());
+    let err = mock.advance(f64::MAX).err();
+    assert!(matches!(err, Some(ScenarioError::Script(_))), "{err:?}");
+    assert_eq!(mock.now(), now, "a refused advance leaves the clock");
+    let snapshot = mock.snapshot().unwrap();
+    assert!(serde_json::to_string(&snapshot).is_ok());
+}
+
+#[test]
+fn a_scenario_whose_times_are_not_finite_does_not_load() {
+    let script_err = |s: Result<MockEngine, ScenarioError>| {
+        let err = s.err();
+        assert!(matches!(err, Some(ScenarioError::Script(_))), "{err:?}");
+    };
+    // A step due after the largest finite time.
+    let mut s = data("home_running");
+    s["snapshot"]["at"] = json!(1.0e308);
+    s["script"] = json!([{"after_s": 1.0e308, "event": {"kind": "heartbeat"}}]);
+    script_err(MockEngine::from_json(&s.to_string()));
+
+    // Built in code, the numbers JSON cannot carry.
+    let base: Scenario = serde_json::from_str(&text("home_running")).unwrap();
+    for at in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut scenario = base.clone();
+        scenario.snapshot.at = at;
+        script_err(MockEngine::new(scenario));
+    }
+    let undo: Scenario = serde_json::from_str(&text("s5_undo_goal")).unwrap();
+    let mut scenario = undo.clone();
+    let opens = scenario
+        .responses
+        .iter_mut()
+        .find_map(|r| r.response.challenge.as_mut())
+        .unwrap();
+    opens.expires_at = f64::NAN;
+    script_err(MockEngine::new(scenario));
+    assert!(MockEngine::new(undo).is_ok());
 }
