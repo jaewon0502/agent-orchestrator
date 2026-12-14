@@ -20,12 +20,15 @@
 | `@01bd19e` | `c/s5a-claude-agy` (#87) | claude·agy 어댑터와 `manager/turn.rs`가 여기서 생긴다 |
 | `@3a7645c` | `c/port-socket-client` (#97) | #87 위 |
 | `@d2e9883` | `b/b2/port-worker-schema` (#98) | Codex 어댑터 |
+| `@09e8f06` | `a/a2/gemini-engine-hardening` (#101) | #92 위 |
+| `@8d167f0` | `a/a2/engine-audit-fixes` (#111) | #91 위 |
+| `@a15601b` | `c/s5a-claude-agy-audit-fixes` (#113) | #87 위 |
 
 블록마다 이렇게 적는다.
 
 - **참조**: 결함이 있는 참조 위치. 참조 구현에는 없고 `main`의 Rust에만 있는 결함(P3-B1, P3-B2, P3-C2)은 '위치'로 적고 그 Rust 위치를 든다.
 - **결함**: 무엇이 틀렸는지.
-- **Rust**: '이미 맞음', '결함을 옮김', '아직 옮기지 않음' 가운데 하나와 그 위치.
+- **Rust**: '이미 맞음', '결함을 옮김', '아직 옮기지 않음' 가운데 하나와 그 위치. 열린 PR이 고치고 있으면 그 뒤에 '고치는 중: PR(커밋)'과 남은 것을 덧붙이고, 병합되면 2절 3번대로 '고침'으로 바꾼다.
 - **해야 할 동작**: Rust가 해야 하는 것.
 - **회귀 시험**: 더할 시험의 이름과 확인할 내용. 이름은 제안이고, 고치는 PR이 실제 이름으로 바꾼다.
 - **비교 시험**: 고칠 동작에 닿는 비교 시험 파일, 또는 '없음'과 그 까닭. [2절](#2-참조와-다르게-고칠-때) 1번의 예외 표는 여기에 파일을 적은 항목에만 필요하다.
@@ -127,7 +130,7 @@
 
 - 참조: `src/orch/envbuild.py:14-68`
 - 결함: 작업자 환경은 HOME을 바꾸고 자격증명 도우미를 빼고 `SSH_AUTH_SOCK`을 지워서 HTTPS push는 막지만, git의 ssh 전송은 열어 둔다. OpenSSH는 `HOME`이 아니라 계정의 홈 디렉터리에서 설정과 키를 찾으므로 작업자 프로세스가 사람의 ssh 키로 원격에 push할 수 있다. DESIGN §7.2(`DESIGN.md:563`)는 이 틈을 인정하고 정본 `main`을 병합 게이트로 지키지만, 사람의 GitHub 원격은 병합 게이트 밖이어서 [2026-12-09 결정 기록](../../docs/DECISIONS_2026-12-09.md) 2절 표의 2번('작업자에게 push·배포 자격증명 주지 않기')이 막으려던 길이 남는다.
-- Rust: 결함을 옮김. `crates/orch-adapter-claude/src/launch.rs:18-27@01bd19e`, `crates/orch-adapter-claude/src/launch.rs:146-170@01bd19e`, `crates/orch-adapter-agy/src/launch.rs:186-197@01bd19e`, `crates/orch-engine/src/manager/turn.rs:403@01bd19e`(시도별 gitconfig에 `[credential] helper =`만 있고 참조의 `hooksPath`·`fsmonitor` 줄이 빠졌다), `crates/orch-engine/src/manager/local.rs:140-153@01bd19e`(검사 환경), `crates/orch-adapter-codex/src/launch.rs:211-216@d2e9883`, `crates/orch-adapter-codex/src/launch.rs:414-422@d2e9883`.
+- Rust: 결함을 옮김. `crates/orch-adapter-claude/src/launch.rs:18-27@01bd19e`, `crates/orch-adapter-claude/src/launch.rs:146-170@01bd19e`, `crates/orch-adapter-agy/src/launch.rs:186-197@01bd19e`, `crates/orch-engine/src/manager/turn.rs:403@01bd19e`(시도별 gitconfig에 `[credential] helper =`만 있고 참조의 `hooksPath`·`fsmonitor` 줄이 빠졌다), `crates/orch-engine/src/manager/local.rs:140-153@01bd19e`(검사 환경), `crates/orch-adapter-codex/src/launch.rs:211-216@d2e9883`, `crates/orch-adapter-codex/src/launch.rs:414-422@d2e9883`. 고치는 중(일부): #113(커밋 `55e5771`)가 시도별 gitconfig에 `core.hooksPath = /dev/null`과 `core.fsmonitor = false`를 되살렸다(`crates/orch-engine/src/manager/turn.rs:35-43@a15601b`, `crates/orch-engine/src/manager/turn.rs:415@a15601b`, 시험 `git_run_during_a_turn_skips_repository_hooks_and_fsmonitor`). 남은 것: 모든 작업자·검사 환경의 `GIT_ALLOW_PROTOCOL`과 `GIT_SSH_COMMAND`, 그리고 같은 전송 정책을 시도별 gitconfig에 쓰는 일.
 - 해야 할 동작: 모든 작업자 환경과 검사 환경(claude, agy, codex, 로컬 검사)에 `GIT_ALLOW_PROTOCOL`(소유자가 고른 값)과, 늘 실패하는 `GIT_SSH_COMMAND`를 넣는다. `GIT_ALLOW_PROTOCOL`은 설정 파일과 `-c`보다 우선한다. 같은 정책을 시도별 gitconfig에도 쓰고, 그 파일에 `core.hooksPath=/dev/null`과 `core.fsmonitor=false`를 되살린다. `protocol.allow=never`만 따로 쓰지는 않는다. 로컬 경로 clone까지 막아서 git을 쓰는 시험이 깨진다. 같은 계정의 프로세스는 이 환경을 우회할 수 있으므로 이것은 강제가 아니라 속도를 늦추는 장치라고 DESIGN §7.2에 한 줄 적는다(`a2`).
 - 회귀 시험: 어댑터 단위 시험 `worker_env_blocks_ssh_transport`(claude·agy는 `b4`, codex는 `b2`)는 만든 `Launch.env`에 `GIT_ALLOW_PROTOCOL`과 `GIT_SSH_COMMAND`가 있는지 본다. 엔진 시험 `worker_git_refuses_ssh_and_keeps_local_clone`은 가짜 작업자 단계에서 ssh 주소에 대한 git 명령이 `transport 'ssh' not allowed`로 끝나고 네트워크에 닿지 않으며, 로컬 경로 clone은 되는지 본다. 어댑터 시험(`crates/orch-adapter-claude/tests/adapter.rs@01bd19e`, `crates/orch-adapter-agy/tests/adapter.rs@01bd19e`)의 환경 목록 기대값과 결합 시험 픽스처(`crates/orch/tests/coupling/subscription_fixture.rs@01bd19e`)도 같이 고친다.
 - 비교 시험: 없음. 어댑터 환경과 로컬 검사 환경에는 비교 시험이 없다.
@@ -139,7 +142,7 @@
 
 - 참조: `src/orch/adapters/agy.py:675-691`(`check_disk_settings`), `src/orch/adapters/agy.py:553-580`(세션 `--settings`)
 - 결함: 홈 `settings.json`에서 `modelProvider`, 정책 없는 `useG1Credits: true`, `toolPermission: always-proceed`, 허용 규칙만 거부하고 `hooks`, `mcpServers`, `agentMode`, `enableTerminalSandbox: false`는 통과시킨다. 세션 `--settings`는 `hooks`·`mcpServers`를 적지 않고 R1에서는 `agentMode`도 적지 않으므로, 디스크 값과 키 단위로 합쳐진다면(`DESIGN.md:583`, 아직 P0 확인 전) 작업자가 이 로그인 홈에 쓴 값이 다음 판정자에게 적용된다. DESIGN §6.3(`DESIGN.md:513`)은 MCP 서버나 훅이 있으면 `home_file_unsafe`로 멈춘다고 적었다.
-- Rust: 결함을 옮김. `crates/orch-adapter-agy/src/home.rs:233-249@01bd19e`가 같은 네 키만 본다.
+- Rust: 결함을 옮김. `crates/orch-adapter-agy/src/home.rs:233-249@01bd19e`가 같은 네 키만 본다. 고치는 중(일부): #113(커밋 `74553dd`). 홈 `settings.json`과 공유 `config.json`에서 `hooks`와 `mcpServers`는 비어 있어야 하고, `agentMode`·`enableTerminalSandbox`·`toolPermission`·`modelProvider`·`useG1Credits`는 없거나 orch가 그 턴의 `--settings`에 쓴 값과 같아야 한다(`crates/orch-adapter-agy/src/home.rs:176-216@a15601b`, `crates/orch-adapter-agy/src/home.rs:310@a15601b`, 시험 `home_settings_may_only_repeat_what_orch_writes_for_the_session`). 남은 것: 세션 `--settings`에 역할마다 `agentMode`, `hooks: {}`, `mcpServers: {}`를 늘 적는 일. 지금은 판정자 턴만 `agentMode: ""`를 적는다(`crates/orch-adapter-agy/src/launch.rs:64-73@a15601b`). 블록과 다른 점: `agentMode`를 P0 확인 전에 거부한다. 작업자 턴은 orch가 이 키를 쓰지 않으므로 홈에 이 키가 있기만 해도 거부된다.
 - 해야 할 동작: `home.rs`의 `safe()` SETTINGS 갈래에서 비어 있지 않은 `hooks`, 비어 있지 않은 `mcpServers`, `enableTerminalSandbox: false`를 거부한다. `agentMode`는 agy가 스스로 그 값을 저장하지 않는다는 P0 확인 뒤에만 거부한다. agy는 실행마다 이 파일을 다시 쓰므로 오탐이면 agy가 꺼진다. 세션 `--settings`에는 역할마다 `agentMode`(R1은 `--mode`와 같은 값), `hooks: {}`, `mcpServers: {}`를 늘 적어서, 키 단위로 합쳐져도 디스크 값이 이기지 못하게 한다.
 - 회귀 시험: `home.rs`의 `home_settings_refuse_hooks_mcp_and_sandbox_off`는 `hooks`, `mcpServers`, `enableTerminalSandbox: false`가 있는 좌석을 `validate()`가 거부하는지 본다. `launch.rs`의 `session_settings_pin_safety_keys`는 R0와 R1의 `--settings` JSON에 `agentMode`, `hooks: {}`, `mcpServers: {}`가 있는지 본다.
 - 비교 시험: 없음. agy 어댑터에는 비교 시험이 없다.
@@ -213,10 +216,10 @@
 
 - 참조: `src/orch/cards.py:262-343`
 - 결함: 금지 이름과 접두어에 걸리는 옵션만 거부한다. pytest의 `--no-summary`, `-rN`, `--noconftest`, `--confcutdir`, `--pyargs`, `--import-mode`와 jest·vitest·go·cargo의 실행기·환경·설정 옵션 여럿이 통과한다. 특히 `-rN`과 `--no-summary`는 짧은 요약 블록을 없애서, 결과 파일과 출력을 맞대 보는 §8.1 3번 대조(`src/orch/checks/junit.py:419-458`)를 끈다. 관리 프로그램은 `-r`를 넣지 않고, 카드는 빌드 작업자가 아니라 계획자와 AI 계획 검토가 쓴다. DESIGN §8.1 3번(`DESIGN.md:637`)은 `-rN`이 요약을 끄면 이 대조를 못 한다고 이미 적었으므로, 이것은 놓친 명세가 아니라 정책을 바꾸는 일이다.
-- Rust: 결함을 옮김. `crates/orch-engine/src/cards.rs:512-628@3a7645c`, `crates/orch-engine/src/criteria.rs:250-262@3a7645c`. 이 대조를 믿는 곳은 `crates/orch-engine/src/manager/local.rs:186-189@3a7645c`다. Rust는 지금 pytest만 돌리므로(`crates/orch-engine/src/manager/execution.rs:97-99@3a7645c`) JS·go·cargo 쪽은 잠복해 있다.
+- Rust: 결함을 옮김. `crates/orch-engine/src/cards.rs:512-628@3a7645c`, `crates/orch-engine/src/criteria.rs:250-262@3a7645c`. 이 대조를 믿는 곳은 `crates/orch-engine/src/manager/local.rs:186-189@3a7645c`다. Rust는 지금 pytest만 돌리므로(`crates/orch-engine/src/manager/execution.rs:97-99@3a7645c`) JS·go·cargo 쪽은 잠복해 있다. 고치는 중(일부): #111(커밋 `a7d28ef`, `5fd31ac`)가 jest·vitest의 `-c`·`-u`를 값이 붙은 꼴(`-c=x.js`, `-cx.js`, 글자만이 아닌 묶음)과 두 대시 꼴(`--c`, `--u`)까지 거부한다(`crates/orch-engine/src/cards.rs:570-577@8d167f0`, `crates/orch-engine/src/cards.rs:614-623@8d167f0`). 남은 것: pytest 허용 목록, 카드 argv 뒤의 `-rfE`, `--no-summary` 거부. 블록과 다른 점: 허용 목록이 아니라 금지 목록을 넓혔다.
 - 해야 할 동작: 러너마다 허용 목록을 둔다. 지금은 pytest만 `-q`, `-v`, `-x`, `--maxfail`, `-k`, `-m`, `--tb`, `-s`, `--capture`, `-W`, `--durations`, `--strict-markers`, `-p no:<이름>`을 허용하고, 모르는 옵션은 계획자가 고칠 수 있는 이유와 함께 거부한다. 허용 목록만으로는 모자라다. 관리 프로그램이 카드 argv 뒤에 늘 `-rfE`를 붙이고(pytest는 마지막 `-r`를 쓴다) `--no-summary`를 거부해서 요약 대조를 끌 수 없게 한다. vitest·jest·go·cargo 허용 목록은 그 러너가 Rust에서 실제로 돌 때 더한다. Mock 시나리오와 시험은 `pytest`와 `pytest -q`만 써서 영향이 없다.
 - 회귀 시험: `cards`의 `pytest_flags_are_an_allowlist`는 `--no-summary`와 `-rN`이 거부되고 `-q`와 `-k x`가 허용되는지 본다. `criteria`의 `pytest_plan_ends_with_rfe`는 `pytest -rN`의 계획이 `-rfE`로 끝나는지 본다. `local`의 `rewritten_junit_is_caught_with_rn`은 제품 코드가 종료할 때 JUnit을 다시 쓰고 카드가 `-rN`을 넘겨도 검사가 실패하는지 본다.
-- 비교 시험: `crates/orch-engine/tests/cards_parity.rs@3a7645c`(`refused_flag`), `crates/orch-engine/tests/criteria_parity.rs@3a7645c`(`inject_junit`). `manager/local.rs`에는 비교 시험이 없다.
+- 비교 시험: `crates/orch-engine/tests/cards_parity.rs@3a7645c`(`refused_flag`), `crates/orch-engine/tests/criteria_parity.rs@3a7645c`(`inject_junit`). `manager/local.rs`에는 비교 시험이 없다. #111는 jest·vitest 쪽 차이를 `cards_parity.rs`의 `GA-3`, `GA-4`, `GA-5`, `GA-8`로 적었다(`crates/orch-engine/tests/cards_parity.rs:71-76@8d167f0`).
 - 결정 대기: 허용할 pytest 옵션의 범위, 그리고 목록 밖 옵션을 사람 승인으로 카드마다 허용할지. 권장은 위 기본 옵션만 허용하고 요약 출력은 관리 프로그램이 늘 켜는 것이다. 카드별 예외는 필요가 생기면 그때 정한다.
 
 ### P4b-02
@@ -237,10 +240,10 @@
 
 - 참조: `src/orch/protected.py:272-297`(`TEST_CONFIG_GLOBS`), `src/orch/protected.py:759`(`PACKAGE_JSON_TEST_KEYS`)
 - 결함: `.cargo/config.toml`(`[target.*].runner`가 테스트 바이너리를 감싼다), `tsconfig*.json`·`jsconfig.json`·`.swcrc`(테스트를 어떻게 컴파일할지 바꾼다), `node_modules/` 아래 파일(러너 패키지를 바꿔 끼운다), `package.json`의 `imports`·`exports` 조건(테스트에서만 쓰는 모듈 경로)이 보호되지 않는다. 코드를 읽고 판단했고 재현하지는 않았다.
-- Rust: 결함을 옮김, 잠복. `crates/orch-engine/src/protected.rs:309@3a7645c`, `crates/orch-engine/src/protected.rs:818@3a7645c`. Rust는 pytest만 돌린다.
+- Rust: 결함을 옮김, 잠복. `crates/orch-engine/src/protected.rs:309@3a7645c`, `crates/orch-engine/src/protected.rs:818@3a7645c`. Rust는 pytest만 돌린다. 고치는 중(일부): #111(커밋 `f53ce05`)가 `**/.cargo/config.toml`과 `**/.cargo/config`를 보호 테스트 설정에 더했다(`crates/orch-engine/src/protected.rs:331-334@8d167f0`). 남은 것: `tsconfig*.json`·`jsconfig.json`·`.swcrc`, `node_modules` 아래 경로 거부, `package.json`의 `imports`·`exports` 같은 키. 블록과 다른 점: 그 PR은 `tsconfig.json`을 빌드 설정으로 보고 일부러 넣지 않았고, 보호하지 않는다는 것을 시험으로 고정했다(`crates/orch-engine/tests/protected_parity.rs:325-338@8d167f0`).
 - 해야 할 동작: JS나 cargo 러너를 옮길 때 `**/.cargo/config`, `**/.cargo/config.toml`, `**/tsconfig*.json`, `**/jsconfig.json`, `**/.swcrc`를 보호 테스트 설정에 더하고, `node_modules` 조각 아래 바뀐 경로는 거부한다. 보호하는 `package.json` 키에 `imports`, `exports`, `type`, `main`, `module`, `browser`와 `scripts`의 `preinstall`·`install`·`postinstall`·`prepare`를 더한다. `setup.py`는 넣지 않는다(7절).
 - 회귀 시험: `protected` 표 시험 `js_and_cargo_test_config_is_protected`(새 경로마다 한 줄). `package_json_protected_change`는 `exports`만 바뀌어도 참이어야 한다.
-- 비교 시험: `crates/orch-engine/tests/protected_parity.rs@3a7645c`(`protected_globs`, `package_json_protected_change`), `crates/orch-engine/tests/check_parity.rs@3a7645c`.
+- 비교 시험: `crates/orch-engine/tests/protected_parity.rs@3a7645c`(`protected_globs`, `package_json_protected_change`), `crates/orch-engine/tests/check_parity.rs@3a7645c`. #111는 cargo 설정을 `protected_parity.rs`의 `GA-6`으로 적었다(`crates/orch-engine/tests/protected_parity.rs:68-72@8d167f0`).
 - 결정: 없음.
 
 ### P4b-04
@@ -285,10 +288,10 @@
 
 - 참조: `src/orch/router.py:190-212`(`same_model`)
 - 결함: `fam-4-5`와 `fam-4.5`, 점으로 붙인 공급자·지역 접두어(`<vendor>.`, `us.`)가 붙은 id, `vendor/` 뒤에 점 표기 버전이 오는 id(`vendor/fam-4.5`와 `fam-4-5`), `fam_2.5_pro`와 `fam-2.5-pro`, 날짜만 다른 두 id, 사람이 읽는 표시 이름을 모두 다른 모델로 본다(여기 적은 이름은 자리표시자다). `/`는 이미 이름 조각을 나누므로 `vendor/fam-4-5`와 `fam-4-5`는 지금도 같다. agy는 실제로 답한 모델을 알려 주지 않으므로(`src/orch/adapters/agy.py:1458`) 다양성은 `aliases.toml` 이름으로 정해진다. 그래서 철자 하나만 달라도 같은 모델이 자기 작업을 판정한 것이 '같은 회사의 다른 모델'로 인정될 수 있다.
-- Rust: 결함을 옮김. `crates/orch-engine/src/router.rs:77-99@3a7645c`. 조각을 나누는 문자도 참조와 같은 `-`, `@`, `/`, `:`다(`crates/orch-engine/src/router.rs:64-68@3a7645c`).
+- Rust: 결함을 옮김. `crates/orch-engine/src/router.rs:77-99@3a7645c`. 조각을 나누는 문자도 참조와 같은 `-`, `@`, `/`, `:`다(`crates/orch-engine/src/router.rs:64-68@3a7645c`). 고치는 중(일부): #111(커밋 `dd110a7`)가 `.`와 `_`로도 조각을 나누고, 조각이 같으면 같은 모델로 본다(`crates/orch-engine/src/router.rs:64-69@8d167f0`, `crates/orch-engine/src/router.rs:100-104@8d167f0`). 그래서 점·밑줄 차이, 점으로 붙인 공급자·지역 접두어, `vendor/` 뒤의 점 표기 버전은 같은 모델이 된다. 남은 것: 날짜만 다른 두 id, 표시 이름(공백, NFKC). 표준 키를 따로 만들지 않고 조각 규칙을 넓혔다.
 - 해야 할 동작: 표준 키로 비교한다. NFKC와 소문자로 바꾸고, `.`·`_`·공백을 `-`로 바꾸고, 공급자 접두어(`anthropic.`, `us.`·`eu.`·`apac.`, `models/`, `<vendor>/`)를 떼고, 끝의 `-YYYYMMDD`, `@…`, `-v\d+(:\d+)?`, `:latest`를 뗀다. 그 뒤 지금의 접두어·조각 창 규칙을 쓴다. 늘 '같음' 쪽으로 기운다.
 - 회귀 시험: `router` 표 시험 `same_model_ignores_spelling_variants`(지금 다르게 보는 위 쌍이 모두 같음. `vendor/fam-4-5`와 `fam-4-5`는 지금도 통과하므로 지킴 사례로만 둔다)와 지킴 시험 `same_model_keeps_tiers_apart`(`fam-2-pro`와 `fam-2-lite`는 다름).
-- 비교 시험: `crates/orch-engine/tests/router_parity.rs@3a7645c`(`same_model`).
+- 비교 시험: `crates/orch-engine/tests/router_parity.rs@3a7645c`(`same_model`). #111는 이 차이를 `router_parity.rs`의 `GA-1`(`.`·`_`도 조각을 나눔)과 `GA-2`(조각이 같으면 같은 모델)로 적었다(`crates/orch-engine/tests/router_parity.rs:49-52@8d167f0`).
 - 결정 대기: 넓힌 '같음' 규칙 때문에 일부 판정이 결정 3번(교차 판정)으로 인정되지 않아 기다림이 조금 늘어도 되는지. 안전이 아니라 처리량의 비용이므로 권장은 받아들이는 것이다.
 
 ### P4b-08
@@ -309,7 +312,7 @@
 
 - 참조: `src/orch/judge.py:978-991`(`_outside`)
 - 결함: 앞의 `file://`만 떼고 나머지를 스냅숏 기준 상대 경로로 읽는다. 그래서 authority가 `localhost`인 URI, 슬래시가 하나뿐인 `file:` URI, 대문자 scheme이 스냅숏 안으로 계산된다. claude Read나 agy `read_file`이 이런 URI를 받는지는 기록이 없다(P0 확인). 받는다면 R0 판정자가 스냅숏 밖을 읽어도 들키지 않아 읽기 전용 잠금과 블라인드가 깨진다.
-- Rust: 결함을 옮김(일부). `crates/orch-engine/src/manager/turn/events.rs:69-77@3a7645c`는 `localhost` URI와 슬래시 하나 URI를 안으로 친다. 대문자 scheme은 `://`가 남아 밖으로 친다.
+- Rust: 결함을 옮김(일부). `crates/orch-engine/src/manager/turn/events.rs:69-77@3a7645c`는 `localhost` URI와 슬래시 하나 URI를 안으로 친다. 대문자 scheme은 `://`가 남아 밖으로 친다. 고치는 중: #113(커밋 `f733906`). `file://` 뒤가 `/`로 시작하지 않는 URI, 다른 scheme, 대소문자와 상관없이 `file:`이 남은 꼴은 알 수 없는 읽기로 받지 않고, 퍼센트 인코딩을 푼 꼴도 스냅숏 안에 있어야 한다(`crates/orch-engine/src/manager/turn/events.rs:96-118@a15601b`, 시험 `judge_paths_fail_closed_on_hosts_escapes_braces_search_patterns_and_bare_inputs`). 블록과 다른 점: authority가 `localhost`인 URI와 대문자 `FILE:`도 경로로 읽지 않고 턴을 끝낸다.
 - 해야 할 동작: 한 번 엄격하게 해석한다. 문자열이 scheme(`^[A-Za-z][A-Za-z0-9+.-]*:`)으로 시작하면 대소문자를 가리지 않는 `file:`에 authority가 비었거나 `localhost`인 것만 받고, 퍼센트 인코딩을 푼 뒤 절대 경로여야 한다. 다른 scheme이나 꼴은 밖이다. 그다음 지금의 `contained()` 검사를 쓴다. 떼어 낼 접두어를 하나 더 늘리는 식으로는 고치지 않는다.
 - 회귀 시험: `events` 표 시험 `file_uri_forms_outside_the_snapshot`은 `file://localhost/<밖>`, `file:/<밖>`, `FILE:///<밖>`, `file:///<root>/%2E%2E/x`가 밖이고 `file:///<root>/a.py`가 안인지 본다.
 - 비교 시험: 없음. `manager/turn/events.rs`에는 비교 시험이 없다.
@@ -321,7 +324,7 @@
 
 - 참조: `src/orch/judge.py:116-119`, `src/orch/judge.py:525-549`, `src/orch/judge.py:1155-1159`, `src/orch/sizing.py:77-114`
 - 결함: 잘린 파일의 머리말 목록이 200개나 8,000바이트를 넘으면 '… 외 N개'로만 세어진 파일은 must_read가 아니다. 또 must_read는 의존성 목록 파일을 모두 빼는데, 그 목록에 `package.json`(scripts)과 `*.gemspec`(Ruby 코드)도 있다. 그래서 판정자가 읽지 않은 실행 코드가 있어도 PASS가 받아들여질 수 있다.
-- Rust: 결함을 옮김(#88 줄). `crates/orch-engine/src/manager/blind.rs:176-190@a21dfdf`(must_read가 의존성 목록 파일을 뺀다), `crates/orch-engine/src/manager/diff_view.rs:233-251@a21dfdf`(목록이 차면 이름이 안 나온 파일은 `named_cut_paths`에 없다), `crates/orch-engine/src/manager/blind.rs:425-432@a21dfdf`. #87 줄은 아직 잘린 diff가 없다. `crates/orch-engine/src/manager/blind.rs:40-52@3a7645c`는 80,000바이트를 넘거나 바이너리 패치가 있는 diff를 판정하지 않고 돌려보낸다.
+- Rust: 결함을 옮김(#88 줄). `crates/orch-engine/src/manager/blind.rs:176-190@a21dfdf`(must_read가 의존성 목록 파일을 뺀다), `crates/orch-engine/src/manager/diff_view.rs:233-251@a21dfdf`(목록이 차면 이름이 안 나온 파일은 `named_cut_paths`에 없다), `crates/orch-engine/src/manager/blind.rs:425-432@a21dfdf`. #87 줄은 아직 잘린 diff가 없다. `crates/orch-engine/src/manager/blind.rs:40-52@3a7645c`는 80,000바이트를 넘거나 바이너리 패치가 있는 diff를 판정하지 않고 돌려보낸다. 고치는 중(일부): #111(커밋 `9cd4055`, #91 줄). 머리말 목록이 찬 뒤에 나온 파일, UTF-8이 아니거나 읽지 못한 경로처럼 이름을 댈 수 없는 잘린 텍스트 파일이 있으면 `DiffView.unverified_cut`을 켜고 PASS를 `Unverified`로 돌린다(`crates/orch-engine/src/manager/diff_view.rs:259-265@8d167f0`, `crates/orch-engine/src/manager/blind.rs:430-434@8d167f0`). 남은 것: must_read가 아직 의존성 목록 파일을 모두 뺀다(`crates/orch-engine/src/manager/blind.rs:178-190@8d167f0`). 블록과 다른 점: '검토하기에 너무 큼' 보류가 아니라 기존 DN-26 `Unverified` 보류를 쓴다.
 - 해야 할 동작: must_read에서는 생성된 잠금 파일만 뺀다. 실행 가능한 내용이 있는 목록 파일(`package.json`, `*.gemspec`, `setup.py`, `build=`가 있는 `Cargo.toml`)은 잘렸으면 읽어야 한다. 크기 계산이 쓰는 `sizing::is_dependency_manifest`는 그대로 두고, `blind.rs`에 잠금 파일만 고르는 판정을 따로 둔다. 머리말 목록이 차서 이름이 안 나온 잘린 파일이 하나라도 있으면 PASS를 받지 않고 '검토하기에 너무 큼'으로 카드를 보류한다.
 - 회귀 시험: `blind`의 `unnamed_cut_file_holds_the_card`(파일 300개짜리 diff에서 마지막 파일 이름이 안 나오면 PASS가 아니라 보류), `cut_package_json_is_must_read`.
 - 비교 시험: 없음. 고칠 곳은 `manager/blind.rs`이고 비교 시험이 없다. `crates/orch-engine/tests/diff_view_parity.rs@a21dfdf`와 `crates/orch-engine/tests/sizing_parity.rs@a21dfdf`가 보는 diff 보기와 의존성 목록은 바꾸지 않는다.
@@ -357,10 +360,10 @@
 
 - 참조: `src/orch/redact.py:76-158`(`PATTERNS`, 이름 칸 규칙은 `src/orch/redact.py:147-157`)
 - 결함: 앞에 `Bearer`가 없는 JWT, `scheme://user:비밀번호@host` 꼴의 비밀번호, 한 번 더 문자열로 감싼 JSON 안의 `password`·`api_key`를 가리지 못한다. 이름 칸 규칙이 이름과 `:` 사이에 `["']?`만 허용해서 `\"` 꼴을 못 읽는다. 스트리밍 조각 문제는 이미 해결돼 있다(7절).
-- Rust: 결함을 옮김. `crates/orch-engine/src/redact.rs:451-472@3a7645c`. Rust는 작업자 stdout 줄이나 stderr 전체에 걸리는 것이 있으면 턴을 `SensitiveOutput`으로 멈춘다(`crates/orch-engine/src/manager/turn/events.rs:222-224@3a7645c`, `crates/orch-engine/src/manager/turn.rs:278-280@3a7645c`).
+- Rust: 결함을 옮김. `crates/orch-engine/src/redact.rs:451-472@3a7645c`. Rust는 작업자 stdout 줄이나 stderr 전체에 걸리는 것이 있으면 턴을 `SensitiveOutput`으로 멈춘다(`crates/orch-engine/src/manager/turn/events.rs:222-224@3a7645c`, `crates/orch-engine/src/manager/turn.rs:278-280@3a7645c`). 고치는 중(일부): #111(커밋 `6eca8a3`, #91 줄)가 `jwt`와 `url_password` 패턴을 더했다(`crates/orch-engine/src/redact.rs:539-556@8d167f0`). 남은 것: 이름 칸 규칙이 `\"`로 감싼 JSON을 읽게 하는 일. 블록과 다른 점: 주소 비밀번호는 무작위로 보일 때만 가린다. 또 가리기만 하는 등급을 두지 않아서, 새 두 패턴도 `redact::find`를 쓰는 모든 곳(비실행 검사의 `secret`, #87 줄과 합친 뒤의 `SensitiveOutput` 멈춤)에 걸린다. 결정 대기의 권장과 다르다.
 - 해야 할 동작: `jwt` 패턴(`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`, 원하면 디코드한 머리에 `alg`가 있는지까지)과 비밀번호 부분만 가리는 `url_userinfo`를 더한다. 이름과 구분자 둘레에 `\\*["']`를 받아서 감싼 JSON도 맞게 한다. 개인정보는 넣지 않는다.
 - 회귀 시험: `redact`의 `masks_jwt_url_password_and_escaped_json`(놓친 세 경우)과 음성 사례(`eyJ`로 시작하는 낱말, 비밀번호 없는 주소).
-- 비교 시험: `crates/orch-engine/tests/redact_parity.rs@3a7645c`(`redact`, `find`).
+- 비교 시험: `crates/orch-engine/tests/redact_parity.rs@3a7645c`(`redact`, `find`). #111는 새 두 패턴을 `redact_parity.rs`의 `GA-3`(주소 비밀번호)과 `GA-4`(JWT)로 적었다(`crates/orch-engine/tests/redact_parity.rs:162-173@8d167f0`).
 - 결정 대기: 작업자 출력에서 JWT나 주소 비밀번호가 보이면 지금 규칙대로 시도를 멈출지, 가리기만 할지. 지금 규칙으로는 웹 프로젝트 테스트 픽스처의 JWT 때문에 시도가 멈출 수 있다. 권장은 새 두 패턴을 가리기만 하는 등급으로 두는 것이다. 개인정보(이메일, 전화번호) 가리기는 DESIGN §6.4 범위 밖이라 넣지 않기를 권한다.
 
 ### P4b-14
@@ -381,7 +384,7 @@
 
 - 참조: `src/orch/human/server.py:497-516`, `src/orch/human/server.py:650-664`
 - 결함: 시간 제한이 읽기 한 번마다(10초, DENY 상대는 1초) 걸려서, 같은 사용자 프로세스가 아주 천천히 보내는 연결이 메시지 상한에 닿을 때까지 자리 하나를 오래 잡는다. 자리 16개가 다 차면 `orch stop`은 정지 파일로 물러나는데(DESIGN §11.2), 그 파일은 재시작과 새 배치 전에만 읽으므로 도는 작업자가 바로 멈추지 않는다.
-- Rust: 결함을 옮김. `crates/orch-engine/src/human/server.rs:56@3a7645c`, `crates/orch-engine/src/human/server.rs:573-598@3a7645c`(읽기마다 시간 제한), `crates/orch-engine/src/human/server.rs:634-641@3a7645c`(스트리밍 연결은 제한 없이 자리를 잡는다).
+- Rust: 결함을 옮김. `crates/orch-engine/src/human/server.rs:56@3a7645c`, `crates/orch-engine/src/human/server.rs:573-598@3a7645c`(읽기마다 시간 제한), `crates/orch-engine/src/human/server.rs:634-641@3a7645c`(스트리밍 연결은 제한 없이 자리를 잡는다). 고치는 중(일부): #111(커밋 `70dc3ea`, `946e035`). 요청 한 줄은 기다림까지 포함해 읽기 시한 안에 다 와야 하고, DENY 상대의 시한은 1초다(`crates/orch-engine/src/human/server.rs:597-602@8d167f0`, `crates/orch-engine/src/human/server.rs:627-640@8d167f0`, 시험 `a_trickled_line_is_cut_off_at_the_read_timeout`). 답을 읽지 않고 줄만 보내는 스트림 구독자는 끊는다. 남은 것: 스트리밍이 아닌 요청 몫으로 자리 남기기(스트리밍 구독자는 `MAX_CONNECTIONS - 2`까지)와 `stop_is_served_while_slots_trickle`.
 - 해야 할 동작: 요청마다 전체 시간 제한을 둔다(첫 바이트부터 줄 끝까지 `read_timeout` 안, DENY 상대는 모두 합쳐 1초). 스트리밍이 아닌 요청 몫으로 자리를 둘 이상 남겨 `stop`과 `status`가 늘 들어오게 하고, 스트리밍 구독자는 `MAX_CONNECTIONS - 2`까지만 받는다. 이 한도는 TUI가 여는 창 수보다 커야 하므로 팀 B TUI의 `EngineLink`와 맞춘다.
 - 회귀 시험: `server`의 `stop_is_served_while_slots_trickle`은 천천히 보내는 연결 16개(또는 스트림 14개와 느린 연결)를 연 뒤에도 `stop` 요청이 2초 안에 답을 받고, 느린 DENY 상대가 1초쯤 안에 닫히는지 본다.
 - 비교 시험: 없음. 사람 소켓 서버에는 비교 시험이 없다.
@@ -393,7 +396,7 @@
 
 - 참조: `src/orch/proc.py:486-531`(`terminate`)
 - 결함: `poll()`이 리더를 이미 거둔 뒤에도 남은 그룹에 `killpg`를 보낸다. 그룹이 오래전에 비었다면 그 번호가 다른 그룹에 다시 쓰였을 수 있다.
-- Rust: 작업자·판정자 턴은 이미 맞음(`crates/orch-engine/src/manager/turn/process.rs:77-93@3a7645c`, `waitid(WNOWAIT)`). 로컬 pytest 검사 실행부는 결함을 옮김. `crates/orch-engine/src/manager/local.rs:328-341@3a7645c`(같은 내용이 `crates/orch-engine/src/manager/local.rs:334-347@9486a9a`)는 `try_wait()`로 거둔 뒤 `killpg(SIGKILL)`을 보낸다. 틈은 좁다.
+- Rust: 작업자·판정자 턴은 이미 맞음(`crates/orch-engine/src/manager/turn/process.rs:77-93@3a7645c`, `waitid(WNOWAIT)`). 로컬 pytest 검사 실행부는 결함을 옮김. `crates/orch-engine/src/manager/local.rs:328-341@3a7645c`(같은 내용이 `crates/orch-engine/src/manager/local.rs:334-347@9486a9a`)는 `try_wait()`로 거둔 뒤 `killpg(SIGKILL)`을 보낸다. 틈은 좁다. 고치는 중: #101(커밋 `09e8f06`, #92 줄). `waitid(WNOWAIT)` 도우미로 종료를 보고(`crates/orch-engine/src/manager/local.rs:254-276@09e8f06`) 리더를 거두기 전에 `killpg`를 보낸다(`crates/orch-engine/src/manager/local.rs:363-378@09e8f06`). 도우미는 공유 모듈이 아니라 `local.rs` 안에 따로 있다. 남은 것: #87 줄(`3a7645c`)의 같은 코드, 회귀 시험(#101은 이 동작의 시험을 더하지 않았다).
 - 해야 할 동작: `local.rs`의 `execute()`에서 WNOWAIT 도우미로 종료를 알아내고(`turn::process::sys::exited`를 공유 모듈로 옮긴다), 리더를 거두기 전에 `killpg`를 보낸 뒤 `wait()`한다. 거둔 뒤에는 그룹이 있는지만 본다.
 - 회귀 시험: `local`의 `check_runner_kills_group_before_reaping`은 리더보다 오래 사는 자식을 둔 pytest에서 `execute`가 끝나면 그룹이 없고, `killpg` 전까지 리더가 좀비로 남아 있었는지(시험 고리 안에서 `waitid WNOWAIT`로) 본다. 아니면 `local.rs`가 공유 도우미를 쓰는지 보는 구조 시험을 둔다.
 - 비교 시험: 없음. `manager/local.rs`에는 비교 시험이 없다.
@@ -405,10 +408,10 @@
 
 - 참조: `src/orch/peercheck.py:256`, `src/orch/peercheck.py:688-689`
 - 결함: `tpgid <= 0`을 None으로 바꾸고, None이면 앞쪽 그룹 검사를 건너뛴다. 그래서 tty가 있고 앞쪽 그룹을 모르는 상대가 OPERATE를 받는다. DESIGN은 상대 검사를 자물쇠가 아니라 속도를 늦추는 장치로 본다.
-- Rust: 결함을 옮김. `crates/orch-engine/src/peercheck.rs:250@3a7645c`, `crates/orch-engine/src/peercheck.rs:688-698@3a7645c`.
+- Rust: 결함을 옮김. `crates/orch-engine/src/peercheck.rs:250@3a7645c`, `crates/orch-engine/src/peercheck.rs:688-698@3a7645c`. 고치는 중: #111(커밋 `516555a`). 전경 확인이 켜져 있고 tty는 있는데 tpgid를 모르면 READONLY `terminal_foreground_unknown:pgid=N`이다(`crates/orch-engine/src/peercheck.rs:693-705@8d167f0`, 시험 `a_terminal_with_an_unknown_foreground_group_is_read_only`). 남은 것: 블록이 넣기 전에 하라고 한 맥 TUI 확인은 그 PR에 기록이 없다.
 - 해야 할 동작: tty가 있고 tpgid가 None이면 READONLY 이유 `terminal_foreground_unknown`을 더한다. 실제 터미널에서 ps가 tpgid를 0으로 내면 조작 권한을 잃을 수 있으므로, 넣기 전에 맥에서 TUI로 확인한다.
 - 회귀 시험: `peercheck`의 `unknown_foreground_is_readonly`는 `ProcRow { tty: Some(..), tpgid: None }`이 READONLY인지 본다.
-- 비교 시험: `crates/orch-engine/tests/peercheck_parity.rs@3a7645c`(`parse_ps`, `check_human_peer`).
+- 비교 시험: `crates/orch-engine/tests/peercheck_parity.rs@3a7645c`(`parse_ps`, `check_human_peer`). #111는 이 차이를 `peercheck_parity.rs`의 `GA-6`으로 적었다(`crates/orch-engine/tests/peercheck_parity.rs:86-89@8d167f0`).
 - 결정: 없음.
 
 ### P4b-18
