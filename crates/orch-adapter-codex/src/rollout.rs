@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limit {
@@ -15,8 +15,13 @@ pub struct Limit {
     pub resets_at: Option<i64>,
 }
 
+/// Directory entries one search may read inside this session's date folders.
+const SEARCH_BUDGET: usize = 50_000;
+
 #[derive(Default)]
 pub(crate) struct Rollout {
+    /// Wall-clock start of the worker; bounds the date folders searched.
+    started: Option<SystemTime>,
     file: Option<RolloutFile>,
     last_search: Option<(Instant, Duration)>,
     tail: Vec<u8>,
@@ -49,10 +54,44 @@ impl RolloutFile {
     }
 }
 
+/// Gregorian date of a day count since 1970-01-01 (H. Hinnant's `civil_from_days`).
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+fn day_number(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| (d.as_secs() / 86_400) as i64)
+}
+
+/// The date folders (`YYYY/MM/DD`) this session can have written, oldest first. Codex
+/// names them by local date, so one extra day on each side covers every UTC offset.
+/// Older history is never scanned, however large a long-used login home grows.
+pub(crate) fn session_days(started: SystemTime, now: SystemTime) -> Vec<String> {
+    let (first, last) = (day_number(started), day_number(now));
+    (first.min(last) - 1..=first.max(last) + 1)
+        .map(|day| {
+            let (y, m, d) = civil(day);
+            format!("{y:04}/{m:02}/{d:02}")
+        })
+        .collect()
+}
+
 // The sole allowed layout is sessions/YYYY/MM/DD/rollout-...-<thread UUID>.jsonl.
+// Only the given date folders are entered; their parents are still checked for links.
 fn find(
     path: &Path,
     depth: usize,
+    prefix: &str,
+    days: &[String],
     suffix: &str,
     budget: &mut usize,
     require_unique: bool,
@@ -84,12 +123,22 @@ fn find(
         } else if name.len() == if depth == 0 { 4 } else { 2 }
             && name.bytes().all(|b| b.is_ascii_digit())
         {
-            entries.push(entry.path());
+            let rel = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if days.iter().any(|day| {
+                day.strip_prefix(rel.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            }) {
+                entries.push((entry.path(), rel));
+            }
         }
     }
     entries.sort_unstable();
-    for dir in entries.iter().rev() {
-        if let Some(path) = find(dir, depth + 1, suffix, budget, require_unique)? {
+    for (dir, rel) in entries.iter().rev() {
+        if let Some(path) = find(dir, depth + 1, rel, days, suffix, budget, require_unique)? {
             if found.replace(path).is_some() {
                 return Err(Failure::Drift);
             }
@@ -122,9 +171,18 @@ fn check_service_tier(settings: &Value) -> Result<(), Failure> {
 }
 
 impl Rollout {
+    /// A rollout tracker for a worker that starts now.
+    pub(crate) fn starting_now() -> Self {
+        Self {
+            started: Some(SystemTime::now()),
+            ..Self::default()
+        }
+    }
+
     fn locate(
         &mut self,
         login: &Path,
+        days: &[String],
         id: &str,
         eof: bool,
         mut budget: usize,
@@ -146,6 +204,8 @@ impl Rollout {
         let path = match find(
             &login.join("sessions"),
             0,
+            "",
+            days,
             &format!("-{id}.jsonl"),
             &mut budget,
             eof,
@@ -169,7 +229,9 @@ impl Rollout {
     }
 
     pub fn observe(&mut self, launch: &Prepared<'_>, id: &str, eof: bool) -> Result<(), Failure> {
-        self.locate(&launch.login, id, eof, 50_000, Instant::now())?;
+        let started = *self.started.get_or_insert_with(SystemTime::now);
+        let days = session_days(started, SystemTime::now());
+        self.locate(&launch.login, &days, id, eof, SEARCH_BUDGET, Instant::now())?;
         let Some(mut log) = self.file.take() else {
             return Ok(());
         };
@@ -327,10 +389,20 @@ mod tests {
         run(&launch)
     }
 
+    /// Yesterday, today and tomorrow (UTC) as date folders.
+    fn around_today() -> Vec<String> {
+        let now = SystemTime::now();
+        session_days(now, now)
+    }
+
+    fn days(list: &[&str]) -> Vec<String> {
+        list.iter().map(|d| d.to_string()).collect()
+    }
+
     // Observe an already valid session twice without starting a worker or using a timer.
     fn observe_after(change: impl FnOnce(&Path), eof: bool) -> Result<bool, Failure> {
         with_launch(|launch| {
-            let dir = launch.login.join("sessions/2026/01/17");
+            let dir = launch.login.join("sessions").join(&around_today()[1]);
             fs::create_dir_all(&dir).unwrap();
             let path = dir.join("rollout-test-id.jsonl");
             let meta = r#"{"type":"session_meta","payload":{"id":"id","model_provider":"openai"}}"#;
@@ -423,9 +495,9 @@ mod tests {
 
     #[test]
     fn final_evidence_must_identify_exactly_one_rollout_across_dates() {
-        for day in ["17", "16"] {
+        for day in around_today() {
             let duplicate = |path: &Path| {
-                let dir = path.parent().unwrap().parent().unwrap().join(day);
+                let dir = path.ancestors().nth(4).unwrap().join(&day);
                 fs::create_dir_all(&dir).unwrap();
                 fs::copy(path, dir.join("rollout-duplicate-id.jsonl")).unwrap();
             };
@@ -436,7 +508,7 @@ mod tests {
     #[test]
     fn an_ambiguous_final_search_cannot_pick_one_of_two_new_files() {
         with_launch(|launch| {
-            let dir = launch.login.join("sessions/2026/01/17");
+            let dir = launch.login.join("sessions").join(&around_today()[2]);
             fs::create_dir_all(&dir).unwrap();
             for name in ["rollout-one-id.jsonl", "rollout-two-id.jsonl"] {
                 fs::write(dir.join(name), "").unwrap();
@@ -490,6 +562,7 @@ mod tests {
     #[test]
     fn retries_are_throttled_but_eof_always_checks_for_a_late_rollout() {
         let now = Instant::now();
+        let day = days(&["2026/01/17"]);
         for initial_budget in [0, 10] {
             let root = tempfile::tempdir().unwrap();
             let login = root.path();
@@ -497,12 +570,12 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let mut rollout = Rollout::default();
             rollout
-                .locate(login, "id", false, initial_budget, now)
+                .locate(login, &day, "id", false, initial_budget, now)
                 .unwrap();
             fs::write(dir.join("rollout-late-id.jsonl"), "").unwrap();
-            rollout.locate(login, "id", false, 10, now).unwrap();
+            rollout.locate(login, &day, "id", false, 10, now).unwrap();
             assert!(rollout.file.is_none());
-            rollout.locate(login, "id", true, 10, now).unwrap();
+            rollout.locate(login, &day, "id", true, 10, now).unwrap();
             assert!(rollout.file.is_some());
         }
     }
@@ -514,10 +587,12 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut rollout = Rollout::default();
         let start = Instant::now();
+        let day = days(&["2026/01/17"]);
         let mut check = |ms| {
             rollout
                 .locate(
                     root.path(),
+                    &day,
                     "id",
                     false,
                     10,
@@ -536,21 +611,82 @@ mod tests {
     #[test]
     fn drift_is_immediate_and_the_final_search_still_enforces_its_budget() {
         let now = Instant::now();
+        let day = days(&["2026/01/17"]);
         let root = tempfile::tempdir().unwrap();
         let login = root.path();
         let sessions = login.join("sessions");
         fs::write(&sessions, "").unwrap();
         assert_eq!(
-            Rollout::default().locate(login, "id", false, 10, now),
+            Rollout::default().locate(login, &day, "id", false, 10, now),
             Err(Failure::Drift)
         );
         fs::remove_file(&sessions).unwrap();
         fs::create_dir_all(sessions.join("2026")).unwrap();
         let mut rollout = Rollout::default();
-        rollout.locate(login, "id", false, 0, now).unwrap();
+        rollout.locate(login, &day, "id", false, 0, now).unwrap();
         assert_eq!(
-            rollout.locate(login, "id", true, 0, now),
+            rollout.locate(login, &day, "id", true, 0, now),
             Err(Failure::OutputTooLarge)
+        );
+        // A linked date folder inside the window is drift, not an empty search.
+        fs::create_dir_all(sessions.join("2026/02")).unwrap();
+        std::os::unix::fs::symlink(sessions.join("2026/02"), sessions.join("2026/01")).unwrap();
+        assert_eq!(
+            Rollout::default().locate(login, &day, "id", true, 10, now),
+            Err(Failure::Drift)
+        );
+    }
+
+    #[test]
+    fn session_days_span_the_run_with_a_day_of_slack_on_each_side() {
+        let at = |days: u64, secs: u64| UNIX_EPOCH + Duration::from_secs(days * 86_400 + secs);
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(19_782), (2024, 2, 29));
+        assert_eq!(
+            session_days(at(20_801, 0), at(20_801, 86_399)),
+            days(&["2026/12/13", "2026/12/14", "2026/12/15"])
+        );
+        assert_eq!(
+            session_days(at(20_818, 82_800), at(20_819, 3_600)),
+            days(&["2026/12/30", "2026/12/31", "2027/01/01", "2027/01/02"])
+        );
+        // A clock that steps backwards still covers both readings.
+        assert_eq!(session_days(at(20_819, 0), at(20_818, 0)).len(), 4);
+    }
+
+    #[test]
+    fn a_large_history_outside_the_session_days_is_never_read() {
+        let now = Instant::now();
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        // Far more old entries than the budget, in another year and on an older day.
+        for old in ["2020/01/01", "2026/01/15"] {
+            let dir = login.join("sessions").join(old);
+            fs::create_dir_all(&dir).unwrap();
+            for n in 0..40 {
+                fs::write(dir.join(format!("rollout-old-{n}.jsonl")), "").unwrap();
+            }
+        }
+        let dir = login.join("sessions/2026/01/17");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("rollout-new-id.jsonl"), "").unwrap();
+        let window = days(&["2026/01/16", "2026/01/17", "2026/01/18"]);
+        let mut rollout = Rollout::default();
+        rollout.locate(login, &window, "id", true, 10, now).unwrap();
+        assert!(rollout.file.is_some());
+        // The same budget over the whole history overflows.
+        let everything = days(&["2020/01/01", "2026/01/15", "2026/01/17"]);
+        assert_eq!(
+            Rollout::default().locate(login, &everything, "id", true, 10, now),
+            Err(Failure::OutputTooLarge)
+        );
+        // A duplicate inside the window is still refused.
+        let dir = login.join("sessions/2026/01/18");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("rollout-copy-id.jsonl"), "").unwrap();
+        assert_eq!(
+            Rollout::default().locate(login, &window, "id", true, 10, now),
+            Err(Failure::Drift)
         );
     }
 
