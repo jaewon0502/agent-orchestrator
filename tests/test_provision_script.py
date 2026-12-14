@@ -14,9 +14,11 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -32,12 +34,68 @@ CODE = Path("opt/agent-orchestrator/src")
 MANIFEST = Path("opt/agent-orchestrator/MANIFEST.sha256")
 STATE = Path("var/lib/orch-metrics")
 SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
-DEFAULT_EXEC = (
-    "/usr/bin/python3 -s -P -m orch.measure.record linux --interval 5 --hours 24 "
-    "--out /var/lib/orch-metrics/p0-linux.jsonl"
-)
 KEY_RE = re.compile(r"^[a-z0-9_.-]+=")
 ON_LINUX = sys.platform.startswith("linux")
+EXEC_PATH_RE = re.compile(r"/[A-Za-z0-9._/+@-]+")
+
+
+def root_only(path: str, kind: str = "x") -> str | None:
+    """Python twin of the script's ``root_chain``: the path ``path`` resolves to when root
+    alone can change it (every directory passed and symlink followed from / root-owned, no
+    directory and not the end group/other-writable, the end of ``kind``), else None."""
+
+    def ok(node: str, link: bool = False) -> bool:
+        st = os.lstat(node)
+        return st.st_uid == 0 and (link or not st.st_mode & 0o022)
+
+    if not path.startswith("/"):
+        return None
+    try:
+        if not ok("/"):
+            return None
+        todo = [n for n in reversed(path.split("/")) if n]
+        cur, hops = "", 0
+        while todo:
+            name = todo.pop()
+            if name == ".":
+                continue
+            if name == "..":
+                cur = cur.rsplit("/", 1)[0]
+                continue
+            node = f"{cur}/{name}"
+            if os.path.islink(node):
+                hops += 1
+                if not ok(node, link=True) or hops > 40:
+                    return None
+                target = os.readlink(node)
+                if target.startswith("/"):
+                    cur = ""
+                todo += [n for n in reversed(target.split("/")) if n]
+                continue
+            if not ok(node) or (todo and not os.path.isdir(node)):
+                return None
+            cur = node
+    except OSError:
+        return None
+    real = cur or "/"
+    if kind == "d":
+        good = os.path.isdir(real)
+    else:
+        good = os.path.isfile(real) and (kind == "f" or os.access(real, os.X_OK))
+    return real if good else None
+
+
+def unit_python(given: str) -> str:
+    """What ExecStart holds for ``--python given``: the resolved file once root alone can
+    change it (owner decision: pin the real interpreter), else the given path."""
+    real = root_only(given)
+    return real if real and EXEC_PATH_RE.fullmatch(real) else given
+
+
+DEFAULT_EXEC = (
+    f"{unit_python('/usr/bin/python3')} -s -P -m orch.measure.record linux --interval 5 --hours 24 "
+    "--out /var/lib/orch-metrics/p0-linux.jsonl"
+)
 
 # --------------------------------------------------------------------- helpers
 
@@ -84,6 +142,45 @@ def run(bash: str, tmp: Path, *args: str, path: str = SAFE_PATH, **extra: str) -
         text=True,
         timeout=120,
     )
+
+
+def script_with(
+    bash: str, tmp: Path, code: str, *args: str, path: str = SAFE_PATH, **extra: str
+) -> subprocess.CompletedProcess:
+    """Run the script's own text up to its final ``main "$@"``, then ``code``: shell
+    functions defined there replace the script's (``FAKE_ROOT``, ``FAKE_LINUX``), and
+    ``code`` calls ``main "$@"`` or single functions."""
+    head, sep, tail = SCRIPT.read_text().rpartition('\nmain "$@"\n')
+    assert sep and not tail.strip()
+    patched = tmp / "provision-patched.sh"
+    patched.write_text(f"{head}\n{code}\n")
+    home = tmp / "home"
+    home.mkdir(exist_ok=True)
+    return subprocess.run(
+        [bash, str(patched), *args],
+        cwd=tmp,
+        env=_env(home, path, **extra),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+# Every path counts as root-owned, mode 755, but the "path=uid mode" lines in $FAKE_META.
+FAKE_ROOT = r"""
+node_meta() {
+  local line
+  while IFS= read -r line; do
+    if [ "${line%%=*}" = "$1" ]; then printf '%s' "${line#*=}"; return 0; fi
+  done <<<"${FAKE_META:-}"
+  [ -e "$1" ] || [ -L "$1" ] || return 1
+  printf '0 755'
+}
+"""
+# apply and --check check and run the interpreter only on Linux.
+FAKE_LINUX = r"""
+uname() { if [ "$*" = -s ]; then echo Linux; else command uname "$@"; fi; }
+"""
 
 
 def render(bash: str, tmp: Path, *extra: str) -> tuple[Path, subprocess.CompletedProcess]:
@@ -245,7 +342,16 @@ def test_whole_file_has_no_pipe_to_shell_or_world_writable():
 
 def test_rm_rf_only_on_own_temp_dir():
     hits = [ln.strip() for ln in code_lines() if "rm -rf" in ln]
-    assert hits == ['rm -rf -- "${tmp:?}"']
+    assert hits == ['if [ -n "$OWN_TMP" ]; then rm -rf -- "${OWN_TMP:?}"; fi']
+    assignments = {ln.strip() for ln in code_lines() if re.match(r"\s*OWN_TMP=", ln)}
+    assert assignments == {
+        'OWN_TMP=""',
+        'OWN_TMP=$(mktemp "$(dirname "$path")/.orch-provision.XXXXXX")',
+        "OWN_TMP=$(mktemp -d)",
+    }
+    # One trap removes it on every exit, an interrupt included.
+    for line in ("trap drop_tmp EXIT", "trap 'exit 129' HUP", "trap 'exit 130' INT", "trap 'exit 143' TERM"):
+        assert line in code_lines(), line
 
 
 def test_cli_is_only_asked_for_its_version():
@@ -295,6 +401,9 @@ def test_help(bash, tmp_path):
         ["--dry-run", "--cgroup", "../x"],
         ["--dry-run", "--cgroup", "a%b"],
         ["--dry-run", "--cgroup", "a b"],
+        # The recorder's argparse would take these for options and stop at start (P3-D5).
+        ["--dry-run", "--cgroup=--hours"],
+        ["--dry-run", "--cgroup", "-x"],
     ],
 )
 def test_usage_errors(bash, tmp_path, args):
@@ -510,10 +619,11 @@ def test_options_reach_execstart(bash, tmp_path):
     )
     assert res.returncode == 0, res.stderr
     svc = parse_unit((root / UNIT).read_text())["Service"]
+    # --cgroup=GLOB, so argparse never reads a glob as an option (P3-D5).
     assert svc["ExecStart"] == [
-        "/usr/local/bin/python3.12 -s -P -m orch.measure.record linux --interval 10 --hours 0.5 "
-        "--out /var/lib/orch-metrics/vm1-day2.jsonl "
-        "--cgroup system.slice/orch-w*.service --cgroup system.slice/agy-w*.service"
+        f"{unit_python('/usr/local/bin/python3.12')} -s -P -m orch.measure.record linux --interval 10 "
+        "--hours 0.5 --out /var/lib/orch-metrics/vm1-day2.jsonl "
+        "--cgroup=system.slice/orch-w*.service --cgroup=system.slice/agy-w*.service"
     ]
 
 
@@ -650,6 +760,73 @@ def test_a_stored_value_is_validated_again(bash, tmp_path):
     assert res.returncode == 2 and "--python must be an absolute path" in res.stderr
 
 
+@pytest.mark.parametrize("mode", ["check", "apply"])
+def test_stored_options_are_read_after_the_host_checks(bash, tmp_path, mode):
+    """P3-D3: apply-options is read only after preflight, so a host that apply and --check
+    refuse never gets its stored values used (a bad one would be a usage error, exit 2)."""
+    root, res = render(bash, tmp_path)
+    assert res.returncode == 0, res.stderr
+    (root / OPTIONS).write_text("hours=x\n")
+    fedora = tmp_path / "os-release-fedora"
+    fedora.write_text("ID=fedora\n")
+    args = ["--check"] if mode == "check" else ["--dry-run", "--src", str(SRC)]
+    res = run(bash, tmp_path, *args, "--root", str(root), ORCH_OS_RELEASE=str(fedora))
+    assert res.returncode == 4, (res.stdout, res.stderr)
+    assert "fedora" in res.stderr and "--hours" not in res.stderr
+
+
+def _load_options(bash: str, tmp: Path, meta: dict[Path, str]) -> subprocess.CompletedProcess:
+    """load_stored_options on the host (no --root), the target tree under tmp/target and
+    ownership faked: root, mode 755, but for the paths in ``meta``."""
+    opts = tmp / "target" / OPTIONS
+    opts.parent.mkdir(parents=True)
+    opts.write_text("python=/usr/local/bin/python3.12\nrecord_name=vm1\n")
+    code = (
+        FAKE_ROOT
+        + 'p() { printf "%s%s" "$FAKE_TARGET" "$1"; }\n'
+        + 'load_stored_options\nprintf "python=%s\\n" "${STORED[python]-}"'
+    )
+    fake_meta = "\n".join(f"{tmp / 'target' / path}={v}" for path, v in meta.items())
+    return script_with(bash, tmp, code, FAKE_META=fake_meta, FAKE_TARGET=str(tmp / "target"))
+
+
+@pytest.mark.parametrize(
+    "meta, expect",
+    [
+        ({OPTIONS: "1000 644"}, "apply-options is not root-owned"),
+        ({OPTIONS: "0 666"}, "apply-options is group/other-writable (mode 666)"),
+        ({OPTIONS.parent: "0 775"}, "/opt/agent-orchestrator is group/other-writable (mode 775)"),
+        ({OPTIONS.parent: "1000 755"}, "/opt/agent-orchestrator is not root-owned"),
+        ({Path("opt"): "0 1777"}, "/opt is group/other-writable (mode 1777)"),
+    ],
+)
+def test_stored_options_another_account_can_change_are_refused(bash, tmp_path, meta, expect):
+    """P3-D3: the file picks what the unit runs, so on the host it is read only while root
+    alone can change it; otherwise this stops instead of quietly using defaults."""
+    res = _load_options(bash, tmp_path, meta)
+    assert res.returncode == 1, (res.stdout, res.stderr)
+    assert expect in res.stderr and "not read" in res.stderr
+    assert "python=" not in res.stdout
+
+
+def test_root_only_stored_options_are_loaded(bash, tmp_path):
+    res = _load_options(bash, tmp_path, {OPTIONS: "0 644"})
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines() == ["python=/usr/local/bin/python3.12"]
+
+
+def test_a_symlinked_options_file_is_refused(bash, tmp_path):
+    root, res = render(bash, tmp_path, *CUSTOM)
+    assert res.returncode == 0, res.stderr
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text((root / OPTIONS).read_text())
+    (root / OPTIONS).unlink()
+    (root / OPTIONS).symlink_to(elsewhere)
+    res = check(bash, tmp_path, root)
+    assert res.returncode == 1
+    assert "apply-options is a symlink or not a regular file" in res.stderr
+
+
 def test_check_reports_code_out_of_date_with_src(bash, tmp_path):
     root, res = render(bash, tmp_path)
     assert res.returncode == 0, res.stderr
@@ -663,16 +840,6 @@ def test_check_reports_code_out_of_date_with_src(bash, tmp_path):
 # ---------------------------------------------------------- interpreter check
 
 
-def _script_functions(*names: str) -> str:
-    text = SCRIPT.read_text()
-    out = []
-    for name in names:
-        m = re.search(rf"^{name}\(\) {{\n.*?^}}\n", text, re.M | re.S)
-        assert m, name
-        out.append(m.group(0))
-    return "".join(out)
-
-
 @pytest.mark.parametrize("mode", [0o755, 0o777])
 def test_python_problem_refuses_before_running_interpreter(bash, tmp_path, mode):
     """apply and --check run python_problem as root: a replaceable --python must be
@@ -683,17 +850,295 @@ def test_python_problem_refuses_before_running_interpreter(bash, tmp_path, mode)
     stub = tmp_path / "python3"
     stub.write_text(f'#!/bin/sh\ntouch "{marker}"\necho 3.12.0\n')
     stub.chmod(mode)
-    defs = _script_functions("python_version", "version_ok", "python_owner_problem", "python_problem")
-    res = subprocess.run(
-        [bash, "-c", f'{defs}\nMIN_PY_MINOR=12\nPYTHON="$1"\npython_problem', "_", str(stub)],
-        env=_env(tmp_path),
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    res = script_with(bash, tmp_path, 'PYTHON="$1"\nresolve_python\npython_problem', str(stub))
     assert res.returncode == 0, res.stderr
     assert "must be root-owned and not group/world-writable" in res.stdout
     assert not marker.exists()
+
+
+def test_python_link_in_a_user_dir_is_refused(bash, tmp_path):
+    """P3-D1: a link to a root-owned interpreter, in a directory another account can
+    change, can be retargeted later; the old check looked only at the link's target."""
+    system = "/usr/bin/python3"
+    if os.geteuid() == 0 or root_only(system) is None:
+        pytest.skip("needs a normal user and a root-only /usr/bin/python3")
+    link = tmp_path / "userbin" / "python3"
+    link.parent.mkdir()
+    link.symlink_to(system)
+    root = tmp_path / "root"
+    root.mkdir()
+    args = ("--dry-run", "--force-distro", "--root", str(root), "--src", str(SRC), "--python", str(link))
+    res = script_with(bash, tmp_path, FAKE_LINUX + 'main "$@"', *args)
+    assert res.returncode == 0, res.stderr  # a dry run warns; apply stops on the same problem
+    assert f"WARNING: --python {link}: " in res.stderr
+    assert "must be root-owned and not group/world-writable" in res.stderr
+    assert "interpreter: the unit runs" not in res.stdout
+
+
+def _python_tree(tmp: Path) -> tuple[Path, Path]:
+    """tmp/a/bin/python3 -> ../../b/lib/python3.99, a stub that prints a version."""
+    real = tmp / "b" / "lib" / "python3.99"
+    real.parent.mkdir(parents=True)
+    real.write_text("#!/bin/sh\necho 3.99.0\n")
+    real.chmod(0o755)
+    link = tmp / "a" / "bin" / "python3"
+    link.parent.mkdir(parents=True)
+    link.symlink_to("../../b/lib/python3.99")
+    return link, real
+
+
+def test_unit_runs_the_resolved_interpreter(bash, tmp_path):
+    """P3-D1, owner decision: ExecStart holds the file --python resolves to, so retargeting
+    the link later changes nothing that runs. apply-options keeps the given path, so the
+    next apply follows a Python upgrade of the distro; until then --check fails the unit."""
+    link, real = _python_tree(tmp_path)
+    root = tmp_path / "root"
+    root.mkdir()
+    fake = FAKE_ROOT + FAKE_LINUX + 'main "$@"'
+    args = ("--force-distro", "--root", str(root))
+    res = script_with(bash, tmp_path, fake, "--dry-run", *args, "--src", str(SRC), "--python", str(link))
+    assert res.returncode == 0, res.stderr
+    svc = parse_unit((root / UNIT).read_text())["Service"]
+    assert svc["ExecStart"][0].startswith(f"{real} -s -P -m orch.measure.record linux "), svc["ExecStart"]
+    assert f"interpreter: the unit runs {real} (what --python {link} resolves to" in res.stdout
+    assert "WARNING" not in res.stderr
+    assert f"python={link}" in (root / OPTIONS).read_text().splitlines()
+    res = script_with(bash, tmp_path, fake, "--check", *args)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "PASS unit content matches the rendered unit" in res.stdout
+    shutil.copyfile(real, real.with_name("python3.100"))
+    real.with_name("python3.100").chmod(0o755)
+    link.unlink()
+    link.symlink_to("../../b/lib/python3.100")  # what a distro upgrade does to python3
+    res = script_with(bash, tmp_path, fake, "--check", *args)
+    assert res.returncode == 1
+    assert "--python now resolves to another file: apply again" in res.stdout
+
+
+@pytest.mark.parametrize(
+    "meta, expect",
+    [
+        pytest.param({}, "", id="root-only"),
+        pytest.param({"a/bin": "1000 755"}, "/a/bin is not root-owned", id="link-dir-user-owned"),
+        pytest.param({"a/bin": "0 775"}, "/a/bin is group/other-writable (mode 775)", id="link-dir-writable"),
+        pytest.param({"a": "0 1777"}, "/a is group/other-writable (mode 1777)", id="sticky-dir"),
+        pytest.param({"a/bin/python3": "1000 777"}, "/a/bin/python3 is not root-owned", id="link-user-owned"),
+        pytest.param({"b": "0 2775"}, "/b is group/other-writable (mode 2775)", id="target-way-writable"),
+        pytest.param(
+            {"b/lib/python3.99": "1000 755"}, "python3.99 is not root-owned", id="target-user-owned"
+        ),
+        pytest.param(
+            {"b/lib/python3.99": "0 757"}, "python3.99 is group/other-writable", id="target-writable"
+        ),
+    ],
+)
+def test_root_chain_checks_every_step(bash, tmp_path, meta, expect):
+    """P3-D1: every directory from /, every symlink followed and the file itself."""
+    link, real = _python_tree(tmp_path / "t")
+    fake_meta = "\n".join(f"{tmp_path / 't' / rel}={v}" for rel, v in meta.items())
+    code = FAKE_ROOT + 'root_chain x "$1"\nprintf "%s|%s\\n" "$CHAIN_REAL" "$CHAIN_PROBLEM"'
+    res = script_with(bash, tmp_path, code, str(link), FAKE_META=fake_meta)
+    assert res.returncode == 0, res.stderr
+    got_real, _, problem = res.stdout.rstrip("\n").partition("|")
+    if expect:
+        assert expect in problem, problem
+    else:
+        assert (got_real, problem) == (str(real), "")
+
+
+@pytest.mark.parametrize(
+    "make, expect",
+    [
+        (lambda real: real.chmod(0o644), "python3.99 is not a regular executable file"),
+        (lambda real: (real.unlink(), real.mkdir()), "python3.99 is not a regular executable file"),
+        (lambda real: real.unlink(), "python3.99 is missing or cannot be read"),
+    ],
+)
+def test_root_chain_wants_a_regular_executable_file(bash, tmp_path, make, expect):
+    link, real = _python_tree(tmp_path / "t")
+    make(real)
+    code = FAKE_ROOT + 'root_chain x "$1"\nprintf "%s\\n" "$CHAIN_PROBLEM"'
+    res = script_with(bash, tmp_path, code, str(link))
+    assert res.returncode == 0, res.stderr
+    assert expect in res.stdout
+
+
+def test_root_chain_agrees_with_its_python_twin(bash, tmp_path):
+    """The shell walk and the twin the tests use for ExecStart agree on this host's real
+    files: system interpreters and shells, merged-/usr links, user directories."""
+    link = tmp_path / "python3"
+    link.symlink_to("/usr/bin/python3")
+    paths = ["/usr/bin/python3", "/bin/sh", "/usr/bin/env", "/usr/bin", "/tmp", sys.executable, str(link)]
+    paths += [str(tmp_path), "/nonexistent-orch/x", shutil.which("bash") or "/bin/bash"]
+    code = (
+        'for k in x f d; do for path in "$@"; do root_chain "$k" "$path"\n'
+        'printf "%s|%s|%s|%s\\n" "$k" "$path" "$CHAIN_REAL" "$CHAIN_PROBLEM"; done; done'
+    )
+    res = script_with(bash, tmp_path, code, *paths)
+    assert res.returncode == 0, res.stderr
+    lines = res.stdout.splitlines()
+    assert len(lines) == 3 * len(paths)
+    for line in lines:
+        kind, path, real, problem = line.split("|")
+        twin = root_only(path, kind)
+        if twin is None:
+            assert problem, line
+        else:
+            assert (real, problem) == (twin, ""), line
+
+
+# ------------------------------------------------------ service check (fake systemd)
+
+SHOWN_EXEC = (
+    "/usr/bin/python3.12 -s -P -m orch.measure.record linux --interval 5 --hours 24 "
+    "--out /var/lib/orch-metrics/p0-linux.jsonl"
+)
+SHOWN_OK = {
+    "FragmentPath": "/etc/systemd/system/orch-metrics-record.service",
+    "LoadState": "loaded",
+    "NeedDaemonReload": "no",
+    "User": "orch-metrics",
+    "NoNewPrivileges": "yes",
+    "ProtectSystem": "strict",
+    "ProtectHome": "yes",
+    "PrivateTmp": "yes",
+    "PrivateDevices": "yes",
+    "PrivateNetwork": "yes",
+    "CapabilityBoundingSet": "",
+    "EnvironmentFiles": "",
+    "PassEnvironment": "",
+    "DropInPaths": "",
+    # P0-CONFIRM: the spelling of systemd 255 (Ubuntu 24.04), one block per command.
+    "ExecStart": (
+        f"{{ path=/usr/bin/python3.12 ; argv[]={SHOWN_EXEC} ; ignore_errors=no ; start_time=[n/a] ; "
+        "stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+    ),
+    "Environment": "PYTHONPATH=/opt/agent-orchestrator/src PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1",
+}
+FAKE_SYSTEMCTL = """#!/bin/sh
+case $1 in
+  show) if [ -f "$FAKE_SD/$3" ]; then cat "$FAKE_SD/$3"; fi; exit 0 ;;
+  is-active) echo inactive; exit 0 ;;
+esac
+exit 1
+"""
+
+
+def service_check(bash: str, tmp: Path, **shown: str) -> tuple[int, list[str]]:
+    """check_service against a fake systemctl that shows SHOWN_OK updated with ``shown``;
+    the unit is the default one with ExecStart on /usr/bin/python3.12."""
+    sd = tmp / "systemctl-show"
+    sd.mkdir(parents=True)
+    for prop, value in {**SHOWN_OK, **shown}.items():
+        (sd / prop).write_text(value + "\n")
+    bindir = tmp / "fakebin"
+    bindir.mkdir()
+    (bindir / "systemctl").write_text(FAKE_SYSTEMCTL)
+    (bindir / "systemctl").chmod(0o755)
+    code = (
+        "recorder_cli_ok() { true; }\n"  # it needs runuser and the measuring account
+        "PYTHON=/usr/bin/python3.12 PYTHON_EXEC=/usr/bin/python3.12\n"
+        'check_service\necho "FAILS=$FAIL_N"'
+    )
+    res = script_with(bash, tmp, code, path=f"{bindir}:{SAFE_PATH}", FAKE_SD=str(sd))
+    assert res.returncode == 0, res.stderr
+    lines = res.stdout.splitlines()
+    return int(lines[-1].removeprefix("FAILS=")), lines
+
+
+def test_service_check_passes_on_the_rendered_values(bash, tmp_path):
+    fails, lines = service_check(bash, tmp_path)
+    assert fails == 0, lines
+    for want in (
+        "PASS no drop-in made for orch-metrics-record.service",
+        "PASS effective ExecStart is the rendered one",
+        f"PASS effective Environment={SHOWN_OK['Environment']}",
+        "PASS effective EnvironmentFiles=",
+    ):
+        assert want in lines, want
+
+
+@pytest.mark.parametrize(
+    "drop_in",
+    [
+        "/etc/systemd/system/orch-metrics-record.service.d/override.conf",
+        "/run/systemd/system.control/orch-metrics-record.service.d/50-MemoryMax.conf",  # set-property
+        "/usr/lib/systemd/system/orch-metrics-record.service.d/10-x.conf",
+        "/etc/systemd/system/orch-.service.d/10-x.conf",  # a prefix drop-in for orch-*.service
+    ],
+)
+def test_service_check_fails_on_a_drop_in_for_this_service(bash, tmp_path, drop_in):
+    """P3-D4 (owner decision): a drop-in made for this service changes it without touching
+    the unit file, which is all check_unit sees."""
+    fails, lines = service_check(
+        bash, tmp_path, DropInPaths=f"/etc/systemd/system/service.d/x.conf {drop_in}"
+    )
+    assert fails == 1, lines
+    want = f"FAIL drop-in changes {UNIT.name}: {drop_in} (remove it, then systemctl daemon-reload)"
+    assert want in lines
+    assert "INFO drop-in for every service: /etc/systemd/system/service.d/x.conf" in "\n".join(lines)
+
+
+def test_service_check_lists_distro_drop_ins_as_info(bash, tmp_path):
+    """P3-D4 (owner decision): drop-ins for every service come with some distros; they are
+    INFO, and the effective values catch what they change."""
+    distro = "/usr/lib/systemd/system/service.d/10-timeout-abort.conf"
+    fails, lines = service_check(bash, tmp_path, DropInPaths=distro)
+    assert fails == 0, lines
+    assert f"INFO drop-in for every service: {distro} (effective values checked below)" in lines
+    fails, lines = service_check(
+        bash, tmp_path / "env", DropInPaths=distro, Environment="PYTHONPATH=/home/w/evil PYTHONUTF8=1"
+    )
+    assert fails == 1 and any(
+        ln.startswith("FAIL effective Environment='PYTHONPATH=/home/w/evil") for ln in lines
+    )
+
+
+@pytest.mark.parametrize(
+    "shown, expect",
+    [
+        pytest.param(
+            {"Environment": "PYTHONPATH=/home/w/evil PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1"},
+            "FAIL effective Environment='PYTHONPATH=/home/w/evil",
+            id="environment",
+        ),
+        pytest.param(
+            {"FragmentPath": "/run/systemd/system/orch-metrics-record.service"},
+            "FAIL effective FragmentPath='/run/systemd/system/orch-metrics-record.service'",
+            id="shadowing-unit-file",
+        ),
+        pytest.param(
+            {"EnvironmentFiles": "/etc/default/orch (ignore_errors=no)"},
+            "FAIL effective EnvironmentFiles='/etc/default/orch",
+            id="environment-file",
+        ),
+        pytest.param(
+            {"ExecStart": SHOWN_OK["ExecStart"].replace("/usr/bin/python3.12", "/home/w/python3")},
+            "FAIL effective ExecStart '{ path=/home/w/python3",
+            id="other-interpreter",
+        ),
+        pytest.param(  # ExecStart=@/home/w/x /usr/bin/python3.12 ...: argv[] alone looks right
+            {"ExecStart": SHOWN_OK["ExecStart"].replace("path=/usr/bin/python3.12", "path=/home/w/x")},
+            "FAIL effective ExecStart '{ path=/home/w/x",
+            id="other-argv0",
+        ),
+        pytest.param(
+            {"ExecStart": SHOWN_OK["ExecStart"].replace(" --hours 24", " --hours 1")},
+            "FAIL effective ExecStart",
+            id="other-arguments",
+        ),
+        pytest.param(
+            {"ExecStart": SHOWN_OK["ExecStart"] + "\n" + SHOWN_OK["ExecStart"]},
+            "FAIL effective ExecStart",
+            id="two-commands",
+        ),
+    ],
+)
+def test_service_check_compares_the_effective_command_and_environment(bash, tmp_path, shown, expect):
+    """P3-D4: what systemd will run must be what apply writes, whatever changed it."""
+    fails, lines = service_check(bash, tmp_path, **shown)
+    assert fails == 1, lines
+    assert any(ln.startswith(expect) for ln in lines), lines
 
 
 # ---------------------------------------------------------------------- probe
@@ -744,7 +1189,9 @@ def test_probe_is_read_only_key_value(bash, tmp_path):
     assert report["ps.argv"] == " ".join(PS_ARGV)
     assert report["ps.exit"] == "0"
     assert report["python3.unit_interpreter"] == sys.executable
-    assert report["python3.unit_ok"] == "yes"  # the test interpreter is >= 3.12
+    # The test interpreter is >= 3.12; as root it runs only if root alone can change it.
+    runs = os.geteuid() != 0 or root_only(sys.executable) is not None
+    assert report["python3.unit_ok"] == ("yes" if runs else "no")
     assert report["cli.claude.version"] in ("absent", "skipped(--no-cli)")
     assert report["cli.agy.version"] in ("absent", "skipped(--no-cli)")
     assert report["os.kernel_name"] == os.uname().sysname
@@ -781,6 +1228,8 @@ def _fake_cli(bindir: Path, name: str, log: Path) -> None:
 
 
 def test_probe_cli_versions_use_fakes_only(bash, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("as root the fakes under a temp dir are never run (test_probe_as_root_*)")
     bindir = tmp_path / "fakebin"
     bindir.mkdir()
     log = tmp_path / "cli.log"
@@ -811,6 +1260,158 @@ def test_probe_cli_versions_use_fakes_only(bash, tmp_path):
         assert home != str(tmp_path / "home") and not Path(home).exists()  # a temp HOME, removed after
 
 
+# Root as far as the script can tell; `id -u` too, as the script asked before P3-D2.
+AS_ROOT = r"""
+is_root() { true; }
+id() { if [ "$*" = -u ]; then echo 0; else command id "$@"; fi; }
+"""
+PROBED = ("claude", "agy", "bwrap", "socat", "python3")
+
+
+def _probed_fakes(tmp: Path) -> tuple[Path, Path]:
+    """tmp/fakebin: every program --probe runs, each leaving a mark in tmp/ran when run,
+    and `timeout` when SAFE_PATH has none (so the CLI part runs on macOS too)."""
+    bindir, ran = tmp / "fakebin", tmp / "ran"
+    bindir.mkdir()
+    ran.mkdir()
+    for name in PROBED:
+        (bindir / name).write_text(f'#!/bin/sh\ntouch "{ran}/{name}"\necho "{name} version 9.9.9 (fake)"\n')
+        (bindir / name).chmod(0o755)
+    real_timeout = shutil.which("timeout")
+    if shutil.which("timeout", path=SAFE_PATH) is None and real_timeout:
+        (bindir / "timeout").symlink_to(real_timeout)
+    return bindir, ran
+
+
+def test_probe_as_root_runs_nothing_another_account_can_change(bash, tmp_path):
+    """P3-D2: as root, --probe reports a program that another account could change and
+    skips running it; its own helpers come only from root-only PATH directories."""
+    bindir, ran = _probed_fakes(tmp_path)
+    args = ("--probe", "--python", str(bindir / "python3"))
+    res = script_with(bash, tmp_path, AS_ROOT + 'main "$@"', *args, path=f"{bindir}:{SAFE_PATH}")
+    assert res.returncode == 0, res.stderr
+    report = probe_report(res.stdout)
+    assert report["probe.as_root"] == "yes"
+    assert sorted(p.name for p in ran.iterdir()) == []  # nothing ran as root
+    for key, name in (
+        ("cli.claude", "claude"),
+        ("cli.agy", "agy"),
+        ("bwrap", "bwrap"),
+        ("socat", "socat"),
+        ("python3", "python3"),
+    ):
+        assert report[f"{key}.path"] == str(bindir / name)
+        version = report["python3.version" if name == "python3" else f"{key}.version"]
+        assert version.startswith("skipped(root, "), (key, version)
+    assert report["python3.unit_version"].startswith("skipped(root, ")
+    assert report["bwrap.works"] == "skipped(root)"
+    assert str(bindir) in report["probe.root_path_dropped"].split()
+
+
+def test_probe_as_root_runs_root_only_programs(bash, tmp_path):
+    """The same probe when root alone can change the programs (faked): they run."""
+    bindir, ran = _probed_fakes(tmp_path)
+    args = ("--probe", "--python", str(bindir / "python3"))
+    res = script_with(bash, tmp_path, AS_ROOT + FAKE_ROOT + 'main "$@"', *args, path=f"{bindir}:{SAFE_PATH}")
+    assert res.returncode == 0, res.stderr
+    report = probe_report(res.stdout)
+    assert report["probe.root_path_dropped"] == "none"
+    assert report["bwrap.version"] == "bwrap version 9.9.9 (fake)"
+    assert report["socat.version"] == "socat version 9.9.9 (fake)"
+    assert report["python3.version"] == "python3 version 9.9.9 (fake)"
+    assert report["python3.ok"] == "no"  # it ran, and it is no Python
+    if (bindir / "timeout").exists() or shutil.which("timeout", path=SAFE_PATH):
+        assert report["cli.claude.version"] == "claude version 9.9.9 (fake)"
+    assert {"bwrap", "socat", "python3"} <= {p.name for p in ran.iterdir()}
+
+
+def test_probe_as_root_takes_no_helper_from_the_callers_path(bash, tmp_path):
+    """P3-D2: not even the helpers that decide which PATH directories are root-only (stat,
+    readlink), the script's own dirname or the cat of --help come from the caller's PATH.
+    Here the caller's stat lies ("0 755": root-owned, not writable) to keep its directory."""
+    bindir, ran = _probed_fakes(tmp_path)
+    (bindir / "stat").write_text(f'#!/bin/sh\ntouch "{ran}/stat"\necho "0 755"\n')
+    for name in ("readlink", "dirname", "cat"):
+        real = shutil.which(name, path=SAFE_PATH)
+        assert real, name
+        (bindir / name).write_text(f'#!/bin/sh\ntouch "{ran}/{name}"\nexec "{real}" "$@"\n')
+    for name in ("stat", "readlink", "dirname", "cat"):
+        (bindir / name).chmod(0o755)
+    path = f"{bindir}:{SAFE_PATH}"
+    args = ("--probe", "--python", str(bindir / "python3"))
+    res = script_with(bash, tmp_path, AS_ROOT + 'main "$@"', *args, path=path)
+    assert res.returncode == 0, res.stderr
+    report = probe_report(res.stdout)
+    assert sorted(p.name for p in ran.iterdir()) == []  # nothing ran as root
+    assert str(bindir) in report["probe.root_path_dropped"].split()
+    for key in ("cli.claude.version", "cli.agy.version", "bwrap.version", "socat.version", "python3.version"):
+        assert report[key].startswith("skipped(root, "), (key, report[key])
+    res = script_with(bash, tmp_path, AS_ROOT + 'main "$@"', "--probe", "--help", path=path)
+    assert res.returncode == 0 and res.stdout.startswith("Usage: provision-remote-vm.sh"), res.stderr
+    assert sorted(p.name for p in ran.iterdir()) == []
+
+
+# ------------------------------------------------------------- temporary files
+
+
+def test_write_text_leaves_no_temp_file_on_failure(bash, tmp_path):
+    """P3-D6: a failed chown (or any later step) must not leave .orch-provision.* behind."""
+    target = tmp_path / "etc" / "unit.service"
+    target.parent.mkdir()
+    res = script_with(
+        bash, tmp_path, 'write_text "$1" 0644 no-such-user-x:no-such-group-x hello', str(target)
+    )
+    assert res.returncode != 0
+    assert sorted(p.name for p in target.parent.iterdir()) == []
+
+
+def test_an_interrupted_probe_leaves_no_temp_home(bash, tmp_path):
+    """P3-D6: SIGTERM while a CLI answers --version in its temporary HOME removes that HOME."""
+    if os.geteuid() == 0:
+        pytest.skip("as root the fake CLI under a temp dir is never run (test_probe_as_root_*)")
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir()
+    started, go = tmp_path / "started", tmp_path / "go"
+    (bindir / "claude").write_text(
+        f'#!/bin/sh\nprintf "%s" "$HOME" > "{started}.part"\nmv "{started}.part" "{started}"\n'
+        f'while [ ! -e "{go}" ]; do sleep 0.1; done\necho "1.0 (claude fake)"\n'
+    )
+    (bindir / "claude").chmod(0o755)
+    if shutil.which("timeout", path=SAFE_PATH) is None:
+        real_timeout = shutil.which("timeout")
+        if real_timeout is None:
+            pytest.skip("no timeout command here")
+        (bindir / "timeout").symlink_to(real_timeout)
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = subprocess.Popen(
+        [bash, str(SCRIPT), "--probe"],
+        cwd=tmp_path,
+        env=_env(home, f"{bindir}:{SAFE_PATH}"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not started.exists():
+            assert proc.poll() is None, proc.communicate()
+            assert time.monotonic() < deadline, "the fake CLI never started"
+            time.sleep(0.05)
+        temp_home = Path(started.read_text())
+        assert temp_home.is_dir() and temp_home != home
+        proc.send_signal(signal.SIGTERM)
+        go.touch()  # the CLI answers; the script then runs its TERM trap
+        _, err = proc.communicate(timeout=60)
+    finally:
+        go.touch()
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert proc.returncode == 143, (proc.returncode, err)
+    assert not temp_home.exists()
+
+
 # --------------------------------------------------------------------- README
 
 
@@ -818,6 +1419,7 @@ def test_readme():
     text = README.read_text()
     words = ("provision-remote-vm.sh", "--probe", "--check", "--dry-run", "--start", "--stop", "orch-metrics")
     words += ("apply-options",)  # HP-19: the stored apply options
+    words += ("drop-in", "--cgroup=<패턴>", "skipped(root, <이유>)", "/usr/bin/python3.12")  # P3-D1..D5
     for word in words:
         assert word in text, word
     assert "측정" in text and "P1c" in text
