@@ -2,7 +2,7 @@
 //! wrongly. Each section is one rule of the crate docs.
 
 use orch_client::{ClientError, EngineClient};
-use orch_contract::{ActionKind, ActionParams, ActionRequest, Expect};
+use orch_contract::{ActionKind, ActionParams, ActionRequest, ActionStatus, Expect, MessageKey};
 use orch_mock::{MockEngine, Scenario, ScenarioError, scenario_dir};
 use serde_json::{Value, json};
 
@@ -28,6 +28,26 @@ fn request(id: &str, action: ActionKind, params: ActionParams) -> ActionRequest 
             merge_id: None,
         },
     }
+}
+
+fn undo_goal(id: &str) -> ActionRequest {
+    request(
+        id,
+        ActionKind::UndoGoal,
+        ActionParams::UndoGoal {
+            goal_id: "G3".into(),
+        },
+    )
+}
+
+fn confirm(id: &str, challenge_id: &str) -> ActionRequest {
+    request(
+        id,
+        ActionKind::Confirm,
+        ActionParams::Confirm {
+            challenge_id: challenge_id.into(),
+        },
+    )
 }
 
 fn mark_read(id: &str) -> ActionRequest {
@@ -166,4 +186,34 @@ fn a_scenario_whose_times_are_not_finite_does_not_load() {
     opens.expires_at = f64::NAN;
     script_err(MockEngine::new(scenario));
     assert!(MockEngine::new(undo).is_ok());
+}
+
+// ---------------------------------------------------------------- confirm and act
+
+#[test]
+fn a_confirm_at_its_expires_at_is_late() {
+    let open = || {
+        let mut mock = MockEngine::load("s5_undo_goal").unwrap();
+        mock.play_to_end().unwrap();
+        let challenge = mock.act(&undo_goal("u")).unwrap().challenge.unwrap();
+        (mock, challenge)
+    };
+    let (mut mock, challenge) = open();
+    mock.advance(challenge.expires_at - mock.now()).unwrap();
+    assert_eq!(mock.now(), challenge.expires_at);
+    let unused = mock.unused_responses();
+    let r = mock.act(&confirm("c", &challenge.challenge_id)).unwrap();
+    assert_eq!(r.status, ActionStatus::Rejected, "{r:?}");
+    let err = r.error.unwrap();
+    assert_eq!(
+        (err.code.as_str(), err.message.key),
+        ("confirm_expired", MessageKey::ErrorConfirmExpired)
+    );
+    assert_eq!(mock.unused_responses(), unused);
+
+    let (mut mock, challenge) = open();
+    mock.advance(challenge.expires_at - mock.now() - 0.5)
+        .unwrap();
+    let r = mock.act(&confirm("c", &challenge.challenge_id)).unwrap();
+    assert_eq!(r.status, ActionStatus::Accepted);
 }

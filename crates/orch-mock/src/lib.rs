@@ -33,8 +33,8 @@
 //!
 //! A response with a `challenge` (`needs_confirm`) opens that challenge; `confirm{challenge_id}`
 //! then answers only for an open challenge, once, before its `expires_at` (DESIGN.md §27.5):
-//! an id the Mock never gave is `rejected` with `challenge_unknown`, a used or late one with
-//! `confirm_expired`.
+//! an id the Mock never gave is `rejected` with `challenge_unknown`, a used or late one (at
+//! `expires_at` or after) with `confirm_expired`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -639,7 +639,9 @@ impl EngineClient for MockEngine {
                         MessageKey::ErrorChallengeUnknown,
                     ));
                 }
-                Some((expires_at, used)) if *used || self.now > *expires_at => {
+                // A confirm passes only before `expires_at` (DESIGN.md §27.13); the TUI and
+                // the Python reference also take `expires_at` itself as late.
+                Some((expires_at, used)) if *used || self.now >= *expires_at => {
                     return Ok(rejected(
                         &request.request_id,
                         "confirm_expired",
