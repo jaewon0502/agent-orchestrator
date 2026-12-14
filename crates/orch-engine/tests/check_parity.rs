@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use orch_engine::gitops::{Canonical, Git, GitOptions};
-use orch_engine::manager::{checker::inspect, codec::spec_from_value};
+use orch_engine::manager::{checker::inspect_with_python, codec::spec_from_value};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -47,6 +47,12 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
         String::from_utf8_lossy(&out.stderr)
     );
     let reference: Fixture = serde_json::from_slice(&out.stdout)?;
+    // The same interpreter reads the whole-module Python checks on the Rust side.
+    let python = Command::new("python3")
+        .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
+        .output()?;
+    let python = Path::new(String::from_utf8(python.stdout)?.trim()).to_owned();
+    assert!(python.is_absolute(), "python3 has no absolute path");
     let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default())?;
     let repo = Canonical::new(git, &tmp.path().join("canon.git"));
     assert!(reference.cases.iter().any(|c| c.failures.is_empty()));
@@ -63,7 +69,7 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
             }
             None => None,
         };
-        let mut result = inspect(
+        let mut result = inspect_with_python(
             &repo,
             &spec,
             &reference.start,
@@ -72,10 +78,9 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
             &reference.ids,
             full_test.as_ref(),
             case.shadows.as_deref(),
+            &python,
         )?;
-        // A Python change is left for the whole-source reader, so it is never complete.
-        let python = case.name.starts_with("python");
-        assert_eq!(result.complete, !python, "completeness of {}", case.name);
+        assert!(result.complete, "completeness of {}", case.name);
         result.failures.sort_unstable();
         if case.exact {
             assert_eq!(result.failures, case.failures, "{}", case.name);
