@@ -117,7 +117,8 @@ pub enum ScenarioError {
     /// name.
     Read(String),
     Parse(String),
-    /// `after_s` goes back or is not finite.
+    /// The script cannot play: `after_s` goes back or is not finite, or `seq` is negative or
+    /// would pass `i64::MAX`.
     Script(String),
     /// The reducer refused an event of the scenario.
     Reduce {
@@ -240,6 +241,12 @@ impl MockEngine {
             account,
             reason,
         })?;
+        if scenario.snapshot.seq < 0 {
+            return Err(ScenarioError::Script(format!(
+                "the snapshot's seq {} is negative",
+                scenario.snapshot.seq
+            )));
+        }
         let mut last = 0.0;
         for step in &scenario.script {
             if !step.after_s.is_finite() || step.after_s < last {
@@ -383,7 +390,7 @@ impl MockEngine {
             for body in &r.events {
                 let event = UxEvent {
                     run_id: state.run_id.clone(),
-                    seq: state.seq + 1,
+                    seq: next_seq(state.seq)?,
                     at: state.at,
                     body: body.clone(),
                 };
@@ -439,7 +446,7 @@ impl MockEngine {
     fn send(&mut self, body: UxEventBody, at: f64) -> Result<(), ScenarioError> {
         let event = UxEvent {
             run_id: self.state.run_id.clone(),
-            seq: self.state.seq + 1,
+            seq: next_seq(self.state.seq)?,
             at,
             body,
         };
@@ -475,6 +482,12 @@ fn is_scenario_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The `seq` of the event after `seq`.
+fn next_seq(seq: i64) -> Result<i64, ScenarioError> {
+    seq.checked_add(1)
+        .ok_or_else(|| ScenarioError::Script(format!("seq {seq} has no next number")))
 }
 
 /// The first limit row the scenario writes that the Mock would not derive, as (account, why):
