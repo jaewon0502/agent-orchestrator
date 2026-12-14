@@ -1071,6 +1071,21 @@ fn reap(mut child: std::process::Child) -> std::sync::mpsc::Receiver<std::proces
     status
 }
 
+/// Date the attempt by the wall clock at `began`, taken just before its worker started.
+/// `Fixed` dates it in 1970, so every process of this user would be searched without a
+/// recorded group, and on Linux one that is not dumpable (its directory unreadable) would
+/// keep the attempt unresolved.
+fn began_at(f: &Registered, attempt: &str, began: f64) {
+    let changed = f
+        .conn
+        .execute(
+            "UPDATE attempts SET started_at=? WHERE id=?",
+            (began, attempt),
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
 #[test]
 fn an_unstoppable_worker_prevents_recovery_from_sending_a_second_attempt() {
     let Some(python) = pytest::python() else {
@@ -1088,6 +1103,7 @@ fn an_unstoppable_worker_prevents_recovery_from_sending_a_second_attempt() {
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     // A process of this attempt in the manager's own group (here the test's). Stopping
     // that group would stop the manager too, so recovery must leave it alone and refuse.
+    let began = epoch_now();
     let mut child = std::process::Command::new("/bin/sh")
         .args(["-c", "exec sleep 60"])
         .current_dir(&dir)
@@ -1098,6 +1114,7 @@ fn an_unstoppable_worker_prevents_recovery_from_sending_a_second_attempt() {
     pool.groups.borrow_mut().push((attempt.clone(), own));
     resident.step(&mut judge).unwrap();
     drop(resident);
+    began_at(&f, &attempt, began);
     let opened = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).map(drop);
     let alive = child.try_wait().unwrap().is_none();
     child.kill().unwrap();
@@ -1144,6 +1161,7 @@ fn a_worker_left_before_its_group_was_recorded_is_found_by_its_directory() {
     let dir = f.paths.root.join("worktrees").join(&attempt);
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     // The manager dies after its worker started and before it recorded the worker's group.
+    let began = epoch_now();
     let child = std::process::Command::new("/bin/sh")
         .args(["-c", "exec sleep 60"])
         .current_dir(&dir)
@@ -1152,6 +1170,7 @@ fn a_worker_left_before_its_group_was_recorded_is_found_by_its_directory() {
         .unwrap();
     drop(resident);
     let reaper = reap(child);
+    began_at(&f, &attempt, began);
     assert_eq!(
         read::get_attempt(&f.conn, &attempt).unwrap().unwrap().pgid,
         None

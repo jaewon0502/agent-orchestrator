@@ -504,6 +504,13 @@ pub(super) fn validate_environment(
 /// died before recording it), every process of ours is. True when no worker is left.
 /// A process whose directory or start cannot be read keeps the attempt unresolved, and
 /// nothing is signalled then, nor ever group 0, 1 or the manager's own.
+///
+/// Known limits of the search without a recorded group. On Linux the directory of a
+/// process of ours that is not dumpable (a login's sshd session process, ssh-agent, a
+/// program run setgid) cannot be read without ptrace rights, so any such process started
+/// since the attempt keeps the manager from starting until that process ends or the
+/// attempt's worktree is removed. And a process someone started in the worktree after the
+/// crash (a shell, an editor's helper) is taken for the worker, and its group is stopped.
 pub(super) fn stop_orphan(pgid: Option<i64>, started_at: f64, dirs: &[PathBuf]) -> bool {
     // SAFETY: getpgrp and getuid cannot fail.
     let (own, uid) = unsafe { (libc::getpgrp(), i64::from(libc::getuid())) };
@@ -1044,26 +1051,35 @@ mod tests {
         let other = root.path().join("A00002");
         std::fs::create_dir(&worktree).unwrap();
         std::fs::create_dir(&other).unwrap();
+        // Each attempt begins just before its worker, so only processes started since then
+        // are searched. An earlier start would take in every process of this user, and on
+        // Linux one that is not dumpable (its directory unreadable) would keep it unresolved.
+        let began = epoch_now();
         let (pgid, status) = orphan(&worktree);
         // Another attempt's directory, or a start before this attempt: another program's.
-        assert!(stop_orphan(Some(pgid), 0.0, std::slice::from_ref(&other)));
+        assert!(stop_orphan(Some(pgid), began, std::slice::from_ref(&other)));
         assert!(stop_orphan(
             Some(pgid),
-            epoch_now() + 3600.0,
+            began + 3600.0,
             std::slice::from_ref(&worktree)
         ));
         assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
         assert!(stop_orphan(
             Some(pgid),
-            0.0,
+            began,
             std::slice::from_ref(&worktree)
         ));
         assert_eq!(status.recv().unwrap().signal(), Some(libc::SIGKILL));
 
         // Without a recorded group, or with group 0 or 1 recorded, it is found by its directory.
         for recorded in [None, Some(0), Some(1)] {
+            let began = epoch_now();
             let (_, status) = orphan(&worktree);
-            assert!(stop_orphan(recorded, 0.0, std::slice::from_ref(&worktree)));
+            assert!(stop_orphan(
+                recorded,
+                began,
+                std::slice::from_ref(&worktree)
+            ));
             assert_eq!(status.recv().unwrap().signal(), Some(libc::SIGKILL));
         }
     }
