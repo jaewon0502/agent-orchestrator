@@ -40,12 +40,14 @@ pytest_v="$("${PYTEST[@]}" --version 2>&1 | awk '{print $2}')"
 [ "$pytest_v" = "$PYTEST_PIN" ] || echo "warning: pytest $pytest_v here, CI pins $PYTEST_PIN" >&2
 ruff check src tests scripts
 # Rust workspace (docs/RUST_ARCHITECTURE.md), the same commands as CI. cargo test includes the
-# exhaustive merge-queue model (crates/orch-mergeq-model); check-deps is the §5 dependency check.
+# exhaustive merge-queue model (crates/orch-mergeq-model); check-deps is the §5 dependency check;
+# check-workflows checks the lane-guard trigger and the action pins in .github/workflows.
 cargo --version
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo run --quiet --locked -p xtask -- check-deps
+cargo run --quiet --locked -p xtask -- check-workflows
 if [ "${ORCH_SERIAL_TESTS:-0}" = 1 ]; then
   "${PYTEST[@]}" -q -rs "$@"
 else

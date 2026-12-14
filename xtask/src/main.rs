@@ -4,10 +4,11 @@
 
 mod deps;
 mod schema;
+mod workflows;
 
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo run -p xtask -- check-deps | schema [--check]";
+const USAGE: &str = "usage: cargo run -p xtask -- check-deps | check-workflows | schema [--check]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -18,6 +19,7 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["check-deps"] => check_deps(),
+        ["check-workflows"] => report(workflows::run()),
         ["schema"] => report(schema::run(false)),
         ["schema", "--check"] => report(schema::run(true)),
         _ => {
