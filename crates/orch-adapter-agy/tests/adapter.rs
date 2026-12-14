@@ -546,6 +546,37 @@ fn synthetic_worker_handles_tool_states_chunks_and_usage() {
 }
 
 #[test]
+fn tool_calls_are_reported_when_they_start_and_keep_one_id() {
+    let started = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_info":{"name":"read_file","parameters":{"Path":"/elsewhere/notes"}}}}"#;
+    let parsed = events(started);
+    let [EventBody::ToolUse(call)] = parsed.as_slice() else {
+        panic!("the call is not reported at its first state")
+    };
+    assert_eq!(
+        (call.id.as_deref(), call.name.as_str()),
+        (Some("2"), "read_file")
+    );
+    assert_eq!(call.input["Path"], "/elsewhere/notes");
+    let finished = events(&started.replace("ACTIVE", "ERROR"));
+    assert!(matches!(
+        finished.as_slice(),
+        [EventBody::ToolUse(again), EventBody::ToolResult(r)]
+            if again == call && r.tool_use_id.as_deref() == Some("2") && r.is_error
+    ));
+    // A call first seen at its final state is reported there.
+    let ids: Vec<_> = events(include_str!(
+        "../../../tests/fixtures/agy/synthetic_r1_normal.jsonl"
+    ))
+    .into_iter()
+    .filter_map(|b| match b {
+        EventBody::ToolUse(t) => t.id,
+        _ => None,
+    })
+    .collect();
+    assert_eq!(ids, ["2", "2", "3", "4"]);
+}
+
+#[test]
 fn recorded_streams_preserve_denials_auth_failures_and_structured_verdicts() {
     let worker = events(include_str!(
         "../../../tests/fixtures/recorded/agy/agy-r1-init.jsonl"

@@ -326,6 +326,7 @@ pub(super) struct Stream {
     transient: bool,
     timed_out: bool,
     tools: u64,
+    tool_ids: BTreeSet<String>,
     tool_limit: u64,
     // DN-26: paths of R0 read calls until their results arrive.
     pending: BTreeMap<String, Vec<String>>,
@@ -378,6 +379,15 @@ impl Stream {
             || (launch.role == Some(Role::R0) && !read_only(launch, tool))
         {
             return Err(Drift);
+        }
+        // A CLI may report one call at several states (agy: when it starts
+        // and when it ends). Check every report, count each call id once.
+        if tool
+            .id
+            .as_ref()
+            .is_some_and(|id| !self.tool_ids.insert(id.clone()))
+        {
+            return Ok(());
         }
         self.tools += 1;
         if self.tools > self.tool_limit {
@@ -789,6 +799,26 @@ mod tests {
             let reason = s.tool(&launch, &tool).unwrap_err();
             assert!(matches!(s.failure(reason), Failure::Task));
         }
+    }
+
+    #[test]
+    fn a_call_reported_at_each_state_counts_once_and_is_checked_each_time() {
+        let mut s = Stream::new(Role::R0, Duration::from_secs(600));
+        s.initialized = true;
+        let launch = launch(Role::R0);
+        let call = ToolUse {
+            id: Some("2".into()),
+            ..read(json!({}))
+        };
+        for _ in 0..=200 {
+            assert_eq!(s.tool(&launch, &call), Ok(()));
+        }
+        assert_eq!(s.tools, 1);
+        let moved = ToolUse {
+            input: json!({"path":"../outside"}),
+            ..call.clone()
+        };
+        assert_eq!(s.tool(&launch, &moved), Err(Drift));
     }
 
     #[test]

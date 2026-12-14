@@ -108,33 +108,33 @@ fn step(body: &Value) -> Vec<EventBody> {
         );
     let tool = &body["tool_info"];
     if tool.is_object() {
-        // Count a tool call only once, on its final state.
-        if terminal || status.is_none() {
-            let id = field(tool, &["id", "tool_call_id"]).or_else(|| {
-                let n = body.get("step_index").or_else(|| body.get("step_id"))?;
-                n.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| n.as_i64().map(|v| v.to_string()))
-            });
-            events.push(EventBody::ToolUse(ToolUse {
-                id: id.clone(),
-                name: field(tool, &["name", "tool_name"]).unwrap_or_else(|| "unknown".into()),
-                input: tool["parameters"].clone(),
+        // Report the call at every state, from the first one, so the engine
+        // can stop a forbidden call before it finishes. Every report of one
+        // call carries the same id, and the engine counts each id once.
+        let id = field(tool, &["id", "tool_call_id"]).or_else(|| {
+            let n = body.get("step_index").or_else(|| body.get("step_id"))?;
+            n.as_str()
+                .map(str::to_owned)
+                .or_else(|| n.as_i64().map(|v| v.to_string()))
+        });
+        events.push(EventBody::ToolUse(ToolUse {
+            id: id.clone(),
+            name: field(tool, &["name", "tool_name"]).unwrap_or_else(|| "unknown".into()),
+            input: tool["parameters"].clone(),
+        }));
+        if terminal {
+            let reported_error = match &tool["error"] {
+                Value::Null | Value::Bool(false) => false,
+                Value::String(s) => !s.is_empty(),
+                Value::Object(o) => !o.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                Value::Number(n) => n.as_f64() != Some(0.),
+                _ => true,
+            };
+            events.push(EventBody::ToolResult(ToolResult {
+                tool_use_id: id,
+                is_error: error || reported_error,
             }));
-            if terminal {
-                let reported_error = match &tool["error"] {
-                    Value::Null | Value::Bool(false) => false,
-                    Value::String(s) => !s.is_empty(),
-                    Value::Object(o) => !o.is_empty(),
-                    Value::Array(a) => !a.is_empty(),
-                    Value::Number(n) => n.as_f64() != Some(0.),
-                    _ => true,
-                };
-                events.push(EventBody::ToolResult(ToolResult {
-                    tool_use_id: id,
-                    is_error: error || reported_error,
-                }));
-            }
         }
     } else if events.is_empty() && (terminal || status.is_none() || body["step_type"].is_null()) {
         events.push(EventBody::Unknown);
