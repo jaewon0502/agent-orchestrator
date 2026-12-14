@@ -1143,9 +1143,91 @@ fn an_unstoppable_worker_prevents_recovery_from_sending_a_second_attempt() {
     assert_eq!(pool.starts.borrow().len(), 1);
 }
 
+/// A process in its own group working in `dir`, as a worker or someone's editor would.
+fn in_group(dir: &std::path::Path) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .current_dir(dir)
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
+/// Leave the record the launcher writes beside the store right after it spawns an
+/// attempt's worker, as a crashed manager leaves it: the manager, card, attempt, worker
+/// and its start, then the store's device and inode.
+fn launch_record(f: &Registered, attempt: &str, worker: u32) {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let db = f.paths.db().symlink_metadata().unwrap();
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(f.paths.root.join(format!(".worker-{attempt}")))
+        .unwrap();
+    let manager = std::process::id();
+    let (dev, ino) = (db.dev(), db.ino());
+    writeln!(file, "{manager} {CARD} {attempt} {worker} 1 {dev} {ino}").unwrap();
+}
+
 #[test]
-fn a_worker_left_before_its_group_was_recorded_is_found_by_its_directory() {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+fn without_a_recorded_group_a_process_in_the_worktree_holds_recovery() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    let dir = f.paths.root.join("worktrees").join(&attempt);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // The manager dies with neither the store nor the launcher holding a group for the
+    // attempt. A process of ours works in its worktree: the worker, or an editor someone
+    // opened there after the crash. Nothing tells them apart, so it is left alone.
+    let began = epoch_now();
+    let mut editor = in_group(&dir);
+    drop(resident);
+    began_at(&f, &attempt, began);
+    assert_eq!(
+        read::get_attempt(&f.conn, &attempt).unwrap().unwrap().pgid,
+        None
+    );
+    pool.busy.set(true);
+    let opened = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).map(drop);
+    let alive = editor.try_wait().unwrap().is_none();
+    editor.kill().unwrap();
+    editor.wait().unwrap();
+    assert!(alive);
+    assert!(opened.is_err());
+    assert_eq!(row(&f, CARD).state, "running");
+    let held = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert!(held.ended_at.is_none());
+
+    // Once it has ended, recovery goes ahead without a second attempt.
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    restarted.step(&mut judge).unwrap();
+    let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("superseded"));
+    assert!(!old.counts_as_failure);
+    assert_eq!(pool.starts.borrow().len(), 1);
+    // Its directory is kept for inspection and swept later, like a failed final snapshot.
+    let kept = read::kv_get(&f.conn, "attempts:kept_worktrees")
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept[attempt.as_str()]["card"], CARD);
+    assert!(dir.is_dir());
+}
+
+#[test]
+fn a_worker_left_before_its_group_was_recorded_is_found_by_its_launch_record() {
+    use std::os::unix::process::ExitStatusExt;
 
     let Some(python) = pytest::python() else {
         return;
@@ -1160,16 +1242,16 @@ fn a_worker_left_before_its_group_was_recorded_is_found_by_its_directory() {
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
     let dir = f.paths.root.join("worktrees").join(&attempt);
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-    // The manager dies after its worker started and before it recorded the worker's group.
+    // The manager dies after the launcher recorded its worker and before the store held
+    // the worker's group. Later someone opens an editor in the same worktree.
     let began = epoch_now();
-    let child = std::process::Command::new("/bin/sh")
-        .args(["-c", "exec sleep 60"])
-        .current_dir(&dir)
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let child = in_group(&dir);
+    launch_record(&f, &attempt, child.id());
+    let editor = in_group(&dir);
+    let editor_group = i32::try_from(editor.id()).unwrap();
     drop(resident);
     let reaper = reap(child);
+    let editor = reap(editor);
     began_at(&f, &attempt, began);
     assert_eq!(
         read::get_attempt(&f.conn, &attempt).unwrap().unwrap().pgid,
@@ -1177,12 +1259,23 @@ fn a_worker_left_before_its_group_was_recorded_is_found_by_its_directory() {
     );
 
     pool.busy.set(true);
-    let mut restarted =
-        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let opened = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed);
+    let ended = editor
+        .recv_timeout(std::time::Duration::from_millis(200))
+        .ok();
+    if ended.is_none() {
+        // SAFETY: a plain signal to the group of the editor this test started.
+        unsafe {
+            libc::killpg(editor_group, libc::SIGKILL);
+        }
+        editor.recv().unwrap();
+    }
+    let mut restarted = opened.unwrap();
     let status = reaper
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("the orphaned worker is still running");
     assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert_eq!(ended, None, "the editor was taken for the worker");
     restarted.step(&mut judge).unwrap();
     let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
     assert_eq!(old.outcome.as_deref(), Some("superseded"));

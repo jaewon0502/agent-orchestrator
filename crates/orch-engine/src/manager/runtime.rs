@@ -497,20 +497,25 @@ pub(super) fn validate_environment(
 }
 
 /// Stop a worker left by an earlier manager (§7.3), so a card never runs beside its own
-/// earlier attempt. Group ids are reused, so a process counts as the worker only by what
-/// the OS reports for it: our uid, a working directory inside one of `dirs`, and a start
-/// no earlier than the attempt's. Its command line is no evidence: Codex, for one, never
-/// names its worktree there. The recorded group is searched; without one (the manager
-/// died before recording it), every process of ours is. True when no worker is left.
-/// A process whose directory or start cannot be read keeps the attempt unresolved, and
-/// nothing is signalled then, nor ever group 0, 1 or the manager's own.
+/// earlier attempt. `pgid` is the worker's recorded group: the store's, else the one the
+/// launcher recorded ([`launched_group`]). Group ids are reused, so a process of that
+/// group counts as the worker only by what the OS reports for it: our uid, a working
+/// directory inside one of `dirs`, and a start no earlier than the attempt's. Its command
+/// line is no evidence: Codex, for one, never names its worktree there. True when no
+/// worker is left. Without a recorded group nothing ties a process to the attempt's
+/// launch, so every process of ours is searched and none is signalled: one in `dirs` since
+/// the attempt began may be the worker or someone's editor, and it keeps the attempt
+/// unresolved. So does a process whose directory or start cannot be read. Group 0, 1 and
+/// the manager's own are never signalled.
 ///
-/// Known limits of the search without a recorded group. On Linux the directory of a
-/// process of ours that is not dumpable (a login's sshd session process, ssh-agent, a
-/// program run setgid) cannot be read without ptrace rights, so any such process started
-/// since the attempt keeps the manager from starting until that process ends or the
-/// attempt's worktree is removed. And a process someone started in the worktree after the
-/// crash (a shell, an editor's helper) is taken for the worker, and its group is stopped.
+/// Known limits. Without a recorded group, any process of ours left in the attempt's
+/// directory (its worker, or a shell or an editor someone opened there) keeps the manager
+/// from starting until that process ends or the attempt's worktree is removed. On Linux
+/// so does any process of ours started since the attempt that is not dumpable (a login's
+/// sshd session process, ssh-agent, a program run setgid), as its directory cannot be read
+/// without ptrace rights. A recorded group is trusted as the worker's: if that group ended
+/// and its id was reused by a process of ours that works in the attempt's directory and
+/// started after the attempt, that process is stopped.
 pub(super) fn stop_orphan(pgid: Option<i64>, started_at: f64, dirs: &[PathBuf]) -> bool {
     // SAFETY: getpgrp and getuid cannot fail.
     let (own, uid) = unsafe { (libc::getpgrp(), i64::from(libc::getuid())) };
@@ -565,6 +570,9 @@ enum Seen {
     Unknown,
     /// Another directory, or started before the attempt.
     Other,
+    /// In the attempt's directory since it began, with no recorded group to tie it to the
+    /// attempt's launch: the worker, or a shell or an editor someone opened there.
+    Unproven,
     /// The attempt's worker, in this process group.
     Worker(i32),
 }
@@ -588,15 +596,17 @@ fn seen(pid: i64, group: Option<i32>, started_at: f64, dirs: &[PathBuf]) -> Seen
         return Seen::Other;
     }
     match process::cwd(pid) {
-        Ok(Some(cwd)) if dirs.iter().any(|dir| cwd.starts_with(dir)) => Seen::Worker(pgid),
+        Ok(Some(cwd)) if dirs.iter().any(|dir| cwd.starts_with(dir)) => {
+            group.map_or(Seen::Unproven, |_| Seen::Worker(pgid))
+        }
         Ok(Some(_)) => Seen::Other,
         Ok(None) => Seen::Gone,
         Err(()) => Seen::Unknown,
     }
 }
 
-/// The groups to stop, or None to signal nothing: an unreadable process may be the
-/// worker, and a worker in group 0, 1 or the manager's own cannot be stopped safely.
+/// The groups to stop, or None to signal nothing: an unreadable or unproven process may
+/// be the worker, and a worker in group 0, 1 or the manager's own cannot be stopped safely.
 fn worker_groups(seen: impl IntoIterator<Item = Seen>, own: i32) -> Option<BTreeSet<i32>> {
     let mut groups = BTreeSet::new();
     for one in seen {
@@ -605,10 +615,48 @@ fn worker_groups(seen: impl IntoIterator<Item = Seen>, own: i32) -> Option<BTree
             Seen::Worker(id) if id > 1 && id != own => {
                 groups.insert(id);
             }
-            Seen::Worker(_) | Seen::Unknown => return None,
+            Seen::Worker(_) | Seen::Unknown | Seen::Unproven => return None,
         }
     }
     Some(groups)
+}
+
+/// The group of the worker the launcher spawned for this attempt of `card`, from the
+/// record it writes beside the store right after the spawn (`.worker-<attempt>`: the
+/// manager, card, attempt, worker and its start, the store's device and inode, then the
+/// harness unless Codex). The launcher removes the record before it reaps its worker, so
+/// one left behind names a worker its manager lost. The worker leads its own group. None
+/// unless the record is a private file of ours that names this attempt of `card` in this
+/// store.
+pub(super) fn launched_group(paths: &StatePaths, card: &str, attempt: &str) -> Option<i64> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = paths.root.join(format!(".worker-{attempt}"));
+    if !owned(&path, false) {
+        return None;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let mut text = String::new();
+    file.take(257).read_to_string(&mut text).ok()?;
+    let db = paths.db().symlink_metadata().ok()?;
+    let fields: Vec<_> = text.strip_suffix('\n')?.split_ascii_whitespace().collect();
+    let [manager, c, a, pid, born, dev, ino, harness @ ..] = fields.as_slice() else {
+        return None;
+    };
+    let pid = pid.parse::<i32>().ok().filter(|&id| id > 1)?;
+    (text.len() <= 256
+        && manager.parse::<u32>().is_ok()
+        && *c == card
+        && *a == attempt
+        && born.parse::<u64>().is_ok()
+        && dev.parse::<u64>().ok() == Some(db.dev())
+        && ino.parse::<u64>().ok() == Some(db.ino())
+        && matches!(harness, [] | ["claude" | "agy"]))
+    .then_some(i64::from(pid))
 }
 
 /// The start (seconds since the epoch) and group of a process, and its working
@@ -1011,8 +1059,8 @@ mod tests {
     use std::process::{Command, ExitStatus};
     use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-    use super::{Seen, stop_orphan, worker_groups};
-    use crate::state::epoch_now;
+    use super::{Seen, launched_group, resolved, seen, stop_orphan, worker_groups};
+    use crate::state::{StatePaths, epoch_now};
 
     // A worker in its own group that names its directory only as its working directory,
     // reaped on another thread as init would reap an orphan.
@@ -1071,16 +1119,107 @@ mod tests {
         ));
         assert_eq!(status.recv().unwrap().signal(), Some(libc::SIGKILL));
 
-        // Without a recorded group, or with group 0 or 1 recorded, it is found by its directory.
+        // Without a recorded group, or with group 0 or 1 recorded, nothing ties it to the
+        // attempt's launch: it is left alone and the attempt stays unresolved.
         for recorded in [None, Some(0), Some(1)] {
             let began = epoch_now();
-            let (_, status) = orphan(&worktree);
-            assert!(stop_orphan(
+            let (pgid, status) = orphan(&worktree);
+            assert!(!stop_orphan(
                 recorded,
                 began,
                 std::slice::from_ref(&worktree)
             ));
-            assert_eq!(status.recv().unwrap().signal(), Some(libc::SIGKILL));
+            assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
+            stop(pgid, &status);
         }
+    }
+
+    // Stop a group this test started.
+    fn stop(pgid: i64, status: &Receiver<ExitStatus>) {
+        // SAFETY: a plain signal to the group of a child this test spawned in a group of its own.
+        unsafe {
+            libc::killpg(i32::try_from(pgid).unwrap(), libc::SIGKILL);
+        }
+        assert_eq!(status.recv().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn a_later_process_in_the_worktree_is_not_taken_for_an_unrecorded_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("A00001");
+        let other = root.path().join("A00002");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let dirs = |dir: &std::path::Path| [resolved(dir).unwrap()];
+        // SAFETY: getpgrp cannot fail.
+        let own = unsafe { libc::getpgrp() };
+        // The attempt began 30 s before someone opened an editor in its worktree. Only the
+        // decision runs here: nothing is signalled.
+        let began = epoch_now() - 30.0;
+        let (pgid, status) = orphan(&worktree);
+        let group = i32::try_from(pgid).unwrap();
+        let editor = || seen(pgid, None, began, &dirs(&worktree));
+        // No recorded group: it may be the worker or the editor, so the attempt is held.
+        assert_eq!(worker_groups([editor()], own), None);
+        assert_eq!(worker_groups([Seen::Other, editor()], own), None);
+        // Recorded as the attempt's group, the same process is its worker.
+        let worker = seen(pgid, Some(group), began, &dirs(&worktree));
+        assert_eq!(worker_groups([worker], own), Some([group].into()));
+        // In another attempt's directory it is another program's.
+        let elsewhere = seen(pgid, None, began, &dirs(&other));
+        assert_eq!(worker_groups([elsewhere], own), Some([].into()));
+        assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
+        stop(pgid, &status);
+    }
+
+    #[test]
+    fn only_the_launchers_record_of_this_attempt_in_this_store_names_its_group() {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(root.path());
+        std::fs::File::create(paths.db()).unwrap();
+        let db = paths.db().symlink_metadata().unwrap();
+        let (dev, ino) = (db.dev(), db.ino());
+        let record = paths.root.join(".worker-A00001");
+        let write = |path: &std::path::Path, text: &str, mode: u32| {
+            let _ = std::fs::remove_file(path);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(path)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+        let group = || launched_group(&paths, "C00001", "A00001");
+        let line = format!("41 C00001 A00001 4321 99 {dev} {ino}");
+        for good in [format!("{line}\n"), format!("{line} agy\n")] {
+            write(&record, &good, 0o600);
+            assert_eq!(group(), Some(4321), "{good}");
+        }
+        assert_eq!(launched_group(&paths, "C00002", "A00001"), None);
+        assert_eq!(launched_group(&paths, "C00001", "A00002"), None);
+        for bad in [
+            line.clone(),
+            format!("{line} codex\n"),
+            format!("{line} agy x\n"),
+            format!("{}\n", line.replace(" 4321 ", " 1 ")),
+            format!("{}\n", line.replace(" A00001 ", " A00002 ")),
+            format!("41 C00001 A00001 4321 99 {dev} {}\n", ino + 1),
+            format!("{line}{}\n", " ".repeat(256)),
+        ] {
+            write(&record, &bad, 0o600);
+            assert_eq!(group(), None, "{bad}");
+        }
+        write(&record, &format!("{line}\n"), 0o640);
+        assert_eq!(group(), None);
+        let elsewhere = paths.root.join("elsewhere");
+        write(&elsewhere, &format!("{line}\n"), 0o600);
+        std::fs::remove_file(&record).unwrap();
+        symlink(&elsewhere, &record).unwrap();
+        assert_eq!(group(), None);
     }
 }

@@ -190,10 +190,14 @@ impl<'a, P: Pool> Resident<'a, P> {
                 worktrees.join(&attempt.id),
             ];
             let present = !matches!(dirs[1].symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
-            // A worker starts only once its directory exists. Without a recorded group
-            // (the manager died before recording it), look for the worker by that directory.
-            if (attempt.pgid.is_some() || (present && EndMark::load(&conn, &attempt.id)?.is_none()))
-                && !runtime::stop_orphan(attempt.pgid, attempt.started_at, &dirs)
+            // A worker starts only once its directory exists. Its group is the one the store
+            // recorded, else the one the launcher recorded at the spawn. Without either, a
+            // process of ours in that directory keeps the attempt unresolved.
+            let pgid = attempt
+                .pgid
+                .or_else(|| runtime::launched_group(paths, &attempt.card_id, &attempt.id));
+            if (pgid.is_some() || (present && EndMark::load(&conn, &attempt.id)?.is_none()))
+                && !runtime::stop_orphan(pgid, attempt.started_at, &dirs)
             {
                 return Err(unresolved());
             }
