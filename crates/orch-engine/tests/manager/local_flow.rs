@@ -83,15 +83,44 @@ impl LiveJudge for ReviewScript {
         }
     }
 
+    // A run with no verdict stands for a transport failure: the CLI never answered.
     fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
-        Some(orch_engine::manager::cli::Usage {
-            served_model: Some("other-model".into()),
-            input: 30,
-            output: 4,
-            cache_read: 0,
-            cache_write: 0,
-        })
+        self.verdict.map(|_| review_usage())
     }
+}
+
+fn review_usage() -> orch_engine::manager::cli::Usage {
+    orch_engine::manager::cli::Usage {
+        served_model: Some("other-model".into()),
+        input: 30,
+        output: 4,
+        cache_read: 0,
+        cache_write: 0,
+    }
+}
+
+/// A verifier that answered with a decision the engine refused (one that does not parse).
+struct Refused(usize);
+
+impl LiveJudge for Refused {
+    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        self.0 += 1;
+        Err(WorkerFailure::Transient)
+    }
+
+    fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
+        Some(review_usage())
+    }
+}
+
+fn judge_runs(f: &Registered) -> Vec<(String, i64)> {
+    f.conn
+        .prepare("SELECT offering_id, tokens_in FROM ledger WHERE attempt_id IS NULL")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
 }
 
 fn criterion() -> DoneCriterion {
@@ -240,15 +269,7 @@ fn verifier_transport_failure_is_retryable_and_a_real_rejection_strikes_once() {
     );
     assert_eq!(h["last_outcome"]["outcome"], "verifier_fail");
     // §12: each verifier run that answered has a ledger row with no attempt.
-    let runs: Vec<(String, i64)> = f
-        .conn
-        .prepare("SELECT offering_id, tokens_in FROM ledger WHERE attempt_id IS NULL")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(runs, vec![(CRITIC.to_owned(), 30)]);
+    assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 30)]);
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), start);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.calls.get(), 1);
@@ -408,4 +429,27 @@ fn a_context_change_needs_a_second_named_turn_on_the_rebuilt_candidate() {
     assert!(judge.results.is_empty());
     assert_eq!(f.git.rev_parse("refs/heads/main^").unwrap(), newer);
     assert_eq!(f.calls.get(), 1);
+}
+
+#[test]
+fn a_refused_verifier_answer_still_has_its_ledger_row() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let mut judge = Refused(0);
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    assert_eq!(judge.0, 1);
+    assert_eq!(
+        read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+        "judging"
+    );
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+    // No verdict, but the tokens the answer cost are in the ledger (§12).
+    assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 30)]);
 }

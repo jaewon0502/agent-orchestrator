@@ -50,7 +50,7 @@ impl LiveJudge for Verifier {
         let binding = binding
             .try_reserve_home()?
             .ok_or(WorkerFailure::Transient)?;
-        let (verdict, details, usage) = blind::run_measured(job, summary, &workspace, |req| {
+        let (result, usage) = blind::run_measured(job, summary, &workspace, |req| {
             if self
                 .stop
                 .as_ref()
@@ -61,9 +61,11 @@ impl LiveJudge for Verifier {
                 ));
             }
             binding.invoke_verifier(req)
-        })?;
+        });
+        // An answer refused afterwards still spent tokens, so it keeps its usage (§12).
+        self.spend = usage;
+        let (verdict, details) = result?;
         self.details = details;
-        self.spend = Some(usage);
         Ok(verdict)
     }
 

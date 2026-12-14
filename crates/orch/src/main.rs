@@ -35,9 +35,11 @@ impl LiveJudge for ManagedJudge<'_> {
         let slots = runtime::codex_homes(self.paths).map_err(|_| WorkerFailure::LoginRequired)?;
         let exe = pinned::resolve(self.paths, &CodexAdapter)?;
         let mut judge = orch::verifier::Verifier::new(&exe, &slots).with_stop(self.paths);
-        let verdict = judge.try_judge(job, summary)?;
-        self.details = judge.details();
+        let verdict = judge.try_judge(job, summary);
+        // Before the error returns: a refused answer still has its ledger row (§12).
         self.spend = judge.spend();
+        let verdict = verdict?;
+        self.details = judge.details();
         Ok(verdict)
     }
 

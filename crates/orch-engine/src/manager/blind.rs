@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::cli::{Failure, Request, Response, Usage, Workspace};
+use super::cli::{Failure, Request, Response, Workspace};
 use super::ports::{Review, Verdict, WorkerFailure};
 use super::worker_status::clean_text;
 use crate::model::{CardSpec, kind_str};
@@ -281,19 +281,6 @@ pub fn run(
     workspace: &Workspace,
     invoke: impl FnOnce(Request<'_>) -> Result<Response, Failure>,
 ) -> Result<(Verdict, Details), WorkerFailure> {
-    run_measured(job, summary, workspace, invoke).map(|(v, d, _)| (v, d))
-}
-
-/// [`run`], also returning the usage the CLI reported for the review.
-///
-/// # Errors
-/// As [`run`].
-pub fn run_measured(
-    job: Review<'_>,
-    summary: &str,
-    workspace: &Workspace,
-    invoke: impl FnOnce(Request<'_>) -> Result<Response, Failure>,
-) -> Result<(Verdict, Details, Usage), WorkerFailure> {
     if job.git.tree_of(job.tree).map_err(|_| Transient)? != job.tree {
         return Err(Drift);
     }
@@ -314,8 +301,7 @@ pub fn run_measured(
         Failure::Task => Transient,
         Failure::Infra(f) => f,
     })?;
-    let usage = response.usage;
-    let served_model = usage.served_model.clone();
+    let served_model = response.usage.served_model;
     if served_model
         .as_deref()
         .is_some_and(|m| !same_model(m, &job.offering.model))
@@ -323,7 +309,30 @@ pub fn run_measured(
         return Err(Drift);
     }
     let (pass, details) = parse(&response.message, snapshot.0.path())?;
-    Ok((Verdict { pass, served_model }, details, usage))
+    Ok((Verdict { pass, served_model }, details))
+}
+
+/// [`run`], also returning the usage the CLI reported when it answered. An answer that
+/// `run` then refuses (a changed snapshot, another model, a decision that does not parse)
+/// still spent its tokens, so its usage comes back with the error (§12).
+pub fn run_measured(
+    job: Review<'_>,
+    summary: &str,
+    workspace: &Workspace,
+    invoke: impl FnOnce(Request<'_>) -> Result<Response, Failure>,
+) -> (
+    Result<(Verdict, Details), WorkerFailure>,
+    Option<super::cli::Usage>,
+) {
+    let mut usage = None;
+    let result = run(job, summary, workspace, |request| {
+        let reply = invoke(request);
+        if let Ok(response) = &reply {
+            usage = Some(response.usage.clone());
+        }
+        reply
+    });
+    (result, usage)
 }
 
 #[cfg(test)]

@@ -302,13 +302,10 @@ impl Engine<'_> {
                     .ok_or(Error::Invalid("judge is not connected"))?;
                 (Ok(judge.judge(review)), Default::default(), None)
             };
-        // Judge runs have no attempt row: the ledger keeps the usage of a run that
-        // answered, whatever happens to the card next (as `_record_judge_run`).
-        if let Some(usage) = spend
-            .as_ref()
-            .filter(|_| outcome.is_ok())
-            .and_then(super::cli::Usage::ledger)
-        {
+        // Judge runs have no attempt row: the ledger keeps the usage of every run that
+        // answered, an answer that was then refused included, whatever happens to the card
+        // next (`_record_judge_run` in the reference writes one for every run that started).
+        if let Some(usage) = spend.as_ref().and_then(super::cli::Usage::ledger) {
             let row = work::LedgerRow {
                 attempt_id: None,
                 offering_id: &o.id,
