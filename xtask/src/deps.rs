@@ -414,6 +414,18 @@ pub fn check(ws: &Workspace) -> Vec<Violation> {
                 }
             }
 
+            // Rule 2: schemars is orch-contract's alone, under any kind or key. Every other
+            // crate, xtask included, reaches it only through orch-contract's `schema` feature.
+            if to == SCHEMARS && from != "orch-contract" {
+                bad(
+                    Rule::Prohibition(2),
+                    format!(
+                        "{from} -> schemars ({what}): only orch-contract depends on schemars; \
+                         xtask uses it through orch-contract's `schema` feature"
+                    ),
+                );
+            }
+
             // The `schema` feature of orch-contract is xtask's alone, also through another
             // contract feature that turns it on.
             if to == "orch-contract" && from != "xtask" {
@@ -1288,6 +1300,30 @@ mod tests {
             .unwrap()
             .path = Some(dir("orch-contract"));
         assert_eq!(rules(&ws), vec![Rule::NotLocal], "{:?}", check(&ws));
+    }
+
+    #[test]
+    fn rule_2_schemars_only_in_the_contract() {
+        // xtask too: it reaches schemars through orch-contract's `schema` feature.
+        for (from, kind, rename) in [
+            ("orch-mock", Kind::Normal, None),
+            ("orch-mock", Kind::Dev, None),
+            ("orch-mock", Kind::Build, None),
+            ("orch-mock", Kind::Normal, Some("js")),
+            ("orch-engine", Kind::Normal, None),
+            ("xtask", Kind::Normal, None),
+            ("xtask", Kind::Dev, None),
+        ] {
+            let mut ws = full_design();
+            let mut d = dep(SCHEMARS, kind);
+            d.rename = rename.map(str::to_string);
+            find(&mut ws, from).deps.push(d);
+            assert_eq!(
+                rules(&ws),
+                vec![Rule::Prohibition(2)],
+                "{from} -> schemars ({kind:?}, key {rename:?})"
+            );
+        }
     }
 
     /// The Cargo.lock of `full_design()`'s members and serde from the registry, then `extra`.

@@ -83,7 +83,7 @@ orch-mergeq-model ─> orch-mergeq
 **금지 규칙**
 
 1. `orch-tui`는 `orch-contract`와 `orch-client`만 의존한다(`orch-mock`은 시험 의존으로만). 엔진, DB, 어댑터는 쓸 수 없다.
-2. `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 비동기 런타임이나 DB 크레이트도 쓰지 않는다. 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `orch status --json`의 JSON Schema를 만드는 `schemars` 하나이고, `orch-contract`의 선택 기능 `schema`로만 들어오며 이 기능은 `xtask`만 켠다.
+2. `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 비동기 런타임이나 DB 크레이트도 쓰지 않는다. 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `orch status --json`의 JSON Schema를 만드는 `schemars` 하나이고, `orch-contract`의 선택 기능 `schema`로만 들어오며 이 기능은 `xtask`만 켠다. `schemars`에 직접 의존하는 크레이트는 `orch-contract` 하나뿐이다. `xtask`도 `schemars`를 따로 의존하지 않고 `orch-contract`의 `schema` 기능을 거쳐 쓴다.
 3. `orch-mergeq`는 표준 라이브러리만 쓴다. 파일, 프로세스, 시계, git을 부르지 않는다.
 4. 어댑터 크레이트는 `orch-engine`과 `orch-store`에 의존하지 않는다.
 5. `orch-engine`은 `orch-tui`에 의존하지 않는다.
