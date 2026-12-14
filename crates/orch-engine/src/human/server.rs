@@ -1162,11 +1162,16 @@ mod tests {
 
         /// Whether a new connection gets a slot: a busy server answers at once, unasked.
         fn has_slot(&self) -> bool {
-            let (c, mut r) = self.connect();
-            c.set_read_timeout(Some(Duration::from_millis(300)))
-                .unwrap();
+            let c = UnixStream::connect(&self.path).unwrap();
+            // A busy server may have answered and closed already, and macOS then refuses
+            // the option (EINVAL): that connection got no slot.
+            if c.set_read_timeout(Some(Duration::from_millis(300)))
+                .is_err()
+            {
+                return false;
+            }
             let mut s = String::new();
-            !matches!(r.read_line(&mut s), Ok(n) if n > 0)
+            !matches!(BufReader::new(c).read_line(&mut s), Ok(n) if n > 0)
         }
 
         /// The stopped server and the directory holding its socket.
