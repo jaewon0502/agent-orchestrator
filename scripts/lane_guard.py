@@ -500,8 +500,61 @@ def _uses_auto(stmts: Sequence[ast.stmt]) -> bool:
     return False
 
 
+#: The name of a new enum member: UPPER_CASE, so never a ``_sunder_`` or ``__dunder__`` hook
+#: (``_missing_``, ``__str__``), a method or an attribute of str, int or Enum.
+MEMBER_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
+def _is_auto(node: ast.expr) -> bool:
+    """A bare ``auto()`` call."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "auto"
+        and not node.args
+        and not node.keywords
+    )
+
+
+def _new_members_ok(old_body: Sequence[ast.stmt], new_stmts: Sequence[ast.stmt]) -> bool:
+    """True when every new statement of an enum class body is a plain new member.
+
+    A new member is ``NAME = <constant>``: NAME matches MEMBER_NAME_RE and is not a name the
+    class already defines or mentions (members, methods, nested classes), and no other
+    member has an equal value (that would make it an alias of that member, not a new one).
+    In a class that numbers its members with ``auto()`` the value is a bare ``auto()``
+    instead, since an explicit constant could equal a generated value; generated values are
+    not computed here. Anything else (a hook, a method, an alias, a call that runs at import)
+    is not an addition.
+    """
+    names: set[str] = set()
+    values: list[object] = []
+    for s in old_body:
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(s.name)
+        names.update(n.id for n in ast.walk(s) if isinstance(n, ast.Name))
+        if isinstance(s, ast.Assign) and isinstance(s.value, ast.Constant):
+            values.append(s.value.value)
+    numbered = _uses_auto(old_body)
+    for stmt in new_stmts:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1):
+            return False
+        target, value = stmt.targets[0], stmt.value
+        if not (isinstance(target, ast.Name) and MEMBER_NAME_RE.fullmatch(target.id)) or target.id in names:
+            return False
+        names.add(target.id)
+        if numbered:
+            if not _is_auto(value):
+                return False
+            continue
+        if not isinstance(value, ast.Constant) or value.value is Ellipsis or value.value in values:
+            return False
+        values.append(value.value)
+    return True
+
+
 def additive_only(old: str | None, new: str | None) -> bool:
-    """True when ``new`` only adds members (``NAME = value``) to enum classes of ``old``.
+    """True when ``new`` only adds members to enum classes of ``old`` (see _new_members_ok).
 
     Old statements keep their order; new members may sit between them unless the class
     numbers its members with ``auto()``, where they must come last.
@@ -529,11 +582,8 @@ def additive_only(old: str | None, new: str | None) -> bool:
             if i < len(old_dumps) and ast.dump(stmt) == old_dumps[i]:
                 i += 1
                 continue
-            simple = isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
-            if not (simple and isinstance(stmt.targets[0], ast.Name)):
-                return False
             extras.append(j)
-        if i != len(old_dumps):
+        if i != len(old_dumps) or not _new_members_ok(x.body, [y.body[j] for j in extras]):
             return False
         if _uses_auto(y.body) and extras != list(range(len(x.body), len(y.body))):
             return False

@@ -729,3 +729,32 @@ def test_lane_marker_on_its_own_line_allows_blanks_and_crlf():
         by_text = {line.strip(): owners[i] for i, line in enumerate(text.splitlines())}
         assert by_text["wrap rules b1"] == ("b1", "16.4")
         assert by_text["tail a1"] == ("a1", "16.4")
+
+
+# --------------------------------------------------------------------------- additive enum members
+
+
+@pytest.mark.parametrize(
+    "stmt",
+    [
+        "_missing_ = classmethod(lambda cls, v: cls.A)",  # Kind("zzz") would return Kind.A
+        "__str__ = lambda self: 'x'",
+        "_generate_next_value_ = staticmethod(lambda *a: 'x')",
+        "helper = staticmethod(lambda: 1)",
+        "B = __import__('os').getcwd()",  # runs code at import
+        "B = A",  # an alias, not a new member
+        "B = 'a'",  # an alias by value
+        "B = 'b'\n    C = 'b'",  # C is an alias of the new B
+        "B = ...",
+        "b = 'b'",
+        "A = 'b'",  # rebinds an existing name
+    ],
+)
+def test_additive_only_refuses_hooks_aliases_and_code(stmt: str):
+    assert not lg.additive_only(MODEL, MODEL.replace('    A = "a"\n', f'    A = "a"\n    {stmt}\n'))
+
+
+def test_additive_only_wants_auto_in_a_class_numbered_with_auto():
+    old = "from enum import IntEnum, auto\n\n\nclass N(IntEnum):\n    A = auto()\n    B = auto()\n"
+    assert not lg.additive_only(old, old + "    C = 2\n")  # auto() gave B the value 2: an alias
+    assert lg.additive_only(old, old + "    C = auto()\n")
