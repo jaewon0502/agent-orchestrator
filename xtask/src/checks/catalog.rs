@@ -41,6 +41,7 @@ impl Check {
             Action::Run(Local::Redaction) => "합성 입력이 점검 보고서로 유출되는지 검사",
             Action::Run(Local::Settings) => "모의 설정의 변경 전후 비교",
             Action::Run(Local::Fixtures) => "저장소의 합성 실행 기록과 기대 판정 대조",
+            Action::Run(Local::Measure) => "호스트 측정은 --only로 지정할 때만 실행",
             Action::Unavailable(why) => why,
             Action::Paid(0) => "계정 조회가 필요해 실행하지 않음",
             Action::Paid(_) if self.dangerous() => "로그인 상태를 바꿀 수 있어 실행하지 않음",
@@ -72,7 +73,11 @@ use Action::{Manual, Paid, Run, Unavailable};
 
 const DETECT: Action = Unavailable("공급사 실행 파일이 필요해 실행하지 않음");
 const PRECHECK: Action = Unavailable("실제 어댑터의 역할별 시작 검사는 이 도구에 연결되지 않음");
-const HOST: Action = Unavailable("호스트 측정은 합성 점검 범위 밖임");
+const LINUX: Action = if cfg!(target_os = "linux") {
+    Run(Local::Measure)
+} else {
+    Unavailable("Linux 전용")
+};
 
 pub(super) static CHECKS: &[Check] = &[
     check(
@@ -108,11 +113,11 @@ pub(super) static CHECKS: &[Check] = &[
     ),
     check(
         "measure-mac-once",
-        HOST,
+        Unavailable("호스트 측정은 합성 점검 범위 밖임"),
         "macOS 한 번 측정",
         "§14 P0, §17.2",
     ),
-    check("measure-linux-once", HOST, "Linux 한 번 측정", "§17.2"),
+    check("measure-linux-once", LINUX, "Linux 한 번 측정", "§17.2"),
     check(
         "mcp-stub-tools",
         Unavailable("별도 MCP 스텁 기동이 필요함"),

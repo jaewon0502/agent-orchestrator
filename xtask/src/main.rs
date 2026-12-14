@@ -1,7 +1,7 @@
 //! Repository tools. `cargo run -p xtask -- check-deps` reads `cargo metadata` and checks the
 //! crate graph against docs/RUST_ARCHITECTURE.md §5. `cargo run -p xtask -- schema [--check]`
 //! writes or checks the committed JSON Schema of `orch status --json`.
-//! `checks` inspects the P0 catalog and runs only in-process, synthetic checks.
+//! `checks` inspects the P0 catalog, replays synthetic checks and can sample the local host.
 
 mod checks;
 mod deps;

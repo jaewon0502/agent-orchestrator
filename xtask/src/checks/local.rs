@@ -1,5 +1,4 @@
-//! Local checks only accept synthetic data. This module has no executable,
-//! path, adapter, or credential parameter.
+//! Local checks take no executable, path, adapter, or credential parameter.
 
 use super::{Local, facts::Run, fixtures};
 use orch_contract::Outcome;
@@ -10,6 +9,10 @@ pub(super) fn probe(local: Local) -> (bool, Value) {
         Local::Fixtures => fixtures::classify(),
         Local::Redaction => fixtures::redaction(),
         Local::Settings => settings(),
+        #[cfg(target_os = "linux")]
+        Local::Measure => super::linux::probe(),
+        #[cfg(not(target_os = "linux"))]
+        Local::Measure => unreachable!("no host probe in this platform's catalog"),
     }
 }
 
