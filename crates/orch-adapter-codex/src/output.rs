@@ -177,20 +177,45 @@ fn classify(message: &str) -> Failure {
     failure(diagnostic(message))
 }
 
-/// An earlier warning may describe a previous attempt even without a JSON retry event.
-pub(crate) fn last_diagnostic(stderr: &str) -> &str {
-    let mut lines = stderr.trim_end().lines();
-    let last = lines.next_back().unwrap_or_default();
-    // Retry-After can be a delay or a date. We only classify the adjacent
-    // refusal, never schedule from this value or mask a new error in it.
-    if let Some((name, value)) = last.trim_start().split_once(':')
-        && name.eq_ignore_ascii_case("retry-after")
+// Limit lookback to response metadata. An arbitrary "error: ..." line can
+// describe a different attempt even when no JSON retry event was emitted.
+fn response_header(line: &str) -> bool {
+    let Some((name, value)) = line.trim_start().split_once(':') else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let metadata = matches!(
+        name.as_str(),
+        "retry-after"
+            | "date"
+            | "server"
+            | "connection"
+            | "cache-control"
+            | "vary"
+            | "expires"
+            | "via"
+            | "transfer-encoding"
+    ) || name.starts_with("content-")
+        || name.starts_with("x-");
+    metadata
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         && !value.trim().is_empty()
         && diagnostic(value) == ErrorKind::Unknown
-        && let Some(status) = lines.next_back()
-        && temporary_http_refusal(&status.to_ascii_lowercase()).is_some()
-    {
-        return status;
+}
+
+/// Use the last diagnostic, including a refusal followed by response headers.
+pub(crate) fn last_diagnostic(stderr: &str) -> &str {
+    let mut lines = stderr.trim_end().lines().rev();
+    let last = lines.next().unwrap_or_default();
+    let mut line = last;
+    while response_header(line) {
+        let Some(previous) = lines.next() else {
+            break;
+        };
+        if temporary_http_refusal(&previous.to_ascii_lowercase()).is_some() {
+            return previous;
+        }
+        line = previous;
     }
     last
 }
@@ -458,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_belongs_only_to_the_adjacent_http_refusal() {
+    fn only_trailing_response_headers_belong_to_the_last_http_refusal() {
         use crate::CodexAdapter;
         use orch_harness::{EventBody, WorkerAdapter};
 
@@ -474,6 +499,24 @@ mod tests {
             (
                 "UsageLimitReached\nHTTP/2 529\r\nretry-after: 0\r\n",
                 ErrorKind::Overloaded,
+            ),
+            (
+                "HTTP/2 429\r\nContent-Type: application/json\r\nRetry-After: 60\r\n",
+                ErrorKind::RateLimit,
+            ),
+            (
+                "HTTP 529\nRetry-After: 60\nX-Request-Id: abc",
+                ErrorKind::Overloaded,
+            ),
+            (
+                "HTTP 429\nDate: Mon, 14 Dec 2026 12:00:00 GMT\nContent-Length: 0",
+                ErrorKind::RateLimit,
+            ),
+            ("HTTP 429\n\nRetry-After: 60", ErrorKind::Unknown),
+            ("HTTP 429\nerror: worker exited", ErrorKind::Unknown),
+            (
+                "HTTP 529\nRetry-After: 60\nfatal: worker exited",
+                ErrorKind::Unknown,
             ),
             ("HTTP 429\nRetry-After: 60\nunauthorized", ErrorKind::Auth),
             ("HTTP 429\nRetry-After: unauthorized", ErrorKind::Auth),
