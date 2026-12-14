@@ -1,6 +1,6 @@
 # 기여 안내: 두 팀이 겹치지 않게 개발하는 규칙
 
-두 팀이 서로 다른 파일만 고치고, 서로의 작업을 시험으로 검증합니다. 누가 어떤 파일을 고칠 수 있는지는 `.github/lanes.toml`이 정하고, CI의 `lane-guard` 작업이 PR마다 커밋 단위로 검사합니다. 모든 PR은 다른 팀의 승인을 받아야 병합됩니다. 우선순위는 목표 하나가 실제 CLI로 계획부터 `main` 병합까지 끝나는 Rust 첫 판이 먼저이고, 지휘관(DESIGN.md §14 P1b)과 쉽게 설치하고 쓰는 일은 그다음입니다(2026-12-09 소유자 결정, [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 4절). 목표는 Claude(사람의 평소 로그인), Codex(ChatGPT 로그인 홈), Gemini(agy 로그인) 셋 모두에 로그인해서 쓰는 프로그램입니다.
+두 팀이 서로 다른 파일만 고치고, 서로의 작업을 시험으로 검증합니다. 누가 어떤 파일을 고칠 수 있는지는 `.github/lanes.toml`이 정하고, CI의 `lane-guard` 작업이 `main`으로 가는 PR마다 커밋 단위로 검사합니다. 모든 PR은 다른 팀의 승인을 받아야 병합됩니다. 우선순위는 목표 하나가 실제 CLI로 계획부터 `main` 병합까지 끝나는 Rust 첫 판이 먼저이고, 지휘관(DESIGN.md §14 P1b)과 쉽게 설치하고 쓰는 일은 그다음입니다(2026-12-09 소유자 결정, [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 4절). 목표는 Claude(사람의 평소 로그인), Codex(ChatGPT 로그인 홈), Gemini(agy 로그인) 셋 모두에 로그인해서 쓰는 프로그램입니다.
 
 ## 두 팀 (2026-12-10 확정)
 
@@ -53,6 +53,8 @@ python3 scripts/lane_guard.py owner crates/orch-tui/src/lib.rs DESIGN.md:2040
 - DESIGN.md·USAGE.md에서 기존 줄을 다른 절로 옮기는 제목 추가·이동·삭제와 `<!-- lane:... -->` 표시는 `c/`에서만 합니다. 내 절 안에 새 글만 담은 제목, 또는 내 레인에 예약된 번호(예: b2의 §4.8)의 제목은 레인 브랜치에서 더할 수 있습니다.
 - Python 시험 파일 이름은 `tests/` 전체에서 겹치지 않게 합니다.
 - 올리기 전에 로컬에서 검사합니다. `python3 scripts/lane_guard.py check-pr --branch <브랜치> --base origin/main --author <GitHub 로그인>`
+- `lane-guard`는 `main`으로 가는 PR에서만 돌고, 대상을 `main`으로 바꿀 때도 다시 돕니다. 다른 PR 위에 쌓은 PR은 CI의 참고용 작업 `lane-guard (stacked, advisory)`가 부모 브랜치를 기준으로 같은 검사를 하고, 로컬에서는 `--base origin/<부모 브랜치>`로 돌립니다.
+- 대상을 `main`으로 바꾼 뒤에는 일반 CI가 다시 돌지 않습니다. `main`을 합쳐 올리거나 PR을 닫았다가 다시 엽니다.
 - 커밋 이메일은 GitHub 계정에 연결해 둡니다. 연결할 수 없으면 `lanes.toml`에 GitHub no-reply 주소만 적습니다(이 파일은 공개이므로 개인 이메일은 guard가 거부합니다).
 - `lane-guard`는 실수를 막는 장치이고, 믿음의 경계는 다른 팀의 승인과 브랜치 규칙입니다.
 
