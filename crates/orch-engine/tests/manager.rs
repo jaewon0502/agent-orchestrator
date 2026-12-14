@@ -1270,6 +1270,29 @@ fn a_merge_clears_only_the_strikes_it_answers() {
 }
 
 #[test]
+fn a_korean_title_merges_and_names_the_commit() {
+    let mut spec = chore(CARD);
+    spec.title = "메모 정리 <초안>".into();
+    let mut f = Fixture::with_cards(&[(CARD, spec)]);
+    merge_card(&mut f);
+    assert!(read::card_hold(&f.conn, CARD).unwrap().is_none());
+    let log = f
+        .git
+        .run(&["log", "-1", "--format=%s", MAIN], Run::default())
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(log.stdout).unwrap(),
+        "orch: C00001 메모 정리 \u{2039}초안\u{203a}\n"
+    );
+    let merged = read::list_events(&f.conn, None, None, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "merged")
+        .count();
+    assert_eq!(merged, 1);
+}
+
+#[test]
 fn restart_requeues_only_merges_that_still_have_a_queue_row() {
     let mut f = Fixture::new(true);
     orch_store::write(&mut f.conn, |tx| {

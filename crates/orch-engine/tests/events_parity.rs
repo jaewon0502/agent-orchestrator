@@ -4,9 +4,10 @@
 //! payloads with control characters, ANSI sequences, secrets, angle brackets, sensitive keys
 //! and strings past the length cap, all ASCII), stores them here on one new database and
 //! through the reference (`tests/parity/events_driver.py`) on another, and compares each
-//! result, every stored row as text and the id counters. It also checks that the kind,
-//! level and subject lists are the reference's, and that a non-ASCII payload is refused
-//! here (see the module notes of `orch_engine::events`).
+//! result, every stored row as text and the id counters. A fixed list of Unicode payloads
+//! (Korean text, NFKC forms, format and private-use characters, line separators, Korean
+//! keys) is compared the same way. It also checks that the kind, level and subject lists
+//! are the reference's.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
@@ -205,7 +206,6 @@ fn emit_here(conn: &mut orch_store::Connection, case: &[Value]) -> Value {
     .expect("the store works");
     match (id, refused) {
         (Some(id), _) => json!(id),
-        (None, Some(EmitError::NotAscii)) => panic!("the script holds only ASCII"),
         (None, _) => json!("error"),
     }
 }
@@ -304,37 +304,74 @@ fn kinds_levels_and_subjects_are_the_reference_lists() {
     assert_eq!(json!(events::PAYLOAD_STR_MAX), want["payload_str_max"]);
 }
 
+/// Unicode payloads: each one is stored cleaned as the reference cleans it
+/// (`session.clean_text`), Korean included. Invisible and compatibility characters are
+/// written as escapes.
+fn unicode_cases() -> Vec<Value> {
+    let payloads = [
+        json!({"why": "카드 제목 <b>굵게</b>"}),
+        json!({
+            "제목": "값",
+            "note": "\u{ff26}\u{ff35}\u{ff2c}\u{ff2c}\u{3000}\u{ff57}ide \u{2460}",
+        }),
+        // Zero-width, bidi, BOM, line and paragraph separators, private use, Ogham space, NEL.
+        json!({"text": "a\u{200b}b\u{202e}c\u{feff}d\u{2028}e\u{2029}f\u{e000}g\u{1680}h\u{85}i"}),
+        // Decomposed Hangul jamo and a combining accent compose under NFKC.
+        json!({"jamo": "\u{1112}\u{1161}\u{11ab}", "cafe": ["caf\u{e9}", "cafe\u{301}"]}),
+        json!({"long": "가".repeat(1001), "edge": "가".repeat(1000)}),
+        // NFKC turns the ligature into two letters, so the string passes the cap.
+        json!({"ligature": format!("{}\u{fb01}", "가".repeat(999))}),
+        // Two keys that clean to the same text: the later one's value stays.
+        json!({"key": 1, "\u{ff4b}\u{ff45}\u{ff59}": 2}),
+        json!({"msg": format!("토큰 ghp_{} 끝", "a".repeat(36))}),
+        json!({"paths": ["문서/메모.txt", ["ㄱㅏ"]], "n": 3}),
+        json!({"reason": "\x1b[31m실패\x1b[0m\t이유\r\n</event>"}),
+    ];
+    let kinds = ["held", "unheld", "uncollected_files", "merge_conflict"];
+    payloads
+        .into_iter()
+        .zip(kinds.iter().cycle())
+        .zip(0u32..)
+        .map(|((payload, kind), i)| {
+            json!([
+                kind,
+                "warn",
+                {"card": "C00012"},
+                payload,
+                1_765_459_200.0 + f64::from(i)
+            ])
+        })
+        .collect()
+}
+
 #[test]
-fn a_non_ascii_payload_is_refused_and_uses_no_number() {
+fn unicode_payloads_match_the_reference() {
+    let script = unicode_cases();
     let dir = tempfile::tempdir().expect("a temp dir");
-    let path = dir.path().join("db");
-    let mut conn = orch_store::open(&path).expect("open");
+    let here = dir.path().join("rust.db");
+    let mut conn = orch_store::open(&here).expect("open");
     orch_store::migrate(&mut conn).expect("migrate");
-    let payload: Map<String, Value> =
-        serde_json::from_value(json!({"why": "caf\u{e9}"})).expect("an object");
-    let res = orch_store::write(&mut conn, |tx| {
-        Ok(events::emit(
-            tx,
-            "paused",
-            Level::Info,
-            &BTreeMap::new(),
-            &payload,
-            1.0,
-        ))
-    })
-    .expect("the store works");
-    assert!(matches!(res, Err(EmitError::NotAscii)));
-    let id = orch_store::write(&mut conn, |tx| {
-        events::emit(
-            tx,
-            "paused",
-            Level::Info,
-            &BTreeMap::new(),
-            &Map::new(),
-            2.0,
-        )
-        .map_err(|e| panic!("{e}"))
-    })
-    .expect("stored");
-    assert_eq!(id, "E1");
+    let got: Vec<Value> = script
+        .iter()
+        .map(|c| emit_here(&mut conn, c.as_array().expect("a case")))
+        .collect();
+    drop(conn);
+    let want = reference(
+        &dir.path().join("python.db"),
+        &serde_json::to_string(&script).expect("cases"),
+    );
+    let results = want["results"].as_array().expect("results");
+    for (i, (g, w)) in got.iter().zip(results).enumerate() {
+        assert_eq!(g, w, "case {i}: {}", script[i]);
+    }
+    assert!(got.iter().all(|r| r != "error"), "every case is stored");
+    let (events_here, counters_here) = rows(&here);
+    assert_eq!(events_here, want["rows"]);
+    assert_eq!(counters_here, want["counters"]);
+    let first: Value =
+        serde_json::from_str(events_here[0][6].as_str().expect("payload text")).expect("JSON");
+    assert_eq!(
+        first["why"],
+        "카드 제목 \u{2039}b\u{203a}굵게\u{2039}/b\u{203a}"
+    );
 }
