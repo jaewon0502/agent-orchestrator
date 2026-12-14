@@ -396,7 +396,10 @@ fn remove(path: &Path) -> bool {
         }
         Err(_) => clean = false,
     }
-    clean && fs::remove_dir(path).is_ok()
+    // Full paths stop at PATH_MAX. The descriptor-relative remove_dir_all
+    // reaches deeper, also never follows a link, and still fails on an
+    // entry that cannot go.
+    (clean && fs::remove_dir(path).is_ok()) || fs::remove_dir_all(path).is_ok()
 }
 
 // Parents must be real directories, as in `existing`.

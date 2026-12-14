@@ -407,6 +407,31 @@ fn scrub_reopens_read_only_stores_and_cleans_past_a_stuck_entry() {
 }
 
 #[test]
+fn scrub_clears_a_store_deeper_than_the_longest_path() {
+    let (tmp, launch) = built(Role::R1);
+    let cli = launch
+        .home_lock
+        .as_deref()
+        .unwrap()
+        .join(".gemini/antigravity-cli");
+    // Build the tree from the top down so that no call names a long path:
+    // 20 levels of 250 bytes pass PATH_MAX on macOS and Linux.
+    let mut top = tmp.path().join("deep");
+    fs::create_dir(&top).unwrap();
+    fs::write(top.join("file"), b"previous").unwrap();
+    for i in 0..20 {
+        let parent = tmp.path().join(format!("level{i}"));
+        fs::create_dir(&parent).unwrap();
+        fs::rename(&top, parent.join("d".repeat(250))).unwrap();
+        top = parent;
+    }
+    fs::create_dir_all(&cli).unwrap();
+    fs::rename(&top, cli.join("scratch")).unwrap();
+    prepare_home(&launch).unwrap();
+    assert!(!cli.join("scratch").exists());
+}
+
+#[test]
 fn shim_accepts_only_the_pin_or_an_identical_path_install() {
     let (_tmp, mut spec) = spec(Role::R0);
     let root = spec.exe.parent().unwrap();
