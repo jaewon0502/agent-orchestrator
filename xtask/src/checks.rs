@@ -7,6 +7,8 @@ mod fixtures;
 #[cfg(any(test, target_os = "linux"))]
 mod linux;
 mod local;
+#[cfg(any(test, target_os = "macos"))]
+mod mac;
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -189,8 +191,13 @@ fn run(req: &Request, mut probe: impl FnMut(Local) -> (bool, Value)) -> (Value, 
 }
 
 fn measurement_note(evidence: &Value) -> String {
+    const GIB: f64 = (1u64 << 30) as f64;
     if let Some(bytes) = evidence["mem_available"].as_f64() {
-        return format!("MemAvailable {:.2} GiB", bytes / (1u64 << 30) as f64);
+        return format!("MemAvailable {:.2} GiB", bytes / GIB);
+    }
+    if let Some(h) = evidence["h_bytes"].as_f64() {
+        let pressure = evidence["pressure"].as_str().unwrap_or("unknown");
+        return format!("H {:.2} GiB, 메모리 압박 {pressure}", h / GIB);
     }
     "호스트의 필수 메모리 측정값을 읽을 수 없습니다.".to_owned()
 }
@@ -287,21 +294,26 @@ mod tests {
             (true, json!({}))
         });
 
-        for (id, native) in [
-            ("measure-linux-once", cfg!(target_os = "linux")),
-            ("measure-mac-once", false),
+        for (id, native, field) in [
+            (
+                "measure-linux-once",
+                cfg!(target_os = "linux"),
+                "mem_available",
+            ),
+            ("measure-mac-once", cfg!(target_os = "macos"), "h_bytes"),
         ] {
             let req = parse(&["run", "--only", id]).unwrap();
             for ok in [true, false] {
                 let (data, code) = run(&req, |check| {
                     assert!(native && matches!(check, Local::Measure));
-                    (ok, json!({"mem_available": ok.then_some(1 << 30)}))
+                    (ok, json!({field: ok.then_some(1 << 30)}))
                 });
                 let row = &data["results"][0];
                 assert_eq!(code, u8::from(native && !ok));
                 if native {
                     assert_eq!(row["status"], if ok { "pass" } else { "fail" });
-                    assert_eq!(row["evidence"]["mem_available"].is_number(), ok);
+                    assert_eq!(row["evidence"][field].is_number(), ok);
+                    assert_eq!(row["notes"].as_str().unwrap().contains("1.00 GiB"), ok);
                 } else {
                     assert_eq!(row["status"], "skip");
                     assert_eq!(row["evidence"], json!({}));

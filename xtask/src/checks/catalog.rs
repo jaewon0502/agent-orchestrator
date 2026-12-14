@@ -78,6 +78,11 @@ const LINUX: Action = if cfg!(target_os = "linux") {
 } else {
     Unavailable("Linux 전용")
 };
+const MAC: Action = if cfg!(target_os = "macos") {
+    Run(Local::Measure)
+} else {
+    Unavailable("macOS 전용")
+};
 
 pub(super) static CHECKS: &[Check] = &[
     check(
@@ -111,12 +116,7 @@ pub(super) static CHECKS: &[Check] = &[
         "접속 프로세스 확인",
         "§2.1, §14 P0",
     ),
-    check(
-        "measure-mac-once",
-        Unavailable("호스트 측정은 합성 점검 범위 밖임"),
-        "macOS 한 번 측정",
-        "§14 P0, §17.2",
-    ),
+    check("measure-mac-once", MAC, "macOS 한 번 측정", "§14 P0, §17.2"),
     check("measure-linux-once", LINUX, "Linux 한 번 측정", "§17.2"),
     check(
         "mcp-stub-tools",

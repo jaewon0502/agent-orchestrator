@@ -11,7 +11,9 @@ pub(super) fn probe(local: Local) -> (bool, Value) {
         Local::Settings => settings(),
         #[cfg(target_os = "linux")]
         Local::Measure => super::linux::probe(),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        Local::Measure => super::mac::probe(),
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         Local::Measure => unreachable!("no host probe in this platform's catalog"),
     }
 }

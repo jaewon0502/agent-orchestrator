@@ -53,7 +53,7 @@ fn catalog_preserves_all_kinds_and_dangerous_and_zero_turn_entries() {
 #[test]
 fn readiness_is_not_an_execution_result() {
     let status = report(&["checks", "status", "--json"], 0);
-    let hosts = usize::from(cfg!(target_os = "linux"));
+    let hosts = usize::from(cfg!(any(target_os = "linux", target_os = "macos")));
     assert_eq!(
         status["counts"],
         json!({"ready":3+hosts,"unavailable":8-hosts,"confirmation_required":27,"needs_manual":15})
@@ -66,6 +66,26 @@ fn readiness_is_not_an_execution_result() {
             .iter()
             .all(|r| r.get("evidence").is_none())
     );
+}
+
+#[test]
+fn explicit_measurements_are_available_only_on_their_own_platform() {
+    for (id, native) in [
+        ("measure-linux-once", cfg!(target_os = "linux")),
+        ("measure-mac-once", cfg!(target_os = "macos")),
+    ] {
+        let v = report(&["checks", "status", "--only", id, "--json"], 0);
+        let row = &v["checks"][0];
+        if native {
+            assert_eq!(row["status"], "ready");
+            assert!(row["notes"].as_str().unwrap().contains("--only"));
+        } else {
+            assert_eq!(row["status"], "unavailable");
+            let v = report(&["checks", "run", "--only", id, "--json"], 0);
+            assert_eq!(v["results"][0]["status"], "skip");
+            assert_eq!(v["results"][0]["evidence"], json!({}));
+        }
+    }
 }
 
 #[test]
