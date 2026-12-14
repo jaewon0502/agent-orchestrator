@@ -203,6 +203,10 @@ impl Pool for ManagedPool {
         self.running.spawned()
     }
 
+    fn initialized(&mut self) -> Vec<String> {
+        self.running.initialized()
+    }
+
     fn cancel(&mut self, attempt_id: &str) {
         self.running.cancel(attempt_id);
     }
@@ -339,6 +343,24 @@ impl InFlight {
         self.active
             .iter()
             .filter_map(|a| Some((a.attempt_id.clone(), a.group.take_spawned()?)))
+            .collect()
+    }
+
+    /// Each worker whose turn started, once, so the admission gate (§17.3) can
+    /// settle 30 s later instead of waiting out its 2 minutes. Only the Codex
+    /// launcher enters a group so far. Codex's first event, `thread.started`,
+    /// carries only a thread id, which the live launcher validates; no init
+    /// check like the reference's Claude check runs on it in this path. The
+    /// launcher checks the pin, the settings and the login before it spawns the
+    /// turn, so the turn's leader entering its group stands in for the
+    /// reference's "started and passed its init check". Claude and agy do have
+    /// init checks: when their launchers enter a group, decide whether this
+    /// report should wait for that check.
+    pub fn initialized(&mut self) -> Vec<String> {
+        self.active
+            .iter()
+            .filter(|a| a.group.take_started())
+            .map(|a| a.attempt_id.clone())
             .collect()
     }
 
