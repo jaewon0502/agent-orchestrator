@@ -57,6 +57,16 @@ pub enum LinkAccess {
     Operate { leased: bool },
 }
 
+impl LinkAccess {
+    fn permits(self, action: ActionKind) -> bool {
+        match self {
+            Self::Operate { .. } => true,
+            Self::StopOnly => action == ActionKind::Stop,
+            Self::ReadOnly => false,
+        }
+    }
+}
+
 pub struct EngineLink<C> {
     client: C,
     state: Option<ScreenState>,
@@ -109,17 +119,9 @@ impl<C: EngineClient> EngineLink<C> {
         matches!(self.access(), LinkAccess::Operate { .. })
     }
 
-    fn permits(&self, action: ActionKind) -> bool {
-        match self.access() {
-            LinkAccess::Operate { .. } => true,
-            LinkAccess::StopOnly => action == ActionKind::Stop,
-            LinkAccess::ReadOnly => false,
-        }
-    }
-
     /// Stop-only terminals can interrupt work without general write access.
     pub fn can_stop(&self) -> bool {
-        self.permits(ActionKind::Stop)
+        self.access().permits(ActionKind::Stop)
     }
 
     pub fn challenge(&self) -> Option<&ConfirmChallenge> {
@@ -283,7 +285,7 @@ impl<C: EngineClient> EngineLink<C> {
         menu: Option<&ActionSpec>,
     ) -> Result<ActionResponse, LinkError> {
         let current = self.snapshot().ok_or(LinkError::Offline)?;
-        if !self.permits(request.action) {
+        if !self.access().permits(request.action) {
             self.cancel();
             return Err(LinkError::ReadOnly);
         }
@@ -383,7 +385,7 @@ impl<C: EngineClient> EngineLink<C> {
         feedback_goal: Option<&str>,
     ) -> Result<ActionResponse, LinkError> {
         // Folder and settings checks can perform I/O after the initial access check.
-        if !self.permits(request.action) {
+        if !self.access().permits(request.action) {
             return Err(LinkError::ReadOnly);
         }
         let reply = self.client.act(request);

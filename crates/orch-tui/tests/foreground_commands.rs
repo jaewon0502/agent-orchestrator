@@ -267,6 +267,78 @@ fn a_permission_downgrade_retires_the_dialog_even_if_access_returns() {
 }
 
 #[test]
+fn a_permission_downgrade_retires_queued_writes_even_if_access_returns() {
+    let mut data = base();
+    data["queries"]["snapshot"] = data["snapshot"].clone();
+    // Queue writes once during the downgrade and once during the subsequent recovery.
+    for blocked in [1, 2] {
+        let h = with_permissions(&data, Some(blocked), |client| {
+            if client.sent.lock().unwrap().len() == 1 {
+                LinkAccess::StopOnly
+            } else {
+                LinkAccess::Operate { leased: true }
+            }
+        });
+        let s = h.watch.latest().unwrap();
+        let downgrade = h.watch.query("settings", json!({}));
+        let restore = h.watch.query("snapshot", json!({}));
+        h.held();
+        let queued = h.watch.act(resume(&s, "queued"));
+        let exit = h.watch.exit_choice("exit".into(), ExitChoice::Background);
+        h.release.send(()).unwrap();
+        answer(downgrade).unwrap();
+        answer(restore).unwrap();
+        assert_eq!(answer(queued), Err(LinkError::ReadOnly));
+        assert_eq!(answer(exit), Err(LinkError::ReadOnly));
+        assert_eq!(h.watch.latest().unwrap().seq, s.seq);
+        assert_eq!(
+            status(h.watch.act(resume(&s, "fresh"))),
+            ActionStatus::NeedsConfirm
+        );
+        assert_eq!(h.sent(), ["?settings", "?snapshot", "fresh"]);
+    }
+}
+
+#[test]
+fn a_permission_downgrade_preserves_a_queued_stop_only_if_still_authorized() {
+    for can_stop in [true, false] {
+        let h = with_permissions(
+            &base(),
+            Some(1),
+            if can_stop {
+                |client| {
+                    if client.sent.lock().unwrap().is_empty() {
+                        LinkAccess::Operate { leased: true }
+                    } else {
+                        LinkAccess::StopOnly
+                    }
+                }
+            } else {
+                |client| {
+                    if client.sent.lock().unwrap().is_empty() {
+                        LinkAccess::Operate { leased: true }
+                    } else {
+                        LinkAccess::ReadOnly
+                    }
+                }
+            },
+        );
+        let downgrade = h.watch.query("settings", json!({}));
+        h.held();
+        let stop = h.watch.stop_all("stop".into());
+        h.release.send(()).unwrap();
+        answer(downgrade).unwrap();
+        if can_stop {
+            assert_eq!(status(stop), ActionStatus::Done);
+            assert_eq!(h.sent(), ["?settings", "stop"]);
+        } else {
+            assert_eq!(answer(stop), Err(LinkError::ReadOnly));
+            assert_eq!(h.sent(), ["?settings"]);
+        }
+    }
+}
+
+#[test]
 fn a_permission_downgrade_during_an_action_does_not_offer_its_challenge() {
     let h = with_permissions(&base(), None, |client| {
         if client.mock.requests().is_empty() {
