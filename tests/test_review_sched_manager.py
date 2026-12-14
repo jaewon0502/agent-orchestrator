@@ -295,6 +295,15 @@ def test_crash_between_attempt_end_and_card_state_leaves_nothing_stuck(tmp_path)
         assert any(a.ended_at is None for a in w.attempts(m, c1))
     finally:
         m._close_resources()  # simulated death: no shutdown handlers
+    # A real death also ends the manager's threads; here the e2e card's attempt thread
+    # still runs for a moment. A git or CLI child it forks just before the close shares
+    # the old lock fd until it execs, so the new manager's flock fails (ManagerLocked),
+    # and the thread still changes the worktree the new manager's recovery removes.
+    # Let it end first.
+    end = time.monotonic() + 60
+    while m.live_threads() and time.monotonic() < end:
+        time.sleep(0.01)
+    assert m.live_threads() == 0
     m2 = w.start()
     try:
         w.drive(m2, lambda: w.state(m2, c1) is not CardState.RUNNING, timeout=60)
