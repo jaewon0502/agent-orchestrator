@@ -14,6 +14,14 @@ fn data(name: &str) -> Value {
     serde_json::from_str(&text(name)).unwrap()
 }
 
+/// `scenario` as text with its `"__RAW__"` string replaced by `raw`, JSON that serde_json
+/// would never write (such as an object that gives a key twice).
+fn with_raw(scenario: &Value, raw: &str) -> String {
+    let out = scenario.to_string().replacen(r#""__RAW__""#, raw, 1);
+    assert!(out.contains(raw));
+    out
+}
+
 fn request(id: &str, action: ActionKind, params: ActionParams) -> ActionRequest {
     ActionRequest {
         request_id: id.into(),
@@ -282,4 +290,96 @@ fn an_answer_the_reducer_refuses_changes_nothing() {
     // The challenge of the failed answer was never opened.
     let r = mock.act(&confirm("c", &challenge_id)).unwrap();
     assert_eq!(r.error.unwrap().code, "challenge_unknown");
+}
+
+// ---------------------------------------------------------------- repeated keys
+
+#[test]
+fn a_query_answer_that_gives_a_key_twice_does_not_load() {
+    for answer in [
+        r#"{"text":"old","text":"new","origin":"engine","tainted":false}"#,
+        // Deeper inside the answer too.
+        r#"{"rows":[{"id":1},{"id":2,"id":3}]}"#,
+        r#"{"a":{"b":{"c":1,"c":1}}}"#,
+    ] {
+        let mut s = data("home_running");
+        s["queries"] = json!("__RAW__");
+        let s = with_raw(&s, &format!(r#"{{"proof_text":{answer}}}"#));
+        let err = MockEngine::from_json(&s).err();
+        assert!(
+            matches!(&err, Some(ScenarioError::Parse(m)) if m.contains("duplicate key")),
+            "{answer}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_query_named_twice_does_not_load() {
+    let a = r#"{"text":"A","origin":"engine","tainted":false}"#;
+    let b = r#"{"text":"B","origin":"engine","tainted":false}"#;
+    let mut s = data("home_running");
+    s["queries"] = json!("__RAW__");
+    let s = with_raw(&s, &format!(r#"{{"proof_text":{a},"proof_text":{b}}}"#));
+    let err = MockEngine::from_json(&s).err();
+    assert!(
+        matches!(&err, Some(ScenarioError::Parse(m)) if m.contains("duplicate key")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_match_param_given_twice_does_not_load() {
+    let mut s = data("s5_web");
+    let i = s["responses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|r| r["match"]["action"] == "briefing_mark_read")
+        .unwrap();
+    s["responses"][i]["match"]["params"] = json!("__RAW__");
+    let raw = with_raw(&s, r#"{"briefing_id":"NOPE","briefing_id":"B7"}"#);
+    let err = MockEngine::from_json(&raw).err();
+    assert!(
+        matches!(&err, Some(ScenarioError::Parse(m)) if m.contains("duplicate key")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn query_answers_and_match_params_read_as_before() {
+    // The strict reading gives the same JSON as serde_json for a file with distinct keys.
+    let answer = json!({
+        "text": "글 ✓", "n": -3, "big": u64::MAX, "f": 0.1, "e": 1.5e300,
+        "rows": [null, true, [], {}, {"x": [1, 2.5, "y"]}]
+    });
+    let mut s = data("s5_web");
+    s["queries"] = json!({ "proof_text": answer });
+    let mut mock = MockEngine::from_json(&s.to_string()).unwrap();
+    assert_eq!(mock.query("proof_text", &Value::Null).unwrap(), answer);
+
+    mock.play_to_end().unwrap();
+    let mark = request(
+        "r",
+        ActionKind::BriefingMarkRead,
+        ActionParams::BriefingMarkRead {
+            briefing_id: "B7".into(),
+        },
+    );
+    assert_eq!(mock.act(&mark).unwrap().status, ActionStatus::Done);
+
+    // `params: null` is no constraint, as before.
+    let mut s = data("home_running");
+    s["responses"] = json!([{
+        "match": {"action": "briefing_mark_read", "params": null},
+        "response": {"request_id": "", "status": "done"}
+    }]);
+    let mut mock = MockEngine::from_json(&s.to_string()).unwrap();
+    assert_eq!(
+        mock.act(&mark_read("r")).unwrap().status,
+        ActionStatus::Done
+    );
+    // A `params` that is not an object does not load.
+    s["responses"][0]["match"]["params"] = json!([1]);
+    let err = MockEngine::from_json(&s.to_string()).err();
+    assert!(matches!(err, Some(ScenarioError::Parse(_))), "{err:?}");
 }

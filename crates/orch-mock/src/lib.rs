@@ -40,10 +40,15 @@
 //!
 //! An answer applies whole or not at all: when a response's events do not go through the
 //! reducer, the state, the responses and the challenges stay as they were.
+//!
+//! The query answers and `match.params` are free JSON, read with the contract's rule that an
+//! object gives each key once (DESIGN.md §27.1).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
+
+mod strict;
 
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{
@@ -63,7 +68,8 @@ pub struct Scenario {
     pub script: Vec<ScriptStep>,
     #[serde(default)]
     pub responses: Vec<Response>,
-    #[serde(default)]
+    /// A query name once; an answer's objects give each key once.
+    #[serde(default, deserialize_with = "strict::queries")]
     pub queries: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub quota: Vec<QuotaAccount>,
@@ -87,8 +93,8 @@ pub struct Match {
     #[serde(default)]
     pub item_id: Option<String>,
     /// Keys the request's `params` must have, with these values; keys left out may be anything
-    /// (such as text a person types).
-    #[serde(default)]
+    /// (such as text a person types). Each key once.
+    #[serde(default, deserialize_with = "strict::params")]
     pub params: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
