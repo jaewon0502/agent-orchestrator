@@ -197,6 +197,14 @@ fn main() {
                         return;
                     }
                 }
+                "padded" | "padded-conflict" => {
+                    println!("Logged in using ChatGPT");
+                    if change == "padded-conflict" {
+                        eprintln!("Logged in with an API key");
+                    }
+                    std::io::stderr().write_all(&[b' '; 64 * 1024]).unwrap();
+                    return;
+                }
                 "change-after-output" => {
                     println!("Logged in using ChatGPT");
                     std::io::stdout().flush().unwrap();

@@ -245,6 +245,7 @@ impl LaunchSpec<'_> {
             until,
             cancel,
             stop,
+            stderr_policy: StderrPolicy::Tail,
         };
         let result = pump(command, prompt.as_bytes(), control, observe, |data, eof| {
             // Empty non-final reads are periodic ticks, even before thread.started.
@@ -276,6 +277,7 @@ fn login(launch: &Prepared<'_>, until: Instant, cancel: &Cancel) -> Result<(), F
         cancel,
         // The probe holds no turn or rollout worth flushing.
         stop: Stop::IMMEDIATE,
+        stderr_policy: StderrPolicy::Complete,
     };
     let (status, stderr) = pump(
         launch.status(),
@@ -306,8 +308,10 @@ fn login(launch: &Prepared<'_>, until: Instant, cancel: &Cancel) -> Result<(), F
     }
 }
 
+const OUTPUT_LIMIT: usize = 64 * 1024;
+
 fn append(dest: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Failure> {
-    if dest.len() + bytes.len() > 64 * 1024 {
+    if dest.len() + bytes.len() > OUTPUT_LIMIT {
         return Err(Failure::OutputTooLarge);
     }
     dest.extend_from_slice(bytes);
@@ -327,10 +331,18 @@ fn next_idle(idle: Duration) -> Duration {
     (idle * 2).min(OBSERVE_EVERY)
 }
 
+enum StderrPolicy {
+    /// Login evidence must be complete on both streams to rule out conflicting routes.
+    Complete,
+    /// Workers can produce verbose diagnostics. Drain everything and retain just the tail.
+    Tail,
+}
+
 struct Control<'a> {
     until: Instant,
     cancel: &'a Cancel,
     stop: Stop,
+    stderr_policy: StderrPolicy,
 }
 
 struct Worker<G> {
@@ -424,6 +436,7 @@ struct Streams<'a> {
     input: &'a [u8],
     stdout: ChildStdout,
     stderr: ChildStderr,
+    stderr_policy: StderrPolicy,
     out_eof: bool,
     err_eof: bool,
     diagnostics: Vec<u8>,
@@ -471,10 +484,11 @@ impl Streams<'_> {
             match self.stderr.read(&mut self.buf[..]) {
                 Ok(0) => self.err_eof = true,
                 Ok(n) => {
-                    // Drain the entire stream, retaining only the tail for classification.
-                    let discard = (self.diagnostics.len() + n).saturating_sub(64 * 1024);
-                    self.diagnostics.drain(..discard);
-                    self.diagnostics.extend_from_slice(&self.buf[..n]);
+                    if let StderrPolicy::Tail = self.stderr_policy {
+                        let discard = (self.diagnostics.len() + n).saturating_sub(OUTPUT_LIMIT);
+                        self.diagnostics.drain(..discard);
+                    }
+                    append(&mut self.diagnostics, &self.buf[..n])?;
                     progress = true;
                 }
                 Err(e) if retry(&e) => {}
@@ -538,6 +552,7 @@ fn pump<G>(
         input,
         stdout: worker.child.stdout.take().ok_or(Failure::Io)?,
         stderr: worker.child.stderr.take().ok_or(Failure::Io)?,
+        stderr_policy: control.stderr_policy,
         out_eof: false,
         err_eof: false,
         diagnostics: Vec::new(),

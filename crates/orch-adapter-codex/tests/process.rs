@@ -581,6 +581,22 @@ fn login_requires_consistent_route_evidence_from_both_streams() {
 }
 
 #[test]
+fn login_never_discards_conflicting_evidence_before_a_long_stderr_tail() {
+    let f = Fixture::new();
+    let change = f.login.join("probe-change");
+    fs::write(&change, "padded").unwrap();
+    assert_eq!(f.spec().check_login(TIME), Ok(()));
+    fs::write(&change, "padded-conflict").unwrap();
+    assert_eq!(f.spec().check_login(TIME), Err(Failure::OutputTooLarge));
+    assert_eq!(
+        f.spec().run("build", TIME).err(),
+        Some(Failure::OutputTooLarge)
+    );
+    assert!(!f.login.join("worker-ran").exists());
+    File::open(&f.login).unwrap().try_lock().unwrap();
+}
+
+#[test]
 fn a_success_line_does_not_end_the_login_probe_early() {
     let f = Fixture::new();
     fs::write(f.login.join("probe-change"), "change-after-output").unwrap();
