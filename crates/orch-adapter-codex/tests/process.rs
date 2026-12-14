@@ -692,6 +692,20 @@ fn final_diagnostics_can_explain_an_unfinished_reconnect() {
 }
 
 #[test]
+fn stale_stderr_warnings_cannot_turn_a_failed_worker_into_a_quota_refusal() {
+    let f = Fixture::new();
+    for (mode, reason) in [
+        ("limit-then-auth", Failure::LoginRequired),
+        ("old-limit", Failure::TaskFailed),
+    ] {
+        let failure = f.spec().run_with_limits(mode, TIME).err().unwrap();
+        assert_eq!(failure.reason, reason, "{mode}");
+        assert!(failure.limits.is_empty(), "{mode}");
+        assert!(!failure.rollout_reports_chatgpt, "{mode}");
+    }
+}
+
+#[test]
 fn a_refusal_preserves_only_observations_from_a_verified_session() {
     let f = Fixture::new();
     let failure = f

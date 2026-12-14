@@ -177,6 +177,11 @@ fn classify(message: &str) -> Failure {
     failure(diagnostic(message))
 }
 
+/// An earlier warning may describe a previous attempt even without a JSON retry event.
+pub(crate) fn last_diagnostic(stderr: &str) -> &str {
+    stderr.trim_end().lines().next_back().unwrap_or_default()
+}
+
 pub(crate) fn stream_error(event: &Value) -> (ErrorKind, Option<u16>) {
     let error = event.get("error").unwrap_or(event);
     let field = |key: &str| error.get(key).unwrap_or(&event[key]);
@@ -300,18 +305,8 @@ impl Turn {
                 return interrupted.then_some(Failure::Transient);
             }
             let diagnostics = String::from_utf8_lossy(stderr);
-            if !interrupted {
-                return Some(classify(&diagnostics));
-            }
-            // The stderr tail can include diagnostics from earlier retries. Only
-            // its last nonblank line can explain why the process finally exited.
-            let last = diagnostics
-                .trim_end()
-                .lines()
-                .next_back()
-                .unwrap_or_default();
-            Some(match classify(last) {
-                Failure::TaskFailed => Failure::Transient,
+            Some(match classify(last_diagnostic(&diagnostics)) {
+                Failure::TaskFailed if interrupted => Failure::Transient,
                 reason => reason,
             })
         });

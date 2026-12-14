@@ -439,6 +439,15 @@ fn main() {
     if mode == "terminal" {
         println!(r#"{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}"#);
     }
+    if mode == "old-limit" || mode == "limit-then-auth" {
+        eprintln!("UsageLimitReached");
+        if mode == "limit-then-auth" {
+            eprintln!("unauthorized\n");
+        } else {
+            eprintln!("worker exited\n");
+        }
+        exit(1);
+    }
     if schema.is_some() {
         println!(
             r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{{\"status\":\"done\"}}"}}}}"#
