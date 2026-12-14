@@ -126,7 +126,7 @@ anything here.
 - Assert on catalog keys, `TodoKind` and `Op` ids, not on Korean screen text (only b3's own
   wording tests read the text).
 - Markers: `macos` (skipped on Linux), `linux`, `slow`, `docker` (`ORCH_DOCKER_TESTS=1`),
-  `ux` (pty walkthroughs, `ORCH_UX_TESTS=1`), `needs`.
+  `needs`.
 
 ## Money, accounts and secrets
 

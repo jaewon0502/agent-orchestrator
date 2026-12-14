@@ -9,9 +9,15 @@
 # sockets, call ps and use process groups, which an agent sandbox may refuse.
 set -euo pipefail
 cd "$(dirname "$0")"
-# The versions CI pins (.github/workflows/ci.yml); a mismatch is a warning, not a failure.
-RUFF_PIN="0.17.6"
-PYTEST_PIN="9.2.0"
+# A target directory shared with another worktree can give stale results (Cargo trusts mtimes).
+[ -z "${CARGO_TARGET_DIR:-}" ] || echo "warning: CARGO_TARGET_DIR is set ($CARGO_TARGET_DIR); a target directory shared with another worktree can give stale results" >&2
+# The versions CI installs (.github/requirements-ci.txt); a mismatch is a warning, not a failure.
+RUFF_PIN="$(sed -n 's/^ruff==\([^ ;]*\).*/\1/p' .github/requirements-ci.txt)"
+PYTEST_PIN="$(sed -n 's/^pytest==\([^ ;]*\).*/\1/p' .github/requirements-ci.txt)"
+[ -n "$RUFF_PIN" ] && [ -n "$PYTEST_PIN" ] || {
+  echo "cannot read the ruff and pytest pins from .github/requirements-ci.txt" >&2
+  exit 1
+}
 python3 - <<'PY' || exit 1
 import sys
 if sys.version_info < (3, 12):
@@ -45,6 +51,22 @@ ruff check src tests scripts
 cargo --version
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+# Then every member on its own, as `cargo build -p <crate>` builds it. The workspace-wide
+# commands unify features (xtask turns on orch-contract's schema feature), so a crate that uses
+# a feature only another member turns on passes them and fails alone. CI runs the cheaper
+# `cargo check --workspace --exclude xtask`; this loop also catches unification between two
+# other members.
+members="$(cargo metadata --no-deps --format-version 1 --locked | python3 -c '
+import json, sys
+meta = json.load(sys.stdin)
+ids = set(meta["workspace_members"])
+print(" ".join(sorted(p["name"] for p in meta["packages"] if p["id"] in ids and p["name"] != "xtask")))
+')"
+[ -n "$members" ] || { echo "cargo metadata listed no workspace members" >&2; exit 1; }
+echo "cargo check, one crate at a time: $members"
+for member in $members; do
+  cargo check --quiet -p "$member" --all-targets --locked
+done
 cargo test --workspace --locked
 cargo run --quiet --locked -p xtask -- check-deps
 cargo run --quiet --locked -p xtask -- check-workflows

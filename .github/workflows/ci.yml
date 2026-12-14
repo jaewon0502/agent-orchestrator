@@ -8,8 +8,12 @@
 #   test (macos-latest, py3.x)
 #
 # No required job here is switched by the event name, so no event posts a skipped check
-# under a required name. The advisory jobs (docker, ux, lane-guard-stacked) never become
-# required in this file without a c/ PR.
+# under a required name. The advisory jobs (docker, lane-guard-stacked) never become required
+# in this file without a c/ PR.
+#
+# Python tools come from .github/requirements-ci.txt: exact versions with their hashes, binary
+# wheels only (pip --require-hashes --only-binary :all:). To change a version, edit
+# .github/requirements-ci.in and regenerate the .txt with the command at its top.
 
 name: ci
 
@@ -27,10 +31,6 @@ concurrency:
   # Every main commit keeps its own result; superseded PR pushes are cancelled.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  RUFF_VERSION: "0.17.6"
-  PYTEST_VERSION: "9.2.0"
-
 jobs:
   lint:
     name: lint
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: python -m pip install "ruff==${RUFF_VERSION}"
+      - run: python -m pip install --require-hashes --only-binary ":all:" -r .github/requirements-ci.txt
       - run: ruff check src tests scripts
       # Rust workspace checks that do not depend on the OS (cargo test runs in the test jobs).
       # rustup installs the toolchain rust-toolchain.toml pins; cargo --version shows it.
@@ -54,6 +54,13 @@ jobs:
           cargo --version
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # xtask turns on orch-contract's schema feature, and Cargo unifies features across the
+      # members it builds. So the workspace-wide clippy above and cargo test miss a crate that
+      # uses schema-only items, and `cargo build -p orch` then fails. This step builds without
+      # xtask. The workspace-wide steps stay: only they compile the contract tests and the
+      # xtask tests that need the schema feature.
+      - name: Crates build without xtask's features
+        run: cargo check --workspace --exclude xtask --all-targets --locked
       - name: Dependency direction (docs/RUST_ARCHITECTURE.md section 5)
         run: cargo run --quiet --locked -p xtask -- check-deps
       - name: Workflow rules (xtask/src/workflows.rs)
@@ -81,7 +88,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install "pytest==${PYTEST_VERSION}"
+      - run: python -m pip install --require-hashes --only-binary ":all:" -r .github/requirements-ci.txt
       - name: Git identity for the throwaway test repositories
         run: |
           git config --global user.name "orch-ci"
@@ -98,27 +105,6 @@ jobs:
           cargo test --workspace --locked
       - name: Free suite on parallel pytest processes
         run: python scripts/test_parallel.py --pytest "python -m pytest"
-
-  ux:
-    # Scripted walkthroughs of the human surfaces (tests/ux, lane b3) on a real pty.
-    # Advisory until baton U4; the U4 c/ PR moves them into the required test job.
-    name: ux (advisory)
-    runs-on: macos-latest
-    timeout-minutes: 20
-    continue-on-error: true
-    env:
-      ORCH_UX_TESTS: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - run: python -m pip install "pytest==${PYTEST_VERSION}"
-      - name: Walkthroughs (ux-marked tests)
-        if: hashFiles('tests/ux/**/*.py') != ''
-        run: python scripts/test_parallel.py --pytest "python -m pytest" tests/ux -m ux
 
   docker:
     # R2 on the runner's Docker. Runs only when the repository variable ORCH_R2_IMAGE names
@@ -138,7 +124,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: python -m pip install "pytest==${PYTEST_VERSION}"
+      - run: python -m pip install --require-hashes --only-binary ":all:" -r .github/requirements-ci.txt
       - name: Git identity for the throwaway test repositories
         run: |
           git config --global user.name "orch-ci"
