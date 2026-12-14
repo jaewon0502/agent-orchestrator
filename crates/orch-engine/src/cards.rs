@@ -15,6 +15,9 @@
 //!   [`Code::Json`] (see `pyjson`).
 //! - An integer beyond `i64` is kept saturated (`timeout_min` and `expect` counts): every
 //!   check gives the same answer on it, and a stored count that large is never reached.
+//!
+//! One rule is stricter on purpose: Jest and Vitest `-c` and `-u` are refused with a value
+//! too (`-c=x.js`, `-cx.js`, see `short_letters`), where the reference let them through.
 
 use std::sync::LazyLock;
 
@@ -258,7 +261,7 @@ pub enum FlagRefusal {
     PytestConfig(String),
     /// A combined pytest short option holding `p`, `c` or `o`.
     CombinedShort(String),
-    /// vitest or jest `-c` or `-u` (alone or combined).
+    /// vitest or jest `-c` or `-u` (alone, combined or with a value).
     ConfigOrSnapshot(String),
     /// cargo `-P` or `-Z`.
     CargoProfile(String),
@@ -557,11 +560,19 @@ const REFUSED_PREFIXES: &[&str] = &[
 /// pytest short options that take a value; a combined form like `-kfoo` is that value.
 const PYTEST_VALUE_SHORT: &str = "kmrnWw";
 
-static LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A\p{L}+\z").expect("letters"));
-
-/// Python's `str.isalpha()`: not empty, every character a letter (category L*).
-fn py_alpha(text: &str) -> bool {
-    LETTER.is_match(text)
+/// The short options a Jest or Vitest single-dash word can set: everything before its first
+/// `=` after the first character. The reference refused only all-letter words, so the value
+/// forms `-c=x.js`, `-u=all` and `-cx.js` and clusters like `-xc=x.js`, `-t5c` and `-=c`
+/// (Jest's parser reads `-c` or `-u` in each) let a card pick the config or rewrite
+/// snapshots, and a build card could then pass its own criteria without the tests it may not
+/// edit.
+fn short_letters(body: &str) -> &str {
+    let end = body
+        .char_indices()
+        .skip(1)
+        .find(|&(_, c)| c == '=')
+        .map_or(body.len(), |(i, _)| i);
+    &body[..end]
 }
 
 fn flag_name(arg: &str) -> String {
@@ -599,8 +610,7 @@ pub fn refused_flag(runner: &str, argv: &[String], index: usize) -> Option<FlagR
         }
         return None;
     }
-    if matches!(runner, "vitest" | "jest") && single && py_alpha(body) && body.contains(['c', 'u'])
-    {
+    if matches!(runner, "vitest" | "jest") && single && short_letters(body).contains(['c', 'u']) {
         return Some(FlagRefusal::ConfigOrSnapshot(arg.to_owned()));
     }
     if runner == "cargo" && single && matches!(body.chars().next(), Some('P' | 'Z')) {
@@ -1350,5 +1360,26 @@ mod tests {
             errs.iter()
                 .any(|e| e.code == Code::Argv && matches!(e.why, Why::Junit(Refused::Invalid(_))))
         );
+    }
+
+    #[test]
+    fn jest_and_vitest_config_and_snapshot_options_are_refused_in_every_form() {
+        for runner in ["jest", "vitest"] {
+            for arg in [
+                "-c", "-u", "-cu", "-c=x.js", "-u=all", "-cx.js", "-c./x.js", "-xc=x.js", "-t5c",
+                "-=c",
+            ] {
+                let argv = vec![runner.to_owned(), arg.to_owned()];
+                assert_eq!(
+                    refused_flag(runner, &argv, 1),
+                    Some(FlagRefusal::ConfigOrSnapshot(arg.to_owned())),
+                    "{runner} {arg}"
+                );
+            }
+            for arg in ["-t=cache", "-i", "-w4", "--ci"] {
+                let argv = vec![runner.to_owned(), arg.to_owned()];
+                assert_eq!(refused_flag(runner, &argv, 1), None, "{runner} {arg}");
+            }
+        }
     }
 }
