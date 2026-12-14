@@ -117,8 +117,8 @@ const GUARD_TYPES: [&str; 5] = [
 const HEAD_SHA: &str = "github.event.pull_request.head.sha";
 /// The jobs of ci.yml that post required checks (ruleset on main).
 const CI_JOBS: [&str; 2] = ["lint", "test"];
-/// Commands ci.yml must run, as `(job id, command, why)`. A `run:` line must start with the
-/// command (runs of blanks count as one).
+/// Commands ci.yml must run, as `(job id, command, why)`. A `run:` line must be the command
+/// (runs of blanks count as one), followed at most by [`HARMLESS_WORDS`]; see [`runs`].
 const CI_COMMANDS: [(&str, &str, &str); 3] = [
     (
         "lint",
@@ -181,6 +181,24 @@ pub fn check(files: &[(String, String)]) -> Vec<String> {
     out
 }
 
+/// Words a `run:` line may add after a required command. They change what cargo prints, or
+/// whether the tests stop at the first failure, never what it builds, checks or runs.
+const HARMLESS_WORDS: [&str; 5] = ["--quiet", "-q", "--verbose", "-v", "--no-fail-fast"];
+
+/// Whether `line` (blanks collapsed) runs `command`: the command, then only harmless words,
+/// and none at all after a command that passes words on with `--` (to clippy or the tests).
+fn runs(line: &str, command: &str) -> bool {
+    match line.strip_prefix(command) {
+        Some("") => true,
+        Some(rest) => {
+            rest.starts_with(' ')
+                && !command.split(' ').any(|w| w == "--")
+                && rest.split_whitespace().all(|w| HARMLESS_WORDS.contains(&w))
+        }
+        None => false,
+    }
+}
+
 fn check_ci(doc: &Node, out: &mut Vec<String>) {
     for (job_id, command, why) in CI_COMMANDS {
         let steps = doc
@@ -195,7 +213,7 @@ fn check_ci(doc: &Node, out: &mut Vec<String>) {
                 .unwrap_or_default()
                 .lines()
                 .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-                .any(|l| l == command || l.starts_with(&format!("{command} ")))
+                .any(|l| runs(&l, command))
         });
         match step {
             None => out.push(format!(
@@ -1512,6 +1530,41 @@ jobs:
         );
         assert_ne!(longer, CI_OK);
         assert_eq!(problems(GUARD_OK, &longer), Vec::<String>::new());
+        // Words after a required command that narrow what it builds or runs fail it.
+        for (from, to, job) in [
+            (
+                "cargo test   --workspace --locked",
+                "cargo test --workspace --locked --exclude orch-contract",
+                "test",
+            ),
+            (
+                "cargo test   --workspace --locked",
+                "cargo test --workspace --locked -- --skip contract",
+                "test",
+            ),
+            (
+                "cargo test   --workspace --locked",
+                "cargo test --workspace --locked --lib",
+                "test",
+            ),
+            (
+                "--exclude xtask --all-targets --locked\n",
+                "--exclude xtask --all-targets --locked -p orch-tui\n",
+                "lint",
+            ),
+            ("-- -D warnings", "-- -D warnings -A clippy::all", "lint"),
+            ("-- -D warnings", "-- -D warnings --quiet", "lint"),
+        ] {
+            let narrowed = CI_OK.replace(from, to);
+            assert_ne!(narrowed, CI_OK, "{to}");
+            assert_caught(GUARD_OK, &narrowed, &format!("the {job} job must run `"));
+        }
+        let no_fail_fast = CI_OK.replace(
+            "cargo test   --workspace --locked",
+            "cargo test --workspace --locked --no-fail-fast",
+        );
+        assert_ne!(no_fail_fast, CI_OK);
+        assert_eq!(problems(GUARD_OK, &no_fail_fast), Vec::<String>::new());
     }
 
     #[test]
