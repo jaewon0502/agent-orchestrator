@@ -8,6 +8,7 @@ use super::added::{self, MAX_SCAN_CHARS};
 use super::engine::{Error, Result};
 use super::ports::{Check, CheckResult};
 use super::pytest_collect::{self, PytestCollect};
+use super::python::PythonFile;
 use super::readiness::Place;
 use super::{line_checks, nonexec};
 use crate::gitops::{Canonical, CanonicalError, EXEC_MODE, FILE_MODE, glob_text};
@@ -22,6 +23,9 @@ pub struct Inspection {
     /// False for paths that cannot be identified losslessly and source that
     /// needs Python's whole-module AST checks (PORTING.md §6).
     pub complete: bool,
+    lossless: bool,
+    /// The changed Python files the whole-module checks still have to read.
+    python: Vec<PythonFile>,
 }
 
 /// Inspect the change against the exact start tree, including its pytest settings
@@ -70,9 +74,10 @@ fn scan(
         .into_iter()
         .map(|(code, _)| code)
         .collect();
-    let mut complete = changes.iter().all(|c| c.path.to_str().is_some());
+    let lossless = changes.iter().all(|c| c.path.to_str().is_some());
     let mut patch = added::parse(&git.diff_text::<&str>(start, tree, &[])?);
     let mut omitted = Vec::new();
+    let mut python = Vec::new();
     for c in &changes {
         let Some(oid) = &c.new_blob else { continue };
         if !matches!(c.new_mode.as_str(), FILE_MODE | EXEC_MODE) {
@@ -87,23 +92,20 @@ fn scan(
             }
             continue;
         }
-        if lang == Some("python") {
-            if head.size > MAX_SCAN_CHARS as u64 {
-                omitted.push("scan_too_large");
-                continue;
-            }
-            // A coding cookie can change the meaning of even the line rules.
-            // Leave such a change for the whole-source reader.
-            complete = false;
-            if super::python::cookie(&head.text) == super::python::Cookie::Other {
-                continue;
-            }
-        }
-        let (lines, cut) = if let Some(lines) = patch.remove(path.as_ref()) {
-            (lines.text, lines.cut)
-        } else if c.old_blob == c.new_blob {
-            // Only executable permission changed.
+        let is_python = lang == Some("python");
+        if is_python && head.size > MAX_SCAN_CHARS as u64 {
+            omitted.push("scan_too_large");
             continue;
+        }
+        let (lines, cut, diff, numbers) = if let Some(lines) = patch.remove(path.as_ref()) {
+            (lines.text, lines.cut, true, lines.numbers)
+        } else if c.old_blob == c.new_blob {
+            // Only executable permission changed: no new line to read. A Python file is
+            // still parsed whole.
+            if !is_python {
+                continue;
+            }
+            (Vec::new(), false, true, None)
         } else {
             // A diff attribute can suppress hunks for a text file.
             let blob = git.blob_text(oid, MAX_SCAN_CHARS as u64)?;
@@ -113,21 +115,110 @@ fn scan(
                     .map(str::to_owned)
                     .collect(),
                 blob.truncated,
+                false,
+                None,
             )
         };
-        failures.extend(line_checks::scan(
-            &path,
-            &lines,
-            acceptance,
-            ids,
-            &collect.test_roots,
-        ));
+        // A coding cookie can change the meaning of even the line rules. Leave such a
+        // file to the whole-module checks, which read it as Python does.
+        let scanned =
+            !is_python || super::python::cookie(&head.text) != super::python::Cookie::Other;
+        if scanned {
+            failures.extend(line_checks::scan(
+                &path,
+                &lines,
+                acceptance,
+                ids,
+                &collect.test_roots,
+            ));
+        }
         if cut && lang.is_some() {
             omitted.push("scan_too_large");
         }
+        if is_python {
+            python.push(PythonFile {
+                path: path.into_owned(),
+                oid: oid.clone(),
+                lines,
+                diff,
+                numbers,
+                scanned,
+            });
+        }
     }
     failures.extend(omitted);
-    Ok(Inspection { failures, complete })
+    Ok(Inspection {
+        failures,
+        complete: lossless && python.is_empty(),
+        lossless,
+        python,
+    })
+}
+
+impl Inspection {
+    /// Run the whole-module Python checks, if any are left, and add what they find. The
+    /// inspection stays incomplete when the interpreter gives no usable answer.
+    fn resolve_python(
+        &mut self,
+        local: &super::local::Local,
+        git: &Canonical,
+        tree: &str,
+        (acceptance, ids): (&[String], &[String]),
+        collect: &PytestCollect,
+    ) -> std::result::Result<(), CanonicalError> {
+        if self.python.is_empty() || !self.lossless {
+            return Ok(());
+        }
+        let found =
+            super::python::inspect(local, git, tree, &self.python, acceptance, ids, collect)?;
+        if let Some(found) = found {
+            self.failures.extend(found);
+            self.python.clear();
+            self.complete = true;
+        }
+        Ok(())
+    }
+}
+
+/// [`inspect`] followed by the whole-module Python checks with the interpreter at
+/// `python`, as a check job runs them.
+///
+/// # Errors
+/// Propagates Git failures.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_with_python(
+    git: &Canonical,
+    spec: &CardSpec,
+    start_tree: &str,
+    tree: &str,
+    acceptance_paths: &[String],
+    test_ids: &[String],
+    full_test: Option<&DoneCriterion>,
+    shadow_names: Option<&[String]>,
+    python: &std::path::Path,
+) -> std::result::Result<Inspection, CanonicalError> {
+    let collect = pytest_collect::from_entries(
+        git,
+        &git.ls_tree(start_tree)?,
+        spec.done_criteria.iter().chain(full_test),
+    )?;
+    let mut found = scan(
+        git,
+        spec,
+        (start_tree, tree),
+        acceptance_paths,
+        test_ids,
+        &collect,
+        shadow_names,
+    )?;
+    found.resolve_python(
+        &super::local::Local::static_only(python),
+        git,
+        tree,
+        (acceptance_paths, test_ids),
+        &collect,
+    )?;
+    Ok(found)
 }
 
 pub(super) struct Checks<'a> {
@@ -260,7 +351,7 @@ impl Checks<'_> {
                 }
             }
         }
-        let inspection = scan(
+        let mut inspection = scan(
             git,
             spec,
             (job.from_tree, job.tree),
@@ -269,25 +360,20 @@ impl Checks<'_> {
             &collect,
             Some(&place.shadows),
         )?;
+        if let Some(local) = &self.local {
+            inspection.resolve_python(
+                local,
+                git,
+                job.tree,
+                (job.acceptance_paths, job.test_ids),
+                &collect,
+            )?;
+        }
         if let Some(report) = inspection.failure() {
             return Ok(Some(report));
         }
         if !inspection.complete {
-            let Some(local) = &self.local else {
-                return Ok(None);
-            };
-            match super::python::inspect(local, job, &collect)? {
-                super::python::Decision::Pending => return Ok(None),
-                super::python::Decision::Failed => {
-                    return Ok(Some(Report {
-                        result: CheckResult::Fail("Python source could not be parsed".into()),
-                        stage: "nonexec",
-                        flaky: 0,
-                        failures: 1,
-                    }));
-                }
-                super::python::Decision::Clean => {}
-            }
+            return Ok(None);
         }
         if let Some(pin) = job.pin {
             let problems =

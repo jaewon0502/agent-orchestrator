@@ -19,7 +19,22 @@ static PYTHON: LazyLock<RegexSet> = LazyLock::new(|| {
     ]).expect("Python line rules")
 });
 
-fn python_tripwires(line: &str) -> usize {
+/// The keys of `PYTHON`'s patterns, in order. Keys that equal the reference's message
+/// of an ast finding are the same strings the embedded checks print (`python.rs`).
+const PYTHON_KEYS: [&str; 5] = [
+    "env",
+    "internal_module",
+    "import_pytest",
+    "plugins",
+    "patch",
+];
+/// `PYTHON_RUNNER_RULES`: the patterns of `PYTHON` from this index on, plus the hook and
+/// assignment rules.
+const RUNNER_FROM: usize = 3;
+
+/// Every Python rule that matches `line`, one key per rule (two patch rules can match).
+/// `runner_only`: the reference's `PYTHON_RUNNER_RULES` alone.
+fn python_tripwires(line: &str, runner_only: bool) -> Vec<&'static str> {
     static PYTEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bpytest\b").unwrap());
     static ENV: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"sys\.(?:modules|argv)|environ|getenv|__import__|import_module|find_spec")
@@ -30,17 +45,41 @@ fn python_tripwires(line: &str) -> usize {
     static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:_?pytest|pluggy)(?:\.\w+)+\s*(?:[-+*/%&|^@]|<<|>>|\*\*|//)?=").unwrap()
     });
-    // Both negative lookaheads in the original need the next token.
-    let hook = HOOK
+    let mut keys: Vec<&'static str> = PYTHON
+        .matches(line)
+        .into_iter()
+        .filter(|&i| !runner_only || i >= RUNNER_FROM)
+        .map(|i| PYTHON_KEYS[i])
+        .collect();
+    if !runner_only && PYTEST.is_match(line) && ENV.is_match(line) {
+        keys.push("runs_under");
+    }
+    if HOOK
         .captures(line)
-        .is_some_and(|m| &m[1] != "generate_tests");
-    let assignment = ASSIGN
+        .is_some_and(|m| &m[1] != "generate_tests")
+    {
+        keys.push("hook");
+    }
+    if ASSIGN
         .find_iter(line)
-        .any(|m| !line[m.end()..].starts_with('='));
-    PYTHON.matches(line).into_iter().count()
-        + usize::from(PYTEST.is_match(line) && ENV.is_match(line))
-        + usize::from(hook)
-        + usize::from(assignment)
+        .any(|m| !line[m.end()..].starts_with('='))
+    {
+        keys.push("patch");
+    }
+    keys
+}
+
+/// The keys of the Python rules on the code of `lines`, as `scan` reads them: the product
+/// rules, or with `runner_only` the runner's (a Python test file that does not parse).
+pub(super) fn python_keys(lines: &[String], runner_only: bool) -> Vec<&'static str> {
+    let mut comments = Comments::default();
+    let mut out = Vec::new();
+    for raw in lines {
+        if let Some(code) = comments.code(Some("python"), raw) {
+            out.extend(python_tripwires(&rule_input(code), runner_only));
+        }
+    }
+    out
 }
 
 static JS: LazyLock<RegexSet> = LazyLock::new(|| {
@@ -256,7 +295,7 @@ pub(super) fn scan(
         let line = rule_input(code);
         if product {
             let n = match lang {
-                Some("python") => python_tripwires(&line),
+                Some("python") => python_tripwires(&line, false).len(),
                 Some("js") => JS.matches(&line).into_iter().count(),
                 Some("go") => GO.matches(&line).into_iter().count(),
                 Some("rust") => RUST.matches(&line).into_iter().count(),

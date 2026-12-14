@@ -1154,6 +1154,37 @@ impl Canonical {
         })
     }
 
+    /// The raw bytes of each blob in turn, through one `cat-file --batch`, handed to
+    /// `sink` with the blob's index; a blob larger than `limit` bytes is handed as None.
+    ///
+    /// # Errors
+    /// A bad or missing object, `sink`'s error, or git failed.
+    pub fn blob_bytes(
+        &self,
+        oids: &[&str],
+        limit: u64,
+        mut sink: impl FnMut(usize, Option<&[u8]>) -> io::Result<()>,
+    ) -> Result<()> {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        self.cat_file(false, |cat| {
+            for (i, oid) in oids.iter().enumerate() {
+                let mut data = Vec::new();
+                let mut over = false;
+                cat.chunks(oid, |c| {
+                    if !over && data.len() + c.len() <= limit {
+                        data.extend_from_slice(c);
+                    } else {
+                        over = true;
+                        data = Vec::new();
+                    }
+                    Ok(())
+                })?;
+                sink(i, (!over).then_some(&data[..]))?;
+            }
+            Ok(())
+        })
+    }
+
     /// `{path: sha256 of content}` for blobs matching `globs` (§3.1 acceptance pin). A
     /// symlink's content is its target; gitlinks are left out; the mode does not count.
     ///
@@ -1809,6 +1840,44 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_bytes_gives_raw_content_and_none_past_the_limit() {
+        use super::super::runner::GitOptions;
+        let root = tempfile::tempdir().expect("temp dir");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).expect("git");
+        let bare = root.path().join("bare.git");
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().expect("path")],
+            &Run::default(),
+        )
+        .expect("init");
+        let repo = Canonical::new(git, &bare);
+        let source = root.path().join("source");
+        fs::create_dir_all(&source).expect("source");
+        let latin = b"# coding: latin-1\nx = '\xe9'\n".to_vec();
+        fs::write(source.join("a.py"), &latin).expect("file");
+        fs::write(source.join("b.bin"), [b'x'; 100]).expect("file");
+        fs::write(source.join("c.txt"), "c\n").expect("file");
+        let tree = repo
+            .collect_tree(&source, &CollectOpts::default())
+            .expect("tree");
+        let listing = repo.ls_tree(&tree).expect("listing");
+        let oids: Vec<&str> = ["a.py", "b.bin", "c.txt"]
+            .iter()
+            .map(|p| listing[std::ffi::OsStr::new(p)].oid.as_str())
+            .collect();
+        let mut got = Vec::new();
+        repo.blob_bytes(&oids, 50, |i, data| {
+            got.push((i, data.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .expect("blobs");
+        assert_eq!(
+            got,
+            [(0, Some(latin)), (1, None), (2, Some(b"c\n".to_vec()))]
+        );
+    }
 
     #[test]
     fn fixed_ids_reuse_tree_answers_until_reclaim() {
