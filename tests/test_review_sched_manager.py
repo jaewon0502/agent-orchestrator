@@ -12,16 +12,17 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 import orch.manager.schedule as sched
-from orch import creds, events, router
+from orch import creds, events, gitops, router
 from orch.classify import Classification
 from orch.dev.facts import LeakSignals
-from orch.gitops import Canonical, repo_lock
+from orch.gitops import DEFAULT_LOCK_TIMEOUT, Canonical, repo_lock
 from orch.manager.repos import kv_handoff
 from orch.model import CardState
 from orch.store import repo as store
@@ -336,11 +337,13 @@ def test_a_locked_repo_costs_one_lock_wait_per_tick(world, monkeypatch):
     # The waits are counted, not timed: a tick also commits to SQLite (an fsync each) and
     # rewrites the heartbeat file, so on a busy disk a tick with one wait took over 0.8 s.
     waits: list[int] = []
+    timeouts: list[float] = []
     real_lock = Canonical.lock
 
-    def counted(self, *args, **kw):
+    def counted(self, timeout=DEFAULT_LOCK_TIMEOUT):
         waits[-1] += 1
-        return real_lock(self, *args, **kw)
+        timeouts.append(timeout)
+        return real_lock(self, timeout)
 
     monkeypatch.setattr(Canonical, "lock", counted)
     durations = []
@@ -354,7 +357,45 @@ def test_a_locked_repo_costs_one_lock_wait_per_tick(world, monkeypatch):
         assert all(m.waiting_reason.get(c) == sched.REPO_LOCKED_REASON for c in chores)
         assert not m.running
     assert waits == [1, 1, 1, 1], durations  # before: one wait per READY card
+    assert timeouts == [sched.START_LOCK_TIMEOUT_S] * 4
     world.drive(m, lambda: all(len(world.attempts(m, c)) >= 1 for c in chores), timeout=60)
+
+
+def test_a_locked_repo_waits_no_longer_than_the_start_lock_timeout(world, monkeypatch):
+    monkeypatch.setattr(sched, "START_LOCK_TIMEOUT_S", 0.4)
+    m = world.start()
+    _, cids = world.ready(m, "CH1", "CH2", "CH3")
+    chores = cids[:3]
+    # The real repo_lock loop runs, but on a clock that only its own sleeps move: a sleep
+    # returns at once and adds to the tick's total. No wall time is read, so load cannot
+    # move the result. Only the test thread's calls (the tick's) get this clock.
+    slept: list[float] = []
+    real_repo_lock = gitops.repo_lock
+    tick_thread = threading.get_ident()
+
+    def clocked(path, **kw):
+        if threading.get_ident() != tick_thread:
+            return real_repo_lock(path, **kw)
+        now = 0.0
+
+        def sleep(s: float) -> None:
+            nonlocal now
+            now += s
+            slept[-1] += s
+
+        return real_repo_lock(path, clock=lambda: now, sleep=sleep, **kw)
+
+    limit = sched.START_LOCK_TIMEOUT_S
+    with repo_lock(m.canonical("R1").path, timeout=5), monkeypatch.context() as mp:
+        mp.setattr(gitops, "repo_lock", clocked)
+        for _ in range(2):
+            slept.append(0.0)
+            m.tick()
+        assert all(m.waiting_reason.get(c) == sched.REPO_LOCKED_REASON for c in chores)
+        assert not m.running
+    # repo_lock reads the clock between 0.05 s polls, so it may pass the limit by under one
+    # poll; 0.1 s keeps float sums off that edge and still fails a wait raised to 1 s.
+    assert all(limit <= s < limit + 0.1 for s in slept), slept
 
 
 # --------------------------------------------------------------------------- R91
