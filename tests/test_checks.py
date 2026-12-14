@@ -11,6 +11,7 @@ import dataclasses
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -716,6 +717,25 @@ def test_claude_bare_bypass_is_kept_as_evidence(fake):
     assert fake.transformed[0].argv[1] == "--bare"
 
 
+#: Runs fake_cli.py (argv[1]) and unblocks SIGINT at the fake's first sleep, its FAKE_SLEEP
+#: after the fixture. A SIGINT sent while the fake was starting stays pending until then and
+#: runs the fake's handler mid-turn.
+HOLD_SIGINT_UNTIL_SLEEP = """\
+import runpy, signal, sys, time
+
+_sleep = time.sleep
+
+
+def _sleep_unblocked(secs):
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGINT])  # a pending one is handled here
+    _sleep(secs)
+
+
+time.sleep = _sleep_unblocked
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+
+
 def test_claude_sigint_on_fake_cli(fake):
     result_line = json.dumps(
         {
@@ -728,7 +748,20 @@ def test_claude_sigint_on_fake_cli(fake):
     )
     fake.templates["claude"] = "claude_sigint.jsonl"
     fake.extra_env.update(FAKE_SLEEP="30", FAKE_SIGINT_LINE=result_line)
-    rep = run("claude-sigint", fake.context(paid_confirmed=True, sigint_after_s=0.5, sigint_grace_s=5.0))
+    # The check sends SIGINT 0.5 s after the spawn, ready or not. On a loaded machine the
+    # wrapper and Python start can take longer, and a SIGINT before fake_cli sets its
+    # handler ends the fake with -2, not 130. Blocked here, SIGINT stays blocked through
+    # fork and exec, and the launcher lets it through only once the fake is mid-turn.
+    hold = fake.bin / "hold_sigint.py"
+    hold.write_text(HOLD_SIGINT_UNTIL_SLEEP, encoding="utf-8")
+    Path(fake.exe["claude"]).write_text(
+        f"#!/bin/sh\nexec '{sys.executable}' '{hold}' '{FAKE_CLI}'\n", encoding="utf-8"
+    )
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        rep = run("claude-sigint", fake.context(paid_confirmed=True, sigint_after_s=0.5, sigint_grace_s=5.0))
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     ev = rep.result.evidence
     assert rep.result.status is ck.Status.PASS, rep.as_dict()
     assert ev["termination"]["ended_by"] == "sigint" and ev["termination"]["returncode"] == 130
