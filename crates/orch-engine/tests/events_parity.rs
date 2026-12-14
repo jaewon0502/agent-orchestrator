@@ -7,7 +7,9 @@
 //! result, every stored row as text and the id counters. A fixed list of Unicode payloads
 //! (Korean text, NFKC forms, format and private-use characters, line separators, Korean
 //! keys) is compared the same way. It also checks that the kind, level and subject lists
-//! are the reference's.
+//! are the reference's. The port's intentional departures from the reference
+//! (`departures`) are asserted with the port's own answer, and the reference gets the
+//! payloads with those values already masked, so the rest compares exactly.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
@@ -18,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use orch_engine::events::{self, EmitError, Level};
+use orch_engine::redact;
 use serde_json::{Map, Value, json};
 
 fn repo_root() -> PathBuf {
@@ -243,6 +246,70 @@ fn rows(path: &Path) -> (Value, Value) {
     (Value::Array(events), Value::Array(counters))
 }
 
+/// The port's intentional departures from the reference (secret masking, as GA-1 and GA-2
+/// of `redact_parity.rs`): id, reason, payload and the payload the port stores.
+fn departures() -> Vec<(&'static str, &'static str, Value, Value)> {
+    let gh = format!("ghp_{}", "a1B2".repeat(9));
+    let masked = "[REDACTED:sensitive_field]";
+    vec![
+        (
+            "GA-1",
+            "a sensitive key's value is masked whole, also after a partial pattern match",
+            json!({"api_key": format!("[REDACTED:x]{gh}"), "secret": gh}),
+            json!({"api_key": masked, "secret": "[REDACTED:github_token]"}),
+        ),
+        (
+            "GA-2",
+            "a value under the key Token is masked as under the other sensitive keys",
+            json!({"Token": "plainvalue", "target": "plainvalue"}),
+            json!({"Token": masked, "target": "plainvalue"}),
+        ),
+    ]
+}
+
+#[test]
+fn departures_from_the_reference_give_the_ports_answer() {
+    for (id, reason, payload, port) in departures() {
+        let payload = payload.as_object().expect("an object");
+        let stored = events::clean_payload(payload);
+        assert_eq!(stored, port, "{id}: {reason}");
+    }
+}
+
+/// `^\[REDACTED:[a-z_]+\]$` as Python reads it.
+fn is_marker(s: &str) -> bool {
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    s.strip_prefix("[REDACTED:")
+        .and_then(|r| r.strip_suffix(']'))
+        .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+}
+
+/// `value` with each string that the port masks whole under a sensitive key (GA-1, GA-2)
+/// already masked: the reference keeps such a mask as it is.
+fn with_departures(value: &Value) -> Value {
+    match value {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, v)| {
+                    let masked = matches!(v, Value::String(s)
+                        if redact::SENSITIVE_KEYS.contains(&k.to_lowercase().as_str())
+                            && s.chars().count() >= redact::MIN_SECRET_LEN
+                            && !is_marker(s)
+                            && !is_marker(&redact::redact(s)));
+                    let v = if masked {
+                        json!("[REDACTED:sensitive_field]")
+                    } else {
+                        with_departures(v)
+                    };
+                    (k.clone(), v)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(with_departures).collect()),
+        other => other.clone(),
+    }
+}
+
 #[test]
 fn emit_matches_the_reference() {
     let mut rng = Rng(0x00e7_e275_2026);
@@ -257,9 +324,17 @@ fn emit_matches_the_reference() {
         .collect();
     drop(conn);
 
+    let sent: Vec<Value> = script
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            c[3] = with_departures(&c[3]);
+            c
+        })
+        .collect();
     let want = reference(
         &dir.path().join("python.db"),
-        &serde_json::to_string(&script).expect("cases"),
+        &serde_json::to_string(&sent).expect("cases"),
     );
     let results = want["results"].as_array().expect("results");
     for (i, (g, w)) in got.iter().zip(results).enumerate() {

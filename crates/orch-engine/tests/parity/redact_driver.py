@@ -325,6 +325,7 @@ def main() -> None:
         "fp_token": tok,
         "fp_registered": [finding(f) for f in known_fp.find(f"a {tok} b")],
         "objects": [[o, redact.redact_obj(o)] for o in objs],
+        "sensitive_keys": sorted(redact.SENSITIVE_KEYS),
         "looks_random": [[v, redact._looks_random(v)] for v in (run(VALUE) for _ in range(500))],
         "short_refused": short_refused,
         "chars": char_sets(),
