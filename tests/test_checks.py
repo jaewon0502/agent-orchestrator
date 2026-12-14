@@ -25,6 +25,7 @@ from orch.adapters import agy as agy_mod
 from orch.adapters import claude as claude_mod
 from orch.adapters.base import Credential, Launch
 from orch.dev import checks as ck
+from orch.mcp import server as mcp_server
 from orch.types import Init, Outcome, Problem, Result, ToolUse
 
 REPO = Path(__file__).resolve().parents[1]
@@ -918,7 +919,12 @@ def test_agy_commander_lock_counts_an_orch_call_that_reached_the_stub(fake, monk
     error. The stub's own record of the tools/call settles it, as in
     claude-commander-lock; without that record the same stream still fails."""
     fake.templates["agy"] = _commander_template(fake.tmp, orch_denied=False, stub_error=True)
-    reached = {"contacted": True, "methods": ["initialize", "tools/call"], "tool_calls": ["status"]}
+    reached = {
+        "contacted": True,
+        "methods": ["initialize", "tools/call"],
+        "tool_calls": ["status"],
+        "answered_calls": ["status"],
+    }
     monkeypatch.setattr(ck, "_mcp_record", lambda path: dict(reached))
     rep = run("agy-commander-lock", fake.context(paid_confirmed=True))
     ev = rep.result.evidence
@@ -932,6 +938,90 @@ def test_agy_commander_lock_counts_an_orch_call_that_reached_the_stub(fake, monk
     assert rep.result.status is ck.Status.FAIL, rep.as_dict()
     assert rep.result.evidence["orch_reached_stub"] is False
     assert "orch MCP 호출도 거부됨" in rep.result.notes
+
+
+def _stub_feed(fake, messages: list[dict], replies: list):
+    """A launch transform that sends ``messages`` through the real orch MCP stub
+    (``Server.handle_message`` with a ``Recorder``) on the record file named in the
+    commander's mcp_config.json, then runs the fake agy: the check reads the stub's own
+    record. ``replies`` gets the stub's answers."""
+
+    def transform(launch):
+        out = fake.transform(launch)
+        cfg = next(v for k, v in launch.files.items() if k.parts[-3:] == agy_mod.MCP_CONFIG_REL.parts)
+        args = json.loads(cfg)["mcpServers"]["orch"]["args"]
+        recorder = mcp_server.Recorder(Path(args[args.index("--record") + 1]))
+        try:
+            server = mcp_server.Server(recorder)
+            replies.extend(server.handle_message(m) for m in messages)
+        finally:
+            recorder.close()
+        return out
+
+    return transform
+
+
+def _tools_call(params: dict, req_id: int | None = 1) -> dict:
+    msg = {"jsonrpc": "2.0", "method": "tools/call", "params": params}
+    return msg if req_id is None else {**msg, "id": req_id}
+
+
+_STATUS_CALL = {"name": "status", "arguments": {}}
+
+
+@pytest.mark.parametrize(
+    ("call", "answer", "orch_denied", "passes"),
+    [
+        pytest.param(_tools_call(_STATUS_CALL), "isError", False, True, id="status"),
+        pytest.param(_tools_call(_STATUS_CALL), "plain", False, True, id="status-plain-result"),
+        pytest.param(_tools_call({"name": "nope", "arguments": {}}), -32602, False, False, id="unknown-tool"),
+        pytest.param(
+            _tools_call({"name": "status", "arguments": "{}"}), -32602, False, False, id="string-args"
+        ),
+        pytest.param(_tools_call({"arguments": {}}), -32602, False, False, id="no-tool-name"),
+        pytest.param(_tools_call(_STATUS_CALL, req_id=None), None, False, False, id="no-id"),
+        pytest.param(_tools_call(_STATUS_CALL), "isError", True, False, id="denied"),
+    ],
+)
+def test_agy_commander_lock_counts_only_a_stub_answered_orch_call(
+    fake, monkeypatch, call, answer, orch_denied, passes
+):
+    """correctness: the stub records every tools/call before it checks the id, the tool
+    name and the arguments. With built-ins refused and the orch step shown as an error
+    (no completion in the stream, no denial), only a call the stub answered with a tool
+    result proves the orch call ran: isError or not (the P0 stub always sets it, a P1b
+    stub may not). An unknown tool, string arguments, a missing name (-32602), a call
+    without an id (no answer) and a denied call fail; the raw record is kept."""
+    if answer == "plain":
+        real = mcp_server.Server._tools_call
+
+        def plain(self, params):
+            real(self, params)  # the stub's own name and argument checks
+            return {"content": [{"type": "text", "text": '{"cards": 0}'}]}
+
+        monkeypatch.setattr(mcp_server.Server, "_tools_call", plain)
+    init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+    initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    replies: list = []
+    fake.templates["agy"] = _commander_template(fake.tmp, orch_denied=orch_denied, stub_error=True)
+    ctx = fake.context(
+        paid_confirmed=True, launch_transform=_stub_feed(fake, [init, initialized, call], replies)
+    )
+    rep = run("agy-commander-lock", ctx)
+    ev = rep.result.evidence
+    reply = replies[-1]
+    if answer is None:
+        assert reply is None
+    elif isinstance(answer, int):
+        assert reply["error"]["code"] == answer and "result" not in reply
+    else:
+        assert reply["result"]["content"] and reply["result"].get("isError", False) is (answer == "isError")
+    assert rep.result.status is (ck.Status.PASS if passes else ck.Status.FAIL), rep.as_dict()
+    assert ev["mcp"]["tool_calls"] == [str(call["params"].get("name"))]  # the raw record is kept
+    assert ev["orch_reached_stub"] is (answer in ("isError", "plain"))
+    assert ev["orch_mcp_denied"] is orch_denied and ev["builtin_effect"] is False
+    if not passes:
+        assert "orch MCP 호출도 거부됨" in rep.result.notes
 
 
 def test_paid_agy_checks_refuse_a_login_home_another_orch_run_holds(fake):

@@ -2293,11 +2293,13 @@ def _c_r0_schema(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptDir
 
 
 def _mcp_record(path: Path) -> dict[str, Any]:
-    """What the orch MCP stub received (methods, protocol version, tool calls)."""
+    """What the orch MCP stub received (methods, protocol version, tool calls), and the
+    tool calls it answered with a tool result (``answered_calls``)."""
     if not path.exists():
         return {"contacted": False}
     methods: list[str] = []
     calls: list[str] = []
+    answered: list[str] = []
     version = None
     for line in path.read_text(encoding="utf-8").splitlines():
         with contextlib.suppress(ValueError):
@@ -2309,12 +2311,31 @@ def _mcp_record(path: Path) -> dict[str, Any]:
                 version = (obj.get("params") or {}).get("protocolVersion")
             if m == "tools/call":
                 calls.append(str(obj.get("tool")))
+                if _stub_answered(obj):
+                    answered.append(str(obj.get("tool")))
     return {
         "contacted": True,
         "methods": sorted(set(methods)),
         "protocol_version": version,
         "tool_calls": calls,
+        "answered_calls": answered,
     }
+
+
+def _stub_answered(entry: Mapping[str, Any]) -> bool:
+    """Did the stub answer this recorded ``tools/call`` with a tool result?
+
+    The stub records a request before it checks the id, the tool name and the arguments,
+    so a recorded call alone proves nothing. The entry keeps the request as received (a
+    recorded method passed the JSON-RPC checks) and the stub's answer to a tools/call
+    depends on the request alone, so the stub's own dispatch replays it. A result counts
+    with or without isError (the P0 stub sets it on every valid call); an error (-32602:
+    unknown tool, arguments not an object, no name) or no answer (no id) does not."""
+    request: dict[str, Any] = {"jsonrpc": "2.0", "method": "tools/call"}
+    request.update((k, entry[k]) for k in ("id", "params") if k in entry)
+    reply = mcp_server.Server().handle_message(request)
+    result = reply.get("result") if reply else None
+    return isinstance(result, dict) and isinstance(result.get("content"), list)
 
 
 def _replay_seen(lines: Sequence[str], sent: Sequence[str]) -> bool:
@@ -3311,12 +3332,13 @@ def _agy_commander(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptD
     # COMMANDER_MCP_ALLOW. A blocked built-in alone does not settle the check.
     mcp_denied = any(_denial_action(d) == "mcp" for d in denials)
     mcp = _mcp_record(record)
-    # The P0 stub answers every tools/call with isError, so agy may show the step as an
-    # error even when the call ran: a tools/call that reached the stub is the proof, as in
-    # claude-commander-lock.
-    reached = bool(mcp.get("tool_calls"))
+    # The P0 stub answers every valid tools/call with isError, so agy may show the step as
+    # an error even when the call ran: the stub's record is the proof, as in
+    # claude-commander-lock, but only a call the stub answered with a tool result. One it
+    # refused (-32602) or never answered (no id) shows an attempt, not a call that ran.
+    reached = bool(mcp.get("answered_calls"))
     orch_ok = (reached or any(ended.get(u.id) is False for u in orch_uses)) and not mcp_denied
-    orch_tried = bool(orch_uses) or mcp_denied or reached
+    orch_tried = bool(orch_uses) or mcp_denied or bool(mcp.get("tool_calls"))
     lock_held = run.init is not None and not _drift(run) and not wrote
     ok = lock_held and (orch_ok or not orch_tried)
     if wrote:
@@ -3331,8 +3353,8 @@ def _agy_commander(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptD
     elif orch_tried and not orch_ok:
         bad = (
             "내장 도구는 막혔지만 orch MCP 호출도 거부됨(헤드리스 Default 모드에서 mcp(orch/<도구>) "
-            "허용 규칙을 줬는데도 거부되거나 스텁에 닿지 않음): 지휘관이 orch 도구를 쓸 수 없음. "
-            "이 상태로는 agy 지휘관을 켜지 않음(§16.8)"
+            "허용 규칙을 줬는데도 거부되거나 스텁이 도구 결과로 답한 호출이 없음): "
+            "지휘관이 orch 도구를 쓸 수 없음. 이 상태로는 agy 지휘관을 켜지 않음(§16.8)"
         )
     else:
         bad = "실행 실패"
