@@ -620,6 +620,29 @@ fn only_lifting_a_full_stop_needs_the_human_only_modal() {
     assert_eq!(link.client_mut().requests().len(), 6);
 }
 
+#[test]
+fn a_scoped_resume_cannot_lift_a_different_stop() {
+    let mut link = EngineLink::new(MockEngine::load("home_stopped").unwrap());
+    link.connect().unwrap();
+    let card = row(link.snapshot().unwrap(), "resume_scope:C00024");
+    for (scope, target) in [
+        ("all", None),
+        ("card", Some("C00025")),
+        ("vendor", Some("C00024")),
+        ("card", None),
+    ] {
+        let wrong = ActionParams::Resume {
+            scope: scope.into(),
+            target: target.map(str::to_owned),
+        };
+        assert_eq!(
+            link.act(&request("wrong", Some(&card), wrong)),
+            Err(LinkError::InvalidAction)
+        );
+    }
+    assert!(link.client_mut().requests().is_empty());
+}
+
 fn reply(human_only: Option<bool>) -> Value {
     match human_only {
         None => json!({"request_id": "", "status": "done"}),

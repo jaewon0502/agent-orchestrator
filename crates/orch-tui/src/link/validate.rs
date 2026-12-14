@@ -7,10 +7,11 @@ use orch_contract::{
     TodoItem, TodoKind, UxEventBody as Event,
     ids::{Kind, parse_id},
 };
+use std::sync::Arc;
 
 /// Keep only the identity of the proposed change, not user input or model text.
 pub(super) struct Pending {
-    pub challenge: ConfirmChallenge,
+    pub challenge: Arc<ConfirmChallenge>,
     pub feedback_goal: Option<String>,
     item: Option<(String, i64, Option<TargetRef>)>,
     via_diagnosis: bool,
@@ -28,7 +29,7 @@ impl Pending {
         feedback_goal: Option<&str>,
     ) -> Result<Self, LinkError> {
         Ok(Self {
-            challenge,
+            challenge: Arc::new(challenge),
             feedback_goal: feedback_goal.map(str::to_owned),
             item: request
                 .item_id
@@ -61,6 +62,15 @@ impl Pending {
     // Plans have no version. Compare before reducing an update without storing a second
     // copy of user text or plan contents. Countdown ticks and unrelated goals are harmless.
     pub fn superseded(&self, s: &Snapshot, event: &Event) -> bool {
+        if self.challenge.op == ActionKind::Resume
+            && let Event::EngineHealth { engine } = event
+        {
+            // A new stop can arrive before the corresponding todo replacement.
+            return engine.stops != s.engine.stops
+                || engine.paused_reason != s.engine.paused_reason
+                || engine.state != s.engine.state
+                || engine.lease != s.engine.lease;
+        }
         if self.challenge.op == ActionKind::SettingsPromote
             && let Event::ModesChanged { modes } = event
         {
@@ -360,6 +370,27 @@ pub(super) fn check(
                 && r.target.is_none()
                 && r.expect.blueprint.is_none()
                 && r.expect.merge_id.is_none()
+        }
+        P::Resume { scope, target } => {
+            r.expect.blueprint.is_none()
+                && r.expect.merge_id.is_none()
+                && if scope == "all" {
+                    target.is_none()
+                        && r.target.is_none()
+                        && row.is_none_or(|(item, _)| {
+                            matches!(item.kind, TodoKind::ResumeAll | TodoKind::ResumePause)
+                        })
+                } else {
+                    target.as_ref().is_some_and(|id| {
+                        !id.trim().is_empty()
+                            && r.target.as_ref().is_none_or(|t| t.id == *id)
+                            && row.is_none_or(|(item, _)| item.kind == TodoKind::ResumeScope)
+                            && s.engine
+                                .stops
+                                .iter()
+                                .any(|stop| stop.scope == *scope && stop.targets.contains(id))
+                    })
+                }
         }
         // Fail closed: §27.4–5 do not yet say how a row supplies `plan_hash`, and no
         // official scenario shows it. Nothing is sent until the contract defines it.
