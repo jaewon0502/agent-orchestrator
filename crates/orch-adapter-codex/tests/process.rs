@@ -382,6 +382,63 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
 }
 
 #[test]
+fn supervision_wraps_only_turns_and_never_falls_back_after_an_error() {
+    use orch_adapter_codex::install_turn_supervisor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Registration is process-wide. Keep parallel tests on the default path.
+    const CHILD: &str = "ORCH_TEST_CODEX_SUPERVISOR";
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    assert!(install_turn_supervisor(|cmd, remaining| {
+        assert!(cmd.get_args().next().is_some_and(|arg| arg == "exec"));
+        assert!(!remaining.is_zero() && remaining < TIME);
+        if CALLS.fetch_add(1, Ordering::Relaxed) == 2 {
+            return Err(std::io::Error::other("cannot wrap turn"));
+        }
+        // A fresh command has no process group set. The observer below checks
+        // that the adapter still makes it the group leader before spawning.
+        let mut wrapped = Command::new(cmd.get_program());
+        wrapped
+            .current_dir(cmd.get_current_dir().unwrap())
+            .args(cmd.get_args())
+            .env_clear()
+            .envs(cmd.get_envs().map(|(key, value)| (key, value.unwrap())));
+        Ok(wrapped)
+    }));
+    assert!(!install_turn_supervisor(|_, _| panic!(
+        "replaced supervisor"
+    )));
+
+    let f = Fixture::new();
+    f.spec().check_login(TIME).unwrap();
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    for (role, prompt) in [(Role::WorkspaceWrite, "build"), (Role::ReadOnly, "judge")] {
+        let spec = LaunchSpec { role, ..f.spec() };
+        let released = Cell::new(false);
+        spec.run_observed(prompt, TIME, observe(&f, &released))
+            .unwrap();
+        assert!(released.get());
+    }
+    let failure = f
+        .spec()
+        .run_observed("build", TIME, |_| panic!("worker started"));
+    assert!(matches!(failure, Err(error) if error.reason == Failure::Io));
+    assert_eq!(CALLS.load(Ordering::Relaxed), 3);
+    assert!(f.reserve().is_ok());
+}
+
+#[test]
 fn worker_and_read_only_roles_use_stdin_and_rollout_accounting() {
     let f = Fixture::new();
     for (role, prompt) in [
