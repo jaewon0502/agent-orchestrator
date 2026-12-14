@@ -342,28 +342,51 @@ pub(super) fn check_init(init: &Init, launch: &Launch) -> Vec<Problem> {
     } else if !valid_mode {
         problems.push(problem("permission_mode_mismatch"));
     }
-    if let (Some(got), Some(want)) = (&init.model, option(launch, "--model"))
-        && norm_model(got) != norm_model(want)
+    // Fail closed: a session that does not say which model, folder and tools
+    // it has may not be the one orch launched.
+    if !init
+        .model
+        .as_deref()
+        .zip(option(launch, "--model"))
+        .is_some_and(|(got, want)| norm_model(got) == norm_model(want))
     {
         problems.push(problem("model_mismatch"));
     }
     if !init.mcp_servers.is_empty() {
         problems.push(problem("mcp_not_allowed"));
     }
+    // agy lists its whole built-in catalog whatever the deny rules say, so
+    // there is no smaller set to compare. The deny rules hold the lock.
+    if init.tools.is_empty() {
+        problems.push(problem("tools_mismatch"));
+    }
+    // agy 1.5.25 does not report the sandbox in init. Without it, the mode
+    // check above and the stderr diagnostic catch the fallback. A reported
+    // state must say the sandbox is on.
     if launch.role == Some(Role::R1)
-        && matches!(init.sandbox.as_deref(), Some("disabled" | "unavailable"))
+        && init
+            .sandbox
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "enabled" | "available"))
     {
         problems.push(problem("sandbox_unavailable"));
     }
-    if let Some(cwd) = init.cwd.as_deref()
-        && paths::realpath(Path::new(cwd.strip_prefix("file://").unwrap_or(cwd)))
-            != paths::realpath(&launch.cwd)
+    if !init
+        .cwd
+        .as_deref()
+        .map(|cwd| Path::new(cwd.strip_prefix("file://").unwrap_or(cwd)))
+        .is_some_and(|cwd| {
+            cwd.is_absolute() && paths::realpath(cwd) == paths::realpath(&launch.cwd)
+        })
     {
         problems.push(problem("cwd_mismatch"));
     }
-    if let Some(v) = init.cli_version.as_deref().and_then(version::parse_version)
+    // agy 1.5.25 does not report its version in init. The pinned copy was
+    // verified before the launch. A reported version must parse and be one
+    // orch tested or followed.
+    if let Some(v) = init.cli_version.as_deref()
         && !version::version_allowed(
-            Some(v),
+            version::parse_version(v),
             CAPABILITY.tested_versions,
             launch.allowed_cli_versions.iter().map(String::as_str),
         )

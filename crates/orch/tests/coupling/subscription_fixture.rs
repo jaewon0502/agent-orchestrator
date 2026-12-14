@@ -52,7 +52,7 @@ fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
             "accept-edits"
         };
         println!(
-            r#"{{"event":"init","init":{{"cwd":{cwd:?},"model":"test-model","version":"1.5.25","permission_mode":"{mode}","sandbox_available":true}}}}"#
+            r#"{{"event":"init","init":{{"cwd":{cwd:?},"model":"test-model","version":"1.5.25","permission_mode":"{mode}","tools":["view_file","write_to_file","run_command"],"sandbox_available":true}}}}"#
         );
     }
     Ok(())

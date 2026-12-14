@@ -242,6 +242,7 @@ fn init_checks_permissions_versions_model_cwd_and_sandbox() {
             permission_mode: Some(mode.into()),
             cli_version: Some("1.5.25".into()),
             cwd: Some(format!("file://{}", l.cwd.display())),
+            tools: vec!["view_file".into()],
             ..Init::default()
         };
         assert!(AgyAdapter.check_init(&init, &l).is_empty());
@@ -260,6 +261,78 @@ fn init_checks_permissions_versions_model_cwd_and_sandbox() {
         let issues = AgyAdapter.check_init(&init, &l);
         assert_eq!(issues.len(), if role == Role::R1 { 5 } else { 4 });
         assert!(issues.iter().all(|p| p.detail.is_empty()));
+    }
+}
+
+#[test]
+fn init_fails_closed_on_missing_fields_and_unknown_values() {
+    for (role, recorded) in [
+        (
+            Role::R1,
+            include_str!("../../../tests/fixtures/recorded/agy/agy-r1-init.jsonl"),
+        ),
+        (
+            Role::R0,
+            include_str!("../../../tests/fixtures/recorded/agy/agy-r0-plan-json-schema.jsonl"),
+        ),
+    ] {
+        let (_dir, l) = built(role);
+        let Some(EventBody::Init(mut good)) = events(recorded.lines().next().unwrap()).pop() else {
+            panic!("missing init")
+        };
+        // The recorded 1.5.25 shape reports neither a version nor a sandbox.
+        assert!(good.cli_version.is_none() && good.sandbox.is_none() && !good.tools.is_empty());
+        good.cwd = Some(l.cwd.display().to_string());
+        good.model = Some("gemini-pro".into());
+        assert!(AgyAdapter.check_init(&good, &l).is_empty());
+        let relative = l.cwd.strip_prefix("/").unwrap().display().to_string();
+        for (case, bad) in [
+            Init {
+                model: None,
+                ..good.clone()
+            },
+            Init {
+                cwd: None,
+                ..good.clone()
+            },
+            Init {
+                cwd: Some(relative),
+                ..good.clone()
+            },
+            Init {
+                tools: vec![],
+                ..good.clone()
+            },
+            Init {
+                cli_version: Some("unknown".into()),
+                ..good.clone()
+            },
+            Init {
+                cli_version: Some("1.5".into()),
+                ..good.clone()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!AgyAdapter.check_init(&bad, &l).is_empty(), "case {case}");
+        }
+        for (state, accepted) in [
+            ("enabled", true),
+            ("available", true),
+            ("degraded", role == Role::R0),
+            ("none", role == Role::R0),
+        ] {
+            let init = Init {
+                sandbox: Some(state.into()),
+                ..good.clone()
+            };
+            assert_eq!(
+                AgyAdapter.check_init(&init, &l).is_empty(),
+                accepted,
+                "{state}"
+            );
+        }
     }
 }
 
