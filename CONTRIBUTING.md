@@ -55,6 +55,7 @@ python3 scripts/lane_guard.py owner crates/orch-tui/src/lib.rs DESIGN.md:2040
 - Python 시험 파일 이름은 `tests/` 전체에서 겹치지 않게 합니다.
 - 올리기 전에 로컬에서 검사합니다. `python3 scripts/lane_guard.py check-pr --branch <브랜치> --base origin/main --author <GitHub 로그인>`
 - 커밋 이메일은 GitHub 계정에 연결해 둡니다. 연결할 수 없으면 `lanes.toml`에 GitHub no-reply 주소만 적습니다(이 파일은 공개이므로 개인 이메일은 guard가 거부합니다).
+- CI는 PR의 커밋마다 GitHub 로그인을 읽어 팀을 정하고, 어느 팀에도 없는 로그인의 커밋은 실패시킵니다. Claude처럼 두 팀이 같이 쓰는 코딩 에이전트의 로그인은 `lanes.toml`의 `agent_logins`에 있고, 그 커밋은 PR의 팀(`a/`·`b/`는 브랜치의 팀, `c/`는 PR 작성자의 팀) 것으로 칩니다. 로컬 검사는 로그인을 모르므로, 팀 이메일이 아닌 커밋을 PR의 팀 것으로 보고 알림만 남깁니다.
 - `lane-guard`는 실수를 막는 장치이고, 믿음의 경계는 다른 팀의 승인과 브랜치 규칙입니다.
 
 ## 검토

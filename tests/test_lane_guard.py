@@ -806,6 +806,9 @@ def test_notes_live_directly_in_the_changes_folder(repo: Path):
 
 # --------------------------------------------------------------------------- commit authors from GitHub
 
+AGENT = "agent@example.com"  # a coding agent's commit email, linked to the GitHub login "claude"
+AGENT_LANES = LANES.replace("[settings]", '[settings]\nagent_logins = ["claude"]')
+
 
 def head_sha(root: Path) -> str:
     return git(root, "rev-parse", "HEAD").strip()
@@ -915,3 +918,55 @@ def test_pr_commit_logins_pages_through_compare(monkeypatch: pytest.MonkeyPatch)
     assert [u.rsplit("/", 1)[1] for u in fake.urls] == [f"b...h?per_page=100&page={p}" for p in (1, 2, 3)]
     with pytest.raises(lg.GitHubError, match="listed 260 commits"):
         lg.pr_commit_logins("o/r", "b", "h", "t", 261)
+
+
+@pytest.mark.parametrize("login", ["mallory", None, "missing"])
+def test_commit_with_no_team_login_fails_in_ci_mode(repo: Path, login: str | None):
+    # Before: a commit GitHub links to no team login counted as the PR's (here the author's) team.
+    on_branch(repo, "c/p1b")
+    commit(repo, {"src/orch/commander/validate.py": "V = 2\n"}, STRANGER)
+    logins = {} if login == "missing" else {head_sha(repo): login}
+    report = lg.check_pr(lg.load_map(LANES), lg.Git(repo), "main", "HEAD", "c/p1b", "alice", logins, REVIEW)
+    assert any("cannot tell which team" in v for v in report.violations), report.violations
+
+
+@pytest.mark.parametrize(
+    ("branch", "author", "path", "team"),
+    [
+        ("a/a1/x", "alice", "src/orch/commander/validate.py", "a"),
+        ("b/b1/x", "bob", "src/orch/commander/views.py", "b"),
+        ("c/x", "bob", "src/orch/commander/views.py", "b"),
+    ],
+)
+def test_agent_login_counts_as_the_prs_team(repo: Path, branch: str, author: str, path: str, team: str):
+    on_branch(repo, branch)
+    commit(repo, {path: BASE_FILES[path] + "X = 2\n"}, AGENT)
+    logins = {head_sha(repo): "claude"}
+    report = lg.check_pr(
+        lg.load_map(AGENT_LANES), lg.Git(repo), "main", "HEAD", branch, author, logins, REVIEW
+    )
+    assert report.ok, report.violations
+    assert f"1 commit(s) by the agent login 'claude': counted as team {team}, the PR's team" in report.notes
+    report = lg.check_pr(lg.load_map(LANES), lg.Git(repo), "main", "HEAD", branch, author, logins, REVIEW)
+    assert any("'claude' is in no team" in v for v in report.violations)  # not listed: fails
+
+
+def test_agent_commit_on_a_c_branch_stays_in_the_authors_lanes(repo: Path):
+    on_branch(repo, "c/x")
+    commit(repo, {"src/orch/commander/validate.py": "V = 2\n"}, AGENT)
+    logins = {head_sha(repo): "claude"}
+    report = lg.check_pr(lg.load_map(AGENT_LANES), lg.Git(repo), "main", "HEAD", "c/x", "bob", logins, REVIEW)
+    assert any("validate.py: lane 'a1' belongs to Team A" in v for v in report.violations)
+
+
+def test_local_check_labels_the_stand_in_team(repo: Path):
+    on_branch(repo, "c/infra")
+    commit(repo, {".github/x.yml": "a: 1\n"}, STRANGER)
+    report = check(repo, "c/infra", "alice")
+    assert report.ok
+    assert any("local check" in n and "counted as team a" in n for n in report.notes)
+
+
+def test_agent_logins_are_not_team_logins():
+    with pytest.raises(lg.LaneMapError, match="agent_logins"):
+        lg.load_map(LANES.replace("[settings]", '[settings]\nagent_logins = ["Alice"]'))

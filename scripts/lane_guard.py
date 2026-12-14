@@ -17,6 +17,13 @@ top of the automatic merge), must stay inside its author's lanes, on every branc
 push a fix-up commit for its own files or sections to the other team's branch, and a
 ``c/`` PR that needs the other team's stubs gets them as that team's commits.
 
+A commit's team comes from its GitHub author login. In CI the guard reads the login of
+every commit of the PR (the compare endpoint, page by page) and fails a commit whose
+login is in no team, except the ``agent_logins`` of the lane map (coding agents such as
+Claude that both teams commit as), which count as the PR's team: the branch team on
+``a/`` and ``b/`` branches, the PR author's team on ``c/``. A local check has no logins:
+a commit whose email is listed for no team counts as the PR's team, with a note.
+
 Further checks: headings and lane markers of sectioned docs change only on ``c/``
 branches (except a new heading that takes no existing line and belongs to the author's
 team); a frozen contract change adds a note under ``contract_changes_dir`` (notes are
@@ -134,6 +141,8 @@ class LaneMap:
     cross_import_free: tuple[re.Pattern[str], ...]
     cross_import_ok: tuple[re.Pattern[str], ...]
     feature_files: tuple[re.Pattern[str], ...]
+    #: Lowercase GitHub logins of coding agents both teams commit as: counted as the PR's team.
+    agent_logins: tuple[str, ...] = ()
 
     def rule_for(self, path: str) -> Rule | None:
         found = None
@@ -265,6 +274,13 @@ def load_map(text: str) -> LaneMap:
     if mode not in ("both", "other"):
         raise LaneMapError("settings.codeowners_mode is 'both' or 'other'")
     changes_dir = str(s.get("contract_changes_dir", "src/orch/contract/changes")).strip("/") + "/"
+    agents = s.get("agent_logins", [])
+    if not (isinstance(agents, list) and all(isinstance(x, str) and x for x in agents)):
+        raise LaneMapError("settings.agent_logins is a list of GitHub logins")
+    team_logins = {x.lower() for t in teams.values() for x in t.logins}
+    for login in agents:
+        if login.lower() in team_logins:
+            raise LaneMapError(f"settings.agent_logins: {login!r} is a team login; list it in one place only")
     return LaneMap(
         teams=teams,
         lanes=lanes,
@@ -279,6 +295,7 @@ def load_map(text: str) -> LaneMap:
         cross_import_free=tuple(compile_glob(p) for p in s.get("cross_import_free", [])),
         cross_import_ok=tuple(compile_glob(p) for p in s.get("cross_import_ok", [])),
         feature_files=tuple(compile_glob(p) for p in s.get("feature_files", ["src/**"])),
+        agent_logins=tuple(x.lower() for x in agents),
     )
 
 
@@ -824,6 +841,23 @@ def _check_doc(lmap: LaneMap, git: Git, before: str, sha: str, path: str, actor:
         report.violations.extend(structure_problems(lmap, path, old_text, new_text, diff, actor))
 
 
+def _unknown_author(lmap: LaneMap, c: Commit, commit_logins: dict[str, str | None] | None) -> str:
+    """Why the guard cannot tell a commit's team, and what fixes it."""
+    if commit_logins is None:
+        return f"{c.email} is listed for no team; pass --author for a local check of a c/ branch"
+    if c.sha not in commit_logins:
+        return "GitHub did not list it among the PR's commits; push again or re-run the check"
+    login = commit_logins[c.sha]
+    if login is None:
+        return f"GitHub links {c.email} to no account; link that email to a team member's GitHub account"
+    if login.lower() in lmap.agent_logins:
+        return f"the agent login {login!r} counts as the PR author's team, and the author is in no team"
+    return (
+        f"its GitHub login {login!r} is in no team of the lane map; commit as a team member, or list "
+        "a coding agent's login under settings.agent_logins"
+    )
+
+
 def review_section_ok(body: str, heading: str) -> bool:
     lines = (body or "").splitlines()
     start = None
@@ -914,6 +948,12 @@ def check_pr(
     body: str | None = None,
     draft: bool = False,
 ) -> Report:
+    """Check a PR's commits against the lane map.
+
+    ``commit_logins`` maps every commit of the PR to its GitHub author login (None: GitHub
+    links its email to no account), as CI reads it from GitHub. None means a local check
+    without GitHub: then a commit whose email is listed for no team counts as the PR's team.
+    """
     report = Report()
     try:
         report.pr_team, report.pr_lane = parse_branch(lmap, branch)
@@ -935,6 +975,16 @@ def check_pr(
     commits = git.commits(mb, head_sha)
     if not commits:
         report.notes.append("no commits between the merge base and the head")
+    # The PR's team: the branch team, or the PR author's team on a c/ branch. It stands in
+    # for agent logins, and for unknown authors in a local check (no logins to go by).
+    stand_in = report.pr_team if report.pr_team != "c" else author_team
+    if commit_logins is None:
+        local = "with no team email (local check: no GitHub logins to go by)"
+    elif lmap.placeholder_logins:
+        local = "with no team email (the team logins are placeholders)"
+    else:
+        local = ""  # CI: a login in no team fails, unless it is an agent login
+    stood_in: Counter[str] = Counter()
     checked: set[str] = set()
     for c in commits:
         if len(c.parents) == 1:
@@ -948,11 +998,17 @@ def check_pr(
                 )
                 continue
         changes = git.changes(before, c.sha)
-        actor = (
-            lmap.team_of_login((commit_logins or {}).get(c.sha))
-            or lmap.team_of_email(c.email)
-            or (report.pr_team if report.pr_team != "c" else author_team)
-        )
+        login = (commit_logins or {}).get(c.sha)
+        actor = lmap.team_of_login(login) or lmap.team_of_email(c.email)
+        if actor is None and stand_in is not None:
+            if local:
+                actor = stand_in
+                if changes:
+                    stood_in[local] += 1
+            elif login is not None and login.lower() in lmap.agent_logins:
+                actor = stand_in
+                if changes:
+                    stood_in[f"by the agent login {login!r}"] += 1
         if changes and len(c.parents) > 1:
             report.notes.append(f"merge commit {c.sha[:9]}: checked the edits it adds on top of the merge")
         for change in changes:
@@ -965,10 +1021,10 @@ def check_pr(
                 else:
                     _check_path(lmap, git, before, c.sha, change, path, actor, report)
         if changes and actor is None:
-            report.violations.append(
-                f"commit {c.sha[:9]}: cannot tell which team wrote it ({c.email} is linked to no team "
-                "login); link that email to the GitHub account, or pass --author for a local check"
-            )
+            reason = _unknown_author(lmap, c, commit_logins)
+            report.violations.append(f"commit {c.sha[:9]}: cannot tell which team wrote it ({reason})")
+    for why, n in sorted(stood_in.items()):
+        report.notes.append(f"{n} commit(s) {why}: counted as team {stand_in}, the PR's team")
     net = git.changes(mb, head_sha)
     for path in sorted({p for ch in net for p in ch.paths} - checked):
         report.violations.append(f"{path}: changed by the PR but by no commit the guard could check")
