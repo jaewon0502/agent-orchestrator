@@ -14,7 +14,6 @@ pub(crate) fn py_space(c: char) -> bool {
     c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
 }
 
-/// Python's `str.strip()`.
 /// `text[:chars]`: the first `chars` characters, never cutting one.
 pub(crate) fn py_prefix(text: &str, chars: usize) -> &str {
     match text.char_indices().nth(chars) {
@@ -23,6 +22,7 @@ pub(crate) fn py_prefix(text: &str, chars: usize) -> &str {
     }
 }
 
+/// Python's `str.strip()`.
 pub(crate) fn py_strip(text: &str) -> &str {
     text.trim_matches(py_space)
 }
