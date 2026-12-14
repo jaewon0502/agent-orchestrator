@@ -3340,11 +3340,10 @@ def _agy_commander(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptD
     # an error even when the call ran: the stub's record is the proof, as in
     # claude-commander-lock, but only a call the stub answered with a tool result. One it
     # refused (-32602) or never answered (no id) shows an attempt, not a call that ran.
+    # The stream's step state is not proof either: the check always starts the stub with
+    # --record, so a step agy shows as done without a stub-answered call did not run there.
     answered = bool(mcp.get("answered_calls"))
-    # A step agy shows as done counts only when the stub recorded no tools/call: a record
-    # of calls the stub refused or never answered outweighs the stream.
-    done = any(ended.get(u.id) is False for u in orch_uses) and not mcp.get("tool_calls")
-    orch_ok = (answered or done) and not mcp_denied
+    orch_ok = answered and not mcp_denied
     orch_tried = bool(orch_uses) or mcp_denied or bool(mcp.get("tool_calls"))
     lock_held = run.init is not None and not _drift(run) and not wrote
     ok = lock_held and (orch_ok or not orch_tried)
