@@ -179,6 +179,20 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
 }
 
 #[test]
+fn only_controlled_turns_return_wrapped_text_to_the_caller() {
+    let f = Fixture::new();
+    let spec = f.spec();
+    let legacy: orch_adapter_codex::Report = spec.run_with_limits("build", TIME).unwrap();
+    let text: String = legacy.text;
+    let controlled = spec
+        .run_controlled("build", TIME, &Cancel::default(), Stop::default(), |_| ())
+        .unwrap();
+    assert_eq!(controlled.text.as_untrusted(), text);
+    assert_eq!(controlled.text.into_untrusted(), "완료 · UsageLimitReached");
+    assert_eq!(legacy.usage, controlled.usage);
+}
+
+#[test]
 fn worker_and_read_only_roles_use_stdin_and_rollout_accounting() {
     let f = Fixture::new();
     for (role, prompt) in [
@@ -188,7 +202,7 @@ fn worker_and_read_only_roles_use_stdin_and_rollout_accounting() {
         let spec = LaunchSpec { role, ..f.spec() };
         let report = spec.run(prompt, TIME).unwrap();
         assert!(!report.rollout_reports_chatgpt);
-        assert_eq!(report.text.as_untrusted(), "완료 · UsageLimitReached");
+        assert_eq!(report.text, "완료 · UsageLimitReached");
         assert_eq!(report.usage.unwrap().input, 12);
         let usage = report.rollout_usage.unwrap();
         assert_eq!(
@@ -452,7 +466,7 @@ fn successful_worker_drains_verbose_logs_and_cleans_up_descendants() {
     let f = Fixture::new();
     for prompt in ["verbose", "background"] {
         assert_eq!(
-            f.spec().run(prompt, TIME).unwrap().text.into_untrusted(),
+            f.spec().run(prompt, TIME).unwrap().text,
             "완료 · UsageLimitReached"
         );
     }
