@@ -9,6 +9,8 @@
 # sockets, call ps and use process groups, which an agent sandbox may refuse.
 set -euo pipefail
 cd "$(dirname "$0")"
+# A target directory shared with another worktree can give stale results (Cargo trusts mtimes).
+[ -z "${CARGO_TARGET_DIR:-}" ] || echo "warning: CARGO_TARGET_DIR is set ($CARGO_TARGET_DIR); a target directory shared with another worktree can give stale results" >&2
 # The versions CI pins (.github/workflows/ci.yml); a mismatch is a warning, not a failure.
 RUFF_PIN="0.17.6"
 PYTEST_PIN="9.2.0"
