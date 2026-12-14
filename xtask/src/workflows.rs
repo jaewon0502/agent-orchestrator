@@ -15,6 +15,11 @@
 //!   (the repository's Actions policy allows it for guard.yml only).
 //! - Every `uses:` names a full 40-hex commit SHA with the release in a trailing comment
 //!   (`actions/checkout@<sha> # v7.0.1`).
+//! - ci.yml builds the crates without xtask (`cargo check --workspace --exclude xtask`), because
+//!   xtask turns on orch-contract's schema feature and Cargo unifies features across the
+//!   members it builds. It also keeps the workspace-wide clippy and test steps, the only ones
+//!   that compile the contract tests and xtask tests that need that feature. None of these
+//!   steps has an `if:`.
 //!
 //! Text-based: a small reader for the YAML the workflow files use (block maps and lists, flow
 //! lists and maps on one line, block scalars, comments), so no YAML crate joins Cargo.lock. A
@@ -34,7 +39,7 @@ pub fn run() -> Result<String, String> {
     let problems = check(&files);
     if problems.is_empty() {
         return Ok(format!(
-            "check-workflows: {} workflow files; lane-guard trigger, fetch by SHA and action pins hold",
+            "check-workflows: {} workflow files; lane-guard trigger, fetch by SHA, action pins and CI build steps hold",
             files.len()
         ));
     }
@@ -75,6 +80,8 @@ pub fn read_dir(dir: &Path) -> Result<Vec<(String, String)>, String> {
 
 /// The workflow that posts the required `lane-guard` check.
 const GUARD: &str = "guard.yml";
+/// The workflow with the required lint and test jobs.
+const CI: &str = "ci.yml";
 /// The required check's name (ruleset on main).
 const REQUIRED_CHECK: &str = "lane-guard";
 /// Event types guard.yml must run on. `edited` covers a base change to main.
@@ -86,13 +93,37 @@ const GUARD_TYPES: [&str; 5] = [
     "edited",
 ];
 const HEAD_SHA: &str = "github.event.pull_request.head.sha";
+/// Commands ci.yml must run, as `(job id, command, why)`. A `run:` line must start with the
+/// command (runs of blanks count as one).
+const CI_COMMANDS: [(&str, &str, &str); 3] = [
+    (
+        "lint",
+        "cargo clippy --workspace --all-targets --locked -- -D warnings",
+        "the workspace-wide build is the only one that compiles the contract tests and xtask \
+         tests that need orch-contract's schema feature",
+    ),
+    (
+        "lint",
+        "cargo check --workspace --exclude xtask --all-targets --locked",
+        "xtask turns on orch-contract's schema feature and Cargo unifies features across the \
+         members it builds, so only a build without xtask sees a crate that uses schema-only \
+         items (and would fail `cargo build -p <crate>`)",
+    ),
+    (
+        "test",
+        "cargo test --workspace --locked",
+        "the workspace-wide tests are the only ones that run the contract tests and xtask \
+         tests that need orch-contract's schema feature",
+    ),
+];
 
 /// Every problem in `files` (`(file name, text)`), as `<file>[ line N]: <what and why>`.
 pub fn check(files: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut saw_guard = false;
+    let (mut saw_guard, mut saw_ci) = (false, false);
     for (name, text) in files {
         saw_guard |= name == GUARD;
+        saw_ci |= name == CI;
         let doc = match parse(text) {
             Ok(doc) => doc,
             Err(e) => {
@@ -108,13 +139,51 @@ pub fn check(files: &[(String, String)]) -> Vec<String> {
         } else {
             check_other(name, &doc, &mut out);
         }
+        if name == CI {
+            check_ci(&doc, &mut out);
+        }
     }
     if !saw_guard {
         out.push(format!(
             "{GUARD} is missing: it posts the required '{REQUIRED_CHECK}' check"
         ));
     }
+    if !saw_ci {
+        out.push(format!(
+            "{CI} is missing: it holds the required lint and test jobs"
+        ));
+    }
     out
+}
+
+fn check_ci(doc: &Node, out: &mut Vec<String>) {
+    for (job_id, command, why) in CI_COMMANDS {
+        let steps = doc
+            .get("jobs")
+            .and_then(|j| j.get(job_id))
+            .and_then(|j| j.get("steps"))
+            .map(Node::items)
+            .unwrap_or_default();
+        let step = steps.iter().find(|step| {
+            step.get("run")
+                .and_then(Node::text)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .any(|l| l == command || l.starts_with(&format!("{command} ")))
+        });
+        match step {
+            None => out.push(format!(
+                "{CI}: the {job_id} job must run `{command}`: {why}"
+            )),
+            Some(step) if step.get("if").is_some() => out.push(format!(
+                "{CI} line {}: the step that runs `{command}` must not have an `if:`; a skipped \
+                 step passes the required {job_id} job",
+                step.line()
+            )),
+            Some(_) => {}
+        }
+    }
 }
 
 fn check_guard(doc: &Node, out: &mut Vec<String>) {
@@ -821,6 +890,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo check --workspace --exclude xtask --all-targets --locked
   test:
     strategy:
       matrix:
@@ -828,6 +899,9 @@ jobs:
           - { os: ubuntu-latest, python: "3.12" }
     steps:
       - uses: ./.github/actions/local
+      - run: |
+          cargo --version
+          cargo test   --workspace --locked
   stacked:
     if: github.event_name == 'pull_request' && github.base_ref != 'main'
     name: lane-guard (stacked, advisory)
@@ -1097,7 +1171,7 @@ jobs:
         assert_caught(
             GUARD_OK,
             &impostor,
-            "ci.yml line 24: job 'stacked' would post a check named 'lane-guard'",
+            "ci.yml line 29: job 'stacked' would post a check named 'lane-guard'",
         );
         let by_id = CI_OK.replace("  lint:\n    name: lint\n", "  lane-guard:\n");
         assert_caught(
@@ -1110,6 +1184,11 @@ jobs:
         let missing = check(&[("ci.yml".into(), CI_OK.into())]);
         assert!(
             missing.iter().any(|m| m.contains("guard.yml is missing")),
+            "{missing:#?}"
+        );
+        let missing = check(&[("guard.yml".into(), GUARD_OK.into())]);
+        assert!(
+            missing.iter().any(|m| m.contains("ci.yml is missing")),
             "{missing:#?}"
         );
         let unreadable = problems("on: [", CI_OK);
@@ -1163,5 +1242,55 @@ jobs:
             &format!("docker://alpine@sha256:{}", "a".repeat(64)),
         );
         assert_eq!(problems(GUARD_OK, &digest), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ci_builds_without_xtask_and_keeps_the_workspace_wide_steps() {
+        let no_exclude = CI_OK.replace(
+            "      - run: cargo check --workspace --exclude xtask --all-targets --locked\n",
+            "",
+        );
+        assert_caught(
+            GUARD_OK,
+            &no_exclude,
+            "ci.yml: the lint job must run `cargo check --workspace --exclude xtask --all-targets --locked`",
+        );
+        // Replacing the workspace-wide clippy instead of adding a step drops the schema tests.
+        let replaced = CI_OK.replace(
+            "cargo clippy --workspace --all-targets --locked -- -D warnings",
+            "cargo clippy --workspace --exclude xtask --all-targets --locked -- -D warnings",
+        );
+        assert_caught(
+            GUARD_OK,
+            &replaced,
+            "the lint job must run `cargo clippy --workspace --all-targets --locked -- -D warnings`",
+        );
+        let no_test = CI_OK.replace("cargo test   --workspace --locked", "cargo test -p orch");
+        assert_caught(
+            GUARD_OK,
+            &no_test,
+            "the test job must run `cargo test --workspace --locked`",
+        );
+        let elsewhere = no_exclude.replace(
+            "      - run: |\n          cargo --version\n",
+            "      - run: |\n          cargo check --workspace --exclude xtask --all-targets --locked\n",
+        );
+        assert_ne!(elsewhere, no_exclude);
+        assert_caught(GUARD_OK, &elsewhere, "the lint job must run `cargo check");
+        let skipped = CI_OK.replace(
+            "      - run: cargo check --workspace --exclude xtask --all-targets --locked\n",
+            "      - if: github.event_name == 'push'\n        run: cargo check --workspace --exclude xtask --all-targets --locked\n",
+        );
+        assert_caught(
+            GUARD_OK,
+            &skipped,
+            "ci.yml line 16: the step that runs `cargo check --workspace --exclude xtask --all-targets --locked` must not have an `if:`",
+        );
+        let longer = CI_OK.replace(
+            "--exclude xtask --all-targets --locked\n",
+            "--exclude xtask --all-targets --locked --quiet\n",
+        );
+        assert_ne!(longer, CI_OK);
+        assert_eq!(problems(GUARD_OK, &longer), Vec::<String>::new());
     }
 }
