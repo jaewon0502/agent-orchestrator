@@ -13,7 +13,7 @@ use super::engine::{Engine, Result, key};
 use super::worker_status::clean_text;
 use crate::gitops::WIP_PREFIX;
 use crate::model::Card;
-use crate::redact::redact;
+use crate::redact::{redact, redact_obj};
 
 /// Caps on verifier text carried to the next attempt (as the reference's fix list).
 const FINDINGS_MAX: usize = 20;
@@ -181,7 +181,10 @@ impl Handoff {
     ) -> std::result::Result<(), StoreError> {
         let why: String = clean_text(reason).chars().take(4000).collect();
         self.data["last_outcome"]["reason"] = json!(why);
-        kv_set(tx, &self.key, &self.data, now)
+        // Secret masking at the one place a handoff is stored (§6.4). The texts built here
+        // are cleaned already; claims, carried facts, the fix list and history come from
+        // records an earlier writer left. Only strings change: counts and ids stay.
+        kv_set(tx, &self.key, &redact_obj(&self.data), now)
     }
 }
 
@@ -252,5 +255,77 @@ impl Engine<'_> {
             "judged_tree":judged, "diff":excerpt,
         });
         Ok(h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_store::{Connection, migrate, write};
+
+    #[test]
+    fn a_saved_handoff_masks_secrets_and_keeps_counts_and_ids() {
+        let secret = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(4));
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        // A handoff an earlier writer stored unmasked; this attempt carries its facts on.
+        let prev = json!({
+            "card":"C1", "attempt":1, "head_sha":sha,
+            "check_report":format!("FAILED test_key: {secret}"),
+            "merge_conflict":{
+                "paths":["calc.py"], "judged_tree":sha, "diff":format!("+KEY = \"{secret}\"")
+            },
+            "fix_list":[{"text":format!("remove {secret}"), "path":"calc.py"}],
+            "last_verdict":{"verdict":"FAIL", "findings":[format!("prints {secret}")], "repro_tests":[]},
+            "last_outcome":{"outcome":"task_fail", "reason":format!("worker said {secret}")},
+        });
+        let mut h = Handoff {
+            key: "card:C1:handoff".into(),
+            data: json!({
+                "card":"C1", "attempt":2, "head_sha":null, "checks":[], "last_verdict":null,
+                "worker_claims":null, "last_outcome":{"outcome":"superseded"},
+                "history":history(Some(&prev), 2),
+            }),
+            prev: Some(prev),
+        };
+        h.spent(&Usage {
+            tokens_in: 1_234_567_890,
+            tokens_out: 89,
+            cache_read_tokens: 5,
+            usd_est: Some(0.125),
+            ..Usage::default()
+        });
+        h.claims(&json!({
+            "done":format!("used {secret}"), "remaining":"", "caution":"",
+            "ruled_out":[format!("not {secret}")],
+        }));
+        h.carry();
+        h.keep_head();
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        write(&mut db, |tx| h.save(tx, "restart", 1.0)).unwrap();
+        let stored = read::kv_get(&db, "card:C1:handoff").unwrap().unwrap();
+        assert!(!stored.to_string().contains(&secret), "{stored}");
+        for masked in [
+            &stored["check_report"],
+            &stored["merge_conflict"]["diff"],
+            &stored["fix_list"][0]["text"],
+            &stored["last_verdict"]["findings"][0],
+            &stored["worker_claims"]["done"],
+            &stored["worker_claims"]["ruled_out"][0],
+            &stored["history"][0]["reason"],
+        ] {
+            assert!(masked.as_str().unwrap().contains("[REDACTED:"), "{masked}");
+        }
+        assert_eq!(
+            stored["spent"],
+            json!({"tokens_in":1_234_567_890, "tokens_out":89, "cache_read":5, "usd_est":"0.1250"})
+        );
+        assert_eq!(stored["card"], "C1");
+        assert_eq!(stored["attempt"], 2);
+        assert_eq!(stored["head_sha"], sha);
+        assert_eq!(stored["merge_conflict"]["judged_tree"], sha);
+        assert_eq!(stored["merge_conflict"]["paths"], json!(["calc.py"]));
+        assert_eq!(stored["history"][0]["attempt"], 1);
+        assert_eq!(stored["last_outcome"]["outcome"], "superseded");
     }
 }
