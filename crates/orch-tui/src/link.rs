@@ -109,9 +109,17 @@ impl<C: EngineClient> EngineLink<C> {
         matches!(self.access(), LinkAccess::Operate { .. })
     }
 
+    fn permits(&self, action: ActionKind) -> bool {
+        match self.access() {
+            LinkAccess::Operate { .. } => true,
+            LinkAccess::StopOnly => action == ActionKind::Stop,
+            LinkAccess::ReadOnly => false,
+        }
+    }
+
     /// Stop-only terminals can interrupt work without general write access.
     pub fn can_stop(&self) -> bool {
-        self.access() != LinkAccess::ReadOnly
+        self.permits(ActionKind::Stop)
     }
 
     pub fn challenge(&self) -> Option<&ConfirmChallenge> {
@@ -130,6 +138,11 @@ impl<C: EngineClient> EngineLink<C> {
     }
 
     fn receive<T>(&mut self, result: Result<T, ClientError>) -> Result<T, LinkError> {
+        // A transport can revoke access without changing the event cursor.
+        // Restoring it must never restore consent from the previous session state.
+        if self.pending.is_some() && !self.writable() {
+            self.cancel();
+        }
         match result {
             Ok(value) => Ok(value),
             Err(ClientError::UnknownQuery(_)) => Err(LinkError::UnknownQuery),
@@ -194,6 +207,7 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::UnknownQuery);
         }
         if self.read_access.is_some() && name != "snapshot" && !self.writable() {
+            self.cancel();
             return Err(LinkError::ReadOnly);
         }
         let reply = self.client.query(name, args);
@@ -269,7 +283,8 @@ impl<C: EngineClient> EngineLink<C> {
         menu: Option<&ActionSpec>,
     ) -> Result<ActionResponse, LinkError> {
         let current = self.snapshot().ok_or(LinkError::Offline)?;
-        if !(self.writable() || (request.action == ActionKind::Stop && self.can_stop())) {
+        if !self.permits(request.action) {
+            self.cancel();
             return Err(LinkError::ReadOnly);
         }
         if request.request_id.trim().is_empty()
@@ -323,6 +338,7 @@ impl<C: EngineClient> EngineLink<C> {
         now: f64,
     ) -> Result<ActionResponse, LinkError> {
         if !self.writable() {
+            self.cancel();
             return Err(LinkError::ReadOnly);
         }
         if request_id.trim().is_empty() {
@@ -366,6 +382,10 @@ impl<C: EngineClient> EngineLink<C> {
         confirmation: Confirmation,
         feedback_goal: Option<&str>,
     ) -> Result<ActionResponse, LinkError> {
+        // Folder and settings checks can perform I/O after the initial access check.
+        if !self.permits(request.action) {
+            return Err(LinkError::ReadOnly);
+        }
         let reply = self.client.act(request);
         let response = self.receive(reply)?;
         if response.request_id != request.request_id
@@ -393,6 +413,9 @@ impl<C: EngineClient> EngineLink<C> {
         if response.status == ActionStatus::Stale {
             self.connect()?;
         } else if let Some(challenge) = &response.challenge {
+            if !self.writable() {
+                return Err(LinkError::ReadOnly);
+            }
             let current = self.snapshot().ok_or(LinkError::Offline)?;
             self.pending = Some(Pending::new(
                 challenge.clone(),

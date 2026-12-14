@@ -207,6 +207,86 @@ fn stop_only_and_snapshot_only_views_refuse_unavailable_commands_locally() {
 }
 
 #[test]
+fn a_permission_downgrade_during_folder_validation_prevents_the_write() {
+    let path = orch_mock::scenario_dir().join("s0_plain_folder.json");
+    let data: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let h = with_permissions(&data, None, |client| {
+        if client.sent.lock().unwrap().is_empty() {
+            LinkAccess::Operate { leased: true }
+        } else {
+            LinkAccess::StopOnly
+        }
+    });
+    let request = session_request(
+        &h.watch.latest().unwrap(),
+        "start",
+        ActionParams::Phase0Start {
+            text: "search".into(),
+            attachments: vec![],
+            folder_choice: "git_init".into(),
+            approval_mode: None,
+        },
+    );
+    assert_eq!(answer(h.watch.act(request)), Err(LinkError::ReadOnly));
+    assert_eq!(h.sent(), ["?folder"]);
+    let frame = h.watch.latest_frame().unwrap();
+    assert!(!frame.writable() && frame.can_stop());
+}
+
+#[test]
+fn a_permission_downgrade_retires_the_dialog_even_if_access_returns() {
+    let mut data = base();
+    data["queries"]["snapshot"] = data["snapshot"].clone();
+    let h = with_permissions(&data, None, |client| {
+        if client.sent.lock().unwrap().len() == 2 {
+            LinkAccess::ReadOnly
+        } else {
+            LinkAccess::Operate { leased: true }
+        }
+    });
+    let s = h.watch.latest().unwrap();
+    let id = answer(h.watch.act(resume(&s, "resume")))
+        .unwrap()
+        .challenge
+        .unwrap()
+        .challenge_id;
+    assert!(h.watch.latest_frame().unwrap().challenge().is_some());
+    answer(h.watch.query("settings", json!({}))).unwrap();
+    let restricted = h.watch.latest_frame().unwrap();
+    assert!(!restricted.writable() && !restricted.can_stop());
+    answer(h.watch.query("snapshot", json!({}))).unwrap();
+    let restored = h.watch.latest_frame().unwrap();
+    assert!(restored.writable());
+    assert_eq!(restored.snapshot.seq, s.seq);
+    assert_eq!(
+        answer(h.watch.confirm(&id, "old-enter".into(), h.now)),
+        Err(LinkError::NoConfirmation)
+    );
+    assert!(restricted.challenge().is_none() && restored.challenge().is_none());
+    assert_eq!(h.sent(), ["resume", "?settings", "?snapshot"]);
+}
+
+#[test]
+fn a_permission_downgrade_during_an_action_does_not_offer_its_challenge() {
+    let h = with_permissions(&base(), None, |client| {
+        if client.mock.requests().is_empty() {
+            LinkAccess::Operate { leased: true }
+        } else {
+            LinkAccess::StopOnly
+        }
+    });
+    let s = h.watch.latest().unwrap();
+    assert_eq!(
+        answer(h.watch.act(resume(&s, "resume"))),
+        Err(LinkError::ReadOnly)
+    );
+    let restricted = h.watch.latest_frame().unwrap();
+    assert!(restricted.challenge().is_none() && restricted.can_stop());
+    assert_eq!(status(h.watch.stop_all("stop".into())), ActionStatus::Done);
+    assert_eq!(h.sent(), ["resume", "stop"]);
+}
+
+#[test]
 fn a_stale_action_can_return_to_a_restricted_subscription() {
     let mut data = base();
     data["responses"][0]["response"] = json!({"request_id":"","status":"stale"});
