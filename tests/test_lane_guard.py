@@ -8,7 +8,10 @@ repository's history or the network. The merge-commit tests need git >= 2.38
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -799,3 +802,116 @@ def test_notes_live_directly_in_the_changes_folder(repo: Path):
     }
     commit(repo, nested, ALICE)
     assert any("add a note" in v for v in check(repo, "c/enum", "alice").violations)
+
+
+# --------------------------------------------------------------------------- commit authors from GitHub
+
+
+def head_sha(root: Path) -> str:
+    return git(root, "rev-parse", "HEAD").strip()
+
+
+def empty_commits(root: Path, n: int, email: str) -> None:
+    """``n`` empty commits on the current branch, written by one git fast-import run."""
+    ref = git(root, "symbolic-ref", "HEAD").strip()
+    stream = []
+    for i in range(1, n + 1):
+        parent = f":{i - 1}" if i > 1 else head_sha(root)
+        who = f"x <{email}> {1_700_000_000 + i} +0000"
+        stream.append(f"commit {ref}\nmark :{i}\nauthor {who}\ncommitter {who}\ndata 2\nx\nfrom {parent}\n\n")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run(
+        ["git", "-C", str(root), "fast-import", "--quiet"],
+        input="".join(stream),
+        text=True,
+        check=True,
+        env=env,
+    )
+
+
+class FakeGitHub:
+    """GitHub's REST answers for one PR: pulls/N/commits stops at 250 commits, as GitHub's
+    does; compare pages through all of them. ``logins`` maps a sha to its author login."""
+
+    def __init__(self, shas: list[str], logins: dict[str, str | None], total: int | None = None):
+        self.items = [{"sha": s, "author": {"login": logins[s]} if logins.get(s) else None} for s in shas]
+        self.total = len(shas) if total is None else total
+        self.urls: list[str] = []
+
+    def __call__(self, req, timeout: float = 0) -> io.BytesIO:
+        url = req.full_url
+        self.urls.append(url)
+        page, per = (int(re.search(rf"[?&]{k}=(\d+)", url).group(1)) for k in ("page", "per_page"))
+        if "/pulls/" in url:
+            body: object = self.items[:250][(page - 1) * per : page * per]
+        else:
+            body = {"total_commits": self.total, "commits": self.items[(page - 1) * per : page * per]}
+        return io.BytesIO(json.dumps(body).encode())
+
+
+def ci_check(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake: FakeGitHub,
+    branch: str,
+    author: str,
+    commits: int | None = None,
+) -> int:
+    """Run check-pr as guard.yml does: an event file, a token, and GitHub answering through ``fake``."""
+    base = git(root, "rev-parse", "main").strip()
+    pr = {"head": {"ref": branch}, "base": {"sha": base}, "user": {"login": author}, "body": REVIEW}
+    pr["commits"] = len(fake.items) if commits is None else commits
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"number": 7, "pull_request": pr}), encoding="utf-8")
+    config = tmp_path / "lanes.toml"
+    config.write_text(LANES, encoding="utf-8")
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(lg.urllib.request, "urlopen", fake)
+    args = ["--root", str(root), "--config", str(config), "check-pr", "--event", str(event), "--head", "HEAD"]
+    return lg.main(args)
+
+
+def test_ci_check_reads_the_authors_of_commits_past_250(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    # Commit 260 is Bob's (an email the lane map does not list) and edits a Team A file. The
+    # PR commits list never shows it, so its author used to be the PR author's team.
+    on_branch(repo, "c/big")
+    empty_commits(repo, 259, ALICE)
+    commit(repo, {"src/orch/commander/validate.py": "V = 2\n"}, "bob@laptop.example.com")
+    shas = git(repo, "rev-list", "--reverse", "main..HEAD").split()
+    logins = {s: "alice" for s in shas} | {shas[-1]: "bob"}
+    fake = FakeGitHub(shas, logins)
+    assert ci_check(repo, tmp_path, monkeypatch, fake, "c/big", "alice") == 1
+    out = capsys.readouterr().out
+    assert "validate.py: lane 'a1' belongs to Team A" in out and "(team b)" in out
+    assert all("/compare/" in u for u in fake.urls) and len(fake.urls) == 3
+
+
+def test_ci_check_fails_when_github_lists_fewer_commits_than_it_counts(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    on_branch(repo, "c/infra")
+    commit(repo, {".github/x.yml": "a: 1\n"}, ALICE)
+    commit(repo, {".github/y.yml": "a: 1\n"}, ALICE)
+    shas = git(repo, "rev-list", "--reverse", "main..HEAD").split()
+    fake = FakeGitHub(shas, {s: "alice" for s in shas}, total=3)
+    assert ci_check(repo, tmp_path, monkeypatch, fake, "c/infra", "alice") == 1
+    assert "cannot read the commit authors" in capsys.readouterr().out
+    fake = FakeGitHub(shas, {s: "alice" for s in shas})
+    assert ci_check(repo, tmp_path, monkeypatch, fake, "c/infra", "alice", commits=3) == 1
+    assert ci_check(repo, tmp_path, monkeypatch, fake, "c/infra", "alice") == 0
+
+
+def test_pr_commit_logins_pages_through_compare(monkeypatch: pytest.MonkeyPatch):
+    shas = [f"{i:040d}" for i in range(260)]
+    fake = FakeGitHub(shas, {s: "bob" for s in shas[:-1]})
+    monkeypatch.setattr(lg.urllib.request, "urlopen", fake)
+    logins = lg.pr_commit_logins("o/r", "b", "h", "t", 260)
+    assert len(logins) == 260 and logins[shas[0]] == "bob" and logins[shas[-1]] is None
+    assert [u.rsplit("/", 1)[1] for u in fake.urls] == [f"b...h?per_page=100&page={p}" for p in (1, 2, 3)]
+    with pytest.raises(lg.GitHubError, match="listed 260 commits"):
+        lg.pr_commit_logins("o/r", "b", "h", "t", 261)

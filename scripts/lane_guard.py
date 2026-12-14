@@ -46,6 +46,7 @@ import re
 import subprocess
 import sys
 import tomllib
+import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Sequence
@@ -67,6 +68,10 @@ TEST_FILE_RE = re.compile(r"test_[^/]*\.py")
 
 class LaneMapError(Exception):
     """The lane map is malformed (exit 2)."""
+
+
+class GitHubError(Exception):
+    """GitHub's answer does not add up, so the check cannot pass (exit 1)."""
 
 
 class BranchError(Exception):
@@ -905,7 +910,7 @@ def check_pr(
     head: str,
     branch: str,
     author: str | None = None,
-    commit_logins: dict[str, str] | None = None,
+    commit_logins: dict[str, str | None] | None = None,
     body: str | None = None,
     draft: bool = False,
 ) -> Report:
@@ -1135,24 +1140,41 @@ def codeowners_text(lmap: LaneMap) -> str:
 # --------------------------------------------------------------------------- GitHub
 
 
-def pr_commit_logins(repo: str, number: int, token: str) -> dict[str, str]:
+def pr_commit_logins(
+    repo: str, base: str, head: str, token: str, expected: int | None = None
+) -> dict[str, str | None]:
+    """GitHub author login (None: no GitHub account) of every commit in ``base...head``.
+
+    Pages through the compare endpoint, 100 commits a page: the PR commits list stops at 250
+    commits, and so does an unpaged compare. Raises GitHubError unless the commits listed
+    add up to GitHub's total_commits and to ``expected`` (the PR's commit count), so no
+    commit goes unread.
+    """
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-    out: dict[str, str] = {}
+    out: dict[str, str | None] = {}
+    total: object = None
     page = 1
     while True:
         req = urllib.request.Request(
-            f"{api}/repos/{repo}/pulls/{number}/commits?per_page=100&page={page}",
+            f"{api}/repos/{repo}/compare/{base}...{head}?per_page=100&page={page}",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            items = json.load(resp)
+            data = json.load(resp)
+        total = data.get("total_commits")
+        items = data.get("commits") or []
         for item in items:
-            login = (item.get("author") or {}).get("login")
-            if login:
-                out[item["sha"]] = login
-        if len(items) < 100:
-            return out
+            out[item["sha"]] = (item.get("author") or {}).get("login")
+        if len(items) < 100 or not isinstance(total, int) or page * 100 >= total:
+            break
         page += 1
+    if total != len(out) or (expected is not None and expected != len(out)):
+        pr = f" and the PR has {expected}" if expected is not None else ""
+        raise GitHubError(
+            f"GitHub listed {len(out)} commits of {base[:9]}...{head[:9]}, but counts {total}{pr}; "
+            "if the PR changed while the check ran, run it again"
+        )
+    return out
 
 
 def _summary(markdown: str) -> None:
@@ -1293,7 +1315,15 @@ def cmd_check_pr(args: argparse.Namespace, git: Git) -> int:
         body, draft = pr.get("body") or "", bool(pr.get("draft"))
         token, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
         if token and repo and not args.no_api:
-            logins = pr_commit_logins(repo, int(event["number"]), token)
+            head_sha = git.rev(args.head)
+            mb = git.merge_base(git.rev(base), head_sha)
+            try:
+                logins = pr_commit_logins(repo, mb, head_sha, token, pr.get("commits"))
+            except (GitHubError, urllib.error.URLError) as e:
+                why = f"cannot read the commit authors from GitHub: {e}"
+                print(f"violation: {why}")
+                _summary(f"### Lane guard\n`{branch}`: 1 violation(s)\n- ❌ {why}")
+                return 1
     if args.body_file:
         body = Path(args.body_file).read_text(encoding="utf-8")
     if not branch or not base:
