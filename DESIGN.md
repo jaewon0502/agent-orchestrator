@@ -1,6 +1,6 @@
 # 멀티 에이전트 개발 오케스트레이터 설계
 
-> **설계 정본은 이 문서 하나다(2026-12-09 통합).** 0~19장은 v4 본문이고, 20~34장은 v5 UX·아키텍처 개편(풀스크린 TUI, 2단 온보딩, Phase 0 흐름, 품질·검증 전략, 화면과 엔진 사이 계약)이다. 둘이 다르면 20장 이후가 맞다. v5가 바꾼 v4 절은 §30에 `X` 번호로 모여 있다. 부록 A는 v5를 정하며 남긴 UX 결정 기록(`U1`~`U57`)이다.
+> **설계 정본은 이 문서 하나다(2026-12-09 통합).** 0~19장은 v4 본문이고, 20~34장은 v5 UX·아키텍처 개편(풀스크린 TUI, 2단 온보딩, Phase 0 흐름, 품질·검증 전략, 화면과 엔진 사이 계약)이다. 둘이 다르면 20장 이후가 맞다. v5가 바꾼 v4 절은 §30에 `X` 번호로 모여 있다. 부록 A는 v5를 정하며 남긴 UX 결정 기록(`U1`~`U59`)이다.
 >
 > **구현 언어(2026-12-09 소유자 결정):** 앞으로 새로 짜는 코드는 전부 Rust다. 0~19장의 관리 프로그램 설명은 지금 `src/orch/`에 있는 Python 참조 구현(P0~P1a)을 기준으로 썼고, 그 동작(병합 조건, 판정 규칙, 카드 흐름 등)은 Rust 판에서도 그대로다. 크레이트 경계는 [docs/RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md), 같은 날의 결정 전체는 [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md)에 있다.
 >
@@ -4246,7 +4246,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 구동 증거 실패(`U51`) | `TodoItem(proof_failed)`, `proof_rerun`·`proof_fix_card`, `ProofArtifact`(`status="fail"`, `flaky`) | `s4_proof_failed`(정본 `main`의 필수 M1 증거 실패 → 미리 보기 대신 '지금 결정 필요' 항목) |
 | `hillclimb` 예산 소진(`U53`) | `TodoItem(hillclimb_decision)`, `hillclimb_decide`, `HillclimbStop`, `Outcome.NEGATIVE_RESULT` | `s4_hillclimb_decision` |
 | 되돌리기 어려운 변경(`U57`) | `CardRow.one_way`, `OneWayKind`, `OneWayFlag`, `TodoItem(one_way_review)`, `one_way_approve`·`one_way_hold`, `Briefing.one_way` | `s4_one_way_review` |
-| 화면 5, 착지, 되돌리기 | `Briefing`, `OutputBlock`, `landing`, `undo`, `undo_goal` | `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`, `s5_undo`, `s5_undo_goal`(브랜치에 착지한 목표 전체를 역순으로 되돌림. 카드는 모두 `human_undo` 보류. 브랜치 정리 안내 문구 키 없음(계약 빈틈)) |
+| 화면 5, 착지, 되돌리기 | `Briefing`, `OutputBlock`, `landing`, `undo`, `undo_goal` | `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`, `s5_undo`, `s5_undo_goal`(브랜치에 착지한 목표 전체를 역순으로 되돌림. 목표는 `running`으로 돌아가고 카드는 모두 실패 횟수 없이 `human_undo` 보류, 착지·M1 미리 보기·안 읽은 브리핑 항목은 지움. 착지 배너는 브랜치 정리 안내 `brief.landing.reverted_branch`로 바뀜) |
 | 화면 5 구동 증거(`U51`) | `Briefing.proof`, `ProofBundle`, `ProofArtifact`, `ProofKind`, `MetricValue`, `proof_ready`, `proof_open`, `proof_text`, `VerifyShare` | `s5_proof_web`(스크린샷 + 상태 차트), `s5_proof_cli`, `s5_proof_ml`(`metric` + `limit_check`) |
 | 화면 5 믿는 범위·달라진 점(`U50`, `U51`, `U54`) | `Briefing.trusted_base`(`TrustedBase`, "검사 못 돌림" 포함), `Briefing.amendments`(`SpecAmendment`), `Briefing.idle_rules`, `ProofArtifact.flaky` | `s5_trusted_base` |
 | 실수 구조화 제안(`U50`) | `Briefing.lessons`, `LessonCandidate`(`source`), `GuardKind`, `lesson_suggested`, `lesson_accept`, `lesson_dismiss` | `s5_lesson_suggest` |
@@ -4257,7 +4257,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 
 0-B 완료 기준은 §33이다.
 
-### 27.14 부록 A 확정 항목에 따른 계약 확장 (`U1`~`U57`)
+### 27.14 부록 A 확정 항목에 따른 계약 확장 (`U1`~`U59`)
 
 장면 1~6 검토에서 더해진 항목은 기존 §27.3~§27.12 스키마에 아래 필드를 덧붙여 0-B에서 함께 고정한다.
 
@@ -4333,8 +4333,8 @@ class ArenaOutcome:                                                             
 
 - **`LimitSafety.UNKNOWN`(`U20`, `U44`):** 사용률 모름 계정(§27.3)은 "사용률 모름 · 주의"만 보이고 자동 출발 카운트다운을 멈추지 않는다. 카운트다운은 모름이 아니고 넘침이 예상될 때만 멈춘다.
 - **`SkillState`(`U42`):** `PENDING` 첫 스캔 뒤 확인 전, `CHANGED` 확인 뒤 내용 해시가 바뀌어 다시 확인 대기, `CONFIRMED` 지금 해시가 확인한 해시(DB `personal_skills.confirmed_sha256`)와 같음, `DISABLED` 사람이 제외했거나 비밀값 검사에 걸려 자동으로 빠짐(값은 보이지 않음). 작업자에게는 `CONFIRMED`만 가고, 도는 시도는 시작 때의 사본을 쓴다. 전달 방식은 §24.4다.
-- **액션·질의 확장:** `hold_ask_ai{card_id}`(U27, 보기 전용 `CauseExplain`), `card_set_model{card_id, offering_id}`(U21), `goal_set_models{goal_id, override: GoalModelOverride}`(U14), `undo_goal{goal_id}`(U32), `skill_set_excluded{skill_id, excluded}`(U35, 제외하면 `DISABLED`), `skills_confirm{skill_ids, sha256s}`(U42, 중립이라 목록 화면에서 `Enter` 한 번으로 보내고 사람 전용 확인·별도 확인 모달은 없다. 에이전트 앱 터미널은 보낼 수 없다). `SettingKey`에 `ui.mouse`(U3, 다음 시작의 기본값. 작업 중 `Ctrl+T`는 저장하지 않는 세션 전환, U47)·`quota.save_order`(U17)·`credits.api_daily_cap_usd`(U11)·`credits.api_use_when`(U11)·`skills.auto_scan`(U35)·`parser.enabled`(U6)·`parser.pins`(U6, U9. 역할 → offering_id, 중립)를 더한다. 그중 `quota.save_order`는 목록, `parser.pins`는 맵이라 `settings_set_list`·`settings_pin`(§27.5)으로 바꾸고 `SettingRow.list`·`map`(§27.10)으로 읽는다. 나머지 키는 `settings_set`으로 바꾼다. 읽기 전용 질의에 `doctor`(U5, 답은 `DoctorReport`, §27.10), `skills`(U35), `autocomplete{prefix}`(U28), `feature_maps{repo_id}`(U52, `FeatureMapRef` 목록)를 더한다. 품질 전략 액션(`blueprint_set_playbook`, `lesson_accept`, `lesson_dismiss`, `proof_open`, `proof_rerun`, `proof_fix_card`, `arena_pick`, `arena_drop_graft`, `hold_accept_replan`, `hillclimb_decide`, `one_way_approve`, `one_way_hold`)과 질의(`proof`, `proof_text`, `lesson`, `lessons`, `arena`)는 §27.5에 있다.
-- **`FailureDiagnosis` 확장(장면 4):** `blocked_dependents: int`("이 카드를 기다리는 카드 n장"), `recommended_route: RouteOption | None` + `recommended_reason: MessageRef | None`(U26, 아직 안 써 본 회사 추천 1개). 전제 재점검(`U54`)용으로 `premise_report: PremiseReport | None`(§27.4. 마지막 시도가 전제 재점검이었으면 전제 보고와 재계획안)과 `same_gate: MessageRef | None`(앞 두 실패의 같은 관문, 예: "수락 테스트 test_login_rejects_bad_password 2회")을 더한다. 시도마다의 방식은 `AttemptBrief.mode`(§27.10)다.
+- **액션·질의 확장:** `hold_ask_ai{card_id}`(U27, 보기 전용 `CauseExplain`), `card_set_model{card_id, offering_id}`(U21), `goal_set_models{goal_id, override: GoalModelOverride}`(U14), `undo_goal{goal_id}`(U32·U58. `briefing`·`landed` 목표를 `running`으로 돌린다. 되돌린 카드는 모두 실패 횟수 없이 `human_undo` 보류이고, 착지·M1 미리 보기·안 읽은 브리핑 항목은 지우며, 다시 브리핑할 때 착지 항목이 새로 생긴다. 브랜치에 착지했던 목표면 `landing:<목표 id>` 배너가 브랜치 정리 안내 `brief.landing.reverted_branch{ref}`로 바뀐다), `skill_set_excluded{skill_id, excluded}`(U35, 제외하면 `DISABLED`), `skills_confirm{skill_ids, sha256s}`(U42, 중립이라 목록 화면에서 `Enter` 한 번으로 보내고 사람 전용 확인·별도 확인 모달은 없다. 에이전트 앱 터미널은 보낼 수 없다). `SettingKey`에 `ui.mouse`(U3, 다음 시작의 기본값. 작업 중 `Ctrl+T`는 저장하지 않는 세션 전환, U47)·`quota.save_order`(U17)·`credits.api_daily_cap_usd`(U11)·`credits.api_use_when`(U11)·`skills.auto_scan`(U35)·`parser.enabled`(U6)·`parser.pins`(U6, U9. 역할 → offering_id, 중립)를 더한다. 그중 `quota.save_order`는 목록, `parser.pins`는 맵이라 `settings_set_list`·`settings_pin`(§27.5)으로 바꾸고 `SettingRow.list`·`map`(§27.10)으로 읽는다. 나머지 키는 `settings_set`으로 바꾼다. 읽기 전용 질의에 `doctor`(U5, 답은 `DoctorReport`, §27.10), `skills`(U35), `autocomplete{prefix}`(U28), `feature_maps{repo_id}`(U52, `FeatureMapRef` 목록)를 더한다. 품질 전략 액션(`blueprint_set_playbook`, `lesson_accept`, `lesson_dismiss`, `proof_open`, `proof_rerun`, `proof_fix_card`, `arena_pick`, `arena_drop_graft`, `hold_accept_replan`, `hillclimb_decide`, `one_way_approve`, `one_way_hold`)과 질의(`proof`, `proof_text`, `lesson`, `lessons`, `arena`)는 §27.5에 있다.
+- **`FailureDiagnosis` 확장(장면 4):** `blocked_dependents: int`("이 카드를 기다리는 카드 n장"), `recommended_route: RouteOption | None` + `recommended_reason: MessageRef | None`(U26·U59, 아직 안 써 본 회사 추천 1개. 이 카드의 어느 시도에서도 작업자로 쓰지 않은 회사가 아직 안 써 본 회사이고, 판정만 한 회사도 여기에 든다). 전제 재점검(`U54`)용으로 `premise_report: PremiseReport | None`(§27.4. 마지막 시도가 전제 재점검이었으면 전제 보고와 재계획안)과 `same_gate: MessageRef | None`(앞 두 실패의 같은 관문, 예: "수락 테스트 test_login_rejects_bad_password 2회")을 더한다. 시도마다의 방식은 `AttemptBrief.mode`(§27.10)다.
 - **`Blueprint`·`PlanPreview` 확장:** `Blueprint`에 값별 `field_origins: Mapping[str, FieldOrigin]`(U12, 키는 `contracts.work.landing.target` 같은 필드 경로), `eta: EtaEstimate`(U13·U16, 화면 1의 임시 추정이라 `provisional=True`), `applied_skills: tuple[str, ...]`(U35, U42. 시도 기록 `attempts.skills_used`에는 이름과 sha256)를 더하고, `PlanPreview`에 `m1_eta: EtaEstimate`·`total_eta: EtaEstimate`(U19, 카드가 정해진 뒤 다시 계산해 `provisional=False`)와 `limit_safety: LimitSafety`(U20·U44, 계획 전체의 판정. 카운트다운을 멈추는 값은 §26.13)를 더한다. 새 필드는 모두 필수 키다.
 - **`MockEngine` 시나리오 보강:** `s4_ask_ai_explain`, `s4_recommend_unseen_vendor`, `s5_undo_goal`, `s6_auto_resume_lease`, `skills_auto_matched`, `skills_host_only`(외부 행동이 필요한 스킬이 "이 환경에서 못 씀"으로 자동 매칭에서 빠짐), `autocomplete_ghost`, `doctor_report`. 품질 전략 시나리오는 §27.13 표에 있다.
 
@@ -4630,13 +4630,13 @@ Track A와 Track B가 동시에 개발을 시작하기 전, 0-B PR이 `main`에 
 | U23 | 장면 3: 키 배치 | 한글 상태에서도 되는 길: `Tab` 칸 이동(지금 할 일 → 카드 목록 → Live Peek → 입력), `1`~`9` 항목, `Enter`·`Esc`, `!` 멈추기, `End` 맨 아래, `Ctrl+P` 명령 찾기(한글 검색), `Ctrl+T` 마우스 켜기·끄기. 영문 상태의 빠른 길: 스펙의 글자 키(`o` 설정, `b` 지난 요약, `u` 되돌리기, `w` 모델, `g` 목표, `e` 기록 등) |
 | U24 | 장면 3: 카드 줄의 모델 | 카드 줄 끝에 지금 일하는 모델의 짧은 이름을 흐리게 보여 준다 |
 | U25 | 장면 4: 막힘 알림 | 터미널 탭 제목에 `(n) orch`처럼 숫자를 띄우고, 처음 막혔을 때 데스크톱 알림을 켤지 한 번만 묻는다 |
-| U26 | 장면 4: 다른 모델로 다시 | 목록 맨 위에 이 카드에 아직 안 써 본 회사의 모델을 추천 하나로 이유와 함께 보여 준다 *(→ U54에서 보강)* |
+| U26 | 장면 4: 다른 모델로 다시 | 목록 맨 위에 이 카드에 아직 안 써 본 회사의 모델을 추천 하나로 이유와 함께 보여 준다 *(→ U54·U59에서 보강)* |
 | U27 | 장면 4: AI에게 원인 물어보기 | 사람이 누를 때만 부르고 답은 보기 전용. 제안을 힌트로 쓰려면 힌트 칸에 편집 상태로 옮겨지고 "AI 제안 바탕" 표시가 붙으며, 사람이 고친 뒤 Enter를 눌러야 들어간다 |
 | U28 | 공통: 입력 칸 자동완성 | 규칙 기반(모델 호출 없음)으로 지금 상태(막힌 카드, 실행 중 목표, 대기 항목, 낱말표, 최근 명령)에서 흐린 고스트 제안과 후보를 띄운다. 작업자·모델 글은 제안에 섞지 않는다 |
 | U29 | 공통: `Tab` 자동완성과 칸 이동 | 입력 칸에 자동완성 제안이 떠 있을 때만 `Tab`(또는 `→`)으로 채우고, 제안이 없거나 탐색 칸에서는 `U23`대로 `Tab`이 칸 이동이다 |
 | U30 | 장면 5: 완료 브리핑 열기 | 보고 있던 화면을 가리지 않고 상단 배너 + '참고·정리' 맨 위에 "완료 G3 · 결과 보기"를 띄운다(터미널 탭 제목에도 표시). 사람이 열어야 장면 5가 뜬다 *(→ U50·U51에서 보강)* |
 | U31 | 장면 5: 브랜치 착지 뒤 | 작업 트리는 건드리지 않고, 완료 메시지에 바로 전환할 명령(`git switch orch/<id>`)과 복사 버튼을 함께 보여 준다 |
-| U32 | 장면 5: 되돌리기 범위 | 홈의 `u`는 마지막 병합 1건 되돌리기. 장면 5의 `4 되돌리기` 안에서는 ① 마지막 카드 1장 되돌리기와 ② 이 목표 전체 되돌리기(정본 revert · 브랜치 착지였으면 브랜치 정리 안내) 중 고른다 |
+| U32 | 장면 5: 되돌리기 범위 | 홈의 `u`는 마지막 병합 1건 되돌리기. 장면 5의 `4 되돌리기` 안에서는 ① 마지막 카드 1장 되돌리기와 ② 이 목표 전체 되돌리기(정본 revert · 브랜치 착지였으면 브랜치 정리 안내) 중 고른다 *(→ U58에서 보강)* |
 | U33 | 최상위 UX 원칙 | 사람은 결과물의 질을 높이는 판단(목표·설계·힌트·외부 승인·결과 확인)에만 투입하고, 그 밖의 반복·행정 조작은 자동화한다. UX는 그 경계 안에서 다듬는다 |
 | U34 | 장면 6: 중단 복구와 지난 요약 | 사람이 건 정지가 아닌 단순 중단(임대 끊김·재시작)은 `orch`를 다시 열면 자동으로 이어서 진행하고 상단에 1줄로 알린다(멈추려면 `!`). 배너를 닫아도 일시정지 목표는 유지한다. 지난 요약(`[b]`)에서는 `1`로 가장 급한 막힘·승인 항목으로 바로 넘어간다 |
 | U35 | 개인 스킬: 수집과 적용 | 첫 실행/`doctor` 때 내 홈의 개인 스킬 폴더(`~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills` 등)를 관리자가 자동 스캔해 읽기 전용 사본으로 등록하고, 카드 성격에 맞는 스킬을 자동으로 골라 작업자(R1)에만 주입한다(판정자 R0에는 객관성 유지를 위해 넣지 않음). 설계안·카드 상세에 적용 스킬을 작게 표시하고, 쓰지 않을 스킬만 설정 `[o]`에서 제외한다. 작업 대상 저장소 안의 미신뢰 스킬 주입은 v4처럼 계속 차단한다 *(→ U42에서 수정)* |
@@ -4662,3 +4662,5 @@ Track A와 Track B가 동시에 개발을 시작하기 전, 0-B PR이 `main`에 
 | U55 | Deslop | 미사용 코드·임시 땜질·주석 남발을 가드레일 검사와 판정 루브릭으로 억제하고, 구현 없이도 통과하는 가짜 테스트를 red-on-base로 거절한다(`gardening` 고정 테스트는 반대로 base에서 통과, X34). 검사를 느슨하게 만드는 diff(skip·`.only` 추가, 단언 삭제·완화, 빈 catch, 켜진 규칙의 억제 주석, `--passWithNoTests`·`\|\| true`·골라 돌리기)는 `gate_weakening`으로 떨어지고, 돌지 못한 필수 검사는 통과가 아니다. 수락 테스트와 증거는 CLI·HTTP·UI 같은 바깥 입구로 돌리고 시계·난수 시드를 고정해 넣는다. 상태가 선언된 구역에서는 breaker가 상태 차트를 모델로 상태를 옮겨 보는 테스트를 쓴다 |
 | U56 | 검증 중심 배분 (U6·U14·U16 보강) | 목표 단위로 모델 토큰의 약 70%를 검증(구동 증거·판정·반례·회귀 스윕)에 두는 목표값이다(상한 아님, X32). 카드별 판정 등급은 그대로이고 늘어난 검증은 마일스톤 증거·회귀 스윕·arena·전제 재점검에 쓴다. 화면 1과 모델 화면에 "검증 몫 목표 70% · 지금 64%"처럼 보인다 |
 | U57 | 되돌리기 어려운 변경 (U37 보강) | DB 마이그레이션, 공개 API, 새 의존성·메이저 올림, 저장 데이터 형식, 인증·권한·비밀값 경로, 사용자 데이터 삭제, 라이선스, CI·릴리스 설정을 결정적으로 분류한다(`OneWayKind`). '중요한 것만 검토'에서는 게이트를 지난 뒤 병합 전에 1키 승인(`Enter`)을 받고, `Auto`는 보통 게이트로 병합한 뒤 완료 브리핑에서 구동 증거 다음, 다른 항목보다 먼저 보인다(X35). 표시마다 무엇이 바뀌나·왜 되돌리기 어렵나·되돌리는 법 세 줄을 붙이고 카드는 최소 `standard`다. 역질문과 설계안도 이런 선택에만 사람 주의를 쓴다 |
+| U58 | 장면 5: 목표 전체 되돌리기 뒤 (U32 보강) | ②는 `briefing`·`landed` 목표를 `running`으로 돌린다. 되돌린 카드는 모두 실패 횟수 없이 `human_undo` 보류이고, 착지·M1 미리 보기·안 읽은 브리핑 항목은 지우며, 다시 브리핑할 때 착지 항목이 새로 생긴다. 브랜치 정리 안내는 착지 배너 `brief.landing.reverted_branch`다 |
+| U59 | 장면 4: 아직 안 써 본 회사 (U26 보강) | '아직 안 써 본 회사'는 이 카드의 어느 시도에서도 작업자로 쓰지 않은 회사다. 판정만 한 회사도 아직 안 써 본 회사로 친다 |

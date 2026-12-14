@@ -1,5 +1,5 @@
 {
-  "about": "Screen 5 [4] undo, choice 2 (the whole goal, U32) on a goal already landed on its orch branch: the landed briefing offers both undo choices on 4 next to the switch command to copy; undo_goal asks the ordinary Enter modal naming the goal and its nine merges, then the engine reverts the goal's merges on canonical main in reverse order and brings the same reverts to the landed branch as a new landing record that ends reverted (no force push or reset), and the 'landed on the branch' banner goes. No branch cleanup or revert notice is shown: U32 ② and §25.6 ask for one, but no message key carries it yet (a contract gap, left open here). Every card goes held as human_undo with no strike, each with a decide-now item whose Enter opens the three-tab diagnosis; the goal goes back to running with its M1 preview item gone, and its 'goal done' banner and unread-briefing line go too, so it has no briefing of its own until it is briefed again (DESIGN.md §25.6 [4 / u], §27.5 undo_goal, U32). Going back to running is an interpretation awaiting the owner: §25.0 has no edge out of landed, and this follows the PR #42 question 1 recommendation.",
+  "about": "Screen 5 [4] undo, choice 2 (the whole goal, U32) on a goal already landed on its orch branch: the landed briefing offers both undo choices on 4 next to the switch command to copy; undo_goal asks the ordinary Enter modal naming the goal and its nine merges, then the engine reverts the goal's merges on canonical main in reverse order and brings the same reverts to the landed branch as a new landing record that ends reverted (no force push or reset). The 'landed on the branch' banner becomes the branch notice brief.landing.reverted_branch naming orch/G3, with no expiry like the other landing banners: the branch now holds the revert commits and can be deleted if it is not needed (U32 ②). Every card goes held as human_undo with no strike, each with a decide-now item whose Enter opens the three-tab diagnosis; the goal goes back to running with its M1 preview item gone, and its 'goal done' banner and unread-briefing line go too, so it has no briefing or landing item of its own until it is briefed again (DESIGN.md §25.6 [4 / u], §27.5 undo_goal, §27.14 undo_goal, U32; the owner's decision on PR #63 question 1).",
   "snapshot": {
     "contract_version": "1.0",
     "run_id": "run-1",
@@ -665,13 +665,13 @@
             "banner_id": "landing:G3",
             "kind": "landing",
             "message": {
-              "key": "brief.landing.done_branch",
+              "key": "brief.landing.reverted_branch",
               "args": {
                 "ref": "orch/G3"
               },
               "text_args": {}
             },
-            "expires_at": 1765400032.0
+            "expires_at": null
           }
         },
         {

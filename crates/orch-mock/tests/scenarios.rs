@@ -8634,8 +8634,8 @@ mod message_refs {
 /// completion briefing ended: s5_landing_branch's snapshot is the state s5_web's script leaves the
 /// person in (its flow test compares the two), so the person lands with no arrival played first.
 /// The undo starts where the landing ended: s5_undo_goal undoes a goal landed on its branch, which
-/// goes back to `running` (PR #42 question 1), where both recovery scenarios and
-/// s6_auto_resume_lease start.
+/// goes back to `running` (undo_goal sends a briefing or landed goal back to running, the owner's
+/// decision on PR #63 question 1), where both recovery scenarios and s6_auto_resume_lease start.
 ///
 /// "Phase" is DESIGN.md §25.0's: the `GoalPhase` of the goal a stop is about, the one state
 /// machine a goal goes through from screen 0 to landing. The §25.0 table gives each phase its
@@ -9878,8 +9878,8 @@ mod section_27_14 {
         );
         let diag: FailureDiagnosis = query_as(&mut mock, "diagnosis", json!({"card_id": "C00014"}));
         assert_eq!(diag.card_id, held.card_id);
-        // Tried: the companies of the models that worked on the card; a judge's is not one (a
-        // reading of U26 awaiting the owner).
+        // Tried: the companies of the models that worked on the card; a company that only judged
+        // it is not yet used (U26, the owner's decision on PR #63 question 2).
         let tried: BTreeSet<&str> = diag
             .attempts
             .iter()
@@ -10049,9 +10049,8 @@ mod section_27_14 {
         assert!(done.windows(2).all(|w| w[0].1 > w[1].1), "newest to oldest");
         assert!(queued.last().unwrap().0 < done[0].0);
         // Landed on the branch: the reverts go there too, as a new landing record that ends
-        // reverted (no force push or reset), and the 'landed' and 'goal done' banner lines go.
-        // No branch cleanup notice is shown: no message key carries it yet (U32 ②, a contract
-        // gap).
+        // reverted (no force push or reset); the 'landed' banner becomes the branch notice and the
+        // 'goal done' banner goes.
         let landings: Vec<(i64, LandingTarget, LandingStateKind)> = after
             .iter()
             .filter_map(|e| match e {
@@ -10074,10 +10073,32 @@ mod section_27_14 {
             ]
         );
         let st = mock.state();
-        for id in ["landing:G3", "briefing:B7"] {
-            let b = st.banners.iter().find(|x| x.banner_id == id).unwrap();
-            assert!(b.expires_at.is_some_and(|t| t <= mock.now()), "{id}");
-        }
+        let done = st.banners.iter().find(|x| x.banner_id == "briefing:B7");
+        assert!(done.unwrap().expires_at.is_some_and(|t| t <= mock.now()));
+        // The branch notice (U32 ②): the same landing banner, now saying the branch holds the
+        // revert commits, naming the branch as the landing did, live with no expiry like the
+        // other landing banners.
+        let landed = |s: &Snapshot| {
+            s.banners
+                .iter()
+                .find(|x| x.banner_id == "landing:G3")
+                .cloned()
+                .unwrap()
+        };
+        let (was, notice) = (landed(&mock.scenario_start()), landed(st));
+        assert_eq!(was.message.key, MessageKey::BriefLandingDoneBranch);
+        assert_eq!(
+            (notice.kind.as_str(), notice.message.key),
+            ("landing", MessageKey::BriefLandingRevertedBranch)
+        );
+        let branch = Scalar::Str("orch/G3".into());
+        assert_eq!(notice.message.args.get("ref"), Some(&branch));
+        assert_eq!(
+            notice.message.args, was.message.args,
+            "the branch it landed on"
+        );
+        assert!(notice.message.text_args.is_empty());
+        assert_eq!(notice.expires_at, None, "live after the confirm");
 
         // Every card of the goal waits held by the person's undo, with no strike, each on its own
         // decide-now line whose Enter opens the diagnosis.
@@ -10106,9 +10127,9 @@ mod section_27_14 {
                 c.card_id
             );
         }
-        // PR #42 question 1 (awaiting the owner; §25.0 has no edge out of landed): the goal runs
-        // again with no landing, M1 preview or unread-briefing line and no briefing of its own
-        // until it is briefed again.
+        // undo_goal sends a briefing or landed goal back to running (the owner's decision on PR #63
+        // question 1): the goal runs again with no landing, M1 preview or unread-briefing line and
+        // no briefing of its own; a new landing item comes when it is briefed again.
         assert!(
             after.iter().any(|e| matches!(
                 e,
