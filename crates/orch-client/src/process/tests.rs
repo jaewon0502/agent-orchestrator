@@ -78,6 +78,7 @@ fn signal_worker_refuses_init_and_its_own_group_and_ends_a_child_group() {
     let own_group = rustix::process::getpgrp().as_raw_nonzero().get();
     assert!(!signal_worker(own_group, Stop::Terminate));
     let (mut job, parent, child) = family();
+    assert_ne!(parent.pid, child.pid);
     assert!(signal_worker(parent.pid, Stop::Kill));
     job.wait().unwrap();
     // The grandchild shares the group, so the group signal reached it too.
