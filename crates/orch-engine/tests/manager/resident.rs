@@ -1154,10 +1154,38 @@ fn in_group(dir: &std::path::Path) -> std::process::Child {
         .unwrap()
 }
 
+/// The start of a process this test started, as the launcher records it: mach absolute
+/// time on macOS, clock ticks since boot (field 22 of its stat) on Linux.
+fn born(pid: u32) -> u64 {
+    let pid = i32::try_from(pid).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: rusage_info_v0 holds only integers and a byte array: all zeroes is valid.
+        let mut info: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+        // SAFETY: flavor RUSAGE_INFO_V0 writes one rusage_info_v0 into this local record
+        // and keeps no pointer.
+        let read =
+            unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, (&raw mut info).cast()) };
+        assert_eq!(read, 0);
+        info.ri_proc_start_abstime
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields = &stat[stat.rfind(')').unwrap() + 1..];
+        fields
+            .split_ascii_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+}
+
 /// Leave the record the launcher writes beside the store right after it spawns an
 /// attempt's worker, as a crashed manager leaves it: the manager, card, attempt, worker
 /// and its start, then the store's device and inode.
-fn launch_record(f: &Registered, attempt: &str, worker: u32) {
+fn launch_record(f: &Registered, attempt: &str, worker: u32, born: u64) {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let db = f.paths.db().symlink_metadata().unwrap();
@@ -1169,11 +1197,26 @@ fn launch_record(f: &Registered, attempt: &str, worker: u32) {
         .unwrap();
     let manager = std::process::id();
     let (dev, ino) = (db.dev(), db.ino());
-    writeln!(file, "{manager} {CARD} {attempt} {worker} 1 {dev} {ino}").unwrap();
+    writeln!(
+        file,
+        "{manager} {CARD} {attempt} {worker} {born} {dev} {ino}"
+    )
+    .unwrap();
 }
 
 #[test]
 fn without_a_recorded_group_a_process_in_the_worktree_holds_recovery() {
+    holds_recovery(false);
+}
+
+#[test]
+fn a_launch_record_under_a_reused_worker_id_holds_recovery() {
+    holds_recovery(true);
+}
+
+/// No group in the store, and no launcher record or, when `reused`, one whose worker
+/// ended and whose id went to the process now in the worktree.
+fn holds_recovery(reused: bool) {
     let Some(python) = pytest::python() else {
         return;
     };
@@ -1187,11 +1230,15 @@ fn without_a_recorded_group_a_process_in_the_worktree_holds_recovery() {
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
     let dir = f.paths.root.join("worktrees").join(&attempt);
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-    // The manager dies with neither the store nor the launcher holding a group for the
-    // attempt. A process of ours works in its worktree: the worker, or an editor someone
-    // opened there after the crash. Nothing tells them apart, so it is left alone.
+    // The manager dies with neither the store nor the launcher holding a live group for
+    // the attempt. A process of ours works in its worktree: the worker, or an editor
+    // someone opened there after the crash. Nothing tells them apart, so it is left alone.
     let began = epoch_now();
     let mut editor = in_group(&dir);
+    if reused {
+        // The record names the editor's id with the worker's earlier start.
+        launch_record(&f, &attempt, editor.id(), born(editor.id()) - 1);
+    }
     drop(resident);
     began_at(&f, &attempt, began);
     assert_eq!(
@@ -1246,7 +1293,7 @@ fn a_worker_left_before_its_group_was_recorded_is_found_by_its_launch_record() {
     // the worker's group. Later someone opens an editor in the same worktree.
     let began = epoch_now();
     let child = in_group(&dir);
-    launch_record(&f, &attempt, child.id());
+    launch_record(&f, &attempt, child.id(), born(child.id()));
     let editor = in_group(&dir);
     let editor_group = i32::try_from(editor.id()).unwrap();
     drop(resident);

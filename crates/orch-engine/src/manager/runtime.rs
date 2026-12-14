@@ -513,9 +513,12 @@ pub(super) fn validate_environment(
 /// from starting until that process ends or the attempt's worktree is removed. On Linux
 /// so does any process of ours started since the attempt that is not dumpable (a login's
 /// sshd session process, ssh-agent, a program run setgid), as its directory cannot be read
-/// without ptrace rights. A recorded group is trusted as the worker's: if that group ended
-/// and its id was reused by a process of ours that works in the attempt's directory and
-/// started after the attempt, that process is stopped.
+/// without ptrace rights. The store's group is trusted as the worker's: if that group
+/// ended and its id was reused by a process of ours that works in the attempt's directory
+/// and started after the attempt, that process is stopped. The launcher's record also
+/// holds the worker's start, so a live process under the worker's id is checked against
+/// it, but once that process has ended too, what is left of a group under that id is
+/// trusted the same way.
 pub(super) fn stop_orphan(pgid: Option<i64>, started_at: f64, dirs: &[PathBuf]) -> bool {
     // SAFETY: getpgrp and getuid cannot fail.
     let (own, uid) = unsafe { (libc::getpgrp(), i64::from(libc::getuid())) };
@@ -627,7 +630,10 @@ fn worker_groups(seen: impl IntoIterator<Item = Seen>, own: i32) -> Option<BTree
 /// harness unless Codex). The launcher removes the record before it reaps its worker, so
 /// one left behind names a worker its manager lost. The worker leads its own group. None
 /// unless the record is a private file of ours that names this attempt of `card` in this
-/// store.
+/// store. Ids are reused, so none either while a process that started at another time
+/// than the record says (or whose start cannot be read) holds the worker's id: the
+/// worker's group had ended before the id could go to it. A worker that has ended may
+/// have left helpers in its group, so then the record still names that group.
 pub(super) fn launched_group(paths: &StatePaths, card: &str, attempt: &str) -> Option<i64> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -652,22 +658,26 @@ pub(super) fn launched_group(paths: &StatePaths, card: &str, attempt: &str) -> O
         && manager.parse::<u32>().is_ok()
         && *c == card
         && *a == attempt
-        && born.parse::<u64>().is_ok()
         && dev.parse::<u64>().ok() == Some(db.dev())
         && ino.parse::<u64>().ok() == Some(db.ino())
-        && matches!(harness, [] | ["claude" | "agy"]))
+        && matches!(harness, [] | ["claude" | "agy"])
+        // The launcher records the start on the clock process::born reads.
+        && born.parse::<u64>().is_ok_and(|born| {
+            matches!(process::born(pid), Ok(start) if start.is_none_or(|start| start == born))
+        }))
     .then_some(i64::from(pid))
 }
 
-/// The start (seconds since the epoch) and group of a process, and its working
-/// directory. `Ok(None)`: it has ended. `Err`: it cannot be read.
+/// The start (seconds since the epoch) and group of a process, its working directory,
+/// and its start as the launcher records it (`born`: mach absolute time on macOS, clock
+/// ticks since boot on Linux). `Ok(None)`: it has ended. `Err`: it cannot be read.
 #[cfg(target_os = "macos")]
 mod process {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
 
-    // proc_pidinfo answers 0 and sets errno when it fails.
+    // proc_pidinfo answers 0, and proc_pid_rusage -1, and sets errno when it fails.
     fn failed<T>(read: libc::c_int) -> Result<Option<T>, ()> {
         if read <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
             Ok(None)
@@ -725,6 +735,26 @@ mod process {
         }
         Ok(Some(PathBuf::from(OsStr::from_bytes(&path))))
     }
+
+    pub(super) fn born(pid: i32) -> Result<Option<u64>, ()> {
+        // SAFETY: rusage_info_v0 holds only integers and a byte array: all zeroes is valid.
+        let mut info: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+        // SAFETY: flavor RUSAGE_INFO_V0 writes one rusage_info_v0 into this local record
+        // and keeps no pointer.
+        let read =
+            unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, (&raw mut info).cast()) };
+        if read != 0 {
+            return failed(read);
+        }
+        // A process that has exited but is not yet reaped reports its exit.
+        if info.ri_proc_exit_abstime != 0 {
+            return Ok(None);
+        }
+        match info.ri_proc_start_abstime {
+            0 => Err(()),
+            start => Ok(Some(start)),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -742,7 +772,8 @@ mod process {
         })
     }
 
-    pub(super) fn started(pid: i32) -> Result<Option<(f64, i32)>, ()> {
+    // The start in clock ticks since boot, and the group.
+    fn stat(pid: i32) -> Result<Option<(u64, i32)>, ()> {
         let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
             Ok(stat) => stat,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -762,7 +793,14 @@ mod process {
             return Ok(None);
         }
         let pgid = fields.get(2).and_then(|f| f.parse().ok()).ok_or(())?; // field 5
-        let ticks: u64 = fields.get(19).and_then(|f| f.parse().ok()).ok_or(())?; // field 22
+        let ticks = fields.get(19).and_then(|f| f.parse().ok()).ok_or(())?; // field 22
+        Ok(Some((ticks, pgid)))
+    }
+
+    pub(super) fn started(pid: i32) -> Result<Option<(f64, i32)>, ()> {
+        let Some((ticks, pgid)) = stat(pid)? else {
+            return Ok(None);
+        };
         // SAFETY: sysconf has no preconditions.
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         if hz <= 0 {
@@ -770,6 +808,10 @@ mod process {
         }
         let boot = boot_time().ok_or(())?;
         Ok(Some((boot + ticks as f64 / hz as f64, pgid)))
+    }
+
+    pub(super) fn born(pid: i32) -> Result<Option<u64>, ()> {
+        Ok(stat(pid)?.map(|(ticks, _)| ticks))
     }
 
     pub(super) fn cwd(pid: i32) -> Result<Option<PathBuf>, ()> {
@@ -788,6 +830,10 @@ mod process {
     }
 
     pub(super) fn cwd(_: i32) -> Result<Option<std::path::PathBuf>, ()> {
+        Err(())
+    }
+
+    pub(super) fn born(_: i32) -> Result<Option<u64>, ()> {
         Err(())
     }
 }
@@ -1059,7 +1105,7 @@ mod tests {
     use std::process::{Command, ExitStatus};
     use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-    use super::{Seen, launched_group, resolved, seen, stop_orphan, worker_groups};
+    use super::{Seen, launched_group, process, resolved, seen, stop_orphan, worker_groups};
     use crate::state::{StatePaths, epoch_now};
 
     // A worker in its own group that names its directory only as its working directory,
@@ -1172,33 +1218,49 @@ mod tests {
         stop(pgid, &status);
     }
 
-    #[test]
-    fn only_the_launchers_record_of_this_attempt_in_this_store_names_its_group() {
-        use std::io::Write;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
-
-        let root = tempfile::tempdir().unwrap();
-        let paths = StatePaths::new(root.path());
+    // A store, and the device and inode that name it in a launcher's record.
+    fn store(root: &std::path::Path) -> (StatePaths, u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let paths = StatePaths::new(root);
         std::fs::File::create(paths.db()).unwrap();
         let db = paths.db().symlink_metadata().unwrap();
-        let (dev, ino) = (db.dev(), db.ino());
+        (paths, db.dev(), db.ino())
+    }
+
+    // Leave `text` at `path` as a crashed manager's launcher leaves its record.
+    fn leave(path: &std::path::Path, text: &str, mode: u32) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(path);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    // The start of a process this test started, as the launcher records it.
+    fn born(pid: i64) -> u64 {
+        process::born(i32::try_from(pid).unwrap()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn only_the_launchers_record_of_this_attempt_in_this_store_names_its_group() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let (paths, dev, ino) = store(root.path());
         let record = paths.root.join(".worker-A00001");
-        let write = |path: &std::path::Path, text: &str, mode: u32| {
-            let _ = std::fs::remove_file(path);
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(path)
-                .unwrap()
-                .write_all(text.as_bytes())
-                .unwrap();
-        };
+        let (pid, status) = orphan(root.path());
+        let start = born(pid);
         let group = || launched_group(&paths, "C00001", "A00001");
-        let line = format!("41 C00001 A00001 4321 99 {dev} {ino}");
+        let line = format!("41 C00001 A00001 {pid} {start} {dev} {ino}");
         for good in [format!("{line}\n"), format!("{line} agy\n")] {
-            write(&record, &good, 0o600);
-            assert_eq!(group(), Some(4321), "{good}");
+            leave(&record, &good, 0o600);
+            assert_eq!(group(), Some(pid), "{good}");
         }
         assert_eq!(launched_group(&paths, "C00002", "A00001"), None);
         assert_eq!(launched_group(&paths, "C00001", "A00002"), None);
@@ -1206,20 +1268,71 @@ mod tests {
             line.clone(),
             format!("{line} codex\n"),
             format!("{line} agy x\n"),
-            format!("{}\n", line.replace(" 4321 ", " 1 ")),
-            format!("{}\n", line.replace(" A00001 ", " A00002 ")),
-            format!("41 C00001 A00001 4321 99 {dev} {}\n", ino + 1),
+            format!("41 C00001 A00001 1 {start} {dev} {ino}\n"),
+            format!("41 C00001 A00002 {pid} {start} {dev} {ino}\n"),
+            format!("41 C00001 A00001 {pid} {start} {dev} {}\n", ino + 1),
+            // The process under the worker's id started at another time.
+            format!("41 C00001 A00001 {pid} {} {dev} {ino}\n", start - 1),
+            format!("41 C00001 A00001 {pid} {} {dev} {ino}\n", start + 1),
             format!("{line}{}\n", " ".repeat(256)),
         ] {
-            write(&record, &bad, 0o600);
+            leave(&record, &bad, 0o600);
             assert_eq!(group(), None, "{bad}");
         }
-        write(&record, &format!("{line}\n"), 0o640);
+        leave(&record, &format!("{line}\n"), 0o640);
         assert_eq!(group(), None);
         let elsewhere = paths.root.join("elsewhere");
-        write(&elsewhere, &format!("{line}\n"), 0o600);
+        leave(&elsewhere, &format!("{line}\n"), 0o600);
         std::fs::remove_file(&record).unwrap();
         symlink(&elsewhere, &record).unwrap();
         assert_eq!(group(), None);
+        // Once the worker has ended, its group may still hold its helpers.
+        stop(pid, &status);
+        leave(&record, &format!("{line}\n"), 0o600);
+        assert_eq!(group(), Some(pid));
+    }
+
+    #[test]
+    fn a_launch_record_does_not_name_a_later_process_under_its_workers_id() {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, dev, ino) = store(root.path());
+        let worktree = paths.root.join("worktrees").join("A00001");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let dirs = [resolved(&worktree).unwrap()];
+        let record = paths.root.join(".worker-A00001");
+        // SAFETY: getpgrp cannot fail.
+        let own = unsafe { libc::getpgrp() };
+        // The attempt began 30 s before someone opened an editor in its worktree. Its
+        // worker has ended and the editor got the worker's id, so the launcher's record
+        // names the editor's id with the worker's earlier start. Only the decision runs
+        // here: nothing is signalled.
+        let began = epoch_now() - 30.0;
+        let (pid, status) = orphan(&worktree);
+        let editor = || {
+            let group = launched_group(&paths, "C00001", "A00001");
+            seen(
+                pid,
+                group.map(|id| i32::try_from(id).unwrap()),
+                began,
+                &dirs,
+            )
+        };
+        leave(
+            &record,
+            &format!("41 C00001 A00001 {pid} {} {dev} {ino}\n", born(pid) - 1),
+            0o600,
+        );
+        assert_eq!(launched_group(&paths, "C00001", "A00001"), None);
+        assert_eq!(worker_groups([editor()], own), None);
+        // Under the start the record holds, the same process is the worker.
+        leave(
+            &record,
+            &format!("41 C00001 A00001 {pid} {} {dev} {ino}\n", born(pid)),
+            0o600,
+        );
+        let group = i32::try_from(pid).unwrap();
+        assert_eq!(worker_groups([editor()], own), Some([group].into()));
+        assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
+        stop(pid, &status);
     }
 }
