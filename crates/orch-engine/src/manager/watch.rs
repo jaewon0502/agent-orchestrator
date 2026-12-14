@@ -150,24 +150,79 @@ pub fn read_heartbeat(path: &Path) -> Option<f64> {
     Some(written.unwrap_or_else(|| mtime(meta.mtime(), meta.mtime_nsec())))
 }
 
+/// The Rust executable (`crates/orch`), as the last part of `argv[0]` and as the kernel's
+/// short name for it.
+const ORCH_EXE: &str = "orch";
+
+/// `row` is `pid`'s, of `uid`, and runs a manager launch form exactly:
+/// `PYTHON -m orch.manager` or `orch __manager --resident-local REPO PYTHON`. A reused pid
+/// whose command line only mentions the manager does not count. `ps` joins the arguments
+/// with spaces, so a launch whose path holds white space cannot be read back and does not
+/// count either: nothing is signalled. The reference took any word `orch.manager`
+/// (departures GA-1 to GA-3 in `tests/watch_parity.rs`).
 #[must_use]
 pub fn is_our_manager(pid: i32, uid: i64, row: &ProcRow) -> bool {
     if pid <= 1 || row.pid != i64::from(pid) || row.uid != uid {
         return false;
     }
-    let mut has_rust_subcmd = false;
-    let mut has_resident_flag = false;
-    for arg in py_split(&row.args) {
-        if arg == MANAGER_MARK {
-            return true;
-        }
-        if arg == "__manager" {
-            has_rust_subcmd = true;
-        } else if arg == "--resident-local" {
-            has_resident_flag = true;
-        }
+    let argv: Vec<&str> = py_split(&row.args).collect();
+    python_manager(&argv) || rust_manager(&row.comm, &argv)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// `orch.launchd` starts `[python, "-m", "orch.manager"]`, and the module reads no
+/// arguments. Interpreter options may come before `-m`. The kernel's short name follows
+/// links (`python3.14` for `python`), so only `argv[0]` names the interpreter.
+fn python_manager(argv: &[&str]) -> bool {
+    let Some((exe, mut rest)) = argv.split_first() else {
+        return false;
+    };
+    if !is_python(file_name(exe)) {
+        return false;
     }
-    has_rust_subcmd && has_resident_flag
+    loop {
+        rest = match rest {
+            ["-m", module] => return *module == MANAGER_MARK,
+            ["-X" | "-W", _value, tail @ ..] => tail,
+            [option, tail @ ..] if python_option(option) => tail,
+            _ => return false,
+        };
+    }
+}
+
+/// `python`, `python3`, `python3.14`, `python3.14t`, or `Python`, the name a macOS framework
+/// build runs under.
+fn is_python(name: &str) -> bool {
+    name == "Python"
+        || name.strip_prefix("python").is_some_and(|version| {
+            let version = version.strip_suffix('t').unwrap_or(version);
+            version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+}
+
+/// Interpreter options that take no value.
+const PYTHON_FLAGS: &[u8] = b"bBdEiIOPqRsSuv";
+
+/// One word of options: `-X opt` or `-W arg` written together, or flags without a value
+/// (`-I`, `-IB`). Anything else, `-c` and `--` included, is not the launch form.
+fn python_option(word: &str) -> bool {
+    match word.strip_prefix('-') {
+        Some(option) if option.len() > 1 && option.starts_with(['X', 'W']) => true,
+        Some(flags) => !flags.is_empty() && flags.bytes().all(|b| PYTHON_FLAGS.contains(&b)),
+        None => false,
+    }
+}
+
+/// The one resident form `orch` runs (`crates/orch/src/main.rs`): exactly a repository and
+/// an absolute interpreter path after `__manager --resident-local`. Split words are never
+/// empty. The binary under another file name does not count (macOS names a process after a
+/// link's target).
+fn rust_manager(comm: &str, argv: &[&str]) -> bool {
+    matches!(argv, [exe, "__manager", "--resident-local", _repo, python]
+        if comm == ORCH_EXE && file_name(exe) == ORCH_EXE && Path::new(python).is_absolute())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
