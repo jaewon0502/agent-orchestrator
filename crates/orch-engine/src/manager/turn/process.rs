@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::manager::ports::WorkerFailure::{self, Drift, Timeout, Transient};
+use crate::manager::ports::WorkerFailure::{self, Drift, SensitiveOutput, Timeout, Transient};
 
 const POLL: Duration = Duration::from_millis(200);
 const MAX_INPUT: usize = 8 << 20;
@@ -132,6 +132,21 @@ impl<G> Group<G> {
         }
     }
 
+    // Drift (a judge tool outside its rules, changed launch files, an
+    // unexpected init or stream) and a secret on stdout get no grace: the
+    // CLI must not keep editing the tree or printing. The failure stands
+    // even if the group outlives SIGKILL: the reap's Transient would turn a
+    // timeout's task strike or a login, limit or billing refusal into a
+    // retry that counts nothing. Keeping such a seat out of use is a
+    // follow-up for supervise().
+    fn fail(&mut self, failure: WorkerFailure) -> WorkerFailure {
+        if !matches!(failure, Drift | SensitiveOutput) {
+            self.stop(failure == Timeout);
+        }
+        let _ = self.reap();
+        failure
+    }
+
     fn reap(&mut self) -> Result<ExitStatus> {
         sys::signal(self.child.id(), libc::SIGKILL);
         self.observation.take();
@@ -176,6 +191,14 @@ fn read(pipe: &mut Option<impl Read>, buf: &mut [u8]) -> Result<usize> {
     }
     pipe.take();
     Ok(0)
+}
+
+fn pipes(child: &Child) -> Result<()> {
+    if let Some(stdin) = child.stdin.as_ref() {
+        sys::nonblocking(stdin)?;
+    }
+    sys::nonblocking(child.stdout.as_ref().ok_or(Transient)?)?;
+    sys::nonblocking(child.stderr.as_ref().ok_or(Transient)?)
 }
 
 #[derive(Default)]
@@ -241,11 +264,9 @@ pub(super) fn run<G>(
     };
     let child = &mut group.child;
     group.observation = Some(observe(child.id()));
-    if let Some(stdin) = child.stdin.as_ref() {
-        sys::nonblocking(stdin)?;
+    if let Err(failure) = pipes(child) {
+        return Err(group.fail(failure));
     }
-    sys::nonblocking(child.stdout.as_ref().ok_or(Transient)?)?;
-    sys::nonblocking(child.stderr.as_ref().ok_or(Transient)?)?;
 
     let mut lines = Lines::default();
     let mut stderr = Vec::new();
@@ -309,8 +330,7 @@ pub(super) fn run<G>(
         sys::wait_io(child, wait)?;
     })();
     if let Err(failure) = result {
-        group.stop(failure == Timeout);
-        return Err(failure);
+        return Err(group.fail(failure));
     }
     let status = group.reap()?;
     if status.success() && !input.is_empty() {
@@ -481,6 +501,74 @@ mod tests {
         );
         assert!(outcome.is_ok_and(|(status, _)| status.success()));
         assert!(crate::manager::runtime::group_gone(i64::from(pid)));
+    }
+
+    #[test]
+    fn a_violation_kills_the_group_without_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        for failure in [Drift, SensitiveOutput] {
+            let marker = dir.path().join(format!("{failure:?}"));
+            let mut pid = 0;
+            let outcome = run(
+                // The CLI ignores SIGTERM and keeps editing after the line.
+                &mut fake(&format!(
+                    "trap '' TERM; printf 'line\\n'; /bin/sleep 1; : > '{}'; exec /bin/sleep 60",
+                    marker.display()
+                )),
+                &[],
+                Duration::from_secs(30),
+                |id| pid = id,
+                |_| Err(failure),
+                |_| Ok(()),
+                || Ok(()),
+            );
+            assert_eq!(outcome.map(|_| ()), Err(failure));
+            assert!(!marker.exists(), "{failure:?}");
+            assert!(crate::manager::runtime::group_gone(i64::from(pid)));
+        }
+    }
+
+    #[test]
+    fn a_group_that_outlives_the_kill_keeps_the_turn_failure() {
+        // A child leaves the group and never reaps its exited child, so the
+        // group cannot be confirmed gone.
+        const STRAY: &str = "import os, time
+if os.fork() == 0:
+    if os.fork() == 0:
+        os._exit(0)
+    os.setsid()
+    print(os.getpid(), flush=True)
+    os.closerange(0, 3)
+    time.sleep(30)
+    os._exit(0)
+time.sleep(60)";
+        for failure in [LoginRequired, Timeout, SensitiveOutput] {
+            let mut cmd = fake(&format!("exec python3 -c '{STRAY}'"));
+            cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+            let stray = Cell::new(0);
+            let outcome = run(
+                &mut cmd,
+                &[],
+                Duration::from_secs(if failure == Timeout { 5 } else { 30 }),
+                |_| (),
+                |line| {
+                    stray.set(line.parse().unwrap());
+                    if failure == Timeout {
+                        Ok(())
+                    } else {
+                        Err(failure)
+                    }
+                },
+                |_| Ok(()),
+                || Ok(()),
+            );
+            assert!(stray.get() > 1);
+            // SAFETY: plain syscall on the session leader this test started.
+            unsafe {
+                libc::kill(stray.get(), libc::SIGKILL);
+            }
+            assert_eq!(outcome.map(|_| ()), Err(failure), "{failure:?}");
+        }
     }
 
     #[test]
