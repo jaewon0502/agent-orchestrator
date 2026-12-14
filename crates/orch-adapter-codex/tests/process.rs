@@ -41,8 +41,20 @@ fn compiled_fake() -> &'static Path {
     })
 }
 
-/// Concurrent first launches of distinct executable copies can consume the
-/// entire login deadline. Share one immutable copy for overlapping tests.
+/// Pay the first launch cost of each new image before timing login or work.
+fn copy_fake(src: &Path, dst: &Path) {
+    fs::copy(src, dst).unwrap();
+    assert!(
+        Command::new(dst)
+            .env_clear()
+            .arg("--fixture-ready")
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// Share one immutable copy for overlapping tests.
 /// The last fixture removes it, independently of other test binaries that
 /// might replace the compiler output in CARGO_TARGET_TMPDIR.
 fn shared_fake(images: &Mutex<Weak<TempDir>>) -> Arc<TempDir> {
@@ -51,7 +63,7 @@ fn shared_fake(images: &Mutex<Weak<TempDir>>) -> Arc<TempDir> {
         return image;
     }
     let image = Arc::new(tempdir().unwrap());
-    fs::copy(compiled_fake(), image.path().join("synthetic-worker")).unwrap();
+    copy_fake(compiled_fake(), &image.path().join("synthetic-worker"));
     *active = Arc::downgrade(&image);
     image
 }
@@ -480,9 +492,10 @@ fn login_cannot_redirect_the_worker_to_a_replacement_program_or_workdir() {
     let peer = Fixture::new();
     let original = peer.cli.metadata().unwrap().ino();
     let private = f.root.path().join("synthetic-worker");
-    fs::copy(&f.cli, &private).unwrap();
+    copy_fake(&f.cli, &private);
     f.cli = private;
-    for change in ["replace-program", "replace-workdir"] {
+    // Run the executable replacement last so both probes use the prepared image.
+    for change in ["replace-workdir", "replace-program"] {
         fs::write(f.login.join("probe-change"), change).unwrap();
         assert_eq!(
             f.spec().run("build", TIME).err(),
