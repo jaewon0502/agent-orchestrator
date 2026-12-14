@@ -308,7 +308,7 @@ impl TryFrom<DisplayTextWire> for DisplayText {
 #[serde(deny_unknown_fields, try_from = "TargetRefWire")]
 pub struct TargetRef {
     pub kind: Kind,
-    /// Passes `ids::parse_id` for `kind`.
+    /// Passes `ids::parse_canonical_id` for `kind`: `G1`, never `G01`.
     pub id: String,
 }
 
@@ -331,7 +331,7 @@ impl TargetRef {
 }
 
 fn check_target_id(kind: Kind, id: &str) -> Result<(), ids::NotAnId> {
-    ids::parse_id(id, Some(kind)).map(|_| ())
+    ids::parse_canonical_id(id, Some(kind)).map(|_| ())
 }
 
 /// Refuses an `id` that [`TargetRef::new`] refuses, as decoding does.
