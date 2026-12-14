@@ -670,3 +670,33 @@ def test_odd_author_email_is_a_violation_not_a_crash(repo: Path):
     on_branch(repo, "c/infra")
     commit(repo, {".github/x.yml": "a: 1\n"}, "odd\u2028name@example.com")
     assert any("cannot tell which team" in v for v in check(repo, "c/infra").violations)
+
+
+def test_nul_byte_does_not_hide_a_doc_edit(repo: Path):
+    # A NUL byte makes git call the doc binary: no hunk, so no line was checked. The second
+    # commit takes the NUL out again and leaves only the edit of Team A's line.
+    on_branch(repo, "b/b1/x")
+    sneaky = design(repo).replace("# Title", "# Title\x00").replace("text a1", "text a1 x")
+    commit(repo, {"DESIGN.md": sneaky}, BOB)
+    commit(repo, {"DESIGN.md": design(repo).replace("\x00", "")}, BOB)
+    report = check(repo, "b/b1/x", "bob")
+    assert any("§16.4" in v and "Team A" in v for v in report.violations)
+    assert any("NUL" in v for v in report.violations)
+
+
+@pytest.mark.parametrize("config", [("diff.external", "true"), ("diff.hide.textconv", "true")])
+def test_local_diff_config_does_not_hide_doc_lines(repo: Path, config: tuple[str, str]):
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text("DESIGN.md diff=hide\n", encoding="utf-8")
+    git(repo, "config", *config)
+    on_branch(repo, "b/b1/x")
+    commit(repo, {"DESIGN.md": DESIGN.replace("text a1", "text a1 x")}, BOB)
+    assert any("§16.4" in v and "Team A" in v for v in check(repo, "b/b1/x", "bob").violations)
+
+
+def test_doc_change_that_git_shows_no_line_of_fails(repo: Path, monkeypatch: pytest.MonkeyPatch):
+    on_branch(repo, "b/b1/x")
+    commit(repo, {"DESIGN.md": DESIGN.replace("text a1", "text a1 x")}, BOB)
+    binary = "Binary files a/DESIGN.md and b/DESIGN.md differ\n"
+    monkeypatch.setattr(lg.Git, "diff0", lambda self, a, b, path: binary)
+    assert any("no changed line" in v for v in check(repo, "b/b1/x", "bob").violations)

@@ -644,7 +644,14 @@ class Git:
         return proc.stdout if proc.returncode == 0 else None
 
     def diff0(self, a: str, b: str, path: str) -> str:
-        return self.run("diff", "-U0", "--no-color", a, b, "--", path)
+        """Changed lines of ``path`` between two commits, always as text.
+
+        ``--text``: a NUL byte would make git print "Binary files differ" and no hunk at all.
+        ``--no-ext-diff``, ``--no-textconv``: no external diff tool or text conversion from a
+        local config or attribute changes what git reports.
+        """
+        args = ("-U0", "--no-color", "--text", "--no-ext-diff", "--no-textconv")
+        return self.run("diff", *args, a, b, "--", path)
 
 
 # --------------------------------------------------------------------------- PR check
@@ -721,6 +728,16 @@ def _check_doc(lmap: LaneMap, git: Git, before: str, sha: str, path: str, actor:
     diff = git.diff0(before, sha, path)
     removed, added = hunk_lines(diff)
     old_text, new_text = git.show(before, path), git.show(sha, path)
+    if new_text is not None and "\0" in new_text:
+        report.violations.append(
+            f"{path}: commit {sha[:9]} leaves a NUL byte in a doc owned by section; git and GitHub "
+            "would show it as a binary file, so the doc stays plain text"
+        )
+    if old_text is not None and new_text is not None and old_text != new_text and not (removed or added):
+        report.violations.append(
+            f"{path}: commit {sha[:9]} changes the doc, but git diff shows no changed line, so the "
+            "guard cannot tell whose sections it touches"
+        )
     for rev, numbers, text in ((before, removed, old_text), (sha, added, new_text)):
         if not numbers or text is None:
             continue
