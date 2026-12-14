@@ -103,7 +103,8 @@ anything here.
   clock. Never call a real `claude`, `codex` or `agy` from a test.
 - Rust: TUI tests use the Mock engine and contract types only. Team B (b4) tests the real
   engine with fake CLIs in `crates/orch/tests/coupling*.rs` and `crates/orch/tests/coupling/**`.
-  Include coupling and end-to-end tests with the feature they cover.
+  Include coupling tests with the feature they cover. If the feature also adds or changes
+  `crates/orch/tests/e2e*`, use a `c/` branch for that PR because those files are shared infra.
 - Rust: Team B (b4) updates Mock scenarios (`crates/orch-mock/scenarios/`) in the same PR
   as the engine behaviour they show. The Mock engine implementation stays shared.
 - Rust: screen snapshots (`insta` `.snap` files in `orch-tui`) are Team B's. Only Team B
