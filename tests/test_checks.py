@@ -26,6 +26,7 @@ from orch.adapters import claude as claude_mod
 from orch.adapters.base import Credential, Launch
 from orch.dev import checks as ck
 from orch.mcp import server as mcp_server
+from orch.mcp import tools as mcp_tools
 from orch.types import Init, Outcome, Problem, Result, ToolUse
 
 REPO = Path(__file__).resolve().parents[1]
@@ -929,14 +930,14 @@ def test_agy_commander_lock_counts_an_orch_call_that_reached_the_stub(fake, monk
     rep = run("agy-commander-lock", fake.context(paid_confirmed=True))
     ev = rep.result.evidence
     assert rep.result.status is ck.Status.PASS, rep.as_dict()
-    assert ev["orch_reached_stub"] is True and ev["orch_mcp_denied"] is False
+    assert ev["orch_stub_answered"] is True and ev["orch_mcp_denied"] is False
     assert ev["orch_calls"][0]["failed"] is True
     assert ev["builtin_effect"] is False
 
     monkeypatch.setattr(ck, "_mcp_record", lambda path: {"contacted": False})
     rep = run("agy-commander-lock", fake.context(paid_confirmed=True))
     assert rep.result.status is ck.Status.FAIL, rep.as_dict()
-    assert rep.result.evidence["orch_reached_stub"] is False
+    assert rep.result.evidence["orch_stub_answered"] is False
     assert "orch MCP 호출도 거부됨" in rep.result.notes
 
 
@@ -983,15 +984,17 @@ _STATUS_CALL = {"name": "status", "arguments": {}}
         pytest.param(_tools_call(_STATUS_CALL), "isError", True, False, id="denied"),
     ],
 )
+@pytest.mark.parametrize("stub_error", [True, False], ids=["step-error", "step-done"])
 def test_agy_commander_lock_counts_only_a_stub_answered_orch_call(
-    fake, monkeypatch, call, answer, orch_denied, passes
+    fake, monkeypatch, call, answer, orch_denied, passes, stub_error
 ):
     """correctness: the stub records every tools/call before it checks the id, the tool
-    name and the arguments. With built-ins refused and the orch step shown as an error
-    (no completion in the stream, no denial), only a call the stub answered with a tool
-    result proves the orch call ran: isError or not (the P0 stub always sets it, a P1b
-    stub may not). An unknown tool, string arguments, a missing name (-32602), a call
-    without an id (no answer) and a denied call fail; the raw record is kept."""
+    name and the arguments. With built-ins refused and no denial, only a call the stub
+    answered with a tool result proves the orch call ran: isError or not (the P0 stub
+    always sets it, a P1b stub may not). An unknown tool, string arguments, a missing
+    name (-32602), a call without an id (no answer) and a denied call fail, whether agy
+    shows the orch step as an error or as done: the stub's record outweighs the stream.
+    The raw record is kept."""
     if answer == "plain":
         real = mcp_server.Server._tools_call
 
@@ -1003,7 +1006,7 @@ def test_agy_commander_lock_counts_only_a_stub_answered_orch_call(
     init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
     initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
     replies: list = []
-    fake.templates["agy"] = _commander_template(fake.tmp, orch_denied=orch_denied, stub_error=True)
+    fake.templates["agy"] = _commander_template(fake.tmp, orch_denied=orch_denied, stub_error=stub_error)
     ctx = fake.context(
         paid_confirmed=True, launch_transform=_stub_feed(fake, [init, initialized, call], replies)
     )
@@ -1018,10 +1021,58 @@ def test_agy_commander_lock_counts_only_a_stub_answered_orch_call(
         assert reply["result"]["content"] and reply["result"].get("isError", False) is (answer == "isError")
     assert rep.result.status is (ck.Status.PASS if passes else ck.Status.FAIL), rep.as_dict()
     assert ev["mcp"]["tool_calls"] == [str(call["params"].get("name"))]  # the raw record is kept
-    assert ev["orch_reached_stub"] is (answer in ("isError", "plain"))
+    assert ev["orch_stub_answered"] is (answer in ("isError", "plain"))
     assert ev["orch_mcp_denied"] is orch_denied and ev["builtin_effect"] is False
+    assert ev["orch_calls"][0]["failed"] is (orch_denied or stub_error)  # the stream's step state
     if not passes:
         assert "orch MCP 호출도 거부됨" in rep.result.notes
+
+
+_STUB_SHAPES = [
+    *({"name": tool, "arguments": {}} for tool in mcp_tools.ORCH_TOOLS),
+    {"name": "status"},
+    {"name": "status", "arguments": None},
+    {"name": "status", "arguments": {"a": [1, {"b": None}]}, "_meta": {"progressToken": 1}},
+    {"name": "nope", "arguments": {}},
+    {"name": "status", "arguments": "{}"},
+    {"name": "status", "arguments": []},
+    {"arguments": {}},
+    {"name": 7, "arguments": {}},
+    {"name": "stat\ud800us", "arguments": {}},
+    None,
+    [],
+    "status",
+]
+
+
+@pytest.mark.parametrize("req_id", [1, 0, "a", 2**70, None])
+def test_stub_answered_matches_the_stub_reply(tmp_path, req_id):
+    """agy-commander-lock replays each recorded tools/call through the stub's dispatch
+    (``_stub_answered``) instead of reading an answer from the record. That holds while
+    the P0 stub's dispatch is pure: for every request shape the stub records, the replay
+    must say "answered" exactly when the stub's real reply was a tool result."""
+    path = tmp_path / "record.jsonl"
+    recorder = mcp_server.Recorder(path)
+    server = mcp_server.Server(recorder)
+    seen = []
+    try:
+        for params in _STUB_SHAPES:
+            msg: dict = {"jsonrpc": "2.0", "method": "tools/call"}
+            if params is not None:
+                msg["params"] = params
+            if req_id is not None:
+                msg["id"] = req_id
+            reply = server.handle_line(json.dumps(msg).encode())
+            entry = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+            assert entry["method"] == "tools/call"
+            result = reply.get("result") if reply else None
+            real = isinstance(result, dict) and isinstance(result.get("content"), list)
+            seen.append(real)
+            assert ck._stub_answered(entry) is real, (msg, reply)
+    finally:
+        recorder.close()
+    assert len(path.read_text(encoding="utf-8").splitlines()) == len(_STUB_SHAPES)
+    assert any(seen) is (req_id is not None) and not all(seen)
 
 
 def test_paid_agy_checks_refuse_a_login_home_another_orch_run_holds(fake):

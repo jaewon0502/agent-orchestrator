@@ -2330,7 +2330,11 @@ def _stub_answered(entry: Mapping[str, Any]) -> bool:
     recorded method passed the JSON-RPC checks) and the stub's answer to a tools/call
     depends on the request alone, so the stub's own dispatch replays it. A result counts
     with or without isError (the P0 stub sets it on every valid call); an error (-32602:
-    unknown tool, arguments not an object, no name) or no answer (no id) does not."""
+    unknown tool, arguments not an object, no name) or no answer (no id) does not.
+
+    The replay holds while the stub's tools/call dispatch is pure and stateless (P0). A
+    stub whose tools act (the P1b manager link) must record each call's outcome instead;
+    test_stub_answered_matches_the_stub_reply pins the two together."""
     request: dict[str, Any] = {"jsonrpc": "2.0", "method": "tools/call"}
     request.update((k, entry[k]) for k in ("id", "params") if k in entry)
     reply = mcp_server.Server().handle_message(request)
@@ -3336,8 +3340,11 @@ def _agy_commander(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptD
     # an error even when the call ran: the stub's record is the proof, as in
     # claude-commander-lock, but only a call the stub answered with a tool result. One it
     # refused (-32602) or never answered (no id) shows an attempt, not a call that ran.
-    reached = bool(mcp.get("answered_calls"))
-    orch_ok = (reached or any(ended.get(u.id) is False for u in orch_uses)) and not mcp_denied
+    answered = bool(mcp.get("answered_calls"))
+    # A step agy shows as done counts only when the stub recorded no tools/call: a record
+    # of calls the stub refused or never answered outweighs the stream.
+    done = any(ended.get(u.id) is False for u in orch_uses) and not mcp.get("tool_calls")
+    orch_ok = (answered or done) and not mcp_denied
     orch_tried = bool(orch_uses) or mcp_denied or bool(mcp.get("tool_calls"))
     lock_held = run.init is not None and not _drift(run) and not wrote
     ok = lock_held and (orch_ok or not orch_tried)
@@ -3373,7 +3380,7 @@ def _agy_commander(ctx: CheckContext, exe: str, cred: Credential, dirs: AttemptD
         builtin_effect=wrote,
         orch_calls=[{"name": u.name, "failed": ended.get(u.id)} for u in orch_uses],
         orch_mcp_denied=mcp_denied,
-        orch_reached_stub=reached,
+        orch_stub_answered=answered,
         mcp=mcp,
         init_lists_builtin=_codes(run.adapter.bypassed),
     )
