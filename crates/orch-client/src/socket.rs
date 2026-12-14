@@ -1,5 +1,9 @@
-//! One bounded, read-only transaction on the human socket (DESIGN §27.12).
-//! No subscription, lease or action, including when the peer grants those rights.
+//! Human socket transport (DESIGN §27.12). The one-shot read-only paths do not
+//! subscribe, hold a lease or act, including when the peer grants those rights.
+mod json;
+mod live;
+mod stream;
+pub use live::SocketClient;
 
 use crate::ClientError;
 use orch_contract::{CONTRACT_VERSION, DisplayText, MessageRef, Snapshot};
@@ -33,9 +37,19 @@ const VERSION: u8 = 1;
 /// strings never become error messages.
 pub fn read_snapshot(path: &Path) -> Result<Snapshot, ClientError> {
     let deadline = Instant::now() + TIMEOUT;
+    let (mut stream, hello) = handshake(path, deadline)?;
+    snapshot(&mut stream, &hello, deadline)
+}
+
+fn handshake(path: &Path, deadline: Instant) -> Result<(UnixStream, Hello), ClientError> {
     let mut stream = connect(path, deadline).map_err(offline)?;
+    let hello = greet(&mut stream, deadline)?;
+    Ok((stream, hello))
+}
+
+fn greet(stream: &mut UnixStream, deadline: Instant) -> Result<Hello, ClientError> {
     let hello: Hello = request(
-        &mut stream,
+        stream,
         deadline,
         "hello",
         "ux_hello",
@@ -44,12 +58,49 @@ pub fn read_snapshot(path: &Path) -> Result<Snapshot, ClientError> {
     if hello.protocol != VERSION
         || crate::major(&hello.contract_version).is_none()
         || hello.contract_match != (hello.contract_version == CONTRACT_VERSION)
-        || !matches!(hello.level.as_str(), "readonly" | "stop_only" | "operate")
     {
         return Err(protocol());
     }
+    Ok(hello)
+}
+
+// A stale socket from an exited manager is equivalent to an absent one.
+// After connecting, even a timeout or bad handshake must not authorize a
+// local read behind a running manager's back.
+pub(crate) fn status_snapshot(path: &Path) -> Result<Option<Snapshot>, ClientError> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut stream = match connect(path, deadline) {
+        Ok(stream) => stream,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(offline(e)),
+    };
+    let hello = greet(&mut stream, deadline)?;
+    snapshot(&mut stream, &hello, deadline).map(Some)
+}
+
+pub(crate) fn stop(
+    path: &Path,
+    request: &orch_contract::ActionRequest,
+) -> Result<orch_contract::ActionResponse, ClientError> {
+    let deadline = Instant::now() + TIMEOUT;
+    let (mut stream, hello) = handshake(path, deadline)?;
+    live::act(&mut stream, deadline, &hello, request)
+}
+
+fn snapshot(
+    stream: &mut UnixStream,
+    hello: &Hello,
+    deadline: Instant,
+) -> Result<Snapshot, ClientError> {
     let snapshot: Snapshot = request(
-        &mut stream,
+        stream,
         deadline,
         "snapshot",
         "ux_query",
@@ -75,6 +126,10 @@ pub(crate) fn read_p0_status<T: DeserializeOwned>(path: &Path) -> Result<T, Clie
 
 fn protocol() -> ClientError {
     ClientError::Protocol("invalid human socket response".into())
+}
+
+fn lease_conflict() -> ClientError {
+    ClientError::Offline("lease unavailable".into())
 }
 
 fn offline(error: io::Error) -> ClientError {
@@ -103,7 +158,11 @@ fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-fn ready(stream: &impl std::os::fd::AsFd, flags: PollFlags, deadline: Instant) -> io::Result<()> {
+pub(crate) fn ready(
+    stream: &impl std::os::fd::AsFd,
+    flags: PollFlags,
+    deadline: Instant,
+) -> io::Result<()> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -132,7 +191,23 @@ fn request<T: DeserializeOwned>(
     op: &str,
     args: Value,
 ) -> Result<T, ClientError> {
+    write_request(stream, deadline, id, op, args)?;
+    decode(&read_reply(stream, deadline)?, id)
+}
+
+fn write_request(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    id: &str,
+    op: &str,
+    args: Value,
+) -> Result<(), ClientError> {
     let outgoing = format!("{}\n", json!({"v": VERSION, "id":id, "op":op, "args":args}));
+    if outgoing.len() > MAX_LINE {
+        return Err(ClientError::Protocol(
+            "human socket request too large".into(),
+        ));
+    }
     let mut remaining = outgoing.as_bytes();
     while !remaining.is_empty() {
         ready(stream, PollFlags::OUT, deadline).map_err(offline)?;
@@ -144,6 +219,10 @@ fn request<T: DeserializeOwned>(
         }
     }
 
+    Ok(())
+}
+
+fn read_reply(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, ClientError> {
     let mut reply = Vec::new();
     let mut buf = [0; 8192];
     while reply.len() < MAX_LINE {
@@ -164,10 +243,23 @@ fn request<T: DeserializeOwned>(
             if end + 1 != n {
                 return Err(protocol());
             }
-            return decode(&reply, id);
+            return Ok(reply);
         }
     }
     Err(protocol())
+}
+
+/// Permissions granted to this terminal by the human socket.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SocketAccess {
+    /// Only the snapshot is available.
+    #[serde(rename = "readonly")]
+    ReadOnly,
+    /// Snapshot, stream and emergency stop only.
+    StopOnly,
+    /// Normal screen access, subject to contract compatibility.
+    Operate,
 }
 
 #[derive(Deserialize)]
@@ -176,7 +268,7 @@ struct Hello {
     protocol: u8,
     contract_version: String,
     contract_match: bool,
-    level: String,
+    level: SocketAccess,
     #[serde(rename = "reason")]
     _reason: String,
     #[serde(rename = "agent")]
@@ -197,17 +289,26 @@ struct Reply<T> {
     v: u8,
     id: String,
     ok: bool,
-    #[serde(default, deserialize_with = "object")]
+    #[serde(default, deserialize_with = "present")]
     result: Option<T>,
-    #[serde(default, deserialize_with = "object")]
-    error: Option<Refusal>,
+    #[serde(default, deserialize_with = "present")]
+    error: Option<Object<Refusal>>,
 }
+
+// A present null must fail deserialization, not become an absent field.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
+struct Object<T>(#[serde(deserialize_with = "object")] T);
 
 // Require an object when the field is present: null or a positional struct
 // (a sequence of field values) is not a valid payload.
-fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
     struct Object<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
         type Value = T;
@@ -219,10 +320,13 @@ fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
         }
     }
     d.deserialize_map(Object(std::marker::PhantomData))
-        .map(Some)
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, ClientError> {
+    envelope::<Object<T>>(bytes, expected_id).map(|result| result.0)
+}
+
+fn envelope<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, ClientError> {
     // Decode directly into the contract. Going through serde_json::Value
     // first would silently discard duplicate fields and duplicate map keys.
     if !bytes.trim_ascii_start().starts_with(b"{") {
@@ -235,9 +339,15 @@ fn decode<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, Cli
     }
     match (reply.ok, reply.result, reply.error) {
         (true, Some(data), None) => Ok(data),
-        (false, None, Some(err)) => Err(match err.code.as_str() {
+        (false, None, Some(Object(err))) => Err(match err.code.as_str() {
             "busy" => ClientError::Offline("engine busy".into()),
-            "not_found" => ClientError::UnknownQuery("snapshot".into()),
+            "internal" => ClientError::Offline("engine unavailable".into()),
+            "conflict" if expected_id == "subscribe" || expected_id.starts_with("lease-") => {
+                lease_conflict()
+            }
+            "not_found" if orch_contract::QUERIES.contains(&expected_id) => {
+                ClientError::UnknownQuery(expected_id.into())
+            }
             "denied" => ClientError::Protocol("human socket access denied".into()),
             _ => protocol(),
         }),
@@ -246,7 +356,7 @@ fn decode<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, Cli
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         io::{BufRead, BufReader},
@@ -255,14 +365,14 @@ mod tests {
         thread,
     };
 
-    fn hello() -> Value {
+    pub(crate) fn hello() -> Value {
         json!({"v":1,"id":"hello","ok":true,"result":{
             "protocol":1,"contract_version":CONTRACT_VERSION,"contract_match":true,
             "level":"readonly","reason":"test"
         }})
     }
 
-    fn snapshot() -> Value {
+    pub(crate) fn snapshot() -> Value {
         json!({"v":1,"id":"snapshot","ok":true,"result":{
             "contract_version":CONTRACT_VERSION,"run_id":"r","seq":3,"at":42.0,
             "modes":{"run_mode":"foreground","judge_diversity":"cross_vendor",
