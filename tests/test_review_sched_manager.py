@@ -377,13 +377,21 @@ def test_a_locked_repo_waits_no_longer_than_the_start_lock_timeout(world, monkey
         if threading.get_ident() != tick_thread:
             return real_repo_lock(path, **kw)
         now = 0.0
+        reads = 0
+
+        def clock() -> float:
+            # A loop that stopped sleeping would never move this clock: fail, do not hang.
+            nonlocal reads
+            reads += 1
+            assert reads < 10_000, "repo_lock kept reading the clock without sleeping"
+            return now
 
         def sleep(s: float) -> None:
             nonlocal now
             now += s
             slept[-1] += s
 
-        return real_repo_lock(path, clock=lambda: now, sleep=sleep, **kw)
+        return real_repo_lock(path, clock=clock, sleep=sleep, **kw)
 
     limit = sched.START_LOCK_TIMEOUT_S
     with repo_lock(m.canonical("R1").path, timeout=5), monkeypatch.context() as mp:
@@ -393,7 +401,7 @@ def test_a_locked_repo_waits_no_longer_than_the_start_lock_timeout(world, monkey
             m.tick()
         assert all(m.waiting_reason.get(c) == sched.REPO_LOCKED_REASON for c in chores)
         assert not m.running
-    # repo_lock reads the clock between 0.05 s polls, so it may pass the limit by under one
+    # repo_lock reads the clock between 0.05 s polls, so it may pass the limit by up to one
     # poll; 0.1 s keeps float sums off that edge and still fails a wait raised to 1 s.
     assert all(limit <= s < limit + 0.1 for s in slept), slept
 
