@@ -700,3 +700,32 @@ def test_doc_change_that_git_shows_no_line_of_fails(repo: Path, monkeypatch: pyt
     binary = "Binary files a/DESIGN.md and b/DESIGN.md differ\n"
     monkeypatch.setattr(lg.Git, "diff0", lambda self, a, b, path: binary)
     assert any("no changed line" in v for v in check(repo, "b/b1/x", "bob").violations)
+
+
+# --------------------------------------------------------------------------- lane markers
+
+
+def test_inline_lane_marker_is_text_not_structure(repo: Path):
+    # A marker that shares its line with text no longer skips that line's ownership check.
+    on_branch(repo, "c/x")
+    commit(repo, {"DESIGN.md": design(repo).replace("text a1\n", "text a1\nnew <!-- /lane -->\n")}, BOB)
+    assert any("§16.4" in v and "Team A" in v for v in check(repo, "c/x", "bob").violations)
+
+
+def test_inline_lane_marker_does_not_open_a_block():
+    lmap = lg.load_map(LANES)
+    text = DESIGN.replace("text a2\n", "text a2 <!-- lane:b1 -->\n")
+    owners = lg.doc_line_lanes(lmap, "DESIGN.md", text)
+    by_text = {line: owners[i] for i, line in enumerate(text.splitlines())}
+    assert by_text["more a2"] == ("a2", "4.7")
+    assert by_text["text b1"] == ("b1", "4.8")
+
+
+def test_lane_marker_on_its_own_line_allows_blanks_and_crlf():
+    lmap = lg.load_map(LANES)
+    spaced = DESIGN.replace("<!-- lane:b1 -->", "  <!-- lane:b1 -->\t")
+    for text in (spaced, spaced.replace("\n", "\r\n")):
+        owners = lg.doc_line_lanes(lmap, "DESIGN.md", text)
+        by_text = {line.strip(): owners[i] for i, line in enumerate(text.splitlines())}
+        assert by_text["wrap rules b1"] == ("b1", "16.4")
+        assert by_text["tail a1"] == ("a1", "16.4")

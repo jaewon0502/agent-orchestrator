@@ -6,7 +6,8 @@ the last matching pattern wins, as in CODEOWNERS (``**`` any depth, ``*`` one pa
 segment). Files listed under ``[[doc]]`` are owned by section: a line belongs to the
 heading above it (``### 16.4 ...`` is section "16.4"; an unnumbered heading is
 "<parent>/<title>", e.g. "14/P1b 지휘관 핵심"), and a ``<!-- lane:b3 -->`` ...
-``<!-- /lane -->`` block overrides the section for the lines inside it.
+``<!-- /lane -->`` block overrides the section for the lines inside it (each marker on a
+line of its own).
 
 Branches name the team and the lane: ``a/<lane>/<topic>`` (Team A), ``b/<lane>/<topic>``
 (Team B), ``c/<topic>`` for shared and contract files (either team writes, the other
@@ -289,8 +290,9 @@ def git_lines(text: str) -> list[str]:
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 NUMBER_RE = re.compile(r"^(\d+(?:\.\d+)*)\.?(?=\s|$)")
 FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
-BLOCK_OPEN_RE = re.compile(r"<!--\s*lane:([a-z0-9][a-z0-9-]*)\s*-->")
-BLOCK_CLOSE_RE = re.compile(r"<!--\s*/lane\s*-->")
+#: Lane markers, matched against a whole line: a marker counts only on a line of its own.
+BLOCK_OPEN_RE = re.compile(r"[ \t]*<!--\s*lane:([a-z0-9][a-z0-9-]*)\s*-->[ \t]*")
+BLOCK_CLOSE_RE = re.compile(r"[ \t]*<!--\s*/lane\s*-->[ \t]*")
 
 
 @dataclass(frozen=True)
@@ -304,7 +306,9 @@ def scan_doc(lines: Sequence[str]) -> list[DocLine]:
     """Section, lane block and structure token of every line.
 
     The document title (``#``) is not a section. Headings and lane markers inside code
-    fences are ignored.
+    fences are ignored. A lane marker counts only on a line of its own (blanks around it
+    allowed): a line that also holds text is that text's line, owned by its section, and
+    neither opens nor closes a block.
     """
     out: list[DocLine] = []
     stack: list[tuple[int, str]] = []
@@ -339,11 +343,11 @@ def scan_doc(lines: Sequence[str]) -> list[DocLine]:
             stack.append((level, sid))
             current = sid
             token = ("h", sid)
-        opened = BLOCK_OPEN_RE.search(line)
+        opened = BLOCK_OPEN_RE.fullmatch(line)
         if opened:
             block = opened.group(1)
             token = ("open", opened.group(1))
-        closed = BLOCK_CLOSE_RE.search(line)
+        closed = BLOCK_CLOSE_RE.fullmatch(line)
         if closed and not opened:
             token = ("close",)
         out.append(DocLine(current, block, token))
