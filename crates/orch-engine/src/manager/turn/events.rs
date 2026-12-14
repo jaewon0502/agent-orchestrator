@@ -238,7 +238,7 @@ const READS: [&str; 5] = ["Read", "view_file", "read_file", "Grep", "grep_search
 
 // DN-26 (judge.files_read): repository paths of the snapshot entries that
 // the path arguments name. An ambiguous form proves no read.
-fn named(root: &Path, obj: &Value, path: bool, out: &mut Vec<String>) {
+fn named(root: &Path, obj: &Value, path: bool, out: &mut BTreeSet<String>) {
     match obj {
         Value::String(s) if path => {
             if let Some([item]) = forms(s).as_deref()
@@ -246,7 +246,7 @@ fn named(root: &Path, obj: &Value, path: bool, out: &mut Vec<String>) {
                 && let Ok(rel) = real.strip_prefix(base)
                 && !rel.as_os_str().is_empty()
             {
-                out.push(glob_text(rel.as_os_str()).into_owned());
+                out.insert(glob_text(rel.as_os_str()).into_owned());
             }
         }
         Value::Object(fields) => {
@@ -326,10 +326,11 @@ pub(super) struct Stream {
     transient: bool,
     timed_out: bool,
     tools: u64,
-    tool_ids: BTreeSet<String>,
+    // The tool name and DN-26 read paths each call id first came with.
+    tool_ids: BTreeMap<String, (String, BTreeSet<String>)>,
     tool_limit: u64,
     // DN-26: paths of R0 read calls until their results arrive.
-    pending: BTreeMap<String, Vec<String>>,
+    pending: BTreeMap<String, BTreeSet<String>>,
     reads: BTreeSet<String>,
 }
 
@@ -380,25 +381,32 @@ impl Stream {
         {
             return Err(Drift);
         }
+        let reads = launch.role == Some(Role::R0) && READS.contains(&tool.name.as_str());
+        let mut paths = BTreeSet::new();
+        if reads {
+            named(&launch.cwd, &tool.input, false, &mut paths);
+        }
         // A CLI may report one call at several states (agy: when it starts
-        // and when it ends). Check every report, count each call id once.
-        if tool
-            .id
-            .as_ref()
-            .is_some_and(|id| !self.tool_ids.insert(id.clone()))
-        {
-            return Ok(());
+        // and when it ends), each time with the same name and arguments.
+        // Check every report, count each call id once. An id that comes back
+        // with another tool or other read paths names no single call: fail
+        // the turn rather than pick one report's reads (judge.files_read
+        // would take the reads of every report).
+        if let Some(id) = &tool.id {
+            match self.tool_ids.get(id) {
+                Some((name, seen)) if *name == tool.name && *seen == paths => return Ok(()),
+                Some(_) => return Err(Drift),
+                None => {
+                    self.tool_ids
+                        .insert(id.clone(), (tool.name.clone(), paths.clone()));
+                }
+            }
         }
         self.tools += 1;
         if self.tools > self.tool_limit {
             return Err(Timeout);
         }
-        if launch.role == Some(Role::R0)
-            && READS.contains(&tool.name.as_str())
-            && let Some(id) = &tool.id
-        {
-            let mut paths = Vec::new();
-            named(&launch.cwd, &tool.input, false, &mut paths);
+        if reads && let Some(id) = &tool.id {
             self.pending.insert(id.clone(), paths);
         }
         Ok(())
@@ -1053,6 +1061,80 @@ mod tests {
                 .map(String::from)
                 .into()
         );
+    }
+
+    // Feed calls and results to a judge turn as the turn loop does: an error
+    // ends the turn through `failure`, otherwise a clean PASS ends it.
+    fn judged(launch: &Launch, events: &[EventBody]) -> Result<(u64, BTreeSet<String>), Failure> {
+        let mut s = Stream::new(Role::R0, Duration::from_secs(600));
+        s.initialized = true;
+        for event in events {
+            match event {
+                EventBody::ToolUse(call) => s.tool(launch, call).map_err(|e| s.failure(e))?,
+                EventBody::ToolResult(done) => s.done(done.clone()),
+                _ => unreachable!(),
+            }
+        }
+        let tools = s.tools;
+        s.result = Some(ResultEvent {
+            structured: Some(json!({"verdict":"PASS","findings":[],"repro_tests":[]})),
+            ..ResultEvent::default()
+        });
+        let response = s.classify(false, launch, "model", ExitStatus::from_raw(0), || None)?;
+        Ok((tools, response.files_read))
+    }
+
+    #[test]
+    fn a_call_id_that_names_another_tool_or_file_fails_the_turn_and_a_repeat_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir_all(launch.cwd.join("docs")).unwrap();
+        for name in ["a", "b"] {
+            fs::write(launch.cwd.join(format!("docs/{name}.txt")), name).unwrap();
+        }
+        launch.expected_tools = Some(["Read", "Grep", "read_file"].map(String::from).into());
+        let abs = |name: &str| launch.cwd.join(name).to_str().unwrap().to_owned();
+        let call = |name: &str, input: Value| {
+            EventBody::ToolUse(ToolUse {
+                id: Some("2".into()),
+                name: name.into(),
+                input,
+            })
+        };
+        let ok = EventBody::ToolResult(ToolResult {
+            tool_use_id: Some("2".into()),
+            is_error: false,
+        });
+        let a = call("Read", json!({"file_path": abs("docs/a.txt")}));
+        let b = call("Read", json!({"file_path": abs("docs/b.txt")}));
+        let grep = call("Grep", json!({"pattern": "a", "path": "docs/a.txt"}));
+        // Both files are in the snapshot. Another file, another tool on the
+        // same file, or another file after the result: no one call is named.
+        for events in [
+            [a.clone(), b.clone(), ok.clone()],
+            [a.clone(), grep, ok.clone()],
+            [a.clone(), ok.clone(), b],
+        ] {
+            let outcome = judged(&launch, &events);
+            assert!(
+                matches!(outcome, Err(Failure::Infra(Drift))),
+                "{:?}",
+                outcome.ok()
+            );
+        }
+        // agy reports a call when it starts and when it ends, with the same
+        // name and arguments (recorded agy-r0-plan-json-schema). An identical
+        // Claude repeat, even after the result, is the same call.
+        let agy = call("read_file", json!({"Path": abs("docs/a.txt")}));
+        for events in [
+            vec![agy.clone(), agy, ok.clone()],
+            vec![a.clone(), ok.clone()],
+            vec![a.clone(), a.clone(), ok, a],
+        ] {
+            let (tools, read) = judged(&launch, &events).ok().unwrap();
+            assert_eq!((tools, read), (1, ["docs/a.txt".to_owned()].into()));
+        }
     }
 
     #[test]
