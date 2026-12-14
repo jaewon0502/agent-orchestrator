@@ -19,7 +19,7 @@
 //!   xtask turns on orch-contract's schema feature and Cargo unifies features across the
 //!   members it builds. It also keeps the workspace-wide clippy and test steps, the only ones
 //!   that compile the contract tests and xtask tests that need that feature. None of these
-//!   steps has an `if:`.
+//!   steps has an `if:` or a `continue-on-error:`, and neither has the lint or test job.
 //!
 //! Text-based: a small reader for the YAML the workflow files use (block maps and lists, flow
 //! lists and maps on one line, block scalars, comments), so no YAML crate joins Cargo.lock. A
@@ -93,6 +93,8 @@ const GUARD_TYPES: [&str; 5] = [
     "edited",
 ];
 const HEAD_SHA: &str = "github.event.pull_request.head.sha";
+/// The jobs of ci.yml that post required checks (ruleset on main).
+const CI_JOBS: [&str; 2] = ["lint", "test"];
 /// Commands ci.yml must run, as `(job id, command, why)`. A `run:` line must start with the
 /// command (runs of blanks count as one).
 const CI_COMMANDS: [(&str, &str, &str); 3] = [
@@ -181,7 +183,30 @@ fn check_ci(doc: &Node, out: &mut Vec<String>) {
                  step passes the required {job_id} job",
                 step.line()
             )),
+            Some(step) if step.get("continue-on-error").is_some() => out.push(format!(
+                "{CI} line {}: the step that runs `{command}` must not have \
+                 `continue-on-error:`; a failing step would still pass the required {job_id} job",
+                step.line()
+            )),
             Some(_) => {}
+        }
+    }
+    let jobs = doc.get("jobs");
+    for job_id in CI_JOBS {
+        let job = jobs.and_then(|j| j.get(job_id));
+        if let Some(node) = job.and_then(|j| j.get("if")) {
+            out.push(format!(
+                "{CI} line {}: the required {job_id} job must not have an `if:`; a skipped job \
+                 runs none of its steps and reports success",
+                node.line()
+            ));
+        }
+        if let Some(node) = job.and_then(|j| j.get("continue-on-error")) {
+            out.push(format!(
+                "{CI} line {}: the required {job_id} job must not have `continue-on-error:`; \
+                 it lets the run pass when the job fails",
+                node.line()
+            ));
         }
     }
 }
@@ -1242,6 +1267,39 @@ jobs:
             &format!("docker://alpine@sha256:{}", "a".repeat(64)),
         );
         assert_eq!(problems(GUARD_OK, &digest), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_required_ci_jobs_and_build_steps_have_no_if_or_continue_on_error() {
+        // On the step, continue-on-error turns a failing build into a green lint job.
+        let step = CI_OK.replace(
+            "      - run: cargo check --workspace --exclude xtask --all-targets --locked\n",
+            "      - continue-on-error: true\n        run: cargo check --workspace --exclude xtask --all-targets --locked\n",
+        );
+        assert_caught(
+            GUARD_OK,
+            &step,
+            "the step that runs `cargo check --workspace --exclude xtask --all-targets --locked` must not have `continue-on-error:`",
+        );
+        // On the job, `if:` skips every step, and a skipped lint job reports success.
+        let job_if = CI_OK.replace(
+            "    name: lint\n",
+            "    name: lint\n    if: github.event_name == 'push'\n",
+        );
+        assert_caught(
+            GUARD_OK,
+            &job_if,
+            "ci.yml line 9: the required lint job must not have an `if:`",
+        );
+        let job_continue = CI_OK.replace(
+            "    steps:\n      - uses: ./.github/actions/local\n",
+            "    continue-on-error: true\n    steps:\n      - uses: ./.github/actions/local\n",
+        );
+        assert_caught(
+            GUARD_OK,
+            &job_continue,
+            "the required test job must not have `continue-on-error:`",
+        );
     }
 
     #[test]
