@@ -47,7 +47,7 @@ use crate::peercheck::{
     peer_identity, primary_reason, process_table,
 };
 
-/// How long a connection may stay silent between requests.
+/// How long the next request line may take to arrive whole, waiting for it included.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A refused peer gets one answer; it does not hold a slot for the full read timeout.
 pub const DENY_READ_TIMEOUT: Duration = Duration::from_secs(1);
@@ -540,9 +540,16 @@ enum ReadError {
 }
 
 impl LineReader {
-    /// The next line with its newline, `None` at end of stream.
-    fn next(&mut self, r: &mut impl Read) -> Result<Option<Vec<u8>>, ReadError> {
+    /// The next line with its newline, `None` at end of stream. With a `deadline` the whole
+    /// line must be in by then: each read waits only for the time left, so a stuck client
+    /// that sends a byte now and then cannot hold the connection open past it.
+    fn next(
+        &mut self,
+        conn: &UnixStream,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
         let mut chunk = [0u8; 65536];
+        let mut r = conn;
         loop {
             if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
                 if i + 1 > MAX_MESSAGE_BYTES {
@@ -552,6 +559,12 @@ impl LineReader {
             }
             if self.buf.len() >= MAX_MESSAGE_BYTES {
                 return Err(ReadError::TooLarge);
+            }
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || conn.set_read_timeout(Some(left)).is_err() {
+                    return Err(ReadError::Io);
+                }
             }
             match r.read(&mut chunk) {
                 Ok(0) => return Ok(None),
@@ -590,7 +603,7 @@ fn serve_conn(shared: &Shared, conn: &UnixStream) {
     let mut reader = LineReader::default();
     let mut w = conn;
     while !shared.stop.load(Ordering::SeqCst) {
-        let line = match reader.next(&mut &*conn) {
+        let line = match reader.next(conn, Instant::now().checked_add(read_timeout)) {
             Ok(Some(l)) => l,
             Ok(None) | Err(ReadError::Io) => return,
             Err(ReadError::TooLarge) => {
@@ -648,9 +661,8 @@ fn stream(
     let reader_thread = std::thread::Builder::new()
         .name("orch-human-lease".into())
         .spawn(move || {
-            let mut r = &read_half;
             loop {
-                let msg = match reader.next(&mut r) {
+                let msg = match reader.next(&read_half, None) {
                     Ok(Some(line)) => match decode_request(&line) {
                         Ok(Request {
                             id,
@@ -1295,6 +1307,26 @@ mod tests {
         let t = Instant::now();
         assert!(at_eof(&mut r));
         assert!(t.elapsed() < Duration::from_secs(2));
+        s.stop();
+    }
+
+    #[test]
+    fn a_trickled_line_is_cut_off_at_the_read_timeout() {
+        // `Running` reads with a 2 s timeout. A stuck client that sends a byte now and then,
+        // each well inside the timeout but never a whole line, is still closed by then.
+        let s = Running::start(PeerLevel::Operate, 4);
+        let (c, mut r) = s.connect();
+        let mut w = c.try_clone().unwrap();
+        let trickle = std::thread::spawn(move || {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(6) && w.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let t = Instant::now();
+        assert!(at_eof(&mut r), "a trickling connection is kept open");
+        assert!(t.elapsed() < Duration::from_secs(4));
+        trickle.join().unwrap();
         s.stop();
     }
 
