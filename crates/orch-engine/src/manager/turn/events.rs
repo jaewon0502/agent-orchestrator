@@ -331,6 +331,8 @@ pub(super) struct Stream {
     tool_limit: u64,
     // DN-26: paths of R0 read calls until their results arrive.
     pending: BTreeMap<String, BTreeSet<String>>,
+    // Whether each such call then came back with an error.
+    resolved: BTreeMap<String, bool>,
     reads: BTreeSet<String>,
 }
 
@@ -412,13 +414,27 @@ impl Stream {
         Ok(())
     }
 
-    // Only a call that came back without an error read its file.
-    fn done(&mut self, result: ToolResult) {
-        if let Some(paths) = result.tool_use_id.and_then(|id| self.pending.remove(&id))
-            && !result.is_error
+    // Only a call that came back without an error read its file. A read
+    // call that comes back once with and once without an error has no
+    // single outcome: fail the turn rather than pick one (judge.files_read
+    // would take the last).
+    fn done(&mut self, result: ToolResult) -> Result<(), WorkerFailure> {
+        let Some(id) = result.tool_use_id else {
+            return Ok(());
+        };
+        if let Some(paths) = self.pending.remove(&id) {
+            if !result.is_error {
+                self.reads.extend(paths);
+            }
+            self.resolved.insert(id, result.is_error);
+        } else if self
+            .resolved
+            .get(&id)
+            .is_some_and(|seen| *seen != result.is_error)
         {
-            self.reads.extend(paths);
+            return Err(Drift);
         }
+        Ok(())
     }
 
     pub fn line(
@@ -442,7 +458,7 @@ impl Stream {
                     self.initialized = true;
                 }
                 EventBody::ToolUse(tool) => self.tool(launch, &tool)?,
-                EventBody::ToolResult(done) => self.done(done),
+                EventBody::ToolResult(done) => self.done(done)?,
                 EventBody::Result(result) => {
                     if result.structured.is_some() {
                         unambiguous(line, adapter.harness() == "agy")?;
@@ -1044,7 +1060,8 @@ mod tests {
                 s.done(ToolResult {
                     tool_use_id: id.map(Into::into),
                     is_error,
-                });
+                })
+                .unwrap();
             }
         }
         s.result = Some(ResultEvent {
@@ -1071,7 +1088,7 @@ mod tests {
         for event in events {
             match event {
                 EventBody::ToolUse(call) => s.tool(launch, call).map_err(|e| s.failure(e))?,
-                EventBody::ToolResult(done) => s.done(done.clone()),
+                EventBody::ToolResult(done) => s.done(done.clone()).map_err(|e| s.failure(e))?,
                 _ => unreachable!(),
             }
         }
@@ -1135,6 +1152,51 @@ mod tests {
             let (tools, read) = judged(&launch, &events).ok().unwrap();
             assert_eq!((tools, read), (1, ["docs/a.txt".to_owned()].into()));
         }
+    }
+
+    #[test]
+    fn a_read_call_whose_results_disagree_fails_the_turn_and_a_repeated_result_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir_all(launch.cwd.join("docs")).unwrap();
+        fs::write(launch.cwd.join("docs/a.txt"), "a").unwrap();
+        launch.expected_tools = Some(["Read".to_owned()].into());
+        let a = EventBody::ToolUse(ToolUse {
+            id: Some("2".into()),
+            name: "Read".into(),
+            input: json!({"file_path": launch.cwd.join("docs/a.txt").to_str().unwrap()}),
+        });
+        let done = |is_error| {
+            EventBody::ToolResult(ToolResult {
+                tool_use_id: Some("2".into()),
+                is_error,
+            })
+        };
+        let (ok, err) = (done(false), done(true));
+        // judge.files_read takes the last result of an id. Here a call that
+        // came back both ways fails the turn; a repeated result is one result.
+        let outcomes = [
+            vec![a.clone(), ok.clone(), err.clone()],
+            vec![a.clone(), err.clone(), a.clone(), ok.clone()],
+            vec![a.clone(), ok.clone(), ok],
+            vec![a, err.clone(), err],
+        ]
+        .map(|events| match judged(&launch, &events) {
+            Ok(read) => Ok(read),
+            Err(Failure::Infra(e)) => Err(Some(e)),
+            Err(Failure::Task) => Err(None),
+        });
+        let read = |paths: &[&str]| Ok((1, paths.iter().map(|p| p.to_string()).collect()));
+        assert_eq!(
+            outcomes,
+            [
+                Err(Some(Drift)),
+                Err(Some(Drift)),
+                read(&["docs/a.txt"]),
+                read(&[])
+            ]
+        );
     }
 
     #[test]
