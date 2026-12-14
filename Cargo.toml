@@ -53,6 +53,8 @@ unicode-normalization = "0.1"
 ruff_python_ast = "=0.0.24"
 ruff_python_parser = "=0.0.24"
 ruff_text_size = "=0.0.24"
+# Python identifier rules (str.isidentifier) for module names; already in the lock through Ruff.
+unicode-ident = "1"
 
 # The skeleton crates declare the whole §5 graph before they use it, so that adding code later
 # leaves Cargo.lock as it is on lane branches. Cargo's unused-dependency lint would flag every
