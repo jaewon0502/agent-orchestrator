@@ -20,6 +20,10 @@
 //!   members it builds. It also keeps the workspace-wide clippy and test steps, the only ones
 //!   that compile the contract tests and xtask tests that need that feature. None of these
 //!   steps has an `if:` or a `continue-on-error:`, and neither has the lint or test job.
+//! - Every `pip install` installs `.github/requirements-ci.txt` by hash, binary wheels only
+//!   (`--require-hashes --only-binary :all: -r .github/requirements-ci.txt`), and that file is
+//!   current: every pin of `.github/requirements-ci.in` is in it at the same version, every
+//!   package in it has a hash, and it says `--only-binary :all:` itself.
 //!
 //! Text-based: a small reader for the YAML the workflow files use (block maps and lists, flow
 //! lists and maps on one line, block scalars, comments), so no YAML crate joins Cargo.lock. A
@@ -33,13 +37,31 @@ pub fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows")
 }
 
-/// Read every workflow file and check it. Returns a message for the user.
+/// The pins CI's Python tools come from, as a person edits them.
+const REQUIREMENTS_IN: &str = ".github/requirements-ci.in";
+/// The same pins with every dependency and its hashes, generated from [`REQUIREMENTS_IN`].
+const REQUIREMENTS: &str = ".github/requirements-ci.txt";
+
+fn read_repo_file(rel: &str) -> Result<String, String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(rel);
+    std::fs::read_to_string(&path).map_err(|e| format!("cannot read {rel}: {e}"))
+}
+
+/// Read every workflow file and the CI requirements, and check them. Returns a message for the
+/// user.
 pub fn run() -> Result<String, String> {
     let files = read_dir(&dir())?;
-    let problems = check(&files);
+    let mut problems = check(&files);
+    problems.extend(check_requirements(
+        &read_repo_file(REQUIREMENTS_IN)?,
+        &read_repo_file(REQUIREMENTS)?,
+    ));
     if problems.is_empty() {
         return Ok(format!(
-            "check-workflows: {} workflow files; lane-guard trigger, fetch by SHA, action pins and CI build steps hold",
+            "check-workflows: {} workflow files; lane-guard trigger, fetch by SHA, action pins, CI \
+             build steps and hashed pip installs hold",
             files.len()
         ));
     }
@@ -136,6 +158,7 @@ pub fn check(files: &[(String, String)]) -> Vec<String> {
             }
         };
         check_pins(name, &doc, &mut out);
+        check_pip(name, &doc, &mut out);
         if name == GUARD {
             check_guard(&doc, &mut out);
         } else {
@@ -369,6 +392,144 @@ fn check_pins(name: &str, doc: &Node, out: &mut Vec<String>) {
             out.push(format!("{name} line {line}: `uses: {text}` {problem}"));
         }
     });
+}
+
+/// The one way a workflow installs Python packages.
+const PIP_INSTALL: &str =
+    "python -m pip install --require-hashes --only-binary \":all:\" -r .github/requirements-ci.txt";
+
+fn check_pip(name: &str, doc: &Node, out: &mut Vec<String>) {
+    doc.walk(&mut |key, node| {
+        if key != "run" {
+            return;
+        }
+        let Node::Str { text, line, .. } = node else {
+            return;
+        };
+        for command in text.lines() {
+            if let Some(problem) = pip_problem(command) {
+                out.push(format!(
+                    "{name} line {line}: `{}` {problem}; write `{PIP_INSTALL}`",
+                    command.trim()
+                ));
+            }
+        }
+    });
+}
+
+/// Why a shell line that runs `pip install` does not install the hashed lock file, or `None`
+/// (also for lines that do not install with pip).
+fn pip_problem(command: &str) -> Option<&'static str> {
+    let words: Vec<&str> = command
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']))
+        .collect();
+    let installs = words
+        .windows(2)
+        .any(|w| matches!(w[0], "pip" | "pip3") && w[1] == "install");
+    if !installs {
+        return None;
+    }
+    let has = |a: &str, b: &str| {
+        words.windows(2).any(|w| w[0] == a && w[1] == b)
+            || words.contains(&format!("{a}={b}").as_str())
+    };
+    if !words.contains(&"--require-hashes") {
+        Some("installs without --require-hashes")
+    } else if !has("--only-binary", ":all:") {
+        Some("may build a source distribution (no --only-binary :all:)")
+    } else if !has("-r", REQUIREMENTS) && !has("--requirement", REQUIREMENTS) {
+        Some("installs something other than .github/requirements-ci.txt")
+    } else {
+        None
+    }
+}
+
+/// Problems with the CI requirements: `in_text` is [`REQUIREMENTS_IN`], `txt` is
+/// [`REQUIREMENTS`].
+pub fn check_requirements(in_text: &str, txt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pins = Vec::new();
+    for (i, line) in in_text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line.split_once("==") {
+            Some((name, version)) if !name.trim().is_empty() && !version.trim().is_empty() => {
+                pins.push((package(name), version.trim().to_string()));
+            }
+            _ => out.push(format!(
+                "{REQUIREMENTS_IN} line {}: `{line}` must pin one exact version (`name==x.y.z`)",
+                i + 1
+            )),
+        }
+    }
+    // Packages of the generated file: `name==version [; marker] \` starts one, and the
+    // `--hash=sha256:<64 hex>` lines below it belong to it.
+    let mut locked: Vec<(String, String, usize)> = Vec::new();
+    let mut only_binary = false;
+    for line in txt.lines() {
+        let t = line.trim();
+        if t.split_whitespace().collect::<Vec<_>>() == ["--only-binary", ":all:"] {
+            only_binary = true;
+        }
+        if let Some(hash) = t.strip_prefix("--hash=sha256:") {
+            let hash = hash.trim_end_matches('\\').trim();
+            if let Some(last) = locked.last_mut()
+                && hash.len() == 64
+                && is_lower_hex(hash)
+            {
+                last.2 += 1;
+            }
+            continue;
+        }
+        if line.starts_with([' ', '#', '-']) || t.is_empty() {
+            continue;
+        }
+        let spec = t.split([';', ' ', '\\']).next().unwrap_or_default();
+        if let Some((name, version)) = spec.split_once("==") {
+            locked.push((package(name), version.to_string(), 0));
+        } else {
+            out.push(format!(
+                "{REQUIREMENTS}: `{t}` is not an exact pin; regenerate the file with the command at \
+                 its top"
+            ));
+        }
+    }
+    if !only_binary {
+        out.push(format!(
+            "{REQUIREMENTS}: lacks the line `--only-binary :all:`; regenerate it with \
+             --emit-build-options (the command at its top)"
+        ));
+    }
+    for (name, version, hashes) in &locked {
+        if *hashes == 0 {
+            out.push(format!(
+                "{REQUIREMENTS}: {name}=={version} has no --hash; regenerate the file with \
+                 --generate-hashes (the command at its top)"
+            ));
+        }
+    }
+    for (name, version) in &pins {
+        match locked.iter().find(|(n, _, _)| n == name) {
+            Some((_, v, _)) if v == version => {}
+            Some((_, v, _)) => out.push(format!(
+                "{REQUIREMENTS} has {name}=={v}, but {REQUIREMENTS_IN} pins {version}: regenerate \
+                 it with the command at its top"
+            )),
+            None => out.push(format!(
+                "{REQUIREMENTS} lacks {name}, which {REQUIREMENTS_IN} pins: regenerate it with the \
+                 command at its top"
+            )),
+        }
+    }
+    out
+}
+
+/// A package name in its normalized form (PEP 503: case and `-_.` do not matter).
+fn package(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace(['_', '.'], "-")
 }
 
 /// Why a `uses:` value (with its trailing comment) is not an acceptable pin, or `None`.
@@ -914,6 +1075,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - run: python -m pip install --require-hashes --only-binary ":all:" -r .github/requirements-ci.txt
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo check --workspace --exclude xtask --all-targets --locked
@@ -1196,7 +1358,7 @@ jobs:
         assert_caught(
             GUARD_OK,
             &impostor,
-            "ci.yml line 29: job 'stacked' would post a check named 'lane-guard'",
+            "ci.yml line 30: job 'stacked' would post a check named 'lane-guard'",
         );
         let by_id = CI_OK.replace("  lint:\n    name: lint\n", "  lane-guard:\n");
         assert_caught(
@@ -1342,7 +1504,7 @@ jobs:
         assert_caught(
             GUARD_OK,
             &skipped,
-            "ci.yml line 16: the step that runs `cargo check --workspace --exclude xtask --all-targets --locked` must not have an `if:`",
+            "ci.yml line 17: the step that runs `cargo check --workspace --exclude xtask --all-targets --locked` must not have an `if:`",
         );
         let longer = CI_OK.replace(
             "--exclude xtask --all-targets --locked\n",
@@ -1350,5 +1512,121 @@ jobs:
         );
         assert_ne!(longer, CI_OK);
         assert_eq!(problems(GUARD_OK, &longer), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_committed_requirements_are_current() {
+        let p = check_requirements(
+            &read_repo_file(REQUIREMENTS_IN).unwrap(),
+            &read_repo_file(REQUIREMENTS).unwrap(),
+        );
+        assert!(p.is_empty(), "check-workflows fails: {p:#?}");
+    }
+
+    #[test]
+    fn every_pip_install_uses_the_hashed_lock_file() {
+        for old in [
+            "python -m pip install \"ruff==${RUFF_VERSION}\"",
+            "python -m pip install \"pytest==${PYTEST_VERSION}\"",
+        ] {
+            let ci = CI_OK.replace(
+                "python -m pip install --require-hashes --only-binary \":all:\" -r .github/requirements-ci.txt",
+                old,
+            );
+            assert_caught(
+                GUARD_OK,
+                &ci,
+                &format!("ci.yml line 14: `{old}` installs without --require-hashes"),
+            );
+        }
+        let sdist = CI_OK.replace(" --only-binary \":all:\"", "");
+        assert_caught(GUARD_OK, &sdist, "may build a source distribution");
+        let other = CI_OK.replace(".github/requirements-ci.txt", "requirements.txt");
+        assert_caught(
+            GUARD_OK,
+            &other,
+            "installs something other than .github/requirements-ci.txt",
+        );
+        let in_block = CI_OK.replace(
+            "          cargo --version\n",
+            "          cargo --version\n          pip3 install --upgrade pip\n",
+        );
+        assert_caught(
+            GUARD_OK,
+            &in_block,
+            "ci.yml line 25: `pip3 install --upgrade pip` installs without --require-hashes",
+        );
+        let in_guard = GUARD_OK.replace(
+            "          git update-ref",
+            "          python3 -m pip install requests\n          git update-ref",
+        );
+        assert_caught(
+            &in_guard,
+            CI_OK,
+            "guard.yml line 21: `python3 -m pip install requests`",
+        );
+        for fine in [
+            "pip install --require-hashes --only-binary=:all: --requirement=.github/requirements-ci.txt",
+            "python3 -m pip install -r .github/requirements-ci.txt --only-binary ':all:' --require-hashes",
+            "echo pip installs nothing here",
+        ] {
+            assert_eq!(pip_problem(fine), None, "{fine}");
+        }
+    }
+
+    const IN_OK: &str = "# comment\npytest==9.2.0\nRuff==0.17.6  # the linter\n";
+    const TXT_OK: &str = "# This file was autogenerated by uv via the following command:\n\
+        #    uv pip compile ...\n\
+        --only-binary :all:\n\
+        \n\
+        colorama==0.4.6 ; sys_platform == 'win32' \\\n    \
+        --hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44\n    \
+        # via pytest\n\
+        pytest==9.2.0 \\\n    \
+        --hash=sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588 \\\n    \
+        --hash=sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b\n    \
+        # via -r .github/requirements-ci.in\n\
+        ruff==0.17.6 \\\n    \
+        --hash=sha256:0692088e6b33455572fb18465e891b443f196e98dc1986825685c77ff6f4c5ac\n    \
+        # via -r .github/requirements-ci.in\n";
+
+    #[test]
+    fn the_lock_file_must_match_the_pins_and_carry_hashes() {
+        assert_eq!(check_requirements(IN_OK, TXT_OK), Vec::<String>::new());
+        let bumped = IN_OK.replace("pytest==9.2.0", "pytest==9.3.0");
+        let p = check_requirements(&bumped, TXT_OK);
+        assert!(
+            p.iter().any(|m| m.contains(
+                ".github/requirements-ci.txt has pytest==9.2.0, but .github/requirements-ci.in pins 9.3.0"
+            )),
+            "{p:#?}"
+        );
+        let added = format!("{IN_OK}iniconfig==2.3.1\n");
+        let p = check_requirements(&added, TXT_OK);
+        assert!(p.iter().any(|m| m.contains("lacks iniconfig")), "{p:#?}");
+        let loose = IN_OK.replace("pytest==9.2.0", "pytest>=9");
+        let p = check_requirements(&loose, TXT_OK);
+        assert!(
+            p.iter()
+                .any(|m| m.contains("line 2: `pytest>=9` must pin one exact version")),
+            "{p:#?}"
+        );
+        let unhashed = TXT_OK.replace(
+            "    --hash=sha256:0692088e6b33455572fb18465e891b443f196e98dc1986825685c77ff6f4c5ac\n",
+            "",
+        );
+        assert_ne!(unhashed, TXT_OK);
+        let p = check_requirements(IN_OK, &unhashed);
+        assert!(
+            p.iter().any(|m| m.contains("ruff==0.17.6 has no --hash")),
+            "{p:#?}"
+        );
+        let any_binary = TXT_OK.replace("--only-binary :all:\n", "");
+        let p = check_requirements(IN_OK, &any_binary);
+        assert!(
+            p.iter()
+                .any(|m| m.contains("lacks the line `--only-binary :all:`")),
+            "{p:#?}"
+        );
     }
 }
