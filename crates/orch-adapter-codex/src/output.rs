@@ -179,7 +179,19 @@ fn classify(message: &str) -> Failure {
 
 /// An earlier warning may describe a previous attempt even without a JSON retry event.
 pub(crate) fn last_diagnostic(stderr: &str) -> &str {
-    stderr.trim_end().lines().next_back().unwrap_or_default()
+    let mut lines = stderr.trim_end().lines();
+    let last = lines.next_back().unwrap_or_default();
+    // A trailing retry interval continues the HTTP refusal immediately above it.
+    if let Some((name, value)) = last.trim_start().split_once(':')
+        && name.eq_ignore_ascii_case("retry-after")
+        && !value.trim().is_empty()
+        && value.trim().bytes().all(|b| b.is_ascii_digit())
+        && let Some(status) = lines.next_back()
+        && temporary_http_refusal(&status.to_ascii_lowercase()).is_some()
+    {
+        return status;
+    }
+    last
 }
 
 pub(crate) fn stream_error(event: &Value) -> (ErrorKind, Option<u16>) {
@@ -441,6 +453,47 @@ mod tests {
         }
         for message in ["request 429", "HTTP 4290", "status 1529", "HTTP 529abc"] {
             assert_eq!(classify(message), Failure::TaskFailed, "{message}");
+        }
+    }
+
+    #[test]
+    fn retry_after_belongs_only_to_the_adjacent_http_refusal() {
+        use crate::CodexAdapter;
+        use orch_harness::{EventBody, WorkerAdapter};
+
+        for (stderr, expected) in [
+            (
+                "HTTP 429 Too Many Requests\n  Retry-After: 60",
+                ErrorKind::RateLimit,
+            ),
+            (
+                "UsageLimitReached\nHTTP/2 529\r\nretry-after: 0\r\n",
+                ErrorKind::Overloaded,
+            ),
+            ("HTTP 429\nRetry-After: 60\nunauthorized", ErrorKind::Auth),
+            ("HTTP 429\nRetry-After: unauthorized", ErrorKind::Auth),
+            (
+                "HTTP 429\nworker exited\nRetry-After: 60",
+                ErrorKind::Unknown,
+            ),
+        ] {
+            assert_eq!(
+                Turn::default()
+                    .finish(false, stderr.as_bytes(), Rollout::default())
+                    .err()
+                    .map(|error| error.reason),
+                Some(failure(expected)),
+                "{stderr}"
+            );
+            let events = CodexAdapter.parse_stderr(stderr);
+            if expected == ErrorKind::Unknown {
+                assert!(events.is_empty(), "{stderr}");
+            } else {
+                assert!(
+                    matches!(&events[0].body, EventBody::Error(e) if e.kind == expected),
+                    "{stderr}"
+                );
+            }
         }
     }
 
