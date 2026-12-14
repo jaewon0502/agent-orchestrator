@@ -47,6 +47,12 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 toml = "1"
 unicode-normalization = "0.1"
+# Python source analysis for the non-executing stage's .py checks (crates/orch-engine/PORTING.md
+# §6 question 1, owner decision 2026-12-14). Ruff's parser crates are 0.0.x internal components
+# whose API can change in any release, so the version is pinned exactly; move all three together.
+ruff_python_ast = "=0.0.24"
+ruff_python_parser = "=0.0.24"
+ruff_text_size = "=0.0.24"
 
 # The skeleton crates declare the whole §5 graph before they use it, so that adding code later
 # leaves Cargo.lock as it is on lane branches. Cargo's unused-dependency lint would flag every
