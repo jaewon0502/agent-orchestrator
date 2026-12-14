@@ -264,23 +264,45 @@ fn problem(code: &str) -> Problem {
     Problem::new(code, "")
 }
 
+// agy puts a nested AGENTS.md or GEMINI.md into the model once the model
+// opens that folder, so the judge or worker could follow guidance nobody
+// reviewed. Look at every depth, with the same names orch hides from
+// workdirs and snapshots. Links are not followed. A folder that cannot be
+// listed may hold one. None: the workdir itself cannot be listed.
+fn rules_present(cwd: &Path) -> Option<bool> {
+    cwd.read_dir().ok()?;
+    let mut dirs = vec![(cwd.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = dirs.pop() {
+        let Ok(entries) = dir.read_dir() else {
+            return Some(true);
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return Some(true);
+            };
+            let rel = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if paths::is_workspace_rule_path(&CAPABILITY, &rel) {
+                return Some(true);
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => dirs.push((entry.path(), format!("{rel}/"))),
+                Ok(_) => {}
+                Err(_) => return Some(true),
+            }
+        }
+    }
+    Some(false)
+}
+
 pub(super) fn precheck(launch: &Launch) -> Vec<Problem> {
     let mut problems = vec![];
     if expected(launch).as_ref() != Some(launch) {
         problems.push(problem("invalid_agy_launch"));
     }
-    match launch.cwd.read_dir() {
-        Ok(mut entries) => {
-            if entries.any(|entry| {
-                entry.is_err()
-                    || entry.is_ok_and(|e| {
-                        paths::is_workspace_rule_path(&CAPABILITY, &e.file_name().to_string_lossy())
-                    })
-            }) {
-                problems.push(problem("workspace_rules_present"));
-            }
-        }
-        Err(_) => problems.push(problem("workspace_unavailable")),
+    match rules_present(&launch.cwd) {
+        Some(true) => problems.push(problem("workspace_rules_present")),
+        Some(false) => {}
+        None => problems.push(problem("workspace_unavailable")),
     }
     problems
 }

@@ -189,6 +189,48 @@ fn workspace_guidance_is_hidden_and_the_top_level_is_rechecked() {
 }
 
 #[test]
+fn nested_workspace_guidance_is_refused_at_any_depth() {
+    let (_tmp, l) = built(Role::R1);
+    let present = || {
+        AgyAdapter
+            .precheck(&l)
+            .iter()
+            .any(|p| p.code == "workspace_rules_present")
+    };
+    // Top-only names deeper down, ordinary files and a link loop are fine.
+    fs::create_dir_all(l.cwd.join("deep/_agents")).unwrap();
+    fs::write(l.cwd.join("deep/_agents/src.py"), b"").unwrap();
+    fs::write(l.cwd.join("deep/notes.md"), b"").unwrap();
+    symlink(".", l.cwd.join("deep/loop")).unwrap();
+    assert!(AgyAdapter.precheck(&l).is_empty());
+    for (top, name) in [
+        ("sub", "AGENTS.md"),
+        ("a", "b/c/Gemini.MD"),
+        ("rules", ".agents/rules/p0.md"),
+        ("hidden", "x/.Agent"),
+    ] {
+        let file = l.cwd.join(top).join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"").unwrap();
+        assert!(present(), "{top}/{name}");
+        fs::remove_dir_all(l.cwd.join(top)).unwrap();
+        assert!(AgyAdapter.precheck(&l).is_empty(), "{top}/{name}");
+    }
+    symlink("missing", l.cwd.join("deep/agents.md")).unwrap();
+    assert!(present());
+    fs::remove_file(l.cwd.join("deep/agents.md")).unwrap();
+    // A folder that cannot be listed may hold one.
+    let locked = l.cwd.join("deep/locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = fs::read_dir(&locked).is_err();
+    let refused = present();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(refused || !unreadable);
+    assert!(AgyAdapter.precheck(&l).is_empty());
+}
+
+#[test]
 fn init_checks_permissions_versions_model_cwd_and_sandbox() {
     for (role, mode) in [
         (Role::R0, "request-review"),
