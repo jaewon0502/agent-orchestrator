@@ -3041,6 +3041,7 @@ ML 목표의 구동 증거 블록 예:
 
 - **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `StatusJson` 스키마를 만드는 `schemars`이고 선택 기능 `schema`로만 들어오며 `xtask`만 켠다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`(§27.14, §30 X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`(§32.1).
 - **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`, 구조체 중복 필드를 거절하는 serde derive, 맵 안 중복 키를 거절하는 맵 역직렬화([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 6절)와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
+- **쓸 때도 같은 규칙:** 디코드가 거절하는 규칙(`TargetRef.id`가 그 종류의 id, `ActionSpec`은 `action`·`query`·`copy` 가운데 정확히 하나, `ActionRequest.params`는 그 `action`의 구조체)은 인코드도 같은 오류로 거절한다. 필드가 공개라 만든 뒤 고친 값도, 받는 쪽이 아니라 보내는 쪽에서 실패한다. `DisplayText`만은 거절하지 않고 고쳐 쓴다(§27.2 규칙 (1)).
 - **태그 유니언:** 변형마다 `kind` 필드를 둔다(`VerificationSpec.checks`, `UxEvent.body`, `ActionRequest.params`, `OutputBlock`).
 - **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, §27.4)만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`, `orch-contract`의 선택 기능 `schema`를 `xtask`가 켜서) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절 5번).
 - **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모에서 계산)이고, 메모 폴더는 `crates/orch-contract/changes/`다.
@@ -3057,7 +3058,7 @@ class TextOrigin(StrEnum):
     EXTERNAL = "external"  # 외부 데이터(웹, 데이터셋, 이슈 본문)
 
 class DisplayText:
-    text: str              # 엔진이 이미 청소함: session.clean_text(제어·ESC·OSC·방향·폭 없는·태그 문자 제거, 비밀값 가림)
+    text: str              # 엔진이 이미 청소함: session.clean_text(제어·ESC·OSC·방향·폭 없는·태그 문자 제거, 비밀값 가림). 계약 타입도 만들 때·읽을 때·쓸 때 터미널 제어 문자를 지운다(아래 규칙 (1))
     origin: TextOrigin
     tainted: bool          # origin이 MODEL·WORKER·EXTERNAL이면 늘 True
     truncated: bool = False
@@ -3078,7 +3079,7 @@ class PlainMessageRef:     # 키 + 엔진 인자만. text_args가 없어 Display
     args: Mapping[str, Scalar] = {}
 ```
 
-**`DisplayText` 규칙(코드로 강제, §31 I4):** (1) TUI는 제어 문자를 지운 평문(Ratatui `Span`·`Line`에 원문 그대로)으로만 그린다. 엔진이 청소한 뒤에도 TUI가 그리기 직전에 한 번 더 제어 문자를 거른다. (2) `DisplayText`에서 id를 뽑아 액션 대상으로 쓰지 않는다. 대상은 늘 `TargetRef`나 `TodoItem.actions`다. (3) 셸 실행·URL 열기에 쓰지 않고 원클릭 `[c]`도 달지 않는다(`[c]`는 `CommandSpec`과 URL에만, §26.9). 사람이 직접 고른 글의 복사(터미널 드래그, 마우스가 켜졌을 때 앱 안 고르기 + `Ctrl+C`)는 된다(U43). TUI가 스스로 클립보드에 넣지는 않는다. (4) `ActionSpec`, `CommandSpec`, `TargetRef`, `StatusJson`에는 안쪽 필드까지 `DisplayText`가 없다(`ActionSpec`의 문구는 `PlainMessageRef`). 0-B 시험이 계약 타입을 훑어 (4)를, Track B 시험이 위젯의 평문 그리기를 확인한다. 예전 복사 금지 원문은 [보관 문서 B8](docs/archive/SECURITY_BACKLOG_FUTURE.md#b8)에 있다.
+**`DisplayText` 규칙(코드로 강제, §31 I4):** (1) TUI는 제어 문자를 지운 평문(Ratatui `Span`·`Line`에 원문 그대로)으로만 그린다. 엔진이 청소한 뒤에도 TUI가 그리기 직전에 한 번 더 제어 문자를 거른다. 계약 타입도 지킨다: `DisplayText`는 만들 때(`new`), 디코드할 때, 인코드할 때 모두 터미널 제어 문자를 지운다(`orch_contract::text::strip_terminal_controls`). 끝까지 온 ESC·8비트 제어 시퀀스(CSI, OSC, DCS, SOS, PM, APC와 그 밖의 ESC 시퀀스)는 통째로, 끝나지 않은 것은 시작 문자만 지우고, `\n`을 뺀 C0·DEL·C1 제어 문자와 서식 문자(Unicode `Cf`: 방향 제어, 폭 없는 문자, 태그 문자, 소프트 하이픈 등)를 지우며, `\r\n`·`\r`·줄 구분·문단 구분 문자는 `\n`으로, 탭은 빈칸으로 바꾼다(이 줄바꿈·탭 처리는 참조 `session.clean_text`·`_strip_controls`와 같다). 참조 `_strip_controls`와 달리 사용자 정의 영역(`Co`)과 배정되지 않은(`Cn`) 문자는 터미널을 조작하지 못하므로 남긴다(`Cf` 구간 안의 배정되지 않은 자리만 지운다). 폭 없는 결합 문자(ZWJ·ZWNJ)도 `Cf`라 지워지므로 이모지 결합이나 ZWNJ가 필요한 문자의 모양이 바뀔 수 있다. 거절하지 않으므로 지저분한 로그 한 줄 때문에 스냅숏 전체를 못 읽고 화면 연결이 끊기는 일은 없다. 이 함수는 터미널 안전만 맡는다. 비밀값 가리기, NFKC, `‹›` 바꾸기는 여전히 엔진 청소(`clean_text`)가 한다. 인코드는 MODEL·WORKER·EXTERNAL 글의 `tainted`도 늘 True로 쓴다. (2) `DisplayText`에서 id를 뽑아 액션 대상으로 쓰지 않는다. 대상은 늘 `TargetRef`나 `TodoItem.actions`다. (3) 셸 실행·URL 열기에 쓰지 않고 원클릭 `[c]`도 달지 않는다(`[c]`는 `CommandSpec`과 URL에만, §26.9). 사람이 직접 고른 글의 복사(터미널 드래그, 마우스가 켜졌을 때 앱 안 고르기 + `Ctrl+C`)는 된다(U43). TUI가 스스로 클립보드에 넣지는 않는다. (4) `ActionSpec`, `CommandSpec`, `TargetRef`, `StatusJson`에는 안쪽 필드까지 `DisplayText`가 없다(`ActionSpec`의 문구는 `PlainMessageRef`). 0-B 시험이 계약 타입을 훑어 (4)를, Track B 시험이 위젯의 평문 그리기를 확인한다. 예전 복사 금지 원문은 [보관 문서 B8](docs/archive/SECURITY_BACKLOG_FUTURE.md#b8)에 있다.
 
 ### 27.3 상태 스냅숏 `Snapshot`
 
