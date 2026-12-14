@@ -11,9 +11,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 # A target directory shared with another worktree can give stale results (Cargo trusts mtimes).
 [ -z "${CARGO_TARGET_DIR:-}" ] || echo "warning: CARGO_TARGET_DIR is set ($CARGO_TARGET_DIR); a target directory shared with another worktree can give stale results" >&2
-# The versions CI pins (.github/workflows/ci.yml); a mismatch is a warning, not a failure.
-RUFF_PIN="0.17.6"
-PYTEST_PIN="9.2.0"
+# The versions CI installs (.github/requirements-ci.txt); a mismatch is a warning, not a failure.
+RUFF_PIN="$(sed -n 's/^ruff==\([^ ;]*\).*/\1/p' .github/requirements-ci.txt)"
+PYTEST_PIN="$(sed -n 's/^pytest==\([^ ;]*\).*/\1/p' .github/requirements-ci.txt)"
+[ -n "$RUFF_PIN" ] && [ -n "$PYTEST_PIN" ] || {
+  echo "cannot read the ruff and pytest pins from .github/requirements-ci.txt" >&2
+  exit 1
+}
 python3 - <<'PY' || exit 1
 import sys
 if sys.version_info < (3, 12):
