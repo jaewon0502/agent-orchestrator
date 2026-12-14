@@ -34,7 +34,12 @@
 //! A response with a `challenge` (`needs_confirm`) opens that challenge; `confirm{challenge_id}`
 //! then answers only for an open challenge, once, before its `expires_at` (DESIGN.md §27.5):
 //! an id the Mock never gave is `rejected` with `challenge_unknown`, a used or late one (at
-//! `expires_at` or after) with `confirm_expired`.
+//! `expires_at` or after) with `confirm_expired`. A confirm of an open challenge that no
+//! response answers is a broken scenario (`ClientError::Protocol`), not `refused`: the real
+//! engine would run the action the challenge holds.
+//!
+//! An answer applies whole or not at all: when a response's events do not go through the
+//! reducer, the state, the responses and the challenges stay as they were.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -624,12 +629,42 @@ impl EngineClient for MockEngine {
             .collect())
     }
 
-    /// The first unused response that matches; none gives `rejected` with `error.refused`.
-    /// A response's events go through the reducer; a scenario whose events it refuses is a
-    /// broken scenario, so that is a protocol error.
+    /// The first unused response that matches; none gives `rejected` with `error.refused`,
+    /// except for a confirm of an open challenge (see the crate docs). A response's events go
+    /// through the reducer; a scenario whose events it refuses is a broken scenario, so that is
+    /// a protocol error. Every request is recorded in [`MockEngine::requests`]; an error
+    /// changes nothing else.
     fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
         self.offline()?;
         self.requests.push(request.clone());
+        // The whole answer is worked out on a copy, which replaces the Mock only when every
+        // step succeeds: a broken scenario cannot leave a challenge used, a response used up
+        // or some of its events sent.
+        let mut next = self.clone();
+        let response = next.answer(request)?;
+        *self = next;
+        Ok(response)
+    }
+
+    fn query(
+        &mut self,
+        name: &str,
+        _args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.offline()?;
+        self.scenario
+            .queries
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ClientError::UnknownQuery(name.to_owned()))
+    }
+}
+
+impl MockEngine {
+    /// [`EngineClient::act`] after the request is recorded. On an error the caller drops
+    /// `self`, so the steps may change it in any order.
+    fn answer(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
+        let mut confirms = None;
         if let ActionParams::Confirm { challenge_id } = &request.params {
             match self.challenges.get_mut(challenge_id) {
                 None => {
@@ -648,7 +683,10 @@ impl EngineClient for MockEngine {
                         MessageKey::ErrorConfirmExpired,
                     ));
                 }
-                Some((_, used)) => *used = true,
+                Some((_, used)) => {
+                    *used = true;
+                    confirms = Some(challenge_id);
+                }
             }
         }
         let params = serde_json::to_value(&request.params)
@@ -671,6 +709,11 @@ impl EngineClient for MockEngine {
                         .is_none_or(|want| want.iter().all(|(k, v)| params.get(k) == Some(v)))
             });
         let Some(i) = found else {
+            if let Some(challenge_id) = confirms {
+                return Err(ClientError::Protocol(format!(
+                    "the scenario has no answer for the confirm of open challenge {challenge_id}"
+                )));
+            }
             return Ok(rejected(
                 &request.request_id,
                 "refused",
@@ -693,19 +736,6 @@ impl EngineClient for MockEngine {
             request_id: request.request_id.clone(),
             ..response
         })
-    }
-
-    fn query(
-        &mut self,
-        name: &str,
-        _args: &serde_json::Value,
-    ) -> Result<serde_json::Value, ClientError> {
-        self.offline()?;
-        self.scenario
-            .queries
-            .get(name)
-            .cloned()
-            .ok_or_else(|| ClientError::UnknownQuery(name.to_owned()))
     }
 }
 

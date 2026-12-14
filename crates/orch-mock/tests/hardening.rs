@@ -217,3 +217,69 @@ fn a_confirm_at_its_expires_at_is_late() {
     let r = mock.act(&confirm("c", &challenge.challenge_id)).unwrap();
     assert_eq!(r.status, ActionStatus::Accepted);
 }
+
+#[test]
+fn a_confirm_the_scenario_has_no_answer_for_is_a_scenario_error() {
+    let mut s = data("s5_undo_goal");
+    s["responses"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| r["match"]["action"] != "confirm");
+    let mut mock = MockEngine::from_json(&s.to_string()).unwrap();
+    mock.play_to_end().unwrap();
+    let challenge = mock.act(&undo_goal("u")).unwrap().challenge.unwrap();
+    let state = mock.state().clone();
+    let sent = mock.sent().len();
+    let unused = mock.unused_responses();
+    for id in ["c1", "c2"] {
+        // The real engine would run the undo; a Mock that says `refused` would show a screen
+        // the engine never gives. The challenge stays open, so the second try says the same.
+        let reply = mock.act(&confirm(id, &challenge.challenge_id));
+        assert!(
+            matches!(&reply, Err(ClientError::Protocol(m)) if m.contains("no answer")),
+            "{reply:?}"
+        );
+        assert_eq!(mock.state(), &state);
+        assert_eq!(mock.sent().len(), sent);
+        assert_eq!(mock.unused_responses(), unused);
+    }
+    assert_eq!(mock.requests().len(), 3, "every request is recorded");
+}
+
+#[test]
+fn an_answer_the_reducer_refuses_changes_nothing() {
+    let mut s = data("s5_undo_goal");
+    let i = s["responses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|r| r["match"]["action"] == "undo_goal")
+        .unwrap();
+    // The undo answer opens a challenge and then sends an event the reducer refuses.
+    s["responses"][i]["events"] = json!([
+        {"kind": "heartbeat"},
+        {"kind": "card_removed", "card_id": "C99999"}
+    ]);
+    let mut mock = MockEngine::from_json(&s.to_string()).unwrap();
+    mock.play_to_end().unwrap();
+    let state = mock.state().clone();
+    let sent = mock.sent().len();
+    let unused = mock.unused_responses();
+    let challenge_id = s["responses"][i]["response"]["challenge"]["challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let reply = mock.act(&undo_goal("u"));
+    assert!(matches!(&reply, Err(ClientError::Protocol(_))), "{reply:?}");
+    assert_eq!(
+        mock.state(),
+        &state,
+        "the heartbeat before the refused event"
+    );
+    assert_eq!(mock.sent().len(), sent);
+    assert_eq!(mock.unused_responses(), unused, "the answer is not used up");
+    // The challenge of the failed answer was never opened.
+    let r = mock.act(&confirm("c", &challenge_id)).unwrap();
+    assert_eq!(r.error.unwrap().code, "challenge_unknown");
+}
