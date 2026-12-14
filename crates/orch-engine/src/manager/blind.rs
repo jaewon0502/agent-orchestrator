@@ -423,10 +423,12 @@ pub fn run(
     }
     let parsed = parse(&response.message, snapshot.0.path());
     // This adapter reports no file reads, so a pass over a view that left a
-    // text file out cannot show it judged the whole change (DN-26). A FAIL
-    // stands on its own evidence. As in judge.py, DN-26 comes before DN-08.
+    // text file out cannot show it judged the whole change (DN-26). A cut
+    // file the prompt could not name fails closed the same way: it is never
+    // in `must_read`, yet the judge did not see it. A FAIL stands on its own
+    // evidence. As in judge.py, DN-26 comes before DN-08.
     if matches!(parsed, Ok((true, _)) | Err(PassWithHigh))
-        && !must_read(&view, snapshot.0.path()).is_empty()
+        && (view.unverified_cut || !must_read(&view, snapshot.0.path()).is_empty())
     {
         return Err(Unverified);
     }
@@ -602,6 +604,7 @@ GIT binary patch\nliteral 5\nMcmZ?wbhEHbM\n\nliteral 0\nHcmV?d00001\n\n";
         }
         fs::write(src.join("big.py"), &body).unwrap();
         fs::write(src.join("Cargo.lock"), "# lock").unwrap();
+        fs::write(src.join("late.py"), "late = 1\n").unwrap();
         let tree = git.collect_tree(&src, &CollectOpts::default()).unwrap();
         let card = Card::new(
             "C1",
@@ -631,12 +634,36 @@ GIT binary patch\nliteral 5\nMcmZ?wbhEHbM\n\nliteral 0\nHcmV?d00001\n\n";
             d.extend(std::iter::repeat_n(b'+', 100_000));
             d
         };
+        // DN-26: cut text files the prompt cannot name. A lock file of many
+        // lines takes the budget, deleted files fill the header list, and
+        // late.py is only counted in "... and N more files".
+        let padded = |header: &[u8]| {
+            let mut d = header.to_vec();
+            d.extend(body.lines().flat_map(|l| format!("+{l}\n").into_bytes()));
+            d
+        };
+        let mut past_the_list = padded(b"diff --git a/Cargo.lock b/Cargo.lock\n");
+        for i in 0..250 {
+            past_the_list.extend(
+                format!("diff --git a/d{i}.py b/d{i}.py\ndeleted file mode 100644\n").bytes(),
+            );
+        }
+        past_the_list.extend(b"diff --git a/late.py b/late.py\n+late = 1\n");
+        let (text, view) =
+            prompt("add big", &card.spec, "rubric", "passed", &past_the_list).unwrap();
+        assert!(text.contains(" more files") && view.named_cut_paths == ["Cargo.lock"]);
+        // A path that is not UTF-8 cannot be named for the snapshot.
+        let latin1_path = padded(b"diff --git \"a/caf\\351.py\" \"b/caf\\351.py\"\n");
         let fail = r#"{"verdict":"FAIL","findings":[{"severity":"medium","text":"too big"}],"repro_tests":[]}"#;
         let high = r#"{"verdict":"PASS","findings":[{"severity":"high","text":"too big"}],"repro_tests":[]}"#;
         for (diff, reply, expected) in [
             (&diff, PASS, Err(Unverified)),
             (&diff, fail, Ok(false)),
             (&lock_only, PASS, Ok(true)),
+            (&past_the_list, PASS, Err(Unverified)),
+            (&past_the_list, fail, Ok(false)),
+            (&latin1_path, PASS, Err(Unverified)),
+            (&latin1_path, high, Err(Unverified)),
             // As in judge.py, an unread cut file comes before DN-08.
             (&diff, high, Err(Unverified)),
             (&lock_only, high, Err(PassWithHigh)),
