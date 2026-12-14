@@ -113,6 +113,8 @@ pub struct QuotaAccount {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ScenarioError {
+    /// The file cannot be read, or the name given to [`MockEngine::load`] is not a scenario
+    /// name.
     Read(String),
     Parse(String),
     /// `after_s` goes back or is not finite.
@@ -204,8 +206,15 @@ pub struct MockEngine {
 }
 
 impl MockEngine {
-    /// Load `scenarios/<name>.json`.
+    /// Load `scenarios/<name>.json`. `name` is a file name without `.json` (ASCII letters,
+    /// digits, `_` and `-`), never a path: a name with `/`, `\`, `.` or another character is a
+    /// `Read` error, so no name reads a file outside [`scenario_dir`].
     pub fn load(name: &str) -> Result<Self, ScenarioError> {
+        if !is_scenario_name(name) {
+            return Err(ScenarioError::Read(format!(
+                "{name:?} is not a scenario name (ASCII letters, digits, `_` and `-`)"
+            )));
+        }
         let path = scenario_dir().join(format!("{name}.json"));
         let text = std::fs::read_to_string(&path)
             .map_err(|e| ScenarioError::Read(format!("{}: {e}", path.display())))?;
@@ -458,6 +467,14 @@ impl MockEngine {
 
 fn parse(text: &str) -> Result<Scenario, ScenarioError> {
     serde_json::from_str(text).map_err(|e| ScenarioError::Parse(e.to_string()))
+}
+
+/// A file name in [`scenario_dir`] without `.json`: never a path.
+fn is_scenario_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// The first limit row the scenario writes that the Mock would not derive, as (account, why):
