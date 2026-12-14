@@ -36,7 +36,8 @@
 //! an id the Mock never gave is `rejected` with `challenge_unknown`, a used or late one (at
 //! `expires_at` or after) with `confirm_expired`. A confirm of an open challenge that no
 //! response answers is a broken scenario (`ClientError::Protocol`), not `refused`: the real
-//! engine would run the action the challenge holds.
+//! engine would run the action the challenge holds. Each challenge must have a fresh id,
+//! even after the previous one expires or is used.
 //!
 //! An answer applies whole or not at all: when a response's events do not go through the
 //! reducer, the state, the responses and the challenges stay as they were.
@@ -44,7 +45,7 @@
 //! The query answers and `match.params` are free JSON, read with the contract's rule that an
 //! object gives each key once (DESIGN.md §27.1).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -731,8 +732,13 @@ impl MockEngine {
             response, events, ..
         } = self.scenario.responses[i].clone();
         if let Some(c) = &response.challenge {
-            self.challenges
-                .insert(c.challenge_id.clone(), (c.expires_at, false));
+            let Entry::Vacant(slot) = self.challenges.entry(c.challenge_id.clone()) else {
+                return Err(ClientError::Protocol(format!(
+                    "the scenario reuses challenge id {}",
+                    c.challenge_id
+                )));
+            };
+            slot.insert((c.expires_at, false));
         }
         for body in events {
             self.send_scripted(body, self.now)

@@ -254,6 +254,94 @@ fn a_confirm_the_scenario_has_no_answer_for_is_a_scenario_error() {
     assert_eq!(mock.requests().len(), 3, "every request is recorded");
 }
 
+fn two_undo_challenges(second_id: Option<&str>) -> MockEngine {
+    let mut s = data("s5_undo_goal");
+    let answers = s["responses"].as_array_mut().unwrap();
+    // Keep the focus on confirmation by leaving the goal unchanged between requests.
+    for answer in answers.iter_mut() {
+        answer["events"] = json!([]);
+    }
+    answers.extend_from_within(..);
+    let deadline = answers[0]["response"]["challenge"]["expires_at"]
+        .as_f64()
+        .unwrap();
+    answers[2]["response"]["challenge"]["expires_at"] = json!(deadline + 100.0);
+    answers[2]["events"] = json!([{"kind": "heartbeat"}]);
+    if let Some(id) = second_id {
+        answers[2]["response"]["challenge"]["challenge_id"] = json!(id);
+        answers[3]["match"]["params"]["challenge_id"] = json!(id);
+    }
+    let mut mock = MockEngine::from_json(&s.to_string()).unwrap();
+    mock.play_to_end().unwrap();
+    mock
+}
+
+#[test]
+fn a_reused_challenge_id_cannot_reopen_a_consumed_confirmation() {
+    let mut mock = two_undo_challenges(None);
+    let id = mock
+        .act(&undo_goal("u1"))
+        .unwrap()
+        .challenge
+        .unwrap()
+        .challenge_id;
+    assert_eq!(
+        mock.act(&confirm("c1", &id)).unwrap().status,
+        ActionStatus::Accepted
+    );
+    let state = mock.state().clone();
+    let sent = mock.sent().len();
+    let unused = mock.unused_responses();
+    let reply = mock.act(&undo_goal("u2"));
+    assert!(
+        matches!(&reply, Err(ClientError::Protocol(m)) if m.contains(&id)),
+        "{reply:?}"
+    );
+    assert_eq!(mock.requests().len(), 3);
+    assert_eq!(mock.state(), &state);
+    assert_eq!(mock.sent().len(), sent);
+    assert_eq!(mock.unused_responses(), unused);
+    let retry = mock.act(&confirm("c2", &id)).unwrap();
+    assert_eq!(retry.error.unwrap().code, "confirm_expired");
+    assert_eq!(mock.unused_responses(), unused);
+}
+
+#[test]
+fn a_reused_challenge_id_cannot_extend_an_open_or_expired_confirmation() {
+    let mut mock = two_undo_challenges(None);
+    let first = mock.act(&undo_goal("u1")).unwrap().challenge.unwrap();
+    assert!(matches!(
+        mock.act(&undo_goal("u2")),
+        Err(ClientError::Protocol(_))
+    ));
+    mock.advance(first.expires_at - mock.now()).unwrap();
+    assert!(matches!(
+        mock.act(&undo_goal("u3")),
+        Err(ClientError::Protocol(_))
+    ));
+    let late = mock.act(&confirm("c", &first.challenge_id)).unwrap();
+    assert_eq!(late.error.unwrap().code, "confirm_expired");
+}
+
+#[test]
+fn a_fresh_challenge_id_can_confirm_the_same_action_again() {
+    let mut mock = two_undo_challenges(Some("second"));
+    let first = mock.act(&undo_goal("u1")).unwrap().challenge.unwrap();
+    assert_eq!(
+        mock.act(&confirm("c1", &first.challenge_id))
+            .unwrap()
+            .status,
+        ActionStatus::Accepted
+    );
+    let next = mock.act(&undo_goal("u2")).unwrap().challenge.unwrap();
+    assert_eq!(next.challenge_id, "second");
+    assert_eq!(
+        mock.act(&confirm("c2", &next.challenge_id)).unwrap().status,
+        ActionStatus::Accepted
+    );
+    assert!(mock.unused_responses().is_empty());
+}
+
 #[test]
 fn an_answer_the_reducer_refuses_changes_nothing() {
     let mut s = data("s5_undo_goal");
