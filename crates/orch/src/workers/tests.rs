@@ -428,3 +428,42 @@ fn the_pool_reports_each_started_turn_once_for_the_admission_gate() {
     assert_eq!(next(|| pool.try_join()).attempt_id, "A1");
     assert!(pool.initialized().is_empty());
 }
+
+#[test]
+fn dropping_the_pool_stops_a_running_worker_before_joining_it() {
+    use std::os::unix::process::CommandExt;
+    let Scratch(ref paths) = Scratch::new();
+    let route = &offerings()[0];
+    let mut pool = InFlight::new(paths);
+    let worker = fakes().bind(paths, "C00001", route).unwrap().unwrap();
+    let (spawned, leader) = mpsc::channel();
+    let (sent, ended) = mpsc::channel();
+    pool.launch(worker, "A1", move |bound, _| {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let entered = bound.group.enter(child.id());
+        spawned.send(child.id()).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        let mut stopped = true;
+        while !leader_exited(child.id()) {
+            if Instant::now() >= deadline {
+                stopped = false;
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(entered);
+        child.wait().unwrap();
+        sent.send(stopped).unwrap();
+        WorkResult::Infra(Transient)
+    })
+    .unwrap();
+    leader.recv_timeout(LIMIT).unwrap();
+    // A supervisor that unwinds must not wait out the whole turn.
+    drop(pool);
+    assert_eq!(ended.try_recv(), Ok(true));
+}

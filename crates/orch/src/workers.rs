@@ -228,7 +228,8 @@ impl Pool for ManagedPool {
 
 /// One instance per manager lock. Start each job as admission permits, poll
 /// completions on the manager thread, and drain before unlocking. Dropping
-/// joins even during unwinding so a worker cannot outlive its supervisor.
+/// stops each worker's group first and then joins, even during unwinding, so
+/// a worker cannot outlive its supervisor.
 pub struct InFlight {
     paths: StatePaths,
     active: Vec<Active>,
@@ -390,6 +391,15 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
+        // Workers still run here only when the supervisor ends early (a panic
+        // or an early return). End them all first (SIGINT and its 30 s grace,
+        // then SIGTERM and its 10 s grace, then SIGKILL) so the join does not
+        // wait out whole turns while the installation lock is still held. The
+        // stops run side by side: a turn that ignores SIGINT and SIGTERM holds
+        // the drop for about 40 s, not until it ends.
+        for active in &self.active {
+            active.group.stop();
+        }
         for active in self.active.drain(..) {
             let _ = active.thread.join();
         }
