@@ -287,12 +287,24 @@ impl HumanServer {
         prepare_socket_dir(dir)?;
         remove_stale_socket(path)?;
         let listener = bind_private(path)?;
+        Self::from_bound(path, listener, handler, opts)
+    }
+
+    /// Wraps a freshly bound listener once its socket file passes the check. The server, whose
+    /// `Drop` unlinks the file it recorded, exists only after that: a file that fails the
+    /// check is not known to be the socket we bound and is never removed on our account.
+    fn from_bound(
+        path: &Path,
+        listener: UnixListener,
+        handler: Arc<dyn Handler>,
+        opts: ServerOptions,
+    ) -> io::Result<Self> {
         let meta = std::fs::symlink_metadata(path)?;
-        let file_id = (meta.dev(), meta.ino());
+        verify_socket(&meta)?;
         let server = Self {
             path: path.to_path_buf(),
             listener,
-            file_id,
+            file_id: (meta.dev(), meta.ino()),
             shared: Arc::new(Shared {
                 handler,
                 opts,
@@ -301,7 +313,6 @@ impl HumanServer {
                 conns: AtomicUsize::new(0),
             }),
         };
-        verify_socket(&meta)?;
         server.listener.set_nonblocking(true)?;
         Ok(server)
     }
@@ -1463,6 +1474,27 @@ mod tests {
         assert!(path.exists());
         drop(server);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_socket_file_that_fails_the_check_is_left_alone() {
+        let dir = tempfile::Builder::new()
+            .prefix("hs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("orch.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // Something else now sits where the socket was bound.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"not ours").unwrap();
+        let opts = ServerOptions::new(Arc::new(|_: &UnixStream| {
+            ctx(PeerLevel::Operate, &[], None)
+        }));
+        let err = HumanServer::from_bound(&path, listener, Arc::new(Fake::default()), opts)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not ours");
     }
 
     #[test]
