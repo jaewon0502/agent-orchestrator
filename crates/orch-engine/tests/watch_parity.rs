@@ -87,8 +87,9 @@ const MANAGERS: &[(&str, &str)] = &[
 ];
 
 /// What a stale lock's pid may run once another process of the same user reuses it: a
-/// command that only mentions the manager, or a launch form `ps` cannot give back because
-/// a path in it holds white space (GA-3).
+/// command that only mentions the manager, an interpreter spelling `orch.launchd` never
+/// starts, or a launch form `ps` cannot give back because a path in it holds white space
+/// (GA-3).
 const NOT_MANAGERS: &[(&str, &str)] = &[
     ("echo", "echo __manager --resident-local"),
     ("orch", "orch status --resident-local __manager"),
@@ -123,6 +124,14 @@ const NOT_MANAGERS: &[(&str, &str)] = &[
     ("python3", "python3 -m orch.manager extra"),
     ("python3", "python3 -W -m orch.manager"),
     ("python", "python -m orch.manager.watch"),
+    ("bash", "/opt/venv/bin/python -m orch.manager"),
+    ("python3", "python3 -Im orch.manager"),
+    ("python3", "python3 -morch.manager"),
+    (
+        "python3",
+        "python3 --check-hash-based-pycs never -m orch.manager",
+    ),
+    ("python3.14d", "python3.14d -m orch.manager"),
     (
         "python3.14",
         "/Library/Application Support/py/bin/python3 -m orch.manager",
@@ -142,7 +151,9 @@ const NOT_MANAGERS: &[(&str, &str)] = &[
 const WHY: &[(&str, &str)] = &[
     (
         "GA-1",
-        "only `PYTHON [options] -m orch.manager` counts, as `orch.launchd` starts it",
+        "only `PYTHON [options] -m orch.manager` counts, as `orch.launchd` starts it, with an \
+         interpreter as the kernel short name too; spellings it never uses (`-Im`, long \
+         options, a debug build's name) do not",
     ),
     (
         "GA-2",
@@ -167,6 +178,14 @@ const DEPARTURES: &[Departure] = &[
     ("GA-1", "python3 -m pydoc orch.manager", false),
     ("GA-1", "python3 -m orch.manager extra", false),
     ("GA-1", "python3 -W -m orch.manager", false),
+    ("GA-1", "/opt/venv/bin/python -m orch.manager", false),
+    ("GA-1", "python3 -Im orch.manager", false),
+    (
+        "GA-1",
+        "python3 --check-hash-based-pycs never -m orch.manager",
+        false,
+    ),
+    ("GA-1", "python3.14d -m orch.manager", false),
     (
         "GA-2",
         "/usr/local/bin/orch __manager --resident-local R1 /usr/bin/python3",

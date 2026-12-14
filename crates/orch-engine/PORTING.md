@@ -136,6 +136,10 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 2. **P0 적합성·유료 시험 도구(`dev/`, 6,666줄).** CLI 동작을 보는 시험이라 언어와 상관없다. Python 판을 지울 때까지는 `orch-p0`를 그대로 쓰고, 지우는 PR 전에 `xtask`로 옮긴다([DESIGN.md](../../DESIGN.md) §28.1).
 3. **2026-12-07 점검에서 남은 소유자 결정 넷**(card_problem 보류의 unhold 거절, `blocked` 시도를 판정으로 보낼지, 단계 사다리 모양, 빈 후보의 수락 테스트만 병합)은 핵심 관리 루프 동작에 걸리므로 S5a 착수 전에 다시 꺼내 확정한다.
 4. **팀 B 합류 지점(S0b, S2b, S4).** `orch-harness`의 `WorkerAdapter` trait·정규화 이벤트(S0b)와 `orch-client`의 유닉스 소켓 전송·`ux_lease` 경계(S2b)는 `orch-adapter-codex`·`orch-tui` `EngineLink`와 맞물리므로 `c/` PR에서 팀 B와 먼저 맞춘다. S4 어댑터 이식 전에는 팀 B의 Python 판 실제 CLI 첫 실행 기록(결정 기록 4절 4번)을 받아 반영한다.
+5. **관리자 감시가 관리자를 알아보는 방법(`manager/watch.rs`).** `is_our_manager`는 `ps` 명령줄을 공백으로 나눈 결과가 실제 실행 형태(`PYTHON [옵션] -m orch.manager`, `orch __manager --resident-local REPO PYTHON`)와 정확히 맞을 때만 관리자로 본다(`tests/watch_parity.rs` GA-1~GA-3, PR #101). 두 가지가 남았다.
+   - 경로에 공백이 있으면 진짜 관리자도 알아보지 못한다. `ps`는 인자를 공백으로 이어 붙여 보여 주므로 `My Projects/.venv/bin/python` 같은 인터프리터, 그런 폴더에서 `cargo run`으로 띄운 `orch`, 공백이 든 `PYTHON` 인자는 원래 인자로 되돌릴 수 없다. 이때 감시는 "no live manager"로 판정해 신호를 보내지 않는다. 하트비트가 멈춘 관리자를 끝내지 못하니 launchd `KeepAlive`가 다시 띄워 주지도 않는다. 참조 구현은 이런 실행도 관리자로 봤다. uv가 관리하는 Python으로 만든 가상 환경은 `ps`에 가상 환경 경로가 그대로 찍혀 영향을 받고, Homebrew·Xcode 프레임워크 빌드와 그것으로 만든 가상 환경은 공백 없는 `Python.app` 경로가 찍혀 영향이 없다.
+   - 같은 사용자의 다른 진짜 관리자가 오래된 잠금의 pid를 다시 쓰면 구별하지 못한다. 다른 설치의 `python -m orch.manager`나 다른 저장소의 `orch __manager --resident-local R2 /abs/python`이 그렇다. 참조 구현도 같다.
+   - 고칠 방향은 둘이다. `ps` 대신 커널에서 인자를 하나씩 읽거나(macOS `sysctl` `KERN_PROCARGS2`, Linux `/proc/PID/cmdline`, 둘 다 NUL로 나뉜다), 프로세스 시작 시각을 잠금 파일 시각과 비교한다. 어느 쪽이든 `ProcRow`와 `peercheck`의 프로세스 표를 같이 고쳐야 한다. Rust 감시에는 아직 실제 `Runtime` 구현이 없으니 연결할 때 정하고, 그때까지는 모호하면 신호를 보내지 않는 쪽을 유지한다.
 
 ## 7. 검증
 
