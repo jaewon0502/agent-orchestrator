@@ -45,6 +45,22 @@ ruff check src tests scripts
 cargo --version
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+# Then every member on its own, as `cargo build -p <crate>` builds it. The workspace-wide
+# commands unify features (xtask turns on orch-contract's schema feature), so a crate that uses
+# a feature only another member turns on passes them and fails alone. CI runs the cheaper
+# `cargo check --workspace --exclude xtask`; this loop also catches unification between two
+# other members.
+members="$(cargo metadata --no-deps --format-version 1 --locked | python3 -c '
+import json, sys
+meta = json.load(sys.stdin)
+ids = set(meta["workspace_members"])
+print(" ".join(sorted(p["name"] for p in meta["packages"] if p["id"] in ids and p["name"] != "xtask")))
+')"
+[ -n "$members" ] || { echo "cargo metadata listed no workspace members" >&2; exit 1; }
+echo "cargo check, one crate at a time: $members"
+for member in $members; do
+  cargo check --quiet -p "$member" --all-targets --locked
+done
 cargo test --workspace --locked
 cargo run --quiet --locked -p xtask -- check-deps
 cargo run --quiet --locked -p xtask -- check-workflows

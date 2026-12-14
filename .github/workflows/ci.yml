@@ -54,6 +54,13 @@ jobs:
           cargo --version
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # xtask turns on orch-contract's schema feature, and Cargo unifies features across the
+      # members it builds. So the workspace-wide clippy above and cargo test miss a crate that
+      # uses schema-only items, and `cargo build -p orch` then fails. This step builds without
+      # xtask. The workspace-wide steps stay: only they compile the contract tests and the
+      # xtask tests that need the schema feature.
+      - name: Crates build without xtask's features
+        run: cargo check --workspace --exclude xtask --all-targets --locked
       - name: Dependency direction (docs/RUST_ARCHITECTURE.md section 5)
         run: cargo run --quiet --locked -p xtask -- check-deps
       - name: Workflow rules (xtask/src/workflows.rs)
