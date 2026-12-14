@@ -127,11 +127,12 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 | `tempfile` | `tempfile` | `orch-engine`, `orch-store`(dev), 어댑터 | `detect`·`cliver`·`gitops`·`runners` 임시 폴더와 전 크레이트 시험 |
 | `threading`, `queue`, `select`, `socket` | 표준 라이브러리 | `orch-engine`, `orch-client` | |
 | `secrets`, `uuid`, `datetime`, `shlex`, `configparser`, `difflib` | 표준 라이브러리·작은 자체 구현 | `orch-engine`, 어댑터 | `/dev/urandom`으로 토큰·UUIDv4, RFC3339 시각 변환, POSIX 셸 분리, pytest INI, 정책 unified diff. 별도 크레이트 없이 두어 `a2`에서 `Cargo.lock`이 바뀌지 않게 한다 |
-| `ast`, `tokenize` | 미정 | `orch-engine` | 6절 질문 1 |
+| `ast`, `tokenize` | 운영자 `python3` + 엔진에 실은 검사 스크립트(`manager/python_checks.py`) | `orch-engine` | 6절 질문 1의 (나). 검사마다 한 번 띄운다 |
 
 ## 6. 열린 질문
 
 1. **대상 저장소의 Python 소스 분석.** `checks/static.py`(1,354줄)와 `acceptance.py`는 사람 저장소의 Python 파일을 `ast`·`tokenize`로 해석한다. 선택지는 셋이다. (가) crates.io의 Python 해석기 크레이트: 새 문법에서 Python과 어긋날 위험이 있다. (나) 변경된 파일에 `.py`가 있을 때만 대상 저장소의 `python3`를 `-I -S`로 한 번 띄워(파일마다 띄우지 않고 stdin 배치 처리, 시간 제한·프로세스 그룹 종료) 엔진이 싣고 다니는 작은 검사 스크립트로 `ast`·`tokenize`를 돌린다: `ast`·PEP 263 인코딩 의미가 정확히 같고, Python 판이 이미 'R2의 Python이 관리 프로그램 것보다 새로우면 해석 못 함'(`python_unparsable`)을 걱정한 문제가 줄어든다. 저장소 코드는 실행하지 않지만 `-I -S`가 빠지면 가상 환경의 `.pth`가 돌 수 있으므로 이것을 시험으로 막고, Python 저장소인데 `python3`가 없으면 통과시키지 않고 `python_unparsable`로 실패한다(§27.8 '못 돌림 ≠ 통과'). (다) tree-sitter-python: C 빌드가 붙는다. S3에서 정하며 (나)를 먼저 검토한다.
+   - 2026-12-14 (나)로 정했다(PR #88). 비실행 단계는 검사마다 운영자 `python3`를 개인 복사 폴더에서 `-I -S -B -c`로 한 번 띄워 `static.scan`처럼 파일 전체를 해석하고 추가된 줄의 결과만 남긴다. 참조와 일부러 다른 점: 관리 프로그램이 아닌 운영자 Python의 문법 판과 `stdlib_module_names`를 쓴다. 색인용 다른 `.py`가 64 MiB를 넘으면 읽지 못한 것으로 본다. 로컬 Python이 없거나 Rust의 인코딩 선언 해석이 Python과 다르면 실패로 내지 않고 대기(Pending)로 둔다. 줄 규칙 실패가 이미 있어도 AST 검사를 돌려 실패 수가 참조와 같다.
 2. **P0 적합성·유료 시험 도구(`dev/`, 6,666줄).** CLI 동작을 보는 시험이라 언어와 상관없다. Python 판을 지울 때까지는 `orch-p0`를 그대로 쓰고, 지우는 PR 전에 `xtask`로 옮긴다([DESIGN.md](../../DESIGN.md) §28.1).
 3. **2026-12-07 점검에서 남은 소유자 결정 넷**(card_problem 보류의 unhold 거절, `blocked` 시도를 판정으로 보낼지, 단계 사다리 모양, 빈 후보의 수락 테스트만 병합)은 핵심 관리 루프 동작에 걸리므로 S5a 착수 전에 다시 꺼내 확정한다.
 4. **팀 B 합류 지점(S0b, S2b, S4).** `orch-harness`의 `WorkerAdapter` trait·정규화 이벤트(S0b)와 `orch-client`의 유닉스 소켓 전송·`ux_lease` 경계(S2b)는 `orch-adapter-codex`·`orch-tui` `EngineLink`와 맞물리므로 `c/` PR에서 팀 B와 먼저 맞춘다. S4 어댑터 이식 전에는 팀 B의 Python 판 실제 CLI 첫 실행 기록(결정 기록 4절 4번)을 받아 반영한다.

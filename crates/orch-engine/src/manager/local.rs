@@ -27,24 +27,8 @@ use crate::{cards, protected};
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const TAIL: usize = 8 * 1024;
-/// Bytes of a source the scan reads whole (up to four bytes per scanned character).
-const AST_LIMIT: usize = 4 * super::added::MAX_SCAN_CHARS;
-/// The node kinds and distinct strings of a parsed source, in the token shape of
-/// `ast.dump`, which grows about twenty times larger than the source.
-const AST_SUMMARY: &str = r#"import ast, sys
-tree = ast.parse(open(sys.argv[1], "rb").read(), type_comments=False)
-kinds, texts = set(), set()
-for node in ast.walk(tree):
-    kind = type(node).__name__
-    if kind == "Call" and isinstance(node.func, ast.Name):
-        kind = "Call(func=Name"
-    kinds.add(kind + "(")
-    for _, value in ast.iter_fields(node):
-        for item in value if isinstance(value, list) else [value]:
-            if isinstance(item, (str, bytes)):
-                texts.add(repr(item))
-sys.stdout.write(" ".join(["Module("] + sorted(kinds) + sorted(texts)))
-"#;
+/// The engine's whole-module Python checks (PORTING.md §6.1 (나)), run by `python_checks`.
+const PYTHON_CHECKS: &str = include_str!("python_checks.py");
 /// Preflight results by the hash of the interpreter and its installed
 /// modules, so that a manager does not repeat the pytest runs every tick.
 type Probe = (Vec<String>, String);
@@ -265,7 +249,6 @@ impl Pipe {
 struct Output {
     exit: i32,
     stdout: Vec<u8>,
-    stderr: Vec<u8>,
 }
 
 impl Local {
@@ -371,7 +354,6 @@ impl Local {
                 return Ok(Output {
                     exit,
                     stdout: out.buf,
-                    stderr: err.buf,
                 });
             }
         }
@@ -416,31 +398,40 @@ impl Local {
         })
     }
 
-    pub(super) fn parse_ast(&self, source: &[u8]) -> Result<String, Problem> {
-        if source.len() > AST_LIMIT {
-            return Err(Problem::Infra);
+    /// The interpreter alone, for the whole-module Python checks (no pytest preflight).
+    pub(super) fn static_only(python: &Path) -> Self {
+        Self {
+            python: python.to_owned(),
+            identity: String::new(),
+            shadows: Vec::new(),
+            stop: None,
         }
-        let dir = CopyDir::new()?;
-        fs::write(dir.work.join("input.py"), source)?;
-        let mut cmd = dir.command(&self.python)?;
-        // ast.parse(data) in the reference does not enable type comments.
-        cmd.args(["-I", "-S", "-B", "-c", AST_SUMMARY, "input.py"]);
-        // Each distinct string once, escaped at most four characters a byte.
-        let output = self.execute(cmd, PROBE_TIMEOUT, 4 * source.len() + 4096)?;
-        if output.exit != 0 {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let syntax = stderr.lines().last().is_some_and(|line| {
-                ["SyntaxError:", "IndentationError:", "TabError:"]
-                    .iter()
-                    .any(|prefix| line.starts_with(prefix))
-            });
-            return Err(if syntax {
-                Problem::Failed
-            } else {
-                Problem::Infra
-            });
-        }
-        String::from_utf8(output.stdout).map_err(|_| Problem::Infra)
+    }
+
+    /// Run the embedded Python checks on the input that `prepare` writes into a fresh
+    /// private directory. The outer error is `prepare`'s; the inner one is a refusal of
+    /// the run (any exit but a clean one, or more than `limit` bytes of output).
+    pub(super) fn python_checks<E>(
+        &self,
+        limit: usize,
+        prepare: impl FnOnce(&Path) -> Result<(), E>,
+    ) -> Result<Result<Vec<u8>, Problem>, E> {
+        let dir = match CopyDir::new() {
+            Ok(dir) => dir,
+            Err(problem) => return Ok(Err(problem)),
+        };
+        prepare(&dir.work)?;
+        Ok((|| {
+            let mut cmd = dir.command(&self.python)?;
+            // ast.parse(data) in the reference does not enable type comments. Isolated
+            // mode keeps the input directory off sys.path.
+            cmd.args(["-I", "-S", "-B", "-c", PYTHON_CHECKS]);
+            let output = self.execute(cmd, PROBE_TIMEOUT, limit)?;
+            if output.exit != 0 {
+                return Err(Problem::Infra);
+            }
+            Ok(output.stdout)
+        })())
     }
 
     fn probe(&mut self) -> Result<(), Problem> {
@@ -677,15 +668,31 @@ mod tests {
         assert_eq!(dir.report(&path, tail, true), Err(Problem::Failed));
     }
 
+    /// One product file through the embedded checks: its result object.
+    fn check_one(local: &Local, source: &[u8]) -> Result<serde_json::Value, Problem> {
+        let out = local
+            .python_checks(4 * source.len() + 4096, |work| {
+                fs::create_dir(work.join("files"))?;
+                fs::write(work.join("files/0"), source)?;
+                fs::write(work.join("paths"), b"m.py\0")?;
+                fs::write(
+                    work.join("manifest.json"),
+                    r#"{"index": false, "files": [{"path": "m.py", "file": 0, "product": true,
+                    "hijack": false, "imports_product": false, "diff": null}]}"#,
+                )
+            })
+            .unwrap()?;
+        let mut all: Vec<serde_json::Value> = serde_json::from_slice(&out).unwrap();
+        Ok(all.remove(0))
+    }
+
     #[test]
-    fn a_large_source_parses_within_the_scan_limit() {
+    fn a_large_source_is_checked_within_the_scan_limit() {
         let Some(local) = test_local() else { return };
-        // About 1.2 MB, whose full dump would be twenty times larger.
-        let source = "x = 1\nprint(x)\n".repeat(80_000);
-        let summary = local.parse_ast(source.as_bytes()).unwrap();
-        assert!(summary.starts_with("Module(") && summary.contains(" Assign("));
-        assert!(summary.contains("Call(func=Name(") && summary.contains("'print'"));
-        assert!(summary.len() < 1024);
+        let source = "x = 1\nprint(x)\n".repeat(80_000) + "import pytest\n";
+        let found = check_one(&local, source.as_bytes()).unwrap();
+        assert_eq!(found["parsed"], true);
+        assert_eq!(found["keys"], serde_json::json!(["import_pytest"]));
     }
 
     #[test]
@@ -768,7 +775,6 @@ mod tests {
         assert_eq!(result.exit, 0);
         assert_eq!(result.stdout.len(), TAIL);
         assert!(result.stdout.ends_with(b"end"));
-        assert_eq!(result.stderr.len(), TAIL);
     }
 
     #[test]
@@ -837,18 +843,20 @@ def test_red():
                 Err(Problem::Invalid)
             ));
         }
-        assert!(
-            local
-                .parse_ast(b"raise RuntimeError('not executed')")
-                .unwrap()
-                .contains("Raise")
+        let found = check_one(&local, b"raise RuntimeError('not executed')").unwrap();
+        assert_eq!(
+            (&found["parsed"], &found["keys"]),
+            (&true.into(), &serde_json::json!([]))
         );
-        assert!(local.parse_ast(b"# type: ignored\nx = 1").is_ok());
-        assert_eq!(local.parse_ast(b"def broken("), Err(Problem::Failed));
+        assert_eq!(
+            check_one(&local, b"# type: ignored\nx = 1").unwrap()["parsed"],
+            true
+        );
+        assert_eq!(check_one(&local, b"def broken(").unwrap()["parsed"], false);
         let paths = StatePaths::new(root.path().to_owned());
         fs::write(paths.stop_request(), []).unwrap();
         let local = local.clone().with_stop(&paths);
         assert!(local.interrupted());
-        assert_eq!(local.parse_ast(b"pass"), Err(Problem::Infra));
+        assert_eq!(check_one(&local, b"pass"), Err(Problem::Infra));
     }
 }

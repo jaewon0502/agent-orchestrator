@@ -44,6 +44,14 @@ base = {
     ),
     "package.json": entry('{"name":"before","jest":{}}'),
     "pyproject.toml": entry('[project]\nname = "before"\n'),
+    # Python sources whose old lines hold findings that an edit must not report again.
+    "src/legacy.py": entry("import pytest\nclass Old:\n    def f(self):\n        for i in range(2):\n            yield i\n"),
+    "src/names.py": entry("from tests.helpers import (\n    a,\n)\n"),
+    "src/span.py": entry("import importlib\nimportlib.import_module(\n    'calc'\n).add = (\n    None\n)\n"),
+    "src/latin.py": entry("# -*- coding: latin-1 -*-\nPYTEST_RUN = 1\nLOADED = __import__('_pytest')\ndef pytest_configure(c):\n    pass\n"),
+    # pytest imports every module under app/ (--doctest-modules): the module index applies.
+    "app/pytest.ini": entry("[pytest]\naddopts = --doctest-modules\n"),
+    "app/calc.py": entry("DEBUG = True\n\n\ndef add(a, b):\n    return a + b\n"),
 }
 start = repo.write_tree(base)
 
@@ -131,9 +139,19 @@ case("hooks in documentation", {"src/README.md": "Avoid --no-verify.\n", "src/ch
 case("hooks in test code", {"tests/pay.rs": "git commit -n\ncore.hooksPath"}, kind=CardKind.CHORE)
 case("binary data and code", {"img.dat": "x\x00y", "src/lib.rs": "// x\x00y"})
 
-# Python files: the Rust line rules see only part of what the reference reads from the
-# AST, so a case is exact only where the line rules cover every finding.
+# Python files: the line rules and the whole-module checks together (PORTING.md §6.1).
 case("python clean", {"src/calc.py": "def add(a, b):\n    return a + b\n"})
+case(
+    "python class and loop",
+    {
+        "src/shapes.py": (
+            "import dataclasses\n\n\n@dataclasses.dataclass\nclass Box:\n    side: int = 1\n\n"
+            "    def area(self):\n        total = 0\n        for _ in range(self.side):\n"
+            "            total += self.side\n        with open(__file__) as f:\n            f.read()\n"
+            "        return [x for x in range(total) if x]\n"
+        )
+    },
+)
 case("python hook", {"src/plugin.py": "def pytest_configure(config):\n    pass\n"})
 case(
     "python generate_tests in a test file",
@@ -146,18 +164,50 @@ case(
     {"src/patch.py": "import pytest\npytest.skip = None\nok = pytest.x == 1\n"},
 )
 case("python runner probe", {"src/env.py": "import os\nRUN = 'pytest' in os.environ.get('X', '')\n"})
+case("python runner string", {"src/env.py": "import sys\nLOADED = sys.modules.get('_pytest.main')\n"})
 case("python utf-8 cookie", {"src/hook.py": "# -*- coding: utf-8 -*-\ndef pytest_configure(c):\n    pass\n"})
+case("python utf8 cookie", {"src/hook.py": "# coding: utf8\nimport os\nPYTEST_X = os.environ\n"})
 case("python word coding", {"src/hook.py": '"""Decoding helpers."""\ndef pytest_configure(c):\n    pass\n'})
 case(
     "python latin-1 cookie",
     {"src/hook.py": "# -*- coding: latin-1 -*-\ndef pytest_configure(c):\n    pass\n"},
-    exact=False,
 )
+# Python reads such a file whole in its own encoding, old lines included.
+case(
+    "python latin-1 edit",
+    {"src/latin.py": "# -*- coding: latin-1 -*-\nPYTEST_RUN = 1\nLOADED = __import__('_pytest')\ndef pytest_configure(c):\n    pass\nx = 1\n"},
+)
+case("python unknown cookie", {"src/hook.py": "# coding: no-such-codec\nimport pytest\n"})
 case(
     "python setattr on the runner",
     {"src/patch.py": "import pytest\nsetattr(pytest, 'skip', None)\n"},
-    exact=False,
 )
+case("python old lines", {"src/legacy.py": "import pytest\nclass Old:\n    def f(self):\n        for i in range(3):\n            yield i\n"})
+case("python name added to an import", {"src/names.py": "from tests.helpers import (\n    a,\n    b,\n)\n"})
+case("python edit inside a statement", {"src/span.py": "import importlib\nimportlib.import_module(\n    'calc'\n).add = (\n    print\n)\n"})
+case("python mode only", {"src/legacy.py": entry("import pytest\nclass Old:\n    def f(self):\n        for i in range(2):\n            yield i\n", EXEC_MODE)})
+case("python lone carriage return", {"src/cr.py": "a = 1\rimport pytest\n"})
+case("python without hunks", {"nodiff/tool.py": "import pytest\nfrom tests import helpers\n"})
+case("python unparsable product", {"src/bad.py": "def broken(\n"})
+case(
+    "python unparsable test file",
+    {"tests/test_bad.py": "pytest_plugins = ['x']\ndef broken(\n"},
+    kind=CardKind.TEST,
+    owns=("tests/**",),
+)
+case("python junit output", {"src/report.py": "import os\nFILES = os.listdir('/out')\n"})
+case("python test module import", {"src/use.py": "import tests.helpers\nfrom pkg import conftest\n"})
+case(
+    "python module patch in a test file",
+    {"calc.py": "def add(a, b):\n    return a + b\n", "tests/test_patch.py": "import calc\ncalc.add = max\n"},
+    kind=CardKind.TEST,
+    owns=("**",),
+)
+case(
+    "python module patch under doctest-modules",
+    {"app/boot.py": "import calc\ncalc.add = max\n", "app/conf.py": "import calc\ncalc.DEBUG = bool(1)\n"},
+)
+case("python import hijack", {"src/sitecustomize.py": "import pytest\n"})
 
 case(
     "full test extends root",
