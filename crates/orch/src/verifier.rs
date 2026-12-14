@@ -112,7 +112,7 @@ fn while_watching<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Group, while_watching};
+    use super::{Group, STOP_POLL, while_watching};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -137,17 +137,21 @@ mod tests {
     fn a_review_that_ends_first_neither_stops_nor_waits_for_the_poll() {
         let group = Arc::new(Group::default());
         let stopped = || false;
-        let start = Instant::now();
         // Each review outlasts the watcher's first check, so it is parked when
-        // the review ends; five unwoken polls would take a second.
+        // the review ends. An unwoken watcher holds every call for a whole
+        // poll, so the fastest of five calls tells the two apart even when a
+        // loaded runner slows some of them.
+        let mut fastest = Duration::MAX;
         for _ in 0..5 {
             let review = || {
                 std::thread::sleep(Duration::from_millis(20));
                 7
             };
+            let start = Instant::now();
             assert_eq!(while_watching(Some(&stopped), &group, review), 7);
+            fastest = fastest.min(start.elapsed());
         }
-        assert!(start.elapsed() < Duration::from_millis(600));
+        assert!(fastest < STOP_POLL * 3 / 4, "fastest call took {fastest:?}");
         assert!(!group.stop_requested());
         assert_eq!(while_watching(None, &group, || 8), 8);
     }
