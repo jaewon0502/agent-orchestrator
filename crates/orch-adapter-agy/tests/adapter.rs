@@ -251,6 +251,47 @@ fn scrub_preserves_unrelated_files_and_never_follows_a_link() {
 }
 
 #[test]
+fn scrub_reopens_read_only_stores_and_cleans_past_a_stuck_entry() {
+    let (tmp, launch) = built(Role::R1);
+    let seat = launch.home_lock.as_deref().unwrap();
+    let cli = seat.join(".gemini/antigravity-cli");
+    let elsewhere = tmp.path().join("outside");
+    let locked = elsewhere.join("locked");
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let read_only = |path: &std::path::Path| {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    };
+    fs::create_dir_all(&locked).unwrap();
+    read_only(&locked);
+    fs::create_dir_all(cli.join("scratch/module/inner")).unwrap();
+    fs::write(cli.join("scratch/module/inner/file"), b"previous").unwrap();
+    symlink(&locked, cli.join("scratch/module/link")).unwrap();
+    read_only(&cli.join("scratch/module/inner"));
+    read_only(&cli.join("scratch/module"));
+    fs::create_dir_all(cli.join("cache")).unwrap();
+    fs::write(cli.join("cache/last_conversations.json"), b"previous").unwrap();
+    read_only(&cli.join("cache"));
+    prepare_home(&launch).unwrap();
+    assert!(!cli.join("scratch").exists());
+    assert!(!cli.join("cache/last_conversations.json").exists());
+    assert_eq!(mode(&locked), 0o555);
+
+    // A store behind a link stays and fails the turn, but every later
+    // store is still cleared for the next turn on this seat.
+    fs::remove_dir(cli.join("cache")).unwrap();
+    symlink(&elsewhere, cli.join("cache")).unwrap();
+    fs::write(elsewhere.join("last_conversations.json"), b"untouched").unwrap();
+    fs::create_dir_all(cli.join("brain")).unwrap();
+    fs::write(cli.join("brain/note"), b"previous").unwrap();
+    fs::create_dir_all(cli.join("bin")).unwrap();
+    fs::write(cli.join("bin/agentapi"), b"previous").unwrap();
+    assert!(prepare_home(&launch).is_err());
+    assert!(!cli.join("brain").exists() && !cli.join("bin/agentapi").exists());
+    assert!(elsewhere.join("last_conversations.json").is_file());
+    assert_eq!(mode(&locked), 0o555);
+}
+
+#[test]
 fn shim_accepts_only_the_pin_or_an_identical_path_install() {
     let (_tmp, mut spec) = spec(Role::R0);
     let root = spec.exe.parent().unwrap();
@@ -288,6 +329,41 @@ fn shim_accepts_only_the_pin_or_an_identical_path_install() {
     fs::write(&installed, b"synthetic 2").unwrap();
     assert!(!accepts(&wrap(&alias)));
     assert!(!accepts(&wrap(&installed)));
+}
+
+#[test]
+fn the_pinned_copy_wins_over_an_upgraded_agy_earlier_on_path() {
+    let (_tmp, mut spec) = spec(Role::R1);
+    let root = spec.exe.parent().unwrap().to_owned();
+    let (system, linked) = (root.join("system"), root.join("linked"));
+    for dir in [&system, &linked] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(&spec.exe, b"synthetic 1").unwrap();
+    fs::write(system.join("agy"), b"synthetic 2").unwrap();
+    for exe in [&spec.exe, &system.join("agy")] {
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    symlink(&spec.exe, linked.join("agy")).unwrap();
+    spec.source_env.insert(
+        "PATH".into(),
+        format!("{}:{}", system.display(), linked.display()),
+    );
+    let launch = AgyAdapter.build_launch(&spec).unwrap();
+    let shim = spec
+        .login_home
+        .as_ref()
+        .unwrap()
+        .join(".gemini/antigravity-cli/bin/agentapi");
+    let accepts = |exe: &std::path::Path| {
+        let text = format!("#!/bin/sh\nexec \"{}\" agentapi \"$@\"\n", exe.display());
+        AgyAdapter
+            .check_home_file(&launch, &shim, Some(&text))
+            .is_empty()
+    };
+    assert!(accepts(&spec.exe));
+    assert!(accepts(&linked.join("agy")));
+    assert!(!accepts(&system.join("agy")));
 }
 
 #[test]
@@ -334,6 +410,60 @@ fn unsafe_settings_rejected_before_launch_and_after_cli_rewrites() {
         fs::write(&file, content).unwrap();
         assert!(prepare_home(&l).is_err());
         fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn home_settings_may_only_repeat_what_orch_writes_for_the_session() {
+    for role in [Role::R0, Role::R1] {
+        let (_dir, l) = built(role);
+        let base = l.home_lock.as_deref().unwrap().join(".gemini");
+        let (own, other) = if role == Role::R0 {
+            ("request-review", "proceed-in-sandbox")
+        } else {
+            ("proceed-in-sandbox", "request-review")
+        };
+        let mut refused = vec![
+            json!({"hooks":{"PreToolUse":[{"command":"run"}]}}),
+            json!({"mcpServers":{"another":{}}}),
+            json!({"modelProvider":"gemini"}),
+            json!({"useG1Credits":true}),
+            json!({"enableTerminalSandbox":false}),
+            json!({"agentMode":"auto"}),
+            json!({"toolPermission":"Always_Proceed"}),
+            json!({"toolPermission":other}),
+            json!({"toolPermission":true}),
+        ];
+        let mut repeated = json!({
+            "useG1Credits": false,
+            "enableTerminalSandbox": true,
+            "toolPermission": own.to_uppercase().replace('-', "_"),
+            "hooks": {},
+            "mcpServers": {},
+            "preferences": {"size": 13},
+        });
+        if role == Role::R0 {
+            repeated["agentMode"] = json!("");
+        } else {
+            refused.push(json!({"agentMode":""}));
+        }
+        for name in ["antigravity-cli/settings.json", "config/config.json"] {
+            let file = base.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            for body in &refused {
+                fs::write(&file, body.to_string()).unwrap();
+                assert!(prepare_home(&l).is_err(), "{name} {body}");
+                assert!(
+                    !AgyAdapter
+                        .check_home_file(&l, &file, Some(&body.to_string()))
+                        .is_empty()
+                );
+            }
+            fs::write(&file, repeated.to_string()).unwrap();
+            prepare_home(&l).unwrap();
+            finish_home(&l).unwrap();
+            fs::remove_file(file).unwrap();
+        }
     }
 }
 
