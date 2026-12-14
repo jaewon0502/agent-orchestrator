@@ -1,0 +1,486 @@
+{
+  "about": "Screen 1 (U35, U42, §24.4): the blueprint's ② panel names the personal skills the engine matched to the goal by itself (an AI-auto field): only confirmed skills whose content hash the person confirmed, with no host tool needed; a skill disabled by the secret scan, one whose content changed since it was confirmed and one new and not yet confirmed are never applied, even where they would fit, and wait in the skills list behind one fyi line; a confirmed skill that does not fit the goal is not applied either (DESIGN.md §24.4, §25.2 ②, §27.14 PersonalSkill, Blueprint.applied_skills).",
+  "snapshot": {
+    "contract_version": "1.0",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "blueprint",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": null,
+        "playbook": "prototype",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765399940.0,
+        "updated_at": 1765399940.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": [
+        {
+          "item_id": "skills_confirm:scan",
+          "version": 1,
+          "kind": "skills_confirm",
+          "urgency": "fyi",
+          "level": "info",
+          "target": null,
+          "title": {
+            "key": "todo.skills_confirm.title",
+            "args": {
+              "new": 1,
+              "changed": 1
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765399970.0,
+          "actions": [
+            {
+              "query": "skills",
+              "key": "enter",
+              "label": {
+                "key": "view.skills",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            },
+            {
+              "action": "skills_confirm",
+              "key": "enter",
+              "label": {
+                "key": "action.skills_confirm.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        }
+      ]
+    },
+    "phase0": [
+      {
+        "goal_id": "G1",
+        "phase": "blueprint",
+        "input_text": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "attachments": [],
+        "folder": {
+          "path_display": "~/work/demo",
+          "kind": "empty",
+          "default_branch": null,
+          "dirty_files": null,
+          "manifests": [],
+          "languages": []
+        },
+        "approval_mode": "review_important",
+        "questions": [],
+        "blueprint": null,
+        "prepare": null,
+        "plan": null,
+        "countdown_deadline": null,
+        "failure": null
+      }
+    ],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 6,
+      "event": {
+        "kind": "phase0_update",
+        "session": {
+          "goal_id": "G1",
+          "phase": "blueprint",
+          "input_text": {
+            "text": "주말 해커톤용 동네 맛집 지도 데모",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "attachments": [],
+          "folder": {
+            "path_display": "~/work/demo",
+            "kind": "empty",
+            "default_branch": null,
+            "dirty_files": null,
+            "manifests": [],
+            "languages": []
+          },
+          "approval_mode": "review_important",
+          "questions": [],
+          "blueprint": {
+            "goal_id": "G1",
+            "version": 1,
+            "hash": "sha256:g1-v1",
+            "form": "web_app",
+            "form_label": null,
+            "summary": {
+              "headline": {
+                "text": "동네 맛집 지도",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              },
+              "sections": [
+                {
+                  "title": {
+                    "text": "데모 흐름",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "지도 열기 → 필터 → 상세",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                },
+                {
+                  "title": {
+                    "text": "화면",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  },
+                  "body": {
+                    "text": "지도, 목록, 상세 카드",
+                    "origin": "model",
+                    "tainted": true,
+                    "truncated": false
+                  }
+                }
+              ]
+            },
+            "contracts": {
+              "verification": {
+                "spec_version": 1,
+                "hash": "vs-g1-1",
+                "seed_check": "seed_smoke",
+                "checks": [],
+                "m1_checks": [],
+                "full_test": [],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {
+                  "demo": "must_fail"
+                },
+                "feature_map_checks": {
+                  "areas": [],
+                  "format_blocking": true,
+                  "max_bytes": 65536,
+                  "stale_to_judge": true
+                },
+                "ratchet": null
+              },
+              "environment": {
+                "env_id": "env-g1",
+                "hash": "env-g1-1",
+                "toolchains": [
+                  {
+                    "lang": "typescript",
+                    "manager": "npm",
+                    "version": "22"
+                  }
+                ],
+                "packages": [],
+                "lockfiles": [],
+                "external_api_mocks": [],
+                "env_policy": {
+                  "allow": [],
+                  "deny_patterns": [],
+                  "passthrough": []
+                },
+                "network": {
+                  "checks": "none",
+                  "install_registries": []
+                },
+                "gpu": {
+                  "cuda": false,
+                  "mps": false
+                },
+                "local_env": null,
+                "metric_docker": null
+              },
+              "work": {
+                "zones": [],
+                "milestones": [
+                  {
+                    "milestone": "M1",
+                    "role": "demo",
+                    "goal": {
+                      "text": "M1 demo",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M2",
+                    "role": "extend",
+                    "goal": {
+                      "text": "M2 extend",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  },
+                  {
+                    "milestone": "M3",
+                    "role": "accept_sweep",
+                    "goal": {
+                      "text": "M3 accept_sweep",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "done_when": [],
+                    "proofs": [],
+                    "hillclimb": null
+                  }
+                ],
+                "landing": {
+                  "target": "branch",
+                  "available": [
+                    "branch"
+                  ],
+                  "branch": "orch/G1",
+                  "remote": null,
+                  "auto_apply": false
+                },
+                "limits": {
+                  "preset": "reserve_20",
+                  "human_reserve_pct": 20,
+                  "time_box_min": null,
+                  "allow_api_fallback": false
+                }
+              }
+            },
+            "skeleton": [],
+            "approval_mode": "review_important",
+            "playbook": "prototype",
+            "playbook_reason": {
+              "key": "playbook.signal.hurry_words",
+              "args": {},
+              "text_args": {
+                "words": {
+                  "text": "해커톤 · 데모",
+                  "origin": "human",
+                  "tainted": false,
+                  "truncated": false
+                }
+              }
+            },
+            "playbook_auto": true,
+            "arena": null,
+            "guardrails": [],
+            "layers": [],
+            "states": [
+              "empty",
+              "loading",
+              "results",
+              "error"
+            ],
+            "transitions": [
+              {
+                "src": "empty",
+                "dst": "loading",
+                "required": false
+              },
+              {
+                "src": "loading",
+                "dst": "results",
+                "required": false
+              },
+              {
+                "src": "loading",
+                "dst": "error",
+                "required": false
+              }
+            ],
+            "origin": "model",
+            "made_by": null,
+            "created_at": 1765400006.0,
+            "confirmed": null,
+            "violations": [],
+            "field_origins": {
+              "form": "ai_decided",
+              "playbook": "ai_auto",
+              "contracts.verification.checks": "ai_auto",
+              "contracts.work.landing.target": "ai_auto",
+              "applied_skills": "ai_auto"
+            },
+            "eta": {
+              "stage": "blueprint",
+              "elapsed_s": 0,
+              "min_s": null,
+              "max_s": null,
+              "tier": "medium",
+              "provisional": true,
+              "overrun_reason": null,
+              "from_history": false
+            },
+            "applied_skills": [
+              "frontend-design",
+              "verify"
+            ]
+          },
+          "prepare": null,
+          "plan": null,
+          "countdown_deadline": null,
+          "failure": null
+        }
+      }
+    }
+  ],
+  "responses": [],
+  "queries": {
+    "skills": [
+      {
+        "skill_id": "K1",
+        "name": "frontend-design",
+        "source": "claude",
+        "sha256": "bde84ad97b076c9d903f2d730f0647d4adc6900cc5c06e4d662504b2604f4664",
+        "state": "confirmed",
+        "size_bytes": 6144,
+        "host_only_hint": null
+      },
+      {
+        "skill_id": "K2",
+        "name": "verify",
+        "source": "agents",
+        "sha256": "f09cb94c156165d949a795388648ce49eac2052c80f4968efd360c654fb1bb96",
+        "state": "confirmed",
+        "size_bytes": 2048,
+        "host_only_hint": null
+      },
+      {
+        "skill_id": "K3",
+        "name": "pdf-report",
+        "source": "codex",
+        "sha256": "5fa88926c68930b8c9cfb31a364c0298fac70e2a1e31326e5d9da15228f02bf4",
+        "state": "confirmed",
+        "size_bytes": 4096,
+        "host_only_hint": null
+      },
+      {
+        "skill_id": "K4",
+        "name": "release-notes",
+        "source": "claude",
+        "sha256": "a66eac2662376212305d27f5e636658693df5ec78dec69d669cdaf86cf67f537",
+        "state": "disabled",
+        "size_bytes": 1024,
+        "host_only_hint": null
+      },
+      {
+        "skill_id": "K5",
+        "name": "webapp-testing",
+        "source": "agents",
+        "sha256": "3c1f7e0a9b4d6e2f8a5c7b9d1e3f5a7c9b2d4f6e8a0c2e4f6a8b0d2f4e6a8c0e",
+        "state": "changed",
+        "size_bytes": 3072,
+        "host_only_hint": null
+      },
+      {
+        "skill_id": "K6",
+        "name": "react-patterns",
+        "source": "claude",
+        "sha256": "7e9a1c3e5b7d9f1a3c5e7b9d1f3a5c7e9b1d3f5a7c9e1b3d5f7a9c1e3b5d7f9a",
+        "state": "pending",
+        "size_bytes": 5120,
+        "host_only_hint": null
+      }
+    ]
+  }
+}
