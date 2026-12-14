@@ -98,6 +98,17 @@ fn row(f: &Registered, id: &str) -> read::CardRow {
     read::get_card(&f.conn, id).unwrap().unwrap()
 }
 
+/// The stored token counts of an attempt: NULL, not zero, when nothing was measured.
+fn tokens(f: &Registered, attempt: &str) -> (Option<i64>, Option<i64>) {
+    f.conn
+        .query_row(
+            "SELECT tokens_in, tokens_out FROM attempts WHERE id=?",
+            [attempt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
 #[test]
 fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
     use super::local_flow::{ReviewScript, TEST, pair};
@@ -755,6 +766,8 @@ fn unresolved_worker_directory_prevents_recovery_from_sending_a_second_attempt()
     let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
     assert_eq!(old.outcome.as_deref(), Some("superseded"));
     assert!(!old.counts_as_failure);
+    // The superseded attempt was never measured, so it is not stored as free (§12).
+    assert_eq!(tokens(&f, &attempt), (None, None));
     assert_eq!(pool.starts.borrow().len(), 1);
 }
 
@@ -798,5 +811,7 @@ fn restart_replays_the_durable_end_mark_after_a_failed_close() {
         read::list_attempts_for_card(&f.conn, CARD).unwrap().len(),
         1
     );
+    // The replayed end carries no usage, so the attempt counts as unmeasured (§12).
+    assert_eq!(tokens(&f, &pending[0].id), (None, None));
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
 }
