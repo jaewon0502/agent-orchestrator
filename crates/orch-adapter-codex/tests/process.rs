@@ -12,6 +12,9 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
+#[path = "process/schema.rs"]
+mod schema;
+
 /// Compile the synthetic CLI once per test binary, then give each fixture its own copy
 /// because some tests replace or rename the program.
 fn compiled_fake() -> &'static Path {

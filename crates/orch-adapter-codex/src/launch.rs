@@ -1,5 +1,5 @@
 //! One manager-provisioned ChatGPT login per active CLI (DESIGN.md §6.3, §7.2, §17.6).
-use crate::Failure;
+use crate::{Failure, worker};
 use rustix::fs::{
     AtFlags, Mode, OFlags, RenameFlags, open, openat, renameat_with, statat, unlinkat,
 };
@@ -7,7 +7,7 @@ use rustix::io::Errno;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,6 +53,11 @@ inherit = "none"
 set = { PATH = "/usr/bin:/bin:/usr/sbin:/sbin" }
 "#;
 
+pub(crate) enum Admission<'a> {
+    Standalone(Option<LoginLease>),
+    Worker { lease: LoginLease, schema: &'a str },
+}
+
 pub(crate) struct Prepared<'a> {
     pub spec: &'a LaunchSpec<'a>,
     pub login: PathBuf,
@@ -61,6 +66,7 @@ pub(crate) struct Prepared<'a> {
     executable_meta: fs::Metadata,
     workdir_meta: fs::Metadata,
     sandbox_home: TempDir,
+    schema: Option<String>,
     lease: LoginLease,
 }
 
@@ -247,15 +253,38 @@ fn install_config(
     result
 }
 
+// TMPDIR can be a relative path or a link into a protected directory.
+// Check the resolved parent before creating either per-run directory.
+fn worker_tempdir(parent: &Path, login: &Path, workdir: &Path) -> Result<TempDir, Failure> {
+    let root = parent.canonicalize().map_err(|_| Failure::Io)?;
+    if root.starts_with(login) || root.starts_with(workdir) || root.to_str().is_none() {
+        return Err(Failure::InvalidLaunch);
+    }
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)
+        .map_err(|_| Failure::Io)
+}
+
 impl<'a> LaunchSpec<'a> {
     pub(crate) fn prepare(&'a self) -> Result<Prepared<'a>, Failure> {
-        self.prepare_with_lease(None)
+        self.prepare_with_lease(Admission::Standalone(None))
     }
 
     pub(crate) fn prepare_with_lease(
         &'a self,
-        reservation: Option<LoginLease>,
+        admission: Admission<'_>,
     ) -> Result<Prepared<'a>, Failure> {
+        let (reservation, schema) = match admission {
+            Admission::Standalone(lease) => (lease, None),
+            Admission::Worker { lease, schema } => {
+                if !matches!(self.role, Role::WorkspaceWrite) {
+                    return Err(Failure::InvalidLaunch);
+                }
+                let text = worker::schema_text(schema).ok_or(Failure::InvalidLaunch)?;
+                (Some(lease), Some(text))
+            }
+        };
         if !self.executable.is_absolute()
             || !self.login_home.is_absolute()
             || !self.workdir.is_absolute()
@@ -301,7 +330,11 @@ impl<'a> LaunchSpec<'a> {
             let meta = login.symlink_metadata().map_err(|_| Failure::InvalidHome)?;
             LoginLease::try_reserve(&login, (meta.dev(), meta.ino()))?
         };
-        let sandbox_home = tempfile::tempdir().map_err(|_| Failure::Io)?;
+        let sandbox_home = if schema.is_some() {
+            worker_tempdir(&std::env::temp_dir(), &login, &workdir)?
+        } else {
+            tempfile::tempdir().map_err(|_| Failure::Io)?
+        };
         let launch = Prepared {
             spec: self,
             login,
@@ -310,6 +343,7 @@ impl<'a> LaunchSpec<'a> {
             executable_meta,
             workdir_meta,
             sandbox_home,
+            schema,
             lease,
         };
         launch.ensure_config()?;
@@ -396,21 +430,68 @@ impl Prepared<'_> {
         cmd
     }
 
-    pub fn worker(&self) -> Command {
+    /// Stage any schema only after the probe, in a sibling of the temporary
+    /// home. The caller keeps the directory guard until the worker is reaped.
+    pub fn worker(&self) -> Result<(Command, Option<TempDir>), Failure> {
         let mut cmd = self.command();
-        cmd.args(worker_args(
+        let Some(schema) = &self.schema else {
+            cmd.args(worker_args(
+                self.spec.role,
+                self.spec.model,
+                self.spec.effort,
+            ));
+            return Ok((cmd, None));
+        };
+        let root = self
+            .sandbox_home
+            .path()
+            .parent()
+            .ok_or(Failure::InvalidLaunch)?;
+        let dir = worker_tempdir(root, &self.login, &self.workdir)?;
+        let path = dir.path().join(worker::SCHEMA_FILE);
+        let name = path.to_str().ok_or(Failure::InvalidLaunch)?;
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| Failure::Io)?;
+        file.write_all(schema.as_bytes()).map_err(|_| Failure::Io)?;
+        cmd.args(worker::exec_args(
             self.spec.role,
             self.spec.model,
             self.spec.effort,
+            Some(name),
         ));
-        cmd
+        Ok((cmd, Some(dir)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn worker_scratch_rejects_aliases_into_the_login_and_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().canonicalize().unwrap();
+        let login = parent.join("seat");
+        let work = parent.join("work");
+        for protected in [&login, &work] {
+            let nested = protected.join("nested");
+            fs::create_dir_all(&nested).unwrap();
+            let link = protected.with_extension("link");
+            symlink(&nested, &link).unwrap();
+            for path in [protected, &nested, &link] {
+                assert!(matches!(
+                    worker_tempdir(path, &login, &work),
+                    Err(Failure::InvalidLaunch)
+                ));
+            }
+            assert_eq!(fs::read_dir(nested).unwrap().count(), 0);
+        }
+    }
 
     #[test]
     fn credential_metadata_excludes_aliases_and_non_files_but_allows_login_rotation() {
@@ -617,6 +698,8 @@ mod tests {
         let replacement = work.join("replacement");
         fs::write(&replacement, "").unwrap();
         symlink(replacement, &link).unwrap();
-        assert_eq!(launch.worker().get_program(), expected.as_os_str());
+        let (cmd, schema) = launch.worker().unwrap();
+        assert!(schema.is_none());
+        assert_eq!(cmd.get_program(), expected.as_os_str());
     }
 }

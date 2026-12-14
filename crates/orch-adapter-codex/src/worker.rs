@@ -64,7 +64,7 @@ fn role(role: WorkerRole) -> Option<Role> {
     }
 }
 
-const SCHEMA_FILE: &str = "codex-output-schema.json";
+pub(crate) const SCHEMA_FILE: &str = "codex-output-schema.json";
 
 /// Features turned off for this invocation only (`codex exec --disable <FEATURE>`, checked
 /// offline against 0.175.0 feature metadata). The managed `config.toml` stays unchanged, so
@@ -73,7 +73,12 @@ const DISABLED_FEATURES: [&str; 3] = ["apps", "memories", "multi_agent"];
 
 /// `worker_args`, the per-invocation `--disable` flags and `--output-schema <file>`, all
 /// before the stdin marker. `precheck` requires exactly this argv.
-fn exec_args(role: Role, model: &str, effort: &str, schema: Option<&str>) -> Vec<String> {
+pub(crate) fn exec_args(
+    role: Role,
+    model: &str,
+    effort: &str,
+    schema: Option<&str>,
+) -> Vec<String> {
     let mut args = worker_args(role, model, effort);
     let stdin_marker = args.pop();
     for feature in DISABLED_FEATURES {
@@ -88,7 +93,7 @@ fn exec_args(role: Role, model: &str, effort: &str, schema: Option<&str>) -> Vec
 
 /// Only an inline JSON object is accepted: the adapter does no I/O, and a schema path the
 /// engine owns could change after `precheck`. Normalized so `precheck` can compare it.
-fn schema_text(text: &str) -> Option<String> {
+pub(crate) fn schema_text(text: &str) -> Option<String> {
     match serde_json::from_str::<serde_json::Value>(text) {
         Ok(schema @ serde_json::Value::Object(_)) => Some(schema.to_string()),
         _ => None,

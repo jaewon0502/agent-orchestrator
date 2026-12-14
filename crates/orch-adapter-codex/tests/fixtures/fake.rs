@@ -2,6 +2,7 @@
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +80,62 @@ fn today() -> String {
     format!("{y:04}/{m:02}/{d:02}")
 }
 
+// A managed worker must see the restricted command and private schema even
+// before stdin is released by the manager's process-group observer.
+fn check_managed_worker(home: &Path, args: &[String]) {
+    let path = args[18].as_str();
+    assert!(
+        args == [
+            "exec",
+            "--json",
+            "--strict-config",
+            "--color",
+            "never",
+            "--sandbox",
+            "workspace-write",
+            "--model",
+            "test-model",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "--disable",
+            "apps",
+            "--disable",
+            "memories",
+            "--disable",
+            "multi_agent",
+            "--output-schema",
+            path,
+            "-",
+        ]
+    );
+    let file = Path::new(path);
+    let dir = file.parent().unwrap();
+    assert!(file.is_absolute() && file.file_name().unwrap() == "codex-output-schema.json");
+    for root in [
+        home.to_owned(),
+        env::current_dir().unwrap(),
+        PathBuf::from(env::var_os("HOME").unwrap()),
+        PathBuf::from(env::var_os("TMPDIR").unwrap()),
+    ] {
+        assert!(
+            !dir.canonicalize()
+                .unwrap()
+                .starts_with(root.canonicalize().unwrap())
+        );
+    }
+    let parent = dir.symlink_metadata().unwrap();
+    let meta = file.symlink_metadata().unwrap();
+    assert!(parent.is_dir() && parent.mode() & 0o777 == 0o700);
+    assert!(meta.is_file() && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        r#"{"additionalProperties":false,"properties":{"status":{"enum":["done","blocked"],"type":"string"}},"required":["status"],"type":"object"}"#
+    );
+    fs::write(home.join("schema-path"), path).unwrap();
+    fs::write(home.join("schema-ready"), "").unwrap();
+}
+
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["--linger"] {
@@ -110,6 +167,9 @@ fn main() {
         assert!(config.contains(setting));
     }
     if args == ["login", "status"] {
+        if home.join("expect-prompt").exists() {
+            fs::write(home.join("probe-ran"), "").unwrap();
+        }
         if let Ok(change) = fs::read_to_string(home.join("probe-change")) {
             match change.as_str() {
                 "wait-for-cancel" => {
@@ -158,6 +218,10 @@ fn main() {
         return;
     }
 
+    let expected_prompt = fs::read_to_string(home.join("expect-prompt")).ok();
+    if expected_prompt.is_some() {
+        check_managed_worker(&home, &args);
+    }
     if home.join("probe-change").exists() {
         fs::write(home.join("worker-ran"), "").unwrap();
     }
@@ -198,9 +262,15 @@ fn main() {
     );
 
     let schema = args.windows(2).find(|pair| pair[0] == "--output-schema");
-    if let Some(pair) = schema {
+    if let Some(prompt) = expected_prompt {
+        assert_eq!(mode, prompt);
+        fs::write(home.join("prompt-eof"), "").unwrap();
+    } else if let Some(pair) = schema {
         assert_eq!(mode, "build\n한글");
-        assert_eq!(fs::read_to_string(&pair[1]).unwrap(), r#"{"type":"object"}"#);
+        assert_eq!(
+            fs::read_to_string(&pair[1]).unwrap(),
+            r#"{"type":"object"}"#
+        );
         for feature in ["apps", "memories", "multi_agent"] {
             assert!(args.windows(2).any(|p| p == ["--disable", feature]));
         }
