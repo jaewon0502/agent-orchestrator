@@ -292,6 +292,95 @@ fn goals_cards_banners_and_sessions_upsert_by_id() {
 }
 
 #[test]
+fn a_banner_leaves_with_the_first_event_at_or_after_its_expiry() {
+    // DESIGN.md §27.3 `Banner`, §27.6: the event's own `at` decides, never a wall clock, and
+    // `expires_at == at` has expired (as a confirm challenge has at its `expires_at`, §27.5).
+    let mut s = base();
+    s.banners.clear();
+    let banner = |id: &str, expires_at| Banner {
+        banner_id: id.into(),
+        kind: "receipt".into(),
+        message: samples::message_ref(),
+        expires_at,
+    };
+    let ids = |s: &Snapshot| {
+        s.banners
+            .iter()
+            .map(|b| b.banner_id.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // Events come at 100 + seq: a receipt sent at 102 that lasts until 105, and a banner that
+    // stays until the engine sends it again.
+    let a = ok(
+        &s,
+        UxEventBody::Banner {
+            banner: banner("r", Some(105.0)),
+        },
+    );
+    let a = ok(
+        &a,
+        UxEventBody::Banner {
+            banner: banner("live", None),
+        },
+    );
+    let b = ok(&a, UxEventBody::Heartbeat {});
+    assert_eq!((b.at, ids(&b).as_str()), (104.0, "r live"), "before");
+    let c = ok(&b, UxEventBody::Heartbeat {});
+    assert_eq!((c.at, ids(&c).as_str()), (105.0, "live"), "at its expiry");
+
+    // Any event drops every banner that has expired, however long ago.
+    let mut old = a.clone();
+    old.banners.push(banner("old", Some(1.0)));
+    assert_eq!(ids(&ok(&old, UxEventBody::Heartbeat {})), "r live");
+
+    // The engine removes a banner by sending it again with `expires_at` = now.
+    let gone = ok(
+        &a,
+        UxEventBody::Banner {
+            banner: banner("live", Some(104.0)),
+        },
+    );
+    assert_eq!(ids(&gone), "r");
+}
+
+#[test]
+fn the_shared_banner_rule_is_the_reducers() {
+    // The engine builds its snapshot with the same helper, at the `at` of the snapshot's last
+    // event, so "snapshot N + events = snapshot N+1" holds for banners too (§27.6).
+    let mut s = base();
+    s.banners = (0..2_000)
+        .map(|i| Banner {
+            banner_id: format!("receipt:F{i}"),
+            kind: "receipt".into(),
+            message: samples::message_ref(),
+            expires_at: Some(f64::from(i % 100)),
+        })
+        .collect();
+    s.banners.push(Banner {
+        banner_id: "landing:G1".into(),
+        kind: "landing".into(),
+        message: samples::message_ref(),
+        expires_at: None,
+    });
+    let reduced = ok(&s, UxEventBody::Heartbeat {});
+    let mut built = s.clone();
+    built.seq = reduced.seq;
+    built.at = reduced.at;
+    prune_expired_banners(&mut built, reduced.at);
+    assert_eq!(reduced.banners.len(), 1, "2,000 expired receipts are gone");
+    assert_eq!(built, reduced);
+
+    let mut edge = s.clone();
+    prune_expired_banners(&mut edge, 49.0);
+    assert_eq!(
+        edge.banners.len(),
+        1 + 2_000 - 1_000,
+        "at 49: expiries 0 to 49 have passed, 50 to 99 not"
+    );
+}
+
+#[test]
 fn activity_goes_to_the_cards_attempt_or_its_arena_peer_only() {
     let mut s = base();
     s.cards[0].attempt_id = Some("A1".into());

@@ -94,7 +94,8 @@ pub fn is_phase0(phase: GoalPhase) -> bool {
 }
 
 /// Apply one event. On success the result has the event's `seq` and `at`; on error the snapshot
-/// is unchanged (it is borrowed) and the caller should resync.
+/// is unchanged (it is borrowed) and the caller should resync. After the event, every banner
+/// that has expired by the event's `at` leaves the snapshot ([`prune_expired_banners`]).
 ///
 /// Signals whose lasting content arrives in other events change only `seq` and `at`: the quality
 /// signals (§27.6), `receipt` (its banner comes as `banner`), `merged` (as `card_upsert` and
@@ -130,7 +131,25 @@ pub fn reduce(snapshot: &Snapshot, event: &UxEvent) -> Result<Snapshot, ReduceEr
     apply(&mut s, &event.body)?;
     s.seq = event.seq;
     s.at = event.at;
+    prune_expired_banners(&mut s, event.at);
     Ok(s)
+}
+
+/// Drop every banner whose `expires_at` is at or before `at` (DESIGN.md §27.3 `Banner`, §27.6):
+/// at its `expires_at` a banner has expired, as a confirm challenge has (§27.5). A banner
+/// without `expires_at` stays until the engine sends it again with one; the engine removes a
+/// banner by sending it with `expires_at` = now.
+///
+/// [`reduce`] calls it after every event with the event's `at`, never a wall clock, so the
+/// result does not depend on when or where the events are applied. The engine calls it on every
+/// snapshot it builds, with the `at` of the snapshot's last event (`seq`), so that snapshot N
+/// plus the events after it still equals snapshot N+1 (§27.6).
+pub fn prune_expired_banners(snapshot: &mut Snapshot, at: f64) {
+    snapshot.banners.retain(|b| !expired(b, at));
+}
+
+fn expired(banner: &Banner, at: f64) -> bool {
+    banner.expires_at.is_some_and(|t| t <= at)
 }
 
 /// Apply events in order, stopping at the first that does not apply.

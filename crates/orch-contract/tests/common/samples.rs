@@ -268,7 +268,8 @@ pub fn banner() -> Banner {
         banner_id: "s".to_owned(),
         kind: "s".to_owned(),
         message: message_ref(),
-        expires_at: Some(1.5),
+        // Later than every test event: an expired banner leaves the snapshot (DESIGN.md §27.6).
+        expires_at: Some(1.0e10),
     }
 }
 
