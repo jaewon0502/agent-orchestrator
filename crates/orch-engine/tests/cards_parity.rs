@@ -72,6 +72,7 @@ const WHY: &[(&str, &str)] = &[
     ("GA-3", "-c or -u with a value after ="),
     ("GA-4", "-c with its value attached"),
     ("GA-5", "-c in a cluster not all letters"),
+    ("GA-8", "-c or -u spelled with two dashes"),
 ];
 
 /// (id, argv entry, the engine's refusal of it).
@@ -87,6 +88,9 @@ const FLAG_DEPARTURES: &[FlagDeparture] = &[
     ("GA-5", "-xc=x.js", FlagRefusal::ConfigOrSnapshot),
     ("GA-5", "-t5c", FlagRefusal::ConfigOrSnapshot),
     ("GA-5", "-=c", FlagRefusal::ConfigOrSnapshot),
+    ("GA-8", "--c", FlagRefusal::ConfigOrSnapshot),
+    ("GA-8", "--c=x.js", FlagRefusal::ConfigOrSnapshot),
+    ("GA-8", "--u", FlagRefusal::ConfigOrSnapshot),
 ];
 
 fn why(id: &str) -> &'static str {

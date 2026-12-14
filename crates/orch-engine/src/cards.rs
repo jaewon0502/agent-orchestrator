@@ -17,7 +17,8 @@
 //!   check gives the same answer on it, and a stored count that large is never reached.
 //!
 //! One rule is stricter on purpose: Jest and Vitest `-c` and `-u` are refused with a value
-//! too (`-c=x.js`, `-cx.js`, see `short_letters`), where the reference let them through.
+//! too (`-c=x.js`, `-cx.js`, see `short_letters`) and with two dashes (`--c`, `--u`), where
+//! the reference let them through.
 
 use std::sync::LazyLock;
 
@@ -261,7 +262,7 @@ pub enum FlagRefusal {
     PytestConfig(String),
     /// A combined pytest short option holding `p`, `c` or `o`.
     CombinedShort(String),
-    /// vitest or jest `-c` or `-u` (alone, combined or with a value).
+    /// vitest or jest `-c` or `-u` (alone, combined, with a value or with two dashes).
     ConfigOrSnapshot(String),
     /// cargo `-P` or `-Z`.
     CargoProfile(String),
@@ -610,7 +611,14 @@ pub fn refused_flag(runner: &str, argv: &[String], index: usize) -> Option<FlagR
         }
         return None;
     }
-    if matches!(runner, "vitest" | "jest") && single && short_letters(body).contains(['c', 'u']) {
+    // Both parsers also read the short names with two dashes: `--c=x.js`, `--c x.js`, `--u`.
+    if matches!(runner, "vitest" | "jest")
+        && if single {
+            short_letters(body).contains(['c', 'u'])
+        } else {
+            matches!(flag_name(arg).as_str(), "c" | "u")
+        }
+    {
         return Some(FlagRefusal::ConfigOrSnapshot(arg.to_owned()));
     }
     if runner == "cargo" && single && matches!(body.chars().next(), Some('P' | 'Z')) {
@@ -1367,7 +1375,7 @@ mod tests {
         for runner in ["jest", "vitest"] {
             for arg in [
                 "-c", "-u", "-cu", "-c=x.js", "-u=all", "-cx.js", "-c./x.js", "-xc=x.js", "-t5c",
-                "-=c",
+                "-=c", "--c", "--c=x.js", "--u",
             ] {
                 let argv = vec![runner.to_owned(), arg.to_owned()];
                 assert_eq!(
@@ -1376,7 +1384,7 @@ mod tests {
                     "{runner} {arg}"
                 );
             }
-            for arg in ["-t=cache", "-i", "-w4", "--ci"] {
+            for arg in ["-t=cache", "-i", "-w4", "--ci", "--cache"] {
                 let argv = vec![runner.to_owned(), arg.to_owned()];
                 assert_eq!(refused_flag(runner, &argv, 1), None, "{runner} {arg}");
             }

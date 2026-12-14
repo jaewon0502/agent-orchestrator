@@ -416,10 +416,14 @@ for _ in range(4000):
     argv += rng.sample(EXTRA_ARGS, rng.randint(1, 3))
     i = rng.randrange(1, len(argv))
     flags.append({"runner": runner, "argv": argv, "index": i, "out": c.refused_flag(runner, argv, i)})
-# Jest and Vitest -c and -u with a value (after "=" or attached) or inside a short cluster,
-# which the engine refuses where the reference does not, and nearby forms both allow.
+# Jest and Vitest -c and -u with a value (after "=" or attached), inside a short cluster or
+# with two dashes, which the engine refuses where the reference does not, and nearby forms
+# both allow.
 for runner in ("vitest", "jest"):
-    for arg in ["-c=x.js", "-u=all", "-cx.js", "-c./x.js", "-xc=x.js", "-t5c", "-=c", "-cu", "-t=uc", "-w4"]:
+    for arg in [
+        *["-c=x.js", "-u=all", "-cx.js", "-c./x.js", "-xc=x.js", "-t5c", "-=c", "-cu", "-t=uc", "-w4"],
+        *["--c", "--c=x.js", "--u", "--ci", "--cache"],
+    ]:
         argv = [runner, arg]
         flags.append({"runner": runner, "argv": argv, "index": 1, "out": c.refused_flag(runner, argv, 1)})
 
