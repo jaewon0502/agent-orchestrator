@@ -272,6 +272,20 @@ def load_map(text: str) -> LaneMap:
 
 # --------------------------------------------------------------------------- markdown sections
 
+
+def git_lines(text: str) -> list[str]:
+    """The lines of ``text`` as git numbers them: only ``\\n`` ends a line.
+
+    ``str.splitlines`` also splits on ``\\r``, ``\\x0b``, ``\\x0c``, ``\\x1c``-``\\x1e``, ``\\x85``,
+    U+2028 and U+2029, so a few such characters on one's own line would shift every line
+    number below it against the line numbers of ``git diff``.
+    """
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 NUMBER_RE = re.compile(r"^(\d+(?:\.\d+)*)\.?(?=\s|$)")
 FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
@@ -298,6 +312,7 @@ def scan_doc(lines: Sequence[str]) -> list[DocLine]:
     block: str | None = None
     current = ""
     for line in lines:
+        line = line.removesuffix("\r")  # a CRLF file: git keeps the "\r" on the line
         if fence is not None:
             stripped = line.strip()
             if stripped.startswith(fence) and set(stripped) == {fence[0]}:
@@ -357,7 +372,7 @@ def doc_line_lanes(lmap: LaneMap, path: str, text: str) -> list[tuple[str, str]]
     default = lmap.lane_of(path).id
     return [
         (d.block if d.block else section_lane(spec, d.section, default), d.section)
-        for d in scan_doc(text.splitlines())
+        for d in scan_doc(git_lines(text))
     ]
 
 
@@ -368,7 +383,7 @@ def hunk_lines(diff_text: str) -> tuple[list[int], list[int]]:
     """Removed (old file) and added (new file) line numbers of a ``git diff -U0``."""
     removed: list[int] = []
     added: list[int] = []
-    for line in diff_text.splitlines():
+    for line in diff_text.split("\n"):
         m = HUNK_RE.match(line)
         if not m:
             continue
@@ -383,7 +398,7 @@ def unchanged_lines(diff_text: str, old_len: int) -> list[tuple[int, int]]:
     """(old line, new line) pairs of the lines a ``git diff -U0`` leaves as they were."""
     pairs: list[tuple[int, int]] = []
     o = n = 1
-    for line in diff_text.splitlines():
+    for line in diff_text.split("\n"):
         m = HUNK_RE.match(line)
         if not m:
             continue
@@ -409,8 +424,8 @@ def structure_problems(
     (for example "4.8" for b2). Blank lines are not counted.
     """
     spec = lmap.docs[path]
-    old = scan_doc(old_text.splitlines())
-    new = scan_doc(new_text.splitlines())
+    old = scan_doc(git_lines(old_text))
+    new = scan_doc(git_lines(new_text))
     old_lanes = doc_line_lanes(lmap, path, old_text)
     new_lanes = doc_line_lanes(lmap, path, new_text)
     removed, added = hunk_lines(diff_text)
@@ -423,7 +438,7 @@ def structure_problems(
                     f"{path} line {n}: commit {verb} a lane marker; lane blocks change only on a c/ branch"
                 )
     pairs = unchanged_lines(diff_text, len(old))
-    old_lines = old_text.splitlines()
+    old_lines = git_lines(old_text)
     # Blank lines carry no text, and git may align them either way around an insertion.
     moved = [
         (o, n) for o, n in pairs if old_lanes[o - 1][0] != new_lanes[n - 1][0] and old_lines[o - 1].strip()
@@ -566,12 +581,16 @@ class Git:
         self.root = root
 
     def _proc(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["git", "-C", str(self.root), "-c", "core.quotepath=off", *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        # Read bytes and decode them here: text=True would also turn every lone "\r" of a
+        # file into "\n" (universal newlines) and so add lines git does not count.
+        proc = subprocess.run(
+            ["git", "-C", str(self.root), "-c", "core.quotepath=off", *args], capture_output=True
+        )
+        return subprocess.CompletedProcess(
+            proc.args,
+            proc.returncode,
+            proc.stdout.decode("utf-8", "replace"),
+            proc.stderr.decode("utf-8", "replace"),
         )
 
     def run(self, *args: str) -> str:
@@ -593,7 +612,8 @@ class Git:
 
     def commits(self, base: str, head: str) -> list[Commit]:
         out = []
-        for line in self.run("log", "--reverse", "--format=%H%x00%ae%x00%P", f"{base}..{head}").splitlines():
+        log = self.run("log", "--reverse", "--format=%H%x00%ae%x00%P", f"{base}..{head}")
+        for line in git_lines(log):  # one commit per line; an email may hold U+2028 and the like
             sha, email, parents = line.split("\0")
             out.append(Commit(sha, email, tuple(parents.split())))
         return out
@@ -705,7 +725,7 @@ def _check_doc(lmap: LaneMap, git: Git, before: str, sha: str, path: str, actor:
         if not numbers or text is None:
             continue
         owners = doc_line_lanes(lmap, path, text)
-        scanned = scan_doc(text.splitlines())
+        scanned = scan_doc(git_lines(text))
         seen: set[tuple[str, str]] = set()
         for n in numbers:
             tok = scanned[n - 1].token if 1 <= n <= len(scanned) else None
@@ -1091,7 +1111,8 @@ def cmd_audit(args: argparse.Namespace, git: Git) -> int:
         if path not in files:
             print(f"warning: sectioned doc {path} is not tracked")
             continue
-        sids = {sid for sid, _ in line_sections((git.root / path).read_text(encoding="utf-8").splitlines())}
+        text = (git.root / path).read_bytes().decode("utf-8", "replace")  # no newline translation
+        sids = {sid for sid, _ in line_sections(git_lines(text))}
         missing = [k for k, _ in spec.sections if not any(s == k or s.startswith(k) for s in sids)]
         if missing:
             print(f"{path}: section keys with no heading yet (reserved): {', '.join(missing)}")
@@ -1108,7 +1129,7 @@ def cmd_owner(args: argparse.Namespace, git: Git) -> int:
         path, _, line = item.partition(":")
         lane = lmap.lane_of(path)
         if line and path in lmap.docs:
-            text = (git.root / path).read_text(encoding="utf-8")
+            text = (git.root / path).read_bytes().decode("utf-8", "replace")  # line numbers as git counts
             lane_id, sid = doc_line_lanes(lmap, path, text)[int(line) - 1]
             lane = lmap.lanes[lane_id]
             path = f"{path}:{line} §{sid}"

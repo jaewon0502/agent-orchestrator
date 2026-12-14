@@ -647,3 +647,26 @@ def test_grandfather_list_only_shrinks(repo: Path, tmp_path: Path, capsys: pytes
     args += ["--base-rev", base]
     assert lg.main(args) == 1
     assert "only shrinks" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- lines as git counts them
+
+
+@pytest.mark.parametrize("sep", ["\r", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_line_numbers_follow_git_newlines_only(repo: Path, sep: str):
+    # Python's splitlines (and text-mode reads, for "\r") see extra lines where git sees one,
+    # so line numbers from git diff would land five lines too high, in Team B's own section.
+    on_branch(repo, "c/x")
+    raw = (repo / "DESIGN.md").read_bytes()
+    (repo / "DESIGN.md").write_bytes(raw.replace(b"text b1", b"text b1" + sep.encode() * 5))
+    git(repo, "commit", "-qam", "own line", email=BOB)
+    raw = (repo / "DESIGN.md").read_bytes()
+    (repo / "DESIGN.md").write_bytes(raw.replace(b"text a1", b"text a1 x"))
+    git(repo, "commit", "-qam", "edit a1", email=BOB)
+    assert any("§16.4" in v and "Team A" in v for v in check(repo, "c/x", "bob").violations)
+
+
+def test_odd_author_email_is_a_violation_not_a_crash(repo: Path):
+    on_branch(repo, "c/infra")
+    commit(repo, {".github/x.yml": "a: 1\n"}, "odd\u2028name@example.com")
+    assert any("cannot tell which team" in v for v in check(repo, "c/infra").violations)
