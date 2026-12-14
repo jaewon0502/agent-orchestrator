@@ -3,7 +3,7 @@
 use std::io::ErrorKind::NotFound;
 use std::path::Path;
 use std::process::ExitStatus;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use orch_harness::{
     ErrorKind, EventBody, Launch, RateStatus, ResultEvent, Role, ToolUse, WorkerAdapter,
@@ -14,6 +14,10 @@ use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerF
 use crate::manager::cli::Usage;
 use crate::manager::worker_status::{BLOCKED_REASONS, parse_worker_status};
 use crate::router::same_model;
+
+// The longest provider window is a month. A later reset (a millisecond
+// value, a wrong clock) is no evidence of one and takes the default.
+const MAX_RESET_AHEAD: Duration = Duration::from_secs(32 * 24 * 3600);
 
 // Match the worker report and the subset of verdicts accepted by blind::run.
 pub(super) fn schema(role: Role) -> String {
@@ -392,13 +396,25 @@ impl Stream {
                     || (rate.utilization.is_some_and(|u| u >= 1.)
                         && rate.using_overage != Some(true)) =>
             {
-                self.limit = Some(
-                    rate.resets_at
-                        .filter(|t| t.is_finite() && *t > 0. && *t < i64::MAX as f64)
-                        .map_or(WorkerFailure::LimitReached, |t| {
-                            WorkerFailure::LimitUntil(t.ceil() as i64)
-                        }),
-                );
+                // Every exhausted window must reset before a retry, so keep
+                // the latest valid reset seen. A window without one adds none.
+                let now = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let reset = rate
+                    .resets_at
+                    .filter(|t| {
+                        t.is_finite() && *t > 0. && *t <= (now + MAX_RESET_AHEAD).as_secs_f64()
+                    })
+                    .map(|t| t.ceil() as i64);
+                self.limit = Some(match (self.limit, reset) {
+                    (Some(WorkerFailure::LimitUntil(seen)), Some(t)) => {
+                        WorkerFailure::LimitUntil(seen.max(t))
+                    }
+                    (Some(until @ WorkerFailure::LimitUntil(_)), None) => until,
+                    (_, Some(t)) => WorkerFailure::LimitUntil(t),
+                    (_, None) => WorkerFailure::LimitReached,
+                });
             }
             EventBody::Error(error) => match error.kind {
                 ErrorKind::Harness => return Err(Drift),
@@ -868,5 +884,39 @@ mod tests {
         // A Grep pattern is a regular expression over contents, not a path.
         let grep = json!({"pattern": "https://|^/etc|\\.\\./", "path": "."});
         assert!(read_only(&launch, &call("Grep", grep)));
+    }
+
+    #[test]
+    fn exhausted_windows_keep_the_latest_plausible_reset() {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let month = now + 31. * 24. * 3600.;
+        for (resets, expected) in [
+            (vec![Some(100.), Some(50.)], LimitUntil(100)),
+            (vec![Some(100.), None], LimitUntil(100)),
+            (vec![None, Some(70.)], LimitUntil(70)),
+            (vec![Some(1e12)], LimitReached),
+            (vec![Some(100.), Some(1e12)], LimitUntil(100)),
+            (vec![Some(month)], LimitUntil(month.ceil() as i64)),
+        ] {
+            let mut s = stream();
+            for resets_at in resets.iter().copied() {
+                s.signal(EventBody::RateLimit(RateLimit {
+                    status: RateStatus::Rejected,
+                    utilization: None,
+                    using_overage: None,
+                    resets_at,
+                    window: None,
+                    overage_enabled: None,
+                }))
+                .unwrap();
+            }
+            assert!(
+                matches!(classify(s, 1), Err(Failure::Infra(reason)) if reason == expected),
+                "{resets:?}"
+            );
+        }
     }
 }

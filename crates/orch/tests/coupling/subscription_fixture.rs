@@ -225,8 +225,14 @@ fn main() -> io::Result<()> {
     }
     if prompt.contains("QUOTA") || prompt.contains("THROTTLED") {
         if claude {
+            // A plausible window resets within a month of now.
+            let reset = std::time::UNIX_EPOCH
+                .elapsed()
+                .map_err(io::Error::other)?
+                .as_secs()
+                + 3600;
             println!(
-                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":1950000000}}}}"#
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset}}}}}"#
             );
         } else {
             if prompt.contains("MAPPED_QUOTA") {
