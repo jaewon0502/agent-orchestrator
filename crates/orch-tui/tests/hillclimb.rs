@@ -158,9 +158,9 @@ fn the_selected_choice_keeps_its_own_confirmation_policy() {
     data["responses"] = json!([{"match":{"action":"hillclimb_decide","params":{"choice":"more"}},
         "response":{"request_id":"","status":"needs_confirm","challenge":{"challenge_id":"extra","op":"hillclimb_decide",
             "human_only":true,"op_label":{"key":"action.hillclimb_decide.label"},"expires_at":data["snapshot"]["at"].as_f64().unwrap() + 60.0}}}]);
-    let mut done = data["snapshot"]["goals"][0].clone();
-    done["phase"] = json!("done");
-    data["script"] = json!([{"after_s":1,"event":{"kind":"goal_upsert","goal":done}}]);
+    let goal_id = data["snapshot"]["goals"][0]["goal_id"].clone();
+    data["script"] = json!([{"after_s":1,"event":{"kind":"goal_phase","goal_id":goal_id,
+        "prev":"running","phase":"done"}}]);
     let mut link = connected(MockEngine::from_json(&data.to_string()).unwrap());
     let row = link.snapshot().unwrap().todo.decide_now[0].clone();
     let response = link
