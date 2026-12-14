@@ -181,11 +181,12 @@ fn classify(message: &str) -> Failure {
 pub(crate) fn last_diagnostic(stderr: &str) -> &str {
     let mut lines = stderr.trim_end().lines();
     let last = lines.next_back().unwrap_or_default();
-    // A trailing retry interval continues the HTTP refusal immediately above it.
+    // Retry-After can be a delay or a date. We only classify the adjacent
+    // refusal, never schedule from this value or mask a new error in it.
     if let Some((name, value)) = last.trim_start().split_once(':')
         && name.eq_ignore_ascii_case("retry-after")
         && !value.trim().is_empty()
-        && value.trim().bytes().all(|b| b.is_ascii_digit())
+        && diagnostic(value) == ErrorKind::Unknown
         && let Some(status) = lines.next_back()
         && temporary_http_refusal(&status.to_ascii_lowercase()).is_some()
     {
@@ -464,6 +465,10 @@ mod tests {
         for (stderr, expected) in [
             (
                 "HTTP 429 Too Many Requests\n  Retry-After: 60",
+                ErrorKind::RateLimit,
+            ),
+            (
+                "HTTP/1.1 429 Too Many Requests\nRetry-After: Mon, 14 Dec 2026 12:00:00 GMT",
                 ErrorKind::RateLimit,
             ),
             (
