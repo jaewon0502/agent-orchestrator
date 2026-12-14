@@ -36,6 +36,11 @@ pub use super::xml_names::{NAME_CHAR, NAME_START};
 /// The namespace name the `xml` prefix is bound to.
 pub const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
+/// Cap cumulative expanded `{uri}local` bytes per document so a large namespace URI
+/// repeated across many short tags cannot amplify a bounded XML file into OOM.
+const MIN_EXPANDED_NAME_BYTES: usize = 64 * 1024;
+const MAX_EXPANDED_NAME_BYTES: usize = 64 * 1024 * 1024;
+const EXPANDED_NAME_MULTIPLIER: usize = 16;
 
 /// A document expat would refuse, with a short reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +198,8 @@ struct Parser<'s> {
     scopes: Vec<String>,
     /// Each prefix's names, innermost last, so a lookup does not walk every declaration.
     bound: HashMap<String, Vec<String>>,
+    expanded_bytes: usize,
+    max_expanded_bytes: usize,
 }
 
 /// Past this many attributes in one tag, duplicates are found with a set instead of a scan.
@@ -221,6 +228,11 @@ pub fn parse(src: &str) -> Result<Document, XmlError> {
         open: Vec::new(),
         scopes: Vec::new(),
         bound: HashMap::new(),
+        expanded_bytes: 0,
+        max_expanded_bytes: text
+            .len()
+            .saturating_mul(EXPANDED_NAME_MULTIPLIER)
+            .clamp(MIN_EXPANDED_NAME_BYTES, MAX_EXPANDED_NAME_BYTES),
     };
     if let Some(enc) = p.declaration()? {
         let lower = enc.to_ascii_lowercase();
@@ -601,22 +613,35 @@ impl<'s> Parser<'s> {
             .map(String::as_str)
     }
 
-    fn expand(uri: &str, local: &str) -> String {
-        if uri.is_empty() {
-            local.to_owned()
+    fn expand(&mut self, uri: &str, local: &str) -> Result<String, XmlError> {
+        let len = if uri.is_empty() {
+            local.len()
         } else {
-            format!("{{{uri}}}{local}")
+            uri.len().saturating_add(local.len()).saturating_add(2)
+        };
+        let next = self.expanded_bytes.saturating_add(len);
+        if next > self.max_expanded_bytes {
+            return Err(XmlError("expanded name limit exceeded"));
+        }
+        self.expanded_bytes = next;
+        if uri.is_empty() {
+            Ok(local.to_owned())
+        } else {
+            Ok(format!("{{{uri}}}{local}"))
         }
     }
 
-    fn resolve(&self, qname: &str, element: bool) -> Result<String, XmlError> {
+    fn resolve(&mut self, qname: &str, element: bool) -> Result<String, XmlError> {
         match qname.split_once(':') {
-            Some((prefix, local)) => match self.lookup(prefix) {
-                Some(uri) if !prefix.is_empty() => Ok(Self::expand(uri, local)),
+            Some((prefix, local)) => match self.lookup(prefix).map(str::to_owned) {
+                Some(uri) if !prefix.is_empty() => self.expand(&uri, local),
                 _ => Err(XmlError("unbound prefix")),
             },
-            None if element => Ok(Self::expand(self.lookup("").unwrap_or(""), qname)),
-            None => Ok(qname.to_owned()),
+            None if element => {
+                let uri = self.lookup("").unwrap_or("").to_owned();
+                self.expand(&uri, qname)
+            }
+            None => self.expand("", qname),
         }
     }
 
@@ -843,5 +868,16 @@ mod tests {
         assert_eq!(parse(&clash).unwrap_err(), XmlError("duplicate attribute"));
         // A prefix bound in a child goes out of scope with it.
         assert!(parse("<s><c xmlns:p=\"urn:x\"/><d p:a=\"v\"/></s>").is_err());
+    }
+
+    #[test]
+    fn namespace_uri_amplification_is_bounded() {
+        let uri = "u".repeat(4096);
+        let children = "<a/>".repeat(200);
+        let doc = format!("<r xmlns=\"{uri}\">{children}</r>");
+        assert_eq!(
+            parse(&doc).unwrap_err(),
+            XmlError("expanded name limit exceeded")
+        );
     }
 }

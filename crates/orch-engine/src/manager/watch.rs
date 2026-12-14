@@ -152,10 +152,22 @@ pub fn read_heartbeat(path: &Path) -> Option<f64> {
 
 #[must_use]
 pub fn is_our_manager(pid: i32, uid: i64, row: &ProcRow) -> bool {
-    pid > 1
-        && row.pid == i64::from(pid)
-        && row.uid == uid
-        && py_split(&row.args).any(|arg| arg == MANAGER_MARK)
+    if pid <= 1 || row.pid != i64::from(pid) || row.uid != uid {
+        return false;
+    }
+    let mut has_rust_subcmd = false;
+    let mut has_resident_flag = false;
+    for arg in py_split(&row.args) {
+        if arg == MANAGER_MARK {
+            return true;
+        }
+        if arg == "__manager" {
+            has_rust_subcmd = true;
+        } else if arg == "--resident-local" {
+            has_resident_flag = true;
+        }
+    }
+    has_rust_subcmd && has_resident_flag
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,5 +268,37 @@ fn stop_manager(
             return Ok(Stop::Killed);
         }
         deadline = Some(runtime.monotonic() + grace_s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_our_manager_matches_python_and_rust_resident_invocations() {
+        let row = |args: &str| ProcRow {
+            pid: 42,
+            ppid: 1,
+            pgid: 42,
+            uid: 501,
+            tty: None,
+            comm: "orch".into(),
+            args: args.into(),
+            tpgid: None,
+        };
+        assert!(is_our_manager(42, 501, &row("python3 -m orch.manager")));
+        assert!(is_our_manager(
+            42,
+            501,
+            &row("/usr/local/bin/orch __manager --resident-local R1 /usr/bin/python3")
+        ));
+        assert!(!is_our_manager(42, 501, &row("orch status")));
+        assert!(!is_our_manager(42, 501, &row("orch __manager --other")));
+        assert!(!is_our_manager(
+            42,
+            502,
+            &row("orch __manager --resident-local")
+        ));
     }
 }

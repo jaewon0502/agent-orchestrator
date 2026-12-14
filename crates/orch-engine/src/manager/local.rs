@@ -230,9 +230,14 @@ impl Pipe {
             match self.read.read(&mut chunk) {
                 Ok(0) => return Ok(false),
                 Ok(n) => {
-                    let excess = (self.buf.len() + n).saturating_sub(self.limit);
-                    if excess != 0 {
+                    if self.buf.len() + n > self.limit {
                         self.cut = true;
+                        if n >= self.limit {
+                            self.buf.clear();
+                            self.buf.extend_from_slice(&chunk[n - self.limit..n]);
+                            continue;
+                        }
+                        let excess = self.buf.len() + n - self.limit;
                         self.buf.drain(..excess);
                     }
                     self.buf.extend_from_slice(&chunk[..n]);
@@ -243,6 +248,30 @@ impl Pipe {
             }
         }
         Ok(true)
+    }
+}
+
+/// Poll child exit without reaping so the leader PID stays pinned until after `killpg`.
+fn child_exited(pid: u32) -> io::Result<bool> {
+    loop {
+        // SAFETY: an all-zero siginfo_t is valid input to waitid; WNOWAIT leaves reaping to Child::wait.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: plain syscall on our own unreaped child process.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &raw mut info,
+                libc::WNOHANG | libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
 }
 
@@ -322,7 +351,7 @@ impl Local {
         let pgid = child.id() as libc::pid_t;
         drop(cmd);
         let start = Instant::now();
-        let result = (|| {
+        let exited = (|| {
             loop {
                 if self.interrupted() || start.elapsed() >= timeout {
                     return Err(Problem::Infra);
@@ -331,22 +360,26 @@ impl Local {
                 if out.cut && limit > TAIL {
                     return Err(Problem::Infra);
                 }
-                if let Some(status) = child.try_wait()? {
-                    return status.code().ok_or(Problem::Infra);
+                if child_exited(child.id())? {
+                    return Ok(());
                 }
                 if !busy {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
         })();
-        // SAFETY: process_group(0) assigned this child its own process group.
-        // Reap on every exit path, including timeout and stop.
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
+        // SAFETY: process_group(0) assigned this child its own process group, and
+        // child_exited used WNOWAIT so the leader PID cannot have been reused yet.
+        if pgid > 1 {
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
         }
-        child.wait()?;
-        let exit = result?;
-        for _ in 0..16 {
+        let status = child.wait()?;
+        exited?;
+        let exit = status.code().ok_or(Problem::Infra)?;
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < drain_deadline {
             if !(out.drain()? | err.drain()?) {
                 if out.cut && limit > TAIL {
                     break;
@@ -355,6 +388,9 @@ impl Local {
                     exit,
                     stdout: out.buf,
                 });
+            }
+            if out.cut && limit > TAIL {
+                break;
             }
         }
         Err(Problem::Infra)
@@ -858,5 +894,23 @@ def test_red():
         let local = local.clone().with_stop(&paths);
         assert!(local.interrupted());
         assert_eq!(check_one(&local, b"pass"), Err(Problem::Infra));
+    }
+
+    #[test]
+    fn pipe_drain_keeps_tail_when_limit_is_smaller_than_chunk() {
+        use std::io::Write;
+        let (read, mut writer) = UnixStream::pair().unwrap();
+        read.set_nonblocking(true).unwrap();
+        let mut pipe = Pipe {
+            read,
+            buf: Vec::new(),
+            limit: 4,
+            cut: false,
+        };
+        writer.write_all(b"0123456789").unwrap();
+        drop(writer);
+        while pipe.drain().unwrap() {}
+        assert!(pipe.cut);
+        assert_eq!(pipe.buf, b"6789");
     }
 }
