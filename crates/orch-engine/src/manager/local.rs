@@ -718,6 +718,23 @@ mod tests {
         assert!(before.elapsed() < Duration::from_secs(15));
     }
 
+    // Writes an executable through `sh`, so this process never holds it open for writing.
+    // On Linux a file open for writing cannot be run (ETXTBSY), and a test thread that forks
+    // while `fs::write` has it open passes that descriptor to its child until the child execs.
+    fn install(path: &Path, text: &str) {
+        let status = Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
+                "sh",
+                text,
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     #[test]
     fn a_second_preflight_of_one_interpreter_skips_the_pytest_runs() {
         let Some(python) = test_python::python() else {
@@ -733,8 +750,7 @@ mod tests {
                 python.display()
             )
         };
-        fs::write(&wrapper, script("first")).unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        install(&wrapper, &script("first"));
         let calls = || fs::read_to_string(&log).unwrap().lines().count();
         let started = Instant::now();
         let first = Local::new(&wrapper).unwrap();
@@ -749,7 +765,7 @@ mod tests {
         eprintln!("preflight cold {cold:?}, warm {warm:?}");
         // A changed interpreter file is measured again in full.
         std::thread::sleep(Duration::from_millis(20));
-        fs::write(&wrapper, script("second")).unwrap();
+        install(&wrapper, &script("second"));
         Local::new(&wrapper).unwrap();
         assert_eq!(calls(), 9);
     }
