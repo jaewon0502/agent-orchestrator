@@ -8,8 +8,8 @@
 #   test (macos-latest, py3.x)
 #
 # No required job here is switched by the event name, so no event posts a skipped check
-# under a required name. The advisory jobs (docker, ux) never become required in this file
-# without a c/ PR.
+# under a required name. The advisory jobs (docker, ux, lane-guard-stacked) never become
+# required in this file without a c/ PR.
 
 name: ci
 
@@ -144,3 +144,48 @@ jobs:
           git config --global init.defaultBranch main
       - name: Docker-marked tests (R2 on the runner's Docker)
         run: python scripts/test_parallel.py --pytest "python -m pytest" -m docker
+
+  lane-guard-stacked:
+    # Lane feedback for a stacked PR (its base is another PR's branch). The required
+    # lane-guard (guard.yml) runs only on PRs into main, and the repository's Actions policy
+    # allows pull_request_target for guard.yml only, so this job lives here, runs on
+    # pull_request, and is never named 'lane-guard'. It runs the same three checks against the
+    # PR's base branch: the lane map and guard script come from the base commit, the PR head
+    # is fetched by the SHA the event names and read as data. When the PR is retargeted to
+    # main, guard.yml judges it against main.
+    if: github.event_name == 'pull_request' && github.base_ref != 'main'
+    name: lane-guard (stacked, advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the base commit (the parent branch's lane map and guard)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Fetch the PR head the event names, as data (not checked out, not run)
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin "$HEAD_SHA"
+          git update-ref refs/remotes/pr/head "$HEAD_SHA"
+          test "$(git rev-parse --verify 'refs/remotes/pr/head^{commit}')" = "$HEAD_SHA"
+      - name: git can split merge commits (merge-tree --write-tree, git >= 2.38)
+        run: git --version
+      - name: Every commit stays inside its author's lanes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/lane_guard.py check-pr --event "$GITHUB_EVENT_PATH" --head refs/remotes/pr/head
+      - name: CODEOWNERS matches the PR's lane map
+        run: python3 scripts/lane_guard.py codeowners --check --rev refs/remotes/pr/head
+      - name: Tests import only their own team's code; the grandfather list only shrinks
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/lane_guard.py cross-imports --rev refs/remotes/pr/head --base-rev "$BASE_SHA"
