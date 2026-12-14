@@ -758,3 +758,28 @@ def test_additive_only_wants_auto_in_a_class_numbered_with_auto():
     old = "from enum import IntEnum, auto\n\n\nclass N(IntEnum):\n    A = auto()\n    B = auto()\n"
     assert not lg.additive_only(old, old + "    C = 2\n")  # auto() gave B the value 2: an alias
     assert lg.additive_only(old, old + "    C = auto()\n")
+
+
+# --------------------------------------------------------------------------- cross-team test imports
+
+
+def test_cross_imports_follow_from_package_import_module_and_tests_prefix(repo: Path):
+    extra = '\n[[rule]]\nlane = "b1"\npatterns = ["tests/fakes/fake_b.py"]\n'
+    commit(
+        repo,
+        {
+            "tests/fakes/__init__.py": "",
+            "tests/fakes/fake_b.py": "X = 1\n",
+            "tests/test_commander_e1.py": "from fakes import fake_b\n",
+            "tests/test_commander_e2.py": "import tests.fakes.fake_b\n",
+            "tests/test_commander_e3.py": "from tests.fakes.fake_b import X\n",
+            "tests/test_commander_e4.py": "from fakes import World\n",  # a name of the package only
+        },
+        ALICE,
+    )
+    pairs = lg.cross_imports(lg.load_map(LANES + extra), lg.Git(repo), "HEAD")
+    assert pairs == [
+        ("tests/test_commander_e1.py", "tests/fakes/fake_b.py"),
+        ("tests/test_commander_e2.py", "tests/fakes/fake_b.py"),
+        ("tests/test_commander_e3.py", "tests/fakes/fake_b.py"),
+    ]

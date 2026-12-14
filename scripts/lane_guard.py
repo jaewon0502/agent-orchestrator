@@ -990,7 +990,11 @@ def _module_file(files: set[str], module: str) -> str | None:
 
 
 def _helper_file(files: set[str], test_path: str, module: str, level: int) -> str | None:
-    """The tests/ module an import names (tests/ and the test's own directory are on sys.path)."""
+    """The tests/ module an import names.
+
+    The test's own directory, tests/ and the repository root (``import tests.fakes.x``) are
+    on sys.path.
+    """
     here = test_path.rsplit("/", 1)[0]
     rel = module.replace(".", "/") if module else ""
     if level:
@@ -999,9 +1003,9 @@ def _helper_file(files: set[str], test_path: str, module: str, level: int) -> st
             base = base.rsplit("/", 1)[0]
         roots = [base]
     else:
-        roots = [here, "tests"]
+        roots = [here, "tests", ""]  # "": the repository root
     for root in roots:
-        stem = f"{root}/{rel}" if rel else root
+        stem = (f"{root}/{rel}" if root else rel) if rel else root
         for cand in (stem + ".py", stem + "/__init__.py"):
             if cand in files and cand != test_path:
                 return cand
@@ -1024,9 +1028,11 @@ def imported_files(lmap: LaneMap, files: set[str], path: str, text: str) -> set[
                     if target:
                         out.add(target)
             elif mod != "orch":
-                target = _helper_file(files, path, mod, node.level)
-                if target:
-                    out.add(target)
+                # "from fakes import fake_b" imports the module fakes.fake_b, not only the package.
+                for m in (mod, *(f"{mod}.{a.name}" if mod else a.name for a in node.names)):
+                    target = _helper_file(files, path, m, node.level)
+                    if target:
+                        out.add(target)
         elif isinstance(node, ast.Import):
             for a in node.names:
                 if a.name.split(".")[0] == "orch":
@@ -1045,7 +1051,8 @@ def cross_imports(lmap: LaneMap, git: Git, rev: str | None) -> list[tuple[str, s
     Shared lanes (contract, infra), package ``__init__`` modules, the ``cross_import_ok``
     modules and the ``cross_import_free`` test paths (e2e and contract tests, whose job is
     to cross lanes) are exempt. Shared helpers are not followed further: what they import
-    is reviewed by both teams.
+    is reviewed by both teams. Only import statements are read: ``importlib`` calls and
+    sys.path changes are out of reach (this guards cooperation, it is not a sandbox).
     """
     files = git.ls_files(rev)
     fileset = set(files)
