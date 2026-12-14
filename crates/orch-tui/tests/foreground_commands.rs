@@ -22,6 +22,7 @@ struct Client {
     mock: MockEngine,
     sent: Arc<Mutex<Vec<String>>>,
     hold: Option<(usize, mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    polls_since_query: Option<usize>,
 }
 
 impl Client {
@@ -48,6 +49,9 @@ impl EngineClient for Client {
         self.mock.snapshot()
     }
     fn events(&mut self, seq: i64) -> Result<Vec<UxEvent>, ClientError> {
+        if let Some(n) = &mut self.polls_since_query {
+            *n += 1;
+        }
         self.mock.events(seq)
     }
     fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
@@ -55,6 +59,7 @@ impl EngineClient for Client {
         self.mock.act(request)
     }
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+        self.polls_since_query = Some(0);
         self.record(format!("?{name}"));
         self.mock.query(name, args)
     }
@@ -101,6 +106,7 @@ fn with_permissions(
         mock: MockEngine::from_json(&data.to_string()).unwrap(),
         sent: Arc::clone(&sent),
         hold: hold.map(|at| (at, entered_tx, gate)),
+        polls_since_query: None,
     })
     .with_access(access);
     link.connect().unwrap();
@@ -296,6 +302,37 @@ fn a_permission_downgrade_retires_queued_writes_even_if_access_returns() {
             ActionStatus::NeedsConfirm
         );
         assert_eq!(h.sent(), ["?settings", "?snapshot", "fresh"]);
+    }
+}
+
+#[test]
+fn a_downgrade_retires_the_backlog_even_if_the_next_poll_restores_access() {
+    fn restrict<const POLLS: usize>(client: &Client) -> LinkAccess {
+        if client.polls_since_query == Some(POLLS) {
+            LinkAccess::StopOnly
+        } else {
+            LinkAccess::Operate { leased: true }
+        }
+    }
+
+    // Lose access either in the query itself or in the first write's preflight.
+    // The intervening poll after the query is poll 1.
+    for access in [restrict::<0>, restrict::<2>] {
+        let mut data = base();
+        data["queries"]["snapshot"] = data["snapshot"].clone();
+        let h = with_permissions(&data, Some(1), access);
+        let s = h.watch.latest().unwrap();
+        let read = h.watch.query("settings", json!({}));
+        h.held();
+        let act = h.watch.act(resume(&s, "queued"));
+        let exit = h.watch.exit_choice("exit".into(), ExitChoice::Background);
+        h.release.send(()).unwrap();
+        answer(read).unwrap();
+        assert_eq!(answer(act), Err(LinkError::ReadOnly));
+        assert_eq!(answer(exit), Err(LinkError::ReadOnly));
+        assert_eq!(h.sent(), ["?settings"]);
+        answer(h.watch.query("snapshot", json!({}))).unwrap();
+        assert!(h.watch.latest_frame().unwrap().writable());
     }
 }
 
