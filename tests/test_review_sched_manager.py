@@ -21,7 +21,7 @@ import orch.manager.schedule as sched
 from orch import creds, events, router
 from orch.classify import Classification
 from orch.dev.facts import LeakSignals
-from orch.gitops import repo_lock
+from orch.gitops import Canonical, repo_lock
 from orch.manager.repos import kv_handoff
 from orch.model import CardState
 from orch.store import repo as store
@@ -333,16 +333,27 @@ def test_a_locked_repo_costs_one_lock_wait_per_tick(world, monkeypatch):
     m = world.start()
     _, cids = world.ready(m, "CH1", "CH2", "CH3")
     chores = cids[:3]
+    # The waits are counted, not timed: a tick also commits to SQLite (an fsync each) and
+    # rewrites the heartbeat file, so on a busy disk a tick with one wait took over 0.8 s.
+    waits: list[int] = []
+    real_lock = Canonical.lock
+
+    def counted(self, *args, **kw):
+        waits[-1] += 1
+        return real_lock(self, *args, **kw)
+
+    monkeypatch.setattr(Canonical, "lock", counted)
     durations = []
     with contextlib.ExitStack() as stack:
         stack.enter_context(repo_lock(m.canonical("R1").path, timeout=5))
         for _ in range(4):
+            waits.append(0)
             t0 = time.monotonic()
             m.tick()
             durations.append(time.monotonic() - t0)
         assert all(m.waiting_reason.get(c) == sched.REPO_LOCKED_REASON for c in chores)
         assert not m.running
-    assert max(durations) < 0.4 * 2  # before: 0.4 s per READY card
+    assert waits == [1, 1, 1, 1], durations  # before: one wait per READY card
     world.drive(m, lambda: all(len(world.attempts(m, c)) >= 1 for c in chores), timeout=60)
 
 
