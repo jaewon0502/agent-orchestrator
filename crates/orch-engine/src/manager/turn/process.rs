@@ -11,6 +11,7 @@ const MAX_INPUT: usize = 8 << 20;
 const MAX_LINE: usize = 4 << 20;
 const MAX_OUTPUT: usize = 64 << 20;
 const STDERR_TAIL: usize = 256 << 10;
+const STDERR_LINE: usize = 4 << 10;
 
 type Result<T> = std::result::Result<T, WorkerFailure>;
 
@@ -226,6 +227,38 @@ impl Lines {
     }
 }
 
+// The diagnostic tail and its unterminated line. A read scans its own
+// bytes and at most STDERR_LINE before them, never the whole tail again.
+#[derive(Default)]
+struct Stderr {
+    tail: Vec<u8>,
+    line: Vec<u8>,
+}
+
+impl Stderr {
+    fn feed(&mut self, bytes: &[u8], mut scan: impl FnMut(&str) -> Result<()>) -> Result<()> {
+        self.tail.extend_from_slice(bytes);
+        if self.tail.len() > 2 * STDERR_TAIL {
+            self.tail.drain(..self.tail.len() - STDERR_TAIL);
+        }
+        // A login prompt can wait without a newline, so scan a line as it
+        // grows and once more when it ends.
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            let line = part.strip_suffix(b"\n");
+            self.line.extend_from_slice(line.unwrap_or(part));
+            scan(&String::from_utf8_lossy(&self.line))?;
+            let keep = if line.is_some() { 0 } else { STDERR_LINE };
+            self.line.drain(..self.line.len().saturating_sub(keep));
+        }
+        Ok(())
+    }
+
+    fn text(&self) -> String {
+        let tail = &self.tail[self.tail.len().saturating_sub(STDERR_TAIL)..];
+        String::from_utf8_lossy(tail).into_owned()
+    }
+}
+
 // A command supplies only its trusted executable, arguments, directory and
 // allowlisted environment. No command or stream content enters diagnostics.
 pub(super) fn run<G>(
@@ -269,7 +302,7 @@ pub(super) fn run<G>(
     }
 
     let mut lines = Lines::default();
-    let mut stderr = Vec::new();
+    let mut stderr = Stderr::default();
     let mut remaining = MAX_OUTPUT;
     let mut tick = start;
     let mut draining = None;
@@ -299,12 +332,7 @@ pub(super) fn run<G>(
         }
         let n = read(&mut child.stderr, &mut buf)?;
         remaining = remaining.checked_sub(n).ok_or(Drift)?;
-        if n != 0 {
-            let discard = (stderr.len() + n).saturating_sub(STDERR_TAIL);
-            stderr.drain(..discard);
-            stderr.extend_from_slice(&buf[..n]);
-            on_stderr(&String::from_utf8_lossy(&stderr))?;
-        }
+        stderr.feed(&buf[..n], &mut on_stderr)?;
         let n = read(&mut child.stdout, &mut buf)?;
         remaining = remaining.checked_sub(n).ok_or(Drift)?;
         lines.feed(&buf[..n], &mut on_line)?;
@@ -336,7 +364,7 @@ pub(super) fn run<G>(
     if status.success() && !input.is_empty() {
         return Err(Transient);
     }
-    Ok((status, String::from_utf8_lossy(&stderr).into_owned()))
+    Ok((status, stderr.text()))
 }
 
 #[cfg(test)]
@@ -569,6 +597,28 @@ time.sleep(60)";
             }
             assert_eq!(outcome.map(|_| ()), Err(failure), "{failure:?}");
         }
+    }
+
+    #[test]
+    fn stderr_is_scanned_once_not_again_on_every_read() {
+        let input = b"0123456789abcde\n".repeat(STDERR_TAIL * 4 / 16);
+        let mut scanned = 0;
+        let (status, tail) = run(
+            &mut fake("/bin/cat >&2"),
+            &input,
+            Duration::from_secs(10),
+            |_| (),
+            |_| Ok(()),
+            |s| {
+                scanned += s.len();
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert!(scanned <= 2 * input.len(), "{scanned}");
+        assert_eq!(tail.len(), STDERR_TAIL);
     }
 
     #[test]
