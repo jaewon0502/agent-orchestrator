@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use orch_store::read::{self, AttemptRow};
-use orch_store::work::{self, Finish, Usage};
+use orch_store::work::{self, Finish};
 use orch_store::{write, write::kv_set};
 use serde_json::json;
 
@@ -126,7 +126,7 @@ impl Engine<'_> {
                     reason: Some(RESTART),
                     result_tree: None,
                     counts_as_failure: false,
-                    usage: Usage::default(),
+                    usage: None,
                     ended_at: now,
                 },
             )? {

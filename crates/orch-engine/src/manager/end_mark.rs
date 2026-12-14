@@ -114,7 +114,8 @@ impl EndMark {
                 reason: reason.as_deref(),
                 result_tree: self.result_tree.as_deref(),
                 counts_as_failure: self.counts_as_failure,
-                usage: usage.clone(),
+                // An end with no reported usage stores no counts, not zeros (§12).
+                usage: worker.then(|| usage.clone()),
                 ended_at: now,
             },
         )? {

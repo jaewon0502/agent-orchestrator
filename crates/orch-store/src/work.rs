@@ -841,7 +841,9 @@ pub struct Finish<'a> {
     pub reason: Option<&'a str>,
     pub result_tree: Option<&'a str>,
     pub counts_as_failure: bool,
-    pub usage: Usage<'a>,
+    /// `None` when the attempt's usage was not measured: its usage columns stay NULL (the
+    /// reference writes zeros), so the slop report counts it as unmeasured, not as free.
+    pub usage: Option<Usage<'a>>,
     pub ended_at: f64,
 }
 
@@ -855,7 +857,7 @@ pub fn finish_attempt(
     attempt_id: &str,
     f: &Finish<'_>,
 ) -> Result<bool, StoreError> {
-    let u = &f.usage;
+    let u = f.usage.as_ref();
     Ok(tx.execute(
         "UPDATE attempts SET ended_at = ?, outcome = ?, reason = ?, result_tree = ?, \
          counts_as_failure = ?, served_model = ?, tokens_in = ?, tokens_out = ?, \
@@ -867,12 +869,12 @@ pub fn finish_attempt(
             f.reason,
             f.result_tree,
             i64::from(f.counts_as_failure),
-            u.served_model,
-            u.tokens_in,
-            u.tokens_out,
-            u.cache_read_tokens,
-            u.cache_write_tokens,
-            u.usd_est,
+            u.and_then(|u| u.served_model),
+            u.map(|u| u.tokens_in),
+            u.map(|u| u.tokens_out),
+            u.map(|u| u.cache_read_tokens),
+            u.map(|u| u.cache_write_tokens),
+            u.and_then(|u| u.usd_est),
             attempt_id
         ],
     )? == 1)

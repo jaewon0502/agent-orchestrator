@@ -336,6 +336,29 @@ fn blocked_and_transient_outcomes_reach_different_durable_states() {
 }
 
 #[test]
+fn an_end_without_reported_usage_counts_as_unmeasured_not_free() {
+    // The fake reports usage only for Idle (100 in, 20 out); Write ends at the checks and
+    // Retry is an infrastructure failure, both with nothing measured.
+    for (action, turn, stored, unmeasured) in [
+        (Action::Write, Turn::Checking, (None, None), 1),
+        (Action::Retry, Turn::Retry, (None, None), 1),
+        (Action::Idle, Turn::Retry, (Some(100), Some(20)), 0),
+    ] {
+        let f = Registered::new();
+        assert_eq!(f.run(WRITER, action, &mut available).unwrap(), turn);
+        let row: (Option<i64>, Option<i64>) = f
+            .conn
+            .query_row("SELECT tokens_in, tokens_out FROM attempts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, stored);
+        let spend = orch_store::slop::report(&f.conn, None).unwrap().total;
+        assert_eq!((spend.attempts, spend.unmeasured), (1, unmeasured));
+    }
+}
+
+#[test]
 fn counted_failure_leaves_a_handoff_with_its_cost_and_the_earlier_attempt() {
     let f = Registered::new();
     f.run(WRITER, Action::Idle, &mut available).unwrap();
