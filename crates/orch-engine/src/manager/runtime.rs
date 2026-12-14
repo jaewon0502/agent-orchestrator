@@ -1,6 +1,7 @@
 //! Named commands and the installation and continuation checks they share
 //! with the resident manager. A named request never advances another card.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -495,41 +496,245 @@ pub(super) fn validate_environment(
     Ok(())
 }
 
-/// Stop a worker's group left by an earlier manager, as the reference's recovery does:
-/// SIGKILL only when one of its processes is ours (same uid) and names `mark` in its
-/// command line, since group ids are reused. True when no such group is left. Unlike
-/// the reference, an unreadable process table keeps the group unresolved.
-pub(super) fn stop_orphan(pgid: i64, marks: &[String]) -> bool {
-    if group_gone(pgid) {
+/// Stop a worker left by an earlier manager (§7.3), so a card never runs beside its own
+/// earlier attempt. Group ids are reused, so a process counts as the worker only by what
+/// the OS reports for it: our uid, a working directory inside one of `dirs`, and a start
+/// no earlier than the attempt's. Its command line is no evidence: Codex, for one, never
+/// names its worktree there. The recorded group is searched; without one (the manager
+/// died before recording it), every process of ours is. True when no worker is left.
+/// A process whose directory or start cannot be read keeps the attempt unresolved, and
+/// nothing is signalled then, nor ever group 0, 1 or the manager's own.
+pub(super) fn stop_orphan(pgid: Option<i64>, started_at: f64, dirs: &[PathBuf]) -> bool {
+    // SAFETY: getpgrp and getuid cannot fail.
+    let (own, uid) = unsafe { (libc::getpgrp(), i64::from(libc::getuid())) };
+    // Each worker starts a group of its own, so these ids were never one.
+    let pgid = pgid
+        .and_then(|id| i32::try_from(id).ok())
+        .filter(|&id| id > 1 && id != own);
+    if pgid.is_some_and(|id| group_gone(id.into())) {
         return true;
     }
+    let dirs: Vec<_> = dirs.iter().filter_map(|dir| resolved(dir)).collect();
     let Ok(table) = crate::peercheck::process_table() else {
         return false;
     };
-    // SAFETY: getuid cannot fail.
-    let uid = i64::from(unsafe { libc::getuid() });
-    let ours = table.values().any(|row| {
-        row.pgid == pgid && row.uid == uid && marks.iter().any(|m| row.args.contains(m.as_str()))
-    });
-    if !ours {
-        // Another program took the id: the worker itself is gone.
-        return true;
-    }
-    let Ok(id) = i32::try_from(pgid) else {
+    let seen = table
+        .values()
+        .filter(|row| row.uid == uid && pgid.is_none_or(|id| row.pgid == i64::from(id)))
+        .map(|row| seen(row.pid, pgid, started_at, &dirs));
+    let Some(groups) = worker_groups(seen, own) else {
         return false;
     };
-    // SAFETY: a plain signal to a group confirmed above as this user's worker.
-    unsafe {
-        libc::killpg(id, libc::SIGKILL);
+    for &id in &groups {
+        // SAFETY: a plain signal to a group identified above as this attempt's worker.
+        unsafe {
+            libc::killpg(id, libc::SIGKILL);
+        }
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        if group_gone(pgid) {
+    loop {
+        if groups.iter().all(|&id| group_gone(id.into())) {
             return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    false
+}
+
+// The OS reports a working directory with its links resolved. Resolve the parent only,
+// so a link in place of the attempt's own directory is never followed.
+fn resolved(dir: &Path) -> Option<PathBuf> {
+    Some(dir.parent()?.canonicalize().ok()?.join(dir.file_name()?))
+}
+
+/// One process of ours, as the OS reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// It ended, or left the group, while it was being read.
+    Gone,
+    /// Its directory or start could not be read.
+    Unknown,
+    /// Another directory, or started before the attempt.
+    Other,
+    /// The attempt's worker, in this process group.
+    Worker(i32),
+}
+
+// Linux reports a start to whole seconds of the boot time and clock ticks.
+const START_SLACK_S: f64 = 2.0;
+
+fn seen(pid: i64, group: Option<i32>, started_at: f64, dirs: &[PathBuf]) -> Seen {
+    let Ok(pid) = i32::try_from(pid) else {
+        return Seen::Unknown;
+    };
+    let (start, pgid) = match process::started(pid) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Seen::Gone,
+        Err(()) => return Seen::Unknown,
+    };
+    if group.is_some_and(|id| id != pgid) {
+        return Seen::Gone;
+    }
+    if start + START_SLACK_S < started_at {
+        return Seen::Other;
+    }
+    match process::cwd(pid) {
+        Ok(Some(cwd)) if dirs.iter().any(|dir| cwd.starts_with(dir)) => Seen::Worker(pgid),
+        Ok(Some(_)) => Seen::Other,
+        Ok(None) => Seen::Gone,
+        Err(()) => Seen::Unknown,
+    }
+}
+
+/// The groups to stop, or None to signal nothing: an unreadable process may be the
+/// worker, and a worker in group 0, 1 or the manager's own cannot be stopped safely.
+fn worker_groups(seen: impl IntoIterator<Item = Seen>, own: i32) -> Option<BTreeSet<i32>> {
+    let mut groups = BTreeSet::new();
+    for one in seen {
+        match one {
+            Seen::Gone | Seen::Other => {}
+            Seen::Worker(id) if id > 1 && id != own => {
+                groups.insert(id);
+            }
+            Seen::Worker(_) | Seen::Unknown => return None,
+        }
+    }
+    Some(groups)
+}
+
+/// The start (seconds since the epoch) and group of a process, and its working
+/// directory. `Ok(None)`: it has ended. `Err`: it cannot be read.
+#[cfg(target_os = "macos")]
+mod process {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    // proc_pidinfo answers 0 and sets errno when it fails.
+    fn failed<T>(read: libc::c_int) -> Result<Option<T>, ()> {
+        if read <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            Ok(None)
+        } else {
+            Err(())
+        }
+    }
+
+    pub(super) fn started(pid: i32) -> Result<Option<(f64, i32)>, ()> {
+        // SAFETY: proc_bsdinfo holds only integers and byte arrays: all zeroes is valid.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = libc::c_int::try_from(size_of_val(&info)).map_err(|_| ())?;
+        // SAFETY: flavor PROC_PIDTBSDINFO writes at most `size` bytes into this local
+        // record and keeps no pointer. A short result is rejected before any field is read.
+        let read = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+        };
+        if read != size {
+            return failed(read);
+        }
+        if info.pbi_status == libc::SZOMB {
+            return Ok(None);
+        }
+        let start = info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6;
+        Ok(Some((start, i32::try_from(info.pbi_pgid).map_err(|_| ())?)))
+    }
+
+    pub(super) fn cwd(pid: i32) -> Result<Option<PathBuf>, ()> {
+        // SAFETY: proc_vnodepathinfo holds only integers and byte arrays: all zeroes is valid.
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = libc::c_int::try_from(size_of_val(&info)).map_err(|_| ())?;
+        // SAFETY: as above, for flavor PROC_PIDVNODEPATHINFO.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        if read != size {
+            return failed(read);
+        }
+        let path: Vec<u8> = info
+            .pvi_cdir
+            .vip_path
+            .iter()
+            .flatten()
+            .map(|&c| c as u8)
+            .take_while(|&b| b != 0)
+            .collect();
+        if path.is_empty() {
+            return Err(());
+        }
+        Ok(Some(PathBuf::from(OsStr::from_bytes(&path))))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod process {
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    fn boot_time() -> Option<f64> {
+        static BOOT: OnceLock<Option<f64>> = OnceLock::new();
+        *BOOT.get_or_init(|| {
+            let stat = std::fs::read_to_string("/proc/stat").ok()?;
+            let line = stat.lines().find_map(|l| l.strip_prefix("btime "))?;
+            line.trim().parse::<u64>().ok().map(|s| s as f64)
+        })
+    }
+
+    pub(super) fn started(pid: i32) -> Result<Option<(f64, i32)>, ()> {
+        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        // The command name may hold spaces or ')'. Field 3 follows the last ')'.
+        let rest = stat
+            .iter()
+            .rposition(|&b| b == b')')
+            .and_then(|end| stat.get(end + 1..))
+            .ok_or(())?;
+        let fields: Vec<_> = std::str::from_utf8(rest)
+            .map_err(|_| ())?
+            .split_ascii_whitespace()
+            .collect();
+        if matches!(fields.first(), Some(&("Z" | "X" | "x"))) {
+            return Ok(None);
+        }
+        let pgid = fields.get(2).and_then(|f| f.parse().ok()).ok_or(())?; // field 5
+        let ticks: u64 = fields.get(19).and_then(|f| f.parse().ok()).ok_or(())?; // field 22
+        // SAFETY: sysconf has no preconditions.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if hz <= 0 {
+            return Err(());
+        }
+        let boot = boot_time().ok_or(())?;
+        Ok(Some((boot + ticks as f64 / hz as f64, pgid)))
+    }
+
+    pub(super) fn cwd(pid: i32) -> Result<Option<PathBuf>, ()> {
+        match std::fs::read_link(format!("/proc/{pid}/cwd")) {
+            Ok(path) => Ok(Some(path)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod process {
+    pub(super) fn started(_: i32) -> Result<Option<(f64, i32)>, ()> {
+        Err(())
+    }
+
+    pub(super) fn cwd(_: i32) -> Result<Option<std::path::PathBuf>, ()> {
+        Err(())
+    }
 }
 
 pub(super) fn group_gone(pgid: i64) -> bool {
@@ -790,5 +995,76 @@ pub(super) fn advance(
         "held" => Ok(Turn::Held),
         "ready" | "waiting" => Ok(Turn::Retry),
         _ => Err(Error::Invalid("unexpected check transition")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, ExitStatus};
+    use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+    use super::{Seen, stop_orphan, worker_groups};
+    use crate::state::epoch_now;
+
+    // A worker in its own group that names its directory only as its working directory,
+    // reaped on another thread as init would reap an orphan.
+    fn orphan(dir: &std::path::Path) -> (i64, Receiver<ExitStatus>) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .current_dir(dir)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = i64::from(child.id());
+        let (done, status) = channel();
+        std::thread::spawn(move || done.send(child.wait().unwrap()));
+        (pgid, status)
+    }
+
+    #[test]
+    fn an_unreadable_process_or_an_unsafe_group_stops_nothing() {
+        let own = 4242;
+        let found = [Seen::Other, Seen::Worker(7), Seen::Gone, Seen::Worker(9)];
+        assert_eq!(worker_groups(found, own), Some([7, 9].into()));
+        assert_eq!(worker_groups([], own), Some([].into()));
+        assert_eq!(worker_groups([Seen::Worker(7), Seen::Unknown], own), None);
+        for group in [0, 1, own] {
+            assert_eq!(
+                worker_groups([Seen::Worker(7), Seen::Worker(group)], own),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_process_in_the_attempts_directory_since_it_began_is_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("A00001");
+        let other = root.path().join("A00002");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let (pgid, status) = orphan(&worktree);
+        // Another attempt's directory, or a start before this attempt: another program's.
+        assert!(stop_orphan(Some(pgid), 0.0, std::slice::from_ref(&other)));
+        assert!(stop_orphan(
+            Some(pgid),
+            epoch_now() + 3600.0,
+            std::slice::from_ref(&worktree)
+        ));
+        assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
+        assert!(stop_orphan(
+            Some(pgid),
+            0.0,
+            std::slice::from_ref(&worktree)
+        ));
+        assert_eq!(status.recv().unwrap().signal(), Some(libc::SIGKILL));
+
+        // Without a recorded group, or with group 0 or 1 recorded, it is found by its directory.
+        for recorded in [None, Some(0), Some(1)] {
+            let (_, status) = orphan(&worktree);
+            assert!(stop_orphan(recorded, 0.0, std::slice::from_ref(&worktree)));
+            assert_eq!(status.recv().unwrap().signal(), Some(libc::SIGKILL));
+        }
     }
 }

@@ -1064,8 +1064,15 @@ fn a_completion_must_match_both_the_claim_and_the_stored_attempt() {
     }
 }
 
+/// Reap an orphaned worker on another thread, as init would, and hand back its status.
+fn reap(mut child: std::process::Child) -> std::sync::mpsc::Receiver<std::process::ExitStatus> {
+    let (done, status) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(child.wait().unwrap()));
+    status
+}
+
 #[test]
-fn unresolved_worker_directory_prevents_recovery_from_sending_a_second_attempt() {
+fn an_unstoppable_worker_prevents_recovery_from_sending_a_second_attempt() {
     let Some(python) = pytest::python() else {
         return;
     };
@@ -1079,8 +1086,24 @@ fn unresolved_worker_directory_prevents_recovery_from_sending_a_second_attempt()
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
     let dir = f.paths.root.join("worktrees").join(&attempt);
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // A process of this attempt in the manager's own group (here the test's). Stopping
+    // that group would stop the manager too, so recovery must leave it alone and refuse.
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    // SAFETY: getpgrp cannot fail.
+    let own = i64::from(unsafe { libc::getpgrp() });
+    pool.groups.borrow_mut().push((attempt.clone(), own));
+    resident.step(&mut judge).unwrap();
     drop(resident);
-    assert!(Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).is_err());
+    let opened = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).map(drop);
+    let alive = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(alive);
+    assert!(opened.is_err());
     assert!(dir.is_dir());
     assert_eq!(row(&f, CARD).state, "running");
     assert!(
@@ -1092,7 +1115,7 @@ fn unresolved_worker_directory_prevents_recovery_from_sending_a_second_attempt()
     );
     assert_eq!(pool.starts.borrow().len(), 1);
 
-    fs::remove_dir(dir).unwrap();
+    // Once it has ended, recovery goes ahead without a second attempt.
     pool.busy.set(true);
     let mut restarted =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
@@ -1101,6 +1124,57 @@ fn unresolved_worker_directory_prevents_recovery_from_sending_a_second_attempt()
     assert_eq!(old.outcome.as_deref(), Some("superseded"));
     assert!(!old.counts_as_failure);
     assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn a_worker_left_before_its_group_was_recorded_is_found_by_its_directory() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    let dir = f.paths.root.join("worktrees").join(&attempt);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // The manager dies after its worker started and before it recorded the worker's group.
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .current_dir(&dir)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    drop(resident);
+    let reaper = reap(child);
+    assert_eq!(
+        read::get_attempt(&f.conn, &attempt).unwrap().unwrap().pgid,
+        None
+    );
+
+    pool.busy.set(true);
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let status = reaper
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the orphaned worker is still running");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    restarted.step(&mut judge).unwrap();
+    let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("superseded"));
+    assert!(!old.counts_as_failure);
+    assert_eq!(pool.starts.borrow().len(), 1);
+    // Its directory is kept for inspection and swept later, like a failed final snapshot.
+    let kept = read::kv_get(&f.conn, "attempts:kept_worktrees")
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept[attempt.as_str()]["card"], CARD);
+    assert!(dir.is_dir());
 }
 
 #[test]
@@ -1163,11 +1237,11 @@ fn a_worker_group_left_by_a_crashed_manager_is_stopped_and_recovered() {
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
     let dir = f.paths.root.join("worktrees").join(&attempt);
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-    // A worker of this attempt, in its own group, naming its worktree. The trailing `:`
-    // keeps the shell alive: bash, macOS's /bin/sh, would exec a lone `sleep` and drop
-    // the worktree from the command line, so the group would read as another program's.
-    let mut child = std::process::Command::new("/bin/sh")
-        .args(["-c", "sleep 300; :", dir.to_str().unwrap()])
+    // A worker of this attempt in its own group. Like Codex, it names its worktree only
+    // as its working directory, never on its command line.
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .current_dir(&dir)
         .process_group(0)
         .spawn()
         .unwrap();
@@ -1176,14 +1250,17 @@ fn a_worker_group_left_by_a_crashed_manager_is_stopped_and_recovered() {
     resident.step(&mut judge).unwrap();
     let row = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
     assert_eq!(row.pgid, Some(pgid));
-    // The manager dies; its worker lives on. Reap it as init would.
+    // The manager dies; its worker lives on.
     drop(resident);
-    let reaper = std::thread::spawn(move || child.wait().unwrap());
+    let reaper = reap(child);
 
     pool.busy.set(true);
     let mut restarted =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
-    assert_eq!(reaper.join().unwrap().signal(), Some(libc::SIGKILL));
+    let status = reaper
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the orphaned worker is still running");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
     restarted.step(&mut judge).unwrap();
     let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
     assert_eq!(old.outcome.as_deref(), Some("superseded"));
