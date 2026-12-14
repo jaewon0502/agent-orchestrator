@@ -29,6 +29,13 @@ pub enum ReduceError {
         have: GoalPhase,
         prev: GoalPhase,
     },
+    /// A `goal_upsert` would change the phase of a goal the snapshot has. Only `goal_phase`
+    /// moves a goal: it checks `prev` and keeps the phase-0 session in step.
+    PhaseViaUpsert {
+        goal_id: String,
+        have: GoalPhase,
+        got: GoalPhase,
+    },
     /// `activity` for an attempt that is neither the card's attempt nor its arena peer.
     OtherAttempt { card_id: String, attempt_id: String },
     /// A `todo_upsert` older than the item it would replace.
@@ -57,6 +64,13 @@ impl fmt::Display for ReduceError {
                 "goal {goal_id} is {} in the snapshot, the event says it was {}",
                 have.as_str(),
                 prev.as_str()
+            ),
+            Self::PhaseViaUpsert { goal_id, have, got } => write!(
+                f,
+                "goal {goal_id} is {} in the snapshot, a goal_upsert would make it {}; a phase \
+                 change comes as goal_phase",
+                have.as_str(),
+                got.as_str()
             ),
             Self::OtherAttempt {
                 card_id,
@@ -96,6 +110,9 @@ pub fn is_phase0(phase: GoalPhase) -> bool {
 /// Apply one event. On success the result has the event's `seq` and `at`; on error the snapshot
 /// is unchanged (it is borrowed) and the caller should resync. After the event, every banner
 /// that has expired by the event's `at` leaves the snapshot ([`prune_expired_banners`]).
+///
+/// A `goal_upsert` keeps the phase of a goal the snapshot has: only `goal_phase` moves a goal,
+/// because only it checks `prev` and keeps the goal's phase-0 session in step.
 ///
 /// Signals whose lasting content arrives in other events change only `seq` and `at`: the quality
 /// signals (§27.6), `receipt` (its banner comes as `banner`), `merged` (as `card_upsert` and
@@ -192,6 +209,15 @@ fn apply(s: &mut Snapshot, body: &UxEventBody) -> Result<(), ReduceError> {
             });
         }
         UxEventBody::GoalUpsert { goal } => {
+            if let Some(held) = s.goals.iter().find(|g| g.goal_id == goal.goal_id)
+                && held.phase != goal.phase
+            {
+                return Err(ReduceError::PhaseViaUpsert {
+                    goal_id: goal.goal_id.clone(),
+                    have: held.phase,
+                    got: goal.phase,
+                });
+            }
             upsert(&mut s.goals, goal.clone(), |a, b| a.goal_id == b.goal_id);
         }
         UxEventBody::GoalPhase {

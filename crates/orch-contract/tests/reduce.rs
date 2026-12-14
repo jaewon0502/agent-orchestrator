@@ -233,6 +233,55 @@ fn goal_phase_checks_prev_and_drops_the_session_after_screen_three() {
 }
 
 #[test]
+fn goal_upsert_never_changes_a_held_goals_phase() {
+    // DESIGN.md §27.6: only `goal_phase` moves a goal, because only it checks `prev` and keeps
+    // the phase-0 session in step. A `goal_upsert` that would move it is refused (resync).
+    let s = base();
+    for phase in [GoalPhase::Blueprint, GoalPhase::Running] {
+        let mut goal = s.goals[0].clone();
+        goal.phase = phase;
+        assert_eq!(
+            next(&s, UxEventBody::GoalUpsert { goal }),
+            Err(ReduceError::PhaseViaUpsert {
+                goal_id: "s".into(),
+                have: GoalPhase::Intake,
+                got: phase,
+            })
+        );
+    }
+    // The same phase replaces the row and leaves the session alone; a goal the snapshot does not
+    // have yet arrives in any phase.
+    let mut goal = s.goals[0].clone();
+    goal.cards_total += 1;
+    let a = ok(&s, UxEventBody::GoalUpsert { goal: goal.clone() });
+    assert_eq!((&a.goals[0], &a.phase0), (&goal, &s.phase0));
+    let mut new = goal.clone();
+    new.goal_id = "g2".into();
+    new.phase = GoalPhase::Running;
+    let b = ok(&a, UxEventBody::GoalUpsert { goal: new.clone() });
+    assert_eq!(b.goals, vec![goal, new]);
+    // The move itself comes as goal_phase, then the row may follow in its new phase.
+    let r = ok(
+        &b,
+        UxEventBody::GoalPhase {
+            goal_id: "s".into(),
+            phase: GoalPhase::Running,
+            prev: GoalPhase::Intake,
+        },
+    );
+    let mut moved = r.goals[0].clone();
+    moved.cards_merged += 1;
+    assert!(r.phase0.is_empty());
+    let m = ok(
+        &r,
+        UxEventBody::GoalUpsert {
+            goal: moved.clone(),
+        },
+    );
+    assert_eq!(m.goals[0], moved);
+}
+
+#[test]
 fn goals_cards_banners_and_sessions_upsert_by_id() {
     let s = base();
     let mut goal = s.goals[0].clone();
