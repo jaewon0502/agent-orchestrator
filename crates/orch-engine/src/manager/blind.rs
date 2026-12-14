@@ -473,6 +473,7 @@ mod tests {
                 Ok(Response {
                     message: PASS.into(),
                     usage,
+                    files_read: Default::default(),
                 })
             });
             if mutate || wrong_model {

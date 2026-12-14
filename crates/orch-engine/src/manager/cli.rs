@@ -1,6 +1,7 @@
 //! One-shot R1 execution. The executable supplies the adapter and binds the
 //! selected route to a managed account. Only the manager owns the git trees.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -104,6 +105,9 @@ impl Usage {
 pub struct Response {
     pub message: String,
     pub usage: Usage,
+    /// DN-26: snapshot-relative paths that read calls of a read-only turn
+    /// named and that came back without a tool error.
+    pub files_read: BTreeSet<String>,
 }
 
 pub enum Failure {

@@ -302,6 +302,8 @@ fn response(report: Report) -> Result<Response, Failure> {
     Ok(Response {
         message: report.text,
         usage,
+        // Codex reports no file reads (DN-26).
+        files_read: Default::default(),
     })
 }
 

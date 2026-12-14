@@ -59,6 +59,7 @@ impl Adapter for Fake {
         Ok(Response {
             message: self.0.into(),
             usage: Usage::default(),
+            files_read: Default::default(),
         })
     }
 }

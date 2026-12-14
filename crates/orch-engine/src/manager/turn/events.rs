@@ -1,16 +1,18 @@
 //! Normalize a single stream-json turn without retaining raw CLI diagnostics.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind::NotFound;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::time::{Duration, SystemTime};
 
 use orch_harness::{
-    ErrorKind, EventBody, Launch, RateStatus, ResultEvent, Role, ToolUse, WorkerAdapter,
+    ErrorKind, EventBody, Launch, RateStatus, ResultEvent, Role, ToolResult, ToolUse, WorkerAdapter,
 };
 use serde_json::{Value, json};
 
 use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerFailure};
+use crate::gitops::glob_text;
 use crate::manager::cli::Usage;
 use crate::manager::worker_status::{BLOCKED_REASONS, parse_worker_status};
 use crate::router::same_model;
@@ -230,6 +232,33 @@ fn inside(root: &Path, tool: &str, obj: &Value, arg: Arg) -> bool {
     }
 }
 
+// DN-26 (judge.FILE_READ_TOOLS, FILE_GREP_TOOLS): calls that read the file
+// their path argument names. A grep over a directory reads no single file.
+const READS: [&str; 5] = ["Read", "view_file", "read_file", "Grep", "grep_search"];
+
+// DN-26 (judge.files_read): repository paths of the snapshot entries that
+// the path arguments name. An ambiguous form proves no read.
+fn named(root: &Path, obj: &Value, path: bool, out: &mut Vec<String>) {
+    match obj {
+        Value::String(s) if path => {
+            if let Some([item]) = forms(s).as_deref()
+                && let (Ok(base), Ok(real)) = (root.canonicalize(), root.join(item).canonicalize())
+                && let Ok(rel) = real.strip_prefix(base)
+                && !rel.as_os_str().is_empty()
+            {
+                out.push(glob_text(rel.as_os_str()).into_owned());
+            }
+        }
+        Value::Object(fields) => {
+            for (k, v) in fields {
+                named(root, v, path_key(&k.to_ascii_lowercase()), out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| named(root, v, path, out)),
+        _ => {}
+    }
+}
+
 fn read_only(launch: &Launch, t: &ToolUse) -> bool {
     if launch.expected_tools.is_some() && t.name == "StructuredOutput" {
         return true;
@@ -298,6 +327,9 @@ pub(super) struct Stream {
     timed_out: bool,
     tools: u64,
     tool_limit: u64,
+    // DN-26: paths of R0 read calls until their results arrive.
+    pending: BTreeMap<String, Vec<String>>,
+    reads: BTreeSet<String>,
 }
 
 impl Stream {
@@ -351,7 +383,24 @@ impl Stream {
         if self.tools > self.tool_limit {
             return Err(Timeout);
         }
+        if launch.role == Some(Role::R0)
+            && READS.contains(&tool.name.as_str())
+            && let Some(id) = &tool.id
+        {
+            let mut paths = Vec::new();
+            named(&launch.cwd, &tool.input, false, &mut paths);
+            self.pending.insert(id.clone(), paths);
+        }
         Ok(())
+    }
+
+    // Only a call that came back without an error read its file.
+    fn done(&mut self, result: ToolResult) {
+        if let Some(paths) = result.tool_use_id.and_then(|id| self.pending.remove(&id))
+            && !result.is_error
+        {
+            self.reads.extend(paths);
+        }
     }
 
     pub fn line(
@@ -375,6 +424,7 @@ impl Stream {
                     self.initialized = true;
                 }
                 EventBody::ToolUse(tool) => self.tool(launch, &tool)?,
+                EventBody::ToolResult(done) => self.done(done),
                 EventBody::Result(result) => {
                     if result.structured.is_some() {
                         unambiguous(line, adapter.harness() == "agy")?;
@@ -512,7 +562,11 @@ impl Stream {
                 if usage.ledger().is_none() {
                     return Err(Failure::Infra(Drift));
                 }
-                return Ok(Response { message, usage });
+                return Ok(Response {
+                    message,
+                    usage,
+                    files_read: std::mem::take(&mut self.reads),
+                });
             }
         }
         Err(Failure::Infra(if let Some(reason) = self.refusal() {
@@ -884,6 +938,91 @@ mod tests {
         // A Grep pattern is a regular expression over contents, not a path.
         let grep = json!({"pattern": "https://|^/etc|\\.\\./", "path": "."});
         assert!(read_only(&launch, &call("Grep", grep)));
+    }
+
+    #[test]
+    fn judge_reads_reach_the_response_only_for_named_files_that_came_back_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir_all(launch.cwd.join("docs")).unwrap();
+        for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            fs::write(launch.cwd.join(format!("docs/{name}.txt")), name).unwrap();
+        }
+        launch.expected_tools = Some(
+            ["Read", "read_file", "find_by_name", "grep_search"]
+                .map(String::from)
+                .into(),
+        );
+        let mut s = Stream::new(Role::R0, Duration::from_secs(600));
+        s.initialized = true;
+        let abs = |name: &str| launch.cwd.join(name).to_str().unwrap().to_owned();
+        for (id, name, input, error) in [
+            (
+                Some("1"),
+                "Read",
+                json!({"file_path": abs("docs/a.txt")}),
+                Some(false),
+            ),
+            (
+                Some("2"),
+                "read_file",
+                json!({"Path": format!("file://{}", abs("docs/b.txt"))}),
+                Some(false),
+            ),
+            (
+                Some("3"),
+                "Read",
+                json!({"file_path": "docs/c.txt"}),
+                Some(true),
+            ),
+            (Some("4"), "Read", json!({"file_path": "docs/d.txt"}), None),
+            (
+                Some("5"),
+                "find_by_name",
+                json!({"Pattern": "docs/e.txt"}),
+                Some(false),
+            ),
+            (
+                None,
+                "Read",
+                json!({"file_path": "docs/f.txt"}),
+                Some(false),
+            ),
+            (
+                Some("7"),
+                "grep_search",
+                json!({"SearchPath": "docs/g.txt", "Query": "g"}),
+                Some(false),
+            ),
+        ] {
+            let tool = ToolUse {
+                id: id.map(Into::into),
+                name: name.into(),
+                input,
+            };
+            s.tool(&launch, &tool).unwrap();
+            if let Some(is_error) = error {
+                s.done(ToolResult {
+                    tool_use_id: id.map(Into::into),
+                    is_error,
+                });
+            }
+        }
+        s.result = Some(ResultEvent {
+            structured: Some(json!({"verdict":"PASS","findings":[],"repro_tests":[]})),
+            ..ResultEvent::default()
+        });
+        let response = s
+            .classify(false, &launch, "model", ExitStatus::from_raw(0), || None)
+            .ok()
+            .unwrap();
+        assert_eq!(
+            response.files_read,
+            ["docs/a.txt", "docs/b.txt", "docs/g.txt"]
+                .map(String::from)
+                .into()
+        );
     }
 
     #[test]
