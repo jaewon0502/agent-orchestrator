@@ -930,6 +930,20 @@ def test_commit_with_no_team_login_fails_in_ci_mode(repo: Path, login: str | Non
     assert any("cannot tell which team" in v for v in report.violations), report.violations
 
 
+@pytest.mark.parametrize(("login", "fails"), [("mallory", True), (None, False)])
+def test_a_team_email_counts_only_for_a_commit_github_linked_to_no_login(
+    repo: Path, login: str | None, fails: bool
+):
+    # Before: a login in no team still passed when the commit claimed a team email. A login
+    # is GitHub's evidence; the team emails stand in only where GitHub linked no account.
+    on_branch(repo, "c/p1b")
+    commit(repo, {"src/orch/commander/validate.py": "V = 2\n"}, ALICE)
+    report = lg.check_pr(
+        lg.load_map(LANES), lg.Git(repo), "main", "HEAD", "c/p1b", "alice", {head_sha(repo): login}, REVIEW
+    )
+    assert any("cannot tell which team" in v for v in report.violations) is fails, report.violations
+
+
 @pytest.mark.parametrize(
     ("branch", "author", "path", "team"),
     [

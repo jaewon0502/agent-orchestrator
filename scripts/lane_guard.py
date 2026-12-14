@@ -999,7 +999,11 @@ def check_pr(
                 continue
         changes = git.changes(before, c.sha)
         login = (commit_logins or {}).get(c.sha)
-        actor = lmap.team_of_login(login) or lmap.team_of_email(c.email)
+        # A login GitHub linked decides alone: a team email does not save a login in no team.
+        # The team emails count where GitHub linked no account, in a local check, and while the
+        # team logins are placeholders.
+        trust_email = login is None or bool(local)
+        actor = lmap.team_of_login(login) or (lmap.team_of_email(c.email) if trust_email else None)
         if actor is None and stand_in is not None:
             if local:
                 actor = stand_in
