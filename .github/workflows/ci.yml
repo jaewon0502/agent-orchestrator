@@ -56,7 +56,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Dependency direction (docs/RUST_ARCHITECTURE.md section 5)
         run: cargo run --quiet --locked -p xtask -- check-deps
-      - name: Workflow rules (lane-guard trigger, no if, fetch by SHA, action pins)
+      - name: Workflow rules (xtask/src/workflows.rs)
         run: cargo run --quiet --locked -p xtask -- check-workflows
 
   test:

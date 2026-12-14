@@ -41,7 +41,7 @@ pytest_v="$("${PYTEST[@]}" --version 2>&1 | awk '{print $2}')"
 ruff check src tests scripts
 # Rust workspace (docs/RUST_ARCHITECTURE.md), the same commands as CI. cargo test includes the
 # exhaustive merge-queue model (crates/orch-mergeq-model); check-deps is the §5 dependency check;
-# check-workflows checks the lane-guard trigger and the action pins in .github/workflows.
+# check-workflows checks .github/workflows against the rules listed in xtask/src/workflows.rs.
 cargo --version
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings

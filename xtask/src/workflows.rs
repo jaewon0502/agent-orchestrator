@@ -5,7 +5,8 @@
 //!   with the types opened, synchronize, reopened, ready_for_review and edited. Retargeting a
 //!   stacked PR to main fires `edited`, so the required lane-guard is computed against main.
 //! - guard.yml has no `if:` at all: a skipped job or step reports success, even under a
-//!   required check's name.
+//!   required check's name. It has no `continue-on-error:` either: on a step it turns a
+//!   failing check into a green job.
 //! - guard.yml fetches the PR head by the SHA the event names
 //!   (`github.event.pull_request.head.sha`), never through `refs/pull/`, so a run reports on
 //!   exactly the commit it checked.
@@ -163,6 +164,13 @@ fn check_guard(doc: &Node, out: &mut Vec<String>) {
             out.push(format!(
                 "{GUARD} line {}: no `if:` here: a skipped job or step reports success, even \
                  under the required '{REQUIRED_CHECK}' name",
+                node.line()
+            ));
+        }
+        if key == "continue-on-error" {
+            out.push(format!(
+                "{GUARD} line {}: no `continue-on-error:` here: a failing check would still \
+                 report the required '{REQUIRED_CHECK}' as passed",
                 node.line()
             ));
         }
@@ -1014,6 +1022,34 @@ jobs:
             "          if: true; then :; fi\n          git update-ref",
         );
         assert_eq!(problems(&shell_if, CI_OK), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_guard_has_no_continue_on_error_anywhere() {
+        let job = GUARD_OK.replace(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    continue-on-error: true\n",
+        );
+        assert_caught(
+            &job,
+            CI_OK,
+            "guard.yml line 13: no `continue-on-error:` here",
+        );
+        let step = GUARD_OK.replace(
+            "      - run: >-\n",
+            "      - continue-on-error: true\n        run: >-\n",
+        );
+        assert_caught(
+            &step,
+            CI_OK,
+            "guard.yml line 24: no `continue-on-error:` here",
+        );
+        // Even `false` is refused: the key has no business in the required check.
+        let off = GUARD_OK.replace(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    continue-on-error: false\n",
+        );
+        assert_caught(&off, CI_OK, "no `continue-on-error:` here");
     }
 
     #[test]
