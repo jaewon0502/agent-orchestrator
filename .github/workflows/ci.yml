@@ -8,8 +8,8 @@
 #   test (macos-latest, py3.x)
 #
 # No required job here is switched by the event name, so no event posts a skipped check
-# under a required name. The advisory jobs (docker, ux, lane-guard-stacked) never become
-# required in this file without a c/ PR.
+# under a required name. The advisory jobs (docker, lane-guard-stacked) never become required
+# in this file without a c/ PR.
 #
 # Python tools come from .github/requirements-ci.txt: exact versions with their hashes, binary
 # wheels only (pip --require-hashes --only-binary :all:). To change a version, edit
@@ -105,27 +105,6 @@ jobs:
           cargo test --workspace --locked
       - name: Free suite on parallel pytest processes
         run: python scripts/test_parallel.py --pytest "python -m pytest"
-
-  ux:
-    # Scripted walkthroughs of the human surfaces (tests/ux, lane b3) on a real pty.
-    # Advisory until baton U4; the U4 c/ PR moves them into the required test job.
-    name: ux (advisory)
-    runs-on: macos-latest
-    timeout-minutes: 20
-    continue-on-error: true
-    env:
-      ORCH_UX_TESTS: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --require-hashes --only-binary ":all:" -r .github/requirements-ci.txt
-      - name: Walkthroughs (ux-marked tests)
-        if: hashFiles('tests/ux/**/*.py') != ''
-        run: python scripts/test_parallel.py --pytest "python -m pytest" tests/ux -m ux
 
   docker:
     # R2 on the runner's Docker. Runs only when the repository variable ORCH_R2_IMAGE names
