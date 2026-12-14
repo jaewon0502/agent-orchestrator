@@ -168,7 +168,13 @@ class LaneMap:
         return others[0]
 
     def is_note(self, path: str) -> bool:
-        return path.startswith(self.contract_changes_dir) and path.endswith(".md")
+        """A contract change note: a ``.md`` file directly in contract_changes_dir.
+
+        The contract build script reads only those and fails on a folder there, so a file in
+        a subfolder is a plain frozen file, not a note.
+        """
+        name = path.removeprefix(self.contract_changes_dir)
+        return name != path and "/" not in name and name.endswith(".md")
 
 
 def compile_glob(pattern: str) -> re.Pattern[str]:

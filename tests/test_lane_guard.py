@@ -783,3 +783,19 @@ def test_cross_imports_follow_from_package_import_module_and_tests_prefix(repo: 
         ("tests/test_commander_e2.py", "tests/fakes/fake_b.py"),
         ("tests/test_commander_e3.py", "tests/fakes/fake_b.py"),
     ]
+
+
+# --------------------------------------------------------------------------- contract notes
+
+
+def test_notes_live_directly_in_the_changes_folder(repo: Path):
+    lmap = lg.load_map(LANES)
+    assert lmap.is_note("src/orch/contract/changes/20261214-x.md")
+    assert not lmap.is_note("src/orch/contract/changes/sub/20261214-x.md")
+    on_branch(repo, "c/enum")
+    nested = {
+        "src/orch/model.py": MODEL.replace("LIMIT = 3", "LIMIT = 4"),
+        "src/orch/contract/changes/sub/20261214-enum.md": "kind: breaking\nLIMIT 4\n",
+    }
+    commit(repo, nested, ALICE)
+    assert any("add a note" in v for v in check(repo, "c/enum", "alice").violations)
