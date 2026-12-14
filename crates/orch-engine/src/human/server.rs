@@ -253,6 +253,16 @@ struct Shared {
     conns: AtomicUsize,
 }
 
+/// One of the server's connection slots, given back when dropped: a connection thread that
+/// panics or returns early cannot keep it, and neither can a thread that never started.
+struct ConnSlot(Arc<Shared>);
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.conns.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Asks a running server to stop: the accept loop and every connection end within a poll.
 #[derive(Clone)]
 pub struct Stopper(Arc<Shared>);
@@ -363,16 +373,15 @@ impl HumanServer {
                 );
                 continue;
             }
-            let spawned = std::thread::Builder::new()
+            let slot = ConnSlot(shared);
+            // A thread that cannot start drops its closure, and the slot with it.
+            let _ = std::thread::Builder::new()
                 .name("orch-human-conn".into())
                 .spawn(move || {
-                    serve_conn(&shared, &conn);
+                    serve_conn(&slot.0, &conn);
                     let _ = conn.shutdown(Shutdown::Both);
-                    shared.conns.fetch_sub(1, Ordering::SeqCst);
+                    drop(slot);
                 });
-            if spawned.is_err() {
-                self.shared.conns.fetch_sub(1, Ordering::SeqCst);
-            }
         }
         Ok(())
     }
@@ -1021,6 +1030,29 @@ mod tests {
         }
     }
 
+    /// A source with a bug: dropping it panics.
+    struct Bomb;
+
+    impl EventSource for Bomb {
+        fn next(&mut self, wait: Duration) -> Option<UxEvent> {
+            std::thread::sleep(wait.min(Duration::from_millis(20)));
+            None
+        }
+
+        fn renew_lease(&mut self) -> bool {
+            false
+        }
+    }
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("source bug");
+        }
+    }
+
+    /// The `since_seq` that makes [`Fake`] hand out a [`Bomb`].
+    const BOMB_SEQ: i64 = 666;
+
     #[derive(Default)]
     struct Fake {
         acts: AtomicI64,
@@ -1065,6 +1097,9 @@ mod tests {
             lease: bool,
             _: &PeerContext,
         ) -> Result<Box<dyn EventSource>, WireError> {
+            if since_seq == Some(BOMB_SEQ) {
+                return Ok(Box::new(Bomb));
+            }
             Ok(Box::new(Ticks {
                 n: since_seq.unwrap_or(0),
                 lease,
@@ -1123,6 +1158,15 @@ mod tests {
             c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let r = BufReader::new(c.try_clone().unwrap());
             (c, r)
+        }
+
+        /// Whether a new connection gets a slot: a busy server answers at once, unasked.
+        fn has_slot(&self) -> bool {
+            let (c, mut r) = self.connect();
+            c.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut s = String::new();
+            !matches!(r.read_line(&mut s), Ok(n) if n > 0)
         }
 
         /// The stopped server and the directory holding its socket.
@@ -1381,6 +1425,29 @@ mod tests {
         let (mut c3, mut r3) = s.connect();
         let v = ask(&mut c3, &mut r3, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
         assert_eq!(v["ok"], true);
+        s.stop();
+    }
+
+    #[test]
+    fn a_connection_that_panics_gives_its_slot_back() {
+        let s = Running::start(PeerLevel::Operate, 1);
+        let (mut c, mut r) = s.connect();
+        let v = ask(
+            &mut c,
+            &mut r,
+            &format!(r#"{{"v":1,"id":"s","op":"ux_subscribe","args":{{"since_seq":{BOMB_SEQ}}}}}"#),
+        );
+        assert_eq!(v["result"]["subscribed"], true);
+        // Leaving ends the stream; dropping the source then panics on the connection's thread.
+        drop((c, r));
+        let t = Instant::now();
+        while !s.has_slot() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the connection that panicked kept its slot"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
         s.stop();
     }
 
