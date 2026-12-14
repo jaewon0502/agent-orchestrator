@@ -8,6 +8,7 @@ use orch_contract::{
 };
 use serde_json::Value;
 
+mod autocomplete;
 mod briefing;
 mod decisions;
 mod diagnosis;
@@ -19,6 +20,7 @@ mod settings;
 mod validate;
 mod watch;
 mod workflow;
+pub use autocomplete::{Completions, InputFrame};
 pub use decisions::{PackageDecision, Se4Decision};
 pub use diagnosis::Diagnosis;
 pub use feedback::{FeedbackState, FeedbackUpdate};
