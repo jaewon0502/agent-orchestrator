@@ -3041,7 +3041,7 @@ ML 목표의 구동 증거 블록 예:
 
 - **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `StatusJson` 스키마를 만드는 `schemars`이고 선택 기능 `schema`로만 들어오며 `xtask`만 켠다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`(§27.14, §30 X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`(§32.1).
 - **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`, 구조체 중복 필드를 거절하는 serde derive, 맵 안 중복 키를 거절하는 맵 역직렬화([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 6절)와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
-- **쓸 때도 같은 규칙:** 디코드가 거절하는 규칙(`TargetRef.id`가 그 종류의 id, `ActionSpec`은 `action`·`query`·`copy` 가운데 정확히 하나, `ActionRequest.params`는 그 `action`의 구조체)은 인코드도 같은 오류로 거절한다. 필드가 공개라 만든 뒤 고친 값도, 받는 쪽이 아니라 보내는 쪽에서 실패한다. `DisplayText`만은 거절하지 않고 고쳐 쓴다(§27.2 규칙 (1)).
+- **쓸 때도 같은 규칙:** 디코드가 거절하는 규칙(`TargetRef.id`가 그 종류의 정규 id, `ActionSpec`은 `action`·`query`·`copy` 가운데 정확히 하나, `ActionRequest.params`는 그 `action`의 구조체)은 인코드도 같은 오류로 거절한다. 필드가 공개라 만든 뒤 고친 값도, 받는 쪽이 아니라 보내는 쪽에서 실패한다. `DisplayText`만은 거절하지 않고 고쳐 쓴다(§27.2 규칙 (1)).
 - **태그 유니언:** 변형마다 `kind` 필드를 둔다(`VerificationSpec.checks`, `UxEvent.body`, `ActionRequest.params`, `OutputBlock`).
 - **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, §27.4)만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`, `orch-contract`의 선택 기능 `schema`를 `xtask`가 켜서) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절 5번).
 - **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모에서 계산)이고, 메모 폴더는 `crates/orch-contract/changes/`다.
@@ -3065,7 +3065,7 @@ class DisplayText:
 
 class TargetRef:
     kind: ids.Kind         # R G C L A V M E (+ 새 D F B K, 그리고 교훈 후보 N, §32.1)
-    id: str                # ids.parse_id를 통과한 관리 프로그램 id
+    id: str                # 관리 프로그램이 낸 그대로의 id. ids.format_id가 쓰는 꼴 하나만 된다(G1, C00042. G01·C000042는 안 된다). Rust는 만들 때·읽을 때·쓸 때 ids::parse_canonical_id로 확인하고 status_schema.json에도 pattern으로 적는다. ids.parse_id 자체는 G01도 1로 읽는다
 
 Scalar = str | int | float | bool | None   # int는 i64. float는 유한하고 |값| < 2^63. 그 밖의 정수(예: 18446744073709551616)는 실수로 바꾸지 않고 거절한다
 
@@ -3285,7 +3285,7 @@ class Snapshot:
 ```
 
 - 배지 문구는 §26.1이다. 예전 전역 `Modes.usage_known`은 없앴다. 사용률을 읽을 수 있는지는 계정·창마다 다르므로 한도 배지는 `LimitRow`에서 바로 만든다.
-- **`LimitRow` 만들기(`U44`):** 계약의 순수 함수 `derive_limit_row`(`orch-contract`)가 계정·창마다 가장 최근 `LimitObservation`(DB `quota_observations`, §32.1)과 지금 시각으로 만든다. `used_pct`는 정확·하한이면 `used_frac × 100`, 모름이면 `None`이고 `vendor`는 계정 설정에서 온다. 관측이 없는 계정은 `window=None`, 모름, `source`=`CliDetect.quota_source`(§27.10)인 줄 하나다. 엔진과 Mock이 같은 함수를 쓰고 0-B 시험이 단계 경계를 확인한다. 시간만 지나도 단계가 바뀌므로 엔진이 바뀐 줄을 `limit_upsert`(§27.6)로 보내고, TUI는 "n분 전"만 그린다. `LimitSafety.UNKNOWN`(§27.14)도 `knowledge`에서 나온다. 이 관측으로 내는 소모 예상 계산은 §26.13이다.
+- **`LimitRow` 만들기(`U44`):** 계약의 순수 함수 `derive_limit_row`(`orch-contract`)가 계정·창마다 가장 최근 `LimitObservation`(DB `quota_observations`, §32.1)과 지금 시각으로 만든다. `used_pct`는 정확·하한이면 `used_frac × 100`, 모름이면 `None`이고 `vendor`는 계정 설정에서 온다. 관측이 없는 계정은 `window=None`, 모름, `source`=`CliDetect.quota_source`(§27.10)인 줄 하나다. 다른 계정의 관측은 없는 것으로 친다. 시각이나 `used_frac`이 유한하지 않거나, `used_frac`이 음수이거나, `used_frac × 100`이 넘치는 관측은 아무것도 알려 주지 않으므로 그 창의 모름 줄이 되고(`knowledge_at`도 모름), 유한하지 않은 시각은 줄에 싣지 않아 어떤 관측으로 만든 줄도 인코드된다. 엔진과 Mock이 같은 함수를 쓰고 0-B 시험이 단계 경계를 확인한다. 시간만 지나도 단계가 바뀌므로 엔진이 바뀐 줄을 `limit_upsert`(§27.6)로 보내고, TUI는 "n분 전"만 그린다. `LimitSafety.UNKNOWN`(§27.14)도 `knowledge`에서 나온다. 이 관측으로 내는 소모 예상 계산은 §26.13이다.
 - **플레이북(`U53`):** `GoalRow.playbook`은 화면 1 칩과 홈 목표 줄 칩이 된다(§26.1). 카드 피드는 `CardRow.attempt_mode`를 보고 "전제 다시 보는 중"(`U54`)이나 "A안·B안 비교 중"이 된다(§25.5, §26.2).
 - **되돌리기 어려운 변경(`U57`, §30 X35):** `CardRow.one_way`가 걸린 카드는 최소 `standard`(다른 회사 판정 + breaker, v4 §8.3 민감 경로와 같음)다. '중요한 것만 검토'에서는 게이트를 지난 뒤 `one_way_review`(§27.4)를 기다리고, `Auto`는 보통 게이트(I1)로 병합해 완료 브리핑의 구동 증거 바로 다음(`Briefing.one_way`, §25.6, §27.10)에 보인다.
 - **검증 몫(`VerifyShare`, `U56`, §30 X32):** 원장(v4 §12)의 `role_tag`(§32.1)로 잰다. 검증은 `verify`(판정·breaker 반례)·`proof`·`sweep`·`premise`·`arena`(두 안 비교 판정만. 후보를 쓰는 호출은 `build`), 쓰기는 `build`·`plan`이다. `actual`은 검증 ÷ (검증 + 쓰기)의 입력·출력 토큰 비율이고, 캐시 읽기와 지휘관·파서 호출은 뺀다. 화면 모양과 70%의 출처(발표자의 수치가 아니라 이 설계의 목표값)는 §26.12다. 파서 배치의 입력일 뿐이고, 카드 판정 등급(v4 §8.3)도 그대로다(§12, 결정 4). 이 값 때문에 보내는 `goal_upsert`·`orchestration`(§27.6)은 30초에 한 번까지다.
