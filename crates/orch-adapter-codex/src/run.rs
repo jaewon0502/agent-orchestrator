@@ -1,24 +1,79 @@
 //! The status probe and one worker share the same exclusive login-home lease.
 use crate::{
-    Failure, LaunchSpec, LoginLease, Report, RunFailure, launch::Prepared, output::Turn,
-    rollout::Rollout,
+    Failure, LaunchSpec, LoginLease, Report, RunFailure, UntrustedText, launch::Prepared,
+    output::Turn, rollout::Rollout,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, kill_process, kill_process_group, waitid,
+};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Cooperative cancellation shared between the engine and one run. A cancelled run is
+/// stopped like a timed-out one (see [`Stop`]) and reports [`Failure::Timeout`]: the
+/// caller that cancelled knows the cause. The adapter checks the flag at least every
+/// 200 ms.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// How a worker is stopped when its deadline passes or it is cancelled (DESIGN.md §7.3):
+/// SIGINT to the CLI so it can end the turn and flush its rollout, then SIGTERM to the
+/// whole process group, then SIGKILL. Output is drained throughout so a full pipe never
+/// blocks the shutdown. The grace periods run after the deadline, so a stopped run
+/// returns within `timeout + interrupt_grace + term_grace` plus reaping. A zero grace
+/// skips that signal. Failures the adapter detects itself (drift, malformed or oversized
+/// output, I/O) kill the group at once (§7.2), and so does a stopped login probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stop {
+    pub interrupt_grace: Duration,
+    pub term_grace: Duration,
+}
+
+impl Stop {
+    pub const IMMEDIATE: Self = Self {
+        interrupt_grace: Duration::ZERO,
+        term_grace: Duration::ZERO,
+    };
+}
+
+impl Default for Stop {
+    fn default() -> Self {
+        Self {
+            interrupt_grace: Duration::from_secs(30),
+            term_grace: Duration::from_secs(10),
+        }
+    }
+}
 
 impl LaunchSpec<'_> {
     /// Check the selected home without a model call. Never expose the command's output.
     pub fn check_login(&self, timeout: Duration) -> Result<(), Failure> {
         let launch = self.prepare()?;
-        login(&launch, deadline(timeout)?)
+        login(&launch, deadline(timeout)?, &Cancel::default())
     }
 
-    /// Run one bounded, non-interactive turn. Login, execution and cleanup share a deadline.
+    /// Run one bounded, non-interactive turn. Login and execution share a deadline;
+    /// a late worker is stopped as in [`Stop::default`].
     pub fn run(&self, prompt: &str, timeout: Duration) -> Result<Report, Failure> {
         self.run_with_limits(prompt, timeout).map_err(|e| e.reason)
     }
@@ -30,15 +85,24 @@ impl LaunchSpec<'_> {
     }
 
     /// Open a best-effort observation for the actual worker, never the login probe.
-    /// The callback runs before the first stdin write. Its guard is released
-    /// before reaping the child, while the system still reserves that PID.
+    /// The callback receives the worker's PID, which is also its process group id, and
+    /// runs before the first stdin write. Its guard is released after the group was
+    /// killed but before reaping the leader, while the system still reserves that PID.
+    /// The login lease is released only after reaping.
     pub fn run_observed<G>(
         &self,
         prompt: &str,
         timeout: Duration,
         observe: impl FnOnce(u32) -> G,
     ) -> Result<Report, RunFailure> {
-        self.run_with_lease(None, prompt, timeout, observe)
+        self.run_controlled(
+            prompt,
+            timeout,
+            &Cancel::default(),
+            Stop::default(),
+            observe,
+        )
+        .map(Report::into_legacy)
     }
 
     /// Consume an admission reservation. No second lock is acquired and a
@@ -50,7 +114,46 @@ impl LaunchSpec<'_> {
         timeout: Duration,
         observe: impl FnOnce(u32) -> G,
     ) -> Result<Report, RunFailure> {
-        self.run_with_lease(Some(lease), prompt, timeout, observe)
+        self.run_reserved_controlled(
+            lease,
+            prompt,
+            timeout,
+            &Cancel::default(),
+            Stop::default(),
+            observe,
+        )
+        .map(Report::into_legacy)
+    }
+
+    /// [`Self::run_observed`] with a cancellation handle and an explicit stop policy.
+    /// `orch stop` and replacement cancel through `cancel`; the observed process group
+    /// id lets the engine record the attempt and clean up orphans after a restart.
+    /// A cancellation or deadline seen by the time `observe` returns stops the worker
+    /// before any prompt byte is written. A stop whose graces cannot be counted down
+    /// from the deadline is refused as [`Failure::InvalidLaunch`] before anything starts.
+    pub fn run_controlled<G>(
+        &self,
+        prompt: &str,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
+        self.run_with_lease(None, prompt, timeout, cancel, stop, observe)
+    }
+
+    /// Apply the same stop policy while holding a reservation from admission.
+    /// The lease is consumed even if the launch is refused or already cancelled.
+    pub fn run_reserved_controlled<G>(
+        &self,
+        lease: LoginLease,
+        prompt: &str,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
+        self.run_with_lease(Some(lease), prompt, timeout, cancel, stop, observe)
     }
 
     fn run_with_lease<G>(
@@ -58,20 +161,34 @@ impl LaunchSpec<'_> {
         lease: Option<LoginLease>,
         prompt: &str,
         timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
         observe: impl FnOnce(u32) -> G,
-    ) -> Result<Report, RunFailure> {
+    ) -> Result<Report<UntrustedText>, RunFailure> {
         let until = deadline(timeout)?;
+        until
+            .checked_add(stop.interrupt_grace)
+            .and_then(|t| t.checked_add(stop.term_grace))
+            .ok_or(Failure::InvalidLaunch)?;
         if prompt.trim().is_empty() {
             return Err(Failure::InvalidLaunch.into());
         }
+        if cancel.is_cancelled() || Instant::now() >= until {
+            return Err(Failure::Timeout.into());
+        }
         let launch = self.prepare_with_lease(lease)?;
-        login(&launch, until)?;
+        login(&launch, until, cancel)?;
         let mut turn = Turn::default();
-        let mut rollout = Rollout::default();
+        let mut rollout = Rollout::starting_now();
+        let control = Control {
+            until,
+            cancel,
+            stop,
+        };
         let result = pump(
             launch.worker(),
             prompt.as_bytes(),
-            until,
+            control,
             observe,
             |data, eof| {
                 // Empty non-final reads are periodic ticks, even before thread.started.
@@ -97,12 +214,18 @@ fn deadline(timeout: Duration) -> Result<Instant, Failure> {
         .ok_or(Failure::InvalidLaunch)
 }
 
-fn login(launch: &Prepared<'_>, until: Instant) -> Result<(), Failure> {
+fn login(launch: &Prepared<'_>, until: Instant, cancel: &Cancel) -> Result<(), Failure> {
     let mut stdout = Vec::new();
+    let control = Control {
+        until,
+        cancel,
+        // The probe holds no turn or rollout worth flushing.
+        stop: Stop::IMMEDIATE,
+    };
     let (status, stderr) = pump(
         launch.status(),
         &[],
-        until,
+        control,
         |_| (),
         |bytes, eof| {
             if bytes.is_empty() && !eof {
@@ -141,6 +264,20 @@ fn nonblocking(fd: &impl AsFd) -> Result<(), Failure> {
     fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(|_| Failure::Io)
 }
 
+const OBSERVE_EVERY: Duration = Duration::from_millis(200);
+const IDLE_FIRST: Duration = Duration::from_millis(1);
+
+/// With nothing left to poll, back off towards the observation period.
+fn next_idle(idle: Duration) -> Duration {
+    (idle * 2).min(OBSERVE_EVERY)
+}
+
+struct Control<'a> {
+    until: Instant,
+    cancel: &'a Cancel,
+    stop: Stop,
+}
+
 struct Worker<G> {
     child: Child,
     exit: Option<ExitStatus>,
@@ -166,6 +303,53 @@ impl<G> Worker<G> {
         }
         Ok(())
     }
+
+    /// SIGINT, then group SIGTERM, each followed by its grace while output is drained.
+    /// Returning with the leader still alive leaves SIGKILL and reaping to `Drop`.
+    fn stop(&mut self, io: &mut Streams<'_>, stop: Stop) {
+        io.stdin = None;
+        io.input = &[];
+        let pid = Pid::from_child(&self.child);
+        for (grace, group) in [(stop.interrupt_grace, false), (stop.term_grace, true)] {
+            if self.exit.is_some() {
+                return;
+            }
+            if grace.is_zero() {
+                continue;
+            }
+            // A grace no clock can count down would never end: go straight to SIGKILL.
+            let Some(until) = Instant::now().checked_add(grace) else {
+                return;
+            };
+            // Safe to signal: an unreaped leader keeps its PID and group id.
+            let _ = if group {
+                kill_process_group(pid, Signal::TERM)
+            } else {
+                kill_process(pid, Signal::INT)
+            };
+            let mut idle = IDLE_FIRST;
+            loop {
+                let Ok(progress) = io.transfer(&mut |_, _| Ok(())) else {
+                    return;
+                };
+                if self.reap_if_done().is_err() {
+                    return;
+                }
+                let remaining = until.saturating_duration_since(Instant::now());
+                if self.exit.is_some() || remaining.is_zero() {
+                    break;
+                }
+                if progress {
+                    idle = IDLE_FIRST;
+                } else {
+                    match io.wait(remaining.min(OBSERVE_EVERY), idle) {
+                        Ok(next) => idle = next,
+                        Err(_) => return,
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<G> Drop for Worker<G> {
@@ -180,14 +364,105 @@ impl<G> Drop for Worker<G> {
     }
 }
 
+struct Streams<'a> {
+    stdin: Option<ChildStdin>,
+    input: &'a [u8],
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    out_eof: bool,
+    err_eof: bool,
+    diagnostics: Vec<u8>,
+    buf: Box<[u8; 32 * 1024]>,
+}
+
+impl Streams<'_> {
+    fn closed(&self) -> bool {
+        self.out_eof && self.err_eof
+    }
+
+    /// One non-blocking pass over every open pipe. Returns whether anything moved.
+    fn transfer(
+        &mut self,
+        consume: &mut impl FnMut(&[u8], bool) -> Result<(), Failure>,
+    ) -> Result<bool, Failure> {
+        let mut progress = false;
+        if self.input.is_empty() {
+            self.stdin.take();
+        } else if let Some(pipe) = &mut self.stdin {
+            match pipe.write(self.input) {
+                Ok(n) => {
+                    self.input = &self.input[n..];
+                    progress = n > 0;
+                }
+                Err(e) if retry(&e) => {}
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => {
+                    self.stdin.take();
+                }
+                Err(_) => return Err(Failure::Io),
+            }
+        }
+        if !self.out_eof {
+            match self.stdout.read(&mut self.buf[..]) {
+                Ok(0) => self.out_eof = true,
+                Ok(n) => {
+                    consume(&self.buf[..n], false)?;
+                    progress = true;
+                }
+                Err(e) if retry(&e) => {}
+                Err(_) => return Err(Failure::Io),
+            }
+        }
+        if !self.err_eof {
+            match self.stderr.read(&mut self.buf[..]) {
+                Ok(0) => self.err_eof = true,
+                Ok(n) => {
+                    // Drain the entire stream, retaining only the tail for classification.
+                    let discard = (self.diagnostics.len() + n).saturating_sub(64 * 1024);
+                    self.diagnostics.drain(..discard);
+                    self.diagnostics.extend_from_slice(&self.buf[..n]);
+                    progress = true;
+                }
+                Err(e) if retry(&e) => {}
+                Err(_) => return Err(Failure::Io),
+            }
+        }
+        Ok(progress)
+    }
+
+    /// Sleep until a pipe is ready or `max` passes. Once both outputs are closed there is
+    /// nothing to poll for the exit, so sleep `idle` and return the next, longer period.
+    fn wait(&self, max: Duration, idle: Duration) -> Result<Duration, Failure> {
+        let mut fds = Vec::with_capacity(3);
+        if let Some(pipe) = self.stdin.as_ref() {
+            fds.push(PollFd::new(pipe, PollFlags::OUT));
+        }
+        if !self.out_eof {
+            fds.push(PollFd::new(&self.stdout, PollFlags::IN));
+        }
+        if !self.err_eof {
+            fds.push(PollFd::new(&self.stderr, PollFlags::IN));
+        }
+        let (wait, next) = if fds.is_empty() {
+            (max.min(idle), next_idle(idle))
+        } else {
+            (max, IDLE_FIRST)
+        };
+        let timeout = Timespec::try_from(wait).map_err(|_| Failure::Io)?;
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => Ok(next),
+            Err(_) => Err(Failure::Io),
+        }
+    }
+}
+
 fn pump<G>(
     mut command: Command,
-    mut input: &[u8],
-    until: Instant,
+    input: &[u8],
+    control: Control<'_>,
     observe: impl FnOnce(u32) -> G,
     mut consume: impl FnMut(&[u8], bool) -> Result<(), Failure>,
 ) -> Result<(ExitStatus, Vec<u8>), Failure> {
-    if Instant::now() >= until {
+    if Instant::now() >= control.until || control.cancel.is_cancelled() {
         return Err(Failure::Timeout);
     }
     let child = command
@@ -201,104 +476,85 @@ fn pump<G>(
         exit: None,
         observation: None,
     };
+    // `process_group(0)` makes the leader's PID the group id.
     worker.observation = Some(observe(worker.child.id()));
-    let mut stdin = worker.child.stdin.take();
-    let mut stdout = worker.child.stdout.take().ok_or(Failure::Io)?;
-    let mut stderr = worker.child.stderr.take().ok_or(Failure::Io)?;
-    nonblocking(stdin.as_ref().ok_or(Failure::Io)?)?;
-    nonblocking(&stdout)?;
-    nonblocking(&stderr)?;
-    let mut diagnostics = Vec::new();
-    let mut buf = [0u8; 32 * 1024];
-    let (mut out_eof, mut err_eof) = (false, false);
-    const OBSERVE_EVERY: Duration = Duration::from_millis(200);
+    let mut io = Streams {
+        stdin: worker.child.stdin.take(),
+        input,
+        stdout: worker.child.stdout.take().ok_or(Failure::Io)?,
+        stderr: worker.child.stderr.take().ok_or(Failure::Io)?,
+        out_eof: false,
+        err_eof: false,
+        diagnostics: Vec::new(),
+        buf: Box::new([0; 32 * 1024]),
+    };
+    nonblocking(io.stdin.as_ref().ok_or(Failure::Io)?)?;
+    nonblocking(&io.stdout)?;
+    nonblocking(&io.stderr)?;
     let mut last_tick = Instant::now();
+    let mut idle = IDLE_FIRST;
     loop {
-        let mut progress = false;
-        if input.is_empty() {
-            stdin.take();
-        } else if let Some(pipe) = &mut stdin {
-            match pipe.write(input) {
-                Ok(n) => {
-                    input = &input[n..];
-                    progress = n > 0;
-                }
-                Err(e) if retry(&e) => {}
-                Err(e) if e.kind() == ErrorKind::BrokenPipe => {
-                    stdin.take();
-                }
-                Err(_) => return Err(Failure::Io),
-            }
+        // Checked before every write, the first one included: the observer may have
+        // cancelled or used up the deadline, and a stopped run never succeeds.
+        let remaining = control.until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || control.cancel.is_cancelled() {
+            worker.stop(&mut io, control.stop);
+            return Err(Failure::Timeout);
         }
-        if !out_eof {
-            match stdout.read(&mut buf) {
-                Ok(0) => out_eof = true,
-                Ok(n) => {
-                    consume(&buf[..n], false)?;
-                    progress = true;
-                }
-                Err(e) if retry(&e) => {}
-                Err(_) => return Err(Failure::Io),
-            }
-        }
-        if !err_eof {
-            match stderr.read(&mut buf) {
-                Ok(0) => err_eof = true,
-                Ok(n) => {
-                    // Drain the entire stream, retaining only the tail for classification.
-                    let discard = (diagnostics.len() + n).saturating_sub(64 * 1024);
-                    diagnostics.drain(..discard);
-                    diagnostics.extend_from_slice(&buf[..n]);
-                    progress = true;
-                }
-                Err(e) if retry(&e) => {}
-                Err(_) => return Err(Failure::Io),
-            }
-        }
+        let progress = io.transfer(&mut consume)?;
         worker.reap_if_done()?;
-        if out_eof
-            && err_eof
+        if io.closed()
             && let Some(status) = worker.exit
         {
-            if status.success() && !input.is_empty() {
+            if status.success() && !io.input.is_empty() {
                 return Err(Failure::Io);
             }
             consume(&[], true)?;
-            return Ok((status, diagnostics));
+            return Ok((status, std::mem::take(&mut io.diagnostics)));
         }
         // A busy pipe must not postpone configuration checks or late rollout discovery.
         if last_tick.elapsed() >= OBSERVE_EVERY {
             consume(&[], false)?;
             last_tick = Instant::now();
         }
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(Failure::Timeout);
-        }
-        if !progress {
-            let mut fds = Vec::with_capacity(3);
-            if let Some(pipe) = stdin.as_ref() {
-                fds.push(PollFd::new(pipe, PollFlags::OUT));
-            }
-            if !out_eof {
-                fds.push(PollFd::new(&stdout, PollFlags::IN));
-            }
-            if !err_eof {
-                fds.push(PollFd::new(&stderr, PollFlags::IN));
-            }
-            let mut wait = remaining.min(OBSERVE_EVERY.saturating_sub(last_tick.elapsed()));
-            if fds.is_empty() {
-                wait = wait.min(Duration::from_millis(5));
-            }
-            let timeout = Timespec::try_from(wait).map_err(|_| Failure::Io)?;
-            match poll(&mut fds, Some(&timeout)) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(_) => return Err(Failure::Io),
-            }
+        let remaining = control.until.saturating_duration_since(Instant::now());
+        if progress {
+            idle = IDLE_FIRST;
+        } else {
+            let wait = remaining.min(OBSERVE_EVERY.saturating_sub(last_tick.elapsed()));
+            idle = io.wait(wait, idle)?;
         }
     }
 }
 
 fn retry(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_with_closed_outputs_is_polled_with_growing_idle_periods() {
+        let mut idle = IDLE_FIRST;
+        let (mut wakeups, mut slept) = (0, Duration::ZERO);
+        while slept < Duration::from_secs(10) {
+            slept += idle;
+            idle = next_idle(idle);
+            wakeups += 1;
+        }
+        assert_eq!(idle, OBSERVE_EVERY);
+        // A fixed 5 ms period wakes 2000 times in the same span.
+        assert!(wakeups < 60, "{wakeups}");
+    }
+
+    #[test]
+    fn the_default_stop_interrupts_first_and_waits_the_design_grace() {
+        let stop = Stop::default();
+        assert_eq!(stop.interrupt_grace, Duration::from_secs(30));
+        assert_eq!(stop.term_grace, Duration::from_secs(10));
+        assert_eq!(Stop::IMMEDIATE.interrupt_grace, Duration::ZERO);
+        assert_eq!(Stop::IMMEDIATE.term_grace, Duration::ZERO);
+    }
 }
