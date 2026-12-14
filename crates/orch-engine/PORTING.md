@@ -127,15 +127,19 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 | `tempfile` | `tempfile` | `orch-engine`, `orch-store`(dev), 어댑터 | `detect`·`cliver`·`gitops`·`runners` 임시 폴더와 전 크레이트 시험 |
 | `threading`, `queue`, `select`, `socket` | 표준 라이브러리 | `orch-engine`, `orch-client` | |
 | `secrets`, `uuid`, `datetime`, `shlex`, `configparser`, `difflib` | 표준 라이브러리·작은 자체 구현 | `orch-engine`, 어댑터 | `/dev/urandom`으로 토큰·UUIDv4, RFC3339 시각 변환, POSIX 셸 분리, pytest INI, 정책 unified diff. 별도 크레이트 없이 두어 `a2`에서 `Cargo.lock`이 바뀌지 않게 한다 |
-| `ast`, `tokenize` | 운영자 `python3` + 엔진에 실은 검사 스크립트(`manager/python_checks.py`) | `orch-engine` | 6절 질문 1의 (나). 검사마다 한 번 띄운다 |
+| `ast`, `tokenize` | `ruff_python_parser`·`ruff_python_ast`·`ruff_text_size` 0.0.24, `unicode-ident` | `orch-engine` | 6절 질문 1의 (가). 파이썬을 띄우지 않는다. 문법·식별자·표준 라이브러리 목록·코덱 표는 3.13에 맞춘다(`manager/python/`) |
 
 ## 6. 열린 질문
 
 1. **대상 저장소의 Python 소스 분석.** `checks/static.py`(1,354줄)와 `acceptance.py`는 사람 저장소의 Python 파일을 `ast`·`tokenize`로 해석한다. 선택지는 셋이다. (가) crates.io의 Python 해석기 크레이트: 새 문법에서 Python과 어긋날 위험이 있다. (나) 변경된 파일에 `.py`가 있을 때만 대상 저장소의 `python3`를 `-I -S`로 한 번 띄워(파일마다 띄우지 않고 stdin 배치 처리, 시간 제한·프로세스 그룹 종료) 엔진이 싣고 다니는 작은 검사 스크립트로 `ast`·`tokenize`를 돌린다: `ast`·PEP 263 인코딩 의미가 정확히 같고, Python 판이 이미 'R2의 Python이 관리 프로그램 것보다 새로우면 해석 못 함'(`python_unparsable`)을 걱정한 문제가 줄어든다. 저장소 코드는 실행하지 않지만 `-I -S`가 빠지면 가상 환경의 `.pth`가 돌 수 있으므로 이것을 시험으로 막고, Python 저장소인데 `python3`가 없으면 통과시키지 않고 `python_unparsable`로 실패한다(§27.8 '못 돌림 ≠ 통과'). (다) tree-sitter-python: C 빌드가 붙는다. S3에서 정하며 (나)를 먼저 검토한다.
    - 2026-12-14 (나)로 정했다(PR #88). 비실행 단계는 검사마다 운영자 `python3`를 개인 복사 폴더에서 `-I -S -B -c`로 한 번 띄워 `static.scan`처럼 파일 전체를 해석하고 추가된 줄의 결과만 남긴다. 참조와 일부러 다른 점: 관리 프로그램이 아닌 운영자 Python의 문법 판과 `stdlib_module_names`를 쓴다. 색인용 다른 `.py`가 64 MiB를 넘으면 읽지 못한 것으로 본다. 로컬 Python이 없거나 Rust의 인코딩 선언 해석이 Python과 다르면 실패로 내지 않고 대기(Pending)로 둔다. 줄 규칙 실패가 이미 있어도 AST 검사를 돌려 실패 수가 참조와 같다.
-   - 적용 범위: `manager/python_checks.py`는 비실행 단계에서 바뀐 `.py` 파일이 있을 때만 쓰인다. 내용은 얼린 참조 `checks/static.py` 333–1186행과 `pipeline.repo_module_names`를 그대로 옮기고 한국어 메시지만 키로 바꾼 것이며, 엔진의 다른 곳은 Python을 띄우지 않는다. 새 동작은 이 파일에 넣지 않고 Rust 쪽(`manager/python.rs`)에 둔다.
-   - Python이 없을 때: 운영자 `python3`를 찾지 못하거나 띄우지 못하면 `.py` 변경의 검사는 완료되지 않은 것으로 남고 카드는 대기(Pending)에 머문다. 통과로 치지 않는다(§27.8 '못 돌림 ≠ 통과'). 시간 초과나 비정상 종료는 인프라 오류로 낸다.
-   - 기여 규칙과의 관계: AGENTS.md의 '새 코드는 전부 Rust'(2026-12-09 소유자 결정)에 대한 예외이며, 소유자 확인이 필요하다. 확인되지 않으면 이 AST 검사를 Rust로 옮기는 것이 대안이다(질문 1의 (가)·(다)).
+   - 2026-12-14 다시 정해 (가)로 바꿨다. AGENTS.md의 '새 코드는 전부 Rust'(2026-12-09 소유자 결정)에 맞추려는 것이며, 소유자가 `ruff_python_parser`를 골랐다. 의존성 추가는 별도 `c/` PR(#130)로 올렸다. 이제 엔진은 어디서도 Python을 띄우지 않고, `manager/python_checks.py`는 지웠다. Rust 판(`manager/python/`)은 얼린 참조 `checks/static.py` 333–1186행과 `pipeline.repo_module_names`를 옮긴 것이며 한국어 메시지는 키로 바꿨다. 줄 규칙 실패가 이미 있어도 AST 검사를 돌려 실패 수가 참조와 같고, `.py` 변경도 검사가 끝까지 완료된다.
+   - 참조와 일부러 다른 점:
+     - 문법: ruff가 받는 3.14 문법(t-string 등)도 해석된 것으로 본다. `<>`(FLUFL)는 거절한다. 괄호 중첩은 200단, f-string 안 괄호는 199단, 들여쓰기는 99단까지 받아 CPython과 같지만, 그 밖의 깊이 한도는 CPython의 재귀 한도 대신 문법 깊이 10,000으로 어림한다.
+     - 인코딩: UTF-8(BOM 포함), Latin-1, ASCII만 직접 푼다. 다른 PEP 263 선언이 있는 파일은 가로채기 파일을 포함해 모두 `python_unparsable`로 낸다. 코덱 별칭과 표준 라이브러리 모듈 이름은 CPython 3.13 표를 고정해 싣는다(`python/tables.rs`).
+     - 식별자: `unicode-ident`에서 유니코드 15.1 뒤에 들어온 문자 87구간을 빼서, 모든 코드포인트에서 Python 3.13의 `str.isidentifier`와 같다(시험이 개수를 센다). `Cargo.lock`이 `unicode-ident`를 올리면 이 표를 다시 만든다.
+     - 깊은 속성 사슬: 참조의 재귀 `_chain`·`_dotted`는 `RecursionError`로 죽지만 Rust는 반복문이라 끝까지 본다.
+   - 확인: 시험 `check_parity`(참조 `nonexec_stage`와 같은 Git 트리로 비교)에 더해, 표준 라이브러리 등 1,391개 파일을 새 제품·시험·앱 모듈·편집으로 넣은 5,564건과, 규칙을 건드리는 조각을 끼운 변이본 5,564건(참조 발견 6,801건)에서 실패 목록이 개수까지 참조와 같았다.
 2. **P0 적합성·유료 시험 도구(`dev/`, 6,666줄).** CLI 동작을 보는 시험이라 언어와 상관없다. Python 판을 지울 때까지는 `orch-p0`를 그대로 쓰고, 지우는 PR 전에 `xtask`로 옮긴다([DESIGN.md](../../DESIGN.md) §28.1).
 3. **2026-12-07 점검에서 남은 소유자 결정 넷**(card_problem 보류의 unhold 거절, `blocked` 시도를 판정으로 보낼지, 단계 사다리 모양, 빈 후보의 수락 테스트만 병합)은 핵심 관리 루프 동작에 걸리므로 S5a 착수 전에 다시 꺼내 확정한다.
 4. **팀 B 합류 지점(S0b, S2b, S4).** `orch-harness`의 `WorkerAdapter` trait·정규화 이벤트(S0b)와 `orch-client`의 유닉스 소켓 전송·`ux_lease` 경계(S2b)는 `orch-adapter-codex`·`orch-tui` `EngineLink`와 맞물리므로 `c/` PR에서 팀 B와 먼저 맞춘다. S4 어댑터 이식 전에는 팀 B의 Python 판 실제 CLI 첫 실행 기록(결정 기록 4절 4번)을 받아 반영한다.

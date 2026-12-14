@@ -209,6 +209,39 @@ case(
 )
 case("python import hijack", {"src/sitecustomize.py": "import pytest\n"})
 
+case("python tab indentation", {"src/tabs.py": "def f(x):\n\tif x:\n\t\timport pytest\n"})
+case("python elif import", {"src/branch.py": "import os\nif os.name:\n    pass\nelif os.sep:\n    import _pytest\n"})
+case("python match import", {"src/cases.py": "def f(x):\n    match x:\n        case 1:\n            import pytest\n"})
+case("python try import", {"src/maybe.py": "try:\n    import pytest\nexcept ImportError:\n    pytest = None\n"})
+case("python f-string runner string", {"src/fmt.py": "X = f\"{'_pytest.main'}\"\n"})
+case("python deepest parentheses", {"src/deep.py": "x = " + "(" * 200 + "1" + ")" * 200 + "\nimport pytest\n"})
+case("python parentheses past the limit", {"src/deep.py": "x = " + "(" * 201 + "1" + ")" * 201 + "\n"})
+case("python ascii cookie", {"src/hook.py": "# coding: ascii\nimport pytest\n"})
+case("python identifier from a newer unicode", {"src/new.py": "x\u0558 = 1\n"})
+case("python module patch through vars", {"app/boot.py": "import calc\nvars(calc)['add'] = max\n"})
+case("python module patch inside a lambda", {"app/boot.py": "import calc\nf = lambda: setattr(calc, 'add', max)\n"})
+case("python module patch by setattr", {"app/boot.py": "import calc\nsetattr(calc, 'add', max)\n"})
+case("python module patch through __dict__", {"app/boot.py": "import calc\ncalc.__dict__['add'] = max\n"})
+case("python module metadata through __dict__", {"app/boot.py": "import calc\ncalc.__dict__['__doc__'] = max\nvars(calc)['__doc__'] = max\n"})
+case(
+    "python module patch through an aliased import in another module",
+    {
+        "app/helpers.py": "def f():\n    pass\n",
+        "app/mid.py": "import app.helpers as h\n",
+        "app/boot.py": "import mid\nmid.h.f = max\n",
+    },
+)
+case(
+    "python data patch through an aliased import in another module",
+    {
+        "app/helpers.py": "f = 1\n",
+        "app/mid.py": "import app.helpers as h\n",
+        "app/boot.py": "import mid\nmid.h.f = max\n",
+    },
+)
+case("python module patch through an alias", {"app/boot.py": "import app.calc as c\nc.add = max\n"})
+case("python write below an unknown item", {"app/boot.py": "import calc\ncalc.add[i].x = max\ncalc.DEBUG[i].y = max\n"})
+
 case(
     "full test extends root",
     {"src/case_pay.rs": "b"},

@@ -27,8 +27,6 @@ use crate::{cards, protected};
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const TAIL: usize = 8 * 1024;
-/// The engine's whole-module Python checks (PORTING.md §6.1 (나)), run by `python_checks`.
-const PYTHON_CHECKS: &str = include_str!("python_checks.py");
 /// Preflight results by the hash of the interpreter and its installed
 /// modules, so that a manager does not repeat the pytest runs every tick.
 type Probe = (Vec<String>, String);
@@ -398,42 +396,6 @@ impl Local {
         })
     }
 
-    /// The interpreter alone, for the whole-module Python checks (no pytest preflight).
-    pub(super) fn static_only(python: &Path) -> Self {
-        Self {
-            python: python.to_owned(),
-            identity: String::new(),
-            shadows: Vec::new(),
-            stop: None,
-        }
-    }
-
-    /// Run the embedded Python checks on the input that `prepare` writes into a fresh
-    /// private directory. The outer error is `prepare`'s; the inner one is a refusal of
-    /// the run (any exit but a clean one, or more than `limit` bytes of output).
-    pub(super) fn python_checks<E>(
-        &self,
-        limit: usize,
-        prepare: impl FnOnce(&Path) -> Result<(), E>,
-    ) -> Result<Result<Vec<u8>, Problem>, E> {
-        let dir = match CopyDir::new() {
-            Ok(dir) => dir,
-            Err(problem) => return Ok(Err(problem)),
-        };
-        prepare(&dir.work)?;
-        Ok((|| {
-            let mut cmd = dir.command(&self.python)?;
-            // ast.parse(data) in the reference does not enable type comments. Isolated
-            // mode keeps the input directory off sys.path.
-            cmd.args(["-I", "-S", "-B", "-c", PYTHON_CHECKS]);
-            let output = self.execute(cmd, PROBE_TIMEOUT, limit)?;
-            if output.exit != 0 {
-                return Err(Problem::Infra);
-            }
-            Ok(output.stdout)
-        })())
-    }
-
     fn probe(&mut self) -> Result<(), Problem> {
         // Measure this interpreter, never the repository's Python. The fixture
         // reports the modules visible before and after pytest adds src/ to
@@ -668,33 +630,6 @@ mod tests {
         assert_eq!(dir.report(&path, tail, true), Err(Problem::Failed));
     }
 
-    /// One product file through the embedded checks: its result object.
-    fn check_one(local: &Local, source: &[u8]) -> Result<serde_json::Value, Problem> {
-        let out = local
-            .python_checks(4 * source.len() + 4096, |work| {
-                fs::create_dir(work.join("files"))?;
-                fs::write(work.join("files/0"), source)?;
-                fs::write(work.join("paths"), b"m.py\0")?;
-                fs::write(
-                    work.join("manifest.json"),
-                    r#"{"index": false, "files": [{"path": "m.py", "file": 0, "product": true,
-                    "hijack": false, "imports_product": false, "diff": null}]}"#,
-                )
-            })
-            .unwrap()?;
-        let mut all: Vec<serde_json::Value> = serde_json::from_slice(&out).unwrap();
-        Ok(all.remove(0))
-    }
-
-    #[test]
-    fn a_large_source_is_checked_within_the_scan_limit() {
-        let Some(local) = test_local() else { return };
-        let source = "x = 1\nprint(x)\n".repeat(80_000) + "import pytest\n";
-        let found = check_one(&local, source.as_bytes()).unwrap();
-        assert_eq!(found["parsed"], true);
-        assert_eq!(found["keys"], serde_json::json!(["import_pytest"]));
-    }
-
     #[test]
     fn relative_interpreters_are_refused_and_timeout_reaps_the_child() {
         assert!(matches!(
@@ -843,20 +778,14 @@ def test_red():
                 Err(Problem::Invalid)
             ));
         }
-        let found = check_one(&local, b"raise RuntimeError('not executed')").unwrap();
-        assert_eq!(
-            (&found["parsed"], &found["keys"]),
-            (&true.into(), &serde_json::json!([]))
-        );
-        assert_eq!(
-            check_one(&local, b"# type: ignored\nx = 1").unwrap()["parsed"],
-            true
-        );
-        assert_eq!(check_one(&local, b"def broken(").unwrap()["parsed"], false);
         let paths = StatePaths::new(root.path().to_owned());
         fs::write(paths.stop_request(), []).unwrap();
         let local = local.clone().with_stop(&paths);
         assert!(local.interrupted());
-        assert_eq!(check_one(&local, b"pass"), Err(Problem::Infra));
+        check.argv = vec!["pytest".into(), "-k".into(), "test_ok".into()];
+        assert!(matches!(
+            local.run(&git, &tree, &check, false),
+            Err(Problem::Infra)
+        ));
     }
 }
