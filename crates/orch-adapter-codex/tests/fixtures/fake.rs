@@ -2,8 +2,82 @@
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::exit;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_: i32) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn on_terminate(_: i32) {
+    TERMINATED.store(true, Ordering::SeqCst);
+}
+
+/// Record each stop signal in the login home. `graceful` ends its turn on SIGINT;
+/// `stubborn` keeps running (with a lingering child) until SIGKILL.
+fn wait_for_signals(home: &Path, stubborn: bool) {
+    let interrupt: extern "C" fn(i32) = on_interrupt;
+    let terminate: extern "C" fn(i32) = on_terminate;
+    unsafe {
+        signal(SIGINT, interrupt as usize);
+        if stubborn {
+            signal(SIGTERM, terminate as usize);
+        }
+    }
+    fs::write(home.join("armed"), "").unwrap();
+    if stubborn {
+        let child = std::process::Command::new(env::current_exe().unwrap())
+            .arg("--linger")
+            .spawn()
+            .unwrap();
+        fs::write(home.join("grandchild"), child.id().to_string()).unwrap();
+    }
+    let start = Instant::now();
+    let (mut interrupted, mut terminated) = (false, false);
+    while start.elapsed() < Duration::from_secs(30) {
+        if !interrupted && INTERRUPTED.load(Ordering::SeqCst) {
+            interrupted = true;
+            fs::write(home.join("interrupted"), "").unwrap();
+            if !stubborn {
+                exit(130);
+            }
+        }
+        if !terminated && TERMINATED.load(Ordering::SeqCst) {
+            terminated = true;
+            fs::write(home.join("terminated"), "").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Today's UTC date folder; the adapter allows a day of slack for local time.
+fn today() -> String {
+    let days = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        / 86_400;
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}/{m:02}/{d:02}")
+}
 
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -38,6 +112,10 @@ fn main() {
     if args == ["login", "status"] {
         if let Ok(change) = fs::read_to_string(home.join("probe-change")) {
             match change.as_str() {
+                "wait-for-cancel" => {
+                    fs::write(home.join("probe-ready"), "").unwrap();
+                    std::thread::sleep(Duration::from_secs(30));
+                }
                 "replace-program" => {
                     let program = env::current_exe().unwrap();
                     let original = program.with_extension("original");
@@ -83,6 +161,18 @@ fn main() {
     if home.join("probe-change").exists() {
         fs::write(home.join("worker-ran"), "").unwrap();
     }
+    if home.join("record-stdin").exists() {
+        // Survive SIGINT, then record every byte that reached stdin before it closed.
+        let interrupt: extern "C" fn(i32) = on_interrupt;
+        unsafe {
+            signal(SIGINT, interrupt as usize);
+        }
+        fs::write(home.join("armed"), "").unwrap();
+        let mut received = Vec::new();
+        std::io::stdin().read_to_end(&mut received).unwrap();
+        fs::write(home.join("received"), received).unwrap();
+        return;
+    }
     let mut mode = String::new();
     std::io::stdin().read_to_string(&mut mode).unwrap();
     let sandbox = if mode == "judge" {
@@ -107,8 +197,20 @@ fn main() {
             .any(|p| p == ["-c", "model_reasoning_effort=\"high\""])
     );
 
+    let schema = args.windows(2).find(|pair| pair[0] == "--output-schema");
+    if let Some(pair) = schema {
+        assert_eq!(mode, "build\n한글");
+        assert_eq!(fs::read_to_string(&pair[1]).unwrap(), r#"{"type":"object"}"#);
+        for feature in ["apps", "memories", "multi_agent"] {
+            assert!(args.windows(2).any(|p| p == ["--disable", feature]));
+        }
+    }
     if mode == "timeout" {
         std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+    if mode == "graceful" || mode == "stubborn" {
+        wait_for_signals(&home, mode == "stubborn");
+        return;
     }
     if mode == "auth" {
         eprintln!("Not logged in");
@@ -154,7 +256,7 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_millis(350));
     }
     if mode != "missing" {
-        let dir = home.join("sessions/2026/01/17");
+        let dir = home.join("sessions").join(today());
         fs::create_dir_all(&dir).unwrap();
         let log = dir.join(format!("rollout-2026-01-17T00-00-00-{thread}.jsonl"));
         let provider = if mode == "provider" {
@@ -189,7 +291,7 @@ fn main() {
         } else {
             count
         };
-        let mut events = if mode == "limit-no-context" {
+        let mut events = if matches!(mode.as_str(), "limit-no-context" | "no-context") {
             format!("{meta}\n")
         } else {
             format!("{meta}\n{context}\n")
@@ -225,6 +327,12 @@ fn main() {
     }
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
+    if mode == "web-search" {
+        // Item shape of `codex exec --json`; the managed config disables this tool.
+        println!(
+            r#"{{"type":"item.started","item":{{"id":"item_0","type":"web_search","query":"example"}}}}"#
+        );
+    }
     if matches!(mode.as_str(), "limit-observed" | "limit-no-context") {
         println!(r#"{{"type":"turn.failed","error":{{"message":"UsageLimitReached"}}}}"#);
         exit(1);
@@ -250,13 +358,26 @@ fn main() {
     if mode == "terminal" {
         println!(r#"{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}"#);
     }
-    println!(
-        r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"완료 · UsageLimitReached"}}}}"#
-    );
-    if mode != "incomplete" {
+    if schema.is_some() {
+        println!(
+            r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{{\"status\":\"done\"}}"}}}}"#
+        );
+    } else {
+        println!(
+            r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"완료 · UsageLimitReached"}}}}"#
+        );
+    }
+    if mode == "bad-usage" {
+        println!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":1,"cached_input_tokens":2,"output_tokens":2}}}}"#
+        );
+    } else if mode != "incomplete" {
         println!(
             r#"{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens":0,"output_tokens":2}}}}"#
         );
+    }
+    if mode == "duplicate-completion" {
+        println!(r#"{{"type":"turn.completed"}}"#);
     }
     if mode == "failed" {
         exit(1);
