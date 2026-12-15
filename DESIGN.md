@@ -2400,7 +2400,7 @@ intake ─▶ questioning ─▶ blueprint ─▶ preparing ─▶ planning ─�
 | `k` (`ㅏ`) | 플레이북 바꾸기 | `blueprint_set_playbook{playbook}` | 차례로 돌거나 목록에서 고름. 확인 없음. 새 판에서 바뀐 필드를 강조 |
 | `r` (`ㄱ`) | 가드레일 목록, 규칙별 끄기·켜기 | `blueprint_set{guardrails.<rule_id>.enabled}` | 새 프로젝트만. 목록 안에서 `Space`로 토글 |
 | `a` (`ㅁ`) | 2안 비교 끄기·켜기 | `blueprint_set{arena}` | `prototype`이고 핵심 선택이 있을 때만 보임 |
-| `b` (`ㅠ`) | 착지 방식 토글 | `blueprint_set{landing.target}` | 브랜치 → Draft PR → `main`. 원격이나 `gh` 로그인이 없으면 Draft PR은 건너뜀. 공개 원격이면 "외부 실행 승인 필요" 표시(해석 D) |
+| `b` (`ㅠ`) | 착지 방식 토글 | `blueprint_set{landing.target}` | 브랜치 → Draft PR → 기본 브랜치(`main` 착지). 원격이나 `gh` 로그인이 없으면 Draft PR은 건너뜀. 공개 원격이면 "외부 실행 승인 필요" 표시(해석 D) |
 | `l` (`ㅣ`) | 한도 토글 | `blueprint_set{limits.preset}` | 본인 몫 20%/10%/0%, 시간 상자(해커톤 마감) 켜기 |
 | `m` (`ㅡ`) | 이 목표 승인 모드 | `goal_set_approval_mode` | 확장 키(요구 목록에 없던 것) |
 | `i` (`ㅑ`) | 대회용 Docker 채점 켜기·끄기(지표가 있는 목표만) | `blueprint_set{verification.metric_scoring}` | 확장 키. 확정 전 설계값이라 확인 모달 없이 설계안 확정 `Enter`에 들어간다. Docker 점검을 통과하지 않았거나 채점에 맥 GPU(MPS)가 필요하면(맥 Docker는 MPS를 못 씀) Docker는 고를 수 없고 이유를 보임 |
@@ -2695,7 +2695,7 @@ ML 목표의 구동 증거 블록 예:
 | Draft PR | 브랜치 착지 뒤 원격에 push하고 `gh pr create --draft`. 비공개 원격은 SE3(사람이 이 화면에서 고른 행동으로만), 공개 원격은 SE4(해석 D)라 사람 전용 확인이 필요한 승인 항목으로 간다 | 원격이나 `gh` 로그인이 없으면 이 선택지를 숨김 |
 
 - **객체 옮기기:** 어느 대상이든 정본의 객체는 사람 저장소 쪽에서 `git fetch`로만 가져온다. clone `--shared`, alternates, `git worktree`로 객체를 나눠 쓰지 않는다(§25.3 6단계와 같음).
-- 검토 모드는 `[2]`를 누르면 대상과 바뀔 커밋 수를 보여 주고 `Enter`를 받는다. Auto는 설계안에서 정한 로컬 대상(`orch/<목표>` 또는 로컬 `main`)에 저절로 반영하고 화면 5는 결과만 보인다.
+- 검토 모드는 `[2]`를 누르면 반영 대상(기본 브랜치면 실제 이름)과 바뀔 커밋 수를 보여 주고 `Enter`를 받는다. Auto는 설계안에서 정한 로컬 대상(`orch/<목표>` 또는 로컬 기본 브랜치)에 저절로 반영하고 화면 5는 결과만 보인다.
 - **브랜치 착지 뒤(`U31`):** 사람 작업 트리는 건드리지 않고, 완료 메시지에 전환해 볼 명령(`git switch orch/<목표>`)과 `[c]` 복사 버튼을 함께 보인다.
 - 착지 기록은 새 표 `landings`(§32.1)에 남고, 원본 저장소에 쓰는 것은 이 표에 적힌 동작뿐이다.
 
@@ -2714,7 +2714,7 @@ ML 목표의 구동 증거 블록 예:
 │ 실행 구성 · 엔진 0.x 포그라운드 · 지휘관 없음(P1b부터) · 계획 Claude Opus(최신) · 작업 Claude×2 Gemini×2 · 판정 Gemini ✓ · 검증 몫 64%/목표 70% · w 자세히 │
 │ ⟲ 중단된 목표 G3 '맛집 지도' 이어서 재개함 (카드 4장 남음 · 멈추려면 ! · x 닫기)                          │
 │ 지금 결정 필요 (3)                                │ Live Peek · 샘플 데이터 API (C00012)           │
-│  1 패키지 요청: pandas>=2 · C00012   Enter 승인 x 거절 │ 12:01:10 읽기  src/api/places.py              │
+│  1 패키지 추가 요청 · pandas>=2 · C00012 · PyPI  Enter 승인 x 거절 │ 12:01:10 읽기  src/api/places.py              │
 │  2 보류: 로그인 화면 (L3) · 전제 보고  Enter 재계획 d 진단 │ 12:01:42 고치기 src/api/places.py         │
 │  3 되돌리기 어려운 변경: DB 마이그레이션 · C00016  Enter 병합 x 붙잡기 │ 12:02:05 테스트 vitest run tests/api (exit 1) │
 │ 참고·정리 (3)                                     │ 12:02:31 생각 정리 중                         │
@@ -2818,7 +2818,7 @@ ML 목표의 구동 증거 블록 예:
 | `prep_failed`, `plan_failed` | 지금 결정 | `Enter` 복구 메뉴 | 새 항목 |
 | `se4_approval`, `se4_unknown`(P1b 창구, P3 브로커) | 지금 결정 | `Enter` 대상·해시 보기(승인은 사람 전용 확인) | v4 같음 |
 | `credential_missing`, `token_age`, `agy_login`, `offering_token` | 지금 결정 | `Enter` 연결 단계 | v4 `token_*`, `agy_login`, `offering_token` |
-| `r2_place_missing`, `no_cross_verifier`, `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
+| `no_cross_verifier`, `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
 | `control_apply`(손으로 고친 TOML) | 지금 결정 | `Enter` 바뀐 내용과 반영 | v4 `policy_apply` |
 | `commander_mass_action`, `decision_confirm`(P1b, P2) | 지금 결정 | 첫 판 TUI에는 없음. CLI(`orch veto`·`undo`·`decision confirm`)는 v4 그대로(결정 확정은 tty에서 `Enter` 사람 확인, §30 X25) | v4 지휘관 대량 조치 대기(§16.7)·`orch decision confirm` |
 | `daemon_missing`(무인 상주인데 데몬이 내려감) | 지금 결정 | `Enter` 다시 등록 | v4 `launchd` |
@@ -2874,7 +2874,7 @@ ML 목표의 구동 증거 블록 예:
 | state chart, unexercised transition | 상태 차트, 미검증 전이 | state chart, untested transition |
 | feature map | 기능 지도 | feature map |
 | regression sweep | 회귀 스윕 | regression sweep |
-| attempt mode `premise_review` / `arena` | 전제 다시 보기 / 2안 비교 | premise review / side-by-side |
+| attempt mode `premise_review` / `arena` | 전제 다시 보기 / 2안 비교 | assumption review / side-by-side |
 | lesson | 실수 고정 제안 | lock in a lesson |
 | `test_passes_on_base` (red-on-base) | 가짜 테스트(구현 없이도 통과) | test passes without the change |
 | guardrails | 기본 가드레일 | default guardrails |
@@ -2887,7 +2887,7 @@ ML 목표의 구동 증거 블록 예:
 | `OneWayKind` | 되돌리기 어려운 변경 | hard-to-undo change |
 
 **i18n 구조(단순하게):**
-- Track B의 `orch-tui` 로케일 파일 `ko.toml`·`en.toml`: 평평한 키(`todo.package_request.title = "패키지 요청: {name}"`)와 `{이름}` 자리표시만 쓰고, 이름이 같은 인자로만 바꾸는 단순 치환으로 채운다(서식 지정자, 속성·인덱스 접근 없음). 복수형 규칙은 없고 영어 문구를 그에 맞게 쓴다.
+- Track B의 `orch-tui` 로케일 파일 `ko.toml`·`en.toml`: 평평한 키(`todo.package_request.title = "패키지 추가 요청 · {package} ({card_id})"`)와 `{이름}` 자리표시만 쓰고, 이름이 같은 인자로만 바꾸는 단순 치환으로 채운다(서식 지정자, 속성·인덱스 접근 없음). 복수형 규칙은 없고 영어 문구를 그에 맞게 쓴다.
 - 엔진은 계약 모듈의 문구 키(`MessageKey`, §27.12)와 인자(숫자, 불, id, `DisplayText`)만 보내고 문장을 만들지 않는다.
 - 찾는 순서는 설정 언어 → 영어 → 키 그대로. 0-B 시험: 계약과 TUI 코드가 쓰는 모든 키가 두 파일에 있고 자리표시 이름이 두 언어에서 같다.
 - v4 엔진의 `message_ko`(사람용 소켓 오류 등)는 CLI 경로용으로 남기고 같은 오류에 `message_key`를 더한다.
