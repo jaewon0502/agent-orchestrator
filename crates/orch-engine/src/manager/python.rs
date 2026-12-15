@@ -68,7 +68,7 @@ pub(super) fn inspect(
         .iter()
         .map(|f| {
             !testfiles::is_test_file(&f.path, &collect.test_roots)
-                && !protected::is_import_hijack::<&str, &str>(&f.path, true, &[], None)
+                && !protected::is_import_hijack::<_, &str>(&f.path, true, &collect.plugins, None)
                 && !protected::matches_any(&f.path, acceptance, true)
         })
         .collect();
@@ -82,7 +82,7 @@ pub(super) fn inspect(
                 "path": f.path,
                 "file": i,
                 "product": product,
-                "hijack": protected::is_import_hijack::<&str, &str>(&f.path, true, &[], None),
+                "hijack": protected::is_import_hijack::<_, &str>(&f.path, true, &collect.plugins, None),
                 "imports_product": protected::matches_any(&f.path, &collect.imports_product, false),
                 "diff": f.diff.then(|| json!({"lines": f.lines, "numbers": f.numbers})),
             })
@@ -147,12 +147,19 @@ pub(super) fn inspect(
             None => &file.lines,
         };
         if !file.scanned {
+            let numbers = found
+                .decoded
+                .is_none()
+                .then_some(file.numbers.as_deref())
+                .flatten();
             out.extend(line_checks::scan(
                 &file.path,
                 lines,
+                numbers,
                 acceptance,
                 ids,
                 &collect.test_roots,
+                &collect.plugins,
             ));
         }
         match found.parsed {

@@ -127,9 +127,11 @@ fn scan(
             failures.extend(line_checks::scan(
                 &path,
                 &lines,
+                numbers.as_deref(),
                 acceptance,
                 ids,
                 &collect.test_roots,
+                &collect.plugins,
             ));
         }
         if cut && lang.is_some() {

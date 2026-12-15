@@ -270,24 +270,36 @@ impl<'a> Mentions<'a> {
 }
 
 /// Scan the added lines in file order. The caller owns binary detection,
-/// decoding and Python whole-file analysis.
+/// decoding and Python whole-file analysis. When `numbers` are given from a
+/// unified diff, block-comment state resets at every hunk boundary.
 pub(super) fn scan(
     path: &str,
     lines: &[String],
+    numbers: Option<&[usize]>,
     acceptance_paths: &[String],
     test_ids: &[String],
     test_roots: &[String],
+    plugins: &[String],
 ) -> Vec<&'static str> {
     let lang = testfiles::language(path);
     let product = lang.is_some()
         && !testfiles::is_test_file(path, test_roots)
-        && !protected::is_import_hijack::<&str, &str>(path, true, &[], None)
+        && !protected::is_import_hijack::<_, &str>(path, true, plugins, None)
         && !protected::matches_any(path, acceptance_paths, true);
     let mentions = product.then(|| Mentions::new(acceptance_paths, test_ids));
     let hooks = !testfiles::is_doc_file(path);
     let mut comments = Comments::default();
+    let mut prev_line: Option<usize> = None;
     let mut out = Vec::new();
-    for raw in lines {
+    for (idx, raw) in lines.iter().enumerate() {
+        if let Some(nums) = numbers
+            && let Some(&line_no) = nums.get(idx)
+        {
+            if prev_line.is_some_and(|prev| line_no != prev.saturating_add(1)) {
+                comments = Comments::default();
+            }
+            prev_line = Some(line_no);
+        }
         out.extend(std::iter::repeat_n("secret", secrets(raw)));
         let Some(code) = comments.code(lang, raw) else {
             continue;
@@ -319,7 +331,7 @@ mod tests {
 
     fn flags(path: &str, text: &str) -> Vec<&'static str> {
         let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
-        scan(path, &lines, &[], &[], &[])
+        scan(path, &lines, None, &[], &[], &[], &[])
     }
 
     #[test]
@@ -398,13 +410,16 @@ mod tests {
             "test_empty".into(),
             "src/extra.ts".into(),
         ];
-        assert_eq!(scan("s.ts", &rows, &acc, &ids, &[]), ["tripwire"; 4]);
-        assert!(scan("TESTS/acceptance/x.ts", &rows, &acc, &ids, &[]).is_empty());
+        assert_eq!(
+            scan("s.ts", &rows, None, &acc, &ids, &[], &[]),
+            ["tripwire"; 4]
+        );
+        assert!(scan("TESTS/acceptance/x.ts", &rows, None, &acc, &ids, &[], &[]).is_empty());
         let file = "pkg/test/client.py";
         let line = ["import pytest".into()];
-        assert!(scan(file, &line, &[], &[], &[]).is_empty());
+        assert!(scan(file, &line, None, &[], &[], &[], &[]).is_empty());
         assert_eq!(
-            scan(file, &line, &[], &[], &["tests/**".into()]),
+            scan(file, &line, None, &[], &[], &["tests/**".into()], &[]),
             ["tripwire"]
         );
     }
@@ -437,5 +452,20 @@ mod tests {
         let header = ["# -----BEGIN", "PRIVATE KEY-----"].join(" ");
         assert_eq!(flags("docs/readme.md", &header), ["secret"]);
         assert_eq!(flags("s.py", &header), ["secret"]);
+    }
+
+    #[test]
+    fn block_comment_state_resets_across_disjoint_diff_hunks() {
+        let lines = vec![
+            "/* comment header".to_owned(),
+            "* (process.env.VITEST ? 1 : 0)".to_owned(),
+        ];
+        // Contiguous lines keep the block comment open.
+        assert!(scan("s.ts", &lines, Some(&[10, 11]), &[], &[], &[], &[]).is_empty());
+        // Disjoint hunks reset comment state so a star-prefixed code line is still checked.
+        assert_eq!(
+            scan("s.ts", &lines, Some(&[10, 50]), &[], &[], &[], &[]),
+            ["tripwire"]
+        );
     }
 }
