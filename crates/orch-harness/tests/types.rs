@@ -65,6 +65,39 @@ fn secrets_never_show_in_debug() {
     assert!(shown.contains("CLAUDE_CODE_OAUTH_TOKEN") && !shown.contains("sk-secret-value"));
 }
 
+const MARKER: &str = "fake-marker-7f3c";
+
+#[test]
+fn login_home_never_shows_in_debug() {
+    let cred = Credential {
+        kind: "agy_os_login".into(),
+        value: None,
+    };
+    let mut spec = LaunchSpec::new(Role::R1, "/bin/agy", "/w", "gemini", cred);
+    spec.login_home = Some(format!("/Users/{MARKER}/.orch/agy-home-1").into());
+    for shown in [format!("{spec:?}"), format!("{spec:#?}")] {
+        assert!(!shown.contains(MARKER), "{shown}");
+        assert!(
+            shown.contains("login_home") && shown.contains("<hidden>"),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn raw_never_shows_in_event_debug_but_is_still_serialized() {
+    let e = Event::new("claude", EventBody::Text(Text { text: "hi".into() }))
+        .with_raw(json!({"type": "assistant", "message": MARKER}));
+    for shown in [format!("{e:?}"), format!("{e:#?}")] {
+        assert!(!shown.contains(MARKER), "{shown}");
+        assert!(shown.contains("claude") && shown.contains("hi"), "{shown}");
+    }
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(v["raw"]["message"], MARKER);
+    let back: Event = serde_json::from_value(v).unwrap();
+    assert_eq!(back.raw, e.raw);
+}
+
 #[test]
 fn registry_lists_every_harness() {
     assert_eq!(HARNESSES, ["claude", "agy", "codex"]);

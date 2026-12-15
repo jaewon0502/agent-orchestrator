@@ -80,7 +80,8 @@ pub struct LaunchSpec {
     /// CLI versions outside `Capability::tested_versions` that orch followed after its free
     /// checks. Copied to `Launch::allowed_cli_versions`.
     pub allowed_cli_versions: BTreeSet<String>,
-    /// Persistent login home for a CLI that keeps its login under HOME (agy, §6.3).
+    /// Persistent login home for a CLI that keeps its login under HOME (agy, §6.3). `Debug`
+    /// shows only whether it is set.
     pub login_home: Option<PathBuf>,
     /// R1 only (DN-33): repo-relative globs the run's file tools may not write. The post-run
     /// path checks (§8.1 item 1) stay the real enforcement.
@@ -134,7 +135,8 @@ impl fmt::Debug for LaunchSpec {
             .field("effort", &self.effort)
             .field("stream_input", &self.stream_input)
             .field("tools", &self.tools)
-            .field("login_home", &self.login_home)
+            // Only whether it is set: the path names the person's own login.
+            .field("login_home", &self.login_home.as_ref().map(|_| "<hidden>"))
             .finish_non_exhaustive()
     }
 }

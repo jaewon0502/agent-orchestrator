@@ -287,12 +287,21 @@ fn home_cases(tmp: &Path) -> Vec<Value> {
     ] {
         std::fs::create_dir_all(home.join(d)).unwrap();
     }
-    std::os::unix::fs::symlink(home.join("real_ssh"), home.join(".ssh")).unwrap();
-    std::os::unix::fs::symlink(home.join("tools"), home.join(".pyenv")).unwrap();
+    let link = |to: &Path, at: &str| std::os::unix::fs::symlink(to, home.join(at)).unwrap();
+    link(&home.join("real_ssh"), ".ssh");
+    link(&home.join("tools"), ".pyenv");
+    // Links whose targets do not exist: absolute with a missing parent, relative, a chain and
+    // a loop.
+    link(&tmp.join("vault/aws"), ".aws");
+    link(Path::new("../kube-later"), ".kube");
+    link(Path::new("docker-link"), ".docker");
+    link(Path::new("missing-docker"), "docker-link");
+    link(Path::new(".netrc"), ".netrc");
     let h = home.to_string_lossy().into_owned();
     let mut c = vec![
         json!({"op": "secret_paths", "home": h, "skip": [], "extra": []}),
         json!({"op": "secret_paths", "home": format!("{h}/./x/.."), "skip": [".claude", ".ssh"], "extra": [format!("{h}/id_ed25519"), format!("{h}/.ssh/key")]}),
+        json!({"op": "secret_paths", "home": h, "skip": [], "extra": [format!("{h}/.aws/credentials"), format!("{h}/.kube/../x"), format!("{h}/.netrc/y")]}),
     ];
     let path_env = format!(
         "{h}/tools/bin:/usr/bin::relative/bin:{h}/secret/bin:{h}:{h}/missing:{h}/.local/bin"
@@ -327,6 +336,36 @@ fn helpers_agree_with_the_reference() {
         bad.len(),
         all.len(),
         bad.join("\n")
+    );
+}
+
+/// A secret link whose target is made only later: the link and its target are both listed
+/// before the target exists, the same as after, as in the reference.
+#[test]
+fn a_secret_link_lists_its_target_before_the_target_exists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let target = tmp.path().join("vault/aws");
+    std::os::unix::fs::symlink(&target, home.join(".aws")).unwrap();
+    let case =
+        json!({"op": "secret_paths", "home": home.to_string_lossy(), "skip": [], "extra": []});
+    let before = ours(&case);
+    assert_eq!(before, reference(std::slice::from_ref(&case))[0]);
+    std::fs::create_dir_all(&target).unwrap();
+    let after = ours(&case);
+    assert_eq!(after, reference(std::slice::from_ref(&case))[0]);
+    assert_eq!(before, after);
+    let listed = strs(&before);
+    let link = home.join(".aws").to_string_lossy().into_owned();
+    let real = target
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        listed.contains(&link) && listed.contains(&real),
+        "{listed:?}"
     );
 }
 
