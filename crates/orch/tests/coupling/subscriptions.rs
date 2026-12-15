@@ -469,6 +469,22 @@ fn exercise(harness: &str) {
         assert_eq!(review(case), Err(Drift), "{case}");
         assert_eq!(last.take(), (Some(Usage::default()), false), "{case}");
     }
+    // Bound but refused before its leader spawned (a worker's WIP tree is not a
+    // reviewable change): no row, and not the last run's 0-token one.
+    let commit = wip("A1").unwrap();
+    assert_eq!(
+        judge.borrow_mut().try_judge(
+            Review {
+                tree: &commit,
+                ..job()
+            },
+            "passed"
+        ),
+        Err(Drift)
+    );
+    let group = BOUND.take().unwrap();
+    assert!(group.take_spawned().is_none());
+    assert_eq!(judge.borrow().spend(), None);
     // A stop ends the running review (§11.2), which then has a 0-token row; the
     // fixture would answer PASS only after two minutes.
     let hanging = paths.root.join("hanging");

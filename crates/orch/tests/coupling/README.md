@@ -8,7 +8,7 @@ cargo test --locked -p orch-adapter-claude -p orch-adapter-agy
 cargo test --locked -p orch-engine --test manager
 ```
 
-- [작업자 결합 시험](codex.rs)은 임시 Git 저장소에서 엔진의 `CliWorker`, 실행 파일의 `Codex`, 팀 B의 `CodexAdapter`와 `LaunchSpec::run_with_limits`를 연결한다. 로그인 확인과 작업 실행은 모두 [가짜 실행 파일](../../../orch-engine/tests/fixtures/fake_codex.rs)을 쓴다. 두 자리가 모두 사용 중인 경우, 정상 완료, 변경을 남긴 차단, 변경 없는 완료, 로그인 거절을 검사한다. 숨긴 규칙 파일 보존과 캐시 사용량 중복 집계도 확인한다.
+- [작업자 결합 시험](codex.rs)은 임시 Git 저장소에서 엔진의 `CliWorker`, 실행 파일의 `Codex`, 팀 B의 `CodexAdapter`와 `LaunchSpec::run_with_limits`를 연결한다. 로그인 확인과 작업 실행은 모두 [가짜 실행 파일](../../../orch-engine/tests/fixtures/fake_codex.rs)을 쓴다. 두 자리가 모두 사용 중인 경우, 정상 완료, 변경을 남긴 차단, 변경 없는 완료, 로그인 거절을 검사한다. 숨긴 규칙 파일 보존과 캐시 사용량 중복 집계도 확인한다. 판정 사용량은 시험용 `Verifier`로 확인한다. 이것은 `ManagedJudge`와 같이 쓰는 `spent()` 규칙과 `Codex::response()`를 지나지만, 관리자가 Codex 판정에 쓰는 `ManagedJudge`의 `Bindings::managed()` 경로는 이 시험이 직접 돌리지 않는다.
 - [명령 시험](../coupling_cli.rs)은 잘못된 인수나 상태 경로 때문에 다른 설치를 사용하거나 상태를 만들지 않는지 확인한다. 임시 디렉터리로 자리 번호 정렬과 접근 권한도 확인한다.
 - [단일 작업 시험](../../../orch-engine/tests/manager/worker_once.rs)은 임시 SQLite DB와 Git 저장소에서 적용된 설정과 검사 환경, 중지 요청, 자원 측정, 관리자 잠금, 재시도와 카드 상태를 검사한다. [전체 루프 시험](../../../orch-engine/tests/manager/cli.rs)은 가짜 검사기와 판정기를 연결해 병합까지 확인한다.
 
