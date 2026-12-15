@@ -7,7 +7,7 @@
 -- the contract's JSON values with no CHECK constraint, so a later version can add a value
 -- without rebuilding a table. A new column is NULL or a backward-compatible default on old
 -- rows. Foreign keys only point at rows that exist before the row that names them (goals,
--- cards, repos, attempts, merges), and the manager never deletes those. A text primary key
+-- cards, repos, attempts, merges, proof bundles), and the manager never deletes those. A text primary key
 -- is declared NOT NULL: SQLite lets a primary key that is not an INTEGER hold NULL.
 -- db.rs runs this script in one transaction and then sets user_version to 4.
 
@@ -229,14 +229,28 @@ CREATE TABLE quota_observations (
 );
 CREATE INDEX quota_observations_key ON quota_observations(account, window_name, observed_at);
 
--- Proof artifacts (U51): one row is one ProofArtifact (§27.10), artifact_id is id as text, and
--- a ProofBundle is the rows of one bundle_id. file is relative to the state directory.
-CREATE TABLE proof_artifacts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    bundle_id TEXT NOT NULL,
+-- Proof bundles (U51): one row is one proof run, a ProofBundle (§27.10) without its artifacts.
+-- playbook and unexercised_json are the values when the run was made, and a bundle with no
+-- artifact is still a row. The writer inserts a bundle and its artifacts in one transaction
+-- and changes neither: a rerun is a new bundle.
+CREATE TABLE proof_bundles (
+    id TEXT NOT NULL PRIMARY KEY,
     goal_id TEXT NOT NULL REFERENCES goals(id),
     card_id TEXT REFERENCES cards(id),
     milestone TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    playbook TEXT NOT NULL,
+    unexercised_json TEXT NOT NULL DEFAULT '[]',
+    created_at REAL NOT NULL
+);
+CREATE INDEX proof_bundles_goal ON proof_bundles(goal_id, milestone, created_at);
+
+-- Proof artifacts (U51): one row is one ProofArtifact (§27.10), artifact_id is id as text, and
+-- a bundle's artifacts are its rows in id order. Goal, card and milestone come from the
+-- bundle. file is relative to the state directory.
+CREATE TABLE proof_artifacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bundle_id TEXT NOT NULL REFERENCES proof_bundles(id),
     proof_id TEXT,
     kind TEXT NOT NULL,
     proof_path TEXT,
@@ -250,8 +264,6 @@ CREATE TABLE proof_artifacts (
     file TEXT,
     excerpt TEXT,
     metric_json TEXT,
-    transitions_json TEXT,
     created_at REAL NOT NULL
 );
-CREATE INDEX proof_artifacts_bundle ON proof_artifacts(bundle_id);
-CREATE INDEX proof_artifacts_goal ON proof_artifacts(goal_id, milestone);
+CREATE INDEX proof_artifacts_bundle ON proof_artifacts(bundle_id, id);
