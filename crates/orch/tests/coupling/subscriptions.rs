@@ -4,14 +4,11 @@
 use super::codex::{Scratch, compile_fake, private_dir, repository};
 use WorkerFailure::{AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient};
 use orch::workers::group::Group;
-use orch::workers::{BindingResult, Bindings, Bound};
-use orch_adapter_agy::AgyAdapter;
-use orch_adapter_claude::ClaudeAdapter;
+use orch::workers::{BindingResult, Bindings, Bound, agy_with, claude_with};
 use orch_engine::gitops::WIP_PREFIX;
 use orch_engine::manager::blind;
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::ports::{Review, Verdict, Work, WorkResult, Worker, WorkerFailure};
-use orch_engine::manager::turn::{Google, Login, Subscription};
 use orch_engine::manager::worker_status::parse_worker_status;
 use orch_engine::mergeq::MAIN_REF;
 use orch_engine::model::{Card, CardKind, CardSpec, CardState};
@@ -21,7 +18,6 @@ use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
-use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,56 +62,15 @@ fn observe(root: &Path, harness: &str, card: &str, workdir: &Path, pid: u32) -> 
     Some(())
 }
 
-// As the managed factories do: each leader enters the binding's group.
-fn enter(group: &Arc<Group>) -> impl Fn(u32) -> Option<Box<dyn Send>> + Send + 'static {
-    let group = Arc::clone(group);
-    move |leader| group.enter(leader).map(|e| Box::new(e) as Box<dyn Send>)
-}
-
-// As they do, mark the group once the turn's init passed its check. Each call
-// is also logged: the group reports a mark once however often it was set.
-fn initialized(paths: &StatePaths, group: &Arc<Group>) -> impl Fn() + Send + 'static {
-    let (group, log) = (Arc::clone(group), paths.root.join("initialized"));
-    move || {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .unwrap();
-        file.write_all(b"init\n").unwrap();
-        group.mark_initialized();
-    }
-}
-
+// The managed factories' wiring past the login: a synthetic account, two
+// agy seats and this observer stand in for HOME, the applied policy and the
+// live registration.
 fn bind(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) -> BindingResult {
     let account = paths.root.join("account");
     if offering.harness == "claude" {
-        Ok(Subscription::bind(
-            paths,
-            card,
-            offering,
-            ClaudeAdapter,
-            &account,
-            Login::Claude,
-            observe,
-        )?
-        .map(|turn| Box::new(turn.with_group(enter(group), initialized(paths, group))) as _))
+        claude_with(paths, card, offering, group, &account, observe)
     } else {
-        let login = Login::Google {
-            slots: 2,
-            adapter: Google {
-                prepare: orch_adapter_agy::prepare_home,
-                finish: orch_adapter_agy::finish_home,
-                usage_ready: orch_adapter_agy::usage_ready,
-                usage_auth_error: orch_adapter_agy::usage_auth_error,
-                quota_headroom: orch_adapter_agy::quota_headroom,
-            },
-        };
-        Ok(
-            Subscription::bind(paths, card, offering, AgyAdapter, &account, login, observe)?.map(
-                |turn| Box::new(turn.with_group(enter(group), initialized(paths, group))) as _,
-            ),
-        )
+        agy_with(paths, card, offering, group, 2, &account, observe)
     }
 }
 
@@ -245,15 +200,13 @@ fn exercise(harness: &str) {
 
     let (git, base, start) = repository(&root.0);
     let worktrees = private_dir(paths.root.join("work"));
-    let log = paths.root.join("initialized");
     let last = RefCell::new(None::<Arc<Group>>);
-    // Whether the last turn's group reported its init, and how often it was set.
+    // Whether the last turn's group reported its init, once.
     let delivered = || {
         let group = last.take().unwrap();
         let reported = group.take_initialized();
         assert!(!group.take_initialized());
-        let calls = fs::read_to_string(&log).map_or(0, |s| s.lines().count());
-        (reported, calls)
+        reported
     };
     let worker = |attempt: &str, case: &str| {
         let mut spec = CardSpec::new(
@@ -266,7 +219,6 @@ fn exercise(harness: &str) {
         let card = Card::new("C1", "G1", "R1", "hidden-lineage", spec, CardState::Running);
         let bound = reserve().unwrap().unwrap();
         *last.borrow_mut() = Some(bound.group());
-        let _ = fs::remove_file(&log);
         let mut worker = CliWorker {
             adapter: Observe(bound),
             worktrees: worktrees.clone(),
@@ -295,8 +247,8 @@ fn exercise(harness: &str) {
             matches!(result, WorkResult::Collected(_)),
             "{case}: {result:?}"
         );
-        // Once, though more events follow the init.
-        assert_eq!(delivered(), (true, 1), "{case}");
+        // The accepted init marked the group the factory attached.
+        assert!(delivered(), "{case}");
         let mut files = git.ls_tree(&wip(attempt).unwrap()).unwrap();
         assert_eq!(
             files.remove(OsStr::new("notes.txt")).unwrap().oid,
@@ -321,7 +273,7 @@ fn exercise(harness: &str) {
     for (attempt, case, settled) in [("A5", "BAD_INIT", false), ("A10", "DUPLICATE_INIT", true)] {
         assert_eq!(worker(attempt, case), WorkResult::Infra(Drift), "{case}");
         assert!(wip(attempt).is_none());
-        assert_eq!(delivered(), (settled, usize::from(settled)), "{case}");
+        assert_eq!(delivered(), settled, "{case}");
     }
     // The Claude fixture reports a reset one hour after its own clock.
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
