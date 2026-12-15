@@ -20,6 +20,7 @@
 
 - 앞으로 새로 짜는 코드는 전부 Rust입니다. 엔진, TUI, CI와 저장소 도구가 모두 들어갑니다(2026-12-09 소유자 결정, [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절).
 - `src/orch/`의 Python 코드는 P0~P1a 참조 구현으로 얼립니다. 새 기능을 넣지 않고, `./verify.sh`를 초록으로 지키는 수정만 합니다. Rust 판이 같은 e2e 시나리오를 통과하면 별도 PR로 지웁니다.
+- 지금 있는 Python 도구의 작은 보안·정확성 수정은 바로 아래 규칙의 예외입니다. Python에서 바로 고치고, Rust(`xtask`)로 옮기는 일은 따로 기록해 둡니다.
 - 지금 있는 Python 도구(`scripts/lane_guard.py`, `verify.sh`가 부르는 검사)는 그대로 씁니다. 고칠 일이 생기면 그때 Rust(`xtask`)로 옮깁니다.
 - 크레이트 경계, 담당, 의존 방향 규칙은 [docs/RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md)에 있습니다. 크레이트 경로와 레인은 `lanes.toml`에 미리 예약해 두었으므로, 0-B(DESIGN.md §33)가 크레이트를 만들면 바로 제 레인에 들어갑니다.
 - 크레이트를 새로 만들거나 의존성(외부 크레이트, 크레이트 사이 의존)을 더하고 빼면 `Cargo.lock`이 바뀝니다. `Cargo.lock`과 루트 `Cargo.toml`은 공유(infra)라서 이런 변경은 `c/` 브랜치에서 하고, 레인 브랜치(`a/`, `b/`)에서는 `Cargo.lock`이 바뀌지 않는 변경만 합니다. 0-B부터 CI는 `--locked`로 돌아서 `Cargo.lock`을 빼먹으면 실패합니다. 그래서 0-B는 만드는 크레이트 사이의 의존을 처음부터 RUST_ARCHITECTURE 5절대로 적어 두고, 팀 B 크레이트(`orch-tui`, `orch-adapter-codex`)를 처음 만드는 PR도 `c/` 브랜치로 엽니다.
@@ -56,6 +57,7 @@ python3 scripts/lane_guard.py owner crates/orch-tui/src/lib.rs DESIGN.md:2040
 - `lane-guard`는 `main`으로 가는 PR에서만 돌고, 대상을 `main`으로 바꿀 때도 다시 돕니다. 다른 PR 위에 쌓은 PR은 CI의 참고용 작업 `lane-guard (stacked, advisory)`가 부모 브랜치를 기준으로 같은 검사를 하고, 로컬에서는 `--base origin/<부모 브랜치>`로 돌립니다.
 - 대상을 `main`으로 바꾼 뒤에는 일반 CI가 다시 돌지 않습니다. `main`을 합쳐 올리거나 PR을 닫았다가 다시 엽니다.
 - 커밋 이메일은 GitHub 계정에 연결해 둡니다. 연결할 수 없으면 `lanes.toml`에 GitHub no-reply 주소만 적습니다(이 파일은 공개이므로 개인 이메일은 guard가 거부합니다).
+- CI는 PR의 커밋마다 GitHub 로그인을 읽어 팀을 정하고, 어느 팀에도 없는 로그인의 커밋은 실패시킵니다. 커밋 이메일이 팀 이메일이어도 마찬가지입니다. `lanes.toml`의 팀 이메일은 GitHub가 어느 계정에도 잇지 못한 커밋에만 씁니다. Claude처럼 두 팀이 같이 쓰는 코딩 에이전트의 로그인은 `lanes.toml`의 `agent_logins`에 있고, 그 커밋은 PR의 팀(`a/`·`b/`는 브랜치의 팀, `c/`는 PR 작성자의 팀) 것으로 칩니다. 로컬 검사는 로그인을 모르므로, 팀 이메일이 아닌 커밋을 PR의 팀 것으로 보고 알림만 남깁니다.
 - `lane-guard`는 실수를 막는 장치이고, 믿음의 경계는 다른 팀의 승인과 브랜치 규칙입니다.
 
 ## 검토
