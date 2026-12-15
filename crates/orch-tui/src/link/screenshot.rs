@@ -8,17 +8,41 @@ use orch_contract::{
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+/// The absolute path the application computed for the selected screenshot, issued only after
+/// the engine's reply matched it byte for byte. Only `proof_open` creates one:
+///
+/// ```compile_fail,E0423
+/// use orch_tui::link::VerifiedProofPath;
+/// let forged = VerifiedProofPath(std::path::PathBuf::from("/tmp/other.png"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedProofPath(PathBuf);
+
+impl VerifiedProofPath {
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// What a viewer may act on. The raw engine reply is not exposed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofOpen {
+    File(VerifiedProofPath),
+    /// The engine answered `Stale` or `Rejected`, so there is no path to open.
+    NotOpened(ActionStatus),
+}
+
 impl<C: EngineClient> EngineLink<C> {
     /// Supply the application's state directory independently of the bundle and reply.
     /// Send only the ID. The engine checks the file on disk. This method never launches
-    /// a viewer, so the same response can serve a remote terminal.
+    /// a viewer, so the same result can serve a remote terminal.
     pub fn proof_open(
         &mut self,
         request_id: String,
         state_dir: &Path,
         bundle: &ProofBundle,
         artifact_id: &str,
-    ) -> Result<ActionResponse, LinkError> {
+    ) -> Result<ProofOpen, LinkError> {
         let seq = self.snapshot().ok_or(LinkError::Offline)?.seq;
         let file = selected_file(bundle, artifact_id).ok_or(LinkError::InvalidAction)?;
         if !state_dir.is_absolute()
@@ -31,7 +55,8 @@ impl<C: EngineClient> EngineLink<C> {
         }
         // Normalize only the caller's root. Never clean up a malformed engine path.
         let root: PathBuf = state_dir.components().collect();
-        self.act_checked(
+        let expected = root.join(file);
+        let reply = self.act_checked(
             &ActionRequest {
                 request_id,
                 action: ActionKind::ProofOpen,
@@ -48,8 +73,13 @@ impl<C: EngineClient> EngineLink<C> {
                 },
             },
             None,
-            Some(&root.join(file)),
-        )
+            Some(&expected),
+        )?;
+        // `matches_file` passed: `Done` named exactly `expected`; the rest carried no result.
+        Ok(match reply.status {
+            ActionStatus::Done => ProofOpen::File(VerifiedProofPath(expected)),
+            status => ProofOpen::NotOpened(status),
+        })
     }
 }
 

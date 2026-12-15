@@ -8,8 +8,9 @@ mod rollout;
 mod run;
 
 pub use launch::{LaunchSpec, Role};
-pub use output::{Report, Usage};
+pub use output::{Report, UntrustedText, Usage};
 pub use rollout::Limit;
+pub use run::{Cancel, Stop};
 
 /// No raw CLI diagnostics, model output, or local paths in error messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

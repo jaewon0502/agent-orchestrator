@@ -94,7 +94,12 @@ def test_indentation_fix_of_failed_tests_is_pinned_t3(world: World, monkeypatch:
 
 
 class _OneBlip:
-    """The first R2 job fails as an R2 problem (an ssh blip); the rest run."""
+    """The chore card's first R2 job fails as an R2 problem (an ssh blip); the rest run.
+
+    The goal's e2e card has two TRANSIENT runs too, so its red check (``<attempt>-red``)
+    reaches R2 within a second of the chore card's first check. Whenever it came first,
+    the blip landed on it and the chore card never failed a check: it is let through.
+    """
 
     def __init__(self, inner: Any) -> None:
         self.inner = inner
@@ -104,6 +109,8 @@ class _OneBlip:
         return self.inner.describe()
 
     def run(self, job: Any) -> Any:
+        if job.job_id.endswith("-red"):
+            return self.inner.run(job)
         self.calls += 1
         if self.calls == 1:
             return R2Result(job_id=job.job_id, results=(), infra_error="ssh blip")

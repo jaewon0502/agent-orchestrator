@@ -1,7 +1,7 @@
 //! DESIGN.md §27.1 JSON rules on the contract types: a normal round trip, then each refusal
 //! (unknown key, missing required key, NaN and Infinity, a struct field twice, a map key twice).
 
-use orch_contract::ids::Kind;
+use orch_contract::ids::{Kind, format_id, parse_id};
 use orch_contract::json::{finite, finite_opt, strict_map};
 use orch_contract::{
     CONTRACT_VERSION, CardKind, CardState, DisplayText, Diversity, HoldKind, Level, Outcome,
@@ -113,6 +113,46 @@ fn contract_invariants_are_checked_when_decoding() {
     refuses::<TargetRef>(r#"{"kind":"C","id":"G12"}"#, "not a Card id");
     refuses::<TargetRef>(r#"{"kind":"C","id":"C12"}"#, "not a Card id");
     refuses::<TargetRef>(r#"{"kind":"G","id":"G1; rm -rf ~"}"#, "not a Goal id");
+}
+
+#[test]
+fn a_target_ref_takes_only_the_one_spelling_of_an_id() {
+    // §27.2: `TargetRef.id` is the id the manager issued, so `G01` is not another name for `G1`.
+    let long = format!("G{}1", "0".repeat(10_000));
+    for (kind, bad) in [
+        (Kind::Goal, "G01"),
+        (Kind::Goal, "G0001"),
+        (Kind::Card, "C000007"),
+        (Kind::Card, "C0000042"),
+        (Kind::Repo, "R007"),
+        (Kind::Attempt, "A00033"),
+        (Kind::Lineage, "L00011"),
+        (Kind::Goal, long.as_str()),
+    ] {
+        let at = &bad[..bad.len().min(12)];
+        assert!(TargetRef::new(kind, bad).is_err(), "{at} was taken");
+        let json = serde_json::json!({ "kind": kind, "id": bad }).to_string();
+        assert!(
+            serde_json::from_str::<TargetRef>(&json).is_err(),
+            "{at} decoded"
+        );
+        let mut written = TargetRef::new(kind, format_id(kind, 1).unwrap()).unwrap();
+        written.id = bad.to_owned();
+        assert!(serde_json::to_string(&written).is_err(), "{at} encoded");
+    }
+    for (kind, good) in [
+        (Kind::Goal, "G1"),
+        (Kind::Card, "C00001"),
+        (Kind::Card, "C00007"),
+        (Kind::Card, "C123456"),
+        (Kind::Lesson, "N3"),
+        (Kind::Merge, "M18446744073709551615"),
+    ] {
+        round_trip(&TargetRef::new(kind, good).unwrap());
+    }
+    // `parse_id` stays as `ids.py` (which reads `G01` as 1) for the reference's helpers.
+    assert_eq!(parse_id("G01", Some(Kind::Goal)), Ok((Kind::Goal, 1)));
+    assert_eq!(parse_id("A00033", None), Ok((Kind::Attempt, 33)));
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
