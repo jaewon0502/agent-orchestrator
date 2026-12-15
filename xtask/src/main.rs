@@ -4,10 +4,11 @@
 
 mod deps;
 mod schema;
+mod workflows;
 
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo run -p xtask -- check-deps | schema [--check]";
+const USAGE: &str = "usage: cargo run -p xtask -- check-deps | check-workflows | schema [--check]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -18,6 +19,7 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["check-deps"] => check_deps(),
+        ["check-workflows"] => report(workflows::run()),
         ["schema"] => report(schema::run(false)),
         ["schema", "--check"] => report(schema::run(true)),
         _ => {
@@ -43,7 +45,8 @@ fn report(r: Result<String, String>) -> ExitCode {
 fn check_deps() -> ExitCode {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     // --no-deps: the workspace members with the dependencies they declare, which is what the
-    // rules are about; no registry access is needed.
+    // rules are about; no registry access is needed. The committed Cargo.lock adds what those
+    // dependencies pull in (deps::check_lock), also without the network.
     let out = match Command::new(&cargo)
         .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
         .output()
@@ -68,7 +71,19 @@ fn check_deps() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let violations = deps::check(&ws);
+    let lock_path = ws.root.join("Cargo.lock");
+    let lock = match std::fs::read_to_string(&lock_path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| deps::parse_lock(&text))
+    {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("check-deps: cannot read {}: {e}", lock_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut violations = deps::check(&ws);
+    violations.extend(deps::check_lock(&ws, &lock));
     if violations.is_empty() {
         let edges = ws
             .crates
@@ -77,8 +92,10 @@ fn check_deps() -> ExitCode {
             .filter(|d| d.internal)
             .count();
         println!(
-            "check-deps: {} crates, {edges} internal dependencies, docs/RUST_ARCHITECTURE.md §5 holds",
-            ws.crates.len()
+            "check-deps: {} crates, {edges} internal dependencies, {} packages in Cargo.lock, \
+             docs/RUST_ARCHITECTURE.md §5 holds",
+            ws.crates.len(),
+            lock.len()
         );
         return ExitCode::SUCCESS;
     }

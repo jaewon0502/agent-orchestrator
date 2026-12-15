@@ -380,6 +380,8 @@ pub enum MessageKey {
     BriefLandingFallbackNotFf,
     #[serde(rename = "brief.landing.branch_moved")]
     BriefLandingBranchMoved,
+    #[serde(rename = "brief.landing.reverted_branch")]
+    BriefLandingRevertedBranch,
     #[serde(rename = "brief.item.goal_open")]
     BriefItemGoalOpen,
     #[serde(rename = "brief.item.hillclimb.min_met")]
@@ -1035,7 +1037,7 @@ pub enum MessageKey {
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 508] = [
+    pub const ALL: [MessageKey; 509] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1218,6 +1220,7 @@ impl MessageKey {
         MessageKey::BriefLandingFallbackDirty,
         MessageKey::BriefLandingFallbackNotFf,
         MessageKey::BriefLandingBranchMoved,
+        MessageKey::BriefLandingRevertedBranch,
         MessageKey::BriefItemGoalOpen,
         MessageKey::BriefItemHillclimbMinMet,
         MessageKey::BriefItemHillclimbMinUnmet,
@@ -1733,6 +1736,7 @@ impl MessageKey {
             MessageKey::BriefLandingFallbackDirty => "brief.landing.fallback_dirty",
             MessageKey::BriefLandingFallbackNotFf => "brief.landing.fallback_not_ff",
             MessageKey::BriefLandingBranchMoved => "brief.landing.branch_moved",
+            MessageKey::BriefLandingRevertedBranch => "brief.landing.reverted_branch",
             MessageKey::BriefItemGoalOpen => "brief.item.goal_open",
             MessageKey::BriefItemHillclimbMinMet => "brief.item.hillclimb.min_met",
             MessageKey::BriefItemHillclimbMinUnmet => "brief.item.hillclimb.min_unmet",
@@ -2307,6 +2311,7 @@ impl MessageKey {
             MessageKey::BriefLandingFallbackDirty => &["dirty_files", "fallback"],
             MessageKey::BriefLandingFallbackNotFf => &["fallback"],
             MessageKey::BriefLandingBranchMoved => &["ref", "suggest"],
+            MessageKey::BriefLandingRevertedBranch => &["ref"],
             MessageKey::BriefItemGoalOpen => &["cards_left"],
             MessageKey::BriefItemHillclimbMinMet => &[
                 "adopted",
@@ -2849,6 +2854,7 @@ impl MessageKey {
             MessageKey::BriefLandingFallbackDirty => &[],
             MessageKey::BriefLandingFallbackNotFf => &[],
             MessageKey::BriefLandingBranchMoved => &[],
+            MessageKey::BriefLandingRevertedBranch => &[],
             MessageKey::BriefItemGoalOpen => &[],
             MessageKey::BriefItemHillclimbMinMet => &[],
             MessageKey::BriefItemHillclimbMinUnmet => &[],
