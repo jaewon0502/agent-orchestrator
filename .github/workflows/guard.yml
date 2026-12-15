@@ -8,6 +8,17 @@
 # The job does not read the PR body for its verdict (the cross-vendor review section is a
 # note), so it does not run on `edited`, and no event of this workflow posts a skipped
 # 'lane-guard' check.
+#
+# Repository setting this workflow needs: GitHub blocks `pull_request_target` on public
+# repositories unless an Actions policy allows it. Without one, every run ends in
+# startup_failure with no jobs, and the run page says to configure an Actions policy.
+# The repository has one policy that allows the event for this file only
+# (Settings > Actions > Policies, or POST repos/{owner}/{repo}/actions/policies):
+#   {"name": "lane guard: allow pull_request_target", "enforcement": "active",
+#    "conditions": {"workflow_path": {"include": [".github/workflows/guard.yml"], "exclude": []}},
+#    "rules": [{"type": "restrict_action_events",
+#               "parameters": {"allowed_events": ["pull_request_target"]}}]}
+# Renaming this file or adding a pull_request_target workflow needs that policy changed too.
 
 name: guard
 

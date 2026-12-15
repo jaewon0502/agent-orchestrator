@@ -1,7 +1,7 @@
 {
   "about": "Screen 3 two-option comparison (prototype, one key choice Leaflet vs MapLibre): the plan marks the M1 map card arena; Enter starts the goal, the card runs as two attempts (arena_peer), the two writer-side judges each pick their own option so the result lands in decide-now, and the person picks option B with p (DESIGN.md §25.2 arena, §25.5, §27.14).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -253,9 +253,16 @@
           "approval_mode": "review_important",
           "playbook": "prototype",
           "playbook_reason": {
-            "key": "playbook.prototype",
+            "key": "playbook.signal.hurry_words",
             "args": {},
-            "text_args": {}
+            "text_args": {
+              "words": {
+                "text": "해커톤 · 데모",
+                "origin": "human",
+                "tainted": false,
+                "truncated": false
+              }
+            }
           },
           "playbook_auto": true,
           "arena": {
@@ -557,9 +564,16 @@
             "approval_mode": "review_important",
             "playbook": "prototype",
             "playbook_reason": {
-              "key": "playbook.prototype",
+              "key": "playbook.signal.hurry_words",
               "args": {},
-              "text_args": {}
+              "text_args": {
+                "words": {
+                  "text": "해커톤 · 데모",
+                  "origin": "human",
+                  "tainted": false,
+                  "truncated": false
+                }
+              }
             },
             "playbook_auto": true,
             "arena": {
@@ -947,7 +961,7 @@
                 "query": "arena",
                 "key": "enter",
                 "label": {
-                  "key": "action.arena_pick.label",
+                  "key": "view.arena",
                   "args": {}
                 },
                 "human_only": false,
@@ -975,7 +989,7 @@
                       {
                         "value": "0",
                         "label": {
-                          "key": "action.arena_pick.label",
+                          "key": "arena.option",
                           "args": {
                             "option": "A"
                           }
@@ -984,7 +998,7 @@
                       {
                         "value": "1",
                         "label": {
-                          "key": "action.arena_pick.label",
+                          "key": "arena.option",
                           "args": {
                             "option": "B"
                           }
@@ -1040,7 +1054,7 @@
                 "query": "arena",
                 "key": "enter",
                 "label": {
-                  "key": "action.arena_pick.label",
+                  "key": "view.arena",
                   "args": {}
                 },
                 "human_only": false,
@@ -1068,7 +1082,7 @@
                       {
                         "value": "0",
                         "label": {
-                          "key": "action.arena_pick.label",
+                          "key": "arena.option",
                           "args": {
                             "option": "A"
                           }
@@ -1077,7 +1091,7 @@
                       {
                         "value": "1",
                         "label": {
-                          "key": "action.arena_pick.label",
+                          "key": "arena.option",
                           "args": {
                             "option": "B"
                           }
