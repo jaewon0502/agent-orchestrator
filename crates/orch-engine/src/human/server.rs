@@ -26,15 +26,15 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use orch_contract::{
@@ -60,6 +60,9 @@ pub const DENY_READ_TIMEOUT: Duration = Duration::from_secs(1);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at once; the next one is answered `busy` and closed.
 pub const MAX_CONNECTIONS: usize = 16;
+/// How long a stopping server waits for its connection threads (the reference's
+/// `close(timeout=5.0)`).
+pub const STOP_WAIT: Duration = Duration::from_secs(5);
 /// The same refusal is recorded at most this often.
 pub const REFUSAL_EVENT_INTERVAL: Duration = Duration::from_secs(60);
 const REFUSAL_KEYS_MAX: usize = 256;
@@ -247,10 +250,79 @@ struct Shared {
     opts: ServerOptions,
     refusals: RefusalLog,
     stop: AtomicBool,
-    conns: AtomicUsize,
+    conns: Mutex<Conns>,
+    /// Signalled each time a connection gives its slot back.
+    conn_done: Condvar,
 }
 
-/// Asks a running server to stop: the accept loop and every connection end within a poll.
+impl Shared {
+    fn conns(&self) -> MutexGuard<'_, Conns> {
+        self.conns.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shuts every open connection down, which ends a read under way, then waits at most
+    /// `wait` for all of them to give their slots back.
+    fn end_conns(&self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        let mut conns = self.conns();
+        for conn in conns.open.values() {
+            let _ = conn.shutdown(Shutdown::Both);
+        }
+        while !conns.open.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            conns = self
+                .conn_done
+                .wait_timeout(conns, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// The open connections, so that a stop can end them.
+#[derive(Default)]
+struct Conns {
+    next_id: u64,
+    open: HashMap<u64, Arc<UnixStream>>,
+}
+
+/// One connection's slot, given back when dropped: by its thread as it ends, panicking or not,
+/// or with the thread's closure when the thread cannot start.
+struct ConnSlot {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl ConnSlot {
+    /// `None` when every slot is taken.
+    fn take(shared: &Arc<Shared>, conn: &Arc<UnixStream>) -> Option<Self> {
+        let mut conns = shared.conns();
+        if conns.open.len() >= shared.opts.max_connections {
+            return None;
+        }
+        let id = conns.next_id;
+        conns.next_id += 1;
+        conns.open.insert(id, Arc::clone(conn));
+        Some(Self {
+            shared: Arc::clone(shared),
+            id,
+        })
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.shared.conns().open.remove(&self.id);
+        self.shared.conn_done.notify_all();
+    }
+}
+
+/// Asks a running server to stop. The accept loop sees it within a poll, and `serve` then
+/// ends every open connection before it returns; a line read once the stop is asked for is
+/// not acted on.
 #[derive(Clone)]
 pub struct Stopper(Arc<Shared>);
 
@@ -295,7 +367,8 @@ impl HumanServer {
                 opts,
                 refusals: RefusalLog::default(),
                 stop: AtomicBool::new(false),
-                conns: AtomicUsize::new(0),
+                conns: Mutex::default(),
+                conn_done: Condvar::new(),
             }),
         };
         verify_socket(&meta)?;
@@ -315,9 +388,23 @@ impl HumanServer {
 
     /// Accepts connections until stopped; each is served on its own thread.
     ///
+    /// Before it returns (stopped, or stopping because the listener failed) it shuts every
+    /// open connection down, as the reference's `close` does (`src/orch/human/server.py:401`),
+    /// and waits up to [`STOP_WAIT`] for their threads. A thread still inside a handler call
+    /// then is left to finish that call alone: its connection is already shut, so its answer
+    /// is lost and it reads nothing more. Waiting without a limit would let one handler that
+    /// never returns hold the stop for good; the reference bounds its joins too.
+    ///
     /// # Errors
     /// The listener failing (not a peer going away).
     pub fn serve(&self) -> io::Result<()> {
+        let served = self.accept_until_stopped();
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.end_conns(STOP_WAIT);
+        served
+    }
+
+    fn accept_until_stopped(&self) -> io::Result<()> {
         while !self.shared.stop.load(Ordering::SeqCst) {
             if !poll_readable(self.listener.as_raw_fd(), POLL)? {
                 continue;
@@ -340,25 +427,22 @@ impl HumanServer {
             if conn.set_nonblocking(false).is_err() {
                 continue;
             }
-            let shared = Arc::clone(&self.shared);
-            if shared.conns.fetch_add(1, Ordering::SeqCst) >= shared.opts.max_connections {
-                shared.conns.fetch_sub(1, Ordering::SeqCst);
+            let conn = Arc::new(conn);
+            let Some(slot) = ConnSlot::take(&self.shared, &conn) else {
                 send_and_close(
                     &conn,
                     &error_line(UNKNOWN_ID, &WireError::new(ErrorCode::Busy)),
                 );
                 continue;
-            }
-            let spawned = std::thread::Builder::new()
+            };
+            // A thread that cannot start drops its closure, and the slot with it.
+            let _ = std::thread::Builder::new()
                 .name("orch-human-conn".into())
                 .spawn(move || {
-                    serve_conn(&shared, &conn);
+                    serve_conn(&slot.shared, &conn);
                     let _ = conn.shutdown(Shutdown::Both);
-                    shared.conns.fetch_sub(1, Ordering::SeqCst);
+                    drop(slot);
                 });
-            if spawned.is_err() {
-                self.shared.conns.fetch_sub(1, Ordering::SeqCst);
-            }
         }
         Ok(())
     }
@@ -440,9 +524,17 @@ pub fn prepare_socket_dir(dir: &Path) -> io::Result<()> {
 
 /// Removes a socket left by a manager that is gone. Anything else in the way is refused.
 ///
+/// The probe never waits, like the reference's (`remove_stale_socket`,
+/// `src/orch/human/server.py:289-311`): there `probe.settimeout(1.0)` makes CPython's socket
+/// non-blocking, and a Unix-domain connect then completes or fails at once on Linux and macOS,
+/// so the 1 s bound is never reached. A blocking connect is not bounded: Linux holds it while
+/// the listener's backlog is full, for a hung manager without end. Non-blocking, that is
+/// `WouldBlock`, which like every error but `ConnectionRefused` and `NotFound` means the
+/// socket may be live.
+///
 /// # Errors
 /// `AlreadyExists` for a file that is not a socket, `PermissionDenied` for another user's
-/// socket, `AddrInUse` for a socket that still answers.
+/// socket, `AddrInUse` for a socket that still answers or may be live.
 pub fn remove_stale_socket(path: &Path) -> io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -458,8 +550,8 @@ pub fn remove_stale_socket(path: &Path) -> io::Result<()> {
     if meta.uid() != euid() {
         return Err(refused("the socket in the way belongs to another user"));
     }
-    match UnixStream::connect(path) {
-        Ok(_) => Err(io::Error::new(
+    match connect_nonblocking(path) {
+        Ok(()) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "another manager answers on the socket",
         )),
@@ -480,6 +572,52 @@ pub fn remove_stale_socket(path: &Path) -> io::Result<()> {
             io::ErrorKind::AddrInUse,
             format!("the socket in the way may be live: {}", e.kind()),
         )),
+    }
+}
+
+/// Connects a fresh non-blocking socket to `path` and closes it: `Ok` when a listener took
+/// the connection.
+fn connect_nonblocking(path: &Path) -> io::Result<()> {
+    // SAFETY: all zeroes is a valid sockaddr_un.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(invalid("socket path does not fit sun_path"));
+    }
+    addr.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).map_err(|_| invalid("AF_UNIX"))?;
+    for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = libc::c_char::from_ne_bytes([*src]);
+    }
+    let len = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_un>())
+        .map_err(|_| invalid("sockaddr_un"))?;
+    // Linux sets close-on-exec with the socket; macOS has no SOCK_CLOEXEC and sets it right
+    // after, as std does for its own sockets there.
+    #[cfg(target_os = "linux")]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let kind = libc::SOCK_STREAM;
+    // SAFETY: socket takes no pointers; the descriptor it returns is owned at once below.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let sock = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: F_SETFD on a descriptor we own.
+        if unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    sock.set_nonblocking(true)?;
+    let addr_ptr = (&raw const addr).cast::<libc::sockaddr>();
+    // SAFETY: `addr_ptr` points to a valid sockaddr_un of `len` bytes, alive for the call.
+    let rc = unsafe { libc::connect(sock.as_raw_fd(), addr_ptr, len) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -602,6 +740,11 @@ fn serve_conn(shared: &Shared, conn: &UnixStream) {
                 return;
             }
         };
+        // The stop may have come while this read waited, and Linux still hands out what
+        // was queued before the shutdown: a line read now is not acted on.
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
         match handle_line(shared, &line, &peer) {
             Outcome::Line(l) => {
                 if w.write_all(&l).is_err() {
@@ -963,6 +1106,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         acts: AtomicI64,
+        /// Counts the slow query's starts and ends: 1 while one runs, 2 once it is done.
+        slow: AtomicI64,
     }
 
     impl Handler for Fake {
@@ -975,6 +1120,12 @@ mod tests {
             match name {
                 "snapshot" => Ok(json!({"seq": 7})),
                 "peek" if args.contains_key("boom") => panic!("leaks /secret/path"),
+                "peek" if args.contains_key("slow") => {
+                    self.slow.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(500));
+                    self.slow.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({}))
+                }
                 "raw_log" => Ok(json!({"text": "x".repeat(MAX_MESSAGE_BYTES)})),
                 _ => Err(WireError::new(ErrorCode::NotFound)),
             }
@@ -1023,6 +1174,7 @@ mod tests {
         stopper: Stopper,
         thread: Option<std::thread::JoinHandle<HumanServer>>,
         refusals: Arc<Mutex<Vec<Refusal>>>,
+        fake: Arc<Fake>,
     }
 
     impl Running {
@@ -1042,7 +1194,8 @@ mod tests {
             opts.on_refusal = Some(Box::new(move |r: &Refusal| {
                 seen.lock().unwrap().push(r.clone())
             }));
-            let server = HumanServer::bind(&path, Arc::new(Fake::default()), opts).unwrap();
+            let fake = Arc::new(Fake::default());
+            let server = HumanServer::bind(&path, Arc::clone(&fake) as _, opts).unwrap();
             let stopper = server.stopper();
             let thread = std::thread::spawn(move || {
                 server.serve().unwrap();
@@ -1054,6 +1207,7 @@ mod tests {
                 stopper,
                 thread: Some(thread),
                 refusals,
+                fake,
             }
         }
 
@@ -1368,6 +1522,64 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_server_closes_its_connections_and_acts_on_nothing_more() {
+        // Team B's repro on PR #49: an action's last byte arrives after serve() has returned
+        // and the socket file is gone.
+        let s = Running::start(PeerLevel::Operate, 4);
+        let (path, fake) = (s.path.clone(), Arc::clone(&s.fake));
+        let (mut c, mut r) = s.connect();
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
+        assert_eq!(v["ok"], true);
+        c.write_all(act_line("a", "pause").as_bytes()).unwrap();
+        let t = Instant::now();
+        let (server, _dir) = s.stop();
+        // Within a poll, not after the connection's read timeout (2 s here).
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        drop(server);
+        assert!(!path.exists());
+        let _ = c.write_all(b"\n"); // fails if the connection is already shut
+        let t = Instant::now();
+        assert!(at_eof(&mut r));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(fake.acts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_line_finished_after_the_stop_is_not_acted_on() {
+        let s = Running::start(PeerLevel::Operate, 4);
+        let fake = Arc::clone(&s.fake);
+        let (mut c, mut r) = s.connect();
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
+        assert_eq!(v["ok"], true);
+        c.write_all(act_line("a", "pause").as_bytes()).unwrap();
+        // The line ends before the accept loop sees the stop: it looks once a poll.
+        s.stopper.stop();
+        let _ = c.write_all(b"\n");
+        assert!(at_eof(&mut r));
+        s.stop();
+        assert_eq!(fake.acts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn serve_returns_once_its_connection_threads_are_done() {
+        let s = Running::start(PeerLevel::Operate, 4);
+        let fake = Arc::clone(&s.fake);
+        let (mut c, _r) = s.connect();
+        c.write_all(
+            b"{\"v\":1,\"id\":\"q\",\"op\":\"ux_query\",\"args\":{\"name\":\"peek\",\"slow\":1}}\n",
+        )
+        .unwrap();
+        let t = Instant::now();
+        while fake.slow.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (server, _dir) = s.stop();
+        // The handler call under way when the stop came has ended, and so has its thread.
+        assert_eq!(fake.slow.load(Ordering::SeqCst), 2);
+        assert!(server.shared.conns().open.is_empty());
+    }
+
+    #[test]
     fn socket_dir_and_stale_files() {
         let dir = tempfile::Builder::new()
             .prefix("hs")
@@ -1422,6 +1634,28 @@ mod tests {
             check_socket_path(&long).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn a_socket_with_a_full_backlog_is_live_and_not_waited_on() {
+        let dir = tempfile::Builder::new()
+            .prefix("hs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("orch.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // A manager that accepts nothing. On Linux one connection fills a backlog of 0, and a
+        // blocking connect then waits until the backlog drains: for a hung manager, never.
+        // macOS reads 0 as its default backlog, so there the probe just connects.
+        // SAFETY: listen on our own listening socket only sets its backlog.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _queued = UnixStream::connect(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let probed = path.clone();
+        std::thread::spawn(move || tx.send(remove_stale_socket(&probed).map_err(|e| e.kind())));
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(got, Ok(Err(io::ErrorKind::AddrInUse)));
+        assert!(path.exists());
     }
 
     #[test]
