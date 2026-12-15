@@ -1,9 +1,10 @@
 //! Read historical briefings without acknowledging them on behalf of the user (§26.6).
-use super::{EngineLink, LinkError, id_number, require_id};
+use super::{EngineLink, LinkError};
 use orch_client::EngineClient;
 use orch_contract::{
     ActionKind, ActionParams, ActionResponse, Briefing, BriefingScope, LandingStateKind,
-    LandingTarget, TargetRef, ids::Kind,
+    LandingTarget, TargetRef,
+    ids::{Kind, parse_id},
 };
 use serde_json::json;
 
@@ -12,17 +13,17 @@ pub(super) fn valid_context(briefing: &Briefing) -> bool {
     briefing
         .goal_id
         .as_ref()
-        .is_none_or(|id| id_number(id, Kind::Goal).is_some())
+        .is_none_or(|id| parse_id(id, Some(Kind::Goal)).is_ok())
         && briefing
             .undo_merge_id
             .as_ref()
-            .is_none_or(|id| id_number(id, Kind::Merge).is_some())
+            .is_none_or(|id| parse_id(id, Some(Kind::Merge)).is_ok())
 }
 
 impl<C: EngineClient> EngineLink<C> {
     /// Fetch only the requested briefing, including when the link is read-only.
     pub fn briefing(&mut self, id: &str) -> Result<Briefing, LinkError> {
-        require_id(id, Kind::Briefing)?;
+        super::require_id(id, Kind::Briefing)?;
         self.checked_query("briefing", &json!({"briefing_id": id}), |reply| {
             let b = serde_json::from_value::<Briefing>(reply).ok()?;
             (b.briefing_id == id && valid_context(&b)).then_some(b)
@@ -63,7 +64,7 @@ impl<C: EngineClient> EngineLink<C> {
         let snapshot = self.snapshot().ok_or(LinkError::Offline)?;
         if displayed.scope != BriefingScope::GoalDone
             || !valid_context(displayed)
-            || id_number(&displayed.briefing_id, Kind::Briefing).is_none()
+            || parse_id(&displayed.briefing_id, Some(Kind::Briefing)).is_err()
             || !snapshot.goals.iter().any(|g| {
                 g.goal_id == goal_id && g.briefing_id.as_ref() == Some(&displayed.briefing_id)
             })
