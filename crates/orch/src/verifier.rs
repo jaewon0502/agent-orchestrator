@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use orch_engine::manager::blind::{self, Details};
-use orch_engine::manager::cli::Adapter;
+use orch_engine::manager::cli::{Adapter, Usage};
 use orch_engine::manager::ports::{LiveJudge, Review, Verdict, WorkerFailure};
 use orch_engine::state::StatePaths;
 
@@ -22,15 +22,25 @@ const STOP_POLL: Duration = Duration::from_millis(200);
 /// A fresh binding for each blind review, independent of the builder's route.
 pub struct ManagedJudge<'a> {
     paths: &'a StatePaths,
+    bindings: Bindings,
     details: Details,
+    spend: Option<Usage>,
 }
 
 impl<'a> ManagedJudge<'a> {
     #[must_use]
     pub fn new(paths: &'a StatePaths) -> Self {
+        Self::with_bindings(paths, Bindings::managed())
+    }
+
+    /// As for `ManagedPool`: tests bind synthetic CLIs.
+    #[must_use]
+    pub fn with_bindings(paths: &'a StatePaths, bindings: Bindings) -> Self {
         Self {
             paths,
+            bindings,
             details: Details::default(),
+            spend: None,
         }
     }
 }
@@ -38,7 +48,9 @@ impl<'a> ManagedJudge<'a> {
 impl LiveJudge for ManagedJudge<'_> {
     fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
         self.details = Details::default();
-        let mut bound = Bindings::managed()
+        self.spend = None;
+        let mut bound = self
+            .bindings
             .bind(self.paths, &job.card.id, job.offering)?
             .ok_or(WorkerFailure::Transient)?;
         let workspace = bound.workspace(job.offering)?;
@@ -46,9 +58,12 @@ impl LiveJudge for ManagedJudge<'_> {
         // `Bound` refuses each launch once a stop is pending or requested.
         let group = bound.group();
         let stopped = || orch_engine::manager::runtime::pending_stop(self.paths);
-        let (verdict, details) = while_watching(Some(&stopped), &group, || {
-            blind::run(job, summary, &workspace, |req| bound.invoke_verifier(req))
-        })?;
+        let (result, usage) = while_watching(Some(&stopped), &group, || {
+            blind::run_measured(job, summary, &workspace, |req| bound.invoke_verifier(req))
+        });
+        // Before the error returns: a refused answer still has its ledger row (§12).
+        self.spend = spent(usage, &group);
+        let (verdict, details) = result?;
         self.details = details;
         Ok(verdict)
     }
@@ -56,12 +71,17 @@ impl LiveJudge for ManagedJudge<'_> {
     fn details(&self) -> Details {
         self.details.clone()
     }
+
+    fn spend(&self) -> Option<Usage> {
+        self.spend.clone()
+    }
 }
 
 pub struct Verifier {
     executable: PathBuf,
     homes: Vec<PathBuf>,
     details: Details,
+    spend: Option<Usage>,
     stop: Option<orch_engine::state::StatePaths>,
 }
 
@@ -73,6 +93,7 @@ impl Verifier {
             executable: executable.to_owned(),
             homes: homes.to_vec(),
             details: Details::default(),
+            spend: None,
             stop: None,
         }
     }
@@ -87,6 +108,7 @@ impl Verifier {
 impl LiveJudge for Verifier {
     fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
         self.details = Details::default();
+        self.spend = None;
         if job.offering.harness != "codex" || job.offering.route != "codex_chatgpt" {
             return Err(WorkerFailure::Drift);
         }
@@ -103,8 +125,8 @@ impl LiveJudge for Verifier {
                 .is_some_and(orch_engine::manager::runtime::pending_stop)
         };
         let watched = self.stop.is_some();
-        let (verdict, details) = while_watching(watched.then_some(&stopped), &group, || {
-            blind::run(job, summary, &workspace, |req| {
+        let (result, usage) = while_watching(watched.then_some(&stopped), &group, || {
+            blind::run_measured(job, summary, &workspace, |req| {
                 if stopped() || group.stop_requested() {
                     return Err(orch_engine::manager::cli::Failure::Infra(
                         WorkerFailure::Transient,
@@ -112,7 +134,9 @@ impl LiveJudge for Verifier {
                 }
                 binding.invoke_verifier(req)
             })
-        })?;
+        });
+        self.spend = spent(usage, &group);
+        let (verdict, details) = result?;
         self.details = details;
         Ok(verdict)
     }
@@ -120,6 +144,20 @@ impl LiveJudge for Verifier {
     fn details(&self) -> Details {
         self.details.clone()
     }
+
+    fn spend(&self) -> Option<Usage> {
+        self.spend.clone()
+    }
+}
+
+/// A judge run's usage for its ledger row (§12), as `_record_judge_run` in
+/// src/orch/manager/judging.py writes one for `jr.started`, the CLI spawned:
+/// the answer's usage, a refused answer included; 0 tokens when the leader
+/// entered but no answer came, a Claude or agy init refused or never sent
+/// included; none when no leader entered. The group is the run's own, so an
+/// earlier run never counts. Reading it takes neither of the group's reports.
+fn spent(usage: Option<Usage>, group: &Group) -> Option<Usage> {
+    usage.or_else(|| group.entered().then(Usage::default))
 }
 
 /// A review runs on the manager thread. Without this watch, `orch stop` would

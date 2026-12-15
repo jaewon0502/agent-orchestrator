@@ -242,9 +242,17 @@ fn main() -> io::Result<()> {
         r#""event":"user""#
     }));
     assert!(!args.iter().any(|a| a.contains("Write notes.txt")));
+    if prompt.contains("NO_INIT") {
+        return Ok(());
+    }
     init(claude, judge, prompt.contains("BAD_INIT"))?;
     if prompt.contains("DUPLICATE_INIT") {
         init(claude, judge, false)?;
+    }
+    if prompt.contains("HANG") {
+        // Running: only a stop ends this turn before it answers.
+        fs::write(root.join("hanging"), "")?;
+        std::thread::sleep(std::time::Duration::from_secs(120));
     }
     if prompt.contains("AUTH_FAILURE") {
         if claude {

@@ -2,6 +2,7 @@
 //! selects routes, claims attempts, budgets memory and persists outcomes.
 //! No database connection or manager lock crosses the thread boundary.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 
@@ -70,27 +71,61 @@ fn initialized(group: &Arc<Group>) -> impl Fn() + Send + 'static {
     move || group.mark_initialized()
 }
 
+/// Registers a turn's leader for memory sampling until it is reaped.
+type Observer<G> = fn(&Path, &str, &str, &Path, u32) -> Option<G>;
+
 fn claude(
     paths: &StatePaths,
     card: &str,
     offering: &Offering,
     group: &Arc<Group>,
 ) -> BindingResult {
+    let observe = orch_client::local::observe_agent;
+    claude_with(paths, card, offering, group, &account()?, observe)
+}
+
+/// The Claude factory once its account and observer are chosen. Public so
+/// the coupling test drives this wiring with a synthetic account and no
+/// login rather than a copy of it.
+pub fn claude_with<G: 'static>(
+    paths: &StatePaths,
+    card: &str,
+    offering: &Offering,
+    group: &Arc<Group>,
+    account: &Path,
+    observe: Observer<G>,
+) -> BindingResult {
     Ok(Subscription::bind(
         paths,
         card,
         offering,
         orch_adapter_claude::ClaudeAdapter,
-        &account()?,
+        account,
         Login::Claude,
-        orch_client::local::observe_agent,
+        observe,
     )?
     .map(|worker| Box::new(worker.with_group(entry(group), initialized(group))) as _))
 }
 
 fn agy(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) -> BindingResult {
+    let slots = google_seats(paths)?;
+    let observe = orch_client::local::observe_agent;
+    agy_with(paths, card, offering, group, slots, &account()?, observe)
+}
+
+/// The agy factory once its seat count, account and observer are chosen
+/// (see [`claude_with`]).
+pub fn agy_with<G: 'static>(
+    paths: &StatePaths,
+    card: &str,
+    offering: &Offering,
+    group: &Arc<Group>,
+    slots: u8,
+    account: &Path,
+    observe: Observer<G>,
+) -> BindingResult {
     let login = Login::Google {
-        slots: google_seats(paths)?,
+        slots,
         adapter: Google {
             prepare: orch_adapter_agy::prepare_home,
             finish: orch_adapter_agy::finish_home,
@@ -104,9 +139,9 @@ fn agy(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) 
         card,
         offering,
         orch_adapter_agy::AgyAdapter,
-        &account()?,
+        account,
         login,
-        orch_client::local::observe_agent,
+        observe,
     )?
     .map(|worker| Box::new(worker.with_group(entry(group), initialized(group))) as _))
 }

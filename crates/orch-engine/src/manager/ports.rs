@@ -159,6 +159,14 @@ pub trait LiveJudge {
     fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
         (Vec::new(), Vec::new())
     }
+
+    /// The model usage of the run `try_judge` just made, for its ledger row (§12): what the
+    /// verifier reported when it answered, an answer that was then refused included, and 0
+    /// tokens when its CLI was spawned but did not answer, whether or not its init passed.
+    /// `None` only for a run whose CLI was never spawned, never an earlier run's usage.
+    fn spend(&self) -> Option<super::cli::Usage> {
+        None
+    }
 }
 
 impl<T: Judge + ?Sized> LiveJudge for T {
