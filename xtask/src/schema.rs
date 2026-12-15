@@ -105,10 +105,178 @@ mod tests {
         }
     }
 
+    /// The forms of ECMA-262 regular expression the schema's `pattern` uses: `^`, `$`, `(?:…)`,
+    /// `|`, `[…]` with ranges, literal characters and `{m}` or `{m,n}`. It panics on any other
+    /// form so that a new one is noticed. `test` semantics: a match anywhere, anchored by `^` and
+    /// `$`, and `$` only at the end (not before a final newline as in Python).
+    mod regex {
+        type Seq = Vec<(Node, usize, usize)>;
+
+        enum Node {
+            Start,
+            End,
+            Char(char),
+            Class(Vec<(char, char)>),
+            Group(Vec<Seq>),
+        }
+
+        pub fn matches(pattern: &str, text: &str) -> bool {
+            let p: Vec<char> = pattern.chars().collect();
+            let mut at = 0;
+            let alts = alternatives(&p, &mut at);
+            assert_eq!(at, p.len(), "pattern {pattern}: unmatched `)`");
+            let t: Vec<char> = text.chars().collect();
+            (0..=t.len()).any(|i| any_of(&alts, &t, i, &mut |_| true))
+        }
+
+        fn alternatives(p: &[char], at: &mut usize) -> Vec<Seq> {
+            let mut alts = vec![Vec::new()];
+            while let Some(&c) = p.get(*at) {
+                match c {
+                    ')' => break,
+                    '|' => {
+                        *at += 1;
+                        alts.push(Vec::new());
+                    }
+                    _ => {
+                        let node = atom(p, at);
+                        let (min, max) = count(p, at);
+                        alts.last_mut().unwrap().push((node, min, max));
+                    }
+                }
+            }
+            alts
+        }
+
+        fn atom(p: &[char], at: &mut usize) -> Node {
+            let c = p[*at];
+            *at += 1;
+            match c {
+                '^' => Node::Start,
+                '$' => Node::End,
+                '(' => {
+                    assert_eq!(
+                        p.get(*at..*at + 2),
+                        Some(&['?', ':'][..]),
+                        "only (?: groups"
+                    );
+                    *at += 2;
+                    let alts = alternatives(p, at);
+                    assert_eq!(p.get(*at), Some(&')'), "unclosed group");
+                    *at += 1;
+                    Node::Group(alts)
+                }
+                '[' => {
+                    let mut ranges = Vec::new();
+                    while p[*at] != ']' {
+                        let a = p[*at];
+                        assert!(!matches!(a, '\\' | '^' | '['), "class form {a}");
+                        if p.get(*at + 1) == Some(&'-') && p.get(*at + 2) != Some(&']') {
+                            ranges.push((a, p[*at + 2]));
+                            *at += 3;
+                        } else {
+                            ranges.push((a, a));
+                            *at += 1;
+                        }
+                    }
+                    *at += 1;
+                    Node::Class(ranges)
+                }
+                '\\' | '.' | '*' | '+' | '?' | '{' | '}' | ']' => panic!("pattern form {c}"),
+                c => Node::Char(c),
+            }
+        }
+
+        fn count(p: &[char], at: &mut usize) -> (usize, usize) {
+            if p.get(*at) != Some(&'{') {
+                return (1, 1);
+            }
+            let end = *at + p[*at..].iter().position(|&c| c == '}').expect("unclosed {");
+            let body: String = p[*at + 1..end].iter().collect();
+            *at = end + 1;
+            match body.split_once(',') {
+                Some((m, n)) => (m.parse().unwrap(), n.parse().unwrap()),
+                None => (body.parse().unwrap(), body.parse().unwrap()),
+            }
+        }
+
+        fn any_of(alts: &[Seq], t: &[char], i: usize, k: &mut dyn FnMut(usize) -> bool) -> bool {
+            alts.iter().any(|seq| sequence(seq, t, i, &mut *k))
+        }
+
+        fn sequence(
+            seq: &[(Node, usize, usize)],
+            t: &[char],
+            i: usize,
+            k: &mut dyn FnMut(usize) -> bool,
+        ) -> bool {
+            match seq.split_first() {
+                None => k(i),
+                Some(((node, min, max), rest)) => repeat(node, *min, *max, t, i, &mut |j| {
+                    sequence(rest, t, j, &mut *k)
+                }),
+            }
+        }
+
+        /// `node` at least `min` and at most `max` times from `i`, as many as can be first.
+        fn repeat(
+            node: &Node,
+            min: usize,
+            max: usize,
+            t: &[char],
+            i: usize,
+            k: &mut dyn FnMut(usize) -> bool,
+        ) -> bool {
+            if max > 0
+                && one(node, t, i, &mut |j| {
+                    repeat(node, min.saturating_sub(1), max - 1, t, j, &mut *k)
+                })
+            {
+                return true;
+            }
+            min == 0 && k(i)
+        }
+
+        fn one(node: &Node, t: &[char], i: usize, k: &mut dyn FnMut(usize) -> bool) -> bool {
+            match node {
+                Node::Start => i == 0 && k(i),
+                Node::End => i == t.len() && k(i),
+                Node::Char(c) => t.get(i) == Some(c) && k(i + 1),
+                Node::Class(ranges) => {
+                    t.get(i)
+                        .is_some_and(|c| ranges.iter().any(|(a, b)| a <= c && c <= b))
+                        && k(i + 1)
+                }
+                Node::Group(alts) => any_of(alts, t, i, k),
+            }
+        }
+
+        #[test]
+        fn the_forms_mean_what_ecma_262_says() {
+            for (p, t, want) in [
+                ("^a$", "a", true),
+                ("^a$", "a\n", false),
+                ("a", "xax", true),
+                ("^(?:ab|c)$", "c", true),
+                ("^(?:ab|c)$", "abc", false),
+                ("^[0-9a-c]{2,3}$", "1b", true),
+                ("^[0-9a-c]{2,3}$", "1bd", false),
+                ("^[0-9]{2,3}$", "1234", false),
+                ("^x[1-9][0-9]{0}$", "x5", true),
+                ("^(?:0[1-9]|[1-9][0-9]{1})$", "07", true),
+                ("^(?:0[1-9]|[1-9][0-9]{1})$", "70", true),
+                ("^(?:0[1-9]|[1-9][0-9]{1})$", "00", false),
+            ] {
+                assert_eq!(matches(p, t), want, "{p} on {t:?}");
+            }
+        }
+    }
+
     /// A small validator for the keywords this schema uses (`$ref` into `$defs`, `type`,
     /// `minimum`, `maximum`, `enum`, `const`, `oneOf`, `anyOf`, `properties`, `required`,
-    /// `additionalProperties`, `items`) with 2020-12's meaning; `format`, `description` and
-    /// `title` only annotate. It fails on any other keyword so that a new one is noticed.
+    /// `additionalProperties`, `items`, `pattern`) with 2020-12's meaning; `format`,
+    /// `description` and `title` only annotate. It fails on any other keyword so that a new one is
+    /// noticed.
     fn valid(root: &Value, schema: &Value, v: &Value) -> bool {
         let Value::Object(s) = schema else {
             return schema == &Value::Bool(true);
@@ -171,6 +339,9 @@ mod tests {
                 "items" => v
                     .as_array()
                     .is_none_or(|a| a.iter().all(|x| valid(root, rule, x))),
+                "pattern" => v
+                    .as_str()
+                    .is_none_or(|t| regex::matches(rule.as_str().unwrap(), t)),
                 "format" | "description" | "title" | "$schema" | "$defs" => true,
                 other => panic!("keyword {other} is not handled by this test"),
             };
@@ -283,6 +454,28 @@ mod tests {
             false,
         );
         add(
+            "card id padded past five digits",
+            &|v| {
+                v["todo"][0]["target"]["id"] = "C000001".into();
+            },
+            false,
+        );
+        add(
+            "zero-padded goal id",
+            &|v| {
+                v["todo"][0]["target"] = serde_json::json!({"kind": "G", "id": "G01"});
+            },
+            false,
+        );
+        add(
+            "canonical target id of another kind",
+            &|v| {
+                v["todo"][0]["target"] =
+                    serde_json::json!({"kind": "M", "id": "M18446744073709551615"});
+            },
+            true,
+        );
+        add(
             "string for a number",
             &|v| {
                 v["at"] = "1".into();
@@ -389,6 +582,30 @@ mod tests {
                 v["counters"]["held"].is_f64(),
                 "{what}: serde_json reads a float"
             );
+            let decoded = serde_json::from_value::<orch_contract::StatusJson>(v.clone());
+            assert!(decoded.is_err(), "{what}: decoder {decoded:?}");
+            assert!(valid(&schema, &schema, &v), "{what}: schema");
+        }
+    }
+
+    /// What the schema takes and the decoder refuses in `TargetRef.id`: the pattern bounds the
+    /// digits, not the value, and does not tie the letter to `kind`. Change note
+    /// `20261214-target-id-canonical.md`.
+    #[test]
+    fn the_schema_takes_target_ids_that_only_the_decoder_refuses() {
+        let schema: Value = serde_json::from_str(&super::generate()).unwrap();
+        for (what, target) in [
+            (
+                "a letter of another kind",
+                serde_json::json!({"kind": "C", "id": "G1"}),
+            ),
+            (
+                "20 digits above u64::MAX",
+                serde_json::json!({"kind": "G", "id": "G99999999999999999999"}),
+            ),
+        ] {
+            let mut v = sample();
+            v["todo"][0]["target"] = target;
             let decoded = serde_json::from_value::<orch_contract::StatusJson>(v.clone());
             assert!(decoded.is_err(), "{what}: decoder {decoded:?}");
             assert!(valid(&schema, &schema, &v), "{what}: schema");
