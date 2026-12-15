@@ -1405,7 +1405,21 @@ mod tests {
         );
         std::fs::remove_file(&file).unwrap();
         drop(UnixListener::bind(&file).unwrap()); // leaves a socket nobody answers
-        remove_stale_socket(&file).unwrap();
+        // A child that another test thread forks holds a copy of the listener until it
+        // execs, and until then the socket still answers. Wait that out; a socket that
+        // keeps answering still fails. Each try leaves one unaccepted connection, so stay
+        // well under the listen backlog: macOS refuses connections to a full backlog, and
+        // a refusal reads as a stale socket.
+        let mut tries = 0;
+        loop {
+            match remove_stale_socket(&file) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < 30 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                done => break done.unwrap(),
+            }
+        }
         assert!(!file.exists());
         remove_stale_socket(&file).unwrap();
 
