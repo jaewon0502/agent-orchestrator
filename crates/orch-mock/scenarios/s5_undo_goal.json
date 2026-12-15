@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 [4] undo, choice 2 (the whole goal, U32) on a goal already landed on its orch branch: the landed briefing offers both undo choices on 4 next to the switch command to copy; undo_goal asks the ordinary Enter modal naming the goal and its nine merges, then the engine reverts the goal's merges on canonical main in reverse order and brings the same reverts to the landed branch as a new landing record that ends reverted (no force push or reset). The 'landed on the branch' banner becomes the branch notice brief.landing.reverted_branch naming orch/G3, with no expiry like the other landing banners: the branch now holds the revert commits and can be deleted if it is not needed (U32 ②). Every card goes held as human_undo with no strike, each with a decide-now item whose Enter opens the three-tab diagnosis; the goal goes back to running with its M1 preview item gone, and its 'goal done' banner and unread-briefing line go too, so it has no briefing or landing item of its own until it is briefed again (DESIGN.md §25.6 [4 / u], §27.5 undo_goal, §27.14 undo_goal, U32; the owner's decision on PR #63 question 1).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 15,
     "at": 1765400032.0,

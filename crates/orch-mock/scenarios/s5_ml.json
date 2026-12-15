@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 for an ML goal in Auto (hillclimb, local metric scoring, so the goal keeps the weak-metric-isolation badge): of the seven M2 experiments two were adopted and merged and five ended as negative results with no commit, so the M2 row and the merge count hold only the adopted ones; Auto lands on the planned orch/G2 branch by itself before the briefing, so screen 5 only shows the result with the git switch command to copy (U31); the quick-check block is an MlBlock (confirm-fold F1 mean and seed spread against the baseline, no submission file) and the hillclimb tally says the minimum experiments were met (DESIGN.md §25.6 ML, landing in Auto, §27.14 NEGATIVE_RESULT).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

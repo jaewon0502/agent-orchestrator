@@ -1,7 +1,7 @@
 {
   "about": "Reopening after the manager restarted: a new run whose own recovery made the interrupted attempts' cards ready and resumed the interrupted running goals, so the banner names both goals and their cards left and new attempts start with no request from the screen, while the card held after three failures stays held in decide-now (DESIGN.md §26.6 U34, §22.3).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-2",
     "seq": 0,
     "at": 1765400000.0,
