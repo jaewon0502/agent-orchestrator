@@ -27,10 +27,12 @@ pub struct LimitAccount<'a> {
 /// - Lower bound when older but before `resets_at`: usage inside a window never goes down.
 /// - Unknown when older and there is no `resets_at`.
 ///
-/// A non-finite `now` gives unknown.
+/// A non-finite `now` gives unknown, and so does an observation that tells nothing: a time or a
+/// fraction that is not finite, a negative fraction, or one whose percentage (`used_frac * 100`)
+/// overflows. A row could not carry such values: encoding refuses a non-finite number.
 #[must_use]
 pub fn knowledge_at(obs: &LimitObservation, now: f64) -> QuotaKnowledge {
-    if !now.is_finite() {
+    if !now.is_finite() || !usable(obs) {
         return QuotaKnowledge::Unknown;
     }
     if let Some(resets_at) = obs.resets_at
@@ -48,10 +50,20 @@ pub fn knowledge_at(obs: &LimitObservation, now: f64) -> QuotaKnowledge {
     }
 }
 
+fn usable(obs: &LimitObservation) -> bool {
+    obs.observed_at.is_finite()
+        && obs.resets_at.is_none_or(f64::is_finite)
+        && obs.used_frac.is_finite()
+        && obs.used_frac >= 0.0
+        && (obs.used_frac * 100.0).is_finite()
+}
+
 /// The row for one account and window.
 ///
 /// `latest` is the most recent observation of that account and window (the caller picks it;
-/// `None` = never observed, which gives the account's single row with `window = None`).
+/// `None` = never observed, which gives the account's single row with `window = None`). An
+/// observation of another account counts as none. One that tells nothing ([`knowledge_at`]) gives
+/// an unknown row of its window that leaves out its non-finite times, so every row encodes.
 /// `concurrency_cap` is the engine's current cap for an unknown account (careful start + AIMD);
 /// it is kept only when the result is unknown.
 #[must_use]
@@ -61,7 +73,7 @@ pub fn derive_limit_row(
     concurrency_cap: Option<i64>,
     now: f64,
 ) -> LimitRow {
-    let Some(obs) = latest else {
+    let Some(obs) = latest.filter(|o| o.account == account.account) else {
         return LimitRow {
             account: account.account.to_owned(),
             vendor: account.vendor.to_owned(),
@@ -81,10 +93,10 @@ pub fn derive_limit_row(
         vendor: account.vendor.to_owned(),
         used_pct: known.then_some(obs.used_frac * 100.0),
         window: Some(obs.window.clone()),
-        resets_at: obs.resets_at,
+        resets_at: obs.resets_at.filter(|t| t.is_finite()),
         source: obs.source,
         knowledge,
-        observed_at: Some(obs.observed_at),
+        observed_at: Some(obs.observed_at).filter(|t| t.is_finite()),
         concurrency_cap: if known { None } else { concurrency_cap },
     }
 }
