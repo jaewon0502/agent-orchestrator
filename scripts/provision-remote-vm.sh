@@ -1251,7 +1251,9 @@ check_service() {
   # Effective values: catches a systemd that ignored a key it does not know, and a drop-in
   # for every service that weakens one. EnvironmentFiles= and PassEnvironment= must stay
   # empty, or the environment holds more than Environment= shows; FragmentPath= is the
-  # unit file apply wrote, not one of the same name in /run/systemd/system.
+  # unit file apply wrote, not one of the same name in a directory systemd reads before
+  # /etc/systemd/system (/etc/systemd/system.control, /run/systemd/transient). A file in
+  # /run/systemd/system does not hide it: /etc comes first.
   # P0-CONFIRM: `systemctl show` spelling of these values on the VM's systemd.
   for prop in FragmentPath=$UNIT_PATH User=$METRICS_USER NoNewPrivileges=yes ProtectSystem=strict \
     ProtectHome=yes PrivateTmp=yes PrivateDevices=yes PrivateNetwork=yes CapabilityBoundingSet= \

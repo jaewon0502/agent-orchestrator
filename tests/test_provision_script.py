@@ -1103,8 +1103,8 @@ def test_service_check_lists_distro_drop_ins_as_info(bash, tmp_path):
             id="environment",
         ),
         pytest.param(
-            {"FragmentPath": "/run/systemd/system/orch-metrics-record.service"},
-            "FAIL effective FragmentPath='/run/systemd/system/orch-metrics-record.service'",
+            {"FragmentPath": "/etc/systemd/system.control/orch-metrics-record.service"},
+            "FAIL effective FragmentPath='/etc/systemd/system.control/orch-metrics-record.service'",
             id="shadowing-unit-file",
         ),
         pytest.param(
