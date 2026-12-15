@@ -530,7 +530,9 @@ pub fn prepare_socket_dir(dir: &Path) -> io::Result<()> {
 /// so the 1 s bound is never reached. A blocking connect is not bounded: Linux holds it while
 /// the listener's backlog is full, for a hung manager without end. Non-blocking, that is
 /// `WouldBlock`, which like every error but `ConnectionRefused` and `NotFound` means the
-/// socket may be live.
+/// socket may be live. macOS answers a full backlog with `ConnectionRefused` instead, so there
+/// such a socket counts as stale, as in the reference; the manager lock is what keeps a second
+/// manager from getting this far.
 ///
 /// # Errors
 /// `AlreadyExists` for a file that is not a socket, `PermissionDenied` for another user's
@@ -1541,6 +1543,25 @@ mod tests {
         let t = Instant::now();
         assert!(at_eof(&mut r));
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(fake.acts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_idle_connection_ends_with_the_stop_and_a_later_request_is_not_acted_on() {
+        // Team B's second case on PR #49: a connection with nothing pending when the stop
+        // came, then a whole request once serve() has returned.
+        let s = Running::start(PeerLevel::Operate, 4);
+        let fake = Arc::clone(&s.fake);
+        let (mut c, mut r) = s.connect();
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
+        assert_eq!(v["ok"], true);
+        let t = Instant::now();
+        let (server, _dir) = s.stop();
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        drop(server);
+        let _ = c.write_all(act_line("a", "pause").as_bytes());
+        let _ = c.write_all(b"\n");
+        assert!(at_eof(&mut r));
         assert_eq!(fake.acts.load(Ordering::SeqCst), 0);
     }
 

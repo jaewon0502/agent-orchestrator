@@ -307,5 +307,12 @@ mod tests {
         assert_eq!(p, None);
         let p = StatePaths::from_env(env(&[(STATE_ENV, "~/s")]), cwd, None);
         assert_eq!(p, None);
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "~")]), cwd, None);
+        assert_eq!(p, None);
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "~user")]), cwd, None);
+        assert_eq!(p, None);
+        // A `~` that is not leading is an explicit relative path, as in the client's `resolve`.
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "./~literal/s")]), cwd, None);
+        assert_eq!(p.unwrap().root, cwd.join("./~literal/s"));
     }
 }
