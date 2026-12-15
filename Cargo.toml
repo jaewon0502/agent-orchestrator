@@ -31,6 +31,19 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 # Only for the `orch status --json` JSON Schema: orch-contract's `schema` feature, which only xtask
 # turns on (docs/RUST_ARCHITECTURE.md §5 rule 2).
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }
+# Engine-side external crates (crates/orch-engine/PORTING.md §5, step S0a). Declared here in one
+# c/ change so that the a2 branches that fill the engine crates leave Cargo.lock as it is. No
+# async runtime: threads, mpsc and UnixListener from std are enough.
+libc = "0.2"
+quick-xml = "0.42"
+regex = "1"
+# `bundled`: the same SQLite on macOS and Linux, whatever the system ships.
+rusqlite = { version = "0.44", features = ["bundled"] }
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+toml = "1"
+unicode-normalization = "0.1"
 
 # The skeleton crates declare the whole §5 graph before they use it, so that adding code later
 # leaves Cargo.lock as it is on lane branches. Cargo's unused-dependency lint would flag every
