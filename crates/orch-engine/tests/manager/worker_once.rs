@@ -870,8 +870,8 @@ fn only_a_matching_nonempty_failed_content_id_skips_checks() {
                     diversity: "cross_vendor",
                     rubric_version: "1",
                     verdict: "FAIL",
-                    findings: &[],
-                    repro_tests: &[],
+                    findings: &[json!({"text":"notes are never saved","severity":"high"})],
+                    repro_tests: &["test_notes".into()],
                     cost_usd: None,
                     content_id: (!legacy).then_some(cid.as_str()),
                 },
@@ -887,6 +887,16 @@ fn only_a_matching_nonempty_failed_content_id_skips_checks() {
             assert_eq!(f.check().unwrap(), Turn::Retry);
             assert_eq!(f.records(), 0);
             assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+            // The repeated change brings the earlier FAIL's findings to the next worker.
+            let h = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                h["last_verdict"],
+                json!({"verdict":"FAIL","findings":["notes are never saved"],
+                       "repro_tests":["test_notes"]})
+            );
+            assert_eq!(h["last_outcome"]["outcome"], "verifier_fail");
         }
     }
 }

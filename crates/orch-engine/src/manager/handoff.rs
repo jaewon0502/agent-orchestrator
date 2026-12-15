@@ -17,6 +17,11 @@ use crate::model::Card;
 use crate::pystr::py_prefix;
 use crate::redact::redact;
 
+/// Caps on verifier text carried to the next attempt (as the reference's fix list).
+const FINDINGS_MAX: usize = 20;
+const FINDING_MAX_CHARS: usize = 1000;
+const REPRO_MAX: usize = 5;
+
 /// Told to the next worker after its result was dropped for a leak (§6.4, §10).
 const LEAK_HANDOFF: &str = "Secret-shaped text appeared in the output or the changed files, \
 so the result was dropped. Do not print secret-shaped strings or write them to files.";
@@ -45,6 +50,26 @@ impl Handoff {
             "mark":"unverified", "done":field("done"), "remaining":field("remaining"),
             "caution":field("caution"), "ruled_out":ruled,
         });
+    }
+
+    /// The verifier's decision on the attempt, in the §10 shape: finding texts and repro
+    /// tests. They are reviewer text and reach the worker only inside the untrusted block.
+    pub fn verdict(&mut self, verdict: &str, findings: &[Value], repro_tests: &[String]) {
+        let cut = |s: &str| {
+            clean_text(&redact(s))
+                .chars()
+                .take(FINDING_MAX_CHARS)
+                .collect()
+        };
+        let texts: Vec<String> = findings
+            .iter()
+            .filter_map(|f| f["text"].as_str())
+            .take(FINDINGS_MAX)
+            .map(cut)
+            .collect();
+        let repro: Vec<String> = repro_tests.iter().take(REPRO_MAX).map(|t| cut(t)).collect();
+        self.data["last_verdict"] =
+            json!({"verdict":verdict, "findings":texts, "repro_tests":repro});
     }
 
     pub fn save(

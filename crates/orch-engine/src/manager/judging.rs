@@ -477,6 +477,14 @@ impl Engine<'_> {
             cost_usd: None,
             content_id: Some(&t.cid),
         };
+        // The next attempt learns why this change failed (§5, §10), as in the reference.
+        let feedback = if v.pass {
+            None
+        } else {
+            let mut h = self.handoff(c, a, "verifier_fail")?;
+            h.verdict("FAIL", &findings, &repro_tests);
+            Some(h)
+        };
         let id = write(self.conn, |tx| {
             let id = work::insert_verdict(tx, &verdict, now)?;
             if v.pass && diversity == Diversity::SameModelFresh {
@@ -495,8 +503,9 @@ impl Engine<'_> {
                 json!({"verdict":verdict.verdict,"diversity":verdict.diversity}),
                 now,
             )?;
-            if !v.pass {
+            if let Some(feedback) = feedback {
                 kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
+                feedback.save(tx, "verifier failed the change", now)?;
                 strike(
                     tx,
                     c,
@@ -532,7 +541,10 @@ impl Engine<'_> {
             && let Some(fail) =
                 work::lineage_fails_by_patch_id(self.conn, &c.id, &t.patch_id, Some(&t.cid))?.last()
         {
+            let mut feedback = self.handoff(c, a, "verifier_fail")?;
+            feedback.verdict(&fail.verdict, &fail.findings, &fail.repro_tests);
             write(self.conn, |tx| {
+                feedback.save(tx, "cannot pin tests with a failed verdict", now)?;
                 strike(
                     tx,
                     c,
