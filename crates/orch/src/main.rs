@@ -19,10 +19,12 @@ use std::time::Duration;
 struct ManagedJudge<'a> {
     paths: &'a StatePaths,
     details: Details,
+    spend: Option<orch_engine::manager::cli::Usage>,
 }
 
 impl LiveJudge for ManagedJudge<'_> {
     fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+        self.spend = None;
         let o = job.offering;
         if o.harness != "codex"
             || o.route != "codex_chatgpt"
@@ -34,13 +36,20 @@ impl LiveJudge for ManagedJudge<'_> {
         let slots = runtime::codex_homes(self.paths).map_err(|_| WorkerFailure::LoginRequired)?;
         let exe = pinned::resolve(self.paths, &CodexAdapter)?;
         let mut judge = orch::verifier::Verifier::new(&exe, &slots).with_stop(self.paths);
-        let verdict = judge.try_judge(job, summary)?;
+        let verdict = judge.try_judge(job, summary);
+        // Before the error returns: a refused answer still has its ledger row (§12).
+        self.spend = judge.spend();
+        let verdict = verdict?;
         self.details = judge.details();
         Ok(verdict)
     }
 
     fn details(&self) -> Details {
         self.details.clone()
+    }
+
+    fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
+        self.spend.clone()
     }
 }
 
@@ -77,6 +86,7 @@ fn dispatch(
             let mut judge = ManagedJudge {
                 paths: &paths,
                 details: Details::default(),
+                spend: None,
             };
             return runtime::finish_once(
                 &paths,
@@ -111,6 +121,7 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
     let mut judge = ManagedJudge {
         paths: &paths,
         details: Details::default(),
+        spend: None,
     };
     let mut measure = sample::local;
     let mut manager = Resident::open(

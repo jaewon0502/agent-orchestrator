@@ -135,8 +135,13 @@ impl Row {
 /// Summarize the attempts that ended and started at or after `since` (all when `None`).
 ///
 /// # Errors
-/// A database failure.
+/// A database failure, or a `since` that is not a number.
 pub fn report(conn: &Connection, since: Option<f64>) -> Result<SlopReport, StoreError> {
+    // SQLite binds NaN as NULL, so every comparison would be false and the report would
+    // say that nothing was spent. Refuse it instead of showing an empty report.
+    if since.is_some_and(f64::is_nan) {
+        return Err(StoreError::Invalid("since is not a number"));
+    }
     let mut stmt = conn.prepare(
         "SELECT a.outcome, c.state, \
                 a.counts_as_failure = 1 OR EXISTS \

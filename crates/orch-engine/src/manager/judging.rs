@@ -337,13 +337,11 @@ impl Engine<'_> {
                     .ok_or(Error::Invalid("judge is not connected"))?;
                 (Ok(judge.judge(review)), Default::default(), None)
             };
-        // Judge runs have no attempt row: the ledger keeps the usage of a run that
-        // answered, whatever happens to the card next (as `_record_judge_run`).
-        if let Some(usage) = spend
-            .as_ref()
-            .filter(|_| outcome.is_ok())
-            .and_then(super::cli::Usage::ledger)
-        {
+        // Judge runs have no attempt row. As in the reference's `_record_judge_run`, every
+        // run whose CLI started has one ledger row, whatever happens to the card next: the
+        // usage it reported, an answer that was then refused included, or 0 tokens when it
+        // never answered. A run refused before launch has none (`spend` is `None`).
+        if let Some(usage) = spend.as_ref().and_then(super::cli::Usage::ledger) {
             let row = work::LedgerRow {
                 attempt_id: None,
                 offering_id: &o.id,

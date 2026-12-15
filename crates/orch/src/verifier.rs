@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use orch_engine::manager::blind::{self, Details};
-use orch_engine::manager::cli::Adapter;
+use orch_engine::manager::cli::{Adapter, Usage};
 use orch_engine::manager::ports::{LiveJudge, Review, Verdict, WorkerFailure};
 
 use crate::codex::Codex;
@@ -21,6 +21,7 @@ pub struct Verifier {
     executable: PathBuf,
     homes: Vec<PathBuf>,
     details: Details,
+    spend: Option<Usage>,
     stop: Option<orch_engine::state::StatePaths>,
 }
 
@@ -32,6 +33,7 @@ impl Verifier {
             executable: executable.to_owned(),
             homes: homes.to_vec(),
             details: Details::default(),
+            spend: None,
             stop: None,
         }
     }
@@ -46,6 +48,7 @@ impl Verifier {
 impl LiveJudge for Verifier {
     fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
         self.details = Details::default();
+        self.spend = None;
         if job.offering.harness != "codex" || job.offering.route != "codex_chatgpt" {
             return Err(WorkerFailure::Drift);
         }
@@ -62,8 +65,8 @@ impl LiveJudge for Verifier {
                 .is_some_and(orch_engine::manager::runtime::pending_stop)
         };
         let watched = self.stop.is_some();
-        let (verdict, details) = while_watching(watched.then_some(&stopped), &group, || {
-            blind::run(job, summary, &workspace, |req| {
+        let (result, usage) = while_watching(watched.then_some(&stopped), &group, || {
+            blind::run_measured(job, summary, &workspace, |req| {
                 if stopped() || group.stop_requested() {
                     return Err(orch_engine::manager::cli::Failure::Infra(
                         WorkerFailure::Transient,
@@ -71,13 +74,22 @@ impl LiveJudge for Verifier {
                 }
                 binding.invoke_verifier(req)
             })
-        })?;
+        });
+        // An answer refused afterwards still spent tokens, so it keeps its usage (§12). A CLI
+        // that started and did not answer gets 0 tokens, as `_record_judge_run` records a
+        // started run; the group is this run's own, so an earlier run's start never counts.
+        self.spend = usage.or_else(|| group.take_started().then(Usage::default));
+        let (verdict, details) = result?;
         self.details = details;
         Ok(verdict)
     }
 
     fn details(&self) -> Details {
         self.details.clone()
+    }
+
+    fn spend(&self) -> Option<Usage> {
+        self.spend.clone()
     }
 }
 
