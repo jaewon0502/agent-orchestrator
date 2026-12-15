@@ -978,6 +978,7 @@ pub struct PeekView {
     pub model: Option<ModelInfo>,
     pub entries: Vec<PeekEntry>,
     pub next_index: i64,
+    /// The number of `raw_log` pages of the attempt (`RawLogPage.pages`).
     pub raw_pages: i64,
 }
 
@@ -986,7 +987,10 @@ pub struct PeekView {
 #[serde(deny_unknown_fields)]
 pub struct RawLogPage {
     pub attempt_id: String,
+    /// Counts from 0: `0 <= page < pages`.
     pub page: i64,
+    /// The attempt's page count when the engine answered: its `PeekView.raw_pages` then. A
+    /// running attempt's log grows, so this can exceed the count in a view taken earlier.
     pub pages: i64,
     pub lines: Vec<DisplayText>,
 }

@@ -1616,7 +1616,8 @@ pub fn peek_view() -> PeekView {
 pub fn raw_log_page() -> RawLogPage {
     RawLogPage {
         attempt_id: "s".to_owned(),
-        page: 1,
+        // Pages count from 0, so the only page of one is 0 (DESIGN.md §27.10).
+        page: 0,
         pages: 1,
         lines: vec![DisplayText::new("t", TextOrigin::Model)],
     }
