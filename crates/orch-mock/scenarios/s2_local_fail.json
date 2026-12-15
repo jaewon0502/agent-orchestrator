@@ -1,7 +1,7 @@
 {
   "about": "Screen 2 on an existing repository: the baseline checks fail on a guardrail rule, the goal goes to prep_failed with the [1] AI fix [2] back to blueprint [3] cancel menu and a decide-now item; [1] makes blueprint version 2, preparation runs again and reaches planning. The folder step is skipped because an existing repository is never touched here (DESIGN.md §25.3).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -277,7 +277,7 @@
           "approval_mode": "review_important",
           "playbook": "feature",
           "playbook_reason": {
-            "key": "playbook.feature",
+            "key": "playbook.signal.none",
             "args": {},
             "text_args": {}
           },
@@ -402,9 +402,9 @@
         "step": "baseline",
         "status": "failed",
         "detail": {
-          "key": "prepare.baseline",
+          "key": "prepare.detail.guardrail_failed.lint",
           "args": {
-            "rule_id": "ruff:F401"
+            "rule_id": "py.ruff.F401"
           },
           "text_args": {}
         }
@@ -604,7 +604,7 @@
             "approval_mode": "review_important",
             "playbook": "feature",
             "playbook_reason": {
-              "key": "playbook.feature",
+              "key": "playbook.signal.none",
               "args": {},
               "text_args": {}
             },
@@ -660,9 +660,9 @@
               ]
             ],
             "failed_detail": {
-              "key": "prepare.baseline",
+              "key": "prepare.detail.guardrail_failed.lint",
               "args": {
-                "rule_id": "ruff:F401"
+                "rule_id": "py.ruff.F401"
               },
               "text_args": {}
             },
@@ -999,7 +999,7 @@
               "approval_mode": "review_important",
               "playbook": "feature",
               "playbook_reason": {
-                "key": "playbook.feature",
+                "key": "playbook.signal.none",
                 "args": {},
                 "text_args": {}
               },

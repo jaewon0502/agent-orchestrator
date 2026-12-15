@@ -4,6 +4,11 @@
 //! helpers: version ranges, forced-upgrade lines, `--help` reading (the recorded help
 //! captures under `tests/fixtures` and made-up ones), workspace rule paths and the home path
 //! lists. Every answer must agree.
+//!
+//! `realpath` follows Python 3.13 and later. Python 3.12, which CI also runs, resolves the
+//! rest of a path after a link loop differently (`loop//x`, `loop/../link`), so a loop case
+//! here must be one both versions answer alike, such as a loop link with a plain name after
+//! it.
 
 use std::path::{Path, PathBuf};
 
@@ -22,8 +27,8 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn reference(cases: &[Value], root: &Path) -> Vec<Value> {
-    let answers: Vec<_> = include_str!("parity/answers.jsonl")
+fn reference(cases: &[Value], root: &Path, captured: &str) -> Vec<Value> {
+    let answers: Vec<_> = captured
         .lines()
         .map(|line| serde_json::from_str::<(String, Value)>(line).expect("frozen answer"))
         .collect();
@@ -276,12 +281,21 @@ fn home_cases(tmp: &Path) -> Vec<Value> {
     ] {
         std::fs::create_dir_all(home.join(d)).unwrap();
     }
-    std::os::unix::fs::symlink(home.join("real_ssh"), home.join(".ssh")).unwrap();
-    std::os::unix::fs::symlink(home.join("tools"), home.join(".pyenv")).unwrap();
+    let link = |to: &Path, at: &str| std::os::unix::fs::symlink(to, home.join(at)).unwrap();
+    link(&home.join("real_ssh"), ".ssh");
+    link(&home.join("tools"), ".pyenv");
+    // Links whose targets do not exist: absolute with a missing parent, relative, a chain and
+    // a loop.
+    link(&tmp.join("vault/aws"), ".aws");
+    link(Path::new("../kube-later"), ".kube");
+    link(Path::new("docker-link"), ".docker");
+    link(Path::new("missing-docker"), "docker-link");
+    link(Path::new(".netrc"), ".netrc");
     let h = home.to_string_lossy().into_owned();
     let mut c = vec![
         json!({"op": "secret_paths", "home": h, "skip": [], "extra": []}),
         json!({"op": "secret_paths", "home": format!("{h}/./x/.."), "skip": [".claude", ".ssh"], "extra": [format!("{h}/id_ed25519"), format!("{h}/.ssh/key")]}),
+        json!({"op": "secret_paths", "home": h, "skip": [], "extra": [format!("{h}/.aws/credentials"), format!("{h}/.kube/../x"), format!("{h}/.netrc/y")]}),
     ];
     let path_env = format!(
         "{h}/tools/bin:/usr/bin::relative/bin:{h}/secret/bin:{h}:{h}/missing:{h}/.local/bin"
@@ -313,7 +327,7 @@ fn helpers_agree_with_the_reference() {
     let tmp = tempfile::tempdir().unwrap();
     let real = tmp.path().canonicalize().unwrap();
     let all = all_cases(&real);
-    let want = reference(&all, &real);
+    let want = reference(&all, &real, include_str!("parity/answers.jsonl"));
     let mut bad = Vec::new();
     for (c, w) in all.iter().zip(&want) {
         let got = ours(c);
@@ -327,6 +341,43 @@ fn helpers_agree_with_the_reference() {
         bad.len(),
         all.len(),
         bad.join("\n")
+    );
+}
+
+/// A secret link whose target is made only later: the link and its target are both listed
+/// before the target exists, the same as after, as in the reference.
+#[test]
+fn a_secret_link_lists_its_target_before_the_target_exists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let target = root.join("vault/aws");
+    std::os::unix::fs::symlink(&target, home.join(".aws")).unwrap();
+    let case =
+        json!({"op": "secret_paths", "home": home.to_string_lossy(), "skip": [], "extra": []});
+    // The reference returns the same paths before and after the target exists.
+    let want = reference(
+        std::slice::from_ref(&case),
+        &root,
+        include_str!("parity/dangling.jsonl"),
+    );
+    let before = ours(&case);
+    assert_eq!(before, want[0]);
+    std::fs::create_dir_all(&target).unwrap();
+    let after = ours(&case);
+    assert_eq!(after, want[0]);
+    assert_eq!(before, after);
+    let listed = strs(&before);
+    let link = home.join(".aws").to_string_lossy().into_owned();
+    let real = target
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        listed.contains(&link) && listed.contains(&real),
+        "{listed:?}"
     );
 }
 

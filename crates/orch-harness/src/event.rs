@@ -5,6 +5,8 @@
 //! the engine's `classify`; this crate does not depend on `orch-contract`
 //! (docs/RUST_ARCHITECTURE.md §5).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -75,9 +77,9 @@ pub struct Usage {
     pub thinking_tokens: u64,
 }
 
-/// One normalized event. `raw` keeps the vendor object and is ignored by `==`, as in the
-/// reference (`compare=False`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// One normalized event. `raw` keeps the vendor object and is ignored by `==` and left out of
+/// `Debug`, as in the reference (`compare=False, repr=False`).
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
     pub harness: String,
@@ -89,6 +91,16 @@ pub struct Event {
 impl PartialEq for Event {
     fn eq(&self, other: &Self) -> bool {
         self.harness == other.harness && self.body == other.body
+    }
+}
+
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The vendor object may echo anything the CLI saw, so it stays out of logs.
+        f.debug_struct("Event")
+            .field("harness", &self.harness)
+            .field("body", &self.body)
+            .finish_non_exhaustive()
     }
 }
 

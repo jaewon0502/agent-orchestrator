@@ -1,7 +1,7 @@
 {
   "about": "Screen 1 for a CLI: feature playbook, one unit-test check; Enter confirms (DESIGN.md §25.2).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -323,7 +323,7 @@
             "approval_mode": "review_important",
             "playbook": "feature",
             "playbook_reason": {
-              "key": "playbook.feature",
+              "key": "playbook.signal.none",
               "args": {},
               "text_args": {}
             },
@@ -576,7 +576,7 @@
               "approval_mode": "review_important",
               "playbook": "feature",
               "playbook_reason": {
-                "key": "playbook.feature",
+                "key": "playbook.signal.none",
                 "args": {},
                 "text_args": {}
               },
