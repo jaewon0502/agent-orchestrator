@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 proof block for a competition ML goal scored in Docker (U51): the required M3 proofs are the confirm-fold metric (AUC with its baseline and seed noise band, beyond the band so it counts as an improvement) and the submission limit check (run time, memory, file format, submissions left against the declared limits), plus the predict transcript; the MlBlock repeats the score and the checked submission file and the hillclimb tally shows nine experiments, two adopted (the M2 row's merged experiments), seven negative results with no commit, minimum eight met (DESIGN.md §25.6 ML example, §27.8 playbook table, §27.14 NEGATIVE_RESULT).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -1046,7 +1046,6 @@
             "title": {
               "key": "proof.title.limit_check_submission",
               "args": {
-                "format_ok": true,
                 "memory_gb": "5.1",
                 "memory_limit_gb": "16",
                 "runtime_limit_h": "9",
@@ -1366,7 +1365,6 @@
               "title": {
                 "key": "proof.title.limit_check_submission",
                 "args": {
-                  "format_ok": true,
                   "memory_gb": "5.1",
                   "memory_limit_gb": "16",
                   "runtime_limit_h": "9",
@@ -1543,7 +1541,6 @@
           "title": {
             "key": "proof.title.limit_check_submission",
             "args": {
-              "format_ok": true,
               "memory_gb": "5.1",
               "memory_limit_gb": "16",
               "runtime_limit_h": "9",
