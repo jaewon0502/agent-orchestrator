@@ -85,7 +85,7 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         Unhold => "보류 검토",
         PackageRequest => match item.package.as_ref().map(|request| request.change) {
             Some(PackageChange::Add) => "패키지 추가 요청",
-            Some(PackageChange::Upgrade) => "패키지 올림 요청",
+            Some(PackageChange::Upgrade) => "패키지 버전 올림 요청",
             Some(PackageChange::Remove) => "패키지 제거 요청",
             _ => "패키지 요청",
         },
@@ -492,7 +492,7 @@ mod tests {
         );
         let cases = [
             (Ecosystem::Pypi, "PyPI", PackageChange::Add, "추가"),
-            (Ecosystem::Npm, "npm", PackageChange::Upgrade, "올림"),
+            (Ecosystem::Npm, "npm", PackageChange::Upgrade, "버전 올림"),
             (
                 Ecosystem::Crates,
                 "crates.io",
@@ -500,7 +500,12 @@ mod tests {
                 "제거",
             ),
             (Ecosystem::Go, "Go", PackageChange::Add, "추가"),
-            (Ecosystem::System, "시스템", PackageChange::Upgrade, "올림"),
+            (
+                Ecosystem::System,
+                "시스템",
+                PackageChange::Upgrade,
+                "버전 올림",
+            ),
         ];
         assert_eq!(cases.len(), Ecosystem::ALL.len());
         for (ecosystem, label, change, verb) in cases {
@@ -525,7 +530,7 @@ mod tests {
         }
         request.title.text_args.get_mut("package").unwrap().origin = TextOrigin::Human;
         let row = decision(&request, mock.state());
-        assert_eq!(row.title, "패키지 올림 요청 · 시스템 · leaflet");
+        assert_eq!(row.title, "패키지 버전 올림 요청 · 시스템 · leaflet");
         assert_eq!(row.subject, "C00017");
     }
 
