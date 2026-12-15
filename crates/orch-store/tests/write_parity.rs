@@ -5,8 +5,8 @@
 //! The test makes a seeded list of write ops, runs it here on one new database and through
 //! the reference (`tests/parity/driver.py ops`) on another, and compares each op's result and
 //! then every row of both databases as the reference dumps them, JSON text included. The
-//! `kv` values cover the float shapes, escapes and key orders canonical JSON has to get
-//! right. The ops also format ids of every kind, numbers below 1 included, and store events
+//! `kv` values and event payloads cover the float shapes (values exactly halfway between two
+//! shortest candidates included), escapes and key orders canonical JSON has to get right. The ops also format ids of every kind, numbers below 1 included, and store events
 //! with a level the reference refuses.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
@@ -91,6 +91,10 @@ const FLOATS: &[f64] = &[
     1_765_459_200.125,
     9_007_199_254_740_993.0,
     2.0e-308,
+    // Exactly halfway between two shortest candidates (Python keeps the even digit).
+    f64::from_bits(0x3ff0_0008_0000_0000),
+    f64::from_bits(0xc1da_3a56_9000_4000),
+    f64::from_bits(0x430c_6bf5_2634_0002),
 ];
 const STRINGS: &[&str] = &[
     "",
@@ -165,6 +169,12 @@ fn script(rng: &mut Rng) -> Vec<Value> {
         for n in [-1, 0, 1, 9, 12, 99_999, 100_000, 123_456] {
             ops.push(json!(["format_id", kind, n]));
         }
+    }
+    // Every float shape once in a stored value and in an event payload, before the random part.
+    for (i, x) in (0u32..).zip(FLOATS) {
+        let now = 1_765_459_100.0 + f64::from(i);
+        ops.push(json!(["kv_set", format!("float{i}"), {"x": x, "xs": [x, -x]}, now]));
+        ops.push(json!(["event", "paused", "info", {}, {"n": x, "since": -x}, now]));
     }
     for i in 0..400 {
         let now = 1_765_459_200.0 + f64::from(i) * 0.37;
@@ -311,6 +321,65 @@ fn writes_match_the_reference() {
         assert_eq!(a["tables"][table], b["tables"][table], "table {table}");
     }
     assert_eq!(a, b, "the whole databases");
+}
+
+/// Floats exactly halfway between two shortest candidates, and their neighbours: `a + 2**-m`
+/// for integer parts of every size, both signs, stored by the reference and compared as text.
+#[test]
+fn halfway_floats_match_python_dumps() {
+    let mut values = Vec::new();
+    for a in [
+        0.0,
+        1.0,
+        3.0,
+        7.0,
+        1001.0,
+        123_456.0,
+        1_760_123_456.0,
+        1e15,
+        4_503_599_627_370_496.0,
+    ] {
+        for m in 1..80 {
+            let x: f64 = a + 2f64.powi(-m);
+            values.push(x);
+            values.push(-x);
+        }
+    }
+    let ops: Vec<Value> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| json!(["kv_set", format!("h{i}"), v, 1.5]))
+        .collect();
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let there = dir.path().join("python.db");
+    reference("ops", &there, &serde_json::to_string(&ops).expect("ops"));
+    let dump = reference("dump", &there, "");
+    let rows = dump["tables"]["kv"].as_array().expect("kv rows");
+    let stored: BTreeMap<&str, &str> = rows
+        .iter()
+        .map(|r| (r[0].as_str().expect("key"), r[1].as_str().expect("value")))
+        .collect();
+    for (i, v) in values.iter().enumerate() {
+        assert_eq!(
+            canon::dumps(&json!(v)),
+            stored[format!("h{i}").as_str()],
+            "value {v:e} ({:#x})",
+            v.to_bits()
+        );
+    }
+    // The sweep must reach the halfway case: shortest digits `{:e}` alone gets wrong.
+    let halfway = values
+        .iter()
+        .filter(|v| {
+            let shortest = format!("{v:e}");
+            let len = shortest
+                .split('e')
+                .next()
+                .map_or(1, |m| m.chars().filter(char::is_ascii_digit).count());
+            shortest != format!("{v:.prec$e}", prec = len - 1)
+        })
+        .count();
+    assert!(halfway >= 20, "only {halfway} halfway values in the sweep");
 }
 
 #[test]
