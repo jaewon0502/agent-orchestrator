@@ -1,7 +1,7 @@
 {
   "about": "Screen 1 for a web demo: the blueprint arrives with the prototype playbook chosen automatically, the main states and their transitions; Enter confirms it and preparation starts (DESIGN.md §25.2).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -303,9 +303,16 @@
             "approval_mode": "review_important",
             "playbook": "prototype",
             "playbook_reason": {
-              "key": "playbook.prototype",
+              "key": "playbook.signal.hurry_words",
               "args": {},
-              "text_args": {}
+              "text_args": {
+                "words": {
+                  "text": "해커톤 · 데모",
+                  "origin": "human",
+                  "tainted": false,
+                  "truncated": false
+                }
+              }
             },
             "playbook_auto": true,
             "arena": null,
@@ -559,9 +566,16 @@
               "approval_mode": "review_important",
               "playbook": "prototype",
               "playbook_reason": {
-                "key": "playbook.prototype",
+                "key": "playbook.signal.hurry_words",
                 "args": {},
-                "text_args": {}
+                "text_args": {
+                  "words": {
+                    "text": "해커톤 · 데모",
+                    "origin": "human",
+                    "tainted": false,
+                    "truncated": false
+                  }
+                }
               },
               "playbook_auto": true,
               "arena": null,

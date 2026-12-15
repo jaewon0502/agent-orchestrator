@@ -1,7 +1,7 @@
 {
   "about": "Screen 0 in Auto mode: at most one question; one answer and Enter (DESIGN.md §25.1).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

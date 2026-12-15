@@ -1,7 +1,7 @@
 {
   "about": "Screen 1 for an ML goal: hillclimb playbook (baseline, experiments, confirm) with local metric scoring, so the goal row carries the weak-metric-isolation badge; Enter confirms (DESIGN.md §25.2, §26.1).",
   "snapshot": {
-    "contract_version": "0.6",
+    "contract_version": "1.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -336,9 +336,16 @@
             "approval_mode": "review_important",
             "playbook": "hillclimb",
             "playbook_reason": {
-              "key": "playbook.hillclimb",
+              "key": "playbook.signal.metric_words",
               "args": {},
-              "text_args": {}
+              "text_args": {
+                "words": {
+                  "text": "F1 · 0.85 · 올려",
+                  "origin": "human",
+                  "tainted": false,
+                  "truncated": false
+                }
+              }
             },
             "playbook_auto": true,
             "arena": null,
@@ -598,9 +605,16 @@
               "approval_mode": "review_important",
               "playbook": "hillclimb",
               "playbook_reason": {
-                "key": "playbook.hillclimb",
+                "key": "playbook.signal.metric_words",
                 "args": {},
-                "text_args": {}
+                "text_args": {
+                  "words": {
+                    "text": "F1 · 0.85 · 올려",
+                    "origin": "human",
+                    "tainted": false,
+                    "truncated": false
+                  }
+                }
               },
               "playbook_auto": true,
               "arena": null,

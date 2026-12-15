@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from orch import acceptance, admission, judge
+from orch import acceptance, admission, judge, router
 from orch.gitops import RepoLockTimeout
 from orch.model import CardState
 from orch.proc import RunResult
@@ -252,10 +252,13 @@ def test_waiting_judges_are_released_at_the_reset_pace_r48(world: World) -> None
     )
 
     def all_wait_on_the_limits() -> bool:
+        # Every card, the e2e card too: it is usually still in its red check when the chores
+        # wait, reaches JUDGING only after the reset, never waited on it and starts unpaced
+        # next to the first paced chore (2 calls whenever that chore's jitter is under 1 s).
         # Not on their build workers: a worker group that outlives JUDGE_BUILDER_HOLD_S of
         # the fast manager clock (a busy machine) also puts its card in judge_waiting, but
         # with no reset to pace it, so it would start unpaced after the reset.
-        why = [m.judge_waiting.get(c) for c in chores]
+        why = [m.judge_waiting.get(c) for c in cids]
         return all(w is not None and judge.BUILDER_ALIVE_KO not in w for w in why)
 
     world.drive(m, all_wait_on_the_limits, timeout=drive_s)
@@ -265,6 +268,15 @@ def test_waiting_judges_are_released_at_the_reset_pace_r48(world: World) -> None
     world.settle(m)
     assert len(world.judge.calls) <= 1  # max(1, 20 % of the waiting set) per minute (§4.4)
     world.drive(m, lambda: all(world.state(m, c) is CardState.MERGED for c in chores), timeout=240, step=20.0)
+
+
+def test_reset_pace_test_holds_when_the_first_slot_is_the_reset(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Before: the first chore's slot came at the reset (a jitter under 1 s, about one run
+    # in 120; every run with none) and the e2e card started next to it: 2 calls.
+    monkeypatch.setattr(router, "RELEASE_JITTER_MAX_S", 0.0)
+    test_waiting_judges_are_released_at_the_reset_pace_r48(world)
 
 
 # --------------------------------------------------------------------------- R65: atomic verdict
