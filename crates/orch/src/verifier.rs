@@ -75,8 +75,10 @@ impl LiveJudge for Verifier {
                 binding.invoke_verifier(req)
             })
         });
-        // An answer refused afterwards still spent tokens, so it keeps its usage (§12).
-        self.spend = usage;
+        // An answer refused afterwards still spent tokens, so it keeps its usage (§12). A CLI
+        // that started and did not answer gets 0 tokens, as `_record_judge_run` records a
+        // started run; the group is this run's own, so an earlier run's start never counts.
+        self.spend = usage.or_else(|| group.take_started().then(Usage::default));
         let (verdict, details) = result?;
         self.details = details;
         Ok(verdict)

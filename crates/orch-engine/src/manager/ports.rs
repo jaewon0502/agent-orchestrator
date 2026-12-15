@@ -152,9 +152,10 @@ pub trait LiveJudge {
         (Vec::new(), Vec::new())
     }
 
-    /// The model usage of the run `try_judge` just made, when the verifier answered and
-    /// reported one, an answer that was then refused included (§12). `None` for a run that
-    /// did not answer, never an earlier run's usage.
+    /// The model usage of the run `try_judge` just made, for its ledger row (§12): what the
+    /// verifier reported when it answered, an answer that was then refused included, and 0
+    /// tokens when its CLI started but did not answer. `None` only for a run whose CLI never
+    /// started, never an earlier run's usage.
     fn spend(&self) -> Option<super::cli::Usage> {
         None
     }
