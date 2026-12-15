@@ -17,9 +17,11 @@ use orch_engine::mergeq::MAIN_REF;
 use orch_engine::model::{Card, CardKind, CardSpec, CardState};
 use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
+use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -70,6 +72,21 @@ fn enter(group: &Arc<Group>) -> impl Fn(u32) -> Option<Box<dyn Send>> + Send + '
     move |leader| group.enter(leader).map(|e| Box::new(e) as Box<dyn Send>)
 }
 
+// As they do, mark the group once the turn's init passed its check. Each call
+// is also logged: the group reports a mark once however often it was set.
+fn initialized(paths: &StatePaths, group: &Arc<Group>) -> impl Fn() + Send + 'static {
+    let (group, log) = (Arc::clone(group), paths.root.join("initialized"));
+    move || {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        file.write_all(b"init\n").unwrap();
+        group.mark_initialized();
+    }
+}
+
 fn bind(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) -> BindingResult {
     let account = paths.root.join("account");
     if offering.harness == "claude" {
@@ -82,7 +99,7 @@ fn bind(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>)
             Login::Claude,
             observe,
         )?
-        .map(|turn| Box::new(turn.with_group(enter(group))) as _))
+        .map(|turn| Box::new(turn.with_group(enter(group), initialized(paths, group))) as _))
     } else {
         let login = Login::Google {
             slots: 2,
@@ -95,8 +112,9 @@ fn bind(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>)
             },
         };
         Ok(
-            Subscription::bind(paths, card, offering, AgyAdapter, &account, login, observe)?
-                .map(|turn| Box::new(turn.with_group(enter(group))) as _),
+            Subscription::bind(paths, card, offering, AgyAdapter, &account, login, observe)?.map(
+                |turn| Box::new(turn.with_group(enter(group), initialized(paths, group))) as _,
+            ),
         )
     }
 }
@@ -227,6 +245,16 @@ fn exercise(harness: &str) {
 
     let (git, base, start) = repository(&root.0);
     let worktrees = private_dir(paths.root.join("work"));
+    let log = paths.root.join("initialized");
+    let last = RefCell::new(None::<Arc<Group>>);
+    // Whether the last turn's group reported its init, and how often it was set.
+    let delivered = || {
+        let group = last.take().unwrap();
+        let reported = group.take_initialized();
+        assert!(!group.take_initialized());
+        let calls = fs::read_to_string(&log).map_or(0, |s| s.lines().count());
+        (reported, calls)
+    };
     let worker = |attempt: &str, case: &str| {
         let mut spec = CardSpec::new(
             "hidden-slug",
@@ -236,8 +264,11 @@ fn exercise(harness: &str) {
         );
         spec.owns_paths.push("notes.txt".into());
         let card = Card::new("C1", "G1", "R1", "hidden-lineage", spec, CardState::Running);
+        let bound = reserve().unwrap().unwrap();
+        *last.borrow_mut() = Some(bound.group());
+        let _ = fs::remove_file(&log);
         let mut worker = CliWorker {
-            adapter: Observe(reserve().unwrap().unwrap()),
+            adapter: Observe(bound),
             worktrees: worktrees.clone(),
         };
         worker.run(Work {
@@ -264,6 +295,8 @@ fn exercise(harness: &str) {
             matches!(result, WorkResult::Collected(_)),
             "{case}: {result:?}"
         );
+        // Once, though more events follow the init.
+        assert_eq!(delivered(), (true, 1), "{case}");
         let mut files = git.ls_tree(&wip(attempt).unwrap()).unwrap();
         assert_eq!(
             files.remove(OsStr::new("notes.txt")).unwrap().oid,
@@ -278,10 +311,16 @@ fn exercise(harness: &str) {
     for (attempt, case, reason) in [
         ("A3", "AUTH_FAILURE", LoginRequired),
         ("A4", "TAMPER", Drift),
-        ("A5", "BAD_INIT", Drift),
     ] {
         assert_eq!(worker(attempt, case), WorkResult::Infra(reason), "{case}");
         assert!(wip(attempt).is_none());
+    }
+    // A refused init never settles the gate, which then waits out its 2
+    // minutes. A second init fails the turn; the first still settles it once.
+    for (attempt, case, settled) in [("A5", "BAD_INIT", false), ("A10", "DUPLICATE_INIT", true)] {
+        assert_eq!(worker(attempt, case), WorkResult::Infra(Drift), "{case}");
+        assert!(wip(attempt).is_none());
+        assert_eq!(delivered(), (settled, usize::from(settled)), "{case}");
     }
     // The Claude fixture reports a reset one hour after its own clock.
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;

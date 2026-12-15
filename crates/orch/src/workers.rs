@@ -63,6 +63,13 @@ fn entry(group: &Arc<Group>) -> impl Fn(u32) -> Option<Box<dyn Send>> + Send + '
     }
 }
 
+/// Claude and agy turns mark the group only once their init event passed its
+/// check; Codex turns mark it at spawn.
+fn initialized(group: &Arc<Group>) -> impl Fn() + Send + 'static {
+    let group = Arc::clone(group);
+    move || group.mark_initialized()
+}
+
 fn claude(
     paths: &StatePaths,
     card: &str,
@@ -78,7 +85,7 @@ fn claude(
         Login::Claude,
         orch_client::local::observe_agent,
     )?
-    .map(|worker| Box::new(worker.with_group(entry(group))) as _))
+    .map(|worker| Box::new(worker.with_group(entry(group), initialized(group))) as _))
 }
 
 fn agy(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) -> BindingResult {
@@ -101,7 +108,7 @@ fn agy(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) 
         login,
         orch_client::local::observe_agent,
     )?
-    .map(|worker| Box::new(worker.with_group(entry(group))) as _))
+    .map(|worker| Box::new(worker.with_group(entry(group), initialized(group))) as _))
 }
 
 impl Bindings {
@@ -421,21 +428,19 @@ impl InFlight {
             .collect()
     }
 
-    /// Each worker whose turn started, once, so the admission gate (§17.3) can
-    /// settle 30 s later instead of waiting out its 2 minutes. Codex, Claude
-    /// and agy launchers enter a group. Codex's first event, `thread.started`,
+    /// Each worker whose turn started and passed its init check, once, so the
+    /// admission gate (§17.3) can settle 30 s later instead of waiting out its
+    /// 2 minutes (schedule._on_attempt_init). Claude and agy turns are marked
+    /// once their stream's init event passed the adapter's check; a refused or
+    /// missing init never marks them. Codex's first event, `thread.started`,
     /// carries only a thread id, which the live launcher validates; no init
-    /// check like the reference's Claude check runs on it in this path. Each
-    /// launcher checks the pin and the settings (Codex and agy also the login)
-    /// before it spawns the turn, so the turn's leader entering its group
-    /// stands in for the reference's "started and passed its init check".
-    /// Claude and agy do have init checks, but their leaders are reported the
-    /// same way, at spawn and before that check; waiting for it would need a
-    /// second mark on the group.
+    /// check runs on it in this path, so a Codex turn is marked when its leader
+    /// enters the group, after the launcher checked the pin, the settings and
+    /// the login. Every leader's group still comes at spawn ([`Self::spawned`]).
     pub fn initialized(&mut self) -> Vec<String> {
         self.active
             .iter()
-            .filter(|a| a.group.take_started())
+            .filter(|a| a.group.take_initialized())
             .map(|a| a.attempt_id.clone())
             .collect()
     }

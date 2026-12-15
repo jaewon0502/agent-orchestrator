@@ -211,7 +211,13 @@ impl Codex {
                 spec.run_reserved(lease, prompt, remaining, |pid| {
                     // The leader leads its own group (process_group(0)), so its
                     // pid is the group id. Both guards drop before it is reaped.
-                    let entered = self.group.as_ref().and_then(|g| g.enter(pid));
+                    // No init check runs on Codex's `thread.started` in this
+                    // path, so the spawn after the launcher's checks is its start.
+                    let entered = self.group.as_ref().and_then(|g| {
+                        let entered = g.enter(pid)?;
+                        g.mark_initialized();
+                        Some(entered)
+                    });
                     let observed = match role {
                         Role::ReadOnly => None,
                         Role::WorkspaceWrite => self.monitor.as_ref().and_then(|(root, card)| {

@@ -21,7 +21,8 @@ struct State {
     leader: Option<i32>,
     first: Option<i32>,
     reported: bool,
-    started: bool,
+    initialized: bool,
+    init_reported: bool,
     stop: bool,
 }
 
@@ -98,13 +99,20 @@ impl Group {
         Some(i64::from(first))
     }
 
-    /// Whether a leader entered, reported once: the launcher ran its start checks
-    /// and spawned the turn (the §17.3 "stable" signal).
-    pub fn take_started(&self) -> bool {
+    /// The turn passed its init check: Codex when its leader enters, Claude and
+    /// agy once their stream's init event is accepted. Entering alone never
+    /// marks it, so a turn whose init never comes holds the gate its 2 minutes.
+    pub fn mark_initialized(&self) {
+        self.lock().initialized = true;
+    }
+
+    /// Whether the turn was marked initialized, reported once (the §17.3
+    /// "stable" signal).
+    pub fn take_initialized(&self) -> bool {
         let mut state = self.lock();
-        let started = state.first.is_some() && !state.started;
-        state.started |= started;
-        started
+        let initialized = state.initialized && !state.init_reported;
+        state.init_reported |= initialized;
+        initialized
     }
 
     #[must_use]
