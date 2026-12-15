@@ -15,6 +15,7 @@ from orch.adapters.agy import (
     AGENTAPI_FORMAT,
     AGENTAPI_REL,
     CAPABILITY,
+    COMMANDER_MCP_ALLOW,
     GLOBAL_RULES_REL,
     LOCKDOWN_DENY,
     MCP_CONFIG_REL,
@@ -235,7 +236,9 @@ def test_build_commander(agy, tmp_path):
     mcp = json.loads(launch.files[spec.login_home / MCP_CONFIG_REL])
     assert list(mcp["mcpServers"]) == ["orch"]
     s = settings_of(launch)
-    assert s["permissions"]["allow"] == []
+    # One exact rule per orch tool: headless Default mode auto-denies an MCP call without one.
+    assert s["permissions"]["allow"] == list(COMMANDER_MCP_ALLOW)
+    assert "mcp(orch/status)" in s["permissions"]["allow"]
     assert s["agentMode"] == ""
     assert set(LOCKDOWN_DENY) <= set(s["permissions"]["deny"])
     assert agy.precheck(launch) == []
@@ -1135,10 +1138,12 @@ def test_precheck_r0_needs_sandbox_flag_and_terminal_sandbox(agy, tmp_path):
 
 
 def test_precheck_relabelled_launch_uses_the_role_profile(agy, tmp_path):
-    """A commander launch labelled R1 fails R1's mode, sandbox and settings locks."""
+    """A commander launch labelled R1 fails R1's mode, sandbox and settings locks, and its
+    orch MCP allow rules, which only the commander may carry."""
     launch = dataclasses.replace(agy.build_launch(make_spec(tmp_path, role=Role.COMMANDER)), role=Role.R1)
     assert pcodes(agy.precheck(launch)) == {
         pc.MISSING_MODE,
+        pc.PERMISSIONS_ALLOW_NOT_EMPTY,
         pc.SANDBOX_MISSING,
         pc.TERMINAL_SANDBOX_OFF,
         pc.TOOL_PERMISSION,
@@ -1493,7 +1498,8 @@ def test_protected_dirs_denied_for_every_role(tmp_path, role):
         assert (f"write_file({d}/**)" in deny) is (role is Role.R1)
     if role is not Role.R1:
         assert "write_file(*)" in deny
-    assert settings_of(launch)["permissions"]["allow"] == []
+    expected_allow = list(COMMANDER_MCP_ALLOW) if role is Role.COMMANDER else []
+    assert settings_of(launch)["permissions"]["allow"] == expected_allow
     assert agy.precheck(launch) == []
 
 
@@ -1545,3 +1551,19 @@ def test_precheck_refuses_reopening_another_path(tmp_path):
     perms0 = settings_of(launch0)["permissions"]
     bad0 = {**perms0, "allow": [*perms0["allow"], f"write_file({spec0.workdir}/**)"]}
     assert codes(agy0, rewrite_settings(launch0, permissions=bad0)) == {pc.PERMISSIONS_ALLOW_NOT_EMPTY}
+
+
+@pytest.mark.parametrize("role", [Role.R0, Role.R1])
+def test_precheck_refuses_orch_mcp_allow_outside_the_commander(agy, tmp_path, role):
+    launch = agy.build_launch(make_spec(tmp_path, role=role))
+    perms = settings_of(launch)["permissions"]
+    bad = {**perms, "allow": [*perms["allow"], "mcp(orch/status)"]}
+    assert codes(agy, rewrite_settings(launch, permissions=bad)) == {pc.PERMISSIONS_ALLOW_NOT_EMPTY}
+
+
+@pytest.mark.parametrize("rule", ["mcp(*)", "mcp(orch/*)", "mcp(github/list_issues)", "command(*)"])
+def test_precheck_refuses_commander_allow_beyond_the_orch_tools(agy, tmp_path, rule):
+    launch = agy.build_launch(make_spec(tmp_path, role=Role.COMMANDER))
+    perms = settings_of(launch)["permissions"]
+    bad = {**perms, "allow": [*perms["allow"], rule]}
+    assert codes(agy, rewrite_settings(launch, permissions=bad)) == {pc.PERMISSIONS_ALLOW_NOT_EMPTY}
