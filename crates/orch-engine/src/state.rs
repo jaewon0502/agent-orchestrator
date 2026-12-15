@@ -33,6 +33,12 @@ impl StatePaths {
     /// `$ORCH_STATE_HOME`, else `$HOME/.local/state/agent-orchestrator`, made absolute. `None`
     /// when neither is set (the reference falls back to the password database's home; the
     /// caller passes it with [`StatePaths::from_env`] then).
+    ///
+    /// A leading `~` (alone or before `/`) is expanded from that home, like the reference's
+    /// `expanduser` (`Paths.default`, `src/orch/paths.py:49`), and is never left for `cwd` to
+    /// resolve: with no home known the answer is `None` (the reference fails there too), and
+    /// so it is for `~user`, which the reference looks up in the password database and this
+    /// port refuses.
     #[must_use]
     pub fn from_env(
         get: impl Fn(&str) -> Option<String>,
@@ -45,10 +51,10 @@ impl StatePaths {
             Some(s) => s,
             None => format!("{}/.local/state/agent-orchestrator", home.clone()?),
         };
-        let expanded = match (raw.strip_prefix('~'), &home) {
-            (Some(""), Some(h)) => h.clone(),
-            (Some(rest), Some(h)) if rest.starts_with('/') => format!("{h}{rest}"),
-            _ => raw,
+        let expanded = match raw.strip_prefix('~') {
+            None => raw,
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home?),
+            Some(_) => return None,
         };
         let p = PathBuf::from(expanded);
         Some(Self::new(if p.is_absolute() { p } else { cwd.join(p) }))
@@ -294,5 +300,19 @@ mod tests {
             Path::new("/db/.local/state/agent-orchestrator/orch.db")
         );
         assert!(StatePaths::from_env(env(&[]), cwd, None).is_none());
+        // A `~` the shell left in place is expanded or refused, never a folder under `cwd`.
+        let p = StatePaths::from_env(env(&[("HOME", "/h"), (STATE_ENV, "~")]), cwd, None);
+        assert_eq!(p.unwrap().root, Path::new("/h"));
+        let p = StatePaths::from_env(env(&[("HOME", "/h"), (STATE_ENV, "~user/s")]), cwd, None);
+        assert_eq!(p, None);
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "~/s")]), cwd, None);
+        assert_eq!(p, None);
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "~")]), cwd, None);
+        assert_eq!(p, None);
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "~user")]), cwd, None);
+        assert_eq!(p, None);
+        // A `~` that is not leading is an explicit relative path, as in the client's `resolve`.
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "./~literal/s")]), cwd, None);
+        assert_eq!(p.unwrap().root, cwd.join("./~literal/s"));
     }
 }

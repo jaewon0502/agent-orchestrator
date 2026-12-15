@@ -235,8 +235,10 @@ version = "0.0.1"
 dependencies = [
  "orch-adapter-agy",
  "orch-adapter-claude",
+ "orch-adapter-codex",
  "orch-client",
  "orch-engine",
+ "orch-tui",
 ]
 
 [[package]]
@@ -262,6 +264,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-normalization",
+]
+
+[[package]]
+name = "orch-adapter-codex"
+version = "0.0.1"
+dependencies = [
+ "orch-harness",
+ "rustix",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -309,6 +321,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -341,6 +354,17 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "orch-tui"
+version = "0.0.1"
+dependencies = [
+ "orch-client",
+ "orch-contract",
+ "orch-mock",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

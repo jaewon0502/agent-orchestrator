@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use std::collections::BTreeMap;
 
-/// DESIGN.md §27.5 `ActionRequest`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// DESIGN.md §27.5 `ActionRequest`. `Serialize`, `new` and the rule both ways are in `rules.rs`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "ActionRequestWire")]
 pub struct ActionRequest {
     pub request_id: String,
@@ -146,6 +146,7 @@ pub struct ActionResponse {
 
 /// DESIGN.md §27.5 `ActionKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub enum ActionKind {
     #[serde(rename = "phase0_start")]
@@ -278,10 +279,14 @@ pub enum ActionKind {
     UndoGoal,
     #[serde(rename = "skill_set_excluded")]
     SkillSetExcluded,
+    #[serde(rename = "settings_set_list")]
+    SettingsSetList,
+    #[serde(rename = "settings_pin")]
+    SettingsPin,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 65] = [
+    pub const ALL: [ActionKind; 67] = [
         ActionKind::Phase0Start,
         ActionKind::Phase0Answer,
         ActionKind::Phase0QuestionsDone,
@@ -347,6 +352,8 @@ impl ActionKind {
         ActionKind::GoalSetModels,
         ActionKind::UndoGoal,
         ActionKind::SkillSetExcluded,
+        ActionKind::SettingsSetList,
+        ActionKind::SettingsPin,
     ];
 
     /// The JSON value.
@@ -417,6 +424,8 @@ impl ActionKind {
             ActionKind::GoalSetModels => "goal_set_models",
             ActionKind::UndoGoal => "undo_goal",
             ActionKind::SkillSetExcluded => "skill_set_excluded",
+            ActionKind::SettingsSetList => "settings_set_list",
+            ActionKind::SettingsPin => "settings_pin",
         }
     }
 }
@@ -606,6 +615,20 @@ pub enum ActionParams {
     UndoGoal { goal_id: String },
     #[serde(rename = "skill_set_excluded")]
     SkillSetExcluded { skill_id: String, excluded: bool },
+    /// §27.5: a list key's whole new value, distinct option values; `[]` clears it.
+    #[serde(rename = "settings_set_list")]
+    SettingsSetList {
+        key: SettingKey,
+        values: Vec<String>,
+    },
+    /// §27.5: one map entry of `parser.pins`. `None` unpins the role; the key is required, so a
+    /// request that leaves it out does not unpin by accident.
+    #[serde(rename = "settings_pin")]
+    SettingsPin {
+        role: String,
+        #[serde(deserialize_with = "crate::json::nullable")]
+        offering_id: Option<String>,
+    },
 }
 
 impl ActionParams {
@@ -677,6 +700,8 @@ impl ActionParams {
             ActionParams::GoalSetModels { .. } => ActionKind::GoalSetModels,
             ActionParams::UndoGoal { .. } => ActionKind::UndoGoal,
             ActionParams::SkillSetExcluded { .. } => ActionKind::SkillSetExcluded,
+            ActionParams::SettingsSetList { .. } => ActionKind::SettingsSetList,
+            ActionParams::SettingsPin { .. } => ActionKind::SettingsPin,
         }
     }
 }
