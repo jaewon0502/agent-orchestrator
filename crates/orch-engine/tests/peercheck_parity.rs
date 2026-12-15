@@ -8,6 +8,10 @@
 //! a row, `ancestry`, `agent_cli_above`, `check_human_peer` (level, every reason, agent and
 //! code) and `check_commander_peer`.
 //!
+//! Where `check_human_peer` departs from the reference on purpose (`FOREGROUND_UNKNOWN`),
+//! the case is compared with the engine's verdict written out from the reference's; every
+//! other answer is compared with the reference as it is.
+//!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
@@ -76,6 +80,32 @@ fn row_json(r: &ProcRow) -> Value {
 
 fn verdict_json(v: &PeerVerdict) -> Value {
     json!({"level": v.level.as_str(), "reasons": v.reasons, "agent": v.agent, "code": v.code()})
+}
+
+/// (id, reason) of the one place `check_human_peer` departs from the reference on purpose.
+const FOREGROUND_UNKNOWN: (&str, &str) = (
+    "GA-6",
+    "a tty whose foreground group ps cannot tell is read-only, not trusted",
+);
+
+/// The engine's verdict where `FOREGROUND_UNKNOWN` applies, from the reference's `want`:
+/// read-only, with `terminal_foreground_unknown` as the first reason and the code. `None`
+/// where it does not apply (no row, no tty, a known group, foreground not required, deny).
+fn foreground_unknown(row: Option<&ProcRow>, ck: &HumanCheck, want: &Value) -> Option<Value> {
+    let row = row?;
+    if row.tty.is_none() || row.tpgid.is_some() || !ck.require_foreground || want["level"] == "deny"
+    {
+        return None;
+    }
+    let mut reasons = vec![json!(format!(
+        "terminal_foreground_unknown:pgid={}",
+        row.pgid
+    ))];
+    reasons.extend(want["reasons"].as_array().expect("reasons").iter().cloned());
+    Some(json!({
+        "level": "readonly", "reasons": reasons, "agent": want["agent"],
+        "code": "terminal_foreground_unknown",
+    }))
 }
 
 /// Collects up to a few mismatches, then fails with them and the total.
@@ -165,6 +195,7 @@ fn verdicts_match_the_reference() {
     let tables = REFERENCE["tables"].as_array().unwrap();
     let mut diffs = Diffs::default();
     let mut cases = 0;
+    let mut departed = 0;
     let mut levels = BTreeSet::new();
     for t in tables {
         let table: ProcTable = t["rows"]
@@ -196,8 +227,13 @@ fn verdicts_match_the_reference() {
                 "above": peercheck::agent_cli_above(pid, &table, home),
                 "ancestry": peercheck::ancestry(pid, &table).iter().map(|r| r.pid).collect::<Vec<_>>(),
             });
+            let mut verdict = case["verdict"].clone();
+            if let Some(engine) = foreground_unknown(table.get(&pid), &ck, &verdict) {
+                verdict = engine;
+                departed += 1;
+            }
             let want = json!({
-                "verdict": case["verdict"], "above": case["above"], "ancestry": case["ancestry"],
+                "verdict": verdict, "above": case["above"], "ancestry": case["ancestry"],
             });
             diffs.check("check_human_peer", case, &want, &got);
         }
@@ -223,5 +259,7 @@ fn verdicts_match_the_reference() {
         }
     }
     assert_eq!(levels.len(), 4, "every level is reached: {levels:?}");
+    let (id, why) = FOREGROUND_UNKNOWN;
+    assert!(departed > 0, "{id} ({why}) has driver cases");
     diffs.finish(cases);
 }

@@ -4,7 +4,7 @@
 use std::fs::{File, TryLockError};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{
@@ -16,6 +16,7 @@ use orch_engine::manager::cli::{
 use orch_engine::manager::ports::WorkerFailure;
 use orch_engine::router::Offering;
 
+use crate::workers::group::Group;
 use WorkerFailure::{Drift, LoginRequired, Timeout, Transient};
 
 /// The trusted manager selects the pinned executable and provisions these seats
@@ -27,6 +28,7 @@ pub struct Codex {
     seats: Vec<Seat>,
     reservation: Mutex<Option<(usize, LoginLease)>>,
     monitor: Option<(PathBuf, String)>,
+    group: Option<Arc<Group>>,
 }
 
 struct Seat {
@@ -113,6 +115,7 @@ impl Codex {
             seats,
             reservation: Mutex::new(None),
             monitor: None,
+            group: None,
         })
     }
 
@@ -121,6 +124,13 @@ impl Codex {
     #[must_use]
     pub fn with_monitor(mut self, root: &Path, card: &str) -> Self {
         self.monitor = Some((root.to_owned(), card.to_owned()));
+        self
+    }
+
+    /// Record each launched turn's process group so the supervisor can end it.
+    #[must_use]
+    pub fn with_group(mut self, group: Arc<Group>) -> Self {
+        self.group = Some(group);
         self
     }
 
@@ -197,13 +207,19 @@ impl Codex {
             req,
             role,
             || start.elapsed(),
-            |spec, lease, prompt, remaining| match role {
-                Role::ReadOnly => spec.run_reserved(lease, prompt, remaining, |_| ()),
-                Role::WorkspaceWrite => spec.run_reserved(lease, prompt, remaining, |pid| {
-                    self.monitor.as_ref().and_then(|(root, card)| {
-                        orch_client::local::observe_worker(root, card, spec.workdir, pid)
-                    })
-                }),
+            |spec, lease, prompt, remaining| {
+                spec.run_reserved(lease, prompt, remaining, |pid| {
+                    // The leader leads its own group (process_group(0)), so its
+                    // pid is the group id. Both guards drop before it is reaped.
+                    let entered = self.group.as_ref().and_then(|g| g.enter(pid));
+                    let observed = match role {
+                        Role::ReadOnly => None,
+                        Role::WorkspaceWrite => self.monitor.as_ref().and_then(|(root, card)| {
+                            orch_client::local::observe_worker(root, card, spec.workdir, pid)
+                        }),
+                    };
+                    (observed, entered)
+                })
             },
         )
     }

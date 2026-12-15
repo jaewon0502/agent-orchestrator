@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use orch_engine::admission::{MAX_WAIT_S, Mode, prior_peak};
+use orch_engine::admission::{MAC_PERIOD_S, MAX_WAIT_S, Mode, STABLE_S, prior_peak};
 use orch_engine::criteria::{DoneCriterion, Expect};
 use orch_engine::manager::claim::Claim;
 use orch_engine::manager::cli::CliWorker;
@@ -20,6 +20,9 @@ struct Script {
     starts: RefCell<Vec<Arc<Claim>>>,
     done: RefCell<VecDeque<Completion>>,
     samples: RefCell<Vec<(String, i64)>>,
+    groups: RefCell<Vec<(String, i64)>>,
+    cancelled: RefCell<Vec<String>>,
+    initialized: RefCell<Vec<String>>,
 }
 
 impl Pool for &Script {
@@ -54,6 +57,18 @@ impl Pool for &Script {
 
     fn measurements(&self) -> Vec<(String, i64)> {
         self.samples.borrow().clone()
+    }
+
+    fn spawned(&mut self) -> Vec<(String, i64)> {
+        std::mem::take(&mut *self.groups.borrow_mut())
+    }
+
+    fn initialized(&mut self) -> Vec<String> {
+        std::mem::take(&mut *self.initialized.borrow_mut())
+    }
+
+    fn cancel(&mut self, attempt_id: &str) {
+        self.cancelled.borrow_mut().push(attempt_id.to_owned());
     }
 }
 
@@ -107,6 +122,33 @@ fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
     };
     let f = pair();
     let initial = f.git.rev_parse(MAIN).unwrap();
+    // core.py runs the setup phase every tick: an inherited instruction file
+    // warns, and a finished goal compares the source repository (DN-06, DN-09).
+    std::fs::create_dir_all(f.paths.root.join("tmp")).unwrap();
+    std::fs::write(f.paths.root.join("tmp/AGENTS.md"), "inherited").unwrap();
+    let source = f._dir.path().join("source.git");
+    f.git
+        .git
+        .run(
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--no-hardlinks",
+                "-b",
+                "main",
+                f.git.path.to_str().unwrap(),
+                source.to_str().unwrap(),
+            ],
+            &Run::default(),
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE repos SET source_path=? WHERE id='R1'",
+            [source.to_str().unwrap()],
+        )
+        .unwrap();
     let pool = Script::default();
     let mut judge = ReviewScript {
         calls: 0,
@@ -116,6 +158,9 @@ fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
     let mut resident =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
     resident.step(&mut judge).unwrap();
+    let notice = |key: &str| orch_store::notices::get(&f.conn, key).unwrap();
+    assert_eq!(notice("state_root_instructions").unwrap().level, "warn");
+    assert!(notice("result_fetch:R1").is_none());
     assert_eq!(resident.active(), 1);
     assert_eq!(pool.starts.borrow()[0].work().card.id, CARD);
     assert_eq!(row(&f, SIBLING).state, "waiting");
@@ -157,6 +202,9 @@ fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
         read::get_goal(&f.conn, "G1").unwrap().unwrap().state,
         "done"
     );
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Progress);
+    // The goal's result is on canonical main and not yet in the source.
+    assert_eq!(notice("result_fetch:R1").unwrap().level, "info");
     assert_eq!(resident.step(&mut judge).unwrap(), Step::Idle);
     assert_eq!(resident.active(), 0);
     assert_eq!(f.calls.get(), 2);
@@ -211,6 +259,11 @@ fn stop_drains_the_worker_and_restart_checks_reviews_and_merges_exactly_once() {
     assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
     assert!(f.paths.stop_request().is_file());
     assert_eq!(read::active_stops(&f.conn).unwrap()[0].scope, "all");
+    // The full stop ends the worker once; a turn that had already finished is kept.
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    assert_eq!(*pool.cancelled.borrow(), std::slice::from_ref(&attempt));
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    assert_eq!(*pool.cancelled.borrow(), [attempt]);
     pool.finish(0, result);
     assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
     assert_eq!(resident.active(), 0);
@@ -242,15 +295,18 @@ fn stop_drains_the_worker_and_restart_checks_reviews_and_merges_exactly_once() {
     assert_eq!(row(&f, CARD).state, "merged");
     assert_eq!(f.git.rev_parse("refs/heads/main^").unwrap(), initial);
     let main = f.git.rev_parse(MAIN).unwrap();
-    let recheck: String = f
+    // The merge reused the attempt's PASS of the same inputs (DN-13).
+    let (checked, reused): (String, i64) = f
         .conn
         .query_row(
-            "SELECT tree FROM check_results WHERE purpose='recheck' AND outcome='pass'",
+            "SELECT (SELECT tree FROM check_results WHERE purpose='attempt' AND outcome='pass'),
+                    (SELECT count(*) FROM events WHERE kind='recheck_reused')",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(recheck, f.git.tree_of(&main).unwrap());
+    assert_eq!(checked, f.git.tree_of(&main).unwrap());
+    assert_eq!(reused, 1);
     assert_eq!(f.records(), 1);
     restarted.step(&mut judge).unwrap();
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
@@ -272,6 +328,97 @@ fn stop_drains_the_worker_and_restart_checks_reviews_and_merges_exactly_once() {
     assert_eq!(row(&f, SIBLING).hold_kind.as_deref(), Some("blocked"));
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn a_full_stop_ends_the_worker_and_the_next_attempt_continues_its_snapshot() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "running");
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    assert_eq!(*pool.cancelled.borrow(), std::slice::from_ref(&attempt));
+    // The killed CLI reports a failure; the partial file is still collected.
+    let result = pool.run(0, &f, Action::Killed("notes.txt", "partial\n"));
+    let partial = one_file(&f.git, "notes.txt", b"partial\n");
+    assert_eq!(
+        result,
+        WorkResult::Stopped {
+            tree: Some(partial.clone())
+        }
+    );
+    pool.finish(0, result);
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert_eq!(row(&f, CARD).state, "stopped");
+    let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("superseded"));
+    assert!(!a.counts_as_failure);
+    assert_eq!(a.result_tree.as_deref(), Some(partial.as_str()));
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    let handoff = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(handoff["last_outcome"]["outcome"], "superseded");
+    let head = handoff["head_sha"].as_str().unwrap();
+    assert_eq!(f.git.tree_of(head).unwrap(), partial);
+    drop(resident);
+
+    // After the stop is lifted, the next attempt starts from the stopped snapshot.
+    orch_store::write(&mut f.conn, |tx| {
+        clear_stop(tx, StopScope::All, None, Fixed.now())
+    })
+    .unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        tx.execute("UPDATE cards SET state='ready' WHERE id=?", [CARD])
+            .map(|_| ())
+            .map_err(Into::into)
+    })
+    .unwrap();
+    let mut resumed = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resumed.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow().len(), 2);
+    assert_eq!(
+        pool.starts.borrow()[1].work().seed_tree,
+        Some(partial.as_str())
+    );
+}
+
+#[test]
+fn a_failure_reported_by_a_stopped_worker_is_not_counted_against_the_card() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    pool.finish(0, WorkResult::Failed("killed".into()));
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert_eq!(row(&f, CARD).state, "stopped");
+    let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("superseded"));
+    assert!(!a.counts_as_failure);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert!(
+        read::kv_get(&f.conn, &format!("card:{CARD}:resume_seed"))
+            .unwrap()
+            .is_none_or(|v| v.is_null())
+    );
 }
 
 #[test]
@@ -516,6 +663,117 @@ fn a_failed_main_probe_defers_merge_even_after_the_lock_is_gone() {
 }
 
 #[test]
+fn a_merge_error_backs_the_card_off_and_keeps_the_manager_admitting_work() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    // A busy main ref keeps the judged card in the queue; then break its merge.
+    let lock = f.git.path.join("refs/heads/main.lock");
+    fs::write(&lock, b"").unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "queued");
+    fs::remove_file(lock).unwrap();
+    // Refuse the step that records the commit intent, once the card is already merging.
+    f.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_commit BEFORE UPDATE OF status ON merges \
+             WHEN NEW.status = 'committing' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    clock.0.set(Fixed.now() + 60.);
+    // The queue backs the card off as an infrastructure failure and the tick reports the
+    // error, like the reference. The manager keeps admitting work afterwards.
+    let error = resident.step(&mut judge).unwrap_err();
+    assert!(error.to_string().contains("refused"), "{error}");
+    assert!(!resident.stopping());
+    assert_eq!(row(&f, CARD).state, "queued");
+    assert_eq!(
+        read::kv_get(&f.conn, &format!("card:{CARD}:infra_streak")).unwrap(),
+        Some(serde_json::json!(1))
+    );
+    f.conn.execute_batch("DROP TRIGGER refuse_commit;").unwrap();
+    clock.0.set(Fixed.now() + 600.);
+    assert_ne!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(f.records(), 1);
+}
+
+#[test]
+fn a_judge_target_left_by_an_earlier_attempt_is_dropped_not_fatal() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let head = f.git.rev_parse(MAIN).unwrap();
+    let tree = f.git.tree_of(&head).unwrap();
+    let stale = serde_json::json!({"tree":tree,"from_tree":tree,"head":head,"patch_id":"",
+        "attempt_id":"A99999","main":head});
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::write::kv_set(
+            tx,
+            &format!("card:{CARD}:judge_target"),
+            &stale,
+            Fixed.now(),
+        )
+    })
+    .unwrap();
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert!(!resident.stopping());
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(
+        read::kv_get(&f.conn, &format!("card:{CARD}:judge_target")).unwrap(),
+        Some(serde_json::Value::Null)
+    );
+}
+
+#[test]
+fn a_worker_waits_out_a_repository_lock_held_past_two_seconds() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    // A merge on the manager thread can hold the lock while the worker thread starts.
+    let (taken, wait) = std::sync::mpsc::channel();
+    let repo = f.git.path.clone();
+    let holder = std::thread::spawn(move || {
+        let _lock =
+            orch_engine::gitops::repo_lock(&repo, std::time::Duration::from_secs(5)).unwrap();
+        taken.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    });
+    wait.recv().unwrap();
+    let result = pool.run(0, &f, Action::Write);
+    holder.join().unwrap();
+    assert!(!matches!(result, WorkResult::Infra(_)), "{result:?}");
+}
+
+#[test]
 fn an_unavailable_binding_allows_the_next_policy_route_without_a_failed_attempt() {
     let Some(python) = pytest::python() else {
         return;
@@ -658,6 +916,93 @@ fn a_busy_seat_issues_nothing_and_a_failed_spawn_releases_its_reservation() {
     assert_eq!(resident.active(), 0);
     assert_eq!(row(&f, CARD).hold_kind.as_deref(), Some("blocked"));
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn a_stable_worker_lets_the_next_one_in_after_thirty_seconds() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    // The CLI passed its init check: the gate waits 30 s from here, not 2 minutes.
+    let first = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    pool.initialized.borrow_mut().push(first);
+    clock.0.set(Fixed.now() + 1.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    clock.0.set(Fixed.now() + STABLE_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    clock.0.set(Fixed.now() + 1. + STABLE_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 2);
+    assert!(Fixed.now() + 1. + STABLE_S < Fixed.now() + MAX_WAIT_S);
+}
+
+#[test]
+fn critical_memory_pressure_sheds_a_worker_without_counting_it() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let critical = Cell::new(false);
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            pressure: if critical.get() { "critical" } else { "normal" }.into(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    critical.set(true);
+    clock.0.set(Fixed.now() + MAC_PERIOD_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(*pool.cancelled.borrow(), std::slice::from_ref(&attempt));
+    assert!(pool.starts.borrow()[0].stop_requested());
+    let shed: i64 = f
+        .conn
+        .query_row("SELECT count(*) FROM events WHERE kind='shed'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(shed, 1);
+    let result = pool.run(0, &f, Action::Killed("notes.txt", "partial\n"));
+    let partial = one_file(&f.git, "notes.txt", b"partial\n");
+    pool.finish(0, result);
+    clock.0.set(Fixed.now() + 2. * MAC_PERIOD_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 0);
+    // The card is ready again; admission waits while the place recovers.
+    assert_eq!(row(&f, CARD).state, "ready");
+    let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("resource_pressure"));
+    assert!(!a.counts_as_failure);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    let seed = read::kv_get(&f.conn, &format!("card:{CARD}:resume_seed"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(seed["tree"], partial.as_str());
+    assert_eq!(pool.starts.borrow().len(), 1);
 }
 
 fn competing_cards() -> Registered {
@@ -812,8 +1157,30 @@ fn a_completion_must_match_both_the_claim_and_the_stored_attempt() {
     }
 }
 
+/// Reap an orphaned worker on another thread, as init would, and hand back its status.
+fn reap(mut child: std::process::Child) -> std::sync::mpsc::Receiver<std::process::ExitStatus> {
+    let (done, status) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(child.wait().unwrap()));
+    status
+}
+
+/// Date the attempt by the wall clock at `began`, taken just before its worker started.
+/// `Fixed` dates it in 1970, so every process of this user would be searched without a
+/// recorded group, and on Linux one that is not dumpable (its directory unreadable) would
+/// keep the attempt unresolved.
+fn began_at(f: &Registered, attempt: &str, began: f64) {
+    let changed = f
+        .conn
+        .execute(
+            "UPDATE attempts SET started_at=? WHERE id=?",
+            (began, attempt),
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
 #[test]
-fn unresolved_worker_directory_prevents_recovery_from_sending_a_second_attempt() {
+fn an_unstoppable_worker_prevents_recovery_from_sending_a_second_attempt() {
     let Some(python) = pytest::python() else {
         return;
     };
@@ -827,8 +1194,26 @@ fn unresolved_worker_directory_prevents_recovery_from_sending_a_second_attempt()
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
     let dir = f.paths.root.join("worktrees").join(&attempt);
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // A process of this attempt in the manager's own group (here the test's). Stopping
+    // that group would stop the manager too, so recovery must leave it alone and refuse.
+    let began = epoch_now();
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    // SAFETY: getpgrp cannot fail.
+    let own = i64::from(unsafe { libc::getpgrp() });
+    pool.groups.borrow_mut().push((attempt.clone(), own));
+    resident.step(&mut judge).unwrap();
     drop(resident);
-    assert!(Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).is_err());
+    began_at(&f, &attempt, began);
+    let opened = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).map(drop);
+    let alive = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(alive);
+    assert!(opened.is_err());
     assert!(dir.is_dir());
     assert_eq!(row(&f, CARD).state, "running");
     assert!(
@@ -840,7 +1225,7 @@ fn unresolved_worker_directory_prevents_recovery_from_sending_a_second_attempt()
     );
     assert_eq!(pool.starts.borrow().len(), 1);
 
-    fs::remove_dir(dir).unwrap();
+    // Once it has ended, recovery goes ahead without a second attempt.
     pool.busy.set(true);
     let mut restarted =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
@@ -849,6 +1234,199 @@ fn unresolved_worker_directory_prevents_recovery_from_sending_a_second_attempt()
     assert_eq!(old.outcome.as_deref(), Some("superseded"));
     assert!(!old.counts_as_failure);
     assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+/// A process in its own group working in `dir`, as a worker or someone's editor would.
+fn in_group(dir: &std::path::Path) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .current_dir(dir)
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
+/// The start of a process this test started, as the launcher records it: mach absolute
+/// time on macOS, clock ticks since boot (field 22 of its stat) on Linux.
+fn born(pid: u32) -> u64 {
+    let pid = i32::try_from(pid).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: rusage_info_v0 holds only integers and a byte array: all zeroes is valid.
+        let mut info: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+        // SAFETY: flavor RUSAGE_INFO_V0 writes one rusage_info_v0 into this local record
+        // and keeps no pointer.
+        let read =
+            unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, (&raw mut info).cast()) };
+        assert_eq!(read, 0);
+        info.ri_proc_start_abstime
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields = &stat[stat.rfind(')').unwrap() + 1..];
+        fields
+            .split_ascii_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+}
+
+/// Leave the record the launcher writes beside the store right after it spawns an
+/// attempt's worker, as a crashed manager leaves it: the manager, card, attempt, worker
+/// and its start, then the store's device and inode.
+fn launch_record(f: &Registered, attempt: &str, worker: u32, born: u64) {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let db = f.paths.db().symlink_metadata().unwrap();
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(f.paths.root.join(format!(".worker-{attempt}")))
+        .unwrap();
+    let manager = std::process::id();
+    let (dev, ino) = (db.dev(), db.ino());
+    writeln!(
+        file,
+        "{manager} {CARD} {attempt} {worker} {born} {dev} {ino}"
+    )
+    .unwrap();
+}
+
+#[test]
+fn without_a_recorded_group_a_process_in_the_worktree_holds_recovery() {
+    holds_recovery(false);
+}
+
+#[test]
+fn a_launch_record_under_a_reused_worker_id_holds_recovery() {
+    holds_recovery(true);
+}
+
+/// No group in the store, and no launcher record or, when `reused`, one whose worker
+/// ended and whose id went to the process now in the worktree.
+fn holds_recovery(reused: bool) {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    let dir = f.paths.root.join("worktrees").join(&attempt);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // The manager dies with neither the store nor the launcher holding a live group for
+    // the attempt. A process of ours works in its worktree: the worker, or an editor
+    // someone opened there after the crash. Nothing tells them apart, so it is left alone.
+    let began = epoch_now();
+    let mut editor = in_group(&dir);
+    if reused {
+        // The record names the editor's id with the worker's earlier start.
+        launch_record(&f, &attempt, editor.id(), born(editor.id()) - 1);
+    }
+    drop(resident);
+    began_at(&f, &attempt, began);
+    assert_eq!(
+        read::get_attempt(&f.conn, &attempt).unwrap().unwrap().pgid,
+        None
+    );
+    pool.busy.set(true);
+    let opened = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).map(drop);
+    let alive = editor.try_wait().unwrap().is_none();
+    editor.kill().unwrap();
+    editor.wait().unwrap();
+    assert!(alive);
+    assert!(opened.is_err());
+    assert_eq!(row(&f, CARD).state, "running");
+    let held = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert!(held.ended_at.is_none());
+
+    // Once it has ended, recovery goes ahead without a second attempt.
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    restarted.step(&mut judge).unwrap();
+    let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("superseded"));
+    assert!(!old.counts_as_failure);
+    assert_eq!(pool.starts.borrow().len(), 1);
+    // Its directory is kept for inspection and swept later, like a failed final snapshot.
+    let kept = read::kv_get(&f.conn, "attempts:kept_worktrees")
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept[attempt.as_str()]["card"], CARD);
+    assert!(dir.is_dir());
+}
+
+#[test]
+fn a_worker_left_before_its_group_was_recorded_is_found_by_its_launch_record() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    let dir = f.paths.root.join("worktrees").join(&attempt);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // The manager dies after the launcher recorded its worker and before the store held
+    // the worker's group. Later someone opens an editor in the same worktree.
+    let began = epoch_now();
+    let child = in_group(&dir);
+    launch_record(&f, &attempt, child.id(), born(child.id()));
+    let editor = in_group(&dir);
+    let editor_group = i32::try_from(editor.id()).unwrap();
+    drop(resident);
+    let reaper = reap(child);
+    let editor = reap(editor);
+    began_at(&f, &attempt, began);
+    assert_eq!(
+        read::get_attempt(&f.conn, &attempt).unwrap().unwrap().pgid,
+        None
+    );
+
+    pool.busy.set(true);
+    let opened = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed);
+    let ended = editor
+        .recv_timeout(std::time::Duration::from_millis(200))
+        .ok();
+    if ended.is_none() {
+        // SAFETY: a plain signal to the group of the editor this test started.
+        unsafe {
+            libc::killpg(editor_group, libc::SIGKILL);
+        }
+        editor.recv().unwrap();
+    }
+    let mut restarted = opened.unwrap();
+    let status = reaper
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the orphaned worker is still running");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert_eq!(ended, None, "the editor was taken for the worker");
+    restarted.step(&mut judge).unwrap();
+    let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("superseded"));
+    assert!(!old.counts_as_failure);
+    assert_eq!(pool.starts.borrow().len(), 1);
+    // Its directory is kept for inspection and swept later, like a failed final snapshot.
+    let kept = read::kv_get(&f.conn, "attempts:kept_worktrees")
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept[attempt.as_str()]["card"], CARD);
+    assert!(dir.is_dir());
 }
 
 #[test]
@@ -892,4 +1470,88 @@ fn restart_replays_the_durable_end_mark_after_a_failed_close() {
         1
     );
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn a_worker_group_left_by_a_crashed_manager_is_stopped_and_recovered() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    let dir = f.paths.root.join("worktrees").join(&attempt);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // A worker of this attempt in its own group. Like Codex, it names its worktree only
+    // as its working directory, never on its command line.
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .current_dir(&dir)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = i64::from(child.id());
+    pool.groups.borrow_mut().push((attempt.clone(), pgid));
+    resident.step(&mut judge).unwrap();
+    let row = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(row.pgid, Some(pgid));
+    // The manager dies; its worker lives on.
+    drop(resident);
+    let reaper = reap(child);
+
+    pool.busy.set(true);
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let status = reaper
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the orphaned worker is still running");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    restarted.step(&mut judge).unwrap();
+    let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("superseded"));
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn a_reused_group_id_is_left_alone_and_does_not_block_recovery() {
+    use std::os::unix::process::CommandExt;
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    // Another program now holds the recorded group id.
+    let mut stranger = std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 300"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = i64::from(stranger.id());
+    pool.groups.borrow_mut().push((attempt.clone(), pgid));
+    resident.step(&mut judge).unwrap();
+    drop(resident);
+
+    pool.busy.set(true);
+    let opened = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed);
+    let alive = stranger.try_wait().unwrap().is_none();
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
+    assert!(alive);
+    opened.unwrap().step(&mut judge).unwrap();
+    let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("superseded"));
 }

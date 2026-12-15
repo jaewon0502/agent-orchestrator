@@ -26,6 +26,10 @@ use seat::Seat;
 
 type Result<T> = std::result::Result<T, WorkerFailure>;
 type Observer<G> = fn(&Path, &str, &str, &Path, u32) -> Option<G>;
+/// Hands each turn's leader, worker or judge, which leads its own process
+/// group, to the supervisor right after the spawn so a stop or a shed can end
+/// that group (§11.2, §17.5). The guard it returns leaves before the reap.
+type Enter = Box<dyn Fn(u32) -> Option<Box<dyn Send>> + Send>;
 
 const PROBE_BUDGET: Duration = Duration::from_secs(30);
 const USAGE: &[&str] = &["usage", "--output-format", "json"];
@@ -97,6 +101,7 @@ pub struct Subscription<A, G> {
     session: Session<A>,
     card: String,
     observe: Observer<G>,
+    enter: Option<Enter>,
     google: Option<Reservation>,
     consumed: bool,
 }
@@ -217,9 +222,21 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             session,
             card: card.into(),
             observe,
+            enter: None,
             google,
             consumed: false,
         }))
+    }
+
+    /// Call `enter` with each turn's leader right after it spawns. Its guard
+    /// drops before the leader is reaped.
+    #[must_use]
+    pub fn with_group(
+        mut self,
+        enter: impl Fn(u32) -> Option<Box<dyn Send>> + Send + 'static,
+    ) -> Self {
+        self.enter = Some(Box::new(enter));
+        self
     }
 
     fn invoke_role(
@@ -253,14 +270,16 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         let seen = Cell::new(false);
         let result = run.supervise(&launch, google, || {
             // A stop that arrived during preparation prevents the last
-            // handoff. Once spawned, drain this turn under its own deadline.
+            // handoff. Once spawned, drain this turn under its own deadline
+            // unless the supervisor ends the group it entered.
             stop(&run.paths)?;
             process::run(
                 &mut cmd,
                 input.as_bytes(),
                 req.timeout.saturating_sub(started.elapsed()),
                 |pid| {
-                    if role == Role::R1 {
+                    let entered = self.enter.as_ref().and_then(|enter| enter(pid));
+                    let observed = if role == Role::R1 {
                         (self.observe)(
                             &run.paths.root,
                             run.adapter.harness(),
@@ -270,7 +289,8 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                         )
                     } else {
                         None
-                    }
+                    };
+                    (observed, entered)
                 },
                 |line| {
                     stream.line(&run.adapter, &launch, line)?;

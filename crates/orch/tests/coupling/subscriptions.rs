@@ -3,6 +3,7 @@
 
 use super::codex::{Scratch, compile_fake, private_dir, repository};
 use WorkerFailure::{AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient};
+use orch::workers::group::Group;
 use orch::workers::{BindingResult, Bindings, Bound};
 use orch_adapter_agy::AgyAdapter;
 use orch_adapter_claude::ClaudeAdapter;
@@ -22,6 +23,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 fn install(paths: &StatePaths, harness: &str, version: &str) -> PathBuf {
     let cli = private_dir(paths.root.join("cli"));
@@ -62,7 +64,13 @@ fn observe(root: &Path, harness: &str, card: &str, workdir: &Path, pid: u32) -> 
     Some(())
 }
 
-fn bind(paths: &StatePaths, card: &str, offering: &Offering) -> BindingResult {
+// As the managed factories do: each leader enters the binding's group.
+fn enter(group: &Arc<Group>) -> impl Fn(u32) -> Option<Box<dyn Send>> + Send + 'static {
+    let group = Arc::clone(group);
+    move |leader| group.enter(leader).map(|e| Box::new(e) as Box<dyn Send>)
+}
+
+fn bind(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) -> BindingResult {
     let account = paths.root.join("account");
     if offering.harness == "claude" {
         Ok(Subscription::bind(
@@ -74,7 +82,7 @@ fn bind(paths: &StatePaths, card: &str, offering: &Offering) -> BindingResult {
             Login::Claude,
             observe,
         )?
-        .map(|turn| Box::new(turn) as _))
+        .map(|turn| Box::new(turn.with_group(enter(group))) as _))
     } else {
         let login = Login::Google {
             slots: 2,
@@ -88,7 +96,7 @@ fn bind(paths: &StatePaths, card: &str, offering: &Offering) -> BindingResult {
         };
         Ok(
             Subscription::bind(paths, card, offering, AgyAdapter, &account, login, observe)?
-                .map(|turn| Box::new(turn) as _),
+                .map(|turn| Box::new(turn.with_group(enter(group))) as _),
         )
     }
 }
@@ -105,6 +113,8 @@ impl Adapter for Observe {
         let blocked = request.prompt.contains("BLOCKED_CASE");
         let response = self.0.invoke(request)?;
         assert!(matches!(self.0.workspace(offering), Err(Drift)));
+        // The turn's leader entered the group a stop or a shed ends.
+        assert!(self.0.group().take_spawned().is_some());
         let status = parse_worker_status(&response.message.as_str().into()).unwrap();
         assert_eq!(status.status, if blocked { "blocked" } else { "done" });
         assert_eq!(
@@ -126,7 +136,7 @@ impl Adapter for Observe {
 }
 
 fn google_admission(paths: &StatePaths, offering: &Offering) {
-    let reserve = || bind(paths, "C1", offering);
+    let reserve = || bind(paths, "C1", offering, &Arc::default());
     assert!(matches!(reserve(), Err(LoginRequired)));
     let home = private_dir(private_dir(paths.root.join("agy-homes")).join("1"));
     let mode = paths.root.join("fixture-mode");
@@ -204,7 +214,10 @@ fn exercise(harness: &str) {
     let exe = install(&paths, harness, version);
     let mut other = offering.clone();
     other.limit_owner = "other:subscription".into();
-    assert!(matches!(bind(&paths, "C1", &other), Err(Drift)));
+    assert!(matches!(
+        bind(&paths, "C1", &other, &Arc::default()),
+        Err(Drift)
+    ));
     fs::write(paths.stop_request(), "").unwrap();
     assert!(reserve().unwrap().is_none());
     fs::remove_file(paths.stop_request()).unwrap();
@@ -241,6 +254,7 @@ fn exercise(harness: &str) {
             base_sha: &base,
             start_tree: &start,
             seed_tree: None,
+            stop: None,
         })
     };
     let wip = |attempt: &str| git.ref_value(&format!("{WIP_PREFIX}{attempt}")).unwrap();
@@ -326,12 +340,16 @@ fn exercise(harness: &str) {
             from_tree: &start,
             tree: &tree,
             diff: &diff,
+            rubric: "Block a change that breaks the card.",
         };
         let mut bound = reserve().unwrap().unwrap();
         let workspace = bound.workspace(&offering).unwrap();
-        blind::run(job, &format!("passed {case}"), &workspace, |req| {
+        let group = bound.group();
+        let verdict = blind::run(job, &format!("passed {case}"), &workspace, |req| {
             bound.invoke_verifier(req)
-        })
+        });
+        assert!(group.take_spawned().is_some(), "{case}");
+        verdict
     };
     let served_model = claude.then(|| offering.model.clone());
     assert_eq!(

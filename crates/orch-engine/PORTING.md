@@ -127,14 +127,22 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 | `tempfile` | `tempfile` | `orch-engine`, `orch-store`(dev), 어댑터 | `detect`·`cliver`·`gitops`·`runners` 임시 폴더와 전 크레이트 시험 |
 | `threading`, `queue`, `select`, `socket` | 표준 라이브러리 | `orch-engine`, `orch-client` | |
 | `secrets`, `uuid`, `datetime`, `shlex`, `configparser`, `difflib` | 표준 라이브러리·작은 자체 구현 | `orch-engine`, 어댑터 | `/dev/urandom`으로 토큰·UUIDv4, RFC3339 시각 변환, POSIX 셸 분리, pytest INI, 정책 unified diff. 별도 크레이트 없이 두어 `a2`에서 `Cargo.lock`이 바뀌지 않게 한다 |
-| `ast`, `tokenize` | 미정 | `orch-engine` | 6절 질문 1 |
+| `ast`, `tokenize` | 운영자 `python3` + 엔진에 실은 검사 스크립트(`manager/python_checks.py`) | `orch-engine` | 6절 질문 1의 (나). 검사마다 한 번 띄운다 |
 
 ## 6. 열린 질문
 
 1. **대상 저장소의 Python 소스 분석.** `checks/static.py`(1,354줄)와 `acceptance.py`는 사람 저장소의 Python 파일을 `ast`·`tokenize`로 해석한다. 선택지는 셋이다. (가) crates.io의 Python 해석기 크레이트: 새 문법에서 Python과 어긋날 위험이 있다. (나) 변경된 파일에 `.py`가 있을 때만 대상 저장소의 `python3`를 `-I -S`로 한 번 띄워(파일마다 띄우지 않고 stdin 배치 처리, 시간 제한·프로세스 그룹 종료) 엔진이 싣고 다니는 작은 검사 스크립트로 `ast`·`tokenize`를 돌린다: `ast`·PEP 263 인코딩 의미가 정확히 같고, Python 판이 이미 'R2의 Python이 관리 프로그램 것보다 새로우면 해석 못 함'(`python_unparsable`)을 걱정한 문제가 줄어든다. 저장소 코드는 실행하지 않지만 `-I -S`가 빠지면 가상 환경의 `.pth`가 돌 수 있으므로 이것을 시험으로 막고, Python 저장소인데 `python3`가 없으면 통과시키지 않고 `python_unparsable`로 실패한다(§27.8 '못 돌림 ≠ 통과'). (다) tree-sitter-python: C 빌드가 붙는다. S3에서 정하며 (나)를 먼저 검토한다.
+   - 2026-12-14 (나)로 정했다(PR #88). 비실행 단계는 검사마다 운영자 `python3`를 개인 복사 폴더에서 `-I -S -B -c`로 한 번 띄워 `static.scan`처럼 파일 전체를 해석하고 추가된 줄의 결과만 남긴다. 참조와 일부러 다른 점: 관리 프로그램이 아닌 운영자 Python의 문법 판과 `stdlib_module_names`를 쓴다. 색인용 다른 `.py`가 64 MiB를 넘으면 읽지 못한 것으로 본다. 로컬 Python이 없거나 Rust의 인코딩 선언 해석이 Python과 다르면 실패로 내지 않고 대기(Pending)로 둔다. 줄 규칙 실패가 이미 있어도 AST 검사를 돌려 실패 수가 참조와 같다.
+   - 적용 범위: `manager/python_checks.py`는 비실행 단계에서 바뀐 `.py` 파일이 있을 때만 쓰인다. 내용은 얼린 참조 `checks/static.py` 333–1186행과 `pipeline.repo_module_names`를 그대로 옮기고 한국어 메시지만 키로 바꾼 것이며, 엔진의 다른 곳은 Python을 띄우지 않는다. 새 동작은 이 파일에 넣지 않고 Rust 쪽(`manager/python.rs`)에 둔다.
+   - Python이 없을 때: 운영자 `python3`를 찾지 못하거나 띄우지 못하면 `.py` 변경의 검사는 완료되지 않은 것으로 남고 카드는 대기(Pending)에 머문다. 통과로 치지 않는다(§27.8 '못 돌림 ≠ 통과'). 시간 초과나 비정상 종료는 인프라 오류로 낸다.
+   - 기여 규칙과의 관계: AGENTS.md의 '새 코드는 전부 Rust'(2026-12-09 소유자 결정)에 대한 예외이며, 소유자 확인이 필요하다. 확인되지 않으면 이 AST 검사를 Rust로 옮기는 것이 대안이다(질문 1의 (가)·(다)).
 2. **P0 적합성·유료 시험 도구(`dev/`, 6,666줄).** CLI 동작을 보는 시험이라 언어와 상관없다. Python 판을 지울 때까지는 `orch-p0`를 그대로 쓰고, 지우는 PR 전에 `xtask`로 옮긴다([DESIGN.md](../../DESIGN.md) §28.1).
 3. **2026-12-07 점검에서 남은 소유자 결정 넷**(card_problem 보류의 unhold 거절, `blocked` 시도를 판정으로 보낼지, 단계 사다리 모양, 빈 후보의 수락 테스트만 병합)은 핵심 관리 루프 동작에 걸리므로 S5a 착수 전에 다시 꺼내 확정한다.
 4. **팀 B 합류 지점(S0b, S2b, S4).** `orch-harness`의 `WorkerAdapter` trait·정규화 이벤트(S0b)와 `orch-client`의 유닉스 소켓 전송·`ux_lease` 경계(S2b)는 `orch-adapter-codex`·`orch-tui` `EngineLink`와 맞물리므로 `c/` PR에서 팀 B와 먼저 맞춘다. S4 어댑터 이식 전에는 팀 B의 Python 판 실제 CLI 첫 실행 기록(결정 기록 4절 4번)을 받아 반영한다.
+5. **관리자 감시가 관리자를 알아보는 방법(`manager/watch.rs`).** `is_our_manager`는 `ps` 명령줄을 공백으로 나눈 결과가 실제 실행 형태(`PYTHON [옵션] -m orch.manager`, `orch __manager --resident-local REPO PYTHON`)와 정확히 맞을 때만 관리자로 본다(`tests/watch_parity.rs` GA-1~GA-3, PR #101). 두 가지가 남았다.
+   - 경로에 공백이 있으면 진짜 관리자도 알아보지 못한다. `ps`는 인자를 공백으로 이어 붙여 보여 주므로 `My Projects/.venv/bin/python` 같은 인터프리터, 그런 폴더에서 `cargo run`으로 띄운 `orch`, 공백이 든 `PYTHON` 인자는 원래 인자로 되돌릴 수 없다. 이때 감시는 "no live manager"로 판정해 신호를 보내지 않는다. 하트비트가 멈춘 관리자를 끝내지 못하니 launchd `KeepAlive`가 다시 띄워 주지도 않는다. 참조 구현은 이런 실행도 관리자로 봤다. uv가 관리하는 Python으로 만든 가상 환경은 `ps`에 가상 환경 경로가 그대로 찍혀 영향을 받고, Homebrew·Xcode 프레임워크 빌드와 그것으로 만든 가상 환경은 공백 없는 `Python.app` 경로가 찍혀 영향이 없다.
+   - 같은 사용자의 다른 진짜 관리자가 오래된 잠금의 pid를 다시 쓰면 구별하지 못한다. 다른 설치의 `python -m orch.manager`나 다른 저장소의 `orch __manager --resident-local R2 /abs/python`이 그렇다. 참조 구현도 같다.
+   - 고칠 방향은 둘이다. `ps` 대신 커널에서 인자를 하나씩 읽거나(macOS `sysctl` `KERN_PROCARGS2`, Linux `/proc/PID/cmdline`, 둘 다 NUL로 나뉜다), 프로세스 시작 시각을 잠금 파일 시각과 비교한다. 어느 쪽이든 `ProcRow`와 `peercheck`의 프로세스 표를 같이 고쳐야 한다. Rust 감시에는 아직 실제 `Runtime` 구현이 없으니 연결할 때 정하고, 그때까지는 모호하면 신호를 보내지 않는 쪽을 유지한다.
 
 ## 7. 검증
 
