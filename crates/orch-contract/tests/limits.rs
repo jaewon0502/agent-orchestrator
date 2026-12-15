@@ -166,3 +166,66 @@ fn derived_rows_encode() {
         assert_eq!(back, row);
     }
 }
+
+/// The row of an observation that tells nothing: unknown, no usage, the cap kept, encodable.
+fn assert_unknown_and_encodable(row: &LimitRow, what: &str) {
+    assert_eq!(row.knowledge, QuotaKnowledge::Unknown, "{what}");
+    assert_eq!(row.used_pct, None, "{what}");
+    assert_eq!(row.concurrency_cap, Some(1), "{what}");
+    let text = serde_json::to_string(row).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let back: LimitRow = serde_json::from_str(&text).unwrap();
+    assert_eq!(&back, row, "{what}");
+}
+
+#[test]
+fn a_usage_whose_percentage_overflows_is_unknown_and_the_row_still_encodes() {
+    // f64::MAX / 10 is a finite JSON number, and * 100 overflows to infinity.
+    let mut o = obs(Some(T0 + HOUR));
+    o.used_frac = f64::MAX / 10.0;
+    let o: LimitObservation = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
+    assert_eq!(knowledge_at(&o, T0 + 1.0), QuotaKnowledge::Unknown);
+    let row = row_at(&o, T0 + 1.0);
+    assert_unknown_and_encodable(&row, "used_frac = f64::MAX / 10");
+    assert_eq!(row.window.as_deref(), Some("weekly"));
+}
+
+#[test]
+fn a_time_or_usage_that_is_not_finite_or_a_negative_usage_tells_nothing() {
+    type Spoil = fn(&mut LimitObservation);
+    let cases: [(&str, Spoil); 8] = [
+        ("observed_at = +inf", |o| o.observed_at = f64::INFINITY),
+        ("observed_at = -inf", |o| o.observed_at = f64::NEG_INFINITY),
+        ("observed_at = NaN", |o| o.observed_at = f64::NAN),
+        ("resets_at = NaN", |o| o.resets_at = Some(f64::NAN)),
+        ("resets_at = +inf", |o| o.resets_at = Some(f64::INFINITY)),
+        ("used_frac = NaN", |o| o.used_frac = f64::NAN),
+        ("used_frac = +inf", |o| o.used_frac = f64::INFINITY),
+        ("used_frac = -0.5", |o| o.used_frac = -0.5),
+    ];
+    for (what, spoil) in cases {
+        for (now, age) in [(T0 + 1.0, "fresh"), (T0 + 2.0 * HOUR, "old")] {
+            let mut o = obs(Some(T0 + 5.0 * HOUR));
+            spoil(&mut o);
+            let what = format!("{what}, {age}");
+            assert_eq!(knowledge_at(&o, now), QuotaKnowledge::Unknown, "{what}");
+            let row = row_at(&o, now);
+            assert_unknown_and_encodable(&row, &what);
+            assert_eq!(row.window.as_deref(), Some("weekly"), "{what}");
+            assert!(row.resets_at.is_none_or(f64::is_finite), "{what}");
+            assert!(row.observed_at.is_none_or(f64::is_finite), "{what}");
+        }
+    }
+}
+
+#[test]
+fn an_observation_of_another_account_counts_as_none() {
+    let mut o = obs(Some(T0 + HOUR));
+    o.account = "acct-other".into();
+    for now in [T0 + 1.0, T0 + 2.0 * HOUR] {
+        assert_eq!(
+            row_at(&o, now),
+            derive_limit_row(&account(), None, Some(1), now),
+            "acct-a's row must not carry acct-other's usage"
+        );
+    }
+}
