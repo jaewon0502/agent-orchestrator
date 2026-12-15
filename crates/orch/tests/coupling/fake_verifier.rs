@@ -93,6 +93,10 @@ fn main() -> io::Result<()> {
     let text = report.replace('"', "\\\"");
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
+    // SILENT stands for a CLI that started its turn and failed without an answer.
+    if prompt.contains("SILENT") {
+        std::process::exit(1);
+    }
     println!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{text}"}}}}"#);
     // The CLI's totals are inclusive: 120 input tokens, 20 of them cached, and 30 output
     // tokens, 5 of them reasoning. NO_USAGE stands for a CLI that reports none.

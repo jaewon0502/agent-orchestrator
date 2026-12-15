@@ -293,6 +293,14 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     assert_eq!(judge.details(), Default::default());
     // The CLI answered: the refused decision still spent its tokens for the ledger (§12).
     assert_eq!(judge.spend(), reported);
+    // A CLI that started and failed without an answer gets one 0-token row, as judging.py
+    // `_record_judge_run` writes for every started run; not the earlier run's usage.
+    assert_eq!(
+        judge.try_judge(job(), "passed SILENT"),
+        Err(WorkerFailure::Transient)
+    );
+    assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), Some(Usage::default()));
     // A CLI that reports no usage is recorded as 0 tokens, as the reference records it
     // (judging.py `_record_judge_run`, `u.input_tokens if u else 0`): the ledger's token
     // columns are NOT NULL and cannot say "not reported".
@@ -313,10 +321,39 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     );
     assert_eq!(judge.spend(), None);
     second.unlock().unwrap();
+    // A pending stop refuses the run before its CLI starts, so it has no row either.
+    let state = orch_engine::state::StatePaths::new(private_dir(root.0.join("state")));
+    fs::write(state.stop_request(), "").unwrap();
+    let mut stopped = Verifier::new(&exe, &seats).with_stop(&state);
+    assert_eq!(
+        stopped.try_judge(job(), "passed"),
+        Err(WorkerFailure::Transient)
+    );
+    assert_eq!(stopped.spend(), None);
+    // The CLI started and named another model. The adapter drops that report, so the run
+    // counts as one that never answered: 0 tokens.
     assert_eq!(
         judge.try_judge(job(), "passed DRIFT"),
         Err(WorkerFailure::Drift)
     );
+    assert_eq!(judge.spend(), Some(Usage::default()));
+    // An offering this verifier cannot run is refused before launch: no row, and not the
+    // earlier run's.
+    let other = Offering {
+        route: "codex_api".into(),
+        ..offering.clone()
+    };
+    assert_eq!(
+        judge.try_judge(
+            Review {
+                offering: &other,
+                ..job()
+            },
+            "passed"
+        ),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.spend(), None);
     assert_eq!(git.rev_parse(MAIN_REF).unwrap(), base);
     assert_eq!(
         fs::read_to_string(source.join("notes.txt")).unwrap(),
