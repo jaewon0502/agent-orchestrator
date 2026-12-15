@@ -56,7 +56,8 @@ pub enum WorkerFailure {
     Snapshot,
     SensitiveOutput,
     /// A judge's pass that cannot be shown to cover the whole change: the
-    /// prompt left files out and the adapter reports no reads (DN-26).
+    /// prompt left out a file the judge did not read in the snapshot, or one
+    /// it could not name (DN-26).
     Unverified,
     /// A judge's PASS that lists a high finding contradicts itself (DN-08).
     PassWithHigh,

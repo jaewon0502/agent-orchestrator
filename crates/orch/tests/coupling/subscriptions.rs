@@ -2,11 +2,13 @@
 //! Bind only synthetic accounts and slot counts. No live detection or DB lookup.
 
 use super::codex::{Scratch, compile_fake, private_dir, repository};
-use WorkerFailure::{AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient};
+use WorkerFailure::{
+    AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient, Unverified,
+};
 use orch::verifier::ManagedJudge;
 use orch::workers::group::Group;
 use orch::workers::{BindingResult, Bindings, Bound, agy_with, claude_with};
-use orch_engine::gitops::WIP_PREFIX;
+use orch_engine::gitops::{CollectOpts, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::ports::{
     LiveJudge, Review, Verdict, Work, WorkResult, Worker, WorkerFailure,
@@ -355,15 +357,23 @@ fn exercise(harness: &str) {
     ));
     // The last run's usage for its ledger row and whether its init settled the gate.
     let last = RefCell::new((None, false));
-    let review = |case: &str| {
+    let review_of = |case: &str, tree: &str, diff: &[u8]| {
         let mut judge = judge.borrow_mut();
-        let verdict = judge.try_judge(job(), &format!("passed {case}"));
+        let verdict = judge.try_judge(
+            Review {
+                tree,
+                diff,
+                ..job()
+            },
+            &format!("passed {case}"),
+        );
         // The run's leader entered its own group, whose PID report is still there.
         let group = BOUND.take().unwrap();
         assert!(group.take_spawned().is_some(), "{case}");
         *last.borrow_mut() = (judge.spend(), group.take_initialized());
         verdict.map(|v| (v, judge.details()))
     };
+    let review = |case: &str| review_of(case, &tree, &diff);
     let served_model = claude.then(|| offering.model.clone());
     // judging.py `_record_judge_run`: an answered run's row has the usage it
     // reported, PASS or FAIL.
@@ -406,6 +416,26 @@ fn exercise(harness: &str) {
         "BAD_STATUS",
     ] {
         assert_eq!(review(case), Err(Transient), "{case}");
+    }
+    // DN-26: a diff cut after notes.txt. The pass stands only when the
+    // judge's turn reports a clean read of the cut file in its snapshot.
+    let source = root.0.join("source");
+    fs::write(source.join("notes.txt"), "new notes\n").unwrap();
+    fs::write(source.join("zbig.txt"), "big line\n".repeat(20_000)).unwrap();
+    let cut = git.collect_tree(&source, &CollectOpts::default()).unwrap();
+    let cut_diff = git.diff_text::<&str>(&start, &cut, &[]).unwrap();
+    assert_eq!(review_of("", &cut, &cut_diff), Err(Unverified));
+    // An empty call id names no call (judge.files_read, `if ev.id`).
+    assert_eq!(
+        review_of("CUT_READ_EMPTY_ID", &cut, &cut_diff),
+        Err(Unverified)
+    );
+    let (verdict, _) = review_of("CUT_READ", &cut, &cut_diff).unwrap();
+    assert!(verdict.pass);
+    if !claude {
+        // agy's first step, index 0, is an id like any other.
+        let (verdict, _) = review_of("CUT_READ_STEP0", &cut, &cut_diff).unwrap();
+        assert!(verdict.pass);
     }
     if claude {
         assert_eq!(review("WRONG_MODEL"), Err(Drift));
