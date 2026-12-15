@@ -215,8 +215,8 @@ pub struct ParamSpec {
     pub choices: Vec<ChoiceOption>,
 }
 
-/// DESIGN.md §27.4 `ActionSpec`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// DESIGN.md §27.4 `ActionSpec`. `Serialize` and the rule both ways are in `rules.rs`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, try_from = "ActionSpecWire")]
 pub struct ActionSpec {
