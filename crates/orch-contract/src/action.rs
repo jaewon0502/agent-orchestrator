@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use std::collections::BTreeMap;
 
-/// DESIGN.md §27.5 `ActionRequest`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// DESIGN.md §27.5 `ActionRequest`. `Serialize`, `new` and the rule both ways are in `rules.rs`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "ActionRequestWire")]
 pub struct ActionRequest {
     pub request_id: String,

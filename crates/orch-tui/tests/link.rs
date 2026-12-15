@@ -2,7 +2,8 @@
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, EngineState, Expect,
-    QuotaKnowledge, Snapshot, TargetRef, TodoKind, Urgency, UxEvent, UxEventBody, ids::Kind,
+    QuotaKnowledge, Snapshot, TargetRef, TodoItem, TodoKind, Urgency, UxEvent, UxEventBody,
+    ids::Kind,
 };
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, LinkError, Sync};
@@ -539,5 +540,131 @@ fn a_valid_item_version_never_authorizes_another_card_or_approval() {
         // The test scenario has no scripted answer. Only the valid request reaches it.
         assert_eq!(link.act(&req).unwrap().status, ActionStatus::Rejected);
         assert_eq!(link.client_mut().requests(), &[req]);
+    }
+}
+
+fn request(id: &str, row: Option<&TodoItem>, params: ActionParams) -> ActionRequest {
+    ActionRequest {
+        request_id: id.into(),
+        action: params.action(),
+        item_id: row.map(|i| i.item_id.clone()),
+        target: row.and_then(|i| i.target.clone()),
+        params,
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: row.map(|i| i.version),
+            blueprint: None,
+            merge_id: None,
+        },
+    }
+}
+
+fn row(s: &Snapshot, id: &str) -> TodoItem {
+    s.todo
+        .decide_now
+        .iter()
+        .chain(&s.todo.fyi)
+        .find(|i| i.item_id == id)
+        .unwrap()
+        .clone()
+}
+
+fn all(resume: bool) -> ActionParams {
+    let (scope, target) = ("all".into(), None);
+    if resume {
+        ActionParams::Resume { scope, target }
+    } else {
+        ActionParams::Pause { scope, target }
+    }
+}
+
+#[test]
+fn only_lifting_a_full_stop_needs_the_human_only_modal() {
+    let mut link = EngineLink::new(MockEngine::load("home_stopped").unwrap());
+    link.connect().unwrap();
+    assert_eq!(
+        link.stop_all("stop".into()).unwrap().status,
+        ActionStatus::Done
+    );
+    link.poll().unwrap();
+    let stopped = row(link.snapshot().unwrap(), "resume_all:all");
+    let reply = link.act(&request("resume-all", Some(&stopped), all(true)));
+    assert_eq!(reply.unwrap().status, ActionStatus::NeedsConfirm);
+    assert!(link.challenge().unwrap().human_only);
+    let id = link.challenge().unwrap().challenge_id.clone();
+    let now = link.client_mut().now();
+    let reply = link.confirm(&id, "confirm".into(), now).unwrap();
+    assert_eq!(reply.status, ActionStatus::Done);
+    link.poll().unwrap();
+
+    // An ordinary queue pause is lifted with a plain Enter, and the link stays writable.
+    let reply = link.act(&request("pause", None, all(false)));
+    assert_eq!(reply.unwrap().status, ActionStatus::Done);
+    link.poll().unwrap();
+    let paused = row(link.snapshot().unwrap(), "resume_pause:all");
+    let reply = link.act(&request("resume-pause", Some(&paused), all(true)));
+    assert_eq!(reply.unwrap().status, ActionStatus::Done);
+    assert!(link.writable() && link.challenge().is_none());
+    link.poll().unwrap();
+    assert_eq!(link.snapshot().unwrap().engine.state, EngineState::Running);
+
+    // The earlier card stop is lifted the same way.
+    let card = row(link.snapshot().unwrap(), "resume_scope:C00024");
+    let params = ActionParams::Resume {
+        scope: "card".into(),
+        target: Some("C00024".into()),
+    };
+    let reply = link.act(&request("resume-card", Some(&card), params));
+    assert_eq!(reply.unwrap().status, ActionStatus::Done);
+    assert!(link.writable());
+    assert_eq!(link.client_mut().requests().len(), 6);
+}
+
+fn reply(human_only: Option<bool>) -> Value {
+    match human_only {
+        None => json!({"request_id": "", "status": "done"}),
+        Some(human_only) => json!({"request_id": "", "status": "needs_confirm",
+            "challenge": {"challenge_id": "ch-x", "op": "resume",
+                "op_label": {"key": "confirm.resume_all", "args": {}, "text_args": {}},
+                "human_only": human_only, "expires_at": 1765400120.0}}),
+    }
+}
+
+#[test]
+fn a_full_stop_in_the_snapshot_keeps_the_human_only_modal_for_any_resume_row_or_reply() {
+    let mut link = EngineLink::new(MockEngine::load("home_stopped").unwrap());
+    link.connect().unwrap();
+    link.stop_all("stop".into()).unwrap();
+    link.poll().unwrap();
+    let stopped = link.snapshot().unwrap().clone();
+    assert!(stopped.engine.stops.iter().any(|s| s.scope == "all"));
+    // Rows that understate the policy: the real one, one relabelled as an ordinary pause, or none.
+    let mut relabelled = row(&stopped, "resume_all:all");
+    relabelled.actions[0].human_only = false;
+    relabelled.actions[0].needs_confirm = false;
+    let mut pause_row = relabelled.clone();
+    pause_row.kind = TodoKind::ResumePause;
+    for shown in [None, Some(relabelled), Some(pause_row)] {
+        let mut s = stopped.clone();
+        // Without the scenario's `quota`, the Mock refuses derived limit rows in a snapshot.
+        s.limits.clear();
+        s.todo.decide_now.retain(|i| i.item_id != "resume_all:all");
+        s.todo.decide_now.extend(shown.clone());
+        for human_only in [None, Some(false), Some(true)] {
+            let data = json!({"about": "full stop", "snapshot": s,
+                "responses": [{"match": {"action": "resume"}, "response": reply(human_only)}]});
+            let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+            link.connect().unwrap();
+            let response = link.act(&request("resume", shown.as_ref(), all(true)));
+            if human_only == Some(true) {
+                assert_eq!(response.unwrap().status, ActionStatus::NeedsConfirm);
+                assert!(link.challenge().unwrap().human_only);
+            } else {
+                // The engine skipped or weakened the confirmation: fail closed.
+                assert_eq!(response, Err(LinkError::Protocol));
+                assert!(!link.writable() && link.challenge().is_none());
+            }
+            assert_eq!(link.client_mut().requests().len(), 1);
+        }
     }
 }

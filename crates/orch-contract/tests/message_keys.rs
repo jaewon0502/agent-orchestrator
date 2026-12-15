@@ -246,6 +246,12 @@ fn keys_of_one_family_take_the_argument_sets_the_design_gives_them() {
         suffixes("brief.landing.done_"),
         BTreeSet::from(["branch", "draft_pr", "main"])
     );
+    // The notice after undoing a goal landed on its branch names the branch as the landing did
+    // (U32 ②).
+    assert_eq!(
+        arg_set("brief.landing.reverted_branch"),
+        arg_set("brief.landing.done_branch")
+    );
     // A problem and its fix print the same facts (`Blocker`, the doctor's findings).
     for c in suffixes("onboard.fix.") {
         assert_eq!(
