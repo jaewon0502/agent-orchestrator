@@ -38,12 +38,6 @@ pub enum LinkError {
     Expired,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sync {
-    Snapshot,
-    Events(usize),
-}
-
 /// The two choices after a hillclimb goal exhausts its experiment budget (§25.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HillclimbChoice {
@@ -56,6 +50,12 @@ pub enum HillclimbChoice {
 pub enum LessonDecision {
     Accept,
     Dismiss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sync {
+    Snapshot,
+    Events(usize),
 }
 
 pub struct EngineLink<C> {
