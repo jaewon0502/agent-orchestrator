@@ -58,14 +58,29 @@ impl From<String> for UntrustedText {
 
 /// The report has no Debug implementation because its text is untrusted.
 /// Codex does not attest the serving model in this stream.
-pub struct Report {
-    pub text: UntrustedText,
+/// Controlled runs keep the text wrapped. The original launch methods return
+/// `Report<String>` for compatibility. The manager must sanitize it before display.
+pub struct Report<T = String> {
+    pub text: T,
     /// Per-turn counts, falling back to rollout totals only for this new, one-shot thread.
     pub usage: Option<Usage>,
     pub rollout_usage: Option<Usage>,
     pub limits: Vec<Limit>,
     /// A successful login probe alone cannot attest the billing route of a turn.
     pub rollout_reports_chatgpt: bool,
+}
+
+impl Report<UntrustedText> {
+    /// Keep the original engine boundary explicit. Never format the text here.
+    pub(crate) fn into_legacy(self) -> Report {
+        Report {
+            text: self.text.into_untrusted(),
+            usage: self.usage,
+            rollout_usage: self.rollout_usage,
+            limits: self.limits,
+            rollout_reports_chatgpt: self.rollout_reports_chatgpt,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -278,7 +293,7 @@ impl Turn {
         success: bool,
         stderr: &[u8],
         evidence: Rollout,
-    ) -> Result<Report, RunFailure> {
+    ) -> Result<Report<UntrustedText>, RunFailure> {
         let failure = self.failure.or_else(|| {
             let interrupted = self.reconnecting && !self.completed;
             if success {
