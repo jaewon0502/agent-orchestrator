@@ -26,7 +26,8 @@ anything here.
   of P0/P1a: the answer key for behavior, deleted in a separate PR once the Rust version passes
   the same e2e scenarios. Do not add third-party imports under `src/`, and change it only to
   keep `./verify.sh` green. Existing Python tools (`scripts/lane_guard.py` and the checks
-  `verify.sh` runs) stay until they need a change; then move them to `xtask` in Rust.
+  `verify.sh` runs) stay until they need a change; then move them to `xtask` in Rust. A small
+  security or correctness fix may go into the Python tool directly; record its port separately.
 - Python checks, while `src/orch/` exists: `ruff check src tests scripts` (ruff 0.17.6; line
   length 110; rules E, F, W, I, B, UP) and `./verify.sh` (ruff plus `scripts/test_parallel.py`,
   pytest 9.2.0). Run the files you touched first: `python3 -m pytest -q tests/test_x.py`. Some
@@ -126,7 +127,7 @@ anything here.
 - Assert on catalog keys, `TodoKind` and `Op` ids, not on Korean screen text (only b3's own
   wording tests read the text).
 - Markers: `macos` (skipped on Linux), `linux`, `slow`, `docker` (`ORCH_DOCKER_TESTS=1`),
-  `ux` (pty walkthroughs, `ORCH_UX_TESTS=1`), `needs`.
+  `needs`.
 
 ## Money, accounts and secrets
 
