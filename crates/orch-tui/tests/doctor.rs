@@ -90,7 +90,6 @@ fn inconsistent_reports_are_never_exposed_as_diagnostic_advice() {
         "extra argument",
         "account",
         "git",
-        "docker",
     ] {
         let mut link = report_fixture(|report| {
             let f = &mut report["findings"];
@@ -113,12 +112,38 @@ fn inconsistent_reports_are_never_exposed_as_diagnostic_advice() {
                     f[0]["fix"]["args"]["account"] = Value::Null;
                 }
                 "git" => report["git_ok"] = json!(false),
-                "docker" => report["docker"]["running"] = json!(true),
                 _ => f[4]["message"]["args"] = json!({"unexpected":true}),
             }
         });
         assert_eq!(link.doctor(), Err(LinkError::Protocol), "{fault}");
         assert!(link.snapshot().is_none());
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+// §27.10 does not say when the engine raises `docker_unavailable` (it may add a memory
+// floor), so neither the Docker fields nor that finding disconnect a report.
+#[test]
+fn docker_findings_follow_the_engine_rule_not_a_tui_rule() {
+    for case in ["running but too small", "down without a finding"] {
+        let mut link = report_fixture(|report| match case {
+            "running but too small" => {
+                report["docker"]["running"] = json!(true);
+                report["docker"]["memory_gib"] = json!(1.0);
+            }
+            _ => report["findings"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|f| f["code"] != "docker_unavailable"),
+        });
+        let report = link.doctor().unwrap();
+        let flagged = report
+            .findings
+            .iter()
+            .any(|f| f.code == "docker_unavailable");
+        assert_eq!(flagged, case == "running but too small", "{case}");
+        assert_eq!(report.docker.running, flagged, "{case}");
+        assert!(link.snapshot().is_some());
         assert!(link.client_mut().requests().is_empty());
     }
 }

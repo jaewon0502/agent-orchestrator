@@ -268,7 +268,8 @@ pub fn banner() -> Banner {
         banner_id: "s".to_owned(),
         kind: "s".to_owned(),
         message: message_ref(),
-        expires_at: Some(1.5),
+        // Later than every test event: an expired banner leaves the snapshot (DESIGN.md §27.6).
+        expires_at: Some(1.0e10),
     }
 }
 
@@ -1615,7 +1616,8 @@ pub fn peek_view() -> PeekView {
 pub fn raw_log_page() -> RawLogPage {
     RawLogPage {
         attempt_id: "s".to_owned(),
-        page: 1,
+        // Pages count from 0, so the only page of one is 0 (DESIGN.md §27.10).
+        page: 0,
         pages: 1,
         lines: vec![DisplayText::new("t", TextOrigin::Model)],
     }
