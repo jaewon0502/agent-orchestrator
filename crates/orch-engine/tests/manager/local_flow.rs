@@ -131,9 +131,10 @@ impl LiveJudge for Silent {
     }
 }
 
-/// A verifier whose adapter refused its turn after the CLI reported usage, as a Codex
-/// run whose rollout lacks turn_context (#142). The real `blind::run_measured` takes it.
-struct Measured(Option<orch_engine::manager::cli::Usage>);
+/// A verifier whose adapter refused its turn after the CLI reported usage (this input,
+/// 20 cached and 30 output tokens), as a Codex run whose rollout lacks turn_context
+/// (#142). The real `blind::run_measured` takes it.
+struct Measured(u64, Option<orch_engine::manager::cli::Usage>);
 
 impl LiveJudge for Measured {
     fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
@@ -144,7 +145,7 @@ impl LiveJudge for Measured {
             refuse_links_into: Vec::new(),
         };
         let spent = Usage {
-            input: 100,
+            input: self.0,
             cache_read: 20,
             output: 30,
             ..Usage::default()
@@ -152,12 +153,12 @@ impl LiveJudge for Measured {
         let refused = Failure::Spent(Box::new(Failure::Infra(WorkerFailure::Drift)), spent);
         let (result, usage) =
             orch_engine::manager::blind::run_measured(job, summary, &workspace, |_| Err(refused));
-        self.0 = usage;
+        self.1 = usage;
         result.map(|(verdict, _)| verdict)
     }
 
     fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
-        self.0.clone()
+        self.1.clone()
     }
 }
 
@@ -809,7 +810,7 @@ fn a_verifier_turn_refused_after_it_reported_usage_has_one_row_per_run() {
     };
     let f = Registered::new();
     assert_eq!(f.dispatch().unwrap(), Turn::Checking);
-    let mut judge = Measured(None);
+    let mut judge = Measured(100, None);
     for runs in 1..=2 {
         // A refusal (here any one, since this fixture has no admission to tell a
         // drift from a transient error): no verdict, still judging.
@@ -827,6 +828,26 @@ fn a_verifier_turn_refused_after_it_reported_usage_has_one_row_per_run() {
         // its CLI reported; a retry adds its own and never writes the first again.
         assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 100); runs]);
     }
+}
+
+#[test]
+fn a_refused_verifier_turn_keeps_the_largest_count_a_ledger_row_holds() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    // Team B's #146 review: a row stores each count as an i64, and finish_once skips a
+    // spend it cannot store. The largest count still has its row; codex.rs measures no
+    // count past it, so a started Codex run never reaches finish_once with one.
+    let mut judge = Measured(i64::MAX.unsigned_abs(), None);
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), i64::MAX)]);
 }
 
 #[test]

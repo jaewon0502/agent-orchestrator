@@ -343,6 +343,36 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         Err(WorkerFailure::Drift)
     );
     assert_eq!(judge.spend(), Some(Usage::default()));
+    // Team B's #146 review: the ledger writes each count as an i64. The largest one it
+    // holds is still the run's own row ...
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_CONTEXT MAX_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(
+        judge.spend(),
+        Some(Usage {
+            input: i64::MAX.unsigned_abs(),
+            output: 30,
+            ..Usage::default()
+        })
+    );
+    // ... and one past it is no measurement: the same refusal, and the started run's one
+    // 0-token row instead of none.
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_CONTEXT HUGE_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), Some(Usage::default()));
+    // An answer with such counts is refused as drift, as one with cached input past input,
+    // and has the same 0-token row rather than a verdict without one.
+    assert_eq!(
+        judge.try_judge(job(), "passed HUGE_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), Some(Usage::default()));
     // A later run with no seat reports nothing, not the earlier usage, which the engine
     // would otherwise write to the ledger a second time.
     second.try_lock().unwrap();
