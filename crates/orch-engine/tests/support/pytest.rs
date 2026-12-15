@@ -1,5 +1,6 @@
-//! Select an explicit test venv or make a private one from the CI tool cache.
+//! Select an explicit test venv or make a private one from `python3` with pytest.
 //! Never change permissions on a shared interpreter or install packages here.
+//! Without pytest these tests fail, unless `ORCH_SKIP_PYTEST_TESTS` asks to skip them.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,9 +25,24 @@ pub fn python() -> Option<Python> {
             _dir: None,
         });
     }
-    std::env::var_os("GITHUB_ACTIONS")?;
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        if std::env::var_os("ORCH_SKIP_PYTEST_TESTS").is_some() {
+            return None;
+        }
+        let found = Command::new("python3")
+            .args(["-I", "-B", "-c", "import pytest"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(
+            found,
+            "this test needs python3 with pytest: install pytest, set ORCH_TEST_PYTHON to such \
+             an interpreter, or set ORCH_SKIP_PYTEST_TESTS=1 to skip the pytest-backed tests"
+        );
+    }
     let dir = tempfile::tempdir().expect("private test venv");
-    // The tool cache can be group writable. --copies gives the fixture
+    // A CI tool cache can be group writable. --copies gives the fixture
     // its own executable, which must pass the normal mode checks. Share
     // only the packages installed for this job (including pinned pytest).
     let status = Command::new("python3")

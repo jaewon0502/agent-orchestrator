@@ -10,9 +10,11 @@ use serde_json::{Value, json};
 use super::attempt::INFRA_LIMIT;
 use super::codec::enum_text;
 use super::engine::{event, key, state};
+use super::handoff::Handoff;
 use super::holds::{hold, strike};
 use crate::events::Level;
 use crate::model::{Card, HoldKind};
+use crate::pystr::py_prefix;
 use crate::redact::redact;
 
 pub(super) const SNAPSHOT_FAILED: &str = "cannot collect result tree";
@@ -51,7 +53,7 @@ impl EndMark {
         }
     }
 
-    fn check(&self) -> bool {
+    pub fn check(&self) -> bool {
         self.outcome == Outcome::Succeeded
             && self.changed
             && self.result_tree.as_ref().is_some_and(|s| !s.is_empty())
@@ -65,7 +67,8 @@ impl EndMark {
         !self.leaked && (self.check() || self.blocked() || self.counts_as_failure)
     }
 
-    /// The end, its event, and the card/strike change are one transaction.
+    /// The end, its event, the handoff and the card/strike change are one transaction.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &self,
         tx: &Transaction<'_>,
@@ -73,17 +76,23 @@ impl EndMark {
         cards: &[Card],
         id: &str,
         source: Source<'_>,
+        handoff: Option<(Handoff, String)>,
         now: f64,
     ) -> Result<(), StoreError> {
         let reason = self
             .reason
             .as_deref()
-            .map(|s| redact(s).chars().take(500).collect::<String>());
+            .map(|s| py_prefix(&redact(s), 500).to_owned());
         let outcome = enum_text(&self.outcome);
         let (usage, level, payload) = match source {
+            // `_after_attempt`: a counted failure or a dropped leak is a warning.
             Source::Worker(served) => (
                 served,
-                Level::Info,
+                if self.leaked || self.counts_as_failure {
+                    Level::Warn
+                } else {
+                    Level::Info
+                },
                 json!({"outcome":outcome,"changed":self.changed}),
             ),
             Source::Restart => (
@@ -91,7 +100,7 @@ impl EndMark {
                 Level::Warn,
                 json!({
                     "outcome":outcome, "counts":self.counts_as_failure, "recovered":true,
-                    "reason":reason.as_deref().filter(|s| s.is_ascii()).map(|s| s.chars().take(300).collect::<String>())
+                    "reason":reason.as_deref().filter(|s| s.is_ascii()).map(|s| py_prefix(s, 300))
                 }),
             ),
         };
@@ -124,6 +133,9 @@ impl EndMark {
         )?;
         if self.check() {
             return state(tx, c, "checking", now);
+        }
+        if let Some((h, why)) = handoff {
+            h.save(tx, &why, now)?;
         }
         if !self.blocked() && !self.counts_as_failure {
             return self.infra(tx, c, id, now);
