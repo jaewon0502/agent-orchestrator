@@ -100,6 +100,14 @@ impl Group {
         Some(i64::from(first))
     }
 
+    /// Whether a leader entered: the turn's CLI was spawned. Unlike the two
+    /// reports it takes nothing, so a judge can ask after its run without hiding
+    /// the PID from recovery or the init from the admission gate.
+    #[must_use]
+    pub fn entered(&self) -> bool {
+        self.lock().first.is_some()
+    }
+
     /// The turn passed its init check: Codex when its leader enters, Claude and
     /// agy once their stream's init event is accepted. Entering alone never
     /// marks it, so a turn whose init never comes holds the gate its 2 minutes.

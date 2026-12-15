@@ -3,12 +3,14 @@
 
 use super::codex::{Scratch, compile_fake, private_dir, repository};
 use WorkerFailure::{AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient};
+use orch::verifier::ManagedJudge;
 use orch::workers::group::Group;
 use orch::workers::{BindingResult, Bindings, Bound, agy_with, claude_with};
 use orch_engine::gitops::WIP_PREFIX;
-use orch_engine::manager::blind;
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
-use orch_engine::manager::ports::{Review, Verdict, Work, WorkResult, Worker, WorkerFailure};
+use orch_engine::manager::ports::{
+    LiveJudge, Review, Verdict, Work, WorkResult, Worker, WorkerFailure,
+};
 use orch_engine::manager::worker_status::parse_worker_status;
 use orch_engine::mergeq::MAIN_REF;
 use orch_engine::model::{Card, CardKind, CardSpec, CardState};
@@ -62,10 +64,16 @@ fn observe(root: &Path, harness: &str, card: &str, workdir: &Path, pid: u32) -> 
     Some(())
 }
 
+thread_local! {
+    // The group `bind` last attached, for checks after a managed judge's run.
+    static BOUND: RefCell<Option<Arc<Group>>> = const { RefCell::new(None) };
+}
+
 // The managed factories' wiring past the login: a synthetic account, two
 // agy seats and this observer stand in for HOME, the applied policy and the
 // live registration.
 fn bind(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) -> BindingResult {
+    BOUND.set(Some(Arc::clone(group)));
     let account = paths.root.join("account");
     if offering.harness == "claude" {
         claude_with(paths, card, offering, group, &account, observe)
@@ -324,28 +332,48 @@ fn exercise(harness: &str) {
         CardSpec::new("hidden-slug", CardKind::Chore, "Review", "Check notes"),
         CardState::Judging,
     );
+    let job = || Review {
+        git: &git,
+        card: &card,
+        goal_prompt: "Document the work",
+        attempt_id: "hidden-attempt",
+        offering: &offering,
+        from_tree: &start,
+        tree: &tree,
+        diff: &diff,
+        rubric: "Block a change that breaks the card.",
+    };
+    // Review as the manager does: ManagedJudge binds the offering and runs the
+    // read-only turn under the stop watch.
+    let judge = RefCell::new(ManagedJudge::with_bindings(
+        &paths,
+        Bindings {
+            claude: Some(bind),
+            agy: Some(bind),
+            codex: None,
+        },
+    ));
+    // The last run's usage for its ledger row and whether its init settled the gate.
+    let last = RefCell::new((None, false));
     let review = |case: &str| {
-        let job = Review {
-            git: &git,
-            card: &card,
-            goal_prompt: "Document the work",
-            attempt_id: "hidden-attempt",
-            offering: &offering,
-            from_tree: &start,
-            tree: &tree,
-            diff: &diff,
-            rubric: "Block a change that breaks the card.",
-        };
-        let mut bound = reserve().unwrap().unwrap();
-        let workspace = bound.workspace(&offering).unwrap();
-        let group = bound.group();
-        let verdict = blind::run(job, &format!("passed {case}"), &workspace, |req| {
-            bound.invoke_verifier(req)
-        });
+        let mut judge = judge.borrow_mut();
+        let verdict = judge.try_judge(job(), &format!("passed {case}"));
+        // The run's leader entered its own group, whose PID report is still there.
+        let group = BOUND.take().unwrap();
         assert!(group.take_spawned().is_some(), "{case}");
-        verdict
+        *last.borrow_mut() = (judge.spend(), group.take_initialized());
+        verdict.map(|v| (v, judge.details()))
     };
     let served_model = claude.then(|| offering.model.clone());
+    // judging.py `_record_judge_run`: an answered run's row has the usage it
+    // reported, PASS or FAIL.
+    let answered = Some(Usage {
+        input: 100,
+        output: 20,
+        cache_read: 10,
+        cache_write: 0,
+        served_model: served_model.clone(),
+    });
     assert_eq!(
         review(""),
         Ok((
@@ -356,6 +384,7 @@ fn exercise(harness: &str) {
             Default::default()
         ))
     );
+    assert_eq!(last.take(), (answered.clone(), true));
     let (verdict, (findings, tests)) = review("FAIL_CASE").unwrap();
     assert_eq!(
         verdict,
@@ -366,6 +395,7 @@ fn exercise(harness: &str) {
     );
     assert_eq!(findings[0]["path"], "notes.txt");
     assert_eq!(tests, ["assert False"]);
+    assert_eq!(last.take(), (answered.clone(), true));
     assert_eq!(review("OUTSIDE"), Err(Drift));
     assert_eq!(review("WRITER_TOOL"), Err(Drift));
     for case in [
@@ -379,7 +409,60 @@ fn exercise(harness: &str) {
     }
     if claude {
         assert_eq!(review("WRONG_MODEL"), Err(Drift));
-    } else {
+        // The refused answer still spent its tokens, under the model that served it.
+        let served = Usage {
+            served_model: Some("other".into()),
+            ..answered.clone().unwrap()
+        };
+        assert_eq!(last.take(), (Some(served), true));
+    }
+    // A leader that entered and gave no answer, its init refused or never sent,
+    // has one 0-token row, as the reference writes one for every spawned run
+    // (`jr.started`); neither init settles the admission gate.
+    for case in ["BAD_INIT", "NO_INIT"] {
+        assert_eq!(review(case), Err(Drift), "{case}");
+        assert_eq!(last.take(), (Some(Usage::default()), false), "{case}");
+    }
+    // Bound but refused before its leader spawned (a worker's WIP tree is not a
+    // reviewable change): no row, and not the last run's 0-token one.
+    let commit = wip("A1").unwrap();
+    assert_eq!(
+        judge.borrow_mut().try_judge(
+            Review {
+                tree: &commit,
+                ..job()
+            },
+            "passed"
+        ),
+        Err(Drift)
+    );
+    let group = BOUND.take().unwrap();
+    assert!(group.take_spawned().is_none());
+    assert_eq!(judge.borrow().spend(), None);
+    // A stop ends the running review (§11.2), which then has a 0-token row; the
+    // fixture would answer PASS only after two minutes.
+    let hanging = paths.root.join("hanging");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !hanging.exists() {
+                assert!(std::time::Instant::now() < until, "the review never ran");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            fs::write(paths.stop_request(), "").unwrap();
+        });
+        assert_eq!(review("HANG"), Err(Transient));
+    });
+    assert_eq!(last.take().0, Some(Usage::default()));
+    // With the stop pending, the next review never launches: no row, and not
+    // the last run's.
+    let mut stopped = judge.borrow_mut();
+    assert_eq!(stopped.try_judge(job(), "passed"), Err(Transient));
+    assert_eq!(stopped.spend(), None);
+    assert!(BOUND.take().is_none());
+    drop(stopped);
+    fs::remove_file(paths.stop_request()).unwrap();
+    if !claude {
         assert!(!paths.root.join("agy-homes/1/memory").exists());
     }
     assert!(!paths.root.join("observed").exists());

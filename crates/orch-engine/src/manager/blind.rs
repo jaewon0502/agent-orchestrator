@@ -439,6 +439,29 @@ pub fn run(
     Ok((Verdict { pass, served_model }, details))
 }
 
+/// [`run`], also returning the usage the CLI reported when it answered. An answer that
+/// `run` then refuses (a changed snapshot, another model, a decision that does not parse)
+/// still spent its tokens, so its usage comes back with the error (§12).
+pub fn run_measured(
+    job: Review<'_>,
+    summary: &str,
+    workspace: &Workspace,
+    invoke: impl FnOnce(Request<'_>) -> Result<Response, Failure>,
+) -> (
+    Result<(Verdict, Details), WorkerFailure>,
+    Option<super::cli::Usage>,
+) {
+    let mut usage = None;
+    let result = run(job, summary, workspace, |request| {
+        let reply = invoke(request);
+        if let Ok(response) = &reply {
+            usage = Some(response.usage.clone());
+        }
+        reply
+    });
+    (result, usage)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
