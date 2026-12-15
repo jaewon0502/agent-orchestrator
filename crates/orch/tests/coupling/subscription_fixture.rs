@@ -215,6 +215,9 @@ fn main() -> io::Result<()> {
     }));
     assert!(!args.iter().any(|a| a.contains("Write notes.txt")));
     init(claude, judge, prompt.contains("BAD_INIT"))?;
+    if prompt.contains("DUPLICATE_INIT") {
+        init(claude, judge, false)?;
+    }
     if prompt.contains("AUTH_FAILURE") {
         if claude {
             println!(r#"{{"type":"assistant","error":"authentication_failed"}}"#);

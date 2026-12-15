@@ -1,5 +1,16 @@
 //! Manager heartbeat watchdog (manager/watch.py, §2.1). Process inspection, signal
 //! requests and both clocks are injected. This module never signals the host itself.
+//!
+//! Planned differences from the reference ([`is_our_manager`], departures GA-1 to GA-3 in
+//! `tests/watch_parity.rs`):
+//!
+//! - The reference took any process of the user with the word `orch.manager` in its command
+//!   line for the manager. Here only the launch forms count: an interpreter (`argv[0]` and
+//!   the kernel short name), its options, then `-m orch.manager` and nothing more; or the
+//!   Rust resident `orch __manager --resident-local REPO PYTHON`. A process that reused a
+//!   stale lock's pid and only mentions the manager gets no signal.
+//! - `ps` joins the arguments with spaces, so a launch whose path holds white space cannot be
+//!   read back. It does not count and is never signalled (PORTING.md open question 5).
 
 use std::fs::{Metadata, OpenOptions};
 use std::io::{self, Read};
@@ -150,12 +161,80 @@ pub fn read_heartbeat(path: &Path) -> Option<f64> {
     Some(written.unwrap_or_else(|| mtime(meta.mtime(), meta.mtime_nsec())))
 }
 
+/// The Rust executable (`crates/orch`), as the last part of `argv[0]` and as the kernel's
+/// short name for it.
+const ORCH_EXE: &str = "orch";
+
+/// `row` is `pid`'s, of `uid`, and runs a manager launch form exactly:
+/// `PYTHON -m orch.manager` or `orch __manager --resident-local REPO PYTHON`. A reused pid
+/// whose command line only mentions the manager does not count. `ps` joins the arguments
+/// with spaces, so a launch whose path holds white space cannot be read back and does not
+/// count either: nothing is signalled. The reference took any word `orch.manager`
+/// (module docs).
 #[must_use]
 pub fn is_our_manager(pid: i32, uid: i64, row: &ProcRow) -> bool {
-    pid > 1
-        && row.pid == i64::from(pid)
-        && row.uid == uid
-        && py_split(&row.args).any(|arg| arg == MANAGER_MARK)
+    if pid <= 1 || row.pid != i64::from(pid) || row.uid != uid {
+        return false;
+    }
+    let argv: Vec<&str> = py_split(&row.args).collect();
+    python_manager(&row.comm, &argv) || rust_manager(&row.comm, &argv)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// `orch.launchd` starts `[python, "-m", "orch.manager"]`, and the module reads no
+/// arguments. Interpreter options may come before `-m`. Both `argv[0]` and the kernel's
+/// short name must name an interpreter, but they need not be the same name: macOS follows
+/// links (`python3.14` for a virtual environment's `python`).
+fn python_manager(comm: &str, argv: &[&str]) -> bool {
+    let Some((exe, mut rest)) = argv.split_first() else {
+        return false;
+    };
+    if !is_python(comm) || !is_python(file_name(exe)) {
+        return false;
+    }
+    loop {
+        rest = match rest {
+            ["-m", module] => return *module == MANAGER_MARK,
+            ["-X" | "-W", _value, tail @ ..] => tail,
+            [option, tail @ ..] if python_option(option) => tail,
+            _ => return false,
+        };
+    }
+}
+
+/// `python`, `python3`, `python3.14`, `python3.14t`, or `Python`, the name a macOS framework
+/// build runs under.
+fn is_python(name: &str) -> bool {
+    name == "Python"
+        || name.strip_prefix("python").is_some_and(|version| {
+            let version = version.strip_suffix('t').unwrap_or(version);
+            version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+}
+
+/// Interpreter options that take no value.
+const PYTHON_FLAGS: &[u8] = b"bBdEiIOPqRsSuv";
+
+/// One word of options: `-X opt` or `-W arg` written together, or flags without a value
+/// (`-I`, `-IB`). Anything else, `-c` and `--` included, is not the launch form.
+fn python_option(word: &str) -> bool {
+    match word.strip_prefix('-') {
+        Some(option) if option.len() > 1 && option.starts_with(['X', 'W']) => true,
+        Some(flags) => !flags.is_empty() && flags.bytes().all(|b| PYTHON_FLAGS.contains(&b)),
+        None => false,
+    }
+}
+
+/// The one resident form `orch` runs (`crates/orch/src/main.rs`): exactly a repository and
+/// an absolute interpreter path after `__manager --resident-local`. Split words are never
+/// empty. The binary under another file name does not count (macOS names a process after a
+/// link's target).
+fn rust_manager(comm: &str, argv: &[&str]) -> bool {
+    matches!(argv, [exe, "__manager", "--resident-local", _repo, python]
+        if comm == ORCH_EXE && file_name(exe) == ORCH_EXE && Path::new(python).is_absolute())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,5 +335,45 @@ fn stop_manager(
             return Ok(Stop::Killed);
         }
         deadline = Some(runtime.monotonic() + grace_s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_our_manager_matches_python_and_rust_resident_invocations() {
+        let row = |comm: &str, args: &str| ProcRow {
+            pid: 42,
+            ppid: 1,
+            pgid: 42,
+            uid: 501,
+            tty: None,
+            comm: comm.into(),
+            args: args.into(),
+            tpgid: None,
+        };
+        let python = row("python3", "python3 -m orch.manager");
+        let resident = row(
+            "orch",
+            "/usr/local/bin/orch __manager --resident-local R1 /usr/bin/python3",
+        );
+        for manager in [&python, &resident] {
+            assert!(is_our_manager(42, 501, manager), "{manager:?}");
+            assert!(!is_our_manager(42, 502, manager), "{manager:?}");
+            assert!(!is_our_manager(7, 501, manager), "{manager:?}");
+        }
+        assert!(!is_our_manager(
+            42,
+            501,
+            &row("bash", "python3 -m orch.manager")
+        ));
+        assert!(!is_our_manager(42, 501, &row("orch", "orch status")));
+        assert!(!is_our_manager(
+            42,
+            501,
+            &row("orch", "orch __manager --other")
+        ));
     }
 }

@@ -93,8 +93,9 @@ impl Engine<'_> {
             && let Some(mark) = EndMark::load(self.conn, &a.id)?.filter(EndMark::replayable)
         {
             let cards = self.cards()?;
+            let handoff = self.end_handoff(c, &a.id, &mark, true)?;
             write(self.conn, |tx| {
-                mark.apply(tx, c, &cards, &a.id, Source::Restart, now)
+                mark.apply(tx, c, &cards, &a.id, Source::Restart, handoff, now)
             })?;
             return Ok(());
         }
@@ -105,6 +106,10 @@ impl Engine<'_> {
         } else {
             None
         };
+        let handoff = seed
+            .is_some()
+            .then(|| self.restart_handoff(c, &a.id))
+            .transpose()?;
         write(self.conn, |tx| {
             if !work::finish_attempt(
                 tx,
@@ -133,6 +138,9 @@ impl Engine<'_> {
                 now,
             )?;
             if running {
+                if let Some(h) = handoff {
+                    h.save(tx, RESTART, now)?;
+                }
                 if let Some(tree) = seed {
                     kv_set(
                         tx,

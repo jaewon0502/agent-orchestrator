@@ -6,8 +6,10 @@ use std::hash::{BuildHasher, RandomState};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use orch::codex::Codex;
+use orch::workers::group::Group;
 use orch_engine::gitops::{Canonical, CollectOpts, Git, GitOptions, Run, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
@@ -122,7 +124,10 @@ fn codex_worker_snapshots_only_completed_turns() {
         model_vendor: "openai".into(),
         limit_owner: "openai:subscription".into(),
     };
-    let adapter = Codex::new(&exe, &offering, &seats).unwrap();
+    let group = Arc::new(Group::default());
+    let adapter = Codex::new(&exe, &offering, &seats)
+        .unwrap()
+        .with_group(Arc::clone(&group));
     let [first, second] = seats.each_ref().map(|p| File::open(p).unwrap());
     first.try_lock().unwrap();
     assert_eq!(adapter.has_free_home(), Ok(true));
@@ -157,6 +162,7 @@ fn codex_worker_snapshots_only_completed_turns() {
             base_sha: &base,
             start_tree: &start,
             seed_tree: None,
+            stop: None,
         })
     };
 
@@ -164,6 +170,8 @@ fn codex_worker_snapshots_only_completed_turns() {
         run("A1", ""),
         WorkResult::Infra(WorkerFailure::Transient)
     ));
+    // No seat, no spawn: nothing settles the admission gate yet.
+    assert!(!group.take_initialized());
     second.unlock().unwrap();
     for (attempt, mode, notes) in [
         ("A2", "", Some("done\n")),
@@ -182,6 +190,9 @@ fn codex_worker_snapshots_only_completed_turns() {
         );
         assert_eq!(entries, original);
     }
+    // Codex has no init check here: its spawn settled the gate, once.
+    assert!(group.take_initialized());
+    assert!(!group.take_initialized());
     assert!(matches!(
         run("A5", "FAKE_LOGIN_REQUIRED"),
         WorkResult::Infra(WorkerFailure::LoginRequired)
@@ -248,6 +259,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         from_tree: &start,
         tree: &tree,
         diff: &diff,
+        rubric: "Block a change that breaks the card.",
     };
     assert_eq!(
         judge.try_judge(job(), "passed"),
@@ -272,9 +284,10 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     let (findings, repro) = judge.details();
     assert_eq!(findings[0]["path"], "notes.txt");
     assert_eq!(repro, ["assert False"]);
+    // A PASS that lists a high finding is judged again (judge.py DN-08).
     assert_eq!(
         judge.try_judge(job(), "passed INVALID"),
-        Err(WorkerFailure::Transient)
+        Err(WorkerFailure::PassWithHigh)
     );
     assert_eq!(judge.details(), Default::default());
     assert_eq!(

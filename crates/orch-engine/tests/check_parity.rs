@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use orch_engine::gitops::{Canonical, Git, GitOptions};
-use orch_engine::manager::{checker::inspect, codec::spec_from_value};
+use orch_engine::manager::{checker::inspect_with_python, codec::spec_from_value};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -21,7 +21,13 @@ struct Case {
     name: String,
     tree: String,
     spec: Value,
+    /// The repository's full test, which `Checks::early_failure` adds to the criteria.
+    full_test: Option<Value>,
+    /// Import-shadow names measured on the check image (DN-32).
+    shadows: Option<Vec<String>>,
     failures: Vec<String>,
+    /// The Rust result must equal the reference's; otherwise it may only leave some out.
+    exact: bool,
 }
 
 #[test]
@@ -41,24 +47,52 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
         String::from_utf8_lossy(&out.stderr)
     );
     let reference: Fixture = serde_json::from_slice(&out.stdout)?;
+    // The same interpreter reads the whole-module Python checks on the Rust side.
+    let python = Command::new("python3")
+        .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
+        .output()?;
+    let python = Path::new(String::from_utf8(python.stdout)?.trim()).to_owned();
+    assert!(python.is_absolute(), "python3 has no absolute path");
     let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default())?;
     let repo = Canonical::new(git, &tmp.path().join("canon.git"));
     assert!(reference.cases.iter().any(|c| c.failures.is_empty()));
     assert!(reference.cases.iter().any(|c| c.failures.len() > 1));
+    assert!(reference.cases.iter().any(|c| c.full_test.is_some()));
+    assert!(reference.cases.iter().any(|c| c.shadows.is_some()));
     for case in reference.cases {
         let spec = spec_from_value(&case.spec)?;
-        let mut result = inspect(
+        let full_test = match &case.full_test {
+            Some(criterion) => {
+                let mut v = case.spec.clone();
+                v["done_criteria"] = serde_json::json!([criterion]);
+                spec_from_value(&v)?.done_criteria.pop()
+            }
+            None => None,
+        };
+        let mut result = inspect_with_python(
             &repo,
             &spec,
             &reference.start,
             &case.tree,
             &reference.paths,
             &reference.ids,
-            None,
+            full_test.as_ref(),
+            case.shadows.as_deref(),
+            &python,
         )?;
-        assert!(result.complete, "incomplete inspection for {}", case.name);
+        assert!(result.complete, "completeness of {}", case.name);
         result.failures.sort_unstable();
-        assert_eq!(result.failures, case.failures, "{}", case.name);
+        if case.exact {
+            assert_eq!(result.failures, case.failures, "{}", case.name);
+        } else {
+            // An incomplete inspection can find fewer failures, never other ones.
+            let mut rest = case.failures.clone();
+            for code in &result.failures {
+                let at = rest.iter().position(|c| c == code);
+                assert!(at.is_some(), "{}: {code} beyond the reference", case.name);
+                rest.remove(at.unwrap_or_default());
+            }
+        }
     }
     Ok(())
 }
