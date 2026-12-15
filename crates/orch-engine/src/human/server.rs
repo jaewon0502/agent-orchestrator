@@ -1240,9 +1240,16 @@ mod tests {
         serde_json::from_str(&s).unwrap()
     }
 
+    /// The server ended the connection without answering. Linux reports a reset instead of
+    /// the end of the stream when the server closed with bytes it had not read, such as an
+    /// action line cut short by the stop.
     fn at_eof(r: &mut BufReader<UnixStream>) -> bool {
         let mut s = String::new();
-        matches!(r.read_line(&mut s), Ok(0))
+        match r.read_line(&mut s) {
+            Ok(0) => true,
+            Err(e) => e.kind() == io::ErrorKind::ConnectionReset && s.is_empty(),
+            Ok(_) => false,
+        }
     }
 
     #[test]
