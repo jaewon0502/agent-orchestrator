@@ -116,10 +116,7 @@ impl LiveJudge for Verifier {
                 binding.invoke_verifier(req)
             })
         });
-        // An answer refused afterwards still spent tokens, so it keeps its usage (§12). A CLI
-        // that started and did not answer gets 0 tokens, as `_record_judge_run` records a
-        // started run; the group is this run's own, so an earlier run's start never counts.
-        self.spend = usage.or_else(|| group.take_initialized().then(Usage::default));
+        self.spend = spent(usage, &group);
         let (verdict, details) = result?;
         self.details = details;
         Ok(verdict)
@@ -132,6 +129,16 @@ impl LiveJudge for Verifier {
     fn spend(&self) -> Option<Usage> {
         self.spend.clone()
     }
+}
+
+/// A judge run's usage for its ledger row (§12), as `_record_judge_run` in
+/// src/orch/manager/judging.py writes one for `jr.started`, the CLI spawned:
+/// the answer's usage, a refused answer included; 0 tokens when the leader
+/// entered but no answer came, a Claude or agy init refused or never sent
+/// included; none when no leader entered. The group is the run's own, so an
+/// earlier run never counts. Reading it takes neither of the group's reports.
+fn spent(usage: Option<Usage>, group: &Group) -> Option<Usage> {
+    usage.or_else(|| group.entered().then(Usage::default))
 }
 
 /// A review runs on the manager thread. Without this watch, `orch stop` would

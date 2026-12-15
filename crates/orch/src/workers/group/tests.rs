@@ -128,3 +128,20 @@ fn the_first_leader_is_reported_once_and_bad_ids_are_refused() {
     assert_eq!(group.take_spawned(), None);
     drop((first, second));
 }
+
+#[test]
+fn entered_says_a_leader_entered_and_leaves_both_reports() {
+    let group = Arc::new(Group::default());
+    assert!(group.enter(1).is_none());
+    assert!(!group.entered());
+    drop(group.enter(4242));
+    group.mark_initialized();
+    // Read twice after the leader left, as a judge does after its run.
+    assert!(group.entered() && group.entered());
+    // Recovery still gets the PID and the admission gate the init, once each.
+    assert_eq!(group.take_spawned(), Some(4242));
+    assert!(group.take_initialized());
+    assert_eq!(group.take_spawned(), None);
+    assert!(!group.take_initialized());
+    assert!(group.entered());
+}
