@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES, Scalar,
-    TextOrigin, UxEvent,
+    ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES, TextOrigin,
+    UxEvent,
 };
 use serde_json::{Map, Value, json};
 
@@ -654,7 +654,7 @@ fn stream(
                         }) => FromPeer::Lease(id),
                         Ok(req) => FromPeer::Reply(error_line(
                             &req.id,
-                            &WireError::with_field(ErrorCode::BadRequest, "op"),
+                            &WireError::new(ErrorCode::BadRequest),
                         )),
                         Err(e) => FromPeer::Reply(error_line(UNKNOWN_ID, &e)),
                     },
@@ -766,25 +766,11 @@ const fn refusal_code(level: PeerLevel) -> ErrorCode {
     }
 }
 
-/// The refusal for a level: its code, the reason code as an argument and the agent's name as
-/// external text.
-fn refusal_error(peer: &PeerContext) -> WireError {
-    let mut e = WireError::new(refusal_code(peer.level));
-    e.message
-        .args
-        .insert("reason".into(), Scalar::Str(peer.reason().to_string()));
-    if let Some(agent) = &peer.agent {
-        e.message.text_args.insert(
-            "agent".into(),
-            DisplayText::new(agent.clone(), TextOrigin::External),
-        );
-    }
-    e
-}
-
+/// The refusal for a level: its code and key alone, as `error.*` keys take no arguments
+/// (DESIGN.md §27.12). The reason and the agent's name reach the peer in the `ux_hello` answer.
 fn refuse(shared: &Shared, id: &str, op: Option<UxOp>, peer: &PeerContext) -> Vec<u8> {
     note_refusal(shared, op, peer, Instant::now());
-    error_line(id, &refusal_error(peer))
+    error_line(id, &WireError::new(refusal_code(peer.level)))
 }
 
 fn note_refusal(shared: &Shared, op: Option<UxOp>, peer: &PeerContext, now: Instant) {
@@ -814,8 +800,8 @@ fn internal() -> WireError {
     WireError::new(ErrorCode::Internal)
 }
 
-fn bad(field: &str) -> WireError {
-    WireError::with_field(ErrorCode::BadRequest, field)
+fn bad() -> WireError {
+    WireError::new(ErrorCode::BadRequest)
 }
 
 fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext) -> Outcome {
@@ -828,7 +814,7 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext) -> Outcome {
         UxOp::Query => {
             let name = match req.args.get("name") {
                 Some(Value::String(n)) if QUERIES.contains(&n.as_str()) => n.as_str(),
-                _ => return Outcome::Line(error_line(id, &bad("name"))),
+                _ => return Outcome::Line(error_line(id, &bad())),
             };
             let mut args = req.args.clone();
             args.remove("name");
@@ -838,7 +824,7 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext) -> Outcome {
             let action: ActionRequest =
                 match serde_json::from_value(Value::Object(req.args.clone())) {
                     Ok(a) => a,
-                    Err(_) => return Outcome::Line(error_line(id, &bad("action"))),
+                    Err(_) => return Outcome::Line(error_line(id, &bad())),
                 };
             let request_id = action.request_id.clone();
             let result = call(&|| {
@@ -871,13 +857,13 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext) -> Outcome {
 }
 
 fn hello(args: &Map<String, Value>, peer: &PeerContext) -> Result<Value, WireError> {
-    if let Some(k) = args.keys().find(|k| k.as_str() != "contract_version") {
-        return Err(bad(if k.len() <= NAME_MAX { k } else { "args" }));
+    if args.keys().any(|k| k.as_str() != "contract_version") {
+        return Err(bad());
     }
     let theirs = match args.get("contract_version") {
         None => None,
         Some(Value::String(v)) => Some(v.as_str()),
-        Some(_) => return Err(bad("contract_version")),
+        Some(_) => return Err(bad()),
     };
     let mut result = json!({
         "protocol": PROTOCOL_VERSION,
@@ -895,23 +881,23 @@ fn hello(args: &Map<String, Value>, peer: &PeerContext) -> Result<Value, WireErr
 }
 
 fn subscribe_args(args: &Map<String, Value>) -> Result<(Option<i64>, bool), WireError> {
-    if let Some(k) = args
+    if args
         .keys()
-        .find(|k| !matches!(k.as_str(), "since_seq" | "lease"))
+        .any(|k| !matches!(k.as_str(), "since_seq" | "lease"))
     {
-        return Err(bad(if k.len() <= NAME_MAX { k } else { "args" }));
+        return Err(bad());
     }
     let since_seq = match args.get("since_seq") {
         None | Some(Value::Null) => None,
         Some(v) => match v.as_i64() {
             Some(n) if n >= 0 && !v.is_f64() => Some(n),
-            _ => return Err(bad("since_seq")),
+            _ => return Err(bad()),
         },
     };
     let lease = match args.get("lease") {
         None => false,
         Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(bad("lease")),
+        Some(_) => return Err(bad()),
     };
     Ok((since_seq, lease))
 }
@@ -1237,13 +1223,15 @@ mod tests {
         assert_eq!(v["ok"], true);
         let v = ask(&mut c, &mut r, &act_line("a", "stop"));
         assert_eq!(v["error"]["code"], "readonly");
-        assert_eq!(v["error"]["message"]["key"], "error.readonly");
-        assert_eq!(v["error"]["message"]["args"]["reason"], "agent_host_app");
         assert_eq!(
-            v["error"]["message"]["text_args"]["agent"]["text"],
-            "Codex[31m"
+            v["error"]["message"],
+            json!({"key": "error.readonly", "args": {}, "text_args": {}})
         );
-        assert_eq!(v["error"]["message"]["text_args"]["agent"]["tainted"], true);
+        // The reason and the agent's name come with hello instead.
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
+        assert_eq!(v["result"]["reason"], "agent_host_app");
+        assert_eq!(v["result"]["agent"]["text"], "Codex[31m");
+        assert_eq!(v["result"]["agent"]["tainted"], true);
         let v = ask(&mut c, &mut r, &act_line("a2", "stop"));
         assert_eq!(v["error"]["code"], "readonly");
         let recs = s.refusals.lock().unwrap().clone();

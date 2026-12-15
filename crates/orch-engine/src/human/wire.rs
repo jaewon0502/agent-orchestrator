@@ -21,6 +21,8 @@
 //!
 //! A request that cannot be read is answered with id `"-"`. The error's `message` is a
 //! message key and its arguments, never a sentence (refactor rule R5): the screens word it.
+//! Each key takes a fixed set of arguments (`MessageKey::args`, DESIGN.md §27.12), and every
+//! `error.*` key takes none, so the message is the key alone.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -142,7 +144,7 @@ pub struct WireError {
 }
 
 impl WireError {
-    /// `code` with its own message key and no arguments.
+    /// `code` with its own message key and no arguments, the fixed set of every `error.*` key.
     #[must_use]
     pub fn new(code: ErrorCode) -> Self {
         Self {
@@ -153,17 +155,6 @@ impl WireError {
                 text_args: BTreeMap::new(),
             },
         }
-    }
-
-    /// `code` with a `field` argument naming what was wrong (a key or an op, never a value).
-    #[must_use]
-    pub fn with_field(code: ErrorCode, field: &str) -> Self {
-        let mut e = Self::new(code);
-        e.message.args.insert(
-            "field".into(),
-            orch_contract::Scalar::Str(field.to_string()),
-        );
-        e
     }
 }
 
@@ -274,16 +265,16 @@ pub fn decode_request(line: &[u8]) -> Result<Request, WireError> {
     if line.len() > MAX_MESSAGE_BYTES {
         return Err(WireError::new(ErrorCode::TooLarge));
     }
-    let bad = |field: &str| WireError::with_field(ErrorCode::BadRequest, field);
-    let text = std::str::from_utf8(line).map_err(|_| bad("utf8"))?;
-    let Value::Object(mut obj) = parse_strict(text.as_bytes()).map_err(|_| bad("json"))? else {
-        return Err(bad("object"));
+    let bad = || WireError::new(ErrorCode::BadRequest);
+    let text = std::str::from_utf8(line).map_err(|_| bad())?;
+    let Value::Object(mut obj) = parse_strict(text.as_bytes()).map_err(|_| bad())? else {
+        return Err(bad());
     };
-    if let Some(k) = obj
+    if obj
         .keys()
-        .find(|k| !matches!(k.as_str(), "v" | "id" | "op" | "args"))
+        .any(|k| !matches!(k.as_str(), "v" | "id" | "op" | "args"))
     {
-        return Err(bad(if k.len() <= ID_MAX { k } else { "key" }));
+        return Err(bad());
     }
     // `v` must be the integer 1: not 1.0, not true.
     if !obj
@@ -294,16 +285,16 @@ pub fn decode_request(line: &[u8]) -> Result<Request, WireError> {
     }
     let id = match obj.remove("id") {
         Some(Value::String(s)) if is_id(&s) => s,
-        _ => return Err(bad("id")),
+        _ => return Err(bad()),
     };
     let op = match obj.get("op") {
-        Some(Value::String(s)) => UxOp::parse(s).ok_or_else(|| bad("op"))?,
-        _ => return Err(bad("op")),
+        Some(Value::String(s)) => UxOp::parse(s).ok_or_else(bad)?,
+        _ => return Err(bad()),
     };
     let args = match obj.remove("args") {
         None => Map::new(),
         Some(Value::Object(m)) => m,
-        Some(_) => return Err(bad("args")),
+        Some(_) => return Err(bad()),
     };
     Ok(Request { id, op, args })
 }
@@ -428,15 +419,39 @@ mod tests {
             line,
             b"{\"id\":\"a\",\"ok\":true,\"result\":{\"n\":1},\"v\":1}\n"
         );
-        let line = error_line("-", &WireError::with_field(ErrorCode::BadRequest, "op"));
+        let line = error_line("-", &WireError::new(ErrorCode::BadRequest));
         let v: Value = serde_json::from_slice(&line).unwrap();
         assert_eq!(v["error"]["code"], "bad_request");
         assert_eq!(v["error"]["message"]["key"], "error.bad_request");
-        assert_eq!(v["error"]["message"]["args"]["field"], "op");
+        assert_eq!(v["error"]["message"]["args"], json!({}));
+        assert_eq!(v["error"]["message"]["text_args"], json!({}));
         let big = "x".repeat(MAX_MESSAGE_BYTES);
         assert_eq!(
             ok_line("a", json!({ "s": big })).unwrap_err().code,
             ErrorCode::TooLarge
         );
+    }
+
+    /// The engine sends exactly a key's fixed arguments (DESIGN.md §27.12), as the Mock's
+    /// scenario check demands; this fails if the contract gives an `error.*` key some.
+    #[test]
+    fn error_messages_carry_exactly_their_keys_arguments() {
+        use ErrorCode::{
+            BadRequest, BadVersion, Busy, Conflict, Denied, Internal, NotFound, ReadOnly, Refused,
+            StopOnly, TooLarge,
+        };
+        for code in [
+            BadRequest, BadVersion, TooLarge, Denied, ReadOnly, StopOnly, NotFound, Conflict,
+            Refused, Busy, Internal,
+        ] {
+            let (m, key) = (WireError::new(code).message, code.key());
+            let args: Vec<&str> = m.args.keys().map(String::as_str).collect();
+            let text: Vec<&str> = m.text_args.keys().map(String::as_str).collect();
+            assert_eq!(
+                (args.as_slice(), text.as_slice()),
+                (key.args(), key.text_args()),
+                "{key:?}"
+            );
+        }
     }
 }
