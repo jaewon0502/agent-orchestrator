@@ -1,12 +1,13 @@
 //! Parity of the stop and pause writes (`orch_store::write`, `orch_store::canon`) with the
 //! frozen Python reference (`store.repo.next_number`, `add_stop`, `clear_stop`, `kv_set`,
-//! `dumps` and the insert in `events.emit`).
+//! `dumps`, `ids.format_id` and the insert in `events.emit`).
 //!
 //! The test makes a seeded list of write ops, runs it here on one new database and through
 //! the reference (`tests/parity/driver.py ops`) on another, and compares each op's result and
 //! then every row of both databases as the reference dumps them, JSON text included. The
 //! `kv` values cover the float shapes, escapes and key orders canonical JSON has to get
-//! right.
+//! right. The ops also format ids of every kind, numbers below 1 included, and store events
+//! with a level the reference refuses.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
@@ -160,6 +161,11 @@ fn script(rng: &mut Rng) -> Vec<Value> {
         json!("anthropic"),
     ];
     let mut ops = Vec::new();
+    for kind in ["R", "G", "C", "L", "A", "V", "M", "E"] {
+        for n in [-1, 0, 1, 9, 12, 99_999, 100_000, 123_456] {
+            ops.push(json!(["format_id", kind, n]));
+        }
+    }
     for i in 0..400 {
         let now = 1_765_459_200.0 + f64::from(i) * 0.37;
         ops.push(match rng.below(5) {
@@ -189,7 +195,7 @@ fn script(rng: &mut Rng) -> Vec<Value> {
                 json!([
                     "event",
                     rng.pick(&["paused", "resumed", "stopped", "peer_refused"]),
-                    rng.pick(&["info", "warn", "high"]),
+                    rng.pick(&["info", "warn", "high", "debug"]),
                     subjects,
                     payload(rng),
                     now
@@ -202,11 +208,14 @@ fn script(rng: &mut Rng) -> Vec<Value> {
 
 fn id_kind(prefix: &str) -> IdKind {
     match prefix {
-        "E" => IdKind::Event,
-        "C" => IdKind::Card,
+        "R" => IdKind::Repo,
         "G" => IdKind::Goal,
+        "C" => IdKind::Card,
+        "L" => IdKind::Lineage,
         "A" => IdKind::Attempt,
+        "V" => IdKind::Verdict,
         "M" => IdKind::Merge,
+        "E" => IdKind::Event,
         other => panic!("no id kind {other}"),
     }
 }
@@ -217,6 +226,10 @@ fn run(conn: &mut orch_store::Connection, op: &[Value]) -> Value {
     let f = |v: &Value| v.as_f64().expect("a number");
     let res: Result<Value, StoreError> = orch_store::write(conn, |tx| match s(&op[0]).as_str() {
         "next_number" => Ok(json!(w::next_number(tx, id_kind(&s(&op[1])))?)),
+        "format_id" => Ok(json!(w::format_id(
+            id_kind(&s(&op[1])),
+            op[2].as_i64().expect("an integer")
+        )?)),
         "kv_set" => w::kv_set(tx, &s(&op[1]), &op[2], f(&op[3])).map(|()| Value::Null),
         name @ ("add_stop" | "clear_stop") => {
             let scope = StopScope::parse(&s(&op[1])).expect("a scope");
@@ -275,9 +288,21 @@ fn writes_match_the_reference() {
     {
         assert_eq!(g, w, "op {i} {}", ops[i]);
     }
+    let refused = |name: &str| {
+        got.iter()
+            .zip(&ops)
+            .any(|(r, op)| r == "error" && op[0] == name)
+    };
     assert!(
-        got.iter().any(|r| r == "error"),
-        "the script should hit a refused stop"
+        refused("add_stop") && refused("clear_stop"),
+        "the script should hit refused stops"
+    );
+    assert!(refused("event"), "the script should hit a refused level");
+    assert!(refused("format_id"), "the script should hit an id below 1");
+    assert!(
+        got.iter()
+            .any(|r| r.as_str().is_some_and(|id| id.starts_with("C0"))),
+        "the script should format a padded card id"
     );
 
     let a = reference("dump", &here, "");
