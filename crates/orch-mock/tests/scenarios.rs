@@ -1830,6 +1830,68 @@ mod m1_preview_feedback_packages {
         );
     }
 
+    /// The title says the change in its key and the worker's requirement as worker text, so a
+    /// removal never reads as an addition (§27.12).
+    #[track_caller]
+    fn assert_title_says_the_request(item: &TodoItem, p: &PackageRequest) {
+        let want = match (item.kind, p.change) {
+            (TodoKind::PackageRequest, PackageChange::Add) => MessageKey::TodoPackageRequestTitle,
+            (TodoKind::PackageRequest, PackageChange::Upgrade) => {
+                MessageKey::TodoPackageRequestUpgradeTitle
+            }
+            (TodoKind::PackageRequest, PackageChange::Remove) => {
+                MessageKey::TodoPackageRequestRemoveTitle
+            }
+            (TodoKind::PackageAutoInstalled, PackageChange::Add) => {
+                MessageKey::TodoPackageAutoInstalledTitle
+            }
+            (TodoKind::PackageAutoInstalled, PackageChange::Upgrade) => {
+                MessageKey::TodoPackageAutoInstalledUpgradeTitle
+            }
+            (TodoKind::PackageAutoInstalled, PackageChange::Remove) => {
+                MessageKey::TodoPackageAutoInstalledRemoveTitle
+            }
+            (k, _) => panic!("{k:?} is not a package item"),
+        };
+        assert_eq!(item.title.key, want, "{}", p.request_id);
+        assert_eq!(
+            item.title.args.get("card_id"),
+            Some(&Scalar::Str(p.card_id.clone()))
+        );
+        let spec = p.version_spec.as_deref().unwrap_or_default();
+        let requirement = match p.ecosystem {
+            _ if spec.is_empty() => p.name.clone(),
+            Ecosystem::Pypi | Ecosystem::System => format!("{}{spec}", p.name),
+            _ => format!("{}@{spec}", p.name),
+        };
+        assert_eq!(
+            item.title.text_args.get("package"),
+            Some(&DisplayText::new(requirement, TextOrigin::Worker)),
+            "{}",
+            p.request_id
+        );
+    }
+
+    /// Every package to-do in every state of every scenario, so each ecosystem's notation and
+    /// every change's key are checked wherever a scenario shows one (home_running's npm D3
+    /// included), not only in the package flows.
+    #[test]
+    fn every_package_item_in_every_scenario_titles_its_request() {
+        let mut seen = std::collections::BTreeSet::new();
+        for name in scenario_names().unwrap() {
+            for st in states_of(&name) {
+                for item in st.todo.decide_now.iter().chain(&st.todo.fyi) {
+                    if let Some(p) = &item.package {
+                        assert_title_says_the_request(item, p);
+                        seen.insert((name.clone(), p.request_id.clone()));
+                    }
+                }
+            }
+        }
+        // home_running D3, package_request_review D7 and D8, package_auto_logged D7 and D8.
+        assert!(seen.len() >= 5, "{seen:?}");
+    }
+
     /// The card waiting for a package is the request's card, still holding the attempt that asked.
     #[track_caller]
     fn assert_waits_for_its_request(st: &Snapshot, p: &PackageRequest) {
@@ -1887,6 +1949,7 @@ mod m1_preview_feedback_packages {
             assert_eq!(p.reason.origin, TextOrigin::Worker);
             assert_waits_for_its_request(&st, p);
             assert_one_key_package_decision(item);
+            assert_title_says_the_request(item, p);
             changes.push((p.name.as_str(), p.change));
         }
         assert_eq!(
@@ -1931,6 +1994,7 @@ mod m1_preview_feedback_packages {
             .find(|i| i.kind == TodoKind::PackageAutoInstalled)
             .expect("the automatic install is logged");
         let p = logged.package.as_ref().unwrap();
+        assert_title_says_the_request(logged, p);
         assert_eq!(
             (
                 p.ecosystem,
@@ -1960,6 +2024,7 @@ mod m1_preview_feedback_packages {
         );
         assert_waits_for_its_request(&st, sys);
         assert_one_key_package_decision(ask);
+        assert_title_says_the_request(ask, sys);
         let r = mock.act(&decide("a", &sys.request_id, "approve")).unwrap();
         assert_eq!(r.status, ActionStatus::Accepted);
         assert_eq!(card_in(mock.state(), &sys.card_id).state, CardState::Ready);
@@ -3276,9 +3341,10 @@ mod screen5 {
         let mut mock = MockEngine::load("s5_landing_main_refused_dirty").unwrap();
         mock.play_to_end().unwrap();
         let folder: FolderInfo = query_as(&mut mock, "folder");
-        assert_eq!(folder.default_branch.as_deref(), Some("main"));
+        // The person's default branch can have any name (§25.6, §30 X2).
+        assert_eq!(folder.default_branch.as_deref(), Some("master"));
         let dirty = folder.dirty_files.unwrap();
-        assert!(dirty > 0, "uncommitted files on the person's main");
+        assert!(dirty > 0, "uncommitted files on the default branch");
         let st = mock.state().clone();
         assert_eq!(goal_row(&st, "G3").landing_target, LandingTarget::Main);
         assert!(fyi_has(&st, "landing_pending:G3"));
@@ -3295,11 +3361,20 @@ mod screen5 {
         let ch = r.challenge.unwrap();
         assert!(r.status == ActionStatus::NeedsConfirm && !ch.human_only);
         assert_eq!(ch.op_label.key, MessageKey::ConfirmLandingMain);
+        // The modal names the real target, as the person's text (§27.12).
+        assert_eq!(
+            ch.op_label.text_args.get("branch"),
+            Some(&DisplayText::new(
+                folder.default_branch.clone().unwrap(),
+                TextOrigin::Human
+            ))
+        );
         assert_eq!(
             mock.act(&confirm_of("c", &ch)).unwrap().status,
             ActionStatus::Accepted
         );
-        // Fast-forward only: a dirty main is refused and the same apply lands on the branch.
+        // Fast-forward only: a dirty default branch is refused and the same apply lands on the
+        // engine's branch.
         use LandingStateKind as S;
         use LandingTarget as T;
         assert_eq!(
@@ -3590,7 +3665,8 @@ mod screen5 {
         );
         assert!(arg_num(limits, "memory_gb") <= arg_num(limits, "memory_limit_gb"));
         assert!(arg_int(limits, "submissions_left") >= 1);
-        assert_eq!(limits.args.get("format_ok"), Some(&Scalar::Bool(true)));
+        // The format matched: the key says so, no `format_ok` arg (§27.12).
+        assert!(!limits.args.contains_key("format_ok"));
         // The file name comes from the worker's code: text, never an engine arg.
         assert_eq!(
             limits.text_args.get("file"),
@@ -8323,11 +8399,14 @@ mod message_refs {
         Some(match name {
             // A path rule names a file of the person's own repository.
             "path" if key == MessageKey::PrepareDetailPathRule => TextOrigin::Human,
-            "words" => TextOrigin::Human,
+            // The person's default branch is a name in the person's own repository.
+            "branch" | "words" => TextOrigin::Human,
             "edges" | "lineage" | "route" | "selector" | "states_path" | "step" | "stub" => {
                 TextOrigin::Model
             }
-            "failed_test" | "field_from" | "field_to" | "file" | "path" => TextOrigin::Worker,
+            "failed_test" | "field_from" | "field_to" | "file" | "package" | "path" => {
+                TextOrigin::Worker
+            }
             _ => return None,
         })
     }
@@ -8426,12 +8505,10 @@ mod message_refs {
                     .insert(scalar_kind(v));
             }
         }
-        // One meaning per arg name across all keys: one kind, and null only where a value may be
-        // missing (`version_spec`, a package without a version).
+        // One meaning per arg name across all keys: one kind and never null (a package without
+        // a version spec is the bare name in its `package` text).
         for (name, k) in &kinds {
-            let null_ok = name == "version_spec";
-            let solid: Vec<&&str> = k.iter().filter(|k| **k != "null").collect();
-            if solid.len() != 1 || (k.contains("null") && !null_ok) {
+            if k.len() != 1 || k.contains("null") {
                 problems.push(format!("arg {name} has kinds {k:?}"));
             }
         }
@@ -9315,7 +9392,7 @@ mod setting_lists_doctor {
         // empty, and only a map row's options name their entry. What a list or map row offers
         // follows from the routes (D3), and no order of vendors and no pin weakens anything
         // (U17, §23.3 item 2).
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         for (name, view, roles) in settings_views() {
             for r in &view.rows {
                 let at = format!("{name} {}", r.key.as_str());
