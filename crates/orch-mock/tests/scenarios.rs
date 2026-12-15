@@ -134,6 +134,47 @@ fn every_scenario_plays_to_its_end_through_the_reducer() {
 }
 
 #[test]
+fn every_display_text_in_the_scenarios_is_terminal_safe_as_written() {
+    // Decoding strips terminal controls from a `DisplayText` without an error (DESIGN.md §27.2),
+    // so a scenario holding one would show the screens other text than its file says. Each
+    // scenario writes its texts as the screens get them.
+    fn walk(v: &serde_json::Value, at: &str, n: &mut usize) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let (Some(serde_json::Value::String(text)), true, true) = (
+                    m.get("text"),
+                    m.contains_key("origin"),
+                    m.contains_key("tainted"),
+                ) {
+                    *n += 1;
+                    assert!(
+                        orch_contract::text::is_terminal_safe(text),
+                        "{at}: {text:?} holds a terminal control character"
+                    );
+                }
+                for (k, v) in m {
+                    walk(v, &format!("{at}/{k}"), n);
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for (i, v) in a.iter().enumerate() {
+                    walk(v, &format!("{at}/{i}"), n);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut n = 0;
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        walk(&v, &name, &mut n);
+    }
+    assert!(n > 1000, "the scan found only {n} display texts");
+}
+
+#[test]
 fn home_quota_levels_shows_exact_lower_bound_and_unknown_and_moves_with_the_clock() {
     let mut mock = MockEngine::load("home_quota_levels").unwrap();
     let knowledge = |m: &MockEngine| -> Vec<(String, QuotaKnowledge)> {
