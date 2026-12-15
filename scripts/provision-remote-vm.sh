@@ -18,11 +18,15 @@
 #     /opt/agent-orchestrator/apply-options (root 0644, no secrets) keeps the --python,
 #     --record-name, --hours, --interval and --cgroup values apply used: a later apply,
 #     --start and --check take them unless given again (each value's source is printed;
-#     --check gives a FAIL line naming an option given with another value).
+#     --check gives a FAIL line naming an option given with another value). It is read
+#     only after the host checks, and only while root alone can change it.
 #   - /var/lib/orch-metrics (0700 orch-metrics): the record files.
 #   - orch-metrics-record.service: a hardened unit that runs
 #     `python3 -m orch.measure.record linux` every 5 s for 24 h (§17.2 "원격 5초").
-#     It is not enabled at boot; --start starts it, --stop stops it.
+#     It is not enabled at boot; --start starts it, --stop stops it. ExecStart= names
+#     the file --python resolves to, and only if root alone can change that file and
+#     every directory and symlink on the way to it; after a distro Python upgrade moves
+#     the python3 link, apply again (--check reports the unit as different until then).
 # The recorder can also take per-worker cgroup values (--cgroup), but P0 starts no
 # workers, so those values are a P1c entry check (below).
 #
@@ -32,6 +36,9 @@
 #   --dry-run  print every action without doing it. With --root DIR, files are also
 #              rendered under DIR (a scratch tree) so they can be reviewed or tested.
 #   --probe    read-only key=value report of the host; needs no root, changes nothing.
+#              Run as root, it runs no program that another account could change, its
+#              own helpers included. bash itself and its start environment (BASH_ENV,
+#              exported functions) come from the caller: start it with sudo bash.
 #   --stop     stop the recorder.
 #
 # Never touched: SSH config, firewall, existing accounts, docker, agy/claude logins.
@@ -88,9 +95,19 @@ readonly STATE_DIR=/var/lib/orch-metrics
 readonly UNIT_NAME=orch-metrics-record.service
 readonly UNIT_PATH=/etc/systemd/system/$UNIT_NAME
 readonly MIN_PY_MINOR=12 # python >= 3.12 (pyproject requires-python)
+# An interpreter path ExecStart may hold: no spaces, quotes, % or $.
+readonly EXEC_PATH_RE='^/[A-Za-z0-9._/+@-]+$'
 
-SCRIPT_DIR=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# No dirname: this runs before root_only_path, so as root it must run nothing from PATH.
+case ${BASH_SOURCE[0]} in
+  */*) SCRIPT_DIR=${BASH_SOURCE[0]%/*} ;;
+  *) SCRIPT_DIR=. ;;
+esac
+SCRIPT_DIR=$(cd -P -- "${SCRIPT_DIR:-/}" && pwd)
 readonly SCRIPT_DIR
+# The PATH the script was started with. As root, --probe looks its own helper commands up
+# on a root-only PATH (root_only_path) and finds the programs it reports on here.
+CALLER_PATH=$PATH
 
 MODE=apply
 START=0
@@ -117,8 +134,10 @@ OPTION_MISMATCH=()
 # --force-distro does anyway.
 OS_RELEASE=${ORCH_OS_RELEASE:-/etc/os-release}
 
+# Builtins only (no cat): --help may come before root_only_path, even as root.
 usage() {
-  cat <<'EOF'
+  local text
+  IFS= read -r -d '' text <<'EOF' || true
 Usage: provision-remote-vm.sh [mode] [options]
 
 P0 preparation of an optional remote Linux host (a cloud VM or a personal server)
@@ -134,12 +153,14 @@ Modes (default: apply, as root):
 Options:
   --start            after apply, start the 24 h recorder (default: off)
   --src DIR          directory that contains orch/ (default: <script dir>/../src)
-  --python PATH      interpreter for the unit, Python >= 3.12 (default: /usr/bin/python3)
+  --python PATH      interpreter for the unit, Python >= 3.12 (default: /usr/bin/python3);
+                     the unit runs the file it resolves to (apply again after a Python
+                     upgrade of the distro)
   --record-name NAME record file /var/lib/orch-metrics/NAME.jsonl (default: p0-linux)
   --hours N          recording length in hours (default: 24)
   --interval N       seconds between samples (default: 5)
-  --cgroup GLOB      worker cgroup glob under /sys/fs/cgroup, repeatable (P1c entry
-                     check: needs worker units)
+  --cgroup GLOB      worker cgroup glob under /sys/fs/cgroup, repeatable, not starting
+                     with '-' (P1c entry check: needs worker units)
   --force-distro     go on although the host is not Ubuntu or Debian
   --root DIR         with --dry-run: also render files under DIR; with --check:
                      check the files rendered there (user and service checks skipped)
@@ -155,6 +176,7 @@ unit from them and gives a FAIL line for an option given with another value.
 
 Exit codes: 0 ok, 1 failure, 2 usage, 3 not Linux, 4 not Ubuntu/Debian, 5 needs root.
 EOF
+  printf '%s' "$text"
 }
 
 say() { printf '%s\n' "$*"; }
@@ -251,12 +273,13 @@ validate_args() {
 validate_values() {
   local g
   # These values end up in ExecStart, so allow no spaces, quotes, % or $.
-  [[ $PYTHON =~ ^/[A-Za-z0-9._/+@-]+$ ]] || usage_error "--python must be an absolute path without special characters"
+  [[ $PYTHON =~ $EXEC_PATH_RE ]] || usage_error "--python must be an absolute path without special characters"
   [[ $RECORD_NAME =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || usage_error "bad --record-name: $RECORD_NAME"
   { is_number "$HOURS" && num_in "$HOURS" 0.001 168; } || usage_error "--hours must be a number in (0, 168]"
   { is_number "$INTERVAL" && num_in "$INTERVAL" 1 3600; } || usage_error "--interval must be a number in [1, 3600]"
   for g in "${CGROUPS[@]}"; do
-    [[ $g =~ ^[A-Za-z0-9_.@*?-][A-Za-z0-9_.@*?/-]*$ ]] || usage_error "bad --cgroup glob: $g"
+    # Not starting with '-': the recorder's argparse would take it for an option.
+    [[ $g =~ ^[A-Za-z0-9_.@*?][A-Za-z0-9_.@*?/-]*$ ]] || usage_error "bad --cgroup glob: $g"
     [[ $g != *..* ]] || usage_error "--cgroup must not contain '..': $g"
   done
 }
@@ -280,11 +303,24 @@ STORED_CGROUPS=()
 STORED_FROM=""
 
 # Read the options file apply wrote (under --root when given). Values are checked again by
-# validate_values before they reach ExecStart; nothing in the file is run.
+# validate_values before they reach ExecStart; nothing in the file is run. The file picks
+# what the unit runs, so on the host it is read only while root alone can change it and
+# the way to it (root_chain); otherwise this stops instead of falling back to defaults,
+# which would hide the change. A rendered tree (--root) belongs to the caller: only its
+# file type is checked.
 load_stored_options() {
   local f line key value
   f=$(p "$OPTIONS_FILE")
-  if [ ! -f "$f" ] || [ -L "$f" ]; then return 0; fi
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then return 0; fi
+  if [ -L "$f" ] || [ ! -f "$f" ]; then
+    die "$EXIT_FAIL" "$OPTIONS_FILE is a symlink or not a regular file (apply writes a plain root 0644 file); check who made it, then remove it by hand"
+  fi
+  if [ -z "$STAGE_ROOT" ]; then
+    root_chain f "$f"
+    if [ -n "$CHAIN_PROBLEM" ]; then
+      die "$EXIT_FAIL" "$OPTIONS_FILE not read: $CHAIN_PROBLEM. It and every directory above it must be root-owned and not group/world-writable (apply writes it root:root 0644); check who changed it, then fix or remove it by hand"
+    fi
+  fi
   STORED_FROM=$OPTIONS_FILE
   while IFS= read -r line || [ -n "$line" ]; do
     case $line in '' | '#'*) continue ;; esac
@@ -302,10 +338,10 @@ load_stored_options() {
   done <"$f"
 }
 
-# apply and --check: a value not given on the command line is the one apply stored.
+# apply and --check, after preflight: a value not given on the command line is the one
+# apply stored.
 merge_stored_options() {
   local key have stored has
-  if [ "$MODE" != apply ] && [ "$MODE" != check ]; then return 0; fi
   load_stored_options
   for key in python record_name hours interval cgroup; do
     has=0
@@ -358,6 +394,22 @@ options_text() {
 # Path on the target, or under the --root scratch tree.
 p() { printf '%s%s' "$STAGE_ROOT" "$1"; }
 
+# A shell variable, so finding out runs nothing from PATH.
+is_root() { [ "$EUID" = 0 ]; }
+
+# The one temporary file or directory this run has open (write_text, probe_cli). The
+# EXIT trap removes it, so a failed chown or an interrupt leaves no .orch-provision.*
+# file in /etc/systemd/system or /opt/agent-orchestrator and no temporary HOME behind.
+OWN_TMP=""
+drop_tmp() {
+  if [ -n "$OWN_TMP" ]; then rm -rf -- "${OWN_TMP:?}"; fi
+  OWN_TMP=""
+}
+trap drop_tmp EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 quote_cmd() {
   local out="" a
   for a in "$@"; do out+=" $(printf '%q' "$a")"; done
@@ -385,6 +437,108 @@ sha256_text() { printf '%s' "$1" | sha256_stdin; }
 # GNU stat on the VM; BSD stat when a dry run is rendered on a Mac.
 file_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 file_owner() { stat -c '%U:%G' "$1" 2>/dev/null || stat -f '%Su:%Sg' "$1"; }
+# Owner uid and mode of the path itself, a symlink not followed ("0 755").
+node_meta() { stat -c '%u %a' -- "$1" 2>/dev/null || stat -f '%u %Lp' -- "$1" 2>/dev/null; }
+
+CHAIN_REAL=""
+CHAIN_PROBLEM=""
+# chain_node PATH [link]: fails with CHAIN_PROBLEM set unless PATH is root-owned and, but
+# for a symlink (whose own mode means nothing), not group/other-writable.
+chain_node() {
+  local meta
+  meta=$(node_meta "$1") || meta=""
+  if ! [[ $meta =~ ^([0-9]+)\ ([0-7]+)$ ]]; then
+    CHAIN_PROBLEM="$1 is missing or cannot be read"
+    return 1
+  fi
+  if [ "${BASH_REMATCH[1]}" != 0 ]; then
+    CHAIN_PROBLEM="$1 is not root-owned"
+    return 1
+  fi
+  if [ "${2:-}" != link ] && (((8#${BASH_REMATCH[2]} & 8#022) != 0)); then
+    CHAIN_PROBLEM="$1 is group/other-writable (mode ${BASH_REMATCH[2]})"
+    return 1
+  fi
+}
+
+# root_chain KIND PATH: whether root alone can change what PATH resolves to. PATH is
+# resolved from / one name at a time, as the kernel does: every directory passed and every
+# symlink followed must be root-owned, no directory may be group/other-writable, and the
+# end must be root-owned, not group/other-writable and of KIND (x: a regular executable
+# file, f: a regular file, d: a directory). Sets CHAIN_REAL to the resolved path and
+# CHAIN_PROBLEM to the first problem (empty: root-only). It never runs the path it checks;
+# it runs only stat (node_meta) and readlink, and when it checks PATH itself as root
+# (root_only_path) those come from the system directories, not from the PATH checked.
+root_chain() {
+  local kind=$1 rest=$2 cur="" name node link hops=0
+  CHAIN_REAL=""
+  CHAIN_PROBLEM=""
+  if [[ $rest != /* ]]; then
+    CHAIN_PROBLEM="$2 is not an absolute path"
+    return 0
+  fi
+  chain_node / || return 0
+  while [ -n "$rest" ]; do
+    name=${rest%%/*}
+    if [ "$name" = "$rest" ]; then rest=""; else rest=${rest#*/}; fi
+    case $name in
+      '' | .) continue ;;
+      ..)
+        cur=${cur%/*}
+        continue
+        ;;
+    esac
+    node=$cur/$name
+    if [ -L "$node" ]; then
+      chain_node "$node" link || return 0
+      hops=$((hops + 1))
+      if [ "$hops" -gt 40 ] || ! link=$(readlink -- "$node"); then
+        CHAIN_PROBLEM="$2: too many symlinks, or $node cannot be read"
+        return 0
+      fi
+      if [[ $link == /* ]]; then cur=""; fi
+      rest=$link${rest:+/$rest}
+      continue
+    fi
+    chain_node "$node" || return 0
+    if [ -n "$rest" ] && [ ! -d "$node" ]; then
+      CHAIN_PROBLEM="$node is not a directory"
+      return 0
+    fi
+    cur=$node
+  done
+  CHAIN_REAL=${cur:-/}
+  case $kind in
+    x) if [ ! -f "$CHAIN_REAL" ] || [ ! -x "$CHAIN_REAL" ]; then CHAIN_PROBLEM="$CHAIN_REAL is not a regular executable file"; fi ;;
+    f) if [ ! -f "$CHAIN_REAL" ]; then CHAIN_PROBLEM="$CHAIN_REAL is not a regular file"; fi ;;
+    d) if [ ! -d "$CHAIN_REAL" ]; then CHAIN_PROBLEM="$CHAIN_REAL is not a directory"; fi ;;
+  esac
+}
+
+# As root, --probe looks its own helper commands (awk, env, timeout, systemctl, ...) up
+# only in PATH directories that pass root_chain d, so nothing another account can change
+# runs as root. The programs it reports on are still found on CALLER_PATH (probe_find)
+# and run only when they pass root_chain x themselves (probe_runnable).
+ROOT_PATH_DROPPED=none
+root_only_path() {
+  local dir keep="" dropped=""
+  local -a dirs=()
+  IFS=: read -r -a dirs <<<"$PATH"
+  # The walk's own stat and readlink come from the system directories: a stat in a
+  # directory being checked could otherwise call that directory root-owned.
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  for dir in "${dirs[@]}"; do
+    root_chain d "$dir"
+    if [ -z "$CHAIN_PROBLEM" ]; then
+      keep+="${keep:+:}$dir"
+    else
+      dropped+="${dropped:+ }${dir:-(empty)}"
+    fi
+  done
+  [ -n "$keep" ] || die "$EXIT_FAIL" "running as root, and no PATH directory is root-owned and not group/world-writable"
+  PATH=$keep
+  ROOT_PATH_DROPPED=${dropped:-none}
+}
 
 os_release_get() {
   local key=$1 line v
@@ -415,43 +569,75 @@ version_ok() {
   [ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && [ "$minor" -ge "$MIN_PY_MINOR" ]; }
 }
 
-# The interpreter runs the recorder, so a worker must not be able to replace it.
-# Checked before the interpreter is ever run: this script runs as root.
-python_owner_problem() {
-  local py=$1 real meta uid mode
-  real=$(readlink -f -- "$py" 2>/dev/null || printf '%s' "$py")
-  if ! meta=$(stat -c '%u %a' "$real" 2>/dev/null || stat -f '%u %Lp' "$real" 2>/dev/null); then
-    printf '%s is missing or does not run' "$py"
-    return 0
-  fi
-  uid=${meta%% *}
-  mode=${meta##* }
-  if [ "$uid" != 0 ] || (((8#$mode & 8#022) != 0)); then
-    printf '%s (-> %s) must be root-owned and not group/world-writable' "$py" "$real"
+# The interpreter runs the recorder, so a worker must not be able to replace it (17.1).
+# The unit runs the file --python resolves to, and only if root alone can change that
+# file and the way to it (root_chain x), so retargeting a link later changes nothing that
+# runs. A distro Python upgrade that moves the python3 link therefore needs apply again;
+# --check reports the unit as different until then. Sets PYTHON_EXEC (the given path
+# while there is a problem) and PYTHON_PROBLEM. Runs nothing: this script runs as root.
+PYTHON_EXEC=""
+PYTHON_PROBLEM=""
+resolve_python() {
+  PYTHON_EXEC=$PYTHON
+  PYTHON_PROBLEM=""
+  root_chain x "$PYTHON"
+  if [ -n "$CHAIN_PROBLEM" ]; then
+    PYTHON_PROBLEM="--python $PYTHON: $CHAIN_PROBLEM (the interpreter, every directory on the way to it and every symlink to it must be root-owned and not group/world-writable)"
+  elif ! [[ $CHAIN_REAL =~ $EXEC_PATH_RE ]]; then
+    PYTHON_PROBLEM="--python $PYTHON resolves to $CHAIN_REAL, which ExecStart must not hold (special characters)"
+  else
+    PYTHON_EXEC=$CHAIN_REAL
   fi
 }
 
+# After resolve_python: runs the interpreter only once its whole chain passed.
 python_problem() {
-  local v p
-  p=$(python_owner_problem "$PYTHON")
-  if [ -n "$p" ]; then
-    printf '%s' "$p"
+  local v
+  if [ -n "$PYTHON_PROBLEM" ]; then
+    printf '%s' "$PYTHON_PROBLEM"
     return 0
   fi
-  v=$(python_version "$PYTHON")
+  v=$(python_version "$PYTHON_EXEC")
   if [ -z "$v" ]; then
-    printf '%s is missing or does not run' "$PYTHON"
+    printf '%s is missing or does not run' "$PYTHON_EXEC"
     return 0
   fi
   if ! version_ok "$v"; then
-    printf '%s is Python %s; need >= 3.%s (use --python)' "$PYTHON" "$v" "$MIN_PY_MINOR"
+    printf '%s is Python %s; need >= 3.%s (use --python)' "$PYTHON_EXEC" "$v" "$MIN_PY_MINOR"
   fi
 }
 
-# As root, --probe runs only root-owned interpreters (see python_owner_problem).
+# A program --probe reports on, found as `command -v` would on the PATH the script was
+# started with (CALLER_PATH), whatever PATH is now.
+probe_find() {
+  local dir
+  local -a dirs=()
+  IFS=: read -r -a dirs <<<"$CALLER_PATH"
+  for dir in "${dirs[@]}"; do
+    dir=${dir:-.}
+    if [ -f "$dir/$1" ] && [ -x "$dir/$1" ]; then
+      printf '%s/%s' "$dir" "$1"
+      return 0
+    fi
+  done
+}
+
+# Whether --probe may run the program at $1: always for a normal user; as root only when
+# root alone can change it and the way to it, else PROBE_SKIP says why not.
+PROBE_SKIP=""
+probe_runnable() {
+  PROBE_SKIP=""
+  is_root || return 0
+  root_chain x "$1"
+  if [ -n "$CHAIN_PROBLEM" ]; then
+    PROBE_SKIP="skipped(root, $CHAIN_PROBLEM)"
+    return 1
+  fi
+}
+
 probe_python_version() {
-  if [ "$(id -u)" = 0 ] && [ -n "$(python_owner_problem "$1")" ]; then
-    printf 'unchecked (not root-owned)'
+  if ! probe_runnable "$1"; then
+    printf '%s' "$PROBE_SKIP"
     return 0
   fi
   python_version "$1"
@@ -459,12 +645,15 @@ probe_python_version() {
 
 # ---------------------------------------------------------------- unit render
 
-render_unit() {
+render_unit() { # after resolve_python
   local extra="" g
-  for g in "${CGROUPS[@]}"; do extra+=" --cgroup $g"; done
+  # --cgroup=GLOB: the recorder's argparse never takes the glob for an option.
+  for g in "${CGROUPS[@]}"; do extra+=" --cgroup=$g"; done
   cat <<EOF
 # Managed by agent-orchestrator scripts/provision-remote-vm.sh (DESIGN 14 P0, 17.1, 17.2,
 # 19.4 item 3). Do not edit: --check compares this file with the rendered copy.
+# ExecStart names the interpreter --python resolved to at apply time; after a Python
+# upgrade of the distro, apply again.
 #
 # Records host MemAvailable, PSI memory/cpu/io, OOM counters, CPU steal and the
 # per-worker cgroup v2 values as the measuring account $METRICS_USER, which is not a
@@ -491,7 +680,7 @@ WorkingDirectory=$STATE_DIR
 Environment=PYTHONPATH=$CODE_DIR
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUTF8=1
-ExecStart=$PYTHON -s -P -m orch.measure.record linux --interval $INTERVAL --hours $HOURS --out $STATE_DIR/$RECORD_NAME.jsonl$extra
+ExecStart=${PYTHON_EXEC:?resolve_python first} -s -P -m orch.measure.record linux --interval $INTERVAL --hours $HOURS --out $STATE_DIR/$RECORD_NAME.jsonl$extra
 # One supervised 24 h run (14 P0). No automatic restart: a restart would append a
 # second run to the same file without anyone noticing. --check reports "failed".
 Restart=no
@@ -558,7 +747,7 @@ preflight() { # $1: 1 if the mode needs root
       fi
       ;;
   esac
-  if [ "$1" = 1 ] && [ "$DRY_RUN" = 0 ] && [ -z "$STAGE_ROOT" ] && [ "$(id -u)" != 0 ]; then
+  if [ "$1" = 1 ] && [ "$DRY_RUN" = 0 ] && [ -z "$STAGE_ROOT" ] && ! is_root; then
     die "$EXIT_NOT_ROOT" "run this as root (it was reviewed and approved first, DESIGN 19.4)."
   fi
 }
@@ -650,7 +839,7 @@ install_file() { # src path mode owner
 
 WROTE=0
 write_text() { # path mode owner content
-  local path=$1 mode=$2 owner=$3 content=$4 t want have="" tmp
+  local path=$1 mode=$2 owner=$3 content=$4 t want have=""
   t=$(p "$path")
   WROTE=0
   [ ! -L "$t" ] || die "$EXIT_FAIL" "refusing symlink: $path"
@@ -672,12 +861,14 @@ write_text() { # path mode owner content
     fi
     return 0
   fi
-  # Same directory, then rename: readers never see a half-written file.
-  tmp=$(mktemp "$(dirname "$path")/.orch-provision.XXXXXX")
-  printf '%s' "$content" >"$tmp"
-  chmod "$mode" "$tmp"
-  chown "$owner" "$tmp"
-  mv -f "$tmp" "$path"
+  # Same directory, then rename: readers never see a half-written file. Until the
+  # rename the temporary file is OWN_TMP, so a failure on the way removes it.
+  OWN_TMP=$(mktemp "$(dirname "$path")/.orch-provision.XXXXXX")
+  printf '%s' "$content" >"$OWN_TMP"
+  chmod "$mode" "$OWN_TMP"
+  chown "$owner" "$OWN_TMP"
+  mv -f "$OWN_TMP" "$path"
+  OWN_TMP=""
   say "wrote $path (mode $mode, owner $owner, sha256 $want)"
 }
 
@@ -738,7 +929,7 @@ install_unit() {
 # The unit's ExecStart CLI, tried as the measuring account (no recording starts).
 recorder_cli_ok() {
   (cd / && runuser -u "$METRICS_USER" -- env -i PYTHONPATH="$CODE_DIR" PYTHONDONTWRITEBYTECODE=1 \
-    "$PYTHON" -s -P -m orch.measure.record linux --help >/dev/null 2>&1)
+    "$PYTHON_EXEC" -s -P -m orch.measure.record linux --help >/dev/null 2>&1)
 }
 
 service_active() {
@@ -752,7 +943,7 @@ start_service() {
     return 0
   fi
   if [ "$DRY_RUN" = 0 ] && command -v runuser >/dev/null 2>&1 && ! recorder_cli_ok; then
-    die "$EXIT_FAIL" "'$PYTHON -m orch.measure.record linux --help' fails as $METRICS_USER; not starting"
+    die "$EXIT_FAIL" "'$PYTHON_EXEC -m orch.measure.record linux --help' fails as $METRICS_USER; not starting"
   fi
   run systemctl start "$UNIT_NAME"
   [ "$DRY_RUN" = 0 ] || return 0
@@ -765,7 +956,9 @@ start_service() {
 do_apply() {
   local problem
   preflight 1
+  merge_stored_options
   collect_src
+  resolve_python
   if [ "$(uname -s)" = Linux ]; then
     problem=$(python_problem)
     if [ -n "$problem" ]; then
@@ -777,6 +970,9 @@ do_apply() {
   fi
   say "== agent-orchestrator P0 remote VM preparation (DESIGN 19.4 item 3) =="
   option_lines
+  if [ -z "$PYTHON_PROBLEM" ]; then
+    say "interpreter: the unit runs $PYTHON_EXEC (what --python $PYTHON resolves to; apply again after a Python upgrade of the distro)"
+  fi
   local m
   for m in "${OPTION_MISMATCH[@]}"; do
     say "NOTE: option $m; the unit and $OPTIONS_FILE change to the given value."
@@ -978,7 +1174,69 @@ check_unit() {
   if [ "$have" = "$want" ]; then
     report PASS "unit content matches the rendered unit (sha256 $want)"
   else
-    report FAIL "unit content sha256 $have, want $want (edited, or other options than apply used)"
+    report FAIL "unit content sha256 $have, want $want (edited, other options than apply used, or --python now resolves to another file: apply again)"
+  fi
+}
+
+# Values of NAME in `systemctl show -p ExecStart --value` output on stdin, one per line.
+# Each command shows as "{ path=... ; argv[]=... ; ignore_errors=no ; ... }".
+exec_fields() { # NAME (with its "=")
+  local line rest
+  while IFS= read -r line; do
+    while [[ $line == *"$1"* ]]; do
+      rest=${line#*"$1"}
+      printf '%s\n' "${rest%% ;*}"
+      line=$rest
+    done
+  done
+}
+
+# Drop-ins change the unit without touching its file, which is all check_unit sees. One
+# made for this service (in any orch-metrics-record.service.d, or in an orch- prefix
+# directory) is a FAIL. The distro's drop-ins for every service (service.d) are INFO; the
+# effective ExecStart, Environment and hardening values below catch what they change.
+check_drop_ins() {
+  local v f n=0
+  local -a words=() paths=()
+  v=$(systemctl show -p DropInPaths --value "$UNIT_NAME" 2>/dev/null || true)
+  while read -r -a words; do paths+=("${words[@]}"); done <<<"$v"
+  for f in "${paths[@]}"; do
+    case $f in
+      */service.d/*) report INFO "drop-in for every service: $f (effective values checked below)" ;;
+      *)
+        report FAIL "drop-in changes $UNIT_NAME: $f (remove it, then systemctl daemon-reload)"
+        n=$((n + 1))
+        ;;
+    esac
+  done
+  if [ "$n" = 0 ]; then report PASS "no drop-in made for $UNIT_NAME"; fi
+}
+
+# The effective command and environment must be what apply writes (taken from the rendered
+# unit), so neither a drop-in nor a stale unit can run another interpreter or code tree.
+# P0-CONFIRM: the `systemctl show` spelling of ExecStart and Environment on the VM.
+check_exec_env() {
+  local line want_exec="" want_env="" v path argv
+  unit_text
+  while IFS= read -r line; do
+    case $line in
+      ExecStart=*) want_exec=${line#ExecStart=} ;;
+      Environment=*) want_env+="${want_env:+ }${line#Environment=}" ;;
+    esac
+  done <<<"$UNIT_TEXT"
+  v=$(systemctl show -p ExecStart --value "$UNIT_NAME" 2>/dev/null || true)
+  path=$(exec_fields '{ path=' <<<"$v")
+  argv=$(exec_fields 'argv[]=' <<<"$v")
+  if [ "$path" = "${want_exec%% *}" ] && [ "$argv" = "$want_exec" ]; then
+    report PASS "effective ExecStart is the rendered one"
+  else
+    report FAIL "effective ExecStart '${v//$'\n'/ | }', want path=${want_exec%% *} argv[]=$want_exec (see: systemctl cat $UNIT_NAME)"
+  fi
+  v=$(systemctl show -p Environment --value "$UNIT_NAME" 2>/dev/null || true)
+  if [ "$v" = "$want_env" ]; then
+    report PASS "effective Environment=$want_env"
+  else
+    report FAIL "effective Environment='$v', want '$want_env' (see: systemctl cat $UNIT_NAME)"
   fi
 }
 
@@ -988,10 +1246,18 @@ check_service() {
   if [ "$v" = loaded ]; then report PASS "$UNIT_NAME is loaded"; else report FAIL "$UNIT_NAME LoadState=$v"; fi
   v=$(systemctl show -p NeedDaemonReload --value "$UNIT_NAME" 2>/dev/null || true)
   if [ "$v" = no ]; then report PASS "systemd has the current unit file"; else report FAIL "NeedDaemonReload=$v (run apply again)"; fi
-  # Effective values: catches a systemd that ignored a key it does not know.
+  check_drop_ins
+  check_exec_env
+  # Effective values: catches a systemd that ignored a key it does not know, and a drop-in
+  # for every service that weakens one. EnvironmentFiles= and PassEnvironment= must stay
+  # empty, or the environment holds more than Environment= shows; FragmentPath= is the
+  # unit file apply wrote, not one of the same name in a directory systemd reads before
+  # /etc/systemd/system (/etc/systemd/system.control, /run/systemd/transient). A file in
+  # /run/systemd/system does not hide it: /etc comes first.
   # P0-CONFIRM: `systemctl show` spelling of these values on the VM's systemd.
-  for prop in User=$METRICS_USER NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes \
-    PrivateTmp=yes PrivateDevices=yes PrivateNetwork=yes CapabilityBoundingSet=; do
+  for prop in FragmentPath=$UNIT_PATH User=$METRICS_USER NoNewPrivileges=yes ProtectSystem=strict \
+    ProtectHome=yes PrivateTmp=yes PrivateDevices=yes PrivateNetwork=yes CapabilityBoundingSet= \
+    EnvironmentFiles= PassEnvironment=; do
     want=${prop#*=}
     v=$(systemctl show -p "${prop%%=*}" --value "$UNIT_NAME" 2>/dev/null || true)
     if [ "$v" = "$want" ]; then
@@ -1004,7 +1270,7 @@ check_service() {
     if recorder_cli_ok; then
       report PASS "recorder CLI 'orch.measure.record linux' runs as $METRICS_USER"
     else
-      report FAIL "'$PYTHON -m orch.measure.record linux --help' fails as $METRICS_USER"
+      report FAIL "'$PYTHON_EXEC -m orch.measure.record linux --help' fails as $METRICS_USER"
     fi
   else
     report SKIP "runuser not found; recorder CLI not tried"
@@ -1021,6 +1287,8 @@ check_service() {
 do_check() {
   local problem
   preflight 1
+  merge_stored_options
+  resolve_python
   say "== check: agent-orchestrator P0 remote VM setup =="
   if [ -n "$STAGE_ROOT" ]; then
     say "NOTE: checking the files rendered under $STAGE_ROOT; owners, account and service are not checked."
@@ -1030,7 +1298,7 @@ do_check() {
     user_checks
     problem=$(python_problem)
     if [ -z "$problem" ]; then
-      report PASS "interpreter $PYTHON is Python $(python_version "$PYTHON"), root-owned, not writable by others"
+      report PASS "interpreter $PYTHON -> $PYTHON_EXEC is Python $(python_version "$PYTHON_EXEC"); it and every directory and symlink on the way are root-owned and not writable by others"
     else
       report FAIL "$problem"
     fi
@@ -1144,7 +1412,7 @@ probe_python() {
   kv python3.unit_interpreter "$PYTHON"
   kv python3.unit_version "${v:-absent}"
   kv python3.unit_ok "$(yn version_ok "${v:-0.0}")"
-  sys_py=$(command -v python3 2>/dev/null || true)
+  sys_py=$(probe_find python3)
   v=""
   if [ -n "$sys_py" ]; then v=$(probe_python_version "$sys_py"); fi
   kv python3.path "${sys_py:-absent}"
@@ -1174,7 +1442,7 @@ probe_userns() {
   profiles=${profiles%,}
   kv apparmor.bwrap_profiles "${profiles:-none}"
   # A real try tells more than the sysctls; as root it would prove nothing.
-  if [ "$(id -u)" = 0 ]; then
+  if is_root; then
     kv userns.unshare_test "skipped(root)"
   elif command -v unshare >/dev/null 2>&1 && has_timeout; then
     if out=$(timeout 10 unshare --user --map-root-user true 2>&1); then
@@ -1187,16 +1455,23 @@ probe_userns() {
   fi
 }
 
+# As root, a program another account could change is reported, never run (probe_runnable).
 probe_tools() {
   local path out ver
-  path=$(command -v bwrap 2>/dev/null || true)
+  path=$(probe_find bwrap)
   kv bwrap.path "${path:-absent}"
   ver=""
-  if [ -n "$path" ]; then ver=$(first_line "$(bwrap --version 2>&1 || true)"); fi
+  if [ -z "$path" ]; then
+    :
+  elif probe_runnable "$path"; then
+    ver=$(first_line "$("$path" --version 2>&1 || true)")
+  else
+    ver=$PROBE_SKIP
+  fi
   kv bwrap.version "${ver:-absent}"
   if [ -z "$path" ]; then
     kv bwrap.works absent
-  elif [ "$(id -u)" = 0 ]; then
+  elif is_root; then
     kv bwrap.works "skipped(root)"
   elif has_timeout; then
     if out=$(timeout 10 bwrap --ro-bind / / --unshare-net true 2>&1); then
@@ -1207,12 +1482,18 @@ probe_tools() {
   else
     kv bwrap.works "skipped(no timeout command)"
   fi
-  path=$(command -v socat 2>/dev/null || true)
+  path=$(probe_find socat)
   kv socat.path "${path:-absent}"
   ver=""
-  if [ -n "$path" ]; then ver=$(socat -V 2>/dev/null | awk '/socat version/ { v = $0 } END { print v }' || true); fi
+  if [ -z "$path" ]; then
+    :
+  elif probe_runnable "$path"; then
+    ver=$("$path" -V 2>/dev/null | awk '/socat version/ { v = $0 } END { print v }' || true)
+  else
+    ver=$PROBE_SKIP
+  fi
   kv socat.version "${ver:-absent}"
-  path=$(command -v git 2>/dev/null || true)
+  path=$(probe_find git)
   kv git.path "${path:-absent}"
 }
 
@@ -1270,7 +1551,7 @@ probe_dbus() {
   else
     kv dbus.user_session_unit no
   fi
-  u=$(command -v gnome-keyring-daemon 2>/dev/null || true)
+  u=$(probe_find gnome-keyring-daemon)
   kv keyring.gnome_keyring_daemon "${u:-absent}"
   for u in "${users[@]}"; do
     if [ -n "${seen[$u]:-}" ]; then continue; fi
@@ -1290,23 +1571,25 @@ probe_dbus() {
 }
 
 # `--version` only (user rule): run in an empty temporary HOME so no login or
-# config of the caller is touched.
+# config of the caller is touched. As root, only a CLI that root alone can change runs.
 probe_cli() {
-  local name=$1 path out tmp
-  path=$(command -v "$name" 2>/dev/null || true)
+  local name=$1 path out
+  path=$(probe_find "$name")
   kv "cli.$name.path" "${path:-absent}"
   if [ -z "$path" ]; then
     kv "cli.$name.version" absent
   elif [ "$NO_CLI" = 1 ]; then
     kv "cli.$name.version" "skipped(--no-cli)"
+  elif ! probe_runnable "$path"; then
+    kv "cli.$name.version" "$PROBE_SKIP"
   elif ! has_timeout; then
     kv "cli.$name.version" "skipped(no timeout command)"
   else
-    tmp=$(mktemp -d)
-    if ! out=$(cd "$tmp" && env -i PATH="$PATH" HOME="$tmp" LC_ALL=C timeout 10 "$path" --version 2>&1 </dev/null); then
+    OWN_TMP=$(mktemp -d)
+    if ! out=$(cd "$OWN_TMP" && env -i PATH="$PATH" HOME="$OWN_TMP" LC_ALL=C timeout 10 "$path" --version 2>&1 </dev/null); then
       out="failed: $out"
     fi
-    rm -rf -- "${tmp:?}"
+    drop_tmp
     kv "cli.$name.version" "$(first_line "$out")"
   fi
 }
@@ -1324,7 +1607,8 @@ do_probe() {
   self_sum=$(sha256_file "${BASH_SOURCE[0]}")
   kv probe.version 1
   kv probe.script_sha256 "$self_sum"
-  kv probe.as_root "$(yn [ "$(id -u)" = 0 ])"
+  kv probe.as_root "$(yn is_root)"
+  if is_root; then kv probe.root_path_dropped "$ROOT_PATH_DROPPED"; fi
   probe_os
   probe_cgroup_psi
   probe_memory
@@ -1343,8 +1627,9 @@ do_probe() {
 
 main() {
   parse_args "$@"
+  # Up to here only builtins ran; validate_args already runs awk from PATH.
+  if [ "$MODE" = probe ] && is_root; then root_only_path; fi
   validate_args
-  merge_stored_options
   case $MODE in
     probe) do_probe ;;
     check) do_check ;;
