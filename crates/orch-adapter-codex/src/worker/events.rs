@@ -20,23 +20,39 @@ fn error(kind: ErrorKind, source: ErrorSource, http_status: Option<u16>) -> Even
     }))
 }
 
+const MAX_LINE: usize = 4 * 1024 * 1024;
+
 fn malformed() -> Event {
     error(ErrorKind::Harness, ErrorSource::Stream, None)
 }
 
+/// The leak scan (§6.4) reads only `Event::raw`, once per object. Every non-empty line
+/// therefore yields at least one event, and the first one carries the whole vendor object:
+/// agent text, commands and `aggregated_output` included. One exception: a line over 4 MiB is
+/// refused as malformed without a raw copy (no second large allocation), so this function
+/// does not hand that line to the leak scan.
 pub(super) fn stdout(line: &str) -> Vec<Event> {
     if line.trim().is_empty() {
         return Vec::new();
     }
-    if line.len() > 4 * 1024 * 1024 {
+    if line.len() > MAX_LINE {
         return vec![malformed()];
     }
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return vec![malformed()];
+        return vec![malformed().with_raw(Value::String(line.to_owned()))];
     };
+    let mut events = translate(&value);
+    match events.first_mut() {
+        Some(first) => first.raw = Some(value),
+        None => events.push(event(EventBody::Unknown).with_raw(value)),
+    }
+    events
+}
+
+fn translate(value: &Value) -> Vec<Event> {
     match value["type"].as_str() {
         Some("thread.started") => {
-            let Value::Object(mut fields) = value else {
+            let Some(mut fields) = value.as_object().cloned() else {
                 return vec![malformed()];
             };
             fields.remove("type");
@@ -84,7 +100,7 @@ pub(super) fn stdout(line: &str) -> Vec<Event> {
             }))]
         }
         Some("error" | "turn.failed") => {
-            let (kind, http_status) = output::stream_error(&value);
+            let (kind, http_status) = output::stream_error(value);
             if value["type"] == "error" && output::failure(kind) == Failure::Transient {
                 return vec![event(EventBody::ApiRetry(ApiRetry {
                     error_kind: kind,
@@ -101,12 +117,12 @@ pub(super) fn stdout(line: &str) -> Vec<Event> {
             }
             events
         }
-        Some(_) => vec![event(EventBody::Unknown).with_raw(value)],
+        Some(_) => vec![event(EventBody::Unknown)],
         None => vec![malformed()],
     }
 }
 
-fn item(value: Value) -> Vec<Event> {
+fn item(value: &Value) -> Vec<Event> {
     let item = &value["item"];
     let Some(kind) = item["type"].as_str() else {
         return vec![malformed()];
@@ -114,7 +130,8 @@ fn item(value: Value) -> Vec<Event> {
     let completed = value["type"] == "item.completed";
     let id = item["id"].as_str().map(str::to_owned);
     match kind {
-        "mcp_tool_call" => vec![malformed()],
+        // The managed config disables both. Seeing one means the settings did not apply.
+        "mcp_tool_call" | "web_search" => vec![malformed()],
         "agent_message" if completed => match item["text"].as_str() {
             Some(text) => vec![event(EventBody::Text(Text {
                 text: text.to_owned(),
@@ -122,18 +139,21 @@ fn item(value: Value) -> Vec<Event> {
             None => vec![malformed()],
         },
         "agent_message" | "reasoning" | "todo_list" => Vec::new(),
-        "command_execution" | "file_change" | "web_search" => {
+        "command_execution" | "file_change" => {
             if completed {
+                // Any reported status but completion (failed, declined, ...) is not a
+                // success, even without an exit code.
                 vec![event(EventBody::ToolResult(ToolResult {
                     tool_use_id: id,
-                    is_error: item["status"] == "failed"
+                    is_error: item["status"]
+                        .as_str()
+                        .is_some_and(|status| status != "completed")
                         || item["exit_code"].as_i64().is_some_and(|code| code != 0),
                 }))]
             } else if value["type"] == "item.started" {
                 let input = match kind {
                     "command_execution" => &item["command"],
-                    "file_change" => &item["changes"],
-                    _ => &item["query"],
+                    _ => &item["changes"],
                 };
                 vec![event(EventBody::ToolUse(ToolUse {
                     id,
@@ -144,7 +164,7 @@ fn item(value: Value) -> Vec<Event> {
                 Vec::new()
             }
         }
-        _ => vec![event(EventBody::Unknown).with_raw(value)],
+        _ => vec![event(EventBody::Unknown)],
     }
 }
 
