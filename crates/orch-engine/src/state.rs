@@ -4,7 +4,7 @@
 //!
 //! - `manager.lock`: one manager per user. Opened without following a link, mode 0600,
 //!   `flock` exclusive and non-blocking, then truncated and written `"<pid>\n"`. The lock lives
-//!   as long as the file descriptor.
+//!   as long as the manager's guard.
 //! - `heartbeat`: `"<pid> <epoch seconds>\n"`, rewritten on each tick; the watchdog reads its
 //!   age.
 
@@ -33,6 +33,12 @@ impl StatePaths {
     /// `$ORCH_STATE_HOME`, else `$HOME/.local/state/agent-orchestrator`, made absolute. `None`
     /// when neither is set (the reference falls back to the password database's home; the
     /// caller passes it with [`StatePaths::from_env`] then).
+    ///
+    /// A leading `~` (alone or before `/`) is expanded from that home, like the reference's
+    /// `expanduser` (`Paths.default`, `src/orch/paths.py:49`), and is never left for `cwd` to
+    /// resolve: with no home known the answer is `None` (the reference fails there too), and
+    /// so it is for `~user`, which the reference looks up in the password database and this
+    /// port refuses.
     #[must_use]
     pub fn from_env(
         get: impl Fn(&str) -> Option<String>,
@@ -45,10 +51,10 @@ impl StatePaths {
             Some(s) => s,
             None => format!("{}/.local/state/agent-orchestrator", home.clone()?),
         };
-        let expanded = match (raw.strip_prefix('~'), &home) {
-            (Some(""), Some(h)) => h.clone(),
-            (Some(rest), Some(h)) if rest.starts_with('/') => format!("{h}{rest}"),
-            _ => raw,
+        let expanded = match raw.strip_prefix('~') {
+            None => raw,
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home?),
+            Some(_) => return None,
         };
         let p = PathBuf::from(expanded);
         Some(Self::new(if p.is_absolute() { p } else { cwd.join(p) }))
@@ -123,16 +129,24 @@ impl From<io::Error> for LockError {
     }
 }
 
-/// The held manager lock. Dropping it closes the file, which releases the lock.
+/// The held manager lock. Dropping it unlocks and closes the file.
 #[derive(Debug)]
 pub struct ManagerLock {
     file: File,
 }
 
+impl Drop for ManagerLock {
+    fn drop(&mut self) {
+        // A concurrent fork can share the open file description until exec,
+        // even with O_CLOEXEC. Closing our copy alone would leave it locked.
+        let _ = self.file.unlock();
+    }
+}
+
 impl ManagerLock {
     /// Takes the lock at `path` for `pid`, or [`LockError::Held`] at once.
     pub fn acquire(path: &Path, pid: u32) -> Result<Self, LockError> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -150,9 +164,10 @@ impl ManagerLock {
                 LockError::Io(e)
             });
         }
-        file.set_len(0)?;
-        file.write_all(format!("{pid}\n").as_bytes())?;
-        Ok(Self { file })
+        let mut guard = Self { file };
+        guard.file.set_len(0)?;
+        writeln!(guard.file, "{pid}")?;
+        Ok(guard)
     }
 
     /// The open lock file, for a caller that must keep it out of child processes (it is
@@ -209,6 +224,22 @@ mod tests {
         drop(first);
         let _second = ManagerLock::acquire(&p.manager_lock(), 42).unwrap();
         assert_eq!(std::fs::read_to_string(p.manager_lock()).unwrap(), "42\n");
+    }
+
+    #[test]
+    fn an_inherited_descriptor_does_not_extend_the_manager_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("manager.lock");
+        let first = ManagerLock::acquire(&path, 41).unwrap();
+        // A duplicate shares the open file description just like a child between fork and exec.
+        let inherited = first.file().try_clone().unwrap();
+        drop(first);
+        let _second = ManagerLock::acquire(&path, 42).unwrap();
+        drop(inherited);
+        assert!(matches!(
+            ManagerLock::acquire(&path, 43),
+            Err(LockError::Held)
+        ));
     }
 
     #[test]
@@ -269,5 +300,19 @@ mod tests {
             Path::new("/db/.local/state/agent-orchestrator/orch.db")
         );
         assert!(StatePaths::from_env(env(&[]), cwd, None).is_none());
+        // A `~` the shell left in place is expanded or refused, never a folder under `cwd`.
+        let p = StatePaths::from_env(env(&[("HOME", "/h"), (STATE_ENV, "~")]), cwd, None);
+        assert_eq!(p.unwrap().root, Path::new("/h"));
+        let p = StatePaths::from_env(env(&[("HOME", "/h"), (STATE_ENV, "~user/s")]), cwd, None);
+        assert_eq!(p, None);
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "~/s")]), cwd, None);
+        assert_eq!(p, None);
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "~")]), cwd, None);
+        assert_eq!(p, None);
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "~user")]), cwd, None);
+        assert_eq!(p, None);
+        // A `~` that is not leading is an explicit relative path, as in the client's `resolve`.
+        let p = StatePaths::from_env(env(&[(STATE_ENV, "./~literal/s")]), cwd, None);
+        assert_eq!(p.unwrap().root, cwd.join("./~literal/s"));
     }
 }

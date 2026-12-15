@@ -93,6 +93,7 @@ impl CheckScope {
 
 /// DESIGN.md §27.8 `EnvVar`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct EnvVar {
     pub name: String,
@@ -101,6 +102,7 @@ pub struct EnvVar {
 
 /// DESIGN.md §27.8 `CommandSpec`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CommandSpec {
     pub argv: Vec<String>,

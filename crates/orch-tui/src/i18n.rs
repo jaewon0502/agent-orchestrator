@@ -1,0 +1,367 @@
+//! Bundled messages (§26.5). Substitution preserves the provenance of every text argument.
+use orch_contract::{DisplayText, Locale, MessageKey, MessageRef, PlainMessageRef, Scalar};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+type Catalog = BTreeMap<String, String>;
+
+static KO: LazyLock<Catalog> = LazyLock::new(|| catalog(include_str!("../locales/ko.toml")));
+static EN: LazyLock<Catalog> = LazyLock::new(|| catalog(include_str!("../locales/en.toml")));
+
+fn catalog(source: &str) -> Catalog {
+    // TOML parses unquoted dotted keys into nested tables.
+    fn collect(table: toml::Table, prefix: &str, messages: &mut Catalog) {
+        for (name, value) in table {
+            assert!(
+                !name.is_empty() && !name.contains('.'),
+                "invalid key: {prefix}{name}"
+            );
+            let key = format!("{prefix}{name}");
+            match value {
+                toml::Value::Table(children) => collect(children, &format!("{key}."), messages),
+                toml::Value::String(text) if !text.trim().is_empty() => {
+                    messages.insert(key, text);
+                }
+                _ => panic!("expected a nonempty message for {key}"),
+            }
+        }
+    }
+    let mut messages = Catalog::new();
+    collect(
+        source.parse().expect("invalid bundled TOML"),
+        "",
+        &mut messages,
+    );
+    messages
+}
+
+fn lookup<'a>(selected: &'a Catalog, english: &'a Catalog, key: &'a str) -> &'a str {
+    selected
+        .get(key)
+        .or_else(|| english.get(key))
+        .map_or(key, String::as_str)
+}
+
+fn template(locale: Locale, key: MessageKey) -> &'static str {
+    let selected = match locale {
+        Locale::Ko => &KO,
+        _ => &EN,
+    };
+    lookup(selected, &EN, key.as_str())
+}
+
+/// An interpolated message is a sequence of literals and typed values. Renderers must keep
+/// text origins and truncation markers, even when the text looks like another placeholder.
+#[derive(Debug, PartialEq)]
+pub enum Part<'a> {
+    Literal(&'static str),
+    /// Engine facts only (§27.12). Use `format_value` for display. Worker and model
+    /// text must come through `Text` so the renderer can preserve its provenance.
+    Value(&'a Scalar),
+    Text(&'a DisplayText),
+}
+
+/// Render engine facts without quotes or grouping. An absent optional value
+/// occupies no space in the surrounding text.
+pub fn format_value(value: &Scalar) -> Cow<'_, str> {
+    match value {
+        Scalar::Null => Cow::Borrowed(""),
+        Scalar::Str(s) => Cow::Borrowed(s),
+        Scalar::Int(n) => Cow::Owned(n.to_string()),
+        Scalar::Float(n) => Cow::Owned(n.to_string()),
+        Scalar::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+    }
+}
+
+/// Only the original template is scanned. No attribute, index or formatting expressions.
+fn substitute<'a>(
+    mut source: &'static str,
+    mut resolve: impl FnMut(&'static str) -> Option<Part<'a>>,
+) -> Option<Vec<Part<'a>>> {
+    let mut parts = Vec::new();
+    while let Some(start) = source.find(['{', '}']) {
+        if start > 0 {
+            parts.push(Part::Literal(&source[..start]));
+        }
+        let (name, rest) = source[start..].strip_prefix('{')?.split_once('}')?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        parts.push(resolve(name)?);
+        source = rest;
+    }
+    if !source.is_empty() {
+        parts.push(Part::Literal(source));
+    }
+    Some(parts)
+}
+
+/// Reject missing, extra or misclassified arguments, including ones omitted by the wording.
+pub fn message(locale: Locale, msg: &MessageRef) -> Option<Vec<Part<'_>>> {
+    let key = msg.key;
+    if !msg
+        .args
+        .keys()
+        .map(String::as_str)
+        .eq(key.args().iter().copied())
+        || !msg
+            .text_args
+            .keys()
+            .map(String::as_str)
+            .eq(key.text_args().iter().copied())
+    {
+        return None;
+    }
+    substitute(template(locale, key), |name| {
+        msg.args
+            .get(name)
+            .map(Part::Value)
+            .or_else(|| msg.text_args.get(name).map(Part::Text))
+    })
+}
+
+/// Labels on actions and choices can only contain engine values (§27.12).
+pub fn label(locale: Locale, msg: &PlainMessageRef) -> Option<Vec<Part<'_>>> {
+    if !msg.key.text_args().is_empty()
+        || !msg
+            .args
+            .keys()
+            .map(String::as_str)
+            .eq(msg.key.args().iter().copied())
+    {
+        return None;
+    }
+    substitute(template(locale, msg.key), |name| {
+        msg.args.get(name).map(Part::Value)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_contract::TextOrigin;
+    use std::collections::BTreeSet;
+
+    fn placeholders(key: MessageKey, text: &'static str) -> Option<BTreeSet<&'static str>> {
+        let mut names = BTreeSet::new();
+        substitute(text, |name| {
+            if matches!(name, "change" | "ecosystem" | "vendor" | "format_ok")
+                || !(key.args().contains(&name) || key.text_args().contains(&name))
+            {
+                return None;
+            }
+            names.insert(name);
+            Some(Part::Literal(name))
+        })?;
+        Some(names)
+    }
+
+    #[test]
+    fn approval_uses_the_requested_language() {
+        let msg = MessageRef {
+            key: MessageKey::ActionOneWayApproveLabel,
+            args: BTreeMap::new(),
+            text_args: BTreeMap::new(),
+        };
+        for (locale, expected) in [(Locale::Ko, "병합 허락"), (Locale::En, "Allow merge")] {
+            assert_eq!(message(locale, &msg), Some(vec![Part::Literal(expected)]));
+        }
+    }
+
+    #[test]
+    fn engine_values_keep_their_spelling_without_a_null_placeholder() {
+        for (value, expected) in [
+            (Scalar::Null, ""),
+            (Scalar::Str("001".into()), "001"),
+            (Scalar::Int(-12), "-12"),
+            (Scalar::Float(1.25), "1.25"),
+            (Scalar::Bool(true), "true"),
+            (Scalar::Bool(false), "false"),
+        ] {
+            assert_eq!(format_value(&value), expected);
+        }
+    }
+
+    #[test]
+    fn all_package_actions_keep_worker_text_and_distinguish_the_operation() {
+        let keys = [
+            MessageKey::TodoPackageRequestTitle,
+            MessageKey::TodoPackageRequestUpgradeTitle,
+            MessageKey::TodoPackageRequestRemoveTitle,
+            MessageKey::TodoPackageAutoInstalledTitle,
+            MessageKey::TodoPackageAutoInstalledUpgradeTitle,
+            MessageKey::TodoPackageAutoInstalledRemoveTitle,
+        ];
+        for locale in Locale::ALL {
+            let mut wording = BTreeSet::new();
+            for key in keys {
+                let package = DisplayText::new("example@{card_id}", TextOrigin::Worker);
+                let msg = MessageRef {
+                    key,
+                    args: BTreeMap::from([("card_id".into(), Scalar::Str("C00001".into()))]),
+                    text_args: BTreeMap::from([("package".into(), package.clone())]),
+                };
+                let parts = message(locale, &msg).unwrap();
+                assert!(parts.contains(&Part::Text(&package)));
+                assert!(parts.contains(&Part::Value(&msg.args["card_id"])));
+                assert!(wording.insert(template(locale, key)), "{locale:?} {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_branch_names_are_human_text_even_when_they_look_like_placeholders() {
+        for key in [
+            MessageKey::ConfirmLandingMain,
+            MessageKey::BriefLandingDoneMain,
+            MessageKey::BriefItemLandedMain,
+        ] {
+            let branch = DisplayText::new("release/{commits}", TextOrigin::Human);
+            let msg = MessageRef {
+                key,
+                args: key
+                    .args()
+                    .iter()
+                    .map(|&name| (name.to_owned(), Scalar::Int(2)))
+                    .collect(),
+                text_args: BTreeMap::from([("branch".into(), branch.clone())]),
+            };
+            for locale in Locale::ALL {
+                let parts = message(locale, &msg).unwrap();
+                assert!(parts.contains(&Part::Text(&branch)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_submission_format_mismatch_has_its_own_wording() {
+        for locale in Locale::ALL {
+            let ok = template(locale, MessageKey::ProofTitleLimitCheckSubmission);
+            let bad = template(locale, MessageKey::ProofTitleLimitCheckFormatMismatch);
+            assert_ne!(ok, bad);
+            assert!(ok.contains("{file}") && bad.contains("{file}"));
+        }
+    }
+
+    #[test]
+    fn both_catalogs_match_the_contract_and_each_other() {
+        let expected: BTreeSet<_> = MessageKey::ALL.iter().map(|key| key.as_str()).collect();
+        for catalog in [&*KO, &*EN] {
+            let actual: BTreeSet<_> = catalog.keys().map(String::as_str).collect();
+            assert_eq!(actual, expected);
+        }
+        for key in MessageKey::ALL {
+            let names = |locale| {
+                placeholders(key, template(locale, key))
+                    .unwrap_or_else(|| panic!("invalid placeholders: {locale:?} {key:?}"))
+            };
+            assert_eq!(names(Locale::Ko), names(Locale::En), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn every_key_resolves_with_the_contract_argument_types() {
+        for key in MessageKey::ALL {
+            let mut msg = MessageRef {
+                key,
+                args: key
+                    .args()
+                    .iter()
+                    .map(|&name| (name.into(), Scalar::Int(1)))
+                    .collect(),
+                text_args: key
+                    .text_args()
+                    .iter()
+                    .map(|&name| (name.into(), DisplayText::new(name, TextOrigin::Model)))
+                    .collect(),
+            };
+            for locale in Locale::ALL {
+                let parts = message(locale, &msg).unwrap();
+                assert!(!parts.is_empty(), "{locale:?} {key:?}");
+                if msg.text_args.is_empty() {
+                    let plain = PlainMessageRef {
+                        key,
+                        args: msg.args.clone(),
+                    };
+                    assert_eq!(label(locale, &plain).unwrap(), parts);
+                }
+            }
+            msg.text_args.insert(
+                "unexpected".into(),
+                DisplayText::new("extra", TextOrigin::Worker),
+            );
+            assert!(message(Locale::En, &msg).is_none());
+            msg.text_args.remove("unexpected");
+            msg.args.insert("unexpected".into(), Scalar::Null);
+            assert!(message(Locale::En, &msg).is_none());
+        }
+    }
+
+    #[test]
+    fn a_translation_can_omit_facts_but_cannot_print_enum_codes_or_expressions() {
+        let key = MessageKey::TodoPackageRequestTitle;
+        assert_eq!(
+            placeholders(key, "{package}"),
+            Some(BTreeSet::from(["package"]))
+        );
+        for invalid in [
+            "{name}",
+            "{version_spec}",
+            "{change}",
+            "{ecosystem}",
+            "{unknown}",
+            "{name.foo}",
+            "{name[0]}",
+            "{name:>4}",
+            "{name",
+            "name}",
+            "{}",
+            "{{name}}",
+            "{name}}",
+        ] {
+            assert_eq!(placeholders(key, invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn field_names_remain_tainted_and_are_never_reinterpreted() {
+        let mut msg = MessageRef {
+            key: MessageKey::OneWayDataFormatWhy,
+            args: BTreeMap::new(),
+            text_args: BTreeMap::from([
+                (
+                    "field_from".into(),
+                    DisplayText::new("{field_to}", TextOrigin::Worker),
+                ),
+                (
+                    "field_to".into(),
+                    DisplayText::new("new", TextOrigin::Human),
+                ),
+            ]),
+        };
+        for locale in Locale::ALL {
+            let parts = message(locale, &msg).unwrap();
+            assert!(parts.contains(&Part::Text(&msg.text_args["field_from"])));
+            assert!(parts.contains(&Part::Text(&msg.text_args["field_to"])));
+        }
+        msg.text_args.remove("field_from");
+        msg.args
+            .insert("field_from".into(), Scalar::Str("wrong".into()));
+        assert!(message(Locale::Ko, &msg).is_none());
+        let plain = PlainMessageRef {
+            key: msg.key,
+            args: BTreeMap::new(),
+        };
+        assert!(label(Locale::En, &plain).is_none());
+    }
+
+    #[test]
+    fn fallback_uses_english_then_the_key() {
+        let english = catalog("first = \"one\"");
+        let selected = catalog("first = \"하나\"");
+        assert_eq!(lookup(&selected, &english, "first"), "하나");
+        assert_eq!(lookup(&Catalog::new(), &english, "first"), "one");
+        assert_eq!(lookup(&selected, &english, "missing"), "missing");
+    }
+}

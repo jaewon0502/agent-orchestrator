@@ -79,7 +79,7 @@ impl Kind {
     }
 
     /// Zero padding of the number: cards are "C00123" (§3.1), the rest are unpadded.
-    const fn width(self) -> usize {
+    pub(crate) const fn width(self) -> usize {
         match self {
             Kind::Card => 5,
             _ => 0,
@@ -139,6 +139,53 @@ pub fn parse_id(text: &str, kind: Option<Kind>) -> Result<(Kind, u64), NotAnId> 
     }
 }
 
+/// [`parse_id`] that also refuses any spelling but the one [`format_id`] gives: no zero padding
+/// past the kind's width (`G01`, `C000007`), so at most 21 characters. `TargetRef` takes only
+/// this form (§27.2). `parse_id` itself stays as `ids.py`, which reads `G01` as 1, for the
+/// reference's parsing helpers and the padded attempt ids in the Mock scenarios.
+pub fn parse_canonical_id(text: &str, kind: Option<Kind>) -> Result<(Kind, u64), NotAnId> {
+    let (found, n) = parse_id(text, kind)?;
+    if format_id(found, n).as_deref() == Some(text) {
+        Ok((found, n))
+    } else {
+        Err(NotAnId {
+            text: text.to_owned(),
+            kind,
+        })
+    }
+}
+
+/// The JSON Schema (ECMA-262) pattern of [`parse_canonical_id`] for any kind: the letter, then
+/// the digits without a leading zero past the kind's width, at most 20 of them (`u64::MAX` has
+/// 20). It bounds the digits, not the value, and does not tie the letter to `TargetRef.kind`.
+#[cfg(feature = "schema")]
+pub(crate) fn canonical_id_pattern() -> String {
+    const DIGITS: usize = 20;
+    let unpadded: String = Kind::ALL
+        .into_iter()
+        .filter(|k| k.width() == 0)
+        .map(Kind::letter)
+        .collect();
+    let mut kinds = vec![format!("[{unpadded}][1-9][0-9]{{0,{}}}", DIGITS - 1)];
+    for k in Kind::ALL.into_iter().filter(|k| k.width() > 0) {
+        let w = k.width();
+        // Below 10^(w-1) the number is padded to w digits: `0000[1-9]`, `000[1-9][0-9]{1}`, ...
+        let mut forms: Vec<String> = (1..w)
+            .map(|len| {
+                let rest = if len == 1 {
+                    String::new()
+                } else {
+                    format!("[0-9]{{{}}}", len - 1)
+                };
+                format!("{}[1-9]{rest}", "0".repeat(w - len))
+            })
+            .collect();
+        forms.push(format!("[1-9][0-9]{{{},{}}}", w - 1, DIGITS - 1));
+        kinds.push(format!("{}(?:{})", k.letter(), forms.join("|")));
+    }
+    format!("^(?:{})$", kinds.join("|"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +209,26 @@ mod tests {
             parse_id("C123456", Some(Kind::Card)),
             Ok((Kind::Card, 123_456))
         );
+    }
+
+    #[test]
+    fn a_canonical_id_is_the_spelling_format_id_gives() {
+        for k in Kind::ALL {
+            for n in [1, 9, 10, 42, 99_999, 100_000, u64::MAX] {
+                let id = format_id(k, n).unwrap();
+                assert_eq!(parse_canonical_id(&id, Some(k)), Ok((k, n)), "{id}");
+                assert!(id.len() <= 21, "{id}");
+            }
+        }
+        for bad in [
+            "G01", "G0002", "C000007", "C0000042", "R007", "A00033", "L00011",
+        ] {
+            assert!(parse_id(bad, None).is_ok(), "{bad} is an ids.py id");
+            assert!(
+                parse_canonical_id(bad, None).is_err(),
+                "{bad} is not canonical"
+            );
+        }
+        assert!(parse_canonical_id("G12", Some(Kind::Card)).is_err());
     }
 }
