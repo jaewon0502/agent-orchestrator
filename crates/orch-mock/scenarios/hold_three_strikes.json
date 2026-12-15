@@ -1,7 +1,7 @@
 {
   "about": "Three-tab hold after three counted failures at three different gates (acceptance test, judge FAIL, full test), so the v4 ladder ran (effort, then another model) and no premise review: the card is held with a decide-now unhold item whose Enter opens the diagnosis; the diagnosis lists the three attempts with their gates, recommends the vendor the card has not tried and offers the 1-5 menu; asking the AI (5) is view-only and changes nothing, another model (2) and a hint (1) each open a human-only challenge, and confirming the hint releases the hold (DESIGN.md §25.5 three-tab table, §26.4, §27.5, §27.10, §27.14 U26 and hold_ask_ai).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

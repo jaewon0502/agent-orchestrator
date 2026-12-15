@@ -1,7 +1,7 @@
 {
   "about": "Screen 1 playbook line: a pasted stack trace makes the parser pick bugfix automatically, with the reason; k switches to feature, which makes version 2 with playbook_auto false (DESIGN.md §25.1 signals, §25.2 k, U53).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

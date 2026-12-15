@@ -26,6 +26,10 @@ pub enum MessageKey {
     TodoUnholdTitle,
     #[serde(rename = "todo.package_request.title")]
     TodoPackageRequestTitle,
+    #[serde(rename = "todo.package_request.upgrade.title")]
+    TodoPackageRequestUpgradeTitle,
+    #[serde(rename = "todo.package_request.remove.title")]
+    TodoPackageRequestRemoveTitle,
     #[serde(rename = "todo.one_way_review.title")]
     TodoOneWayReviewTitle,
     #[serde(rename = "todo.proof_failed.title")]
@@ -80,6 +84,10 @@ pub enum MessageKey {
     TodoSkillsConfirmTitle,
     #[serde(rename = "todo.package_auto_installed.title")]
     TodoPackageAutoInstalledTitle,
+    #[serde(rename = "todo.package_auto_installed.upgrade.title")]
+    TodoPackageAutoInstalledUpgradeTitle,
+    #[serde(rename = "todo.package_auto_installed.remove.title")]
+    TodoPackageAutoInstalledRemoveTitle,
     #[serde(rename = "todo.model_plan_changed.title")]
     TodoModelPlanChangedTitle,
     #[serde(rename = "todo.lesson_suggest.title")]
@@ -390,6 +398,8 @@ pub enum MessageKey {
     BriefItemHillclimbMinUnmet,
     #[serde(rename = "brief.item.landed")]
     BriefItemLanded,
+    #[serde(rename = "brief.item.landed_main")]
+    BriefItemLandedMain,
     #[serde(rename = "brief.item.unhold")]
     BriefItemUnhold,
     #[serde(rename = "brief.item.m1_preview")]
@@ -602,6 +612,8 @@ pub enum MessageKey {
     ProofTitleLimitCheck,
     #[serde(rename = "proof.title.limit_check_submission")]
     ProofTitleLimitCheckSubmission,
+    #[serde(rename = "proof.title.limit_check_format_mismatch")]
+    ProofTitleLimitCheckFormatMismatch,
     #[serde(rename = "proof.title.later_milestone")]
     ProofTitleLaterMilestone,
     #[serde(rename = "proof.title.not_run")]
@@ -1037,12 +1049,14 @@ pub enum MessageKey {
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 509] = [
+    pub const ALL: [MessageKey; 515] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
         MessageKey::TodoUnholdTitle,
         MessageKey::TodoPackageRequestTitle,
+        MessageKey::TodoPackageRequestUpgradeTitle,
+        MessageKey::TodoPackageRequestRemoveTitle,
         MessageKey::TodoOneWayReviewTitle,
         MessageKey::TodoProofFailedTitle,
         MessageKey::TodoHillclimbDecisionTitle,
@@ -1070,6 +1084,8 @@ impl MessageKey {
         MessageKey::TodoCliFollowedTitle,
         MessageKey::TodoSkillsConfirmTitle,
         MessageKey::TodoPackageAutoInstalledTitle,
+        MessageKey::TodoPackageAutoInstalledUpgradeTitle,
+        MessageKey::TodoPackageAutoInstalledRemoveTitle,
         MessageKey::TodoModelPlanChangedTitle,
         MessageKey::TodoLessonSuggestTitle,
         MessageKey::TodoArenaResultTitle,
@@ -1225,6 +1241,7 @@ impl MessageKey {
         MessageKey::BriefItemHillclimbMinMet,
         MessageKey::BriefItemHillclimbMinUnmet,
         MessageKey::BriefItemLanded,
+        MessageKey::BriefItemLandedMain,
         MessageKey::BriefItemUnhold,
         MessageKey::BriefItemM1Preview,
         MessageKey::BriefItemProofFailed,
@@ -1331,6 +1348,7 @@ impl MessageKey {
         MessageKey::ProofTitleMetric,
         MessageKey::ProofTitleLimitCheck,
         MessageKey::ProofTitleLimitCheckSubmission,
+        MessageKey::ProofTitleLimitCheckFormatMismatch,
         MessageKey::ProofTitleLaterMilestone,
         MessageKey::ProofTitleNotRun,
         MessageKey::ProofHowPlaywright,
@@ -1557,6 +1575,8 @@ impl MessageKey {
             MessageKey::TodoResumeScopeTitle => "todo.resume_scope.title",
             MessageKey::TodoUnholdTitle => "todo.unhold.title",
             MessageKey::TodoPackageRequestTitle => "todo.package_request.title",
+            MessageKey::TodoPackageRequestUpgradeTitle => "todo.package_request.upgrade.title",
+            MessageKey::TodoPackageRequestRemoveTitle => "todo.package_request.remove.title",
             MessageKey::TodoOneWayReviewTitle => "todo.one_way_review.title",
             MessageKey::TodoProofFailedTitle => "todo.proof_failed.title",
             MessageKey::TodoHillclimbDecisionTitle => "todo.hillclimb_decision.title",
@@ -1584,6 +1604,12 @@ impl MessageKey {
             MessageKey::TodoCliFollowedTitle => "todo.cli_followed.title",
             MessageKey::TodoSkillsConfirmTitle => "todo.skills_confirm.title",
             MessageKey::TodoPackageAutoInstalledTitle => "todo.package_auto_installed.title",
+            MessageKey::TodoPackageAutoInstalledUpgradeTitle => {
+                "todo.package_auto_installed.upgrade.title"
+            }
+            MessageKey::TodoPackageAutoInstalledRemoveTitle => {
+                "todo.package_auto_installed.remove.title"
+            }
             MessageKey::TodoModelPlanChangedTitle => "todo.model_plan_changed.title",
             MessageKey::TodoLessonSuggestTitle => "todo.lesson_suggest.title",
             MessageKey::TodoArenaResultTitle => "todo.arena_result.title",
@@ -1741,6 +1767,7 @@ impl MessageKey {
             MessageKey::BriefItemHillclimbMinMet => "brief.item.hillclimb.min_met",
             MessageKey::BriefItemHillclimbMinUnmet => "brief.item.hillclimb.min_unmet",
             MessageKey::BriefItemLanded => "brief.item.landed",
+            MessageKey::BriefItemLandedMain => "brief.item.landed_main",
             MessageKey::BriefItemUnhold => "brief.item.unhold",
             MessageKey::BriefItemM1Preview => "brief.item.m1_preview",
             MessageKey::BriefItemProofFailed => "brief.item.proof_failed",
@@ -1859,6 +1886,9 @@ impl MessageKey {
             MessageKey::ProofTitleMetric => "proof.title.metric",
             MessageKey::ProofTitleLimitCheck => "proof.title.limit_check",
             MessageKey::ProofTitleLimitCheckSubmission => "proof.title.limit_check_submission",
+            MessageKey::ProofTitleLimitCheckFormatMismatch => {
+                "proof.title.limit_check_format_mismatch"
+            }
             MessageKey::ProofTitleLaterMilestone => "proof.title.later_milestone",
             MessageKey::ProofTitleNotRun => "proof.title.not_run",
             MessageKey::ProofHowPlaywright => "proof.how.playwright",
@@ -2127,9 +2157,9 @@ impl MessageKey {
             MessageKey::TodoResumePauseTitle => &[],
             MessageKey::TodoResumeScopeTitle => &[],
             MessageKey::TodoUnholdTitle => &["card", "lineage_id", "strikes"],
-            MessageKey::TodoPackageRequestTitle => {
-                &["card_id", "change", "ecosystem", "name", "version_spec"]
-            }
+            MessageKey::TodoPackageRequestTitle => &["card_id"],
+            MessageKey::TodoPackageRequestUpgradeTitle => &["card_id"],
+            MessageKey::TodoPackageRequestRemoveTitle => &["card_id"],
             MessageKey::TodoOneWayReviewTitle => &["card"],
             MessageKey::TodoProofFailedTitle => {
                 &["failed", "flaky", "milestone", "not_run", "total"]
@@ -2158,9 +2188,9 @@ impl MessageKey {
             MessageKey::TodoCliRefusedTitle => &[],
             MessageKey::TodoCliFollowedTitle => &[],
             MessageKey::TodoSkillsConfirmTitle => &["changed", "new"],
-            MessageKey::TodoPackageAutoInstalledTitle => {
-                &["card_id", "change", "ecosystem", "name", "version_spec"]
-            }
+            MessageKey::TodoPackageAutoInstalledTitle => &["card_id"],
+            MessageKey::TodoPackageAutoInstalledUpgradeTitle => &["card_id"],
+            MessageKey::TodoPackageAutoInstalledRemoveTitle => &["card_id"],
             MessageKey::TodoModelPlanChangedTitle => &[],
             MessageKey::TodoLessonSuggestTitle => &[],
             MessageKey::TodoArenaResultTitle => &[],
@@ -2306,7 +2336,7 @@ impl MessageKey {
             MessageKey::BriefBannerAway => &[],
             MessageKey::BriefBannerMorning => &[],
             MessageKey::BriefLandingDoneBranch => &["ref"],
-            MessageKey::BriefLandingDoneMain => &["ref"],
+            MessageKey::BriefLandingDoneMain => &[],
             MessageKey::BriefLandingDoneDraftPr => &["ref"],
             MessageKey::BriefLandingFallbackDirty => &["dirty_files", "fallback"],
             MessageKey::BriefLandingFallbackNotFf => &["fallback"],
@@ -2326,6 +2356,7 @@ impl MessageKey {
                 "negative_results",
             ],
             MessageKey::BriefItemLanded => &["goal_id", "ref"],
+            MessageKey::BriefItemLandedMain => &["goal_id"],
             MessageKey::BriefItemUnhold => &["strikes"],
             MessageKey::BriefItemM1Preview => &[],
             MessageKey::BriefItemProofFailed => &["failed", "flaky", "not_run", "unexercised"],
@@ -2437,7 +2468,13 @@ impl MessageKey {
                 "runtime_min",
             ],
             MessageKey::ProofTitleLimitCheckSubmission => &[
-                "format_ok",
+                "memory_gb",
+                "memory_limit_gb",
+                "runtime_limit_h",
+                "runtime_min",
+                "submissions_left",
+            ],
+            MessageKey::ProofTitleLimitCheckFormatMismatch => &[
                 "memory_gb",
                 "memory_limit_gb",
                 "runtime_limit_h",
@@ -2676,7 +2713,9 @@ impl MessageKey {
             MessageKey::TodoResumePauseTitle => &[],
             MessageKey::TodoResumeScopeTitle => &[],
             MessageKey::TodoUnholdTitle => &["lineage"],
-            MessageKey::TodoPackageRequestTitle => &[],
+            MessageKey::TodoPackageRequestTitle => &["package"],
+            MessageKey::TodoPackageRequestUpgradeTitle => &["package"],
+            MessageKey::TodoPackageRequestRemoveTitle => &["package"],
             MessageKey::TodoOneWayReviewTitle => &[],
             MessageKey::TodoProofFailedTitle => &[],
             MessageKey::TodoHillclimbDecisionTitle => &[],
@@ -2703,7 +2742,9 @@ impl MessageKey {
             MessageKey::TodoCliRefusedTitle => &[],
             MessageKey::TodoCliFollowedTitle => &[],
             MessageKey::TodoSkillsConfirmTitle => &[],
-            MessageKey::TodoPackageAutoInstalledTitle => &[],
+            MessageKey::TodoPackageAutoInstalledTitle => &["package"],
+            MessageKey::TodoPackageAutoInstalledUpgradeTitle => &["package"],
+            MessageKey::TodoPackageAutoInstalledRemoveTitle => &["package"],
             MessageKey::TodoModelPlanChangedTitle => &[],
             MessageKey::TodoLessonSuggestTitle => &[],
             MessageKey::TodoArenaResultTitle => &[],
@@ -2849,7 +2890,7 @@ impl MessageKey {
             MessageKey::BriefBannerAway => &[],
             MessageKey::BriefBannerMorning => &[],
             MessageKey::BriefLandingDoneBranch => &[],
-            MessageKey::BriefLandingDoneMain => &[],
+            MessageKey::BriefLandingDoneMain => &["branch"],
             MessageKey::BriefLandingDoneDraftPr => &[],
             MessageKey::BriefLandingFallbackDirty => &[],
             MessageKey::BriefLandingFallbackNotFf => &[],
@@ -2859,6 +2900,7 @@ impl MessageKey {
             MessageKey::BriefItemHillclimbMinMet => &[],
             MessageKey::BriefItemHillclimbMinUnmet => &[],
             MessageKey::BriefItemLanded => &[],
+            MessageKey::BriefItemLandedMain => &["branch"],
             MessageKey::BriefItemUnhold => &[],
             MessageKey::BriefItemM1Preview => &[],
             MessageKey::BriefItemProofFailed => &[],
@@ -2965,6 +3007,7 @@ impl MessageKey {
             MessageKey::ProofTitleMetric => &["step"],
             MessageKey::ProofTitleLimitCheck => &["step"],
             MessageKey::ProofTitleLimitCheckSubmission => &["file", "step"],
+            MessageKey::ProofTitleLimitCheckFormatMismatch => &["file", "step"],
             MessageKey::ProofTitleLaterMilestone => &["step"],
             MessageKey::ProofTitleNotRun => &["step"],
             MessageKey::ProofHowPlaywright => &[],
@@ -3086,7 +3129,7 @@ impl MessageKey {
             MessageKey::ValueHillclimbFinish => &[],
             MessageKey::ValueConnect => &[],
             MessageKey::ConfirmLandingBranch => &[],
-            MessageKey::ConfirmLandingMain => &[],
+            MessageKey::ConfirmLandingMain => &["branch"],
             MessageKey::ConfirmLandingDraftPr => &[],
             MessageKey::ConfirmUndoLastMerge => &[],
             MessageKey::ConfirmUndoGoal => &[],
