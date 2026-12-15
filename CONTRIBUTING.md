@@ -1,6 +1,6 @@
 # 기여 안내: 두 팀이 겹치지 않게 개발하는 규칙
 
-두 팀이 서로 다른 파일만 고치고, 서로의 작업을 시험으로 검증합니다. 누가 어떤 파일을 고칠 수 있는지는 `.github/lanes.toml`이 정하고, CI의 `lane-guard` 작업이 PR마다 커밋 단위로 검사합니다. 모든 PR은 다른 팀의 승인을 받아야 병합됩니다. 우선순위는 목표 하나가 실제 CLI로 계획부터 `main` 병합까지 끝나는 Rust 첫 판이 먼저이고, 지휘관(DESIGN.md §14 P1b)과 쉽게 설치하고 쓰는 일은 그다음입니다(2026-12-09 소유자 결정, [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 4절). 목표는 Claude(사람의 평소 로그인), Codex(ChatGPT 로그인 홈), Gemini(agy 로그인) 셋 모두에 로그인해서 쓰는 프로그램입니다.
+두 팀이 서로 다른 파일만 고치고, 서로의 작업을 시험으로 검증합니다. 누가 어떤 파일을 고칠 수 있는지는 `.github/lanes.toml`이 정하고, CI의 `lane-guard` 작업이 `main`으로 가는 PR마다 커밋 단위로 검사합니다. 모든 PR은 다른 팀의 승인을 받아야 병합됩니다. 우선순위는 목표 하나가 실제 CLI로 계획부터 `main` 병합까지 끝나는 Rust 첫 판이 먼저이고, 지휘관(DESIGN.md §14 P1b)과 쉽게 설치하고 쓰는 일은 그다음입니다(2026-12-09 소유자 결정, [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 4절). 목표는 Claude(사람의 평소 로그인), Codex(ChatGPT 로그인 홈), Gemini(agy 로그인) 셋 모두에 로그인해서 쓰는 프로그램입니다.
 
 ## 두 팀
 
@@ -20,6 +20,7 @@
 
 - 앞으로 새로 짜는 코드는 전부 Rust입니다. 엔진, TUI, CI와 저장소 도구가 모두 들어갑니다(2026-12-09 소유자 결정, [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절).
 - `src/orch/`의 Python 코드는 P0~P1a 참조 구현으로 얼립니다. 새 기능을 넣지 않고, `./verify.sh`를 초록으로 지키는 수정만 합니다. Rust 판이 같은 e2e 시나리오를 통과하면 별도 PR로 지웁니다.
+- 지금 있는 Python 도구의 작은 보안·정확성 수정은 바로 아래 규칙의 예외입니다. Python에서 바로 고치고, Rust(`xtask`)로 옮기는 일은 따로 기록해 둡니다.
 - 지금 있는 Python 도구(`scripts/lane_guard.py`, `verify.sh`가 부르는 검사)는 그대로 씁니다. 고칠 일이 생기면 그때 Rust(`xtask`)로 옮깁니다.
 - 크레이트 경계와 의존 방향 규칙은 [docs/RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md)에 있습니다. 현재 크레이트별 담당은 `.github/lanes.toml`에서 확인합니다.
 - 크레이트를 새로 만들거나 의존성(외부 크레이트, 크레이트 사이 의존)을 더하고 빼면 `Cargo.lock`이 바뀝니다. `Cargo.lock`과 루트 `Cargo.toml`은 공유(infra)라서 이런 변경은 `c/` 브랜치에서 하고, 레인 브랜치(`a/`, `b/`)에서는 `Cargo.lock`이 바뀌지 않는 변경만 합니다. 0-B부터 CI는 `--locked`로 돌아서 `Cargo.lock`을 빼먹으면 실패합니다. 그래서 0-B는 만드는 크레이트 사이의 의존을 처음부터 RUST_ARCHITECTURE 5절대로 적어 두고, 팀 B 크레이트(`orch-tui`, `orch-adapter-codex`)를 처음 만드는 PR도 `c/` 브랜치로 엽니다.
@@ -54,7 +55,10 @@ python3 scripts/lane_guard.py owner crates/orch-tui/src/lib.rs DESIGN.md:2040
 - DESIGN.md·USAGE.md에서 기존 줄을 다른 절로 옮기는 제목 추가·이동·삭제와 `<!-- lane:... -->` 표시는 `c/`에서만 합니다. 내 절 안에 새 글만 담은 제목, 또는 내 레인에 예약된 번호(예: b2의 §4.8)의 제목은 레인 브랜치에서 더할 수 있습니다.
 - Python 시험 파일 이름은 `tests/` 전체에서 겹치지 않게 합니다.
 - 올리기 전에 로컬에서 검사합니다. `python3 scripts/lane_guard.py check-pr --branch <브랜치> --base origin/main --author <GitHub 로그인>`
+- `lane-guard`는 `main`으로 가는 PR에서만 돌고, 대상을 `main`으로 바꿀 때도 다시 돕니다. 다른 PR 위에 쌓은 PR은 CI의 참고용 작업 `lane-guard (stacked, advisory)`가 부모 브랜치를 기준으로 같은 검사를 하고, 로컬에서는 `--base origin/<부모 브랜치>`로 돌립니다.
+- 대상을 `main`으로 바꾼 뒤에는 일반 CI가 다시 돌지 않습니다. `main`을 합쳐 올리거나 PR을 닫았다가 다시 엽니다.
 - 커밋 이메일은 GitHub 계정에 연결해 둡니다. 연결할 수 없으면 `lanes.toml`에 GitHub no-reply 주소만 적습니다(이 파일은 공개이므로 개인 이메일은 guard가 거부합니다).
+- CI는 PR의 커밋마다 GitHub 로그인을 읽어 팀을 정하고, 어느 팀에도 없는 로그인의 커밋은 실패시킵니다. 커밋 이메일이 팀 이메일이어도 마찬가지입니다. `lanes.toml`의 팀 이메일은 GitHub가 어느 계정에도 잇지 못한 커밋에만 씁니다. Claude처럼 두 팀이 같이 쓰는 코딩 에이전트의 로그인은 `lanes.toml`의 `agent_logins`에 있고, 그 커밋은 PR의 팀(`a/`·`b/`는 브랜치의 팀, `c/`는 PR 작성자의 팀) 것으로 칩니다. 로컬 검사는 로그인을 모르므로, 팀 이메일이 아닌 커밋을 PR의 팀 것으로 보고 알림만 남깁니다.
 - `lane-guard`는 실수를 막는 장치이고, 믿음의 경계는 다른 팀의 승인과 브랜치 규칙입니다.
 
 ## 검토
@@ -105,7 +109,7 @@ python3 scripts/lane_guard.py owner crates/orch-tui/src/lib.rs DESIGN.md:2040
 
 - Rust 시험: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, `xtask` 의존 방향 검사. 0-B가 workspace를 만들 때 CI에 더하고, 그 뒤로는 Python 시험과 함께 둘 다 통과해야 병합됩니다.
 - 지금 있는 Python 시험은 참조 구현의 시험입니다. 로컬에서는 `./verify.sh`를 돌립니다. Python 3.12 미만이면 바로 멈추고, ruff·pytest 버전이 CI와 다르면 경고합니다. 소켓·ps·프로세스 그룹을 쓰는 시험이 있어 일반 터미널(또는 전체 권한의 에이전트 세션)에서 돌립니다. 샌드박스에서만 실패하는 시험은 고치지 말고 알려 주세요.
-- CI는 ubuntu(Python 3.12와 최신)와 macOS(최신)에서 같은 무료 시험을 돌립니다. `macos` 시험은 리눅스에서 건너뜁니다. `ux` 화면 시험(pty)은 참고용 작업에서만 돕니다. Docker 시험은 `ORCH_DOCKER_TESTS=1`일 때만 돕니다.
+- CI는 ubuntu(Python 3.12와 최신)와 macOS(최신)에서 같은 무료 시험을 돌립니다. `macos` 시험은 리눅스에서 건너뜁니다. Docker 시험은 `ORCH_DOCKER_TESTS=1`일 때만 돕니다.
 - `orch-tui` 시험은 Mock 엔진과 계약 타입만 씁니다. `xtask` 의존 방향 검사가 TUI의 엔진 직접 호출을 막습니다. 팀 B는 실제 엔진을 가짜 CLI로 시험하는 결합 시험을 그 기능을 만드는 PR에 함께 넣습니다. `orch` 크레이트에서 b4가 맡는 경로는 위 표의 결합 시험 두 패턴뿐입니다. `crates/orch/tests/e2e*`는 공유(`infra`)이므로 이 경로에 시험을 추가하거나 수정하는 PR은 `c/` 브랜치에서 엽니다.
 - 아직 없는 기능을 겨냥한 시험은 그 기능을 만드는 PR이 함께 넣습니다. Rust 판에는 Python의 `needs`/`READY` 장치를 두지 않습니다(그 장치는 얼린 Python 시험에만 남습니다). 다른 팀 시험을 `#[ignore]`나 skip으로 끄지 않고, 틀렸다고 보면 그 팀에 고쳐 달라고 합니다.
 - 시험은 가짜 CLI와 주입한 시계를 씁니다. 실제 claude, codex, agy는 시험에서 부르지 않습니다.

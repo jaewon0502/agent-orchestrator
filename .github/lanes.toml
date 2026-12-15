@@ -43,6 +43,10 @@ cross_import_ok = [
 ]
 # Files whose READY/FEATURES feature ids may never lose an entry.
 feature_files = ["src/orch/**"]
+# GitHub logins of coding agents that both teams commit as (a commit authored as Claude has
+# the login "claude"). In CI a commit whose login is in no team fails, except these: they count
+# as the PR's team, the branch team on a/ and b/ branches and the PR author's team on c/.
+agent_logins = ["claude"]
 
 [teams.a]
 name = "Team A"
