@@ -280,9 +280,15 @@ pub fn process_table() -> Result<ProcTable, ProcessTableError> {
         .spawn()
         .map_err(|e| ProcessTableError(format!("ps could not run: {e}")))?;
     let mut stdout = child.stdout.take().expect("piped");
+    // Bound ps output so a pathological process table cannot exhaust manager memory.
+    const MAX_PS_BYTES: u64 = 16 * 1024 * 1024;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut stdout, &mut buf).map(|_| buf)
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(&mut stdout, MAX_PS_BYTES + 1),
+            &mut buf,
+        )
+        .map(|_| buf)
     });
     let deadline = Instant::now() + Duration::from_secs(PS_TIMEOUT_S);
     let status = loop {
@@ -294,17 +300,26 @@ pub fn process_table() -> Result<ProcTable, ProcessTableError> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return Err(ProcessTableError(format!(
                     "ps timed out after {PS_TIMEOUT_S}s"
                 )));
             }
-            Err(e) => return Err(ProcessTableError(format!("ps wait: {e}"))),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(ProcessTableError(format!("ps wait: {e}")));
+            }
         }
     };
     let out = reader
         .join()
         .map_err(|_| ProcessTableError("ps reader panicked".into()))?
         .map_err(|e| ProcessTableError(format!("ps output: {e}")))?;
+    if out.len() as u64 > MAX_PS_BYTES {
+        return Err(ProcessTableError("ps output exceeded 16 MiB limit".into()));
+    }
     if !status.success() {
         return Err(ProcessTableError(format!(
             "ps exited {}",

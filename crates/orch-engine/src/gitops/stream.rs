@@ -218,7 +218,7 @@ fn read_all(f: &mut File) -> Vec<u8> {
 }
 
 /// Blocks until the child has exited, leaving it a zombie (its pid stays taken).
-fn wait_exited(pid: u32) {
+pub(super) fn wait_exited(pid: u32) {
     // `id_t` is an unsigned 32-bit pid on every platform the engine builds for.
     let id: libc::id_t = pid;
     loop {
