@@ -160,8 +160,7 @@ mod tests {
     fn placeholders(key: MessageKey, text: &'static str) -> Option<BTreeSet<&'static str>> {
         let mut names = BTreeSet::new();
         substitute(text, |name| {
-            if matches!(name, "change" | "ecosystem" | "vendor" | "format_ok")
-                || !(key.args().contains(&name) || key.text_args().contains(&name))
+            if name == "vendor" || !(key.args().contains(&name) || key.text_args().contains(&name))
             {
                 return None;
             }
@@ -199,17 +198,39 @@ mod tests {
 
     #[test]
     fn all_package_actions_keep_worker_text_and_distinguish_the_operation() {
-        let keys = [
-            MessageKey::TodoPackageRequestTitle,
-            MessageKey::TodoPackageRequestUpgradeTitle,
-            MessageKey::TodoPackageRequestRemoveTitle,
-            MessageKey::TodoPackageAutoInstalledTitle,
-            MessageKey::TodoPackageAutoInstalledUpgradeTitle,
-            MessageKey::TodoPackageAutoInstalledRemoveTitle,
-        ];
-        for locale in Locale::ALL {
-            let mut wording = BTreeSet::new();
-            for key in keys {
+        for (key, ko, en) in [
+            (
+                MessageKey::TodoPackageRequestTitle,
+                "추가 요청",
+                "addition requested",
+            ),
+            (
+                MessageKey::TodoPackageRequestUpgradeTitle,
+                "버전 올림 요청",
+                "upgrade requested",
+            ),
+            (
+                MessageKey::TodoPackageRequestRemoveTitle,
+                "제거 요청",
+                "removal requested",
+            ),
+            (
+                MessageKey::TodoPackageAutoInstalledTitle,
+                "자동 설치",
+                "installed automatically",
+            ),
+            (
+                MessageKey::TodoPackageAutoInstalledUpgradeTitle,
+                "자동 버전 올림",
+                "upgraded automatically",
+            ),
+            (
+                MessageKey::TodoPackageAutoInstalledRemoveTitle,
+                "자동 제거",
+                "removed automatically",
+            ),
+        ] {
+            for (locale, expected) in [(Locale::Ko, ko), (Locale::En, en)] {
                 let package = DisplayText::new("example@{card_id}", TextOrigin::Worker);
                 let msg = MessageRef {
                     key,
@@ -219,7 +240,10 @@ mod tests {
                 let parts = message(locale, &msg).unwrap();
                 assert!(parts.contains(&Part::Text(&package)));
                 assert!(parts.contains(&Part::Value(&msg.args["card_id"])));
-                assert!(wording.insert(template(locale, key)), "{locale:?} {key:?}");
+                assert!(
+                    template(locale, key).contains(expected),
+                    "{locale:?} {key:?}"
+                );
             }
         }
     }
@@ -250,10 +274,20 @@ mod tests {
 
     #[test]
     fn a_submission_format_mismatch_has_its_own_wording() {
-        for locale in Locale::ALL {
+        for (locale, accepted, rejected) in [
+            (Locale::Ko, "형식 맞음", "형식 안 맞음"),
+            (Locale::En, "Format OK", "Wrong format"),
+        ] {
             let ok = template(locale, MessageKey::ProofTitleLimitCheckSubmission);
             let bad = template(locale, MessageKey::ProofTitleLimitCheckFormatMismatch);
-            assert_ne!(ok, bad);
+            assert!(
+                ok.contains(accepted) && !ok.contains(rejected),
+                "{locale:?}"
+            );
+            assert!(
+                bad.contains(rejected) && !bad.contains(accepted),
+                "{locale:?}"
+            );
             assert!(ok.contains("{file}") && bad.contains("{file}"));
         }
     }
@@ -367,6 +401,13 @@ mod tests {
 
     #[test]
     fn a_translation_can_omit_facts_but_cannot_print_enum_codes_or_expressions() {
+        let route = MessageKey::DiagnosisRouteOption;
+        assert!(route.args().contains(&"vendor"));
+        assert_eq!(placeholders(route, "{vendor}"), None);
+        assert_eq!(
+            placeholders(route, "{offering_id}"),
+            Some(BTreeSet::from(["offering_id"]))
+        );
         let key = MessageKey::TodoPackageRequestTitle;
         assert_eq!(
             placeholders(key, "{package}"),
@@ -375,8 +416,6 @@ mod tests {
         for invalid in [
             "{name}",
             "{version_spec}",
-            "{change}",
-            "{ecosystem}",
             "{unknown}",
             "{name.foo}",
             "{name[0]}",

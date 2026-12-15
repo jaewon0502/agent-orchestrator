@@ -2561,7 +2561,7 @@ intake ─▶ questioning ─▶ blueprint ─▶ preparing ─▶ planning ─�
 **도중 패키지 요청(`missing_dependency`, `U40`, §30 X9·X27):**
 1. 작업자의 구조화된 상태(§10, 참조: `handoff.py`)에 `missing_dependency{ecosystem, name, version_spec, change, reason}`를 더한다. `change`는 `add`(추가)·`upgrade`(올림)·`remove`(제거)다(`PackageChange`). 이 시도는 작업 실패가 아니고 카드는 새 상태 `waiting_env`로 간다.
 2. **의존성 파일은 관리 프로그램 몫이다**(보호 파일 §9.3, §27.9, X27). 작업자 diff가 의존성 항목이나 잠금 파일을 건드리면 비실행 검사(§8.1 1번)가 `dependency_unmanaged`로 떨어뜨리고 "직접 고치지 말고 `missing_dependency`로 요청" 힌트를 붙인다. 올림·제거도 같은 요청이다.
-3. 엔진이 요청 `D7`을 만든다. 중요한 것만 검토에서는 '지금 결정 필요'에 "패키지 요청: pandas>=2 추가 (C00012 · PyPI)" `[Enter] 승인 · [x] 거절 · [d] 자세히`로 띄운다. Auto는 기본 공개 레지스트리(PyPI, npm, crates.io, Go 모듈 프록시)에서 오고, 금지 목록에 없고, 시스템 패키지(brew, apt)가 아니고, 설계안의 생태계 안이면 묻지 않고 설치해 '참고·정리'에 한 줄 남긴다(예: "자동 설치: pandas>=2 추가 · C00012 · PyPI"). 하나라도 아니면 1키 승인이다.
+3. 엔진이 요청 `D7`을 만든다. 중요한 것만 검토에서는 '지금 결정 필요'에 "패키지 추가 요청 · pandas>=2 (C00012) · PyPI" `[Enter] 승인 · [x] 거절 · [d] 자세히`로 띄운다. Auto는 기본 공개 레지스트리(PyPI, npm, crates.io, Go 모듈 프록시)에서 오고, 금지 목록에 없고, 시스템 패키지(brew, apt)가 아니고, 설계안의 생태계 안이면 묻지 않고 설치해 '참고·정리'에 한 줄 남긴다(예: "패키지 자동 설치 · pandas>=2 (C00012) · PyPI"). 하나라도 아니면 1키 승인이다.
 4. 설치는 패키지 관리자의 보통 동작 그대로다. 설치 스크립트를 끄던 예전 조건(npm `--ignore-scripts`, Python wheel만)은 vitest·esbuild에 필요 없고 의존성 파일 직접 수정으로 비켜 갈 수 있어 2번으로 바꿨다(원문과 공급망 검사는 [보관 문서 B4](docs/archive/SECURITY_BACKLOG_FUTURE.md#b4)).
 5. 승인·자동 설치 뒤 새 잠금 파일로 환경 캐시 항목을 새로 만든다(§24.2). 대회용 Docker 채점을 고른 목표는 채점 이미지도 증분 빌드한다. 의존성·잠금 파일 변경은 관리 프로그램 커밋(Seed 커밋과 같은 종류)으로 정본 `main`에 넣는다. 카드는 `ready`로 돌아가고 다음 시도는 그 시도의 트리에서 이어 간다(인계, §10).
 6. 거절하면 카드는 "이 패키지 변경 없이 다시"라는 사람 힌트와 함께 `ready`가 된다. 같은 요청이 다시 오면 바로 보류한다.
@@ -2715,7 +2715,7 @@ ML 목표의 구동 증거 블록 예:
 │ 실행 구성 · 엔진 0.x 포그라운드 · 지휘관 없음(P1b부터) · 계획 Claude Opus(최신) · 작업 Claude×2 Gemini×2 · 판정 Gemini ✓ · 검증 몫 64%/목표 70% · w 자세히 │
 │ ⟲ 중단된 목표 G3 '맛집 지도' 이어서 재개함 (카드 4장 남음 · 멈추려면 ! · x 닫기)                          │
 │ 지금 결정 필요 (3)                                │ Live Peek · 샘플 데이터 API (C00012)           │
-│  1 패키지 추가 요청 · pandas>=2 · C00012 · PyPI  Enter 승인 x 거절 │ 12:01:10 읽기  src/api/places.py              │
+│  1 패키지 추가 요청 · pandas>=2 (C00012) · PyPI  Enter 승인 x 거절 │ 12:01:10 읽기  src/api/places.py              │
 │  2 보류: 로그인 화면 (L3) · 전제 보고  Enter 재계획 d 진단 │ 12:01:42 고치기 src/api/places.py         │
 │  3 되돌리기 어려운 변경: DB 마이그레이션 · C00016  Enter 병합 x 붙잡기 │ 12:02:05 테스트 vitest run tests/api (exit 1) │
 │ 참고·정리 (3)                                     │ 12:02:31 생각 정리 중                         │
