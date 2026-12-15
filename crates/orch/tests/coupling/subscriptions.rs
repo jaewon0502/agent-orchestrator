@@ -201,12 +201,13 @@ fn exercise(harness: &str) {
     let (git, base, start) = repository(&root.0);
     let worktrees = private_dir(paths.root.join("work"));
     let last = RefCell::new(None::<Arc<Group>>);
-    // Whether the last turn's group reported its init, once.
+    // Whether the last turn's group reported its init, and how often the turn
+    // marked it: the group reports a mark once however often it was set.
     let delivered = || {
         let group = last.take().unwrap();
         let reported = group.take_initialized();
         assert!(!group.take_initialized());
-        reported
+        (reported, group.init_marks())
     };
     let worker = |attempt: &str, case: &str| {
         let mut spec = CardSpec::new(
@@ -247,8 +248,9 @@ fn exercise(harness: &str) {
             matches!(result, WorkResult::Collected(_)),
             "{case}: {result:?}"
         );
-        // The accepted init marked the group the factory attached.
-        assert!(delivered(), "{case}");
+        // The accepted init marked the group the factory attached, once,
+        // though more events follow the init.
+        assert_eq!(delivered(), (true, 1), "{case}");
         let mut files = git.ls_tree(&wip(attempt).unwrap()).unwrap();
         assert_eq!(
             files.remove(OsStr::new("notes.txt")).unwrap().oid,
@@ -273,7 +275,7 @@ fn exercise(harness: &str) {
     for (attempt, case, settled) in [("A5", "BAD_INIT", false), ("A10", "DUPLICATE_INIT", true)] {
         assert_eq!(worker(attempt, case), WorkResult::Infra(Drift), "{case}");
         assert!(wip(attempt).is_none());
-        assert_eq!(delivered(), settled, "{case}");
+        assert_eq!(delivered(), (settled, u32::from(settled)), "{case}");
     }
     // The Claude fixture reports a reset one hour after its own clock.
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
