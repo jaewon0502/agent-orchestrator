@@ -21,6 +21,7 @@ struct State {
     leader: Option<i32>,
     first: Option<i32>,
     reported: bool,
+    started: bool,
     stop: bool,
 }
 
@@ -95,6 +96,15 @@ impl Group {
         let first = state.first?;
         state.reported = true;
         Some(i64::from(first))
+    }
+
+    /// Whether a leader entered, reported once: the launcher ran its start checks
+    /// and spawned the turn (the §17.3 "stable" signal).
+    pub fn take_started(&self) -> bool {
+        let mut state = self.lock();
+        let started = state.first.is_some() && !state.started;
+        state.started |= started;
+        started
     }
 
     #[must_use]

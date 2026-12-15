@@ -203,6 +203,10 @@ impl Pool for ManagedPool {
         self.running.spawned()
     }
 
+    fn initialized(&mut self) -> Vec<String> {
+        self.running.initialized()
+    }
+
     fn cancel(&mut self, attempt_id: &str) {
         self.running.cancel(attempt_id);
     }
@@ -224,7 +228,8 @@ impl Pool for ManagedPool {
 
 /// One instance per manager lock. Start each job as admission permits, poll
 /// completions on the manager thread, and drain before unlocking. Dropping
-/// joins even during unwinding so a worker cannot outlive its supervisor.
+/// stops each worker's group first and then joins, even during unwinding, so
+/// a worker cannot outlive its supervisor.
 pub struct InFlight {
     paths: StatePaths,
     active: Vec<Active>,
@@ -342,6 +347,24 @@ impl InFlight {
             .collect()
     }
 
+    /// Each worker whose turn started, once, so the admission gate (§17.3) can
+    /// settle 30 s later instead of waiting out its 2 minutes. Only the Codex
+    /// launcher enters a group so far. Codex's first event, `thread.started`,
+    /// carries only a thread id, which the live launcher validates; no init
+    /// check like the reference's Claude check runs on it in this path. The
+    /// launcher checks the pin, the settings and the login before it spawns the
+    /// turn, so the turn's leader entering its group stands in for the
+    /// reference's "started and passed its init check". Claude and agy do have
+    /// init checks: when their launchers enter a group, decide whether this
+    /// report should wait for that check.
+    pub fn initialized(&mut self) -> Vec<String> {
+        self.active
+            .iter()
+            .filter(|a| a.group.take_started())
+            .map(|a| a.attempt_id.clone())
+            .collect()
+    }
+
     /// End this attempt's worker with the reference's stop sequence. The
     /// completion still arrives through [`Self::try_join`].
     pub fn cancel(&mut self, attempt_id: &str) {
@@ -368,6 +391,15 @@ impl InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
+        // Workers still run here only when the supervisor ends early (a panic
+        // or an early return). End them all first (SIGINT and its 30 s grace,
+        // then SIGTERM and its 10 s grace, then SIGKILL) so the join does not
+        // wait out whole turns while the installation lock is still held. The
+        // stops run side by side: a turn that ignores SIGINT and SIGTERM holds
+        // the drop for about 40 s, not until it ends.
+        for active in &self.active {
+            active.group.stop();
+        }
         for active in self.active.drain(..) {
             let _ = active.thread.join();
         }
