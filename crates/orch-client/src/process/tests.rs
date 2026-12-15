@@ -68,3 +68,32 @@ fn ambiguous_or_missing_roots_never_yield_a_partial_result() {
     assert!(job.wait().unwrap().success());
     assert_eq!(sample_trees(&[&root]), [None]);
 }
+
+#[test]
+fn signal_worker_refuses_init_and_its_own_group_and_ends_a_child_group() {
+    use super::{Stop, signal_worker};
+    for leader in [-1, 0, 1, std::process::id() as i32] {
+        assert!(!signal_worker(leader, Stop::Kill));
+    }
+    let own_group = rustix::process::getpgrp().as_raw_nonzero().get();
+    assert!(!signal_worker(own_group, Stop::Terminate));
+    let (mut job, parent, child) = family();
+    assert_ne!(parent.pid, child.pid);
+    assert!(signal_worker(parent.pid, Stop::Kill));
+    job.wait().unwrap();
+    // The grandchild shares the group, so the group signal reached it too.
+    #[cfg(target_os = "linux")]
+    for _ in 0..200 {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.pid));
+        let state = stat.ok().and_then(|s| {
+            let rest = s.get(s.rfind(')')? + 2..)?;
+            rest.chars().next()
+        });
+        if matches!(state, None | Some('Z' | 'X')) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    #[cfg(target_os = "linux")]
+    panic!("the grandchild outlived its group's SIGKILL");
+}

@@ -8,14 +8,14 @@ use std::sync::Arc;
 use orch_store::{Connection, read, work};
 
 use super::applied::{self, Config};
-use super::claim::Claim;
+use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{Engine, Error, Result};
 use super::places::Places;
 use super::ports::{Clock, LiveJudge, WorkResult, WorkerFailure};
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, rules};
-use crate::admission::{MacPoint, Mode, Reservation, prior_peak};
+use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
 use crate::model::{Card, CardKind, CardState, kind_str};
@@ -60,6 +60,25 @@ pub trait Pool {
     fn measurements(&self) -> Vec<(String, i64)> {
         Vec::new()
     }
+
+    /// Process groups of workers that started since the last call, by attempt. The
+    /// manager records them so a restart after a crash can stop the orphans.
+    fn spawned(&mut self) -> Vec<(String, i64)> {
+        Vec::new()
+    }
+
+    /// Attempts whose CLI started and passed its init check since the last call: the
+    /// §17.3 "stable" signal. Until a new worker is stable for 30 s (or 2 minutes
+    /// passed), the next admission waits.
+    fn initialized(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// A person stopped all work (§11.2) or memory pressure shed this attempt (§17.5):
+    /// end its worker process group now. The claim is already marked; the completion
+    /// still arrives through [`Self::try_join`] and keeps the partial work for the
+    /// next attempt.
+    fn cancel(&mut self, _attempt_id: &str) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +139,8 @@ pub struct Resident<'a, P> {
     clock: &'a dyn Clock,
     places: Places<'a>,
     delays: runtime::Delays,
+    /// Hourly board checks and source comparisons (core.py `_setup_tick`).
+    setup: super::setup::Setup,
     baseline: Option<Baseline>,
     baseline_retry: Option<f64>,
     binding_retry: BTreeMap<String, f64>,
@@ -154,18 +175,43 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Err(Error::Invalid("another repository needs merge recovery"));
         }
         let worktrees = paths.root.join("worktrees");
+        let unresolved = || Error::Invalid("unresolved worker from an earlier manager");
+        let mut left = Vec::new();
         for attempt in read::list_running_attempts(&conn)? {
-            if crate::gitops::check_attempt_id(&attempt.id).is_err()
-                || !read::get_card(&conn, &attempt.card_id)?.is_some_and(|c| c.repo_id == repo)
-                || attempt.pgid.is_some_and(|id| !runtime::group_gone(id))
-                || (attempt.pgid.is_none()
-                    && EndMark::load(&conn, &attempt.id)?.is_none()
-                    && !matches!(worktrees.join(&attempt.id).symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+            if crate::gitops::check_attempt_id(&attempt.id).is_err() {
+                return Err(unresolved());
+            }
+            let Some(card) = read::get_card(&conn, &attempt.card_id)?.filter(|c| c.repo_id == repo)
+            else {
+                return Err(unresolved());
+            };
+            let dirs = [
+                paths.root.join("attempts").join(&attempt.id),
+                worktrees.join(&attempt.id),
+            ];
+            let present = !matches!(dirs[1].symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+            // A worker starts only once its directory exists. Its group is the one the store
+            // recorded, else the one the launcher recorded at the spawn. Without either, a
+            // process of ours in that directory keeps the attempt unresolved.
+            let pgid = attempt
+                .pgid
+                .or_else(|| runtime::launched_group(paths, &attempt.card_id, &attempt.id));
+            if (pgid.is_some() || (present && EndMark::load(&conn, &attempt.id)?.is_none()))
+                && !runtime::stop_orphan(pgid, attempt.started_at, &dirs)
             {
-                return Err(Error::Invalid("unresolved worker from an earlier manager"));
+                return Err(unresolved());
+            }
+            if present {
+                left.push((card, attempt.id));
             }
         }
-        Engine::for_phase(&mut conn, repo, &git, &[], None, clock).recover()?;
+        let mut engine = Engine::for_phase(&mut conn, repo, &git, &[], None, clock);
+        // No worker is left in these directories: keep them for inspection and sweep them
+        // later, like a failed final snapshot's.
+        for (card, id) in &left {
+            engine.record_kept_worktree(&super::codec::card_from_row(card)?, id)?;
+        }
+        engine.recover()?;
         Ok(Self {
             pool,
             running: BTreeMap::new(),
@@ -178,6 +224,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             clock,
             places: Places::new(measure, Mode::Max),
             delays: runtime::Delays::default(),
+            setup: super::setup::Setup::for_state(paths),
             baseline: None,
             baseline_retry: None,
             binding_retry: BTreeMap::new(),
@@ -196,15 +243,25 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.stopping = true;
     }
 
+    /// Whether the manager has stopped admitting work, after a stop request or an
+    /// error that [`Self::step`] does not recover from.
+    #[must_use]
+    pub fn stopping(&self) -> bool {
+        self.stopping
+    }
+
     /// Collect every available completion and advance the next eligible card.
     /// Call again after a short wait on Idle or Draining.
     ///
     /// # Errors
-    /// Refuse further dispatch on an inconsistent completion, a changed
-    /// installation or a store error. Outstanding claims may still be drained.
+    /// Every failed tick. Like the reference, a git, pin, candidate or commit failure
+    /// leaves the manager running: the card it concerned was already backed off or held,
+    /// so call again. An inconsistent completion, a changed installation or a store
+    /// error refuses further dispatch ([`Self::stopping`]); outstanding claims may still
+    /// be drained.
     pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
         let result = self.tick(judge);
-        if result.is_err() {
+        if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.stopping = true;
         }
         result
@@ -214,10 +271,26 @@ impl<'a, P: Pool> Resident<'a, P> {
         let now = self.clock.now();
         let stopped = record_stop(&self.paths, &mut self.conn, now);
         let mut changed = self.collect()?;
+        self.record_groups()?;
+        for id in self.pool.initialized() {
+            if self.running.contains_key(&id) {
+                self.places.gate.record_stable(&id, now);
+            }
+        }
         let stopped = stopped?;
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
-        self.stopping |= stopped || runtime::pending_stop(&self.paths);
+        let full_stop = stopped || runtime::pending_stop(&self.paths);
+        self.stopping |= full_stop;
+        if full_stop {
+            // A full stop ends every worker; any other stop lets them finish.
+            for (id, running) in &self.running {
+                if running.claim.stop_kind() != Some(StopKind::All) {
+                    running.claim.request_stop(StopKind::All);
+                    self.pool.cancel(id);
+                }
+            }
+        }
         if self.stopping {
             return Ok(if self.running.is_empty() {
                 if stopped {
@@ -232,9 +305,14 @@ impl<'a, P: Pool> Resident<'a, P> {
             });
         }
         let paused = crate::control::paused(&self.conn)?;
-        let mut engine =
-            Engine::for_phase(&mut self.conn, &self.repo, &self.git, &[], None, self.clock);
-        engine.worktrees = Some(&self.worktrees);
+        let mut engine = step_engine(
+            &mut self.conn,
+            &self.repo,
+            &self.git,
+            &self.worktrees,
+            None,
+            self.clock,
+        );
         engine.refresh_routes()?;
         if !work::get_committing(engine.conn, Some(&self.repo))?.is_empty() {
             changed |= engine.recover_merges()?.0;
@@ -243,11 +321,20 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         changed |= engine.settle_goals(!paused, None)?;
+        // core.py runs the setup phase every tick. The engine is new each
+        // tick, so its setup state lives here between ticks.
+        engine.setup = std::mem::take(&mut self.setup);
+        if std::mem::take(&mut self.delays.source_due) {
+            engine.request_source_compare();
+        }
+        let setup = engine.setup_tick();
+        self.setup = std::mem::take(&mut engine.setup);
+        changed |= setup?;
         changed |= engine.promote(None)?;
         let mut cards = engine.cards()?;
         cards.sort_by(|a, b| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
         self.delays.later.retain(|_, deadline| *deadline > now);
-        self.sample(now);
+        self.sample(now)?;
         // Local pytest and blind reviews are synchronous. Prioritize draining
         // parallel workers over blocking their completion on a long check.
         if self.running.is_empty() {
@@ -274,7 +361,27 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(if changed { Step::Progress } else { Step::Idle })
     }
 
-    fn sample(&mut self, now: f64) {
+    fn record_groups(&mut self) -> Result<()> {
+        let groups: Vec<_> = self
+            .pool
+            .spawned()
+            .into_iter()
+            .filter(|(id, pgid)| *pgid > 1 && self.running.contains_key(id))
+            .collect();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        orch_store::write(&mut self.conn, |tx| {
+            groups
+                .iter()
+                .try_for_each(|(id, pgid)| work::set_attempt_pgid(tx, id, *pgid))
+        })?;
+        Ok(())
+    }
+
+    // §17.5: at stage 3, shed one attempt every 20 s. It is stopped like a full stop,
+    // but its card is ready again and the attempt does not count.
+    fn sample(&mut self, now: f64) -> Result<()> {
         let measured: BTreeMap<_, _> = self.pool.measurements().into_iter().collect();
         let reservations = self
             .running
@@ -286,7 +393,54 @@ impl<'a, P: Pool> Resident<'a, P> {
                 memory_max: None,
             })
             .collect::<Vec<_>>();
-        self.places.sample(now, &reservations);
+        let Some(state) = self.places.sample(now, &reservations).cloned() else {
+            return Ok(());
+        };
+        if !state.shed_now {
+            return Ok(());
+        }
+        let candidates: Vec<_> = self
+            .running
+            .iter()
+            .filter(|(_, r)| !r.claim.stop_requested())
+            .map(|(id, r)| ShedCandidate {
+                attempt_id: id.clone(),
+                started_at: r.claim.inputs.started_at,
+                priority: 0,
+                recent_progress: 0.0,
+                duplicate_suspect: false,
+                merging: false,
+                judge: false,
+                broker_action: false,
+                commander: false,
+            })
+            .collect();
+        let Some(victim) = pick_victim(&candidates) else {
+            return Ok(());
+        };
+        let id = victim.attempt_id.clone();
+        let running = &self.running[&id];
+        running.claim.request_stop(StopKind::Shed);
+        self.pool.cancel(&id);
+        self.places.record_shed(now);
+        let card = running.claim.work().card.id.clone();
+        let reasons: Vec<_> = state
+            .reasons
+            .iter()
+            .map(super::places::reason)
+            .take(5)
+            .collect();
+        orch_store::write(&mut self.conn, |tx| {
+            super::engine::event(
+                tx,
+                "shed",
+                crate::events::Level::Warn,
+                &[("attempt", &id), ("card", &card), ("host", "mac")],
+                serde_json::json!({"stage": state.stage, "reasons": reasons}),
+                now,
+            )
+        })?;
+        Ok(())
     }
 
     fn collect(&mut self) -> Result<bool> {
@@ -314,17 +468,15 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn finish(&mut self, running: &Running, result: WorkResult) -> Result<()> {
-        let mut engine = Engine::for_phase(
+        step_engine(
             &mut self.conn,
             &self.repo,
             &self.git,
-            &running.config.workers,
-            None,
+            &self.worktrees,
+            Some(&running.config),
             self.clock,
         )
-        .with_verifiers(&running.config.verifiers);
-        engine.worktrees = Some(&self.worktrees);
-        engine.finish_claim(&running.claim, result)
+        .finish_claim(&running.claim, result)
     }
 
     fn resume(&mut self, cards: &[Card], judge: &mut dyn LiveJudge, paused: bool) -> Result<bool> {
@@ -459,18 +611,16 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
             self.places.set_mode(config.mode);
-            self.sample(self.clock.now());
-            let mut engine = Engine::for_phase(
+            self.sample(self.clock.now())?;
+            let mut engine = step_engine(
                 &mut self.conn,
                 &self.repo,
                 &self.git,
-                &config.workers,
-                None,
+                &self.worktrees,
+                Some(&config),
                 self.clock,
-            )
-            .with_verifiers(&config.verifiers);
+            );
             engine.admission = Some(&mut self.places);
-            engine.worktrees = Some(&self.worktrees);
             let mut bound = None;
             let mut unavailable = None;
             let claim = engine.claim_worker(&self.git, &card.id, |route| {
@@ -535,4 +685,33 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         Ok(false)
     }
+}
+
+/// A tick failure that concerns one card's git work, which the next tick retries or has
+/// already held, rather than the manager's own state.
+fn recoverable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Git(_) | Error::Pin(_) | Error::Candidate(_) | Error::Commit(_)
+    )
+}
+
+/// The engine for one resident step. It never runs a worker itself: workers are
+/// claimed and finished here, and each keeps its work under `worktrees`. With a
+/// policy snapshot it uses that snapshot's worker and verifier routes.
+fn step_engine<'a>(
+    conn: &'a mut Connection,
+    repo: &'a str,
+    git: &'a Canonical,
+    worktrees: &'a Path,
+    config: Option<&'a Config>,
+    clock: &'a dyn Clock,
+) -> Engine<'a> {
+    let (workers, verifiers) = config.map_or((&[][..], &[][..]), |c| {
+        (c.workers.as_slice(), c.verifiers.as_slice())
+    });
+    let mut engine =
+        Engine::for_phase(conn, repo, git, workers, None, clock).with_verifiers(verifiers);
+    engine.worktrees = Some(worktrees);
+    engine
 }

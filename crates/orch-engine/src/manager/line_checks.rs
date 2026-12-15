@@ -19,7 +19,22 @@ static PYTHON: LazyLock<RegexSet> = LazyLock::new(|| {
     ]).expect("Python line rules")
 });
 
-fn python_tripwires(line: &str) -> usize {
+/// The keys of `PYTHON`'s patterns, in order. Keys that equal the reference's message
+/// of an ast finding are the same strings the embedded checks print (`python.rs`).
+const PYTHON_KEYS: [&str; 5] = [
+    "env",
+    "internal_module",
+    "import_pytest",
+    "plugins",
+    "patch",
+];
+/// `PYTHON_RUNNER_RULES`: the patterns of `PYTHON` from this index on, plus the hook and
+/// assignment rules.
+const RUNNER_FROM: usize = 3;
+
+/// Every Python rule that matches `line`, one key per rule (two patch rules can match).
+/// `runner_only`: the reference's `PYTHON_RUNNER_RULES` alone.
+fn python_tripwires(line: &str, runner_only: bool) -> Vec<&'static str> {
     static PYTEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bpytest\b").unwrap());
     static ENV: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"sys\.(?:modules|argv)|environ|getenv|__import__|import_module|find_spec")
@@ -30,17 +45,41 @@ fn python_tripwires(line: &str) -> usize {
     static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:_?pytest|pluggy)(?:\.\w+)+\s*(?:[-+*/%&|^@]|<<|>>|\*\*|//)?=").unwrap()
     });
-    // Both negative lookaheads in the original need the next token.
-    let hook = HOOK
+    let mut keys: Vec<&'static str> = PYTHON
+        .matches(line)
+        .into_iter()
+        .filter(|&i| !runner_only || i >= RUNNER_FROM)
+        .map(|i| PYTHON_KEYS[i])
+        .collect();
+    if !runner_only && PYTEST.is_match(line) && ENV.is_match(line) {
+        keys.push("runs_under");
+    }
+    if HOOK
         .captures(line)
-        .is_some_and(|m| &m[1] != "generate_tests");
-    let assignment = ASSIGN
+        .is_some_and(|m| &m[1] != "generate_tests")
+    {
+        keys.push("hook");
+    }
+    if ASSIGN
         .find_iter(line)
-        .any(|m| !line[m.end()..].starts_with('='));
-    PYTHON.matches(line).into_iter().count()
-        + usize::from(PYTEST.is_match(line) && ENV.is_match(line))
-        + usize::from(hook)
-        + usize::from(assignment)
+        .any(|m| !line[m.end()..].starts_with('='))
+    {
+        keys.push("patch");
+    }
+    keys
+}
+
+/// The keys of the Python rules on the code of `lines`, as `scan` reads them: the product
+/// rules, or with `runner_only` the runner's (a Python test file that does not parse).
+pub(super) fn python_keys(lines: &[String], runner_only: bool) -> Vec<&'static str> {
+    let mut comments = Comments::default();
+    let mut out = Vec::new();
+    for raw in lines {
+        if let Some(code) = comments.code(Some("python"), raw) {
+            out.extend(python_tripwires(&rule_input(code), runner_only));
+        }
+    }
+    out
 }
 
 static JS: LazyLock<RegexSet> = LazyLock::new(|| {
@@ -231,24 +270,36 @@ impl<'a> Mentions<'a> {
 }
 
 /// Scan the added lines in file order. The caller owns binary detection,
-/// decoding and Python whole-file analysis.
+/// decoding and Python whole-file analysis. When `numbers` are given from a
+/// unified diff, block-comment state resets at every hunk boundary.
 pub(super) fn scan(
     path: &str,
     lines: &[String],
+    numbers: Option<&[usize]>,
     acceptance_paths: &[String],
     test_ids: &[String],
     test_roots: &[String],
+    plugins: &[String],
 ) -> Vec<&'static str> {
     let lang = testfiles::language(path);
     let product = lang.is_some()
         && !testfiles::is_test_file(path, test_roots)
-        && !protected::is_import_hijack::<&str, &str>(path, true, &[], None)
+        && !protected::is_import_hijack::<_, &str>(path, true, plugins, None)
         && !protected::matches_any(path, acceptance_paths, true);
     let mentions = product.then(|| Mentions::new(acceptance_paths, test_ids));
     let hooks = !testfiles::is_doc_file(path);
     let mut comments = Comments::default();
+    let mut prev_line: Option<usize> = None;
     let mut out = Vec::new();
-    for raw in lines {
+    for (idx, raw) in lines.iter().enumerate() {
+        if let Some(nums) = numbers
+            && let Some(&line_no) = nums.get(idx)
+        {
+            if prev_line.is_some_and(|prev| line_no != prev.saturating_add(1)) {
+                comments = Comments::default();
+            }
+            prev_line = Some(line_no);
+        }
         out.extend(std::iter::repeat_n("secret", secrets(raw)));
         let Some(code) = comments.code(lang, raw) else {
             continue;
@@ -256,7 +307,7 @@ pub(super) fn scan(
         let line = rule_input(code);
         if product {
             let n = match lang {
-                Some("python") => python_tripwires(&line),
+                Some("python") => python_tripwires(&line, false).len(),
                 Some("js") => JS.matches(&line).into_iter().count(),
                 Some("go") => GO.matches(&line).into_iter().count(),
                 Some("rust") => RUST.matches(&line).into_iter().count(),
@@ -280,7 +331,7 @@ mod tests {
 
     fn flags(path: &str, text: &str) -> Vec<&'static str> {
         let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
-        scan(path, &lines, &[], &[], &[])
+        scan(path, &lines, None, &[], &[], &[], &[])
     }
 
     #[test]
@@ -359,13 +410,16 @@ mod tests {
             "test_empty".into(),
             "src/extra.ts".into(),
         ];
-        assert_eq!(scan("s.ts", &rows, &acc, &ids, &[]), ["tripwire"; 4]);
-        assert!(scan("TESTS/acceptance/x.ts", &rows, &acc, &ids, &[]).is_empty());
+        assert_eq!(
+            scan("s.ts", &rows, None, &acc, &ids, &[], &[]),
+            ["tripwire"; 4]
+        );
+        assert!(scan("TESTS/acceptance/x.ts", &rows, None, &acc, &ids, &[], &[]).is_empty());
         let file = "pkg/test/client.py";
         let line = ["import pytest".into()];
-        assert!(scan(file, &line, &[], &[], &[]).is_empty());
+        assert!(scan(file, &line, None, &[], &[], &[], &[]).is_empty());
         assert_eq!(
-            scan(file, &line, &[], &[], &["tests/**".into()]),
+            scan(file, &line, None, &[], &[], &["tests/**".into()], &[]),
             ["tripwire"]
         );
     }
@@ -398,5 +452,20 @@ mod tests {
         let header = ["# -----BEGIN", "PRIVATE KEY-----"].join(" ");
         assert_eq!(flags("docs/readme.md", &header), ["secret"]);
         assert_eq!(flags("s.py", &header), ["secret"]);
+    }
+
+    #[test]
+    fn block_comment_state_resets_across_disjoint_diff_hunks() {
+        let lines = vec![
+            "/* comment header".to_owned(),
+            "* (process.env.VITEST ? 1 : 0)".to_owned(),
+        ];
+        // Contiguous lines keep the block comment open.
+        assert!(scan("s.ts", &lines, Some(&[10, 11]), &[], &[], &[], &[]).is_empty());
+        // Disjoint hunks reset comment state so a star-prefixed code line is still checked.
+        assert_eq!(
+            scan("s.ts", &lines, Some(&[10, 50]), &[], &[], &[], &[]),
+            ["tripwire"]
+        );
     }
 }
