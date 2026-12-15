@@ -1,5 +1,5 @@
 //! Only a locally compiled Rust fake is executed. No user login is required or opened.
-use orch_adapter_codex::{Cancel, Failure, LaunchSpec, LoginLease, Role, Stop};
+use orch_adapter_codex::{Cancel, Failure, LaunchSpec, LoginLease, Role, Stop, Usage};
 use rustix::process::{Pid, WaitId, WaitIdOptions, getpgid, test_kill_process, waitid};
 use std::{
     cell::Cell,
@@ -583,7 +583,35 @@ fn final_diagnostics_can_explain_an_unfinished_reconnect() {
 }
 
 #[test]
-fn a_refusal_preserves_only_observations_from_a_verified_session() {
+fn a_refusal_keeps_only_completed_turn_counts_for_accounting() {
+    let f = Fixture::new();
+    let spec = f.spec();
+    let counts = Some(Usage {
+        input: 12,
+        cached_input: 0,
+        output: 2,
+        reasoning_output: None,
+    });
+    for (mode, reason, expected) in [
+        ("missing", Failure::Drift, counts),
+        // The rollout reports 340 input tokens and quota windows but lacks turn_context.
+        ("no-context", Failure::Drift, counts),
+        ("duplicate-completion", Failure::MalformedOutput, counts),
+        ("failed", Failure::TaskFailed, counts),
+        ("bad-usage", Failure::MalformedOutput, None),
+        ("incomplete", Failure::MalformedOutput, None),
+        ("limit-no-context", Failure::LimitReached, None),
+    ] {
+        let error = spec.run_with_limits(mode, TIME).err().unwrap();
+        assert_eq!(error.reason, reason, "{mode}");
+        assert_eq!(error.usage, expected, "{mode}");
+        assert!(error.limits.is_empty(), "{mode}");
+        assert!(!error.rollout_reports_chatgpt, "{mode}");
+    }
+}
+
+#[test]
+fn a_refusal_preserves_only_windows_from_a_verified_session() {
     let f = Fixture::new();
     let failure = f
         .spec()
@@ -591,6 +619,7 @@ fn a_refusal_preserves_only_observations_from_a_verified_session() {
         .err()
         .unwrap();
     assert_eq!(failure.reason, Failure::LimitReached);
+    assert_eq!(failure.usage, None);
     assert!(!failure.rollout_reports_chatgpt);
     assert_eq!(failure.limits.len(), 1);
     let window = &failure.limits[0];
@@ -599,6 +628,7 @@ fn a_refusal_preserves_only_observations_from_a_verified_session() {
     assert_eq!(window.resets_at, Some(1_900_000_000));
     let transient = f.spec().run_with_limits("terminal", TIME).err().unwrap();
     assert_eq!(transient.reason, Failure::Transient);
+    assert_eq!(transient.usage.unwrap().input, 12);
     assert_eq!(transient.limits[0].used_percent, 45.5);
     for (mode, reason) in [
         ("limit", Failure::LimitReached),

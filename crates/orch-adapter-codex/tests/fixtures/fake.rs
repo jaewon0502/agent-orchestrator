@@ -291,7 +291,7 @@ fn main() {
         } else {
             count
         };
-        let mut events = if mode == "limit-no-context" {
+        let mut events = if matches!(mode.as_str(), "limit-no-context" | "no-context") {
             format!("{meta}\n")
         } else {
             format!("{meta}\n{context}\n")
@@ -367,7 +367,11 @@ fn main() {
             r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"완료 · UsageLimitReached"}}}}"#
         );
     }
-    if mode != "incomplete" {
+    if mode == "bad-usage" {
+        println!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":1,"cached_input_tokens":2,"output_tokens":2}}}}"#
+        );
+    } else if mode != "incomplete" {
         println!(
             r#"{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens":0,"output_tokens":2}}}}"#
         );
