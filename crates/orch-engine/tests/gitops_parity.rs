@@ -9,7 +9,6 @@
 //! Needs python3 3.12 or newer on PATH; the test fails rather than skips without one.
 
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
@@ -256,8 +255,20 @@ fn fake(dir: &Path, version: &str) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
     let p = bin.join(format!("git-{version}"));
-    std::fs::write(&p, s(&REFERENCE["fake_git"])).expect("write fake git");
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    // Written by `sh`, so this process never holds it open for writing: on Linux a file
+    // open for writing cannot be run (ETXTBSY), and a test thread that forks while
+    // `fs::write` has it open passes that descriptor to its child until the child execs.
+    let status = Command::new("sh")
+        .args([
+            "-c",
+            r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
+            "sh",
+            s(&REFERENCE["fake_git"]),
+        ])
+        .arg(&p)
+        .status()
+        .expect("write fake git");
+    assert!(status.success(), "write fake git");
     p
 }
 

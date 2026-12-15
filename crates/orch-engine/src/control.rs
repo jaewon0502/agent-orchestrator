@@ -265,8 +265,7 @@ pub fn act(
         (Err(_), Some(ControlError::NotFound)) => {
             Ok(rejected(id, "not_found", MessageKey::ErrorNotFound))
         }
-        // An unknown scope, a missing target, or a target the event log refuses
-        // (not ASCII, or not a name).
+        // An unknown scope, a missing target, or an event the log refuses.
         (Err(_), Some(ControlError::BadRequest(_) | ControlError::Emit(_))) => {
             Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest))
         }
@@ -433,9 +432,10 @@ mod tests {
             ("offering", None, Some("not_found")),
             ("vendor", None, Some("bad_request")),
             ("galaxy", Some("x"), Some("bad_request")),
-            ("vendor", Some("caf\u{e9}"), Some("bad_request")),
             ("offering", Some("claude-opus"), None),
             ("vendor", Some("openai"), None),
+            // As the reference: any vendor target, in any script.
+            ("vendor", Some("caf\u{e9}"), None),
         ];
         for (scope, target, want) in cases {
             let out = act(&mut conn, &stop_req(scope, target), 0, 7.0)
@@ -455,18 +455,20 @@ mod tests {
             vec![
                 ("offering".to_string(), Some("claude-opus".to_string())),
                 ("vendor".to_string(), Some("openai".to_string())),
+                ("vendor".to_string(), Some("caf\u{e9}".to_string())),
             ]
         );
         let ev = events(&conn);
-        assert_eq!(ev.len(), 2);
+        assert_eq!(ev.len(), 3);
         assert_eq!(ev[0].2, r#"{"scope":"offering"}"#);
         assert_eq!(ev[0].3, r#"{"target":"claude-opus"}"#);
+        assert_eq!(ev[2].3, "{\"target\":\"caf\u{e9}\"}");
         let last: i64 = conn
             .query_row("SELECT last FROM id_counters WHERE kind = 'E'", [], |r| {
                 r.get(0)
             })
             .expect("counter");
-        assert_eq!(last, 2);
+        assert_eq!(last, 3);
     }
 
     #[test]

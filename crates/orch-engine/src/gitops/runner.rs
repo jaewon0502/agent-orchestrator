@@ -500,7 +500,7 @@ enum Collected {
 enum Event {
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
-    Exited(io::Result<ExitStatus>),
+    Exited,
 }
 
 /// Feeds stdin and reads both pipes until git exits and closes them, or the deadline
@@ -540,43 +540,46 @@ fn collect(mut child: Child, input: Option<&[u8]>, limit: Duration) -> Collected
         Event::Stderr,
     );
     let txw = tx.clone();
+    // Wait without reaping so the main thread's kill_group(pid) can never signal a reused pid.
     thread::spawn(move || {
-        let _ = txw.send(Event::Exited(child.wait()));
+        super::stream::wait_exited(pid);
+        let _ = txw.send(Event::Exited);
     });
     drop(tx);
 
-    let (mut stdout, mut stderr, mut status) = (None, None, None);
+    let (mut stdout, mut stderr, mut exited) = (None, None, false);
     let deadline = Instant::now() + limit;
-    let mut timed_out = false;
-    while stdout.is_none() || stderr.is_none() || status.is_none() {
-        let left = if timed_out {
-            KILL_WAIT
-        } else {
-            deadline.saturating_duration_since(Instant::now())
-        };
+    let mut kill_deadline = None;
+    while stdout.is_none() || stderr.is_none() || !exited {
+        let left = kill_deadline
+            .unwrap_or(deadline)
+            .saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok(Event::Stdout(b)) => stdout = Some(b),
             Ok(Event::Stderr(b)) => stderr = Some(b),
-            Ok(Event::Exited(s)) => status = Some(s),
-            Err(RecvTimeoutError::Timeout) if !timed_out => {
-                timed_out = true;
+            Ok(Event::Exited) => exited = true,
+            Err(RecvTimeoutError::Timeout) if kill_deadline.is_none() => {
+                kill_deadline = Some(Instant::now() + KILL_WAIT);
                 kill_group(pid);
             }
             Err(_) => break,
         }
     }
-    if timed_out {
+    if kill_deadline.is_some() {
+        kill_group(pid);
+        let _ = child.kill();
+        let _ = child.wait();
         return Collected::TimedOut {
             stderr: stderr.unwrap_or_default(),
         };
     }
-    match status {
-        Some(Ok(status)) => Collected::Done {
+    match child.wait() {
+        Ok(status) => Collected::Done {
             status,
             stdout: stdout.unwrap_or_default(),
             stderr: stderr.unwrap_or_default(),
         },
-        _ => Collected::Done {
+        Err(_) => Collected::Done {
             status: ExitStatus::from_raw(0x7f00),
             stdout: stdout.unwrap_or_default(),
             stderr: stderr.unwrap_or_default(),
@@ -591,7 +594,9 @@ pub(super) fn returncode(status: ExitStatus) -> i32 {
 }
 
 pub(super) fn kill_group(pid: u32) {
-    if let Ok(pid) = libc::pid_t::try_from(pid) {
+    if let Ok(pid) = libc::pid_t::try_from(pid)
+        && pid > 1
+    {
         // SAFETY: plain syscall; every git runs in its own session, so pgid == pid.
         unsafe {
             libc::killpg(pid, libc::SIGKILL);

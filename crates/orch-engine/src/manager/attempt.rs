@@ -2,6 +2,7 @@
 //! Hold blocked changes only after their checks and retain the snapshot for resume.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
 
 use orch_contract::Outcome;
 use orch_store::read::{self, AttemptRow};
@@ -11,7 +12,7 @@ use orch_store::write::{IdKind, kv_set};
 use serde_json::{Value, json};
 
 use super::checker::{Checks, Evidence};
-use super::claim::{Claim, Inputs};
+use super::claim::{Claim, Inputs, StopKind};
 use super::cli::Usage;
 use super::end_mark::{EndMark, Source};
 use super::engine::{
@@ -24,6 +25,7 @@ use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
 use crate::mergeq::MAIN_REF;
 use crate::model::{Card, CardKind, CardState, HoldKind, Size, kind_str};
+use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::router::{self, Offering};
 use crate::{acceptance, cards, intake, sizing};
@@ -108,6 +110,7 @@ impl Engine<'_> {
             Scheduled::Issued(inputs) => Some(Claim {
                 git: Arc::clone(git),
                 inputs,
+                stop: AtomicU8::new(0),
             }),
             Scheduled::Idle | Scheduled::Held => None,
         })
@@ -358,6 +361,19 @@ impl Engine<'_> {
         {
             return Err(stale());
         }
+        // A worker the manager ended may report the kill as a failure; it is never the
+        // card's fault (§11.2, §17.5), as the reference treats an external stop.
+        if let Some(kind) = claim.stop_kind() {
+            match result {
+                WorkResult::Stopped { tree } => {
+                    return self.finish_stopped(card, &a.id, job.base_sha, tree, kind);
+                }
+                WorkResult::Infra(_) | WorkResult::Failed(_) => {
+                    return self.finish_stopped(card, &a.id, job.base_sha, None, kind);
+                }
+                _ => {}
+            }
+        }
         // The worker's immutable input may predate changes to siblings. Use
         // their current states when a strike could hold a whole lineage.
         self.finish(
@@ -404,6 +420,9 @@ impl Engine<'_> {
                 None
             }
             WorkResult::Infra(failure) => return infra(self, failure),
+            WorkResult::Stopped { tree } => {
+                return self.finish_stopped(c, id, base, tree, StopKind::All);
+            }
             WorkResult::Collected(turn) => {
                 usage = turn.usage;
                 if let Some(report) = turn.status {
@@ -476,7 +495,7 @@ impl Engine<'_> {
                 Outcome::Succeeded
             },
             counts_as_failure: failed.is_some(),
-            reason: failed.or(reason).map(|s| s.chars().take(500).collect()),
+            reason: failed.or(reason).map(|s| py_prefix(&s, 500).to_owned()),
             worker_status: status,
             blocked_reason: blocked,
             leaked: false,
@@ -489,13 +508,14 @@ impl Engine<'_> {
         write(self.conn, |tx| {
             work::set_attempt_end_mark(tx, id, &json!(mark))
         })?;
+        let handoff = self.end_handoff(c, id, &mark, false)?;
         write(self.conn, |tx| {
-            mark.apply(tx, c, cards, id, Source::Worker(usage), now)
+            mark.apply(tx, c, cards, id, Source::Worker(usage), handoff, now)
         })?;
         Ok(())
     }
 
-    fn record_kept_worktree(&mut self, card: &Card, id: &str) -> Result<()> {
+    pub(super) fn record_kept_worktree(&mut self, card: &Card, id: &str) -> Result<()> {
         use super::kept::KEPT;
         let now = self.now();
         write(self.conn, |tx| {
@@ -656,7 +676,10 @@ impl Engine<'_> {
                 return Ok(());
             };
             let builds = rules::red_check_builds(c, cards);
+            checks.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
             let outcome = checks.run(&job, place, &builds);
+            let now = self.now();
+            checks.save_baselines(self.conn, &c.repo_id, now)?;
             if super::runtime::pending_stop(checks.paths) {
                 return Ok(());
             }
@@ -785,7 +808,7 @@ impl Engine<'_> {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM check_results WHERE repo_id=? AND card_id=?
              AND attempt_id=? AND from_tree=? AND tree=? AND config_key=?
-             AND purpose='attempt' AND outcome='pass')",
+             AND purpose='attempt' AND outcome IN ('pass', 'flaky'))",
                 (&c.repo_id, &c.id, &a.id, job.from_tree, job.tree, key),
                 |row| row.get(0),
             )
@@ -914,7 +937,7 @@ impl Engine<'_> {
             }
             if let Some(mark) = blocked {
                 let reason = mark.blocked_reason.as_deref().unwrap_or_default();
-                let mut facts = json!({"checks":checks,"check_report":text.chars().take(4000).collect::<String>()});
+                let mut facts = json!({"checks":checks,"check_report":py_prefix(&text, 4000)});
                 if checks == "fail" {
                     facts["test_ids"] = json!(test_ids(c));
                 }

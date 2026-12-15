@@ -50,6 +50,39 @@ impl Process {
     }
 }
 
+/// How a supervisor asks a worker to end. `Interrupt` reaches only the leader,
+/// as the reference's first stop step does; the others reach the whole group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stop {
+    Interrupt,
+    Terminate,
+    Kill,
+}
+
+/// Signal a worker that leads its own process group. The caller must keep the
+/// leader unreaped while it calls this, so the id cannot have been reused.
+/// Ids that would reach init, this process or its own group are refused.
+/// Returns whether the signal was delivered.
+#[must_use]
+pub fn signal_worker(leader: i32, stop: Stop) -> bool {
+    use rustix::process::{Pid, Signal, getpgrp, getpid, kill_process, kill_process_group};
+    if leader <= 1 {
+        return false;
+    }
+    let Some(pid) = Pid::from_raw(leader) else {
+        return false;
+    };
+    if pid == getpid() || pid == getpgrp() {
+        return false;
+    }
+    match stop {
+        Stop::Interrupt => kill_process(pid, Signal::INT),
+        Stop::Terminate => kill_process_group(pid, Signal::TERM),
+        Stop::Kill => kill_process_group(pid, Signal::KILL),
+    }
+    .is_ok()
+}
+
 /// Return one result per supplied pin, in input order. Duplicated roots have
 /// ambiguous owners. Unknown or changing trees do not yield partial totals.
 #[must_use]
