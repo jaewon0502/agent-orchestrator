@@ -245,12 +245,10 @@ def card(
 def build_ops(o: dict[str, str]) -> list[dict[str, Any]]:
     ops: list[dict[str, Any]] = []
 
-    def op(kind: str, fuzzy: bool = False, ascii_only: bool = False, **args: Any) -> int:
+    def op(kind: str, fuzzy: bool = False, **args: Any) -> int:
         extra: dict[str, Any] = {}
         if fuzzy:
             extra["fuzzy"] = True
-        if ascii_only:
-            extra["ascii_only"] = True
         ops.append({"op": kind, "args": args, **extra})
         return len(ops) - 1
 
@@ -332,6 +330,16 @@ def build_ops(o: dict[str, str]) -> list[dict[str, Any]]:
         ("word " * 14) + "end of the long title",
         "a\x00b\x1b[31mred\x1b[0m\x7fz",
         "token sk-ant-abcdefghijklmnopqrstuvwxyz0123456789 here",
+        # Unicode titles: Korean, NFKC forms, format and private-use characters, Unicode
+        # spaces and separators, and a cut counted in characters.
+        "Korean 제목",
+        "한글 제목 <태그> & 끝",
+        "\uff26\uff35\uff2c\uff2c\u3000\uff57ide \u2460 \ufb01",
+        "a\u200bb\u202ec\ufeffd\ue000e",
+        "one\u2028two\u2029three\u1680four\u00a0five",
+        "\u1112\u1161\u11ab cafe\u0301",
+        "가" * 80,
+        "가나 " * 30,
     ):
         b(
             c=chore,
@@ -341,14 +349,6 @@ def build_ops(o: dict[str, str]) -> list[dict[str, Any]]:
             own_globs=None,
             card=card(kind="chore", title=title),
         )
-    b(
-        start="start_plain",
-        result="chore_result",
-        globs=[],
-        own_globs=None,
-        card=card(kind="chore", title="Korean 제목"),
-    )
-    ops[-1]["ascii_only"] = True
     # refusals
     b(c=card(kind="test", e2e=True, acc=["e2e/**"]))
     b(c=card(kind="test", acc=["tests/acc/**"]))

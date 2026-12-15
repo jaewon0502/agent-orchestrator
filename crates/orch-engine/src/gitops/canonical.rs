@@ -22,7 +22,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::blobhash::{ObjectFormat, blob_id, hex};
+use super::blobhash::{ObjectFormat, blob_id};
 use super::check::{
     BadArg, CommitIdentity, FIXED_DATE, IMPORT_PREFIX, MANAGED_REF_NAMESPACES, SOURCE_PREFIX,
     WIP_PREFIX, check_attempt_id, check_oid, check_ref, check_rev,
@@ -32,6 +32,7 @@ use super::runner::{Git, GitError, GitNote, GitResult, Run, SLOW_TIMEOUT, absolu
 use super::stream::{GitPipe, Stream};
 use super::worktree::{CollectError, SnapshotError};
 use super::{BadGlob, SYMLINK_MODE, matches_any};
+use crate::hex::encode as hex;
 use crate::pystr::{py_repr, py_split};
 
 mod collect;
@@ -59,6 +60,22 @@ pub const INTEGRITY_FILES: &[&str] = &[
 ];
 /// Directories of the repository fingerprinted file by file.
 pub const INTEGRITY_DIRS: &[&str] = &["hooks", "worktrees"];
+/// Where git keeps packed refs, ref tables and object lists: (path, a directory). The
+/// integrity check catches writes to the repository that did not come from the manager
+/// (§7.1), but git rewrites these itself as refs move and `repack` runs
+/// `update-server-info`, so their content is not held to the baseline; only what they are
+/// is checked, baseline or not. git writes regular files there and nothing else: a link
+/// would make it read refs or a commit graph from outside the repository, a FIFO would
+/// stall it. Not in the reference.
+const GIT_WRITTEN: &[(&str, bool)] = &[
+    ("packed-refs", false),
+    ("info/refs", false),
+    ("objects/info", true),
+    ("reftable", true),
+];
+/// Bytes of one file the fingerprint reads. A larger one fails the check (closed) instead
+/// of holding the manager on a huge read; repository files the check covers are small.
+const FINGERPRINT_MAX_BYTES: u64 = 16 << 20;
 
 static TEMP_INDEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\Aorch-idx-([1-9][0-9]{0,8})-([0-9a-f]{8})-[^/]*\z").expect("static regex")
@@ -1524,10 +1541,13 @@ impl Canonical {
     /// Problems compared with `baseline`, empty when intact (§7.1, §6.4): short English
     /// codes such as `config: changed`, `hooks: added pre-commit` or
     /// `refs: unexpected namespace refs/replace`, for logs; the caller words the message
-    /// for the person.
+    /// for the person. Last come problems that need no baseline: a link or a special file
+    /// where git keeps packed refs, ref tables and object lists (`packed-refs: unexpected
+    /// symlink`, `objects/info: unexpected symlink commit-graph`); the reference does not
+    /// look there.
     ///
     /// # Errors
-    /// As [`Self::integrity_baseline`].
+    /// As [`Self::integrity_baseline`], and a directory there that cannot be listed.
     pub fn check_integrity(&self, baseline: &Value) -> Result<Vec<String>> {
         let now = self.integrity_baseline()?;
         let mut problems = Vec::new();
@@ -1568,6 +1588,19 @@ impl Canonical {
                 if !allowed.contains(n) {
                     problems.push(format!("refs: unexpected namespace {n}"));
                 }
+            }
+        }
+        for (key, dir) in GIT_WRITTEN {
+            let path = self.path.join(key);
+            let want = if *dir { "directory" } else { "file" };
+            match kind_of(&path)? {
+                Some(kind) if kind != want => problems.push(format!("{key}: unexpected {kind}")),
+                Some(_) if *dir => {
+                    for (name, kind) in odd_entries(&path)? {
+                        problems.push(format!("{key}: unexpected {kind} {name}"));
+                    }
+                }
+                _ => {}
             }
         }
         Ok(problems)
@@ -1793,10 +1826,96 @@ fn file_fingerprint(path: &Path) -> Result<Option<String>> {
     } else if ft.is_dir() {
         "dir".to_owned()
     } else if ft.is_file() {
-        format!("sha256:{}", hex(&Sha256::digest(fs::read(path)?)))
+        format!("sha256:{}", regular_file_sha256(path)?)
     } else {
         format!("type:{:o}", meta.mode() & 0o170_000)
     }))
+}
+
+/// The sha256 of the regular file at `path`, read without following a link and without
+/// waiting on a FIFO (the reference reads the path as it then is). Whatever replaced the
+/// file since it was looked at, or a file over [`FINGERPRINT_MAX_BYTES`], fails the read,
+/// so the check fails closed.
+fn regular_file_sha256(path: &Path) -> io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("too large to fingerprint: {}", path.display()),
+        )
+    };
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!(
+            "no longer a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > FINGERPRINT_MAX_BYTES {
+        return Err(too_large());
+    }
+    let mut hash = Sha256::new();
+    let mut seen = 0u64;
+    let mut block = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        seen += n as u64;
+        if seen > FINGERPRINT_MAX_BYTES {
+            return Err(too_large());
+        }
+        hash.update(&block[..n]);
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+fn kind_name(ft: fs::FileType) -> &'static str {
+    if ft.is_symlink() {
+        "symlink"
+    } else if ft.is_dir() {
+        "directory"
+    } else if ft.is_file() {
+        "file"
+    } else {
+        "special file"
+    }
+}
+
+/// What is at `path`, not following a link; `None` when nothing is.
+fn kind_of(path: &Path) -> Result<Option<&'static str>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(kind_name(m.file_type()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Every link and special file under the directory `root`, by relative path, without
+/// reading any file. A directory that cannot be listed fails (closed).
+fn odd_entries(root: &Path) -> Result<BTreeMap<String, &'static str>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![root.to_owned()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let full = entry.path();
+            match kind_name(entry.file_type()?) {
+                "directory" => todo.push(full),
+                "file" => {}
+                kind => {
+                    let rel = full.strip_prefix(root).unwrap_or(&full);
+                    out.insert(glob_text(rel.as_os_str()).into_owned(), kind);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn dir_fingerprint(path: &Path) -> Result<Option<BTreeMap<String, String>>> {
@@ -1815,19 +1934,19 @@ fn dir_fingerprint(path: &Path) -> Result<Option<BTreeMap<String, String>>> {
     Ok(Some(out))
 }
 
-/// `os.walk` without following links: every entry under `root`, by relative path. A
-/// directory that cannot be listed is passed over, as `os.walk` does.
+/// `os.walk` without following links: every entry under `root`, by relative path. Unlike
+/// `os.walk`, a directory that cannot be listed fails the fingerprint: passing over it
+/// would leave what it holds (a hook, a worktree's config) unchecked, so the check fails
+/// closed.
 fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<()> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
     let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
         let full = entry.path();
         let rel = full.strip_prefix(root).unwrap_or(&full);
         let fp = file_fingerprint(&full)?.unwrap_or_else(|| "missing".into());
         out.insert(glob_text(rel.as_os_str()).into_owned(), fp);
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if entry.file_type()?.is_dir() {
             subdirs.push(full);
         }
     }
@@ -1941,6 +2060,184 @@ mod tests {
         repo.reclaim(&[], "now").expect("reclaim");
         assert!(repo.tree_of(&tree).is_err());
         assert!(repo.ls_tree(&tree).is_err());
+    }
+
+    fn bare_canonical(root: &Path) -> Canonical {
+        use super::super::runner::GitOptions;
+        let git = Git::new(&root.join("gitconfig"), GitOptions::default()).expect("git");
+        let bare = root.join("bare.git");
+        git.run(
+            &[
+                "init",
+                "--bare",
+                "-q",
+                "--template=",
+                bare.to_str().expect("path"),
+            ],
+            &Run::default(),
+        )
+        .expect("init");
+        Canonical::new(git, &bare)
+    }
+
+    fn mkfifo(path: &Path) {
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+        // SAFETY: a nul-terminated path that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    #[test]
+    fn git_written_paths_are_checked_by_kind_without_false_alarms() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let repo = bare_canonical(root.path());
+        let tree = repo.write_tree(&BTreeMap::new()).expect("empty tree");
+        let commit = repo
+            .commit_tree(&tree, &[], "c", Some(FIXED_DATE), None)
+            .expect("commit");
+        repo.set_ref("refs/heads/main", &commit).expect("main");
+        let baseline = repo.integrity_baseline().expect("baseline");
+        // git itself rewrites these as the manager works: no problem.
+        repo.reclaim(&[], "now").expect("reclaim writes info/refs");
+        repo.run(&["pack-refs", "--all"], Run::default())
+            .expect("pack-refs");
+        assert!(repo.path.join("info/refs").is_file());
+        assert!(repo.path.join("objects/info/packs").is_file());
+        assert!(repo.path.join("packed-refs").is_file());
+        assert_eq!(
+            repo.check_integrity(&baseline).expect("check"),
+            Vec::<String>::new()
+        );
+
+        let packed = repo.path.join("packed-refs");
+        let packed_text = fs::read(&packed).expect("packed-refs");
+        fs::remove_file(&packed).expect("unlink");
+        std::os::unix::fs::symlink("/elsewhere/packed-refs", &packed).expect("link");
+        fs::remove_file(repo.path.join("info/refs")).expect("unlink");
+        fs::create_dir(repo.path.join("info/refs")).expect("dir");
+        std::os::unix::fs::symlink(
+            "/elsewhere/graph",
+            repo.path.join("objects/info/commit-graph"),
+        )
+        .expect("link");
+        fs::create_dir_all(repo.path.join("reftable/sub")).expect("reftable");
+        mkfifo(&repo.path.join("reftable/sub/tables.list"));
+        assert_eq!(
+            repo.check_integrity(&baseline).expect("check"),
+            [
+                "packed-refs: unexpected symlink",
+                "info/refs: unexpected directory",
+                "objects/info: unexpected symlink commit-graph",
+                "reftable: unexpected special file sub/tables.list",
+            ]
+        );
+        // Problems of the kind need no baseline: one taken now does not hide them.
+        let now = repo.integrity_baseline().expect("baseline");
+        assert_eq!(repo.check_integrity(&now).expect("check").len(), 4);
+
+        fs::remove_file(&packed).expect("unlink");
+        fs::write(&packed, packed_text).expect("packed-refs");
+        fs::remove_dir(repo.path.join("info/refs")).expect("rmdir");
+        fs::remove_file(repo.path.join("objects/info/commit-graph")).expect("unlink");
+        fs::remove_dir_all(repo.path.join("reftable")).expect("rm");
+        assert_eq!(
+            repo.check_integrity(&baseline).expect("check"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_listed_fails_the_fingerprint() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root lists any directory
+        }
+        let root = tempfile::tempdir().expect("temp dir");
+        let repo = bare_canonical(root.path());
+        let locked = repo.path.join("hooks/locked");
+        fs::create_dir_all(&locked).expect("hooks");
+        fs::write(locked.join("pre-commit"), "#!/bin/sh\n").expect("hook");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
+        let got = repo.integrity_baseline();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("chmod");
+        match got {
+            Err(CanonicalError::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::EACCES)),
+            other => panic!("an unlisted hooks directory passed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_file_over_the_cap_fails_the_fingerprint() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let repo = bare_canonical(root.path());
+        fs::create_dir(repo.path.join("hooks")).expect("hooks");
+        let big = fs::File::create(repo.path.join("hooks/big")).expect("file");
+        big.set_len(FINGERPRINT_MAX_BYTES).expect("size");
+        let at_cap = repo
+            .integrity_baseline()
+            .expect("a file of the cap is read");
+        assert!(
+            at_cap["hooks"]["big"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("sha256:"))
+        );
+        big.set_len(FINGERPRINT_MAX_BYTES + 1).expect("size");
+        match repo.check_integrity(&at_cap) {
+            Err(CanonicalError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::FileTooLarge),
+            other => panic!("a file over the cap passed: {other:?}"),
+        }
+    }
+
+    /// A hook replaced by a link or a FIFO between the look and the read is neither read
+    /// through the link nor waited on: the fingerprint fails instead (closed).
+    #[test]
+    fn a_hook_swapped_while_fingerprinted_is_not_followed_or_waited_on() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        let root = tempfile::tempdir().expect("temp dir");
+        let hooks = root.path().join("hooks");
+        fs::create_dir(&hooks).expect("hooks");
+        let target = root.path().join("target");
+        fs::write(&target, "foreign").expect("target");
+        let foreign = format!("sha256:{}", crate::hex::sha256("foreign"));
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, "own").expect("hook");
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, tmp, hook) = (stop.clone(), root.path().join("tmp"), hook.clone());
+            std::thread::spawn(move || {
+                for i in 0usize.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match i % 3 {
+                        0 => fs::write(&tmp, "own").expect("file"),
+                        1 => std::os::unix::fs::symlink(&target, &tmp).expect("link"),
+                        _ => mkfifo(&tmp),
+                    }
+                    fs::rename(&tmp, &hook).expect("swap");
+                }
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                if let Ok(Some(fp)) = dir_fingerprint(&hooks)
+                    && fp.get("pre-commit") == Some(&foreign)
+                {
+                    let _ = tx.send(false);
+                    return;
+                }
+            }
+            let _ = tx.send(true);
+        });
+        let got = rx.recv_timeout(Duration::from_secs(60));
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().expect("swapper");
+        match got {
+            Ok(true) => {}
+            Ok(false) => panic!("a hook was read through a link"),
+            Err(_) => panic!("the fingerprint waited on a FIFO"),
+        }
     }
 
     #[test]

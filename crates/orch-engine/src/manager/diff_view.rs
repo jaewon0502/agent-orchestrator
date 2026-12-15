@@ -4,6 +4,7 @@
 //! base85, and it would only cost budget.
 
 use super::worker_status::clean_text;
+use crate::pystr::py_prefix;
 
 /// judge.py `DIFF_PARTIAL_MIN_BYTES`: below this many bytes left, a cut file
 /// is listed by its header only.
@@ -33,6 +34,12 @@ pub struct DiffView {
     /// DN-26: repository paths of the text files cut from the view that the
     /// prompt names (shown in part or listed by header), in diff order.
     pub named_cut_paths: Vec<String>,
+    /// DN-26: a text file was cut that `named_cut_paths` cannot hold: its
+    /// header came after the list was full, or its path could not be read
+    /// (not UTF-8, or a header this cannot parse). Unlike judge.py, which
+    /// lets such a file go unread, a pass over this view stays unverified,
+    /// so blind judging never passes a file the judge was not shown.
+    pub unverified_cut: bool,
 }
 
 pub(super) fn clean(text: &str, marker: &str) -> String {
@@ -125,15 +132,20 @@ fn quoted(text: &str) -> Vec<&str> {
     out
 }
 
+/// judge.py `_chunk_path`'s first test: false for a deleted or binary file,
+/// which leaves no text for the judge to read in the snapshot.
+fn is_text(chunk: &[u8]) -> bool {
+    let head = &chunk[..chunk.len().min(4096)];
+    let header = find(head, b"\n@@").map_or(head, |i| &head[..i]);
+    find(header, b"\ndeleted file mode ").is_none()
+        && find(header, b"\nBinary files ").is_none()
+        && find(chunk, BINARY_PATCH).is_none()
+}
+
 /// judge.py `_chunk_path`: the path of one file's diff, or None for a deleted
 /// or binary file, or a header this cannot read.
 fn chunk_path(chunk: &[u8]) -> Option<String> {
-    let head = &chunk[..chunk.len().min(4096)];
-    let header = find(head, b"\n@@").map_or(head, |i| &head[..i]);
-    if find(header, b"\ndeleted file mode ").is_some()
-        || find(header, b"\nBinary files ").is_some()
-        || find(chunk, BINARY_PATCH).is_some()
-    {
+    if !is_text(chunk) {
         return None;
     }
     let first = chunk.split(|&b| b == b'\n').next().unwrap_or_default();
@@ -159,7 +171,7 @@ fn header_of(chunk: &[u8], marker: &str) -> String {
     let text = clean(&String::from_utf8_lossy(first), marker);
     let text = text.trim();
     let text = if text.is_empty() { "(no header)" } else { text };
-    text.chars().take(HEADER_MAX_CHARS).collect()
+    py_prefix(text, HEADER_MAX_CHARS).to_owned()
 }
 
 fn push_unique(list: &mut Vec<String>, item: String) {
@@ -244,10 +256,12 @@ pub fn render(diff: &[u8], marker: &str, budget: usize) -> DiffView {
                 omitted_bytes = OMITTED_HEADERS_MAX_BYTES;
             }
         }
-        if let Some(path) = chunk_path(chunk)
-            && (listed || partial)
-        {
-            push_unique(&mut view.named_cut_paths, path);
+        // DN-26: a cut text file the prompt cannot name is one no check can
+        // ask the judge to read, so the view fails closed.
+        match chunk_path(chunk) {
+            Some(path) if listed || partial => push_unique(&mut view.named_cut_paths, path),
+            None if !is_text(chunk) => {}
+            _ => view.unverified_cut = true,
         }
     }
     view
@@ -305,6 +319,47 @@ mod tests {
             ]
         );
         assert_eq!(view.named_cut_paths, ["big.py", "after.py"]);
+        assert!(!view.unverified_cut);
+    }
+
+    #[test]
+    fn a_cut_text_file_the_prompt_cannot_name_leaves_the_view_unverified() {
+        let deleted =
+            |path: &str| format!("diff --git a/{path} b/{path}\ndeleted file mode 100644\n");
+        // Deleted and binary files leave nothing to read, and a quoted UTF-8
+        // path is named: an ordinary cut.
+        let mut diff = deleted("gone.py").into_bytes();
+        diff.extend(
+            b"diff --git a/logo.png b/logo.png\nBinary files /dev/null and b/logo.png differ\n",
+        );
+        diff.extend(b"diff --git \"a/caf\\303\\251.py\" \"b/caf\\303\\251.py\"\n+x\n");
+        diff.extend(file("late.py", 1, 3));
+        let view = render(&diff, M, 0);
+        assert_eq!(view.omitted_headers.len(), 4);
+        assert_eq!(view.named_cut_paths, ["caf\u{e9}.py", "late.py"]);
+        assert!(!view.unverified_cut);
+        // Past OMITTED_HEADERS_MAX headers, and past OMITTED_HEADERS_MAX_BYTES
+        // with headers of HEADER_MAX_CHARS: late.py is only counted.
+        let short: String = (0..OMITTED_HEADERS_MAX)
+            .map(|i| deleted(&format!("d{i}.py")))
+            .collect();
+        let long: String = (0..27)
+            .map(|i| deleted(&format!("{i:02}{}", "p".repeat(150))))
+            .collect();
+        for (head, listed) in [(short, OMITTED_HEADERS_MAX), (long, 26)] {
+            let mut diff = head.into_bytes();
+            diff.extend(file("late.py", 1, 3));
+            let view = render(&diff, M, 0);
+            assert_eq!(view.omitted_headers.len(), listed);
+            assert!(view.named_cut_paths.is_empty() && view.unverified_cut);
+        }
+        // A path that is not UTF-8, or a header this cannot read, cannot be
+        // named even when its header is listed.
+        for header in [r#""a/caf\351.py" "b/caf\351.py""#, "a/x b/y"] {
+            let view = render(format!("diff --git {header}\n+x\n").as_bytes(), M, 0);
+            assert_eq!(view.omitted_headers.len(), 1);
+            assert!(view.named_cut_paths.is_empty() && view.unverified_cut);
+        }
     }
 
     #[test]
@@ -315,6 +370,7 @@ mod tests {
         assert_eq!(view.files_shown, 1);
         assert_eq!(view.omitted_headers, ["diff --git a/b.py b/b.py"]);
         assert_eq!(view.named_cut_paths, ["b.py"]);
+        assert!(!view.unverified_cut);
         assert!(
             !view
                 .lines

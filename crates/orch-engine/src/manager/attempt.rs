@@ -25,6 +25,7 @@ use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
 use crate::mergeq::MAIN_REF;
 use crate::model::{Card, CardKind, CardState, HoldKind, Size, kind_str};
+use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::router::{self, Offering};
 use crate::{acceptance, cards, intake, sizing};
@@ -494,7 +495,7 @@ impl Engine<'_> {
                 Outcome::Succeeded
             },
             counts_as_failure: failed.is_some(),
-            reason: failed.or(reason).map(|s| s.chars().take(500).collect()),
+            reason: failed.or(reason).map(|s| py_prefix(&s, 500).to_owned()),
             worker_status: status,
             blocked_reason: blocked,
             leaked: false,
@@ -932,7 +933,7 @@ impl Engine<'_> {
             }
             if let Some(mark) = blocked {
                 let reason = mark.blocked_reason.as_deref().unwrap_or_default();
-                let mut facts = json!({"checks":checks,"check_report":text.chars().take(4000).collect::<String>()});
+                let mut facts = json!({"checks":checks,"check_report":py_prefix(&text, 4000)});
                 if checks == "fail" {
                     facts["test_ids"] = json!(test_ids(c));
                 }

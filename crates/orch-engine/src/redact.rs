@@ -35,7 +35,11 @@ pub const REGISTERED: &str = "registered";
 pub const PEM_MAX_CHARS: usize = 16_384;
 
 /// Mapping keys whose string values are secrets whatever they look like ([`Redactor::redact_obj`]).
-pub const SENSITIVE_KEYS: [&str; 13] = [
+///
+/// A key matches whole, after lowercasing: usage counters such as `max_tokens` or
+/// `input_tokens` are not `token`. The last five are the port's own (secret masking); the
+/// reference has the first thirteen.
+pub const SENSITIVE_KEYS: [&str; 18] = [
     "authorization",
     "proxy-authorization",
     "x-api-key",
@@ -49,6 +53,11 @@ pub const SENSITIVE_KEYS: [&str; 13] = [
     "client_secret",
     "password",
     "secret",
+    "aws_secret_access_key",
+    "token",
+    "private_key",
+    "cookie",
+    "set-cookie",
 ];
 
 const RANK_REGISTERED: u8 = 3;
@@ -57,11 +66,7 @@ const RANK_REGISTERED: u8 = 3;
 #[must_use]
 pub fn fingerprint(secret: &str) -> String {
     let digest = Sha256::digest(secret.as_bytes());
-    let mut out = String::from("sha256:");
-    for b in &digest[..8] {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    format!("sha256:{}", crate::hex::encode(&digest[..8]))
 }
 
 // ------------------------------------------------------------------ pattern pieces
@@ -350,7 +355,8 @@ fn within_chars(s: &str, max: usize) -> bool {
     s.len() <= max || s.chars().nth(max).is_none()
 }
 
-/// The reference's `PATTERNS`, in its order.
+/// The reference's `PATTERNS`, in its order, then the port's own two (secret masking): URL
+/// passwords and JSON web tokens.
 pub static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
     let t = TOKEN;
     let not_token = Some(is_token as fn(char) -> bool);
@@ -530,6 +536,24 @@ pub static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         )
         .group1(true)
         .rank(2),
+        // The password of a URL's user info (scheme://user:password@host), when it looks
+        // random: placeholders such as `user:password@` in examples stay.
+        Pattern::new(
+            "url_password",
+            r#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/?#@\[\]"'<>\\]*:([^\s/?#@\[\]"'<>\\]+)@"#,
+            None,
+            After::Nothing,
+        )
+        .group1(true)
+        .rank(2),
+        // JSON web token: base64url header and payload, both JSON objects (`eyJ` is `{"`),
+        // and the signature, which an unsigned token leaves empty.
+        Pattern::new(
+            "jwt",
+            &format!(r"eyJ{t}{{8,}}\.eyJ{t}{{8,}}\.{t}*"),
+            not_token,
+            After::Nothing,
+        ),
     ]
 });
 
@@ -751,7 +775,7 @@ impl Redactor {
     }
 
     /// A redacted copy of a JSON value. String values under a key in [`SENSITIVE_KEYS`] are
-    /// masked even when no pattern matches.
+    /// masked whole even when no pattern matches.
     #[must_use]
     pub fn redact_obj(&self, obj: &Value) -> Value {
         match obj {
@@ -770,11 +794,14 @@ impl Redactor {
 
     fn redact_value(&self, key: &str, value: &Value) -> Value {
         let redacted = self.redact_obj(value);
-        if let Value::String(s) = value
-            && redacted == *value
+        // Secret masking: a pattern that matched only part of the value leaves the rest of
+        // it, which may be the rest of the secret, so the value is masked whole unless one
+        // pattern already masked all of it (the reference keeps a partly masked value).
+        if let (Value::String(s), Value::String(r)) = (value, &redacted)
             && SENSITIVE_KEYS.contains(&key.to_lowercase().as_str())
             && s.chars().count() >= MIN_SECRET_LEN
             && !is_redaction_marker(s)
+            && !is_redaction_marker(r)
         {
             return Value::String("[REDACTED:sensitive_field]".into());
         }
@@ -900,5 +927,86 @@ mod tests {
         assert_eq!(out["n"], 1);
         assert!(is_redaction_marker("[REDACTED:x_y]\n"));
         assert!(!is_redaction_marker("[REDACTED:]"));
+    }
+
+    #[test]
+    fn a_sensitive_value_with_a_partial_match_is_masked_whole() {
+        let gh = format!("ghp_{}", "a1B2".repeat(9));
+        let v = serde_json::json!({
+            "Authorization": format!("{gh} plus-the-rest-of-it"),
+            "api_key": gh,
+        });
+        let out = redact_obj(&v);
+        assert_eq!(out["Authorization"], "[REDACTED:sensitive_field]");
+        // A value a pattern masks whole keeps the pattern's kind.
+        assert_eq!(out["api_key"], "[REDACTED:github_token]");
+        let r = Redactor::new(["hunter2hunter2"], []).unwrap();
+        let out = r.redact_obj(&serde_json::json!({"password": "hunter2hunter2 and more"}));
+        assert_eq!(out["password"], "[REDACTED:sensitive_field]");
+    }
+
+    #[test]
+    fn token_cookie_private_key_and_aws_secret_keys_are_sensitive() {
+        let v = serde_json::json!({
+            "token": "plainvalue",
+            "Cookie": "session=plainvalue",
+            "set-cookie": "id=plainvalue; Path=/",
+            "private_key": "plain value here",
+            "AWS_SECRET_ACCESS_KEY": "plainvalue",
+        });
+        let out = redact_obj(&v);
+        for key in v.as_object().unwrap().keys() {
+            assert_eq!(out[key], "[REDACTED:sensitive_field]", "{key}");
+        }
+    }
+
+    #[test]
+    fn usage_counters_are_not_sensitive() {
+        // Keys match whole (after lowercasing), so names that contain "token" stay.
+        let v = serde_json::json!({
+            "tokens_in": 1200,
+            "tokens_out": 340,
+            "input_tokens": "12345678",
+            "output_tokens": 20,
+            "max_tokens": "40960000",
+            "cache_read_tokens": 0,
+            "token_count": "12345678",
+            "tokens": "a list of words",
+            "usage": {"input_tokens": 100, "total_tokens": "123456789"},
+        });
+        assert_eq!(redact_obj(&v), v);
+    }
+
+    #[test]
+    fn url_passwords() {
+        let pw = "Zx8qL2mN5pR7tV9wY3bC";
+        assert_eq!(
+            redact(&format!("remote https://bob:{pw}@git.example.com/r.git")),
+            "remote https://bob:[REDACTED:url_password]@git.example.com/r.git"
+        );
+        assert_eq!(
+            redact(&format!("redis://:{pw}@cache:6379/0")),
+            "redis://:[REDACTED:url_password]@cache:6379/0"
+        );
+        // Placeholders, a user without a password and a port are not secrets.
+        for plain in [
+            "postgres://user:password@localhost:5432/app",
+            "ssh://git@github.com/org/repo.git",
+            "https://example.com:8443/path?q=1",
+        ] {
+            assert_eq!(redact(plain), plain);
+        }
+    }
+
+    #[test]
+    fn json_web_tokens() {
+        let part = |s: &str| s.repeat(4);
+        let jwt = format!("eyJ{}.eyJ{}.{}", part("hbGc"), part("zdWI"), part("Sf_x-"));
+        assert_eq!(
+            redact(&format!("cookie: id={jwt}; Path=/")),
+            "cookie: id=[REDACTED:jwt]; Path=/"
+        );
+        // Inside a longer token: not a token on its own.
+        assert_eq!(redact(&format!("x{jwt}")), format!("x{jwt}"));
     }
 }
