@@ -27,8 +27,15 @@ mod resident;
 const WRITER: &str = "codex.codex_chatgpt.writer.high";
 const SECOND: &str = "codex.codex_chatgpt.other.high";
 
+/// The applied default rubric the live judge receives.
+pub(super) const RUBRIC: &str = "Block a change that misses the card.\n";
+
 fn apply_policy(conn: &Connection, policy: &str, at: i64) {
-    let files = std::collections::BTreeMap::from([
+    apply_files(conn, policy, at, true);
+}
+
+fn apply_files(conn: &Connection, policy: &str, at: i64, with_rubric: bool) {
+    let mut files = std::collections::BTreeMap::from([
         (
             "routes.toml",
             r#"
@@ -71,7 +78,11 @@ fn apply_policy(conn: &Connection, policy: &str, at: i64) {
         "#,
         ),
         ("policy.toml", policy),
+        ("rubrics/default.md", RUBRIC),
     ]);
+    if !with_rubric {
+        files.remove("rubrics/default.md");
+    }
     let pairs = serde_json::to_vec(&files.iter().collect::<Vec<_>>()).unwrap();
     let hash: String = Sha256::digest(pairs)
         .iter()
@@ -220,6 +231,8 @@ enum Action {
     /// A done report with no change and measured usage: a counted failure.
     Idle,
     StopOnWorkspace(StatePaths),
+    /// Write a file, then fail as a worker whose process group was killed.
+    Killed(&'static str, &'static str),
 }
 
 struct Fake<'a> {
@@ -275,6 +288,10 @@ impl Adapter for Fake<'_> {
                 "claims": {"done":"looked only", "remaining":"all", "caution":"", "ruled_out":[]},
             })
             .to_string(),
+            Action::Killed(name, content) => {
+                fs::write(req.workdir.join(name), content).unwrap();
+                return Err(Failure::Infra(WorkerFailure::Transient));
+            }
         };
         let usage = if matches!(self.action, Action::Idle) {
             Usage {

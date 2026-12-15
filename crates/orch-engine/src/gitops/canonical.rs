@@ -7,7 +7,7 @@
 //! byte that is not UTF-8, as the reference's `os.fsdecode` does.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -15,14 +15,14 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::blobhash::{ObjectFormat, blob_id, hex};
+use super::blobhash::{ObjectFormat, blob_id};
 use super::check::{
     BadArg, CommitIdentity, FIXED_DATE, IMPORT_PREFIX, MANAGED_REF_NAMESPACES, SOURCE_PREFIX,
     WIP_PREFIX, check_attempt_id, check_oid, check_ref, check_rev,
@@ -32,6 +32,7 @@ use super::runner::{Git, GitError, GitNote, GitResult, Run, SLOW_TIMEOUT, absolu
 use super::stream::{GitPipe, Stream};
 use super::worktree::{CollectError, SnapshotError};
 use super::{BadGlob, SYMLINK_MODE, matches_any};
+use crate::hex::encode as hex;
 use crate::pystr::{py_repr, py_split};
 
 mod collect;
@@ -59,6 +60,22 @@ pub const INTEGRITY_FILES: &[&str] = &[
 ];
 /// Directories of the repository fingerprinted file by file.
 pub const INTEGRITY_DIRS: &[&str] = &["hooks", "worktrees"];
+/// Where git keeps packed refs, ref tables and object lists: (path, a directory). The
+/// integrity check catches writes to the repository that did not come from the manager
+/// (§7.1), but git rewrites these itself as refs move and `repack` runs
+/// `update-server-info`, so their content is not held to the baseline; only what they are
+/// is checked, baseline or not. git writes regular files there and nothing else: a link
+/// would make it read refs or a commit graph from outside the repository, a FIFO would
+/// stall it. Not in the reference.
+const GIT_WRITTEN: &[(&str, bool)] = &[
+    ("packed-refs", false),
+    ("info/refs", false),
+    ("objects/info", true),
+    ("reftable", true),
+];
+/// Bytes of one file the fingerprint reads. A larger one fails the check (closed) instead
+/// of holding the manager on a huge read; repository files the check covers are small.
+const FINGERPRINT_MAX_BYTES: u64 = 16 << 20;
 
 static TEMP_INDEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\Aorch-idx-([1-9][0-9]{0,8})-([0-9a-f]{8})-[^/]*\z").expect("static regex")
@@ -369,7 +386,21 @@ pub struct Canonical {
     pub git: Git,
     pub path: PathBuf,
     format: OnceLock<ObjectFormat>,
+    memo: Mutex<Memo>,
 }
+
+/// Answers that a full object id fixes for good: the tree a commit or tree names, and a
+/// tree's recursive listing. Only successes are kept, keyed by the full id given, and
+/// [`Canonical::reclaim`] forgets them all, since it is the one place objects go away.
+/// The Python reference runs git for each call; this only removes repeated runs.
+#[derive(Debug, Default)]
+struct Memo {
+    trees: HashMap<String, String>,
+    listings: HashMap<String, BTreeMap<OsString, TreeEntry>>,
+}
+
+const MEMO_TREES: usize = 4096;
+const MEMO_LISTINGS: usize = 16;
 
 impl Canonical {
     #[must_use]
@@ -378,7 +409,12 @@ impl Canonical {
             git,
             path: absolute(path),
             format: OnceLock::new(),
+            memo: Mutex::default(),
         }
+    }
+
+    fn memo(&self) -> std::sync::MutexGuard<'_, Memo> {
+        self.memo.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// git with `--git-dir` set to this repository.
@@ -512,7 +548,20 @@ impl Canonical {
     /// # Errors
     /// As [`Self::rev_parse`].
     pub fn tree_of(&self, rev: &str) -> Result<String> {
-        self.rev_parse(&format!("{}^{{tree}}", check_rev(rev)?))
+        let fixed = check_oid(rev).is_ok();
+        if fixed && let Some(t) = self.memo().trees.get(rev) {
+            return Ok(t.clone());
+        }
+        let tree = self.rev_parse(&format!("{}^{{tree}}", check_rev(rev)?))?;
+        if fixed {
+            let mut memo = self.memo();
+            if memo.trees.len() >= MEMO_TREES {
+                memo.trees.clear();
+            }
+            memo.trees.insert(rev.to_owned(), tree.clone());
+            memo.trees.insert(tree.clone(), tree.clone());
+        }
+        Ok(tree)
     }
 
     /// # Errors
@@ -719,7 +768,9 @@ impl Canonical {
         let expire_arg = format!("--expire={expire}");
         let mut args = vec!["prune", expire_arg.as_str(), "--"];
         args.extend(heads);
-        self.run(&args, slow)?;
+        let pruned = self.run(&args, slow);
+        *self.memo() = Memo::default();
+        pruned?;
         Ok(())
     }
 
@@ -755,6 +806,22 @@ impl Canonical {
     /// # Errors
     /// A bad revision, or git failed.
     pub fn ls_tree(&self, tree: &str) -> Result<BTreeMap<OsString, TreeEntry>> {
+        let fixed = check_oid(tree).is_ok();
+        if fixed && let Some(l) = self.memo().listings.get(tree) {
+            return Ok(l.clone());
+        }
+        let entries = self.list_tree(tree)?;
+        if fixed {
+            let mut memo = self.memo();
+            if memo.listings.len() >= MEMO_LISTINGS {
+                memo.listings.clear();
+            }
+            memo.listings.insert(tree.to_owned(), entries.clone());
+        }
+        Ok(entries)
+    }
+
+    fn list_tree(&self, tree: &str) -> Result<BTreeMap<OsString, TreeEntry>> {
         let res = self.run(
             &["ls-tree", "-r", "-z", "--full-tree", check_rev(tree)?],
             Run::default(),
@@ -1104,6 +1171,37 @@ impl Canonical {
         })
     }
 
+    /// The raw bytes of each blob in turn, through one `cat-file --batch`, handed to
+    /// `sink` with the blob's index; a blob larger than `limit` bytes is handed as None.
+    ///
+    /// # Errors
+    /// A bad or missing object, `sink`'s error, or git failed.
+    pub fn blob_bytes(
+        &self,
+        oids: &[&str],
+        limit: u64,
+        mut sink: impl FnMut(usize, Option<&[u8]>) -> io::Result<()>,
+    ) -> Result<()> {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        self.cat_file(false, |cat| {
+            for (i, oid) in oids.iter().enumerate() {
+                let mut data = Vec::new();
+                let mut over = false;
+                cat.chunks(oid, |c| {
+                    if !over && data.len() + c.len() <= limit {
+                        data.extend_from_slice(c);
+                    } else {
+                        over = true;
+                        data = Vec::new();
+                    }
+                    Ok(())
+                })?;
+                sink(i, (!over).then_some(&data[..]))?;
+            }
+            Ok(())
+        })
+    }
+
     /// `{path: sha256 of content}` for blobs matching `globs` (§3.1 acceptance pin). A
     /// symlink's content is its target; gitlinks are left out; the mode does not count.
     ///
@@ -1443,10 +1541,13 @@ impl Canonical {
     /// Problems compared with `baseline`, empty when intact (§7.1, §6.4): short English
     /// codes such as `config: changed`, `hooks: added pre-commit` or
     /// `refs: unexpected namespace refs/replace`, for logs; the caller words the message
-    /// for the person.
+    /// for the person. Last come problems that need no baseline: a link or a special file
+    /// where git keeps packed refs, ref tables and object lists (`packed-refs: unexpected
+    /// symlink`, `objects/info: unexpected symlink commit-graph`); the reference does not
+    /// look there.
     ///
     /// # Errors
-    /// As [`Self::integrity_baseline`].
+    /// As [`Self::integrity_baseline`], and a directory there that cannot be listed.
     pub fn check_integrity(&self, baseline: &Value) -> Result<Vec<String>> {
         let now = self.integrity_baseline()?;
         let mut problems = Vec::new();
@@ -1487,6 +1588,19 @@ impl Canonical {
                 if !allowed.contains(n) {
                     problems.push(format!("refs: unexpected namespace {n}"));
                 }
+            }
+        }
+        for (key, dir) in GIT_WRITTEN {
+            let path = self.path.join(key);
+            let want = if *dir { "directory" } else { "file" };
+            match kind_of(&path)? {
+                Some(kind) if kind != want => problems.push(format!("{key}: unexpected {kind}")),
+                Some(_) if *dir => {
+                    for (name, kind) in odd_entries(&path)? {
+                        problems.push(format!("{key}: unexpected {kind} {name}"));
+                    }
+                }
+                _ => {}
             }
         }
         Ok(problems)
@@ -1712,10 +1826,96 @@ fn file_fingerprint(path: &Path) -> Result<Option<String>> {
     } else if ft.is_dir() {
         "dir".to_owned()
     } else if ft.is_file() {
-        format!("sha256:{}", hex(&Sha256::digest(fs::read(path)?)))
+        format!("sha256:{}", regular_file_sha256(path)?)
     } else {
         format!("type:{:o}", meta.mode() & 0o170_000)
     }))
+}
+
+/// The sha256 of the regular file at `path`, read without following a link and without
+/// waiting on a FIFO (the reference reads the path as it then is). Whatever replaced the
+/// file since it was looked at, or a file over [`FINGERPRINT_MAX_BYTES`], fails the read,
+/// so the check fails closed.
+fn regular_file_sha256(path: &Path) -> io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("too large to fingerprint: {}", path.display()),
+        )
+    };
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!(
+            "no longer a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > FINGERPRINT_MAX_BYTES {
+        return Err(too_large());
+    }
+    let mut hash = Sha256::new();
+    let mut seen = 0u64;
+    let mut block = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        seen += n as u64;
+        if seen > FINGERPRINT_MAX_BYTES {
+            return Err(too_large());
+        }
+        hash.update(&block[..n]);
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+fn kind_name(ft: fs::FileType) -> &'static str {
+    if ft.is_symlink() {
+        "symlink"
+    } else if ft.is_dir() {
+        "directory"
+    } else if ft.is_file() {
+        "file"
+    } else {
+        "special file"
+    }
+}
+
+/// What is at `path`, not following a link; `None` when nothing is.
+fn kind_of(path: &Path) -> Result<Option<&'static str>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(kind_name(m.file_type()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Every link and special file under the directory `root`, by relative path, without
+/// reading any file. A directory that cannot be listed fails (closed).
+fn odd_entries(root: &Path) -> Result<BTreeMap<String, &'static str>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![root.to_owned()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let full = entry.path();
+            match kind_name(entry.file_type()?) {
+                "directory" => todo.push(full),
+                "file" => {}
+                kind => {
+                    let rel = full.strip_prefix(root).unwrap_or(&full);
+                    out.insert(glob_text(rel.as_os_str()).into_owned(), kind);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn dir_fingerprint(path: &Path) -> Result<Option<BTreeMap<String, String>>> {
@@ -1734,19 +1934,19 @@ fn dir_fingerprint(path: &Path) -> Result<Option<BTreeMap<String, String>>> {
     Ok(Some(out))
 }
 
-/// `os.walk` without following links: every entry under `root`, by relative path. A
-/// directory that cannot be listed is passed over, as `os.walk` does.
+/// `os.walk` without following links: every entry under `root`, by relative path. Unlike
+/// `os.walk`, a directory that cannot be listed fails the fingerprint: passing over it
+/// would leave what it holds (a hook, a worktree's config) unchecked, so the check fails
+/// closed.
 fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<()> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
     let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
         let full = entry.path();
         let rel = full.strip_prefix(root).unwrap_or(&full);
         let fp = file_fingerprint(&full)?.unwrap_or_else(|| "missing".into());
         out.insert(glob_text(rel.as_os_str()).into_owned(), fp);
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if entry.file_type()?.is_dir() {
             subdirs.push(full);
         }
     }
@@ -1759,6 +1959,286 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_bytes_gives_raw_content_and_none_past_the_limit() {
+        use super::super::runner::GitOptions;
+        let root = tempfile::tempdir().expect("temp dir");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).expect("git");
+        let bare = root.path().join("bare.git");
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().expect("path")],
+            &Run::default(),
+        )
+        .expect("init");
+        let repo = Canonical::new(git, &bare);
+        let source = root.path().join("source");
+        fs::create_dir_all(&source).expect("source");
+        let latin = b"# coding: latin-1\nx = '\xe9'\n".to_vec();
+        fs::write(source.join("a.py"), &latin).expect("file");
+        fs::write(source.join("b.bin"), [b'x'; 100]).expect("file");
+        fs::write(source.join("c.txt"), "c\n").expect("file");
+        let tree = repo
+            .collect_tree(&source, &CollectOpts::default())
+            .expect("tree");
+        let listing = repo.ls_tree(&tree).expect("listing");
+        let oids: Vec<&str> = ["a.py", "b.bin", "c.txt"]
+            .iter()
+            .map(|p| listing[std::ffi::OsStr::new(p)].oid.as_str())
+            .collect();
+        let mut got = Vec::new();
+        repo.blob_bytes(&oids, 50, |i, data| {
+            got.push((i, data.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .expect("blobs");
+        assert_eq!(
+            got,
+            [(0, Some(latin)), (1, None), (2, Some(b"c\n".to_vec()))]
+        );
+    }
+
+    #[test]
+    fn fixed_ids_reuse_tree_answers_until_reclaim() {
+        use super::super::runner::GitOptions;
+        let root = tempfile::tempdir().expect("temp dir");
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("find git");
+        let real = String::from_utf8(real.stdout).expect("utf8");
+        let log = root.path().join("calls");
+        let wrapper = root.path().join("git");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                real.trim()
+            ),
+        )
+        .expect("wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let git = Git::new(
+            &root.path().join("gitconfig"),
+            GitOptions {
+                binary: Some(wrapper),
+                ..GitOptions::default()
+            },
+        )
+        .expect("git");
+        let bare = root.path().join("bare.git");
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().expect("path")],
+            &Run::default(),
+        )
+        .expect("init");
+        let repo = Canonical::new(git, &bare);
+        let source = root.path().join("source");
+        fs::create_dir_all(source.join("pkg")).expect("source");
+        fs::write(source.join("pkg/a.py"), "a = 1\n").expect("file");
+        fs::write(source.join("b.txt"), "b\n").expect("file");
+        let tree = repo
+            .collect_tree(&source, &CollectOpts::default())
+            .expect("tree");
+        let calls = || fs::read_to_string(&log).map_or(0, |s| s.lines().count());
+
+        let before = calls();
+        let listing = repo.ls_tree(&tree).expect("listing");
+        for _ in 0..3 {
+            assert_eq!(repo.tree_of(&tree).expect("tree"), tree);
+            assert_eq!(repo.ls_tree(&tree).expect("listing"), listing);
+        }
+        assert_eq!(calls() - before, 2, "one rev-parse and one ls-tree");
+        let short = &tree[..12];
+        let before = calls();
+        assert_eq!(repo.tree_of(short).expect("tree"), tree);
+        assert_eq!(repo.tree_of(short).expect("tree"), tree);
+        assert_eq!(calls() - before, 2, "an abbreviated id is asked each time");
+
+        // The tree is unreachable, so reclaim removes it, and the memo must not hide that.
+        repo.reclaim(&[], "now").expect("reclaim");
+        assert!(repo.tree_of(&tree).is_err());
+        assert!(repo.ls_tree(&tree).is_err());
+    }
+
+    fn bare_canonical(root: &Path) -> Canonical {
+        use super::super::runner::GitOptions;
+        let git = Git::new(&root.join("gitconfig"), GitOptions::default()).expect("git");
+        let bare = root.join("bare.git");
+        git.run(
+            &[
+                "init",
+                "--bare",
+                "-q",
+                "--template=",
+                bare.to_str().expect("path"),
+            ],
+            &Run::default(),
+        )
+        .expect("init");
+        Canonical::new(git, &bare)
+    }
+
+    fn mkfifo(path: &Path) {
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+        // SAFETY: a nul-terminated path that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    #[test]
+    fn git_written_paths_are_checked_by_kind_without_false_alarms() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let repo = bare_canonical(root.path());
+        let tree = repo.write_tree(&BTreeMap::new()).expect("empty tree");
+        let commit = repo
+            .commit_tree(&tree, &[], "c", Some(FIXED_DATE), None)
+            .expect("commit");
+        repo.set_ref("refs/heads/main", &commit).expect("main");
+        let baseline = repo.integrity_baseline().expect("baseline");
+        // git itself rewrites these as the manager works: no problem.
+        repo.reclaim(&[], "now").expect("reclaim writes info/refs");
+        repo.run(&["pack-refs", "--all"], Run::default())
+            .expect("pack-refs");
+        assert!(repo.path.join("info/refs").is_file());
+        assert!(repo.path.join("objects/info/packs").is_file());
+        assert!(repo.path.join("packed-refs").is_file());
+        assert_eq!(
+            repo.check_integrity(&baseline).expect("check"),
+            Vec::<String>::new()
+        );
+
+        let packed = repo.path.join("packed-refs");
+        let packed_text = fs::read(&packed).expect("packed-refs");
+        fs::remove_file(&packed).expect("unlink");
+        std::os::unix::fs::symlink("/elsewhere/packed-refs", &packed).expect("link");
+        fs::remove_file(repo.path.join("info/refs")).expect("unlink");
+        fs::create_dir(repo.path.join("info/refs")).expect("dir");
+        std::os::unix::fs::symlink(
+            "/elsewhere/graph",
+            repo.path.join("objects/info/commit-graph"),
+        )
+        .expect("link");
+        fs::create_dir_all(repo.path.join("reftable/sub")).expect("reftable");
+        mkfifo(&repo.path.join("reftable/sub/tables.list"));
+        assert_eq!(
+            repo.check_integrity(&baseline).expect("check"),
+            [
+                "packed-refs: unexpected symlink",
+                "info/refs: unexpected directory",
+                "objects/info: unexpected symlink commit-graph",
+                "reftable: unexpected special file sub/tables.list",
+            ]
+        );
+        // Problems of the kind need no baseline: one taken now does not hide them.
+        let now = repo.integrity_baseline().expect("baseline");
+        assert_eq!(repo.check_integrity(&now).expect("check").len(), 4);
+
+        fs::remove_file(&packed).expect("unlink");
+        fs::write(&packed, packed_text).expect("packed-refs");
+        fs::remove_dir(repo.path.join("info/refs")).expect("rmdir");
+        fs::remove_file(repo.path.join("objects/info/commit-graph")).expect("unlink");
+        fs::remove_dir_all(repo.path.join("reftable")).expect("rm");
+        assert_eq!(
+            repo.check_integrity(&baseline).expect("check"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_listed_fails_the_fingerprint() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root lists any directory
+        }
+        let root = tempfile::tempdir().expect("temp dir");
+        let repo = bare_canonical(root.path());
+        let locked = repo.path.join("hooks/locked");
+        fs::create_dir_all(&locked).expect("hooks");
+        fs::write(locked.join("pre-commit"), "#!/bin/sh\n").expect("hook");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
+        let got = repo.integrity_baseline();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("chmod");
+        match got {
+            Err(CanonicalError::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::EACCES)),
+            other => panic!("an unlisted hooks directory passed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_file_over_the_cap_fails_the_fingerprint() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let repo = bare_canonical(root.path());
+        fs::create_dir(repo.path.join("hooks")).expect("hooks");
+        let big = fs::File::create(repo.path.join("hooks/big")).expect("file");
+        big.set_len(FINGERPRINT_MAX_BYTES).expect("size");
+        let at_cap = repo
+            .integrity_baseline()
+            .expect("a file of the cap is read");
+        assert!(
+            at_cap["hooks"]["big"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("sha256:"))
+        );
+        big.set_len(FINGERPRINT_MAX_BYTES + 1).expect("size");
+        match repo.check_integrity(&at_cap) {
+            Err(CanonicalError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::FileTooLarge),
+            other => panic!("a file over the cap passed: {other:?}"),
+        }
+    }
+
+    /// A hook replaced by a link or a FIFO between the look and the read is neither read
+    /// through the link nor waited on: the fingerprint fails instead (closed).
+    #[test]
+    fn a_hook_swapped_while_fingerprinted_is_not_followed_or_waited_on() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        let root = tempfile::tempdir().expect("temp dir");
+        let hooks = root.path().join("hooks");
+        fs::create_dir(&hooks).expect("hooks");
+        let target = root.path().join("target");
+        fs::write(&target, "foreign").expect("target");
+        let foreign = format!("sha256:{}", crate::hex::sha256("foreign"));
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, "own").expect("hook");
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, tmp, hook) = (stop.clone(), root.path().join("tmp"), hook.clone());
+            std::thread::spawn(move || {
+                for i in 0usize.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match i % 3 {
+                        0 => fs::write(&tmp, "own").expect("file"),
+                        1 => std::os::unix::fs::symlink(&target, &tmp).expect("link"),
+                        _ => mkfifo(&tmp),
+                    }
+                    fs::rename(&tmp, &hook).expect("swap");
+                }
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                if let Ok(Some(fp)) = dir_fingerprint(&hooks)
+                    && fp.get("pre-commit") == Some(&foreign)
+                {
+                    let _ = tx.send(false);
+                    return;
+                }
+            }
+            let _ = tx.send(true);
+        });
+        let got = rx.recv_timeout(Duration::from_secs(60));
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().expect("swapper");
+        match got {
+            Ok(true) => {}
+            Ok(false) => panic!("a hook was read through a link"),
+            Err(_) => panic!("the fingerprint waited on a FIFO"),
+        }
+    }
 
     #[test]
     fn temp_index_dirs_are_ones_the_sweep_knows() {

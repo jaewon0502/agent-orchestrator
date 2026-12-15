@@ -157,6 +157,7 @@ fn codex_worker_snapshots_only_completed_turns() {
             base_sha: &base,
             start_tree: &start,
             seed_tree: None,
+            stop: None,
         })
     };
 
@@ -248,6 +249,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         from_tree: &start,
         tree: &tree,
         diff: &diff,
+        rubric: "Block a change that breaks the card.",
     };
     assert_eq!(
         judge.try_judge(job(), "passed"),
@@ -274,9 +276,10 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     let (findings, repro) = judge.details();
     assert_eq!(findings[0]["path"], "notes.txt");
     assert_eq!(repro, ["assert False"]);
+    // A PASS that lists a high finding is judged again (judge.py DN-08).
     assert_eq!(
         judge.try_judge(job(), "passed INVALID"),
-        Err(WorkerFailure::Transient)
+        Err(WorkerFailure::PassWithHigh)
     );
     assert_eq!(judge.details(), Default::default());
     // The CLI answered: the refused decision still spent tokens for the ledger (§12).

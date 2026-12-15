@@ -14,13 +14,10 @@ use super::handoff::Handoff;
 use super::holds::{hold, strike};
 use crate::events::Level;
 use crate::model::{Card, HoldKind};
+use crate::pystr::py_prefix;
 use crate::redact::redact;
 
 pub(super) const SNAPSHOT_FAILED: &str = "cannot collect result tree";
-/// Told to the next worker after a result was dropped for a leak (§6.4, §10).
-pub(super) const LEAK_HANDOFF_REASON: &str = "a secret-shaped string showed in the output or \
-     the changed files, so the result was dropped. Do not print secret-shaped strings or \
-     write them to files";
 
 /// The complete V3 record. A nullable field must still be present, as in
 /// `get_attempt_end_mark` in the reference.
@@ -56,7 +53,7 @@ impl EndMark {
         }
     }
 
-    fn check(&self) -> bool {
+    pub fn check(&self) -> bool {
         self.outcome == Outcome::Succeeded
             && self.changed
             && self.result_tree.as_ref().is_some_and(|s| !s.is_empty())
@@ -70,9 +67,9 @@ impl EndMark {
         !self.leaked && (self.check() || self.blocked() || self.counts_as_failure)
     }
 
-    /// The end, its event, and the card/strike change are one transaction. `feedback` is
-    /// the attempt's handoff, built from Git before the transaction; it is saved for an
-    /// end that does not go on to the checks or a blocked hold (§10).
+    /// The end, its event, the handoff and the card/strike change are one transaction.
+    /// `handoff` is built from Git before the transaction (`Engine::end_handoff`); it
+    /// gets the usage this end reports, which the attempt row does not hold yet (§10).
     #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &self,
@@ -81,20 +78,24 @@ impl EndMark {
         cards: &[Card],
         id: &str,
         source: Source<'_>,
-        feedback: Option<Handoff>,
+        handoff: Option<(Handoff, String)>,
         now: f64,
     ) -> Result<(), StoreError> {
         let reason = self
             .reason
             .as_deref()
-            .map(|s| redact(s).chars().take(500).collect::<String>());
+            .map(|s| py_prefix(&redact(s), 500).to_owned());
         let outcome = enum_text(&self.outcome);
         let worker = matches!(&source, Source::Worker(u) if *u != Usage::default());
-        let restart = matches!(&source, Source::Restart);
         let (usage, level, payload) = match source {
+            // `_after_attempt`: a counted failure or a dropped leak is a warning.
             Source::Worker(served) => (
                 served,
-                Level::Info,
+                if self.leaked || self.counts_as_failure {
+                    Level::Warn
+                } else {
+                    Level::Info
+                },
                 json!({"outcome":outcome,"changed":self.changed}),
             ),
             Source::Restart => (
@@ -102,7 +103,7 @@ impl EndMark {
                 Level::Warn,
                 json!({
                     "outcome":outcome, "counts":self.counts_as_failure, "recovered":true,
-                    "reason":reason.as_deref().filter(|s| s.is_ascii()).map(|s| s.chars().take(300).collect::<String>())
+                    "reason":reason.as_deref().filter(|s| s.is_ascii()).map(|s| py_prefix(s, 300))
                 }),
             ),
         };
@@ -147,19 +148,9 @@ impl EndMark {
         if self.check() {
             return state(tx, c, "checking", now);
         }
-        if let Some(mut h) = feedback.filter(|_| !self.blocked()) {
+        if let Some((mut h, why)) = handoff {
             h.spent(&usage);
-            if self.leaked {
-                // The worker's words may carry the secret; the next worker hears only why.
-                h.carry();
-                h.save(tx, LEAK_HANDOFF_REASON, now)?;
-            } else {
-                h.claims(&self.claims);
-                if restart {
-                    h.keep_head();
-                }
-                h.save(tx, reason.as_deref().unwrap_or_default(), now)?;
-            }
+            h.save(tx, &why, now)?;
         }
         if !self.blocked() && !self.counts_as_failure {
             return self.infra(tx, c, id, now);
@@ -257,28 +248,4 @@ pub(super) fn retry_infra(
     }
     work::save_card_retry(tx, &c.id, &retry, now)?;
     state(tx, c, "ready", now)
-}
-
-impl super::engine::Engine<'_> {
-    /// The handoff an end mark saves (§10), read from Git before its transaction. None
-    /// for an end that goes on to the checks or a blocked hold: those write their own.
-    pub(super) fn end_handoff(
-        &self,
-        c: &Card,
-        id: &str,
-        mark: &EndMark,
-    ) -> super::engine::Result<Option<Handoff>> {
-        if mark.check() || mark.blocked() {
-            return Ok(None);
-        }
-        let Some(a) = read::get_attempt(self.conn, id)? else {
-            return Ok(None);
-        };
-        let mut h = self.handoff(c, &a, &enum_text(&mark.outcome))?;
-        if mark.leaked {
-            // A dropped result names no snapshot of its own.
-            h.no_head();
-        }
-        Ok(Some(h))
-    }
 }

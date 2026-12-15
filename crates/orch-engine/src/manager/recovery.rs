@@ -93,9 +93,9 @@ impl Engine<'_> {
             && let Some(mark) = EndMark::load(self.conn, &a.id)?.filter(EndMark::replayable)
         {
             let cards = self.cards()?;
-            let feedback = self.end_handoff(c, &a.id, &mark)?;
+            let handoff = self.end_handoff(c, &a.id, &mark, true)?;
             write(self.conn, |tx| {
-                mark.apply(tx, c, &cards, &a.id, Source::Restart, feedback, now)
+                mark.apply(tx, c, &cards, &a.id, Source::Restart, handoff, now)
             })?;
             return Ok(());
         }
@@ -106,16 +106,9 @@ impl Engine<'_> {
         } else {
             None
         };
-        // §11.2: the next attempt hears that this one was cut off and where its snapshot
-        // is, as `_save_restart_seed` in the reference.
-        let feedback = seed
+        let handoff = seed
             .is_some()
-            .then(|| {
-                self.handoff(c, a, "superseded").map(|mut h| {
-                    h.carry();
-                    h
-                })
-            })
+            .then(|| self.restart_handoff(c, &a.id))
             .transpose()?;
         write(self.conn, |tx| {
             if !work::finish_attempt(
@@ -145,7 +138,7 @@ impl Engine<'_> {
                 now,
             )?;
             if running {
-                if let Some(h) = feedback {
+                if let Some(h) = handoff {
                     h.save(tx, RESTART, now)?;
                 }
                 if let Some(tree) = seed {

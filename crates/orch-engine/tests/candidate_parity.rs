@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use orch_engine::gitops::{Canonical, CanonicalError, DEFAULT_LOCK_TIMEOUT, Git, GitOptions};
 use orch_engine::mergeq::{
-    BuildInput, Candidate, CandidateError, E2eInput, Refused, Stamp, build_candidate,
-    build_e2e_candidate, predict_conflicts, verdict_patch_id, with_verdict,
+    BuildInput, Candidate, CandidateError, E2eInput, Stamp, build_candidate, build_e2e_candidate,
+    predict_conflicts, verdict_patch_id, with_verdict,
 };
 use orch_engine::model::{Acceptance, Card, CardSpec, CardState, parse_kind};
 use serde_json::{Map, Value, json};
@@ -141,7 +141,6 @@ impl Side {
 
     fn error(&self, e: &CandidateError) -> Value {
         match e {
-            CandidateError::Refused(Refused::TitleNotAscii) => json!({"err": "TitleNotAscii"}),
             CandidateError::Canonical(CanonicalError::Git(g)) => {
                 let kind = if g.timed_out() {
                     "GitTimeout"
@@ -318,9 +317,6 @@ fn candidates_match_the_reference() {
         let op = s(&o["op"]);
         let a = &o["args"];
         let mut want = o["want"].clone();
-        if o.get("ascii_only").is_some() {
-            want = json!({"err": "TitleNotAscii"});
-        }
         let mut got = match side.run(i, op, a) {
             Err(Upstream) => json!({"skip": true}),
             Ok(Ok(v)) => v,
@@ -354,34 +350,4 @@ fn candidates_match_the_reference() {
         assert!(*worked > 0, "{op} never worked");
         assert!(*failed > 0, "{op} never failed");
     }
-}
-
-/// A title that is not ASCII is refused before git runs (see `mergeq::candidate`).
-#[test]
-fn a_title_that_is_not_ascii_is_refused() {
-    let card = make_card(&json!({
-        "id": "C00001", "kind": "chore", "title": "caf\u{e9}", "e2e": false, "acc": null,
-        "context": [], "ref": null, "hashes": [],
-    }));
-    let dir = tempfile::tempdir().expect("temp dir");
-    std::fs::write(dir.path().join("gitconfig"), "").expect("gitconfig");
-    let git = Git::new(&dir.path().join("gitconfig"), GitOptions::default()).expect("git");
-    // No repository there: the refusal must come first.
-    let canonical = Canonical::new(git, &dir.path().join("missing.git"));
-    let input = BuildInput {
-        card: &card,
-        base_commit: "HEAD",
-        start_tree: "HEAD",
-        result_tree: "HEAD",
-        acceptance_globs: &[],
-        own_globs: None,
-        judged_head: None,
-        main_ref: "refs/heads/main",
-        stamp: Stamp::default(),
-        lock_timeout: DEFAULT_LOCK_TIMEOUT,
-    };
-    assert!(matches!(
-        build_candidate(&canonical, &input),
-        Err(CandidateError::Refused(Refused::TitleNotAscii))
-    ));
 }

@@ -9,10 +9,13 @@ use orch_store::{
 };
 use serde_json::{Value, json};
 
+use super::codec::enum_text;
+use super::end_mark::EndMark;
 use super::engine::{Engine, Result, key};
 use super::worker_status::clean_text;
 use crate::gitops::WIP_PREFIX;
 use crate::model::Card;
+use crate::pystr::py_prefix;
 use crate::redact::{redact, redact_obj};
 
 /// Caps on verifier text carried to the next attempt (as the reference's fix list).
@@ -23,19 +26,14 @@ const REPRO_MAX: usize = 5;
 const HISTORY_MAX: usize = 3;
 const HISTORY_TEXT_CHARS: usize = 200;
 const HISTORY_FINDINGS: usize = 2;
-/// Facts of the previous handoff that a dropped result does not change (DN-31).
-const CARRIED: [&str; 5] = [
-    "checks",
-    "last_verdict",
-    "check_report",
-    "fix_list",
-    "merge_conflict",
-];
+
+/// Told to the next worker after its result was dropped for a leak (§6.4, §10).
+const LEAK_HANDOFF: &str = "Secret-shaped text appeared in the output or the changed files, \
+so the result was dropped. Do not print secret-shaped strings or write them to files.";
 
 pub(super) struct Handoff {
     key: String,
     data: Value,
-    prev: Option<Value>,
 }
 
 /// `usd_est` as the reference writes it: four decimals, or "0" when not known. A cost that
@@ -87,18 +85,17 @@ fn history(prev: Option<&Value>, attempt: usize) -> Vec<Value> {
 
 impl Handoff {
     pub fn check(&mut self, report: &str, blocked: Option<&str>, claims: Option<&Value>) {
-        self.data["check_report"] =
-            json!(clean_text(report).chars().take(4000).collect::<String>());
+        self.data["check_report"] = json!(py_prefix(&clean_text(report), 4000));
         if let Some(blocked) = blocked {
             self.data["blocked_reason"] = json!(blocked);
         }
         if let Some(claims) = claims {
-            self.set_claims(claims);
+            self.claims(claims);
         }
     }
 
-    /// As the reference: a present claims value always replaces the field, even empty.
-    fn set_claims(&mut self, claims: &Value) {
+    /// The worker's own words, marked unverified (§10).
+    pub fn claims(&mut self, claims: &Value) {
         let field = |name: &str| claims[name].as_str().unwrap_or_default();
         let ruled = claims["ruled_out"].as_array().cloned().unwrap_or_default();
         self.data["worker_claims"] = json!({
@@ -135,70 +132,77 @@ impl Handoff {
         self.data["spent"]["usd_est"] = json!(usd(usage.usd_est));
     }
 
-    /// Keep the verdict, checks, fix list and merge conflict still in force, for an end
-    /// that drops the attempt's result (as `_carry_handoff` in the reference).
-    pub fn carry(&mut self) {
-        let Some(prev) = self.prev.as_ref() else {
-            return;
-        };
-        for k in CARRIED {
-            let v = &prev[k];
-            let set = match v {
-                Value::Null | Value::Bool(false) => false,
-                Value::String(s) => !s.is_empty(),
-                Value::Array(a) => !a.is_empty(),
-                Value::Object(o) => !o.is_empty(),
-                _ => true,
-            };
-            if set {
-                self.data[k] = v.clone();
-            }
-        }
-    }
-
-    pub fn no_head(&mut self) {
-        self.data["head_sha"] = Value::Null;
-    }
-
-    /// Name the earlier snapshot when this attempt left none.
-    pub fn keep_head(&mut self) {
-        if self.data["head_sha"].is_null()
-            && let Some(prev) = self.prev.as_ref()
-        {
-            self.data["head_sha"] = prev["head_sha"].clone();
-        }
-    }
-
-    /// The worker's own report of a failed attempt; nothing when it wrote none.
-    pub fn claims(&mut self, claims: &Value) {
-        if claims.is_object() {
-            self.set_claims(claims);
-        }
-    }
-
     pub fn save(
         mut self,
         tx: &Transaction<'_>,
         reason: &str,
         now: f64,
     ) -> std::result::Result<(), StoreError> {
-        let why: String = clean_text(reason).chars().take(4000).collect();
+        let why = py_prefix(&clean_text(reason), 4000).to_owned();
         self.data["last_outcome"]["reason"] = json!(why);
         // Secret masking at the one place a handoff is stored (§6.4). The texts built here
         // are cleaned already; claims, carried facts, the fix list and history come from
         // records an earlier writer left. Only strings change: counts and ids stay.
         kv_set(tx, &self.key, &redact_obj(&self.data), now)
     }
+
+    /// Keep what a stop does not change from the stored handoff: the checks, the verdict
+    /// and check report still in force, a fix list and a merge conflict (DN-31). Without
+    /// a snapshot of this attempt, the earlier one is still the work to continue from.
+    pub fn carry(&mut self, prev: &Value) {
+        self.keep(prev);
+        self.earlier_head(prev);
+    }
+
+    /// The facts of `carry` without the earlier snapshot, as `_carry_handoff` in the
+    /// reference.
+    pub fn keep(&mut self, prev: &Value) {
+        for name in [
+            "checks",
+            "last_verdict",
+            "check_report",
+            "fix_list",
+            "merge_conflict",
+        ] {
+            let kept = &prev[name];
+            let present = match kept {
+                Value::Null | Value::Bool(false) => false,
+                Value::String(s) => !s.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(o) => !o.is_empty(),
+                Value::Number(n) => n.as_f64() != Some(0.0),
+                Value::Bool(true) => true,
+            };
+            if present {
+                self.data[name] = kept.clone();
+            }
+        }
+    }
+
+    fn earlier_head(&mut self, prev: &Value) {
+        if self.data["head_sha"].is_null() && prev["head_sha"].is_string() {
+            self.data["head_sha"] = prev["head_sha"].clone();
+        }
+    }
 }
 
 impl Engine<'_> {
     pub(super) fn handoff(&self, card: &Card, a: &AttemptRow, outcome: &str) -> Result<Handoff> {
+        let mut h = self.attempt_handoff(card, &a.id, outcome)?;
+        h.data["spent"] = json!({
+            "tokens_in":a.tokens_in, "tokens_out":a.tokens_out,
+            "cache_read":a.cache_read_tokens, "usd_est":usd(a.usd_est), "quota_pct":{}
+        });
+        Ok(h)
+    }
+
+    fn attempt_handoff(&self, card: &Card, id: &str, outcome: &str) -> Result<Handoff> {
         let n = read::list_attempts_for_card(self.conn, &card.id)?
             .len()
             .max(1);
         let head = self
             .git
-            .ref_value(&format!("{WIP_PREFIX}{}", a.id))
+            .ref_value(&format!("{WIP_PREFIX}{id}"))
             .ok()
             .flatten();
         let key = key(card, "handoff");
@@ -206,17 +210,60 @@ impl Engine<'_> {
         let mut data = json!({
             "card":card.id, "attempt":n, "head_sha":head, "checks":[],
             "last_verdict":null, "worker_claims":null,
-            "spent":{
-                "tokens_in":a.tokens_in, "tokens_out":a.tokens_out,
-                "cache_read":a.cache_read_tokens, "usd_est":usd(a.usd_est), "quota_pct":{}
-            },
+            "spent":{"tokens_in":0,"tokens_out":0,"cache_read":0,"usd_est":"0","quota_pct":{}},
             "last_outcome":{"outcome": outcome}
         });
         let past = history(prev.as_ref(), n);
         if !past.is_empty() {
             data["history"] = json!(past);
         }
-        Ok(Handoff { key, data, prev })
+        Ok(Handoff { key, data })
+    }
+
+    /// The handoff an ended attempt leaves when it goes neither to checks nor to a
+    /// blocked hold: a counted failure, an infrastructure outcome or a dropped result
+    /// (`_after_attempt` and `_recover_marked` in the reference). `recovered` names
+    /// the earlier snapshot when this attempt has no result tree. Read git before the
+    /// transaction that applies the mark.
+    pub(super) fn end_handoff(
+        &self,
+        card: &Card,
+        id: &str,
+        mark: &EndMark,
+        recovered: bool,
+    ) -> Result<Option<(Handoff, String)>> {
+        if mark.check() || mark.blocked() {
+            return Ok(None);
+        }
+        let mut h = self.attempt_handoff(card, id, &enum_text(&mark.outcome))?;
+        let prev = read::kv_get(self.conn, &h.key)?.unwrap_or(Value::Null);
+        if mark.leaked {
+            // The dropped result is never pointed at and the worker's words may hold
+            // the secret (§6.4).
+            h.data["head_sha"] = Value::Null;
+            h.keep(&prev);
+            return Ok(Some((h, LEAK_HANDOFF.into())));
+        }
+        if !mark.claims.is_null() {
+            h.claims(&mark.claims);
+        }
+        if recovered {
+            if mark.result_tree.is_none() {
+                h.data["head_sha"] = Value::Null;
+            }
+            h.earlier_head(&prev);
+        }
+        Ok(Some((h, mark.reason.clone().unwrap_or_default())))
+    }
+
+    /// The handoff of an attempt a restart superseded with a usable snapshot
+    /// (`_save_restart_seed` in the reference).
+    pub(super) fn restart_handoff(&self, card: &Card, id: &str) -> Result<Handoff> {
+        let mut h = self.attempt_handoff(card, id, "superseded")?;
+        if let Some(prev) = read::kv_get(self.conn, &h.key)? {
+            h.keep(&prev);
+        }
+        Ok(h)
     }
 
     pub(super) fn conflict_handoff(
@@ -227,7 +274,7 @@ impl Engine<'_> {
         judged_head: Option<&str>,
     ) -> Result<Handoff> {
         let mut h = self.handoff(card, a, "merge_conflict")?;
-        if let Some(prev) = h.prev.as_ref()
+        if let Some(prev) = read::kv_get(self.conn, &h.key)?
             && prev["fix_list"]
                 .as_array()
                 .is_some_and(|items| !items.is_empty())
@@ -248,7 +295,7 @@ impl Engine<'_> {
             })
             .unwrap_or_default();
         let text = clean_text(&String::from_utf8_lossy(&diff));
-        let mut excerpt: String = text.chars().take(6000).collect();
+        let mut excerpt = py_prefix(&text, 6000).to_owned();
         let more = text.chars().count().saturating_sub(6000);
         if more > 0 {
             excerpt.push_str(&format!("\n... ({more} characters omitted)"));
@@ -288,7 +335,6 @@ mod tests {
                 "worker_claims":null, "last_outcome":{"outcome":"superseded"},
                 "history":history(Some(&prev), 2),
             }),
-            prev: Some(prev),
         };
         h.spent(&Usage {
             tokens_in: 1_234_567_890,
@@ -301,8 +347,7 @@ mod tests {
             "done":format!("used {secret}"), "remaining":"", "caution":"",
             "ruled_out":[format!("not {secret}")],
         }));
-        h.carry();
-        h.keep_head();
+        h.carry(&prev);
         let mut db = Connection::open_in_memory().unwrap();
         migrate(&mut db).unwrap();
         write(&mut db, |tx| h.save(tx, "restart", 1.0)).unwrap();
@@ -337,7 +382,6 @@ mod tests {
         let mut h = Handoff {
             key: "card:C1:handoff".into(),
             data: json!({}),
-            prev: None,
         };
         for (cost, want) in [
             (Some(f64::NAN), "0"),
