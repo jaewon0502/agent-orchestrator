@@ -7,7 +7,8 @@
 -- the contract's JSON values with no CHECK constraint, so a later version can add a value
 -- without rebuilding a table. A new column is NULL or a backward-compatible default on old
 -- rows. Foreign keys only point at rows that exist before the row that names them (goals,
--- cards, repos, attempts, merges), and the manager never deletes those.
+-- cards, repos, attempts, merges), and the manager never deletes those. A text primary key
+-- is declared NOT NULL: SQLite lets a primary key that is not an INTEGER hold NULL.
 -- db.rs runs this script in one transaction and then sets user_version to 4.
 
 -- goals: the phase-0 state machine (§25.0) and per-goal choices. goals.state stays as it was.
@@ -24,6 +25,16 @@ UPDATE goals SET phase = CASE state
     WHEN 'cancelled' THEN 'cancelled'
     ELSE 'running'
 END;
+
+-- Goals that were waiting for a card file when the database left version 3. They are in phase
+-- 'intake' with no phase0_sessions row (phase0_waiting replaced the card file, §26), so only
+-- the card-file path takes them: when their cards are accepted, one transaction sets
+-- goals.state and goals.phase and deletes the goal's row here. A goal made on version 4 is
+-- never listed, and an 'intake' goal with neither a session nor a row here is an error.
+CREATE TABLE v3_card_file_goals (
+    goal_id TEXT NOT NULL PRIMARY KEY REFERENCES goals(id)
+);
+INSERT INTO v3_card_file_goals (goal_id) SELECT id FROM goals WHERE state = 'needs_cards';
 
 -- attempts: the model the CLI reported, personal skills sent, attempt mode, quality reports.
 ALTER TABLE attempts ADD COLUMN reported_model TEXT;
@@ -44,10 +55,16 @@ ALTER TABLE cards ADD COLUMN pinned_offering TEXT;
 -- ledger: the role a row's tokens count for (VerifyShare).
 ALTER TABLE ledger ADD COLUMN role_tag TEXT;
 
+-- merges: the merge a revert undoes (NULL: an ordinary merge). Old rows stay NULL, so they
+-- cannot fail foreign_keys=ON. The writer checks the rest when it stores a revert: the same
+-- repo, goal and card as the merge it names, a merge that landed, and no other revert of it
+-- still open.
+ALTER TABLE merges ADD COLUMN revert_of TEXT REFERENCES merges(id);
+
 -- One confirmed RepoProfile per repository (§27.10). source_display comes from
 -- repos.source_path and integration_branch is always "main", so neither is stored.
 CREATE TABLE repo_profiles (
-    repo_id TEXT PRIMARY KEY REFERENCES repos(id),
+    repo_id TEXT NOT NULL PRIMARY KEY REFERENCES repos(id),
     profile_version INTEGER NOT NULL,
     source_kind TEXT NOT NULL,
     default_branch TEXT NOT NULL,
@@ -68,13 +85,17 @@ CREATE TABLE repo_profiles (
 -- The phase-0 parts of a Phase0Session (§27.7) that goals and blueprints do not hold.
 -- Attachment bodies are files in the state directory, named by their sha256.
 -- countdown_purpose NULL: no countdown. A purpose with deadline NULL: paused.
+-- pins_json maps a plan card's slug to the offering card_set_model chose for it before its card
+-- row exists. The transaction that inserts the cards copies each into cards.pinned_offering
+-- and empties the map, and a replan drops the slugs it removes.
 CREATE TABLE phase0_sessions (
-    goal_id TEXT PRIMARY KEY REFERENCES goals(id),
+    goal_id TEXT NOT NULL PRIMARY KEY REFERENCES goals(id),
     questions_json TEXT NOT NULL DEFAULT '[]',
     attachments_json TEXT NOT NULL DEFAULT '[]',
     folder_json TEXT NOT NULL,
     prepare_json TEXT,
     plan_json TEXT,
+    pins_json TEXT NOT NULL DEFAULT '{}',
     failure_json TEXT,
     countdown_purpose TEXT,
     countdown_deadline REAL,
@@ -108,7 +129,7 @@ CREATE TABLE blueprints (
 
 -- Package change requests from workers (§27.9), ids D...
 CREATE TABLE package_requests (
-    id TEXT PRIMARY KEY,
+    id TEXT NOT NULL PRIMARY KEY,
     goal_id TEXT NOT NULL REFERENCES goals(id),
     card_id TEXT NOT NULL REFERENCES cards(id),
     attempt_id TEXT NOT NULL REFERENCES attempts(id),
@@ -127,7 +148,7 @@ CREATE INDEX package_requests_card ON package_requests(card_id);
 
 -- Feedback on a running goal, ids F...
 CREATE TABLE feedbacks (
-    id TEXT PRIMARY KEY,
+    id TEXT NOT NULL PRIMARY KEY,
     goal_id TEXT NOT NULL REFERENCES goals(id),
     text TEXT NOT NULL,
     state TEXT NOT NULL,
@@ -156,7 +177,7 @@ CREATE INDEX landings_goal ON landings(goal_id, id);
 
 -- Briefings (§25.6, §27.10), ids B... goal_id is NULL for away and morning briefings.
 CREATE TABLE briefings (
-    id TEXT PRIMARY KEY,
+    id TEXT NOT NULL PRIMARY KEY,
     scope TEXT NOT NULL,
     goal_id TEXT REFERENCES goals(id),
     period_from REAL NOT NULL,
@@ -183,7 +204,7 @@ CREATE INDEX duration_stats_key ON duration_stats(stage, model_key, difficulty, 
 -- Personal skills found by the scan (U42), ids K... path is the scanned file, the identity of
 -- a skill across scans. Only a skill whose sha256 equals confirmed_sha256 goes to a worker.
 CREATE TABLE personal_skills (
-    id TEXT PRIMARY KEY,
+    id TEXT NOT NULL PRIMARY KEY,
     name TEXT NOT NULL,
     source_kind TEXT NOT NULL,
     path TEXT NOT NULL UNIQUE,
