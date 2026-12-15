@@ -1,7 +1,7 @@
 {
   "about": "Package requests in review mode: two workers ask for dependency changes instead of editing the dependency files (pandas>=2 add on C00013, numpy>=2 upgrade on C00015); each card waits in waiting_env without a strike or hold, and each request shows in decide-now with Enter approve and x reject, no confirm modal. Approving D7 and rejecting D8 both send the card back to ready, and nothing is installed without the person (DESIGN.md §25.5 package request, §26.4, §27.5 package_decide, §27.9 PackageRequest).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -549,13 +549,16 @@
           "title": {
             "key": "todo.package_request.title",
             "args": {
-              "name": "pandas",
-              "version_spec": ">=2",
-              "change": "add",
-              "card_id": "C00013",
-              "ecosystem": "pypi"
+              "card_id": "C00013"
             },
-            "text_args": {}
+            "text_args": {
+              "package": {
+                "text": "pandas>=2",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "detail": null,
           "created_at": 1765400004.0,
@@ -900,15 +903,18 @@
             "id": "D8"
           },
           "title": {
-            "key": "todo.package_request.title",
+            "key": "todo.package_request.upgrade.title",
             "args": {
-              "name": "numpy",
-              "version_spec": ">=2",
-              "change": "upgrade",
-              "card_id": "C00015",
-              "ecosystem": "pypi"
+              "card_id": "C00015"
             },
-            "text_args": {}
+            "text_args": {
+              "package": {
+                "text": "numpy>=2",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "detail": null,
           "created_at": 1765400009.0,

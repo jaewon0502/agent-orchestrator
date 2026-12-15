@@ -73,8 +73,8 @@ pub enum Part<'a> {
     Text(&'a DisplayText),
 }
 
-/// Render engine facts without quotes or grouping. An absent optional suffix
-/// (for example a package version) occupies no space in the surrounding text.
+/// Render engine facts without quotes or grouping. An absent optional value
+/// occupies no space in the surrounding text.
 pub fn format_value(value: &Scalar) -> Cow<'_, str> {
     match value {
         Scalar::Null => Cow::Borrowed(""),
@@ -198,38 +198,63 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_package_version_leaves_the_name_alone() {
-        for key in [
+    fn all_package_actions_keep_worker_text_and_distinguish_the_operation() {
+        let keys = [
             MessageKey::TodoPackageRequestTitle,
+            MessageKey::TodoPackageRequestUpgradeTitle,
+            MessageKey::TodoPackageRequestRemoveTitle,
             MessageKey::TodoPackageAutoInstalledTitle,
-        ] {
-            for (version, expected) in [
-                (Scalar::Null, "sample (C00001)"),
-                (Scalar::Str(">=2".into()), "sample>=2 (C00001)"),
-            ] {
+            MessageKey::TodoPackageAutoInstalledUpgradeTitle,
+            MessageKey::TodoPackageAutoInstalledRemoveTitle,
+        ];
+        for locale in Locale::ALL {
+            let mut wording = BTreeSet::new();
+            for key in keys {
+                let package = DisplayText::new("example@{card_id}", TextOrigin::Worker);
                 let msg = MessageRef {
                     key,
-                    args: BTreeMap::from([
-                        ("card_id".into(), Scalar::Str("C00001".into())),
-                        ("change".into(), Scalar::Str("add".into())),
-                        ("ecosystem".into(), Scalar::Str("pypi".into())),
-                        ("name".into(), Scalar::Str("sample".into())),
-                        ("version_spec".into(), version),
-                    ]),
-                    text_args: BTreeMap::new(),
+                    args: BTreeMap::from([("card_id".into(), Scalar::Str("C00001".into()))]),
+                    text_args: BTreeMap::from([("package".into(), package.clone())]),
                 };
-                for locale in Locale::ALL {
-                    let mut line = String::new();
-                    for part in message(locale, &msg).unwrap() {
-                        match part {
-                            Part::Literal(s) => line.push_str(s),
-                            Part::Value(v) => line.push_str(&format_value(v)),
-                            Part::Text(_) => panic!("unexpected text argument"),
-                        }
-                    }
-                    assert!(line.ends_with(expected), "{key:?} {locale:?} {line}");
-                }
+                let parts = message(locale, &msg).unwrap();
+                assert!(parts.contains(&Part::Text(&package)));
+                assert!(parts.contains(&Part::Value(&msg.args["card_id"])));
+                assert!(wording.insert(template(locale, key)), "{locale:?} {key:?}");
             }
+        }
+    }
+
+    #[test]
+    fn default_branch_names_are_human_text_even_when_they_look_like_placeholders() {
+        for key in [
+            MessageKey::ConfirmLandingMain,
+            MessageKey::BriefLandingDoneMain,
+            MessageKey::BriefItemLandedMain,
+        ] {
+            let branch = DisplayText::new("release/{commits}", TextOrigin::Human);
+            let msg = MessageRef {
+                key,
+                args: key
+                    .args()
+                    .iter()
+                    .map(|&name| (name.to_owned(), Scalar::Int(2)))
+                    .collect(),
+                text_args: BTreeMap::from([("branch".into(), branch.clone())]),
+            };
+            for locale in Locale::ALL {
+                let parts = message(locale, &msg).unwrap();
+                assert!(parts.contains(&Part::Text(&branch)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_submission_format_mismatch_has_its_own_wording() {
+        for locale in Locale::ALL {
+            let ok = template(locale, MessageKey::ProofTitleLimitCheckSubmission);
+            let bad = template(locale, MessageKey::ProofTitleLimitCheckFormatMismatch);
+            assert_ne!(ok, bad);
+            assert!(ok.contains("{file}") && bad.contains("{file}"));
         }
     }
 
@@ -343,8 +368,13 @@ mod tests {
     #[test]
     fn a_translation_can_omit_facts_but_cannot_print_enum_codes_or_expressions() {
         let key = MessageKey::TodoPackageRequestTitle;
-        assert_eq!(placeholders(key, "{name}"), Some(BTreeSet::from(["name"])));
+        assert_eq!(
+            placeholders(key, "{package}"),
+            Some(BTreeSet::from(["package"]))
+        );
         for invalid in [
+            "{name}",
+            "{version_spec}",
             "{change}",
             "{ecosystem}",
             "{unknown}",

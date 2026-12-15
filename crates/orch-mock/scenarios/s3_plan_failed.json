@@ -1,7 +1,7 @@
 {
   "about": "Screen 3 when planning keeps failing the intake checks: after three automatic repair rounds a build card still has no acceptance test, so plan_failed shows in decide-now with [1] plan again [2] back to the blueprint [3] edit the card file; [3] with a card file that adds the missing test card passes and the countdown starts (DESIGN.md §25.4 automatic repair).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

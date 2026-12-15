@@ -1,7 +1,7 @@
 {
   "about": "One-click landing in review mode on the default landing target, the orch/G3 branch. It starts where s5_web's script leaves the person: G3 in briefing with its goal-done briefing B7 unread and a 'for your information' landing item waiting, so nothing arrives before the person acts; [2] with target branch answers needs_confirm with an ordinary (not human-only) modal naming the branch and the nine commits, Enter lands canonical main on refs/heads/orch/G3 by fetch, the person's work tree untouched, the landing item goes and the goal becomes landed (DESIGN.md §25.6 landing table, §26.4 landing_pending, §27.5 landing_apply, §33 item 8).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 10,
     "at": 1765400032.0,
