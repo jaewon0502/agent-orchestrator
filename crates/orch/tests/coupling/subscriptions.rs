@@ -315,8 +315,9 @@ fn exercise(harness: &str) {
         assert_eq!(worker(attempt, case), WorkResult::Infra(reason), "{case}");
         assert!(wip(attempt).is_none());
     }
-    // A refused init never settles the gate, which then waits out its 2
-    // minutes. A second init fails the turn; the first still settles it once.
+    // A refused init never settles the gate: the turn fails instead, and the
+    // gate opens when it ends. A second init fails the turn; the first still
+    // settles it once.
     for (attempt, case, settled) in [("A5", "BAD_INIT", false), ("A10", "DUPLICATE_INIT", true)] {
         assert_eq!(worker(attempt, case), WorkResult::Infra(Drift), "{case}");
         assert!(wip(attempt).is_none());
