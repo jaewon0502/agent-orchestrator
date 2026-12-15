@@ -83,12 +83,12 @@ orch-mergeq-model ─> orch-mergeq
 **금지 규칙**
 
 1. `orch-tui`는 `orch-contract`와 `orch-client`만 의존한다(`orch-mock`은 시험 의존으로만). 엔진, DB, 어댑터는 쓸 수 없다.
-2. `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 비동기 런타임이나 DB 크레이트도 쓰지 않는다. 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `orch status --json`의 JSON Schema를 만드는 `schemars` 하나이고, `orch-contract`의 선택 기능 `schema`로만 들어오며 이 기능은 `xtask`만 켠다.
+2. `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 비동기 런타임이나 DB 크레이트도 쓰지 않는다. 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `orch status --json`의 JSON Schema를 만드는 `schemars` 하나이고, `orch-contract`의 선택 기능 `schema`로만 들어오며 이 기능은 `xtask`만 켠다. `schemars`에 직접 의존하는 크레이트는 `orch-contract` 하나뿐이다. `xtask`도 `schemars`를 따로 의존하지 않고 `orch-contract`의 `schema` 기능을 거쳐 쓴다.
 3. `orch-mergeq`는 표준 라이브러리만 쓴다. 파일, 프로세스, 시계, git을 부르지 않는다.
 4. 어댑터 크레이트는 `orch-engine`과 `orch-store`에 의존하지 않는다.
 5. `orch-engine`은 `orch-tui`에 의존하지 않는다.
 
-**강제:** Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패한다. 누가 의존성 한 줄을 더해 이 규칙을 뚫는 것은 `xtask`가 `cargo metadata`로 의존 그래프를 읽어 위 표와 맞는지 CI에서 확인해 막는다. DESIGN §29의 Python import 경계 시험 1~3을 이 검사가 대신한다. 그래프와 금지 규칙은 이 작업 공간의 경로 의존성만 보므로, orch 크레이트(`orch`, `orch-*`, `xtask`)를 git이나 저장소에서 가져오는 의존성은 그 자체로 실패한다(가져오면 위 규칙을 비켜 간다).
+**강제:** Cargo.toml에 없는 크레이트를 쓰면 컴파일이 실패한다. 누가 의존성 한 줄을 더해 이 규칙을 뚫는 것은 `xtask`가 `cargo metadata`로 의존 그래프를 읽어 위 표와 맞는지 CI에서 확인해 막는다. DESIGN §29의 Python import 경계 시험 1~3을 이 검사가 대신한다. 그래프와 금지 규칙은 이 작업 공간의 경로 의존성만 보므로, orch 크레이트(`orch`, `orch-*`, `xtask`)를 git이나 저장소에서 가져오는 의존성은 그 자체로 실패한다(가져오면 위 규칙을 비켜 간다). 경로 의존성도 작업 공간 멤버의 폴더만 가리킬 수 있고, orch 크레이트는 이름이 같은 멤버의 폴더에서만 온다. 멤버가 아닌 경로 크레이트(루트 Cargo.toml의 `exclude`로 뺀 폴더나 저장소 밖 폴더)는 검사가 그 의존성을 읽지 못하므로, 그 크레이트를 거치면 위 규칙을 비켜 갈 수 있기 때문이다. 멤버의 Cargo.toml에 드러나지 않는 간접 의존과 `[patch]`는 커밋된 `Cargo.lock`으로 확인한다. `Cargo.lock`에 git이나 저장소에서 온 orch 크레이트가 있거나, 경로에서 온 패키지 가운데 멤버가 아닌 것이 있거나, 멤버가 경로 패키지로 꼭 한 번씩 들어 있지 않으면 실패한다. `--locked`는 `Cargo.lock`의 글자가 아니라 Cargo가 읽어 낸 그래프를 비교하므로, 검사는 Cargo가 쓰는 모양의 줄만 받고 그 밖의 줄이 하나라도 있으면 실패한다. 두 검사 모두 네트워크 없이 돈다.
 
 ## 6. 계약 표기 번역 규칙
 
