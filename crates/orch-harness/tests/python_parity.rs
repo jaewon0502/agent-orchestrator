@@ -5,6 +5,11 @@
 //! captures under `tests/fixtures` and made-up ones), workspace rule paths and the home path
 //! lists. Every answer must agree.
 //!
+//! `realpath` follows Python 3.13 and later. Python 3.12, which CI also runs, resolves the
+//! rest of a path after a link loop differently (`loop//x`, `loop/../link`), so a loop case
+//! here must be one both versions answer alike, such as a loop link with a plain name after
+//! it.
+//!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
