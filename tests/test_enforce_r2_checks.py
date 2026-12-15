@@ -507,7 +507,7 @@ def test_a_killed_baseline_does_not_block_and_an_apply_measures_a_blocking_one_a
     world.goal(m)
     repo = store.list_repos(m.conn)[0].id
     world.drive(m, lambda: m.r2_plan() is not None, timeout=30)
-    _ticks(world, m, 5, 1.0)
+    world.settle(m)  # Drain the initial baseline before injecting the two results below.
     plan = m.r2_plan()
     assert plan is not None
     canonical = m.canonical(repo)

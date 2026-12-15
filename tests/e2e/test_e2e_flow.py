@@ -217,8 +217,13 @@ def test_eight_or_more_fake_cli_processes_run_at_once_on_one_key(world: E2EWorld
     def live_chores() -> list[dict]:
         return [p for p in live_workers() if p.get("card") in cids]
 
+    def pgids_recorded() -> bool:
+        # The manager stores a worker's group when a tick drains that worker thread's
+        # on_spawn callback; a fake CLI can list itself in procs.jsonl before that tick.
+        return {ra.card_id for ra in m.running.values() if ra.pgid} >= set(cids)
+
     # Every ready chore runs at once: a hidden fixed cap (8, 9) would leave some waiting.
-    world.drive(m, lambda: len(live_chores()) == len(cids), timeout=120)
+    world.drive(m, lambda: len(live_chores()) == len(cids) and pgids_recorded(), timeout=120)
     alive = live_chores()
     assert len(cids) == 10 and {p["card"] for p in alive} == set(cids)
     assert len({p["pid"] for p in alive}) == 10
