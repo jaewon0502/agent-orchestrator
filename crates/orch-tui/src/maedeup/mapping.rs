@@ -1,8 +1,8 @@
 //! Read-only projection of the current contract snapshot. No display string is an action.
 use super::{Board, Decision, Goal, Job, Resource};
 use orch_contract::{
-    ActivityVerb, CardKind, CardRow, CardState, EngineState, Level, MessageKey, Scalar, Snapshot,
-    TodoItem, TodoKind, ids::Kind,
+    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, MessageKey,
+    PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::HashMap;
 
@@ -65,6 +65,17 @@ fn affected_card(item: &TodoItem) -> Option<&str> {
         })
 }
 
+fn ecosystem_label(ecosystem: Ecosystem) -> &'static str {
+    match ecosystem {
+        Ecosystem::Pypi => "PyPI",
+        Ecosystem::Npm => "npm",
+        Ecosystem::Crates => "crates.io",
+        Ecosystem::Go => "Go",
+        Ecosystem::System => "시스템",
+        _ => "생태계 미상",
+    }
+}
+
 fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     use TodoKind::*;
     let kind = match item.kind {
@@ -72,7 +83,12 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         ResumePause => "일시정지 해제",
         ResumeScope => "범위 정지 해제",
         Unhold => "보류 검토",
-        PackageRequest => "패키지 요청",
+        PackageRequest => match item.package.as_ref().map(|request| request.change) {
+            Some(PackageChange::Add) => "패키지 추가 요청",
+            Some(PackageChange::Upgrade) => "패키지 올림 요청",
+            Some(PackageChange::Remove) => "패키지 제거 요청",
+            _ => "패키지 요청",
+        },
         OneWayReview => "되돌리기 어려운 변경 검토",
         ProofFailed => "구동 증거 실패",
         HillclimbDecision => "실험 예산 결정",
@@ -91,10 +107,21 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         _ => item.title.key.as_str(),
     };
     let mut title = plain(kind);
-    if let Some(text) = item.title.text_args.get("lineage") {
+    if let Some(request) = &item.package {
+        // Keep the typed ecosystem visible before potentially long worker text.
+        let name = item
+            .title
+            .text_args
+            .get("package")
+            .filter(|text| text.origin == TextOrigin::Worker)
+            .map_or(&request.name, |text| &text.text);
+        title.push_str(&format!(
+            " · {} · {}",
+            ecosystem_label(request.ecosystem),
+            plain(name)
+        ));
+    } else if let Some(text) = item.title.text_args.get("lineage") {
         title.push_str(&format!(" · {}", plain(&text.text)));
-    } else if let Some(Scalar::Str(name)) = item.title.args.get("name") {
-        title.push_str(&format!(" · {}", plain(name)));
     }
     let id = item
         .target
@@ -124,8 +151,9 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         fields.push((
             "요청",
             format!(
-                "{} · {} {}",
+                "{} · {} · {} {}",
                 plain(&package.card_id),
+                ecosystem_label(package.ecosystem),
                 plain(&package.name),
                 plain(package.version_spec.as_deref().unwrap_or(""))
             ),
@@ -437,7 +465,7 @@ mod tests {
             assert!(row.starts_with(id), "{row}");
             assert!(row.contains(&format!("결정 {}번", i + 1)));
         }
-        assert!(board.blockers[2].contains("패키지 요청"));
+        assert!(board.blockers[2].contains("패키지 추가 요청 · npm · leaflet"));
         assert!(board.blockers[2].contains("환경 대기"));
         assert!(
             board.decisions[2]
@@ -445,6 +473,74 @@ mod tests {
                 .iter()
                 .any(|(label, _)| *label == "관련 카드")
         );
+    }
+
+    #[test]
+    fn package_worker_text_is_display_only_and_keeps_the_typed_ecosystem() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut request = mock
+            .state()
+            .todo
+            .decide_now
+            .iter()
+            .find(|item| item.kind == TodoKind::PackageRequest)
+            .unwrap()
+            .clone();
+        request.title.text_args.insert(
+            "package".into(),
+            orch_contract::DisplayText::new("lib\u{202e}x\x07@^2 · C99999", TextOrigin::Worker),
+        );
+        let cases = [
+            (Ecosystem::Pypi, "PyPI", PackageChange::Add, "추가"),
+            (Ecosystem::Npm, "npm", PackageChange::Upgrade, "올림"),
+            (
+                Ecosystem::Crates,
+                "crates.io",
+                PackageChange::Remove,
+                "제거",
+            ),
+            (Ecosystem::Go, "Go", PackageChange::Add, "추가"),
+            (Ecosystem::System, "시스템", PackageChange::Upgrade, "올림"),
+        ];
+        assert_eq!(cases.len(), Ecosystem::ALL.len());
+        for (ecosystem, label, change, verb) in cases {
+            let package = request.package.as_mut().unwrap();
+            package.ecosystem = ecosystem;
+            package.change = change;
+            let row = decision(&request, mock.state());
+            assert_eq!(
+                row.title,
+                format!("패키지 {verb} 요청 · {label} · libx@^2 · C99999")
+            );
+            assert_eq!(row.subject, "C00017");
+            assert_eq!(
+                row.identity,
+                Some((request.item_id.clone(), request.version))
+            );
+            assert!(
+                row.fields
+                    .iter()
+                    .any(|(k, v)| *k == "요청" && v.contains(label))
+            );
+        }
+        request.title.text_args.get_mut("package").unwrap().origin = TextOrigin::Human;
+        let row = decision(&request, mock.state());
+        assert_eq!(row.title, "패키지 올림 요청 · 시스템 · leaflet");
+        assert_eq!(row.subject, "C00017");
+    }
+
+    #[test]
+    fn auto_keeps_system_requests_visible_and_installed_packages_out_of_decisions() {
+        let mut mock = MockEngine::load("package_auto_logged").unwrap();
+        mock.advance(12.).unwrap();
+        let board = project(mock.state());
+        assert_eq!(mock.state().todo.fyi.len(), 1);
+        assert_eq!(board.decisions.len(), 1);
+        assert_eq!(
+            board.decisions[0].title,
+            "패키지 추가 요청 · 시스템 · libomp"
+        );
+        assert_eq!(board.decisions[0].subject, "C00015");
     }
 
     #[test]

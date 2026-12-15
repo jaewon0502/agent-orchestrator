@@ -89,12 +89,39 @@ fn all_used(mock: &MockEngine) {
     );
 }
 
+/// The banner `id` has left the state: the engine sent it again with an expiry at or before that
+/// event's time, and the reducer dropped it (DESIGN.md §27.6).
+#[track_caller]
+fn banner_gone(mock: &MockEngine, id: &str) {
+    let last = mock.sent().iter().rev().find_map(|e| match &e.body {
+        UxEventBody::Banner { banner } if banner.banner_id == id => Some((e.at, banner.expires_at)),
+        _ => None,
+    });
+    assert!(
+        matches!(last, Some((at, Some(t))) if t <= at),
+        "{id}: last sent {last:?}"
+    );
+    assert!(
+        mock.state().banners.iter().all(|b| b.banner_id != id),
+        "{id} is still in the state"
+    );
+}
+
 #[test]
 fn every_scenario_plays_to_its_end_through_the_reducer() {
     let names = scenario_names().unwrap();
     assert!(names.len() >= 3, "{names:?}");
     for name in names {
         let mut mock = MockEngine::load(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // The start is a snapshot the engine could send: none of its banners has expired by its
+        // own time (DESIGN.md §27.6, the engine builds it with the reducer's rule).
+        let start = mock.scenario_start();
+        let mut pruned = start.clone();
+        prune_expired_banners(&mut pruned, start.at);
+        assert_eq!(
+            pruned.banners, start.banners,
+            "{name}: an expired banner at the start"
+        );
         mock.play_to_end().unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(mock.finished(), "{name}");
         mock.check_responses()
@@ -2886,16 +2913,8 @@ mod screen5 {
             ActionStatus::Done
         );
         assert!(!fyi_has(mock.state(), "briefing_unread:B7"));
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.banner_id == "briefing:B7")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, "briefing:B7");
         let next = mock
             .act(&request(
                 "n",
@@ -3637,7 +3656,13 @@ mod screen5 {
         assert!(start.banners.is_empty() && start.unread_briefings == 0);
         mock.play_to_end().unwrap();
         let st = mock.state().clone();
-        assert!(st.banners.iter().any(|b| b.kind == "away"));
+        let banner_id = st
+            .banners
+            .iter()
+            .find(|b| b.kind == "away")
+            .expect("an away banner")
+            .banner_id
+            .clone();
         assert_eq!(st.unread_briefings, 1);
         assert_eq!(st.todo, start.todo, "a banner, not a new item or a modal");
         let b = briefing_of(&mut mock);
@@ -3697,16 +3722,8 @@ mod screen5 {
             act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
             ActionStatus::Done
         );
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.kind == "away")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, &banner_id);
         all_used(&mock);
     }
 
@@ -3718,7 +3735,13 @@ mod screen5 {
         assert_eq!(start.unread_briefings, 1);
         mock.play_to_end().unwrap();
         let st = mock.state().clone();
-        assert!(st.banners.iter().any(|b| b.kind == "morning"));
+        let banner_id = st
+            .banners
+            .iter()
+            .find(|b| b.kind == "morning")
+            .expect("a morning banner")
+            .banner_id
+            .clone();
         assert_eq!(st.todo, start.todo, "a banner, not a new item or a modal");
         let b = briefing_of(&mut mock);
         assert_eq!(b.scope, BriefingScope::Morning);
@@ -3808,16 +3831,8 @@ mod screen5 {
             act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
             ActionStatus::Done
         );
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.kind == "morning")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, &banner_id);
         all_used(&mock);
     }
 }
@@ -10113,9 +10128,8 @@ mod section_27_14 {
                 (n, LandingTarget::Branch, LandingStateKind::Reverted)
             ]
         );
+        banner_gone(&mock, "briefing:B7");
         let st = mock.state();
-        let done = st.banners.iter().find(|x| x.banner_id == "briefing:B7");
-        assert!(done.unwrap().expires_at.is_some_and(|t| t <= mock.now()));
         // The branch notice (U32 ②): the same landing banner, now saying the branch holds the
         // revert commits, naming the branch as the landing did, live with no expiry like the
         // other landing banners.
