@@ -152,10 +152,11 @@ impl LiveJudge for Verifier {
 
 /// A judge run's usage for its ledger row (§12), as `_record_judge_run` in
 /// src/orch/manager/judging.py writes one for `jr.started`, the CLI spawned:
-/// the answer's usage, a refused answer included; 0 tokens when the leader
-/// entered but no answer came, a Claude or agy init refused or never sent
-/// included; none when no leader entered. The group is the run's own, so an
-/// earlier run never counts. Reading it takes neither of the group's reports.
+/// the answer's usage, a refused answer or a Codex turn refused after its
+/// `turn.completed` included; 0 tokens when the leader entered but reported
+/// none, a Claude or agy init refused or never sent included; none when no
+/// leader entered. The group is the run's own, so an earlier run never
+/// counts. Reading it takes neither of the group's reports.
 fn spent(usage: Option<Usage>, group: &Group) -> Option<Usage> {
     usage.or_else(|| group.entered().then(Usage::default))
 }

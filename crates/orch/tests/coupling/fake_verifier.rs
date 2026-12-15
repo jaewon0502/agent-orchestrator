@@ -75,10 +75,14 @@ fn main() -> io::Result<()> {
     } else {
         "test-critic"
     };
-    writeln!(
-        log,
-        r#"{{"type":"turn_context","payload":{{"model":"{model}","approval_policy":"never","sandbox_policy":{{"type":"read-only"}},"effort":"high","auth_mode":"chatgpt"}}}}"#
-    )?;
+    // NO_CONTEXT stands for a rollout without turn_context. Nothing in the stream shows
+    // it, so the adapter refuses the run only at the end, after reading turn.completed.
+    if !prompt.contains("NO_CONTEXT") {
+        writeln!(
+            log,
+            r#"{{"type":"turn_context","payload":{{"model":"{model}","approval_policy":"never","sandbox_policy":{{"type":"read-only"}},"effort":"high","auth_mode":"chatgpt"}}}}"#
+        )?;
+    }
     let report = if prompt.contains("FAIL_CASE") {
         r#"{"verdict":"FAIL","findings":[{"text":"Missing edge case","path":"notes.txt","severity":"high"}],"repro_tests":["assert False"]}"#
     } else if prompt.contains("INVALID") {

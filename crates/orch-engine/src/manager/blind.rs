@@ -411,10 +411,7 @@ pub fn run(
     if snapshot.fingerprint(false).map_err(|_| Drift)? != before {
         return Err(Drift);
     }
-    let response = reply.map_err(|e| match e {
-        Failure::Task => Transient,
-        Failure::Infra(f) => f,
-    })?;
+    let response = reply.map_err(refusal)?;
     let served_model = response.usage.served_model;
     if served_model
         .as_deref()
@@ -439,9 +436,18 @@ pub fn run(
     Ok((Verdict { pass, served_model }, details))
 }
 
+fn refusal(failure: Failure) -> WorkerFailure {
+    match failure {
+        Failure::Task => Transient,
+        Failure::Infra(f) => f,
+        Failure::Spent(failure, _) => refusal(*failure),
+    }
+}
+
 /// [`run`], also returning the usage the CLI reported when it answered. An answer that
 /// `run` then refuses (a changed snapshot, another model, a decision that does not parse)
-/// still spent its tokens, so its usage comes back with the error (§12).
+/// still spent its tokens, so its usage comes back with the error (§12), as does a turn
+/// the adapter refused after its CLI reported usage ([`Failure::Spent`]).
 pub fn run_measured(
     job: Review<'_>,
     summary: &str,
@@ -454,9 +460,11 @@ pub fn run_measured(
     let mut usage = None;
     let result = run(job, summary, workspace, |request| {
         let reply = invoke(request);
-        if let Ok(response) = &reply {
-            usage = Some(response.usage.clone());
-        }
+        usage = match &reply {
+            Ok(response) => Some(response.usage.clone()),
+            Err(Failure::Spent(_, spent)) => Some(spent.clone()),
+            Err(_) => None,
+        };
         reply
     });
     (result, usage)
@@ -806,6 +814,80 @@ GIT binary patch\nliteral 5\nMcmZ?wbhEHbM\n\nliteral 0\nHcmV?d00001\n\n";
             }
             assert!(!location.exists());
             assert_eq!(fs::read_to_string(src.join("docs/a.txt")).unwrap(), "hello");
+        }
+    }
+
+    #[test]
+    fn a_turn_refused_after_it_reported_usage_keeps_that_usage_and_its_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(&dir.path().join("config"), GitOptions::default()).unwrap();
+        let repo = dir.path().join("source.git");
+        git.run(
+            &["init", "--bare", "-q", repo.to_str().unwrap()],
+            &Run::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &repo);
+        let src = dir.path().join("files");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "hello").unwrap();
+        let tree = git.collect_tree(&src, &CollectOpts::default()).unwrap();
+        let card = Card::new(
+            "C1",
+            "G1",
+            "R1",
+            "L1",
+            CardSpec::new("one", CardKind::Chore, "read", "review a"),
+            CardState::Judging,
+        );
+        let offering = Offering {
+            id: Offering::make_id("codex", "codex_chatgpt", "critic", Some("high")),
+            harness: "codex".into(),
+            route: "codex_chatgpt".into(),
+            model_alias: "critic".into(),
+            model: "m".into(),
+            effort: Some("high".into()),
+            model_vendor: "openai".into(),
+            limit_owner: "test".into(),
+        };
+        let workspace = Workspace {
+            rule_names: &[],
+            root_rule_names: &[],
+            refuse_links_into: vec![],
+        };
+        let spent = super::super::cli::Usage {
+            input: 100,
+            cache_read: 20,
+            output: 30,
+            ..Default::default()
+        };
+        let measured = |failure| Failure::Spent(Box::new(failure), spent.clone());
+        // The refusal is the boxed one, as if no usage had come with it; only the usage
+        // for the run's ledger row is new.
+        for (reply, refusal, usage) in [
+            (measured(Failure::Infra(Drift)), Drift, Some(&spent)),
+            (
+                measured(Failure::Infra(WorkerFailure::LimitUntil(9))),
+                WorkerFailure::LimitUntil(9),
+                Some(&spent),
+            ),
+            (measured(Failure::Task), Transient, Some(&spent)),
+            (Failure::Infra(Drift), Drift, None),
+        ] {
+            let review = Review {
+                git: &git,
+                card: &card,
+                goal_prompt: "Review a",
+                attempt_id: "a",
+                offering: &offering,
+                from_tree: &tree,
+                tree: &tree,
+                diff: b"diff --git a/a.txt b/a.txt\n+hello",
+                rubric: "rubric",
+            };
+            let (result, reported) = run_measured(review, "passed", &workspace, |_| Err(reply));
+            assert_eq!(result, Err(refusal));
+            assert_eq!(reported.as_ref(), usage);
         }
     }
 }

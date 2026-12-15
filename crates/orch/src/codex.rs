@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{
     CodexAdapter, Failure as Refusal, LaunchSpec, LoginLease, Report, Role, RunFailure,
+    Usage as Counts,
 };
 use orch_engine::manager::cli::{
     Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
@@ -281,7 +282,7 @@ impl Codex {
                 // HomeBusy precedes any process launch. Never replay a turn
                 // on another seat after an execution failure.
                 Err(e) if e.reason == Refusal::HomeBusy && selected.is_none() => continue,
-                Err(e) => return Err(classify(e)),
+                Err(e) => return Err(refused(e)),
             }
         }
         Err(Failure::Infra(Transient))
@@ -309,27 +310,43 @@ impl Adapter for Codex {
     }
 }
 
+// Reasoning is part of output, and this CLI has no evidence of the serving model.
+fn counts(u: Counts) -> Option<Usage> {
+    Some(Usage {
+        input: u.input.checked_sub(u.cached_input)?,
+        cache_read: u.cached_input,
+        output: u.output,
+        ..Usage::default()
+    })
+}
+
 fn response(report: Report) -> Result<Response, Failure> {
-    let mut usage = Usage::default();
-    // Report.usage already falls back to rollout totals. Reasoning is part
-    // of output, and this CLI has no evidence of the serving model. A CLI
-    // that reports no usage leaves every count at 0, as the reference
-    // records it (`attempt.py` and `_record_judge_run` write 0 for no usage);
-    // the ledger's token columns are NOT NULL and cannot say "not reported".
-    if let Some(u) = report.usage {
-        usage.input = u
-            .input
-            .checked_sub(u.cached_input)
-            .ok_or(Failure::Infra(Drift))?;
-        usage.cache_read = u.cached_input;
-        usage.output = u.output;
-    }
+    // Report.usage already falls back to rollout totals. A CLI that reports
+    // no usage leaves every count at 0, as the reference records it
+    // (`attempt.py` and `_record_judge_run` write 0 for no usage); the
+    // ledger's token columns are NOT NULL and cannot say "not reported".
+    let usage = match report.usage {
+        Some(u) => counts(u).ok_or(Failure::Infra(Drift))?,
+        None => Usage::default(),
+    };
     Ok(Response {
         message: report.text,
         usage,
         // Codex reports no file reads (DN-26).
         files_read: Default::default(),
     })
+}
+
+// RunFailure.usage is only stdout's turn.completed, never rollout totals.
+// Take it before classifying so a refused judge run's ledger row has the
+// tokens, as judge.py keeps `final.usage` on every started outcome.
+fn refused(err: RunFailure) -> Failure {
+    let usage = err.usage.and_then(counts);
+    let failure = classify(err);
+    match usage {
+        Some(usage) => Failure::Spent(Box::new(failure), usage),
+        None => failure,
+    }
 }
 
 fn classify(err: RunFailure) -> Failure {
@@ -355,7 +372,7 @@ fn classify(err: RunFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_adapter_codex::{Limit, Usage as Counts};
+    use orch_adapter_codex::Limit;
     use std::fs;
     use std::hash::{BuildHasher, RandomState};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
@@ -602,6 +619,51 @@ mod tests {
             assert_eq!(n, calls);
             assert!(matches!(result, Err(Failure::Infra(failure)) if failure == expected));
         }
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_completed_turn_counts_beside_the_same_reason() {
+        let f = Fixture::new();
+        let binding = f.bind();
+        let refuse = |reason: Refusal, usage| {
+            binding.run(
+                f.request(),
+                Role::ReadOnly,
+                || Duration::ZERO,
+                |_, _, _, _| {
+                    Err(RunFailure {
+                        usage,
+                        ..reason.into()
+                    })
+                },
+            )
+        };
+        let counts = Some(Counts {
+            input: 12,
+            cached_input: 5,
+            output: 4,
+            reasoning_output: Some(2),
+        });
+        let spent = Usage {
+            input: 7,
+            cache_read: 5,
+            output: 4,
+            ..Usage::default()
+        };
+        assert!(matches!(
+            refuse(Refusal::Drift, counts),
+            Err(Failure::Spent(failure, usage))
+                if usage == spent && matches!(*failure, Failure::Infra(Drift))
+        ));
+        assert!(matches!(
+            refuse(Refusal::TaskFailed, counts),
+            Err(Failure::Spent(failure, usage))
+                if usage == spent && matches!(*failure, Failure::Task)
+        ));
+        assert!(matches!(
+            refuse(Refusal::Drift, None),
+            Err(Failure::Infra(Drift))
+        ));
     }
 
     #[test]
