@@ -306,7 +306,10 @@ impl Adapter for Codex {
 fn response(report: Report) -> Result<Response, Failure> {
     let mut usage = Usage::default();
     // Report.usage already falls back to rollout totals. Reasoning is part
-    // of output, and this CLI has no evidence of the serving model.
+    // of output, and this CLI has no evidence of the serving model. A CLI
+    // that reports no usage leaves every count at 0, as the reference
+    // records it (`attempt.py` and `_record_judge_run` write 0 for no usage);
+    // the ledger's token columns are NOT NULL and cannot say "not reported".
     if let Some(u) = report.usage {
         usage.input = u
             .input

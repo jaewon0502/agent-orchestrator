@@ -258,6 +258,14 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     // No seat, so no review ran and nothing was spent.
     assert_eq!(judge.spend(), None);
     second.unlock().unwrap();
+    // The usage the CLI reported, as disjoint counts: cached input is taken out of input,
+    // and reasoning stays part of output. This CLI names no served model.
+    let reported = Some(Usage {
+        input: 100,
+        cache_read: 20,
+        output: 30,
+        ..Usage::default()
+    });
     assert_eq!(
         judge.try_judge(job(), "passed"),
         Ok(Verdict {
@@ -266,6 +274,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         })
     );
     assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), reported);
     assert_eq!(
         judge.try_judge(job(), "passed FAIL_CASE"),
         Ok(Verdict {
@@ -282,8 +291,19 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         Err(WorkerFailure::PassWithHigh)
     );
     assert_eq!(judge.details(), Default::default());
-    // The CLI answered: the refused decision still spent tokens for the ledger (§12).
-    assert!(judge.spend().is_some());
+    // The CLI answered: the refused decision still spent its tokens for the ledger (§12).
+    assert_eq!(judge.spend(), reported);
+    // A CLI that reports no usage is recorded as 0 tokens, as the reference records it
+    // (judging.py `_record_judge_run`, `u.input_tokens if u else 0`): the ledger's token
+    // columns are NOT NULL and cannot say "not reported".
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_USAGE"),
+        Ok(Verdict {
+            pass: true,
+            served_model: None
+        })
+    );
+    assert_eq!(judge.spend(), Some(Usage::default()));
     // A later run with no seat reports nothing, not the earlier usage, which the engine
     // would otherwise write to the ledger a second time.
     second.try_lock().unwrap();

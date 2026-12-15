@@ -339,7 +339,9 @@ impl Engine<'_> {
             };
         // Judge runs have no attempt row: the ledger keeps the usage of every run that
         // answered, an answer that was then refused included, whatever happens to the card
-        // next (`_record_judge_run` in the reference writes one for every run that started).
+        // next. The reference's `_record_judge_run` also writes a 0-token row for a run
+        // that started and never answered; this port writes none for it, since a judge
+        // does not report yet whether its CLI started.
         if let Some(usage) = spend.as_ref().and_then(super::cli::Usage::ledger) {
             let row = work::LedgerRow {
                 attempt_id: None,
