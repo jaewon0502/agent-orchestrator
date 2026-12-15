@@ -4,7 +4,7 @@
 //! and its worktree starts from that snapshot.
 
 use orch_store::read;
-use orch_store::work::{Finish, Usage, finish_attempt};
+use orch_store::work::{Finish, finish_attempt};
 use orch_store::{write, write::kv_set};
 use serde_json::json;
 
@@ -64,7 +64,8 @@ impl Engine<'_> {
                     reason: Some(reason),
                     result_tree: tree.as_deref(),
                     counts_as_failure: false,
-                    usage: Usage::default(),
+                    // A stopped or shed worker reported no usage: unmeasured, not free (§12).
+                    usage: None,
                     ended_at: now,
                 },
             )? {
