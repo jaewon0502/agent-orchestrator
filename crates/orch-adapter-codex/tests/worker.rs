@@ -12,7 +12,7 @@ const THREAD: &str = "019bd247-ad49-7000-a000-000000000001";
 
 fn spec() -> LaunchSpec {
     let mut spec = LaunchSpec::new(
-        Role::R0,
+        Role::R1,
         "/managed/bin/worker",
         "/work",
         "test-model",
@@ -22,6 +22,7 @@ fn spec() -> LaunchSpec {
         },
     );
     spec.home = "/attempt/home".into();
+    spec.state_dir = "/attempt/state".into();
     spec.tmpdir = "/attempt/tmp".into();
     spec.git_config_global = "/attempt/gitconfig".into();
     spec.login_home = Some("/seats/one".into());
@@ -89,6 +90,8 @@ fn worker_launch_pins_the_route_and_checks_the_managed_home() {
 fn unsupported_features_cannot_be_silently_dropped() {
     let invalid: &[fn(&mut LaunchSpec)] = &[
         |s| s.role = Role::Commander,
+        // No Codex setting is decided yet that locks R0's shell, write and web tools.
+        |s| s.role = Role::R0,
         |s| s.credential.kind = "api".into(),
         |s| s.credential.value = Some("unexpected".into()),
         |s| s.stream_input = true,
@@ -114,23 +117,238 @@ fn unsupported_features_cannot_be_silently_dropped() {
         |s| {
             s.mcp_servers.insert("other".into(), json!({}));
         },
-        |s| s.json_schema = Some("{}".into()),
+        |s| s.json_schema = Some("[]".into()),
+        |s| s.json_schema = Some("/attempt/schema.json".into()),
+        |s| {
+            s.json_schema = Some("{}".into());
+            s.state_dir = "/work/state".into();
+        },
+        |s| {
+            s.json_schema = Some("{}".into());
+            s.state_dir = "/seats/one".into();
+        },
+        // The user's own Codex home must never become a managed login (text comparison).
+        |s| {
+            s.source_env.insert("HOME".into(), "/seats".into());
+            s.login_home = Some("/seats".into());
+        },
+        |s| {
+            s.source_env.insert("HOME".into(), "/Users/someone".into());
+            s.login_home = Some("/Users/someone/.codex/".into());
+        },
+        |s| {
+            s.source_env
+                .insert("CODEX_HOME".into(), "/seats/one".into());
+        },
     ];
     for change in invalid {
         let mut request = spec();
         change(&mut request);
         assert!(ADAPTER.build_launch(&request).is_err());
     }
-    let line = ADAPTER.encode_user_message("one\ntwo");
+    let mut other_user = spec();
+    other_user
+        .source_env
+        .insert("HOME".into(), "/Users/someone".into());
+    other_user
+        .source_env
+        .insert("CODEX_HOME".into(), "/Users/someone/.codex".into());
+    assert!(ADAPTER.build_launch(&other_user).is_ok());
+}
+
+#[test]
+fn exec_has_no_input_stream_and_takes_the_prompt_verbatim() {
+    let mut streamed = spec();
+    streamed.stream_input = true;
+    assert!(ADAPTER.build_launch(&streamed).is_err());
+    // Trait conformance only: one JSON line, newlines and quotes escaped.
+    let text = "one\ntwo \"three\"\r\n";
+    let line = ADAPTER.encode_user_message(text);
     assert_eq!(line.lines().count(), 1);
-    assert_eq!(serde_json::from_str::<String>(&line).unwrap(), "one\ntwo");
+    assert!(!line.contains('\n') && !line.contains('\r'));
+    assert_eq!(serde_json::from_str::<String>(&line).unwrap(), text);
+    // The one-shot prompt is not in the launch; the caller writes `spec.prompt` bytes as
+    // they are (tests/process.rs runs that path), which is not the encoded line.
+    let request = spec();
+    let launch = ADAPTER.build_launch(&request).unwrap();
+    let prompt = request.prompt.as_deref().unwrap();
+    assert!(!format!("{launch:?}").contains("second line"));
+    assert_ne!(ADAPTER.encode_user_message(prompt), prompt);
+}
+
+#[test]
+fn apps_memories_and_multi_agent_are_disabled_per_invocation() {
+    let launch = ADAPTER.build_launch(&spec()).unwrap();
+    assert!(ADAPTER.precheck(&launch).is_empty());
+    assert_eq!(
+        launch.argv[1..],
+        [
+            "exec",
+            "--json",
+            "--strict-config",
+            "--color",
+            "never",
+            "--sandbox",
+            "workspace-write",
+            "--model",
+            "test-model",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "--disable",
+            "apps",
+            "--disable",
+            "memories",
+            "--disable",
+            "multi_agent",
+            "-",
+        ]
+    );
+    assert!(ADAPTER.capability().required_flags.contains(&"--disable"));
+    // The managed config on disk is not how these are turned off.
+    assert!(!CodexAdapter::MANAGED_CONFIG.contains("[features]"));
+    fn at(l: &orch_harness::Launch, feature: &str) -> usize {
+        l.argv.iter().position(|a| a == feature).unwrap()
+    }
+    let changes: &[fn(&mut orch_harness::Launch)] = &[
+        // Missing.
+        |l| {
+            let i = at(l, "apps");
+            l.argv.drain(i - 1..=i);
+        },
+        |l| {
+            let i = at(l, "multi_agent");
+            l.argv.drain(i - 1..=i);
+        },
+        // Replaced by another feature.
+        |l| {
+            let i = at(l, "memories");
+            l.argv[i] = "web_search".into();
+        },
+        // Re-enabled afterwards, by flag or by config override.
+        |l| {
+            let i = l.argv.len() - 1;
+            l.argv
+                .splice(i..i, ["--enable".to_owned(), "apps".to_owned()]);
+        },
+        |l| {
+            let i = l.argv.len() - 1;
+            l.argv
+                .splice(i..i, ["-c".to_owned(), "features.memories=true".to_owned()]);
+        },
+        // Duplicated.
+        |l| {
+            let i = l.argv.len() - 1;
+            l.argv
+                .splice(i..i, ["--disable".to_owned(), "apps".to_owned()]);
+        },
+    ];
+    for change in changes {
+        let mut changed = launch.clone();
+        change(&mut changed);
+        assert!(!ADAPTER.precheck(&changed).is_empty());
+    }
+}
+
+#[test]
+fn a_status_schema_is_written_by_the_caller_and_passed_to_exec() {
+    let mut request = spec();
+    request.json_schema = Some(r#"{ "type": "object", "required": ["status"] }"#.into());
+    let launch = ADAPTER.build_launch(&request).unwrap();
+    assert!(ADAPTER.precheck(&launch).is_empty());
+    let path = Path::new("/attempt/state/codex-output-schema.json");
+    let n = launch.argv.len();
+    assert_eq!(
+        launch.argv[n - 3..],
+        ["--output-schema", path.to_str().unwrap(), "-"]
+    );
+    assert_eq!(launch.files.len(), 1);
+    let written: serde_json::Value = serde_json::from_str(&launch.files[path]).unwrap();
+    assert_eq!(written, json!({"type":"object","required":["status"]}));
+    assert!(
+        ADAPTER
+            .capability()
+            .required_flags
+            .contains(&"--output-schema")
+    );
+    let changes: &[fn(&mut orch_harness::Launch)] = &[
+        |l| l.files.clear(),
+        |l| {
+            let text = l.files.values().next().unwrap().clone();
+            l.files.clear();
+            l.files.insert("/attempt/state/other.json".into(), text);
+        },
+        |l| {
+            l.files.values_mut().for_each(|text| text.push(' '));
+        },
+        |l| {
+            l.files.values_mut().for_each(|text| *text = "[]".into());
+        },
+        |l| {
+            l.files
+                .insert("/seats/one/config.toml".into(), String::new());
+        },
+        |l| {
+            let n = l.argv.len();
+            l.argv.drain(n - 3..n - 1);
+        },
+    ];
+    for change in changes {
+        let mut changed = launch.clone();
+        change(&mut changed);
+        assert!(!ADAPTER.precheck(&changed).is_empty());
+    }
+    // Change the option, the file, or both together.
+    let moved = |argv: &str, file: &str| {
+        let mut changed = launch.clone();
+        let text = changed.files.values().next().unwrap().clone();
+        changed.files.clear();
+        changed.files.insert(file.into(), text);
+        let n = changed.argv.len();
+        changed.argv[n - 2] = argv.into();
+        changed
+    };
+    let name = "codex-output-schema.json";
+    let current = path.to_str().unwrap();
+    for (argv, file) in [
+        // Same `Path`, different text.
+        ("/attempt/state/./codex-output-schema.json", current),
+        ("/attempt/state//codex-output-schema.json", current),
+        (current, "/attempt/state/./codex-output-schema.json"),
+        // A different file named in the option only.
+        ("/attempt/other/codex-output-schema.json", current),
+    ] {
+        assert!(!ADAPTER.precheck(&moved(argv, file)).is_empty(), "{argv}");
+    }
+    // Both moved together onto, or inside, a protected path.
+    for dir in [
+        "/attempt/home",
+        "/attempt/home/.codex",
+        "/attempt/tmp",
+        "/attempt/tmp/state",
+        "/attempt/gitconfig",
+        "/managed/bin/worker",
+        "/work",
+        "/work/.codex",
+        "/seats/one",
+        "/seats/one/sessions",
+    ] {
+        let to = format!("{dir}/{name}");
+        assert!(!ADAPTER.precheck(&moved(&to, &to)).is_empty(), "{dir}");
+    }
+    // `Launch` has no `state_dir`; that the file stays under it is the caller's (#87) check.
+    // `build_launch` still refuses a state directory on a protected path.
+    for state_dir in ["/attempt/home/state", "/attempt/tmp", "/managed/bin/worker"] {
+        let mut request = request.clone();
+        request.state_dir = state_dir.into();
+        assert!(ADAPTER.build_launch(&request).is_err(), "{state_dir}");
+    }
 }
 
 #[test]
 fn role_and_command_cannot_be_weakened_after_preparation() {
     let clean = ADAPTER.build_launch(&spec()).unwrap();
     let changes: &[fn(&mut orch_harness::Launch)] = &[
-        |l| l.role = Some(Role::R1),
+        |l| l.role = Some(Role::R0),
         |l| l.role = None,
         |l| l.argv.clear(),
         |l| l.argv.push("--ephemeral".into()),
@@ -190,8 +408,13 @@ fn init_reports_only_observed_facts_and_checks_for_drift() {
             auth_source: Some("api".into()),
             ..init.clone()
         },
+        // The contract's sandbox is a state. A mode string, even the requested one, is drift.
         Init {
             sandbox: Some("workspace-write".into()),
+            ..init.clone()
+        },
+        Init {
+            sandbox: Some("unavailable".into()),
             ..init.clone()
         },
         Init {
@@ -209,6 +432,11 @@ fn init_reports_only_observed_facts_and_checks_for_drift() {
     ] {
         assert!(!ADAPTER.check_init(&drift, &launch).is_empty());
     }
+    let enabled = Init {
+        sandbox: Some("enabled".into()),
+        ..init.clone()
+    };
+    assert!(ADAPTER.check_init(&enabled, &launch).is_empty());
     let version = Init {
         cli_version: Some("9.9.9".into()),
         ..init
@@ -256,6 +484,56 @@ fn model_text_cannot_forge_errors_and_usage_does_not_claim_a_served_model() {
     };
     assert_eq!(result.tool_use_id, tool.id);
     assert!(result.is_error);
+    for (item, is_error) in [
+        (json!({"status":"declined"}), true),
+        (json!({"status":"failed"}), true),
+        (json!({"status":"in_progress"}), true),
+        (json!({"status":"completed","exit_code":0}), false),
+        (json!({"status":"completed"}), false),
+    ] {
+        let mut item = item;
+        item["type"] = json!("command_execution");
+        let EventBody::ToolResult(result) =
+            one(&json!({"type":"item.completed","item":item}).to_string())
+        else {
+            panic!()
+        };
+        assert_eq!(result.is_error, is_error, "{item}");
+    }
+}
+
+#[test]
+fn every_stdout_object_reaches_the_leak_scan_once() {
+    let secret = "sk-example-not-a-real-secret";
+    for line in [
+        json!({"type":"thread.started","thread_id":THREAD}),
+        json!({"type":"turn.started"}),
+        json!({"type":"item.completed","item":{"type":"agent_message","text":secret}}),
+        json!({"type":"item.updated","item":{"type":"agent_message","text":secret}}),
+        json!({"type":"item.completed","item":{"type":"reasoning","text":secret}}),
+        json!({"type":"item.started","item":{"type":"command_execution","command":secret}}),
+        json!({"type":"item.completed","item":{"type":"command_execution","status":"completed","aggregated_output":secret}}),
+        json!({"type":"item.completed","item":{"type":"todo_list","items":[{"text":secret}]}}),
+        json!({"type":"turn.failed","error":{"message":secret}}),
+        json!({"type":"error","status":503,"message":secret}),
+        json!({"type":"future.event","n":secret}),
+        json!({"type":"item.completed","item":{"type":"future_item","n":secret}}),
+    ] {
+        let events = ADAPTER.parse_stdout_line(&line.to_string());
+        let raw: Vec<_> = events.iter().filter_map(|e| e.raw.as_ref()).collect();
+        assert_eq!(raw, [&line], "{line}");
+        assert!(events[0].raw.is_some(), "{line}");
+    }
+    let text = format!("not json {secret}");
+    let events = ADAPTER.parse_stdout_line(&text);
+    assert_eq!(events[0].raw, Some(json!(text)));
+    assert!(ADAPTER.parse_stdout_line("  ").is_empty());
+    // The one exception: an oversized line fails closed without a second large raw copy.
+    let oversized = "x".repeat(4 * 1024 * 1024 + 1);
+    let events = ADAPTER.parse_stdout_line(&oversized);
+    assert_eq!(events.len(), 1);
+    assert!(events[0].raw.is_none());
+    assert!(matches!(&events[0].body, EventBody::Error(e) if e.kind == ErrorKind::Harness));
 }
 
 #[test]
@@ -314,6 +592,9 @@ fn malformed_known_messages_and_unexpected_mcp_fail_closed() {
         r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":2,"output_tokens":0}}"#,
         r#"{"type":"item.completed","item":{"type":"agent_message","text":42}}"#,
         r#"{"type":"item.started","item":{"type":"mcp_tool_call"}}"#,
+        // web_search = "disabled" in the managed config: a search means it did not apply.
+        r#"{"type":"item.started","item":{"type":"web_search","query":"q"}}"#,
+        r#"{"type":"item.completed","item":{"type":"web_search","query":"q"}}"#,
     ] {
         assert!(matches!(one(line), EventBody::Error(e) if e.kind == ErrorKind::Harness));
     }
