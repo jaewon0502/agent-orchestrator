@@ -2,12 +2,14 @@
 //! Bind only synthetic accounts and slot counts. No live detection or DB lookup.
 
 use super::codex::{Scratch, compile_fake, private_dir, repository};
-use WorkerFailure::{AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient};
+use WorkerFailure::{
+    AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient, Unverified,
+};
 use orch::workers::group::Group;
 use orch::workers::{BindingResult, Bindings, Bound};
 use orch_adapter_agy::AgyAdapter;
 use orch_adapter_claude::ClaudeAdapter;
-use orch_engine::gitops::WIP_PREFIX;
+use orch_engine::gitops::{CollectOpts, WIP_PREFIX};
 use orch_engine::manager::blind;
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::ports::{Review, Verdict, Work, WorkResult, Worker, WorkerFailure};
@@ -370,7 +372,7 @@ fn exercise(harness: &str) {
         CardSpec::new("hidden-slug", CardKind::Chore, "Review", "Check notes"),
         CardState::Judging,
     );
-    let review = |case: &str| {
+    let review_of = |case: &str, tree: &str, diff: &[u8]| {
         let job = Review {
             git: &git,
             card: &card,
@@ -378,8 +380,8 @@ fn exercise(harness: &str) {
             attempt_id: "hidden-attempt",
             offering: &offering,
             from_tree: &start,
-            tree: &tree,
-            diff: &diff,
+            tree,
+            diff,
             rubric: "Block a change that breaks the card.",
         };
         let mut bound = reserve().unwrap().unwrap();
@@ -391,6 +393,7 @@ fn exercise(harness: &str) {
         assert!(group.take_spawned().is_some(), "{case}");
         verdict
     };
+    let review = |case: &str| review_of(case, &tree, &diff);
     let served_model = claude.then(|| offering.model.clone());
     assert_eq!(
         review(""),
@@ -423,6 +426,16 @@ fn exercise(harness: &str) {
     ] {
         assert_eq!(review(case), Err(Transient), "{case}");
     }
+    // DN-26: a diff cut after notes.txt. The pass stands only when the
+    // judge's turn reports a clean read of the cut file in its snapshot.
+    let source = root.0.join("source");
+    fs::write(source.join("notes.txt"), "new notes\n").unwrap();
+    fs::write(source.join("zbig.txt"), "big line\n".repeat(20_000)).unwrap();
+    let cut = git.collect_tree(&source, &CollectOpts::default()).unwrap();
+    let cut_diff = git.diff_text::<&str>(&start, &cut, &[]).unwrap();
+    assert_eq!(review_of("", &cut, &cut_diff), Err(Unverified));
+    let (verdict, _) = review_of("CUT_READ", &cut, &cut_diff).unwrap();
+    assert!(verdict.pass);
     if claude {
         assert_eq!(review("WRONG_MODEL"), Err(Drift));
     } else {

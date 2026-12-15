@@ -103,6 +103,24 @@ fn review(claude: bool, prompt: &str) -> io::Result<&'static str> {
             r#"{{"event":"step_update","step_update":{{"status":"done","tool_info":{{"name":"{tool}","parameters":{{"AbsolutePath":"{file}"}}}}}}}}"#
         );
     }
+    // DN-26: read the file cut from the diff as recorded (claude 2.1.337 Read
+    // and its clean result, agy 1.5.25 read_file at DONE), with a call id.
+    if prompt.contains("CUT_READ") {
+        let big = env::current_dir()?.join("zbig.txt");
+        assert!(big.is_file());
+        if claude {
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"cut-1","name":"Read","input":{{"file_path":{big:?}}}}}]}}}}"#
+            );
+            println!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"cut-1","is_error":false}}]}}}}"#
+            );
+        } else {
+            println!(
+                r#"{{"event":"step_update","step_update":{{"step_index":7,"state":"DONE","step_type":"tool","tool_info":{{"name":"read_file","parameters":{{"Path":{big:?}}}}}}}}}"#
+            );
+        }
+    }
     Ok(if prompt.contains("FAIL_CASE") {
         r#"{"verdict":"FAIL","findings":[{"text":"Missing edge case","path":"notes.txt","severity":"high"}],"repro_tests":["assert False"]}"#
     } else {
