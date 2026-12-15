@@ -122,6 +122,30 @@ fn resolves_override_relative_tilde_and_default_installations() {
 }
 
 #[test]
+fn unresolved_home_never_selects_a_state_directory_under_the_working_tree() {
+    let cwd = Path::new("/work");
+    for (path, home) in [
+        ("~", None),
+        ("~/state", None),
+        ("~other/state", Some("/h")),
+        ("~other", None),
+    ] {
+        assert!(matches!(
+            resolve(Some(path), home, cwd),
+            Err(ClientError::Protocol(_))
+        ));
+    }
+    assert_eq!(
+        resolve(Some("~"), Some("/h"), cwd).unwrap(),
+        Path::new("/h")
+    );
+    assert_eq!(
+        resolve(Some("./~literal/state"), None, cwd).unwrap(),
+        cwd.join("~literal/state")
+    );
+}
+
+#[test]
 fn missing_installation_returns_four_without_creating_anything() {
     let dir = installation();
     for root in [dir.path().to_owned(), dir.path().join("missing")] {

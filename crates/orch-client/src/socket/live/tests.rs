@@ -422,6 +422,39 @@ fn rejects_unconfirmed_lease_and_cursor_mismatch() {
 }
 
 #[test]
+fn a_lost_action_reply_is_not_replayed_when_the_manager_returns() {
+    let pause = ActionRequest {
+        action: ActionKind::Pause,
+        params: ActionParams::Pause {
+            scope: "all".into(),
+            target: None,
+        },
+        ..stop()
+    };
+    exercise(
+        |listener| {
+            let sub = Peer::foreground(listener, "");
+            let mut rpc = Peer::hello(listener, "operate", CONTRACT_VERSION);
+            rpc.expect("act", "ux_act", json!(pause));
+            // End the reply side after receiving the action. Read through EOF
+            // to catch a second action even if it was buffered on this RPC.
+            drop(sub);
+            rpc.0.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
+            rpc.closed();
+            // The next connection must ask for a snapshot, even if the
+            // previous manager already processed the pause.
+            Peer::foreground(listener, "").closed();
+        },
+        |mut client| {
+            client.snapshot().unwrap();
+            assert!(matches!(client.act(&pause), Err(ClientError::Offline(_))));
+            client.snapshot().unwrap();
+            assert!(client.has_lease());
+        },
+    );
+}
+
+#[test]
 fn rpc_checks_operation_name_duplicate_fields_and_action_identity() {
     exercise(
         |listener| {

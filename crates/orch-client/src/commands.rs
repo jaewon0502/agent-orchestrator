@@ -34,6 +34,7 @@ fn now() -> Result<f64, ClientError> {
 ///
 /// # Errors
 /// An invalid override, unavailable working directory or missing state root.
+/// A leading `~` requires a known home. Named homes must be expanded by the caller.
 pub fn state_root() -> Result<PathBuf, ClientError> {
     let get = |name: &str| match env::var(name) {
         Ok(s) if !s.is_empty() => Ok(Some(s)),
@@ -59,6 +60,8 @@ fn resolve(
         (Some(path), Some(home)) if path.starts_with("~/") => {
             PathBuf::from(format!("{home}{}", &path[1..]))
         }
+        // Never leave a stop request under a literal, unresolved home in cwd.
+        (Some(path), _) if path.starts_with('~') => return Err(invalid()),
         (Some(path), _) => PathBuf::from(path),
     };
     Ok(cwd.join(path))
