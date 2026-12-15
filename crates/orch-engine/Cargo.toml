@@ -15,3 +15,13 @@ orch-contract = { workspace = true }
 orch-harness = { workspace = true }
 orch-mergeq = { workspace = true }
 orch-store = { workspace = true }
+libc = { workspace = true }
+quick-xml = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+unicode-normalization = { workspace = true }

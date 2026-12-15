@@ -89,12 +89,39 @@ fn all_used(mock: &MockEngine) {
     );
 }
 
+/// The banner `id` has left the state: the engine sent it again with an expiry at or before that
+/// event's time, and the reducer dropped it (DESIGN.md §27.6).
+#[track_caller]
+fn banner_gone(mock: &MockEngine, id: &str) {
+    let last = mock.sent().iter().rev().find_map(|e| match &e.body {
+        UxEventBody::Banner { banner } if banner.banner_id == id => Some((e.at, banner.expires_at)),
+        _ => None,
+    });
+    assert!(
+        matches!(last, Some((at, Some(t))) if t <= at),
+        "{id}: last sent {last:?}"
+    );
+    assert!(
+        mock.state().banners.iter().all(|b| b.banner_id != id),
+        "{id} is still in the state"
+    );
+}
+
 #[test]
 fn every_scenario_plays_to_its_end_through_the_reducer() {
     let names = scenario_names().unwrap();
     assert!(names.len() >= 3, "{names:?}");
     for name in names {
         let mut mock = MockEngine::load(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // The start is a snapshot the engine could send: none of its banners has expired by its
+        // own time (DESIGN.md §27.6, the engine builds it with the reducer's rule).
+        let start = mock.scenario_start();
+        let mut pruned = start.clone();
+        prune_expired_banners(&mut pruned, start.at);
+        assert_eq!(
+            pruned.banners, start.banners,
+            "{name}: an expired banner at the start"
+        );
         mock.play_to_end().unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(mock.finished(), "{name}");
         mock.check_responses()
@@ -131,6 +158,47 @@ fn every_scenario_plays_to_its_end_through_the_reducer() {
             mock.state().contract_version
         );
     }
+}
+
+#[test]
+fn every_display_text_in_the_scenarios_is_terminal_safe_as_written() {
+    // Decoding strips terminal controls from a `DisplayText` without an error (DESIGN.md §27.2),
+    // so a scenario holding one would show the screens other text than its file says. Each
+    // scenario writes its texts as the screens get them.
+    fn walk(v: &serde_json::Value, at: &str, n: &mut usize) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let (Some(serde_json::Value::String(text)), true, true) = (
+                    m.get("text"),
+                    m.contains_key("origin"),
+                    m.contains_key("tainted"),
+                ) {
+                    *n += 1;
+                    assert!(
+                        orch_contract::text::is_terminal_safe(text),
+                        "{at}: {text:?} holds a terminal control character"
+                    );
+                }
+                for (k, v) in m {
+                    walk(v, &format!("{at}/{k}"), n);
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for (i, v) in a.iter().enumerate() {
+                    walk(v, &format!("{at}/{i}"), n);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut n = 0;
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        walk(&v, &name, &mut n);
+    }
+    assert!(n > 1000, "the scan found only {n} display texts");
 }
 
 #[test]
@@ -2845,16 +2913,8 @@ mod screen5 {
             ActionStatus::Done
         );
         assert!(!fyi_has(mock.state(), "briefing_unread:B7"));
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.banner_id == "briefing:B7")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, "briefing:B7");
         let next = mock
             .act(&request(
                 "n",
@@ -3143,7 +3203,12 @@ mod screen5 {
     #[test]
     fn s5_landing_branch_asks_one_ordinary_confirm_then_lands_on_the_orch_branch() {
         let mut mock = MockEngine::load("s5_landing_branch").unwrap();
-        mock.play_to_end().unwrap();
+        // It starts where s5_web's script leaves the person, G3 in briefing with B7 unread
+        // (§33 item 8): nothing arrives before the person acts.
+        let mut web = MockEngine::load("s5_web").unwrap();
+        web.play_to_end().unwrap();
+        assert_eq!(&mock.scenario_start(), web.state());
+        assert!(mock.finished() && mock.sent().is_empty());
         let st = mock.state().clone();
         assert_eq!(goal_row(&st, "G3").phase, GoalPhase::Briefing);
         let pending = st
@@ -3591,7 +3656,13 @@ mod screen5 {
         assert!(start.banners.is_empty() && start.unread_briefings == 0);
         mock.play_to_end().unwrap();
         let st = mock.state().clone();
-        assert!(st.banners.iter().any(|b| b.kind == "away"));
+        let banner_id = st
+            .banners
+            .iter()
+            .find(|b| b.kind == "away")
+            .expect("an away banner")
+            .banner_id
+            .clone();
         assert_eq!(st.unread_briefings, 1);
         assert_eq!(st.todo, start.todo, "a banner, not a new item or a modal");
         let b = briefing_of(&mut mock);
@@ -3651,16 +3722,8 @@ mod screen5 {
             act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
             ActionStatus::Done
         );
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.kind == "away")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, &banner_id);
         all_used(&mock);
     }
 
@@ -3672,7 +3735,13 @@ mod screen5 {
         assert_eq!(start.unread_briefings, 1);
         mock.play_to_end().unwrap();
         let st = mock.state().clone();
-        assert!(st.banners.iter().any(|b| b.kind == "morning"));
+        let banner_id = st
+            .banners
+            .iter()
+            .find(|b| b.kind == "morning")
+            .expect("a morning banner")
+            .banner_id
+            .clone();
         assert_eq!(st.todo, start.todo, "a banner, not a new item or a modal");
         let b = briefing_of(&mut mock);
         assert_eq!(b.scope, BriefingScope::Morning);
@@ -3762,16 +3831,8 @@ mod screen5 {
             act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
             ActionStatus::Done
         );
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.kind == "morning")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, &banner_id);
         all_used(&mock);
     }
 }
@@ -8624,13 +8685,13 @@ mod message_refs {
 /// undo → automatic-stop recovery, laid out stop by stop in that order, each stop held against the
 /// phase the stop before it ended in.
 ///
-/// Not every stop starts there. Of the eleven pairs of neighbouring stops, ten hand off: the
-/// stop starts in the phase the stop before ended in. The one-click landing does not start where
-/// the completion briefing ended: no scenario starts in `briefing`, so s5_landing_branch starts in
-/// `running` and its script replays s5_web's arrival in `briefing` before the person lands
-/// (`Entry::Replays`). The undo starts where the landing ended: s5_undo_goal undoes a goal landed
-/// on its branch, which goes back to `running` (PR #42 question 1), where both recovery scenarios
-/// and s6_auto_resume_lease start.
+/// Every stop hands off: in each of the eleven pairs of neighbouring stops, the later stop starts
+/// in the phase the earlier one ended in. The one-click landing starts in `briefing`, where the
+/// completion briefing ended: s5_landing_branch's snapshot is the state s5_web's script leaves the
+/// person in (its flow test compares the two), so the person lands with no arrival played first.
+/// The undo starts where the landing ended: s5_undo_goal undoes a goal landed on its branch, which
+/// goes back to `running` (undo_goal sends a briefing or landed goal back to running, the owner's
+/// decision on PR #63 question 1), where both recovery scenarios and s6_auto_resume_lease start.
 ///
 /// "Phase" is DESIGN.md §25.0's: the `GoalPhase` of the goal a stop is about, the one state
 /// machine a goal goes through from screen 0 to landing. The §25.0 table gives each phase its
@@ -8641,9 +8702,9 @@ mod message_refs {
 /// four of them (M1 preview, feedback receipt, package request, diagnosis): feedback_applied,
 /// package_request_review and the holds all start before m1_preview_web's preview is up. What
 /// makes a scenario show its stop beyond the phases is the stop's `shows`; the rest of what it
-/// shows is its flow test's. Card rows are not compared across scenarios: each scenario is its
-/// own fixture of a goal, not one timeline, and goal ids differ between stops, so only the phase
-/// of the goal each scenario is about is compared, never ids.
+/// shows is its flow test's. This test compares no card rows across scenarios: most scenarios are
+/// their own fixture of a goal, not one timeline, and goal ids differ between stops, so only the
+/// phase of the goal each scenario is about is compared, never ids.
 mod hand_off {
     use super::*;
 
@@ -8669,10 +8730,6 @@ mod hand_off {
         First,
         /// Its scenarios start in the phase the stop before ended in.
         Hands,
-        /// Not a hand-off: its scenarios start where the stop before started and their script
-        /// plays that stop's arrival again, so the person acts in the phase the stop before ended
-        /// in. They end in `end`, so a stop that never gets there fails at itself.
-        Replays { end: GoalPhase, why: &'static str },
     }
 
     struct Stop {
@@ -8807,11 +8864,7 @@ mod hand_off {
         },
         Stop {
             name: "one-click landing",
-            entry: Entry::Replays {
-                end: GoalPhase::Landed,
-                why: "no scenario starts in briefing; s5_landing_branch replays s5_web's arrival \
-                      from running",
-            },
+            entry: Entry::Hands,
             shows: its_phases,
             plays: &[Play {
                 scenario: "s5_landing_branch",
@@ -8966,7 +9019,7 @@ mod hand_off {
     }
 
     #[test]
-    fn the_stops_of_the_path_hand_off_phase_by_phase_except_the_named_replay() {
+    fn every_stop_of_the_path_hands_off_phase_by_phase() {
         let mut before: Option<(&str, Leg)> = None;
         for stop in STOPS {
             let name = stop.name;
@@ -8987,14 +9040,6 @@ mod hand_off {
                     "{name} starts in {:?}, {prev_name} ended in {:?}",
                     leg.start, prev.end
                 ),
-                (Entry::Replays { end, why }, Some((prev_name, prev))) => {
-                    assert_eq!(
-                        (leg.start, leg.acts_in),
-                        (prev.start, prev.end),
-                        "{name} does not replay {prev_name} ({why})"
-                    );
-                    assert_eq!(leg.end, *end, "{name}");
-                }
                 _ => panic!("{name}: only the first stop is Entry::First"),
             }
             before = Some((name, leg));
@@ -9889,8 +9934,8 @@ mod section_27_14 {
         );
         let diag: FailureDiagnosis = query_as(&mut mock, "diagnosis", json!({"card_id": "C00014"}));
         assert_eq!(diag.card_id, held.card_id);
-        // Tried: the companies of the models that worked on the card; a judge's is not one (a
-        // reading of U26 awaiting the owner).
+        // Tried: the companies of the models that worked on the card; a company that only judged
+        // it is not yet used (U26, the owner's decision on PR #63 question 2).
         let tried: BTreeSet<&str> = diag
             .attempts
             .iter()
@@ -10060,9 +10105,8 @@ mod section_27_14 {
         assert!(done.windows(2).all(|w| w[0].1 > w[1].1), "newest to oldest");
         assert!(queued.last().unwrap().0 < done[0].0);
         // Landed on the branch: the reverts go there too, as a new landing record that ends
-        // reverted (no force push or reset), and the 'landed' and 'goal done' banner lines go.
-        // No branch cleanup notice is shown: no message key carries it yet (U32 ②, a contract
-        // gap).
+        // reverted (no force push or reset); the 'landed' banner becomes the branch notice and the
+        // 'goal done' banner goes.
         let landings: Vec<(i64, LandingTarget, LandingStateKind)> = after
             .iter()
             .filter_map(|e| match e {
@@ -10084,11 +10128,32 @@ mod section_27_14 {
                 (n, LandingTarget::Branch, LandingStateKind::Reverted)
             ]
         );
+        banner_gone(&mock, "briefing:B7");
         let st = mock.state();
-        for id in ["landing:G3", "briefing:B7"] {
-            let b = st.banners.iter().find(|x| x.banner_id == id).unwrap();
-            assert!(b.expires_at.is_some_and(|t| t <= mock.now()), "{id}");
-        }
+        // The branch notice (U32 ②): the same landing banner, now saying the branch holds the
+        // revert commits, naming the branch as the landing did, live with no expiry like the
+        // other landing banners.
+        let landed = |s: &Snapshot| {
+            s.banners
+                .iter()
+                .find(|x| x.banner_id == "landing:G3")
+                .cloned()
+                .unwrap()
+        };
+        let (was, notice) = (landed(&mock.scenario_start()), landed(st));
+        assert_eq!(was.message.key, MessageKey::BriefLandingDoneBranch);
+        assert_eq!(
+            (notice.kind.as_str(), notice.message.key),
+            ("landing", MessageKey::BriefLandingRevertedBranch)
+        );
+        let branch = Scalar::Str("orch/G3".into());
+        assert_eq!(notice.message.args.get("ref"), Some(&branch));
+        assert_eq!(
+            notice.message.args, was.message.args,
+            "the branch it landed on"
+        );
+        assert!(notice.message.text_args.is_empty());
+        assert_eq!(notice.expires_at, None, "live after the confirm");
 
         // Every card of the goal waits held by the person's undo, with no strike, each on its own
         // decide-now line whose Enter opens the diagnosis.
@@ -10117,9 +10182,9 @@ mod section_27_14 {
                 c.card_id
             );
         }
-        // PR #42 question 1 (awaiting the owner; §25.0 has no edge out of landed): the goal runs
-        // again with no landing, M1 preview or unread-briefing line and no briefing of its own
-        // until it is briefed again.
+        // undo_goal sends a briefing or landed goal back to running (the owner's decision on PR #63
+        // question 1): the goal runs again with no landing, M1 preview or unread-briefing line and
+        // no briefing of its own; a new landing item comes when it is briefed again.
         assert!(
             after.iter().any(|e| matches!(
                 e,
@@ -10458,5 +10523,104 @@ mod section_27_14 {
         assert_eq!(list[0].source, "hold");
         // The scenario has no script: the candidates come from the start state as it is.
         assert!(mock.sent().is_empty());
+    }
+}
+
+/// What proof_open answers (DESIGN.md §33 item 5, §27.5 `proof_open`, §31 I4, I5): every scripted
+/// answer is `ProofFilePath`, the path of the file the engine made in its own state folder for
+/// the one artifact the request names, and no other action answers with a proof file path.
+mod proof_open_paths {
+    use super::*;
+    use orch_mock::{Scenario, scenario_dir};
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    /// The engine's state folder in every scenario: the root of its previews, human workspaces
+    /// and proofs (§25.5, §27.5).
+    const STATE_DIR: &str = "/work/orch-state";
+
+    /// Every artifact of every proof bundle anywhere in the scenario (start, script, responses,
+    /// queries), by id, with the goal of its bundle. An id given twice is the same artifact.
+    fn artifacts(v: &Value, out: &mut BTreeMap<String, (String, ProofArtifact)>) {
+        match v {
+            Value::Object(m) => {
+                if m.contains_key("bundle_id") && m.contains_key("artifacts") {
+                    let bundle: ProofBundle = serde_json::from_value(v.clone()).unwrap();
+                    for a in bundle.artifacts {
+                        let id = a.artifact_id.clone();
+                        let entry = (bundle.goal_id.clone(), a);
+                        let held = out.entry(id.clone()).or_insert_with(|| entry.clone());
+                        assert_eq!(*held, entry, "artifact {id} given twice, differently");
+                    }
+                }
+                m.values().for_each(|v| artifacts(v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| artifacts(v, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_proof_open_answer_is_a_file_the_engine_made_in_its_state_folder() {
+        let mut opened = Vec::new();
+        for name in scenario_names().unwrap() {
+            let path = scenario_dir().join(format!("{name}.json"));
+            let text = std::fs::read_to_string(path).unwrap();
+            let sc: Scenario = serde_json::from_str(&text).unwrap();
+            let mut known = BTreeMap::new();
+            artifacts(&serde_json::from_str(&text).unwrap(), &mut known);
+            for (i, r) in sc.responses.iter().enumerate() {
+                let at = format!("{name} response {i}");
+                let result = r.response.result.as_ref();
+                if r.when.action != ActionKind::ProofOpen {
+                    assert!(
+                        !matches!(result, Some(ActionResult::ProofFilePath { .. })),
+                        "{at}: {:?} answers a proof file path",
+                        r.when.action
+                    );
+                    continue;
+                }
+                // The answer is for the one artifact the request names, never for any id.
+                let id = r
+                    .when
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("artifact_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{at}: answers any artifact id"));
+                let Some(ActionResult::ProofFilePath { path }) = result else {
+                    panic!("{at}: proof_open answers {result:?}")
+                };
+                assert_eq!(r.response.status, ActionStatus::Done, "{at}");
+                let (goal_id, artifact) = known
+                    .get(id)
+                    .unwrap_or_else(|| panic!("{at}: no artifact {id} in the scenario"));
+                let file = artifact
+                    .file
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("{at}: artifact {id} has no file"));
+                // A picture: png or jpg, never a text kind or a format that runs scripts.
+                assert!(
+                    artifact.kind == ProofKind::Screenshot
+                        && (file.ends_with(".png") || file.ends_with(".jpg")),
+                    "{at}: artifact {id} is not a picture: {file}"
+                );
+                // The artifact's own file, in its goal's proofs folder of the state folder: no
+                // other root, and no `..` (or `.` or empty) component to climb out of it.
+                assert!(
+                    file.starts_with(&format!("proofs/{goal_id}/")),
+                    "{at}: {file}"
+                );
+                assert_eq!(*path, format!("{STATE_DIR}/{file}"), "{at}");
+                assert!(
+                    path.split('/')
+                        .skip(1)
+                        .all(|c| !["", ".", ".."].contains(&c)),
+                    "{at}: {path}"
+                );
+                opened.push(name.clone());
+            }
+        }
+        assert!(!opened.is_empty(), "no scenario answers proof_open");
     }
 }
