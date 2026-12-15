@@ -584,8 +584,6 @@ fn final_diagnostics_can_explain_an_unfinished_reconnect() {
 
 #[test]
 fn a_refusal_keeps_only_completed_turn_counts_for_accounting() {
-    let f = Fixture::new();
-    let spec = f.spec();
     let counts = Some(Usage {
         input: 12,
         cached_input: 0,
@@ -596,13 +594,18 @@ fn a_refusal_keeps_only_completed_turn_counts_for_accounting() {
         ("missing", Failure::Drift, counts),
         // The rollout reports 340 input tokens and quota windows but lacks turn_context.
         ("no-context", Failure::Drift, counts),
+        ("no-context-no-usage", Failure::Drift, None),
+        ("empty-text", Failure::MalformedOutput, counts),
+        ("drift-after-completion", Failure::Drift, counts),
         ("duplicate-completion", Failure::MalformedOutput, counts),
         ("failed", Failure::TaskFailed, counts),
         ("bad-usage", Failure::MalformedOutput, None),
         ("incomplete", Failure::MalformedOutput, None),
         ("limit-no-context", Failure::LimitReached, None),
     ] {
-        let error = spec.run_with_limits(mode, TIME).err().unwrap();
+        // Config drift in one case must not prevent the next worker from starting.
+        let f = Fixture::new();
+        let error = f.spec().run_with_limits(mode, TIME).err().expect(mode);
         assert_eq!(error.reason, reason, "{mode}");
         assert_eq!(error.usage, expected, "{mode}");
         assert!(error.limits.is_empty(), "{mode}");

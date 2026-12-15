@@ -291,7 +291,10 @@ fn main() {
         } else {
             count
         };
-        let mut events = if matches!(mode.as_str(), "limit-no-context" | "no-context") {
+        let mut events = if matches!(
+            mode.as_str(),
+            "limit-no-context" | "no-context" | "no-context-no-usage"
+        ) {
             format!("{meta}\n")
         } else {
             format!("{meta}\n{context}\n")
@@ -358,7 +361,9 @@ fn main() {
     if mode == "terminal" {
         println!(r#"{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}"#);
     }
-    if schema.is_some() {
+    if mode == "empty-text" {
+        println!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":""}}}}"#);
+    } else if schema.is_some() {
         println!(
             r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{{\"status\":\"done\"}}"}}}}"#
         );
@@ -371,10 +376,16 @@ fn main() {
         println!(
             r#"{{"type":"turn.completed","usage":{{"input_tokens":1,"cached_input_tokens":2,"output_tokens":2}}}}"#
         );
+    } else if mode == "no-context-no-usage" {
+        println!(r#"{{"type":"turn.completed"}}"#);
     } else if mode != "incomplete" {
         println!(
             r#"{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens":0,"output_tokens":2}}}}"#
         );
+    }
+    if mode == "drift-after-completion" {
+        std::io::stdout().flush().unwrap();
+        fs::write(home.join("config.toml"), "# changed after completion").unwrap();
     }
     if mode == "duplicate-completion" {
         println!(r#"{{"type":"turn.completed"}}"#);
