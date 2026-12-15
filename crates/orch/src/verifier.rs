@@ -22,15 +22,25 @@ const STOP_POLL: Duration = Duration::from_millis(200);
 /// A fresh binding for each blind review, independent of the builder's route.
 pub struct ManagedJudge<'a> {
     paths: &'a StatePaths,
+    bindings: Bindings,
     details: Details,
+    spend: Option<Usage>,
 }
 
 impl<'a> ManagedJudge<'a> {
     #[must_use]
     pub fn new(paths: &'a StatePaths) -> Self {
+        Self::with_bindings(paths, Bindings::managed())
+    }
+
+    /// As for `ManagedPool`: tests bind synthetic CLIs.
+    #[must_use]
+    pub fn with_bindings(paths: &'a StatePaths, bindings: Bindings) -> Self {
         Self {
             paths,
+            bindings,
             details: Details::default(),
+            spend: None,
         }
     }
 }
@@ -38,7 +48,9 @@ impl<'a> ManagedJudge<'a> {
 impl LiveJudge for ManagedJudge<'_> {
     fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
         self.details = Details::default();
-        let mut bound = Bindings::managed()
+        self.spend = None;
+        let mut bound = self
+            .bindings
             .bind(self.paths, &job.card.id, job.offering)?
             .ok_or(WorkerFailure::Transient)?;
         let workspace = bound.workspace(job.offering)?;
@@ -46,15 +58,22 @@ impl LiveJudge for ManagedJudge<'_> {
         // `Bound` refuses each launch once a stop is pending or requested.
         let group = bound.group();
         let stopped = || orch_engine::manager::runtime::pending_stop(self.paths);
-        let (verdict, details) = while_watching(Some(&stopped), &group, || {
-            blind::run(job, summary, &workspace, |req| bound.invoke_verifier(req))
-        })?;
+        let (result, usage) = while_watching(Some(&stopped), &group, || {
+            blind::run_measured(job, summary, &workspace, |req| bound.invoke_verifier(req))
+        });
+        // Before the error returns: a refused answer still has its ledger row (§12).
+        self.spend = spent(usage, &group);
+        let (verdict, details) = result?;
         self.details = details;
         Ok(verdict)
     }
 
     fn details(&self) -> Details {
         self.details.clone()
+    }
+
+    fn spend(&self) -> Option<Usage> {
+        self.spend.clone()
     }
 }
 
