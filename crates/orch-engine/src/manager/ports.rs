@@ -151,6 +151,11 @@ pub trait LiveJudge {
     fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
         (Vec::new(), Vec::new())
     }
+
+    /// The model usage of the last run that answered, when the verifier reported one (§12).
+    fn spend(&self) -> Option<super::cli::Usage> {
+        None
+    }
 }
 
 impl<T: Judge + ?Sized> LiveJudge for T {
