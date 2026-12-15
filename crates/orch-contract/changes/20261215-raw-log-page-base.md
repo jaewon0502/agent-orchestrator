@@ -7,8 +7,10 @@ not tell whether `pages` named the last page or one past it; the TUI's raw-log g
 base 0 and Team B agreed.
 
 - §27.10 and the doc comments on `RawLogPage.page`, `RawLogPage.pages` and `PeekView.raw_pages`
-  state the rule: `page` counts from 0, `0 <= page < pages`, and `pages` is the
-  `PeekView.raw_pages` of the same attempt. The `raw_log{attempt_id, page}` query (§27.5) asks for
+  state the rule: `page` counts from 0, `0 <= page < pages`, and `pages` is the attempt's
+  `PeekView.raw_pages` when the engine answers. A running attempt's log grows, so `pages` can
+  exceed the `raw_pages` of a view the screen took earlier, and a page below that count stays
+  valid. The `raw_log{attempt_id, page}` query (§27.5) asks for
   a page by that number, as the Mock test and the TUI's reply check (`log.page == page`) already
   assume.
 - The contract sample `RawLogPage` has `page` 0 of `pages` 1; its `page` 1 was one past the end

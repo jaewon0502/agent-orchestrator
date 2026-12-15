@@ -989,7 +989,8 @@ pub struct RawLogPage {
     pub attempt_id: String,
     /// Counts from 0: `0 <= page < pages`.
     pub page: i64,
-    /// The attempt's page count, the same as `PeekView.raw_pages`.
+    /// The attempt's page count when the engine answered: its `PeekView.raw_pages` then. A
+    /// running attempt's log grows, so this can exceed the count in a view taken earlier.
     pub pages: i64,
     pub lines: Vec<DisplayText>,
 }

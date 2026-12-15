@@ -4144,7 +4144,7 @@ class FailureDiagnosis:
 
 class PeekEntry: index: int; at: float; kind: str; name: str | None; summary: DisplayText; is_error: bool
 class PeekView: attempt_id: str; card_id: str; model: ModelInfo | None; entries: tuple[PeekEntry, ...]; next_index: int; raw_pages: int   # raw_pages는 raw_log 페이지 수(RawLogPage.pages)
-class RawLogPage: attempt_id: str; page: int; pages: int; lines: tuple[DisplayText, ...]   # page는 0부터 센다(0 <= page < pages). pages는 PeekView.raw_pages와 같다
+class RawLogPage: attempt_id: str; page: int; pages: int; lines: tuple[DisplayText, ...]   # page는 0부터 센다(0 <= page < pages). pages는 답할 때의 PeekView.raw_pages(진행 중인 시도는 받아 둔 뷰보다 클 수 있다)
 ```
 
 **감지와 `doctor` 점검 항목:**
