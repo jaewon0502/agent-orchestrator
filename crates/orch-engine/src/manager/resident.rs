@@ -175,25 +175,43 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Err(Error::Invalid("another repository needs merge recovery"));
         }
         let worktrees = paths.root.join("worktrees");
+        let unresolved = || Error::Invalid("unresolved worker from an earlier manager");
+        let mut left = Vec::new();
         for attempt in read::list_running_attempts(&conn)? {
-            let marks = [
+            if crate::gitops::check_attempt_id(&attempt.id).is_err() {
+                return Err(unresolved());
+            }
+            let Some(card) = read::get_card(&conn, &attempt.card_id)?.filter(|c| c.repo_id == repo)
+            else {
+                return Err(unresolved());
+            };
+            let dirs = [
                 paths.root.join("attempts").join(&attempt.id),
                 worktrees.join(&attempt.id),
-            ]
-            .map(|p| p.to_string_lossy().into_owned());
-            if crate::gitops::check_attempt_id(&attempt.id).is_err()
-                || !read::get_card(&conn, &attempt.card_id)?.is_some_and(|c| c.repo_id == repo)
-                || attempt
-                    .pgid
-                    .is_some_and(|id| !runtime::stop_orphan(id, &marks))
-                || (attempt.pgid.is_none()
-                    && EndMark::load(&conn, &attempt.id)?.is_none()
-                    && !matches!(worktrees.join(&attempt.id).symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+            ];
+            let present = !matches!(dirs[1].symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+            // A worker starts only once its directory exists. Its group is the one the store
+            // recorded, else the one the launcher recorded at the spawn. Without either, a
+            // process of ours in that directory keeps the attempt unresolved.
+            let pgid = attempt
+                .pgid
+                .or_else(|| runtime::launched_group(paths, &attempt.card_id, &attempt.id));
+            if (pgid.is_some() || (present && EndMark::load(&conn, &attempt.id)?.is_none()))
+                && !runtime::stop_orphan(pgid, attempt.started_at, &dirs)
             {
-                return Err(Error::Invalid("unresolved worker from an earlier manager"));
+                return Err(unresolved());
+            }
+            if present {
+                left.push((card, attempt.id));
             }
         }
-        Engine::for_phase(&mut conn, repo, &git, &[], None, clock).recover()?;
+        let mut engine = Engine::for_phase(&mut conn, repo, &git, &[], None, clock);
+        // No worker is left in these directories: keep them for inspection and sweep them
+        // later, like a failed final snapshot's.
+        for (card, id) in &left {
+            engine.record_kept_worktree(&super::codec::card_from_row(card)?, id)?;
+        }
+        engine.recover()?;
         Ok(Self {
             pool,
             running: BTreeMap::new(),

@@ -132,7 +132,9 @@ fn scan(
                 &collect.test_roots,
             ));
         }
-        if cut && lang.is_some() {
+        // Lines past the cut were never read for secrets or hook bypasses, whatever the
+        // file's language, so a cut file cannot pass (the reference fails code files only).
+        if cut {
             omitted.push("scan_too_large");
         }
         if is_python {
@@ -535,5 +537,38 @@ mod tests {
             stored_outcome(&CheckResult::CardProblem("x".into()), 0),
             None
         );
+    }
+
+    #[test]
+    fn a_cut_scan_of_any_text_file_fails() {
+        use crate::gitops::{CollectOpts, Git, GitOptions, Run};
+        let tmp = tempfile::tempdir().unwrap();
+        let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default()).unwrap();
+        let dir = tmp.path().join("repo.git");
+        git.run(
+            &["init", "--bare", "-q", dir.to_str().unwrap()],
+            &Run::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &dir);
+        let files = tmp.path().join("files");
+        std::fs::create_dir(&files).unwrap();
+        let tree = || git.collect_tree(&files, &CollectOpts::default()).unwrap();
+        let start = tree();
+        let mut spec = CardSpec::new("check", CardKind::Build, "Example", "Example");
+        spec.owns_paths.push("**".into());
+        let failures = |tree: &str| {
+            inspect(&git, &spec, &start, tree, &[], &[], None, None)
+                .unwrap()
+                .failures
+        };
+        // A shell script is no code language: its lines get the secret and hook rules.
+        let script = files.join("setup.sh");
+        std::fs::write(&script, "echo step\n").unwrap();
+        assert_eq!(failures(&tree()), Vec::<&str>::new());
+        // Lines past the cut are never read, so they cannot pass.
+        let line = format!("{}\n", "0123456789".repeat(100));
+        std::fs::write(&script, line.repeat(MAX_SCAN_CHARS / line.len() + 1)).unwrap();
+        assert_eq!(failures(&tree()), ["scan_too_large"]);
     }
 }

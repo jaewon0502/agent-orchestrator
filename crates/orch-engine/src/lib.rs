@@ -7,6 +7,7 @@ pub mod acceptance;
 pub mod admission;
 pub mod cards;
 pub mod casefold;
+mod clean;
 pub mod control;
 pub mod criteria;
 pub mod events;
