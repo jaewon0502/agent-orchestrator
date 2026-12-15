@@ -12,3 +12,9 @@ workspace = true
 
 [dependencies]
 orch-harness = { workspace = true }
+libc = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
