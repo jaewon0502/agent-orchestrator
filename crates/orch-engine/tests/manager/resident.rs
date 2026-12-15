@@ -113,6 +113,17 @@ fn row(f: &Registered, id: &str) -> read::CardRow {
     read::get_card(&f.conn, id).unwrap().unwrap()
 }
 
+/// The stored token counts of an attempt: NULL, not zero, when nothing was measured.
+fn tokens(f: &Registered, attempt: &str) -> (Option<i64>, Option<i64>) {
+    f.conn
+        .query_row(
+            "SELECT tokens_in, tokens_out FROM attempts WHERE id=?",
+            [attempt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
 #[test]
 fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
     use super::local_flow::{ReviewScript, TEST, pair};
@@ -363,6 +374,8 @@ fn a_full_stop_ends_the_worker_and_the_next_attempt_continues_its_snapshot() {
     assert_eq!(a.outcome.as_deref(), Some("superseded"));
     assert!(!a.counts_as_failure);
     assert_eq!(a.result_tree.as_deref(), Some(partial.as_str()));
+    // The stopped worker reported no usage, so the attempt is unmeasured, not free (§12).
+    assert_eq!(tokens(&f, &attempt), (None, None));
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
     let handoff = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
         .unwrap()
@@ -997,6 +1010,8 @@ fn critical_memory_pressure_sheds_a_worker_without_counting_it() {
     let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
     assert_eq!(a.outcome.as_deref(), Some("resource_pressure"));
     assert!(!a.counts_as_failure);
+    // The shed worker reported no usage, so the attempt is unmeasured, not free (§12).
+    assert_eq!(tokens(&f, &attempt), (None, None));
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
     let seed = read::kv_get(&f.conn, &format!("card:{CARD}:resume_seed"))
         .unwrap()
@@ -1233,6 +1248,8 @@ fn an_unstoppable_worker_prevents_recovery_from_sending_a_second_attempt() {
     let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
     assert_eq!(old.outcome.as_deref(), Some("superseded"));
     assert!(!old.counts_as_failure);
+    // The superseded attempt was never measured, so it is not stored as free (§12).
+    assert_eq!(tokens(&f, &attempt), (None, None));
     assert_eq!(pool.starts.borrow().len(), 1);
 }
 
@@ -1469,6 +1486,8 @@ fn restart_replays_the_durable_end_mark_after_a_failed_close() {
         read::list_attempts_for_card(&f.conn, CARD).unwrap().len(),
         1
     );
+    // The replayed end carries no usage, so the attempt counts as unmeasured (§12).
+    assert_eq!(tokens(&f, &pending[0].id), (None, None));
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
 }
 

@@ -325,16 +325,34 @@ impl Engine<'_> {
             diff: &t.diff,
             rubric: rubric.as_deref().unwrap_or_default(),
         };
-        let (outcome, (findings, repro_tests)) = if let Some(judge) = self.live_judge.as_deref_mut()
-        {
-            (judge.try_judge(review, summary), judge.details())
-        } else {
-            let judge = self
-                .judge
-                .as_deref_mut()
-                .ok_or(Error::Invalid("judge is not connected"))?;
-            (Ok(judge.judge(review)), Default::default())
-        };
+        let started = std::time::Instant::now();
+        let (outcome, (findings, repro_tests), spend) =
+            if let Some(judge) = self.live_judge.as_deref_mut() {
+                let outcome = judge.try_judge(review, summary);
+                (outcome, judge.details(), judge.spend())
+            } else {
+                let judge = self
+                    .judge
+                    .as_deref_mut()
+                    .ok_or(Error::Invalid("judge is not connected"))?;
+                (Ok(judge.judge(review)), Default::default(), None)
+            };
+        // Judge runs have no attempt row. As in the reference's `_record_judge_run`, every
+        // run whose CLI started has one ledger row, whatever happens to the card next: the
+        // usage it reported, an answer that was then refused included, or 0 tokens when it
+        // never answered. A run refused before launch has none (`spend` is `None`).
+        if let Some(usage) = spend.as_ref().and_then(super::cli::Usage::ledger) {
+            let row = work::LedgerRow {
+                attempt_id: None,
+                offering_id: &o.id,
+                usage,
+                duration_s: Some(started.elapsed().as_secs_f64()),
+            };
+            let now = self.now();
+            write(self.conn, |tx| {
+                work::ledger_append(tx, &row, now).map(|_| ())
+            })?;
+        }
         if self.local.is_some() {
             self.refresh_routes()?;
             if self.interrupted()
@@ -518,6 +536,14 @@ impl Engine<'_> {
             cost_usd: None,
             content_id: Some(&t.cid),
         };
+        // The next attempt learns why this change failed (§5, §10), as in the reference.
+        let feedback = if v.pass {
+            None
+        } else {
+            let mut h = self.handoff(c, a, "verifier_fail")?;
+            h.verdict("FAIL", &findings, &repro_tests);
+            Some(h)
+        };
         let id = write(self.conn, |tx| {
             let id = work::insert_verdict(tx, &verdict, now)?;
             if v.pass && diversity == Diversity::SameModelFresh {
@@ -536,8 +562,9 @@ impl Engine<'_> {
                 json!({"verdict":verdict.verdict,"diversity":verdict.diversity}),
                 now,
             )?;
-            if !v.pass {
+            if let Some(feedback) = feedback {
                 kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
+                feedback.save(tx, "verifier failed the change", now)?;
                 strike(
                     tx,
                     c,
@@ -573,7 +600,10 @@ impl Engine<'_> {
             && let Some(fail) =
                 work::lineage_fails_by_patch_id(self.conn, &c.id, &t.patch_id, Some(&t.cid))?.last()
         {
+            let mut feedback = self.handoff(c, a, "verifier_fail")?;
+            feedback.verdict(&fail.verdict, &fail.findings, &fail.repro_tests);
             write(self.conn, |tx| {
+                feedback.save(tx, "cannot pin tests with a failed verdict", now)?;
                 strike(
                     tx,
                     c,
@@ -602,17 +632,14 @@ impl Engine<'_> {
             Err(PinError::Canonical(_) | PinError::Lock(_)) => {
                 self.retry_at.insert(c.id.clone(), now + 60.0);
             }
-            Err(e) => write(self.conn, |tx| {
-                strike(
-                    tx,
-                    c,
-                    cards,
-                    &format!("cannot pin acceptance: {e}"),
-                    Some(&a.id),
-                    Some(verdict),
-                    now,
-                )
-            })?,
+            Err(e) => {
+                let why = format!("cannot pin acceptance: {e}");
+                let feedback = self.handoff(c, a, "task_fail")?;
+                write(self.conn, |tx| {
+                    feedback.save(tx, &why, now)?;
+                    strike(tx, c, cards, &why, Some(&a.id), Some(verdict), now)
+                })?;
+            }
         }
         Ok(())
     }
