@@ -15,6 +15,12 @@
 //! A refusal is answered with the level's code and recorded through `on_refusal`, at most once
 //! a minute per (reason, op, agent). A handler that panics is answered `internal`, without the
 //! panic's text (it may quote paths or worker output).
+//!
+//! Difference from the reference: a refusal sends its `error.*` key alone, since §27.12 gives
+//! those keys no arguments. A `readonly` or `stop_only` peer still learns the reason and the
+//! agent from `ux_hello`, but a denied peer, closed after its one refusal, no longer hears which
+//! agent CLI it was found inside (the reference named it). Naming it again needs a contract
+//! change that gives `error.denied` a text argument.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;

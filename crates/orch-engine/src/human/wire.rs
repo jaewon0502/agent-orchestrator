@@ -347,8 +347,14 @@ pub fn stream_line(event: &UxEvent) -> Result<Vec<u8>, WireError> {
 mod tests {
     use super::*;
 
+    // The code of a refused line, whose message is the code's key alone.
+    #[track_caller]
     fn code(line: &str) -> ErrorCode {
-        decode_request(line.as_bytes()).unwrap_err().code
+        let error = decode_request(line.as_bytes()).unwrap_err();
+        let m = &error.message;
+        assert_eq!(m.key, error.code.key(), "{line}");
+        assert!(m.args.is_empty() && m.text_args.is_empty(), "{line}: {m:?}");
+        error.code
     }
 
     #[test]
