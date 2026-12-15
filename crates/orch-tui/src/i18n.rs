@@ -1,5 +1,6 @@
 //! Bundled messages (§26.5). Substitution preserves the provenance of every text argument.
 use orch_contract::{DisplayText, Locale, MessageKey, MessageRef, PlainMessageRef, Scalar};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -55,8 +56,22 @@ fn template(locale: Locale, key: MessageKey) -> &'static str {
 #[derive(Debug, PartialEq)]
 pub enum Part<'a> {
     Literal(&'static str),
+    /// Engine facts only (§27.12). Use `format_value` for display. Worker and model
+    /// text must come through `Text` so the renderer can preserve its provenance.
     Value(&'a Scalar),
     Text(&'a DisplayText),
+}
+
+/// Render engine facts without quotes or grouping. An absent optional suffix
+/// (for example a package version) occupies no space in the surrounding text.
+pub fn format_value(value: &Scalar) -> Cow<'_, str> {
+    match value {
+        Scalar::Null => Cow::Borrowed(""),
+        Scalar::Str(s) => Cow::Borrowed(s),
+        Scalar::Int(n) => Cow::Owned(n.to_string()),
+        Scalar::Float(n) => Cow::Owned(n.to_string()),
+        Scalar::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+    }
 }
 
 /// Only the original template is scanned. No attribute, index or formatting expressions.
@@ -143,6 +158,68 @@ mod tests {
     }
 
     #[test]
+    fn approval_uses_the_requested_language() {
+        let msg = MessageRef {
+            key: MessageKey::ActionOneWayApproveLabel,
+            args: BTreeMap::new(),
+            text_args: BTreeMap::new(),
+        };
+        for (locale, expected) in [(Locale::Ko, "병합 허락"), (Locale::En, "Allow merge")] {
+            assert_eq!(message(locale, &msg), Some(vec![Part::Literal(expected)]));
+        }
+    }
+
+    #[test]
+    fn engine_values_keep_their_spelling_without_a_null_placeholder() {
+        for (value, expected) in [
+            (Scalar::Null, ""),
+            (Scalar::Str("001".into()), "001"),
+            (Scalar::Int(-12), "-12"),
+            (Scalar::Float(1.25), "1.25"),
+            (Scalar::Bool(true), "true"),
+            (Scalar::Bool(false), "false"),
+        ] {
+            assert_eq!(format_value(&value), expected);
+        }
+    }
+
+    #[test]
+    fn a_missing_package_version_leaves_the_name_alone() {
+        for key in [
+            MessageKey::TodoPackageRequestTitle,
+            MessageKey::TodoPackageAutoInstalledTitle,
+        ] {
+            for (version, expected) in [
+                (Scalar::Null, "sample (C00001)"),
+                (Scalar::Str(">=2".into()), "sample>=2 (C00001)"),
+            ] {
+                let msg = MessageRef {
+                    key,
+                    args: BTreeMap::from([
+                        ("card_id".into(), Scalar::Str("C00001".into())),
+                        ("change".into(), Scalar::Str("add".into())),
+                        ("ecosystem".into(), Scalar::Str("pypi".into())),
+                        ("name".into(), Scalar::Str("sample".into())),
+                        ("version_spec".into(), version),
+                    ]),
+                    text_args: BTreeMap::new(),
+                };
+                for locale in Locale::ALL {
+                    let mut line = String::new();
+                    for part in message(locale, &msg).unwrap() {
+                        match part {
+                            Part::Literal(s) => line.push_str(s),
+                            Part::Value(v) => line.push_str(&format_value(v)),
+                            Part::Text(_) => panic!("unexpected text argument"),
+                        }
+                    }
+                    assert!(line.ends_with(expected), "{key:?} {locale:?} {line}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn both_catalogs_match_the_contract_and_each_other() {
         let expected: BTreeSet<_> = MessageKey::ALL.iter().map(|key| key.as_str()).collect();
         for catalog in [&*KO, &*EN] {
@@ -185,6 +262,12 @@ mod tests {
                     assert_eq!(label(locale, &plain).unwrap(), parts);
                 }
             }
+            msg.text_args.insert(
+                "unexpected".into(),
+                DisplayText::new("extra", TextOrigin::Worker),
+            );
+            assert!(message(Locale::En, &msg).is_none());
+            msg.text_args.remove("unexpected");
             msg.args.insert("unexpected".into(), Scalar::Null);
             assert!(message(Locale::En, &msg).is_none());
         }
