@@ -14,7 +14,7 @@ Commands:
   write <db>     open a database (made by the Rust store), migrate it, write a goal and read
                  it back; print the version and the goal id
   ops <db>       migrate a new database and run the write ops given as JSON on stdin
-                 (counters, events, stops, kv); print each op's result
+                 (counters, id formats, events, stops, kv); print each op's result
 """
 
 from __future__ import annotations
@@ -380,6 +380,8 @@ def ops(conn: store.Connection, script: list[list]) -> list:
         try:
             if op == "next_number":
                 out.append(store.next_number(conn, ids.Kind(args[0])))
+            elif op == "format_id":
+                out.append(ids.format_id(ids.Kind(args[0]), args[1]))
             elif op == "kv_set":
                 key, value, now = args
                 out.append(store.kv_set(conn, key, value, now=now))
