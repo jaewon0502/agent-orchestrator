@@ -252,6 +252,7 @@ impl MockEngine {
         }
         let start = scenario.snapshot.at;
         let mut state = scenario.snapshot.clone();
+        orch_contract::prune_expired_banners(&mut state, start);
         if !scenario.quota.is_empty() {
             state.limits = quota_rows(&scenario.quota, start);
         }
@@ -286,8 +287,8 @@ impl MockEngine {
         &self.state
     }
 
-    /// The state before any event: the scenario's snapshot, with the derived limit rows when the
-    /// scenario has `quota`. `reduce_all(scenario_start, sent)` gives [`Self::state`].
+    /// The state before any event: the scenario's snapshot with expired banners removed and
+    /// limit rows derived from `quota`. `reduce_all(scenario_start, sent)` gives [`Self::state`].
     #[must_use]
     pub fn scenario_start(&self) -> Snapshot {
         self.initial.clone()
