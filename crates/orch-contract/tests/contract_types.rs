@@ -2,15 +2,19 @@
 //! set and every list non-empty round-trips unchanged; an unknown key, a missing required key
 //! and a struct field given twice are refused; a key with a default may be left out. Then the
 //! structural checks of §33: no `DisplayText` reachable from `ActionSpec`, `CommandSpec`,
-//! `TargetRef` or `StatusJson`, and the quality-strategy actions, to-do kinds, events and
-//! queries exist.
+//! `TargetRef` or `StatusJson` (in their samples, with no field left empty so that the scan sees
+//! every field, and at compile time, for the variants no sample picks), no contract name for
+//! what the 2026-12-09 isolation decision removed, and the quality-strategy actions, to-do
+//! kinds, events and queries exist.
 
 mod common;
 
 use common::checks::{decodes, obj};
 use common::samples;
 use orch_contract::*;
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::Path;
 
 #[test]
 fn every_contract_type_round_trips_and_refuses_bad_json() {
@@ -25,38 +29,279 @@ fn has_display_text(v: &Value) -> bool {
     }
 }
 
+/// The samples of the types §31 I4 keeps free of `DisplayText`, as JSON, each with the places
+/// (JSON pointers) it may leave empty. An `ActionSpec` holds exactly one of action, query and
+/// copy, so each of its three samples leaves the other two `null`; together they fill all three.
+fn display_text_free() -> [(&'static str, Value, &'static [&'static str]); 7] {
+    fn json<T: serde::Serialize>(v: &T) -> Value {
+        serde_json::to_value(v).unwrap()
+    }
+    [
+        (
+            "ActionSpec",
+            json(&samples::action_spec()),
+            &["/copy", "/query"],
+        ),
+        (
+            "ActionSpec (query)",
+            json(&samples::action_spec_query()),
+            &["/action", "/copy"],
+        ),
+        (
+            "ActionSpec (copy)",
+            json(&samples::action_spec_copy()),
+            &["/action", "/query"],
+        ),
+        ("CommandSpec", json(&samples::command_spec()), &[]),
+        (
+            "TargetRef",
+            json(&TargetRef::new(ids::Kind::Card, "C00001").unwrap()),
+            &[],
+        ),
+        ("StatusJson", json(&samples::status_json()), &[]),
+        ("ChoiceOption", json(&samples::choice_option()), &[]),
+    ]
+}
+
 #[test]
 fn no_display_text_where_the_screens_act_or_scripts_read() {
-    // §27.2 rule (4), §31 I4. The samples fill every optional field and list, so a DisplayText
-    // anywhere inside these types would show up as an object with `tainted`.
+    // §27.2 rule (4), §31 I4. A DisplayText anywhere inside these types would show up as an
+    // object with `tainted`; the next test makes sure the samples leave no field empty. An enum
+    // variant a sample does not pick is left to `display_text_cannot_compile_into_the_four_types`.
     let probe = serde_json::to_value(samples::message_ref()).unwrap();
     assert!(
         has_display_text(&probe),
         "the probe must see a DisplayText where there is one"
     );
-    for (what, v) in [
-        (
-            "ActionSpec",
-            serde_json::to_value(samples::action_spec()).unwrap(),
-        ),
-        (
-            "CommandSpec",
-            serde_json::to_value(samples::command_spec()).unwrap(),
-        ),
-        (
-            "TargetRef",
-            serde_json::to_value(TargetRef::new(ids::Kind::Card, "C00001").unwrap()).unwrap(),
-        ),
-        (
-            "StatusJson",
-            serde_json::to_value(samples::status_json()).unwrap(),
-        ),
-        (
-            "ChoiceOption",
-            serde_json::to_value(samples::choice_option()).unwrap(),
-        ),
-    ] {
+    for (what, v, _) in display_text_free() {
         assert!(!has_display_text(&v), "{what} carries a DisplayText: {v}");
+    }
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn display_text_cannot_compile_into_the_four_types() {
+    // §31 I4 at compile time: every type these four reach derives `JsonSchema` under the
+    // `schema` feature, which every workspace build has (xtask turns it on), and `DisplayText`
+    // has none (next test). So a `DisplayText` anywhere inside them does not compile, in an enum
+    // variant no sample picks too, and this stops compiling if one of them loses the derive.
+    fn i4<T: schemars::JsonSchema>() {}
+    i4::<ActionSpec>();
+    i4::<CommandSpec>();
+    i4::<TargetRef>();
+    i4::<StatusJson>();
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn display_text_has_no_json_schema() {
+    // The check above holds only while `DisplayText` has no `JsonSchema` impl. An inherent
+    // const shadows the trait's default only where its bound holds. Checked when compiling.
+    struct Probe<T: ?Sized>(std::marker::PhantomData<T>);
+    trait Fallback {
+        const HAS: bool = false;
+    }
+    impl<T: ?Sized> Fallback for Probe<T> {}
+    impl<T: ?Sized + schemars::JsonSchema> Probe<T> {
+        const HAS: bool = true;
+    }
+    const {
+        assert!(
+            Probe::<StatusJson>::HAS,
+            "the probe must see an impl where there is one"
+        );
+        assert!(
+            !Probe::<DisplayText>::HAS,
+            "DisplayText has a JsonSchema impl, so the I4 check above passes it"
+        );
+    }
+}
+
+/// The JSON pointers of the `null`s, `[]`s and `{}`s in `v`.
+fn empty_places(v: &Value, at: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Null => out.push(at.to_owned()),
+        Value::Array(a) if a.is_empty() => out.push(at.to_owned()),
+        Value::Object(m) if m.is_empty() => out.push(at.to_owned()),
+        Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                empty_places(x, &format!("{at}/{i}"), out);
+            }
+        }
+        Value::Object(m) => {
+            for (k, x) in m {
+                empty_places(x, &format!("{at}/{k}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every source file of the contract crate (`src/**/*.rs`), by its path in the crate.
+fn contract_sources() -> Vec<(String, String)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let name = p.strip_prefix(root).unwrap().display().to_string();
+                out.push((name, std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out = Vec::new();
+    walk(root, &root.join("src"), &mut out);
+    assert!(
+        out.iter().any(|(name, _)| name.ends_with("lib.rs")),
+        "no contract sources"
+    );
+    out
+}
+
+#[test]
+fn the_display_text_scan_sees_every_field() {
+    // §33: the scan above sees what a field holds only through the sample's value, and `None`,
+    // `[]` and `{}` encode the same whatever they would hold: a new `Option<DisplayText>` field
+    // whose sample is `None` would pass it. Struct literals name every field, so a new field
+    // reaches these samples, and here none may stay empty, the sub-samples inside them
+    // (`ParamSpec`, `ChoiceOption`, `EnvVar`, `EngineHealth`, `LimitRow`, `GoalStatus`,
+    // `TodoBrief`, ...) included.
+    for (what, v, may_be_empty) in display_text_free() {
+        let mut empty = Vec::new();
+        empty_places(&v, "", &mut empty);
+        empty.sort();
+        assert_eq!(
+            empty, may_be_empty,
+            "{what}: the sample leaves these empty, so the DisplayText scan cannot see what \
+             they hold; give each a value"
+        );
+    }
+    // A field must also be on the wire to be scanned: §27.1 writes `None` as `null`, so no serde
+    // attribute in the contract skips a field when encoding or flattens one (a flattened `None`
+    // writes no key at all). Nor one that encodes a field or type through another type (`with`,
+    // `into`): schemars takes that type's schema, so a `DisplayText` behind it would get past the
+    // compile-time check. And no schemars attribute: `skip`, `with` and `schema_with` hide a
+    // field's type from the compile-time check, as a serde `skip` does.
+    const OFF_WIRE: [&str; 6] = [
+        "skip",
+        "skip_serializing",
+        "skip_serializing_if",
+        "flatten",
+        "with",
+        "into",
+    ];
+    let mut seen = 0;
+    for (path, text) in contract_sources() {
+        for (line, attr) in serde_attributes(&text) {
+            seen += 1;
+            assert!(
+                !attr.contains("schemars("),
+                "{path}:{line}: `{attr}`: a schemars attribute can hide a field's type from the \
+                 compile-time check"
+            );
+            let off_wire = attr
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|w| OFF_WIRE.contains(w));
+            assert!(
+                off_wire.is_none(),
+                "{path}:{line}: `{attr}` skips, flattens or re-types a field, so the scan or the \
+                 compile-time check may not see it (§27.1 writes `None` as `null`)"
+            );
+        }
+    }
+    assert!(seen > 0, "the attribute scan found nothing");
+}
+
+/// The serde, schemars and `cfg_attr` attributes of a source file, with their line numbers:
+/// each `#[serde(`, `#[schemars(` and `#[cfg_attr(` before any `//` on its line, up to its `)]`.
+/// String literals are emptied, so that a value (`rename = "skip"`) is not read as a word.
+fn serde_attributes(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        let code = line.find("//").map_or(line, |c| &line[..c]);
+        for (at, _) in code.match_indices("#[") {
+            let rest = &text[start + at..];
+            if !["#[serde(", "#[schemars(", "#[cfg_attr("]
+                .iter()
+                .any(|p| rest.starts_with(p))
+            {
+                continue;
+            }
+            let (mut attr, mut chars, mut quoted) = (String::new(), rest.chars(), false);
+            while let Some(c) = chars.next() {
+                if quoted {
+                    match c {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => {
+                            attr.push(c);
+                            quoted = false;
+                        }
+                        _ => {}
+                    }
+                } else if c == '"' {
+                    attr.push(c);
+                    quoted = true;
+                } else {
+                    attr.push(c);
+                    if attr.ends_with(")]") {
+                        break;
+                    }
+                }
+            }
+            out.push((n + 1, attr));
+        }
+        start += line.len();
+    }
+    out
+}
+
+#[test]
+fn no_contract_name_for_what_the_isolation_decision_removed() {
+    // §33 scope note: the 2026-12-09 isolation decision removed the isolation mode
+    // (`IsolationMode`), the confirmation code (`IdentityChallenge`, `identity_confirm`) and the
+    // Claude sandbox premise, and the contract has no field, enum or value for them. Every
+    // contract name is spelled in its sources (a Rust name, a serde `rename`, an `as_str`
+    // value) and `status_schema.json` is made from them, so each name in a line (a run of
+    // letters, digits and `_.-:`) is folded to lower-case letters and digits and searched:
+    // `IdentityConfirm`, `identity_confirm`, `identity.confirm` and `sandbox_backend` all match,
+    // and so does a comment, but separate words do not run together (`tabs and boxes`). agy's
+    // `--sandbox` flag stays, but in its adapter. Not covered: another word for the same thing,
+    // a name built by a macro or split across lines, and the Mock scenarios (orch-mock's lane).
+    const REMOVED: [&str; 4] = [
+        "isolationmode",
+        "identitychallenge",
+        "identityconfirm",
+        "sandbox",
+    ];
+    let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("status_schema.json");
+    let mut files = contract_sources();
+    files.push((
+        "status_schema.json".to_owned(),
+        std::fs::read_to_string(schema).unwrap(),
+    ));
+    for (path, text) in files {
+        for (n, line) in text.lines().enumerate() {
+            for word in line.split(|c: char| !(c.is_alphanumeric() || "_.-:".contains(c))) {
+                let folded: String = word
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .flat_map(char::to_lowercase)
+                    .collect();
+                for name in REMOVED {
+                    assert!(
+                        !folded.contains(name),
+                        "{path}:{}: names `{name}`, which the 2026-12-09 isolation decision \
+                         removed (DESIGN.md §33): {line}",
+                        n + 1
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -94,6 +339,21 @@ fn proof_open_takes_only_an_artifact_id_and_replan_is_human_only() {
         .collect();
     let actions: Vec<&str> = ActionKind::ALL.iter().map(|a| a.as_str()).collect();
     assert_eq!(tags, actions);
+}
+
+#[test]
+fn proof_open_answers_one_path_and_nothing_beside_it() {
+    // §33, §27.5 proof_open and §31 I4, I5: the answer is the path of one file the engine made in
+    // its state folder, with no command, argv or text beside it for the screen to run or show.
+    let path = samples::action_result_all()
+        .into_iter()
+        .find(|r| matches!(r, ActionResult::ProofFilePath { .. }))
+        .unwrap();
+    let m = obj(&path);
+    let keys: Vec<&str> = m.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["kind", "path"]);
+    assert_eq!(m["kind"], "proof_file_path");
+    assert!(m["path"].is_string());
 }
 
 #[test]
@@ -191,12 +451,24 @@ fn the_section_27_14_extensions_exist() {
         "undo_goal",
         "skill_set_excluded",
         "skills_confirm",
+        "settings_set_list",
+        "settings_pin",
     ] {
         assert!(actions.contains(&a), "action {a}");
         if a != "skills_confirm" {
             let kind = *ActionKind::ALL.iter().find(|k| k.as_str() == a).unwrap();
             assert!(!kind.always_human_only(), "{a} is not always human-only");
         }
+        // Every action has its label key (§27.12 `action.<kind>.label`), with no args.
+        let label = format!("action.{a}.label");
+        let key = MessageKey::ALL
+            .into_iter()
+            .find(|m| m.as_str() == label)
+            .unwrap_or_else(|| panic!("{label}"));
+        assert!(
+            key.args().is_empty() && key.text_args().is_empty(),
+            "{label}"
+        );
     }
     let results: Vec<String> = samples::action_result_all()
         .iter()
@@ -263,4 +535,207 @@ fn a_brief_item_kind_is_a_todo_kind_or_another_word() {
         Value::String("weekly_digest".into())
     );
     serde_json::from_value::<BriefItemKind>(Value::Bool(true)).unwrap_err();
+}
+
+/// The message key of this name; panics on a name that is not a key.
+fn key(name: &str) -> MessageKey {
+    MessageKey::ALL
+        .into_iter()
+        .find(|k| k.as_str() == name)
+        .unwrap_or_else(|| panic!("no key {name}"))
+}
+
+/// The part after `prefix` of every key that starts with it.
+fn key_suffixes(prefix: &str) -> BTreeSet<&'static str> {
+    MessageKey::ALL
+        .iter()
+        .filter_map(|k| k.as_str().strip_prefix(prefix))
+        .collect()
+}
+
+#[test]
+fn setting_shapes_follow_the_keys() {
+    // §27.10 '목록·맵 설정 값': `quota.save_order` is the one list key and `parser.pins` the one
+    // map key; every other key holds one `Scalar` in `value`.
+    let of = |shape: SettingShape| -> Vec<&str> {
+        SettingKey::ALL
+            .iter()
+            .filter(|k| k.shape() == shape)
+            .map(|k| k.as_str())
+            .collect()
+    };
+    assert_eq!(of(SettingShape::List), ["quota.save_order"]);
+    assert_eq!(of(SettingShape::Map), ["parser.pins"]);
+    assert_eq!(of(SettingShape::Scalar).len(), SettingKey::ALL.len() - 2);
+}
+
+#[test]
+fn list_and_map_options_are_labelled_without_text() {
+    // §27.10, §27.12: a save-order option is a vendor's name (`value.vendor.<vendor>`, one key per
+    // vendor), a pin option an offering id or the parser's own choice; the role is in the
+    // option's `entry`, never in a label arg.
+    let vendors = key_suffixes("value.vendor.");
+    assert!(!vendors.is_empty());
+    for v in vendors {
+        let k = key(&format!("value.vendor.{v}"));
+        assert!(k.args().is_empty() && k.text_args().is_empty(), "{v}");
+    }
+    let offering = key("value.offering");
+    assert_eq!(
+        (offering.args(), offering.text_args()),
+        (&["offering_id"][..], &[][..])
+    );
+    let auto = key("value.pin_auto");
+    assert!(auto.args().is_empty() && auto.text_args().is_empty());
+    // The confirm title of both actions is the row's name, which takes no args.
+    for k in [SettingKey::QuotaSaveOrder, SettingKey::ParserPins] {
+        let title = key(&format!("setting.{}", k.as_str()));
+        assert!(
+            title.args().is_empty() && title.text_args().is_empty(),
+            "{k:?}"
+        );
+    }
+}
+
+#[test]
+fn settings_requests_and_rows_decode_whatever_the_shape() {
+    // The shape rule is the engine's (it answers `rejected`, `error.bad_request`) and the Mock
+    // tests', not the decoder's, so the change stays additive (note 20261212-setting-lists.md):
+    // a later decode-time refusal of these needs a breaking note.
+    let request = |params: Value| {
+        let mut m = obj(&samples::action_request());
+        m.insert("action".into(), params["kind"].clone());
+        m.insert("params".into(), params);
+        decodes::<ActionRequest>(&m)
+    };
+    let set = request(json!({"kind": "settings_set", "key": "parser.pins", "value": "agy-a"}));
+    assert_eq!(
+        set.unwrap().params,
+        ActionParams::SettingsSet {
+            key: SettingKey::ParserPins,
+            value: Scalar::Str("agy-a".into()),
+        }
+    );
+    let list = request(json!({"kind": "settings_set_list", "key": "ui.mouse", "values": ["s"]}));
+    assert_eq!(
+        list.unwrap().params,
+        ActionParams::SettingsSetList {
+            key: SettingKey::UiMouse,
+            values: vec!["s".into()],
+        }
+    );
+    // A pin names its offering or `null`, which unpins; leaving the key out is refused, so a
+    // request that forgets it cannot unpin silently.
+    let unpin = request(json!({"kind": "settings_pin", "role": "verify", "offering_id": null}));
+    assert_eq!(
+        unpin.unwrap().params,
+        ActionParams::SettingsPin {
+            role: "verify".into(),
+            offering_id: None,
+        }
+    );
+    let err = request(json!({"kind": "settings_pin", "role": "verify"})).unwrap_err();
+    assert!(err.contains("missing field `offering_id`"), "{err}");
+    // A scalar row that also carries a list decodes.
+    let mut row = obj(&samples::setting_row_list());
+    row.insert("key".into(), json!("ui.mouse"));
+    row.insert("value".into(), json!(true));
+    let r = decodes::<SettingRow>(&row).unwrap();
+    assert_eq!((r.key, r.list.len()), (SettingKey::UiMouse, 1));
+    // A row written before `list`, `map` and `entry` decodes with the defaults ...
+    let old = json!({
+        "key": "ui.mouse",
+        "scope": null,
+        "value": true,
+        "options": [{"value": true, "label": {"key": "value.on"}, "security": "neutral"}],
+        "disabled_reason": null,
+    });
+    let r: SettingRow = serde_json::from_value(old).unwrap();
+    assert!(r.list.is_empty() && r.map.is_empty() && r.options[0].entry.is_none());
+    // ... and the encoder writes them, so a scalar row says it has no list and no map.
+    let back = obj(&r);
+    assert_eq!((&back["list"], &back["map"]), (&json!([]), &json!({})));
+    let option = back["options"][0].as_object().unwrap();
+    assert_eq!(option.get("entry"), Some(&Value::Null));
+}
+
+#[test]
+fn the_doctor_answer_and_its_checks() {
+    // §27.10 '감지와 doctor 점검 항목' and §27.14: the read-only query `doctor` answers a
+    // `DoctorReport`; its codes, their levels and fixes are the ones DESIGN lists.
+    assert!(QUERIES.contains(&"doctor"));
+    let table: Vec<(&str, Level, bool)> = DOCTOR_CHECKS
+        .iter()
+        .map(|c| (c.code, c.level, c.has_fix))
+        .collect();
+    use Level::{High, Info, Warn};
+    assert_eq!(
+        table,
+        [
+            ("no_cli", High, true),
+            ("no_route", High, true),
+            ("git_missing", High, true),
+            ("secrets_perms", High, true),
+            ("login_missing", Warn, true),
+            ("credential_expiring", Warn, true),
+            ("cli_untested", Warn, false),
+            ("cli_detect_only", Info, false),
+            ("docker_unavailable", Info, false),
+        ]
+    );
+    // High first, then warn, then info: findings of one level keep this order.
+    let rank = |l: Level| match l {
+        Level::High => 0,
+        Level::Warn => 1,
+        Level::Info => 2,
+        other => panic!("no rank for {other:?}"),
+    };
+    assert!(
+        DOCTOR_CHECKS
+            .windows(2)
+            .all(|w| rank(w[0].level) <= rank(w[1].level))
+    );
+    let codes: BTreeSet<&str> = DOCTOR_CHECKS.iter().map(|c| c.code).collect();
+    assert_eq!(codes.len(), DOCTOR_CHECKS.len(), "a code twice");
+    for c in &codes {
+        for removed in ["isolation", "sandbox", "identity"] {
+            assert!(!c.contains(removed), "{c}: no isolation check (2026-12-09)");
+        }
+    }
+    // Each code has its check line, and its fix line exactly when it has a fix. Every check line
+    // is a doctor code or the blocker-only `agent_terminal`, which has a fix (`Blocker.fix` is
+    // not optional) and is no doctor code: the agent-app terminal cannot ask the doctor (§27.5).
+    let (checks, fixes) = (key_suffixes("onboard.check."), key_suffixes("onboard.fix."));
+    for c in DOCTOR_CHECKS {
+        assert!(checks.contains(c.code), "onboard.check.{}", c.code);
+        assert_eq!(fixes.contains(c.code), c.has_fix, "onboard.fix.{}", c.code);
+    }
+    let mut with_blocker = codes.clone();
+    with_blocker.insert("agent_terminal");
+    assert_eq!(checks, with_blocker);
+    assert!(!codes.contains("agent_terminal") && fixes.contains("agent_terminal"));
+    // Fixed args (§27.12): engine values only, and a line about one CLI names it.
+    let want: [(&str, &[&str]); 9] = [
+        ("no_cli", &[]),
+        ("no_route", &[]),
+        ("git_missing", &["min_version"]),
+        ("secrets_perms", &["account"]),
+        ("login_missing", &["harness"]),
+        ("credential_expiring", &["harness"]),
+        ("cli_untested", &["harness", "version"]),
+        ("cli_detect_only", &["harness"]),
+        ("docker_unavailable", &[]),
+    ];
+    for (code, args) in want {
+        let has_fix = DOCTOR_CHECKS.iter().any(|c| c.code == code && c.has_fix);
+        let lines = [Some("check"), has_fix.then_some("fix")];
+        for family in lines.into_iter().flatten() {
+            let k = key(&format!("onboard.{family}.{code}"));
+            assert_eq!(
+                (k.args(), k.text_args()),
+                (args, &[][..]),
+                "{family} {code}"
+            );
+        }
+    }
 }
