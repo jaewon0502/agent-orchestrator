@@ -105,19 +105,29 @@ fn review(claude: bool, prompt: &str) -> io::Result<&'static str> {
     }
     // DN-26: read the file cut from the diff as recorded (claude 2.1.337 Read
     // and its clean result, agy 1.5.25 read_file at DONE), with a call id.
+    // CUT_READ_EMPTY_ID sends an empty one (Claude's tool_use.id and
+    // tool_use_id "", agy's step_index ""); CUT_READ_STEP0 is agy's first
+    // step, index 0.
     if prompt.contains("CUT_READ") {
         let big = env::current_dir()?.join("zbig.txt");
         assert!(big.is_file());
+        let (id, step) = if prompt.contains("CUT_READ_EMPTY_ID") {
+            ("", r#""""#)
+        } else if prompt.contains("CUT_READ_STEP0") {
+            ("cut-1", "0")
+        } else {
+            ("cut-1", "7")
+        };
         if claude {
             println!(
-                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"cut-1","name":"Read","input":{{"file_path":{big:?}}}}}]}}}}"#
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Read","input":{{"file_path":{big:?}}}}}]}}}}"#
             );
             println!(
-                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"cut-1","is_error":false}}]}}}}"#
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","is_error":false}}]}}}}"#
             );
         } else {
             println!(
-                r#"{{"event":"step_update","step_update":{{"step_index":7,"state":"DONE","step_type":"tool","tool_info":{{"name":"read_file","parameters":{{"Path":{big:?}}}}}}}}}"#
+                r#"{{"event":"step_update","step_update":{{"step_index":{step},"state":"DONE","step_type":"tool","tool_info":{{"name":"read_file","parameters":{{"Path":{big:?}}}}}}}}}"#
             );
         }
     }

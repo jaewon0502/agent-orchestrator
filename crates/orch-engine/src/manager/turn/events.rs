@@ -236,6 +236,14 @@ fn inside(root: &Path, tool: &str, obj: &Value, arg: Arg) -> bool {
 // their path argument names. A grep over a directory reads no single file.
 const READS: [&str; 5] = ["Read", "view_file", "read_file", "Grep", "grep_search"];
 
+// The id that ties a tool call to its result, as judge.files_read keys
+// both: only a non-empty string (`if e.tool_use_id`, `if ev.id`,
+// judge.py:1132, 1140). An empty id (Claude "", agy step_index "") is no
+// id; a blank one and agy's step 0 ("0") still are.
+fn call_id(id: Option<&String>) -> Option<&String> {
+    id.filter(|id| !id.is_empty())
+}
+
 // DN-26 (judge.files_read): repository paths of the snapshot entries that
 // the path arguments name. An ambiguous form proves no read.
 fn named(root: &Path, obj: &Value, path: bool, out: &mut BTreeSet<String>) {
@@ -394,7 +402,8 @@ impl Stream {
         // with another tool or other read paths names no single call: fail
         // the turn rather than pick one report's reads (judge.files_read
         // would take the reads of every report).
-        if let Some(id) = &tool.id {
+        let id = call_id(tool.id.as_ref());
+        if let Some(id) = id {
             match self.tool_ids.get(id) {
                 Some((name, seen)) if *name == tool.name && *seen == paths => return Ok(()),
                 Some(_) => return Err(Drift),
@@ -408,7 +417,7 @@ impl Stream {
         if self.tools > self.tool_limit {
             return Err(Timeout);
         }
-        if reads && let Some(id) = &tool.id {
+        if reads && let Some(id) = id {
             self.pending.insert(id.clone(), paths);
         }
         Ok(())
@@ -419,17 +428,17 @@ impl Stream {
     // single outcome: fail the turn rather than pick one (judge.files_read
     // would take the last).
     fn done(&mut self, result: ToolResult) -> Result<(), WorkerFailure> {
-        let Some(id) = result.tool_use_id else {
+        let Some(id) = call_id(result.tool_use_id.as_ref()) else {
             return Ok(());
         };
-        if let Some(paths) = self.pending.remove(&id) {
+        if let Some(paths) = self.pending.remove(id) {
             if !result.is_error {
                 self.reads.extend(paths);
             }
-            self.resolved.insert(id, result.is_error);
+            self.resolved.insert(id.clone(), result.is_error);
         } else if self
             .resolved
-            .get(&id)
+            .get(id)
             .is_some_and(|seen| *seen != result.is_error)
         {
             return Err(Drift);
@@ -1197,6 +1206,100 @@ mod tests {
                 read(&[])
             ]
         );
+    }
+
+    #[test]
+    fn an_empty_call_id_counts_like_a_missing_one_and_step_zero_is_an_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir_all(launch.cwd.join("docs")).unwrap();
+        for name in ["a", "b"] {
+            fs::write(launch.cwd.join(format!("docs/{name}.txt")), name).unwrap();
+        }
+        launch.expected_tools = Some(["Read", "read_file"].map(String::from).into());
+        let abs = |name: &str| launch.cwd.join(name).to_str().unwrap().to_owned();
+        // Claude's Read and agy's read_file as recorded, under one call id.
+        let call = |id: Option<&str>, name: &str, file: &str| {
+            let key = if name == "Read" { "file_path" } else { "Path" };
+            EventBody::ToolUse(ToolUse {
+                id: id.map(Into::into),
+                name: name.into(),
+                input: json!({key: abs(file)}),
+            })
+        };
+        let done = |id: Option<&str>, is_error| {
+            EventBody::ToolResult(ToolResult {
+                tool_use_id: id.map(Into::into),
+                is_error,
+            })
+        };
+        let turns = |id: Option<&str>| {
+            [
+                // Claude: tool_use.id and the result's tool_use_id.
+                vec![call(id, "Read", "docs/a.txt"), done(id, false)],
+                // agy: step_index, reported when the step starts and at DONE.
+                vec![
+                    call(id, "read_file", "docs/a.txt"),
+                    call(id, "read_file", "docs/a.txt"),
+                    done(id, false),
+                ],
+                // Two calls on two files, and two outcomes, under one id.
+                vec![
+                    call(id, "Read", "docs/a.txt"),
+                    done(id, false),
+                    call(id, "Read", "docs/b.txt"),
+                    done(id, true),
+                ],
+            ]
+            .map(|events| match judged(&launch, &events) {
+                Ok(read) => Ok(read),
+                Err(Failure::Infra(e)) => Err(Some(e)),
+                Err(Failure::Task) => Err(None),
+            })
+        };
+        // judge.files_read keys a call and a result only by a truthy id
+        // (judge.py:1132, 1140): an empty one names no call, so nothing is
+        // read, each report counts and no two calls collide.
+        let empty = turns(Some(""));
+        assert_eq!(empty, turns(None));
+        let unread = |tools| Ok((tools, BTreeSet::new()));
+        assert_eq!(empty, [unread(1), unread(2), unread(2)]);
+        // agy's first step (step_index 0) and any other non-empty string,
+        // blank or not, is an id: its clean result reads the file once.
+        for id in ["0", " "] {
+            for events in [
+                vec![call(Some(id), "Read", "docs/a.txt"), done(Some(id), false)],
+                vec![
+                    call(Some(id), "read_file", "docs/a.txt"),
+                    call(Some(id), "read_file", "docs/a.txt"),
+                    done(Some(id), false),
+                ],
+            ] {
+                let read = judged(&launch, &events).ok();
+                assert_eq!(read, Some((1, ["docs/a.txt".to_owned()].into())), "{id:?}");
+            }
+        }
+        // A result under an empty id resolves no call that has one.
+        let events = [call(Some("0"), "Read", "docs/a.txt"), done(Some(""), false)];
+        assert_eq!(judged(&launch, &events).ok(), Some((1, BTreeSet::new())));
+    }
+
+    #[test]
+    fn an_empty_result_id_resolves_no_call_even_one_pending_under_it() {
+        // Each side drops an empty id on its own, as judge.files_read's two
+        // filters do (judge.py:1132, 1140), so a call that got past the
+        // first still reads nothing.
+        let mut s = Stream::new(Role::R0, Duration::from_secs(600));
+        s.initialized = true;
+        s.pending
+            .insert(String::new(), ["docs/a.txt".to_owned()].into());
+        let empty = ToolResult {
+            tool_use_id: Some(String::new()),
+            is_error: false,
+        };
+        assert_eq!(s.done(empty), Ok(()));
+        assert!(s.reads.is_empty() && s.resolved.is_empty());
     }
 
     #[test]

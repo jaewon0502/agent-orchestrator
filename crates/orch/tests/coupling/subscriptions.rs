@@ -434,8 +434,18 @@ fn exercise(harness: &str) {
     let cut = git.collect_tree(&source, &CollectOpts::default()).unwrap();
     let cut_diff = git.diff_text::<&str>(&start, &cut, &[]).unwrap();
     assert_eq!(review_of("", &cut, &cut_diff), Err(Unverified));
+    // An empty call id names no call (judge.files_read, `if ev.id`).
+    assert_eq!(
+        review_of("CUT_READ_EMPTY_ID", &cut, &cut_diff),
+        Err(Unverified)
+    );
     let (verdict, _) = review_of("CUT_READ", &cut, &cut_diff).unwrap();
     assert!(verdict.pass);
+    if !claude {
+        // agy's first step, index 0, is an id like any other.
+        let (verdict, _) = review_of("CUT_READ_STEP0", &cut, &cut_diff).unwrap();
+        assert!(verdict.pass);
+    }
     if claude {
         assert_eq!(review("WRONG_MODEL"), Err(Drift));
     } else {
