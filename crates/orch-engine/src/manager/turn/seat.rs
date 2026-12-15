@@ -54,16 +54,28 @@ impl Seat {
         Ok(Some(seat))
     }
 
+    // A home or lock that changed under the lease breaks the worker and
+    // judge memory separation. Report drift, never a missing login, which
+    // would only ask for a new login or move on to the next seat.
     pub fn check(&self) -> Result<(), WorkerFailure> {
-        let metadata = self.lock.metadata().map_err(|_| Transient)?;
+        let metadata = self.lock.metadata().map_err(|_| Drift)?;
         if !self.path.parent().is_some_and(|p| owned(p, true))
-            || identity(&self.path, true)? != self.identity
-            || identity(&self.path.with_extension("lock"), false)?
-                != (metadata.dev(), metadata.ino())
+            || identity(&self.path, true) != Ok(self.identity)
+            || identity(&self.path.with_extension("lock"), false)
+                != Ok((metadata.dev(), metadata.ino()))
         {
             return Err(Drift);
         }
         Ok(())
+    }
+}
+
+impl Drop for Seat {
+    // Release the lock itself, not only this descriptor. A thread between
+    // fork and exec holds a copy of every descriptor, and the flock lasts
+    // until the last copy closes, so the next turn would see a busy seat.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
     }
 }
 
@@ -73,18 +85,48 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
-    #[test]
-    fn an_earlier_lease_never_authorizes_a_replacement() {
+    fn seats() -> (tempfile::TempDir, StatePaths, PathBuf) {
         let temp = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap();
         let paths = StatePaths::new(temp.path().to_owned());
         let root = paths.root.join("agy-homes");
-        let slot = root.join("1");
-        for path in [&root, &slot] {
+        for path in [&root, &root.join("1")] {
             fs::DirBuilder::new().mode(0o700).create(path).unwrap();
         }
+        (temp, paths, root)
+    }
+
+    #[test]
+    fn a_dropped_lease_frees_the_seat_while_a_descriptor_copy_lives() {
+        let (_temp, paths, _) = seats();
+        let lease = Seat::acquire(&paths, 1).unwrap().unwrap();
+        // Another thread between fork and exec holds a copy like this one.
+        let copy = lease.lock.try_clone().unwrap();
+        drop(lease);
+        assert!(Seat::acquire(&paths, 1).unwrap().is_some());
+        drop(copy);
+    }
+
+    #[test]
+    fn a_home_or_lock_changed_under_the_lease_is_drift_not_a_lost_login() {
+        let (_temp, paths, root) = seats();
+        let lease = Seat::acquire(&paths, 1).unwrap().unwrap();
+        fs::rename(root.join("1"), root.join("away")).unwrap();
+        assert_eq!(lease.check(), Err(Drift));
+        fs::rename(root.join("away"), root.join("1")).unwrap();
+        lease.check().unwrap();
+        fs::set_permissions(root.join("1.lock"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(lease.check(), Err(Drift));
+        fs::remove_file(root.join("1.lock")).unwrap();
+        assert_eq!(lease.check(), Err(Drift));
+    }
+
+    #[test]
+    fn an_earlier_lease_never_authorizes_a_replacement() {
+        let (_temp, paths, root) = seats();
+        let slot = root.join("1");
         let lease = Seat::acquire(&paths, 1).unwrap().unwrap();
         assert!(Seat::acquire(&paths, 1).unwrap().is_none());
         fs::rename(&slot, root.join("old")).unwrap();
@@ -94,7 +136,7 @@ mod tests {
         let lease = Seat::acquire(&paths, 1).unwrap().unwrap();
         fs::rename(root.join("1.lock"), root.join("moved")).unwrap();
         symlink(root.join("moved"), root.join("1.lock")).unwrap();
-        assert!(lease.check().is_err());
+        assert_eq!(lease.check(), Err(Drift));
         assert!(Seat::acquire(&paths, 1).is_err());
         assert!(Seat::acquire(&paths, 9).is_err());
     }

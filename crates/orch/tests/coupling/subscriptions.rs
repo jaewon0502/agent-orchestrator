@@ -265,19 +265,22 @@ fn exercise(harness: &str) {
         ("A3", "AUTH_FAILURE", LoginRequired),
         ("A4", "TAMPER", Drift),
         ("A5", "BAD_INIT", Drift),
-        (
-            "A6",
-            "QUOTA",
-            if claude {
-                LimitUntil(1_950_000_000)
-            } else {
-                LimitReached
-            },
-        ),
     ] {
         assert_eq!(worker(attempt, case), WorkResult::Infra(reason), "{case}");
         assert!(wip(attempt).is_none());
     }
+    // The Claude fixture reports a reset one hour after its own clock.
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    let quota = worker("A6", "QUOTA");
+    assert!(
+        if claude {
+            matches!(quota, WorkResult::Infra(LimitUntil(t)) if (now + 3600..now + 3900).contains(&t))
+        } else {
+            quota == WorkResult::Infra(LimitReached)
+        },
+        "{quota:?}"
+    );
+    assert!(wip("A6").is_none());
     if !claude {
         fs::write(&mode, "ready").unwrap();
         assert_eq!(worker("A7", "THROTTLED"), WorkResult::Infra(AgyQuotaLeft));

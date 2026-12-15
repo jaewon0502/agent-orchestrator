@@ -4,8 +4,10 @@ use orch_adapter_claude::ClaudeAdapter;
 use orch_harness::{
     Credential, EventBody, Init, Launch, LaunchSpec, McpServer, Role, Stdin, WorkerAdapter, version,
 };
+use regex::Regex;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 fn spec(role: Role) -> LaunchSpec {
     let root = Path::new("/orch-test");
@@ -236,6 +238,242 @@ fn r1_denials_cover_unusual_paths_and_the_resolved_worktree() {
         request.write_deny = vec![bad.to_owned()];
         assert!(ClaudeAdapter.build_launch(&request).is_err());
     }
+}
+
+// An absolute Read deny pattern as a gitignore-style matcher reads it: `**`
+// crosses folders, `*` and `?` stay in one name, `[...]` is one listed character.
+// `fold` reads it case-insensitively, as node-ignore does by default.
+fn read_pattern(rule: &str, fold: bool) -> Option<Regex> {
+    let glob = rule.strip_prefix("Read(/")?.strip_suffix(')')?;
+    let mut text = String::from(if fold { "(?i)^" } else { "^" });
+    let mut chars = glob.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' if chars.next_if_eq(&'*').is_some() => text.push_str(".*"),
+            '*' => text.push_str("[^/]*"),
+            '?' => text.push_str("[^/]"),
+            '[' => {
+                text.push('[');
+                for d in chars.by_ref().take_while(|&d| d != ']') {
+                    text.push_str(&regex::escape(&d.to_string()));
+                }
+                text.push(']');
+            }
+            _ => text.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    text.push('$');
+    Regex::new(&text).ok()
+}
+
+// A rule that names the path or a folder above it hides the path.
+fn denied_as(launch: &Launch, path: &str, fold: bool) -> bool {
+    let cfg = settings(launch);
+    let rules: Vec<Regex> = cfg["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| read_pattern(v.as_str().unwrap(), fold))
+        .collect();
+    Path::new(path)
+        .ancestors()
+        .any(|p| rules.iter().any(|r| r.is_match(p.to_str().unwrap())))
+}
+
+// Hidden even by a matcher that keeps case, so hidden by either kind.
+fn read_denied(launch: &Launch, path: &str) -> bool {
+    denied_as(launch, path, false)
+}
+
+// Readable even by a matcher that folds case, so readable by either kind.
+fn read_open(launch: &Launch, path: &str) -> bool {
+    !denied_as(launch, path, true)
+}
+
+// The engine's own layout: the worktree is <state>/worktrees/<attempt> and the
+// turn's private files are in <state>/turn-*. The spec names no manager root.
+fn installed(role: Role, attempt: &str) -> (LaunchSpec, PathBuf) {
+    let root = Path::new("/orch-test/account/.local/state/agent-orchestrator");
+    let mut request = spec(role);
+    request.exe = root.join("cli/claude/2.1.337/claude");
+    request.workdir = root.join("worktrees").join(attempt);
+    let turn = root.join("turn-1");
+    request.home = turn.join("home");
+    request.state_dir = turn.join("state");
+    request.tmpdir = turn.join("tmp");
+    request.git_config_global = turn.join("gitconfig");
+    (request, root.to_owned())
+}
+
+const MANAGER_DATA: &[&str] = &[
+    "orch.db",
+    "orch.db-wal",
+    "orch.db-shm",
+    "repos/R1.git/config",
+    "cli/claude/2.1.337/claude",
+    "agy-homes/1/.gemini/oauth_creds.json",
+    "codex-homes/C1/auth.json",
+    "sockets/human/orch.sock",
+    "logs/manager.log",
+];
+
+#[test]
+fn default_install_hides_manager_data_and_other_attempts_but_not_the_own_worktree() {
+    for role in [Role::R1, Role::R0] {
+        let (request, root) = installed(role, "A12");
+        let launch = ClaudeAdapter.build_launch(&request).unwrap();
+        assert!(ClaudeAdapter.precheck(&launch).is_empty());
+        assert!(!launch.env.keys().any(|k| k.starts_with("ORCH_")));
+        let under = |rel: &str| root.join(rel).to_str().unwrap().to_owned();
+        let others = [
+            "worktrees/A1/notes.txt",
+            "worktrees/A2",
+            "worktrees/A120/tests/test_x.py",
+            "worktrees/A13",
+            "worktrees/A12-old",
+            "worktrees/B12",
+        ];
+        for rel in MANAGER_DATA.iter().chain(&others) {
+            assert!(read_denied(&launch, &under(rel)), "{role:?} {rel}");
+        }
+        for rel in [
+            "worktrees/A12",
+            "worktrees/A12/src/lib.rs",
+            "turn-1/tmp/out",
+        ] {
+            assert!(read_open(&launch, &under(rel)), "{role:?} {rel}");
+        }
+    }
+}
+
+#[test]
+fn manager_roots_come_from_the_engine_environment_and_never_reach_the_child() {
+    let mut request = spec(Role::R1);
+    request.workdir = "/orch-data/state/worktrees/A7".into();
+    request
+        .source_env
+        .insert("ORCH_STATE_DIR".into(), "/orch-data/state/".into());
+    request
+        .source_env
+        .insert("ORCH_CONTROL_DIR".into(), "/orch-data/control".into());
+    let launch = ClaudeAdapter.build_launch(&request).unwrap();
+    assert!(ClaudeAdapter.precheck(&launch).is_empty());
+    assert!(!launch.env.keys().any(|k| k.starts_with("ORCH_")));
+    for rel in MANAGER_DATA.iter().chain(&["worktrees/A8/notes.txt"]) {
+        assert!(
+            read_denied(&launch, &format!("/orch-data/state/{rel}")),
+            "{rel}"
+        );
+    }
+    for path in [
+        "/orch-data/control/policy.toml",
+        "/orch-test/account/.config/agent-orchestrator/policy.toml",
+        "/orch-test/account/.local/state/agent-orchestrator/orch.db",
+    ] {
+        assert!(read_denied(&launch, path), "{path}");
+    }
+    assert!(read_open(
+        &launch,
+        "/orch-data/state/worktrees/A7/notes.txt"
+    ));
+    // Precheck rebuilds the rules from the same roots, not from defaults.
+    let mut changed = launch.clone();
+    changed.link_guard.clear();
+    assert!(!ClaudeAdapter.precheck(&changed).is_empty());
+    let mut changed = launch;
+    let mut cfg = settings(&changed);
+    cfg["permissions"]["deny"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|v| !v.as_str().unwrap().contains("orch.db"));
+    changed
+        .files
+        .insert(changed.watched_files[0].clone(), cfg.to_string());
+    assert!(problem(&changed, "settings_invalid"));
+    // A judge snapshot outside the state root: the whole root is hidden.
+    let mut judge = spec(Role::R0);
+    judge.source_env = request.source_env;
+    let launch = ClaudeAdapter.build_launch(&judge).unwrap();
+    assert!(ClaudeAdapter.precheck(&launch).is_empty());
+    for path in [
+        "/orch-data/state/worktrees/A7/notes.txt",
+        "/orch-data/state",
+    ] {
+        assert!(read_denied(&launch, path), "{path}");
+    }
+}
+
+#[test]
+fn manager_rules_match_unusual_and_resolved_spellings_of_the_state_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("caf\u{e9} [1]").join("state");
+    std::fs::create_dir_all(real.join("worktrees/A3")).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real = real.canonicalize().unwrap();
+    let mut request = spec(Role::R1);
+    request.workdir = real.join("worktrees/A3");
+    request
+        .source_env
+        .insert("ORCH_STATE_DIR".into(), link.to_str().unwrap().into());
+    let launch = ClaudeAdapter.build_launch(&request).unwrap();
+    assert!(ClaudeAdapter.precheck(&launch).is_empty());
+    // No escape is documented: a bracket in the path is widened to `?`.
+    let deny = settings(&launch)["permissions"]["deny"].to_string();
+    assert!(deny.contains("caf\u{e9} ?1?/state/orch.db") && !deny.contains("[1]"));
+    for root in [&real, &link] {
+        let text = root.to_str().unwrap();
+        for form in [text.nfc().collect::<String>(), text.nfd().collect()] {
+            for rel in ["orch.db", "repos/R1.git/HEAD", "worktrees/A4/x"] {
+                assert!(
+                    read_denied(&launch, &format!("{form}/{rel}")),
+                    "{form} {rel}"
+                );
+            }
+            assert!(read_open(&launch, &format!("{form}/worktrees/A3/x")));
+        }
+    }
+}
+
+#[test]
+fn state_layouts_the_rules_cannot_express_refuse_to_launch() {
+    let refused = |workdir: &str, key: &str, value: &str| {
+        let mut request = spec(Role::R1);
+        request.workdir = workdir.into();
+        request
+            .source_env
+            .insert("ORCH_CONTROL_DIR".into(), "/orch-data/control".into());
+        request
+            .source_env
+            .insert("ORCH_STATE_DIR".into(), "/orch-data/state".into());
+        request.source_env.insert(key.into(), value.into());
+        ClaudeAdapter.build_launch(&request).is_err()
+    };
+    let state = "/orch-data/state";
+    for workdir in [
+        state,
+        "/orch-data/state/worktrees",
+        "/orch-data/state/repos/R1",
+        "/orch-data/state/agy-homes/1/work",
+        "/orch-data/state/worktrees/A.1",
+        "/orch-data/state/worktrees/caf\u{e9}",
+        "/orch-data/control/work",
+    ] {
+        assert!(refused(workdir, "ORCH_STATE_DIR", state), "{workdir}");
+    }
+    let work = "/orch-data/state/worktrees/A1";
+    for key in ["ORCH_STATE_DIR", "ORCH_CONTROL_DIR"] {
+        for value in [
+            "",
+            "/",
+            "relative/dir",
+            "/orch-data/../state",
+            "/orch-data/a\nb",
+        ] {
+            assert!(refused(work, key, value), "{key}={value:?}");
+        }
+    }
+    assert!(!refused(work, "ORCH_STATE_DIR", state));
 }
 
 fn init(fixture: &str, launch: &Launch) -> Init {

@@ -29,6 +29,18 @@ type Observer<G> = fn(&Path, &str, &str, &Path, u32) -> Option<G>;
 
 const PROBE_BUDGET: Duration = Duration::from_secs(30);
 const USAGE: &[&str] = &["usage", "--output-format", "json"];
+// envbuild.MANAGER_GITCONFIG: git that a CLI runs during a turn gets no
+// credential helper, hooks or fsmonitor by default. A repository's own
+// config can still turn them on: a guard rail for the turn, not a sandbox.
+const GITCONFIG: &[u8] = b"\
+# Written by agent-orchestrator. Workers use this file as GIT_CONFIG_GLOBAL.
+# No credential.helper on purpose (DESIGN 7.2).
+[core]
+\thooksPath = /dev/null
+\tfsmonitor = false
+[credential]
+\thelper =
+";
 
 /// Home checks and quota parsing belong to the agy adapter. The engine
 /// enforces their ordering relative to the lease and child process.
@@ -400,7 +412,7 @@ impl<A: WorkerAdapter> Session<A> {
                 .create(dir)
                 .map_err(|_| Transient)?;
         }
-        create(&spec.git_config_global, b"[credential]\n\thelper =\n")?;
+        create(&spec.git_config_global, GITCONFIG)?;
         spec.effort = req.effort.map(str::to_owned);
         spec.stream_input = true;
         spec.write_deny = req.write_deny.to_vec();

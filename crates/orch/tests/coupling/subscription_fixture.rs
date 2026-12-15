@@ -52,7 +52,7 @@ fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
             "accept-edits"
         };
         println!(
-            r#"{{"event":"init","init":{{"cwd":{cwd:?},"model":"test-model","version":"1.5.25","permission_mode":"{mode}","sandbox_available":true}}}}"#
+            r#"{{"event":"init","init":{{"cwd":{cwd:?},"model":"test-model","version":"1.5.25","permission_mode":"{mode}","tools":["view_file","write_to_file","run_command"],"sandbox_available":true}}}}"#
         );
     }
     Ok(())
@@ -225,8 +225,14 @@ fn main() -> io::Result<()> {
     }
     if prompt.contains("QUOTA") || prompt.contains("THROTTLED") {
         if claude {
+            // A plausible window resets within a month of now.
+            let reset = std::time::UNIX_EPOCH
+                .elapsed()
+                .map_err(io::Error::other)?
+                .as_secs()
+                + 3600;
             println!(
-                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":1950000000}}}}"#
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset}}}}}"#
             );
         } else {
             if prompt.contains("MAPPED_QUOTA") {
