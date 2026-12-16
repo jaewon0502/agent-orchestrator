@@ -1,0 +1,361 @@
+//! S5b 2-alpha α08b: the event feed (DESIGN.md §27.6, PORTING.md O4). After every refresh the
+//! events sent take the last snapshot to the new one with the contract's own reducer ("snapshot N
+//! + the events after it = the next snapshot"), `seq` rising by one per event.
+
+use orch_contract::{
+    EngineState, GoalPhase, LeaseState, Snapshot, UxEvent, UxEventBody, reduce, reduce_all,
+};
+use orch_engine::uxview::{Catchup, Feed, RING};
+
+use super::{DAY, Db, NOW, assert_could_send, db, facts, ids};
+
+fn kind(e: &UxEvent) -> String {
+    let v = serde_json::to_value(&e.body).expect("encodes");
+    v["kind"].as_str().expect("kind").to_owned()
+}
+
+fn kinds(events: &[UxEvent]) -> Vec<String> {
+    events.iter().map(kind).collect()
+}
+
+fn start(db: &Db) -> Feed {
+    Feed::start(&db.conn, &facts(), NOW).expect("start")
+}
+
+/// Refresh at `now` and check what was sent: numbered from the last `seq` on, from this run, no
+/// resync, and reducing to the feed's new snapshot, which itself could be sent.
+#[track_caller]
+fn step(db: &Db, feed: &mut Feed, now: f64) -> Vec<UxEvent> {
+    let before = feed.snapshot().clone();
+    let sent = feed.refresh(&db.conn, &facts(), now).expect("refresh");
+    let Catchup::Events(events) = feed.since(before.seq) else {
+        panic!("a screen one refresh behind resyncs")
+    };
+    assert_eq!(events.len(), sent);
+    for (n, e) in (before.seq + 1..).zip(&events) {
+        assert_eq!(
+            (e.seq, e.run_id.as_str(), e.at),
+            (n, "run-1", now),
+            "{}",
+            kind(e)
+        );
+        assert_ne!(kind(e), "resync_required", "{:?}", e.body);
+    }
+    let reduced = reduce_all(&before, &events).expect("the events apply");
+    assert_eq!(
+        &reduced,
+        feed.snapshot(),
+        "snapshot N + its events = snapshot N+1"
+    );
+    assert_could_send(feed.snapshot());
+    events
+}
+
+fn set(db: &Db, sql: &str) {
+    db.conn.execute(sql, []).expect(sql);
+}
+
+#[test]
+fn nothing_written_sends_nothing() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    let mut feed = start(&db);
+    assert_eq!(feed.seq(), 0);
+    assert_eq!(feed.snapshot().goals.len(), 1);
+    assert!(step(&db, &mut feed, NOW).is_empty());
+    assert!(
+        step(&db, &mut feed, NOW + 60.0).is_empty(),
+        "time alone changes nothing"
+    );
+    assert_eq!(feed.seq(), 0);
+    assert_eq!(feed.since(0), Catchup::Events(Vec::new()));
+}
+
+#[test]
+fn a_run_of_writes_replays_to_the_same_snapshot() {
+    let mut db = db();
+    let mut feed = start(&db);
+    let first = feed.snapshot().clone();
+    let mut all = Vec::new();
+
+    db.goal("G00001", "needs_cards", "Build the login page");
+    let sent = step(&db, &mut feed, NOW + 1.0);
+    assert_eq!(kinds(&sent), ["goal_upsert"]);
+    all.extend(sent);
+
+    db.card("C00001", "G00001", "waiting", None, NOW + 2.0);
+    db.card("C00002", "G00001", "waiting", None, NOW + 2.0);
+    set(
+        &db,
+        "UPDATE goals SET state = 'active', updated_at = 30.0 WHERE id = 'G00001'",
+    );
+    let sent = step(&db, &mut feed, NOW + 2.0);
+    assert_eq!(
+        kinds(&sent),
+        ["goal_phase", "goal_upsert", "card_upsert", "card_upsert"],
+        "the phase moves by goal_phase, the rest of the row by goal_upsert"
+    );
+    let UxEventBody::GoalPhase { phase, prev, .. } = &sent[0].body else {
+        unreachable!()
+    };
+    assert_eq!((*prev, *phase), (GoalPhase::Planning, GoalPhase::Running));
+    all.extend(sent);
+
+    db.stop("card", Some("C00002"), NOW + 3.0);
+    all.extend(step(&db, &mut feed, NOW + 3.0));
+    db.pause(NOW + 4.0);
+    all.extend(step(&db, &mut feed, NOW + 4.0));
+    db.stop("all", None, NOW + 5.0);
+    let sent = step(&db, &mut feed, NOW + 5.0);
+    assert_eq!(
+        ids(&feed.snapshot().todo.decide_now),
+        ["resume_all:all", "resume_scope:C00002"]
+    );
+    all.extend(sent);
+    db.clear_stops(NOW + 6.0);
+    set(&db, "DELETE FROM kv WHERE key = 'paused'");
+    let sent = step(&db, &mut feed, NOW + 6.0);
+    assert!(feed.snapshot().todo.decide_now.is_empty());
+    assert_eq!(feed.snapshot().engine.state, EngineState::Running);
+    all.extend(sent);
+
+    set(
+        &db,
+        "UPDATE cards SET state = 'running' WHERE id = 'C00001'",
+    );
+    db.attempt("A00001", "C00001", NOW + 6.0, None);
+    all.extend(step(&db, &mut feed, NOW + 7.0));
+    assert_eq!(feed.snapshot().counters.running, 1);
+
+    set(
+        &db,
+        "UPDATE cards SET state = 'held', hold_kind = 'blocked', updated_at = 1765400008.0 \
+         WHERE id = 'C00001'",
+    );
+    set(
+        &db,
+        "UPDATE attempts SET ended_at = 1765400008.0 WHERE id = 'A00001'",
+    );
+    all.extend(step(&db, &mut feed, NOW + 8.0));
+    assert_eq!(ids(&feed.snapshot().todo.decide_now), ["unhold:C00001"]);
+
+    set(
+        &db,
+        "UPDATE cards SET state = 'merged', hold_kind = NULL WHERE id = 'C00001'",
+    );
+    db.merge("M00001", "C00001", NOW + 9.0);
+    all.extend(step(&db, &mut feed, NOW + 9.0));
+    assert_eq!(feed.snapshot().counters.merged_today, 1);
+
+    // Twenty newer merges push C00001 out of the snapshot (§27.1).
+    for n in 0..20 {
+        let id = format!("C{:05}", 100 + n);
+        #[allow(clippy::cast_precision_loss)]
+        db.card(&id, "G00001", "merged", None, NOW + 10.0 + n as f64);
+    }
+    let sent = step(&db, &mut feed, NOW + 30.0);
+    assert!(kinds(&sent).contains(&"card_removed".to_owned()));
+    assert!(feed.snapshot().cards.iter().all(|c| c.card_id != "C00001"));
+    all.extend(sent);
+
+    assert_eq!(
+        reduce_all(&first, &all).expect("every event applies"),
+        *feed.snapshot(),
+        "the run's first snapshot and all its events"
+    );
+    assert_eq!(feed.seq(), i64::try_from(all.len()).unwrap());
+}
+
+#[test]
+fn a_row_that_moves_up_is_sent_again_from_there_with_its_version() {
+    let mut db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "waiting", None, 50.0);
+    db.card("C00002", "G00001", "waiting", None, 50.0);
+    db.stop("card", Some("C00001"), NOW + 1.0);
+    db.stop("card", Some("C00002"), NOW + 2.0);
+    let mut feed = start(&db);
+    // A full stop is high: it goes before the two warn rows, which the reducer cannot do in
+    // place, so they leave and come back after it.
+    db.stop("all", None, NOW + 3.0);
+    let sent = step(&db, &mut feed, NOW + 3.0);
+    assert_eq!(
+        kinds(&sent),
+        [
+            "engine_health",
+            "todo_removed",
+            "todo_removed",
+            "todo_upsert",
+            "todo_upsert",
+            "todo_upsert",
+            "counters"
+        ]
+    );
+    assert!(
+        feed.snapshot()
+            .todo
+            .decide_now
+            .iter()
+            .all(|i| i.version == 1),
+        "a row sent again is the same row"
+    );
+}
+
+#[test]
+fn the_managers_facts_and_a_new_day_are_sent_without_a_write() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "merged", None, 50.0);
+    db.merge("M00001", "C00001", NOW);
+    let mut feed = start(&db);
+    assert_eq!(feed.snapshot().counters.merged_today, 1);
+
+    let mut lost = facts();
+    lost.lease = LeaseState::Lost;
+    let before = feed.snapshot().clone();
+    assert_eq!(
+        feed.refresh(&db.conn, &lost, NOW + 1.0).expect("refresh"),
+        1
+    );
+    let Catchup::Events(sent) = feed.since(before.seq) else {
+        panic!("resync")
+    };
+    assert_eq!(kinds(&sent), ["engine_health"]);
+    assert_eq!(
+        feed.snapshot().engine.paused_reason.as_deref(),
+        Some("lease_lost")
+    );
+    assert_eq!(&reduce_all(&before, &sent).unwrap(), feed.snapshot());
+
+    let back = step(&db, &mut feed, NOW + 2.0);
+    assert_eq!(kinds(&back), ["engine_health"]);
+    let sent = step(&db, &mut feed, NOW + DAY);
+    assert_eq!(kinds(&sent), ["counters"]);
+    assert_eq!(feed.snapshot().counters.merged_today, 0);
+}
+
+#[test]
+fn a_change_no_event_carries_asks_the_screens_to_resync() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.goal("G00002", "active", "Goal");
+    let mut feed = start(&db);
+    set(
+        &db,
+        "UPDATE goals SET state = 'someday' WHERE id = 'G00001'",
+    );
+    let before = feed.snapshot().clone();
+    assert_eq!(
+        feed.refresh(&db.conn, &facts(), NOW + 1.0)
+            .expect("refresh"),
+        1
+    );
+    let Catchup::Events(sent) = feed.since(before.seq) else {
+        panic!("one refresh behind")
+    };
+    assert_eq!(
+        sent.iter().map(|e| (e.seq, &e.body)).collect::<Vec<_>>(),
+        [(
+            1,
+            &UxEventBody::ResyncRequired {
+                reason: "goal_removed".to_owned()
+            }
+        )],
+        "no event removes a goal"
+    );
+    assert!(reduce(&before, &sent[0]).is_err());
+    let now: Vec<&str> = feed
+        .snapshot()
+        .goals
+        .iter()
+        .map(|g| g.goal_id.as_str())
+        .collect();
+    assert_eq!(now, ["G00002"], "the snapshot a resyncing screen fetches");
+    assert_eq!(feed.seq(), 1);
+}
+
+#[test]
+fn a_screen_further_behind_than_the_ring_resyncs() {
+    let mut db = db();
+    let mut feed = start(&db);
+    let mut at = NOW;
+    // Each pause and each resume sends a few events; RING of them is more than enough.
+    for _ in 0..RING {
+        if feed.seq() > i64::try_from(RING).unwrap() + 5 {
+            break;
+        }
+        at += 1.0;
+        db.pause(at);
+        step(&db, &mut feed, at);
+        at += 1.0;
+        set(&db, "DELETE FROM kv WHERE key = 'paused'");
+        step(&db, &mut feed, at);
+    }
+    let last = feed.seq();
+    let ring = i64::try_from(RING).unwrap();
+    assert!(last > ring + 5, "{last} events");
+    let Catchup::Events(kept) = feed.since(last - ring) else {
+        panic!("the ring keeps {RING} events")
+    };
+    assert_eq!(kept.len(), RING);
+    assert_eq!(kept.first().map(|e| e.seq), Some(last - ring + 1));
+    let resync = |seq| match feed.since(seq) {
+        Catchup::Resync(e) => match e.body {
+            UxEventBody::ResyncRequired { reason } => (e.seq, reason),
+            other => panic!("{other:?}"),
+        },
+        Catchup::Events(e) => panic!("{} events", e.len()),
+    };
+    assert_eq!(resync(last - ring - 1), (last, "ring_overflow".to_owned()));
+    assert_eq!(resync(0), (last, "ring_overflow".to_owned()));
+    assert_eq!(resync(last + 1), (last, "ahead".to_owned()));
+    let Catchup::Events(tail) = feed.since(last - 3) else {
+        panic!("three behind")
+    };
+    assert_eq!(
+        tail.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [last - 2, last - 1, last]
+    );
+}
+
+#[test]
+fn a_snapshot_could_also_be_built_again_from_the_database() {
+    let mut db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "waiting", None, 50.0);
+    let mut feed = start(&db);
+    db.stop("card", Some("C00001"), NOW + 1.0);
+    step(&db, &mut feed, NOW + 1.0);
+    let mut again = facts();
+    again.seq = feed.seq();
+    let built: Snapshot = db.snap(&again, &mut orch_engine::uxview::TodoVersions::new());
+    let mut held = feed.snapshot().clone();
+    held.at = built.at;
+    assert_eq!(held, built, "the feed's snapshot is the database's");
+}
+
+#[test]
+fn a_write_on_another_connection_is_seen() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "waiting", None, 50.0);
+    let mut feed = start(&db);
+    // The socket thread or an `orch` command commits on its own connection (decision 29).
+    let other = orch_store::open(db._dir.path().join("orch.db")).expect("open");
+    other
+        .execute(
+            "INSERT INTO stops(scope, target, created_at) VALUES ('card', 'C00001', ?)",
+            [NOW + 1.0],
+        )
+        .expect("stop");
+    let sent = step(&db, &mut feed, NOW + 1.0);
+    assert!(
+        kinds(&sent).contains(&"todo_upsert".to_owned()),
+        "{:?}",
+        kinds(&sent)
+    );
+    assert_eq!(
+        ids(&feed.snapshot().todo.decide_now),
+        ["resume_scope:C00001"]
+    );
+}

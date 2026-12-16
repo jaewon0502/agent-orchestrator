@@ -8,9 +8,12 @@
 //! orchestration view, no milestones and the `feature` playbook. Later 2-alpha items fill them
 //! from schema 4 (α14, α15) and keep the projection in memory (α08b).
 
+mod diff;
+mod feed;
 mod snapshot;
 mod todo;
 
+pub use feed::{Catchup, Feed, RING};
 pub use snapshot::{RECENT_MERGED, snapshot};
 pub use todo::TodoVersions;
 

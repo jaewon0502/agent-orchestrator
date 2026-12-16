@@ -14,6 +14,9 @@ use std::collections::BTreeMap;
 
 use tempfile::TempDir;
 
+#[path = "uxview/feed.rs"]
+mod feed;
+
 const NOW: f64 = 1_765_400_000.0;
 const DAY: f64 = 86_400.0;
 
