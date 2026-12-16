@@ -26,6 +26,8 @@ pub enum StoreError {
     },
     /// An id argument of the wrong kind, such as a card id where an event id belongs.
     BadId(String),
+    /// An argument the query refuses, such as a full stop with a target.
+    Invalid(&'static str),
 }
 
 impl fmt::Display for StoreError {
@@ -43,6 +45,7 @@ impl fmt::Display for StoreError {
                 write!(f, "{table}.{column} of {id} is not the JSON orch wrote")
             }
             Self::BadId(text) => write!(f, "not an id of that kind: {text:?}"),
+            Self::Invalid(why) => f.write_str(why),
         }
     }
 }
