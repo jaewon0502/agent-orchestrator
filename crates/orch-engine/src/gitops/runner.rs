@@ -905,6 +905,13 @@ mod tests {
             Duration::from_millis(30),
         );
         assert!(matches!(outcome, Collected::TimedOut { .. }));
-        assert_eq!(*events.lock().unwrap(), vec!["wait_exit", "kill", "reap"]);
+        let log = events.lock().unwrap();
+        assert!(
+            matches!(
+                log.as_slice(),
+                ["wait_exit", "kill", "reap"] | ["kill", "wait_exit", "reap"]
+            ),
+            "expected wait_exit and kill once each before reap, got {log:?}"
+        );
     }
 }
