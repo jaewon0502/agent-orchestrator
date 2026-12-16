@@ -66,21 +66,35 @@ fn a_row_without_a_ref_writes_no_key_and_an_older_peer_reads_it() {
     serde_json::from_value::<TodoItemBeforeProof>(v.clone()).unwrap();
     assert_eq!(serde_json::from_value::<TodoItem>(v).unwrap(), row);
 
-    // The same holds inside what the engine sends: a `todo_upsert` event and a snapshot's board.
+    // The same holds inside what the engine sends: a `todo_upsert` event and a snapshot's board
+    // when the connection's contract version differs from `CONTRACT_VERSION`.
     let event = UxEvent {
         body: UxEventBody::TodoUpsert { item: row.clone() },
         ..samples::ux_event()
     };
     let v = serde_json::to_value(&event).unwrap();
     assert_eq!(v["body"]["kind"], "todo_upsert");
+    assert!(
+        !v["body"]["item"].as_object().unwrap().contains_key("proof"),
+        "todo_upsert must omit the `proof` key when None"
+    );
     serde_json::from_value::<TodoItemBeforeProof>(v["body"]["item"].clone()).unwrap();
     let mut snapshot = samples::snapshot();
+    snapshot.contract_version = "2.3".into();
+    assert_ne!(snapshot.contract_version, CONTRACT_VERSION);
     snapshot.todo = TodoBoard {
         decide_now: vec![row.clone()],
         fyi: vec![row],
     };
     let v = serde_json::to_value(&snapshot).unwrap();
     for list in ["decide_now", "fyi"] {
+        assert!(
+            !v["todo"][list][0]
+                .as_object()
+                .unwrap()
+                .contains_key("proof"),
+            "snapshot todo.{list} must omit the `proof` key when None"
+        );
         serde_json::from_value::<TodoItemBeforeProof>(v["todo"][list][0].clone()).unwrap();
     }
 }
