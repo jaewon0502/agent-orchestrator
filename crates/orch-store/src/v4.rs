@@ -523,6 +523,11 @@ pub fn ledger_tokens_by_role(
 
 // ------------------------------------------------------------------------------- merges.revert_of
 
+/// SQL for a `merges` row (alias `m`) that never recorded a commit of its own: a DN-35
+/// `close_in_main` row settles as `merged` without passing `committing`, so both SHAs stay
+/// `NULL`. There is nothing to undo, so undo listing and revert insertion both leave it out.
+const CLOSED_WITHOUT_COMMIT: &str = "(m.candidate_sha IS NULL AND m.expected_old_sha IS NULL)";
+
 /// A revert merge row to insert into `merges`.
 #[derive(Clone, Debug)]
 pub struct NewRevertMerge<'a> {
@@ -538,6 +543,8 @@ pub struct NewRevertMerge<'a> {
 /// Insert a revert merge row into `merges` with proposal 16 checks:
 /// - `revert_of` must exist and have `status = 'merged'`
 /// - `repo_id`, `goal_id`, and `card_id` must match the undone merge
+/// - `revert_of` must have landed a commit of its own (not a DN-35 close, see
+///   [`CLOSED_WITHOUT_COMMIT`])
 /// - no other revert of `revert_of` may still be open (`status IN ('queued', 'committing')`).
 pub fn insert_revert_merge(
     tx: &Transaction<'_>,
@@ -547,21 +554,28 @@ pub fn insert_revert_merge(
     non_empty(revert.revert_of, "revert_of must not be empty")?;
     non_empty(revert.status, "merge status must not be empty")?;
 
-    let target: Option<(String, String, String, String)> = tx
+    let target: Option<(String, String, String, String, bool)> = tx
         .query_row(
-            "SELECT m.repo_id, c.goal_id, m.card_id, m.status \
-             FROM merges m \
-             JOIN cards c ON c.id = m.card_id \
-             WHERE m.id = ?",
+            &format!(
+                "SELECT m.repo_id, c.goal_id, m.card_id, m.status, {CLOSED_WITHOUT_COMMIT} \
+                 FROM merges m \
+                 JOIN cards c ON c.id = m.card_id \
+                 WHERE m.id = ?"
+            ),
             [revert.revert_of],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((t_repo, t_goal, t_card, t_status)) = target else {
+    let Some((t_repo, t_goal, t_card, t_status, t_no_commit)) = target else {
         return Err(StoreError::Invalid("revert_of names no existing merge"));
     };
     if t_status != "merged" {
         return Err(StoreError::Invalid("revert_of merge has not landed"));
+    }
+    if t_no_commit {
+        return Err(StoreError::Invalid(
+            "revert_of merge closed without a commit of its own",
+        ));
     }
     if t_repo != revert.repo_id || t_goal != revert.goal_id || t_card != revert.card_id {
         return Err(StoreError::Invalid(
@@ -614,18 +628,23 @@ pub fn count_build_merges(conn: &Connection, goal_id: &str) -> Result<i64, Store
 }
 
 /// Landed ordinary merge ids of a goal from the last merge backwards, for deterministic undo
-/// order across restarts (proposal 16).
+/// order across restarts (proposal 16). Order is by `merged_at`, the time each merge landed,
+/// not by when it was queued; rows that landed at the same time keep the later-inserted row
+/// first. Rows closed without a commit of their own ([`CLOSED_WITHOUT_COMMIT`]) are left out.
 pub fn list_landed_merges_for_undo(
     conn: &Connection,
     goal_id: &str,
 ) -> Result<Vec<String>, StoreError> {
     query_all(
         conn,
-        "SELECT m.id \
-         FROM merges m \
-         JOIN cards c ON c.id = m.card_id \
-         WHERE c.goal_id = ? AND m.status = 'merged' AND m.revert_of IS NULL \
-         ORDER BY m.rowid DESC",
+        &format!(
+            "SELECT m.id \
+             FROM merges m \
+             JOIN cards c ON c.id = m.card_id \
+             WHERE c.goal_id = ? AND m.status = 'merged' AND m.revert_of IS NULL \
+               AND NOT {CLOSED_WITHOUT_COMMIT} \
+             ORDER BY m.merged_at DESC, m.rowid DESC"
+        ),
         &[&goal_id],
         |r| Ok(r.get("id")?),
     )
@@ -905,6 +924,10 @@ pub fn prune_phase0_pins_for_replan(
 /// Copy preview pins from `phase0_sessions.pins_json` into `cards.pinned_offering` by matching
 /// `(goal_id, slug)` and empty `pins_json` in the caller's transaction (proposal 3).
 /// Returns the number of cards pinned.
+///
+/// Every pin must name a card of the goal. A replan drops pins through
+/// [`prune_phase0_pins_for_replan`]; a pin with no card here is refused before anything is
+/// written, so it is neither lost nor confused with that explicit cleanup.
 pub fn promote_phase0_pins_to_cards(
     tx: &Transaction<'_>,
     goal_id: &str,
@@ -913,6 +936,18 @@ pub fn promote_phase0_pins_to_cards(
     let Some(session) = get_phase0_session(tx, goal_id)? else {
         return Ok(0);
     };
+    for slug in session.pins.keys() {
+        let card: Option<String> = tx
+            .query_row(
+                "SELECT id FROM cards WHERE goal_id = ? AND slug = ? LIMIT 1",
+                params![goal_id, slug],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if card.is_none() {
+            return Err(StoreError::Invalid("phase0 pin names no card of the goal"));
+        }
+    }
     let mut updated = 0usize;
     for (slug, offering_id) in &session.pins {
         let n = tx.execute(
@@ -1327,6 +1362,10 @@ pub fn insert_landing(tx: &Transaction<'_>, row: &NewLanding<'_>) -> Result<i64,
 }
 
 /// Transition an in-progress landing row to a new state (and optional commit sha).
+///
+/// Only a row still `not_landed` or `landing` moves. A finished row (`landed`, `failed`,
+/// `reverted`) keeps its state and sha: undoing a landing inserts a new row through
+/// [`insert_landing`] (proposal 13). Returns `false` for a missing row.
 pub fn update_landing_state(
     tx: &Transaction<'_>,
     id: i64,
@@ -1335,6 +1374,19 @@ pub fn update_landing_state(
     now: f64,
 ) -> Result<bool, StoreError> {
     non_empty(state, "landing state must not be empty")?;
+    let cur: Option<String> = tx
+        .query_row("SELECT state FROM landings WHERE id = ?", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(cur) = cur else {
+        return Ok(false);
+    };
+    if !matches!(cur.as_str(), "not_landed" | "landing") {
+        return Err(StoreError::Invalid(
+            "landing row already finished; record an undo as a new row",
+        ));
+    }
     let n = tx.execute(
         "UPDATE landings SET state = ?, sha = COALESCE(?, sha), updated_at = ? WHERE id = ?",
         params![state, sha, now, id],
@@ -1658,14 +1710,17 @@ pub fn list_personal_skills(conn: &Connection) -> Result<Vec<PersonalSkillRow>, 
     )
 }
 
-/// List only skills whose current `sha256` equals `confirmed_sha256` (safe to send to workers).
+/// List only skills in state `confirmed` whose current `sha256` equals `confirmed_sha256`
+/// (safe to send to workers, DESIGN §27.14 `SkillState`). A `disabled` skill keeps its
+/// confirmed hash but is never listed.
 pub fn list_confirmed_personal_skills(
     conn: &Connection,
 ) -> Result<Vec<PersonalSkillRow>, StoreError> {
     query_all(
         conn,
         "SELECT * FROM personal_skills \
-         WHERE confirmed_sha256 IS NOT NULL AND sha256 = confirmed_sha256 \
+         WHERE state = 'confirmed' \
+           AND confirmed_sha256 IS NOT NULL AND sha256 = confirmed_sha256 \
          ORDER BY id",
         &[],
         personal_skill_from_row,

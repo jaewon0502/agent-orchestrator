@@ -256,8 +256,31 @@ fn repo_profile_phase0_pins_and_blueprints_roundtrip() {
         ])
     );
 
-    // Promote pins when cards are inserted; pins_json empties atomically.
+    // A pin with no card is refused before anything is written: both pins stay.
     seed_lineage_and_card(&mut conn, "R1", "G1", "L1", "C00001", "a");
+    assert!(matches!(
+        orch_store::write(&mut conn, |tx| {
+            v4::promote_phase0_pins_to_cards(tx, "G1", 128.0)
+        }),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(
+        v4::get_phase0_session(&conn, "G1")
+            .unwrap()
+            .unwrap()
+            .pins
+            .len(),
+        2
+    );
+    assert_eq!(
+        v4::get_card_v4_fields(&conn, "C00001")
+            .unwrap()
+            .unwrap()
+            .pinned_offering,
+        None
+    );
+
+    // Promote pins when cards are inserted; pins_json empties atomically.
     seed_lineage_and_card(&mut conn, "R1", "G1", "L1", "C00002", "c");
     let promoted = orch_store::write(&mut conn, |tx| {
         v4::promote_phase0_pins_to_cards(tx, "G1", 130.0)
@@ -416,13 +439,15 @@ fn attempts_cards_ledger_and_revert_merge_invariants() {
     // Seed two landed merges + one unlanded merge.
     orch_store::write(&mut conn, |tx| {
         tx.execute(
-            "INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at, merged_at) \
-             VALUES ('M1', 'R1', 'C00001', 'merged', 110.0, 111.0, 111.0)",
+            "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
+                                 enqueued_at, updated_at, merged_at) \
+             VALUES ('M1', 'R1', 'C00001', 'merged', 'c1', 'o1', 110.0, 111.0, 111.0)",
             [],
         )?;
         tx.execute(
-            "INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at, merged_at) \
-             VALUES ('M2', 'R1', 'C00002', 'merged', 112.0, 113.0, 113.0)",
+            "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
+                                 enqueued_at, updated_at, merged_at) \
+             VALUES ('M2', 'R1', 'C00002', 'merged', 'c2', 'c1', 112.0, 113.0, 113.0)",
             [],
         )?;
         tx.execute(
@@ -518,6 +543,83 @@ fn attempts_cards_ledger_and_revert_merge_invariants() {
         v4::list_landed_merges_for_undo(&conn, "G1").unwrap(),
         vec!["M2", "M1"]
     );
+}
+
+#[test]
+fn undo_order_follows_landing_time_and_skips_merges_without_a_commit() {
+    let (dir, mut conn) = open_v4();
+    seed_repo(&mut conn, "R1", "/tmp/r1");
+    orch_store::write(&mut conn, |tx| {
+        v4::insert_goal_v4(
+            tx,
+            "G1",
+            "R1",
+            "g1",
+            "active",
+            "running",
+            None,
+            &[],
+            &GoalV4Update::default(),
+            100.0,
+        )
+    })
+    .unwrap();
+    for (card, slug) in [
+        ("C1", "a"),
+        ("C2", "b"),
+        ("C3", "c"),
+        ("C4", "d"),
+        ("C5", "e"),
+    ] {
+        seed_lineage_and_card(&mut conn, "R1", "G1", "L1", card, slug);
+    }
+    // Queued M1 then M2, but M2 landed first. M3 closed as already in main (DN-35): merged
+    // with no SHAs. M4 and M5 landed at the same moment; M5 was inserted later.
+    orch_store::write(&mut conn, |tx| {
+        for (id, card, cand, old, enq, at) in [
+            ("M1", "C1", Some("c1"), Some("c2"), 110.0, 130.0),
+            ("M2", "C2", Some("c2"), Some("o0"), 111.0, 120.0),
+            ("M3", "C3", None, None, 112.0, 140.0),
+            ("M4", "C4", Some("c4"), Some("c1"), 113.0, 150.0),
+            ("M5", "C5", Some("c5"), Some("c4"), 114.0, 150.0),
+        ] {
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, \
+                                     expected_old_sha, enqueued_at, updated_at, merged_at) \
+                 VALUES (?, 'R1', ?, 'merged', ?, ?, ?, ?, ?)",
+                rusqlite::params![id, card, cand, old, enq, at, at],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let want = vec!["M5", "M4", "M1", "M2"];
+    assert_eq!(v4::list_landed_merges_for_undo(&conn, "G1").unwrap(), want);
+    drop(conn);
+    let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+    assert_eq!(v4::list_landed_merges_for_undo(&conn, "G1").unwrap(), want);
+
+    // The DN-35 row cannot be reverted either; a real merge still can.
+    let revert = |id, card, of| NewRevertMerge {
+        id,
+        repo_id: "R1",
+        goal_id: "G1",
+        card_id: card,
+        revert_of: of,
+        status: "queued",
+        now: 160.0,
+    };
+    assert!(matches!(
+        orch_store::write(&mut conn, |tx| v4::insert_revert_merge(
+            tx,
+            &revert("R3", "C3", "M3")
+        )),
+        Err(StoreError::Invalid(_))
+    ));
+    orch_store::write(&mut conn, |tx| {
+        v4::insert_revert_merge(tx, &revert("R1x", "C1", "M1"))
+    })
+    .unwrap();
 }
 
 #[test]
@@ -647,6 +749,24 @@ fn package_requests_feedbacks_landings_briefings_and_skills() {
         (2, "reverted")
     );
     assert_eq!(landings[1].undo_of_merge_id.as_deref(), Some("M1"));
+    let landed_id = landings[0].id;
+    assert!(matches!(
+        orch_store::write(&mut conn, |tx| {
+            v4::update_landing_state(tx, landed_id, "reverted", Some("9999"), 142.0)
+        }),
+        Err(StoreError::Invalid(_))
+    ));
+    let first = &v4::list_landings(&conn, "G1").unwrap()[0];
+    assert_eq!(
+        (first.state.as_str(), first.sha.as_deref(), first.updated_at),
+        ("landed", Some("1111"), 131.0)
+    );
+    assert!(
+        !orch_store::write(&mut conn, |tx| {
+            v4::update_landing_state(tx, 999, "landed", None, 143.0)
+        })
+        .unwrap()
+    );
 
     // Briefings + partial index unread query.
     orch_store::write(&mut conn, |tx| {
@@ -693,18 +813,34 @@ fn package_requests_feedbacks_landings_briefings_and_skills() {
         path: "/home/u/.claude/skills/lint/SKILL.md".into(),
         sha256: "aaa".into(),
         confirmed_sha256: None,
-        state: "discovered".into(),
+        state: "pending".into(),
         size_bytes: 120,
         host_only_hint: Some(json!({"host_only": false})),
         updated_at: 170.0,
     };
     orch_store::write(&mut conn, |tx| {
         v4::upsert_personal_skill(tx, &skill)?;
-        v4::confirm_personal_skill(tx, "K1", "aaa", "enabled", 171.0)?;
+        v4::confirm_personal_skill(tx, "K1", "aaa", "confirmed", 171.0)?;
         Ok(())
     })
     .unwrap();
     assert_eq!(v4::list_confirmed_personal_skills(&conn).unwrap().len(), 1);
+    // Disabling keeps the confirmed hash (a rescan preserves it) but stops the skill.
+    skill.state = "disabled".into();
+    skill.updated_at = 172.0;
+    orch_store::write(&mut conn, |tx| v4::upsert_personal_skill(tx, &skill)).unwrap();
+    assert_eq!(
+        v4::list_personal_skills(&conn).unwrap()[0]
+            .confirmed_sha256
+            .as_deref(),
+        Some("aaa")
+    );
+    assert!(
+        v4::list_confirmed_personal_skills(&conn)
+            .unwrap()
+            .is_empty()
+    );
+    skill.state = "pending".into();
     skill.sha256 = "bbb".into();
     skill.updated_at = 175.0;
     orch_store::write(&mut conn, |tx| v4::upsert_personal_skill(tx, &skill)).unwrap();
