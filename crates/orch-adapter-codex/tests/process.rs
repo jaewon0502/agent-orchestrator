@@ -79,6 +79,121 @@ impl Fixture {
 }
 
 #[test]
+fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
+    use orch_adapter_codex::CodexAdapter;
+    use orch_harness::{Credential, EventBody, Role as WorkerRole, WorkerAdapter};
+    use std::{io::Write, process::Stdio};
+
+    let f = Fixture::new();
+    let adapter: &dyn WorkerAdapter = &CodexAdapter;
+    let home = tempdir().unwrap();
+    let git_config = home.path().join("gitconfig");
+    fs::write(&git_config, "").unwrap();
+    // The standalone preflight provisions the same managed config the engine checks.
+    f.spec().check_login(TIME).unwrap();
+    // Simulate a concurrent fork retaining the directory descriptor past the next launch.
+    let mut inherited = Vec::new();
+    // R0 stays refused until DESIGN decides Codex's R0 tool lock (§7.2).
+    for (role, prompt) in [(WorkerRole::R1, "build"), (WorkerRole::R1, "build\n한글")] {
+        let mut spec = orch_harness::LaunchSpec::new(
+            role,
+            &f.cli,
+            &f.work,
+            "test-model",
+            Credential {
+                kind: CodexAdapter::CREDENTIAL_KIND.into(),
+                value: None,
+            },
+        );
+        spec.home = home.path().to_owned();
+        spec.tmpdir = spec.home.clone();
+        spec.git_config_global = git_config.clone();
+        spec.login_home = Some(f.login.clone());
+        spec.prompt = Some(prompt.into());
+        spec.effort = Some("high".into());
+        let launch = adapter.build_launch(&spec).unwrap();
+        assert_eq!(launch.stdin, orch_harness::Stdin::Prompt);
+        let lease = File::open(launch.home_lock.as_ref().unwrap()).unwrap();
+        lease.try_lock().unwrap();
+        inherited.push(lease.try_clone().unwrap());
+        assert_eq!(f.spec().check_login(TIME), Err(Failure::HomeBusy));
+        assert!(adapter.precheck(&launch).is_empty());
+        for path in &launch.home_files {
+            let content = match fs::read_to_string(path) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("{e}"),
+            };
+            assert!(
+                adapter
+                    .check_home_file(&launch, path, content.as_deref())
+                    .is_empty()
+            );
+        }
+        let mut worker = Command::new(&launch.argv[0])
+            .args(&launch.argv[1..])
+            .current_dir(&launch.cwd)
+            .env_clear()
+            .envs(&launch.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        worker
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(spec.prompt.as_ref().unwrap().as_bytes())
+            .unwrap();
+        let output = worker.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let events: Vec<_> = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .flat_map(|line| adapter.parse_stdout_line(line))
+            .map(|event| event.body)
+            // Lines without a normalized event carry only their raw object (leak scan).
+            .filter(|body| *body != EventBody::Unknown)
+            .collect();
+        let [
+            EventBody::Init(init),
+            EventBody::Text(text),
+            EventBody::Result(result),
+        ] = events.as_slice()
+        else {
+            panic!("unexpected event sequence")
+        };
+        assert!(adapter.check_init(init, &launch).is_empty());
+        assert!(text.text.contains("UsageLimitReached"));
+        assert!(!result.is_error);
+        assert_eq!(result.usage.unwrap().input_tokens, 12);
+        // Match LoginLease::drop even when another process holds a duplicate descriptor.
+        lease.unlock().unwrap();
+    }
+    drop(inherited);
+    for name in ["AGENTS.md", "AGENTS.override.md"] {
+        let path = f.login.join(name);
+        fs::write(&path, "unexpected instructions").unwrap();
+        assert_eq!(f.spec().check_login(TIME), Err(Failure::InvalidHome));
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn only_controlled_turns_return_wrapped_text_to_the_caller() {
+    let f = Fixture::new();
+    let spec = f.spec();
+    let legacy: orch_adapter_codex::Report = spec.run_with_limits("build", TIME).unwrap();
+    let text: String = legacy.text;
+    let controlled = spec
+        .run_controlled("build", TIME, &Cancel::default(), Stop::default(), |_| ())
+        .unwrap();
+    assert_eq!(controlled.text.as_untrusted(), text);
+    assert_eq!(controlled.text.into_untrusted(), "완료 · UsageLimitReached");
+    assert_eq!(legacy.usage, controlled.usage);
+}
+
+#[test]
 fn worker_and_read_only_roles_use_stdin_and_rollout_accounting() {
     let f = Fixture::new();
     for (role, prompt) in [
@@ -88,7 +203,7 @@ fn worker_and_read_only_roles_use_stdin_and_rollout_accounting() {
         let spec = LaunchSpec { role, ..f.spec() };
         let report = spec.run(prompt, TIME).unwrap();
         assert!(!report.rollout_reports_chatgpt);
-        assert_eq!(report.text.as_untrusted(), "완료 · UsageLimitReached");
+        assert_eq!(report.text, "완료 · UsageLimitReached");
         assert_eq!(report.usage.unwrap().input, 12);
         let usage = report.rollout_usage.unwrap();
         assert_eq!(
@@ -352,7 +467,7 @@ fn successful_worker_drains_verbose_logs_and_cleans_up_descendants() {
     let f = Fixture::new();
     for prompt in ["verbose", "background"] {
         assert_eq!(
-            f.spec().run(prompt, TIME).unwrap().text.into_untrusted(),
+            f.spec().run(prompt, TIME).unwrap().text,
             "완료 · UsageLimitReached"
         );
     }

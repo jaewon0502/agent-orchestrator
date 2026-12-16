@@ -1,6 +1,7 @@
 //! Incremental parsing of one non-interactive turn. Only vendor error envelopes
 //! and the diagnostic stream can affect failure classification.
 use crate::{Failure, Limit, RunFailure, rollout::Rollout};
+use orch_harness::ErrorKind;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +15,7 @@ pub struct Usage {
 impl Usage {
     pub(crate) fn parse(v: &Value) -> Result<Self, Failure> {
         let number = |k: &str| v[k].as_u64().ok_or(Failure::MalformedOutput);
-        Ok(Self {
+        let usage = Self {
             input: number("input_tokens")?,
             cached_input: number("cached_input_tokens")?,
             output: number("output_tokens")?,
@@ -23,7 +24,14 @@ impl Usage {
                 .filter(|v| !v.is_null())
                 .map(|_| number("reasoning_output_tokens"))
                 .transpose()?,
-        })
+        };
+        // Both parsers use Codex's inclusive totals for input and output.
+        if usage.cached_input > usage.input
+            || usage.reasoning_output.is_some_and(|n| n > usage.output)
+        {
+            return Err(Failure::MalformedOutput);
+        }
+        Ok(usage)
     }
 }
 
@@ -52,14 +60,29 @@ impl From<String> for UntrustedText {
 
 /// The report has no Debug implementation because its text is untrusted.
 /// Codex does not attest the serving model in this stream.
-pub struct Report {
-    pub text: UntrustedText,
+/// Controlled runs keep the text wrapped. The original launch methods return
+/// `Report<String>` for compatibility. The manager must sanitize it before display.
+pub struct Report<T = String> {
+    pub text: T,
     /// Per-turn counts, falling back to rollout totals only for this new, one-shot thread.
     pub usage: Option<Usage>,
     pub rollout_usage: Option<Usage>,
     pub limits: Vec<Limit>,
     /// A successful login probe alone cannot attest the billing route of a turn.
     pub rollout_reports_chatgpt: bool,
+}
+
+impl Report<UntrustedText> {
+    /// Keep the original engine boundary explicit. Never format the text here.
+    pub(crate) fn into_legacy(self) -> Report {
+        Report {
+            text: self.text.into_untrusted(),
+            usage: self.usage,
+            rollout_usage: self.rollout_usage,
+            limits: self.limits,
+            rollout_reports_chatgpt: self.rollout_reports_chatgpt,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -74,31 +97,46 @@ pub(crate) struct Turn {
     reconnecting: bool,
 }
 
-fn temporary_http_refusal(text: &str) -> bool {
-    let words = text.split_ascii_whitespace();
-    words.clone().zip(words.skip(1)).any(|(label, status)| {
-        matches!(
-            label.trim_end_matches(':'),
-            "http" | "http/1.1" | "http/2" | "status"
-        ) && matches!(
-            status.trim_end_matches([':', ',', '.', ')', ']']),
-            "429" | "529"
-        )
-    })
+pub(crate) fn valid_thread_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
 }
 
-fn classify(message: &str) -> Failure {
+fn temporary_http_refusal(text: &str) -> Option<ErrorKind> {
+    let words = text.split_ascii_whitespace();
+    words
+        .clone()
+        .zip(words.skip(1))
+        .find_map(|(label, status)| {
+            if !matches!(
+                label.trim_end_matches(':'),
+                "http" | "http/1.1" | "http/2" | "status"
+            ) {
+                return None;
+            }
+            match status.trim_end_matches([':', ',', '.', ')', ']']) {
+                "429" => Some(ErrorKind::RateLimit),
+                "529" => Some(ErrorKind::Overloaded),
+                _ => None,
+            }
+        })
+}
+
+pub(crate) fn diagnostic(message: &str) -> ErrorKind {
     let text = message.to_ascii_lowercase();
-    if [
-        "usagelimitreached",
-        "usage_limit_reached",
-        "usage limit",
-        "billing_error",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
+    if text.contains("billing_error") {
+        ErrorKind::Billing
+    } else if ["usagelimitreached", "usage_limit_reached", "usage limit"]
+        .iter()
+        .any(|s| text.contains(s))
     {
-        Failure::LimitReached
+        ErrorKind::Quota
     } else if [
         "not logged in",
         "unauthorized",
@@ -109,50 +147,75 @@ fn classify(message: &str) -> Failure {
     .iter()
     .any(|s| text.contains(s))
     {
-        Failure::LoginRequired
-    } else if [
-        "rate_limit_exceeded",
-        "rate limit reached",
-        "server_error",
-        "temporarily unavailable",
-        "connection reset",
-        "stream disconnected",
-        "reconnecting",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-        || temporary_http_refusal(&text)
+        ErrorKind::Auth
+    } else if let Some(kind) = temporary_http_refusal(&text) {
+        kind
+    } else if text.contains("rate_limit_exceeded") || text.contains("rate limit reached") {
+        ErrorKind::RateLimit
+    } else if text.contains("server_error") || text.contains("temporarily unavailable") {
+        ErrorKind::Server
+    } else if ["connection reset", "stream disconnected", "reconnecting"]
+        .iter()
+        .any(|s| text.contains(s))
     {
-        Failure::Transient
+        ErrorKind::Network
     } else {
-        Failure::TaskFailed
+        ErrorKind::Unknown
     }
 }
 
-fn classify_error(event: &Value) -> Failure {
+pub(crate) fn failure(kind: ErrorKind) -> Failure {
+    match kind {
+        ErrorKind::Billing | ErrorKind::Quota => Failure::LimitReached,
+        ErrorKind::Auth => Failure::LoginRequired,
+        ErrorKind::RateLimit | ErrorKind::Overloaded | ErrorKind::Network | ErrorKind::Server => {
+            Failure::Transient
+        }
+        _ => Failure::TaskFailed,
+    }
+}
+
+fn classify(message: &str) -> Failure {
+    failure(diagnostic(message))
+}
+
+pub(crate) fn stream_error(event: &Value) -> (ErrorKind, Option<u16>) {
     let error = event.get("error").unwrap_or(event);
     let field = |key: &str| error.get(key).unwrap_or(&event[key]);
-    let code = classify(field("code").as_str().unwrap_or_default());
-    let message = classify(field("message").as_str().unwrap_or_default());
+    let code = match field("code").as_str().unwrap_or_default() {
+        "model_not_found" => ErrorKind::ModelNotFound,
+        "invalid_request_error" => ErrorKind::InvalidRequest,
+        other => diagnostic(other),
+    };
+    let message = diagnostic(field("message").as_str().unwrap_or_default());
+    let mut statuses = ["http_status", "status_code", "status", "code"]
+        .into_iter()
+        .map(field)
+        .filter_map(|v| {
+            let number = v.as_u64().or_else(|| v.as_str()?.parse().ok())?;
+            (100..=599).contains(&number).then_some(number as u16)
+        });
+    let status = statuses
+        .clone()
+        .find(|s| matches!(s, 429 | 529))
+        .or_else(|| statuses.next());
     // A 429 can carry explicit quota exhaustion. Only a bare refusal is transient (§4.4).
-    if message == Failure::LimitReached {
-        return message;
-    }
-    if code != Failure::TaskFailed {
-        return code;
-    }
-    if message == Failure::TaskFailed
-        && ["code", "status", "status_code", "http_status"]
-            .into_iter()
-            .map(field)
-            .any(|value| {
-                matches!(value.as_u64(), Some(429 | 529))
-                    || matches!(value.as_str(), Some("429" | "529"))
-            })
-    {
-        return Failure::Transient;
-    }
-    message
+    let kind = if failure(message) == Failure::LimitReached {
+        message
+    } else if code != ErrorKind::Unknown {
+        code
+    } else if message != ErrorKind::Unknown {
+        message
+    } else {
+        match status {
+            Some(401) => ErrorKind::Auth,
+            Some(429) => ErrorKind::RateLimit,
+            Some(529) => ErrorKind::Overloaded,
+            Some(500..=599) => ErrorKind::Server,
+            _ => ErrorKind::Unknown,
+        }
+    };
+    (kind, status)
 }
 
 impl Turn {
@@ -186,7 +249,7 @@ impl Turn {
         let bad = Failure::MalformedOutput;
         match v["type"].as_str().ok_or(bad)? {
             "error" | "turn.failed" => {
-                let reason = classify_error(&v);
+                let reason = failure(stream_error(&v).0);
                 if v["type"] == "error" && reason == Failure::Transient && !self.completed {
                     self.reconnecting = true;
                 } else if self.failure.is_none() || self.failure == Some(Failure::Transient) {
@@ -195,15 +258,7 @@ impl Turn {
             }
             "thread.started" if self.thread.is_none() => {
                 let id = v["thread_id"].as_str().ok_or(bad)?;
-                if id.len() != 36
-                    || !id.bytes().enumerate().all(|(i, b)| {
-                        if matches!(i, 8 | 13 | 18 | 23) {
-                            b == b'-'
-                        } else {
-                            b.is_ascii_hexdigit()
-                        }
-                    })
-                {
+                if !valid_thread_id(id) {
                     return Err(bad);
                 }
                 self.thread = Some(id.into());
@@ -240,7 +295,7 @@ impl Turn {
         success: bool,
         stderr: &[u8],
         evidence: Rollout,
-    ) -> Result<Report, RunFailure> {
+    ) -> Result<Report<UntrustedText>, RunFailure> {
         let failure = self.failure.or_else(|| {
             let interrupted = self.reconnecting && !self.completed;
             if success {
@@ -344,6 +399,25 @@ mod tests {
                 r#"{"code":"billing_error","status":429}"#,
                 Failure::LimitReached,
             ),
+            // Since the shared `stream_error` (d4ef097) the standalone runner also reads a
+            // bare status and prefers a specific vendor code over a message. Before it:
+            // 503 and 401 were TaskFailed, the two coded cases LoginRequired and Transient.
+            (r#"{"status":503}"#, Failure::Transient),
+            (r#"{"http_status":502}"#, Failure::Transient),
+            (r#"{"status":401}"#, Failure::LoginRequired),
+            (
+                r#"{"code":"model_not_found","message":"unauthorized"}"#,
+                Failure::TaskFailed,
+            ),
+            (
+                r#"{"code":"invalid_request_error","message":"stream disconnected"}"#,
+                Failure::TaskFailed,
+            ),
+            // Quota in the message still wins over any code.
+            (
+                r#"{"code":"invalid_request_error","message":"usage limit"}"#,
+                Failure::LimitReached,
+            ),
         ] {
             let mut turn = Turn::default();
             let input = format!(
@@ -411,6 +485,81 @@ mod tests {
             Turn::default().feed(&vec![b'x'; 4 * 1024 * 1024 + 1], false),
             Err(Failure::OutputTooLarge)
         );
+    }
+
+    /// `Turn` (standalone runner) and `CodexAdapter::parse_stdout_line` (engine) read the
+    /// same JSONL. On well-ordered streams of known types they must agree on rejection,
+    /// final text, usage, terminal failure and completion. Ordering and unknown types are
+    /// stateful checks only `Turn` makes. `web_search` is left out until the runner's
+    /// handling lands separately (#38).
+    #[test]
+    fn engine_and_runner_parsers_agree_on_shared_streams() {
+        use crate::CodexAdapter;
+        use orch_harness::{EventBody, WorkerAdapter};
+        let usage = r#"{"type":"turn.completed","usage":{"input_tokens":42,"cached_input_tokens":12,"output_tokens":10,"reasoning_output_tokens":3}}"#;
+        let message = |text: &str| {
+            format!(
+                r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{text}"}}}}"#
+            )
+        };
+        let streams = [
+            format!("{}\n{}\n{usage}", message("first"), message("last")),
+            r#"{"type":"turn.completed"}"#.to_owned(),
+            r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":2,"output_tokens":0}}"#.to_owned(),
+            r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":3}}"#.to_owned(),
+            r#"{"type":"turn.completed","usage":{"input_tokens":-1}}"#.to_owned(),
+            r#"{"type":"item.started","item":{"type":"mcp_tool_call"}}"#.to_owned(),
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":42}}"#.to_owned(),
+            r#"{"type":"item.completed","item":{}}"#.to_owned(),
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"ls"}}"#
+                .to_owned(),
+            r#"{"type":"error","status":503}"#.to_owned() + "\n" + usage,
+            r#"{"type":"error","status":401}"#.to_owned(),
+            r#"{"type":"turn.failed","error":{"code":"usage_limit_reached"}}"#.to_owned(),
+            r#"{"type":"turn.failed","error":{"code":"model_not_found","message":"unauthorized"}}"#
+                .to_owned(),
+            r#"{"type":"turn.failed","error":{"status":529}}"#.to_owned() + "\n" + usage,
+        ];
+        for body in streams {
+            let input = format!("{BEGIN}{body}");
+            let mut turn = Turn::default();
+            let fed = turn.feed(input.as_bytes(), true);
+            let events: Vec<_> = input
+                .lines()
+                .flat_map(|line| CodexAdapter.parse_stdout_line(line))
+                .collect();
+            let rejected = events
+                .iter()
+                .any(|e| matches!(&e.body, EventBody::Error(e) if e.kind == ErrorKind::Harness));
+            assert_eq!(fed.is_err(), rejected, "{body}");
+            if rejected {
+                continue;
+            }
+            let text = events.iter().rev().find_map(|e| match &e.body {
+                EventBody::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            });
+            assert_eq!(turn.text.as_deref(), text, "{body}");
+            let counts = events.iter().find_map(|e| match &e.body {
+                EventBody::Result(r) => r.usage,
+                _ => None,
+            });
+            assert_eq!(
+                turn.usage
+                    .map(|u| (u.input - u.cached_input, u.cached_input, u.output)),
+                counts.map(|u| (u.input_tokens, u.cache_read_tokens, u.output_tokens)),
+                "{body}"
+            );
+            let failed = events.iter().find_map(|e| match &e.body {
+                EventBody::Error(e) => Some(failure(e.kind)),
+                _ => None,
+            });
+            assert_eq!(turn.failure, failed, "{body}");
+            let completed = events
+                .iter()
+                .any(|e| matches!(&e.body, EventBody::Result(r) if !r.is_error));
+            assert_eq!(turn.completed, completed, "{body}");
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use super::{HashProblem, Pin, REGULAR_MODES, hash_problems, hashed_globs, pin_ref};
 use crate::gitops::{
-    BadGlob, Canonical, CanonicalError, GitError, LockError, glob_text, matches_any,
+    BadGlob, Canonical, CanonicalError, GitError, Invalid, LockError, glob_text, matches_any,
 };
 use crate::pystr::py_repr;
 
@@ -126,8 +126,9 @@ pub struct PinInput<'a> {
     pub lock: Option<Duration>,
 }
 
-fn path_str(p: &OsString) -> String {
-    glob_text(p).into_owned()
+fn utf8_path(p: OsString) -> Result<String, CanonicalError> {
+    p.into_string()
+        .map_err(|raw| Invalid::NonUtf8Path(raw).into())
 }
 
 /// `pin_ref`, with the reference's message for a bad id.
@@ -147,11 +148,12 @@ fn hashes(
     tree: &str,
     globs: &[String],
 ) -> Result<BTreeMap<String, String>, PinError> {
-    Ok(canonical
-        .file_hashes(tree, globs)?
-        .iter()
-        .map(|(p, h)| (path_str(p), h.clone()))
-        .collect())
+    let mut out = BTreeMap::new();
+    for (p, h) in canonical.file_hashes(tree, globs)? {
+        let key = utf8_path(p)?;
+        out.insert(key, h);
+    }
+    Ok(out)
 }
 
 /// (commit, tree) of a pin; the caller holds the repository lock.
@@ -166,10 +168,10 @@ fn pin_commit(
     let mut any = false;
     let mut odd = None;
     for (p, e) in canonical.ls_tree(&tree)? {
-        let p = path_str(&p);
-        if !matches_any(&p, paths)? {
+        if !matches_any(&glob_text(&p), paths)? {
             continue;
         }
+        let p = utf8_path(p)?;
         any = true;
         if odd.is_none() && !REGULAR_MODES.contains(&e.mode.as_str()) {
             odd = Some(p);
@@ -312,21 +314,28 @@ pub fn verify_hashes(
     expected: &BTreeMap<String, String>,
     acceptance_paths: Option<&[String]>,
 ) -> Result<Vec<HashProblem>, CanonicalError> {
-    let entries: Vec<(String, String)> = canonical
-        .ls_tree(tree)?
-        .into_iter()
-        .map(|(p, e)| (path_str(&p), e.mode))
-        .collect();
     let globs = hashed_globs(expected, acceptance_paths);
-    let actual = if globs.is_empty() {
-        BTreeMap::new()
-    } else {
-        canonical
-            .file_hashes(tree, &globs)?
-            .iter()
-            .map(|(p, h)| (path_str(p), h.clone()))
-            .collect()
-    };
+    let mut entries = Vec::new();
+    for (p, e) in canonical.ls_tree(tree)? {
+        match p.into_string() {
+            Ok(s) => entries.push((s, e.mode)),
+            Err(raw) => {
+                let display = glob_text(&raw);
+                if expected.contains_key(display.as_ref())
+                    || (!globs.is_empty() && matches_any(&display, &globs)?)
+                {
+                    return Err(Invalid::NonUtf8Path(raw).into());
+                }
+            }
+        }
+    }
+    let mut actual = BTreeMap::new();
+    if !globs.is_empty() {
+        for (p, h) in canonical.file_hashes(tree, &globs)? {
+            let key = utf8_path(p)?;
+            actual.insert(key, h);
+        }
+    }
     Ok(hash_problems(
         &entries,
         &actual,

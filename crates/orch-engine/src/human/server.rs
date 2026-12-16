@@ -33,14 +33,14 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use orch_contract::{
     ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES, TextOrigin,
     UxEvent,
 };
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::wire::{
@@ -52,7 +52,7 @@ use crate::peercheck::{
     peer_identity, primary_reason, process_table,
 };
 
-/// How long a connection may stay silent between requests.
+/// How long the next request line may take to arrive whole, waiting for it included.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A refused peer gets one answer; it does not hold a slot for the full read timeout.
 pub const DENY_READ_TIMEOUT: Duration = Duration::from_secs(1);
@@ -68,6 +68,10 @@ pub const REFUSAL_EVENT_INTERVAL: Duration = Duration::from_secs(60);
 const REFUSAL_KEYS_MAX: usize = 256;
 const NAME_MAX: usize = 40;
 const POLL: Duration = Duration::from_millis(200);
+/// Lines a streaming peer may have waiting for their answers. Only `ux_lease` belongs on a
+/// stream, one every 5 s (DESIGN.md §27.6); a peer this far ahead is not reading and is
+/// dropped.
+const STREAM_BACKLOG: usize = 64;
 
 /// `sun_path`'s size: a socket path must be shorter.
 #[cfg(target_os = "macos")]
@@ -109,10 +113,14 @@ impl PeerContext {
 }
 
 /// Printable characters only, at most [`NAME_MAX`], trimmed; `None` when nothing is left.
+/// Python's non-printable set: every `C*` and `Z*` category except the ASCII space.
+static NOT_PRINTABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{C}\p{Z}&&[^ ]]").expect("static pattern"));
+
 fn safe_name(s: &str) -> Option<String> {
     let kept: String = s
         .chars()
-        .filter(|c| *c == ' ' || !(c.is_control() || c.is_whitespace()))
+        .filter(|c| !NOT_PRINTABLE.is_match(c.encode_utf8(&mut [0; 4])))
         .take(NAME_MAX)
         .collect();
     let kept = kept.trim();
@@ -356,12 +364,24 @@ impl HumanServer {
         prepare_socket_dir(dir)?;
         remove_stale_socket(path)?;
         let listener = bind_private(path)?;
+        Self::from_bound(path, listener, handler, opts)
+    }
+
+    /// Wraps a freshly bound listener once its socket file passes the check. The server, whose
+    /// `Drop` unlinks the file it recorded, exists only after that: a file that fails the
+    /// check is not known to be the socket we bound and is never removed on our account.
+    fn from_bound(
+        path: &Path,
+        listener: UnixListener,
+        handler: Arc<dyn Handler>,
+        opts: ServerOptions,
+    ) -> io::Result<Self> {
         let meta = std::fs::symlink_metadata(path)?;
-        let file_id = (meta.dev(), meta.ino());
+        verify_socket(&meta)?;
         let server = Self {
             path: path.to_path_buf(),
             listener,
-            file_id,
+            file_id: (meta.dev(), meta.ino()),
             shared: Arc::new(Shared {
                 handler,
                 opts,
@@ -371,7 +391,6 @@ impl HumanServer {
                 conn_done: Condvar::new(),
             }),
         };
-        verify_socket(&meta)?;
         server.listener.set_nonblocking(true)?;
         Ok(server)
     }
@@ -623,14 +642,24 @@ fn connect_nonblocking(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The umask is the process's: two binds on different threads must not interleave their
+/// swaps, or the later restore puts the other bind's `077` back for good.
+static UMASK: Mutex<()> = Mutex::new(());
+
 /// Binds under umask `077`, so the socket is never open to others, then sets `0600`.
 fn bind_private(path: &Path) -> io::Result<UnixListener> {
-    // SAFETY: umask only swaps the process's file-creation mask; it is restored right after.
-    // Files other threads create meanwhile keep at most their owner bits.
-    let old = unsafe { libc::umask(0o077) };
-    let bound = UnixListener::bind(path);
-    // SAFETY: as above.
-    unsafe { libc::umask(old) };
+    let bound = {
+        let _umask = UMASK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: umask only swaps the process's file-creation mask; it is restored right
+        // after. Files other threads create meanwhile keep at most their owner bits.
+        let old = unsafe { libc::umask(0o077) };
+        let bound = UnixListener::bind(path);
+        // SAFETY: as above.
+        unsafe { libc::umask(old) };
+        bound
+    };
     let listener = bound?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
@@ -681,9 +710,16 @@ enum ReadError {
 }
 
 impl LineReader {
-    /// The next line with its newline, `None` at end of stream.
-    fn next(&mut self, r: &mut impl Read) -> Result<Option<Vec<u8>>, ReadError> {
+    /// The next line with its newline, `None` at end of stream. With a `deadline` the whole
+    /// line must be in by then: each read waits only for the time left, so a stuck client
+    /// that sends a byte now and then cannot hold the connection open past it.
+    fn next(
+        &mut self,
+        conn: &UnixStream,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
         let mut chunk = [0u8; 65536];
+        let mut r = conn;
         loop {
             if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
                 if i + 1 > MAX_MESSAGE_BYTES {
@@ -693,6 +729,12 @@ impl LineReader {
             }
             if self.buf.len() >= MAX_MESSAGE_BYTES {
                 return Err(ReadError::TooLarge);
+            }
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || conn.set_read_timeout(Some(left)).is_err() {
+                    return Err(ReadError::Io);
+                }
             }
             match r.read(&mut chunk) {
                 Ok(0) => return Ok(None),
@@ -731,7 +773,7 @@ fn serve_conn(shared: &Shared, conn: &UnixStream) {
     let mut reader = LineReader::default();
     let mut w = conn;
     while !shared.stop.load(Ordering::SeqCst) {
-        let line = match reader.next(&mut &*conn) {
+        let line = match reader.next(conn, Instant::now().checked_add(read_timeout)) {
             Ok(Some(l)) => l,
             Ok(None) | Err(ReadError::Io) => return,
             Err(ReadError::TooLarge) => {
@@ -790,13 +832,23 @@ fn stream(
     if read_half.set_read_timeout(None).is_err() {
         return;
     }
-    let (tx, rx) = mpsc::channel::<FromPeer>();
+    // Bounded, and neither side waits on the other: a peer whose lines pile up faster than
+    // the writer answers them (it sends but does not read) is dropped rather than queued
+    // without end, and the writer, with the event source behind it, never blocks on it.
+    let (tx, rx) = mpsc::sync_channel::<FromPeer>(STREAM_BACKLOG);
     let reader_thread = std::thread::Builder::new()
         .name("orch-human-lease".into())
         .spawn(move || {
-            let mut r = &read_half;
+            let send = |msg: FromPeer| match tx.try_send(msg) {
+                Ok(()) => true,
+                Err(mpsc::TrySendError::Full(_)) => {
+                    let _ = read_half.shutdown(Shutdown::Both);
+                    false
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            };
             loop {
-                let msg = match reader.next(&mut r) {
+                let msg = match reader.next(&read_half, None) {
                     Ok(Some(line)) => match decode_request(&line) {
                         Ok(Request {
                             id,
@@ -810,7 +862,7 @@ fn stream(
                         Err(e) => FromPeer::Reply(error_line(UNKNOWN_ID, &e)),
                     },
                     Err(ReadError::TooLarge) => {
-                        let _ = tx.send(FromPeer::Reply(error_line(
+                        let _ = send(FromPeer::Reply(error_line(
                             UNKNOWN_ID,
                             &WireError::new(ErrorCode::TooLarge),
                         )));
@@ -819,7 +871,7 @@ fn stream(
                     Ok(None) | Err(ReadError::Io) => FromPeer::Closed,
                 };
                 let closed = matches!(msg, FromPeer::Closed);
-                if tx.send(msg).is_err() || closed {
+                if !send(msg) || closed {
                     return;
                 }
             }
@@ -1105,6 +1157,29 @@ mod tests {
         }
     }
 
+    /// A source with a bug: dropping it panics.
+    struct Bomb;
+
+    impl EventSource for Bomb {
+        fn next(&mut self, wait: Duration) -> Option<UxEvent> {
+            std::thread::sleep(wait.min(Duration::from_millis(20)));
+            None
+        }
+
+        fn renew_lease(&mut self) -> bool {
+            false
+        }
+    }
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("source bug");
+        }
+    }
+
+    /// The `since_seq` that makes [`Fake`] hand out a [`Bomb`].
+    const BOMB_SEQ: i64 = 666;
+
     #[derive(Default)]
     struct Fake {
         acts: AtomicI64,
@@ -1157,6 +1232,9 @@ mod tests {
             lease: bool,
             _: &PeerContext,
         ) -> Result<Box<dyn EventSource>, WireError> {
+            if since_seq == Some(BOMB_SEQ) {
+                return Ok(Box::new(Bomb));
+            }
             Ok(Box::new(Ticks {
                 n: since_seq.unwrap_or(0),
                 lease,
@@ -1218,6 +1296,20 @@ mod tests {
             c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let r = BufReader::new(c.try_clone().unwrap());
             (c, r)
+        }
+
+        /// Whether a new connection gets a slot: a busy server answers at once, unasked.
+        fn has_slot(&self) -> bool {
+            let c = UnixStream::connect(&self.path).unwrap();
+            // A busy server may have answered and closed already, and macOS then refuses
+            // the option (EINVAL): that connection got no slot.
+            if c.set_read_timeout(Some(Duration::from_millis(300)))
+                .is_err()
+            {
+                return false;
+            }
+            let mut s = String::new();
+            !matches!(BufReader::new(c).read_line(&mut s), Ok(n) if n > 0)
         }
 
         /// The stopped server and the directory holding its socket.
@@ -1283,6 +1375,11 @@ mod tests {
             Some("Codex[31m")
         );
         assert_eq!(safe_name("\u{7}\t"), None);
+        // Format, private-use, unassigned and non-ASCII spaces are not printable.
+        assert_eq!(
+            safe_name("Co\u{202e}dex\u{200b}\u{e000}\u{378}\u{a0}x").as_deref(),
+            Some("Codexx")
+        );
         assert_eq!(safe_name(&"a".repeat(50)).unwrap().len(), NAME_MAX);
     }
 
@@ -1442,6 +1539,26 @@ mod tests {
     }
 
     #[test]
+    fn a_trickled_line_is_cut_off_at_the_read_timeout() {
+        // `Running` reads with a 2 s timeout. A stuck client that sends a byte now and then,
+        // each well inside the timeout but never a whole line, is still closed by then.
+        let s = Running::start(PeerLevel::Operate, 4);
+        let (c, mut r) = s.connect();
+        let mut w = c.try_clone().unwrap();
+        let trickle = std::thread::spawn(move || {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(6) && w.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let t = Instant::now();
+        assert!(at_eof(&mut r), "a trickling connection is kept open");
+        assert!(t.elapsed() < Duration::from_secs(4));
+        trickle.join().unwrap();
+        s.stop();
+    }
+
+    #[test]
     fn busy_past_the_connection_limit() {
         let s = Running::start(PeerLevel::Operate, 1);
         let (mut c, mut r) = s.connect();
@@ -1456,6 +1573,29 @@ mod tests {
         let (mut c3, mut r3) = s.connect();
         let v = ask(&mut c3, &mut r3, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
         assert_eq!(v["ok"], true);
+        s.stop();
+    }
+
+    #[test]
+    fn a_connection_that_panics_gives_its_slot_back() {
+        let s = Running::start(PeerLevel::Operate, 1);
+        let (mut c, mut r) = s.connect();
+        let v = ask(
+            &mut c,
+            &mut r,
+            &format!(r#"{{"v":1,"id":"s","op":"ux_subscribe","args":{{"since_seq":{BOMB_SEQ}}}}}"#),
+        );
+        assert_eq!(v["result"]["subscribed"], true);
+        // Leaving ends the stream; dropping the source then panics on the connection's thread.
+        drop((c, r));
+        let t = Instant::now();
+        while !s.has_slot() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the connection that panicked kept its slot"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
         s.stop();
     }
 
@@ -1501,6 +1641,50 @@ mod tests {
             )
         };
         assert_eq!(v["error"]["code"], "bad_request");
+        s.stop();
+    }
+
+    #[test]
+    fn a_stream_peer_that_outpaces_its_answers_is_dropped() {
+        // A stuck subscriber keeps sending lines but never reads: the answers back up behind
+        // the events, and the peer is dropped instead of having them queued without end.
+        // One slot, so that the slot coming back shows the server ended the connection.
+        let s = Running::start(PeerLevel::Operate, 1);
+        let (mut c, mut r) = s.connect();
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"s","op":"ux_subscribe"}"#);
+        assert_eq!(v["result"]["subscribed"], true);
+        c.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+        let lines = b"{\"v\":1,\"id\":\"q\",\"op\":\"ux_hello\"}\n".repeat(16);
+        let t = Instant::now();
+        let err = loop {
+            match c.write_all(&lines) {
+                Ok(()) => {
+                    assert!(
+                        t.elapsed() < Duration::from_secs(5),
+                        "the server keeps taking lines from a peer that does not read"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => break e,
+            }
+        };
+        // A server that only stopped reading would let our own write timeout end the loop.
+        assert!(
+            !matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "the write timed out instead of finding the connection closed: {err:?}"
+        );
+        let t = Instant::now();
+        while !s.has_slot() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the dropped peer kept its slot"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop((c, r));
         s.stop();
     }
 
@@ -1605,6 +1789,64 @@ mod tests {
         // The handler call under way when the stop came has ended, and so has its thread.
         assert_eq!(fake.slow.load(Ordering::SeqCst), 2);
         assert!(server.shared.conns().open.is_empty());
+    }
+
+    #[test]
+    fn a_socket_file_that_fails_the_check_is_left_alone() {
+        let dir = tempfile::Builder::new()
+            .prefix("hs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("orch.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // Something else now sits where the socket was bound.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"not ours").unwrap();
+        let opts = ServerOptions::new(Arc::new(|_: &UnixStream| {
+            ctx(PeerLevel::Operate, &[], None)
+        }));
+        let err = HumanServer::from_bound(&path, listener, Arc::new(Fake::default()), opts)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn concurrent_binds_leave_the_umask_as_it_was() {
+        /// Sets the mask under the lock binds take; the old one is returned.
+        fn set(mask: libc::mode_t) -> libc::mode_t {
+            let _binds = UMASK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // SAFETY: umask only swaps the process's file-creation mask.
+            unsafe { libc::umask(mask) }
+        }
+        /// Puts the process's mask back however the test ends, a bind that panics included:
+        /// the other tests in this process create files under it.
+        struct Restore(libc::mode_t);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set(self.0);
+            }
+        }
+        // A mask other than the bind's `077`, so a swap left undone shows.
+        let _restore = Restore(set(0o022));
+        let dir = tempfile::Builder::new()
+            .prefix("hs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let dir = dir.path();
+                scope.spawn(move || {
+                    for i in 0..100 {
+                        drop(bind_private(&dir.join(format!("{t}-{i}.sock"))).unwrap());
+                    }
+                });
+            }
+        });
+        assert_eq!(set(0o022), 0o022);
     }
 
     #[test]
