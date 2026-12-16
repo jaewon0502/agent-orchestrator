@@ -17,6 +17,7 @@ pub mod junit;
 pub mod mergeq;
 pub mod model;
 pub mod peercheck;
+pub mod playbooks;
 pub mod problem_codes;
 pub mod protected;
 mod pyjson;
