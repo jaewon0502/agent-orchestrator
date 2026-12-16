@@ -196,7 +196,6 @@ impl<C: EngineClient> EngineLink<C> {
         self.state = None;
         self.compatible = false;
         self.feedback = feedback::FeedbackLog::default();
-        self.proofs = proof_failure::Failures::default();
         self.cancel();
     }
 
@@ -230,6 +229,7 @@ impl<C: EngineClient> EngineLink<C> {
         let snapshot = self.receive(reply)?;
         self.compatible = same_major(&version, CONTRACT_VERSION)
             && same_major(&snapshot.contract_version, CONTRACT_VERSION);
+        self.proofs.reconnect(&version, &snapshot);
         self.state = Some(ScreenState::new(snapshot));
         Ok(Sync::Snapshot)
     }
