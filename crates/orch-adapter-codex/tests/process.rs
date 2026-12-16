@@ -866,7 +866,9 @@ fn check_running_cancellation(reserved: bool) {
                 .run_controlled("graceful", TIME, &cancel, Stop::default(), observer)
         }
     });
-    assert_eq!(result.err().map(|e| e.reason), Some(Failure::Timeout));
+    let refused = result.err().unwrap();
+    assert_eq!(refused.reason, Failure::Timeout);
+    assert_eq!(refused.usage, None);
     assert!(f.login.join("interrupted").exists());
     assert!(start.elapsed() < TIME);
     assert!(released.get());
@@ -877,7 +879,19 @@ fn check_running_cancellation(reserved: bool) {
         .run_controlled("build", TIME, &cancel, Stop::default(), |_| {
             panic!("no worker may start")
         });
-    assert_eq!(result.err().map(|e| e.reason), Some(Failure::Timeout));
+    let refused = result.err().unwrap();
+    assert_eq!(refused.reason, Failure::Timeout);
+    assert_eq!(refused.usage, None);
+
+    // A new turn can use the same seat immediately, with its own accounting.
+    let next = f
+        .spec()
+        .run_reserved(f.reserve().unwrap(), "build", TIME, |_| {
+            assert!(matches!(f.reserve(), Err(Failure::HomeBusy)));
+        })
+        .unwrap();
+    assert_eq!(next.usage.unwrap().input, 12);
+    assert!(f.reserve().is_ok());
 }
 
 #[test]
