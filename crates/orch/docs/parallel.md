@@ -25,7 +25,7 @@
 `agy`로 Anthropic 모델을 고른 경우에도 실행기와 한도는 Google 쪽이다. Gemini 결합 테스트에서는 `model_vendor = "google"`을 명시한다.
 
 ```rust
-pub type Factory = fn(&StatePaths, &str, &Offering) -> BindingResult;
+pub type Factory = fn(&StatePaths, &str, &Offering, &Arc<Group>) -> BindingResult;
 pub type BindingResult = Result<Option<Box<dyn Adapter + Send>>, WorkerFailure>;
 ```
 

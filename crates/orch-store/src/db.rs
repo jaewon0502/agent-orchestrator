@@ -56,8 +56,9 @@ fn configure(conn: &Connection, read_only: bool) -> Result<(), StoreError> {
     if read_only {
         conn.pragma_update(None, "query_only", "ON")?;
     } else {
-        // synchronous stays FULL (the default): the two-phase merge record must be on disk
+        // Enforce synchronous = FULL explicitly: the two-phase merge record must be on disk
         // before the compare-and-swap update-ref runs, even across a power loss.
+        conn.pragma_update(None, "synchronous", "FULL")?;
         let mode: String =
             conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
@@ -92,13 +93,16 @@ pub fn open(path: impl AsRef<Path>) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 
-/// Open an existing database read-only, with `query_only` set. A missing file is an error.
+/// Open an existing database read-only, with `query_only` set. A missing file or symlink
+/// is an error.
 pub fn open_read_only(path: impl AsRef<Path>) -> Result<Connection, StoreError> {
     let p = resolved(path.as_ref());
-    if !p.is_file() {
+    if !p.symlink_metadata().is_ok_and(|m| m.file_type().is_file()) {
         return Err(StoreError::Missing(p));
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(&p, flags)?;
     configure(&conn, true)?;
     Ok(conn)
@@ -147,4 +151,27 @@ pub fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
         })?;
     }
     user_version(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn open_read_only_refuses_symlinks_and_write_enforces_full_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("orch.db");
+        let conn = open(&db).unwrap();
+        let sync: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 2); // FULL
+        drop(conn);
+
+        let link = dir.path().join("link.db");
+        symlink(&db, &link).unwrap();
+        assert!(matches!(open_read_only(&link), Err(StoreError::Missing(_))));
+        assert!(open_read_only(&db).is_ok());
+    }
 }

@@ -6,8 +6,10 @@ use std::hash::{BuildHasher, RandomState};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use orch::codex::Codex;
+use orch::workers::group::Group;
 use orch_engine::gitops::{Canonical, CollectOpts, Git, GitOptions, Run, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
@@ -122,7 +124,10 @@ fn codex_worker_snapshots_only_completed_turns() {
         model_vendor: "openai".into(),
         limit_owner: "openai:subscription".into(),
     };
-    let adapter = Codex::new(&exe, &offering, &seats).unwrap();
+    let group = Arc::new(Group::default());
+    let adapter = Codex::new(&exe, &offering, &seats)
+        .unwrap()
+        .with_group(Arc::clone(&group));
     let [first, second] = seats.each_ref().map(|p| File::open(p).unwrap());
     first.try_lock().unwrap();
     assert_eq!(adapter.has_free_home(), Ok(true));
@@ -157,6 +162,7 @@ fn codex_worker_snapshots_only_completed_turns() {
             base_sha: &base,
             start_tree: &start,
             seed_tree: None,
+            stop: None,
         })
     };
 
@@ -164,6 +170,8 @@ fn codex_worker_snapshots_only_completed_turns() {
         run("A1", ""),
         WorkResult::Infra(WorkerFailure::Transient)
     ));
+    // No seat, no spawn: nothing settles the admission gate yet.
+    assert!(!group.take_initialized());
     second.unlock().unwrap();
     for (attempt, mode, notes) in [
         ("A2", "", Some("done\n")),
@@ -182,6 +190,9 @@ fn codex_worker_snapshots_only_completed_turns() {
         );
         assert_eq!(entries, original);
     }
+    // Codex has no init check here: its spawn settled the gate, once.
+    assert!(group.take_initialized());
+    assert!(!group.take_initialized());
     assert!(matches!(
         run("A5", "FAKE_LOGIN_REQUIRED"),
         WorkResult::Infra(WorkerFailure::LoginRequired)
@@ -248,12 +259,23 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         from_tree: &start,
         tree: &tree,
         diff: &diff,
+        rubric: "Block a change that breaks the card.",
     };
     assert_eq!(
         judge.try_judge(job(), "passed"),
         Err(WorkerFailure::Transient)
     );
+    // No seat, so no review ran and nothing was spent.
+    assert_eq!(judge.spend(), None);
     second.unlock().unwrap();
+    // The usage the CLI reported, as disjoint counts: cached input is taken out of input,
+    // and reasoning stays part of output. This CLI names no served model.
+    let reported = Some(Usage {
+        input: 100,
+        cache_read: 20,
+        output: 30,
+        ..Usage::default()
+    });
     assert_eq!(
         judge.try_judge(job(), "passed"),
         Ok(Verdict {
@@ -262,6 +284,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         })
     );
     assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), reported);
     assert_eq!(
         judge.try_judge(job(), "passed FAIL_CASE"),
         Ok(Verdict {
@@ -272,15 +295,75 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     let (findings, repro) = judge.details();
     assert_eq!(findings[0]["path"], "notes.txt");
     assert_eq!(repro, ["assert False"]);
+    // A PASS that lists a high finding is judged again (judge.py DN-08).
     assert_eq!(
         judge.try_judge(job(), "passed INVALID"),
+        Err(WorkerFailure::PassWithHigh)
+    );
+    assert_eq!(judge.details(), Default::default());
+    // The CLI answered: the refused decision still spent its tokens for the ledger (§12).
+    assert_eq!(judge.spend(), reported);
+    // A CLI that started and failed without an answer gets one 0-token row, as judging.py
+    // `_record_judge_run` writes for every started run; not the earlier run's usage.
+    assert_eq!(
+        judge.try_judge(job(), "passed SILENT"),
         Err(WorkerFailure::Transient)
     );
     assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), Some(Usage::default()));
+    // A CLI that reports no usage is recorded as 0 tokens, as the reference records it
+    // (judging.py `_record_judge_run`, `u.input_tokens if u else 0`): the ledger's token
+    // columns are NOT NULL and cannot say "not reported".
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_USAGE"),
+        Ok(Verdict {
+            pass: true,
+            served_model: None
+        })
+    );
+    assert_eq!(judge.spend(), Some(Usage::default()));
+    // A later run with no seat reports nothing, not the earlier usage, which the engine
+    // would otherwise write to the ledger a second time.
+    second.try_lock().unwrap();
+    assert_eq!(
+        judge.try_judge(job(), "passed"),
+        Err(WorkerFailure::Transient)
+    );
+    assert_eq!(judge.spend(), None);
+    second.unlock().unwrap();
+    // A pending stop refuses the run before its CLI starts, so it has no row either.
+    let state = orch_engine::state::StatePaths::new(private_dir(root.0.join("state")));
+    fs::write(state.stop_request(), "").unwrap();
+    let mut stopped = Verifier::new(&exe, &seats).with_stop(&state);
+    assert_eq!(
+        stopped.try_judge(job(), "passed"),
+        Err(WorkerFailure::Transient)
+    );
+    assert_eq!(stopped.spend(), None);
+    // The CLI started and named another model. The adapter drops that report, so the run
+    // counts as one that never answered: 0 tokens.
     assert_eq!(
         judge.try_judge(job(), "passed DRIFT"),
         Err(WorkerFailure::Drift)
     );
+    assert_eq!(judge.spend(), Some(Usage::default()));
+    // An offering this verifier cannot run is refused before launch: no row, and not the
+    // earlier run's.
+    let other = Offering {
+        route: "codex_api".into(),
+        ..offering.clone()
+    };
+    assert_eq!(
+        judge.try_judge(
+            Review {
+                offering: &other,
+                ..job()
+            },
+            "passed"
+        ),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.spend(), None);
     assert_eq!(git.rev_parse(MAIN_REF).unwrap(), base);
     assert_eq!(
         fs::read_to_string(source.join("notes.txt")).unwrap(),

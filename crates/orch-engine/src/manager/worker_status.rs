@@ -1,15 +1,10 @@
 //! The R1 worker's structured report (handoff.py, §10). Claims are unverified.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
-use unicode_normalization::UnicodeNormalization;
 
-use crate::events::clean_text_ascii;
+pub(super) use crate::clean::clean_text;
 use crate::pystr::{py_rstrip, py_strip};
-use crate::redact::redact;
 
 pub const BLOCKED_REASONS: [&str; 4] = [
     "spec_conflict",
@@ -92,32 +87,4 @@ fn claim(text: &str, limit: usize) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-static ANSI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]")
-        .expect("ANSI sequences")
-});
-static CONTROLS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\p{C}&&[^\n\t]]").expect("control characters"));
-
-fn strip_controls(text: &str) -> String {
-    let stripped = ANSI.replace_all(text, "");
-    CONTROLS
-        .replace_all(&stripped, "")
-        .replace('\t', " ")
-        .replace(['\u{2028}', '\u{2029}'], "\n")
-}
-
-/// session.clean_text without a wrapper marker (§16.7). Strip controls both
-/// before and after normalization, then mask sensitive spans and neutralize tags.
-pub(super) fn clean_text(text: &str) -> String {
-    if let Some(cleaned) = clean_text_ascii(text) {
-        return cleaned;
-    }
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let normalized: String = strip_controls(&text).nfkc().collect();
-    redact(&strip_controls(&normalized))
-        .replace('<', "‹")
-        .replace('>', "›")
 }

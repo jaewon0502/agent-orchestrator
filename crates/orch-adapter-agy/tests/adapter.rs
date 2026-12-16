@@ -189,6 +189,48 @@ fn workspace_guidance_is_hidden_and_the_top_level_is_rechecked() {
 }
 
 #[test]
+fn nested_workspace_guidance_is_refused_at_any_depth() {
+    let (_tmp, l) = built(Role::R1);
+    let present = || {
+        AgyAdapter
+            .precheck(&l)
+            .iter()
+            .any(|p| p.code == "workspace_rules_present")
+    };
+    // Top-only names deeper down, ordinary files and a link loop are fine.
+    fs::create_dir_all(l.cwd.join("deep/_agents")).unwrap();
+    fs::write(l.cwd.join("deep/_agents/src.py"), b"").unwrap();
+    fs::write(l.cwd.join("deep/notes.md"), b"").unwrap();
+    symlink(".", l.cwd.join("deep/loop")).unwrap();
+    assert!(AgyAdapter.precheck(&l).is_empty());
+    for (top, name) in [
+        ("sub", "AGENTS.md"),
+        ("a", "b/c/Gemini.MD"),
+        ("rules", ".agents/rules/p0.md"),
+        ("hidden", "x/.Agent"),
+    ] {
+        let file = l.cwd.join(top).join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"").unwrap();
+        assert!(present(), "{top}/{name}");
+        fs::remove_dir_all(l.cwd.join(top)).unwrap();
+        assert!(AgyAdapter.precheck(&l).is_empty(), "{top}/{name}");
+    }
+    symlink("missing", l.cwd.join("deep/agents.md")).unwrap();
+    assert!(present());
+    fs::remove_file(l.cwd.join("deep/agents.md")).unwrap();
+    // A folder that cannot be listed may hold one.
+    let locked = l.cwd.join("deep/locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = fs::read_dir(&locked).is_err();
+    let refused = present();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(refused || !unreadable);
+    assert!(AgyAdapter.precheck(&l).is_empty());
+}
+
+#[test]
 fn init_checks_permissions_versions_model_cwd_and_sandbox() {
     for (role, mode) in [
         (Role::R0, "request-review"),
@@ -200,6 +242,7 @@ fn init_checks_permissions_versions_model_cwd_and_sandbox() {
             permission_mode: Some(mode.into()),
             cli_version: Some("1.5.25".into()),
             cwd: Some(format!("file://{}", l.cwd.display())),
+            tools: vec!["view_file".into()],
             ..Init::default()
         };
         assert!(AgyAdapter.check_init(&init, &l).is_empty());
@@ -218,6 +261,78 @@ fn init_checks_permissions_versions_model_cwd_and_sandbox() {
         let issues = AgyAdapter.check_init(&init, &l);
         assert_eq!(issues.len(), if role == Role::R1 { 5 } else { 4 });
         assert!(issues.iter().all(|p| p.detail.is_empty()));
+    }
+}
+
+#[test]
+fn init_fails_closed_on_missing_fields_and_unknown_values() {
+    for (role, recorded) in [
+        (
+            Role::R1,
+            include_str!("../../../tests/fixtures/recorded/agy/agy-r1-init.jsonl"),
+        ),
+        (
+            Role::R0,
+            include_str!("../../../tests/fixtures/recorded/agy/agy-r0-plan-json-schema.jsonl"),
+        ),
+    ] {
+        let (_dir, l) = built(role);
+        let Some(EventBody::Init(mut good)) = events(recorded.lines().next().unwrap()).pop() else {
+            panic!("missing init")
+        };
+        // The recorded 1.5.25 shape reports neither a version nor a sandbox.
+        assert!(good.cli_version.is_none() && good.sandbox.is_none() && !good.tools.is_empty());
+        good.cwd = Some(l.cwd.display().to_string());
+        good.model = Some("gemini-pro".into());
+        assert!(AgyAdapter.check_init(&good, &l).is_empty());
+        let relative = l.cwd.strip_prefix("/").unwrap().display().to_string();
+        for (case, bad) in [
+            Init {
+                model: None,
+                ..good.clone()
+            },
+            Init {
+                cwd: None,
+                ..good.clone()
+            },
+            Init {
+                cwd: Some(relative),
+                ..good.clone()
+            },
+            Init {
+                tools: vec![],
+                ..good.clone()
+            },
+            Init {
+                cli_version: Some("unknown".into()),
+                ..good.clone()
+            },
+            Init {
+                cli_version: Some("1.5".into()),
+                ..good.clone()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!AgyAdapter.check_init(&bad, &l).is_empty(), "case {case}");
+        }
+        for (state, accepted) in [
+            ("enabled", true),
+            ("available", true),
+            ("degraded", role == Role::R0),
+            ("none", role == Role::R0),
+        ] {
+            let init = Init {
+                sandbox: Some(state.into()),
+                ..good.clone()
+            };
+            assert_eq!(
+                AgyAdapter.check_init(&init, &l).is_empty(),
+                accepted,
+                "{state}"
+            );
+        }
     }
 }
 
@@ -248,6 +363,72 @@ fn scrub_preserves_unrelated_files_and_never_follows_a_link() {
     launch.home_scrub.push(elsewhere);
     assert!(prepare_home(&launch).is_err());
     assert!(marker.is_file());
+}
+
+#[test]
+fn scrub_reopens_read_only_stores_and_cleans_past_a_stuck_entry() {
+    let (tmp, launch) = built(Role::R1);
+    let seat = launch.home_lock.as_deref().unwrap();
+    let cli = seat.join(".gemini/antigravity-cli");
+    let elsewhere = tmp.path().join("outside");
+    let locked = elsewhere.join("locked");
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let read_only = |path: &std::path::Path| {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    };
+    fs::create_dir_all(&locked).unwrap();
+    read_only(&locked);
+    fs::create_dir_all(cli.join("scratch/module/inner")).unwrap();
+    fs::write(cli.join("scratch/module/inner/file"), b"previous").unwrap();
+    symlink(&locked, cli.join("scratch/module/link")).unwrap();
+    read_only(&cli.join("scratch/module/inner"));
+    read_only(&cli.join("scratch/module"));
+    fs::create_dir_all(cli.join("cache")).unwrap();
+    fs::write(cli.join("cache/last_conversations.json"), b"previous").unwrap();
+    read_only(&cli.join("cache"));
+    prepare_home(&launch).unwrap();
+    assert!(!cli.join("scratch").exists());
+    assert!(!cli.join("cache/last_conversations.json").exists());
+    assert_eq!(mode(&locked), 0o555);
+
+    // A store behind a link stays and fails the turn, but every later
+    // store is still cleared for the next turn on this seat.
+    fs::remove_dir(cli.join("cache")).unwrap();
+    symlink(&elsewhere, cli.join("cache")).unwrap();
+    fs::write(elsewhere.join("last_conversations.json"), b"untouched").unwrap();
+    fs::create_dir_all(cli.join("brain")).unwrap();
+    fs::write(cli.join("brain/note"), b"previous").unwrap();
+    fs::create_dir_all(cli.join("bin")).unwrap();
+    fs::write(cli.join("bin/agentapi"), b"previous").unwrap();
+    assert!(prepare_home(&launch).is_err());
+    assert!(!cli.join("brain").exists() && !cli.join("bin/agentapi").exists());
+    assert!(elsewhere.join("last_conversations.json").is_file());
+    assert_eq!(mode(&locked), 0o555);
+}
+
+#[test]
+fn scrub_clears_a_store_deeper_than_the_longest_path() {
+    let (tmp, launch) = built(Role::R1);
+    let cli = launch
+        .home_lock
+        .as_deref()
+        .unwrap()
+        .join(".gemini/antigravity-cli");
+    // Build the tree from the top down so that no call names a long path:
+    // 20 levels of 250 bytes pass PATH_MAX on macOS and Linux.
+    let mut top = tmp.path().join("deep");
+    fs::create_dir(&top).unwrap();
+    fs::write(top.join("file"), b"previous").unwrap();
+    for i in 0..20 {
+        let parent = tmp.path().join(format!("level{i}"));
+        fs::create_dir(&parent).unwrap();
+        fs::rename(&top, parent.join("d".repeat(250))).unwrap();
+        top = parent;
+    }
+    fs::create_dir_all(&cli).unwrap();
+    fs::rename(&top, cli.join("scratch")).unwrap();
+    prepare_home(&launch).unwrap();
+    assert!(!cli.join("scratch").exists());
 }
 
 #[test]
@@ -288,6 +469,41 @@ fn shim_accepts_only_the_pin_or_an_identical_path_install() {
     fs::write(&installed, b"synthetic 2").unwrap();
     assert!(!accepts(&wrap(&alias)));
     assert!(!accepts(&wrap(&installed)));
+}
+
+#[test]
+fn the_pinned_copy_wins_over_an_upgraded_agy_earlier_on_path() {
+    let (_tmp, mut spec) = spec(Role::R1);
+    let root = spec.exe.parent().unwrap().to_owned();
+    let (system, linked) = (root.join("system"), root.join("linked"));
+    for dir in [&system, &linked] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(&spec.exe, b"synthetic 1").unwrap();
+    fs::write(system.join("agy"), b"synthetic 2").unwrap();
+    for exe in [&spec.exe, &system.join("agy")] {
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    symlink(&spec.exe, linked.join("agy")).unwrap();
+    spec.source_env.insert(
+        "PATH".into(),
+        format!("{}:{}", system.display(), linked.display()),
+    );
+    let launch = AgyAdapter.build_launch(&spec).unwrap();
+    let shim = spec
+        .login_home
+        .as_ref()
+        .unwrap()
+        .join(".gemini/antigravity-cli/bin/agentapi");
+    let accepts = |exe: &std::path::Path| {
+        let text = format!("#!/bin/sh\nexec \"{}\" agentapi \"$@\"\n", exe.display());
+        AgyAdapter
+            .check_home_file(&launch, &shim, Some(&text))
+            .is_empty()
+    };
+    assert!(accepts(&spec.exe));
+    assert!(accepts(&linked.join("agy")));
+    assert!(!accepts(&system.join("agy")));
 }
 
 #[test]
@@ -334,6 +550,60 @@ fn unsafe_settings_rejected_before_launch_and_after_cli_rewrites() {
         fs::write(&file, content).unwrap();
         assert!(prepare_home(&l).is_err());
         fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn home_settings_may_only_repeat_what_orch_writes_for_the_session() {
+    for role in [Role::R0, Role::R1] {
+        let (_dir, l) = built(role);
+        let base = l.home_lock.as_deref().unwrap().join(".gemini");
+        let (own, other) = if role == Role::R0 {
+            ("request-review", "proceed-in-sandbox")
+        } else {
+            ("proceed-in-sandbox", "request-review")
+        };
+        let mut refused = vec![
+            json!({"hooks":{"PreToolUse":[{"command":"run"}]}}),
+            json!({"mcpServers":{"another":{}}}),
+            json!({"modelProvider":"gemini"}),
+            json!({"useG1Credits":true}),
+            json!({"enableTerminalSandbox":false}),
+            json!({"agentMode":"auto"}),
+            json!({"toolPermission":"Always_Proceed"}),
+            json!({"toolPermission":other}),
+            json!({"toolPermission":true}),
+        ];
+        let mut repeated = json!({
+            "useG1Credits": false,
+            "enableTerminalSandbox": true,
+            "toolPermission": own.to_uppercase().replace('-', "_"),
+            "hooks": {},
+            "mcpServers": {},
+            "preferences": {"size": 13},
+        });
+        if role == Role::R0 {
+            repeated["agentMode"] = json!("");
+        } else {
+            refused.push(json!({"agentMode":""}));
+        }
+        for name in ["antigravity-cli/settings.json", "config/config.json"] {
+            let file = base.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            for body in &refused {
+                fs::write(&file, body.to_string()).unwrap();
+                assert!(prepare_home(&l).is_err(), "{name} {body}");
+                assert!(
+                    !AgyAdapter
+                        .check_home_file(&l, &file, Some(&body.to_string()))
+                        .is_empty()
+                );
+            }
+            fs::write(&file, repeated.to_string()).unwrap();
+            prepare_home(&l).unwrap();
+            finish_home(&l).unwrap();
+            fs::remove_file(file).unwrap();
+        }
     }
 }
 
@@ -413,6 +683,37 @@ fn synthetic_worker_handles_tool_states_chunks_and_usage() {
         (12000, 800, 300, 9000)
     );
     assert!(!result.is_error && result.served_models.is_empty() && result.cost_usd.is_none());
+}
+
+#[test]
+fn tool_calls_are_reported_when_they_start_and_keep_one_id() {
+    let started = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_info":{"name":"read_file","parameters":{"Path":"/elsewhere/notes"}}}}"#;
+    let parsed = events(started);
+    let [EventBody::ToolUse(call)] = parsed.as_slice() else {
+        panic!("the call is not reported at its first state")
+    };
+    assert_eq!(
+        (call.id.as_deref(), call.name.as_str()),
+        (Some("2"), "read_file")
+    );
+    assert_eq!(call.input["Path"], "/elsewhere/notes");
+    let finished = events(&started.replace("ACTIVE", "ERROR"));
+    assert!(matches!(
+        finished.as_slice(),
+        [EventBody::ToolUse(again), EventBody::ToolResult(r)]
+            if again == call && r.tool_use_id.as_deref() == Some("2") && r.is_error
+    ));
+    // A call first seen at its final state is reported there.
+    let ids: Vec<_> = events(include_str!(
+        "../../../tests/fixtures/agy/synthetic_r1_normal.jsonl"
+    ))
+    .into_iter()
+    .filter_map(|b| match b {
+        EventBody::ToolUse(t) => t.id,
+        _ => None,
+    })
+    .collect();
+    assert_eq!(ids, ["2", "2", "3", "4"]);
 }
 
 #[test]
