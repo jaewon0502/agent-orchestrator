@@ -1,6 +1,7 @@
 //! Installation and runtime checks use only contract data.
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResult, ActionStatus, Expect, LoginState, MessageKey,
+    ActionParams, ActionRequest, ActionResult, ActionStatus, BlueprintRef, Expect, LoginState,
+    MessageKey, TargetRef, ids::Kind,
 };
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, LinkError};
@@ -76,6 +77,29 @@ fn empty_or_control_bearing_harness_names_are_not_sent() {
         assert_eq!(link.act(&request(name)), Err(LinkError::InvalidAction));
         assert!(link.client_mut().requests().is_empty());
     }
+}
+
+#[test]
+fn a_cli_recheck_cannot_borrow_a_target_or_an_unrelated_revision() {
+    let mut link = connected(scenario());
+    let mut target = request("codex");
+    target.target = Some(TargetRef::new(Kind::Repo, "R1").unwrap());
+    let mut merge = request("codex");
+    merge.expect.merge_id = Some("M1".into());
+    let mut revision = request("codex");
+    revision.expect.blueprint = Some(BlueprintRef {
+        goal_id: "G1".into(),
+        version: 1,
+        hash: "unrelated".into(),
+    });
+    for invalid in [target, merge, revision] {
+        assert_eq!(link.act(&invalid), Err(LinkError::InvalidAction));
+    }
+    assert!(link.client_mut().requests().is_empty());
+    assert_eq!(
+        link.act(&request("codex")).unwrap().status,
+        ActionStatus::Done
+    );
 }
 
 #[test]
@@ -158,8 +182,43 @@ fn a_completed_recheck_requires_a_well_formed_result() {
 }
 
 #[test]
+fn an_error_or_stale_result_cannot_be_presented_as_a_successful_recheck() {
+    for issue in ["stale", "rejected", "negative tiers", "conflicting error"] {
+        let mut data = scenario();
+        let response = &mut data["responses"][0]["response"];
+        match issue {
+            "negative tiers" => response["result"]["detect"]["model_tiers"] = json!(-1),
+            "conflicting error" => {
+                response["error"] = json!({
+                    "code":"refused","message":{"key":"error.refused"}
+                })
+            }
+            status => response["status"] = json!(status),
+        }
+        let mut link = connected(data);
+        assert_eq!(
+            link.act(&request("codex")),
+            Err(LinkError::Protocol),
+            "{issue}"
+        );
+        assert!(link.snapshot().is_none());
+    }
+    let mut data = scenario();
+    data["responses"][0]["response"] = json!({"request_id":"","status":"rejected",
+        "error":{"code":"refused","message":{"key":"error.refused"}}});
+    let mut link = connected(data);
+    assert_eq!(
+        link.act(&request("codex")).unwrap().status,
+        ActionStatus::Rejected
+    );
+    assert!(link.writable());
+}
+
+#[test]
 fn impossible_counts_or_ratios_never_reach_the_caller() {
-    for field in ["tiers", "files", "memory", "reserve", "share", "count"] {
+    for field in [
+        "tiers", "files", "memory", "reserve", "share", "target", "role", "pending", "count",
+    ] {
         let mut data = scenario();
         let q = &mut data["queries"];
         match field {
@@ -168,13 +227,16 @@ fn impossible_counts_or_ratios_never_reach_the_caller() {
             "memory" => q["detect"]["docker"]["memory_gib"] = json!(-1.0),
             "reserve" => q["detect"]["proposal"]["human_reserve_pct"] = json!(101),
             "share" => q["orchestration"]["verify_share"]["actual"] = json!(1.01),
+            "target" => q["orchestration"]["verify_share"]["target"] = json!(-0.01),
+            "role" => q["orchestration"]["roles"][0]["running_attempts"] = json!(-1),
+            "pending" => q["orchestration"]["commander"]["actions_pending"] = json!(-1),
             _ => {
                 q["orchestration"]["workers_by_model"] =
                     json!([{"label":"worker","vendor":"test","running":-1}])
             }
         }
         let mut link = connected(data);
-        let result = if matches!(field, "share" | "count") {
+        let result = if matches!(field, "share" | "target" | "role" | "pending" | "count") {
             link.orchestration().map(|_| ())
         } else {
             link.detect().map(|_| ())

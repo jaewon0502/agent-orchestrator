@@ -66,7 +66,10 @@ impl<C: EngineClient> EngineLink<C> {
 pub(super) fn valid_recheck(harness: &str, response: &ActionResponse) -> bool {
     match &response.result {
         Some(ActionResult::CliDetect { detect }) => {
-            response.status == ActionStatus::Done && detect.harness == harness && valid_cli(detect)
+            response.status == ActionStatus::Done
+                && response.error.is_none()
+                && detect.harness == harness
+                && valid_cli(detect)
         }
         None => response.status != ActionStatus::Done,
         _ => false,
