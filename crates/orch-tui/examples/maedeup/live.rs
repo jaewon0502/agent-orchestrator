@@ -18,6 +18,9 @@ use std::{
 const INTERVAL: Duration = Duration::from_secs(2);
 const INVALID: &str = "응답 형식 오류 · 다시 연결 중";
 const DISCONNECTED: &str = "연결 끊김 · 다시 연결 중";
+const BUSY: &str = "엔진이 바쁩니다 · 다시 연결 중";
+const TOO_LARGE: &str = "상태 정보가 너무 큽니다";
+const INTERNAL: &str = "엔진 내부 오류 · 다시 연결 중";
 const MAP_ERROR: &str = "작업자 연결 정보 확인 필요";
 const LATE: &str = "상태 갱신 지연 · 다시 연결 중";
 
@@ -94,6 +97,9 @@ impl Observer {
                 return Frame::unavailable(DISCONNECTED, managed);
             }
             Ok(s) => s,
+            Err(err) if err.is_busy() => return Frame::unavailable(BUSY, managed),
+            Err(ClientError::ResponseTooLarge) => return Frame::unavailable(TOO_LARGE, managed),
+            Err(ClientError::ServerInternal) => return Frame::unavailable(INTERNAL, managed),
             Err(ClientError::Offline(_)) => return Frame::unavailable(DISCONNECTED, managed),
             Err(_) => return Frame::unavailable(INVALID, managed),
         };
@@ -226,6 +232,25 @@ mod tests {
         }
         text
     }
+    #[test]
+    fn server_refusals_display_only_the_corresponding_fixed_notice() {
+        let mut observer = Observer::new(PathBuf::new(), None);
+        let mut ui = Maedeup::from_snapshot(None);
+        ui.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for (error, notice) in [
+            (ClientError::Offline("engine busy".into()), BUSY),
+            (ClientError::ResponseTooLarge, TOO_LARGE),
+            (ClientError::ServerInternal, INTERNAL),
+            (ClientError::Offline("private".into()), DISCONNECTED),
+            (ClientError::Protocol("private".into()), INVALID),
+        ] {
+            observer.project(Err(error)).apply(&mut ui);
+            let frame = screen(&ui);
+            assert!(frame.contains(notice), "{notice}");
+            assert!(!frame.contains("private"));
+        }
+    }
+
     #[test]
     fn socket_to_terminal_is_read_only_and_drops_stale_workers() {
         let dir = std::env::temp_dir().join(format!("md-sock-{}", std::process::id()));
