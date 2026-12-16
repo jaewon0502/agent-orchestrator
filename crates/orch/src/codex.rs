@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{
     CodexAdapter, Failure as Refusal, LaunchSpec, LoginLease, Report, Role, RunFailure,
+    Usage as Counts,
 };
 use orch_engine::manager::cli::{
     Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
@@ -281,7 +282,7 @@ impl Codex {
                 // HomeBusy precedes any process launch. Never replay a turn
                 // on another seat after an execution failure.
                 Err(e) if e.reason == Refusal::HomeBusy && selected.is_none() => continue,
-                Err(e) => return Err(classify(e)),
+                Err(e) => return Err(refused(e)),
             }
         }
         Err(Failure::Infra(Transient))
@@ -309,27 +310,51 @@ impl Adapter for Codex {
     }
 }
 
+// Reasoning is part of output, and this CLI has no evidence of the serving model.
+// Each count must fit the ledger's columns, SQLite INTEGERs written as i64: a
+// larger one is no measurement of a real turn, and no row could hold it.
+fn counts(u: Counts) -> Option<Usage> {
+    let stored = |n: u64| i64::try_from(n).is_ok().then_some(n);
+    Some(Usage {
+        input: stored(u.input.checked_sub(u.cached_input)?)?,
+        cache_read: stored(u.cached_input)?,
+        output: stored(u.output)?,
+        ..Usage::default()
+    })
+}
+
 fn response(report: Report) -> Result<Response, Failure> {
-    let mut usage = Usage::default();
-    // Report.usage already falls back to rollout totals. Reasoning is part
-    // of output, and this CLI has no evidence of the serving model. A CLI
-    // that reports no usage leaves every count at 0, as the reference
-    // records it (`attempt.py` and `_record_judge_run` write 0 for no usage);
-    // the ledger's token columns are NOT NULL and cannot say "not reported".
-    if let Some(u) = report.usage {
-        usage.input = u
-            .input
-            .checked_sub(u.cached_input)
-            .ok_or(Failure::Infra(Drift))?;
-        usage.cache_read = u.cached_input;
-        usage.output = u.output;
-    }
+    // Report.usage already falls back to rollout totals. A CLI that reports
+    // no usage leaves every count at 0, as the reference records it
+    // (`attempt.py` and `_record_judge_run` write 0 for no usage); the
+    // ledger's token columns are NOT NULL and cannot say "not reported".
+    // Counts that cannot be measured (cached input past input, or a count
+    // the ledger cannot hold) refuse the answer as drift, as `CliWorker` and
+    // the stream-json turn refuse an answer whose usage has no ledger row.
+    let usage = match report.usage {
+        Some(u) => counts(u).ok_or(Failure::Infra(Drift))?,
+        None => Usage::default(),
+    };
     Ok(Response {
         message: report.text,
         usage,
         // Codex reports no file reads (DN-26).
         files_read: Default::default(),
     })
+}
+
+// RunFailure.usage is only stdout's turn.completed, never rollout totals.
+// Take it before classifying so a refused judge run's ledger row has the
+// tokens, as judge.py keeps `final.usage` on every started outcome. Counts
+// that cannot be measured leave the plain refusal, so a started judge run
+// still gets its one 0-token row (verifier.rs `spent`).
+fn refused(err: RunFailure) -> Failure {
+    let usage = err.usage.and_then(counts);
+    let failure = classify(err);
+    match usage {
+        Some(usage) => Failure::Spent(Box::new(failure), usage),
+        None => failure,
+    }
 }
 
 fn classify(err: RunFailure) -> Failure {
@@ -355,7 +380,7 @@ fn classify(err: RunFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_adapter_codex::{Limit, Usage as Counts};
+    use orch_adapter_codex::Limit;
     use std::fs;
     use std::hash::{BuildHasher, RandomState};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
@@ -601,6 +626,110 @@ mod tests {
             );
             assert_eq!(n, calls);
             assert!(matches!(result, Err(Failure::Infra(failure)) if failure == expected));
+        }
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_completed_turn_counts_beside_the_same_reason() {
+        let f = Fixture::new();
+        let binding = f.bind();
+        let refuse = |reason: Refusal, usage| {
+            binding.run(
+                f.request(),
+                Role::ReadOnly,
+                || Duration::ZERO,
+                |_, _, _, _| {
+                    Err(RunFailure {
+                        usage,
+                        ..reason.into()
+                    })
+                },
+            )
+        };
+        let counts = Some(Counts {
+            input: 12,
+            cached_input: 5,
+            output: 4,
+            reasoning_output: Some(2),
+        });
+        let spent = Usage {
+            input: 7,
+            cache_read: 5,
+            output: 4,
+            ..Usage::default()
+        };
+        assert!(matches!(
+            refuse(Refusal::Drift, counts),
+            Err(Failure::Spent(failure, usage))
+                if usage == spent && matches!(*failure, Failure::Infra(Drift))
+        ));
+        assert!(matches!(
+            refuse(Refusal::TaskFailed, counts),
+            Err(Failure::Spent(failure, usage))
+                if usage == spent && matches!(*failure, Failure::Task)
+        ));
+        assert!(matches!(
+            refuse(Refusal::Drift, None),
+            Err(Failure::Infra(Drift))
+        ));
+    }
+
+    // Team B's #146 review: a count past the ledger's i64 range cannot be written, so
+    // a refused judge run that carried one lost its only ledger row.
+    #[test]
+    fn only_counts_the_ledger_can_hold_are_measured() {
+        const MAX: u64 = i64::MAX.unsigned_abs();
+        let usage = |(input, cache_read, output)| Usage {
+            input,
+            cache_read,
+            output,
+            ..Usage::default()
+        };
+        // The CLI's inclusive (input, cached input, output), and the disjoint counts
+        // measured from them: input after cache, the cache read and the output, each
+        // at the edge and one past it. Raw input above the edge is fine.
+        for ((input, cached_input, output), measured) in [
+            ((MAX + 5, 5, 4), Some((MAX, 5, 4))),
+            ((MAX + 6, 5, 4), None),
+            ((MAX, MAX, 4), Some((0, MAX, 4))),
+            ((MAX + 1, MAX + 1, 4), None),
+            ((12, 5, MAX), Some((7, 5, MAX))),
+            ((12, 5, MAX + 1), None),
+            ((u64::MAX, 0, 4), None),
+        ] {
+            let counts = Counts {
+                input,
+                cached_input,
+                output,
+                reasoning_output: Some(2),
+            };
+            let measured = measured.map(usage);
+            let refusal = refused(RunFailure {
+                usage: Some(counts),
+                ..Refusal::TaskFailed.into()
+            });
+            // Out of range, the plain classified refusal: the verifier gives a started
+            // run its 0-token row, as for a turn that reported nothing.
+            match &measured {
+                Some(spent) => assert!(matches!(
+                    refusal,
+                    Failure::Spent(failure, usage)
+                        if usage == *spent && matches!(*failure, Failure::Task)
+                )),
+                None => assert!(matches!(refusal, Failure::Task)),
+            }
+            // An answer with such counts is drift, as one with cached input past input.
+            let answer = response(Report {
+                text: String::new(),
+                usage: Some(counts),
+                rollout_usage: None,
+                limits: vec![],
+                rollout_reports_chatgpt: false,
+            });
+            match &measured {
+                Some(spent) => assert!(matches!(answer, Ok(r) if r.usage == *spent)),
+                None => assert!(matches!(answer, Err(Failure::Infra(Drift)))),
+            }
         }
     }
 

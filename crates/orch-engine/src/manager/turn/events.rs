@@ -1194,7 +1194,7 @@ mod tests {
         .map(|events| match judged(&launch, &events) {
             Ok(read) => Ok(read),
             Err(Failure::Infra(e)) => Err(Some(e)),
-            Err(Failure::Task) => Err(None),
+            Err(_) => Err(None),
         });
         let read = |paths: &[&str]| Ok((1, paths.iter().map(|p| p.to_string()).collect()));
         assert_eq!(
@@ -1255,7 +1255,7 @@ mod tests {
             .map(|events| match judged(&launch, &events) {
                 Ok(read) => Ok(read),
                 Err(Failure::Infra(e)) => Err(Some(e)),
-                Err(Failure::Task) => Err(None),
+                Err(Failure::Task | Failure::Spent(..)) => Err(None),
             })
         };
         // judge.files_read keys a call and a result only by a truthy id

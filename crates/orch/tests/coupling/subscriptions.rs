@@ -432,6 +432,7 @@ fn exercise(harness: &str) {
     );
     let (verdict, _) = review_of("CUT_READ", &cut, &cut_diff).unwrap();
     assert!(verdict.pass);
+    assert_eq!(last.take(), (answered.clone(), true));
     if !claude {
         // agy's first step, index 0, is an id like any other.
         let (verdict, _) = review_of("CUT_READ_STEP0", &cut, &cut_diff).unwrap();

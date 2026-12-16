@@ -197,7 +197,12 @@ fn codex_worker_snapshots_only_completed_turns() {
         run("A5", "FAKE_LOGIN_REQUIRED"),
         WorkResult::Infra(WorkerFailure::LoginRequired)
     ));
-    for attempt in ["A1", "A5"] {
+    // A turn refused after it reported usage (#142) is the same drift, with no snapshot.
+    assert!(matches!(
+        run("A6", "FAKE_NO_CONTEXT"),
+        WorkResult::Infra(WorkerFailure::Drift)
+    ));
+    for attempt in ["A1", "A5", "A6"] {
         assert!(
             git.ref_value(&format!("{WIP_PREFIX}{attempt}"))
                 .unwrap()
@@ -322,6 +327,52 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         })
     );
     assert_eq!(judge.spend(), Some(Usage::default()));
+    // Team B's #142 cases for a refused run. A rollout without turn_context is refused only
+    // at the end, after turn.completed was read, so the run's one row has the counts it
+    // reported, as judge.py `run_judge` keeps `final.usage` for every started outcome.
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_CONTEXT"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), reported);
+    // Its retry, refused the same way after a turn that reported nothing, has one 0-token
+    // row of its own and not the earlier run's counts.
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_CONTEXT NO_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.spend(), Some(Usage::default()));
+    // Team B's #146 review: the ledger writes each count as an i64. The largest one it
+    // holds is still the run's own row ...
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_CONTEXT MAX_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(
+        judge.spend(),
+        Some(Usage {
+            input: i64::MAX.unsigned_abs(),
+            output: 30,
+            ..Usage::default()
+        })
+    );
+    // ... and one past it is no measurement: the same refusal, and the started run's one
+    // 0-token row instead of none.
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_CONTEXT HUGE_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), Some(Usage::default()));
+    // An answer with such counts is refused as drift, as one with cached input past input,
+    // and has the same 0-token row rather than a verdict without one.
+    assert_eq!(
+        judge.try_judge(job(), "passed HUGE_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), Some(Usage::default()));
     // A later run with no seat reports nothing, not the earlier usage, which the engine
     // would otherwise write to the ledger a second time.
     second.try_lock().unwrap();
@@ -340,13 +391,19 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         Err(WorkerFailure::Transient)
     );
     assert_eq!(stopped.spend(), None);
-    // The CLI started and named another model. The adapter drops that report, so the run
-    // counts as one that never answered: 0 tokens.
+    // The rollout names another model before the CLI prints anything. The adapter may see
+    // it right after thread.started and stop the CLI before turn.completed, or only after
+    // reading it (Team A's review of #142), so the one row has 0 tokens or the reported
+    // counts. NO_CONTEXT above is the deterministic case.
     assert_eq!(
         judge.try_judge(job(), "passed DRIFT"),
         Err(WorkerFailure::Drift)
     );
-    assert_eq!(judge.spend(), Some(Usage::default()));
+    let spend = judge.spend();
+    assert!(
+        spend == Some(Usage::default()) || spend == reported,
+        "{spend:?}"
+    );
     // An offering this verifier cannot run is refused before launch: no row, and not the
     // earlier run's.
     let other = Offering {
