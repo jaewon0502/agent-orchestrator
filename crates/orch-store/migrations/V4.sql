@@ -158,8 +158,10 @@ CREATE TABLE feedbacks (
 );
 CREATE INDEX feedbacks_goal ON feedbacks(goal_id, created_at);
 
--- Writes to the person's repository (§25.6). Rows are never deleted: an undone landing
--- becomes 'reverted', and a goal's landing_seq is the row's rank by id among its landings.
+-- Writes to the person's repository (§25.6). Rows are never deleted or rewritten: an undo
+-- adds a row that ends 'reverted' and names the undone merge in undo_of_merge_id, and the
+-- landing it undoes keeps its state (the Mock s5_undo_goal). A goal's landing_seq is the
+-- row's rank by id among its landings.
 CREATE TABLE landings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     goal_id TEXT NOT NULL REFERENCES goals(id),
