@@ -17,6 +17,7 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use orch_contract::ids::Kind;
 use orch_contract::{
     ActionError, ActionParams, ActionRequest, ActionResponse, ActionStatus, MessageKey, MessageRef,
 };
@@ -232,6 +233,23 @@ fn rejected(request_id: String, code: &str, key: MessageKey) -> ActionResponse {
     }
 }
 
+/// Whether the request's own target agrees with its parameters, as the screen checks it
+/// (`orch-tui` `link::validate::scoped_target`): a full stop, a pause, and a vendor or
+/// offering stop have no target of their own, and a card stop's is that same card.
+fn request_target_agrees(req: &ActionRequest) -> bool {
+    match (&req.target, &req.params) {
+        (None, _) => true,
+        (
+            Some(t),
+            ActionParams::Stop {
+                scope,
+                target: Some(id),
+            },
+        ) => scope == "card" && t.kind == Kind::Card && t.id == *id,
+        (Some(_), _) => false,
+    }
+}
+
 /// Answer a `stop` or `pause` action on `conn`, in one `BEGIN IMMEDIATE` transaction.
 /// `None` for any other action. A refused stop is a `rejected` answer (`bad_request` or
 /// `not_found`); a database failure is an error for the socket to answer `internal`.
@@ -254,6 +272,13 @@ pub fn act(
         effects: Vec::new(),
         result: None,
     };
+    if matches!(
+        req.params,
+        ActionParams::Pause { .. } | ActionParams::Stop { .. }
+    ) && !request_target_agrees(req)
+    {
+        return Some(Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest)));
+    }
     // A refused stop must leave nothing behind, so the transaction is rolled back on it.
     let mut refused = None;
     let outcome = match &req.params {
@@ -303,7 +328,7 @@ fn keep(slot: &mut Option<ControlError>, e: ControlError) -> Result<(), StoreErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_contract::{ActionKind, Expect};
+    use orch_contract::{ActionKind, Expect, TargetRef};
 
     fn db() -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -360,6 +385,65 @@ mod tests {
             [id],
         )
         .expect("offering");
+    }
+
+    #[test]
+    fn a_request_target_names_the_same_card_or_nothing() {
+        let (_d, mut conn) = db();
+        add_offering(&conn, "claude-opus");
+        let card = |id: &str| TargetRef {
+            kind: Kind::Card,
+            id: id.to_string(),
+        };
+        let pause = |target: Option<&str>| ActionParams::Pause {
+            scope: "all".into(),
+            target: target.map(str::to_string),
+        };
+        let stop = |scope: &str, target: Option<&str>| ActionParams::Stop {
+            scope: scope.into(),
+            target: target.map(str::to_string),
+        };
+        // The card's id, but not as a card.
+        let goal = TargetRef {
+            kind: Kind::Goal,
+            id: "C00001".into(),
+        };
+        let cases = [
+            (stop("all", None), card("C00001"), "bad_request"),
+            (pause(None), card("C00001"), "bad_request"),
+            (
+                stop("vendor", Some("openai")),
+                card("C00001"),
+                "bad_request",
+            ),
+            // Even a target that spells the vendor: only a card stop has one.
+            (
+                stop("vendor", Some("openai")),
+                card("openai"),
+                "bad_request",
+            ),
+            (
+                stop("offering", Some("claude-opus")),
+                card("C00001"),
+                "bad_request",
+            ),
+            (stop("card", Some("C00001")), card("C00002"), "bad_request"),
+            (stop("card", Some("C00001")), goal, "bad_request"),
+            // The same card passes this check and is then looked up.
+            (stop("card", Some("C00001")), card("C00001"), "not_found"),
+        ];
+        for (params, target, code) in cases {
+            let mut req = request(params);
+            req.target = Some(target);
+            let out = act(&mut conn, &req, 0, 3.0)
+                .expect("handled")
+                .expect("answered");
+            assert_eq!(out.status, ActionStatus::Rejected, "{req:?}");
+            assert_eq!(out.error.expect("error").code, code, "{req:?}");
+        }
+        assert!(stops(&conn).is_empty());
+        assert!(events(&conn).is_empty());
+        assert!(!paused(&conn).expect("paused"));
     }
 
     #[test]
