@@ -195,6 +195,37 @@ fn pyproject_and_package_json_changes_match_the_reference() {
     }
 }
 
+/// Integers past `u64` keep every digit (#54 review): `serde_json` read them as `f64`, and
+/// `2**64` and `2**64 + 1` became the same number.
+#[test]
+fn package_json_big_integers_compare_exactly() {
+    let change =
+        |a: &str, b: &str| p::package_json_protected_change(Some(a.as_bytes()), Some(b.as_bytes()));
+    assert!(change(
+        r#"{"jest":{"n":18446744073709551616}}"#,
+        r#"{"jest":{"n":18446744073709551617}}"#
+    ));
+    // The same big integer, and only a key outside `jest` and `babel` edited.
+    assert!(!change(
+        r#"{"jest":{"n":18446744073709551616},"name":"a"}"#,
+        r#"{"jest":{"n":18446744073709551616},"name":"b"}"#
+    ));
+    assert!(!change(
+        r#"{"babel":[18446744073709551616],"name":"a"}"#,
+        r#"{"babel":[1.8446744073709552e19],"name":"b"}"#
+    ));
+    assert!(change(
+        r#"{"babel":[18446744073709551617]}"#,
+        r#"{"babel":[1.8446744073709552e19]}"#
+    ));
+    // The reference's decoder returns one shared NaN object, so NaN stays equal.
+    assert!(!change(
+        r#"{"jest":{"t":NaN},"name":"a"}"#,
+        r#"{"jest":{"t":NaN},"name":"b"}"#
+    ));
+    assert!(change(r#"{"jest":{"t":NaN}}"#, r#"{"jest":{"t":1.0}}"#));
+}
+
 #[test]
 fn constants_match_the_reference() {
     let consts = &REFERENCE["consts"];
