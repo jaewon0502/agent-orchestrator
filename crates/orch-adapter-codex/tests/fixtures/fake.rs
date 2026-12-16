@@ -200,7 +200,10 @@ fn main() {
     let schema = args.windows(2).find(|pair| pair[0] == "--output-schema");
     if let Some(pair) = schema {
         assert_eq!(mode, "build\n한글");
-        assert_eq!(fs::read_to_string(&pair[1]).unwrap(), r#"{"type":"object"}"#);
+        assert_eq!(
+            fs::read_to_string(&pair[1]).unwrap(),
+            r#"{"type":"object"}"#
+        );
         for feature in ["apps", "memories", "multi_agent"] {
             assert!(args.windows(2).any(|p| p == ["--disable", feature]));
         }
@@ -281,7 +284,7 @@ fn main() {
                 context.replace("\"payload\":{", "\"payload\":{\"auth_mode\":\"api\",")
             }
             "tier" => context.replace("\"payload\":{", "\"payload\":{\"service_tier\":\"fast\","),
-            "partial" => {
+            "partial" | "terminal" => {
                 context.replace("\"payload\":{", "\"payload\":{\"auth_mode\":\"chatgpt\",")
             }
             _ => context,
@@ -376,6 +379,10 @@ fn main() {
         println!(
             r#"{{"type":"turn.completed","usage":{{"input_tokens":1,"cached_input_tokens":2,"output_tokens":2}}}}"#
         );
+    } else if mode == "failed-counts" {
+        println!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens":5,"output_tokens":2,"reasoning_output_tokens":1}}}}"#
+        );
     } else if mode == "no-context-no-usage" {
         println!(r#"{{"type":"turn.completed"}}"#);
     } else if mode != "incomplete" {
@@ -390,7 +397,11 @@ fn main() {
     if mode == "duplicate-completion" {
         println!(r#"{{"type":"turn.completed"}}"#);
     }
-    if mode == "failed" {
+    if mode == "timeout-after-completion" {
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+    if matches!(mode.as_str(), "failed" | "failed-counts") {
         exit(1);
     }
 }
