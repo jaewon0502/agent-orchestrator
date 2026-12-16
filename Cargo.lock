@@ -722,6 +722,7 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+ "unicode-ident",
  "unicode-normalization",
 ]
 
