@@ -195,13 +195,22 @@ def toml_doc() -> str | None:
     return text
 
 
+# Integers past u64 and the float next to them, past 2**53, signed zeros and the decoder's
+# constants: json.loads keeps every digit and returns one shared NaN object.
+JSON_VALUES = [
+    1, 1.0, True, "x", [1, 2], [1.0, 2], {"a": 1}, {"a": True}, None,
+    2**64, 2**64 + 1, float(2**64), [-(2**64)], 2**53 + 1, float(2**53), 2**53, -0.0, 0,
+    float("nan"), [float("nan")], float("inf"), -float("inf"),
+]  # fmt: skip
+
+
 def json_doc() -> str | None:
     if rng.random() < 0.05:
         return None
     obj: dict[str, object] = {}
     for key in ("jest", "babel", "name"):
         if rng.random() < 0.6:
-            obj[key] = rng.choice([1, 1.0, True, "x", [1, 2], [1.0, 2], {"a": 1}, {"a": True}, None])
+            obj[key] = rng.choice(JSON_VALUES)
     text = json.dumps(obj, separators=rng.choice([(",", ":"), (", ", ": ")]))
     r = rng.random()
     if r < 0.05:
@@ -212,6 +221,8 @@ def json_doc() -> str | None:
         text = rng.choice(["[1]", "3", "{", '{"jest": 1,}', ""])
     elif r < 0.15:
         text = '{"jest": 1, "jest": 2}'
+    elif r < 0.17:
+        text = rng.choice(['{"jest": -0, "name": 1}', '{"jest": [NaN, 1], "jest": 2}', '{"babel": -Infinity}'])
     return text
 
 
