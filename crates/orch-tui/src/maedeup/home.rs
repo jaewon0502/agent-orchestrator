@@ -1,0 +1,739 @@
+//! Responsive home. Allocate space for decisions and status before optional rows.
+use super::{
+    Density, Goal, Maedeup, Source, View, layout::Layout, metrics, nuri::Nuri, review::measurement,
+    theme::*,
+};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Style},
+    text::Line,
+    widgets::Widget,
+};
+
+pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
+    let data = &ui.board;
+    let p = ui.prefs;
+    let width = outer.width.min(148);
+    let a = area(outer, (outer.width - width) / 2, 0, width, outer.height);
+    let mut heading = brand();
+    heading.push_span(span("  ", WHITE));
+    heading.push_span(ui.source_tag());
+    let state = if data.stopped && ui.source == Source::Demo {
+        "멈춤"
+    } else {
+        &data.status
+    };
+    let mut right = if ui.source == Source::Offline {
+        Line::default()
+    } else {
+        Line::from(vec![
+            span(format!("병합 {}  ", data.merged), TEXT),
+            span(
+                format!("엔진 {state} "),
+                if data.stopped { RED } else { MUTED },
+            ),
+        ])
+    };
+    if right.width() + heading.width() + 8 > usize::from(a.width) {
+        right = Line::from(span(
+            format!("엔진 {state} "),
+            if data.stopped { RED } else { MUTED },
+        ));
+    }
+    let rw = right.width() as u16;
+    bar(b, a, 0, Line::default());
+    if let Some(notice) = ui.connection_notice {
+        bar(
+            b,
+            a,
+            0,
+            Line::from(vec![ui.source_tag(), span(format!("  {notice}"), GOLD)]),
+        );
+    } else {
+        let x = heading.width() as u16 + 2;
+        row(b, area(a, 0, 0, a.width - rw - 1, 1), 0, heading);
+        let available = a.width.saturating_sub(rw + x + 1);
+        if available >= 4 {
+            clipped(b, area(a, x, 0, available, 1), 0, &data.project, WHITE);
+        }
+        row(b, area(a, a.width - rw, 0, rw, 1), 0, right);
+    }
+    if ui.source == Source::Offline {
+        line(b, a, 3, "  엔진 연결을 기다리고 있어요.", WHITE);
+        line(b, a, 5, "  이전 카드와 결정을 숨겼습니다.", MUTED);
+        if p.memory && !ui.local.is_empty() {
+            resources(ui, area(a, 1, 7, a.width - 2, 3), b);
+        }
+        line(
+            b,
+            a,
+            a.height - 1,
+            "  t 자원   o 설정   ? 도움   q 종료",
+            TEXT,
+        );
+        return;
+    }
+
+    let compact = p.density == Density::Compact;
+    let bottom = 1 + u16::from(p.blockers || data.stopped);
+    let body = area(a, 1, 1, a.width - 2, a.height - 1 - bottom);
+    let count = data.decisions.len();
+    let plan = Layout::home(ui, a.height);
+    let Layout {
+        hero,
+        decision,
+        memory,
+        gaps,
+        ..
+    } = plan;
+    let tasks = plan.visible > 0;
+    let mut y = hero + gaps[0];
+    summary(ui, area(body, 0, 0, body.width, hero), b);
+    if decision > 0 {
+        decisions(ui, area(body, 0, y, body.width, decision), b);
+        y += decision + gaps[1];
+    }
+    let rows = area(
+        body,
+        0,
+        y,
+        body.width,
+        body.height.saturating_sub(y + memory + gaps[2]),
+    );
+    if tasks {
+        jobs(ui, rows, b, plan);
+    } else if !rows.is_empty() {
+        if !p.details && p.expanded && count > 0 {
+            focused(ui, rows, b, decision.saturating_sub(5) as usize);
+        }
+        let msg = if data.jobs.is_empty() {
+            "  열린 카드가 없습니다."
+        } else {
+            "  d 카드 펼치기   o 화면 설정"
+        };
+        line(b, rows, rows.height - 1, msg, MUTED);
+    }
+    if memory > 0 {
+        resources(
+            ui,
+            area(body, 0, body.height - memory, body.width, memory),
+            b,
+        );
+    }
+    if bottom == 2 {
+        let r = area(a, 0, a.height - 2, a.width, 1);
+        let label = if data.stopped {
+            "전체 멈춤"
+        } else {
+            data.blockers
+                .first()
+                .map_or("확인된 병목 없음", String::as_str)
+        };
+        bar(b, r, 0, Line::from(span("  병목", WHITE)));
+        let text = if a.width < 64 && ui.source == Source::Snapshot {
+            label.split_once(" · 결정 ").map_or(label, |(why, _)| why)
+        } else if a.width < 64 && ui.can_review_blocker() {
+            "결정 18분 · C0045 → 대기 2장"
+        } else if a.width < 86 && !data.stopped && ui.can_review_blocker() {
+            "C0045 결정 대기 18분 · C0049와 C0050 대기"
+        } else {
+            label
+        };
+        clipped(
+            b,
+            area(r, 8, 0, a.width - 15, 1),
+            0,
+            text,
+            if data.blockers.is_empty() && !data.stopped {
+                TEXT
+            } else {
+                GOLD
+            },
+        );
+        line(b, area(r, a.width - 6, 0, 6, 1), 0, "t 보기", MUTED);
+    }
+    let mut keys = Line::default();
+    if data.stopped && ui.source == Source::Demo {
+        keys.push_span(span("Enter 재개  ", GOLD));
+    } else if count > 0 {
+        keys.push_span(span("↑↓ 선택  Enter 검토  ", GOLD));
+    }
+    if a.width < 64 && tasks && ui.view.get().max_scroll > 0 {
+        let hint = if ui.job_offset == 0 {
+            "PgDn"
+        } else if ui.job_offset >= usize::from(ui.view.get().max_scroll) {
+            "PgUp"
+        } else {
+            "PgUp/Dn"
+        };
+        keys = Line::from(vec![
+            span(
+                if data.stopped && ui.source == Source::Demo {
+                    "Enter 재개 "
+                } else if count > 0 {
+                    "↑↓ Enter 검토 "
+                } else {
+                    ""
+                },
+                GOLD,
+            ),
+            span(format!("{hint} 카드 "), WHITE),
+            span("o 설정 t 병목 ? q", TEXT),
+        ]);
+        row(b, a, a.height - 1, keys);
+        return;
+    }
+    for (key, color, show) in [
+        (
+            if ui.job_offset == 0 {
+                "PgDn 카드  "
+            } else if ui.job_offset >= usize::from(ui.view.get().max_scroll) {
+                "PgUp 카드  "
+            } else {
+                "PgUp/Dn 카드  "
+            },
+            WHITE,
+            ui.view.get().max_scroll > 0 && tasks,
+        ),
+        ("o 설정  ", WHITE, true),
+        ("t 병목  ", TEXT, true),
+        ("? 도움  ", TEXT, a.width >= 56),
+        ("q 종료  ", TEXT, true),
+        (
+            "/ 맡기기  ",
+            CODEX,
+            ui.source == Source::Demo && !data.stopped,
+        ),
+        ("! 멈춤  ", RED, ui.source == Source::Demo && !data.stopped),
+        ("d 카드  ", MUTED, !compact),
+        ("m 메모리", MUTED, !compact),
+    ] {
+        let s = span(key, color);
+        if show && keys.width() + s.width() <= usize::from(a.width) {
+            keys.push_span(s);
+        }
+    }
+    row(b, a, a.height - 1, keys);
+}
+
+// Give the selected decision the space released by the card table. Avoid
+// projecting the action itself: it still requires the full review page.
+fn focused(ui: &Maedeup, a: Rect, b: &mut Buffer, already_shown: usize) {
+    let data = &ui.board;
+    let d = &data.decisions[ui.selected];
+    let remaining = data.decisions.len().saturating_sub(1 + already_shown);
+    let rows = usize::from(a.height.saturating_sub(2));
+    let show = remaining.min(4).min(rows);
+    let extra = rows.saturating_sub(show);
+    let mut y = 1;
+    if extra >= 5 && !d.fields.is_empty() {
+        let space = (extra - 1).min(2 + d.fields.len() * 2) as u16;
+        let r = panel(
+            b,
+            area(a, 0, y, a.width, space),
+            span(" 선택한 결정 · 핵심 내용 ", TEXT),
+            EDGE,
+        );
+        let stride = if usize::from(r.height) >= d.fields.len() * 2 {
+            2
+        } else {
+            1
+        };
+        for (i, (name, value)) in d
+            .fields
+            .iter()
+            .take(usize::from(r.height.div_ceil(stride)))
+            .enumerate()
+        {
+            let y = i as u16 * stride;
+            line(
+                b,
+                r,
+                y,
+                *name,
+                match *name {
+                    "위험" => RED,
+                    "승인 후" => GOLD,
+                    _ => MUTED,
+                },
+            );
+            clipped(b, area(r, 14, y, r.width - 14, 1), 0, value, TEXT);
+        }
+        y += space + 1;
+    }
+    for (i, item) in data
+        .decisions
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != ui.selected)
+        .skip(already_shown)
+        .take(show)
+    {
+        clipped(
+            b,
+            area(a, 2, y, a.width - 14, 1),
+            0,
+            &format!(
+                "{}   {}{}",
+                i + 1,
+                if item.deferred { "[보류] " } else { "" },
+                item.title
+            ),
+            TEXT,
+        );
+        row(
+            b,
+            area(a, 0, y, a.width - 2, 1),
+            0,
+            Line::from(span(item.age.as_str(), MUTED)).right_aligned(),
+        );
+        y += 1;
+    }
+}
+
+fn goal(b: &mut Buffer, r: Rect, goal: &Goal) {
+    let count = format!("{}/{}", goal.merged, goal.total);
+    let n = Line::from(count.as_str()).width() as u16;
+    let wide = r.width >= 32 && goal.total > 0;
+    let left = r.width.saturating_sub(n + 1 + if wide { 9 } else { 0 });
+    clipped(b, area(r, 0, 0, left, 1), 0, &goal.title, TEXT);
+    if wide {
+        let filled = if goal.merged == goal.total {
+            7
+        } else if goal.merged <= 0 {
+            0
+        } else {
+            (goal.merged.saturating_mul(7) / goal.total).clamp(1, 6) as usize
+        };
+        row(
+            b,
+            area(r, left + 1, 0, 7, 1),
+            0,
+            Line::from(vec![
+                span("━".repeat(filled), WHITE),
+                span("─".repeat(7 - filled), EDGE),
+            ]),
+        );
+    }
+    row(b, r, 0, Line::from(span(count, WHITE)).right_aligned());
+}
+
+fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
+    let data = &ui.board;
+    let show = ui.prefs.character && a.height == 6;
+    if show {
+        Nuri {
+            mood: ui.mood(),
+            tick: ui.frame(),
+        }
+        .render(area(a, 0, 0, 12, 6), b);
+    }
+    let x = if show { 14 } else { 1 };
+    let goals = ui.prefs.goals && !data.goals.is_empty();
+    let tracks = if !goals {
+        0
+    } else if a.width >= 96 {
+        34
+    } else if a.width >= 75 {
+        24
+    } else {
+        0
+    };
+    let r = area(a, x, 0, a.width - x - tracks, a.height);
+    let y = u16::from(show);
+    let count = data.decisions.len();
+    let (state, c) = if data.stopped {
+        ("전체 멈춤".into(), RED)
+    } else if ui.celebration.is_some() {
+        ("병합 완료 · 두 카드 시작".into(), WHITE)
+    } else if count == 0 {
+        ("검토할 결정 없음".into(), TEXT)
+    } else if r.width >= 44 {
+        (format!("결정 {count}건이 기다리고 있어요."), GOLD)
+    } else {
+        (format!("결정 {count}건 대기"), GOLD)
+    };
+    let name = if ui.prefs.character {
+        "누리  "
+    } else {
+        "현황  "
+    };
+    row(b, r, y, Line::from(vec![span(name, c), span(state, WHITE)]));
+    let cards = data.jobs.len();
+    let mut summary = if let Some(running) = data.running {
+        if r.width < 38 {
+            format!("실행 {running} · 열림 {cards}")
+        } else {
+            format!("실행 {running} · 열린 카드 {cards}")
+        }
+    } else if data.stopped {
+        format!("멈춘 카드 {cards}장")
+    } else {
+        format!("작업 중 {cards}장")
+    };
+    if ui.prefs.blockers {
+        summary.push_str(&format!(" · 병목 {}건", data.blockers.len()));
+    }
+    clipped(b, r, y + 1, &summary, MUTED);
+    if show {
+        let cue = if data.stopped {
+            "결정 항목은 유지됩니다."
+        } else if let Some(d) = data.decisions.get(ui.selected) {
+            if d.deferred {
+                "보류 중 · Enter로 다시 검토하세요."
+            } else if d.preview_merge {
+                if r.width >= 43 {
+                    "승인하면 대기 중인 두 작업이 시작돼요."
+                } else {
+                    "승인 후 두 작업이 시작돼요."
+                }
+            } else if ui.source == Source::Snapshot {
+                "Enter로 결정 사유를 확인하세요."
+            } else {
+                "Enter로 변경 내용을 확인하세요."
+            }
+        } else if data.blockers.is_empty() {
+            "검토할 항목이 생기면 알려드릴게요."
+        } else {
+            "t 키로 대기 원인을 확인하세요."
+        };
+        clipped(b, r, 3, cue, TEXT);
+    }
+    if tracks > 0 {
+        for (i, g) in data
+            .goals
+            .iter()
+            .take(usize::from((a.height - y).min(3)))
+            .enumerate()
+        {
+            goal(
+                b,
+                area(a, a.width - tracks + 1, y + i as u16, tracks - 2, 1),
+                g,
+            );
+        }
+    } else if goals && a.height >= 3 {
+        goal(b, area(r, 0, r.height - 1, r.width, 1), &data.goals[0]);
+    }
+}
+
+fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
+    let all = &ui.board.decisions;
+    let r = panel(
+        b,
+        a,
+        span(
+            format!(" ◆ 당신 차례  {}/{} ", ui.selected + 1, all.len()),
+            GOLD,
+        ),
+        GOLD,
+    );
+    let item = &all[ui.selected];
+    let badge_text = if item.deferred {
+        " 보류 "
+    } else if r.width < 58 {
+        " ◆ "
+    } else {
+        " 확인 "
+    };
+    let mark = badge(badge_text, GOLD);
+    let x = mark.width() as u16 + 1;
+    let age_width = (Line::from(item.age.as_str()).width() as u16 + 1).min(14);
+    b.set_style(
+        area(r, 0, 0, r.width, r.height.min(3)),
+        Style::new().bg(Color::from_u32(0x211e16)),
+    );
+    row(b, r, 0, mark);
+    clipped(
+        b,
+        area(r, x, 0, r.width - x - age_width, 1),
+        0,
+        &item.title,
+        WHITE,
+    );
+    row(
+        b,
+        r,
+        0,
+        Line::from(span(item.age.as_str(), GOLD)).right_aligned(),
+    );
+    if r.height >= 2 {
+        let risk = if ui.prefs.expanded {
+            item.risk.as_str()
+        } else {
+            item.warning()
+        };
+        clipped(b, r, 1, risk, GOLD);
+    }
+    if r.height >= 3 {
+        let hint = if ui.board.stopped && ui.source == Source::Demo {
+            "Enter 재개"
+        } else if item.deferred {
+            "Enter 보류 검토"
+        } else {
+            "Enter 검토"
+        };
+        let w = if r.width >= 73 { 17 } else { 0 };
+        clipped(b, area(r, 0, 2, r.width - w, 1), 0, &item.detail, TEXT);
+        if w > 0 {
+            row(b, r, 2, Line::from(span(hint, WHITE)).right_aligned());
+        }
+    }
+    for (i, (index, d)) in all
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != ui.selected)
+        .take(usize::from(r.height.saturating_sub(3)))
+        .enumerate()
+    {
+        let title = format!(
+            " {}   {}{}",
+            index + 1,
+            if d.deferred { "[보류] " } else { "" },
+            d.title
+        );
+        let y = i as u16 + 3;
+        clipped(b, area(r, 0, y, r.width - 12, 1), 0, &title, TEXT);
+        row(
+            b,
+            r,
+            y,
+            Line::from(span(d.age.as_str(), MUTED)).right_aligned(),
+        );
+    }
+}
+fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
+    let jobs = &ui.board.jobs;
+    let total = jobs.len();
+    let Layout {
+        frame: framed,
+        legend,
+        stride,
+        ..
+    } = plan;
+    let visible = usize::from(plan.visible);
+    let top = 1;
+    let max = total.saturating_sub(visible);
+    let start = ui.job_offset.min(max);
+    ui.view.set(View {
+        max_scroll: u16::try_from(max).unwrap_or(u16::MAX),
+        page_rows: plan.visible,
+        ..ui.view.get()
+    });
+    let inner = if framed {
+        panel(
+            b,
+            a,
+            span(
+                format!(
+                    " 카드 {}–{} / {}  ·  {} ",
+                    start + 1,
+                    total.min(start + visible),
+                    total,
+                    if ui.source == Source::Demo {
+                        "결정 대기 별도"
+                    } else {
+                        "문제 카드 우선"
+                    }
+                ),
+                TEXT,
+            ),
+            EDGE,
+        )
+    } else {
+        a
+    };
+    let w = inner.width;
+    let timeline = plan.timeline_width(a.width + 2, ui.prefs);
+    let title = ((w - 12 - timeline) / 2).min(38);
+    let flow = 12 + title;
+    let status = if !framed {
+        format!("{}–{} / {}", start + 1, (start + visible).min(total), total)
+    } else {
+        "현재 상태".to_owned()
+    };
+    line(b, inner, 0, "카드    AI  작업", MUTED);
+    if timeline > 0 {
+        line(
+            b,
+            area(inner, flow, 0, timeline, 1),
+            0,
+            if timeline == 35 {
+                "계획 수락 구현 검사 증거 판정 병합"
+            } else {
+                "진행 단계"
+            },
+            MUTED,
+        );
+    }
+    line(b, area(inner, flow + timeline, 0, w, 1), 0, status, MUTED);
+    if legend {
+        let mut key = Line::from(vec![span(
+            if timeline == 35 {
+                "● 완료  ◐ 진행  × 실패  ○ 대기     "
+            } else {
+                "에이전트    "
+            },
+            MUTED,
+        )]);
+        key.push_span(span("C Claude   ", CLAUDE));
+        key.push_span(span("X Codex   ", CODEX));
+        key.push_span(span("G Gemini", GEMINI));
+        row(b, inner, inner.height - 1, key);
+    }
+    for (i, j) in jobs.iter().skip(start).take(visible).enumerate() {
+        let y = top + i as u16 * stride;
+        if j.issue {
+            b.set_style(
+                area(inner, 0, y, w, 1),
+                Style::new().bg(Color::from_u32(0x20161f)),
+            );
+        }
+        let paint =
+            |b: &mut Buffer, x, width, s: &str, c| clipped(b, area(inner, x, y, width, 1), 0, s, c);
+        paint(b, 0, 7, &j.id, if j.issue { RED } else { MUTED });
+        let color = agent_color(&j.agent);
+        paint(b, 8, 3, &j.agent, color);
+        paint(b, 12, title - 1, &j.title, TEXT);
+        if timeline == 14 && j.stage < 7 {
+            let stage = ["계획", "수락", "구현", "검사", "증거", "판정", "병합"][j.stage];
+            paint(
+                b,
+                flow,
+                timeline,
+                &format!("{}  {}/7", stage, j.stage + 1),
+                color,
+            );
+        } else if timeline == 35 && j.stage < 7 {
+            let step = timeline / 7;
+            for k in 0..7 {
+                let (mark, c) = if k < j.stage {
+                    ("●", color)
+                } else if k > j.stage {
+                    ("○", EDGE)
+                } else if ui.board.stopped {
+                    ("■", MUTED)
+                } else if j.issue {
+                    ("×", RED)
+                } else {
+                    ("◐", WHITE)
+                };
+                let x = flow + k as u16 * step;
+                paint(b, x, 1, mark, c);
+                if k < 6 {
+                    paint(
+                        b,
+                        x + 1,
+                        step - 1,
+                        if step == 5 { "────" } else { "──" },
+                        EDGE,
+                    );
+                }
+            }
+        }
+        let (detail, tint) = if ui.board.stopped {
+            ("멈춤", MUTED)
+        } else {
+            (j.detail.as_str(), if j.issue { RED } else { TEXT })
+        };
+        let status = if j.issue
+            && ui.source == Source::Demo
+            && !ui.board.stopped
+            && w - flow - timeline < 21
+        {
+            "실패 2 · 재시도"
+        } else {
+            detail
+        };
+        paint(b, flow + timeline, w, status, tint);
+    }
+}
+
+fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
+    let demo = ui.source == Source::Demo;
+    let local = !ui.local.is_empty();
+    let header = if local {
+        format!(" 로컬 프로세스 · {} · 실측 ", metrics::METRIC)
+    } else if demo {
+        if a.width >= 74 {
+            " 에이전트 메모리 · GiB · 예시 · 최댓값 기준 ".into()
+        } else {
+            " 메모리 · GiB · 예시 ".into()
+        }
+    } else {
+        " 호스트 메모리 · 에이전트별 측정 없음 ".into()
+    };
+    let r = if a.height >= 3 {
+        panel(b, a, span(header, TEXT), EDGE)
+    } else {
+        let label = if local {
+            "메모리 실측  "
+        } else if demo {
+            if a.width >= 53 {
+                "메모리 예시 · GiB  "
+            } else {
+                "램 예시 GiB "
+            }
+        } else {
+            "호스트 메모리 "
+        };
+        let x = Line::from(label).width() as u16;
+        bar(b, a, 0, Line::from(span(label, MUTED)));
+        area(a, x, 0, a.width - x, 1)
+    };
+    if local {
+        let mut entries = Line::default();
+        for (i, item) in ui.local.iter().enumerate() {
+            let label = format!("{} {}  ", item.label, measurement(item.bytes));
+            let part = span(label, agent_color(&item.label));
+            if entries.width() + part.width() + if i + 1 == ui.local.len() { 0 } else { 5 }
+                > usize::from(r.width)
+            {
+                entries.push_span(span("… t", MUTED));
+                break;
+            }
+            entries.push_span(part);
+        }
+        row(b, r, 0, entries);
+        return;
+    }
+    let data = &ui.board.resources;
+    let Some(first) = data.first() else {
+        line(b, r, 0, "측정값 없음", MUTED);
+        return;
+    };
+    if !demo {
+        let summary = if r.width >= 55 {
+            format!("{}   ·   {}   ·   t 상세", first.note, first.name)
+        } else {
+            first.note.clone()
+        };
+        clipped(b, r, 0, &summary, TEXT);
+        return;
+    }
+    // Relative lengths compare the displayed agents, never a configured limit.
+    let peak = data
+        .iter()
+        .filter_map(|r| r.used_gib)
+        .fold(0.0_f64, f64::max);
+    // The final sample doesn't need a trailing separator at the right edge.
+    let width = (r.width + 1) / data.len() as u16;
+    for (i, res) in data.iter().enumerate() {
+        let c = agent_color(&res.name);
+        let x = i as u16 * width;
+        if let Some(v) = res.used_gib {
+            let mut label = Line::from(vec![
+                span(format!("{} ", res.name), c),
+                span(format!("{v:.1} "), WHITE),
+            ]);
+            if a.height >= 3 && width >= 13 && peak > 0. {
+                let slots = usize::from(width - 9);
+                let fill = ((v / peak) * slots as f64).round() as usize;
+                label.push_span(span("▰".repeat(fill), c));
+                label.push_span(span("▱".repeat(slots.saturating_sub(fill)), EDGE));
+            }
+            row(b, area(r, x, 0, width, 1), 0, label);
+        }
+    }
+}

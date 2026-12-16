@@ -7,17 +7,18 @@ use orch_contract::{
     TodoItem, TodoKind, UxEventBody as Event,
     ids::{Kind, parse_id},
 };
+use std::sync::Arc;
 
 /// Keep only the identity of the proposed change, not user input or model text.
 pub(super) struct Pending {
-    pub challenge: ConfirmChallenge,
+    pub challenge: Arc<ConfirmChallenge>,
     pub feedback_goal: Option<String>,
     item: Option<(String, i64, Option<TargetRef>)>,
     via_diagnosis: bool,
     approval: Option<(String, Option<BlueprintRef>)>,
     session_goal: Option<String>,
     model_card: Option<String>,
-    landing_goal: Option<String>,
+    reviewed_goal: Option<String>,
     undo: Option<(TargetRef, String)>,
 }
 
@@ -29,7 +30,7 @@ impl Pending {
         feedback_goal: Option<&str>,
     ) -> Result<Self, LinkError> {
         Ok(Self {
-            challenge,
+            challenge: Arc::new(challenge),
             feedback_goal: feedback_goal.map(str::to_owned),
             item: request
                 .item_id
@@ -64,8 +65,8 @@ impl Pending {
                 P::CardSetModel { card_id, .. } => Some(card_id.clone()),
                 _ => None,
             },
-            landing_goal: match &request.params {
-                P::LandingApply { goal_id, .. } => Some(goal_id.clone()),
+            reviewed_goal: match &request.params {
+                P::LandingApply { goal_id, .. } | P::UndoGoal { goal_id } => Some(goal_id.clone()),
                 _ => None,
             },
             undo: undo_target(&request.params)?.zip(request.expect.merge_id.clone()),
@@ -75,6 +76,15 @@ impl Pending {
     // Plans have no version. Compare before reducing an update without storing a second
     // copy of user text or plan contents. Countdown ticks and unrelated goals are harmless.
     pub fn superseded(&self, s: &Snapshot, event: &Event) -> bool {
+        if self.challenge.op == ActionKind::Resume
+            && let Event::EngineHealth { engine } = event
+        {
+            // A new stop can arrive before the corresponding todo replacement.
+            return engine.stops != s.engine.stops
+                || engine.paused_reason != s.engine.paused_reason
+                || engine.state != s.engine.state
+                || engine.lease != s.engine.lease;
+        }
         if self.challenge.op == ActionKind::SettingsPromote
             && let Event::ModesChanged { modes } = event
         {
@@ -154,7 +164,7 @@ impl Pending {
                 _ => {}
             }
         }
-        if let Some(id) = &self.landing_goal {
+        if let Some(id) = &self.reviewed_goal {
             // The commit count, destination or completion report may have changed.
             return match event {
                 Event::Landing { goal_id, .. }
@@ -301,6 +311,44 @@ fn undo_target(params: &P) -> Result<Option<TargetRef>, LinkError> {
         .map_err(|_| LinkError::InvalidAction)
 }
 
+fn scoped_target(r: &ActionRequest, scope: &str, id: &str) -> bool {
+    match scope {
+        "card" => {
+            parse_id(id, Some(Kind::Card)).is_ok()
+                && r.target
+                    .as_ref()
+                    .is_none_or(|t| t.kind == Kind::Card && t.id == id)
+        }
+        "vendor" | "offering" => r.target.is_none() && !id.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn stopped_target(s: &Snapshot, r: &ActionRequest, scope: &str, id: &str) -> bool {
+    if !scoped_target(r, scope, id) {
+        return false;
+    }
+    if r.item_id.is_some() && r.target.is_none() {
+        // Neither vendors nor offerings have a TargetRef kind. An untyped row
+        // cannot distinguish two such targets, even across different scopes.
+        let mut candidates = s
+            .engine
+            .stops
+            .iter()
+            .filter(|stop| matches!(stop.scope.as_str(), "vendor" | "offering"))
+            .flat_map(|stop| {
+                stop.targets
+                    .iter()
+                    .map(|target| (stop.scope.as_str(), target.as_str()))
+            });
+        return candidates.next() == Some((scope, id)) && candidates.next().is_none();
+    }
+    s.engine
+        .stops
+        .iter()
+        .any(|stop| stop.scope == scope && stop.targets.iter().any(|t| t == id))
+}
+
 pub(super) fn check(
     s: &Snapshot,
     r: &ActionRequest,
@@ -311,10 +359,11 @@ pub(super) fn check(
     let undo = undo_target(&r.params)?;
     let diagnosis_card = diagnosis::action_card(&r.params);
     let subject = match &r.params {
-        P::FeedbackSubmit { goal_id, .. } | P::LandingApply { goal_id, .. } => {
-            Some((Kind::Goal, goal_id))
-        }
+        P::FeedbackSubmit { goal_id, .. }
+        | P::LandingApply { goal_id, .. }
+        | P::UndoGoal { goal_id } => Some((Kind::Goal, goal_id)),
         P::BriefingMarkRead { briefing_id } => Some((Kind::Briefing, briefing_id)),
+        P::SkillSetExcluded { skill_id, .. } => Some((Kind::Skill, skill_id)),
         _ => None,
     }
     .or(match &r.params {
@@ -384,6 +433,39 @@ pub(super) fn check(
     let menu = workflow::check(s, r, session)?;
     let specs = [row.map(|(_, spec)| spec), menu, context];
     let valid = match &r.params {
+        P::CliRecheck { harness } => {
+            // A newly installed CLI need not appear in the previous detect report.
+            if !super::inspect::valid_harness(harness)
+                || r.target.is_some()
+                || r.item_id.is_some()
+                || r.expect.blueprint.is_some()
+                || r.expect.merge_id.is_some()
+                || specs
+                    .iter()
+                    .flatten()
+                    .any(|a| a.needs_confirm || a.human_only)
+            {
+                return Err(invalid);
+            }
+            return Ok(Confirmation::Never);
+        }
+        P::SkillsConfirm { skill_ids, .. } => {
+            if r.target.as_ref().is_some_and(|t| {
+                t.kind != Kind::Skill || skill_ids.as_slice() != std::slice::from_ref(&t.id)
+            }) || row.is_some_and(|(i, _)| {
+                i.kind != TodoKind::SkillsConfirm
+                    || i.urgency != orch_contract::Urgency::Fyi
+                    || !s.todo.fyi.contains(i)
+            }) || specs
+                .iter()
+                .flatten()
+                .any(|a| a.needs_confirm || a.human_only)
+            {
+                return Err(invalid);
+            }
+            // The explicit Enter on the reviewed list is the entire confirmation (§27.14).
+            return Ok(Confirmation::Never);
+        }
         P::RecoveryResume { .. } | P::ExitChoice { .. } => return super::session::check(s, r),
         P::HillclimbDecide { goal_id, .. } => {
             decisions::hillclimb_goal(s, row.ok_or(invalid)?.0) == Some(goal_id.as_str())
@@ -410,6 +492,14 @@ pub(super) fn check(
                 && item.urgency == orch_contract::Urgency::Fyi
                 && s.todo.fyi.iter().any(|i| &i.item_id == item_id)
         }
+        P::Stop { scope, target } => {
+            // A full stop is handled directly by EngineLink::act_from.
+            r.expect.blueprint.is_none()
+                && r.expect.merge_id.is_none()
+                && target
+                    .as_deref()
+                    .is_some_and(|id| scoped_target(r, scope, id))
+        }
         P::Pause { scope, target } => {
             // Queue pause is global. Scoped stops use a separate action (§18).
             scope == "all"
@@ -417,6 +507,22 @@ pub(super) fn check(
                 && r.target.is_none()
                 && r.expect.blueprint.is_none()
                 && r.expect.merge_id.is_none()
+        }
+        P::Resume { scope, target } => {
+            r.expect.blueprint.is_none()
+                && r.expect.merge_id.is_none()
+                && if scope == "all" {
+                    target.is_none()
+                        && r.target.is_none()
+                        && row.is_none_or(|(item, _)| {
+                            matches!(item.kind, TodoKind::ResumeAll | TodoKind::ResumePause)
+                        })
+                } else {
+                    row.is_none_or(|(item, _)| item.kind == TodoKind::ResumeScope)
+                        && target
+                            .as_deref()
+                            .is_some_and(|id| stopped_target(s, r, scope, id))
+                }
         }
         // Fail closed: §27.4–5 do not yet say how a row supplies `plan_hash`, and no
         // official scenario shows it. Nothing is sent until the contract defines it.
@@ -533,8 +639,18 @@ pub(super) fn check(
                         | (TodoKind::Se4Unknown, "done" | "not_done")
                 )
         }
+        P::UndoGoal { goal_id } => {
+            let mut goals = s.goals.iter().filter(|g| &g.goal_id == goal_id);
+            r.expect.merge_id.is_none()
+                && r.expect.blueprint.is_none()
+                && goals
+                    .next()
+                    .is_some_and(|g| matches!(g.phase, GoalPhase::Briefing | GoalPhase::Landed))
+                && goals.next().is_none()
+        }
         P::UndoLastMerge { .. } => {
             (r.target.is_none() || r.target == undo)
+                && r.expect.blueprint.is_none()
                 && r.expect
                     .merge_id
                     .as_ref()
@@ -580,6 +696,7 @@ pub(super) fn check(
                     | P::OfferingDisable { .. }
                     | P::HoldSkipCard { .. }
                     | P::LandingApply { .. }
+                    | P::UndoGoal { .. }
                     | P::UndoLastMerge { .. }
                     | P::BlueprintCancel {}
                     | P::ArenaPick { .. }

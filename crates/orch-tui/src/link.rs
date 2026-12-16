@@ -42,10 +42,14 @@ mod diagnosis;
 mod doctor;
 mod feedback;
 mod folder;
+mod inspect;
 mod peek;
+mod proof;
+mod proof_failure;
 mod screenshot;
 mod session;
 mod settings;
+mod skills;
 mod validate;
 mod watch;
 mod workflow;
@@ -57,6 +61,8 @@ pub use decisions::{PackageDecision, Se4Decision};
 pub use diagnosis::Diagnosis;
 pub use feedback::{FeedbackState, FeedbackUpdate};
 pub use peek::LivePeek;
+pub use proof::ProofTarget;
+pub use proof_failure::ProofDecision;
 pub use session::ExitChoice;
 use validate::{Confirmation, Pending};
 pub use watch::{ForegroundFrame, ForegroundWatch};
@@ -70,6 +76,8 @@ pub enum LinkError {
     UnknownQuery,
     ReadOnly,
     InvalidAction,
+    /// The selected content changed locally before a skill approval could be sent.
+    StaleSkills,
     NoConfirmation,
     Expired,
 }
@@ -94,12 +102,33 @@ pub enum Sync {
     Events(usize),
 }
 
+/// Permissions on this connection. A snapshot can describe a foreground
+/// lease held by a different terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkAccess {
+    ReadOnly,
+    StopOnly,
+    Operate { leased: bool },
+}
+
+impl LinkAccess {
+    fn permits(self, action: ActionKind) -> bool {
+        match self {
+            Self::Operate { .. } => true,
+            Self::StopOnly => action == ActionKind::Stop,
+            Self::ReadOnly => false,
+        }
+    }
+}
+
 pub struct EngineLink<C> {
     client: C,
     state: Option<ScreenState>,
-    writable: bool,
+    compatible: bool,
+    read_access: Option<fn(&C) -> LinkAccess>,
     pending: Option<Pending>,
     feedback: feedback::FeedbackLog,
+    proofs: proof_failure::Failures,
 }
 
 impl<C: EngineClient> EngineLink<C> {
@@ -107,10 +136,20 @@ impl<C: EngineClient> EngineLink<C> {
         Self {
             client,
             state: None,
-            writable: false,
+            compatible: false,
+            read_access: None,
             pending: None,
             feedback: feedback::FeedbackLog::default(),
+            proofs: proof_failure::Failures::default(),
         }
+    }
+
+    /// Read permissions from the live transport, including after a resync.
+    /// Clients without separate session permissions use version checks alone.
+    #[must_use]
+    pub fn with_access(mut self, read_access: fn(&C) -> LinkAccess) -> Self {
+        self.read_access = Some(read_access);
+        self
     }
 
     /// For transport maintenance, including advancing the official scenario clock.
@@ -122,12 +161,31 @@ impl<C: EngineClient> EngineLink<C> {
         self.state.as_ref().and_then(ScreenState::current)
     }
 
+    fn access(&self) -> LinkAccess {
+        if !self.compatible || self.snapshot().is_none() {
+            return LinkAccess::ReadOnly;
+        }
+        self.peer_access()
+    }
+
+    fn peer_access(&self) -> LinkAccess {
+        self.read_access
+            .map_or(LinkAccess::Operate { leased: true }, |read| {
+                read(&self.client)
+            })
+    }
+
     pub fn writable(&self) -> bool {
-        self.writable && self.snapshot().is_some()
+        matches!(self.access(), LinkAccess::Operate { .. })
+    }
+
+    /// Stop-only terminals can interrupt work without general write access.
+    pub fn can_stop(&self) -> bool {
+        self.access().permits(ActionKind::Stop)
     }
 
     pub fn challenge(&self) -> Option<&ConfirmChallenge> {
-        self.pending.as_ref().map(|p| &p.challenge)
+        self.pending.as_ref().map(|p| p.challenge.as_ref())
     }
 
     pub fn cancel(&mut self) {
@@ -136,12 +194,18 @@ impl<C: EngineClient> EngineLink<C> {
 
     fn disconnect(&mut self) {
         self.state = None;
-        self.writable = false;
+        self.compatible = false;
         self.feedback = feedback::FeedbackLog::default();
+        self.proofs = proof_failure::Failures::default();
         self.cancel();
     }
 
     fn receive<T>(&mut self, result: Result<T, ClientError>) -> Result<T, LinkError> {
+        // A transport can revoke access without changing the event cursor.
+        // Restoring it must never restore consent from the previous session state.
+        if self.pending.is_some() && !self.writable() {
+            self.cancel();
+        }
         match result {
             Ok(value) => Ok(value),
             Err(ClientError::UnknownQuery(_)) => Err(LinkError::UnknownQuery),
@@ -164,7 +228,7 @@ impl<C: EngineClient> EngineLink<C> {
         let version = self.receive(reply)?;
         let reply = self.client.snapshot();
         let snapshot = self.receive(reply)?;
-        self.writable = same_major(&version, CONTRACT_VERSION)
+        self.compatible = same_major(&version, CONTRACT_VERSION)
             && same_major(&snapshot.contract_version, CONTRACT_VERSION);
         self.state = Some(ScreenState::new(snapshot));
         Ok(Sync::Snapshot)
@@ -183,6 +247,10 @@ impl<C: EngineClient> EngineLink<C> {
                     .is_some_and(|s| pending.superseded(s, &event.body))
             {
                 self.pending = None;
+            }
+            // Use the previous row version. A failed reduction reconnects and clears the binding.
+            if let Some(snapshot) = state.current() {
+                self.proofs.observe(snapshot, &event.body);
             }
             if let Update::RequestSnapshot(_) = state.apply(&stream, event) {
                 // A fresh snapshot replaces the whole batch, including its unused tail.
@@ -204,6 +272,11 @@ impl<C: EngineClient> EngineLink<C> {
         self.snapshot().ok_or(LinkError::Offline)?;
         if !QUERIES.contains(&name) {
             return Err(LinkError::UnknownQuery);
+        }
+        // A major mismatch disables writes, but does not downgrade the peer's queries.
+        if name != "snapshot" && !matches!(self.peer_access(), LinkAccess::Operate { .. }) {
+            self.cancel();
+            return Err(LinkError::ReadOnly);
         }
         let reply = self.client.query(name, args);
         self.receive(reply)
@@ -309,7 +382,8 @@ impl<C: EngineClient> EngineLink<C> {
         screenshot: Option<&std::path::Path>,
     ) -> Result<ActionResponse, LinkError> {
         let current = self.snapshot().ok_or(LinkError::Offline)?;
-        if !self.writable() {
+        if !self.access().permits(request.action) {
+            self.cancel();
             return Err(LinkError::ReadOnly);
         }
         if request.request_id.trim().is_empty()
@@ -339,13 +413,30 @@ impl<C: EngineClient> EngineLink<C> {
             self.cancel();
             return self.send(request, Confirmation::Never, None);
         }
+        if matches!(&request.params, ActionParams::ExitChoice { choice } if choice == "stop_all") {
+            // Keep the exit's own permission and session checks before retiring consent.
+            let confirmation = validate::check(current, request, menu)?;
+            self.cancel();
+            return self.send(request, confirmation, None);
+        }
         if self.pending.is_some() {
             return Err(LinkError::InvalidAction);
         }
         let minimum = validate::check(current, request, menu)?;
         let confirmation = self.setting_confirmation(request, minimum)?;
-        if let ActionParams::Phase0Start { folder_choice, .. } = &request.params {
-            self.check_start_folder(folder_choice)?;
+        match &request.params {
+            ActionParams::SkillsConfirm { .. } | ActionParams::SkillSetExcluded { .. } => {
+                self.check_skills(request)?
+            }
+            ActionParams::Phase0Start { folder_choice, .. } => {
+                self.check_start_folder(folder_choice)?
+            }
+            _ => {}
+        }
+        if let ActionParams::ProofRerun { bundle_id } | ActionParams::ProofFixCard { bundle_id } =
+            &request.params
+        {
+            return self.send_proof_decision(request, bundle_id, confirmation);
         }
         if let Some(expected) = screenshot {
             let response = self.send(request, Confirmation::Never, None)?;
@@ -370,6 +461,7 @@ impl<C: EngineClient> EngineLink<C> {
         now: f64,
     ) -> Result<ActionResponse, LinkError> {
         if !self.writable() {
+            self.cancel();
             return Err(LinkError::ReadOnly);
         }
         if request_id.trim().is_empty() {
@@ -393,7 +485,7 @@ impl<C: EngineClient> EngineLink<C> {
                 item_id: None,
                 target: None,
                 params: ActionParams::Confirm {
-                    challenge_id: challenge.challenge_id,
+                    challenge_id: challenge.challenge_id.clone(),
                 },
                 expect: Expect {
                     snapshot_seq: None,
@@ -413,9 +505,14 @@ impl<C: EngineClient> EngineLink<C> {
         confirmation: Confirmation,
         feedback_goal: Option<&str>,
     ) -> Result<ActionResponse, LinkError> {
+        // Folder and settings checks can perform I/O after the initial access check.
+        if !self.access().permits(request.action) {
+            return Err(LinkError::ReadOnly);
+        }
         let reply = self.client.act(request);
         let response = self.receive(reply)?;
         if response.request_id != request.request_id
+            || matches!(&request.params, ActionParams::CliRecheck { harness } if !inspect::valid_recheck(harness, &response))
             || !confirmation.allows(&response)
             || (request.action != ActionKind::ProofOpen
                 && matches!(
@@ -446,6 +543,9 @@ impl<C: EngineClient> EngineLink<C> {
         if response.status == ActionStatus::Stale {
             self.connect()?;
         } else if let Some(challenge) = &response.challenge {
+            if !self.writable() {
+                return Err(LinkError::ReadOnly);
+            }
             let current = self.snapshot().ok_or(LinkError::Offline)?;
             self.pending = Some(Pending::new(
                 challenge.clone(),

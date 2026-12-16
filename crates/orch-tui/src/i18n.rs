@@ -1,5 +1,7 @@
 //! Bundled messages (§26.5). Substitution preserves the provenance of every text argument.
-use orch_contract::{DisplayText, Locale, MessageKey, MessageRef, PlainMessageRef, Scalar};
+use orch_contract::{
+    DisplayText, Locale, MessageKey, MessageRef, PlainMessageRef, Scalar, TextOrigin,
+};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -53,6 +55,32 @@ fn localized(locale: Locale, key: &'static str) -> &'static str {
 
 fn template(locale: Locale, key: MessageKey) -> &'static str {
     localized(locale, key.as_str())
+}
+
+/// No engine-provided reason is displayed when a peer is denied access.
+pub fn access_denied(locale: Locale) -> &'static str {
+    template(locale, MessageKey::ErrorDenied)
+}
+
+const SOURCES: [&str; 6] = [
+    "ui.source.engine",
+    "ui.source.human",
+    "ui.source.model",
+    "ui.source.worker",
+    "ui.source.external",
+    "ui.source.unknown",
+];
+
+pub(crate) fn source_label(locale: Locale, origin: TextOrigin) -> &'static str {
+    let key = match origin {
+        TextOrigin::Engine => SOURCES[0],
+        TextOrigin::Human => SOURCES[1],
+        TextOrigin::Model => SOURCES[2],
+        TextOrigin::Worker => SOURCES[3],
+        TextOrigin::External => SOURCES[4],
+        _ => SOURCES[5],
+    };
+    localized(locale, key)
 }
 
 const NO_REPORT: &str = "ui.doctor.no_report";
@@ -151,11 +179,12 @@ pub fn label(locale: Locale, msg: &PlainMessageRef) -> Option<Vec<Part<'_>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_contract::TextOrigin;
     use std::collections::BTreeSet;
 
     /// Keys owned by the TUI. They live under `ui.*`, which no `MessageKey` may use (§26.5).
-    const TUI_KEYS: [&str; 1] = [NO_REPORT];
+    fn tui_keys() -> impl Iterator<Item = &'static str> {
+        std::iter::once(NO_REPORT).chain(SOURCES)
+    }
 
     fn placeholders(key: MessageKey, text: &'static str) -> Option<BTreeSet<&'static str>> {
         let mut names = BTreeSet::new();
@@ -298,7 +327,7 @@ mod tests {
         let mut expected: Vec<_> = MessageKey::ALL
             .iter()
             .map(|key| key.as_str())
-            .chain(TUI_KEYS)
+            .chain(tui_keys())
             .collect();
         expected.sort_unstable();
         for pair in expected.windows(2) {
@@ -319,13 +348,16 @@ mod tests {
 
     #[test]
     fn contract_keys_never_use_the_tui_namespace() {
-        for key in TUI_KEYS {
+        for key in tui_keys() {
             assert!(key.starts_with("ui."), "{key}");
         }
         for key in MessageKey::ALL {
             let name = key.as_str();
             assert!(!name.starts_with("ui."), "{key:?} uses the TUI-only ui.*");
-            assert!(!TUI_KEYS.contains(&name), "{key:?} collides with a TUI key");
+            assert!(
+                !tui_keys().any(|ui| ui == name),
+                "{key:?} collides with a TUI key"
+            );
         }
     }
 

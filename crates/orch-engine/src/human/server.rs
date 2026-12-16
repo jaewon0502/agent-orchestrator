@@ -1648,20 +1648,43 @@ mod tests {
     fn a_stream_peer_that_outpaces_its_answers_is_dropped() {
         // A stuck subscriber keeps sending lines but never reads: the answers back up behind
         // the events, and the peer is dropped instead of having them queued without end.
-        let s = Running::start(PeerLevel::Operate, 4);
+        // One slot, so that the slot coming back shows the server ended the connection.
+        let s = Running::start(PeerLevel::Operate, 1);
         let (mut c, mut r) = s.connect();
         let v = ask(&mut c, &mut r, r#"{"v":1,"id":"s","op":"ux_subscribe"}"#);
         assert_eq!(v["result"]["subscribed"], true);
         c.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
         let lines = b"{\"v\":1,\"id\":\"q\",\"op\":\"ux_hello\"}\n".repeat(16);
         let t = Instant::now();
-        while c.write_all(&lines).is_ok() {
+        let err = loop {
+            match c.write_all(&lines) {
+                Ok(()) => {
+                    assert!(
+                        t.elapsed() < Duration::from_secs(5),
+                        "the server keeps taking lines from a peer that does not read"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => break e,
+            }
+        };
+        // A server that only stopped reading would let our own write timeout end the loop.
+        assert!(
+            !matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "the write timed out instead of finding the connection closed: {err:?}"
+        );
+        let t = Instant::now();
+        while !s.has_slot() {
             assert!(
                 t.elapsed() < Duration::from_secs(5),
-                "the server keeps taking lines from a peer that does not read"
+                "the dropped peer kept its slot"
             );
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(100));
         }
+        drop((c, r));
         s.stop();
     }
 
@@ -1791,16 +1814,24 @@ mod tests {
 
     #[test]
     fn concurrent_binds_leave_the_umask_as_it_was() {
-        // Sets the mask under the lock binds take; the old one is returned.
-        let set = |mask| {
+        /// Sets the mask under the lock binds take; the old one is returned.
+        fn set(mask: libc::mode_t) -> libc::mode_t {
             let _binds = UMASK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // SAFETY: umask only swaps the process's file-creation mask.
             unsafe { libc::umask(mask) }
-        };
+        }
+        /// Puts the process's mask back however the test ends, a bind that panics included:
+        /// the other tests in this process create files under it.
+        struct Restore(libc::mode_t);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set(self.0);
+            }
+        }
         // A mask other than the bind's `077`, so a swap left undone shows.
-        let outer = set(0o022);
+        let _restore = Restore(set(0o022));
         let dir = tempfile::Builder::new()
             .prefix("hs")
             .tempdir_in("/tmp")
@@ -1815,7 +1846,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(set(outer), 0o022);
+        assert_eq!(set(0o022), 0o022);
     }
 
     #[test]
