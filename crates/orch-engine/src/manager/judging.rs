@@ -443,9 +443,9 @@ impl Engine<'_> {
             }
             Err(WorkerFailure::Unverified) => {
                 // judge.py DN-26 makes this an uncounted ERROR and holds the
-                // card on a repeat. `blind::run` does not use the reads a judge
-                // reports yet, so a second run could not show them either and
-                // the change goes to a person at once.
+                // card on a repeat. Here the change goes to a person at once,
+                // stricter than judge.py: a cut file the prompt could not name
+                // stays unverified on every run, and Codex reports no reads.
                 let now = self.now();
                 write(self.conn, |tx| {
                     kv_set(tx, &key(c, "judge_target"), &Value::Null, now)

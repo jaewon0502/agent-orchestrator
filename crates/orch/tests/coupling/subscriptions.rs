@@ -2,18 +2,17 @@
 //! Bind only synthetic accounts and slot counts. No live detection or DB lookup.
 
 use super::codex::{Scratch, compile_fake, private_dir, repository};
-use WorkerFailure::{AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient};
+use WorkerFailure::{
+    AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient, Unverified,
+};
 use orch::verifier::ManagedJudge;
 use orch::workers::group::Group;
-use orch::workers::{BindingResult, Bindings, Bound};
-use orch_adapter_agy::AgyAdapter;
-use orch_adapter_claude::ClaudeAdapter;
-use orch_engine::gitops::WIP_PREFIX;
+use orch::workers::{BindingResult, Bindings, Bound, agy_with, claude_with};
+use orch_engine::gitops::{CollectOpts, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::ports::{
     LiveJudge, Review, Verdict, Work, WorkResult, Worker, WorkerFailure,
 };
-use orch_engine::manager::turn::{Google, Login, Subscription};
 use orch_engine::manager::worker_status::parse_worker_status;
 use orch_engine::mergeq::MAIN_REF;
 use orch_engine::model::{Card, CardKind, CardSpec, CardState};
@@ -23,7 +22,6 @@ use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
-use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -68,62 +66,21 @@ fn observe(root: &Path, harness: &str, card: &str, workdir: &Path, pid: u32) -> 
     Some(())
 }
 
-// As the managed factories do: each leader enters the binding's group.
-fn enter(group: &Arc<Group>) -> impl Fn(u32) -> Option<Box<dyn Send>> + Send + 'static {
-    let group = Arc::clone(group);
-    move |leader| group.enter(leader).map(|e| Box::new(e) as Box<dyn Send>)
-}
-
-// As they do, mark the group once the turn's init passed its check. Each call
-// is also logged: the group reports a mark once however often it was set.
-fn initialized(paths: &StatePaths, group: &Arc<Group>) -> impl Fn() + Send + 'static {
-    let (group, log) = (Arc::clone(group), paths.root.join("initialized"));
-    move || {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .unwrap();
-        file.write_all(b"init\n").unwrap();
-        group.mark_initialized();
-    }
-}
-
 thread_local! {
     // The group `bind` last attached, for checks after a managed judge's run.
     static BOUND: RefCell<Option<Arc<Group>>> = const { RefCell::new(None) };
 }
 
+// The managed factories' wiring past the login: a synthetic account, two
+// agy seats and this observer stand in for HOME, the applied policy and the
+// live registration.
 fn bind(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) -> BindingResult {
     BOUND.set(Some(Arc::clone(group)));
     let account = paths.root.join("account");
     if offering.harness == "claude" {
-        Ok(Subscription::bind(
-            paths,
-            card,
-            offering,
-            ClaudeAdapter,
-            &account,
-            Login::Claude,
-            observe,
-        )?
-        .map(|turn| Box::new(turn.with_group(enter(group), initialized(paths, group))) as _))
+        claude_with(paths, card, offering, group, &account, observe)
     } else {
-        let login = Login::Google {
-            slots: 2,
-            adapter: Google {
-                prepare: orch_adapter_agy::prepare_home,
-                finish: orch_adapter_agy::finish_home,
-                usage_ready: orch_adapter_agy::usage_ready,
-                usage_auth_error: orch_adapter_agy::usage_auth_error,
-                quota_headroom: orch_adapter_agy::quota_headroom,
-            },
-        };
-        Ok(
-            Subscription::bind(paths, card, offering, AgyAdapter, &account, login, observe)?.map(
-                |turn| Box::new(turn.with_group(enter(group), initialized(paths, group))) as _,
-            ),
-        )
+        agy_with(paths, card, offering, group, 2, &account, observe)
     }
 }
 
@@ -253,15 +210,14 @@ fn exercise(harness: &str) {
 
     let (git, base, start) = repository(&root.0);
     let worktrees = private_dir(paths.root.join("work"));
-    let log = paths.root.join("initialized");
     let last = RefCell::new(None::<Arc<Group>>);
-    // Whether the last turn's group reported its init, and how often it was set.
+    // Whether the last turn's group reported its init, and how often the turn
+    // marked it: the group reports a mark once however often it was set.
     let delivered = || {
         let group = last.take().unwrap();
         let reported = group.take_initialized();
         assert!(!group.take_initialized());
-        let calls = fs::read_to_string(&log).map_or(0, |s| s.lines().count());
-        (reported, calls)
+        (reported, group.init_marks())
     };
     let worker = |attempt: &str, case: &str| {
         let mut spec = CardSpec::new(
@@ -274,7 +230,6 @@ fn exercise(harness: &str) {
         let card = Card::new("C1", "G1", "R1", "hidden-lineage", spec, CardState::Running);
         let bound = reserve().unwrap().unwrap();
         *last.borrow_mut() = Some(bound.group());
-        let _ = fs::remove_file(&log);
         let mut worker = CliWorker {
             adapter: Observe(bound),
             worktrees: worktrees.clone(),
@@ -303,7 +258,8 @@ fn exercise(harness: &str) {
             matches!(result, WorkResult::Collected(_)),
             "{case}: {result:?}"
         );
-        // Once, though more events follow the init.
+        // The accepted init marked the group the factory attached, once,
+        // though more events follow the init.
         assert_eq!(delivered(), (true, 1), "{case}");
         let mut files = git.ls_tree(&wip(attempt).unwrap()).unwrap();
         assert_eq!(
@@ -329,7 +285,7 @@ fn exercise(harness: &str) {
     for (attempt, case, settled) in [("A5", "BAD_INIT", false), ("A10", "DUPLICATE_INIT", true)] {
         assert_eq!(worker(attempt, case), WorkResult::Infra(Drift), "{case}");
         assert!(wip(attempt).is_none());
-        assert_eq!(delivered(), (settled, usize::from(settled)), "{case}");
+        assert_eq!(delivered(), (settled, u32::from(settled)), "{case}");
     }
     // The Claude fixture reports a reset one hour after its own clock.
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
@@ -401,15 +357,23 @@ fn exercise(harness: &str) {
     ));
     // The last run's usage for its ledger row and whether its init settled the gate.
     let last = RefCell::new((None, false));
-    let review = |case: &str| {
+    let review_of = |case: &str, tree: &str, diff: &[u8]| {
         let mut judge = judge.borrow_mut();
-        let verdict = judge.try_judge(job(), &format!("passed {case}"));
+        let verdict = judge.try_judge(
+            Review {
+                tree,
+                diff,
+                ..job()
+            },
+            &format!("passed {case}"),
+        );
         // The run's leader entered its own group, whose PID report is still there.
         let group = BOUND.take().unwrap();
         assert!(group.take_spawned().is_some(), "{case}");
         *last.borrow_mut() = (judge.spend(), group.take_initialized());
         verdict.map(|v| (v, judge.details()))
     };
+    let review = |case: &str| review_of(case, &tree, &diff);
     let served_model = claude.then(|| offering.model.clone());
     // judging.py `_record_judge_run`: an answered run's row has the usage it
     // reported, PASS or FAIL.
@@ -453,6 +417,26 @@ fn exercise(harness: &str) {
     ] {
         assert_eq!(review(case), Err(Transient), "{case}");
     }
+    // DN-26: a diff cut after notes.txt. The pass stands only when the
+    // judge's turn reports a clean read of the cut file in its snapshot.
+    let source = root.0.join("source");
+    fs::write(source.join("notes.txt"), "new notes\n").unwrap();
+    fs::write(source.join("zbig.txt"), "big line\n".repeat(20_000)).unwrap();
+    let cut = git.collect_tree(&source, &CollectOpts::default()).unwrap();
+    let cut_diff = git.diff_text::<&str>(&start, &cut, &[]).unwrap();
+    assert_eq!(review_of("", &cut, &cut_diff), Err(Unverified));
+    // An empty call id names no call (judge.files_read, `if ev.id`).
+    assert_eq!(
+        review_of("CUT_READ_EMPTY_ID", &cut, &cut_diff),
+        Err(Unverified)
+    );
+    let (verdict, _) = review_of("CUT_READ", &cut, &cut_diff).unwrap();
+    assert!(verdict.pass);
+    if !claude {
+        // agy's first step, index 0, is an id like any other.
+        let (verdict, _) = review_of("CUT_READ_STEP0", &cut, &cut_diff).unwrap();
+        assert!(verdict.pass);
+    }
     if claude {
         assert_eq!(review("WRONG_MODEL"), Err(Drift));
         // The refused answer still spent its tokens, under the model that served it.
@@ -469,6 +453,22 @@ fn exercise(harness: &str) {
         assert_eq!(review(case), Err(Drift), "{case}");
         assert_eq!(last.take(), (Some(Usage::default()), false), "{case}");
     }
+    // Bound but refused before its leader spawned (a worker's WIP tree is not a
+    // reviewable change): no row, and not the last run's 0-token one.
+    let commit = wip("A1").unwrap();
+    assert_eq!(
+        judge.borrow_mut().try_judge(
+            Review {
+                tree: &commit,
+                ..job()
+            },
+            "passed"
+        ),
+        Err(Drift)
+    );
+    let group = BOUND.take().unwrap();
+    assert!(group.take_spawned().is_none());
+    assert_eq!(judge.borrow().spend(), None);
     // A stop ends the running review (§11.2), which then has a 0-token row; the
     // fixture would answer PASS only after two minutes.
     let hanging = paths.root.join("hanging");

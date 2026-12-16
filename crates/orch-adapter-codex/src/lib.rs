@@ -38,6 +38,9 @@ pub struct RunFailure {
     pub reason: Failure,
     /// Counts parsed from stdout's `turn.completed` before refusal, for accounting
     /// only. Never substitute rollout totals or infer that the answer was accepted.
+    /// A mid-stream refusal can race with stdout. Only a completion already
+    /// parsed when the refusal occurs counts, even if more output arrives
+    /// during shutdown. Later protocol errors do not erase the first counts.
     pub usage: Option<Usage>,
     pub limits: Vec<Limit>,
     /// As on a successful report, a login probe alone does not attest the route.

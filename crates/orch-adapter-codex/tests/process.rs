@@ -128,7 +128,9 @@ fn a_reserved_home_stays_locked_until_the_fake_worker_finishes() {
     let rejected = spec.run_reserved(f.reserve().unwrap(), "build", TIME, |_| {
         panic!("worker started")
     });
-    assert_eq!(rejected.err().unwrap().reason, Failure::LoginRequired);
+    let rejected = rejected.err().unwrap();
+    assert_eq!(rejected.reason, Failure::LoginRequired);
+    assert_eq!(rejected.usage, None);
     assert!(f.reserve().is_ok());
 }
 
@@ -148,7 +150,9 @@ fn cancelled_or_expired_admission_releases_the_lease_before_any_settings_write()
             Stop::default(),
             |_| panic!("no worker may start"),
         );
-        assert_eq!(result.err().unwrap().reason, Failure::Timeout);
+        let error = result.err().unwrap();
+        assert_eq!(error.reason, Failure::Timeout);
+        assert_eq!(error.usage, None);
         assert!(!f.login.join("config.toml").exists());
         assert!(f.reserve().is_ok());
     }
@@ -176,7 +180,9 @@ fn cancelling_a_reserved_login_probe_never_starts_or_observes_a_worker() {
                 panic!("observed the login probe or started a worker")
             })
     });
-    assert_eq!(result.err().unwrap().reason, Failure::Timeout);
+    let error = result.err().unwrap();
+    assert_eq!(error.reason, Failure::Timeout);
+    assert_eq!(error.usage, None);
     assert!(!f.login.join("worker-ran").exists());
     assert!(f.reserve().is_ok());
 }
@@ -376,7 +382,9 @@ fn cancellation_or_expiry_before_launch_leaves_settings_untouched() {
             .run_controlled("build", timeout, &cancel, Stop::default(), |_| {
                 panic!("no worker may start")
             });
-        assert_eq!(result.err().unwrap().reason, Failure::Timeout);
+        let error = result.err().unwrap();
+        assert_eq!(error.reason, Failure::Timeout);
+        assert_eq!(error.usage, None);
         assert!(!f.login.join("config.toml").exists());
     }
 }
@@ -391,6 +399,9 @@ fn preflight_rejects_unmanaged_settings_busy_seats_and_unsafe_paths() {
     // A parallel worker can inherit a duplicate until it calls exec.
     let inherited = seat.try_clone().unwrap();
     assert_eq!(spec.check_login(TIME), Err(Failure::HomeBusy));
+    let busy = spec.run_with_limits("build", TIME).err().unwrap();
+    assert_eq!(busy.reason, Failure::HomeBusy);
+    assert_eq!(busy.usage, None);
     seat.unlock().unwrap();
     drop(seat);
     assert!(!config.exists());
@@ -584,8 +595,6 @@ fn final_diagnostics_can_explain_an_unfinished_reconnect() {
 
 #[test]
 fn a_refusal_keeps_only_completed_turn_counts_for_accounting() {
-    let f = Fixture::new();
-    let spec = f.spec();
     let counts = Some(Usage {
         input: 12,
         cached_input: 0,
@@ -596,13 +605,29 @@ fn a_refusal_keeps_only_completed_turn_counts_for_accounting() {
         ("missing", Failure::Drift, counts),
         // The rollout reports 340 input tokens and quota windows but lacks turn_context.
         ("no-context", Failure::Drift, counts),
+        ("no-context-no-usage", Failure::Drift, None),
+        ("empty-text", Failure::MalformedOutput, counts),
+        ("drift-after-completion", Failure::Drift, counts),
         ("duplicate-completion", Failure::MalformedOutput, counts),
         ("failed", Failure::TaskFailed, counts),
+        // The ledger subtracts cached input and counts reasoning once.
+        (
+            "failed-counts",
+            Failure::TaskFailed,
+            Some(Usage {
+                input: 12,
+                cached_input: 5,
+                output: 2,
+                reasoning_output: Some(1),
+            }),
+        ),
         ("bad-usage", Failure::MalformedOutput, None),
         ("incomplete", Failure::MalformedOutput, None),
         ("limit-no-context", Failure::LimitReached, None),
     ] {
-        let error = spec.run_with_limits(mode, TIME).err().unwrap();
+        // Config drift in one case must not prevent the next worker from starting.
+        let f = Fixture::new();
+        let error = f.spec().run_with_limits(mode, TIME).err().expect(mode);
         assert_eq!(error.reason, reason, "{mode}");
         assert_eq!(error.usage, expected, "{mode}");
         assert!(error.limits.is_empty(), "{mode}");
@@ -630,6 +655,7 @@ fn a_refusal_preserves_only_windows_from_a_verified_session() {
     assert_eq!(transient.reason, Failure::Transient);
     assert_eq!(transient.usage.unwrap().input, 12);
     assert_eq!(transient.limits[0].used_percent, 45.5);
+    assert!(transient.rollout_reports_chatgpt);
     for (mode, reason) in [
         ("limit", Failure::LimitReached),
         ("limit-no-context", Failure::LimitReached),
@@ -667,11 +693,25 @@ fn successful_worker_drains_verbose_logs_and_cleans_up_descendants() {
 #[test]
 fn timeout_releases_the_login_seat() {
     let f = Fixture::new();
-    assert_eq!(
-        f.spec().run("timeout", Duration::from_millis(800)).err(),
-        Some(Failure::Timeout)
-    );
-    assert_eq!(f.spec().check_login(TIME), Ok(()));
+    let counts = Usage {
+        input: 12,
+        cached_input: 0,
+        output: 2,
+        reasoning_output: None,
+    };
+    for (prompt, expected) in [
+        ("timeout", None),
+        ("timeout-after-completion", Some(counts)),
+    ] {
+        let error = f
+            .spec()
+            .run_with_limits(prompt, Duration::from_secs(2))
+            .err()
+            .unwrap();
+        assert_eq!(error.reason, Failure::Timeout, "{prompt}");
+        assert_eq!(error.usage, expected, "{prompt}");
+        assert_eq!(f.spec().check_login(TIME), Ok(()));
+    }
 }
 
 /// Records, when the adapter drops it, whether the observed PID was still ours
@@ -901,7 +941,9 @@ fn a_stop_grace_beyond_the_clock_is_refused_before_anything_starts() {
             .run_controlled("build", TIME, &Cancel::new(), stop, |_| {
                 panic!("no worker may start")
             });
-        assert_eq!(result.err().map(|e| e.reason), Some(Failure::InvalidLaunch));
+        let error = result.err().unwrap();
+        assert_eq!(error.reason, Failure::InvalidLaunch);
+        assert_eq!(error.usage, None);
     }
     // Not even the login home was prepared.
     assert!(!f.login.join("config.toml").exists());
@@ -913,7 +955,9 @@ fn only_the_worker_is_observed_and_released_before_reaping_on_every_outcome() {
     let spec = f.spec();
     fs::write(f.login.join("other-route"), "").unwrap();
     let rejected = spec.run_observed("build", TIME, |_| panic!("observed a login probe"));
-    assert_eq!(rejected.err().unwrap().reason, Failure::LoginRequired);
+    let rejected = rejected.err().unwrap();
+    assert_eq!(rejected.reason, Failure::LoginRequired);
+    assert_eq!(rejected.usage, None);
     fs::remove_file(f.login.join("other-route")).unwrap();
     assert!(spec.run_observed("build", TIME, |_| None::<()>).is_ok());
     for (mode, expected) in [
