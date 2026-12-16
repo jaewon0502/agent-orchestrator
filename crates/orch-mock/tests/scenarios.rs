@@ -276,14 +276,10 @@ fn every_scripted_answer_asks_for_the_confirmation_of_the_contract_table() {
                 releases_one_way_hold: item.starts_with("unhold:"),
                 setting: SettingChange::Neutral,
             };
-            let allowed: Vec<ConfirmNeed> = [
-                SettingChange::Neutral,
-                SettingChange::Notable,
-                SettingChange::Weakens,
-            ]
-            .into_iter()
-            .map(|setting| p.confirm_need(ConfirmState { setting, ..state }))
-            .collect();
+            let allowed: Vec<ConfirmNeed> = [SettingChange::Neutral, SettingChange::Weakens]
+                .into_iter()
+                .map(|setting| p.confirm_need(ConfirmState { setting, ..state }))
+                .collect();
             assert!(
                 allowed.contains(&got),
                 "{name}: {m} is answered {got:?}, the table allows {allowed:?}"
