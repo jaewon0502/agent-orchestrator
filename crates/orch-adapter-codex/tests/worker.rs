@@ -581,6 +581,21 @@ fn a_retry_is_distinct_from_a_terminal_refusal() {
 }
 
 #[test]
+fn thread_started_cannot_overwrite_a_reported_session_id() {
+    for session_id in [json!("other"), json!(THREAD), json!(null)] {
+        let line = json!({
+            "type": "thread.started",
+            "thread_id": THREAD,
+            "session_id": session_id,
+        });
+        assert!(matches!(
+            one(&line.to_string()),
+            EventBody::Error(e) if e.kind == ErrorKind::Harness && e.source == ErrorSource::Stream
+        ));
+    }
+}
+
+#[test]
 fn malformed_known_messages_and_unexpected_mcp_fail_closed() {
     for line in [
         "null",
