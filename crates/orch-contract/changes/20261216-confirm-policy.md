@@ -8,14 +8,16 @@ Nothing on the wire changes: these are Rust items only, and every JSON shape is 
   modal (`needs_confirm` with `ConfirmChallenge.human_only = false`), the human-only modal
   (`human_only = true`).
 - `ConfirmState { lifts_full_stop, releases_one_way_hold, setting: SettingChange }` and
-  `SettingChange { Neutral, Notable, Weakens }`: what the state a request meets adds to its
+  `SettingChange { Neutral, Weakens }`: what the state a request meets adds to its
   params. The engine knows all of it; a screen fills in what its snapshot shows and leaves the
   rest at the default, so it gets the least the request needs. The engine may ask for more than
   that, never for less.
 - `ActionParams::confirm_need(&self, ConfirmState) -> ConfirmNeed`: the row of §27.5 for one
   request. Only `resume`, `one_way_approve` and `settings_set` read the state. The params decide
   two rows: `se4_decide` with `reject` asks for the ordinary modal, its other decisions for the
-  human-only one, and `settings_set` of `run.mode` is human-only whatever it changes.
+  human-only one, and `settings_set` of `run.mode` is human-only whatever it changes. Any other
+  `settings_set` is human-only when it weakens the value in force and asks for the ordinary modal
+  otherwise (§23.3 `strengthen`, `neutral`), so none runs without a modal.
   `ActionKind::always_human_only` keeps its meaning, and every action it names is human-only in
   every state.
 

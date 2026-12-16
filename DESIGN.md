@@ -3437,7 +3437,7 @@ class ActionResponse:
 - **확인 모달은 풀스크린 TUI 터미널에 따로 쓰지 않는다**(TUI 화면이 깨짐). 도전은 응답에 실려 모달로만 그려진다. 참조 구현의 TUI 밖 CLI 경로(`orch unhold` 등, `human/identity.py`의 tty 코드 확인)를 옮긴다면 같은 내용을 tty에 보이고 `Enter`를 받는다. Mock 시나리오 `confirm_modal_human_only`(§27.13)가 흐름을 고정한다.
 - 이 확인은 실수를 막는다. 에이전트 앱 터미널과 다른 프로그램의 엉뚱한 요청은 peer 확인과 `STOP_ONLY_OPS`가 막는다. 같은 OS 계정에서 작정하고 도는 프로그램은 막지 않는다(2026-12-09 격리 결정. 예전 강화안은 [보관 문서 B2](docs/archive/SECURITY_BACKLOG_FUTURE.md#b2)).
 
-'사람 확인' 칸에서 '예'는 사람 전용 확인 모달(`Enter`, '사람 전용' 표시), '아니요(확인)'·'아니요(확인 모달)'은 보통 `Enter` 확인 모달, 그냥 '아니요'는 모달 없음이다. 이 칸은 `orch-contract`의 `ActionParams::confirm_need`(`ConfirmNeed`)가 그대로 옮긴 표이고 엔진과 TUI가 함께 쓴다. 같은 액션이라도 요청이 만나는 상태로 답이 바뀌는 것은 `resume`(전체 정지를 푸는지), `one_way_approve`(`ONE_WAY` 보류를 푸는지), `settings_set`(지금 값을 약하게 하는지, 전제 재점검·arena를 끄거나 검증 몫 목표를 낮추는지) 셋이고 그 사실은 `ConfirmState`에 담는다. 엔진은 그 사실을 모두 알고, 화면은 스냅숏으로 아는 것만 넣고 나머지는 기본값으로 둔다. 그래서 화면이 얻는 답은 그 요청에 필요한 가장 작은 확인이다. 엔진이 그보다 큰 확인을 요구할 수는 있지만 작은 확인으로 넘어갈 수는 없다.
+'사람 확인' 칸에서 '예'는 사람 전용 확인 모달(`Enter`, '사람 전용' 표시), '아니요(확인)'·'아니요(확인 모달)'은 보통 `Enter` 확인 모달, 그냥 '아니요'는 모달 없음이다. 이 칸은 `orch-contract`의 `ActionParams::confirm_need`(`ConfirmNeed`)가 그대로 옮긴 표이고 엔진과 TUI가 함께 쓴다. 같은 액션이라도 요청이 만나는 상태로 답이 바뀌는 것은 `resume`(전체 정지를 푸는지), `one_way_approve`(`ONE_WAY` 보류를 푸는지), `settings_set`(지금 값을 약하게 하는지) 셋이고 그 사실은 `ConfirmState`에 담는다. 엔진은 그 사실을 모두 알고, 화면은 스냅숏으로 아는 것만 넣고 나머지는 기본값으로 둔다. 그래서 화면이 얻는 답은 그 요청에 필요한 가장 작은 확인이다. 엔진이 그보다 큰 확인을 요구할 수는 있지만 작은 확인으로 넘어갈 수는 없다.
 
 | `ActionKind` | `params` | v4 Op / 새 Op | 사람 확인 | 결과(`result`) |
 |---|---|---|---|---|
@@ -3483,7 +3483,7 @@ class ActionResponse:
 | `pause`, `resume` | `scope`, `target?` | v4 `pause`, `resume` | 전체 정지를 풀 때 예(§31 I2). 범위 정지와 큐 일시정지를 풀 때는 아니요(P1a 참조 구현은 범위 정지 해제에도 확인을 받았다). 푸는 대상은 v4처럼 정지 때와 같은 범위다 | - |
 | `recovery_resume` | `goal_ids` | 새 `lease` | 아니요(임대 끊김 일시정지만) | - |
 | `exit_choice` | `choice`(background, pause, stop_all) | 새 `lease` / v4 `pause` / v4 `stop` | 아니요 | - |
-| `settings_set` | `key: SettingKey`(값이 `Scalar` 하나인 키만. 목록·맵 키는 아래 두 줄이고, 모양이 다른 키는 엔진이 `rejected`(`error.bad_request`)로 거절한다, §27.10), `value` | 새 `settings` (v4 `policy_apply`와 같은 DB 반영 경로) | 약화(X8, `seed.guardrails` 낮추기 포함)·실행 방식(`run.mode`) 변경은 예. 전제 재점검·arena 끄기, 검증 몫 목표 낮추기는 아니요(확인 모달) | - |
+| `settings_set` | `key: SettingKey`(값이 `Scalar` 하나인 키만. 목록·맵 키는 아래 두 줄이고, 모양이 다른 키는 엔진이 `rejected`(`error.bad_request`)로 거절한다, §27.10), `value` | 새 `settings` (v4 `policy_apply`와 같은 DB 반영 경로) | 약화(X8, `seed.guardrails` 낮추기 포함)·실행 방식(`run.mode`) 변경은 예. 그 밖의 변경(강화·중립, 전제 재점검·arena 끄기와 검증 몫 목표 낮추기 포함)은 아니요(확인 모달)(§23.3) | - |
 | `settings_set_list` | `key: SettingKey`(목록 키만. 지금은 `quota.save_order`), `values: tuple[str, ...]`(그 줄 `options`의 값을 겹치지 않게. 빈 목록은 미설정) | 새 `settings` | 아니요(확인 모달). 아낄 순서에는 API 키가 들지 않아 어떤 순서도 중립이다(`U17`) | - |
 | `settings_pin` | `role`, `offering_id`(그 역할 `options`의 값. `None`이면 고정 풀기. 키는 빠질 수 없다) | 새 `settings` | 아니요(확인 모달). 역할 고정은 판정 다양성을 낮춰도 중립이고(§23.3 2번) 판정 배지가 그것을 보인다 | - |
 | `settings_promote` | `step: PromoteStep` | 새 `settings` | 예(실행 방식 전환) | 단계별 안내 |

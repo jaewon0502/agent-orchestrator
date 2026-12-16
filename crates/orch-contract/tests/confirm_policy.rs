@@ -13,11 +13,7 @@ fn states() -> Vec<ConfirmState> {
     let mut all = Vec::new();
     for lifts_full_stop in [false, true] {
         for releases_one_way_hold in [false, true] {
-            for setting in [
-                SettingChange::Neutral,
-                SettingChange::Notable,
-                SettingChange::Weakens,
-            ] {
+            for setting in [SettingChange::Neutral, SettingChange::Weakens] {
                 all.push(ConfirmState {
                     lifts_full_stop,
                     releases_one_way_hold,
@@ -83,7 +79,7 @@ const TABLE: &[(&str, ConfirmNeed, ConfirmNeed)] = &[
     ("resume", No, HumanOnly),
     ("recovery_resume", No, No),
     ("exit_choice", No, No),
-    ("settings_set", No, HumanOnly),
+    ("settings_set", Enter, HumanOnly),
     ("settings_promote", HumanOnly, HumanOnly),
     ("cred_connect", No, No),
     ("cli_recheck", No, No),
@@ -144,8 +140,7 @@ fn the_state_changes_only_resume_one_way_approve_and_settings_set() {
                 ActionKind::OneWayApprove if s.releases_one_way_hold => Enter,
                 ActionKind::OneWayApprove => No,
                 ActionKind::SettingsSet => match s.setting {
-                    SettingChange::Neutral => No,
-                    SettingChange::Notable => Enter,
+                    SettingChange::Neutral => Enter,
                     SettingChange::Weakens => HumanOnly,
                 },
                 _ => p.confirm_need(ConfirmState::default()),
@@ -185,8 +180,7 @@ fn se4_rejection_and_the_run_mode_are_decided_by_the_params() {
                 HumanOnly
             } else {
                 match s.setting {
-                    SettingChange::Neutral => No,
-                    SettingChange::Notable => Enter,
+                    SettingChange::Neutral => Enter,
                     SettingChange::Weakens => HumanOnly,
                 }
             };

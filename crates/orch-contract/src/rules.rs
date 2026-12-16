@@ -226,16 +226,16 @@ pub enum ConfirmNeed {
     HumanOnly,
 }
 
-/// What a `settings_set` does to the value it replaces (§27.5 `settings_set` '사람 확인'). Only
-/// the engine knows the value in force, so a screen leaves this `Neutral`.
+/// What a `settings_set` does to the value it replaces (§23.3, §27.5 `settings_set` '사람 확인').
+/// Only the engine knows the value in force, so a screen leaves this `Neutral`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingChange {
-    /// Neither of the two below.
+    /// Strengthens the setting or leaves its strength as it is (§23.3 `strengthen`, `neutral`):
+    /// the ordinary modal. Turning premise review or the arena off and lowering the verify-share
+    /// target are here.
     #[default]
     Neutral,
-    /// Turns premise review or the arena off, or lowers the verify-share target.
-    Notable,
-    /// Weakens a setting (X8, lowering `seed.guardrails` included).
+    /// Weakens the setting (X8, lowering `seed.guardrails` included): the human-only modal.
     Weakens,
 }
 
@@ -283,8 +283,7 @@ impl crate::ActionParams {
             P::SettingsSet { key, .. } => match state.setting {
                 _ if *key == crate::SettingKey::RunMode => HumanOnly,
                 SettingChange::Weakens => HumanOnly,
-                SettingChange::Notable => Enter,
-                SettingChange::Neutral => None,
+                SettingChange::Neutral => Enter,
             },
             // '아니요(확인)', '아니요(확인 모달)'.
             P::GoalSetApprovalMode { .. }
