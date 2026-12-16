@@ -15,6 +15,9 @@ const READ_ONLY: &[&str] = &["Read", "Glob", "Grep"];
 const WORKER: &[&str] = &["Bash", "Read", "Edit", "Write", "Glob", "Grep"];
 const SOURCES: &[&str] = &["none", "oauth"];
 const PASSTHROUGH: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE"];
+/// The manager's control directory and state root at their default places.
+const CONTROL: (&str, &str) = ("ORCH_CONTROL_DIR", ".config/agent-orchestrator");
+const STATE: (&str, &str) = ("ORCH_STATE_DIR", ".local/state/agent-orchestrator");
 const FIXED: &[(&str, &str)] = &[
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_TERMINAL_PROMPT", "0"),
@@ -39,6 +42,19 @@ fn path(p: &Path) -> Result<&str, LaunchError> {
                 && !s.chars().any(char::is_control)
         })
         .ok_or_else(invalid)
+}
+
+// A manager root from the engine's own environment, else its default in the
+// login home. The variable itself is never passed on to the child.
+fn manager_root(
+    spec: &LaunchSpec,
+    login: &Path,
+    (key, default): (&str, &str),
+) -> Result<PathBuf, LaunchError> {
+    match spec.source_env.get(key) {
+        Some(value) => Ok(paths::abspath(Path::new(path(Path::new(value))?))),
+        None => Ok(login.join(default)),
+    }
 }
 
 fn tool_list(role: Role) -> Result<&'static [&'static str], LaunchError> {
@@ -168,11 +184,15 @@ pub(super) fn build(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     for &(key, value) in FIXED.iter().chain(CAPABILITY.autoupdate_env) {
         env.insert(key.to_owned(), value.to_owned());
     }
+    let control = manager_root(spec, login, CONTROL)?;
+    let root = manager_root(spec, login, STATE)?;
     let body = permissions::settings(
         spec.role,
         &spec.workdir,
         &spec.state_dir,
         login,
+        &[control.clone(), login.join(CONTROL.1)],
+        &[root.clone(), login.join(STATE.1)],
         &spec.write_deny,
     )?;
     let mut launch = Launch::new(argv, env, &spec.workdir);
@@ -189,6 +209,8 @@ pub(super) fn build(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
         .allowed_cli_versions
         .clone_from(&spec.allowed_cli_versions);
     launch.write_deny.clone_from(&spec.write_deny);
+    // Precheck rebuilds the rules from these, without the engine's environment.
+    launch.link_guard = vec![control, root];
     Ok(launch)
 }
 
@@ -226,6 +248,11 @@ fn expected(launch: &Launch) -> Option<Launch> {
     spec.stream_input = true;
     spec.json_schema = option(launch, "--json-schema").map(str::to_owned);
     spec.source_env.clone_from(&launch.env);
+    if let [control, root] = launch.link_guard.as_slice() {
+        for ((key, _), dir) in [(CONTROL, control), (STATE, root)] {
+            spec.source_env.insert(key.into(), dir.to_str()?.into());
+        }
+    }
     spec.write_deny.clone_from(&launch.write_deny);
     spec.allowed_cli_versions
         .clone_from(&launch.allowed_cli_versions);

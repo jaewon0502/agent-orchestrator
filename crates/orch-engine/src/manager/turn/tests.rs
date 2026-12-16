@@ -1,10 +1,11 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::process::{Command, Output};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{Drift, StatePaths, google_seats};
+use super::{Drift, GITCONFIG, StatePaths, google_seats};
 
 #[test]
 fn seat_count_requires_a_private_database_and_an_intact_applied_policy() {
@@ -54,4 +55,45 @@ fn seat_count_requires_a_private_database_and_an_intact_applied_policy() {
     fs::rename(paths.db(), &other).unwrap();
     symlink(other, paths.db()).unwrap();
     assert_eq!(google_seats(&paths), Err(Drift));
+}
+
+#[test]
+fn git_run_during_a_turn_skips_repository_hooks_and_fsmonitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gitconfig");
+    fs::write(&config, GITCONFIG).unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| -> Output {
+        Command::new("git")
+            .current_dir(&repo)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(git(&["init", "-q"]).status.success());
+    let marker = dir.path().join("hook-ran");
+    let hook = repo.join(".git/hooks/pre-commit");
+    fs::write(&hook, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let commit = git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "x",
+    ]);
+    assert!(commit.status.success());
+    assert!(!marker.exists());
+    assert_eq!(git(&["config", "core.fsmonitor"]).stdout, b"false\n");
+    assert_eq!(git(&["config", "credential.helper"]).stdout, b"\n");
 }

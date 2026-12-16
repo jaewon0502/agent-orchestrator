@@ -27,8 +27,15 @@ mod resident;
 const WRITER: &str = "codex.codex_chatgpt.writer.high";
 const SECOND: &str = "codex.codex_chatgpt.other.high";
 
+/// The applied default rubric the live judge receives.
+pub(super) const RUBRIC: &str = "Block a change that misses the card.\n";
+
 fn apply_policy(conn: &Connection, policy: &str, at: i64) {
-    let files = std::collections::BTreeMap::from([
+    apply_files(conn, policy, at, true);
+}
+
+fn apply_files(conn: &Connection, policy: &str, at: i64, with_rubric: bool) {
+    let mut files = std::collections::BTreeMap::from([
         (
             "routes.toml",
             r#"
@@ -71,7 +78,11 @@ fn apply_policy(conn: &Connection, policy: &str, at: i64) {
         "#,
         ),
         ("policy.toml", policy),
+        ("rubrics/default.md", RUBRIC),
     ]);
+    if !with_rubric {
+        files.remove("rubrics/default.md");
+    }
     let pairs = serde_json::to_vec(&files.iter().collect::<Vec<_>>()).unwrap();
     let hash: String = Sha256::digest(pairs)
         .iter()
@@ -217,7 +228,11 @@ enum Action {
     Change(&'static str, &'static str, bool),
     Block,
     Retry,
+    /// A done report with no change and measured usage: a counted failure.
+    Idle,
     StopOnWorkspace(StatePaths),
+    /// Write a file, then fail as a worker whose process group was killed.
+    Killed(&'static str, &'static str),
 }
 
 struct Fake<'a> {
@@ -241,7 +256,10 @@ impl Adapter for Fake<'_> {
     fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
         self.calls.set(self.calls.get() + 1);
         assert_eq!(req.offering.model, "test-model");
-        assert_eq!(req.effort, Some("high"));
+        // A repeated failure moves the lineage up the effort ladder.
+        if !matches!(self.action, Action::Idle) {
+            assert_eq!(req.effort, Some("high"));
+        }
         let message = match self.action {
             Action::StopOnWorkspace(_) => panic!("late stop was ignored"),
             Action::Write => {
@@ -265,10 +283,31 @@ impl Adapter for Fake<'_> {
             })
             .to_string(),
             Action::Retry => return Err(Failure::Infra(WorkerFailure::Transient)),
+            Action::Idle => json!({
+                "status": "done",
+                "claims": {"done":"looked only", "remaining":"all", "caution":"", "ruled_out":[]},
+            })
+            .to_string(),
+            Action::Killed(name, content) => {
+                fs::write(req.workdir.join(name), content).unwrap();
+                return Err(Failure::Infra(WorkerFailure::Transient));
+            }
+        };
+        let usage = if matches!(self.action, Action::Idle) {
+            Usage {
+                served_model: Some("test-model".into()),
+                input: 100,
+                output: 20,
+                cache_read: 5,
+                cache_write: 0,
+            }
+        } else {
+            Usage::default()
         };
         Ok(Response {
             message,
-            usage: Usage::default(),
+            usage,
+            files_read: Default::default(),
         })
     }
 }
@@ -315,6 +354,73 @@ fn blocked_and_transient_outcomes_reach_different_durable_states() {
         assert_eq!(read::get_card(&f.conn, CARD).unwrap().unwrap().state, state);
         assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
     }
+}
+
+#[test]
+fn an_end_without_reported_usage_counts_as_unmeasured_not_free() {
+    // The fake reports usage only for Idle (100 in, 20 out); Write ends at the checks and
+    // Retry is an infrastructure failure, both with nothing measured.
+    for (action, turn, stored, unmeasured) in [
+        (Action::Write, Turn::Checking, (None, None), 1),
+        (Action::Retry, Turn::Retry, (None, None), 1),
+        (Action::Idle, Turn::Retry, (Some(100), Some(20)), 0),
+    ] {
+        let f = Registered::new();
+        assert_eq!(f.run(WRITER, action, &mut available).unwrap(), turn);
+        let row: (Option<i64>, Option<i64>) = f
+            .conn
+            .query_row("SELECT tokens_in, tokens_out FROM attempts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, stored);
+        let spend = orch_store::slop::report(&f.conn, None).unwrap().total;
+        assert_eq!((spend.attempts, spend.unmeasured), (1, unmeasured));
+    }
+}
+
+#[test]
+fn counted_failure_leaves_a_handoff_with_its_cost_and_the_earlier_attempt() {
+    let f = Registered::new();
+    f.run(WRITER, Action::Idle, &mut available).unwrap();
+    assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+    let first = read::list_attempts_for_card(&f.conn, CARD).unwrap();
+    let key = format!("card:{CARD}:handoff");
+    let h = read::kv_get(&f.conn, &key).unwrap().unwrap();
+    assert_eq!(h["attempt"], 1);
+    assert_eq!(h["last_outcome"]["outcome"], "task_fail");
+    assert_eq!(h["last_outcome"]["reason"], "no change");
+    assert_eq!(h["worker_claims"]["done"], "looked only");
+    assert_eq!(h["worker_claims"]["mark"], "unverified");
+    assert_eq!(
+        h["spent"],
+        json!({"tokens_in":100,"tokens_out":20,"cache_read":5,"usd_est":"0","quota_pct":{}})
+    );
+    assert!(h.get("history").is_none());
+    // §12: the worker turn has its ledger row, keyed to the attempt.
+    let (attempt, tokens): (String, i64) = f
+        .conn
+        .query_row(
+            "SELECT attempt_id, tokens_in + tokens_out FROM ledger",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(attempt, first[0].id);
+    assert_eq!(tokens, 120);
+
+    f.conn
+        .execute("UPDATE cards SET state='ready' WHERE id=?", [CARD])
+        .unwrap();
+    f.conn.execute("DELETE FROM card_retry", []).unwrap();
+    f.run(WRITER, Action::Idle, &mut available).unwrap();
+    let h = read::kv_get(&f.conn, &key).unwrap().unwrap();
+    assert_eq!(h["attempt"], 2);
+    let past = h["history"].as_array().unwrap();
+    assert_eq!(past.len(), 1);
+    assert_eq!(past[0]["attempt"], 1);
+    assert_eq!(past[0]["outcome"], "task_fail");
+    assert_eq!(past[0]["reason"], "no change");
 }
 
 #[test]
@@ -853,8 +959,8 @@ fn only_a_matching_nonempty_failed_content_id_skips_checks() {
                     diversity: "cross_vendor",
                     rubric_version: "1",
                     verdict: "FAIL",
-                    findings: &[],
-                    repro_tests: &[],
+                    findings: &[json!({"text":"notes are never saved","severity":"high"})],
+                    repro_tests: &["test_notes".into()],
                     cost_usd: None,
                     content_id: (!legacy).then_some(cid.as_str()),
                 },
@@ -870,6 +976,16 @@ fn only_a_matching_nonempty_failed_content_id_skips_checks() {
             assert_eq!(f.check().unwrap(), Turn::Retry);
             assert_eq!(f.records(), 0);
             assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+            // The repeated change brings the earlier FAIL's findings to the next worker.
+            let h = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                h["last_verdict"],
+                json!({"verdict":"FAIL","findings":["notes are never saved"],
+                       "repro_tests":["test_notes"]})
+            );
+            assert_eq!(h["last_outcome"]["outcome"], "verifier_fail");
         }
     }
 }
