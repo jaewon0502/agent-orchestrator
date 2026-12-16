@@ -59,7 +59,7 @@ impl Default for Stop {
     fn default() -> Self {
         Self {
             interrupt_grace: Duration::from_secs(30),
-            term_grace: Duration::from_secs(5),
+            term_grace: Duration::from_secs(10),
         }
     }
 }
@@ -502,7 +502,7 @@ mod tests {
     fn the_default_stop_interrupts_first_and_waits_the_design_grace() {
         let stop = Stop::default();
         assert_eq!(stop.interrupt_grace, Duration::from_secs(30));
-        assert!(!stop.term_grace.is_zero());
+        assert_eq!(stop.term_grace, Duration::from_secs(10));
         assert_eq!(Stop::IMMEDIATE.interrupt_grace, Duration::ZERO);
         assert_eq!(Stop::IMMEDIATE.term_grace, Duration::ZERO);
     }

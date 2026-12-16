@@ -384,7 +384,7 @@ impl<C: EngineClient> EngineLink<C> {
                     merge_id: None,
                 },
             },
-            Confirmation::Optional,
+            Confirmation::Confirmed(challenge.op),
             pending.feedback_goal.as_deref(),
         )
     }

@@ -1,8 +1,8 @@
 //! Provider actions carry identifiers, never credentials (§23.1–3, §27.5).
 use super::{models, validate};
 use orch_contract::{
-    ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionSpec, ActionStatus,
-    MessageKey, Scalar, Snapshot,
+    ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionSpec,
+    ActionStatus, MessageKey, Scalar, Snapshot,
 };
 
 // A versioned login row for one CLI must not block another CLI's onboarding.
@@ -63,6 +63,21 @@ pub(super) fn valid(s: &Snapshot, r: &ActionRequest) -> bool {
     }
 }
 
+// The challenge op was checked against the original request. A confirm carries its result.
+pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> bool {
+    match op {
+        ActionKind::SettingsPromote if response.status == ActionStatus::Done => {
+            response.error.is_none()
+                && matches!(response.result, Some(ActionResult::PromoteGuide { .. }))
+        }
+        ActionKind::SettingsPromote
+        | ActionKind::OfferingEnable
+        | ActionKind::OfferingDisable
+        | ActionKind::GoalSetApprovalMode => response.result.is_none(),
+        _ => !matches!(response.result, Some(ActionResult::PromoteGuide { .. })),
+    }
+}
+
 // Never start a command here. The engine supplies a structured login command for safe_suspend.
 pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bool {
     match &r.params {
@@ -84,9 +99,16 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
         // The promotion guide belongs to the later confirm reply. `op_label` is display
         // text, not authority: `send` binds the challenge to the op and requires the
         // separate human-only confirmation.
-        P::SettingsPromote { .. } | P::OfferingEnable { .. } | P::OfferingDisable { .. } => {
-            response.result.is_none()
-        }
-        _ => true,
+        P::SettingsPromote { .. }
+        | P::OfferingEnable { .. }
+        | P::OfferingDisable { .. }
+        | P::GoalSetApprovalMode { .. } => response.result.is_none(),
+        // Only a direct login can return a command. Promotion guides are checked above
+        // against the operation that opened the modal.
+        _ => match response.result {
+            Some(ActionResult::SuspendCommand { .. }) => false,
+            Some(ActionResult::PromoteGuide { .. }) => matches!(r.params, P::Confirm { .. }),
+            _ => true,
+        },
     }
 }
