@@ -30,8 +30,8 @@ enum Stage {
 pub(super) struct Failures {
     // A signal can bind only a subsequent failure in the same subscription.
     signals: HashMap<String, Signal>,
-    // Keep the last accepted version per item across reconnects and remove/replay in one run.
-    consumed: HashMap<String, i64>,
+    // Accepted or inconsistent versions stay blocked across reconnect and replay in a run.
+    blocked_through: HashMap<String, i64>,
     run_id: String,
     contract_match: bool,
 }
@@ -47,7 +47,7 @@ impl Failures {
         self.contract_match =
             hello == CONTRACT_VERSION && snapshot.contract_version == CONTRACT_VERSION;
         if self.run_id != snapshot.run_id {
-            self.consumed.clear();
+            self.blocked_through.clear();
             self.run_id.clone_from(&snapshot.run_id);
         }
     }
@@ -117,6 +117,17 @@ impl Failures {
                     if previous == item {
                         return;
                     }
+                    // §27.4 requires a new version when a bundle or milestone changes.
+                    // Forgetting the signal alone cannot disable a ref carried by the row.
+                    if item.version == previous.version
+                        && item.proof != previous.proof
+                        && failed_goal(previous).is_some()
+                    {
+                        self.blocked_through
+                            .entry(item.item_id.clone())
+                            .and_modify(|v| *v = (*v).max(item.version))
+                            .or_insert(item.version);
+                    }
                     if let Some(goal) = failed_goal(previous)
                         && (item.version <= previous.version || failed_goal(item) != Some(goal))
                     {
@@ -174,7 +185,7 @@ impl<C: EngineClient> EngineLink<C> {
             || !snapshot.goals.iter().any(|g| g.goal_id == goal)
             || self
                 .proofs
-                .consumed
+                .blocked_through
                 .get(&row.item_id)
                 .is_some_and(|v| *v >= row.version)
         {
@@ -244,7 +255,7 @@ impl<C: EngineClient> EngineLink<C> {
         let version = row.version;
         let reply = self.send(request, Confirmation::Never, None)?;
         if matches!(reply.status, ActionStatus::Accepted | ActionStatus::Done) {
-            self.proofs.consumed.insert(id.clone(), version);
+            self.proofs.blocked_through.insert(id.clone(), version);
             if matches!(request.params, ActionParams::ProofRerun { .. }) {
                 if let Some(signal) = self.proofs.signals.get_mut(&goal) {
                     signal.stage = Stage::Rerunning(id, version);

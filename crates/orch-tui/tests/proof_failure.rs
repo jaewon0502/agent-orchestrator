@@ -514,3 +514,53 @@ fn neither_an_informational_row_nor_a_card_candidate_can_authorize_a_rerun() {
         assert!(link.client_mut().requests().is_empty());
     }
 }
+
+#[test]
+fn a_changed_proof_needs_a_new_version_even_after_reconnect() {
+    for change_milestone in [false, true] {
+        let mut data = scenario();
+        let mut replacement = data.script[1].clone();
+        let UxEventBody::TodoUpsert { item } = &mut replacement.event else {
+            panic!()
+        };
+        let proof = item.proof.as_mut().unwrap();
+        if change_milestone {
+            proof.milestone = Milestone::M2;
+        } else {
+            proof.bundle_id = "b2".into();
+        }
+        let bundle = proof.bundle_id.clone();
+        replacement.after_s = 21.;
+        data.script.push(replacement.clone());
+        let UxEventBody::TodoUpsert { item } = &mut replacement.event else {
+            panic!()
+        };
+        item.version += 1;
+        replacement.after_s = 22.;
+        data.script.push(replacement);
+
+        let mut link = failure(MockEngine::new(data).unwrap());
+        let old = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(link.failed_proof_id(&old), Some("b1"));
+        link.client_mut().advance(1.).unwrap();
+        link.poll().unwrap();
+        let current = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_ne!(old.proof, current.proof);
+        assert_eq!(link.failed_proof_id(&current), None);
+        link.connect().unwrap();
+        assert_eq!(link.failed_proof_id(&current), None);
+        for id in ["b1", "b2"] {
+            assert_eq!(
+                link.act(&rerun(&current, id)),
+                Err(LinkError::InvalidAction)
+            );
+        }
+        assert!(link.client_mut().requests().is_empty());
+
+        link.client_mut().advance(1.).unwrap();
+        link.poll().unwrap();
+        let updated = &link.snapshot().unwrap().todo.decide_now[0];
+        assert_eq!(updated.version, old.version + 1);
+        assert_eq!(link.failed_proof_id(updated), Some(bundle.as_str()));
+    }
+}
