@@ -2,12 +2,16 @@
 //! opens the database read-only. The migrations under `migrations/` are contract files.
 //!
 //! Ported from the Python reference `src/orch/store/` (crates/orch-engine/PORTING.md S1):
-//! opening the database, applying migrations, and the read queries the human socket and
-//! `orch status` need. The write queries come with the manager loop (S5a).
+//! opening the database, applying migrations, the read queries the human socket and
+//! `orch status` need, and the writes of a stop or pause (S2a). The other write queries come
+//! with the manager loop (S5a).
 
+pub mod canon;
 pub mod db;
 pub mod error;
 pub mod read;
+pub mod write;
 
 pub use db::{SCHEMA_VERSION, migrate, open, open_read_only, user_version, write};
 pub use error::StoreError;
+pub use rusqlite::{Connection, Transaction};

@@ -1,7 +1,7 @@
 {
   "about": "M1 preview of a web prototype: the last M1 build card (C00013) merges together with its pinned acceptance-test card, the manager's own M1 proof on the canonical main passes (proof_ready), then m1_preview_ready carries that same bundle first, then the run command (a CommandSpec to copy, never run by orch), the 127.0.0.1 URL and the arena outcome. A non-blocking fyi line opens the proof first, with the diff one key behind; o opens the screenshot by its artifact id, and the M2 build card C00015 keeps running (DESIGN.md §25.5 M1 preview, §26.4 m1_preview, §27.6 proof order, §27.10 PreviewInfo, §33).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
