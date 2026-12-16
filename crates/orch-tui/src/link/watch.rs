@@ -69,6 +69,16 @@ impl Command {
         matches!(self, Self::Act(..) | Self::Exit(..) | Self::Confirm { .. })
     }
 
+    // Confirmations are already bound to the exact displayed challenge.
+    fn denied(&self, access: LinkAccess) -> bool {
+        match self {
+            Self::Act(_, request, _) => !access.permits(request.action),
+            Self::Exit(..) => !access.permits(ActionKind::ExitChoice),
+            Self::StopAll(..) => !access.permits(ActionKind::Stop),
+            _ => false,
+        }
+    }
+
     /// Withdraw a write unsent so it cannot act on the state after the stop. The stop
     /// retires any open challenge, so a queued confirmation has nothing left to confirm.
     fn withdraw(self) {
@@ -183,6 +193,36 @@ impl Mailbox {
         self.wake.notify_one();
     }
 
+    /// Do not replay writes if a later read restores access on the same stream.
+    fn revoke(&self, access: LinkAccess) -> VecDeque<Command> {
+        let mut inbox = self.lock();
+        // Keep accepted full and scoped stops until dispatch. A temporary
+        // downgrade must not discard them. The link rechecks before sending.
+        let (refused, rest) = inbox.queue.drain(..).partition(|command| {
+            command.denied(access)
+                && !matches!(command, Command::Act(_, request, _) if request.action == ActionKind::Stop)
+        });
+        inbox.queue = rest;
+        refused
+    }
+
+    /// Serialize revocation with admission under the same view lock as `request`.
+    fn publish(&self, shared: &Mutex<View>, shown: &mut ForegroundFrame, next: View) {
+        let mut view = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut revoked = VecDeque::new();
+        if let Ok(frame) = &next {
+            if shown.access != frame.access && !frame.writable() {
+                revoked = self.revoke(frame.access);
+            }
+            *shown = frame.clone();
+        }
+        *view = next;
+        drop(view);
+        for command in revoked {
+            command.refuse(LinkError::ReadOnly);
+        }
+    }
+
     /// Refuse every later request and return the ones still waiting, to answer `Offline`.
     fn shut(&self) -> Vec<Command> {
         let mut inbox = self.lock();
@@ -234,7 +274,7 @@ impl ForegroundFrame {
 
     /// The emergency stop can be available even when other controls are disabled.
     pub fn can_stop(&self) -> bool {
-        self.access != LinkAccess::ReadOnly
+        self.access.permits(ActionKind::Stop)
     }
 
     /// Draw the dialog from this value. A row event can already have invalidated
@@ -366,7 +406,19 @@ impl ForegroundWatch {
         command: impl FnOnce(Reply<T>) -> Command,
     ) -> Result<mpsc::Receiver<Result<T, LinkError>>, LinkError> {
         let (reply, answer) = mpsc::channel();
-        self.mailbox.submit(command(reply))?;
+        let command = command(reply);
+        // Serialize admission with publication of a restricted frame and revocation
+        // of older queued writes. No engine I/O takes place under either lock.
+        let latest = self.latest.lock().map_err(|_| LinkError::Protocol)?;
+        if latest
+            .as_ref()
+            .is_ok_and(|frame| command.denied(frame.access))
+        {
+            drop(latest);
+            command.refuse(LinkError::ReadOnly);
+        } else {
+            self.mailbox.submit(command)?;
+        }
         Ok(answer)
     }
 
@@ -514,12 +566,28 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
             .name("orch-home".into())
             .spawn(move || {
                 let clock = &*tick;
+                // The next poll can restore access on the same stream and cursor.
+                // Retire queued writes as soon as a preflight or command loses it.
+                let restrict = |link: &Self, shown: &mut ForegroundFrame| {
+                    let access = link.access();
+                    if access != shown.access
+                        && !matches!(access, LinkAccess::Operate { .. })
+                        && link.snapshot().is_some()
+                    {
+                        inbox.publish(&shared, shown, link.frame());
+                    }
+                };
                 while let Some(turn) = inbox.take(lease.wait(clock()), || {
-                    lease.step(&mut self, &mut renew, clock)
+                    let update = lease.step(&mut self, &mut renew, clock)?;
+                    restrict(&self, &mut shown);
+                    Ok(update)
                 }) {
                     let (error, closes, deliver) = match turn {
                         Turn::Execute(command) => {
                             let h = self.handle(command, clock);
+                            if !h.closes {
+                                restrict(&self, &mut shown);
+                            }
                             (h.error, h.closes, Some(h.deliver))
                         }
                         Turn::Failed(error) => {
@@ -548,10 +616,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                     // already accepted behind it explicitly, never by a dropped channel.
                     let behind = if last { inbox.shut() } else { Vec::new() };
                     if let Some(next) = next {
-                        if let Ok(frame) = &next {
-                            shown = frame.clone();
-                        }
-                        *shared.lock().unwrap_or_else(PoisonError::into_inner) = next;
+                        inbox.publish(&shared, &mut shown, next);
                     }
                     for command in behind {
                         command.refuse(LinkError::Offline);
