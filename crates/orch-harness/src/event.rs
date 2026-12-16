@@ -66,15 +66,57 @@ pub struct McpServer {
     pub status: Option<String>,
 }
 
+/// How an adapter's `Usage::thinking_tokens` relate to its `Usage::output_tokens`
+/// (`WorkerAdapter::thinking_in_output`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ThinkingInOutput {
+    /// `output_tokens` already holds them: `thinking_tokens` is a breakdown, never added.
+    Included,
+    /// `output_tokens` leaves them out: the output is the sum of the two.
+    Excluded,
+    /// Not confirmed for this CLI. The output is `output_tokens` alone, so reasoning is
+    /// never counted twice; it may be undercounted until the adapter states otherwise.
+    #[default]
+    Unknown,
+}
+
+/// Token counts of one result. Callers count output with `Usage::output_total`, never by
+/// adding `thinking_tokens` to `output_tokens` themselves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Usage {
+    /// Input that was neither read from nor written to the cache, which the engine adds to
+    /// the cache counts. An adapter whose CLI reports an inclusive total subtracts the
+    /// cache counts (Codex `cached_input_tokens`); agy's stay as reported until confirmed
+    /// (P0-CONFIRM in the reference).
     pub input_tokens: u64,
+    /// As the CLI reports it. Whether it holds `thinking_tokens` is the adapter's
+    /// `WorkerAdapter::thinking_in_output`.
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
-    /// Reasoning tokens when the CLI reports them separately (agy `thinking_tokens`).
+    /// Reasoning tokens when the CLI reports a count of them (agy `thinking_tokens`, Codex
+    /// `reasoning_output_tokens`), else 0.
     pub thinking_tokens: u64,
+}
+
+impl Usage {
+    /// Output tokens with reasoning counted once, by the adapter's `thinking`:
+    /// `output_tokens` when `Included` or `Unknown`, `output_tokens + thinking_tokens` when
+    /// `Excluded`. None when the counts contradict `Included` (`thinking_tokens` above
+    /// `output_tokens`) or the sum overflows; the caller takes such a report as drift.
+    #[must_use]
+    pub fn output_total(&self, thinking: ThinkingInOutput) -> Option<u64> {
+        match thinking {
+            ThinkingInOutput::Included => {
+                (self.thinking_tokens <= self.output_tokens).then_some(self.output_tokens)
+            }
+            ThinkingInOutput::Excluded => self.output_tokens.checked_add(self.thinking_tokens),
+            ThinkingInOutput::Unknown => Some(self.output_tokens),
+        }
+    }
 }
 
 /// One normalized event. `raw` keeps the vendor object and is ignored by `==` and left out of
