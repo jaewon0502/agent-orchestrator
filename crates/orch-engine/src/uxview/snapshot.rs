@@ -48,14 +48,11 @@ pub fn snapshot(
         .iter()
         .filter(|c| !c.done() || merged.contains(c.row.id.as_str()))
         .collect();
-    let open: BTreeSet<&str> = visible.iter().map(|c| c.row.goal_id.as_str()).collect();
+    // Every goal: §27.1 bounds only the cards, and no event removes a goal (§27.6), so a goal
+    // a snapshot has stays in every later one.
     let goal_rows: Vec<GoalRow> = goals
         .iter()
-        .filter_map(|g| {
-            let state = GoalState::parse(&g.state)?;
-            let live = matches!(state, GoalState::NeedsCards | GoalState::Active);
-            (live || open.contains(g.id.as_str())).then(|| goal_row(g, state, &cards, facts))
-        })
+        .filter_map(|g| Some(goal_row(g, GoalState::parse(&g.state)?, &cards, facts)))
         .collect();
     let listed: BTreeSet<&str> = goal_rows.iter().map(|g| g.goal_id.as_str()).collect();
     let shown: Vec<&Card<'_>> = visible

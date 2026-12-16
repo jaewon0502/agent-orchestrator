@@ -583,8 +583,10 @@ fn counters_goals_and_cards_follow_the_database() {
             ("G00001", GoalPhase::Running, 7, 0),
             ("G00002", GoalPhase::Planning, 0, 0),
             ("G00003", GoalPhase::Done, 20, 20),
+            ("G00004", GoalPhase::Done, 2, 2),
+            ("G00005", GoalPhase::Cancelled, 0, 0),
         ],
-        "open goals and the goals of the cards shown"
+        "every goal, also one whose cards all left the snapshot"
     );
     assert_eq!(st.goals[0].title.text(), "Running goal");
     assert_eq!(st.goals[0].title.origin(), TextOrigin::Human);
@@ -724,7 +726,11 @@ fn a_card_or_goal_this_program_cannot_read_is_left_out_of_rows_and_counts() {
     let st = db.snap(&facts(), &mut TodoVersions::new());
     let shown: Vec<&str> = st.cards.iter().map(|c| c.card_id.as_str()).collect();
     assert_eq!(shown, ["C00001"]);
-    assert_eq!(st.goals.len(), 1);
+    assert_eq!(
+        st.goals.len(),
+        1,
+        "not the goal in a state this program does not know"
+    );
     assert_eq!(
         st.goals[0].cards_total, 2,
         "the cancelled card is the goal's too"
