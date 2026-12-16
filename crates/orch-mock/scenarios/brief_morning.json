@@ -1,7 +1,7 @@
 {
   "about": "First look after a night (more than six hours unseen): the morning briefing covers the same things as an away one over the longer period (G3, in Auto, finished and landed on its orch/G3 branch overnight, with the data format change it merged without a person, so its goal-done briefing waits unread; a three-strike hold that is the most urgent item; G6's M1 preview with its proof; a new lesson; limit use; the verification share) and adds the goals left for today, one line per open goal with its cards left; one banner line, b lists it before G3's goal-done briefing and the older away briefing, and reading it sends briefing_mark_read (DESIGN.md §26.6 morning, §25.6 landing in Auto).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

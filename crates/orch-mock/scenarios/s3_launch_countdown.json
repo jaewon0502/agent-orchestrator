@@ -1,7 +1,7 @@
 {
   "about": "Screen 3: the milestone plan (M1 first) arrives with five cards, a 20-second launch countdown starts (deadline from the engine, same in both approval modes), nobody presses a key, so the engine starts the goal and the phase 0 session ends (DESIGN.md §25.4).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

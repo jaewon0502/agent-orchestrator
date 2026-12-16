@@ -5,12 +5,41 @@ use orch_client::{ClientError, EngineClient, same_major};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
     CONTRACT_VERSION, ConfirmChallenge, Expect, QUERIES, Snapshot, TargetRef,
+    ids::{Kind, format_id, parse_id},
 };
 use serde_json::Value;
+
+/// Refuse a malformed request id, or an alias such as `G01`, before anything is sent.
+/// Replies echo the request and are compared as strings, so only the `format_id` spelling
+/// avoids a false mismatch. Returns the id's number for matching snapshot rows.
+fn require_id(id: &str, kind: Kind) -> Result<u64, LinkError> {
+    match parse_id(id, Some(kind)) {
+        Ok((_, n)) if format_id(kind, n).as_deref() == Some(id) => Ok(n),
+        _ => Err(LinkError::InvalidAction),
+    }
+}
+
+/// The number of a well-formed id in a reply or snapshot row.
+fn id_number(id: &str, kind: Kind) -> Option<u64> {
+    parse_id(id, Some(kind)).ok().map(|(_, n)| n)
+}
+
+/// A repository-relative name, kept and compared unchanged. Never resolved on this host.
+fn valid_relative_path(path: &str) -> bool {
+    !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+// Read-only views that share the typed query checks below.
+mod history;
+mod insights;
+mod planning;
+pub use history::DiffTarget;
 
 mod briefing;
 mod decisions;
 mod diagnosis;
+mod doctor;
 mod feedback;
 mod folder;
 mod peek;
@@ -22,6 +51,10 @@ mod settings;
 mod validate;
 mod watch;
 mod workflow;
+
+mod models;
+mod providers;
+
 pub use decisions::{PackageDecision, Se4Decision};
 pub use diagnosis::Diagnosis;
 pub use feedback::{FeedbackState, FeedbackUpdate};
@@ -43,6 +76,20 @@ pub enum LinkError {
     InvalidAction,
     NoConfirmation,
     Expired,
+}
+
+/// The two choices after a hillclimb goal exhausts its experiment budget (§25.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HillclimbChoice {
+    More,
+    Finish,
+}
+
+/// Accept the suggested gardening work or dismiss the lesson (§26.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LessonDecision {
+    Accept,
+    Dismiss,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +220,21 @@ impl<C: EngineClient> EngineLink<C> {
         self.receive(reply)
     }
 
+    // Missing queries leave the subscription intact. A bad reply invalidates it,
+    // including any confirmation tied to the previous state.
+    fn checked_query<T>(
+        &mut self,
+        name: &str,
+        args: &Value,
+        decode: impl FnOnce(Value) -> Option<T>,
+    ) -> Result<T, LinkError> {
+        let value = self.query(name, args)?;
+        decode(value).ok_or_else(|| {
+            self.disconnect();
+            LinkError::Protocol
+        })
+    }
+
     /// Never derive a target or an operation from a displayed label. Confirmations are
     /// consumed only by the separate explicit Enter path.
     pub fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, LinkError> {
@@ -208,6 +270,16 @@ impl<C: EngineClient> EngineLink<C> {
         params: ActionParams,
         menu: Option<&ActionSpec>,
     ) -> Result<ActionResponse, LinkError> {
+        let request = self.request_on(request_id, target, params)?;
+        self.act_from(&request, menu)
+    }
+
+    fn request_on(
+        &self,
+        request_id: String,
+        target: TargetRef,
+        params: ActionParams,
+    ) -> Result<ActionRequest, LinkError> {
         let board = &self.snapshot().ok_or(LinkError::Offline)?.todo;
         let action = params.action();
         let mut rows = board.decide_now.iter().chain(&board.fyi).filter(|item| {
@@ -218,22 +290,19 @@ impl<C: EngineClient> EngineLink<C> {
         if rows.next().is_some() {
             return Err(LinkError::InvalidAction);
         }
-        self.act_from(
-            &ActionRequest {
-                request_id,
-                action,
-                item_id: row.map(|item| item.item_id.clone()),
-                target: Some(target),
-                params,
-                expect: Expect {
-                    snapshot_seq: None,
-                    item_version: row.map(|item| item.version),
-                    blueprint: None,
-                    merge_id: None,
-                },
+        Ok(ActionRequest {
+            request_id,
+            action,
+            item_id: row.map(|item| item.item_id.clone()),
+            target: Some(target),
+            params,
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: row.map(|item| item.version),
+                blueprint: None,
+                merge_id: None,
             },
-            menu,
-        )
+        })
     }
 
     fn act_from(
@@ -284,10 +353,8 @@ impl<C: EngineClient> EngineLink<C> {
         if self.pending.is_some() {
             return Err(LinkError::InvalidAction);
         }
-        let mut confirmation = validate::check(current, request, menu)?;
-        if matches!(request.params, ActionParams::SettingsSet { .. }) {
-            confirmation = self.setting_confirmation(request, confirmation)?;
-        }
+        let minimum = validate::check(current, request, menu)?;
+        let confirmation = self.setting_confirmation(request, minimum)?;
         if let ActionParams::Phase0Start { folder_choice, .. } = &request.params {
             self.check_start_folder(folder_choice)?;
         }
@@ -351,7 +418,7 @@ impl<C: EngineClient> EngineLink<C> {
                     merge_id: None,
                 },
             },
-            Confirmation::Optional,
+            Confirmation::Confirmed(challenge.op),
             pending.feedback_goal.as_deref(),
         )
     }
@@ -375,9 +442,11 @@ impl<C: EngineClient> EngineLink<C> {
             || response.challenge.as_ref().is_some_and(|c| {
                 c.op != request.action
                     || c.op == ActionKind::Confirm
+                    || !settings::valid_label(&request.params, &c.op_label)
                     || c.challenge_id.trim().is_empty()
                     || !c.expires_at.is_finite()
             })
+            || !providers::valid_response(request, &response)
         {
             self.disconnect();
             return Err(LinkError::Protocol);

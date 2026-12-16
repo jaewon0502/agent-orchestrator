@@ -95,7 +95,7 @@ fn invalid_ids_stay_local_and_unknown_queries_do_not_disconnect() {
     let mut data = scenario("morning");
     data["queries"] = json!({});
     let mut link = connected(&data);
-    for id in ["", "B0", "G7", "B7 extra"] {
+    for id in ["", "B0", "G7", "B7 extra", "B07"] {
         assert_eq!(link.briefing(id), Err(LinkError::InvalidAction));
     }
     assert_eq!(link.briefing("B7"), Err(LinkError::UnknownQuery));
