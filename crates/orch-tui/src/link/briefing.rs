@@ -2,8 +2,8 @@
 use super::{EngineLink, LinkError};
 use orch_client::EngineClient;
 use orch_contract::{
-    ActionKind, ActionParams, ActionResponse, Briefing, BriefingScope, LandingStateKind,
-    LandingTarget, TargetRef,
+    ActionKind, ActionParams, ActionResponse, ActionSpec, Briefing, BriefingScope,
+    LandingStateKind, LandingTarget, TargetRef,
     ids::{Kind, parse_id},
 };
 use serde_json::json;
@@ -55,14 +55,11 @@ impl<C: EngineClient> EngineLink<C> {
         )
     }
 
-    /// Request a challenge for an option on the current goal's completion briefing.
-    /// The engine owns all git operations. Only confirm() can accept the challenge.
-    pub fn request_landing(
-        &mut self,
-        request_id: String,
-        displayed: &Briefing,
-        target: LandingTarget,
-    ) -> Result<ActionResponse, LinkError> {
+    fn completion_action<'b>(
+        &self,
+        displayed: &'b Briefing,
+        action: ActionKind,
+    ) -> Result<(&'b str, &'b ActionSpec), LinkError> {
         let invalid = LinkError::InvalidAction;
         let goal_id = displayed.goal_id.as_deref().ok_or(invalid)?;
         let snapshot = self.snapshot().ok_or(LinkError::Offline)?;
@@ -72,33 +69,68 @@ impl<C: EngineClient> EngineLink<C> {
             || !snapshot.goals.iter().any(|g| {
                 g.goal_id == goal_id && g.briefing_id.as_ref() == Some(&displayed.briefing_id)
             })
-            || displayed.landing.as_ref().is_some_and(|l| {
-                !matches!(
-                    l.state,
-                    LandingStateKind::NotLanded
-                        | LandingStateKind::Failed
-                        | LandingStateKind::Reverted
-                )
-            })
         {
             return Err(invalid);
         }
         let mut actions = displayed
             .actions
             .iter()
-            .filter(|a| a.action == Some(ActionKind::LandingApply));
+            .filter(|a| a.action == Some(action));
         let spec = actions.next().ok_or(invalid)?;
         if actions.next().is_some() {
             return Err(invalid);
         }
+        Ok((goal_id, spec))
+    }
+
+    /// Request a challenge for an option on the current goal's completion briefing.
+    /// The engine owns all git operations. Only confirm() can accept the challenge.
+    pub fn request_landing(
+        &mut self,
+        request_id: String,
+        displayed: &Briefing,
+        target: LandingTarget,
+    ) -> Result<ActionResponse, LinkError> {
+        let (goal_id, spec) = self.completion_action(displayed, ActionKind::LandingApply)?;
+        if displayed.landing.as_ref().is_some_and(|l| {
+            !matches!(
+                l.state,
+                LandingStateKind::NotLanded | LandingStateKind::Failed | LandingStateKind::Reverted
+            )
+        }) {
+            return Err(LinkError::InvalidAction);
+        }
         self.act_on(
             request_id,
-            TargetRef::new(Kind::Goal, goal_id).map_err(|_| invalid)?,
+            TargetRef::new(Kind::Goal, goal_id).map_err(|_| LinkError::InvalidAction)?,
             ActionParams::LandingApply {
                 goal_id: goal_id.to_owned(),
                 target,
             },
             Some(spec),
         )
+    }
+
+    /// Ask for confirmation of the exact merge shown in the completion briefing (§25.6).
+    pub fn request_undo_last_merge(
+        &mut self,
+        request_id: String,
+        displayed: &Briefing,
+    ) -> Result<ActionResponse, LinkError> {
+        let (goal_id, spec) = self.completion_action(displayed, ActionKind::UndoLastMerge)?;
+        let merge_id = displayed
+            .undo_merge_id
+            .as_ref()
+            .ok_or(LinkError::InvalidAction)?;
+        let mut request = self.request_on(
+            request_id,
+            TargetRef::new(Kind::Goal, goal_id).map_err(|_| LinkError::InvalidAction)?,
+            ActionParams::UndoLastMerge {
+                goal_id: Some(goal_id.to_owned()),
+                repo_id: None,
+            },
+        )?;
+        request.expect.merge_id = Some(merge_id.clone());
+        self.act_from(&request, Some(spec))
     }
 }
