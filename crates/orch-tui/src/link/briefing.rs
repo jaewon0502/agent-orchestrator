@@ -9,7 +9,7 @@ use orch_contract::{
 use serde_json::json;
 
 // A past goal need not be in the current snapshot. Its identity must still be valid.
-fn valid_context(briefing: &Briefing) -> bool {
+pub(super) fn valid_context(briefing: &Briefing) -> bool {
     briefing
         .goal_id
         .as_ref()
@@ -23,15 +23,11 @@ fn valid_context(briefing: &Briefing) -> bool {
 impl<C: EngineClient> EngineLink<C> {
     /// Fetch only the requested briefing, including when the link is read-only.
     pub fn briefing(&mut self, id: &str) -> Result<Briefing, LinkError> {
-        parse_id(id, Some(Kind::Briefing)).map_err(|_| LinkError::InvalidAction)?;
-        let reply = self.query("briefing", &json!({"briefing_id": id}))?;
-        match serde_json::from_value::<Briefing>(reply) {
-            Ok(b) if b.briefing_id == id && valid_context(&b) => Ok(b),
-            _ => {
-                self.disconnect();
-                Err(LinkError::Protocol)
-            }
-        }
+        super::require_id(id, Kind::Briefing)?;
+        self.checked_query("briefing", &json!({"briefing_id": id}), |reply| {
+            let b = serde_json::from_value::<Briefing>(reply).ok()?;
+            (b.briefing_id == id && valid_context(&b)).then_some(b)
+        })
     }
 
     /// Acknowledge the displayed entry, preserving the current todo row when one exists.
