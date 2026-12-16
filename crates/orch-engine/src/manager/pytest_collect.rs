@@ -212,7 +212,7 @@ impl Config {
         if INI_FILES.contains(&name) {
             config.read_table(&ini_table(name, text)?)?;
         } else {
-            let data: toml::Table = toml::from_str(text).ok()?;
+            let data = crate::protected::parse_toml_v1_0(text.as_bytes())?;
             let table = if name == "pyproject.toml" {
                 Some(data.get("tool")?.get("pytest")?.as_table()?)
             } else {
@@ -480,4 +480,66 @@ fn in_class(chars: &str, target: char) -> bool {
         }
     }
     negated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_config_rejects_bom_toml_1_1_and_out_of_range_datetimes() {
+        let rejected_pyproject = [
+            "\u{feff}[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+            "tool.pytest.ini_options = {testpaths = [\"tests\"],}\n",
+            "tool.pytest.ini_options = {\ntestpaths = [\"tests\"]\n}\n",
+            "tool.pytest.ini_options = {addopts = \"\\x2dq\"}\n",
+            "tool.pytest.ini_options = {addopts = \"\\eq\"}\n",
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n[tool.other]\nt = 12:30\n",
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n[tool.other]\nt = 23:59:60\n",
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n[tool.other]\nd = 0000-01-01\n",
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n[tool.other]\nitems = [{t = 23:59:60}]\n",
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n[tool.other]\nitems = [{d = 0000-01-01}]\n",
+        ];
+        for text in rejected_pyproject {
+            assert!(
+                Config::read("pyproject.toml", text).is_none(),
+                "expected None for pyproject.toml: {text:?}"
+            );
+        }
+
+        let rejected_pytest = [
+            "\u{feff}[pytest]\ntestpaths = [\"tests\"]\n",
+            "pytest = {testpaths = [\"tests\"],}\n",
+            "[pytest]\ntestpaths = [\"tests\"]\n[other]\nt = 23:59:60\n",
+            "[pytest]\ntestpaths = [\"tests\"]\n[other]\nd = 0000-01-01\n",
+        ];
+        for text in rejected_pytest {
+            assert!(
+                Config::read("pytest.toml", text).is_none(),
+                "expected None for pytest.toml: {text:?}"
+            );
+        }
+
+        let valid_pyproject = "\
+[tool.pytest.ini_options]
+testpaths = [\"tests\"]
+addopts = \"-q\"
+[tool.other]
+t = 23:59:59
+d = 0001-01-01
+items = [{t = 23:59:59, d = 0001-01-01}]
+";
+        let cfg = Config::read("pyproject.toml", valid_pyproject).expect("valid TOML 1.0");
+        assert_eq!(cfg.testpaths, vec!["tests"]);
+
+        let valid_pytest = "\
+[pytest]
+testpaths = [\"qa\"]
+[other]
+t = 23:59:59
+d = 0001-01-01
+";
+        let cfg = Config::read("pytest.toml", valid_pytest).expect("valid pytest.toml");
+        assert_eq!(cfg.testpaths, vec!["qa"]);
+    }
 }
