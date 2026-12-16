@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use orch_engine::gitops::{Canonical, Git, GitOptions};
-use orch_engine::manager::{checker::inspect_with_python, codec::spec_from_value};
+use orch_engine::manager::{checker::inspect, codec::spec_from_value};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -28,6 +28,9 @@ struct Case {
     failures: Vec<String>,
     /// The Rust result must equal the reference's; otherwise it may only leave some out.
     exact: bool,
+    /// Codes the Rust checks leave out on purpose (PORTING.md section 6, question 1): every
+    /// one of them, which the reference must report.
+    rust_drops: Vec<String>,
 }
 
 #[test]
@@ -47,12 +50,6 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
         String::from_utf8_lossy(&out.stderr)
     );
     let reference: Fixture = serde_json::from_slice(&out.stdout)?;
-    // The same interpreter reads the whole-module Python checks on the Rust side.
-    let python = Command::new("python3")
-        .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
-        .output()?;
-    let python = Path::new(String::from_utf8(python.stdout)?.trim()).to_owned();
-    assert!(python.is_absolute(), "python3 has no absolute path");
     let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default())?;
     let repo = Canonical::new(git, &tmp.path().join("canon.git"));
     assert!(reference.cases.iter().any(|c| c.failures.is_empty()));
@@ -69,7 +66,7 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
             }
             None => None,
         };
-        let mut result = inspect_with_python(
+        let mut result = inspect(
             &repo,
             &spec,
             &reference.start,
@@ -78,15 +75,23 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
             &reference.ids,
             full_test.as_ref(),
             case.shadows.as_deref(),
-            &python,
         )?;
         assert!(result.complete, "completeness of {}", case.name);
         result.failures.sort_unstable();
+        let mut expected = case.failures.clone();
+        for code in &case.rust_drops {
+            assert!(
+                expected.contains(code),
+                "{}: the reference reports no {code}",
+                case.name
+            );
+        }
+        expected.retain(|c| !case.rust_drops.contains(c));
         if case.exact {
-            assert_eq!(result.failures, case.failures, "{}", case.name);
+            assert_eq!(result.failures, expected, "{}", case.name);
         } else {
             // An incomplete inspection can find fewer failures, never other ones.
-            let mut rest = case.failures.clone();
+            let mut rest = expected;
             for code in &result.failures {
                 let at = rest.iter().position(|c| c == code);
                 assert!(at.is_some(), "{}: {code} beyond the reference", case.name);
