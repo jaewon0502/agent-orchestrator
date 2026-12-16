@@ -328,6 +328,9 @@ fn pyproject_dependency_change_rejects_bom_and_toml_1_1_extensions_like_tomllib(
     // Python's datetime has no leap second and no year 0, on every supported version.
     let leap_second = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 23:59:60\n";
     let year_zero = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nd = 0000-01-01\n";
+    // The same values inside an inline table in an array.
+    let nested =
+        b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nw = [{t = 23:59:60}, 0000-01-01]\n";
 
     for rejected in [
         &trailing_comma[..],
@@ -338,6 +341,7 @@ fn pyproject_dependency_change_rejects_bom_and_toml_1_1_extensions_like_tomllib(
         &no_seconds[..],
         &leap_second[..],
         &year_zero[..],
+        &nested[..],
     ] {
         assert!(
             z::pyproject_dependency_change(Some(base), Some(rejected)),
