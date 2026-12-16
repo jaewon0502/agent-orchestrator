@@ -105,12 +105,20 @@ fn fixture(
     change: &ActionRequest,
     edit: impl FnOnce(&mut Value, &mut Value),
 ) -> EngineLink<MockEngine> {
-    let mut source = MockEngine::load("settings_default").unwrap();
-    let mut view = source.query("settings", &json!({})).unwrap();
     let key = match change.params {
         ActionParams::SettingsPin { .. } => "parser.pins",
         _ => "quota.save_order",
     };
+    fixture_at(change, key, edit)
+}
+
+fn fixture_at(
+    change: &ActionRequest,
+    key: &str,
+    edit: impl FnOnce(&mut Value, &mut Value),
+) -> EngineLink<MockEngine> {
+    let mut source = MockEngine::load("settings_default").unwrap();
+    let mut view = source.query("settings", &json!({})).unwrap();
     let row = view["rows"]
         .as_array_mut()
         .unwrap()
@@ -123,6 +131,8 @@ fn fixture(
         "op_label":{"key":format!("setting.{key}")}
     }});
     edit(row, &mut response);
+    // Exercise the view rules on rows that still decode as valid wire types.
+    serde_json::from_value::<orch_contract::SettingRow>(row.clone()).unwrap();
     let data = json!({"about":"Collection setting", "snapshot":snapshot, "queries":{"settings":view},
         "responses":[{"match":{"action":change.action},"response":response}]});
     let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
@@ -207,6 +217,90 @@ fn an_inconsistent_view_never_authorizes_a_change() {
             _ => row["options"][0]["entry"] = json!("build"),
         });
         assert_eq!(link.act(&change), Err(LinkError::Protocol), "{bad}");
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+fn unexpected_text() -> Value {
+    json!({"extra":{"text":"note","origin":"human","tainted":false}})
+}
+
+#[test]
+fn vendor_order_requires_distinct_neutral_options_with_matching_plain_labels() {
+    let change = order(&[]);
+    for fault in [
+        "scalar",
+        "map",
+        "duplicate",
+        "grade",
+        "vendor",
+        "label",
+        "args",
+        "text",
+        "blank saved",
+    ] {
+        let mut link = fixture(&change, |row, _| match fault {
+            "scalar" => row["value"] = json!("google"),
+            "map" => row["map"] = json!({"plan":"agy-a"}),
+            "duplicate" => row["options"][1] = row["options"][0].clone(),
+            "grade" => row["options"][0]["security"] = json!("unknown"),
+            "vendor" => row["options"][0]["value"] = Value::Null,
+            "label" => row["options"][0]["label"]["key"] = json!("value.vendor.google"),
+            "args" => row["options"][0]["label"]["args"] = json!({"extra":true}),
+            "text" => row["options"][0]["label"]["text_args"] = unexpected_text(),
+            _ => row["list"] = json!([" "]),
+        });
+        assert_eq!(link.act(&change), Err(LinkError::Protocol), "{fault}");
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn pin_options_need_nonblank_roles_and_a_plain_automatic_choice() {
+    let change = pin("verify", None);
+    for fault in [
+        "list",
+        "auto label",
+        "auto args",
+        "text",
+        "blank role",
+        "blank saved role",
+    ] {
+        let mut link = fixture(&change, |row, _| match fault {
+            "list" => row["list"] = json!(["google"]),
+            "auto label" => row["options"][0]["label"]["key"] = json!("value.on"),
+            "auto args" => row["options"][0]["label"]["args"] = json!({"extra":true}),
+            "text" => row["options"][0]["label"]["text_args"] = unexpected_text(),
+            "blank role" => {
+                // Rename the entire group to keep its automatic choice intact.
+                for option in row["options"].as_array_mut().unwrap() {
+                    if option["entry"] == "plan" {
+                        option["entry"] = json!(" ");
+                    }
+                }
+            }
+            _ => row["map"] = json!({" ":"agy-a"}),
+        });
+        assert_eq!(link.act(&change), Err(LinkError::Protocol), "{fault}");
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn scalar_settings_cannot_carry_collections_or_option_roles() {
+    let change = request(ActionParams::SettingsSet {
+        key: SettingKey::UiMouse,
+        value: Scalar::Bool(false),
+    });
+    for (path, value) in [
+        ("/list", json!(["google"])),
+        ("/map", json!({"plan":"agy-a"})),
+        ("/options/0/entry", json!("plan")),
+    ] {
+        let mut link = fixture_at(&change, "ui.mouse", |row, _| {
+            *row.pointer_mut(path).unwrap() = value;
+        });
+        assert_eq!(link.act(&change), Err(LinkError::Protocol), "{path}");
         assert!(link.client_mut().requests().is_empty());
     }
 }

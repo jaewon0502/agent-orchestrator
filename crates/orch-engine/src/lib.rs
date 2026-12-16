@@ -2,3 +2,10 @@
 //! deterministic checks, judging, merging (git), landing, the human socket server and the
 //! platform boundary (daemon, notifications, secrets). Never depends on the TUI
 //! (docs/RUST_ARCHITECTURE.md §5 rule 5).
+
+pub mod control;
+pub mod events;
+pub mod human;
+pub mod peercheck;
+pub mod redact;
+pub mod state;

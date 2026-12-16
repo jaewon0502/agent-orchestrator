@@ -74,6 +74,64 @@ fn separate_accounts_can_each_have_a_permissions_finding() {
 }
 
 #[test]
+fn login_findings_follow_report_cli_order_and_require_known_subjects() {
+    // Keep subject, message and fix consistent even for an unlisted CLI.
+    for subjects in [&["claude", "agy"][..], &["agy", "claude"], &["absent"]] {
+        let mut link = report_fixture(|report| {
+            report["clis"][0]["login"] = json!("missing");
+            let login = report["findings"][1].clone();
+            let replacements = subjects.iter().map(|subject| {
+                let mut finding = login.clone();
+                finding["subject"] = json!(subject);
+                for field in ["message", "fix"] {
+                    finding[field]["args"]["harness"] = json!(subject);
+                }
+                finding
+            });
+            report["findings"]
+                .as_array_mut()
+                .unwrap()
+                .splice(1..2, replacements);
+            serde_json::from_value::<DoctorReport>(report.clone()).unwrap();
+        });
+        if subjects == ["claude", "agy"] {
+            let report = link.doctor().unwrap();
+            assert_eq!(report.findings[1].subject.as_deref(), Some("claude"));
+            assert_eq!(report.findings[2].subject.as_deref(), Some("agy"));
+            assert!(link.snapshot().is_some());
+        } else {
+            assert_eq!(link.doctor(), Err(LinkError::Protocol), "{subjects:?}");
+            assert!(link.snapshot().is_none());
+        }
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn git_missing_is_accepted_only_with_a_failed_git_check() {
+    for git_ok in [false, true] {
+        let mut link = report_fixture(|report| {
+            report["git_ok"] = json!(git_ok);
+            report["findings"].as_array_mut().unwrap().insert(
+                0,
+                json!({
+                    "code":"git_missing", "subject":null, "level":"high",
+                    "message":{"key":"onboard.check.git_missing","args":{"min_version":"2.38"}},
+                    "fix":{"key":"onboard.fix.git_missing","args":{"min_version":"2.38"}}
+                }),
+            );
+        });
+        if git_ok {
+            assert_eq!(link.doctor(), Err(LinkError::Protocol));
+            assert!(link.snapshot().is_none());
+        } else {
+            assert_eq!(link.doctor().unwrap().findings[0].code, "git_missing");
+        }
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
 fn inconsistent_reports_are_never_exposed_as_diagnostic_advice() {
     for fault in [
         "shape",
@@ -89,6 +147,9 @@ fn inconsistent_reports_are_never_exposed_as_diagnostic_advice() {
         "args",
         "extra argument",
         "account",
+        "blank account",
+        "message text",
+        "fix text",
         "git",
     ] {
         let mut link = report_fixture(|report| {
@@ -107,9 +168,23 @@ fn inconsistent_reports_are_never_exposed_as_diagnostic_advice() {
                 "harness" => f[3]["message"]["args"]["harness"] = json!("other"),
                 "version" => f[2]["message"]["args"]["version"] = json!("other"),
                 "args" => f[0]["fix"]["args"]["account"] = json!("other"),
-                "account" => {
-                    f[0]["message"]["args"]["account"] = Value::Null;
-                    f[0]["fix"]["args"]["account"] = Value::Null;
+                "account" | "blank account" => {
+                    for field in ["message", "fix"] {
+                        f[0][field]["args"]["account"] = if fault == "account" {
+                            Value::Null
+                        } else {
+                            json!("  ")
+                        };
+                    }
+                }
+                "message text" | "fix text" => {
+                    let field = if fault == "message text" {
+                        "message"
+                    } else {
+                        "fix"
+                    };
+                    f[0][field]["text_args"] =
+                        json!({"extra":{"text":"note","origin":"human","tainted":false}});
                 }
                 "git" => report["git_ok"] = json!(false),
                 _ => f[4]["message"]["args"] = json!({"unexpected":true}),
