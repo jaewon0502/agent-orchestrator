@@ -5,6 +5,10 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[path = "../../../orch-engine/tests/coupling_rollout.rs"]
+mod rollout;
 
 fn main() -> io::Result<()> {
     let argv: Vec<_> = env::args().skip(1).collect();
@@ -65,15 +69,7 @@ fn main() -> io::Result<()> {
     }
 
     let home = PathBuf::from(env::var_os("CODEX_HOME").expect("temporary fixture"));
-    let dir = home.join("sessions/2026/01/17");
-    fs::create_dir_all(&dir)?;
-    let thread = format!("019bd247-ad49-7000-a000-{:012x}", std::process::id());
-    let mut log =
-        fs::File::create_new(dir.join(format!("rollout-2026-01-17T00-00-00-{thread}.jsonl")))?;
-    writeln!(
-        log,
-        r#"{{"type":"session_meta","payload":{{"id":"{thread}","model_provider":"openai"}}}}"#
-    )?;
+    let (mut log, thread) = rollout::start(&home, SystemTime::now())?;
     let model = if prompt.contains("DRIFT") {
         "other"
     } else {
