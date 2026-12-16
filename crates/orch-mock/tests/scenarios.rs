@@ -89,12 +89,39 @@ fn all_used(mock: &MockEngine) {
     );
 }
 
+/// The banner `id` has left the state: the engine sent it again with an expiry at or before that
+/// event's time, and the reducer dropped it (DESIGN.md §27.6).
+#[track_caller]
+fn banner_gone(mock: &MockEngine, id: &str) {
+    let last = mock.sent().iter().rev().find_map(|e| match &e.body {
+        UxEventBody::Banner { banner } if banner.banner_id == id => Some((e.at, banner.expires_at)),
+        _ => None,
+    });
+    assert!(
+        matches!(last, Some((at, Some(t))) if t <= at),
+        "{id}: last sent {last:?}"
+    );
+    assert!(
+        mock.state().banners.iter().all(|b| b.banner_id != id),
+        "{id} is still in the state"
+    );
+}
+
 #[test]
 fn every_scenario_plays_to_its_end_through_the_reducer() {
     let names = scenario_names().unwrap();
     assert!(names.len() >= 3, "{names:?}");
     for name in names {
         let mut mock = MockEngine::load(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // The start is a snapshot the engine could send: none of its banners has expired by its
+        // own time (DESIGN.md §27.6, the engine builds it with the reducer's rule).
+        let start = mock.scenario_start();
+        let mut pruned = start.clone();
+        prune_expired_banners(&mut pruned, start.at);
+        assert_eq!(
+            pruned.banners, start.banners,
+            "{name}: an expired banner at the start"
+        );
         mock.play_to_end().unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(mock.finished(), "{name}");
         mock.check_responses()
@@ -131,6 +158,47 @@ fn every_scenario_plays_to_its_end_through_the_reducer() {
             mock.state().contract_version
         );
     }
+}
+
+#[test]
+fn every_display_text_in_the_scenarios_is_terminal_safe_as_written() {
+    // Decoding strips terminal controls from a `DisplayText` without an error (DESIGN.md §27.2),
+    // so a scenario holding one would show the screens other text than its file says. Each
+    // scenario writes its texts as the screens get them.
+    fn walk(v: &serde_json::Value, at: &str, n: &mut usize) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let (Some(serde_json::Value::String(text)), true, true) = (
+                    m.get("text"),
+                    m.contains_key("origin"),
+                    m.contains_key("tainted"),
+                ) {
+                    *n += 1;
+                    assert!(
+                        orch_contract::text::is_terminal_safe(text),
+                        "{at}: {text:?} holds a terminal control character"
+                    );
+                }
+                for (k, v) in m {
+                    walk(v, &format!("{at}/{k}"), n);
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for (i, v) in a.iter().enumerate() {
+                    walk(v, &format!("{at}/{i}"), n);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut n = 0;
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        walk(&v, &name, &mut n);
+    }
+    assert!(n > 1000, "the scan found only {n} display texts");
 }
 
 #[test]
@@ -1762,6 +1830,68 @@ mod m1_preview_feedback_packages {
         );
     }
 
+    /// The title says the change in its key and the worker's requirement as worker text, so a
+    /// removal never reads as an addition (§27.12).
+    #[track_caller]
+    fn assert_title_says_the_request(item: &TodoItem, p: &PackageRequest) {
+        let want = match (item.kind, p.change) {
+            (TodoKind::PackageRequest, PackageChange::Add) => MessageKey::TodoPackageRequestTitle,
+            (TodoKind::PackageRequest, PackageChange::Upgrade) => {
+                MessageKey::TodoPackageRequestUpgradeTitle
+            }
+            (TodoKind::PackageRequest, PackageChange::Remove) => {
+                MessageKey::TodoPackageRequestRemoveTitle
+            }
+            (TodoKind::PackageAutoInstalled, PackageChange::Add) => {
+                MessageKey::TodoPackageAutoInstalledTitle
+            }
+            (TodoKind::PackageAutoInstalled, PackageChange::Upgrade) => {
+                MessageKey::TodoPackageAutoInstalledUpgradeTitle
+            }
+            (TodoKind::PackageAutoInstalled, PackageChange::Remove) => {
+                MessageKey::TodoPackageAutoInstalledRemoveTitle
+            }
+            (k, _) => panic!("{k:?} is not a package item"),
+        };
+        assert_eq!(item.title.key, want, "{}", p.request_id);
+        assert_eq!(
+            item.title.args.get("card_id"),
+            Some(&Scalar::Str(p.card_id.clone()))
+        );
+        let spec = p.version_spec.as_deref().unwrap_or_default();
+        let requirement = match p.ecosystem {
+            _ if spec.is_empty() => p.name.clone(),
+            Ecosystem::Pypi | Ecosystem::System => format!("{}{spec}", p.name),
+            _ => format!("{}@{spec}", p.name),
+        };
+        assert_eq!(
+            item.title.text_args.get("package"),
+            Some(&DisplayText::new(requirement, TextOrigin::Worker)),
+            "{}",
+            p.request_id
+        );
+    }
+
+    /// Every package to-do in every state of every scenario, so each ecosystem's notation and
+    /// every change's key are checked wherever a scenario shows one (home_running's npm D3
+    /// included), not only in the package flows.
+    #[test]
+    fn every_package_item_in_every_scenario_titles_its_request() {
+        let mut seen = std::collections::BTreeSet::new();
+        for name in scenario_names().unwrap() {
+            for st in states_of(&name) {
+                for item in st.todo.decide_now.iter().chain(&st.todo.fyi) {
+                    if let Some(p) = &item.package {
+                        assert_title_says_the_request(item, p);
+                        seen.insert((name.clone(), p.request_id.clone()));
+                    }
+                }
+            }
+        }
+        // home_running D3, package_request_review D7 and D8, package_auto_logged D7 and D8.
+        assert!(seen.len() >= 5, "{seen:?}");
+    }
+
     /// The card waiting for a package is the request's card, still holding the attempt that asked.
     #[track_caller]
     fn assert_waits_for_its_request(st: &Snapshot, p: &PackageRequest) {
@@ -1819,6 +1949,7 @@ mod m1_preview_feedback_packages {
             assert_eq!(p.reason.origin, TextOrigin::Worker);
             assert_waits_for_its_request(&st, p);
             assert_one_key_package_decision(item);
+            assert_title_says_the_request(item, p);
             changes.push((p.name.as_str(), p.change));
         }
         assert_eq!(
@@ -1863,6 +1994,7 @@ mod m1_preview_feedback_packages {
             .find(|i| i.kind == TodoKind::PackageAutoInstalled)
             .expect("the automatic install is logged");
         let p = logged.package.as_ref().unwrap();
+        assert_title_says_the_request(logged, p);
         assert_eq!(
             (
                 p.ecosystem,
@@ -1892,6 +2024,7 @@ mod m1_preview_feedback_packages {
         );
         assert_waits_for_its_request(&st, sys);
         assert_one_key_package_decision(ask);
+        assert_title_says_the_request(ask, sys);
         let r = mock.act(&decide("a", &sys.request_id, "approve")).unwrap();
         assert_eq!(r.status, ActionStatus::Accepted);
         assert_eq!(card_in(mock.state(), &sys.card_id).state, CardState::Ready);
@@ -2845,16 +2978,8 @@ mod screen5 {
             ActionStatus::Done
         );
         assert!(!fyi_has(mock.state(), "briefing_unread:B7"));
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.banner_id == "briefing:B7")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, "briefing:B7");
         let next = mock
             .act(&request(
                 "n",
@@ -3216,9 +3341,10 @@ mod screen5 {
         let mut mock = MockEngine::load("s5_landing_main_refused_dirty").unwrap();
         mock.play_to_end().unwrap();
         let folder: FolderInfo = query_as(&mut mock, "folder");
-        assert_eq!(folder.default_branch.as_deref(), Some("main"));
+        // The person's default branch can have any name (§25.6, §30 X2).
+        assert_eq!(folder.default_branch.as_deref(), Some("master"));
         let dirty = folder.dirty_files.unwrap();
-        assert!(dirty > 0, "uncommitted files on the person's main");
+        assert!(dirty > 0, "uncommitted files on the default branch");
         let st = mock.state().clone();
         assert_eq!(goal_row(&st, "G3").landing_target, LandingTarget::Main);
         assert!(fyi_has(&st, "landing_pending:G3"));
@@ -3235,11 +3361,20 @@ mod screen5 {
         let ch = r.challenge.unwrap();
         assert!(r.status == ActionStatus::NeedsConfirm && !ch.human_only);
         assert_eq!(ch.op_label.key, MessageKey::ConfirmLandingMain);
+        // The modal names the real target, as the person's text (§27.12).
+        assert_eq!(
+            ch.op_label.text_args.get("branch"),
+            Some(&DisplayText::new(
+                folder.default_branch.clone().unwrap(),
+                TextOrigin::Human
+            ))
+        );
         assert_eq!(
             mock.act(&confirm_of("c", &ch)).unwrap().status,
             ActionStatus::Accepted
         );
-        // Fast-forward only: a dirty main is refused and the same apply lands on the branch.
+        // Fast-forward only: a dirty default branch is refused and the same apply lands on the
+        // engine's branch.
         use LandingStateKind as S;
         use LandingTarget as T;
         assert_eq!(
@@ -3530,7 +3665,8 @@ mod screen5 {
         );
         assert!(arg_num(limits, "memory_gb") <= arg_num(limits, "memory_limit_gb"));
         assert!(arg_int(limits, "submissions_left") >= 1);
-        assert_eq!(limits.args.get("format_ok"), Some(&Scalar::Bool(true)));
+        // The format matched: the key says so, no `format_ok` arg (§27.12).
+        assert!(!limits.args.contains_key("format_ok"));
         // The file name comes from the worker's code: text, never an engine arg.
         assert_eq!(
             limits.text_args.get("file"),
@@ -3596,7 +3732,13 @@ mod screen5 {
         assert!(start.banners.is_empty() && start.unread_briefings == 0);
         mock.play_to_end().unwrap();
         let st = mock.state().clone();
-        assert!(st.banners.iter().any(|b| b.kind == "away"));
+        let banner_id = st
+            .banners
+            .iter()
+            .find(|b| b.kind == "away")
+            .expect("an away banner")
+            .banner_id
+            .clone();
         assert_eq!(st.unread_briefings, 1);
         assert_eq!(st.todo, start.todo, "a banner, not a new item or a modal");
         let b = briefing_of(&mut mock);
@@ -3656,16 +3798,8 @@ mod screen5 {
             act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
             ActionStatus::Done
         );
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.kind == "away")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, &banner_id);
         all_used(&mock);
     }
 
@@ -3677,7 +3811,13 @@ mod screen5 {
         assert_eq!(start.unread_briefings, 1);
         mock.play_to_end().unwrap();
         let st = mock.state().clone();
-        assert!(st.banners.iter().any(|b| b.kind == "morning"));
+        let banner_id = st
+            .banners
+            .iter()
+            .find(|b| b.kind == "morning")
+            .expect("a morning banner")
+            .banner_id
+            .clone();
         assert_eq!(st.todo, start.todo, "a banner, not a new item or a modal");
         let b = briefing_of(&mut mock);
         assert_eq!(b.scope, BriefingScope::Morning);
@@ -3767,16 +3907,8 @@ mod screen5 {
             act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
             ActionStatus::Done
         );
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.kind == "morning")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, &banner_id);
         all_used(&mock);
     }
 }
@@ -8267,11 +8399,14 @@ mod message_refs {
         Some(match name {
             // A path rule names a file of the person's own repository.
             "path" if key == MessageKey::PrepareDetailPathRule => TextOrigin::Human,
-            "words" => TextOrigin::Human,
+            // The person's default branch is a name in the person's own repository.
+            "branch" | "words" => TextOrigin::Human,
             "edges" | "lineage" | "route" | "selector" | "states_path" | "step" | "stub" => {
                 TextOrigin::Model
             }
-            "failed_test" | "field_from" | "field_to" | "file" | "path" => TextOrigin::Worker,
+            "failed_test" | "field_from" | "field_to" | "file" | "package" | "path" => {
+                TextOrigin::Worker
+            }
             _ => return None,
         })
     }
@@ -8370,12 +8505,10 @@ mod message_refs {
                     .insert(scalar_kind(v));
             }
         }
-        // One meaning per arg name across all keys: one kind, and null only where a value may be
-        // missing (`version_spec`, a package without a version).
+        // One meaning per arg name across all keys: one kind and never null (a package without
+        // a version spec is the bare name in its `package` text).
         for (name, k) in &kinds {
-            let null_ok = name == "version_spec";
-            let solid: Vec<&&str> = k.iter().filter(|k| **k != "null").collect();
-            if solid.len() != 1 || (k.contains("null") && !null_ok) {
+            if k.len() != 1 || k.contains("null") {
                 problems.push(format!("arg {name} has kinds {k:?}"));
             }
         }
@@ -9259,7 +9392,7 @@ mod setting_lists_doctor {
         // empty, and only a map row's options name their entry. What a list or map row offers
         // follows from the routes (D3), and no order of vendors and no pin weakens anything
         // (U17, §23.3 item 2).
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         for (name, view, roles) in settings_views() {
             for r in &view.rows {
                 let at = format!("{name} {}", r.key.as_str());
@@ -10072,9 +10205,8 @@ mod section_27_14 {
                 (n, LandingTarget::Branch, LandingStateKind::Reverted)
             ]
         );
+        banner_gone(&mock, "briefing:B7");
         let st = mock.state();
-        let done = st.banners.iter().find(|x| x.banner_id == "briefing:B7");
-        assert!(done.unwrap().expires_at.is_some_and(|t| t <= mock.now()));
         // The branch notice (U32 ②): the same landing banner, now saying the branch holds the
         // revert commits, naming the branch as the landing did, live with no expiry like the
         // other landing banners.

@@ -597,7 +597,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 ### 7.3 감시(watchdog)와 수집기(collector)
 
 - **감시:** 작업자마다 생존 신호와 마지막 이벤트 시각을 기록한다.
-  - 시간 제한에 닿으면 SIGINT → 30초 → 프로세스 그룹 SIGTERM → SIGKILL 순으로 끊는다.
+  - 시간 제한에 닿으면 SIGINT → 30초 → 프로세스 그룹 SIGTERM → 10초 → SIGKILL 순으로 끊는다. 바로 그룹을 멈출 때도 SIGTERM 뒤 10초를 기다린 다음 SIGKILL을 보낸다. 모든 실행기가 같은 값을 쓴다(참조 `orch.proc`, 2026-12-14 결정).
   - 관리 프로그램이 재시작하면 SQLite의 실행 중 시도와 실제 프로세스를 대조해 고아를 정리하고, 원격 작업은 상태를 조회한다.
   - 메모리·CPU·디스크는 §17의 입장 심사와 덜어내기가 맡는다(v2).
   - 관리 프로그램이 멈춰도 작업자는 스스로 마감에 종료한다(§2.1). 관리 프로그램 자체는 별도 감시 작업이 지킨다.
@@ -2400,7 +2400,7 @@ intake ─▶ questioning ─▶ blueprint ─▶ preparing ─▶ planning ─�
 | `k` (`ㅏ`) | 플레이북 바꾸기 | `blueprint_set_playbook{playbook}` | 차례로 돌거나 목록에서 고름. 확인 없음. 새 판에서 바뀐 필드를 강조 |
 | `r` (`ㄱ`) | 가드레일 목록, 규칙별 끄기·켜기 | `blueprint_set{guardrails.<rule_id>.enabled}` | 새 프로젝트만. 목록 안에서 `Space`로 토글 |
 | `a` (`ㅁ`) | 2안 비교 끄기·켜기 | `blueprint_set{arena}` | `prototype`이고 핵심 선택이 있을 때만 보임 |
-| `b` (`ㅠ`) | 착지 방식 토글 | `blueprint_set{landing.target}` | 브랜치 → Draft PR → `main`. 원격이나 `gh` 로그인이 없으면 Draft PR은 건너뜀. 공개 원격이면 "외부 실행 승인 필요" 표시(해석 D) |
+| `b` (`ㅠ`) | 착지 방식 토글 | `blueprint_set{landing.target}` | 브랜치 → Draft PR → 기본 브랜치(`main` 착지). 원격이나 `gh` 로그인이 없으면 Draft PR은 건너뜀. 공개 원격이면 "외부 실행 승인 필요" 표시(해석 D) |
 | `l` (`ㅣ`) | 한도 토글 | `blueprint_set{limits.preset}` | 본인 몫 20%/10%/0%, 시간 상자(해커톤 마감) 켜기 |
 | `m` (`ㅡ`) | 이 목표 승인 모드 | `goal_set_approval_mode` | 확장 키(요구 목록에 없던 것) |
 | `i` (`ㅑ`) | 대회용 Docker 채점 켜기·끄기(지표가 있는 목표만) | `blueprint_set{verification.metric_scoring}` | 확장 키. 확정 전 설계값이라 확인 모달 없이 설계안 확정 `Enter`에 들어간다. Docker 점검을 통과하지 않았거나 채점에 맥 GPU(MPS)가 필요하면(맥 Docker는 MPS를 못 씀) Docker는 고를 수 없고 이유를 보임 |
@@ -2695,7 +2695,7 @@ ML 목표의 구동 증거 블록 예:
 | Draft PR | 브랜치 착지 뒤 원격에 push하고 `gh pr create --draft`. 비공개 원격은 SE3(사람이 이 화면에서 고른 행동으로만), 공개 원격은 SE4(해석 D)라 사람 전용 확인이 필요한 승인 항목으로 간다 | 원격이나 `gh` 로그인이 없으면 이 선택지를 숨김 |
 
 - **객체 옮기기:** 어느 대상이든 정본의 객체는 사람 저장소 쪽에서 `git fetch`로만 가져온다. clone `--shared`, alternates, `git worktree`로 객체를 나눠 쓰지 않는다(§25.3 6단계와 같음).
-- 검토 모드는 `[2]`를 누르면 대상과 바뀔 커밋 수를 보여 주고 `Enter`를 받는다. Auto는 설계안에서 정한 로컬 대상(`orch/<목표>` 또는 로컬 `main`)에 저절로 반영하고 화면 5는 결과만 보인다.
+- 검토 모드는 `[2]`를 누르면 반영 대상(기본 브랜치면 실제 이름)과 바뀔 커밋 수를 보여 주고 `Enter`를 받는다. Auto는 설계안에서 정한 로컬 대상(`orch/<목표>` 또는 로컬 기본 브랜치)에 저절로 반영하고 화면 5는 결과만 보인다.
 - **브랜치 착지 뒤(`U31`):** 사람 작업 트리는 건드리지 않고, 완료 메시지에 전환해 볼 명령(`git switch orch/<목표>`)과 `[c]` 복사 버튼을 함께 보인다.
 - 착지 기록은 새 표 `landings`(§32.1)에 남고, 원본 저장소에 쓰는 것은 이 표에 적힌 동작뿐이다.
 
@@ -2714,7 +2714,7 @@ ML 목표의 구동 증거 블록 예:
 │ 실행 구성 · 엔진 0.x 포그라운드 · 지휘관 없음(P1b부터) · 계획 Claude Opus(최신) · 작업 Claude×2 Gemini×2 · 판정 Gemini ✓ · 검증 몫 64%/목표 70% · w 자세히 │
 │ ⟲ 중단된 목표 G3 '맛집 지도' 이어서 재개함 (카드 4장 남음 · 멈추려면 ! · x 닫기)                          │
 │ 지금 결정 필요 (3)                                │ Live Peek · 샘플 데이터 API (C00012)           │
-│  1 패키지 요청: pandas>=2 · C00012   Enter 승인 x 거절 │ 12:01:10 읽기  src/api/places.py              │
+│  1 패키지 추가 요청 · pandas>=2 · C00012 · PyPI  Enter 승인 x 거절 │ 12:01:10 읽기  src/api/places.py              │
 │  2 보류: 로그인 화면 (L3) · 전제 보고  Enter 재계획 d 진단 │ 12:01:42 고치기 src/api/places.py         │
 │  3 되돌리기 어려운 변경: DB 마이그레이션 · C00016  Enter 병합 x 붙잡기 │ 12:02:05 테스트 vitest run tests/api (exit 1) │
 │ 참고·정리 (3)                                     │ 12:02:31 생각 정리 중                         │
@@ -2818,7 +2818,7 @@ ML 목표의 구동 증거 블록 예:
 | `prep_failed`, `plan_failed` | 지금 결정 | `Enter` 복구 메뉴 | 새 항목 |
 | `se4_approval`, `se4_unknown`(P1b 창구, P3 브로커) | 지금 결정 | `Enter` 대상·해시 보기(승인은 사람 전용 확인) | v4 같음 |
 | `credential_missing`, `token_age`, `agy_login`, `offering_token` | 지금 결정 | `Enter` 연결 단계 | v4 `token_*`, `agy_login`, `offering_token` |
-| `r2_place_missing`, `no_cross_verifier`, `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
+| `no_cross_verifier`, `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
 | `control_apply`(손으로 고친 TOML) | 지금 결정 | `Enter` 바뀐 내용과 반영 | v4 `policy_apply` |
 | `commander_mass_action`, `decision_confirm`(P1b, P2) | 지금 결정 | 첫 판 TUI에는 없음. CLI(`orch veto`·`undo`·`decision confirm`)는 v4 그대로(결정 확정은 tty에서 `Enter` 사람 확인, §30 X25) | v4 지휘관 대량 조치 대기(§16.7)·`orch decision confirm` |
 | `daemon_missing`(무인 상주인데 데몬이 내려감) | 지금 결정 | `Enter` 다시 등록 | v4 `launchd` |
@@ -2874,7 +2874,7 @@ ML 목표의 구동 증거 블록 예:
 | state chart, unexercised transition | 상태 차트, 미검증 전이 | state chart, untested transition |
 | feature map | 기능 지도 | feature map |
 | regression sweep | 회귀 스윕 | regression sweep |
-| attempt mode `premise_review` / `arena` | 전제 다시 보기 / 2안 비교 | premise review / side-by-side |
+| attempt mode `premise_review` / `arena` | 전제 다시 보기 / 2안 비교 | assumption review / side-by-side |
 | lesson | 실수 고정 제안 | lock in a lesson |
 | `test_passes_on_base` (red-on-base) | 가짜 테스트(구현 없이도 통과) | test passes without the change |
 | guardrails | 기본 가드레일 | default guardrails |
@@ -2887,7 +2887,7 @@ ML 목표의 구동 증거 블록 예:
 | `OneWayKind` | 되돌리기 어려운 변경 | hard-to-undo change |
 
 **i18n 구조(단순하게):**
-- Track B의 `orch-tui` 로케일 파일 `ko.toml`·`en.toml`: 평평한 키(`todo.package_request.title = "패키지 요청: {name}"`)와 `{이름}` 자리표시만 쓰고, 이름이 같은 인자로만 바꾸는 단순 치환으로 채운다(서식 지정자, 속성·인덱스 접근 없음). 복수형 규칙은 없고 영어 문구를 그에 맞게 쓴다.
+- Track B의 `orch-tui` 로케일 파일 `ko.toml`·`en.toml`: 평평한 키(`todo.package_request.title = "패키지 추가 요청 · {package} ({card_id})"`)와 `{이름}` 자리표시만 쓰고, 이름이 같은 인자로만 바꾸는 단순 치환으로 채운다(서식 지정자, 속성·인덱스 접근 없음). 복수형 규칙은 없고 영어 문구를 그에 맞게 쓴다.
 - 엔진은 계약 모듈의 문구 키(`MessageKey`, §27.12)와 인자(숫자, 불, id, `DisplayText`)만 보내고 문장을 만들지 않는다.
 - 찾는 순서는 설정 언어 → 영어 → 키 그대로. 0-B 시험: 계약과 TUI 코드가 쓰는 모든 키가 두 파일에 있고 자리표시 이름이 두 언어에서 같다.
 - v4 엔진의 `message_ko`(사람용 소켓 오류 등)는 CLI 경로용으로 남기고 같은 오류에 `message_key`를 더한다.
@@ -3041,6 +3041,7 @@ ML 목표의 구동 증거 블록 예:
 
 - **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `StatusJson` 스키마를 만드는 `schemars`이고 선택 기능 `schema`로만 들어오며 `xtask`만 켠다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`(§27.14, §30 X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`(§32.1).
 - **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`, 구조체 중복 필드를 거절하는 serde derive, 맵 안 중복 키를 거절하는 맵 역직렬화([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 6절)와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
+- **쓸 때도 같은 규칙:** 디코드가 거절하는 규칙(`TargetRef.id`가 그 종류의 정규 id, `ActionSpec`은 `action`·`query`·`copy` 가운데 정확히 하나, `ActionRequest.params`는 그 `action`의 구조체)은 인코드도 같은 오류로 거절한다. 필드가 공개라 만든 뒤 고친 값도, 받는 쪽이 아니라 보내는 쪽에서 실패한다. `DisplayText`만은 거절하지 않고 고쳐 쓴다(§27.2 규칙 (1)).
 - **태그 유니언:** 변형마다 `kind` 필드를 둔다(`VerificationSpec.checks`, `UxEvent.body`, `ActionRequest.params`, `OutputBlock`).
 - **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, §27.4)만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`, `orch-contract`의 선택 기능 `schema`를 `xtask`가 켜서) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절 5번).
 - **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모에서 계산)이고, 메모 폴더는 `crates/orch-contract/changes/`다.
@@ -3057,14 +3058,14 @@ class TextOrigin(StrEnum):
     EXTERNAL = "external"  # 외부 데이터(웹, 데이터셋, 이슈 본문)
 
 class DisplayText:
-    text: str              # 엔진이 이미 청소함: session.clean_text(제어·ESC·OSC·방향·폭 없는·태그 문자 제거, 비밀값 가림)
+    text: str              # 엔진이 이미 청소함: session.clean_text(제어·ESC·OSC·방향·폭 없는·태그 문자 제거, 비밀값 가림). 계약 타입도 만들 때·읽을 때·쓸 때 터미널 제어 문자를 지운다(아래 규칙 (1))
     origin: TextOrigin
     tainted: bool          # origin이 MODEL·WORKER·EXTERNAL이면 늘 True
     truncated: bool = False
 
 class TargetRef:
     kind: ids.Kind         # R G C L A V M E (+ 새 D F B K, 그리고 교훈 후보 N, §32.1)
-    id: str                # ids.parse_id를 통과한 관리 프로그램 id
+    id: str                # 관리 프로그램이 낸 그대로의 id. ids.format_id가 쓰는 꼴 하나만 된다(G1, C00042. G01·C000042는 안 된다). Rust는 만들 때·읽을 때·쓸 때 ids::parse_canonical_id로 확인하고 status_schema.json에도 pattern으로 적는다. ids.parse_id 자체는 G01도 1로 읽는다
 
 Scalar = str | int | float | bool | None   # int는 i64. float는 유한하고 |값| < 2^63. 그 밖의 정수(예: 18446744073709551616)는 실수로 바꾸지 않고 거절한다
 
@@ -3078,7 +3079,7 @@ class PlainMessageRef:     # 키 + 엔진 인자만. text_args가 없어 Display
     args: Mapping[str, Scalar] = {}
 ```
 
-**`DisplayText` 규칙(코드로 강제, §31 I4):** (1) TUI는 제어 문자를 지운 평문(Ratatui `Span`·`Line`에 원문 그대로)으로만 그린다. 엔진이 청소한 뒤에도 TUI가 그리기 직전에 한 번 더 제어 문자를 거른다. (2) `DisplayText`에서 id를 뽑아 액션 대상으로 쓰지 않는다. 대상은 늘 `TargetRef`나 `TodoItem.actions`다. (3) 셸 실행·URL 열기에 쓰지 않고 원클릭 `[c]`도 달지 않는다(`[c]`는 `CommandSpec`과 URL에만, §26.9). 사람이 직접 고른 글의 복사(터미널 드래그, 마우스가 켜졌을 때 앱 안 고르기 + `Ctrl+C`)는 된다(U43). TUI가 스스로 클립보드에 넣지는 않는다. (4) `ActionSpec`, `CommandSpec`, `TargetRef`, `StatusJson`에는 안쪽 필드까지 `DisplayText`가 없다(`ActionSpec`의 문구는 `PlainMessageRef`). 0-B 시험이 계약 타입을 훑어 (4)를, Track B 시험이 위젯의 평문 그리기를 확인한다. 예전 복사 금지 원문은 [보관 문서 B8](docs/archive/SECURITY_BACKLOG_FUTURE.md#b8)에 있다.
+**`DisplayText` 규칙(코드로 강제, §31 I4):** (1) TUI는 제어 문자를 지운 평문(Ratatui `Span`·`Line`에 원문 그대로)으로만 그린다. 엔진이 청소한 뒤에도 TUI가 그리기 직전에 한 번 더 제어 문자를 거른다. 계약 타입도 지킨다: `DisplayText`는 만들 때(`new`), 디코드할 때, 인코드할 때 모두 터미널 제어 문자를 지운다(`orch_contract::text::strip_terminal_controls`). 끝까지 온 ESC·8비트 제어 시퀀스(CSI, OSC, DCS, SOS, PM, APC와 그 밖의 ESC 시퀀스)는 통째로, 끝나지 않은 것은 시작 문자만 지우고, `\n`을 뺀 C0·DEL·C1 제어 문자와 서식 문자(Unicode `Cf`: 방향 제어, 폭 없는 문자, 태그 문자, 소프트 하이픈 등)를 지우며, `\r\n`·`\r`·줄 구분·문단 구분 문자는 `\n`으로, 탭은 빈칸으로 바꾼다(이 줄바꿈·탭 처리는 참조 `session.clean_text`·`_strip_controls`와 같다). 참조 `_strip_controls`와 달리 사용자 정의 영역(`Co`)과 배정되지 않은(`Cn`) 문자는 터미널을 조작하지 못하므로 남긴다(`Cf` 구간 안의 배정되지 않은 자리만 지운다). 폭 없는 결합 문자(ZWJ·ZWNJ)도 `Cf`라 지워지므로 이모지 결합이나 ZWNJ가 필요한 문자의 모양이 바뀔 수 있다. 거절하지 않으므로 지저분한 로그 한 줄 때문에 스냅숏 전체를 못 읽고 화면 연결이 끊기는 일은 없다. 이 함수는 터미널 안전만 맡는다. 비밀값 가리기, NFKC, `‹›` 바꾸기는 여전히 엔진 청소(`clean_text`)가 한다. 인코드는 MODEL·WORKER·EXTERNAL 글의 `tainted`도 늘 True로 쓴다. (2) `DisplayText`에서 id를 뽑아 액션 대상으로 쓰지 않는다. 대상은 늘 `TargetRef`나 `TodoItem.actions`다. (3) 셸 실행·URL 열기에 쓰지 않고 원클릭 `[c]`도 달지 않는다(`[c]`는 `CommandSpec`과 URL에만, §26.9). 사람이 직접 고른 글의 복사(터미널 드래그, 마우스가 켜졌을 때 앱 안 고르기 + `Ctrl+C`)는 된다(U43). TUI가 스스로 클립보드에 넣지는 않는다. (4) `ActionSpec`, `CommandSpec`, `TargetRef`, `StatusJson`에는 안쪽 필드까지 `DisplayText`가 없다(`ActionSpec`의 문구는 `PlainMessageRef`). 0-B 시험이 계약 타입을 훑어 (4)를, Track B 시험이 위젯의 평문 그리기를 확인한다. 예전 복사 금지 원문은 [보관 문서 B8](docs/archive/SECURITY_BACKLOG_FUTURE.md#b8)에 있다.
 
 ### 27.3 상태 스냅숏 `Snapshot`
 
@@ -3261,7 +3262,7 @@ class OrchestrationView:
     verify_share: VerifyShare          # 열린 목표 전체 합산. "실행 구성" 줄과 `w` 화면(§26.12)
 
 class RecoveryBanner: goal_ids: tuple[str, ...]; cards_left: int; cause: str   # "restart" | "lease_lost"
-class Banner: banner_id: str; kind: str; message: MessageRef; expires_at: float | None   # 영수증, 자리 비움 요약 등
+class Banner: banner_id: str; kind: str; message: MessageRef; expires_at: float | None   # 영수증, 자리 비움 요약 등. expires_at이 지나면 스냅숏에서 빠진다(§27.6)
 
 class Snapshot:
     contract_version: str
@@ -3284,7 +3285,7 @@ class Snapshot:
 ```
 
 - 배지 문구는 §26.1이다. 예전 전역 `Modes.usage_known`은 없앴다. 사용률을 읽을 수 있는지는 계정·창마다 다르므로 한도 배지는 `LimitRow`에서 바로 만든다.
-- **`LimitRow` 만들기(`U44`):** 계약의 순수 함수 `derive_limit_row`(`orch-contract`)가 계정·창마다 가장 최근 `LimitObservation`(DB `quota_observations`, §32.1)과 지금 시각으로 만든다. `used_pct`는 정확·하한이면 `used_frac × 100`, 모름이면 `None`이고 `vendor`는 계정 설정에서 온다. 관측이 없는 계정은 `window=None`, 모름, `source`=`CliDetect.quota_source`(§27.10)인 줄 하나다. 엔진과 Mock이 같은 함수를 쓰고 0-B 시험이 단계 경계를 확인한다. 시간만 지나도 단계가 바뀌므로 엔진이 바뀐 줄을 `limit_upsert`(§27.6)로 보내고, TUI는 "n분 전"만 그린다. `LimitSafety.UNKNOWN`(§27.14)도 `knowledge`에서 나온다. 이 관측으로 내는 소모 예상 계산은 §26.13이다.
+- **`LimitRow` 만들기(`U44`):** 계약의 순수 함수 `derive_limit_row`(`orch-contract`)가 계정·창마다 가장 최근 `LimitObservation`(DB `quota_observations`, §32.1)과 지금 시각으로 만든다. `used_pct`는 정확·하한이면 `used_frac × 100`, 모름이면 `None`이고 `vendor`는 계정 설정에서 온다. 관측이 없는 계정은 `window=None`, 모름, `source`=`CliDetect.quota_source`(§27.10)인 줄 하나다. 다른 계정의 관측은 없는 것으로 친다. 시각이나 `used_frac`이 유한하지 않거나, `used_frac`이 음수이거나, `used_frac × 100`이 넘치는 관측은 아무것도 알려 주지 않으므로 그 창의 모름 줄이 되고(`knowledge_at`도 모름), 유한하지 않은 시각은 줄에 싣지 않아 어떤 관측으로 만든 줄도 인코드된다. 엔진과 Mock이 같은 함수를 쓰고 0-B 시험이 단계 경계를 확인한다. 시간만 지나도 단계가 바뀌므로 엔진이 바뀐 줄을 `limit_upsert`(§27.6)로 보내고, TUI는 "n분 전"만 그린다. `LimitSafety.UNKNOWN`(§27.14)도 `knowledge`에서 나온다. 이 관측으로 내는 소모 예상 계산은 §26.13이다.
 - **플레이북(`U53`):** `GoalRow.playbook`은 화면 1 칩과 홈 목표 줄 칩이 된다(§26.1). 카드 피드는 `CardRow.attempt_mode`를 보고 "전제 다시 보는 중"(`U54`)이나 "A안·B안 비교 중"이 된다(§25.5, §26.2).
 - **되돌리기 어려운 변경(`U57`, §30 X35):** `CardRow.one_way`가 걸린 카드는 최소 `standard`(다른 회사 판정 + breaker, v4 §8.3 민감 경로와 같음)다. '중요한 것만 검토'에서는 게이트를 지난 뒤 `one_way_review`(§27.4)를 기다리고, `Auto`는 보통 게이트(I1)로 병합해 완료 브리핑의 구동 증거 바로 다음(`Briefing.one_way`, §25.6, §27.10)에 보인다.
 - **검증 몫(`VerifyShare`, `U56`, §30 X32):** 원장(v4 §12)의 `role_tag`(§32.1)로 잰다. 검증은 `verify`(판정·breaker 반례)·`proof`·`sweep`·`premise`·`arena`(두 안 비교 판정만. 후보를 쓰는 호출은 `build`), 쓰기는 `build`·`plan`이다. `actual`은 검증 ÷ (검증 + 쓰기)의 입력·출력 토큰 비율이고, 캐시 읽기와 지휘관·파서 호출은 뺀다. 화면 모양과 70%의 출처(발표자의 수치가 아니라 이 설계의 목표값)는 §26.12다. 파서 배치의 입력일 뿐이고, 카드 판정 등급(v4 §8.3)도 그대로다(§12, 결정 4). 이 값 때문에 보내는 `goal_upsert`·`orchestration`(§27.6)은 30초에 한 번까지다.
@@ -3341,7 +3342,7 @@ class TodoItem:
     actions: tuple[ActionSpec, ...]
     premise_report: PremiseReport | None = None   # kind=unhold이고 마지막 시도가 전제 재점검이었을 때만
     one_way: tuple[OneWayFlag, ...] = ()           # kind=one_way_review일 때만(§27.3)
-    package: PackageRequest | None = None          # kind=package_request·package_auto_installed일 때만(§27.9)
+    package: PackageRequest | None = None          # kind=package_request·package_auto_installed일 때만(§27.9). 제목에 없는 생태계는 TUI가 여기서 그린다(§27.12)
 
 class TodoBoard: decide_now: tuple[TodoItem, ...]; fyi: tuple[TodoItem, ...]
 
@@ -3545,7 +3546,8 @@ arena_decided:    goal_id: str; card_id: str; winner: int | None (0 | 1. None = 
 
 - **전송:** 사람용 소켓(v4, 한 줄 한 JSON)에 새 Op `ux_subscribe{since_seq, lease}`를 더한다. 열린 연결로 엔진이 `{"v":1,"stream":"ux","event":{…}}` 줄과 5초마다 `heartbeat`를 보내고, TUI는 `lease=true`일 때 같은 연결로 5초마다 `{"op":"ux_lease"}`를 보낸다(§22.3).
 - **이어 받기:** 엔진은 최근 1,000개 이벤트를 둔다. `since_seq`가 버퍼 밖이거나 `run_id`가 다르면 `resync_required`를 보내고 TUI는 `snapshot`을 다시 받는다.
-- **리듀서:** `orch-contract`의 순수 함수 `reduce(snapshot, event) -> Result<Snapshot, ReduceError>`를 계약에 둔다. TUI와 Mock이 같은 함수를 쓰고, Track A 시험은 "스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏"을 확인한다(엔진 이벤트 누락 감지). 스냅숏에서 이어지지 않는 이벤트(다른 `run_id`, 다음 번호가 아닌 `seq`, `resync_required`, 스냅숏에 없는 목표·카드·할 일·phase0 세션, `prev`가 맞지 않는 `goal_phase`, 카드의 시도도 arena 상대도 아닌 `activity`, 더 낮은 `version`의 `todo_upsert`)는 짐작해서 그리지 않고 `Err`로 거절하며, TUI는 그때 `snapshot`을 다시 받는다. 스냅숏을 바꾸지 않는 신호도 자기 목표(`receipt`, `merged`, `landing`, `undo`, `proof_ready`, `arena_started`, `arena_decided`의 `goal_id`)는 스냅숏에 있어야 한다. §27.1의 크기 한도는 카드에만 있고 목표를 빼는 이벤트는 없기 때문이다. 카드가 끝나기 전에만 나는 신호의 카드(`premise_review_started`, `arena_started`의 `card_id`)도 스냅숏에 있어야 한다. 행이 스냅숏에서 빠진 뒤나 들어오기 전에 날 수 있는 id는 확인하지 않는다: `merged.card_id`(목표 취소로 카드가 빠진 뒤에도 그 병합은 끝날 수 있음), `arena_decided.card_id`(병합 뒤의 `arena_pick`은 최근 병합 20장 밖의 카드를 가리킬 수 있음), `receipt.affected_cards`, `arena_decided.graft_card_id`, `proof_ready.card_id`, 시도 id. 이벤트마다의 효과는 `crates/orch-contract/src/reduce.rs`와 변경 메모가 정본이다. `limit_upsert`는 `account`·`window`가 같은 줄을 바꿔 끼우고, 없으면 더한다.
+- **리듀서:** `orch-contract`의 순수 함수 `reduce(snapshot, event) -> Result<Snapshot, ReduceError>`를 계약에 둔다. TUI와 Mock이 같은 함수를 쓰고, Track A 시험은 "스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏"을 확인한다(엔진 이벤트 누락 감지). 스냅숏에서 이어지지 않는 이벤트(다른 `run_id`, 다음 번호가 아닌 `seq`, `resync_required`, 스냅숏에 없는 목표·카드·할 일·phase0 세션, `prev`가 맞지 않는 `goal_phase`, 카드의 시도도 arena 상대도 아닌 `activity`, 더 낮은 `version`의 `todo_upsert`, 스냅숏에 있는 목표의 단계를 바꾸는 `goal_upsert`)는 짐작해서 그리지 않고 `Err`로 거절하며, TUI는 그때 `snapshot`을 다시 받는다. 목표의 단계는 `prev`를 확인하고 phase0 세션도 함께 맞추는 `goal_phase`로만 바뀌므로, 단계가 바뀐 목표의 `goal_upsert`는 `goal_phase` 뒤에 온다. 스냅숏을 바꾸지 않는 신호도 자기 목표(`receipt`, `merged`, `landing`, `undo`, `proof_ready`, `arena_started`, `arena_decided`의 `goal_id`)는 스냅숏에 있어야 한다. §27.1의 크기 한도는 카드에만 있고 목표를 빼는 이벤트는 없기 때문이다. 카드가 끝나기 전에만 나는 신호의 카드(`premise_review_started`, `arena_started`의 `card_id`)도 스냅숏에 있어야 한다. 행이 스냅숏에서 빠진 뒤나 들어오기 전에 날 수 있는 id는 확인하지 않는다: `merged.card_id`(목표 취소로 카드가 빠진 뒤에도 그 병합은 끝날 수 있음), `arena_decided.card_id`(병합 뒤의 `arena_pick`은 최근 병합 20장 밖의 카드를 가리킬 수 있음), `receipt.affected_cards`, `arena_decided.graft_card_id`, `proof_ready.card_id`, 시도 id. 이벤트마다의 효과는 `crates/orch-contract/src/reduce.rs`와 변경 메모가 정본이다. `limit_upsert`는 `account`·`window`가 같은 줄을 바꿔 끼우고, 없으면 더한다.
+- **배너 만료:** 리듀서는 이벤트를 적용한 뒤 `expires_at`이 그 이벤트의 `at`과 같거나 이른 배너를 스냅숏에서 뺀다. `heartbeat`나 아래 품질 전략 신호처럼 `seq`만 올리는 이벤트도 마찬가지다. 확인 도전이 `expires_at` 전에만 통하듯(§27.13) `expires_at` 시각이 되면 이미 지난 것이다. 벽시계가 아니라 이벤트 시각으로 정하므로 TUI, Mock, 결합 시험이 늘 같은 결과를 내고, 5초마다 오는 `heartbeat`가 있어 구독 중에는 늦어도 5초 안에 빠진다. `expires_at`이 `None`인 배너는 엔진이 다시 보낼 때까지 남는다. 배너를 지우는 이벤트는 따로 없고, 엔진은 같은 `banner_id`를 `expires_at` = 지금으로 다시 보내 지운다. 엔진도 스냅숏을 만들 때 같은 함수(`orch-contract`의 `prune_expired_banners`)를 그 스냅숏의 마지막 이벤트(`seq`)의 `at`으로 부른다(이벤트가 아직 없으면 스냅숏의 `at`). 그래야 "스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏"이 배너에서도 맞고, 오래 돈 엔진의 스냅숏에 지난 영수증·브리핑 배너가 쌓여 §27.1의 메시지 크기 한도를 넘는 일이 없다.
 - v4 `events` 표(§16.5)는 그대로다. UX 이벤트는 거기서 만든 파생 신호이고 저장하지 않으므로 지휘관 전달 규칙(§16.5)과 섞이지 않는다.
 - **품질 전략 신호(`proof_ready`, `lesson_suggested`, `premise_review_started`, `arena_started`, `arena_decided`):** 스냅숏을 바꾸지 않는다. 남는 내용은 같이 오는 `card_upsert`(`attempt_mode`, `arena_peer`, `one_way`), `todo_upsert`, `goal_upsert`에 있으므로 리듀서는 `seq`만 올린다. TUI는 이 신호를 토스트와 피드 줄("전제 다시 보는 중", "구동 증거 5/6 통과", "A안 채택")에 쓴다.
 - **증거 순서:** 마일스톤 증거는 `proof_ready`가 먼저 오고, 같은 `bundle_id`가 그 뒤 `PreviewInfo.proof`(`m1_preview_ready`)와 브리핑의 `proof`(§27.10)에 실린다. 묶음 전체는 `proof{bundle_id}` 질의로 받는다.
@@ -3915,7 +3917,7 @@ class EnvConfig:
 
 **규칙:** 패키지 이름은 생태계별 문법만 받고, URL·git·로컬 경로 의존성은 모델이 제안할 수 없다(사람이 편집기로 넣으면 경고와 함께 받음). `SYSTEM` 생태계는 Auto에서도 늘 사람 승인이다. `deny_patterns` 기본값은 `AWS_*`, `AZURE_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `HF_TOKEN`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `SSH_AUTH_SOCK`, `KUBECONFIG`, `DOCKER_AUTH_CONFIG`이고, `passthrough`가 여기에 걸리면 거절한다. v4 참조 구현(`envbuild.py`)이 이미 allowlist라 이것은 사람이 `passthrough`를 열 때의 두 번째 방어다.
 
-**패키지 변경 요청(`PackageRequest`, 부록 A `U40`):** 작업자는 의존성을 직접 바꾸지 않고 `missing_dependency{ecosystem, name, version_spec, change, reason}`로 요청한다. `change`(`add`·`upgrade`·`remove`)가 있어 판 올림과 제거도 같은 길로 가고 사람이 손댈 일이 없다. 엔진이 요청 `D…`를 만들고, Auto 자동 승인과 1키 승인은 §25.5다. 승인되면 새 환경 캐시 항목을 만든다(Docker 없이. 대회용 Docker 채점을 고른 목표는 채점 이미지도 증분 빌드). 설치는 패키지 관리자의 보통 동작 그대로다(설치 스크립트를 빼지 않는다).
+**패키지 변경 요청(`PackageRequest`, 부록 A `U40`):** 작업자는 의존성을 직접 바꾸지 않고 `missing_dependency{ecosystem, name, version_spec, change, reason}`로 요청한다. `change`(`add`·`upgrade`·`remove`)가 있어 판 올림과 제거도 같은 길로 가고 사람이 손댈 일이 없다. 엔진이 요청 `D…`를 만들고, Auto 자동 승인과 1키 승인은 §25.5다. 승인되면 새 환경 캐시 항목을 만든다(Docker 없이. 대회용 Docker 채점을 고른 목표는 채점 이미지도 증분 빌드). 설치는 패키지 관리자의 보통 동작 그대로다(설치 스크립트를 빼지 않는다). 할 일 제목은 `change`마다 키가 다르고(추가는 `todo.package_request.title`, 올림·제거는 `todo.package_request.upgrade.title`·`todo.package_request.remove.title`, 자동 설치는 `todo.package_auto_installed.*`의 같은 꼴), 이름과 판 조건은 작업자 글 `package` 하나로 보낸다(§27.12).
 
 **의존성 파일은 관리 프로그램 소유(§30 X27, §9.3):** `package.json`·`pyproject.toml`의 의존성 항목, `requirements*.txt`, 잠금 파일(`lockfiles`)은 보호 파일이다. 작업자 diff가 건드리면 §8.1 1번에서 `dependency_unmanaged`로 떨어지고 요청하라는 힌트가 다음 시도에 간다. 잠금 파일 갱신은 관리 프로그램 커밋(Seed 커밋과 같은 종류, §25.3)이다.
 
@@ -4141,8 +4143,8 @@ class FailureDiagnosis:
     actions: tuple[ActionSpec, ...]
 
 class PeekEntry: index: int; at: float; kind: str; name: str | None; summary: DisplayText; is_error: bool
-class PeekView: attempt_id: str; card_id: str; model: ModelInfo | None; entries: tuple[PeekEntry, ...]; next_index: int; raw_pages: int
-class RawLogPage: attempt_id: str; page: int; pages: int; lines: tuple[DisplayText, ...]
+class PeekView: attempt_id: str; card_id: str; model: ModelInfo | None; entries: tuple[PeekEntry, ...]; next_index: int; raw_pages: int   # raw_pages는 raw_log 페이지 수(RawLogPage.pages)
+class RawLogPage: attempt_id: str; page: int; pages: int; lines: tuple[DisplayText, ...]   # page는 0부터 센다(0 <= page < pages). pages는 답할 때의 PeekView.raw_pages(진행 중인 시도는 받아 둔 뷰보다 클 수 있다)
 ```
 
 **감지와 `doctor` 점검 항목:**
@@ -4206,20 +4208,20 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 
 ### 27.12 문구 키와 엔진 클라이언트 경계
 
-- `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부. 묶음은 `todo.*`(할 일 제목, 보류 종류별 `todo.unhold.<종류>.title`), `action.*`(동작 이름), `view.*`·`copy.*`(질의를 여는 동작과 복사 동작 이름), `value.*`(설정 값과 선택지 이름, 목록·맵 설정의 `value.vendor.<회사>`·`value.offering`·`value.pin_auto`), `confirm.*`(사실을 보여야 하는 확인 모달 제목, 기준을 낮추는 설정 변경 `confirm.setting.*`), `error.*`, `prepare.*`(Seed 단계 이름, 실패 사유 `prepare.detail.*`), `setting.*`(설정 줄 이름), `disabled.*`(설정 줄이 꺼진 이유), `playbook.*`(플레이북 이름, 고른 이유 `playbook.signal.*`), `violation.*`(설계안·계획 검사 위반), `stage.*`(카드 단계 이름과 결과 한 줄), `proof.*`(증거 종류 이름, `proof.title.*` 제목, `proof.how.*` 돌린 방법, 진행·결과 줄), `premise.*`, `arena.*`, `one_way.*`, `lesson.*`(교훈 요약, 설정에서 나온 교훈 `lesson.setup.*`), `diagnosis.*`(3탭 진단 요약 줄, 같은 관문, 추천 이유, 경로 선택지), `route.*`(건너뛴 실행 경로 이유), `receipt.*`(피드백 영수증), `brief.*`(배너, 브리핑 항목, 착지 결과, '이 결과가 기대는 것'), `onboard.*`(감지, 점검 줄과 막는 문제 `onboard.check.<코드>`, 해결 안내 `onboard.fix.<코드>`(`Blocker`와 `doctor`가 같은 키를 쓴다), 제안 경고, 승격 단계, 터미널 넘기기 안내), `eta.*`, `skill.*`, `autocomplete.*`, `place.*`, `notify.*`(알림 제목)다. 새 키는 열거형 멤버 추가라 additive 변경이고, 키를 빼는 것은 breaking 변경이다.
-- **키마다 인자가 정해져 있다.** `MessageKey::args()`·`text_args()`가 키마다 보낼 인자 이름을 돌려주고, 엔진은 그 이름을 빠짐없이 그대로 보낸다. 로케일 문구는 그 가운데 일부만 써도 된다. 단순 치환은 값을 그대로 찍으므로 값에 따라 문장이 달라지면(승인·거절, 최소 횟수 채움 여부, 막힌 이유, 검사 단계, 가드레일 종류, 판정 값) 그 값을 인자로 넘기지 않고 키를 나눈다. 열거형 값을 사실로 함께 보낼 수는 있지만 문구에 찍지 않는다.
-- **`args`에는 엔진 값만 싣는다:** id, 설정 이름, 수, 수 문자열(§27.2). 경로, 명령, 경로 주소(route), 선택자, 시험 이름, 데이터 필드 이름, 스텁 이름, 작업 줄기 이름, 사람 입력에서 찾은 낱말처럼 사람·모델·작업자가 쓴 글은 `text_args`(`DisplayText`, 실제 출처)로 보낸다. `ActivityLine.stage`와 `Notification.title`의 키에는 `text_args`가 없다. 결과 줄이 가리키는 파일은 `ActivityLine.object`에 싣는다. `PlainMessageRef`를 쓰는 `ActionSpec.label`·`ChoiceOption.label`의 키에도 `text_args`가 없다.
+- `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부. 묶음은 `todo.*`(할 일 제목, 보류 종류별 `todo.unhold.<종류>.title`, 패키지 변경 종류별 `todo.package_request.<change>.title`·`todo.package_auto_installed.<change>.title`. 추가는 `<change>` 없이 `.title`), `action.*`(동작 이름), `view.*`·`copy.*`(질의를 여는 동작과 복사 동작 이름), `value.*`(설정 값과 선택지 이름, 목록·맵 설정의 `value.vendor.<회사>`·`value.offering`·`value.pin_auto`), `confirm.*`(사실을 보여야 하는 확인 모달 제목, 기준을 낮추는 설정 변경 `confirm.setting.*`), `error.*`, `prepare.*`(Seed 단계 이름, 실패 사유 `prepare.detail.*`), `setting.*`(설정 줄 이름), `disabled.*`(설정 줄이 꺼진 이유), `playbook.*`(플레이북 이름, 고른 이유 `playbook.signal.*`), `violation.*`(설계안·계획 검사 위반), `stage.*`(카드 단계 이름과 결과 한 줄), `proof.*`(증거 종류 이름, `proof.title.*` 제목, `proof.how.*` 돌린 방법, 진행·결과 줄), `premise.*`, `arena.*`, `one_way.*`, `lesson.*`(교훈 요약, 설정에서 나온 교훈 `lesson.setup.*`), `diagnosis.*`(3탭 진단 요약 줄, 같은 관문, 추천 이유, 경로 선택지), `route.*`(건너뛴 실행 경로 이유), `receipt.*`(피드백 영수증), `brief.*`(배너, 브리핑 항목, 착지 결과, '이 결과가 기대는 것'), `onboard.*`(감지, 점검 줄과 막는 문제 `onboard.check.<코드>`, 해결 안내 `onboard.fix.<코드>`(`Blocker`와 `doctor`가 같은 키를 쓴다), 제안 경고, 승격 단계, 터미널 넘기기 안내), `eta.*`, `skill.*`, `autocomplete.*`, `place.*`, `notify.*`(알림 제목)다. 새 키는 열거형 멤버 추가라 additive 변경이고, 키를 빼거나 키의 인자 이름(`args()`·`text_args()`)을 바꾸는 것은 breaking 변경이다.
+- **키마다 인자가 정해져 있다.** `MessageKey::args()`·`text_args()`가 키마다 보낼 인자 이름을 돌려주고, 엔진은 그 이름을 빠짐없이 그대로 보낸다. 로케일 문구는 그 가운데 일부만 써도 된다. 단순 치환은 값을 그대로 찍으므로 값에 따라 문장이 달라지면(승인·거절, 최소 횟수 채움 여부, 막힌 이유, 검사 단계, 가드레일 종류, 판정 값, 패키지 변경 종류, 제출 파일 형식이 맞았는지) 그 값을 인자로 넘기지 않고 키를 나눈다. 열거형 값을 사실로 함께 보낼 수는 있지만 문구에 찍지 않는다.
+- **`args`에는 엔진 값만 싣는다:** id, 설정 이름, 수, 수 문자열(§27.2). 경로, 명령, 경로 주소(route), 선택자, 시험 이름, 데이터 필드 이름, 스텁 이름, 작업 줄기 이름, 패키지 이름과 판 조건, 사람의 기본 브랜치 이름, 사람 입력에서 찾은 낱말처럼 사람·모델·작업자가 쓴 글은 `text_args`(`DisplayText`, 실제 출처)로 보낸다. 패키지 할 일의 `package`는 작업자가 준 이름과 판 조건을 생태계 표기로 이은 글 하나다(`pandas>=2`, `leaflet@^1.9`, 판 조건이 없으면 `libomp`. origin=worker). 사람의 기본 브랜치(아무 이름, §25.6)는 `branch`(origin=human)이고, `args`의 브랜치 이름(`ref`·`fallback`·`suggest`)은 엔진이 만든 `orch/<목표>` 브랜치뿐이다. `ActivityLine.stage`와 `Notification.title`의 키에는 `text_args`가 없다. 결과 줄이 가리키는 파일은 `ActivityLine.object`에 싣는다. `PlainMessageRef`를 쓰는 `ActionSpec.label`·`ChoiceOption.label`의 키에도 `text_args`가 없다.
 - **목록:** 엔진이 발급한 id 목록은 엔진이 ", "로 이어 str 인자 하나로 보낸다(`receipt.applied`의 `card_ids`). 동작이 쓰는 목록은 같은 이벤트나 뷰의 타입 필드(`affected_cards`)뿐이다. 모델·작업자 글의 목록은 `DisplayText` 하나로 잇는다. 그 밖에는 수를 보낸다.
 - **시간과 크기는 키가 정한 단위의 수 문자열이다:** `resets_local`("14:00", 그 컴퓨터의 시각), `runtime_min`(분), `runtime_limit_h`(시간), `memory_gb`·`memory_limit_gb`(GB), `usd`(달러). 소수는 한 자리(달러는 두 자리)까지이고 끝의 ".0"은 뺀다. 단위 낱말은 로케일 문구가 쓴다. §26.5의 '서식 지정자 없음'은 그대로다.
 - **키 이름 규칙:** 어떤 키도 다른 키의 점 앞부분이 될 수 없다(`proof.screenshot`가 있으므로 증거 제목은 `proof.title.screenshot`). 로케일 TOML의 점 키는 표로 풀리기 때문이다. 기존 묶음의 뜻은 그대로다: `playbook.<종류>`·`prepare.<단계>`·`setting.<키>`·`proof.<종류>`는 그 값의 이름이고 문장으로 쓰지 않는다. `setting.<키>`는 확인 모달 제목으로 쓸 때도 인자가 없다.
-- **TUI가 그리는 글은 문구 키가 아니다.** 상단 배지(§26.1), 중단 목표 복구 배너(`Snapshot.recovery`), 플레이북 칩, 'A안·B안' 줄 머리, §26.5 라벨표, "처음이라 대략"은 TUI가 `Snapshot`의 타입 필드로 그리고 로케일 파일의 TUI 키를 쓴다. 그래서 `badge.*`는 `MessageKey`에 없다.
-- 0-B 시험: Mock 시나리오의 모든 `MessageRef`·`PlainMessageRef`가 그 키의 `args()`·`text_args()`와 이름이 같고, 어떤 키도 다른 키의 점 앞부분이 아니다. `args()`에는 경로·주소·선택자·시험 이름 같은 글 인자 이름이 없다. 동작 `ActionSpec`의 라벨은 `action.<종류>.label`, 질의는 `view.<질의>`(`QUERIES` 하나마다 하나), 복사는 `copy.*`다. 로케일 파일 시험은 §26.5 그대로다.
+- **TUI가 그리는 글은 문구 키가 아니다.** 상단 배지(§26.1), 중단 목표 복구 배너(`Snapshot.recovery`), 플레이북 칩, 패키지 할 일의 생태계(`TodoItem.package.ecosystem`), 'A안·B안' 줄 머리, §26.5 라벨표, "처음이라 대략"은 TUI가 `Snapshot`의 타입 필드로 그리고 로케일 파일의 TUI 키를 쓴다. 그래서 `badge.*`는 `MessageKey`에 없다.
+- 0-B 시험: Mock 시나리오의 모든 `MessageRef`·`PlainMessageRef`가 그 키의 `args()`·`text_args()`와 이름이 같고, 어떤 키도 다른 키의 점 앞부분이 아니다. `args()`에는 경로·주소·선택자·시험 이름, 패키지(`package`), 사람의 브랜치 이름(`branch`) 같은 글 인자 이름이 없다. 동작 `ActionSpec`의 라벨은 `action.<종류>.label`, 질의는 `view.<질의>`(`QUERIES` 하나마다 하나), 복사는 `copy.*`다. 로케일 파일 시험은 §26.5 그대로다.
 - `EngineClient`(trait, 동기식): `hello() -> contract_version`(주 번호 비교는 `same_major`), `snapshot()`, `events(since_seq) -> Vec<UxEvent>`(기다리지 않고 지금까지 온 이벤트), `act(&ActionRequest) -> ActionResponse`, `query(name, args: JSON) -> JSON`(질의마다 답의 타입이 달라 부르는 쪽이 디코드). 오류는 `ClientError`(`Offline`, `Protocol`, `UnknownQuery`)이고, 거절된 액션은 오류가 아니라 `rejected`·`stale` 응답이다. TUI의 EngineLink 작업이 자기 스레드에서 부르므로 비동기 런타임을 쓰지 않는다. trait과 소켓 구현은 `orch-client`, 가짜 구현은 `orch-mock`의 `MockEngine`이다.
 - **TUI 진입점:** 실행 파일 `orch`가 진짜 `EngineClient`(소켓 구현)를 만들어 `orch-tui`의 진입 함수(`run(client, locale, terminal)`)에 넘긴다. 그래서 `orch-tui`는 엔진 크레이트에 의존하지 않고, 이 방향은 `xtask` 의존 검사가 지킨다(§29).
 
 ### 27.13 Mock 엔진과 화면별 시나리오 (0-B 산출물)
 
-`orch-mock` 크레이트의 `MockEngine`은 `EngineClient`를 구현한다. 시나리오 파일(`crates/orch-mock/scenarios/<이름>.json`)은 `{about, snapshot, script: [{after_s, event}], responses: [{match: {action, item_id?, params?}, response, events}], queries: {...}, quota: [...], offline}`이다. `about`은 시나리오가 보여 주는 것 한 줄이고, `after_s`는 시작부터 센 초다. 응답은 파일 순서대로 한 번씩 쓰고, 응답 뒤 `events`가 기본 응답 규칙(예: `blueprint_confirm` → `goal_phase` 이벤트)을 시나리오에 적는 자리다. `match.params`는 요청의 `params`가 가져야 할 키와 값이다(적지 않은 키, 예를 들어 사람이 쓰는 글은 무엇이든 된다). 맞는 응답이 없으면 `rejected`(`error.refused`)다. `challenge`가 실린 응답(`needs_confirm`)이 도전을 열고, `confirm{challenge_id}`는 열린 도전에 `expires_at` 전에 한 번만 통한다. Mock이 준 적 없는 id는 `challenge_unknown`, 이미 쓴 것이나 늦은 것은 `confirm_expired`로 거절한다(§27.5). `quota`(계정별 `LimitObservation` 목록)가 있으면 Mock이 지금 시각으로 `derive_limit_row`를 불러 한도 줄을 만들고 바뀐 줄을 `limit_upsert`로 보낸다. 스냅숏의 `limits`는 비워 둔다(시작 줄은 `quota`에서 나온다). 대본이나 응답의 `limits`·`limit_upsert` 줄(예: `cli_recheck` 뒤 엔진이 새로 알게 된 계정)은 관측이 아직 없는 계정에 `derive_limit_row`가 주는 줄과 같아야 한다. `quota`에 같은 이름의 계정이 있으면 회사가 같고 관측이 없어야 하며, `limits` 한 묶음에는 한 계정이 한 번만 나온다. 어기면 시나리오를 읽지 않고, 오류에 시나리오와 계정 이름이 나온다. Mock은 그 계정의 줄을 이어서 만든다. `limit_upsert`는 계정을 더하거나 같은 이름의 계정을 바꾸고, `limits`는 계정 전체를 바꾼다. `offline`이면 모든 호출이 `Offline`이다. 시계는 시험이 돌리고(`advance(seconds)`), 대본·응답·한도의 모든 이벤트가 리듀서를 지나므로 리듀서가 거절하는 시나리오는 재생되지 않는다.
+`orch-mock` 크레이트의 `MockEngine`은 `EngineClient`를 구현한다. 시나리오 파일(`crates/orch-mock/scenarios/<이름>.json`)은 `{about, snapshot, script: [{after_s, event}], responses: [{match: {action, item_id?, params?}, response, events}], queries: {...}, quota: [...], offline}`이다. `about`은 시나리오가 보여 주는 것 한 줄이고, `after_s`는 시작부터 센 초다. 응답은 파일 순서대로 한 번씩 쓰고, 응답 뒤 `events`가 기본 응답 규칙(예: `blueprint_confirm` → `goal_phase` 이벤트)을 시나리오에 적는 자리다. `match.params`는 요청의 `params`가 가져야 할 키와 값이다(적지 않은 키, 예를 들어 사람이 쓰는 글은 무엇이든 된다). 맞는 응답이 없으면 `rejected`(`error.refused`)다. `challenge`가 실린 응답(`needs_confirm`)이 도전을 열고, `confirm{challenge_id}`는 열린 도전에 `expires_at` 전에 한 번만 통한다. Mock이 준 적 없는 id는 `challenge_unknown`, 이미 쓴 것이나 늦은 것(`expires_at` 그 시각부터)은 `confirm_expired`로 거절한다(§27.5). 열린 도전의 `confirm`에 맞는 응답이 없으면 `refused`가 아니라 시나리오 오류(`Protocol`)다. 실제 엔진은 도전이 담은 액션을 실행하기 때문이다. 응답은 한꺼번에 적용된다. 응답의 이벤트를 리듀서가 거절하면 `Protocol`이고, 상태와 응답과 도전은 그대로 남는다. `quota`(계정별 `LimitObservation` 목록)가 있으면 Mock이 지금 시각으로 `derive_limit_row`를 불러 한도 줄을 만들고 바뀐 줄을 `limit_upsert`로 보낸다. 스냅숏의 `limits`는 비워 둔다(시작 줄은 `quota`에서 나온다). 대본이나 응답의 `limits`·`limit_upsert` 줄(예: `cli_recheck` 뒤 엔진이 새로 알게 된 계정)은 관측이 아직 없는 계정에 `derive_limit_row`가 주는 줄과 같아야 한다. `quota`에 같은 이름의 계정이 있으면 회사가 같고 관측이 없어야 하며, `limits` 한 묶음에는 한 계정이 한 번만 나온다. 어기면 시나리오를 읽지 않고, 오류에 시나리오와 계정 이름이 나온다. Mock은 그 계정의 줄을 이어서 만든다. `limit_upsert`는 계정을 더하거나 같은 이름의 계정을 바꾸고, `limits`는 계정 전체를 바꾼다. `offline`이면 모든 호출이 `Offline`이다. 시계는 시험이 돌리고(`advance(seconds)`), 대본·응답·한도의 모든 이벤트가 리듀서를 지나므로 리듀서가 거절하는 시나리오는 재생되지 않는다.
 
 | 화면·기능 | 필요한 계약 | 시나리오 |
 |---|---|---|
@@ -4236,7 +4238,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 홈(화면 4) | `Snapshot`, `CardRow`, `ActivityLine`, `TodoBoard`, `LimitRow`(정확·하한·모름), 배지 | `home_running`, `home_single_judge`, `home_metric_isolation_weak`, `home_quota_levels`, `home_stopped`, `engine_offline` |
 | M1 미리 보기, 복사 | `PreviewInfo`(`proof`·`arena` 포함), `m1_preview_ready`, `CommandSpec` | `m1_preview_web` |
 | 피드백 영수증 | `feedback_submit`, `receipt` | `feedback_applied`, `feedback_archived` |
-| 패키지 요청 | `TodoItem(package_request)`, `PackageRequest`(`change` 포함), `package_decide` | `package_request_review`, `package_auto_logged` |
+| 패키지 요청 | `TodoItem(package_request)`, `PackageRequest`(`change` 포함), `package_decide` | `package_request_review`(추가와 올림. 올림 제목은 `todo.package_request.upgrade.title`), `package_auto_logged` |
 | 개인 스킬 확인·자동 매칭(`U35`, `U42`) | `PersonalSkill`(`host_only_hint`), `SkillState`, `skills_confirm`, `Blueprint.applied_skills` | `skills_confirm_batch`, `skills_auto_matched`(지금 내용을 확인한 스킬만 자동 적용), `skills_host_only`(호스트 도구가 필요한 스킬은 확인했어도 "이 환경에서 못 씀"으로 자동 매칭에서 빠짐) |
 | Live Peek | `PeekView`, `RawLogPage` | `peek_testing` |
 | 실행 구성 줄, `w` 화면 | `OrchestrationView`(`verify_share` 포함), `ModelInfo`, `orchestration` 이벤트 | `orch_mixed_models`, `orch_route_skipped_login`, `orch_model_mismatch`, `orch_commander_not_yet` |
@@ -4246,7 +4248,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 구동 증거 실패(`U51`) | `TodoItem(proof_failed)`, `proof_rerun`·`proof_fix_card`, `ProofArtifact`(`status="fail"`, `flaky`) | `s4_proof_failed`(정본 `main`의 필수 M1 증거 실패 → 미리 보기 대신 '지금 결정 필요' 항목) |
 | `hillclimb` 예산 소진(`U53`) | `TodoItem(hillclimb_decision)`, `hillclimb_decide`, `HillclimbStop`, `Outcome.NEGATIVE_RESULT` | `s4_hillclimb_decision` |
 | 되돌리기 어려운 변경(`U57`) | `CardRow.one_way`, `OneWayKind`, `OneWayFlag`, `TodoItem(one_way_review)`, `one_way_approve`·`one_way_hold`, `Briefing.one_way` | `s4_one_way_review` |
-| 화면 5, 착지, 되돌리기 | `Briefing`, `OutputBlock`, `landing`, `undo`, `undo_goal` | `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`, `s5_undo`, `s5_undo_goal`(브랜치에 착지한 목표 전체를 역순으로 되돌림. 목표는 `running`으로 돌아가고 카드는 모두 실패 횟수 없이 `human_undo` 보류, 착지·M1 미리 보기·안 읽은 브리핑 항목은 지움. 착지 배너는 브랜치 정리 안내 `brief.landing.reverted_branch`로 바뀜) |
+| 화면 5, 착지, 되돌리기 | `Briefing`, `OutputBlock`, `landing`, `undo`, `undo_goal` | `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`(사람의 기본 브랜치 이름이 `master`. 확인 모달 `confirm.landing.main`이 그 이름을 `branch`로 보임), `s5_undo`, `s5_undo_goal`(브랜치에 착지한 목표 전체를 역순으로 되돌림. 목표는 `running`으로 돌아가고 카드는 모두 실패 횟수 없이 `human_undo` 보류, 착지·M1 미리 보기·안 읽은 브리핑 항목은 지움. 착지 배너는 브랜치 정리 안내 `brief.landing.reverted_branch`로 바뀜) |
 | 화면 5 구동 증거(`U51`) | `Briefing.proof`, `ProofBundle`, `ProofArtifact`, `ProofKind`, `MetricValue`, `proof_ready`, `proof_open`, `proof_text`, `VerifyShare` | `s5_proof_web`(스크린샷 + 상태 차트), `s5_proof_cli`, `s5_proof_ml`(`metric` + `limit_check`) |
 | 화면 5 믿는 범위·달라진 점(`U50`, `U51`, `U54`) | `Briefing.trusted_base`(`TrustedBase`, "검사 못 돌림" 포함), `Briefing.amendments`(`SpecAmendment`), `Briefing.idle_rules`, `ProofArtifact.flaky` | `s5_trusted_base` |
 | 실수 구조화 제안(`U50`) | `Briefing.lessons`, `LessonCandidate`(`source`), `GuardKind`, `lesson_suggested`, `lesson_accept`, `lesson_dismiss` | `s5_lesson_suggest` |
@@ -4458,7 +4460,7 @@ v4 본문(0~19장)과 v5 개편(20장 이후)이 부딪히는 지점을 숨기�
 | 번호 | v4 본문 | v5 변경과 충돌 지점 | 해결안 |
 |---|---|---|---|
 | **X1** | 병합 전 전체 테스트를 `pytest -q`로 고정(§9.1, `repos.DEFAULT_FULL_TEST`) | 스택 비강제·다언어(Node, Go, Rust, ML) 프로젝트에서 동작 불가 | 레포별 `RepoProfile.verification.full_test`를 쓴다. `RepoProfile`이 없는 v4 기존 저장소만 `pytest -q` 기본값을 유지한다 |
-| **X2** | 저장소에 `main` 브랜치 필수(§3.1, USAGE 2절) | `master`, `develop` 등 다른 기본 브랜치 저장소 등록 불가 | 정본 통합 브랜치는 계속 `main`(`repos.MAIN_BRANCH`)으로 두고, `RepoProfile.default_branch`에 사람 저장소 기본 브랜치 이름을 기록해 가져오기·착지 시 매핑한다 |
+| **X2** | 저장소에 `main` 브랜치 필수(§3.1, USAGE 2절) | `master`, `develop` 등 다른 기본 브랜치 저장소 등록 불가 | 정본 통합 브랜치는 계속 `main`(`repos.MAIN_BRANCH`)으로 두고, `RepoProfile.default_branch`에 사람 저장소 기본 브랜치 이름을 기록해 가져오기·착지 시 매핑한다. 착지 확인과 결과 줄은 그 이름을 사람 글 `branch`로 보인다(§27.12) |
 | **X3** | 첫 실행에서 TOML 수동 편집 + `orch policy apply`(§18.1) | 30초 1단 온보딩과 충돌 | 1단 자동 감지가 초기 설정을 생성하고 확인 화면 `Enter`를 첫 반영으로 쓴다(초기 생성이라 약화 없음). 이후 변경은 `§23.3`·`X8`을 따른다 |
 | **X4** | Docker R2 컨테이너가 기본 검사 환경(§7.1, §8.1, §14 P1a) | Docker 없는 오픈소스 체험·해커톤·macOS Apple Silicon MPS 불가 | (2026-12-09 격리 결정으로 바뀜) 검사는 늘 로컬로, 검사용 사본에서 사람 계정으로 돈다(OS 샌드박스·망 차단 없음, 민감 환경 변수 비움, 외부 API는 loopback 스텁). Docker 모드는 없앴다. `untrusted_inputs: true` 카드도 접수에서 거절하지 않고 로컬로 돌며, `SE4`는 v4 규칙(사전 허가가 없으면 사람 승인)을 따른다. Docker는 대회용 ML 채점에만 사람이 골라 쓴다(X18, §27.8 규칙 3). 호스트 샌드박스(`host_sandbox`)는 [보관 문서 B3](docs/archive/SECURITY_BACKLOG_FUTURE.md#b3)에 있다 |
 | **X5** | `human_reserve_pct` 기본값 0(§19.2, P1c) | 5시간 한도 없는 구독에서 주간 한도 조기 소진 위험(`U7`) | 신규 1단 온보딩 기본값을 20으로 올리고, 사용률을 모르는 제공사는 동시 작업을 줄여 넉넉히 남긴다(`U8`, `U44`). 기존 v4 파일의 명시적 `0`은 덮어쓰지 않는다 |

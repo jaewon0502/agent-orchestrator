@@ -8,7 +8,10 @@ repository's history or the network. The merge-commit tests need git >= 2.38
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -647,3 +650,337 @@ def test_grandfather_list_only_shrinks(repo: Path, tmp_path: Path, capsys: pytes
     args += ["--base-rev", base]
     assert lg.main(args) == 1
     assert "only shrinks" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- lines as git counts them
+
+
+@pytest.mark.parametrize("sep", ["\r", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_line_numbers_follow_git_newlines_only(repo: Path, sep: str):
+    # Python's splitlines (and text-mode reads, for "\r") see extra lines where git sees one,
+    # so line numbers from git diff would land five lines too high, in Team B's own section.
+    on_branch(repo, "c/x")
+    raw = (repo / "DESIGN.md").read_bytes()
+    (repo / "DESIGN.md").write_bytes(raw.replace(b"text b1", b"text b1" + sep.encode() * 5))
+    git(repo, "commit", "-qam", "own line", email=BOB)
+    raw = (repo / "DESIGN.md").read_bytes()
+    (repo / "DESIGN.md").write_bytes(raw.replace(b"text a1", b"text a1 x"))
+    git(repo, "commit", "-qam", "edit a1", email=BOB)
+    assert any("§16.4" in v and "Team A" in v for v in check(repo, "c/x", "bob").violations)
+
+
+def test_odd_author_email_is_a_violation_not_a_crash(repo: Path):
+    on_branch(repo, "c/infra")
+    commit(repo, {".github/x.yml": "a: 1\n"}, "odd\u2028name@example.com")
+    assert any("cannot tell which team" in v for v in check(repo, "c/infra").violations)
+
+
+def test_nul_byte_does_not_hide_a_doc_edit(repo: Path):
+    # A NUL byte makes git call the doc binary: no hunk, so no line was checked. The second
+    # commit takes the NUL out again and leaves only the edit of Team A's line.
+    on_branch(repo, "b/b1/x")
+    sneaky = design(repo).replace("# Title", "# Title\x00").replace("text a1", "text a1 x")
+    commit(repo, {"DESIGN.md": sneaky}, BOB)
+    commit(repo, {"DESIGN.md": design(repo).replace("\x00", "")}, BOB)
+    report = check(repo, "b/b1/x", "bob")
+    assert any("§16.4" in v and "Team A" in v for v in report.violations)
+    assert any("NUL" in v for v in report.violations)
+
+
+@pytest.mark.parametrize("config", [("diff.external", "true"), ("diff.hide.textconv", "true")])
+def test_local_diff_config_does_not_hide_doc_lines(repo: Path, config: tuple[str, str]):
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text("DESIGN.md diff=hide\n", encoding="utf-8")
+    git(repo, "config", *config)
+    on_branch(repo, "b/b1/x")
+    commit(repo, {"DESIGN.md": DESIGN.replace("text a1", "text a1 x")}, BOB)
+    assert any("§16.4" in v and "Team A" in v for v in check(repo, "b/b1/x", "bob").violations)
+
+
+def test_doc_change_that_git_shows_no_line_of_fails(repo: Path, monkeypatch: pytest.MonkeyPatch):
+    on_branch(repo, "b/b1/x")
+    commit(repo, {"DESIGN.md": DESIGN.replace("text a1", "text a1 x")}, BOB)
+    binary = "Binary files a/DESIGN.md and b/DESIGN.md differ\n"
+    monkeypatch.setattr(lg.Git, "diff0", lambda self, a, b, path: binary)
+    assert any("no changed line" in v for v in check(repo, "b/b1/x", "bob").violations)
+
+
+# --------------------------------------------------------------------------- lane markers
+
+
+def test_inline_lane_marker_is_text_not_structure(repo: Path):
+    # A marker that shares its line with text no longer skips that line's ownership check.
+    on_branch(repo, "c/x")
+    commit(repo, {"DESIGN.md": design(repo).replace("text a1\n", "text a1\nnew <!-- /lane -->\n")}, BOB)
+    assert any("§16.4" in v and "Team A" in v for v in check(repo, "c/x", "bob").violations)
+
+
+def test_inline_lane_marker_does_not_open_a_block():
+    lmap = lg.load_map(LANES)
+    text = DESIGN.replace("text a2\n", "text a2 <!-- lane:b1 -->\n")
+    owners = lg.doc_line_lanes(lmap, "DESIGN.md", text)
+    by_text = {line: owners[i] for i, line in enumerate(text.splitlines())}
+    assert by_text["more a2"] == ("a2", "4.7")
+    assert by_text["text b1"] == ("b1", "4.8")
+
+
+def test_lane_marker_on_its_own_line_allows_blanks_and_crlf():
+    lmap = lg.load_map(LANES)
+    spaced = DESIGN.replace("<!-- lane:b1 -->", "  <!-- lane:b1 -->\t")
+    for text in (spaced, spaced.replace("\n", "\r\n")):
+        owners = lg.doc_line_lanes(lmap, "DESIGN.md", text)
+        by_text = {line.strip(): owners[i] for i, line in enumerate(text.splitlines())}
+        assert by_text["wrap rules b1"] == ("b1", "16.4")
+        assert by_text["tail a1"] == ("a1", "16.4")
+
+
+# --------------------------------------------------------------------------- additive enum members
+
+
+@pytest.mark.parametrize(
+    "stmt",
+    [
+        "_missing_ = classmethod(lambda cls, v: cls.A)",  # Kind("zzz") would return Kind.A
+        "__str__ = lambda self: 'x'",
+        "_generate_next_value_ = staticmethod(lambda *a: 'x')",
+        "helper = staticmethod(lambda: 1)",
+        "B = __import__('os').getcwd()",  # runs code at import
+        "B = A",  # an alias, not a new member
+        "B = 'a'",  # an alias by value
+        "B = 'b'\n    C = 'b'",  # C is an alias of the new B
+        "B = ...",
+        "b = 'b'",
+        "A = 'b'",  # rebinds an existing name
+    ],
+)
+def test_additive_only_refuses_hooks_aliases_and_code(stmt: str):
+    assert not lg.additive_only(MODEL, MODEL.replace('    A = "a"\n', f'    A = "a"\n    {stmt}\n'))
+
+
+def test_additive_only_wants_auto_in_a_class_numbered_with_auto():
+    old = "from enum import IntEnum, auto\n\n\nclass N(IntEnum):\n    A = auto()\n    B = auto()\n"
+    assert not lg.additive_only(old, old + "    C = 2\n")  # auto() gave B the value 2: an alias
+    assert lg.additive_only(old, old + "    C = auto()\n")
+
+
+# --------------------------------------------------------------------------- cross-team test imports
+
+
+def test_cross_imports_follow_from_package_import_module_and_tests_prefix(repo: Path):
+    extra = '\n[[rule]]\nlane = "b1"\npatterns = ["tests/fakes/fake_b.py"]\n'
+    commit(
+        repo,
+        {
+            "tests/fakes/__init__.py": "",
+            "tests/fakes/fake_b.py": "X = 1\n",
+            "tests/test_commander_e1.py": "from fakes import fake_b\n",
+            "tests/test_commander_e2.py": "import tests.fakes.fake_b\n",
+            "tests/test_commander_e3.py": "from tests.fakes.fake_b import X\n",
+            "tests/test_commander_e4.py": "from fakes import World\n",  # a name of the package only
+        },
+        ALICE,
+    )
+    pairs = lg.cross_imports(lg.load_map(LANES + extra), lg.Git(repo), "HEAD")
+    assert pairs == [
+        ("tests/test_commander_e1.py", "tests/fakes/fake_b.py"),
+        ("tests/test_commander_e2.py", "tests/fakes/fake_b.py"),
+        ("tests/test_commander_e3.py", "tests/fakes/fake_b.py"),
+    ]
+
+
+# --------------------------------------------------------------------------- contract notes
+
+
+def test_notes_live_directly_in_the_changes_folder(repo: Path):
+    lmap = lg.load_map(LANES)
+    assert lmap.is_note("src/orch/contract/changes/20261214-x.md")
+    assert not lmap.is_note("src/orch/contract/changes/sub/20261214-x.md")
+    on_branch(repo, "c/enum")
+    nested = {
+        "src/orch/model.py": MODEL.replace("LIMIT = 3", "LIMIT = 4"),
+        "src/orch/contract/changes/sub/20261214-enum.md": "kind: breaking\nLIMIT 4\n",
+    }
+    commit(repo, nested, ALICE)
+    assert any("add a note" in v for v in check(repo, "c/enum", "alice").violations)
+
+
+# --------------------------------------------------------------------------- commit authors from GitHub
+
+AGENT = "agent@example.com"  # a coding agent's commit email, linked to the GitHub login "claude"
+AGENT_LANES = LANES.replace("[settings]", '[settings]\nagent_logins = ["claude"]')
+
+
+def head_sha(root: Path) -> str:
+    return git(root, "rev-parse", "HEAD").strip()
+
+
+def empty_commits(root: Path, n: int, email: str) -> None:
+    """``n`` empty commits on the current branch, written by one git fast-import run."""
+    ref = git(root, "symbolic-ref", "HEAD").strip()
+    stream = []
+    for i in range(1, n + 1):
+        parent = f":{i - 1}" if i > 1 else head_sha(root)
+        who = f"x <{email}> {1_700_000_000 + i} +0000"
+        stream.append(f"commit {ref}\nmark :{i}\nauthor {who}\ncommitter {who}\ndata 2\nx\nfrom {parent}\n\n")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run(
+        ["git", "-C", str(root), "fast-import", "--quiet"],
+        input="".join(stream),
+        text=True,
+        check=True,
+        env=env,
+    )
+
+
+class FakeGitHub:
+    """GitHub's REST answers for one PR: pulls/N/commits stops at 250 commits, as GitHub's
+    does; compare pages through all of them. ``logins`` maps a sha to its author login."""
+
+    def __init__(self, shas: list[str], logins: dict[str, str | None], total: int | None = None):
+        self.items = [{"sha": s, "author": {"login": logins[s]} if logins.get(s) else None} for s in shas]
+        self.total = len(shas) if total is None else total
+        self.urls: list[str] = []
+
+    def __call__(self, req, timeout: float = 0) -> io.BytesIO:
+        url = req.full_url
+        self.urls.append(url)
+        page, per = (int(re.search(rf"[?&]{k}=(\d+)", url).group(1)) for k in ("page", "per_page"))
+        if "/pulls/" in url:
+            body: object = self.items[:250][(page - 1) * per : page * per]
+        else:
+            body = {"total_commits": self.total, "commits": self.items[(page - 1) * per : page * per]}
+        return io.BytesIO(json.dumps(body).encode())
+
+
+def ci_check(
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake: FakeGitHub,
+    branch: str,
+    author: str,
+    commits: int | None = None,
+) -> int:
+    """Run check-pr as guard.yml does: an event file, a token, and GitHub answering through ``fake``."""
+    base = git(root, "rev-parse", "main").strip()
+    pr = {"head": {"ref": branch}, "base": {"sha": base}, "user": {"login": author}, "body": REVIEW}
+    pr["commits"] = len(fake.items) if commits is None else commits
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"number": 7, "pull_request": pr}), encoding="utf-8")
+    config = tmp_path / "lanes.toml"
+    config.write_text(LANES, encoding="utf-8")
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(lg.urllib.request, "urlopen", fake)
+    args = ["--root", str(root), "--config", str(config), "check-pr", "--event", str(event), "--head", "HEAD"]
+    return lg.main(args)
+
+
+def test_ci_check_reads_the_authors_of_commits_past_250(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    # Commit 260 is Bob's (an email the lane map does not list) and edits a Team A file. The
+    # PR commits list never shows it, so its author used to be the PR author's team.
+    on_branch(repo, "c/big")
+    empty_commits(repo, 259, ALICE)
+    commit(repo, {"src/orch/commander/validate.py": "V = 2\n"}, "bob@laptop.example.com")
+    shas = git(repo, "rev-list", "--reverse", "main..HEAD").split()
+    logins = {s: "alice" for s in shas} | {shas[-1]: "bob"}
+    fake = FakeGitHub(shas, logins)
+    assert ci_check(repo, tmp_path, monkeypatch, fake, "c/big", "alice") == 1
+    out = capsys.readouterr().out
+    assert "validate.py: lane 'a1' belongs to Team A" in out and "(team b)" in out
+    assert all("/compare/" in u for u in fake.urls) and len(fake.urls) == 3
+
+
+def test_ci_check_fails_when_github_lists_fewer_commits_than_it_counts(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    on_branch(repo, "c/infra")
+    commit(repo, {".github/x.yml": "a: 1\n"}, ALICE)
+    commit(repo, {".github/y.yml": "a: 1\n"}, ALICE)
+    shas = git(repo, "rev-list", "--reverse", "main..HEAD").split()
+    fake = FakeGitHub(shas, {s: "alice" for s in shas}, total=3)
+    assert ci_check(repo, tmp_path, monkeypatch, fake, "c/infra", "alice") == 1
+    assert "cannot read the commit authors" in capsys.readouterr().out
+    fake = FakeGitHub(shas, {s: "alice" for s in shas})
+    assert ci_check(repo, tmp_path, monkeypatch, fake, "c/infra", "alice", commits=3) == 1
+    assert ci_check(repo, tmp_path, monkeypatch, fake, "c/infra", "alice") == 0
+
+
+def test_pr_commit_logins_pages_through_compare(monkeypatch: pytest.MonkeyPatch):
+    shas = [f"{i:040d}" for i in range(260)]
+    fake = FakeGitHub(shas, {s: "bob" for s in shas[:-1]})
+    monkeypatch.setattr(lg.urllib.request, "urlopen", fake)
+    logins = lg.pr_commit_logins("o/r", "b", "h", "t", 260)
+    assert len(logins) == 260 and logins[shas[0]] == "bob" and logins[shas[-1]] is None
+    assert [u.rsplit("/", 1)[1] for u in fake.urls] == [f"b...h?per_page=100&page={p}" for p in (1, 2, 3)]
+    with pytest.raises(lg.GitHubError, match="listed 260 commits"):
+        lg.pr_commit_logins("o/r", "b", "h", "t", 261)
+
+
+@pytest.mark.parametrize("login", ["mallory", None, "missing"])
+def test_commit_with_no_team_login_fails_in_ci_mode(repo: Path, login: str | None):
+    # Before: a commit GitHub links to no team login counted as the PR's (here the author's) team.
+    on_branch(repo, "c/p1b")
+    commit(repo, {"src/orch/commander/validate.py": "V = 2\n"}, STRANGER)
+    logins = {} if login == "missing" else {head_sha(repo): login}
+    report = lg.check_pr(lg.load_map(LANES), lg.Git(repo), "main", "HEAD", "c/p1b", "alice", logins, REVIEW)
+    assert any("cannot tell which team" in v for v in report.violations), report.violations
+
+
+@pytest.mark.parametrize(("login", "fails"), [("mallory", True), (None, False)])
+def test_a_team_email_counts_only_for_a_commit_github_linked_to_no_login(
+    repo: Path, login: str | None, fails: bool
+):
+    # Before: a login in no team still passed when the commit claimed a team email. A login
+    # is GitHub's evidence; the team emails stand in only where GitHub linked no account.
+    on_branch(repo, "c/p1b")
+    commit(repo, {"src/orch/commander/validate.py": "V = 2\n"}, ALICE)
+    report = lg.check_pr(
+        lg.load_map(LANES), lg.Git(repo), "main", "HEAD", "c/p1b", "alice", {head_sha(repo): login}, REVIEW
+    )
+    assert any("cannot tell which team" in v for v in report.violations) is fails, report.violations
+
+
+@pytest.mark.parametrize(
+    ("branch", "author", "path", "team"),
+    [
+        ("a/a1/x", "alice", "src/orch/commander/validate.py", "a"),
+        ("b/b1/x", "bob", "src/orch/commander/views.py", "b"),
+        ("c/x", "bob", "src/orch/commander/views.py", "b"),
+    ],
+)
+def test_agent_login_counts_as_the_prs_team(repo: Path, branch: str, author: str, path: str, team: str):
+    on_branch(repo, branch)
+    commit(repo, {path: BASE_FILES[path] + "X = 2\n"}, AGENT)
+    logins = {head_sha(repo): "claude"}
+    report = lg.check_pr(
+        lg.load_map(AGENT_LANES), lg.Git(repo), "main", "HEAD", branch, author, logins, REVIEW
+    )
+    assert report.ok, report.violations
+    assert f"1 commit(s) by the agent login 'claude': counted as team {team}, the PR's team" in report.notes
+    report = lg.check_pr(lg.load_map(LANES), lg.Git(repo), "main", "HEAD", branch, author, logins, REVIEW)
+    assert any("'claude' is in no team" in v for v in report.violations)  # not listed: fails
+
+
+def test_agent_commit_on_a_c_branch_stays_in_the_authors_lanes(repo: Path):
+    on_branch(repo, "c/x")
+    commit(repo, {"src/orch/commander/validate.py": "V = 2\n"}, AGENT)
+    logins = {head_sha(repo): "claude"}
+    report = lg.check_pr(lg.load_map(AGENT_LANES), lg.Git(repo), "main", "HEAD", "c/x", "bob", logins, REVIEW)
+    assert any("validate.py: lane 'a1' belongs to Team A" in v for v in report.violations)
+
+
+def test_local_check_labels_the_stand_in_team(repo: Path):
+    on_branch(repo, "c/infra")
+    commit(repo, {".github/x.yml": "a: 1\n"}, STRANGER)
+    report = check(repo, "c/infra", "alice")
+    assert report.ok
+    assert any("local check" in n and "counted as team a" in n for n in report.notes)
+
+
+def test_agent_logins_are_not_team_logins():
+    with pytest.raises(lg.LaneMapError, match="agent_logins"):
+        lg.load_map(LANES.replace("[settings]", '[settings]\nagent_logins = ["Alice"]'))
