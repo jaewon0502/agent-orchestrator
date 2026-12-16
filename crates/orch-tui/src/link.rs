@@ -42,12 +42,14 @@ mod diagnosis;
 mod doctor;
 mod feedback;
 mod folder;
+mod inspect;
 mod peek;
 mod proof;
 mod proof_failure;
 mod screenshot;
 mod session;
 mod settings;
+mod skills;
 mod validate;
 mod watch;
 mod workflow;
@@ -74,6 +76,8 @@ pub enum LinkError {
     UnknownQuery,
     ReadOnly,
     InvalidAction,
+    /// The selected content changed locally before a skill approval could be sent.
+    StaleSkills,
     NoConfirmation,
     Expired,
 }
@@ -403,8 +407,14 @@ impl<C: EngineClient> EngineLink<C> {
         }
         let minimum = validate::check(current, request, menu)?;
         let confirmation = self.setting_confirmation(request, minimum)?;
-        if let ActionParams::Phase0Start { folder_choice, .. } = &request.params {
-            self.check_start_folder(folder_choice)?;
+        match &request.params {
+            ActionParams::SkillsConfirm { .. } | ActionParams::SkillSetExcluded { .. } => {
+                self.check_skills(request)?
+            }
+            ActionParams::Phase0Start { folder_choice, .. } => {
+                self.check_start_folder(folder_choice)?
+            }
+            _ => {}
         }
         if let ActionParams::ProofRerun { bundle_id } | ActionParams::ProofFixCard { bundle_id } =
             &request.params
@@ -480,6 +490,7 @@ impl<C: EngineClient> EngineLink<C> {
         let reply = self.client.act(request);
         let response = self.receive(reply)?;
         if response.request_id != request.request_id
+            || matches!(&request.params, ActionParams::CliRecheck { harness } if !inspect::valid_recheck(harness, &response))
             || !confirmation.allows(&response)
             || (request.action != ActionKind::ProofOpen
                 && matches!(
