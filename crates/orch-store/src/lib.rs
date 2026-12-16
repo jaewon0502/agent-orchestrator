@@ -10,6 +10,7 @@ pub mod canon;
 pub mod db;
 pub mod error;
 pub mod read;
+pub mod v4;
 pub mod write;
 
 pub use db::{SCHEMA_VERSION, migrate, open, open_read_only, user_version, write};
