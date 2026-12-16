@@ -817,12 +817,27 @@ fn static_rule_failure_counts_once_and_never_stores_the_changed_line() {
 }
 
 #[test]
-fn incomplete_ast_runner_or_full_test_work_remains_pending_without_a_strike() {
-    for (name, criteria, full) in [
-        ("mod.py", false, false),
-        ("notes.txt", true, false),
-        ("notes.txt", false, true),
-    ] {
+fn a_clean_python_module_passes_the_static_stage_as_the_reference_does() {
+    let mut spec = chore(CARD);
+    spec.owns_paths = vec!["mod.py".into()];
+    let f = Registered::with_card(spec);
+    assert_eq!(
+        f.run(
+            WRITER,
+            Action::Change("mod.py", "value = 1", false),
+            &mut available
+        )
+        .unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(f.check().unwrap(), Turn::Judging);
+    assert_eq!(f.records(), 1);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn incomplete_runner_or_full_test_work_remains_pending_without_a_strike() {
+    for (name, criteria, full) in [("notes.txt", true, false), ("notes.txt", false, true)] {
         let mut spec = chore(CARD);
         spec.owns_paths = vec![name.into()];
         if criteria {
