@@ -312,3 +312,57 @@ fn case_folding_matches_python_for_every_code_point() {
     }
     assert!(checked > 1_000_000);
 }
+
+#[test]
+fn pyproject_toml_rejects_bom_and_toml_1_1_extensions_like_tomllib() {
+    let base = br#"tool.pytest.ini_options = {addopts = "-q"}"#;
+    let trailing_comma = br#"tool.pytest.ini_options = {addopts = "-q",}"#;
+    let bom = b"\xef\xbb\xbftool.pytest.ini_options = {addopts = \"-q\"}";
+    let hex_escape = br#"tool.pytest.ini_options = {addopts = "\x2dq"}"#;
+    let esc_escape = br#"tool.pytest.ini_options = {addopts = "\eq"}"#;
+    let inline_nl = b"tool.pytest.ini_options = {\naddopts = \"-q\"\n}";
+    let no_seconds = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 12:30\n";
+
+    // Any difference where one side is rejected by Python tomllib (TOML 1.0) counts as a change.
+    for rejected in [
+        &trailing_comma[..],
+        &bom[..],
+        &hex_escape[..],
+        &esc_escape[..],
+        &inline_nl[..],
+        &no_seconds[..],
+    ] {
+        assert!(
+            p::pyproject_protected_change(Some(base), Some(rejected)),
+            "{:?}",
+            String::from_utf8_lossy(rejected)
+        );
+        assert!(
+            p::pyproject_protected_change(Some(rejected), Some(base)),
+            "reverse {:?}",
+            String::from_utf8_lossy(rejected)
+        );
+        // Identical raw bytes remain unchanged even when unparseable.
+        assert!(!p::pyproject_protected_change(
+            Some(rejected),
+            Some(rejected)
+        ));
+    }
+
+    // Control cases: whitespace-only change and unprotected value change stay false; protected change is true.
+    let ws = br#"tool.pytest.ini_options = {  addopts = "-q"  }
+"#;
+    let other_changed =
+        b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.ruff]\nline-length = 100\n";
+    let value_changed = br#"tool.pytest.ini_options = {addopts = "-v"}"#;
+    assert!(!p::pyproject_protected_change(Some(base), Some(base)));
+    assert!(!p::pyproject_protected_change(Some(base), Some(ws)));
+    assert!(!p::pyproject_protected_change(
+        Some(base),
+        Some(other_changed)
+    ));
+    assert!(p::pyproject_protected_change(
+        Some(base),
+        Some(value_changed)
+    ));
+}

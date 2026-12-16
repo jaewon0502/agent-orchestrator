@@ -1226,6 +1226,218 @@ pub(crate) fn toml_py_eq(a: &toml::Value, b: &toml::Value) -> bool {
     a.py_eq(b)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlContainer {
+    InlineTable,
+    Array,
+}
+
+/// Checks that `text` uses only TOML 1.0.0 syntax accepted by Python's `tomllib`
+/// (rejecting UTF-8 BOM, TOML 1.1 `\xHH`/`\e` escapes, inline-table trailing commas,
+/// and inline-table newlines/comments).
+fn is_toml_1_0_syntax(text: &str) -> bool {
+    if text.starts_with('\u{feff}') {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut stack: Vec<TomlContainer> = Vec::new();
+    while i < len {
+        match bytes[i] {
+            b'#' => {
+                if stack.last() == Some(&TomlContainer::InlineTable) {
+                    return false;
+                }
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' if bytes[i..].starts_with(b"\"\"\"") => {
+                i += 3;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        let Some(&esc) = bytes.get(i) else {
+                            return false;
+                        };
+                        match esc {
+                            b'b' | b't' | b'n' | b'f' | b'r' | b'"' | b'\\' | b'u' | b'U' => {
+                                i += 1;
+                            }
+                            b' ' | b'\t' | b'\r' | b'\n' => {
+                                // TOML 1.0 line-ending backslash: optional spaces/tabs then newline.
+                                while i < len && matches!(bytes[i], b' ' | b'\t') {
+                                    i += 1;
+                                }
+                                if i < len && bytes[i] == b'\r' {
+                                    i += 1;
+                                }
+                                if i >= len || bytes[i] != b'\n' {
+                                    return false;
+                                }
+                                i += 1;
+                            }
+                            _ => return false,
+                        }
+                    } else if bytes[i..].starts_with(b"\"\"\"") {
+                        let mut quotes = 0usize;
+                        while i + quotes < len && bytes[i + quotes] == b'"' {
+                            quotes += 1;
+                        }
+                        if quotes > 5 {
+                            return false;
+                        }
+                        i += quotes;
+                        closed = true;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'"' => {
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 1;
+                            let Some(&esc) = bytes.get(i) else {
+                                return false;
+                            };
+                            if !matches!(
+                                esc,
+                                b'b' | b't' | b'n' | b'f' | b'r' | b'"' | b'\\' | b'u' | b'U'
+                            ) {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b'\n' | b'\r' => return false,
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'\'' if bytes[i..].starts_with(b"'''") => {
+                i += 3;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i..].starts_with(b"'''") {
+                        let mut quotes = 0usize;
+                        while i + quotes < len && bytes[i + quotes] == b'\'' {
+                            quotes += 1;
+                        }
+                        if quotes > 5 {
+                            return false;
+                        }
+                        i += quotes;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'\'' => {
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    match bytes[i] {
+                        b'\'' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b'\n' | b'\r' => return false,
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'{' => {
+                stack.push(TomlContainer::InlineTable);
+                i += 1;
+            }
+            b'}' => {
+                if stack.pop() != Some(TomlContainer::InlineTable) {
+                    return false;
+                }
+                i += 1;
+            }
+            b'[' => {
+                stack.push(TomlContainer::Array);
+                i += 1;
+            }
+            b']' => {
+                if stack.pop() != Some(TomlContainer::Array) {
+                    return false;
+                }
+                i += 1;
+            }
+            b',' => {
+                i += 1;
+                if stack.last() == Some(&TomlContainer::InlineTable) {
+                    let mut j = i;
+                    while j < len && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'}') {
+                        return false;
+                    }
+                }
+            }
+            b'\n' | b'\r' => {
+                if stack.last() == Some(&TomlContainer::InlineTable) {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    stack.is_empty()
+}
+
+/// TOML 1.0.0 requires seconds on every time or datetime; TOML 1.1 made `second` optional.
+fn has_v1_1_time_without_seconds(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Datetime(dt) => dt.time.is_some_and(|t| t.second.is_none()),
+        toml::Value::Array(items) => items.iter().any(has_v1_1_time_without_seconds),
+        toml::Value::Table(map) => map.values().any(has_v1_1_time_without_seconds),
+        _ => false,
+    }
+}
+
+/// Parse TOML bytes with TOML 1.0.0 strictness matching Python's `tomllib`.
+pub(crate) fn parse_toml_v1_0(bytes: &[u8]) -> Option<toml::Table> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !is_toml_1_0_syntax(text) {
+        return None;
+    }
+    let table: toml::Table = toml::from_str(text).ok()?;
+    if table.values().any(has_v1_1_time_without_seconds) {
+        return None;
+    }
+    Some(table)
+}
+
 fn map_eq<V: PyEq>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -> bool {
     a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| v.py_eq(w)))
 }
@@ -1237,8 +1449,7 @@ fn test_tables(text: Option<&[u8]>) -> Option<BTreeMap<String, toml::Value>> {
     let Some(bytes) = text else {
         return Some(BTreeMap::new());
     };
-    let text = std::str::from_utf8(bytes).ok()?;
-    let data: toml::Table = toml::from_str(text).ok()?;
+    let data = parse_toml_v1_0(bytes)?;
     let mut out = BTreeMap::new();
     if let Some(toml::Value::Table(tool)) = data.get("tool") {
         for (key, value) in tool {
