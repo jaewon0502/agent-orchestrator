@@ -33,14 +33,14 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use orch_contract::{
     ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES, TextOrigin,
     UxEvent,
 };
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::wire::{
@@ -109,10 +109,14 @@ impl PeerContext {
 }
 
 /// Printable characters only, at most [`NAME_MAX`], trimmed; `None` when nothing is left.
+/// Python's non-printable set: every `C*` and `Z*` category except the ASCII space.
+static NOT_PRINTABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{C}\p{Z}&&[^ ]]").expect("static pattern"));
+
 fn safe_name(s: &str) -> Option<String> {
     let kept: String = s
         .chars()
-        .filter(|c| *c == ' ' || !(c.is_control() || c.is_whitespace()))
+        .filter(|c| !NOT_PRINTABLE.is_match(c.encode_utf8(&mut [0; 4])))
         .take(NAME_MAX)
         .collect();
     let kept = kept.trim();
@@ -1283,6 +1287,11 @@ mod tests {
             Some("Codex[31m")
         );
         assert_eq!(safe_name("\u{7}\t"), None);
+        // Format, private-use, unassigned and non-ASCII spaces are not printable.
+        assert_eq!(
+            safe_name("Co\u{202e}dex\u{200b}\u{e000}\u{378}\u{a0}x").as_deref(),
+            Some("Codexx")
+        );
         assert_eq!(safe_name(&"a".repeat(50)).unwrap().len(), NAME_MAX);
     }
 
