@@ -125,12 +125,20 @@ pub struct Stopped {
     pub stop_id: i64,
 }
 
-/// Record a stop. A full stop (`scope` "all") takes no target; a card or offering stop
-/// needs one that exists, a vendor stop any target. `running` is how many attempts are
-/// running, recorded in a full stop's event.
+/// The vendors a vendor stop may name: the reference's `control.schema.VENDORS`, and
+/// `openai`, the vendor of the Codex adapter, which the port runs and the reference does not.
+pub const STOP_VENDORS: &[&str] = &["anthropic", "google", "openai"];
+
+/// Record a stop. As the reference checks a request before it stops anything
+/// (`human.protocol._scope_target`), a full stop (`scope` "all") names no target and a
+/// partial stop names one: a card or an offering that exists, or a vendor in
+/// [`STOP_VENDORS`]. `running` is how many attempts are running, recorded in a full stop's
+/// event.
 ///
 /// # Errors
-/// [`ControlError::BadRequest`], [`ControlError::NotFound`], or a database failure.
+/// [`ControlError::BadRequest`] for an unknown scope, a full stop with a target, a partial
+/// stop without one or an unknown vendor; [`ControlError::NotFound`] for a card or offering
+/// that does not exist; or a database failure.
 pub fn stop(
     tx: &Transaction<'_>,
     scope: &str,
@@ -139,27 +147,29 @@ pub fn stop(
     now: f64,
 ) -> Result<Stopped, ControlError> {
     let scope = StopScope::parse(scope).ok_or(ControlError::BadRequest("unknown stop scope"))?;
-    let (subjects, payload, target) = if scope == StopScope::All {
-        // The reference ignores a target on a full stop.
-        let payload = json!({ "reason": HUMAN_STOP_REASON, "attempts": running });
-        (subjects_of("all"), payload, None)
-    } else {
-        // As the reference: a card or offering stop with no target finds nothing.
-        let exists = match (scope, target) {
-            (StopScope::Card, Some(t)) => read::get_card(tx, t)?.is_some(),
-            (StopScope::Offering, Some(t)) => read::offering_exists(tx, t)?,
-            (StopScope::Card | StopScope::Offering, None) => false,
-            _ => true,
-        };
-        if !exists {
+    let target = match (scope, target) {
+        (StopScope::All, None) => None,
+        (StopScope::All, Some(_)) => {
+            return Err(ControlError::BadRequest("a full stop names no target"));
+        }
+        (_, None) => return Err(ControlError::BadRequest("a partial stop needs a target")),
+        (StopScope::Vendor, Some(t)) if !STOP_VENDORS.contains(&t) => {
+            return Err(ControlError::BadRequest("unknown vendor"));
+        }
+        (StopScope::Card, Some(t)) if read::get_card(tx, t)?.is_none() => {
             return Err(ControlError::NotFound);
         }
-        let target = target.ok_or(ControlError::BadRequest("a partial stop needs a target"))?;
-        (
-            subjects_of(scope.as_str()),
-            json!({ "target": target }),
-            Some(target),
-        )
+        (StopScope::Offering, Some(t)) if !read::offering_exists(tx, t)? => {
+            return Err(ControlError::NotFound);
+        }
+        (_, Some(t)) => Some(t),
+    };
+    let (subjects, payload) = match target {
+        None => (
+            subjects_of("all"),
+            json!({ "reason": HUMAN_STOP_REASON, "attempts": running }),
+        ),
+        Some(t) => (subjects_of(scope.as_str()), json!({ "target": t })),
     };
     let stop_id = store::add_stop(tx, scope, target, now)?;
     let Value::Object(payload) = payload else {
@@ -247,7 +257,12 @@ pub fn act(
     // A refused stop must leave nothing behind, so the transaction is rolled back on it.
     let mut refused = None;
     let outcome = match &req.params {
-        // The reference's pause ignores its scope and target.
+        // The reference's pause takes no arguments: it pauses the whole queue, which an
+        // action writes as scope "all" with no target. Anything narrower is refused rather
+        // than taken for a pause of everything.
+        ActionParams::Pause { scope, target } if scope != "all" || target.is_some() => {
+            return Some(Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest)));
+        }
         ActionParams::Pause { .. } => orch_store::write(conn, |tx| {
             pause(tx, now)
                 .map(|_| ())
@@ -265,8 +280,8 @@ pub fn act(
         (Err(_), Some(ControlError::NotFound)) => {
             Ok(rejected(id, "not_found", MessageKey::ErrorNotFound))
         }
-        // An unknown scope, a missing target, or a target the event log refuses
-        // (not ASCII, or not a name).
+        // An unknown scope, a target where none or another belongs, or a target the event
+        // log refuses (not ASCII, or not a name).
         (Err(_), Some(ControlError::BadRequest(_) | ControlError::Emit(_))) => {
             Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest))
         }
@@ -348,6 +363,34 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_narrower_than_the_queue_is_refused() {
+        let (_d, mut conn) = db();
+        for (scope, target) in [
+            ("card", Some("C00001")),
+            ("card", None),
+            ("vendor", Some("openai")),
+            ("all", Some("C00001")),
+            ("", None),
+        ] {
+            let out = act(
+                &mut conn,
+                &request(ActionParams::Pause {
+                    scope: scope.into(),
+                    target: target.map(str::to_string),
+                }),
+                0,
+                10.0,
+            )
+            .expect("handled")
+            .expect("answered");
+            assert_eq!(out.status, ActionStatus::Rejected, "{scope} {target:?}");
+            assert_eq!(out.error.expect("error").code, "bad_request");
+        }
+        assert!(!paused(&conn).expect("paused"));
+        assert!(events(&conn).is_empty());
+    }
+
+    #[test]
     fn pause_sets_the_key_once_and_records_one_event() {
         let (_d, mut conn) = db();
         assert!(!paused(&conn).expect("paused"));
@@ -403,8 +446,18 @@ mod tests {
     #[test]
     fn stop_all_records_the_reason_key_and_the_running_count() {
         let (_d, mut conn) = db();
-        // The reference ignores a target on a full stop.
-        let out = act(&mut conn, &stop_req("all", Some("x")), 3, 5.0)
+        // As the reference's request check: a full stop names no target, and a refused one
+        // records nothing.
+        for target in ["C00001", "", "openai"] {
+            let out = act(&mut conn, &stop_req("all", Some(target)), 3, 4.0)
+                .expect("handled")
+                .expect("answered");
+            assert_eq!(out.status, ActionStatus::Rejected, "{target:?}");
+            assert_eq!(out.error.expect("error").code, "bad_request");
+        }
+        assert!(stops(&conn).is_empty());
+        assert!(events(&conn).is_empty());
+        let out = act(&mut conn, &stop_req("all", None), 3, 5.0)
             .expect("handled")
             .expect("ok");
         assert_eq!(out.status, ActionStatus::Done);
@@ -428,14 +481,19 @@ mod tests {
         add_offering(&conn, "claude-opus");
         let cases = [
             ("card", Some("c-00001"), Some("not_found")),
-            ("card", None, Some("not_found")),
+            ("card", None, Some("bad_request")),
             ("offering", Some("nope"), Some("not_found")),
-            ("offering", None, Some("not_found")),
+            ("offering", None, Some("bad_request")),
             ("vendor", None, Some("bad_request")),
             ("galaxy", Some("x"), Some("bad_request")),
             ("vendor", Some("caf\u{e9}"), Some("bad_request")),
+            ("vendor", Some(""), Some("bad_request")),
+            ("vendor", Some("unknown-vendor"), Some("bad_request")),
+            ("vendor", Some("Anthropic"), Some("bad_request")),
             ("offering", Some("claude-opus"), None),
             ("vendor", Some("openai"), None),
+            ("vendor", Some("anthropic"), None),
+            ("vendor", Some("google"), None),
         ];
         for (scope, target, want) in cases {
             let out = act(&mut conn, &stop_req(scope, target), 0, 7.0)
@@ -455,10 +513,12 @@ mod tests {
             vec![
                 ("offering".to_string(), Some("claude-opus".to_string())),
                 ("vendor".to_string(), Some("openai".to_string())),
+                ("vendor".to_string(), Some("anthropic".to_string())),
+                ("vendor".to_string(), Some("google".to_string())),
             ]
         );
         let ev = events(&conn);
-        assert_eq!(ev.len(), 2);
+        assert_eq!(ev.len(), 4);
         assert_eq!(ev[0].2, r#"{"scope":"offering"}"#);
         assert_eq!(ev[0].3, r#"{"target":"claude-opus"}"#);
         let last: i64 = conn
@@ -466,7 +526,7 @@ mod tests {
                 r.get(0)
             })
             .expect("counter");
-        assert_eq!(last, 2);
+        assert_eq!(last, 4);
     }
 
     #[test]
