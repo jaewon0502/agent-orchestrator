@@ -172,6 +172,10 @@ fn a_visible_candidate_only_fills_a_matching_prefix_at_the_end() {
         "queries": {"autocomplete": [
             {"source":"goal","label":{"key":"autocomplete.goal"},"text":"목표 G1"},
             {"source":"worker","label":{"key":"autocomplete.goal"},"text":"목표 G2"},
+            {"source":"goal","label":{"key":"autocomplete.recent"},"text":"목표 G3"},
+            {"source":"goal","label":{"key":"autocomplete.goal","args":{"id":"G4"}},"text":"목표 G4"},
+            {"source":"goal","label":{"key":"autocomplete.goal",
+                "text_args":{"note":{"origin":"worker","text":"extra","tainted":true}}},"text":"목표 G5"},
             {"source":"goal","label":{"key":"autocomplete.goal"},"text":"목표\n!"},
             {"source":"goal","label":{"key":"autocomplete.goal"},"text":"문장"}
         ]}
