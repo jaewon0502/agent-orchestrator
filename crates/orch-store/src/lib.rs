@@ -8,6 +8,8 @@
 pub mod db;
 pub mod error;
 pub mod read;
+pub mod v4;
 
 pub use db::{SCHEMA_VERSION, migrate, open, open_read_only, user_version, write};
 pub use error::StoreError;
+pub use rusqlite::{Connection, Transaction};
