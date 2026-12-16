@@ -115,6 +115,35 @@ fn committed_jamo_are_only_shortcuts_in_navigation_and_escape_restores_the_enter
 }
 
 #[test]
+fn held_ctrl_h_deletes_whole_typed_and_pasted_syllables_in_both_editors() {
+    let mut s = Session::new();
+    s.type_text("/");
+    for search in [false, true] {
+        if search {
+            assert_eq!(s.send(ctrl('p')), Intent::None);
+        }
+        s.type_text("앞한");
+        assert_eq!(s.send(Event::Paste("글".into())), Intent::None);
+        for (kind, expected) in [
+            (KeyEventKind::Press, "앞한"),
+            (KeyEventKind::Repeat, "앞"),
+            (KeyEventKind::Release, "앞"),
+        ] {
+            let bs = KeyEvent::new_with_kind(Char('h'), M::CONTROL, kind);
+            assert_eq!(s.send(Event::Key(bs)), Intent::None);
+            let editor = if search {
+                s.ui.palette().unwrap().query()
+            } else {
+                s.ui.draft()
+            };
+            assert_eq!(editor.text(), expected);
+        }
+    }
+    assert_eq!(s.ui.draft().text(), "앞");
+    assert!(s.link.client_mut().requests().is_empty());
+}
+
+#[test]
 fn mouse_reentry_and_reverse_tab_restore_the_original_pane_without_dropping_text() {
     let mut s = Session::new();
     s.ui.mouse.set_region(Focus::Cards, AREA, "카드", false);

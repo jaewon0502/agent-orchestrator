@@ -498,6 +498,12 @@ impl Interaction {
         }
         let typing = self.modal == Some(Modal::Commands)
             || (self.modal.is_none() && self.home.focus() == Focus::Input);
+        // Normalize BS before filtering repeats so holding it works like DEL.
+        let (code, modifiers) = if typing && modifiers == M::CONTROL && code == Char('h') {
+            (Backspace, M::NONE)
+        } else {
+            (code, modifiers)
+        };
         let movement = matches!(
             code,
             Up | Down | Left | Right | Home | End | PageUp | PageDown
@@ -511,12 +517,6 @@ impl Interaction {
         {
             return Intent::None;
         }
-        // Some terminals encode Backspace as BS (Ctrl+H) instead of DEL.
-        let (code, modifiers) = if typing && modifiers == M::CONTROL && code == Char('h') {
-            (Backspace, M::NONE)
-        } else {
-            (code, modifiers)
-        };
         if modifiers == M::CONTROL && code == Char('c') {
             return self.interrupt(now);
         }
