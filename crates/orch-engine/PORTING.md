@@ -53,7 +53,22 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 
 **S5a. P1a 관리 루프 조립 (`a2`).** `attempt`, `pipeline`, `judge`, `manager/`(core, schedule, checking, judging, merging, ops, recovery, repos, places, setup_checks, watch)를 3절 구조로 조립한다. 가짜 CLI(Rust)로 `tests/e2e/`의 P1a 핵심 흐름(수동 카드 접수 → 검사 → 판정 → 병합 큐 → `main` 병합)을 Rust 결합 시험으로 옮겨 통과시킨다.
 
-**S5b. V4 스키마와 v5 화면 0~5·품질 전략 백엔드, 결합 지점 2 (V4는 `c/`, 구현은 `a2`).** 먼저 `c/` PR로 `crates/orch-store/migrations/`에 V4 이전(§32.1)을 넣고, `a2`에서 Python 참조가 없는 v5 백엔드(§28.3)를 채운다: `phase0/`(intake, `folder` 질의, 역질문, `Blueprint`, Seed 커밋, 환경 준비, `Planner Lite`), `quota`(`quota_observations` + `derive_limit_row` + AIMD), `skills/`, `parser_model`·`estimate`·`activity`, `ConfirmChallenge`와 `ux_act`·`ux_query` 나머지 핸들러, `landing`·`briefing`·`doctor`, 품질 전략(`playbooks`, `seed/guardrails`, `proof/`, `checks/{smoke,metric,artifact,gate_weakening,ratchet,deslop}`, `oneway`, `featuremap`, `lessons`, 전제 재점검, arena, `hillclimb` `NegativeResult`). 가짜 CLI(Rust)로 목표 하나가 화면 0부터 `main` 병합과 화면 5(착지·브리핑)까지 가고, `crates/orch-mock/scenarios/`를 실제 엔진에 재생하는 결합 시험(`crates/orch/tests/coupling*.rs`, DESIGN §29 경계 시험 3)이 통과하면 결합 지점 2 완료다.
+**S5b. V4 스키마와 v5 화면 0~5·품질 전략 백엔드, 결합 지점 2.** Python 참조가 없는 v5 백엔드(§28.3)를 채운다: `phase0/`(intake, `folder` 질의, 역질문, `Blueprint`, Seed 커밋, 환경 준비, `Planner Lite`), `quota`(`quota_observations` + `derive_limit_row` + AIMD), `skills/`, `parser_model`·`estimate`·`activity`, `ConfirmChallenge`와 `ux_act`·`ux_query` 나머지 핸들러, `landing`·`briefing`·`doctor`, 품질 전략(`playbooks`, `seed/guardrails`, `proof/`, `checks/{smoke,metric,artifact,gate_weakening,ratchet,deslop}`, `oneway`, `featuremap`, `lessons`, 전제 재점검, arena, `hillclimb` `NegativeResult`). 2026-12-16 결정([결정 기록](../../docs/DECISIONS_2026-12-09.md) 7절)으로 2-alpha와 2-beta 두 단계로 나눈다. 시나리오별 경계는 결정 기록 7절 4번 표에 있다.
+
+- **V4 이전 (`c/`, 팀 A).** DDL은 #149가 `crates/orch-store/migrations/`에 넣는다. 팀 A의 새 표 DAO 초안(a2)과 대조한 뒤 병합한다. 이전을 켜는 일은 #97·#149 뒤 `c/db-v4-wire`가 하며 #94를 기다리지 않는다. 스키마 3 DB를 처음 4로 올릴 때 경고하고, WAL까지 든 한 시점 백업을 먼저 만든다. 백업이 실패하면 업그레이드도 관리 프로그램 시작도 하지 않고 스키마 3으로 둔다(결정 기록 7절 5번).
+- **2-alpha (팀 A, a2. 공유 파일이 섞이면 `c/`).** MVP에 꼭 필요한 것만 넣는다. 가짜 CLI 목표 하나가 화면 0부터 역질문, 설계안, 준비, 계획, 작업·검사·판정·병합, M1 미리 보기를 지나 화면 5(브리핑, 착지)까지 간다. 들어가는 것:
+  - `phase0/` 전체(화면 0~3). 플레이북은 `feature`·`prototype`·`bugfix` 틀과 신호로 고르는 자동 선택만 넣는다.
+  - 가벼운 `quota`(관측 기록과 `derive_limit_row`), `activity`, 2-alpha 화면이 쓰는 `ux_act`·`ux_query`와 `ConfirmChallenge`.
+  - CLI 구동 증거, 증거 묶음과 그 게이트(CLI 스모크, CLI 형태 M1 미리 보기), 완료 브리핑.
+  - `landing`(착지와 되돌리기. 병합 큐에 되돌림 종류를 더한다)과 `doctor`.
+  - 정책 파이프라인(control 폴더 틀과 기본 루브릭, 정책 스냅숏 기록).
+  - 기본 복구(포그라운드 임대를 잃었을 때 멈춤, 복구 배너, `recovery_resume`, `exit_choice`, 복구에 필요한 최소한의 away 브리핑).
+  - 설정 읽기·쓰기와 X8 약화 판정, 검증 몫의 `role_tag`·`verify_share`.
+
+  팀 B 몫은 따로 연다. Codex 도구 이름과 화면 동사의 대응, Codex 계획 호출의 `json_schema`는 b2이고, 확인 정책의 화면 후속과 스냅숏 수락은 b3이다. 해당 엔진 PR의 'Requests to other lanes'에 적는다. 결함 목록에서 2-alpha PR이 옮기거나 고치는 모듈의 항목은 그 PR에서 함께 고친다. 합격선은 MVP 핵심 흐름 시나리오(화면 0~5, 착지·되돌리기·복구·설정·doctor·CLI 증거)를 실제 엔진에 붙인 결합 시험이 `main`에서 통과하는 것이다. 2-alpha 엔진 PR이 모두 `main`에 들어가고, 이 결합 시험이 통과하고, 열린 팀 A 엔진 브랜치가 없으면 #94를 병합한다.
+- **2-beta (#94 뒤 팀 B, b4).** 나머지 U49~U57 품질 백엔드다. 나머지 플레이북과 수동 선택, `seed/guardrails`와 래칫, HTTP·metric·artifact 검사, 웹 증거, `gate_weakening`, `deslop`, `oneway`, `featuremap`, `lessons`와 규칙 발동 기록, 전제 재점검, arena, `hillclimb`가 여기에 든다. 남은 운영 백엔드도 함께 간다. 전체 away·morning 브리핑, 데몬 승격과 알림, 비밀값 쓰기와 `cred_connect`, 패키지 요청·envcache 전체·피드백, `parser_model`과 라우터 선택, 스킬 매처, quota AIMD·예약·예측, `autocomplete`, CLI 따라가기가 그것이다. 합격선은 공식 Mock 시나리오 73개(2026-12-16 `main` 기준) 전부가 실제 엔진 결합 시험으로 통과하는 것이다. U49~U57 가운데 v1.1로 빼는 항목이 생기면 이 합격선을 함께 고친다. 결함 목록의 남은 항목도 b4가 처리한다.
+
+결합 시험(`crates/orch/tests/coupling*.rs`, DESIGN §29 경계 시험 3)은 `crates/orch-mock/scenarios/`를 실제 엔진과 가짜 CLI에 재생한다. 2-alpha 동안 결합 시험과 공식 Mock 시나리오는 팀 A가 맡는다. 화면 렌더링 단언과 스냅숏은 팀 B의 b3 시험에 둔다. 새 시나리오나 단언이 필요하면 팀 B가 'Requests to other lanes'에 적고 팀 A가 넣는다. [CONTRIBUTING.md](../../CONTRIBUTING.md)의 결합 지점 2(가짜 CLI로 목표 하나가 화면 0부터 화면 5까지)는 2-alpha 결합 시험이 보여 주고, 공식 시나리오 전부의 재생은 2-beta 합격선이다.
 
 **S6. 결합 지점 3, 실제 CLI.** 유료 시험은 사람이 자기 계정으로 돌린다. 이것이 끝나면 Python 판을 지우는 PR을 따로 낸다([RUST_ARCHITECTURE.md](../../docs/RUST_ARCHITECTURE.md) 7절).
 
@@ -141,5 +156,5 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 - `orch-store`(S1): Python이 이전을 적용한 DB와 Rust가 적용한 DB의 `sqlite_master`가 같은지 본다.
 - 결합 지점 1 불변식(S2a·S2b): 비테스트 엔진 소스의 한글 리터럴 금지 시험(R5), DESIGN §29 경계 시험 2(`orch stop`·`orch status --json` PTY 경로 시험), §27.6 리듀서 일치 시험("스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏"), O3 투영 일치 시험("DB 재구성 == 메모리 투영").
 - 어댑터(S4): `tests/fixtures/recorded/`의 녹화 출력. CLI가 실제로 낸 글이라 그대로 쓴다.
-- 결합 지점 2(S5b): `crates/orch-mock/scenarios/`를 실제 엔진과 가짜 CLI에 재생하는 결합 시험(`crates/orch/tests/coupling*.rs`, DESIGN §29 경계 시험 3). 각 결합 지점의 `coupling*` 시험이 `main`에서 통과해야 다음 지점으로 간다.
+- 결합 지점 2(S5b): `crates/orch-mock/scenarios/`를 실제 엔진과 가짜 CLI에 재생하는 결합 시험(`crates/orch/tests/coupling*.rs`, DESIGN §29 경계 시험 3). 2-alpha는 MVP 핵심 흐름 시나리오, 2-beta는 공식 시나리오 전부가 합격선이다. 착지·되돌리기 시나리오는 증거 행과 Git 초기 상태를 미리 준비하고 동작 응답, 뒤따르는 이벤트, 최종 Git 상태를 비교한다. `doctor_report`의 `idle_rules`는 저장된 마지막 진단 보고를 준비해 읽는다(결정 기록 7절 4번). 각 결합 지점의 `coupling*` 시험이 `main`에서 통과해야 다음 지점으로 간다.
 - 최적화(4절): 전후 숫자와 측정 방법이 PR 본문에 있어야 한다.
