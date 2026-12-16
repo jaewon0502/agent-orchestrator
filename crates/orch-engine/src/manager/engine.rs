@@ -1,0 +1,553 @@
+//! One repo, one writer. Commit the inputs to each external operation before
+//! handing it to a port. A later phase reads the result back from the store.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use orch_contract::ids::Kind;
+use orch_store::read::{self, AttemptRow, CardFilter, StopRow};
+use orch_store::work::{self, NewCard};
+use orch_store::write::{IdKind, kv_set};
+use orch_store::{Connection, StoreError, Transaction, write};
+use serde_json::{Value, json};
+
+use super::codec::{self, card_from_row, goal_from_row, spec_to_value};
+use super::ports::Ports;
+use super::{CommitError, rules};
+use crate::acceptance::{self, Pin, PinError};
+use crate::events::{self, EmitError, Level};
+use crate::gitops::{Canonical, CanonicalError, glob_text};
+use crate::intake::{self, IntakeInput, IntakeResult, LineageInfo};
+use crate::mergeq::{CandidateError, MAIN_REF};
+use crate::model::{Card, CardKind, CardSpec, CardState, GoalState, kind_str};
+use crate::router::Offering;
+
+pub(super) const LOCK: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+pub enum Error {
+    Store(StoreError),
+    Row(codec::Unreadable),
+    Git(CanonicalError),
+    Pin(PinError),
+    Candidate(CandidateError),
+    Commit(CommitError),
+    Invalid(&'static str),
+    NoteRequired,
+    Unchanged,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(e) => e.fmt(f),
+            Self::Row(e) => e.fmt(f),
+            Self::Git(e) => e.fmt(f),
+            Self::Pin(e) => e.fmt(f),
+            Self::Candidate(e) => e.fmt(f),
+            Self::Commit(e) => e.fmt(f),
+            Self::Invalid(s) => f.write_str(s),
+            Self::NoteRequired => f.write_str("forcing a release requires a note"),
+            Self::Unchanged => f.write_str("the inputs to the card problem have not changed"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+macro_rules! convert {
+    ($ty:ty, $variant:ident) => {
+        impl From<$ty> for Error {
+            fn from(e: $ty) -> Self {
+                Self::$variant(e)
+            }
+        }
+    };
+}
+convert!(StoreError, Store);
+convert!(codec::Unreadable, Row);
+convert!(CanonicalError, Git);
+convert!(PinError, Pin);
+convert!(CandidateError, Candidate);
+convert!(CommitError, Commit);
+
+pub(super) type Result<T> = std::result::Result<T, Error>;
+
+/// A synchronous manager for an already registered repository and applied routes.
+/// A tick gives work already in progress priority over new attempts.
+pub struct Engine<'a> {
+    pub(super) conn: &'a mut Connection,
+    pub(super) repo: &'a str,
+    pub(super) git: &'a Canonical,
+    pub(super) offerings: &'a [Offering],
+    pub(super) verifiers: &'a [Offering],
+    pub(super) ports: Ports<'a>,
+    pub(super) places: Option<super::places::Places<'a>>,
+    pub(super) retry_at: BTreeMap<String, f64>,
+    pub(super) stops: Vec<StopRow>,
+    unavailable: orch_store::routes::Unavailable,
+    pub(super) setup: super::setup::Setup,
+    pub(super) recovered: bool,
+    pub(super) git_failures: u32,
+    pub(super) probe_after: Option<f64>,
+}
+
+impl<'a> Engine<'a> {
+    pub fn new(
+        conn: &'a mut Connection,
+        repo: &'a str,
+        git: &'a Canonical,
+        offerings: &'a [Offering],
+        ports: Ports<'a>,
+    ) -> Self {
+        Self {
+            conn,
+            repo,
+            git,
+            offerings,
+            verifiers: offerings,
+            ports,
+            places: None,
+            retry_at: BTreeMap::new(),
+            stops: Vec::new(),
+            unavailable: Default::default(),
+            setup: Default::default(),
+            recovered: false,
+            git_failures: 0,
+            probe_after: None,
+        }
+    }
+
+    /// Supply a separate verify route. By default both roles use the same ordered list.
+    #[must_use]
+    pub fn with_verifiers(mut self, verifiers: &'a [Offering]) -> Self {
+        self.verifiers = verifiers;
+        self
+    }
+
+    #[must_use]
+    pub fn connection(&self) -> &Connection {
+        self.conn
+    }
+
+    pub(super) fn now(&self) -> f64 {
+        self.ports.clock.now()
+    }
+
+    pub(super) fn cards(&self) -> Result<Vec<Card>> {
+        read::list_cards(
+            self.conn,
+            CardFilter {
+                repo_id: Some(self.repo),
+                ..CardFilter::default()
+            },
+        )?
+        .iter()
+        .map(|r| Ok(card_from_row(r)?))
+        .collect()
+    }
+
+    pub(super) fn stopped(&self, scope: &str, id: &str) -> bool {
+        self.stops
+            .iter()
+            .any(|s| s.scope == "all" || (s.scope == scope && s.target.as_deref() == Some(id)))
+    }
+
+    pub(super) fn available(&self, o: &Offering) -> bool {
+        !self.stopped("offering", &o.id)
+            && !self.stopped("vendor", &o.model_vendor)
+            && !self.unavailable.disabled.contains(&o.id)
+            && !self.unavailable.exhausted.contains(&o.limit_owner)
+            && !self
+                .unavailable
+                .models
+                .get(&o.limit_owner)
+                .is_some_and(|m| m.contains(&o.model))
+    }
+
+    pub(super) fn due(&self, id: &str) -> bool {
+        !self.stopped("card", id) && self.retry_at.get(id).is_none_or(|at| *at <= self.now())
+    }
+
+    pub(super) fn check_repo(&self) -> Result<()> {
+        let registered = work::get_repo(self.conn, self.repo)?
+            .ok_or(Error::Invalid("unregistered repository"))?;
+        if std::path::Path::new(&registered.canonical_path) != self.git.path {
+            return Err(Error::Invalid(
+                "canonical repository does not match registration",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a parsed card file and insert the whole batch, including dependencies
+    /// and lineage attachments. A refused file has errors and consumes no ids.
+    ///
+    /// # Errors
+    /// An unknown goal, an unreadable row or a store failure.
+    pub fn add_cards(&mut self, goal_id: &str, specs: &[CardSpec]) -> Result<IntakeResult> {
+        self.check_repo()?;
+        let row = read::get_goal(self.conn, goal_id)?
+            .filter(|g| g.repo_id == self.repo)
+            .ok_or(Error::Invalid("unknown goal in this repository"))?;
+        let goal = goal_from_row(&row)?;
+        let cards = self.cards()?;
+        let lineages = read::list_lineages(self.conn, self.repo, None)?
+            .into_iter()
+            .map(|l| LineageInfo {
+                id: l.id,
+                owns_paths: l.owns_paths,
+                test_ids: l.test_ids,
+                held: l.held,
+            })
+            .collect::<Vec<_>>();
+        // DN-14: the start tree is checked again even if main was unavailable here.
+        let base = tree_paths(self.git, MAIN_REF).ok();
+        let now = self.now();
+        let input = IntakeInput {
+            goal: &goal,
+            existing_cards: &cards,
+            lineages: &lineages,
+            now,
+            base_paths: base.as_deref(),
+        };
+        Ok(write(self.conn, |tx| {
+            // Intake's id source is infallible. Discard all provisional ids on a
+            // store error and roll the transaction back before writing any cards.
+            let mut failure = None;
+            let result = intake::intake(specs, &input, &mut |kind| {
+                let k = if kind == Kind::Card {
+                    IdKind::Card
+                } else {
+                    IdKind::Lineage
+                };
+                work::issue_id(tx, k).unwrap_or_else(|err| {
+                    failure = Some(err);
+                    String::new()
+                })
+            });
+            if let Some(err) = failure {
+                return Err(err);
+            }
+            if !result.ok() {
+                return Ok(result);
+            }
+            insert_batch(tx, &result, self.repo, now)?;
+            let subjects = [("goal", goal_id), ("repo", self.repo)];
+            let ids: Vec<_> = result.cards.iter().map(|a| &a.card.id).collect();
+            event(
+                tx,
+                "card_added",
+                Level::Info,
+                &subjects,
+                json!({"cards":ids}),
+                now,
+            )?;
+            if goal.state == GoalState::NeedsCards {
+                work::set_goal_state(tx, goal_id, "active", now)?;
+                event(
+                    tx,
+                    "goal_state",
+                    Level::Info,
+                    &subjects,
+                    json!({"state":"active"}),
+                    now,
+                )?;
+            }
+            Ok(result)
+        })?)
+    }
+
+    /// Run each phase once. Returns whether any work advanced. A pause still
+    /// allows deterministic checks, but no new worker, judge or merge.
+    ///
+    /// # Errors
+    /// A stop read fails closed. Otherwise the first phase error is returned
+    /// after the remaining phases have had a chance to run.
+    pub fn tick(&mut self) -> Result<bool> {
+        let mut progress = if self.recovered {
+            self.stops = read::active_stops(self.conn)?;
+            self.check_repo()?;
+            false
+        } else {
+            self.recover()?
+        };
+        if self.stops.iter().any(|s| s.scope == "all") {
+            return Ok(progress);
+        }
+        // A repo imported by the manager already has a baseline. For a newly
+        // registered local canonical, take it before any worker has run.
+        let integrity = format!("repo:{}:integrity", self.repo);
+        if read::kv_get(self.conn, &integrity)?.is_none() {
+            let baseline = self.git.integrity_baseline()?;
+            let now = self.now();
+            write(self.conn, |tx| kv_set(tx, &integrity, &baseline, now))?;
+        }
+        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
+        let pause = crate::control::paused(self.conn);
+        let paused = pause.as_ref().copied().unwrap_or(true);
+        let mut first = pause.err().map(Error::Store);
+        let mut phase = |result| match result {
+            Ok(changed) => progress |= changed,
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        };
+        let now = self.now();
+        if let Some(places) = &mut self.places {
+            places.sample(now, &[]);
+        }
+        phase(self.setup_tick());
+        phase(self.promote());
+        if !paused {
+            phase(self.dispatch(&[CardState::Judging], Self::dispatch_judge));
+            phase(self.schedule());
+        }
+        phase(self.dispatch(
+            &[CardState::Checking, CardState::RedCheck],
+            Self::dispatch_check,
+        ));
+        if !paused {
+            phase(self.dispatch_merges());
+        }
+        first.map_or(Ok(progress), Err)
+    }
+
+    /// Keep unrelated cards moving when one card's git or store read fails.
+    pub(super) fn dispatch(
+        &mut self,
+        states: &[CardState],
+        run: fn(&mut Self, &Card, &[Card], &AttemptRow) -> Result<bool>,
+    ) -> Result<bool> {
+        let cards = self.cards()?;
+        let mut first = None;
+        let mut changed = false;
+        for c in cards.iter().filter(|c| states.contains(&c.state)) {
+            if !self.due(&c.id) {
+                continue;
+            }
+            let result = match last_success(self.conn, &c.id) {
+                Ok(Some(a)) => run(self, c, &cards, &a),
+                Ok(None) => {
+                    let now = self.now();
+                    write(self.conn, |tx| state(tx, c, "ready", now))
+                        .map(|()| true)
+                        .map_err(Error::from)
+                }
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(done) => changed |= done,
+                Err(err) => {
+                    first.get_or_insert(err);
+                }
+            }
+        }
+        first.map_or(Ok(changed), Err)
+    }
+
+    fn promote(&mut self) -> Result<bool> {
+        self.sweep_kept_worktrees(false)?;
+        let cards = self.cards()?;
+        let mut advanced = false;
+        for c in cards.iter().filter(|c| c.state == CardState::Waiting) {
+            if self.due(&c.id)
+                && rules::deps_ready(c, &cards)
+                && read::get_goal(self.conn, &c.goal_id)?.is_some_and(|g| g.state == "active")
+                && read::get_lineage(self.conn, &c.lineage_id)?.is_some_and(|l| !l.held)
+            {
+                let now = self.now();
+                write(self.conn, |tx| state(tx, c, "ready", now))?;
+                advanced = true;
+            }
+        }
+        Ok(advanced)
+    }
+
+    /// Return both AP(T) (excluded from patch identity) and the build's own
+    /// tests plus shared helpers (laid over main on start and on merge).
+    pub(super) fn pins(&self, card: &Card, cards: &[Card]) -> Result<Option<(Pin, Pin)>> {
+        let test = if card.spec.kind == CardKind::Build {
+            let Some(a) = &card.spec.acceptance else {
+                return Err(Error::Invalid("build without acceptance"));
+            };
+            let Some(t) = cards.iter().find(|t| t.id == a.card) else {
+                return Ok(None);
+            };
+            t
+        } else if card.spec.end_to_end {
+            card
+        } else {
+            return Ok(None);
+        };
+        if test.acceptance_ref.as_deref().is_none_or(str::is_empty) {
+            return Ok(None);
+        }
+        let paths = rules::test_card_paths(test, cards);
+        let hashes = test.acceptance_hashes.iter().cloned().collect();
+        let Some(full) = acceptance::load_pin(self.git, &test.id, &paths, &hashes)? else {
+            return Ok(None);
+        };
+        let own = if card.spec.kind == CardKind::Build {
+            rules::build_card_pin(&full, card, test, cards)
+                .map_err(|_| Error::Invalid("invalid acceptance paths"))?
+        } else {
+            full.clone()
+        };
+        Ok(Some((full, own)))
+    }
+}
+
+fn insert_batch(
+    tx: &Transaction<'_>,
+    result: &IntakeResult,
+    repo: &str,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    for l in &result.new_lineages {
+        work::insert_lineage(tx, &l.id, repo, &l.owns_paths, &l.test_ids, now)?;
+    }
+    let specs: Vec<_> = result
+        .cards
+        .iter()
+        .map(|a| spec_to_value(&a.card.spec))
+        .collect();
+    let mut rows = Vec::new();
+    for (a, spec) in result.cards.iter().zip(&specs) {
+        let c = &a.card;
+        if !a.new_lineage {
+            work::extend_lineage(tx, &c.lineage_id, &c.spec.owns_paths, test_ids(c), now)?;
+        }
+        rows.push(NewCard {
+            id: &c.id,
+            goal_id: &c.goal_id,
+            repo_id: repo,
+            lineage_id: &c.lineage_id,
+            slug: &c.spec.slug,
+            kind: kind_str(c.spec.kind),
+            spec,
+            depends_on: &c.spec.depends_on,
+            state: "waiting",
+            acceptance_ref: None,
+            acceptance_hashes: &[],
+            hold_reason: None,
+            hold_kind: None,
+            created_at: Some(c.created_at),
+        });
+    }
+    work::insert_cards(tx, &rows, now)?;
+    for a in result.cards.iter().filter(|a| a.blocked_by_hold) {
+        let reason = format!("overlaps held lineages: {}", a.held_lineages.join(", "));
+        work::hold_card(
+            tx,
+            &a.card.id,
+            &reason,
+            &work::Hold {
+                kind: Some("overlap"),
+                ..Default::default()
+            },
+            now,
+        )?;
+        kv_set(
+            tx,
+            &key(&a.card, "hold_lineages"),
+            &json!(a.held_lineages),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn key(card: &Card, name: &str) -> String {
+    format!("card:{}:{name}", card.id)
+}
+pub(super) fn test_ids(card: &Card) -> &[String] {
+    card.spec.acceptance.as_ref().map_or(&[], |a| &a.test_ids)
+}
+
+/// A completed check or counted failure ends infra avoidance. Vendor
+/// refusals and outstanding verifier exclusions have separate lifetimes.
+pub(super) fn reset_infra(
+    tx: &Transaction<'_>,
+    c: &Card,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    kv_set(tx, &key(c, "infra_streak"), &json!(0), now)?;
+    if let Some(mut retry) = work::get_card_retry(tx, &c.id)?
+        && (retry.not_before != 0.0 || !retry.avoid.is_empty())
+    {
+        retry.avoid.clear();
+        retry.not_before = 0.0;
+        work::save_card_retry(tx, &c.id, &retry, now)?;
+    }
+    Ok(())
+}
+
+pub(super) fn last_success(conn: &Connection, id: &str) -> Result<Option<AttemptRow>> {
+    Ok(read::list_attempts_for_card(conn, id)?
+        .into_iter()
+        .rev()
+        .find(|a| {
+            a.outcome.as_deref() == Some("succeeded")
+                && a.result_tree.as_ref().is_some_and(|t| !t.is_empty())
+        }))
+}
+
+pub(super) fn tree_paths(git: &Canonical, rev: &str) -> Result<Vec<String>> {
+    Ok(git
+        .ls_tree(&git.tree_of(rev)?)?
+        .keys()
+        .map(|s| glob_text(s).into_owned())
+        .collect())
+}
+
+pub(super) fn event(
+    tx: &Transaction<'_>,
+    kind: &str,
+    level: Level,
+    ids: &[(&str, &str)],
+    payload: Value,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let subjects = ids
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    events::emit(
+        tx,
+        kind,
+        level,
+        &subjects,
+        payload
+            .as_object()
+            .ok_or(StoreError::Invalid("event payload"))?,
+        now,
+    )
+    .map_err(|e| match e {
+        EmitError::Store(e) => e,
+        _ => StoreError::Invalid("invalid manager event"),
+    })?;
+    Ok(())
+}
+
+pub(super) fn state(
+    tx: &Transaction<'_>,
+    card: &Card,
+    to: &str,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    work::set_card_state(tx, &card.id, to, None, now)?;
+    event(
+        tx,
+        "card_state",
+        Level::Info,
+        &[
+            ("card", &card.id),
+            ("goal", &card.goal_id),
+            ("repo", &card.repo_id),
+            ("lineage", &card.lineage_id),
+        ],
+        json!({"state":to}),
+        now,
+    )
+}

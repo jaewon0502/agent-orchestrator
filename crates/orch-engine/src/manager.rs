@@ -1,0 +1,29 @@
+//! Synchronous P1a manager loop, from card intake to a durable main merge.
+
+mod attempt;
+pub mod cli;
+pub mod codec;
+mod commit;
+mod end_mark;
+mod engine;
+mod handoff;
+mod holds;
+mod judging;
+mod kept;
+mod merging;
+pub mod places;
+pub mod ports;
+mod prompt;
+pub mod pytest_collect;
+mod recovery;
+pub mod rules;
+mod seed;
+mod setup;
+pub mod setup_checks;
+mod snapshot;
+pub mod watch;
+mod worker_failure;
+pub mod worker_status;
+
+pub use commit::CommitError;
+pub use engine::{Engine, Error};

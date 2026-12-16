@@ -1,0 +1,128 @@
+//! Synchronous boundaries of the manager. Implementations do not own the database.
+//! The worker and checker exchange git tree ids with the manager, never working directories.
+
+use crate::{gitops::Canonical, model::Card, router::Offering};
+
+#[derive(Clone, Copy)]
+pub struct Work<'a> {
+    pub git: &'a Canonical,
+    pub card: &'a Card,
+    pub cards: &'a [Card],
+    pub goal_prompt: &'a str,
+    pub full_test: Option<&'a crate::model::DoneCriterion>,
+    pub handoff: Option<&'a serde_json::Value>,
+    pub e2e_after_build: bool,
+    pub attempt_id: &'a str,
+    pub offering: &'a Offering,
+    pub effort: Option<&'a str>,
+    pub base_sha: &'a str,
+    /// Main with the build's own acceptance files. Checks always compare against this.
+    pub start_tree: &'a str,
+    /// Continue blocked work only when the original start tree still matches.
+    pub seed_tree: Option<&'a str>,
+}
+
+/// The adapter reports categories only. Never store raw CLI diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerFailure {
+    Transient,
+    Timeout,
+    LoginRequired,
+    Drift,
+    LimitReached,
+    /// Account-wide reset in seconds since the Unix epoch.
+    LimitUntil(i64),
+    Snapshot,
+    SensitiveOutput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkResult {
+    /// A CLI turn, with validated status (if any) and independent usage evidence.
+    Collected(Box<super::cli::Collected>),
+    Succeeded {
+        tree: String,
+        served_model: Option<String>,
+    },
+    Blocked {
+        tree: Option<String>,
+        reason: String,
+    },
+    /// A counted task failure.
+    Failed(String),
+    /// A refusal or infrastructure failure never spends a task strike.
+    Infra(WorkerFailure),
+}
+
+pub trait Worker {
+    /// The manager-owned directory for retained CLI attempts, if any.
+    fn worktree_root(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    fn run(&mut self, job: Work<'_>) -> WorkResult;
+}
+
+pub struct Check<'a> {
+    pub git: &'a Canonical,
+    pub card: &'a Card,
+    pub attempt_id: &'a str,
+    /// Main at the start of this attempt or recheck, before laying over the pin.
+    pub base_tree: &'a str,
+    pub pin: Option<&'a crate::acceptance::Pin>,
+    /// Red checks after an earlier build use main with this goal's builds undone.
+    pub red_base_tree: Option<&'a str>,
+    pub from_tree: &'a str,
+    pub tree: &'a str,
+    /// False for an attempt (including a test card's red check), true before a merge.
+    pub recheck: bool,
+    pub acceptance_paths: &'a [String],
+    pub test_ids: &'a [String],
+    pub required_test_ids: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckResult {
+    Pass,
+    Fail(String),
+    CardProblem(String),
+    Infra(String),
+}
+
+pub trait Checker {
+    fn check(&mut self, job: Check<'_>) -> CheckResult;
+}
+
+pub struct Review<'a> {
+    pub git: &'a Canonical,
+    pub card: &'a Card,
+    pub goal_prompt: &'a str,
+    pub attempt_id: &'a str,
+    pub offering: &'a Offering,
+    pub from_tree: &'a str,
+    pub tree: &'a str,
+    /// The exact patch being judged, with the build's pinned tests left out.
+    pub diff: &'a [u8],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub pass: bool,
+    pub served_model: Option<String>,
+}
+
+pub trait Judge {
+    fn judge(&mut self, job: Review<'_>) -> Verdict;
+}
+
+pub trait Clock {
+    /// Seconds since the Unix epoch.
+    fn now(&self) -> f64;
+}
+
+pub struct Ports<'a> {
+    pub worker: &'a mut dyn Worker,
+    pub checker: &'a mut dyn Checker,
+    pub judge: &'a mut dyn Judge,
+    pub clock: &'a dyn Clock,
+}
