@@ -799,7 +799,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - 큐 일시정지(`orch pause`, 해제는 `orch resume`): 새 작업을 내보내지 않음
 - 전체 정지(`orch stop`): 모든 작업자 프로세스 그룹 종료, 실행 중 원격 작업 취소, 가상 키 일괄 차단, 수집기 스냅샷 보존. 관리 프로그램이 몇 초 안에 답하지 않으면 `orch stop`은 정지하지 못했다고 바로 알리고, 상태 디렉터리(`~/.local/state/agent-orchestrator/`)에 정지 요청 파일을 남긴다. 관리 프로그램은 다시 뜰 때와 새 시도를 내보내기 전마다 이 파일을 확인해 있으면 전체 정지를 실행한다. 이 정지는 파일을 지워서가 아니라 사람 확인을 거친 `orch resume`으로만 풀린다. 관리 프로그램이 멈춰 있는 동안 이미 돌던 작업자는 각자 마감에 끝난다(§2.1).
 - 부분 정지(`orch stop --card <id> | --offering <id> | --vendor <name>`): 특정 작업, 특정 offering, 특정 회사만 정지
-- 정지 후 `orch resume`(부분 정지는 정지 때와 같은 대상 옵션)으로 재개하면 스냅샷과 인계로 이어서 진행. 전체·부분 정지를 풀 때는 사람 확인을 거친다(해석 H)
+- 정지 후 `orch resume`(부분 정지는 정지 때와 같은 대상 옵션)으로 재개하면 스냅샷과 인계로 이어서 진행. P1a 참조 구현은 전체·부분 정지를 풀 때 사람 확인을 받는다(해석 H). v5에서 사람 전용 확인은 전체 정지 해제뿐이고, 부분 정지와 큐 일시정지는 확인 없이 푼다(§27.5 `resume`, §31 I2)
 - 무결성 정지(2026-12-09 격리 결정): 작업 폴더 밖 쓰기는 막지 않고 잡아낸다. 관리 프로그램은 시도가 끝날 때와 병합 직전마다 정본 저장소의 무결성을 대조하고, 어긋나면 병합 큐를 멈춘다. 새 보고 종류가 아니라 정지이고, 다시 돌리는 것은 전체 정지 뒤 재개와 같은 사람 전용 동작이다.
 - 전체 정지는 지휘관 세션도 멈춘다(v2). 큐 일시정지(`orch pause`) 중에는 지휘관이 보기와 알림만 하고, 조치는 실행되지 않는다.
 - `orch stop commander`: 지휘관만 끄고 관리 프로그램은 계속 돈다. `orch start commander` 전까지 자동으로 다시 켜지지 않는다.
@@ -3431,13 +3431,13 @@ class ActionResponse:
 - `ACCEPTED`는 오래 걸리는 일(모델 호출, 환경 준비, 착지)을 받았다는 뜻이고 결과는 이벤트로 온다. `STALE`이면 TUI는 스냅숏을 다시 받는다.
 - 엔진은 `ActionSpec.label`·`DisplayText`를 다시 읽지 않고 `action`, `item_id`, `target`, `params`, `expect`와 DB 상태로만 검증한다.
 - **사람 전용 확인이 필요한 동작은 다섯 가지이고 `Auto`에서도 생략하지 않는다(§31 I2):** SE4 승인(사전 허가가 없을 때), 보류 해제(v4 `unhold`: 3연속·`blocked`·`human_undo`. `HoldKind.ONE_WAY`만 `Enter` 확인 모달), 전체 정지 해제(`resume`), 약하게 만드는 설정 변경(X8, 손으로 고친 TOML 포함), 실행 방식 전환(포그라운드 ↔ 무인 상주). SE4 결과 불명 확정은 SE4 승인에, 목표의 SE4 사전 허가 더하기·넓히기와 `control_apply`는 약화 설정 변경에 든다(`decision_confirm`은 v4 그대로, §30 X25). 목표의 SE4 사전 허가 더하기·넓히기는 P3 브로커와 함께 액션을 정한다(0-B에는 없음). 나머지 확인은 보통 `Enter` 모달이다. 둘 다 `NEEDS_CONFIRM`이고 `ConfirmChallenge.human_only`로 가른다. 확인 코드는 없다(2026-12-09 격리 결정, 경계 장치 5번).
-  1. 엔진은 바로 실행하지 않고 `NEEDS_CONFIRM`과 `ConfirmChallenge`를 준다. 도전은 원래 요청의 해시(v4 `protocol.request_hash`)에 묶이고 한 번만 쓴다.
+  1. 엔진은 바로 실행하지 않고 `NEEDS_CONFIRM`과 `ConfirmChallenge`를 준다. 도전은 원래 요청의 해시에 묶이고 한 번만 쓴다. 해시는 `request_id`를 뺀 요청(`action`, `item_id`, `target`, `params`, `expect`)을 키를 정렬하고 공백 없이 쓴 JSON(UTF-8, 비ASCII 문자는 그대로)의 sha256이다. v4 `protocol.request_hash`의 규칙을 v5 요청 모양에 쓴 것이다. 해시는 응답에 싣지 않고 엔진 안에서만 쓴다. 엔진이 응답을 기억하는 동안 같은 `request_id`로 다시 온 요청은, 해시가 같으면 처음 응답을 그대로 받고 다르면 `REJECTED`(`bad_request`)다.
   2. TUI 모달이 `op_label`과 무엇이 일어나는지를 그리고, `human_only`면 '사람 전용' 표시를 붙인다. `Enter`면 진행, `Esc`면 취소다.
   3. TUI가 `confirm{challenge_id}`를 보낸다. 도전이 살아 있으면 원래 액션의 결과(`status`, `result`, `receipt`, `effects`)가 이 응답으로 온다. 시간이 지났거나 이미 쓴 도전이면 `REJECTED`(`confirm_expired`)이고 원래 동작부터 다시 한다.
 - **확인 모달은 풀스크린 TUI 터미널에 따로 쓰지 않는다**(TUI 화면이 깨짐). 도전은 응답에 실려 모달로만 그려진다. 참조 구현의 TUI 밖 CLI 경로(`orch unhold` 등, `human/identity.py`의 tty 코드 확인)를 옮긴다면 같은 내용을 tty에 보이고 `Enter`를 받는다. Mock 시나리오 `confirm_modal_human_only`(§27.13)가 흐름을 고정한다.
 - 이 확인은 실수를 막는다. 에이전트 앱 터미널과 다른 프로그램의 엉뚱한 요청은 peer 확인과 `STOP_ONLY_OPS`가 막는다. 같은 OS 계정에서 작정하고 도는 프로그램은 막지 않는다(2026-12-09 격리 결정. 예전 강화안은 [보관 문서 B2](docs/archive/SECURITY_BACKLOG_FUTURE.md#b2)).
 
-'사람 확인' 칸에서 '예'는 사람 전용 확인 모달(`Enter`, '사람 전용' 표시), '아니요(확인)'·'아니요(확인 모달)'은 보통 `Enter` 확인 모달, 그냥 '아니요'는 모달 없음이다.
+'사람 확인' 칸에서 '예'는 사람 전용 확인 모달(`Enter`, '사람 전용' 표시), '아니요(확인)'·'아니요(확인 모달)'은 보통 `Enter` 확인 모달, 그냥 '아니요'는 모달 없음이다. 이 칸은 `orch-contract`의 `ActionParams::confirm_need`(`ConfirmNeed`)가 그대로 옮긴 표이고 엔진과 TUI가 함께 쓴다. 같은 액션이라도 요청이 만나는 상태로 답이 바뀌는 것은 `resume`(전체 정지를 푸는지), `one_way_approve`(`ONE_WAY` 보류를 푸는지), `settings_set`(지금 값을 약하게 하는지) 셋이고 그 사실은 `ConfirmState`에 담는다. 엔진은 그 사실을 모두 알고, 화면은 스냅숏으로 아는 것만 넣고 나머지는 기본값으로 둔다. 그래서 화면이 얻는 답은 그 요청에 필요한 가장 작은 확인이다. 엔진이 그보다 큰 확인을 요구할 수는 있지만 작은 확인으로 넘어갈 수는 없다.
 
 | `ActionKind` | `params` | v4 Op / 새 Op | 사람 확인 | 결과(`result`) |
 |---|---|---|---|---|
@@ -3480,10 +3480,10 @@ class ActionResponse:
 | `undo_last_merge` | `goal_id` 또는 `repo_id` (`expect.merge_id` 필수) | 새 `undo` | 아니요(확인) | - |
 | `goal_followup` | `goal_id` | 새 `goal_draft` | 아니요 | 새 `goal_id` |
 | `stop` | `scope`, `target?` | v4 `stop` | 아니요 | - |
-| `pause`, `resume` | `scope`, `target?` | v4 `pause`, `resume` | 전체 정지(`scope=all`)를 풀 때 예(§31 I2). 범위 정지 해제는 v4 규칙 그대로 | - |
+| `pause`, `resume` | `scope`, `target?` | v4 `pause`, `resume` | 전체 정지를 풀 때 예(§31 I2). 범위 정지와 큐 일시정지를 풀 때는 아니요(P1a 참조 구현은 범위 정지 해제에도 확인을 받았다). 푸는 대상은 v4처럼 정지 때와 같은 범위다 | - |
 | `recovery_resume` | `goal_ids` | 새 `lease` | 아니요(임대 끊김 일시정지만) | - |
 | `exit_choice` | `choice`(background, pause, stop_all) | 새 `lease` / v4 `pause` / v4 `stop` | 아니요 | - |
-| `settings_set` | `key: SettingKey`(값이 `Scalar` 하나인 키만. 목록·맵 키는 아래 두 줄이고, 모양이 다른 키는 엔진이 `rejected`(`error.bad_request`)로 거절한다, §27.10), `value` | 새 `settings` (v4 `policy_apply`와 같은 DB 반영 경로) | 약화(X8, `seed.guardrails` 낮추기 포함)·실행 방식(`run.mode`) 변경은 예. 전제 재점검·arena 끄기, 검증 몫 목표 낮추기는 아니요(확인 모달) | - |
+| `settings_set` | `key: SettingKey`(값이 `Scalar` 하나인 키만. 목록·맵 키는 아래 두 줄이고, 모양이 다른 키는 엔진이 `rejected`(`error.bad_request`)로 거절한다, §27.10), `value` | 새 `settings` (v4 `policy_apply`와 같은 DB 반영 경로) | 약화(X8, `seed.guardrails` 낮추기 포함)·실행 방식(`run.mode`) 변경은 예. 그 밖의 변경(강화·중립, 전제 재점검·arena 끄기와 검증 몫 목표 낮추기 포함)은 아니요(확인 모달)(§23.3) | - |
 | `settings_set_list` | `key: SettingKey`(목록 키만. 지금은 `quota.save_order`), `values: tuple[str, ...]`(그 줄 `options`의 값을 겹치지 않게. 빈 목록은 미설정) | 새 `settings` | 아니요(확인 모달). 아낄 순서에는 API 키가 들지 않아 어떤 순서도 중립이다(`U17`) | - |
 | `settings_pin` | `role`, `offering_id`(그 역할 `options`의 값. `None`이면 고정 풀기. 키는 빠질 수 없다) | 새 `settings` | 아니요(확인 모달). 역할 고정은 판정 다양성을 낮춰도 중립이고(§23.3 2번) 판정 배지가 그것을 보인다 | - |
 | `settings_promote` | `step: PromoteStep` | 새 `settings` | 예(실행 방식 전환) | 단계별 안내 |
