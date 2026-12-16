@@ -18,7 +18,9 @@ pub mod json;
 pub mod limits;
 mod reduce;
 mod rules;
-pub use rules::{DOCTOR_CHECKS, DoctorCheck, QUERIES, SettingShape};
+pub use rules::{
+    ConfirmNeed, ConfirmState, DOCTOR_CHECKS, DoctorCheck, QUERIES, SettingChange, SettingShape,
+};
 pub mod shared;
 pub mod text;
 

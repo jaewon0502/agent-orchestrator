@@ -1,6 +1,6 @@
 //! Contract rules that a field type alone cannot state: those checked when decoding and
-//! encoding, and the tables the engine follows and the tests check (setting shapes, doctor
-//! checks, queries).
+//! encoding, and the tables the engine follows and the tests check (confirmations, setting
+//! shapes, doctor checks, queries).
 //!
 //! The fields of `ActionSpec` and `ActionRequest` are public (docs/RUST_ARCHITECTURE.md §6), so
 //! a value can break a rule after it was built. Encoding refuses what decoding refuses, so such a
@@ -193,9 +193,10 @@ impl Serialize for ActionRequest {
 
 impl crate::ActionKind {
     /// Actions whose confirm modal is always the human-only one (§27.5 table, 'human confirm'
-    /// = yes; §31 I2). Others may still need it depending on state (lifting a full stop,
-    /// weakening a setting, approving SE4); the engine decides those per request and says so in
-    /// `ActionSpec.human_only` and `ConfirmChallenge.human_only`.
+    /// = yes; §31 I2). Others may still need it depending on their params or the state (lifting
+    /// the full stop, weakening a setting, approving SE4): `ActionParams::confirm_need` answers
+    /// for one request, and the engine says so in `ActionSpec.human_only` and
+    /// `ConfirmChallenge.human_only`.
     pub const fn always_human_only(self) -> bool {
         use crate::ActionKind as A;
         matches!(
@@ -208,6 +209,143 @@ impl crate::ActionKind {
                 | A::SettingsPromote
                 | A::ControlApply
         )
+    }
+}
+
+/// The confirmation an action needs before the engine runs it (§27.5 '사람 확인', §31 I2),
+/// lowest first: knowing more about a request can only raise it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConfirmNeed {
+    /// No modal ('아니요').
+    None,
+    /// The ordinary `Enter` modal ('아니요(확인)', '아니요(확인 모달)'): `needs_confirm` with
+    /// `ConfirmChallenge.human_only = false`.
+    Enter,
+    /// The human-only modal ('예'): `needs_confirm` with `ConfirmChallenge.human_only = true`.
+    /// `Auto` never skips it.
+    HumanOnly,
+}
+
+/// What a `settings_set` does to the value it replaces (§23.3, §27.5 `settings_set` '사람 확인').
+/// Only the engine knows the value in force, so a screen leaves this `Neutral`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingChange {
+    /// Strengthens the setting or leaves its strength as it is (§23.3 `strengthen`, `neutral`):
+    /// the ordinary modal. Turning premise review or the arena off and lowering the verify-share
+    /// target are here.
+    #[default]
+    Neutral,
+    /// Weakens the setting (X8, lowering `seed.guardrails` included): the human-only modal.
+    Weakens,
+}
+
+/// What the state a request meets adds to its params (§27.5 '사람 확인'). The engine knows all
+/// of it. A screen sets what its snapshot shows and leaves the rest at the default, so its answer
+/// is the least the request needs: the engine may ask for more than that, never for less.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ConfirmState {
+    /// `resume` lifts the full stop (a stop with `scope = all`, the `resume_all` item), or
+    /// restarts a merge queue stopped because the canonical repository stopped matching (§24.2
+    /// 1). Lifting a scoped stop or a queue pause is not one of them.
+    pub lifts_full_stop: bool,
+    /// `one_way_approve` releases a `HoldKind.ONE_WAY` hold (its `unhold` item), not a
+    /// `one_way_review` item.
+    pub releases_one_way_hold: bool,
+    /// What a `settings_set` does to the value in force.
+    pub setting: SettingChange,
+}
+
+impl crate::ActionParams {
+    /// The confirmation this request needs (§27.5 '사람 확인', §31 I2). Only `resume`,
+    /// `one_way_approve` and `settings_set` read `state`; every other action has the same answer
+    /// in any state. Unless the answer is `None`, the engine answers `needs_confirm` with
+    /// `ConfirmChallenge.human_only` set exactly when it is `HumanOnly`. `confirm` needs none: it
+    /// is the answer to a modal. No wildcard arm: a new action must choose its row here.
+    #[must_use]
+    pub fn confirm_need(&self, state: ConfirmState) -> ConfirmNeed {
+        use crate::ActionParams as P;
+        use ConfirmNeed::{Enter, HumanOnly, None};
+        match self {
+            // '예': a hold the person lifts (v4 `unhold`), unattended mode, the control plan.
+            P::HoldRetryHint { .. }
+            | P::HoldRetryRoute { .. }
+            | P::HoldEditCard { .. }
+            | P::HoldAcceptReplan { .. }
+            | P::HoldWorkspaceDone { .. }
+            | P::SettingsPromote { .. }
+            | P::ControlApply { .. } => HumanOnly,
+            // Approving SE4 and settling its unknown outcome are human-only; rejecting is not.
+            P::Se4Decide { decision, .. } if decision == "reject" => Enter,
+            P::Se4Decide { .. } => HumanOnly,
+            P::Resume { .. } if state.lifts_full_stop => HumanOnly,
+            P::OneWayApprove { .. } if state.releases_one_way_hold => Enter,
+            // Changing the run mode switches between foreground and unattended.
+            P::SettingsSet { key, .. } => match state.setting {
+                _ if *key == crate::SettingKey::RunMode => HumanOnly,
+                SettingChange::Weakens => HumanOnly,
+                SettingChange::Neutral => Enter,
+            },
+            // '아니요(확인)', '아니요(확인 모달)'.
+            P::GoalSetApprovalMode { .. }
+            | P::BlueprintCancel { .. }
+            | P::ArenaPick { .. }
+            | P::ArenaDropGraft { .. }
+            | P::HoldSkipCard { .. }
+            | P::LandingApply { .. }
+            | P::UndoLastMerge { .. }
+            | P::UndoGoal { .. }
+            | P::SettingsSetList { .. }
+            | P::SettingsPin { .. }
+            | P::OfferingEnable { .. }
+            | P::OfferingDisable { .. } => Enter,
+            // '아니요'.
+            P::Resume { .. }
+            | P::OneWayApprove { .. }
+            | P::Phase0Start { .. }
+            | P::Phase0Answer { .. }
+            | P::Phase0QuestionsDone { .. }
+            | P::Phase0Cancel { .. }
+            | P::BlueprintConfirm { .. }
+            | P::BlueprintRevise { .. }
+            | P::BlueprintExport { .. }
+            | P::BlueprintReplace { .. }
+            | P::BlueprintSet { .. }
+            | P::BlueprintSetPlaybook { .. }
+            | P::PrepareRetry { .. }
+            | P::PrepareFixAuto { .. }
+            | P::PrepareBackToBlueprint { .. }
+            | P::PrepareCancel { .. }
+            | P::LaunchNow { .. }
+            | P::LaunchHold { .. }
+            | P::LaunchSeedOnly { .. }
+            | P::LaunchRevise { .. }
+            | P::LaunchReplaceCards { .. }
+            | P::FeedbackSubmit { .. }
+            | P::PackageDecide { .. }
+            | P::SkillsConfirm { .. }
+            | P::LessonAccept { .. }
+            | P::LessonDismiss { .. }
+            | P::ProofOpen { .. }
+            | P::ProofRerun { .. }
+            | P::ProofFixCard { .. }
+            | P::OneWayHold { .. }
+            | P::HillclimbDecide { .. }
+            | P::HoldOpenWorkspace { .. }
+            | P::HoldAskAi { .. }
+            | P::GoalFollowup { .. }
+            | P::Stop { .. }
+            | P::Pause { .. }
+            | P::RecoveryResume { .. }
+            | P::ExitChoice { .. }
+            | P::CredConnect { .. }
+            | P::CliRecheck { .. }
+            | P::BriefingMarkRead { .. }
+            | P::TodoDismiss { .. }
+            | P::CardSetModel { .. }
+            | P::GoalSetModels { .. }
+            | P::SkillSetExcluded { .. }
+            | P::Confirm { .. } => None,
+        }
     }
 }
 
