@@ -1,7 +1,7 @@
 {
   "about": "Home with ML goals: the goal that scores its metric locally carries the yellow weak-metric-isolation badge, while the goal that chose competition Docker scoring in its blueprint (on screen 3, launching, then started here with its six cards) and a goal without a metric check carry none, and there is no isolation-mode badge because checks always run locally (DESIGN.md §26.1, §24.1, §25.4, §27.3 GoalRow.metric_scoring, §27.8 rule 3).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

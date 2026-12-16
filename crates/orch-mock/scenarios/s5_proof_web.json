@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 proof block for a web goal (U51): the M3 bundle made on canonical main has a three-shot screenshot, a state chart whose two unexercised transitions (loading->error, results->empty) are a note and not a failure, a DOM check and an HTTP check run twice with the same result; o on the screenshot, a picture, sends proof_open with only its artifact id and gets a path inside the state folder, while o on the state chart, a text kind, sends no action: the Mermaid source comes from the proof_text query into a read-only overlay and never reaches the OS opener (DESIGN.md §25.6 proof block, §26.11, §27.5 proof_open, §27.10, §27.8 rule 9).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
