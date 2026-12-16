@@ -440,7 +440,7 @@ value.hillclimb.finish = "Continue to M3 with current results"
 value.connect = "Connect {harness}"
 
 confirm.landing.branch = "Apply changes to {ref} in your repo? Commits: {commits}"
-confirm.landing.main = "Apply changes to your default branch {branch}? Commits · {commits}"
+confirm.landing.main = "Apply changes to your repository's default branch {branch}? Commits: {commits}"
 confirm.landing.draft_pr = "Push {ref} and open a draft PR? Commits: {commits}"
 confirm.undo_last_merge = "Revert the last merge ({merge_id}) for card {card_id}?"
 confirm.undo_goal = "Revert all merges for goal {goal_id}? Merge count: {merges}"
@@ -546,3 +546,5 @@ todo.unhold.human_undo.title = "On hold · {lineage} ({lineage_id}) · {card} ·
 todo.briefing_unread.away.title = "While you were away"
 todo.briefing_unread.morning.title = "Morning summary"
 todo.proof_failed.optional.title = "Optional run evidence · Failed: {failed} · Flaky: {flaky} · Untested transitions: {unexercised}"
+
+ui.doctor.no_report = "No diagnostic report yet. Run orch doctor in a terminal."
