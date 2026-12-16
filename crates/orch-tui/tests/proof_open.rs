@@ -153,6 +153,67 @@ fn text_ambiguous_ids_and_malformed_files_never_reach_the_engine() {
 }
 
 #[test]
+fn a_matching_goal_segment_cannot_redirect_the_proof_root() {
+    let (mut link, mut bundle) = scenario("s5_proof_web");
+    for (goal, file) in [
+        ("G3", "/proofs/G3/map-filter-detail.png"),
+        ("..", "proofs/../x/map.png"),
+    ] {
+        bundle.goal_id = goal.into();
+        bundle.artifacts[0].file = Some(file.into());
+        assert_eq!(
+            link.proof_open("open".into(), Path::new(STATE), &bundle, "pa-31"),
+            Err(LinkError::InvalidAction),
+            "{file}"
+        );
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn matching_but_invalid_artifact_ids_and_tree_ids_are_rejected_locally() {
+    let (mut link, original) = scenario("s5_proof_web");
+    for (id, sha) in [
+        ("", original.sha.as_str()),
+        ("  ", &original.sha),
+        ("pa-\n31", &original.sha),
+        ("pa-31", ""),
+        ("pa-31", "  "),
+    ] {
+        let mut bundle = original.clone();
+        bundle.artifacts[0].artifact_id = id.into();
+        bundle.artifacts[0].sha = sha.into();
+        bundle.sha = sha.into();
+        assert_eq!(
+            link.proof_open("open".into(), Path::new(STATE), &bundle, id),
+            Err(LinkError::InvalidAction),
+            "{id:?}, {sha:?}"
+        );
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_state_directory_text_never_reaches_the_engine() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (mut link, bundle) = scenario("s5_proof_web");
+    for root in [
+        OsStr::new("/work/state\n"),
+        OsStr::from_bytes(b"/work/\xff"),
+    ] {
+        assert_eq!(
+            link.proof_open("open".into(), Path::new(root), &bundle, "pa-31"),
+            Err(LinkError::InvalidAction),
+            "{root:?}"
+        );
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
 fn an_id_alone_cannot_bypass_the_file_check() {
     let (mut link, _) = scenario("s5_proof_web");
     let raw = ActionRequest {
