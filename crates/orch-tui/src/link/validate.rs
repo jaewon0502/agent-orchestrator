@@ -274,6 +274,44 @@ fn undo_target(params: &P) -> Result<Option<TargetRef>, LinkError> {
         .map_err(|_| LinkError::InvalidAction)
 }
 
+fn scoped_target(r: &ActionRequest, scope: &str, id: &str) -> bool {
+    match scope {
+        "card" => {
+            parse_id(id, Some(Kind::Card)).is_ok()
+                && r.target
+                    .as_ref()
+                    .is_none_or(|t| t.kind == Kind::Card && t.id == id)
+        }
+        "vendor" | "offering" => r.target.is_none() && !id.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn stopped_target(s: &Snapshot, r: &ActionRequest, scope: &str, id: &str) -> bool {
+    if !scoped_target(r, scope, id) {
+        return false;
+    }
+    if r.item_id.is_some() && r.target.is_none() {
+        // Neither vendors nor offerings have a TargetRef kind. An untyped row
+        // cannot distinguish two such targets, even across different scopes.
+        let mut candidates = s
+            .engine
+            .stops
+            .iter()
+            .filter(|stop| matches!(stop.scope.as_str(), "vendor" | "offering"))
+            .flat_map(|stop| {
+                stop.targets
+                    .iter()
+                    .map(|target| (stop.scope.as_str(), target.as_str()))
+            });
+        return candidates.next() == Some((scope, id)) && candidates.next().is_none();
+    }
+    s.engine
+        .stops
+        .iter()
+        .any(|stop| stop.scope == scope && stop.targets.iter().any(|t| t == id))
+}
+
 pub(super) fn check(
     s: &Snapshot,
     r: &ActionRequest,
@@ -363,6 +401,14 @@ pub(super) fn check(
                 && item.urgency == orch_contract::Urgency::Fyi
                 && s.todo.fyi.iter().any(|i| &i.item_id == item_id)
         }
+        P::Stop { scope, target } => {
+            // A full stop is handled directly by EngineLink::act_from.
+            r.expect.blueprint.is_none()
+                && r.expect.merge_id.is_none()
+                && target
+                    .as_deref()
+                    .is_some_and(|id| scoped_target(r, scope, id))
+        }
         P::Pause { scope, target } => {
             // Queue pause is global. Scoped stops use a separate action (§18).
             scope == "all"
@@ -381,15 +427,10 @@ pub(super) fn check(
                             matches!(item.kind, TodoKind::ResumeAll | TodoKind::ResumePause)
                         })
                 } else {
-                    target.as_ref().is_some_and(|id| {
-                        !id.trim().is_empty()
-                            && r.target.as_ref().is_none_or(|t| t.id == *id)
-                            && row.is_none_or(|(item, _)| item.kind == TodoKind::ResumeScope)
-                            && s.engine
-                                .stops
-                                .iter()
-                                .any(|stop| stop.scope == *scope && stop.targets.contains(id))
-                    })
+                    row.is_none_or(|(item, _)| item.kind == TodoKind::ResumeScope)
+                        && target
+                            .as_deref()
+                            .is_some_and(|id| stopped_target(s, r, scope, id))
                 }
         }
         // Fail closed: §27.4–5 do not yet say how a row supplies `plan_hash`, and no

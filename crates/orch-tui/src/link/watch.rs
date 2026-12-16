@@ -128,7 +128,10 @@ impl Mailbox {
             if inbox.shut || inbox.closing {
                 return Err(LinkError::Offline);
             }
-            if matches!(command, Command::StopAll(..)) {
+            if matches!(
+                command,
+                Command::StopAll(..) | Command::Exit(_, _, ExitChoice::StopAll, _)
+            ) {
                 let (writes, rest) = inbox.queue.drain(..).partition(Command::is_write);
                 inbox.queue = rest;
                 inbox.stops.push_back(command);
@@ -310,6 +313,7 @@ impl ForegroundWatch {
     }
 
     /// Release the subscription only once the engine has completed the explicit exit.
+    /// StopAll takes the emergency queue but remains an explicit exit on the wire.
     /// Requests queued behind a completed exit get `Offline`.
     pub fn exit_choice(
         &self,
@@ -934,10 +938,9 @@ mod tests {
         assert!(watch.latest().is_ok());
     }
 
-    fn request_resume(watch: &ForegroundWatch) -> ConfirmChallenge {
-        let s = watch.latest().unwrap();
+    fn resume_request(s: &Snapshot) -> ActionRequest {
         let row = &s.todo.decide_now[0];
-        let resume = ActionRequest {
+        ActionRequest {
             request_id: "req-1".into(),
             action: ActionKind::Resume,
             item_id: Some(row.item_id.clone()),
@@ -952,20 +955,107 @@ mod tests {
                 blueprint: None,
                 merge_id: None,
             },
-        };
+        }
+    }
+
+    fn request_resume(watch: &ForegroundWatch) -> ConfirmChallenge {
+        let resume = resume_request(&watch.latest().unwrap());
         let reply = watch.act(resume).unwrap().recv_timeout(LIMIT).unwrap();
         reply.unwrap().challenge.unwrap()
     }
 
     #[test]
+    fn a_queued_enter_requires_both_a_fresh_poll_and_the_exact_dialog() {
+        for changed in [true, false] {
+            let path = orch_mock::scenario_dir().join("confirm_modal_human_only.json");
+            let mut data: Value =
+                serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+            if changed {
+                data["responses"][0]["events"] = serde_json::json!([
+                    {"kind":"todo_removed", "item_id":"resume_all:all"}
+                ]);
+            }
+            let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+            link.connect().unwrap();
+            let request = resume_request(link.snapshot().unwrap());
+            link.act(&request).unwrap();
+            let mut shown = link.frame().unwrap().challenge.unwrap();
+            if !changed {
+                // An older dialog can share every field, including its id.
+                shown = Arc::new((*shown).clone());
+            }
+            let inbox = Mailbox::default();
+            let (reply, answer) = mpsc::channel();
+            let tick = Tick::now();
+            inbox
+                .submit(Command::Confirm {
+                    displayed: Some(shown),
+                    request_id: "old-enter".into(),
+                    now: link.client_mut().now(),
+                    queued: tick,
+                    reply,
+                })
+                .unwrap();
+            let Some(Turn::Execute(command)) = inbox.take(Duration::ZERO, || link.poll()) else {
+                panic!("expected a queued confirmation");
+            };
+            (link.handle(command, &|| tick).deliver)();
+            assert_eq!(answer.try_recv().unwrap(), Err(LinkError::NoConfirmation));
+            assert_eq!(link.challenge().is_none(), changed);
+            assert_eq!(link.client_mut().requests(), &[request]);
+        }
+    }
+
+    #[test]
+    fn a_stop_runs_before_even_the_next_writes_preflight() {
+        let inbox = Mailbox::default();
+        let stream = connected().frame().unwrap().stream;
+        let (reply, _answer) = mpsc::channel();
+        inbox
+            .submit(Command::StopAll("stop".into(), reply.clone()))
+            .unwrap();
+        inbox
+            .submit(Command::Exit(
+                stream,
+                "exit".into(),
+                ExitChoice::Background,
+                reply,
+            ))
+            .unwrap();
+        assert!(matches!(
+            inbox.take(Duration::ZERO, || panic!("stop must precede preflight")),
+            Some(Turn::Execute(Command::StopAll(..)))
+        ));
+    }
+
+    #[test]
+    fn a_permission_change_alone_requires_a_new_frame() {
+        let link = connected();
+        let frame = link.frame().unwrap();
+        assert!(link.unchanged(&frame));
+        let restricted = link.with_access(|_| LinkAccess::StopOnly);
+        assert!(!restricted.unchanged(&frame));
+        assert!(!restricted.writable() && restricted.can_stop());
+    }
+
+    #[test]
     fn stopped_foreground_renews_while_resume_waits_for_human_confirmation() {
+        for state in [EngineState::Paused, EngineState::Stopped] {
+            check_stopped_renewal(state);
+        }
+    }
+
+    fn check_stopped_renewal(state: EngineState) {
         let mock = MockEngine::load("confirm_modal_human_only").unwrap();
         let now = mock.now();
         let mut link = EngineLink::new(mock);
         link.connect().unwrap();
-        let mut stopped = link.snapshot().unwrap().clone();
-        stopped.engine.state = EngineState::Stopped;
-        link.state = Some(ScreenState::new(stopped));
+        assert_eq!(link.snapshot().unwrap().engine.state, EngineState::Paused);
+        if state == EngineState::Stopped {
+            let mut stopped = link.snapshot().unwrap().clone();
+            stopped.engine.state = state;
+            link.state = Some(ScreenState::new(stopped));
+        }
         let (millis, clock) = manual_clock();
         let elapsed = Arc::clone(&millis);
         let (tx, renewals) = mpsc::channel();
@@ -990,7 +1080,7 @@ mod tests {
                 .recv_timeout(LIMIT)
                 .unwrap();
             let frame = watch.latest_frame().unwrap();
-            assert_eq!(frame.snapshot.engine.state, EngineState::Stopped);
+            assert_eq!(frame.snapshot.engine.state, state);
             assert_eq!(frame.snapshot.engine.lease, LeaseState::Held);
             assert_eq!(frame.challenge(), Some(&challenge));
         }
