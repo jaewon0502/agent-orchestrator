@@ -14,3 +14,7 @@ workspace = true
 orch-contract = { workspace = true }
 orch-store = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+serde = { workspace = true }
+rustix = { version = "1", features = ["event", "net"] }

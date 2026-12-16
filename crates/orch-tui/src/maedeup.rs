@@ -1,0 +1,578 @@
+//! Maedeup, a Korean Ratatui view of an already synchronized screen.
+//!
+//! Rendering and navigation never perform I/O. Real snapshots are read-only;
+//! the simulated approval and pause paths are confined to the design preview.
+mod home;
+mod layout;
+pub mod metrics;
+mod review;
+mod settings;
+pub use settings::{Density, Preferences};
+use std::cell::Cell;
+mod mapping;
+pub mod nuri;
+mod preview;
+mod screens;
+mod theme;
+
+use nuri::Mood;
+use orch_contract::Snapshot;
+use ratatui::{
+    buffer::Buffer,
+    crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    layout::Rect,
+    widgets::Widget,
+};
+
+#[derive(Default, Clone, Debug)]
+struct Board {
+    run_id: Option<String>,
+    project: String,
+    status: String,
+    stopped: bool,
+    merged: i64,
+    goals: Vec<Goal>,
+    running: Option<i64>,
+    heartbeat_age: Option<u64>,
+    decisions: Vec<Decision>,
+    jobs: Vec<Job>,
+    resources: Vec<Resource>,
+    blockers: Vec<String>,
+}
+#[derive(Default, Clone, Debug)]
+struct Goal {
+    title: String,
+    merged: i64,
+    total: i64,
+}
+
+#[derive(Default, Clone, Debug)]
+struct Job {
+    id: String,
+    agent: String,
+    title: String,
+    stage: usize,
+    issue: bool,
+    detail: String,
+}
+#[derive(Default, Clone, Debug)]
+struct Decision {
+    identity: Option<(String, i64)>,
+    subject: String,
+    title: String,
+    age: String,
+    detail: String,
+    risk: String,
+    fields: Vec<(&'static str, String)>,
+    diff: Option<&'static str>,
+    deferred: bool,
+    preview_merge: bool,
+}
+
+impl Decision {
+    fn warning(&self) -> &str {
+        self.risk
+            .split_once(" · ")
+            .map_or(&self.risk, |(warning, _)| warning)
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+struct Resource {
+    name: String,
+    used_gib: Option<f64>,
+    note: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Welcome,
+    Home,
+    Review,
+    Bottlenecks,
+    Guide,
+    Settings,
+    NewGoal,
+    Exit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Demo,
+    Snapshot,
+    Offline,
+}
+
+/// Input is constrained by what was last rendered, including a nested or
+/// clipped viewport. Review authorization is reset on every navigation.
+#[derive(Default, Clone, Copy)]
+struct View {
+    small: bool,
+    width: u16,
+    height: u16,
+    max_scroll: u16,
+    page_rows: u16,
+    review_finished: bool,
+}
+
+/// The owner supplies a monotonic, decisecond clock. Input cannot send
+/// requests to the manager or turn preview text into an action target.
+pub struct Maedeup {
+    board: Board,
+    page: Page,
+    previous: Page,
+    before_exit: Page,
+    source: Source,
+    selected: usize,
+    job_offset: usize,
+    view: Cell<View>,
+    scroll: Cell<u16>,
+    show_diff: bool,
+    prefs: Preferences,
+    option: usize,
+    goal: String,
+    local: Vec<metrics::AgentMemory>,
+    simulated_source: bool,
+    connection_notice: Option<&'static str>,
+    tick: u64,
+    celebration: Option<u64>,
+}
+
+impl Maedeup {
+    fn new(board: Board, source: Source) -> Self {
+        Self {
+            board,
+            source,
+            page: Page::Welcome,
+            previous: Page::Home,
+            before_exit: Page::Home,
+            selected: 0,
+            job_offset: 0,
+            view: Cell::default(),
+            scroll: Cell::new(0),
+            show_diff: false,
+            prefs: Preferences::default(),
+            option: 0,
+            goal: String::new(),
+            local: Vec::new(),
+            simulated_source: false,
+            connection_notice: None,
+            tick: 0,
+            celebration: None,
+        }
+    }
+
+    /// Local, disposable Team Calendar example. No engine connection.
+    pub fn demo() -> Self {
+        Self::new(preview::sample(), Source::Demo)
+    }
+
+    /// Pass the current value of EngineLink::snapshot(), including None
+    /// during a resync. A missing snapshot never falls back to demo data.
+    pub fn from_snapshot(snapshot: Option<&Snapshot>) -> Self {
+        let mut ui = Self::new(Board::default(), Source::Offline);
+        ui.refresh(snapshot);
+        ui
+    }
+
+    /// Project official scenario data through the same read-only paths, while
+    /// keeping the origin explicit even during replay.
+    pub fn scenario(snapshot: Option<&Snapshot>) -> Self {
+        let mut ui = Self::from_snapshot(snapshot);
+        ui.simulated_source = true;
+        ui
+    }
+
+    fn source_tag(&self) -> ratatui::text::Span<'static> {
+        if self.simulated_source && self.source == Source::Snapshot {
+            theme::badge(" 모의 · 읽기 전용 ", theme::CODEX)
+        } else {
+            theme::tag(self.source)
+        }
+    }
+
+    /// Replace all visible rows as a unit and close a stale detail view.
+    pub fn refresh(&mut self, snapshot: Option<&Snapshot>) {
+        self.connection_notice = None;
+        // A final offline snapshot can still contain the previous run's rows.
+        let snapshot = snapshot.filter(|s| s.engine.state != orch_contract::EngineState::Offline);
+        self.source = if snapshot.is_some() {
+            Source::Snapshot
+        } else {
+            Source::Offline
+        };
+        let board = snapshot.map(mapping::project).unwrap_or_default();
+        let same_run = board.run_id.is_some() && board.run_id == self.board.run_id;
+        let keep = self
+            .board
+            .decisions
+            .get(self.selected)
+            .filter(|_| same_run)
+            .and_then(|prior| {
+                board
+                    .decisions
+                    .iter()
+                    .position(|d| d.identity == prior.identity)
+            });
+        self.board = board;
+        self.celebration = None;
+        self.selected = keep.unwrap_or(0);
+        if !same_run {
+            self.job_offset = 0;
+        }
+        if keep.is_some() || (same_run && self.page == Page::Bottlenecks) {
+            // Preserve a review of the same version, or the position in a
+            // long resource list during periodic read-only updates.
+            return;
+        }
+        self.reset_scroll();
+        self.goal.clear();
+        if self.page == Page::NewGoal {
+            self.page = Page::Home;
+        }
+        if self.before_exit == Page::Review {
+            self.before_exit = Page::Home;
+        }
+        if self.page == Page::Review {
+            self.page = Page::Home;
+        }
+        if self.previous == Page::Review {
+            self.previous = Page::Home;
+        }
+    }
+
+    /// Only fixed, application-provided labels are accepted; socket error text
+    /// must never reach the terminal. Cleared on each new snapshot.
+    pub fn set_connection_notice(&mut self, notice: Option<&'static str>) {
+        self.connection_notice = notice;
+    }
+
+    pub fn preferences(&self) -> Preferences {
+        self.prefs
+    }
+
+    pub fn set_preferences(&mut self, prefs: Preferences) {
+        self.prefs = prefs;
+    }
+
+    /// Optional, separately labelled local measurements. Replace unavailable
+    /// readings with None on each sample; never assign them to snapshot rows.
+    pub fn set_local_memory(&mut self, samples: Vec<metrics::AgentMemory>) {
+        self.local = samples
+            .into_iter()
+            .map(|mut sample| {
+                sample.label = mapping::plain(&sample.label);
+                sample
+            })
+            .collect();
+    }
+
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    pub fn set_tick(&mut self, tick: u64) {
+        self.tick = tick;
+        if self
+            .celebration
+            .is_some_and(|start| tick.saturating_sub(start) >= 28)
+        {
+            self.celebration = None;
+        }
+    }
+
+    pub fn mood(&self) -> Mood {
+        if self.board.stopped || self.source == Source::Offline {
+            Mood::Rest
+        } else if self.celebration.is_some() {
+            Mood::Merged
+        } else if self.board.decisions.is_empty() {
+            Mood::Working
+        } else {
+            Mood::Turn
+        }
+    }
+
+    fn frame(&self) -> u64 {
+        if self.prefs.animate { self.tick } else { 0 }
+    }
+
+    /// Whether the view needs a timed redraw even without input.
+    pub fn moving(&self) -> bool {
+        self.celebration.is_some()
+            || (self.prefs.animate
+                && match self.page {
+                    Page::Welcome => self.prefs.character,
+                    Page::Home => {
+                        self.prefs.character
+                            && self.mood() != Mood::Rest
+                            && layout::Layout::home(self, self.view.get().height).hero == 6
+                    }
+                    _ => false,
+                })
+    }
+
+    fn can_review_blocker(&self) -> bool {
+        !self.board.stopped && self.board.decisions.iter().any(|d| d.preview_merge)
+    }
+
+    fn reset_scroll(&mut self) {
+        self.scroll.set(0);
+        self.show_diff = false;
+        self.view.set(View {
+            small: self.view.get().small,
+            ..View::default()
+        });
+    }
+
+    fn select(&mut self, index: usize) {
+        self.selected = index.min(self.board.decisions.len().saturating_sub(1));
+        self.reset_scroll();
+    }
+
+    fn enter_goal(&mut self, code: KeyCode) {
+        use KeyCode::{Backspace, Char, Enter, Esc};
+        match code {
+            Esc => self.page = Page::Home,
+            Backspace => {
+                self.goal.pop();
+            }
+            Enter if !self.goal.trim().is_empty() => {
+                let id = self.board.goals.len() + 7;
+                self.board.goals.insert(
+                    0,
+                    Goal {
+                        title: format!("G{id}  {}", self.goal.trim()),
+                        merged: 0,
+                        total: 1,
+                    },
+                );
+                // The preview goal is local; keep the user's layout unchanged.
+                self.page = Page::Home;
+            }
+            Char(c) if self.goal.len() < 240 && !mapping::plain(&c.to_string()).is_empty() => {
+                self.goal.push(c)
+            }
+            _ => {}
+        }
+        if self.page == Page::Home {
+            self.goal.clear();
+        }
+    }
+
+    /// Returns true only when the terminal owner should exit.
+    pub fn key(&mut self, key: KeyEvent) -> bool {
+        use KeyCode::{Backspace, Char, Down, Enter, Esc, Left, PageDown, PageUp, Right, Up};
+        use Page::*;
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == Char('c') {
+            return true;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+            || (key.kind == KeyEventKind::Repeat
+                && !matches!(key.code, Up | Down | PageDown | PageUp | Backspace))
+        {
+            return false;
+        }
+        let view = self.view.get();
+        if view.small {
+            return key.code == Char('q') && self.page != NewGoal;
+        }
+        if self.page == NewGoal {
+            self.enter_goal(key.code);
+            return false;
+        }
+        if self.page == Exit {
+            if key.code == Enter {
+                return true;
+            }
+            if matches!(key.code, Esc | Char('q')) {
+                self.page = self.before_exit;
+            }
+            return false;
+        }
+        if key.code == Char('q') {
+            self.before_exit = self.page;
+            self.page = Exit;
+            self.view.set(View {
+                review_finished: false,
+                ..view
+            });
+            return false;
+        }
+        if matches!(self.page, Settings | Guide) {
+            if matches!(key.code, Esc | Char('o') | Char('?')) {
+                self.page = self.previous;
+            } else if self.page == Settings {
+                self.prefs.key(&mut self.option, key.code);
+            }
+            return false;
+        }
+        match key.code {
+            Esc => self.page = Home,
+            Char('?') | Char('o') => {
+                self.previous = self.page;
+                self.page = if key.code == Char('o') {
+                    Settings
+                } else {
+                    Guide
+                };
+                self.view.set(View {
+                    review_finished: false,
+                    ..view
+                });
+            }
+            Char('n') => self.prefs.character = !self.prefs.character,
+            Char('m') => self.prefs.memory = !self.prefs.memory,
+            Char('d') if self.page == Home => self.prefs.details = !self.prefs.details,
+            Char(' ') => self.prefs.animate = !self.prefs.animate,
+            Char('/')
+                if self.page == Home && self.source == Source::Demo && !self.board.stopped =>
+            {
+                self.page = NewGoal
+            }
+            Char('t') => {
+                self.reset_scroll();
+                self.page = if self.page == Bottlenecks {
+                    Home
+                } else {
+                    Bottlenecks
+                };
+            }
+            Char('d')
+                if self.page == Review && self.board.decisions[self.selected].diff.is_some() =>
+            {
+                let expand = !self.show_diff;
+                self.reset_scroll();
+                self.show_diff = expand;
+            }
+            Char('x') if self.page == Review && self.source == Source::Demo => {
+                let item = &mut self.board.decisions[self.selected];
+                item.deferred = !item.deferred;
+                self.page = Home;
+            }
+            Up | Down | PageDown | PageUp if matches!(self.page, Review | Bottlenecks) => {
+                let by = if matches!(key.code, PageDown | PageUp) {
+                    view.page_rows.max(1)
+                } else {
+                    1
+                };
+                let last = self.scroll.get().min(view.max_scroll);
+                self.scroll.set(if matches!(key.code, Down | PageDown) {
+                    last.saturating_add(by).min(view.max_scroll)
+                } else {
+                    last.saturating_sub(by)
+                });
+                self.view.set(View {
+                    review_finished: false,
+                    ..view
+                });
+            }
+            Up | Down if self.page == Home => {
+                self.select(if key.code == Down {
+                    self.selected + 1
+                } else {
+                    self.selected.saturating_sub(1)
+                });
+            }
+            Left | Right if self.page == Review => {
+                self.select(if key.code == Right {
+                    self.selected + 1
+                } else {
+                    self.selected.saturating_sub(1)
+                });
+            }
+            Char(c @ '1'..='9')
+                if self.page == Home
+                    && (c as usize - '0' as usize) <= self.board.decisions.len() =>
+            {
+                self.select(c as usize - '1' as usize);
+            }
+            PageDown | PageUp if self.page == Home && self.prefs.details => {
+                let end = usize::from(view.max_scroll);
+                let at = self.job_offset.min(end);
+                self.job_offset = if key.code == PageDown {
+                    (at + usize::from(view.page_rows.max(1))).min(end)
+                } else {
+                    at.saturating_sub(usize::from(view.page_rows.max(1)))
+                };
+            }
+            Char('!') if self.source == Source::Demo => {
+                self.board.stopped = true;
+                self.celebration = None;
+                self.page = Home;
+            }
+            Char('r') if self.source == Source::Demo => {
+                self.board = preview::sample();
+                self.select(0);
+                self.job_offset = 0;
+                self.celebration = None;
+                self.page = Welcome;
+            }
+            Enter if self.page == Home && self.source == Source::Demo && self.board.stopped => {
+                self.board.stopped = false
+            }
+            Enter if self.page == Home && !self.board.decisions.is_empty() => {
+                self.reset_scroll();
+                self.page = Review;
+            }
+            Enter
+                if self.page == Review
+                    && self.source == Source::Demo
+                    && view.review_finished
+                    && !self.board.decisions[self.selected].deferred =>
+            {
+                self.resolve_preview()
+            }
+            Enter if self.page == Bottlenecks && self.can_review_blocker() => {
+                if let Some(i) = self.board.decisions.iter().position(|d| d.preview_merge) {
+                    self.select(i);
+                    self.page = Review;
+                }
+            }
+            Enter if matches!(self.page, Welcome | Bottlenecks) => self.page = Home,
+            _ => {}
+        }
+        false
+    }
+}
+
+impl Widget for &Maedeup {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area);
+        let small = area.width < 48 || area.height < 14;
+        let previous = self.view.replace(View {
+            small,
+            width: area.width,
+            height: area.height,
+            ..View::default()
+        });
+        if previous.width != area.width || previous.height != area.height || small {
+            self.scroll.set(0);
+        }
+        if area.is_empty() {
+            return;
+        }
+        theme::background(area, buf);
+        if small {
+            theme::line(
+                buf,
+                area,
+                0,
+                "창을 48 × 14 이상으로 넓혀 주세요.",
+                theme::GOLD,
+            );
+            theme::line(buf, area, 1, "Ctrl+C  종료", theme::MUTED);
+            return;
+        }
+        match self.page {
+            Page::Settings => self.prefs.draw_home(area, buf, self.option, self),
+            Page::Home => home::draw(self, area, buf),
+            _ => screens::draw(self, area, buf),
+        }
+    }
+}
