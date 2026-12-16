@@ -2,7 +2,7 @@
 //! The interpreter is operator-selected. No executable, environment, or output
 //! path comes from a worker. The copy is disposable, not an OS sandbox.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -12,6 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -26,7 +27,13 @@ use crate::{cards, protected};
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const TAIL: usize = 8 * 1024;
-const AST_LIMIT: usize = 4 * 1024 * 1024;
+/// The engine's whole-module Python checks (PORTING.md §6.1 (나)), run by `python_checks`.
+const PYTHON_CHECKS: &str = include_str!("python_checks.py");
+/// Preflight results by the hash of the interpreter and its installed
+/// modules, so that a manager does not repeat the pytest runs every tick.
+type Probe = (Vec<String>, String);
+static PROBES: Mutex<BTreeMap<[u8; 32], Probe>> = Mutex::new(BTreeMap::new());
+const PROBE_CACHE_MAX: usize = 16;
 const MAX_TREE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -112,11 +119,11 @@ impl CopyDir {
                     .ok_or(Problem::Infra)?;
             }
         }
-        // materialize uses raw blobs, preserving mode bits, gitlinks and links
-        // without honoring export-ignore, export-subst, or checkout filters.
-        git.materialize(tree, &self.work, "check", None)
+        // Raw blobs, preserving mode bits, gitlinks and links without honoring
+        // export-ignore, export-subst, or checkout filters. The copy needs no
+        // repository, so none is built and then removed.
+        git.write_files(tree, &self.work)
             .map_err(|_| Problem::Infra)?;
-        fs::remove_dir_all(self.work.join(".git"))?;
         Ok(())
     }
 
@@ -223,9 +230,14 @@ impl Pipe {
             match self.read.read(&mut chunk) {
                 Ok(0) => return Ok(false),
                 Ok(n) => {
-                    let excess = (self.buf.len() + n).saturating_sub(self.limit);
-                    if excess != 0 {
+                    if self.buf.len() + n > self.limit {
                         self.cut = true;
+                        if n >= self.limit {
+                            self.buf.clear();
+                            self.buf.extend_from_slice(&chunk[n - self.limit..n]);
+                            continue;
+                        }
+                        let excess = self.buf.len() + n - self.limit;
                         self.buf.drain(..excess);
                     }
                     self.buf.extend_from_slice(&chunk[..n]);
@@ -239,10 +251,33 @@ impl Pipe {
     }
 }
 
+/// Poll child exit without reaping so the leader PID stays pinned until after `killpg`.
+fn child_exited(pid: u32) -> io::Result<bool> {
+    loop {
+        // SAFETY: an all-zero siginfo_t is valid input to waitid; WNOWAIT leaves reaping to Child::wait.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: plain syscall on our own unreaped child process.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &raw mut info,
+                libc::WNOHANG | libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 struct Output {
     exit: i32,
     stdout: Vec<u8>,
-    stderr: Vec<u8>,
 }
 
 impl Local {
@@ -316,7 +351,7 @@ impl Local {
         let pgid = child.id() as libc::pid_t;
         drop(cmd);
         let start = Instant::now();
-        let result = (|| {
+        let exited = (|| {
             loop {
                 if self.interrupted() || start.elapsed() >= timeout {
                     return Err(Problem::Infra);
@@ -325,22 +360,26 @@ impl Local {
                 if out.cut && limit > TAIL {
                     return Err(Problem::Infra);
                 }
-                if let Some(status) = child.try_wait()? {
-                    return status.code().ok_or(Problem::Infra);
+                if child_exited(child.id())? {
+                    return Ok(());
                 }
                 if !busy {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
         })();
-        // SAFETY: process_group(0) assigned this child its own process group.
-        // Reap on every exit path, including timeout and stop.
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
+        // SAFETY: process_group(0) assigned this child its own process group, and
+        // child_exited used WNOWAIT so the leader PID cannot have been reused yet.
+        if pgid > 1 {
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
         }
-        child.wait()?;
-        let exit = result?;
-        for _ in 0..16 {
+        let status = child.wait()?;
+        exited?;
+        let exit = status.code().ok_or(Problem::Infra)?;
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < drain_deadline {
             if !(out.drain()? | err.drain()?) {
                 if out.cut && limit > TAIL {
                     break;
@@ -348,8 +387,10 @@ impl Local {
                 return Ok(Output {
                     exit,
                     stdout: out.buf,
-                    stderr: err.buf,
                 });
+            }
+            if out.cut && limit > TAIL {
+                break;
             }
         }
         Err(Problem::Infra)
@@ -393,45 +434,47 @@ impl Local {
         })
     }
 
-    pub(super) fn parse_ast(&self, source: &[u8]) -> Result<String, Problem> {
-        if source.len() > AST_LIMIT {
-            return Err(Problem::Infra);
+    /// The interpreter alone, for the whole-module Python checks (no pytest preflight).
+    pub(super) fn static_only(python: &Path) -> Self {
+        Self {
+            python: python.to_owned(),
+            identity: String::new(),
+            shadows: Vec::new(),
+            stop: None,
         }
-        let dir = CopyDir::new()?;
-        fs::write(dir.work.join("input.py"), source)?;
-        let mut cmd = dir.command(&self.python)?;
-        // ast.parse(data) in the reference does not enable type comments.
-        cmd.args([
-            "-I",
-            "-S",
-            "-B",
-            "-m",
-            "ast",
-            "--no-type-comments",
-            "input.py",
-        ]);
-        let output = self.execute(cmd, PROBE_TIMEOUT, AST_LIMIT)?;
-        if output.exit != 0 {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let syntax = stderr.lines().last().is_some_and(|line| {
-                ["SyntaxError:", "IndentationError:", "TabError:"]
-                    .iter()
-                    .any(|prefix| line.starts_with(prefix))
-            });
-            return Err(if syntax {
-                Problem::Failed
-            } else {
-                Problem::Infra
-            });
-        }
-        String::from_utf8(output.stdout).map_err(|_| Problem::Infra)
+    }
+
+    /// Run the embedded Python checks on the input that `prepare` writes into a fresh
+    /// private directory. The outer error is `prepare`'s; the inner one is a refusal of
+    /// the run (any exit but a clean one, or more than `limit` bytes of output).
+    pub(super) fn python_checks<E>(
+        &self,
+        limit: usize,
+        prepare: impl FnOnce(&Path) -> Result<(), E>,
+    ) -> Result<Result<Vec<u8>, Problem>, E> {
+        let dir = match CopyDir::new() {
+            Ok(dir) => dir,
+            Err(problem) => return Ok(Err(problem)),
+        };
+        prepare(&dir.work)?;
+        Ok((|| {
+            let mut cmd = dir.command(&self.python)?;
+            // ast.parse(data) in the reference does not enable type comments. Isolated
+            // mode keeps the input directory off sys.path.
+            cmd.args(["-I", "-S", "-B", "-c", PYTHON_CHECKS]);
+            let output = self.execute(cmd, PROBE_TIMEOUT, limit)?;
+            if output.exit != 0 {
+                return Err(Problem::Infra);
+            }
+            Ok(output.stdout)
+        })())
     }
 
     fn probe(&mut self) -> Result<(), Problem> {
         // Measure this interpreter, never the repository's Python. The fixture
         // reports the modules visible before and after pytest adds src/ to
         // sys.path. Keep built-in protections even on a narrower installation.
-        let mut names: BTreeSet<String> = protected::builtin_shadow_names().into_iter().collect();
+        let names: BTreeSet<String> = protected::builtin_shadow_names().into_iter().collect();
         let mut identity = Sha256::new();
         identity.update(b"local-pytest-v1\0");
         identity.update(self.python.as_os_str().as_encoded_bytes());
@@ -466,6 +509,38 @@ impl Local {
             .ok_or(Problem::Infra)?
             .split_ascii_whitespace()
             .collect();
+        // The pytest runs below depend only on what is hashed so far: this
+        // interpreter file and the modules and distributions it reports.
+        let key: [u8; 32] = identity.clone().finalize().into();
+        let cached = PROBES
+            .lock()
+            .map_err(|_| Problem::Infra)?
+            .get(&key)
+            .cloned();
+        let (shadows, identity) = match cached {
+            Some(found) => found,
+            None => {
+                let found = self.probe_pytest(names, &startup, identity)?;
+                let mut probes = PROBES.lock().map_err(|_| Problem::Infra)?;
+                if probes.len() >= PROBE_CACHE_MAX {
+                    probes.clear();
+                }
+                probes.insert(key, found.clone());
+                found
+            }
+        };
+        self.shadows = shadows;
+        self.identity = identity;
+        Ok(())
+    }
+
+    /// The three pytest runs of the preflight, which take most of its time.
+    fn probe_pytest(
+        &self,
+        mut names: BTreeSet<String>,
+        startup: &BTreeSet<&str>,
+        mut identity: Sha256,
+    ) -> Result<(Vec<String>, String), Problem> {
         for (name, config) in [
             ("pytest.ini", "[pytest]\npythonpath = src\n"),
             (
@@ -539,14 +614,14 @@ def test_red():
                     .map(|n| format!("src/{n}")),
             );
         }
-        self.shadows = names.into_iter().collect();
-        identity.update(self.shadows.join("\n"));
-        self.identity = identity
+        let shadows: Vec<String> = names.into_iter().collect();
+        identity.update(shadows.join("\n"));
+        let identity = identity
             .finalize()
             .iter()
             .map(|v| format!("{v:02x}"))
             .collect();
-        Ok(())
+        Ok((shadows, identity))
     }
 }
 
@@ -629,6 +704,33 @@ mod tests {
         assert_eq!(dir.report(&path, tail, true), Err(Problem::Failed));
     }
 
+    /// One product file through the embedded checks: its result object.
+    fn check_one(local: &Local, source: &[u8]) -> Result<serde_json::Value, Problem> {
+        let out = local
+            .python_checks(4 * source.len() + 4096, |work| {
+                fs::create_dir(work.join("files"))?;
+                fs::write(work.join("files/0"), source)?;
+                fs::write(work.join("paths"), b"m.py\0")?;
+                fs::write(
+                    work.join("manifest.json"),
+                    r#"{"index": false, "files": [{"path": "m.py", "file": 0, "product": true,
+                    "hijack": false, "imports_product": false, "diff": null}]}"#,
+                )
+            })
+            .unwrap()?;
+        let mut all: Vec<serde_json::Value> = serde_json::from_slice(&out).unwrap();
+        Ok(all.remove(0))
+    }
+
+    #[test]
+    fn a_large_source_is_checked_within_the_scan_limit() {
+        let Some(local) = test_local() else { return };
+        let source = "x = 1\nprint(x)\n".repeat(80_000) + "import pytest\n";
+        let found = check_one(&local, source.as_bytes()).unwrap();
+        assert_eq!(found["parsed"], true);
+        assert_eq!(found["keys"], serde_json::json!(["import_pytest"]));
+    }
+
     #[test]
     fn relative_interpreters_are_refused_and_timeout_reaps_the_child() {
         assert!(matches!(
@@ -652,6 +754,58 @@ mod tests {
         assert!(before.elapsed() < Duration::from_secs(15));
     }
 
+    // Writes an executable through `sh`, so this process never holds it open for writing.
+    // On Linux a file open for writing cannot be run (ETXTBSY), and a test thread that forks
+    // while `fs::write` has it open passes that descriptor to its child until the child execs.
+    fn install(path: &Path, text: &str) {
+        let status = Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
+                "sh",
+                text,
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn a_second_preflight_of_one_interpreter_skips_the_pytest_runs() {
+        let Some(python) = test_python::python() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let wrapper = dir.path().join("python3");
+        let script = |extra: &str| {
+            format!(
+                "#!/bin/sh\n# {extra}\necho run >> '{}'\nexec '{}' \"$@\"\n",
+                log.display(),
+                python.display()
+            )
+        };
+        install(&wrapper, &script("first"));
+        let calls = || fs::read_to_string(&log).unwrap().lines().count();
+        let started = Instant::now();
+        let first = Local::new(&wrapper).unwrap();
+        let cold = started.elapsed();
+        assert_eq!(calls(), 4);
+        let started = Instant::now();
+        let second = Local::new(&wrapper).unwrap();
+        let warm = started.elapsed();
+        assert_eq!(calls(), 5);
+        assert_eq!(first.identity(), second.identity());
+        assert_eq!(first.shadows(), second.shadows());
+        eprintln!("preflight cold {cold:?}, warm {warm:?}");
+        // A changed interpreter file is measured again in full.
+        std::thread::sleep(Duration::from_millis(20));
+        install(&wrapper, &script("second"));
+        Local::new(&wrapper).unwrap();
+        assert_eq!(calls(), 9);
+    }
+
     #[test]
     fn fresh_preflight_repeats_the_same_identity_and_bounded_pipes_do_not_deadlock() {
         let Some(local) = test_local() else { return };
@@ -673,7 +827,6 @@ mod tests {
         assert_eq!(result.exit, 0);
         assert_eq!(result.stdout.len(), TAIL);
         assert!(result.stdout.ends_with(b"end"));
-        assert_eq!(result.stderr.len(), TAIL);
     }
 
     #[test]
@@ -742,18 +895,38 @@ def test_red():
                 Err(Problem::Invalid)
             ));
         }
-        assert!(
-            local
-                .parse_ast(b"raise RuntimeError('not executed')")
-                .unwrap()
-                .contains("Raise")
+        let found = check_one(&local, b"raise RuntimeError('not executed')").unwrap();
+        assert_eq!(
+            (&found["parsed"], &found["keys"]),
+            (&true.into(), &serde_json::json!([]))
         );
-        assert!(local.parse_ast(b"# type: ignored\nx = 1").is_ok());
-        assert_eq!(local.parse_ast(b"def broken("), Err(Problem::Failed));
+        assert_eq!(
+            check_one(&local, b"# type: ignored\nx = 1").unwrap()["parsed"],
+            true
+        );
+        assert_eq!(check_one(&local, b"def broken(").unwrap()["parsed"], false);
         let paths = StatePaths::new(root.path().to_owned());
         fs::write(paths.stop_request(), []).unwrap();
         let local = local.clone().with_stop(&paths);
         assert!(local.interrupted());
-        assert_eq!(local.parse_ast(b"pass"), Err(Problem::Infra));
+        assert_eq!(check_one(&local, b"pass"), Err(Problem::Infra));
+    }
+
+    #[test]
+    fn pipe_drain_keeps_tail_when_limit_is_smaller_than_chunk() {
+        use std::io::Write;
+        let (read, mut writer) = UnixStream::pair().unwrap();
+        read.set_nonblocking(true).unwrap();
+        let mut pipe = Pipe {
+            read,
+            buf: Vec::new(),
+            limit: 4,
+            cut: false,
+        };
+        writer.write_all(b"0123456789").unwrap();
+        drop(writer);
+        while pipe.drain().unwrap() {}
+        assert!(pipe.cut);
+        assert_eq!(pipe.buf, b"6789");
     }
 }
