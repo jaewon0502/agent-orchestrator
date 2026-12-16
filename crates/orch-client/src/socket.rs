@@ -128,6 +128,10 @@ fn protocol() -> ClientError {
     ClientError::Protocol("invalid human socket response".into())
 }
 
+fn denied() -> ClientError {
+    ClientError::Protocol("human socket access denied".into())
+}
+
 fn lease_conflict() -> ClientError {
     ClientError::Offline("lease unavailable".into())
 }
@@ -215,7 +219,22 @@ fn write_request(
             Ok(0) => return Err(offline(io::ErrorKind::WriteZero.into())),
             Ok(n) => remaining = &remaining[n..],
             Err(e) if retry(&e) => continue,
-            Err(e) => return Err(offline(e)),
+            Err(e) => {
+                // A queued denial wins over the write error. Otherwise a stop
+                // could fall back to a file after the manager refused access.
+                if op == "ux_hello"
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    )
+                    && let Ok(bytes) = read_reply(stream, deadline)
+                    && let Err(err) = decode::<Hello>(&bytes, "-")
+                    && err == denied()
+                {
+                    return Err(err);
+                }
+                return Err(offline(e));
+            }
         }
     }
 
@@ -250,16 +269,26 @@ fn read_reply(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, Cli
 }
 
 /// Permissions granted to this terminal by the human socket.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketAccess {
     /// Only the snapshot is available.
-    #[serde(rename = "readonly")]
     ReadOnly,
     /// Snapshot, stream and emergency stop only.
     StopOnly,
     /// Normal screen access, subject to contract compatibility.
     Operate,
+}
+
+impl<'de> Deserialize<'de> for SocketAccess {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // The hello level is a string. A tagged object must never grant access.
+        match String::deserialize(d)?.as_str() {
+            "readonly" => Ok(Self::ReadOnly),
+            "stop_only" => Ok(Self::StopOnly),
+            "operate" => Ok(Self::Operate),
+            _ => Err(serde::de::Error::custom("invalid human socket level")),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -348,7 +377,7 @@ fn envelope<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, C
             "not_found" if orch_contract::QUERIES.contains(&expected_id) => {
                 ClientError::UnknownQuery(expected_id.into())
             }
-            "denied" => ClientError::Protocol("human socket access denied".into()),
+            "denied" => denied(),
             _ => protocol(),
         }),
         _ => Err(protocol()),
@@ -512,12 +541,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_snapshot_never_subscribes_even_with_operate_access() {
+        let mut reply = hello();
+        for level in ["readonly", "operate", "stop_only"] {
+            reply["result"]["level"] = json!(level);
+            serve(&[format!("{reply}\n"), format!("{}\n", snapshot())]).unwrap();
+        }
+        for level in [
+            json!("invalid"),
+            json!({"operate": null}),
+            json!({"stop_only": null}),
+            json!({"readonly": null}),
+        ] {
+            reply["result"]["level"] = level;
+            assert_eq!(serve(&[format!("{reply}\n")]).unwrap_err(), protocol());
+        }
+    }
+
+    #[test]
     fn busy_is_offline_and_untrusted_error_text_is_not_displayed() {
         let busy = br#"{"v":1,"id":"-","ok":false,"error":{"code":"busy","message":{"key":"error.busy","args":{"path":"sensitive"}}}}"#;
         let Err(err @ ClientError::Offline(_)) = decode::<Hello>(busy, "hello") else {
             panic!("busy response misclassified")
         };
         assert!(!err.to_string().contains("sensitive"));
+    }
+
+    #[test]
+    fn an_early_denial_is_final_even_when_hello_cannot_be_written() {
+        let denied = json!({"v":1,"id":"-","ok":false,"error":{
+            "code":"denied","message":{"key":"error.denied","args":{"reason":"sensitive"}}
+        }});
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        writeln!(peer, "{denied}").unwrap();
+        drop(peer);
+        let Err(ClientError::Protocol(reason)) = greet(&mut stream, Instant::now() + TIMEOUT)
+        else {
+            panic!("a wire denial must not authorize the offline stop path")
+        };
+        assert_eq!(reason, "human socket access denied");
+    }
+
+    #[test]
+    fn a_snapshot_conflict_is_not_a_lease_conflict() {
+        let bytes = br#"{"v":1,"id":"snapshot","ok":false,"error":{"code":"conflict","message":{"key":"error.conflict"}}}"#;
+        assert_eq!(
+            decode::<Snapshot>(bytes, "snapshot").unwrap_err(),
+            protocol()
+        );
     }
 
     #[test]
