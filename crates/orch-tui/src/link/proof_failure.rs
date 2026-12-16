@@ -3,8 +3,8 @@ use super::{Confirmation, EngineLink, LinkError, decisions, proof, validate};
 use orch_client::EngineClient;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, BriefingScope,
-    CONTRACT_VERSION, Milestone, Snapshot, TodoItem, TodoKind, Urgency, UxEventBody as Event,
-    ids::Kind,
+    CONTRACT_VERSION, Milestone, ProofFailedRef, Snapshot, TodoItem, TodoKind, Urgency,
+    UxEventBody as Event, ids::Kind,
 };
 use std::collections::HashMap;
 
@@ -26,12 +26,20 @@ enum Stage {
     Rerunning(String, i64),
 }
 
+// A removed row can return during reordering. Its last reference is used only
+// for comparison, never as a source of a bundle for a decision.
+struct ProofRevision {
+    version: i64,
+    reference: Option<ProofFailedRef>,
+    blocked: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Failures {
     // A signal can bind only a subsequent failure in the same subscription.
     signals: HashMap<String, Signal>,
     // Accepted or inconsistent versions stay blocked across reconnect and replay in a run.
-    blocked_through: HashMap<String, i64>,
+    revisions: HashMap<String, ProofRevision>,
     run_id: String,
     contract_match: bool,
 }
@@ -47,9 +55,36 @@ impl Failures {
         self.contract_match =
             hello == CONTRACT_VERSION && snapshot.contract_version == CONTRACT_VERSION;
         if self.run_id != snapshot.run_id {
-            self.blocked_through.clear();
+            self.revisions.clear();
             self.run_id.clone_from(&snapshot.run_id);
         }
+        for row in snapshot.todo.decide_now.iter().chain(&snapshot.todo.fyi) {
+            self.remember(row);
+        }
+    }
+
+    pub(super) fn remember(&mut self, row: &TodoItem) {
+        if failed_goal(row).is_none() {
+            return;
+        }
+        if let Some(last) = self.revisions.get_mut(&row.item_id)
+            && row.version <= last.version
+        {
+            // §27.4 requires a new version for a new bundle or milestone.
+            // Replaying an older row must not replace a newer observation.
+            if row.version == last.version && row.proof != last.reference {
+                last.blocked = true;
+            }
+            return;
+        }
+        self.revisions.insert(
+            row.item_id.clone(),
+            ProofRevision {
+                version: row.version,
+                reference: row.proof.clone(),
+                blocked: false,
+            },
+        );
     }
 
     pub(super) fn observe(&mut self, before: &Snapshot, event: &Event) {
@@ -117,17 +152,6 @@ impl Failures {
                     if previous == item {
                         return;
                     }
-                    // §27.4 requires a new version when a bundle or milestone changes.
-                    // Forgetting the signal alone cannot disable a ref carried by the row.
-                    if item.version == previous.version
-                        && item.proof != previous.proof
-                        && failed_goal(previous).is_some()
-                    {
-                        self.blocked_through
-                            .entry(item.item_id.clone())
-                            .and_modify(|v| *v = (*v).max(item.version))
-                            .or_insert(item.version);
-                    }
                     if let Some(goal) = failed_goal(previous)
                         && (item.version <= previous.version || failed_goal(item) != Some(goal))
                     {
@@ -174,7 +198,10 @@ impl<C: EngineClient> EngineLink<C> {
         let snapshot = self.snapshot()?;
         let row = validate::item(snapshot, &displayed.item_id)?;
         let goal = failed_goal(row)?;
-        if row != displayed
+        let revision = self.proofs.revisions.get(&row.item_id)?;
+        if revision.blocked
+            || row.version != revision.version
+            || row != displayed
             || !decisions::actionable(snapshot, row)
             || !row.actions.iter().any(|a| {
                 matches!(
@@ -183,11 +210,6 @@ impl<C: EngineClient> EngineLink<C> {
                 )
             })
             || !snapshot.goals.iter().any(|g| g.goal_id == goal)
-            || self
-                .proofs
-                .blocked_through
-                .get(&row.item_id)
-                .is_some_and(|v| *v >= row.version)
         {
             return None;
         }
@@ -255,7 +277,9 @@ impl<C: EngineClient> EngineLink<C> {
         let version = row.version;
         let reply = self.send(request, Confirmation::Never, None)?;
         if matches!(reply.status, ActionStatus::Accepted | ActionStatus::Done) {
-            self.proofs.blocked_through.insert(id.clone(), version);
+            if let Some(revision) = self.proofs.revisions.get_mut(&id) {
+                revision.blocked = true;
+            }
             if matches!(request.params, ActionParams::ProofRerun { .. }) {
                 if let Some(signal) = self.proofs.signals.get_mut(&goal) {
                     signal.stage = Stage::Rerunning(id, version);

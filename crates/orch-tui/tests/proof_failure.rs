@@ -564,3 +564,103 @@ fn a_changed_proof_needs_a_new_version_even_after_reconnect() {
         assert_eq!(link.failed_proof_id(updated), Some(bundle.as_str()));
     }
 }
+
+#[test]
+fn removing_a_row_or_missing_an_event_cannot_hide_a_proof_change() {
+    for reconnect in [false, true] {
+        let mut data = scenario();
+        let mut restored = data.script[1].clone();
+        restored.after_s = 21.;
+        let remove = data.responses[1].events[0].clone();
+        data.script.push(ScriptStep {
+            after_s: 21.,
+            event: remove.clone(),
+        });
+        data.script.push(restored.clone());
+        let UxEventBody::TodoUpsert { item } = &mut restored.event else {
+            panic!()
+        };
+        item.proof.as_mut().unwrap().bundle_id = "b2".into();
+        data.script.push(ScriptStep {
+            after_s: 22.,
+            event: remove,
+        });
+        restored.after_s = 22.;
+        data.script.push(restored.clone());
+        let UxEventBody::TodoUpsert { item } = &mut restored.event else {
+            panic!()
+        };
+        item.version += 1;
+        restored.after_s = 23.;
+        data.script.push(restored);
+
+        let mut link = failure(MockEngine::new(data).unwrap());
+        let original = link.snapshot().unwrap().todo.decide_now[0].clone();
+        link.client_mut().advance(1.).unwrap();
+        link.poll().unwrap();
+        assert_eq!(link.failed_proof_id(&original), Some("b1"));
+
+        link.client_mut().advance(1.).unwrap();
+        if reconnect {
+            link.connect().unwrap();
+        } else {
+            link.poll().unwrap();
+        }
+        let changed = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(changed.version, original.version);
+        assert_ne!(changed.proof, original.proof);
+        assert_eq!(link.failed_proof_id(&changed), None);
+        assert_eq!(
+            link.act(&rerun(&changed, "b2")),
+            Err(LinkError::InvalidAction)
+        );
+        assert!(link.client_mut().requests().is_empty());
+
+        link.client_mut().advance(1.).unwrap();
+        link.poll().unwrap();
+        let fresh = &link.snapshot().unwrap().todo.decide_now[0];
+        assert_eq!(link.failed_proof_id(fresh), Some("b2"));
+    }
+}
+
+#[test]
+fn replaying_an_older_row_cannot_replace_an_unhandled_newer_version() {
+    let mut data = scenario();
+    let UxEventBody::TodoUpsert { item } = &mut data.script[1].event else {
+        panic!()
+    };
+    item.version = 2;
+    let remove = data.responses[1].events[0].clone();
+    let mut older = scenario().script[1].clone();
+    older.after_s = 21.;
+    data.script.push(ScriptStep {
+        after_s: 21.,
+        event: remove,
+    });
+    data.script.push(older);
+    let mut restored = data.script[1].clone();
+    restored.after_s = 22.;
+    data.script.push(restored);
+
+    let mut link = failure(MockEngine::new(data).unwrap());
+    let original = link.snapshot().unwrap().todo.decide_now[0].clone();
+    assert_eq!(link.failed_proof_id(&original), Some("b1"));
+    link.client_mut().advance(1.).unwrap();
+    link.poll().unwrap();
+    for reconnect in [false, true] {
+        if reconnect {
+            link.connect().unwrap();
+        }
+        let stale = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(stale.version, 1);
+        assert_eq!(link.failed_proof_id(&stale), None);
+        assert_eq!(
+            link.act(&rerun(&stale, "b1")),
+            Err(LinkError::InvalidAction)
+        );
+        assert!(link.client_mut().requests().is_empty());
+    }
+    link.client_mut().advance(1.).unwrap();
+    link.poll().unwrap();
+    assert_eq!(link.failed_proof_id(&original), Some("b1"));
+}

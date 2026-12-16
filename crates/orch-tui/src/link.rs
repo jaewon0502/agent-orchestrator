@@ -4,7 +4,7 @@ use crate::state::{ScreenState, Update};
 use orch_client::{ClientError, EngineClient, same_major};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
-    CONTRACT_VERSION, ConfirmChallenge, Expect, QUERIES, Snapshot, TargetRef,
+    CONTRACT_VERSION, ConfirmChallenge, Expect, QUERIES, Snapshot, TargetRef, UxEventBody,
     ids::{Kind, format_id, parse_id},
 };
 use serde_json::Value;
@@ -252,9 +252,15 @@ impl<C: EngineClient> EngineLink<C> {
             if let Some(snapshot) = state.current() {
                 self.proofs.observe(snapshot, &event.body);
             }
-            if let Update::RequestSnapshot(_) = state.apply(&stream, event) {
+            match state.apply(&stream, event) {
                 // A fresh snapshot replaces the whole batch, including its unused tail.
-                return self.connect();
+                Update::RequestSnapshot(_) => return self.connect(),
+                Update::Ignored => continue,
+                Update::Applied => {
+                    if let UxEventBody::TodoUpsert { item } = &event.body {
+                        self.proofs.remember(item);
+                    }
+                }
             }
             self.feedback.observe(&event.body);
             // A replaced or removed row invalidates its challenge immediately, even
