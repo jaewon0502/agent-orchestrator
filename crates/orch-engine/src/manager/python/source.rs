@@ -18,10 +18,12 @@ const MAX_INDENT: usize = 100;
 /// The most nesting the tree may reach, counted as in `nesting_ok`. CPython refuses
 /// most deep expressions well before it (5,968 unary operators, 9,994 `+` in a chain).
 const MAX_DEPTH: usize = 10_000;
+/// CPython's default `sys.get_int_max_str_digits()` for decimal integer literals.
+const MAX_INT_DIGITS: usize = 4_300;
 
 /// The module, or None where Python would raise (SyntaxError, a null byte, a limit).
 pub(super) fn parse(text: &str) -> Option<ModModule> {
-    if text.contains('\0') || !limits_ok(text) {
+    if text.contains('\0') || text.starts_with('\u{feff}') || !limits_ok(text) {
         return None;
     }
     ruff_python_parser::parse_module(text)
@@ -68,6 +70,16 @@ fn limits_ok(text: &str) -> bool {
                 .all(super::known_to_python)
         {
             return false;
+        }
+        // CPython's default 4,300-digit limit applies to non-zero decimal integer literals
+        // (underscores excluded); hex/oct/bin and all-zero literals bypass it.
+        if kind == TokenKind::Int {
+            let raw = &text[lexer.current_range()];
+            if !raw.starts_with('0')
+                && raw.bytes().filter(u8::is_ascii_digit).count() > MAX_INT_DIGITS
+            {
+                return false;
+            }
         }
         let top = levels.len() - 1;
         match kind {
@@ -243,6 +255,30 @@ mod tests {
         assert!(parse("if x:\n  a\n \tb\n").is_none());
         assert!(parse("if x:\n\ta\n\tb\n").is_some());
         assert!(parse("x = 1\0\n").is_none());
+        assert!(parse("\u{feff}x = 1\n").is_none());
+        assert!(parse("x = \"\u{feff}\"\n").is_some());
+        assert!(parse(&format!("x = {}\n", "9".repeat(4_300))).is_some());
+        assert!(parse(&format!("x = {}\n", "9".repeat(4_301))).is_none());
+        assert!(
+            parse(&format!(
+                "x = {}_{}\n",
+                "9".repeat(2_000),
+                "9".repeat(2_300)
+            ))
+            .is_some()
+        );
+        assert!(
+            parse(&format!(
+                "x = {}_{}\n",
+                "9".repeat(2_000),
+                "9".repeat(2_301)
+            ))
+            .is_none()
+        );
+        assert!(parse(&format!("x = 0x{}\n", "f".repeat(5_000))).is_some());
+        assert!(parse(&format!("x = {}.0\n", "9".repeat(4_301))).is_some());
+        assert!(parse(&format!("x = '{}'\n", "9".repeat(4_301))).is_some());
+        assert!(parse(&format!("x = {}\n", "0".repeat(4_301))).is_some());
         assert!(parse("f'{x:{y:{z}}}'\n").is_some());
         let mut deep = String::new();
         for i in 0..100 {

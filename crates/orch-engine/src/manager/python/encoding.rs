@@ -198,6 +198,11 @@ pub(super) fn decode_strict(data: &[u8], codec: Codec) -> Option<String> {
     match codec {
         Codec::Utf8 | Codec::Utf8Sig => {
             let body = data.strip_prefix(BOM).unwrap_or(data);
+            // Ruff's lexer consumes one leading BOM on its own, so a second BOM after
+            // the file's leading BOM would slip through even though Python rejects U+FEFF.
+            if body.starts_with(BOM) {
+                return None;
+            }
             std::str::from_utf8(body).ok().map(str::to_owned)
         }
         Codec::Latin1 => Some(data.iter().map(|&b| char::from(b)).collect()),
@@ -255,5 +260,21 @@ mod tests {
         let text = b"# coding: latin-1 \xff\n";
         assert_eq!(detect(text), None);
         assert_eq!(for_parse(text), Some(Codec::Latin1));
+    }
+
+    #[test]
+    fn decode_strict_rejects_second_leading_bom() {
+        assert_eq!(
+            decode_strict(b"\xef\xbb\xbfx = 1\n", Codec::Utf8Sig).as_deref(),
+            Some("x = 1\n")
+        );
+        assert_eq!(
+            decode_strict(b"\xef\xbb\xbfx = \"\xef\xbb\xbf\"\n", Codec::Utf8Sig).as_deref(),
+            Some("x = \"\u{feff}\"\n")
+        );
+        assert_eq!(
+            decode_strict(b"\xef\xbb\xbf\xef\xbb\xbfx = 1\n", Codec::Utf8Sig),
+            None
+        );
     }
 }

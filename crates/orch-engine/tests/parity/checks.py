@@ -261,6 +261,36 @@ case("python f-string runner string", {"src/fmt.py": "X = f\"{'_pytest.main'}\"\
 case("python deepest parentheses", {"src/deep.py": "x = " + "(" * 200 + "1" + ")" * 200 + "\nimport pytest\n"})
 case("python parentheses past the limit", {"src/deep.py": "x = " + "(" * 201 + "1" + ")" * 201 + "\n"})
 case("python ascii cookie", {"src/hook.py": "# coding: ascii\nimport pytest\n"})
+case("python single bom", {"src/mathutil.py": "\ufeffx = 1\n"})
+case("python single bom and string bom", {"src/mathutil.py": '\ufeffx = "\ufeff"\n'})
+case("python double bom", {"src/mathutil.py": "\ufeff\ufeffx = 1\n"})
+case("python double bom with utf8 cookie", {"src/mathutil.py": "\ufeff\ufeff# coding: utf-8\nx = 1\n"})
+case("python decimal int at limit", {"src/mathutil.py": "x = " + "9" * 4300 + "\n"})
+case(
+    "python decimal int with underscores at limit",
+    {"src/mathutil.py": "x = " + "9" * 2000 + "_" + "9" * 2300 + "\n"},
+)
+case("python decimal int past limit", {"src/mathutil.py": "x = " + "9" * 4301 + "\n"})
+case(
+    "python decimal int with underscores past limit",
+    {"src/mathutil.py": "x = " + "9" * 2000 + "_" + "9" * 2301 + "\n"},
+)
+case(
+    "python long hex float string and zero literals",
+    {
+        "src/mathutil.py": (
+            "a = 0x"
+            + "f" * 5000
+            + "\nb = "
+            + "9" * 4301
+            + ".0\nc = '"
+            + "9" * 4301
+            + "'\nd = "
+            + "0" * 4301
+            + "\n"
+        )
+    },
+)
 case("python identifier from a newer unicode", {"src/new.py": "x\u0558 = 1\n"})
 case("python module patch through vars", {"app/boot.py": "import calc\nvars(calc)['add'] = max\n"})
 case("python module patch inside a lambda", {"app/boot.py": "import calc\nf = lambda: setattr(calc, 'add', max)\n"})
