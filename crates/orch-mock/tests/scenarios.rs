@@ -202,6 +202,104 @@ fn every_display_text_in_the_scenarios_is_terminal_safe_as_written() {
 }
 
 #[test]
+fn every_scripted_answer_asks_for_the_confirmation_of_the_contract_table() {
+    // §27.5 '사람 확인', §31 I2: an action the Mock runs as sent needs no modal by
+    // `ActionParams::confirm_need`, and one it answers `needs_confirm` needs that modal, the
+    // human-only one exactly when its challenge says so. The state a request meets comes from
+    // the item it was sent from; what a `settings_set` does to the value in force may be any.
+    fn need(r: &serde_json::Value) -> Option<ConfirmNeed> {
+        match r["status"].as_str()? {
+            "done" | "accepted" => Some(ConfirmNeed::None),
+            "needs_confirm" => Some(if r["challenge"]["human_only"].as_bool()? {
+                ConfirmNeed::HumanOnly
+            } else {
+                ConfirmNeed::Enter
+            }),
+            _ => None, // A refusal or a stale answer runs nothing.
+        }
+    }
+    /// The params of `m`. `match.params` may leave out what a person types; each missing key
+    /// gets the first placeholder that decodes, which no row of the table reads.
+    fn params_of(m: &serde_json::Value) -> ActionParams {
+        use serde_json::Value as V;
+        let mut params = m["params"].as_object().cloned().unwrap_or_default();
+        params.insert("kind".into(), m["action"].clone());
+        let decode = |p: &serde_json::Map<String, V>| {
+            serde_json::from_value::<ActionParams>(V::Object(p.clone())).map_err(|e| e.to_string())
+        };
+        loop {
+            let err = match decode(&params) {
+                Ok(p) => return p,
+                Err(e) => e,
+            };
+            let field = err
+                .split("missing field `")
+                .nth(1)
+                .and_then(|s| s.split('`').next())
+                .unwrap_or_else(|| panic!("{m}: {err}"))
+                .to_owned();
+            let missing = format!("missing field `{field}`");
+            let mut placeholders = vec![V::Null, V::from(""), V::from(0), V::Array(vec![])];
+            let mut i = 0;
+            loop {
+                let v = placeholders.get(i).cloned();
+                params.insert(field.clone(), v.unwrap_or_else(|| panic!("{m}: {field}")));
+                match decode(&params) {
+                    Ok(_) => break,
+                    Err(e) if e.contains("missing field `") && !e.contains(&missing) => break,
+                    Err(e) => {
+                        // An enum: its first variant.
+                        let first = e.split("expected one of `").nth(1);
+                        if let Some(v) = first.and_then(|s| s.split('`').next()) {
+                            placeholders.push(V::from(v));
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    let (mut checked, mut modals, mut raised) = (0, 0, 0);
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for r in v["responses"].as_array().into_iter().flatten() {
+            let m = &r["match"];
+            let Some(got) = need(&r["response"]) else {
+                continue;
+            };
+            let p = params_of(m);
+            let item = m["item_id"].as_str().unwrap_or("");
+            let state = ConfirmState {
+                lifts_full_stop: item.starts_with("resume_all:"),
+                releases_one_way_hold: item.starts_with("unhold:"),
+                setting: SettingChange::Neutral,
+            };
+            let allowed: Vec<ConfirmNeed> = [
+                SettingChange::Neutral,
+                SettingChange::Notable,
+                SettingChange::Weakens,
+            ]
+            .into_iter()
+            .map(|setting| p.confirm_need(ConfirmState { setting, ..state }))
+            .collect();
+            assert!(
+                allowed.contains(&got),
+                "{name}: {m} is answered {got:?}, the table allows {allowed:?}"
+            );
+            checked += 1;
+            modals += usize::from(got != ConfirmNeed::None);
+            raised += usize::from(got > p.confirm_need(ConfirmState::default()));
+        }
+    }
+    assert!(
+        checked >= 100 && modals >= 25 && raised >= 5,
+        "checked {checked}, modals {modals}, raised by the state {raised}"
+    );
+}
+
+#[test]
 fn home_quota_levels_shows_exact_lower_bound_and_unknown_and_moves_with_the_clock() {
     let mut mock = MockEngine::load("home_quota_levels").unwrap();
     let knowledge = |m: &MockEngine| -> Vec<(String, QuotaKnowledge)> {
@@ -1352,8 +1450,20 @@ fn s3_arena_runs_two_attempts_and_the_person_picks_when_judges_split() {
         goal_id: "G1".into(),
         option: 1,
     };
+    // §27.5 arena_pick: the ordinary Enter modal comes first, and nothing is picked before it.
+    let before = mock.state().clone();
+    let r = mock
+        .act(&request("p", ActionKind::ArenaPick, None, params))
+        .unwrap();
+    assert_eq!(r.status, ActionStatus::NeedsConfirm);
+    let c = r.challenge.unwrap();
+    assert_eq!((c.op, c.human_only), (ActionKind::ArenaPick, false));
+    assert_eq!(mock.state(), &before, "nothing is picked before confirm");
+    let confirm = ActionParams::Confirm {
+        challenge_id: c.challenge_id,
+    };
     assert_eq!(
-        act_ok(&mut mock, "p", ActionKind::ArenaPick, params),
+        act_ok(&mut mock, "pc", ActionKind::Confirm, confirm),
         ActionStatus::Done
     );
     let st = mock.state();
