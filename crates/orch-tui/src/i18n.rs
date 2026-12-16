@@ -353,9 +353,13 @@ mod tests {
     }
 
     #[test]
-    fn the_empty_report_is_static() {
-        for locale in Locale::ALL {
+    fn the_empty_report_is_static_and_uses_the_requested_language() {
+        for (locale, expected) in [
+            (Locale::Ko, "보고서가 없습니다"),
+            (Locale::En, "No diagnostic report"),
+        ] {
             let notice = doctor_no_report(locale);
+            assert!(notice.contains(expected), "{locale:?}: {notice}");
             assert!(notice.contains("orch doctor"));
             assert!(!notice.contains(['{', '}']));
         }
