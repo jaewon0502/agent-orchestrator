@@ -761,6 +761,37 @@ fn an_untyped_resume_row_must_identify_one_stopped_target() {
 }
 
 #[test]
+fn an_untyped_resume_row_cannot_choose_between_vendor_and_offering_stops() {
+    let mut s = MockEngine::load("home_stopped").unwrap().state().clone();
+    s.limits.clear();
+    let mut item = row(&s, "resume_scope:C00024");
+    item.item_id = "opaque".into();
+    item.target = None;
+    s.todo.decide_now = vec![item.clone()];
+    let mut vendor = s.engine.stops[0].clone();
+    vendor.scope = "vendor".into();
+    vendor.targets = vec!["anthropic".into()];
+    let mut offering = vendor.clone();
+    offering.scope = "offering".into();
+    offering.targets = vec!["fast".into()];
+    s.engine.stops = vec![vendor, offering];
+    let data = json!({"about":"ambiguous resume across scopes","snapshot":s});
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    for (scope, id) in [("vendor", "anthropic"), ("offering", "fast")] {
+        let params = ActionParams::Resume {
+            scope: scope.into(),
+            target: Some(id.into()),
+        };
+        assert_eq!(
+            link.act(&request("resume", Some(&item), params)),
+            Err(LinkError::InvalidAction)
+        );
+    }
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
 fn a_stop_only_peer_can_stop_a_card_but_cannot_resume_or_pause() {
     let mut link = EngineLink::new(MockEngine::load("home_stopped").unwrap())
         .with_access(|_| LinkAccess::StopOnly);

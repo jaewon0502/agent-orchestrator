@@ -478,7 +478,9 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
         match command {
             Command::StopAll(id, reply) => answer(reply, self.stop_all(id)),
             Command::Exit(stream, id, choice, reply) => {
-                if !self.on_stream(&stream) {
+                // Like the emergency stop, StopAll has no row target. The session
+                // action checks current access and takes the new snapshot sequence.
+                if choice != ExitChoice::StopAll && !self.on_stream(&stream) {
                     return answer(reply, Err(LinkError::InvalidAction));
                 }
                 let result = self.exit_choice(id, choice);

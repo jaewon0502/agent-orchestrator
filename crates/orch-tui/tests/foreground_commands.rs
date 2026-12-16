@@ -656,6 +656,32 @@ fn a_fresh_handshake_retires_queued_writes_even_when_the_cursor_is_reused() {
 }
 
 #[test]
+fn exit_stop_all_uses_the_current_stream_after_a_stale_response() {
+    let mut data = base();
+    let responses = data["responses"].as_array_mut().unwrap();
+    responses.insert(
+        0,
+        json!({
+            "match":{"action":"resume"}, "response":{"request_id":"","status":"stale"}
+        }),
+    );
+    responses.push(json!({
+        "match":{"action":"exit_choice","params":{"choice":"stop_all"}},
+        "response":{"request_id":"","status":"done"}
+    }));
+    let h = start(&data, true);
+    let s = h.watch.latest().unwrap();
+    let stale = h.watch.act(resume(&s, "first"));
+    h.held();
+    let exit = h.watch.exit_choice("stop-exit".into(), ExitChoice::StopAll);
+    h.release.send(()).unwrap();
+    assert_eq!(status(stale), ActionStatus::Stale);
+    assert_eq!(status(exit), ActionStatus::Done);
+    assert_eq!(h.sent(), ["first", "stop-exit"]);
+    assert!(matches!(h.watch.latest(), Err(LinkError::Offline)));
+}
+
+#[test]
 fn a_replaced_stop_or_row_retires_the_challenge_before_its_reply_is_delivered() {
     let health = |key: &str, value: Value| {
         let mut engine = base()["snapshot"]["engine"].clone();
