@@ -4,12 +4,14 @@ use serde_json::{Value, json};
 
 #[cfg(target_os = "linux")]
 pub(super) fn probe() -> (bool, Value) {
-    use std::fs::read_to_string;
+    probe_with(|path| std::fs::read_to_string(path))
+}
 
+fn probe_with(read: impl Fn(&str) -> std::io::Result<String>) -> (bool, Value) {
     sample(
-        &read_to_string("/proc/meminfo").unwrap_or_default(),
-        &read_to_string("/proc/pressure/memory").unwrap_or_default(),
-        &read_to_string("/proc/vmstat").unwrap_or_default(),
+        &read("/proc/meminfo").unwrap_or_default(),
+        &read("/proc/pressure/memory").unwrap_or_default(),
+        &read("/proc/vmstat").unwrap_or_default(),
     )
 }
 
@@ -60,6 +62,35 @@ fn sample(meminfo: &str, pressure: &str, vmstat: &str) -> (bool, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_proc_files_are_unknown_and_only_meminfo_is_required() {
+        for missing in ["/proc/meminfo", "/proc/pressure/memory", "/proc/vmstat"] {
+            let (ok, ev) = probe_with(|path| {
+                if path == missing {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(match path {
+                    "/proc/meminfo" => "MemAvailable: 0 kB",
+                    "/proc/pressure/memory" => "some avg10=100.00",
+                    "/proc/vmstat" => "oom_kill 7",
+                    _ => panic!("unexpected proc path"),
+                }
+                .to_owned())
+            });
+            let available = (missing != "/proc/meminfo").then_some(0);
+            assert_eq!(ok, available.is_some());
+            assert_eq!(
+                ev,
+                json!({
+                    "mem_available": available,
+                    "mem_available_effective": available,
+                    "psi_memory_some_avg10": (missing != "/proc/pressure/memory").then_some(100.0),
+                    "oom_kill": (missing != "/proc/vmstat").then_some(7),
+                })
+            );
+        }
+    }
 
     #[test]
     fn both_kernel_samples_preserve_bytes_percentages_and_zero_counts() {
