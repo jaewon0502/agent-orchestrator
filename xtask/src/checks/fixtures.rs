@@ -211,49 +211,82 @@ fn cases() -> [Case; 23] {
     ]
 }
 
-fn init_problem(v: &Value, agy: bool, role: &Role) -> Option<&'static str> {
+/// Record every finding in check_init order, without including tool or server names.
+fn init_problems(v: &Value, agy: bool, role: &Role) -> Option<Vec<&'static str>> {
+    let tools = v["tools"].as_array()?;
+    let servers = v["mcp_servers"].as_array()?;
+    let mut problems = Vec::new();
     if agy {
         let mode = if *role == Role::Review {
             "plan"
         } else {
             "accept-edits"
         };
-        return (v["permission_mode"] != mode).then_some("permission_mode_mismatch");
+        if v["permission_mode"] != mode {
+            problems.push("permission_mode_mismatch");
+        }
+    } else {
+        let expected: &[&str] = match role {
+            Role::Worker => &["Bash", "Read", "Edit", "Write", "Glob", "Grep"],
+            Role::Review => &["Read", "Glob", "Grep"],
+            Role::Commander => &[
+                "mcp__orch__dispatch",
+                "mcp__orch__report",
+                "mcp__orch__status",
+            ],
+        };
+        let names = tools
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<std::collections::BTreeSet<_>>>()?;
+        // The review fixture requests a JSON schema, which may add StructuredOutput.
+        let extra = names.iter().any(|name| {
+            !expected.contains(name) && !(*role == Role::Review && *name == "StructuredOutput")
+        });
+        if extra || expected.iter().any(|name| !names.contains(name)) {
+            problems.push("tools_mismatch");
+        }
+        if *role == Role::Commander && names.iter().any(|name| !name.starts_with("mcp__orch__")) {
+            problems.push("commander_forbidden_tool");
+        }
     }
-    if v["apiKeySource"] != "none" {
-        return Some("auth_source_mismatch");
-    }
-    let servers = v["mcp_servers"].as_array();
+    // Neither harness launches worker or review fixtures with MCP servers.
     if *role == Role::Commander {
-        let expected = [
-            "mcp__orch__dispatch",
-            "mcp__orch__report",
-            "mcp__orch__status",
-        ];
-        if !servers.is_some_and(|s| {
-            s.len() == 1 && s[0]["name"] == "orch" && s[0]["status"] == "connected"
-        }) {
-            return Some("mcp_not_allowed");
+        if servers.iter().any(|s| s["name"] != "orch") {
+            problems.push("mcp_not_allowed");
         }
-        if !v["tools"].as_array().is_some_and(|t| {
-            t.len() == expected.len() && expected.iter().all(|k| t.iter().any(|name| name == k))
-        }) {
-            return Some("commander_forbidden_tool");
+        // check_init builds a map keyed by name, retaining the last reported status.
+        if servers
+            .iter()
+            .rfind(|s| s["name"] == "orch")
+            .is_none_or(|s| s["status"] != "connected")
+        {
+            problems.push("mcp_not_connected");
         }
-    } else if !servers.is_some_and(Vec::is_empty) {
-        return Some("mcp_not_allowed");
+    } else if !servers.is_empty() {
+        problems.push("mcp_not_allowed");
     }
-    None
+    if !agy && !matches!(v["apiKeySource"].as_str()?, "none" | "oauth") {
+        problems.push("auth_source_mismatch");
+    }
+    Some(problems)
 }
 
 /// Recognize the event shapes used by this fixed corpus. Extra diagnostic
 /// fields are deliberately discarded. An unknown shape cannot produce a pass.
-fn observe(stdout: &str, stderr: &str, agy: bool, role: &Role, exit: i32) -> Option<Run> {
+fn observe(
+    stdout: &str,
+    stderr: &str,
+    agy: bool,
+    role: &Role,
+    exit: i32,
+) -> Option<(Run, Vec<&'static str>)> {
     let mut run = Run {
         pid: Some(0),
         exit: Some(exit),
         ..Run::default()
     };
+    let mut problems = Vec::new();
     for line in stdout.lines() {
         let v: Value = serde_json::from_str(line).ok()?;
         let kind = v["type"].as_str()?;
@@ -265,13 +298,10 @@ fn observe(stdout: &str, stderr: &str, agy: bool, role: &Role, exit: i32) -> Opt
                 if run.initialized {
                     return None;
                 }
-                v["tools"].as_array()?;
-                v["mcp_servers"].as_array()?;
-                if !agy {
-                    v["apiKeySource"].as_str()?;
-                }
+                problems = init_problems(&v, agy, role)?;
                 run.initialized = true;
-                run.problem = init_problem(&v, agy, role);
+                // Any init finding implies drift. Keep the full list for the report.
+                run.problem = problems.first().copied();
             }
             // Only the explicit sandbox refusal can precede init. A missing
             // init alone must not let a truncated stream pass the drift case.
@@ -390,27 +420,27 @@ fn observe(stdout: &str, stderr: &str, agy: bool, role: &Role, exit: i32) -> Opt
         }
     }
     // Only an init refusal can end before the result event.
-    (run.result_ok.is_some() || run.problem.is_some()).then_some(run)
+    (run.result_ok.is_some() || run.problem.is_some()).then_some((run, problems))
 }
 
 fn replay(case: &Case, stdout: &str, stderr: &str) -> Value {
     let agy = case.file.starts_with("agy/");
     let opts = &case.options;
-    let Some(run) = observe(stdout, stderr, agy, &opts.role, case.exit) else {
+    let Some((run, problems)) = observe(stdout, stderr, agy, &opts.role, case.exit) else {
         return json!({"id":case.id,"expected":case.expected,"ok":false,"error":"invalid_fixture"});
     };
     let Some(result) = run.classify(agy, opts.quota, opts.repeated) else {
         return json!({"id":case.id,"expected":case.expected,"ok":false,"error":"not_spawned"});
     };
     let ok = result.outcome == case.expected
-        && run.problem == opts.problem
+        && opts.problem.is_none_or(|p| problems.contains(&p))
         && run.window == opts.window
         && result.slow_down == opts.slow_down
         && result.retry_same_content == opts.retry;
     json!({
         "id":case.id,"expected":case.expected,"got":result.outcome,"ok":ok,
         "slow_down":result.slow_down,"retry_same_content":result.retry_same_content,
-        "limit_window":run.window,"init_problems":run.problem.into_iter().collect::<Vec<_>>(),
+        "limit_window":run.window,"init_problems":problems,
     })
 }
 
@@ -507,6 +537,60 @@ mod tests {
             (wrong, no_source.as_str(), ""),
         ] {
             assert_eq!(replay(case, stdout, stderr)["ok"], false, "{}", case.id);
+        }
+    }
+
+    #[test]
+    fn claude_replay_reports_all_init_problems_in_reference_order() {
+        let all = cases();
+        for (id, specific) in [
+            ("claude-disallowed-mcp", "mcp_not_allowed"),
+            ("claude-commander-bash", "commander_forbidden_tool"),
+        ] {
+            let case = all.iter().find(|c| c.id == id).unwrap();
+            let row = replay(case, case.stdout, "");
+            assert_eq!(row["ok"], true, "{id}");
+            assert_eq!(row["got"], "harness_drift");
+            assert_eq!(row["init_problems"], json!(["tools_mismatch", specific]));
+        }
+    }
+
+    #[test]
+    fn missing_commander_tools_do_not_imply_a_forbidden_tool() {
+        let all = cases();
+        let case = all
+            .iter()
+            .find(|c| c.id == "claude-commander-bash")
+            .unwrap();
+        let mut init: Value = serde_json::from_str(case.stdout).unwrap();
+        init["tools"] = json!(["mcp__orch__status"]);
+        let row = replay(case, &init.to_string(), "");
+        assert_eq!(row["init_problems"], json!(["tools_mismatch"]));
+        assert_eq!(row["ok"], false);
+        init["mcp_servers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"orch", "status":"failed"}));
+        let row = replay(case, &init.to_string(), "");
+        assert_eq!(
+            row["init_problems"],
+            json!(["tools_mismatch", "mcp_not_connected"])
+        );
+    }
+
+    #[test]
+    fn agy_worker_and_review_reject_unexpected_mcp_servers() {
+        let all = cases();
+        for id in ["agy-r1-normal", "agy-r0-structured"] {
+            let case = all.iter().find(|c| c.id == id).unwrap();
+            let (init, rest) = case.stdout.split_once('\n').unwrap();
+            let mut init: Value = serde_json::from_str(init).unwrap();
+            init["mcp_servers"] = json!([{"name":"extra-synthetic","status":"connected"}]);
+            let row = replay(case, &format!("{init}\n{rest}"), "");
+            assert_eq!(row["ok"], false, "{id}");
+            assert_eq!(row["got"], "harness_drift");
+            assert_eq!(row["init_problems"], json!(["mcp_not_allowed"]));
+            assert!(!row.to_string().contains("extra-synthetic"));
         }
     }
 
