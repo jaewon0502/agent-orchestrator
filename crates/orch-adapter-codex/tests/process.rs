@@ -400,11 +400,14 @@ fn supervision_wraps_only_turns_and_never_falls_back_after_an_error() {
     }
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static CANCEL: OnceLock<Cancel> = OnceLock::new();
     assert!(install_turn_supervisor(|cmd, remaining| {
         assert!(cmd.get_args().next().is_some_and(|arg| arg == "exec"));
         assert!(!remaining.is_zero() && remaining < TIME);
-        if CALLS.fetch_add(1, Ordering::Relaxed) == 2 {
-            return Err(std::io::Error::other("cannot wrap turn"));
+        match CALLS.fetch_add(1, Ordering::Relaxed) {
+            2 => return Err(std::io::Error::other("cannot wrap turn")),
+            3 => CANCEL.get().unwrap().cancel(),
+            _ => {}
         }
         // A fresh command has no process group set. The observer below checks
         // that the adapter still makes it the group leader before spawning.
@@ -435,6 +438,17 @@ fn supervision_wraps_only_turns_and_never_falls_back_after_an_error() {
         .run_observed("build", TIME, |_| panic!("worker started"));
     assert!(matches!(failure, Err(error) if error.reason == Failure::Io));
     assert_eq!(CALLS.load(Ordering::Relaxed), 3);
+    assert!(f.reserve().is_ok());
+
+    // A stop may arrive while the host prepares its wrapper. Recheck before spawn.
+    let cancel = CANCEL.get_or_init(Cancel::new);
+    let cancelled = f
+        .spec()
+        .run_controlled("build", TIME, cancel, Stop::default(), |_| {
+            panic!("cancelled worker started")
+        });
+    assert!(matches!(cancelled, Err(error) if error.reason == Failure::Timeout));
+    assert_eq!(CALLS.load(Ordering::Relaxed), 4);
     assert!(f.reserve().is_ok());
 }
 
