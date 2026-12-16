@@ -355,10 +355,18 @@ fn a_fresh_handshake_retires_queued_writes_even_when_the_cursor_is_reused() {
 
 #[test]
 fn a_replaced_stop_or_row_retires_the_challenge_before_its_reply_is_delivered() {
-    let mut changed = base()["snapshot"]["engine"].clone();
-    changed["stops"][0]["since"] = json!(1765400000.0);
+    let health = |key: &str, value: Value| {
+        let mut engine = base()["snapshot"]["engine"].clone();
+        engine[key] = value;
+        json!({"kind":"engine_health","engine":engine})
+    };
+    let mut changed = base()["snapshot"]["engine"]["stops"].clone();
+    changed[0]["since"] = json!(1765400000.0);
     for change in [
-        json!({"kind":"engine_health","engine":changed}),
+        health("stops", changed),
+        health("state", json!("stopped")),
+        health("lease", json!("lost")),
+        health("paused_reason", json!("lease_lost")),
         json!({"kind":"todo_removed","item_id":"resume_all:all"}),
     ] {
         let mut data = base();
@@ -563,6 +571,35 @@ fn diagnosis_opens_only_the_displayed_row() {
 }
 
 #[test]
+fn exit_stop_all_overtakes_a_queued_resume_and_retires_an_open_challenge() {
+    for open in [false, true] {
+        let mut data = base();
+        data["responses"].as_array_mut().unwrap().push(json!({
+            "match":{"action":"exit_choice","params":{"choice":"stop_all"}},
+            "response":{"request_id":"","status":"done"}
+        }));
+        let h = start_blocked_at(&data, Some(if open { 2 } else { 1 }));
+        let s = h.watch.latest().unwrap();
+        if open {
+            assert_eq!(
+                status(h.watch.act(resume(&s, "open"))),
+                ActionStatus::NeedsConfirm
+            );
+        }
+        let read = h.watch.query("settings", json!({}));
+        h.held();
+        let queued = h.watch.act(resume(&s, "queued"));
+        let exit = h.watch.exit_choice("stop-exit".into(), ExitChoice::StopAll);
+        h.release.send(()).unwrap();
+        answer(read).unwrap();
+        assert_eq!(answer(queued), Err(LinkError::InvalidAction));
+        assert_eq!(status(exit), ActionStatus::Done);
+        assert_eq!(&h.sent()[usize::from(open)..], ["?settings", "stop-exit"]);
+        assert!(matches!(h.watch.latest(), Err(LinkError::Offline)));
+    }
+}
+
+#[test]
 fn an_emergency_stop_overtakes_queued_writes_and_later_commands_still_run() {
     let h = start(&base(), true);
     let s = h.watch.latest().unwrap();
@@ -654,7 +691,9 @@ fn session_request(s: &Snapshot, id: &str, params: ActionParams) -> ActionReques
 
 #[test]
 fn the_generic_entry_refuses_exits_and_full_stops_but_not_scoped_stops() {
-    let h = start(&base(), false);
+    let path = orch_mock::scenario_dir().join("home_stopped.json");
+    let data: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let h = start(&data, false);
     let s = h.watch.latest().unwrap();
     let exit = ActionParams::ExitChoice {
         choice: "background".into(),
@@ -663,7 +702,7 @@ fn the_generic_entry_refuses_exits_and_full_stops_but_not_scoped_stops() {
         scope: "all".into(),
         target: None,
     };
-    let mut kind_only = session_request(&s, "kind-only", all.clone());
+    let mut kind_only = resume(&s, "kind-only");
     kind_only.action = ActionKind::ExitChoice;
     for request in [
         session_request(&s, "exit", exit),
@@ -678,11 +717,11 @@ fn the_generic_entry_refuses_exits_and_full_stops_but_not_scoped_stops() {
         &s,
         "scoped",
         ActionParams::Stop {
-            scope: "goal".into(),
-            target: Some("G1".into()),
+            scope: "card".into(),
+            target: Some("C00024".into()),
         },
     );
-    let mut direct = EngineLink::new(MockEngine::from_json(&base().to_string()).unwrap());
+    let mut direct = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
     direct.connect().unwrap();
     let expected = direct.act(&scoped).map(|r| r.status);
     // It passes validation and reaches the engine, which has no answer for it.

@@ -99,6 +99,10 @@ impl<C: EngineClient> EngineLink<C> {
         if !self.compatible || self.snapshot().is_none() {
             return LinkAccess::ReadOnly;
         }
+        self.peer_access()
+    }
+
+    fn peer_access(&self) -> LinkAccess {
         self.read_access
             .map_or(LinkAccess::Operate { leased: true }, |read| {
                 read(&self.client)
@@ -193,7 +197,8 @@ impl<C: EngineClient> EngineLink<C> {
         if !QUERIES.contains(&name) {
             return Err(LinkError::UnknownQuery);
         }
-        if self.read_access.is_some() && name != "snapshot" && !self.writable() {
+        // A major mismatch disables writes, but does not downgrade the peer's queries.
+        if name != "snapshot" && !matches!(self.peer_access(), LinkAccess::Operate { .. }) {
             return Err(LinkError::ReadOnly);
         }
         let reply = self.client.query(name, args);
@@ -297,6 +302,12 @@ impl<C: EngineClient> EngineLink<C> {
             // Do not leave a pre-stop resume challenge available for a later Enter.
             self.cancel();
             return self.send(request, Confirmation::Never, None);
+        }
+        if matches!(&request.params, ActionParams::ExitChoice { choice } if choice == "stop_all") {
+            // Keep the exit's own permission and session checks before retiring consent.
+            let confirmation = validate::check(current, request, menu)?;
+            self.cancel();
+            return self.send(request, confirmation, None);
         }
         if self.pending.is_some() {
             return Err(LinkError::InvalidAction);
