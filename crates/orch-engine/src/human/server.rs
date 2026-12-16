@@ -631,14 +631,24 @@ fn connect_nonblocking(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The umask is the process's: two binds on different threads must not interleave their
+/// swaps, or the later restore puts the other bind's `077` back for good.
+static UMASK: Mutex<()> = Mutex::new(());
+
 /// Binds under umask `077`, so the socket is never open to others, then sets `0600`.
 fn bind_private(path: &Path) -> io::Result<UnixListener> {
-    // SAFETY: umask only swaps the process's file-creation mask; it is restored right after.
-    // Files other threads create meanwhile keep at most their owner bits.
-    let old = unsafe { libc::umask(0o077) };
-    let bound = UnixListener::bind(path);
-    // SAFETY: as above.
-    unsafe { libc::umask(old) };
+    let bound = {
+        let _umask = UMASK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: umask only swaps the process's file-creation mask; it is restored right
+        // after. Files other threads create meanwhile keep at most their owner bits.
+        let old = unsafe { libc::umask(0o077) };
+        let bound = UnixListener::bind(path);
+        // SAFETY: as above.
+        unsafe { libc::umask(old) };
+        bound
+    };
     let listener = bound?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
@@ -1682,6 +1692,35 @@ mod tests {
         // The handler call under way when the stop came has ended, and so has its thread.
         assert_eq!(fake.slow.load(Ordering::SeqCst), 2);
         assert!(server.shared.conns().open.is_empty());
+    }
+
+    #[test]
+    fn concurrent_binds_leave_the_umask_as_it_was() {
+        // Sets the mask under the lock binds take; the old one is returned.
+        let set = |mask| {
+            let _binds = UMASK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // SAFETY: umask only swaps the process's file-creation mask.
+            unsafe { libc::umask(mask) }
+        };
+        // A mask other than the bind's `077`, so a swap left undone shows.
+        let outer = set(0o022);
+        let dir = tempfile::Builder::new()
+            .prefix("hs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let dir = dir.path();
+                scope.spawn(move || {
+                    for i in 0..100 {
+                        drop(bind_private(&dir.join(format!("{t}-{i}.sock"))).unwrap());
+                    }
+                });
+            }
+        });
+        assert_eq!(set(outer), 0o022);
     }
 
     #[test]
