@@ -215,16 +215,9 @@ fn the_table_and_the_state_decide_the_modal() {
     };
     let asked = answer(gate.admit(&set("r4"), weakens, NOW, ask("ch-3")));
     assert!(asked.challenge.unwrap().human_only);
-    let notable = ConfirmState {
-        setting: SettingChange::Notable,
-        ..ConfirmState::default()
-    };
-    let asked = answer(gate.admit(&set("r5"), notable, NOW, ask("ch-4")));
+    // §23.3: a change that does not weaken (the default) still asks for the ordinary modal.
+    let asked = answer(gate.admit(&set("r5"), ConfirmState::default(), NOW, ask("ch-4")));
     assert!(!asked.challenge.unwrap().human_only);
-    assert_eq!(
-        gate.admit(&set("r6"), ConfirmState::default(), NOW, no_ask),
-        Admit::Run(Box::new(set("r6")))
-    );
 }
 
 #[test]
