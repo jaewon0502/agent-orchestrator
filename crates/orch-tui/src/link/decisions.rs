@@ -1,9 +1,9 @@
 //! Decisions use the row the person reviewed, including its optimistic version (§27.4–5).
-use super::{EngineLink, LinkError, validate};
+use super::{EngineLink, HillclimbChoice, LessonDecision, LinkError, validate};
 use orch_client::EngineClient;
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionSpec, CardState, Expect, HoldKind, Snapshot,
-    TodoItem, TodoKind, Urgency,
+    ActionKind, ActionParams, ActionRequest, ActionResponse, ActionSpec, CardState, Expect,
+    GoalPhase, HoldKind, PlaybookKind, Snapshot, TodoItem, TodoKind, Urgency,
     ids::{Kind, parse_id},
 };
 
@@ -60,6 +60,49 @@ pub(super) fn request(request_id: String, item: &TodoItem, params: ActionParams)
 pub(super) fn actionable(s: &Snapshot, item: &TodoItem) -> bool {
     item.urgency == Urgency::DecideNow
         && s.todo.decide_now.iter().any(|i| i.item_id == item.item_id)
+}
+
+pub(super) fn hillclimb_goal<'a>(s: &Snapshot, item: &'a TodoItem) -> Option<&'a str> {
+    let target = item.target.as_ref()?;
+    if item.kind != TodoKind::HillclimbDecision || !actionable(s, item) || target.kind != Kind::Goal
+    {
+        return None;
+    }
+    parse_id(&target.id, Some(Kind::Goal)).ok()?;
+    let mut goals = s.goals.iter().filter(|g| g.goal_id == target.id);
+    let goal = goals.next()?;
+    (goals.next().is_none()
+        && goal.phase == GoalPhase::Running
+        && goal.playbook == PlaybookKind::Hillclimb)
+        .then_some(target.id.as_str())
+}
+
+pub(super) fn hillclimb_spec<'a>(item: &'a TodoItem, choice: &str) -> Option<&'a ActionSpec> {
+    if !matches!(choice, "more" | "finish") {
+        return None;
+    }
+    let mut offer = None;
+    for action in item
+        .actions
+        .iter()
+        .filter(|a| a.action == Some(ActionKind::HillclimbDecide))
+    {
+        let mut pickers = action.params.iter().filter(|p| p.name == "choice");
+        let picker = pickers.next()?;
+        if picker.r#type != "choice" || pickers.next().is_some() {
+            return None;
+        }
+        for _ in picker
+            .choices
+            .iter()
+            .filter(|option| option.value == choice)
+        {
+            if offer.replace(action).is_some() {
+                return None;
+            }
+        }
+    }
+    offer
 }
 
 pub(super) fn card_decision(s: &Snapshot, item: &TodoItem, params: &ActionParams) -> bool {
@@ -131,6 +174,29 @@ impl<C: EngineClient> EngineLink<C> {
         Ok(())
     }
 
+    /// Continue the current goal's experiments or take its best result to M3 (§25.4).
+    pub fn decide_hillclimb(
+        &mut self,
+        request_id: String,
+        displayed: &TodoItem,
+        choice: HillclimbChoice,
+    ) -> Result<ActionResponse, LinkError> {
+        self.check_displayed(displayed)?;
+        let target = displayed.target.as_ref().ok_or(LinkError::InvalidAction)?;
+        let choice = match choice {
+            HillclimbChoice::More => "more",
+            HillclimbChoice::Finish => "finish",
+        };
+        self.act(&request(
+            request_id,
+            displayed,
+            ActionParams::HillclimbDecide {
+                goal_id: target.id.clone(),
+                choice: choice.into(),
+            },
+        ))
+    }
+
     /// Ask the engine for a challenge. Only a separate confirm call can accept it.
     pub fn decide_se4(
         &mut self,
@@ -153,6 +219,27 @@ impl<C: EngineClient> EngineLink<C> {
                 decision: decision.into(),
             },
         ))
+    }
+
+    /// Send the selected lesson's own action; dismissal records the lesson's signature.
+    pub fn decide_lesson(
+        &mut self,
+        request_id: String,
+        displayed: &TodoItem,
+        decision: LessonDecision,
+    ) -> Result<ActionResponse, LinkError> {
+        self.check_displayed(displayed)?;
+        let lesson_id = displayed
+            .target
+            .as_ref()
+            .ok_or(LinkError::InvalidAction)?
+            .id
+            .clone();
+        let params = match decision {
+            LessonDecision::Accept => ActionParams::LessonAccept { lesson_id },
+            LessonDecision::Dismiss => ActionParams::LessonDismiss { lesson_id },
+        };
+        self.act(&request(request_id, displayed, params))
     }
 
     /// Only an informational row that still offers dismissal may be closed (§27.5).
