@@ -630,6 +630,95 @@ fn undo_order_follows_landing_time_and_skips_merges_without_a_commit() {
 }
 
 #[test]
+fn count_build_merges_requires_build_card_and_both_shas() {
+    let (dir, mut conn) = open_v4();
+    seed_repo(&mut conn, "R1", "/tmp/r1");
+    for goal in ["G1", "G2"] {
+        orch_store::write(&mut conn, |tx| {
+            v4::insert_goal_v4(
+                tx,
+                goal,
+                "R1",
+                goal,
+                "active",
+                "running",
+                None,
+                &[],
+                &GoalV4Update::default(),
+                100.0,
+            )
+        })
+        .unwrap();
+    }
+    // G1 has one real build merge, one real chore merge, a DN-35 build merge (both SHAs NULL),
+    // two half-SHA build merges, and a landed revert merge with both SHAs populated.
+    for (card, slug) in [
+        ("CB1", "build-real"),
+        ("CB2", "build-dn35"),
+        ("CB3", "build-cand-only"),
+        ("CB4", "build-old-only"),
+    ] {
+        seed_lineage_and_card(&mut conn, "R1", "G1", "L1", card, slug);
+    }
+    seed_lineage_and_card(&mut conn, "R1", "G2", "L1", "CG2", "g2-dn35");
+    orch_store::write(&mut conn, |tx| {
+        tx.execute(
+            "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                                created_at, updated_at) \
+             VALUES ('CC1', 'G1', 'R1', 'L1', 'chore-real', 'chore', '{}', 'ready', 100.0, 100.0)",
+            [],
+        )?;
+        for (id, card, cand, old, at, rev_of) in [
+            ("MB1", "CB1", Some("c1"), Some("o1"), 110.0, None),
+            ("MC1", "CC1", Some("c2"), Some("c1"), 111.0, None),
+            ("MB2", "CB2", None, None, 112.0, None),
+            ("MB3", "CB3", Some("c3"), None, 113.0, None),
+            ("MB4", "CB4", None, Some("o4"), 114.0, None),
+            ("MR1", "CB1", Some("r1"), Some("c2"), 115.0, Some("MB1")),
+            ("MG2", "CG2", None, None, 116.0, None),
+        ] {
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, \
+                                     expected_old_sha, enqueued_at, updated_at, merged_at, \
+                                     revert_of) \
+                 VALUES (?, 'R1', ?, 'merged', ?, ?, ?, ?, ?, ?)",
+                rusqlite::params![id, card, cand, old, at, at, at, rev_of],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(v4::count_build_merges(&conn, "G1").unwrap(), 1);
+    // Undo list still keeps both build and chore real merges (card kind is not restricted there).
+    assert_eq!(
+        v4::list_landed_merges_for_undo(&conn, "G1").unwrap(),
+        vec!["MC1", "MB1"]
+    );
+    assert_eq!(v4::count_build_merges(&conn, "G2").unwrap(), 0);
+    assert!(
+        v4::list_landed_merges_for_undo(&conn, "G2")
+            .unwrap()
+            .is_empty()
+    );
+
+    // Same results after reopening the SQLite file.
+    drop(conn);
+    let conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+    assert_eq!(v4::count_build_merges(&conn, "G1").unwrap(), 1);
+    assert_eq!(
+        v4::list_landed_merges_for_undo(&conn, "G1").unwrap(),
+        vec!["MC1", "MB1"]
+    );
+    assert_eq!(v4::count_build_merges(&conn, "G2").unwrap(), 0);
+    assert!(
+        v4::list_landed_merges_for_undo(&conn, "G2")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn package_requests_feedbacks_landings_briefings_and_skills() {
     let (_dir, mut conn) = open_v4();
     seed_repo(&mut conn, "R1", "/tmp/r1");

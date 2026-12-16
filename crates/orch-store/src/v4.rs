@@ -615,14 +615,19 @@ pub fn insert_revert_merge(
     Ok(())
 }
 
-/// Count landed ordinary merges for a goal, leaving revert rows (`revert_of IS NOT NULL`) out
-/// (proposal 16).
+/// Count landed `build` merges for a goal, leaving revert rows (`revert_of IS NOT NULL`),
+/// non-`build` cards, and rows closed without a commit of their own ([`CLOSED_WITHOUT_COMMIT`])
+/// out (proposal 16).
 pub fn count_build_merges(conn: &Connection, goal_id: &str) -> Result<i64, StoreError> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) \
-         FROM merges m \
-         JOIN cards c ON c.id = m.card_id \
-         WHERE c.goal_id = ? AND m.status = 'merged' AND m.revert_of IS NULL",
+        &format!(
+            "SELECT COUNT(*) \
+             FROM merges m \
+             JOIN cards c ON c.id = m.card_id \
+             WHERE c.goal_id = ? AND c.kind = 'build' \
+               AND m.status = 'merged' AND m.revert_of IS NULL \
+               AND NOT {CLOSED_WITHOUT_COMMIT}"
+        ),
         [goal_id],
         |r| r.get(0),
     )?)
