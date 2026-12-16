@@ -3,8 +3,8 @@
 use super::{LinkError, decisions, diagnosis, workflow};
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
-    AnswerChoice, ConfirmChallenge, GoalPhase, Snapshot, TargetRef, TodoItem, TodoKind,
-    UxEventBody as Event,
+    AnswerChoice, BlueprintRef, ConfirmChallenge, GoalPhase, ParamSpec, Snapshot, TargetRef,
+    TodoItem, TodoKind, UxEventBody as Event,
     ids::{Kind, parse_id},
 };
 
@@ -14,7 +14,9 @@ pub(super) struct Pending {
     pub feedback_goal: Option<String>,
     item: Option<(String, i64, Option<TargetRef>)>,
     via_diagnosis: bool,
+    approval: Option<(String, Option<BlueprintRef>)>,
     session_goal: Option<String>,
+    model_card: Option<String>,
     landing_goal: Option<String>,
     undo: Option<(TargetRef, String)>,
 }
@@ -42,7 +44,26 @@ impl Pending {
                     .as_ref()
                     .and_then(|id| item(s, id))
                     .is_some_and(|i| !i.actions.iter().any(|a| a.action == Some(request.action))),
-            session_goal: workflow::selected(s, request)?.map(|p| p.goal_id.clone()),
+            approval: match &request.params {
+                P::GoalSetApprovalMode { goal_id, .. } => {
+                    Some((goal_id.clone(), request.expect.blueprint.clone()))
+                }
+                _ => None,
+            },
+            // A model change can come from a menu with no todo row. Bind its own IDs.
+            session_goal: match &request.params {
+                P::GoalSetModels { goal_id, .. } => Some(goal_id.clone()),
+                P::CardSetModel { card_id, .. } => {
+                    let (_, owner) = super::models::card_identity(s, request, card_id)
+                        .ok_or(LinkError::InvalidAction)?;
+                    Some(owner.to_owned())
+                }
+                _ => workflow::selected(s, request)?.map(|p| p.goal_id.clone()),
+            },
+            model_card: match &request.params {
+                P::CardSetModel { card_id, .. } => Some(card_id.clone()),
+                _ => None,
+            },
             landing_goal: match &request.params {
                 P::LandingApply { goal_id, .. } => Some(goal_id.clone()),
                 _ => None,
@@ -54,29 +75,60 @@ impl Pending {
     // Plans have no version. Compare before reducing an update without storing a second
     // copy of user text or plan contents. Countdown ticks and unrelated goals are harmless.
     pub fn superseded(&self, s: &Snapshot, event: &Event) -> bool {
+        if self.challenge.op == ActionKind::SettingsPromote
+            && let Event::ModesChanged { modes } = event
+        {
+            return modes.run_mode != s.modes.run_mode
+                || modes.onboarding_tier != s.modes.onboarding_tier;
+        }
+        if let Some((id, revision)) = &self.approval {
+            match event {
+                Event::GoalPhase {
+                    goal_id,
+                    phase,
+                    prev,
+                } if goal_id == id => return phase != prev,
+                Event::GoalUpsert { goal } if &goal.goal_id == id => {
+                    return s.goals.iter().find(|g| &g.goal_id == id).is_none_or(|old| {
+                        old.phase != goal.phase || old.approval_mode != goal.approval_mode
+                    });
+                }
+                Event::Phase0Update { session } if &session.goal_id == id => {
+                    return revision.as_ref().is_some_and(|revision| {
+                        !s.goals
+                            .iter()
+                            .any(|g| &g.goal_id == id && g.phase == session.phase)
+                            || session
+                                .blueprint
+                                .as_ref()
+                                .is_none_or(|bp| !workflow::matches_revision(bp, revision))
+                    });
+                }
+                _ => {}
+            }
+        }
         if let Some((id, _, _)) = &self.item
             && let Event::TodoUpsert { item: next } = event
             && &next.item_id == id
         {
             return item(s, id) != Some(next);
         }
-        if let Some((_, _, Some(target))) = &self.item
-            && target.kind == Kind::Card
-        {
+        let row_card = match &self.item {
+            Some((_, _, Some(target))) if target.kind == Kind::Card => Some(&target.id),
+            _ => None,
+        };
+        if let Some(id) = self.model_card.as_ref().or(row_card) {
             match event {
-                Event::CardRemoved { card_id } if card_id == &target.id => return true,
-                Event::CardUpsert { card } if card.card_id == target.id => {
-                    return s
-                        .cards
-                        .iter()
-                        .find(|c| c.card_id == target.id)
-                        .is_none_or(|old| {
-                            (self.challenge.op == ActionKind::HoldEditCard && old != card)
-                                || old.hold != card.hold
-                                || old.state != card.state
-                                || old.lineage_id != card.lineage_id
-                                || old.goal_id != card.goal_id
-                        });
+                Event::CardRemoved { card_id } if card_id == id => return true,
+                Event::CardUpsert { card } if &card.card_id == id => {
+                    return s.cards.iter().find(|c| &c.card_id == id).is_none_or(|old| {
+                        (self.challenge.op == ActionKind::HoldEditCard && old != card)
+                            || (self.model_card.is_some() && old.kind != card.kind)
+                            || old.hold != card.hold
+                            || old.state != card.state
+                            || old.lineage_id != card.lineage_id
+                            || old.goal_id != card.goal_id
+                    });
                 }
                 _ => {}
             }
@@ -180,9 +232,16 @@ fn items(s: &Snapshot) -> impl Iterator<Item = &TodoItem> {
     s.todo.decide_now.iter().chain(&s.todo.fyi)
 }
 
+/// Only a choice parameter offers a value. Each caller still decides how many parameters
+/// or matching choices are unambiguous.
+pub(super) fn offers(p: &ParamSpec, value: &str) -> bool {
+    p.r#type == "choice" && p.choices.iter().any(|c| c.value == value)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Confirmation {
     Never,
+    Confirmed(ActionKind),
     Optional,
     Required,
     Human,
@@ -190,6 +249,10 @@ pub(super) enum Confirmation {
 
 impl Confirmation {
     pub(super) fn allows(self, reply: &ActionResponse) -> bool {
+        if let Self::Confirmed(op) = self {
+            return reply.status != ActionStatus::NeedsConfirm
+                && super::providers::valid_confirmation(op, reply);
+        }
         match reply.status {
             ActionStatus::Done | ActionStatus::Accepted => {
                 matches!(self, Self::Optional | Self::Never)
@@ -234,7 +297,14 @@ pub(super) fn check(
         }
         P::BriefingMarkRead { briefing_id } => Some((Kind::Briefing, briefing_id)),
         _ => None,
-    };
+    }
+    .or(match &r.params {
+        P::GoalSetApprovalMode { goal_id, .. }
+        | P::GoalFollowup { goal_id }
+        | P::GoalSetModels { goal_id, .. } => Some((Kind::Goal, goal_id)),
+        P::CardSetModel { card_id, .. } => Some((Kind::Card, card_id)),
+        _ => None,
+    });
     if let Some((kind, id)) = subject
         && (parse_id(id, Some(kind)).is_err()
             || r.target
@@ -281,7 +351,9 @@ pub(super) fn check(
         if r.expect.item_version.is_some()
             || items(s).any(|i| {
                 (i.target == r.target || i.target.as_ref().map(|t| (t.kind, &t.id)) == effective)
-                    && i.actions.iter().any(|a| a.action == Some(r.action))
+                    && i.actions.iter().any(|a| {
+                        a.action == Some(r.action) && super::providers::covers(a, &r.params)
+                    })
             })
         {
             return Err(invalid);
@@ -299,6 +371,23 @@ pub(super) fn check(
                 && item.urgency == orch_contract::Urgency::Fyi
                 && s.todo.fyi.iter().any(|i| &i.item_id == item_id)
         }
+        P::Pause { scope, target } => {
+            // Queue pause is global. Scoped stops use a separate action (§18).
+            scope == "all"
+                && target.is_none()
+                && r.target.is_none()
+                && r.expect.blueprint.is_none()
+                && r.expect.merge_id.is_none()
+        }
+        // Fail closed: §27.4–5 do not yet say how a row supplies `plan_hash`, and no
+        // official scenario shows it. Nothing is sent until the contract defines it.
+        P::ControlApply { .. } => false,
+        P::GoalSetApprovalMode { .. } | P::GoalFollowup { .. } => workflow::valid_goal_action(s, r),
+        P::CardSetModel { .. } | P::GoalSetModels { .. } => super::models::valid(s, r),
+        P::SettingsPromote { .. }
+        | P::OfferingEnable { .. }
+        | P::OfferingDisable { .. }
+        | P::CredConnect { .. } => super::providers::valid(s, r),
         P::PackageDecide {
             request_id,
             decision,
@@ -328,9 +417,7 @@ pub(super) fn check(
             let available = if pickers.peek().is_none() {
                 *target == goal.landing_target
             } else {
-                pickers.all(|p| {
-                    p.r#type == "choice" && p.choices.iter().any(|c| c.value == target.as_str())
-                })
+                pickers.all(|p| offers(p, target.as_str()))
             };
             available
                 && (offered || (row.is_none() && context.is_some()))
@@ -381,11 +468,11 @@ pub(super) fn check(
                     1 => "1",
                     _ => return Err(invalid),
                 };
-                if !spec.params.iter().any(|p| {
-                    p.name == "option"
-                        && p.r#type == "choice"
-                        && p.choices.iter().any(|c| c.value == value)
-                }) {
+                if !spec
+                    .params
+                    .iter()
+                    .any(|p| p.name == "option" && offers(p, value))
+                {
                     return Err(invalid);
                 }
             }
@@ -419,6 +506,17 @@ pub(super) fn check(
     if !valid {
         return Err(invalid);
     }
+    // §27.5 specifies no modal for these actions. Do not send contradictory rows.
+    if matches!(r.params, P::CredConnect { .. } | P::GoalFollowup { .. }) {
+        if specs
+            .iter()
+            .flatten()
+            .any(|a| a.needs_confirm || a.human_only)
+        {
+            return Err(invalid);
+        }
+        return Ok(Confirmation::Never);
+    }
 
     // Only lifting a full stop is human-only (§26.4, §27.5); an ordinary queue pause is not.
     // Trust neither a row's flags nor the reply to lower it while the snapshot shows the stop.
@@ -438,6 +536,9 @@ pub(super) fn check(
             || matches!(
                 r.params,
                 P::Se4Decide { .. }
+                    | P::GoalSetApprovalMode { .. }
+                    | P::OfferingEnable { .. }
+                    | P::OfferingDisable { .. }
                     | P::HoldSkipCard { .. }
                     | P::LandingApply { .. }
                     | P::UndoLastMerge { .. }
@@ -484,6 +585,38 @@ mod tests {
                     "human_only": human_only, "expires_at": 1765400120.0}}),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn approval_expires_before_reducing_a_phase_changing_goal_upsert() {
+        // The reducer rejects PhaseViaUpsert. Exercise the pre-reduction guard directly.
+        let snapshot = orch_mock::MockEngine::load("s5_web")
+            .unwrap()
+            .scenario_start();
+        let mut goal = snapshot.goals[0].clone();
+        let params = P::GoalSetApprovalMode {
+            goal_id: goal.goal_id.clone(),
+            mode: ApprovalMode::Auto,
+        };
+        let req = ActionRequest {
+            request_id: "approval".into(),
+            action: params.action(),
+            params,
+            item_id: None,
+            target: None,
+            expect: orch_contract::Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        let mut challenge = reply(Some(false)).challenge.unwrap();
+        challenge.op = req.action;
+        let pending = Pending::new(challenge, &req, &snapshot, None).unwrap();
+        assert!(!pending.superseded(&snapshot, &Event::GoalUpsert { goal: goal.clone() }));
+        goal.phase = GoalPhase::Briefing;
+        assert!(pending.superseded(&snapshot, &Event::GoalUpsert { goal }));
     }
 
     #[test]
