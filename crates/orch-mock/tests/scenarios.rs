@@ -681,11 +681,24 @@ fn s0_plain_folder_starts_the_goal_with_git_init() {
     all_used(&mock);
 }
 
+/// §27.5 '`phase0_start`의 답': `effects` is either empty or contains only the new goal once.
+fn phase0_start_effects_ok(effects: &[TargetRef], goal: &TargetRef) -> bool {
+    effects.is_empty() || effects == std::slice::from_ref(goal)
+}
+
 /// Every scripted `phase0_start` answer has the engine's shape (DESIGN.md §27.5 '`phase0_start`의
 /// 답'): `accepted` with the new goal as its `result`, no `effects` but that goal, and the goal
 /// and its session in the events that come with it.
 #[test]
 fn every_scripted_goal_start_is_accepted_with_the_new_goal_and_its_session() {
+    let g1 = TargetRef::new(ids::Kind::Goal, "G1").unwrap();
+    let g2 = TargetRef::new(ids::Kind::Goal, "G2").unwrap();
+    assert!(phase0_start_effects_ok(&[], &g1));
+    assert!(phase0_start_effects_ok(std::slice::from_ref(&g1), &g1));
+    assert!(!phase0_start_effects_ok(&[g1.clone(), g1.clone()], &g1));
+    assert!(!phase0_start_effects_ok(std::slice::from_ref(&g2), &g1));
+    assert!(!phase0_start_effects_ok(&[g1.clone(), g2], &g1));
+
     let mut checked = 0;
     for name in scenario_names().unwrap() {
         let text = std::fs::read_to_string(orch_mock::scenario_dir().join(format!("{name}.json")))
@@ -701,7 +714,11 @@ fn every_scripted_goal_start_is_accepted_with_the_new_goal_and_its_session() {
                 panic!("{name}: phase0_start answers without the new goal");
             };
             let goal = TargetRef::new(ids::Kind::Goal, goal_id).unwrap();
-            assert!(answer.effects.iter().all(|t| *t == goal), "{name}");
+            assert!(
+                phase0_start_effects_ok(&answer.effects, &goal),
+                "{name}: unexpected effects {:?}",
+                answer.effects
+            );
             let events: Vec<UxEventBody> =
                 serde_json::from_value(r["events"].clone()).unwrap_or_default();
             assert!(
