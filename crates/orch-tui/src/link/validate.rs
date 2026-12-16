@@ -17,6 +17,7 @@ pub(super) struct Pending {
     via_diagnosis: bool,
     approval: Option<(String, Option<BlueprintRef>)>,
     session_goal: Option<String>,
+    model_card: Option<String>,
     landing_goal: Option<String>,
     undo: Option<(TargetRef, String)>,
 }
@@ -50,7 +51,20 @@ impl Pending {
                 }
                 _ => None,
             },
-            session_goal: workflow::selected(s, request)?.map(|p| p.goal_id.clone()),
+            // A model change can come from a menu with no todo row. Bind its own IDs.
+            session_goal: match &request.params {
+                P::GoalSetModels { goal_id, .. } => Some(goal_id.clone()),
+                P::CardSetModel { card_id, .. } => {
+                    let (_, owner) = super::models::card_identity(s, request, card_id)
+                        .ok_or(LinkError::InvalidAction)?;
+                    Some(owner.to_owned())
+                }
+                _ => workflow::selected(s, request)?.map(|p| p.goal_id.clone()),
+            },
+            model_card: match &request.params {
+                P::CardSetModel { card_id, .. } => Some(card_id.clone()),
+                _ => None,
+            },
             landing_goal: match &request.params {
                 P::LandingApply { goal_id, .. } => Some(goal_id.clone()),
                 _ => None,
@@ -109,23 +123,22 @@ impl Pending {
         {
             return item(s, id) != Some(next);
         }
-        if let Some((_, _, Some(target))) = &self.item
-            && target.kind == Kind::Card
-        {
+        let row_card = match &self.item {
+            Some((_, _, Some(target))) if target.kind == Kind::Card => Some(&target.id),
+            _ => None,
+        };
+        if let Some(id) = self.model_card.as_ref().or(row_card) {
             match event {
-                Event::CardRemoved { card_id } if card_id == &target.id => return true,
-                Event::CardUpsert { card } if card.card_id == target.id => {
-                    return s
-                        .cards
-                        .iter()
-                        .find(|c| c.card_id == target.id)
-                        .is_none_or(|old| {
-                            (self.challenge.op == ActionKind::HoldEditCard && old != card)
-                                || old.hold != card.hold
-                                || old.state != card.state
-                                || old.lineage_id != card.lineage_id
-                                || old.goal_id != card.goal_id
-                        });
+                Event::CardRemoved { card_id } if card_id == id => return true,
+                Event::CardUpsert { card } if &card.card_id == id => {
+                    return s.cards.iter().find(|c| &c.card_id == id).is_none_or(|old| {
+                        (self.challenge.op == ActionKind::HoldEditCard && old != card)
+                            || (self.model_card.is_some() && old.kind != card.kind)
+                            || old.hold != card.hold
+                            || old.state != card.state
+                            || old.lineage_id != card.lineage_id
+                            || old.goal_id != card.goal_id
+                    });
                 }
                 _ => {}
             }
@@ -238,6 +251,7 @@ pub(super) fn offers(p: &ParamSpec, value: &str) -> bool {
 #[derive(Clone, Copy)]
 pub(super) enum Confirmation {
     Never,
+    Confirmed(ActionKind),
     Optional,
     Required,
     Human,
@@ -245,6 +259,10 @@ pub(super) enum Confirmation {
 
 impl Confirmation {
     pub(super) fn allows(self, reply: &ActionResponse) -> bool {
+        if let Self::Confirmed(op) = self {
+            return reply.status != ActionStatus::NeedsConfirm
+                && super::providers::valid_confirmation(op, reply);
+        }
         match reply.status {
             ActionStatus::Done | ActionStatus::Accepted => {
                 matches!(self, Self::Optional | Self::Never)
@@ -560,6 +578,17 @@ pub(super) fn check(
     if !valid {
         return Err(invalid);
     }
+    // §27.5 specifies no modal for these actions. Do not send contradictory rows.
+    if matches!(r.params, P::CredConnect { .. } | P::GoalFollowup { .. }) {
+        if specs
+            .iter()
+            .flatten()
+            .any(|a| a.needs_confirm || a.human_only)
+        {
+            return Err(invalid);
+        }
+        return Ok(Confirmation::Never);
+    }
 
     // Only lifting a full stop is human-only (§26.4, §27.5); an ordinary queue pause is not.
     // Trust neither a row's flags nor the reply to lower it while the snapshot shows the stop.
@@ -628,6 +657,38 @@ mod tests {
                     "human_only": human_only, "expires_at": 1765400120.0}}),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn approval_expires_before_reducing_a_phase_changing_goal_upsert() {
+        // The reducer rejects PhaseViaUpsert. Exercise the pre-reduction guard directly.
+        let snapshot = orch_mock::MockEngine::load("s5_web")
+            .unwrap()
+            .scenario_start();
+        let mut goal = snapshot.goals[0].clone();
+        let params = P::GoalSetApprovalMode {
+            goal_id: goal.goal_id.clone(),
+            mode: ApprovalMode::Auto,
+        };
+        let req = ActionRequest {
+            request_id: "approval".into(),
+            action: params.action(),
+            params,
+            item_id: None,
+            target: None,
+            expect: orch_contract::Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        let mut challenge = reply(Some(false)).challenge.unwrap();
+        challenge.op = req.action;
+        let pending = Pending::new(challenge, &req, &snapshot, None).unwrap();
+        assert!(!pending.superseded(&snapshot, &Event::GoalUpsert { goal: goal.clone() }));
+        goal.phase = GoalPhase::Briefing;
+        assert!(pending.superseded(&snapshot, &Event::GoalUpsert { goal }));
     }
 
     #[test]

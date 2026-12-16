@@ -6,7 +6,11 @@ use orch_contract::{
 };
 
 // An issued ID can be visible both in the plan and in the card table during launch.
-fn card_kind(s: &Snapshot, r: &ActionRequest, id: &str) -> Option<CardKind> {
+pub(super) fn card_identity<'a>(
+    s: &'a Snapshot,
+    r: &ActionRequest,
+    id: &str,
+) -> Option<(CardKind, &'a str)> {
     let mut rows = s.cards.iter().filter(|c| c.card_id == id);
     let row = rows.next();
     if rows.next().is_some()
@@ -31,11 +35,11 @@ fn card_kind(s: &Snapshot, r: &ActionRequest, id: &str) -> Option<CardKind> {
         {
             return None;
         }
-        return Some(card.kind);
+        return Some((card.kind, &session.goal_id));
     }
     let card = row?;
     current_goal(s, r, &card.goal_id)?;
-    Some(card.kind)
+    Some((card.kind, &card.goal_id))
 }
 
 fn route<'a>(s: &'a Snapshot, role: &str) -> Option<&'a RoleRouteView> {
@@ -75,7 +79,7 @@ pub(super) fn valid(s: &Snapshot, r: &ActionRequest) -> bool {
             card_id,
             offering_id,
         } => {
-            let role = match card_kind(s, r, card_id) {
+            let role = match card_identity(s, r, card_id).map(|(kind, _)| kind) {
                 Some(CardKind::Build) => "build",
                 Some(CardKind::Test) => "test",
                 Some(CardKind::Chore) => "chore",

@@ -1,7 +1,7 @@
 //! A login command is only inspected as data. These tests never hand it to a terminal.
 use orch_contract::{
-    ActionParams as P, ActionRequest, ActionResult, ActionStatus, Expect, Locale, PromoteStep,
-    RunMode, Snapshot, UxEventBody,
+    ActionParams as P, ActionRequest, ActionResult, ActionStatus, ApprovalMode, BlueprintRef,
+    Expect, Locale, PromoteStep, RunMode, Snapshot, TargetRef, UxEventBody, ids::Kind,
 };
 use orch_mock::{MockEngine, Scenario, ScriptStep};
 use orch_tui::link::{EngineLink, LinkError, Sync};
@@ -77,6 +77,17 @@ fn a_direct_login_and_a_row_choice_only_return_the_selected_command() {
             onboard.act(&request(login(invalid))),
             Err(LinkError::InvalidAction)
         );
+    }
+    let mut targeted = request(login("claude"));
+    targeted.target = Some(TargetRef::new(Kind::Repo, "R1").unwrap());
+    let mut revised = request(login("claude"));
+    revised.expect.blueprint = Some(BlueprintRef {
+        goal_id: "G1".into(),
+        version: 1,
+        hash: "unexpected".into(),
+    });
+    for invalid in [targeted, revised] {
+        assert_eq!(onboard.act(&invalid), Err(LinkError::InvalidAction));
     }
     assert!(onboard.client_mut().requests().is_empty());
     let reply = onboard.act(&request(login("claude"))).unwrap();
@@ -164,6 +175,22 @@ fn login_rows_keep_their_ambiguity_and_multiplicity_rules() {
             .unwrap()
     };
 
+    // Login has no modal. Sending this row could never complete the direct login flow.
+    for human_only in [false, true] {
+        let mut inconsistent = snapshot.clone();
+        let i = row_spec(&inconsistent);
+        let spec = &mut inconsistent.todo.decide_now[0].actions[i];
+        spec.needs_confirm = !human_only;
+        spec.human_only = human_only;
+        let mut link = connect(&inconsistent);
+        assert_eq!(
+            link.act(&bound(&inconsistent, "agy")),
+            Err(LinkError::InvalidAction)
+        );
+        assert!(link.client_mut().requests().is_empty());
+        assert!(link.writable());
+    }
+
     // A choice listed twice does not identify one button.
     let mut duplicated = snapshot.clone();
     let i = row_spec(&duplicated);
@@ -177,7 +204,19 @@ fn login_rows_keep_their_ambiguity_and_multiplicity_rules() {
     );
     assert!(link.client_mut().requests().is_empty());
 
-    // Two pickers, or one without choices, may mean any CLI. The row cannot be omitted.
+    // A second action spec is ambiguous even when each spec has just one picker.
+    let mut two_specs = snapshot.clone();
+    let i = row_spec(&two_specs);
+    let actions = &mut two_specs.todo.decide_now[0].actions;
+    actions.push(actions[i].clone());
+    let mut link = connect(&two_specs);
+    assert_eq!(
+        link.act(&bound(&two_specs, "agy")),
+        Err(LinkError::InvalidAction)
+    );
+    assert!(link.client_mut().requests().is_empty());
+
+    // An unbounded selector can cover any CLI. It cannot be bypassed by a direct login.
     let mut two_pickers = snapshot.clone();
     let i = row_spec(&two_pickers);
     let params = &mut two_pickers.todo.decide_now[0].actions[i].params;
@@ -188,7 +227,10 @@ fn login_rows_keep_their_ambiguity_and_multiplicity_rules() {
     no_choices.todo.decide_now[0].actions[i].params[0]
         .choices
         .clear();
-    for ambiguous in [two_pickers, no_choices] {
+    let mut text = snapshot.clone();
+    let i = row_spec(&text);
+    text.todo.decide_now[0].actions[i].params[0].r#type = "text".into();
+    for ambiguous in [two_pickers, no_choices, text] {
         let mut link = connect(&ambiguous);
         for req in [direct("custom-cli"), bound(&ambiguous, "agy")] {
             assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
@@ -322,6 +364,73 @@ fn promotion_requires_a_separate_human_confirmation_but_no_fixed_label() {
 }
 
 #[test]
+fn confirmation_results_are_bound_to_the_original_action() {
+    let mut snapshot = MockEngine::load("s5_web").unwrap().scenario_start();
+    snapshot.limits.clear();
+    let confirm = |params: P, status: &str, result: Value| {
+        let req = request(params);
+        let data = json!({"about":"Bound confirmations", "snapshot":snapshot,"responses":[
+            {"match":{"action":req.action},"response":{
+                "request_id":"","status":"needs_confirm","challenge":{
+                    "challenge_id":"apply","op":req.action,"expires_at":snapshot.at+60.0,
+                    "human_only":req.action.always_human_only(),
+                    "op_label":{"key":format!("action.{}.label",req.action.as_str())}
+                }
+            }},
+            {"match":{"action":"confirm","params":{"challenge_id":"apply"}},
+                "response":{"request_id":"","status":status,"result":result}}
+        ]});
+        let mut link = connected(MockEngine::from_json(&data.to_string()).unwrap());
+        assert_eq!(link.act(&req).unwrap().status, ActionStatus::NeedsConfirm);
+        let reply = link.confirm("apply", "ack".into(), snapshot.at);
+        assert!(link.challenge().is_none());
+        assert_eq!(link.snapshot().is_none(), reply.is_err());
+        reply
+    };
+    let promote = P::SettingsPromote {
+        step: PromoteStep::Daemon,
+    };
+    for result in [
+        Value::Null,
+        login_reply("agy", &["fixture"])["result"].clone(),
+    ] {
+        assert_eq!(
+            confirm(promote.clone(), "done", result),
+            Err(LinkError::Protocol)
+        );
+    }
+    assert_eq!(
+        confirm(promote, "rejected", Value::Null).unwrap().status,
+        ActionStatus::Rejected
+    );
+    for params in [
+        P::OfferingEnable {
+            offering_id: "claude-a".into(),
+        },
+        P::OfferingDisable {
+            offering_id: "claude-a".into(),
+        },
+        P::GoalSetApprovalMode {
+            goal_id: "G3".into(),
+            mode: ApprovalMode::Auto,
+        },
+    ] {
+        assert_eq!(
+            confirm(
+                params.clone(),
+                "done",
+                json!({"kind":"goal","goal_id":"G1"})
+            ),
+            Err(LinkError::Protocol)
+        );
+        assert_eq!(
+            confirm(params, "done", Value::Null).unwrap().status,
+            ActionStatus::Done
+        );
+    }
+}
+
+#[test]
 fn promotion_rejects_a_weak_mismatched_or_skipped_confirmation() {
     let req = request(P::SettingsPromote {
         step: PromoteStep::Daemon,
@@ -381,6 +490,56 @@ fn promotion_expires_on_a_mode_or_tier_change_but_not_a_locale_switch() {
 }
 
 #[test]
+fn promotion_and_offering_changes_reject_targets_revisions_and_matching_rows() {
+    let file =
+        std::fs::File::open(orch_mock::scenario_dir().join("home_single_judge.json")).unwrap();
+    let source = serde_json::from_reader::<_, Scenario>(file)
+        .unwrap()
+        .snapshot;
+    for params in [
+        P::SettingsPromote {
+            step: PromoteStep::Daemon,
+        },
+        P::OfferingEnable {
+            offering_id: "claude-a".into(),
+        },
+        P::OfferingDisable {
+            offering_id: "claude-a".into(),
+        },
+    ] {
+        let req = request(params);
+        let mut link = responding(&req, json!({"status":"rejected"}));
+        let mut targeted = req.clone();
+        targeted.target = Some(TargetRef::new(Kind::Repo, "R1").unwrap());
+        let mut revised = req.clone();
+        revised.expect.blueprint = Some(BlueprintRef {
+            goal_id: "G1".into(),
+            version: 1,
+            hash: "stale".into(),
+        });
+        for invalid in [targeted, revised] {
+            assert_eq!(link.act(&invalid), Err(LinkError::InvalidAction));
+        }
+        assert!(link.client_mut().requests().is_empty());
+        assert_eq!(link.act(&req).unwrap().status, ActionStatus::Rejected);
+
+        // The action, row, target and version all match. Only the scope is forbidden.
+        let mut snapshot = source.clone();
+        let row = &mut snapshot.todo.decide_now[0];
+        row.target = None;
+        row.actions[0].action = Some(req.action);
+        row.actions[0].params.clear();
+        let mut bound = req;
+        bound.item_id = Some(row.item_id.clone());
+        bound.expect.item_version = Some(row.version);
+        let data = json!({"about":"Unexpected settings row","snapshot":snapshot});
+        let mut link = connected(MockEngine::from_json(&data.to_string()).unwrap());
+        assert_eq!(link.act(&bound), Err(LinkError::InvalidAction));
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
 fn offerings_are_unscoped_and_cannot_skip_the_modal() {
     for enable in [true, false] {
         let change = |id: &str| {
@@ -407,5 +566,12 @@ fn offerings_are_unscoped_and_cannot_skip_the_modal() {
             json!({"status":"needs_confirm","challenge":challenge}),
         );
         assert_eq!(link.act(&req).unwrap().status, ActionStatus::NeedsConfirm);
+        let mut link = responding(
+            &req,
+            json!({"status":"needs_confirm","challenge":challenge,
+                   "result":{"kind":"goal","goal_id":"G1"}}),
+        );
+        assert_eq!(link.act(&req), Err(LinkError::Protocol));
+        assert!(link.challenge().is_none() && link.snapshot().is_none());
     }
 }

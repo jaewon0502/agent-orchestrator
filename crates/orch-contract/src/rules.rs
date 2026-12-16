@@ -1,19 +1,51 @@
-//! Contract rules that a field type alone cannot state: those checked when decoding, and the
-//! tables the engine follows and the tests check (setting shapes, doctor checks, queries).
+//! Contract rules that a field type alone cannot state: those checked when decoding and
+//! encoding, and the tables the engine follows and the tests check (setting shapes, doctor
+//! checks, queries).
+//!
+//! The fields of `ActionSpec` and `ActionRequest` are public (docs/RUST_ARCHITECTURE.md §6), so
+//! a value can break a rule after it was built. Encoding refuses what decoding refuses, so such a
+//! value fails where it was made instead of in the peer that reads it.
 
-use crate::{ActionRequest, ActionRequestWire, ActionSpec, ActionSpecWire};
+use crate::{
+    ActionKind, ActionParams, ActionRequest, ActionRequestWire, ActionSpec, ActionSpecWire,
+    CommandSpec, Expect, ParamSpec, PlainMessageRef, TargetRef,
+};
+use serde::Serialize;
+use serde::ser::{Error as _, Serializer};
+
+/// §27.4: an `ActionSpec` is exactly one of an action, a read-only query or a copy target.
+fn one_target(
+    action: Option<ActionKind>,
+    query: Option<&String>,
+    copy: Option<&CommandSpec>,
+) -> Result<(), &'static str> {
+    let set =
+        usize::from(action.is_some()) + usize::from(query.is_some()) + usize::from(copy.is_some());
+    if set == 1 {
+        Ok(())
+    } else {
+        Err("an ActionSpec has exactly one of action, query and copy")
+    }
+}
+
+/// §27.5: `params` is the structure of `action`, so its `kind` tag names the same action.
+fn params_of(action: ActionKind, params: &ActionParams) -> Result<(), String> {
+    if params.action() == action {
+        Ok(())
+    } else {
+        Err(format!(
+            "params are for {}, the request is {}",
+            params.action().as_str(),
+            action.as_str()
+        ))
+    }
+}
 
 impl TryFrom<ActionSpecWire> for ActionSpec {
     type Error = &'static str;
 
-    /// §27.4: an `ActionSpec` is exactly one of an action, a read-only query or a copy target.
     fn try_from(w: ActionSpecWire) -> Result<Self, &'static str> {
-        let set = usize::from(w.action.is_some())
-            + usize::from(w.query.is_some())
-            + usize::from(w.copy.is_some());
-        if set != 1 {
-            return Err("an ActionSpec has exactly one of action, query and copy");
-        }
+        one_target(w.action, w.query.as_ref(), w.copy.as_ref())?;
         Ok(ActionSpec {
             action: w.action,
             query: w.query,
@@ -28,18 +60,69 @@ impl TryFrom<ActionSpecWire> for ActionSpec {
     }
 }
 
+impl ActionSpec {
+    #[must_use]
+    pub fn action(&self) -> Option<ActionKind> {
+        self.action
+    }
+
+    #[must_use]
+    pub fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+
+    #[must_use]
+    pub fn copy(&self) -> Option<&CommandSpec> {
+        self.copy.as_ref()
+    }
+}
+
+impl Serialize for ActionSpec {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            action: Option<ActionKind>,
+            query: &'a Option<String>,
+            copy: &'a Option<CommandSpec>,
+            key: &'a str,
+            label: &'a PlainMessageRef,
+            human_only: bool,
+            needs_confirm: bool,
+            destructive: bool,
+            params: &'a [ParamSpec],
+        }
+        let Self {
+            action,
+            query,
+            copy,
+            key,
+            label,
+            human_only,
+            needs_confirm,
+            destructive,
+            params,
+        } = self;
+        one_target(*action, query.as_ref(), copy.as_ref()).map_err(S::Error::custom)?;
+        Wire {
+            action: *action,
+            query,
+            copy,
+            key,
+            label,
+            human_only: *human_only,
+            needs_confirm: *needs_confirm,
+            destructive: *destructive,
+            params,
+        }
+        .serialize(s)
+    }
+}
+
 impl TryFrom<ActionRequestWire> for ActionRequest {
     type Error = String;
 
-    /// §27.5: `params` is the structure of `action`, so its `kind` tag names the same action.
     fn try_from(w: ActionRequestWire) -> Result<Self, String> {
-        if w.params.action() != w.action {
-            return Err(format!(
-                "params are for {}, the request is {}",
-                w.params.action().as_str(),
-                w.action.as_str()
-            ));
-        }
+        params_of(w.action, &w.params)?;
         Ok(ActionRequest {
             request_id: w.request_id,
             action: w.action,
@@ -48,6 +131,63 @@ impl TryFrom<ActionRequestWire> for ActionRequest {
             params: w.params,
             expect: w.expect,
         })
+    }
+}
+
+impl ActionRequest {
+    /// A request for the action `params` are the structure of (§27.5).
+    pub fn new(
+        request_id: impl Into<String>,
+        params: ActionParams,
+        item_id: Option<String>,
+        target: Option<TargetRef>,
+        expect: Expect,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            action: params.action(),
+            item_id,
+            target,
+            params,
+            expect,
+        }
+    }
+
+    #[must_use]
+    pub fn action(&self) -> ActionKind {
+        self.action
+    }
+}
+
+impl Serialize for ActionRequest {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            request_id: &'a str,
+            action: ActionKind,
+            item_id: &'a Option<String>,
+            target: &'a Option<TargetRef>,
+            params: &'a ActionParams,
+            expect: &'a Expect,
+        }
+        let Self {
+            request_id,
+            action,
+            item_id,
+            target,
+            params,
+            expect,
+        } = self;
+        params_of(*action, params).map_err(S::Error::custom)?;
+        Wire {
+            request_id,
+            action: *action,
+            item_id,
+            target,
+            params,
+            expect,
+        }
+        .serialize(s)
     }
 }
 
@@ -172,3 +312,60 @@ pub const QUERIES: &[&str] = &[
     "autocomplete",
     "feature_maps",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::Kind;
+
+    fn expect() -> Expect {
+        Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        }
+    }
+
+    #[test]
+    fn a_new_request_takes_its_action_from_its_params() {
+        let target = TargetRef::new(Kind::Card, "C00001").unwrap();
+        let r = ActionRequest::new(
+            "r1",
+            ActionParams::Stop {
+                scope: "card".into(),
+                target: Some("C00001".into()),
+            },
+            Some("stop:C00001".into()),
+            Some(target.clone()),
+            expect(),
+        );
+        assert_eq!(r.action(), ActionKind::Stop);
+        assert_eq!(r.action, ActionKind::Stop);
+        assert_eq!(
+            (
+                r.request_id.as_str(),
+                r.item_id.as_deref(),
+                r.target.as_ref()
+            ),
+            ("r1", Some("stop:C00001"), Some(&target))
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["action"], "stop");
+        let back: ActionRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn action_spec_accessors_read_its_one_target() {
+        let spec: ActionSpec = serde_json::from_value(serde_json::json!({
+            "query": "diff", "key": "d", "label": {"key": "view.diff"},
+            "human_only": false, "needs_confirm": false, "destructive": false
+        }))
+        .unwrap();
+        assert_eq!(
+            (spec.action(), spec.query(), spec.copy()),
+            (None, Some("diff"), None)
+        );
+    }
+}

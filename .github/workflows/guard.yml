@@ -1,13 +1,20 @@
 # Lane guard for the two-team split (CONTRIBUTING.md). Required status check: lane-guard.
 #
-# Runs on pull_request_target only: GitHub takes this workflow file and the checked-out code
-# from the BASE branch, so a PR cannot edit the guard or the lane map it is judged by. The job
-# reads the PR's commits with git and the GitHub API as data; it never checks out, imports or
-# runs PR code, and it holds no secrets (read-only token).
+# Runs on pull_request_target, for PRs into main only. Since 2025-12-08 GitHub always takes a
+# pull_request_target workflow file from the default branch, whatever the PR's base. The job
+# checks out the base commit (base.sha), which the branches filter makes a main commit, so
+# the guard script and the lane map it runs are reviewed code on main: a PR cannot edit what
+# it is judged by, and no verdict is ever computed against an unreviewed base. The job fetches
+# the PR head by the exact SHA the event names and reads its commits as data with git and the
+# GitHub API; it never checks out, imports or runs PR code, and it holds no secrets (read-only
+# token).
 #
-# The job does not read the PR body for its verdict (the cross-vendor review section is a
-# note), so it does not run on `edited`, and no event of this workflow posts a skipped
-# 'lane-guard' check.
+# `edited` is in the types so that changing a PR's base to main (a stacked PR whose parent was
+# merged) runs the guard against main. A title or body edit reruns the same check, which takes
+# about 15 seconds. Nothing here has an `if:`: a skipped job reports success, even under a
+# required name. Stacked PRs (base other than main) get the advisory job
+# 'lane-guard (stacked, advisory)' in ci.yml instead. `cargo run -p xtask -- check-workflows`
+# checks the filter, the types, the missing `if:`, the fetch by SHA and the action pins.
 #
 # Repository setting this workflow needs: GitHub blocks `pull_request_target` on public
 # repositories unless an Actions policy allows it. Without one, every run ends in
@@ -24,7 +31,8 @@ name: guard
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 permissions:
   contents: read
@@ -42,17 +50,22 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - name: Check out the base branch (trusted lane map and guard)
-        uses: actions/checkout@v7
+      - name: Check out the base commit on main (trusted lane map and guard)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Fetch the PR head as data (not checked out, not run)
-        run: git fetch --no-tags origin "+refs/pull/${{ github.event.pull_request.number }}/head:refs/remotes/pr/head"
+      - name: Fetch the PR head the event names, as data (not checked out, not run)
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin "$HEAD_SHA"
+          git update-ref refs/remotes/pr/head "$HEAD_SHA"
+          test "$(git rev-parse --verify 'refs/remotes/pr/head^{commit}')" = "$HEAD_SHA"
       - name: git can split merge commits (merge-tree --write-tree, git >= 2.38)
         run: git --version
       - name: Every commit stays inside its author's lanes
