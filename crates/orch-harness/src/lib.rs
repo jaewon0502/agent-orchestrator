@@ -13,7 +13,8 @@ pub mod version;
 
 pub use event::{
     ApiRetry, Compaction, ErrorEvent, ErrorKind, ErrorSource, Event, EventBody, Init, McpServer,
-    Problem, RateLimit, RateStatus, ResultEvent, Text, ToolResult, ToolUse, Usage,
+    Problem, RateLimit, RateStatus, ResultEvent, Text, ThinkingInOutput, ToolResult, ToolUse,
+    Usage,
 };
 pub use launch::{
     AuthCheckPoint, AuthConcurrency, Capability, Credential, Detection, Launch, LaunchError,

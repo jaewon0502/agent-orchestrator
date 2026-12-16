@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+toml = { workspace = true }
+
 orch-client = { workspace = true }
 orch-contract = { workspace = true }
 serde = { workspace = true }
