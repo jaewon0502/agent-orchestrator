@@ -1,8 +1,8 @@
 //! Exercise §27.14 through the public action boundary. The base scenario supplies
 //! running cards and a second goal's launch preview, but no model-change replies.
 use orch_contract::{
-    ActionParams as P, ActionRequest, ActionStatus, BlueprintRef, Expect, GoalModelOverride,
-    GoalPhase, ModelPreset, Snapshot, TargetRef, ids::Kind,
+    ActionParams as P, ActionRequest, ActionStatus, BlueprintRef, CardKind, CardState, Expect,
+    GoalModelOverride, GoalPhase, ModelPreset, Snapshot, TargetRef, ids::Kind,
 };
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, LinkError};
@@ -116,6 +116,170 @@ fn preview_requires_an_issued_id_and_rejects_ambiguous_ownership() {
 }
 
 #[test]
+fn cancelled_duplicate_and_conflicting_card_rows_cannot_select_a_model() {
+    let mut s = snapshot();
+    let reject = |s: &Snapshot, req: &ActionRequest| {
+        let mut link = connected(s);
+        assert_eq!(link.act(req), Err(LinkError::InvalidAction));
+        assert!(link.client_mut().requests().is_empty());
+    };
+    let index = s.cards.iter().position(|c| c.card_id == "C00034").unwrap();
+    let current = card("C00034", "claude-build");
+    let mut cancelled = s.clone();
+    cancelled.cards[index].state = CardState::Cancelled;
+    reject(&cancelled, &current);
+    let mut duplicate = s.clone();
+    duplicate.cards.push(s.cards[index].clone());
+    reject(&duplicate, &current);
+
+    let preview = card("C00991", "agy-test");
+    let planned = &mut s.phase0[0].plan.as_mut().unwrap().cards;
+    planned[0].card_id = Some("C00991".into());
+    planned.push(planned[0].clone());
+    reject(&s, &preview);
+    s.phase0[0].plan.as_mut().unwrap().cards.pop();
+    // The row and the plan now agree on the goal and ID, but not the role.
+    s.cards[index].card_id = "C00991".into();
+    s.cards[index].goal_id = s.phase0[0].goal_id.clone();
+    reject(&s, &preview);
+    s.cards[index].kind = CardKind::Test;
+    assert_eq!(
+        connected(&s).act(&preview).unwrap().status,
+        ActionStatus::Done
+    );
+}
+
+#[test]
+fn model_changes_reject_unrelated_merges_and_stale_card_revisions() {
+    let mut s = snapshot();
+    s.phase0[0].plan.as_mut().unwrap().cards[0].card_id = Some("C00991".into());
+    let bp = s.phase0[0].blueprint.as_ref().unwrap();
+    let mut planned = card("C00991", "agy-test");
+    let running = card("C00032", "claude-build");
+    let mut link = connected(&s);
+    for (mut req, goal_id) in [
+        (planned.clone(), bp.goal_id.as_str()),
+        (running.clone(), "G1"),
+    ] {
+        req.expect.blueprint = Some(BlueprintRef {
+            goal_id: goal_id.into(),
+            version: bp.version,
+            hash: "stale".into(),
+        });
+        assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
+    }
+    for mut req in [planned.clone(), running.clone(), goal("G1", models())] {
+        req.expect.merge_id = Some("M1".into());
+        assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
+    }
+    assert!(link.client_mut().requests().is_empty());
+    planned.expect.blueprint = Some(BlueprintRef {
+        goal_id: bp.goal_id.clone(),
+        version: bp.version,
+        hash: bp.hash.clone(),
+    });
+    assert_eq!(link.act(&planned).unwrap().status, ActionStatus::Done);
+    assert_eq!(
+        connected(&s).act(&running).unwrap().status,
+        ActionStatus::Done
+    );
+}
+
+#[test]
+fn model_confirmation_tracks_the_selected_card_plan_and_goal() {
+    let mut s = snapshot();
+    s.phase0[0].plan.as_mut().unwrap().cards[0].card_id = Some("C00991".into());
+    let mut revised = s.phase0[0].clone();
+    revised.plan.as_mut().unwrap().cards.remove(0);
+    let mut cancelled = s
+        .cards
+        .iter()
+        .find(|card| card.card_id == "C00032")
+        .unwrap()
+        .clone();
+    cancelled.state = CardState::Cancelled;
+    let active = card("C00032", "claude-build");
+    let cancel_goal =
+        json!({"kind":"goal_phase","goal_id":"G1","prev":"running","phase":"cancelled"});
+    let removed = json!({"kind":"card_removed","card_id":"C00032"});
+    for (req, event, retained) in [
+        (active.clone(), removed.clone(), false),
+        (
+            active.clone(),
+            json!({"kind":"card_upsert","card":cancelled}),
+            false,
+        ),
+        (active.clone(), cancel_goal.clone(), false),
+        (goal("G1", models()), cancel_goal, false),
+        (
+            card("C00991", "agy-test"),
+            json!({"kind":"phase0_update","session":revised}),
+            false,
+        ),
+        (
+            active,
+            json!({"kind":"card_removed","card_id":"C00035"}),
+            true,
+        ),
+        (goal("G1", models()), removed, true),
+    ] {
+        let data = json!({"about":"Model target changed","snapshot":s,"responses":[
+            {"match":{"action":req.action},"response":{"request_id":"","status":"needs_confirm",
+                "challenge":{"challenge_id":"choice","op":req.action,"human_only":false,
+                    "op_label":{"key":format!("action.{}.label",req.action.as_str())},"expires_at":s.at+60.0}},
+             "events":[event]},
+            {"match":{"action":"confirm"},"response":{"request_id":"","status":"done"}}
+        ]});
+        let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+        link.connect().unwrap();
+        assert_eq!(link.act(&req).unwrap().status, ActionStatus::NeedsConfirm);
+        assert_eq!(link.poll().unwrap(), orch_tui::link::Sync::Events(1));
+        let result = link.confirm("choice", "ack".into(), s.at);
+        if retained {
+            assert_eq!(result.unwrap().status, ActionStatus::Done);
+        } else {
+            assert_eq!(result, Err(LinkError::NoConfirmation));
+            assert_eq!(link.client_mut().requests(), &[req]);
+        }
+    }
+}
+
+#[test]
+fn plan_and_chore_cards_use_their_own_routes() {
+    let mut s = snapshot();
+    let mut chore = s
+        .orchestration
+        .roles
+        .iter()
+        .find(|r| r.role == "build")
+        .unwrap()
+        .clone();
+    chore.role = "chore".into();
+    chore.active = vec!["claude-chore".into()];
+    chore.order.clone_from(&chore.active);
+    chore.models.truncate(1);
+    s.orchestration.roles.push(chore);
+    for (kind, offering) in [
+        (CardKind::Plan, "claude-plan"),
+        (CardKind::Chore, "claude-chore"),
+    ] {
+        s.cards
+            .iter_mut()
+            .find(|c| c.card_id == "C00034")
+            .unwrap()
+            .kind = kind;
+        let mut link = connected(&s);
+        assert_eq!(
+            link.act(&card("C00034", "claude-build")),
+            Err(LinkError::InvalidAction)
+        );
+        let req = card("C00034", offering);
+        assert_eq!(link.act(&req).unwrap().status, ActionStatus::Done);
+        assert_eq!(link.client_mut().requests(), &[req]);
+    }
+}
+
+#[test]
 fn configured_pin_and_active_card_choice_have_different_scopes() {
     let mut s = snapshot();
     let build = s
@@ -150,6 +314,8 @@ fn invalid_goal_override_never_reaches_the_engine() {
         .insert("test".into(), "claude-build".into());
     let mut empty_vendor = models();
     empty_vendor.enabled_vendors.push(" ".into());
+    let mut repeated_vendor = models();
+    repeated_vendor.enabled_vendors.push("anthropic".into());
     let mut paid = models();
     paid.preset = ModelPreset::SaveLimit;
     paid.allow_api = true;
@@ -158,6 +324,7 @@ fn invalid_goal_override_never_reaches_the_engine() {
         goal("G99", models()),
         goal("G1", bad_pin),
         goal("G1", empty_vendor),
+        goal("G1", repeated_vendor),
         goal("G1", paid),
     ] {
         assert_eq!(link.act(&invalid), Err(LinkError::InvalidAction));

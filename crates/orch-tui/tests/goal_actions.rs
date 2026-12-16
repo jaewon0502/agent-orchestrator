@@ -97,6 +97,35 @@ fn approval_dialog(snapshot: &Snapshot, events: Value) -> EngineLink<MockEngine>
 }
 
 #[test]
+fn cancel_and_approval_reject_unrelated_expectations_before_sending() {
+    let intake = MockEngine::load("s0_three_questions")
+        .unwrap()
+        .scenario_start();
+    let running = MockEngine::load("s5_web").unwrap().scenario_start();
+    let cancel = request(P::Phase0Cancel {});
+    let mut cancel_link = replying(&intake, "phase0_cancel", json!({"status":"done"}));
+    let mut mode_link = approval_dialog(&running, json!([]));
+    for (link, valid, expected) in [
+        (&mut cancel_link, cancel, ActionStatus::Done),
+        (&mut mode_link, approval("G3"), ActionStatus::NeedsConfirm),
+    ] {
+        let mut merge = valid.clone();
+        merge.expect.merge_id = Some("M1".into());
+        let mut revision = valid.clone();
+        revision.expect.blueprint = Some(BlueprintRef {
+            goal_id: link.snapshot().unwrap().goals[0].goal_id.clone(),
+            version: 1,
+            hash: "stale".into(),
+        });
+        for invalid in [merge, revision] {
+            assert_eq!(link.act(&invalid), Err(LinkError::InvalidAction));
+        }
+        assert!(link.client_mut().requests().is_empty());
+        assert_eq!(link.act(&valid).unwrap().status, expected);
+    }
+}
+
+#[test]
 fn changing_approval_requires_a_challenge_even_in_the_running_goal_menu() {
     let snapshot = MockEngine::load("s5_web").unwrap().scenario_start();
     assert_eq!(snapshot.goals[0].phase, GoalPhase::Running);
@@ -137,11 +166,16 @@ fn approval_tracks_the_selected_goals_phase_mode_and_revision() {
     bp.version += 1;
     let mut goal = snapshot.goals[0].clone();
     goal.approval_mode = ApprovalMode::Auto;
+    let mut moved_session = snapshot.phase0[0].clone();
+    moved_session.phase = GoalPhase::Preparing;
+    assert_ne!(moved_session.phase, snapshot.goals[0].phase);
     for events in [
         json!([{"kind":"goal_phase","goal_id":goal.goal_id,"prev":goal.phase,"phase":"cancelled"}]),
         // Restoring the original mode later in the same poll must not revive the dialog.
         json!([{"kind":"goal_upsert","goal":goal},{"kind":"goal_upsert","goal":snapshot.goals[0]}]),
         json!([{"kind":"phase0_update","session":session}]),
+        // A restored session phase cannot revive approval, even with the same blueprint.
+        json!([{"kind":"phase0_update","session":moved_session},{"kind":"phase0_update","session":snapshot.phase0[0]}]),
     ] {
         let count = events.as_array().unwrap().len();
         let mut link = approval_dialog(snapshot, events);
@@ -223,6 +257,49 @@ fn approval_rejects_duplicate_goals_duplicate_sessions_and_closed_goals() {
         closed.goals[0].phase = phase;
         refused(&closed, &unrevised);
     }
+}
+
+#[test]
+fn followup_is_available_after_landing_or_completion_but_not_abandonment() {
+    let mut snapshot = MockEngine::load("s5_undo_goal").unwrap().scenario_start();
+    snapshot.limits.clear();
+    assert_eq!(snapshot.goals[0].goal_id, "G3");
+    assert_eq!(snapshot.goals[0].phase, GoalPhase::Landed);
+    let req = request(P::GoalFollowup {
+        goal_id: "G3".into(),
+    });
+    for phase in [
+        GoalPhase::Landed,
+        GoalPhase::Done,
+        GoalPhase::Cancelled,
+        GoalPhase::SeedOnly,
+    ] {
+        snapshot.goals[0].phase = phase;
+        let mut link = replying(&snapshot, "goal_followup", json!({"status":"accepted"}));
+        if matches!(phase, GoalPhase::Landed | GoalPhase::Done) {
+            assert_eq!(link.act(&req).unwrap().status, ActionStatus::Accepted);
+            assert_eq!(link.client_mut().requests(), std::slice::from_ref(&req));
+        } else {
+            assert_eq!(link.act(&req), Err(LinkError::InvalidAction), "{phase:?}");
+            assert!(link.client_mut().requests().is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_goal_followup_cannot_open_a_confirmation() {
+    let mut snapshot = MockEngine::load("s5_undo_goal").unwrap().scenario_start();
+    snapshot.limits.clear();
+    let reply = json!({"status":"needs_confirm","challenge":{
+        "challenge_id":"follow","op":"goal_followup","human_only":false,
+        "op_label":{"key":"action.goal_followup.label"},"expires_at":snapshot.at+60.0
+    }});
+    let mut link = replying(&snapshot, "goal_followup", reply);
+    let req = request(P::GoalFollowup {
+        goal_id: "G3".into(),
+    });
+    assert_eq!(link.act(&req), Err(LinkError::Protocol));
+    assert!(link.snapshot().is_none() && link.challenge().is_none());
 }
 
 #[test]
