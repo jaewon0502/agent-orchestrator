@@ -203,21 +203,15 @@ fn response_header(line: &str) -> bool {
         && diagnostic(value) == ErrorKind::Unknown
 }
 
-/// Use the last diagnostic, including a refusal followed by response headers.
+/// Strip only the trailing response headers. The next line, even a blank
+/// separator, ends the search so an older retry cannot replace the final error.
 pub(crate) fn last_diagnostic(stderr: &str) -> &str {
-    let mut lines = stderr.trim_end().lines().rev();
-    let last = lines.next().unwrap_or_default();
-    let mut line = last;
-    while response_header(line) {
-        let Some(previous) = lines.next() else {
-            break;
-        };
-        if temporary_http_refusal(&previous.to_ascii_lowercase()).is_some() {
-            return previous;
-        }
-        line = previous;
-    }
-    last
+    stderr
+        .trim_end()
+        .lines()
+        .rev()
+        .find(|line| !response_header(line))
+        .unwrap_or_default()
 }
 
 pub(crate) fn stream_error(event: &Value) -> (ErrorKind, Option<u16>) {
@@ -483,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn only_trailing_response_headers_belong_to_the_last_http_refusal() {
+    fn trailing_response_headers_preserve_only_the_last_diagnostic() {
         use crate::CodexAdapter;
         use orch_harness::{EventBody, WorkerAdapter};
 
@@ -511,6 +505,14 @@ mod tests {
             (
                 "HTTP 429\nDate: Mon, 14 Dec 2026 12:00:00 GMT\nContent-Length: 0",
                 ErrorKind::RateLimit,
+            ),
+            (
+                "HTTP 429\nHTTP/1.1 401 Unauthorized\nContent-Type: application/json\nX-Request-Id: abc",
+                ErrorKind::Auth,
+            ),
+            (
+                "HTTP 529\nunauthorized\n\nContent-Type: application/json",
+                ErrorKind::Unknown,
             ),
             ("HTTP 429\n\nRetry-After: 60", ErrorKind::Unknown),
             ("HTTP 429\nerror: worker exited", ErrorKind::Unknown),
