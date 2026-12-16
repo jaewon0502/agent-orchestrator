@@ -1,7 +1,8 @@
 //! Snapshot polling is isolated from drawing and input. No command, lease,
 //! discovery or registration is sent to the daemon.
 use orch_client::{ClientError, same_major};
-use orch_contract::{CONTRACT_VERSION, Snapshot};
+use orch_contract::{CONTRACT_VERSION, Locale, Snapshot};
+use orch_tui::i18n;
 use orch_tui::maedeup::{
     Maedeup,
     metrics::{AgentMemory, AttemptMap},
@@ -28,6 +29,7 @@ pub struct Observer {
     path: PathBuf,
     registry: Option<PathBuf>,
     attempts: AttemptMap,
+    locale: Locale,
     cursor: Option<(String, i64)>,
 }
 
@@ -78,6 +80,7 @@ impl Observer {
             path,
             registry,
             attempts: AttemptMap::default(),
+            locale: Locale::Ko,
             cursor: None,
         }
     }
@@ -99,6 +102,9 @@ impl Observer {
             Ok(s) => s,
             Err(err) if err.is_busy() => return Frame::unavailable(BUSY, managed),
             Err(ClientError::ResponseTooLarge) => return Frame::unavailable(TOO_LARGE, managed),
+            Err(ClientError::AccessDenied) => {
+                return Frame::unavailable(i18n::access_denied(self.locale), managed);
+            }
             Err(ClientError::ServerInternal) => return Frame::unavailable(INTERNAL, managed),
             Err(ClientError::Offline(_)) => return Frame::unavailable(DISCONNECTED, managed),
             Err(_) => return Frame::unavailable(INVALID, managed),
@@ -111,6 +117,7 @@ impl Observer {
             return Frame::unavailable(LATE, managed);
         }
         self.cursor = Some((state.run_id.clone(), state.seq));
+        self.locale = state.modes.locale;
         let compatible = same_major(&state.contract_version, CONTRACT_VERSION);
         let mut notice = (!compatible).then_some("엔진과 화면 판이 다릅니다");
         let memory = self.registry.as_ref().map(|path| {
@@ -241,6 +248,7 @@ mod tests {
             (ClientError::Offline("engine busy".into()), BUSY),
             (ClientError::ResponseTooLarge, TOO_LARGE),
             (ClientError::ServerInternal, INTERNAL),
+            (ClientError::AccessDenied, "접근 권한이 없습니다."),
             (ClientError::Offline("private".into()), DISCONNECTED),
             (ClientError::Protocol("private".into()), INVALID),
         ] {
@@ -249,6 +257,17 @@ mod tests {
             assert!(frame.contains(notice), "{notice}");
             assert!(!frame.contains("private"));
         }
+    }
+
+    #[test]
+    fn access_denied_uses_the_last_accepted_locale() {
+        let mut observer = Observer::new(PathBuf::new(), None);
+        let mut snap = MockEngine::load("home_running").unwrap().state().clone();
+        snap.modes.locale = Locale::En;
+        observer.project(Ok(snap));
+        let frame = observer.project(Err(ClientError::AccessDenied));
+        assert_eq!(frame.notice, Some("Access denied."));
+        assert!(frame.state.is_none());
     }
 
     #[test]

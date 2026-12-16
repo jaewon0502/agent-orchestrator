@@ -142,7 +142,7 @@ fn request<T: DeserializeOwned>(
                     )
                     && let Ok(bytes) = read_reply(stream, deadline)
                     && let Err(err) = decode::<Hello>(&bytes, "-")
-                    && err.is_busy()
+                    && (err.is_busy() || err == ClientError::AccessDenied)
                 {
                     return Err(err);
                 }
@@ -250,7 +250,7 @@ fn decode<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, Cli
             "too_large" => ClientError::ResponseTooLarge,
             "internal" => ClientError::ServerInternal,
             "not_found" => ClientError::UnknownQuery("snapshot".into()),
-            "denied" => ClientError::Protocol("human socket access denied".into()),
+            "denied" => ClientError::AccessDenied,
             _ => protocol(),
         }),
         _ => Err(protocol()),
@@ -449,10 +449,37 @@ mod tests {
     }
 
     #[test]
+    fn denied_hello_drops_the_server_reason_even_before_a_write_completes() {
+        let denied = json!({"v":1,"id":"-","ok":false,"error":{
+            "code":"denied","message":{"key":"error.denied","args":{"reason":"private"}}
+        }});
+        assert_eq!(
+            serve(&[format!("{denied}\n")]).unwrap_err(),
+            ClientError::AccessDenied
+        );
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        writeln!(peer, "{denied}").unwrap();
+        drop(peer);
+        let err = request::<Hello>(
+            &mut stream,
+            Instant::now() + TIMEOUT,
+            "hello",
+            "ux_hello",
+            json!({}),
+        )
+        .err()
+        .expect("a pre-request denial");
+        assert_eq!(err, ClientError::AccessDenied);
+    }
+
+    #[test]
     fn snapshot_refusals_are_distinct_from_malformed_replies() {
         for (code, expected) in [
             ("too_large", ClientError::ResponseTooLarge),
             ("internal", ClientError::ServerInternal),
+            ("denied", ClientError::AccessDenied),
+            ("conflict", protocol()),
             ("unrecognized", protocol()),
         ] {
             let line = json!({"v":1,"id":"snapshot","ok":false,"error":{

@@ -1,7 +1,8 @@
 //! Read-only projection of the current contract snapshot. No display string is an action.
 use super::{Board, Decision, Goal, Job, Resource};
+use crate::i18n::{self, Part};
 use orch_contract::{
-    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, MessageKey,
+    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, Locale, MessageRef,
     PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::HashMap;
@@ -19,31 +20,29 @@ pub(super) fn plain(value: &str) -> String {
         .collect()
 }
 
-fn notice(key: &str) -> String {
-    match key {
-        "one_way.db_migration.why" => {
-            "데이터를 변환하면 이전 구조로 복귀할 때 값이 유실될 수 있습니다."
+// Expand only catalog placeholders. Untrusted text remains a labelled, single-line
+// value even when it contains another placeholder or terminal controls.
+fn notice(locale: Locale, message: &MessageRef) -> String {
+    let Some(parts) = i18n::message(locale, message) else {
+        return message.key.as_str().to_owned();
+    };
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            Part::Literal(literal) => out.push_str(literal),
+            Part::Value(value) => out.push_str(&plain(&i18n::format_value(value))),
+            Part::Text(text) => {
+                out.push('[');
+                out.push_str(i18n::source_label(locale, text.origin));
+                out.push_str("] ");
+                out.push_str(&plain(&text.text));
+                if text.truncated {
+                    out.push('…');
+                }
+            }
         }
-        "one_way.db_migration.undo" => "역방향 마이그레이션과 백업 복원 가능 여부를 확인하세요.",
-        "one_way.public_api.why" => "기존 호출자가 이전 규격에 의존할 수 있습니다.",
-        "one_way.public_api.undo" => "이전 API와 호환되는 경로를 확인하세요.",
-        "one_way.dependency_major.why" => {
-            "주 버전이 달라지면 기존 코드와 호환되지 않을 수 있습니다."
-        }
-        "one_way.dependency_major.undo" => "이전 버전과 잠금 파일로 복구 가능한지 확인하세요.",
-        "one_way.data_format.why" => "기존 데이터의 형식이 달라집니다.",
-        "one_way.data_format.undo" => "기존 형식으로 역변환할 수 있는지 확인하세요.",
-        "one_way.auth_permission.why" => "인증 절차나 접근 권한이 변경됩니다.",
-        "one_way.auth_permission.undo" => "변경 전 권한 설정과 복구 절차를 확인하세요.",
-        "one_way.destructive_data.why" => "삭제한 데이터를 복구하지 못할 수 있습니다.",
-        "one_way.destructive_data.undo" => "백업과 복원 절차를 확인하세요.",
-        "one_way.license.why" => "배포 조건이 변경될 수 있습니다.",
-        "one_way.license.undo" => "기존 라이선스와 배포 기록을 확인하세요.",
-        "one_way.ci_release.why" => "빌드 및 배포 경로가 변경됩니다.",
-        "one_way.ci_release.undo" => "직전 배포 설정으로 되돌릴 수 있는지 확인하세요.",
-        other => other,
     }
-    .into()
+    out
 }
 
 // A package request targets a D id, not the card waiting for the package.
@@ -78,6 +77,7 @@ fn ecosystem_label(ecosystem: Ecosystem) -> &'static str {
 
 fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     use TodoKind::*;
+    let fallback;
     let kind = match item.kind {
         ResumeAll => "전체 정지 해제",
         ResumePause => "일시정지 해제",
@@ -104,7 +104,10 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         DecisionConfirm => "결정 확인",
         ArenaResult => "두 안 비교",
         LandingPending => "반영 대기",
-        _ => item.title.key.as_str(),
+        _ => {
+            fallback = notice(snapshot.modes.locale, &item.title);
+            fallback.as_str()
+        }
     };
     let mut title = plain(kind);
     if let Some(request) = &item.package {
@@ -141,8 +144,8 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
                 .collect::<Vec<_>>()
                 .join(" · "),
         ));
-        fields.push(("위험", notice(flag.why.key.as_str())));
-        fields.push(("복구 확인", notice(flag.undo.key.as_str())));
+        fields.push(("위험", notice(snapshot.modes.locale, &flag.why)));
+        fields.push(("복구 확인", notice(snapshot.modes.locale, &flag.undo)));
         if let Some(note) = &flag.judge_note {
             fields.push(("판정 의견", plain(&note.text)));
         }
@@ -315,20 +318,6 @@ fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow]) {
     board.jobs.sort_by_key(|j| !j.issue);
 }
 
-fn place_blocked(key: MessageKey) -> &'static str {
-    match key {
-        MessageKey::PlaceBlockedMemory => "메모리 부족",
-        MessageKey::PlaceBlockedCpu => "CPU 여유 부족",
-        MessageKey::PlaceBlockedDisk => "디스크 여유 부족",
-        MessageKey::PlaceBlockedLimit => "사용 한도 대기",
-        MessageKey::PlaceBlockedLoginHome => "로그인 환경 확인 필요",
-        MessageKey::PlaceBlockedSsh => "SSH 연결 확인 필요",
-        MessageKey::PlaceBlockedStaleSample => "자원 측정값 갱신 필요",
-        MessageKey::PlaceBlockedMergeQueue => "병합 대기열 확인 필요",
-        other => other.as_str(),
-    }
-}
-
 pub(super) fn project(snapshot: &Snapshot) -> Board {
     let all_stopped = snapshot.engine.stops.iter().any(|stop| stop.scope == "all");
     let stopped = matches!(
@@ -389,9 +378,10 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
     for p in &snapshot.places {
         let name = plain(&p.place);
         if let Some(reason) = &p.blocked_reason {
-            board
-                .blockers
-                .push(format!("{name} · {}", place_blocked(reason.key)));
+            board.blockers.push(format!(
+                "{name} · {}",
+                notice(snapshot.modes.locale, reason)
+            ));
         }
         let mut note = p
             .free_gib
@@ -419,6 +409,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orch_contract::MessageKey;
     use orch_mock::MockEngine;
     #[test]
     fn snapshot_preserves_decisions_and_proof_without_guessing_rss() {
@@ -549,6 +540,60 @@ mod tests {
     }
 
     #[test]
+    fn localized_flags_keep_untrusted_arguments_and_blocker_reasons() {
+        use orch_contract::{DisplayText, Locale, MessageRef, OneWayFlag, OneWayKind, Scalar};
+        let mut snap = MockEngine::load("home_running").unwrap().state().clone();
+        let mut field = DisplayText::new("{field_to}", TextOrigin::Worker);
+        field.text.push('\u{202e}');
+        field.truncated = true;
+        let item = &mut snap.todo.decide_now[0];
+        item.one_way = vec![OneWayFlag {
+            kind: OneWayKind::DataFormat,
+            paths: vec!["file".into()],
+            why: MessageRef {
+                key: MessageKey::OneWayDataFormatWhy,
+                args: Default::default(),
+                text_args: [
+                    ("field_from".into(), field),
+                    (
+                        "field_to".into(),
+                        DisplayText::new("next", TextOrigin::Human),
+                    ),
+                ]
+                .into(),
+            },
+            undo: MessageRef {
+                key: MessageKey::OneWayDataFormatUndo,
+                args: [("cards".into(), Scalar::Int(7))].into(),
+                text_args: Default::default(),
+            },
+            judge_note: None,
+        }];
+        snap.places[0].blocked_reason = Some(MessageRef {
+            key: MessageKey::PlaceBlockedLimit,
+            args: Default::default(),
+            text_args: Default::default(),
+        });
+        for (locale, why, undo, reason) in [
+            (Locale::Ko, "저장 필드", "7장", "사용 한도 소진"),
+            (Locale::En, "stored field", "7", "Usage limit reached"),
+        ] {
+            snap.modes.locale = locale;
+            let d = decision(&snap.todo.decide_now[0], &snap);
+            let risk = &d.fields[1].1;
+            assert!(
+                risk.contains(why) && risk.contains("{field_to}") && risk.contains("next"),
+                "{risk}"
+            );
+            assert!(risk.contains(i18n::source_label(locale, TextOrigin::Worker)));
+            assert!(risk.contains(i18n::source_label(locale, TextOrigin::Human)));
+            assert!(risk.contains('…') && !risk.contains('\u{202e}'));
+            assert!(d.fields[2].1.contains(undo), "{:?}", d.fields);
+            assert!(project(&snap).blockers.iter().any(|s| s.ends_with(reason)));
+        }
+    }
+
+    #[test]
     fn independent_host_card_and_decision_problems_are_never_joined_by_text() {
         let mock = MockEngine::load("home_running").unwrap();
         let mut snap = mock.state().clone();
@@ -559,6 +604,8 @@ mod tests {
         snap.todo.decide_now = vec![request];
         let mut reason = snap.todo.decide_now[0].title.clone();
         reason.key = MessageKey::PlaceBlockedMemory;
+        reason.args.clear();
+        reason.text_args.clear();
         snap.places[0].blocked_reason = Some(reason);
         let board = project(&snap);
         // One unbound request, three issue cards and a host constraint.

@@ -31,6 +31,8 @@ pub enum ClientError {
     ResponseTooLarge,
     /// The engine reported a failure while servicing the request.
     ServerInternal,
+    /// The engine refused this peer. Reconnecting cannot change its permissions.
+    AccessDenied,
 }
 
 impl ClientError {
@@ -51,6 +53,7 @@ impl fmt::Display for ClientError {
             Self::UnknownQuery(what) => write!(f, "unknown query: {what}"),
             Self::ResponseTooLarge => f.write_str("engine response too large"),
             Self::ServerInternal => f.write_str("internal engine error"),
+            Self::AccessDenied => f.write_str("human socket access denied"),
         }
     }
 }
