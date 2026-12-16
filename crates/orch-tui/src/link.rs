@@ -94,10 +94,20 @@ pub enum Sync {
     Events(usize),
 }
 
+/// Permissions on this connection. A snapshot can describe a foreground
+/// lease held by a different terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkAccess {
+    ReadOnly,
+    StopOnly,
+    Operate { leased: bool },
+}
+
 pub struct EngineLink<C> {
     client: C,
     state: Option<ScreenState>,
-    writable: bool,
+    compatible: bool,
+    read_access: Option<fn(&C) -> LinkAccess>,
     pending: Option<Pending>,
     feedback: feedback::FeedbackLog,
 }
@@ -107,10 +117,19 @@ impl<C: EngineClient> EngineLink<C> {
         Self {
             client,
             state: None,
-            writable: false,
+            compatible: false,
+            read_access: None,
             pending: None,
             feedback: feedback::FeedbackLog::default(),
         }
+    }
+
+    /// Read permissions from the live transport, including after a resync.
+    /// Clients without separate session permissions use version checks alone.
+    #[must_use]
+    pub fn with_access(mut self, read_access: fn(&C) -> LinkAccess) -> Self {
+        self.read_access = Some(read_access);
+        self
     }
 
     /// For transport maintenance, including advancing the official scenario clock.
@@ -122,12 +141,31 @@ impl<C: EngineClient> EngineLink<C> {
         self.state.as_ref().and_then(ScreenState::current)
     }
 
+    fn access(&self) -> LinkAccess {
+        if !self.compatible || self.snapshot().is_none() {
+            return LinkAccess::ReadOnly;
+        }
+        self.peer_access()
+    }
+
+    fn peer_access(&self) -> LinkAccess {
+        self.read_access
+            .map_or(LinkAccess::Operate { leased: true }, |read| {
+                read(&self.client)
+            })
+    }
+
     pub fn writable(&self) -> bool {
-        self.writable && self.snapshot().is_some()
+        matches!(self.access(), LinkAccess::Operate { .. })
+    }
+
+    /// Stop-only terminals can interrupt work without general write access.
+    pub fn can_stop(&self) -> bool {
+        self.access() != LinkAccess::ReadOnly
     }
 
     pub fn challenge(&self) -> Option<&ConfirmChallenge> {
-        self.pending.as_ref().map(|p| &p.challenge)
+        self.pending.as_ref().map(|p| p.challenge.as_ref())
     }
 
     pub fn cancel(&mut self) {
@@ -136,7 +174,7 @@ impl<C: EngineClient> EngineLink<C> {
 
     fn disconnect(&mut self) {
         self.state = None;
-        self.writable = false;
+        self.compatible = false;
         self.feedback = feedback::FeedbackLog::default();
         self.cancel();
     }
@@ -164,7 +202,7 @@ impl<C: EngineClient> EngineLink<C> {
         let version = self.receive(reply)?;
         let reply = self.client.snapshot();
         let snapshot = self.receive(reply)?;
-        self.writable = same_major(&version, CONTRACT_VERSION)
+        self.compatible = same_major(&version, CONTRACT_VERSION)
             && same_major(&snapshot.contract_version, CONTRACT_VERSION);
         self.state = Some(ScreenState::new(snapshot));
         Ok(Sync::Snapshot)
@@ -204,6 +242,10 @@ impl<C: EngineClient> EngineLink<C> {
         self.snapshot().ok_or(LinkError::Offline)?;
         if !QUERIES.contains(&name) {
             return Err(LinkError::UnknownQuery);
+        }
+        // A major mismatch disables writes, but does not downgrade the peer's queries.
+        if name != "snapshot" && !matches!(self.peer_access(), LinkAccess::Operate { .. }) {
+            return Err(LinkError::ReadOnly);
         }
         let reply = self.client.query(name, args);
         self.receive(reply)
@@ -309,7 +351,7 @@ impl<C: EngineClient> EngineLink<C> {
         screenshot: Option<&std::path::Path>,
     ) -> Result<ActionResponse, LinkError> {
         let current = self.snapshot().ok_or(LinkError::Offline)?;
-        if !self.writable() {
+        if !(self.writable() || (request.action == ActionKind::Stop && self.can_stop())) {
             return Err(LinkError::ReadOnly);
         }
         if request.request_id.trim().is_empty()
@@ -338,6 +380,12 @@ impl<C: EngineClient> EngineLink<C> {
             // Do not leave a pre-stop resume challenge available for a later Enter.
             self.cancel();
             return self.send(request, Confirmation::Never, None);
+        }
+        if matches!(&request.params, ActionParams::ExitChoice { choice } if choice == "stop_all") {
+            // Keep the exit's own permission and session checks before retiring consent.
+            let confirmation = validate::check(current, request, menu)?;
+            self.cancel();
+            return self.send(request, confirmation, None);
         }
         if self.pending.is_some() {
             return Err(LinkError::InvalidAction);
@@ -393,7 +441,7 @@ impl<C: EngineClient> EngineLink<C> {
                 item_id: None,
                 target: None,
                 params: ActionParams::Confirm {
-                    challenge_id: challenge.challenge_id,
+                    challenge_id: challenge.challenge_id.clone(),
                 },
                 expect: Expect {
                     snapshot_seq: None,
