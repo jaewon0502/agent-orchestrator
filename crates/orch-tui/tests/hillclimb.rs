@@ -90,6 +90,26 @@ fn raw_actions_require_the_displayed_goal_choice_and_version() {
 }
 
 #[test]
+fn an_offered_choice_outside_the_contract_cannot_authorize_a_raw_action() {
+    let mut source = exhausted();
+    let mut data = variant(source.snapshot().unwrap());
+    let row = source.snapshot().unwrap().todo.decide_now[0].clone();
+    source
+        .decide_hillclimb("finish".into(), &row, HillclimbChoice::Finish)
+        .unwrap();
+    let mut request = source.client_mut().requests()[0].clone();
+    request.params = ActionParams::HillclimbDecide {
+        goal_id: "G1".into(),
+        choice: "other".into(),
+    };
+    data["snapshot"]["todo"]["decide_now"][0]["actions"][0]["params"][0]["choices"][0]["value"] =
+        json!("other");
+    let mut link = connected(MockEngine::from_json(&data.to_string()).unwrap());
+    assert_eq!(link.act(&request), Err(LinkError::InvalidAction));
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
 fn inactive_goals_and_ambiguous_or_missing_choices_stay_local() {
     let baseline = variant(exhausted().snapshot().unwrap());
     let row = &baseline["snapshot"]["todo"]["decide_now"][0];
@@ -98,7 +118,9 @@ fn inactive_goals_and_ambiguous_or_missing_choices_stay_local() {
     let choices = &picker["choices"];
     let mut ambiguous = action.clone();
     ambiguous["params"][0]["choices"] = json!([choices[0], choices[0]]);
+    let goal = &baseline["snapshot"]["goals"][0];
     for (path, value) in [
+        ("/goals", json!([goal, goal])),
         ("/goals/0/phase", json!("done")),
         ("/goals/0/playbook", json!("feature")),
         ("/todo", json!({"decide_now":[], "fyi":[row]})),
@@ -106,6 +128,7 @@ fn inactive_goals_and_ambiguous_or_missing_choices_stay_local() {
         ("/todo/decide_now/0/actions", json!([action, action])),
         ("/todo/decide_now/0/actions", json!([action, ambiguous])),
         ("/todo/decide_now/0/actions/0/params", json!([])),
+        ("/todo/decide_now/0/actions/0/params/0/type", json!("text")),
         (
             "/todo/decide_now/0/actions/0/params",
             json!([picker, picker]),

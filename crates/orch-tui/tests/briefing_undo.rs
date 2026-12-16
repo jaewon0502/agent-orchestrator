@@ -119,12 +119,60 @@ fn only_the_current_completion_briefing_can_offer_a_merge_to_undo() {
     assert_eq!(link.client_mut().requests().len(), 1);
 }
 
-#[test]
-fn replacing_the_completion_briefing_retires_its_open_undo_confirmation() {
-    let official: Value = serde_json::from_reader(
+fn undo_scenario() -> Value {
+    serde_json::from_reader(
         std::fs::File::open(orch_mock::scenario_dir().join("s5_undo.json")).unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn a_refresh_and_another_goals_new_briefing_keep_the_displayed_undo_open() {
+    let mut data = undo_scenario();
+    let mut original = MockEngine::load("s5_undo").unwrap();
+    original.play_to_end().unwrap();
+    let mut refresh = original.state().goals[0].clone();
+    refresh.updated_at += 1.0;
+    let mut other = refresh.clone();
+    other.goal_id = "G4".into();
+    other.briefing_id = None;
+    data["snapshot"]["goals"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(other));
+    other.briefing_id = Some("B8".into());
+    data["responses"][0]["events"] = json!([
+        {"kind":"goal_upsert","goal":refresh},
+        {"kind":"goal_upsert","goal":other},
+        {"kind":"briefing_ready","goal_id":"G4","briefing_id":"B9","scope":"goal_done"}
+    ]);
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    link.client_mut().play_to_end().unwrap();
+    link.poll().unwrap();
+    let displayed = link.briefing("B7").unwrap();
+    let challenge = link
+        .request_undo_last_merge("undo".into(), &displayed)
+        .unwrap()
+        .challenge
+        .unwrap();
+    link.poll().unwrap();
+    assert_eq!(link.challenge(), Some(&challenge));
+    let now = link.snapshot().unwrap().at;
+    assert_eq!(
+        link.confirm(&challenge.challenge_id, "confirm".into(), now)
+            .unwrap()
+            .status,
+        ActionStatus::Accepted
+    );
+    let requests = link.client_mut().requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].action, ActionKind::Confirm);
+}
+
+#[test]
+fn replacing_the_completion_briefing_retires_its_open_undo_confirmation() {
+    let official = undo_scenario();
     let mut original = MockEngine::load("s5_undo").unwrap();
     original.play_to_end().unwrap();
     let mut changed = original.state().goals[0].clone();
