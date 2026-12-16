@@ -3045,6 +3045,7 @@ ML 목표의 구동 증거 블록 예:
 - **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `StatusJson` 스키마를 만드는 `schemars`이고 선택 기능 `schema`로만 들어오며 `xtask`만 켠다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`(§27.14, §30 X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`(§32.1).
 - **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`, 구조체 중복 필드를 거절하는 serde derive, 맵 안 중복 키를 거절하는 맵 역직렬화([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 6절)와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
 - **쓸 때도 같은 규칙:** 디코드가 거절하는 규칙(`TargetRef.id`가 그 종류의 정규 id, `ActionSpec`은 `action`·`query`·`copy` 가운데 정확히 하나, `ActionRequest.params`는 그 `action`의 구조체)은 인코드도 같은 오류로 거절한다. 필드가 공개라 만든 뒤 고친 값도, 받는 쪽이 아니라 보내는 쪽에서 실패한다. `DisplayText`만은 거절하지 않고 고쳐 쓴다(§27.2 규칙 (1)).
+- **판 고정 뒤 더한 칸:** 옛 판 피어는 모르는 키를 거절하고 그 키의 `null`도 거절한다. 그래서 판 고정 뒤 더한 `Option` 칸은 `None`이면 키를 쓰지 않고, 엔진은 값이 있어도 `ux_hello`의 `contract_match`가 참인 피어에게만 그 칸을 보낸다. 읽을 때는 키가 없거나 `null`이면 `None`이다. 그 밖의 `None`은 위대로 `null`로 쓴다. 이런 칸은 계약 시험의 목록(`ADDED_LATER`)에 있고, 지금은 `TodoItem.proof`(§27.4) 하나다.
 - **태그 유니언:** 변형마다 `kind` 필드를 둔다(`VerificationSpec.checks`, `UxEvent.body`, `ActionRequest.params`, `OutputBlock`).
 - **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, §27.4)만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`, `orch-contract`의 선택 기능 `schema`를 `xtask`가 켜서) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절 5번).
 - **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모에서 계산)이고, 메모 폴더는 `crates/orch-contract/changes/`다.
@@ -3346,6 +3347,9 @@ class TodoItem:
     premise_report: PremiseReport | None = None   # kind=unhold이고 마지막 시도가 전제 재점검이었을 때만
     one_way: tuple[OneWayFlag, ...] = ()           # kind=one_way_review일 때만(§27.3)
     package: PackageRequest | None = None          # kind=package_request·package_auto_installed일 때만(§27.9). 제목에 없는 생태계는 TUI가 여기서 그린다(§27.12)
+    proof: ProofFailedRef | None = None            # kind=proof_failed이고 proof_rerun·proof_fix_card를 단 행만: 이 행이 말하는 묶음. None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
+
+class ProofFailedRef: bundle_id: str; milestone: Milestone   # proof_rerun·proof_fix_card의 bundle_id는 여기서 온다
 
 class TodoBoard: decide_now: tuple[TodoItem, ...]; fyi: tuple[TodoItem, ...]
 
@@ -3377,7 +3381,7 @@ class StatusJson:                    # `orch status --json`. 자유 글(DisplayT
 | `unhold` + `premise_report` | 지금 결정 | 카드 `C…` | `Enter` → `hold_accept_replan`(사람 전용 확인), `d` → 3탭 진단(질의 `diagnosis`) |
 
 - **`lesson_suggest`(`U50`):** 묶는 기준과 화면은 §26.4이고, 완료 브리핑(§25.6)의 교훈 줄도 같은 `ActionSpec`이다. 기존 저장소에 빠진 기본 가드레일(`U49`)은 첫 목표의 완료 브리핑 뒤 한 번만 같은 항목으로 뜬다(`source="setup"`, 서명 `guardrail_missing:<rule_id>`, `occurrences=0`). 받아들이면 정리 카드의 기준은 "켠 가드레일이 지금 트리에서 통과"다. 기존 위반은 같은 목표의 정리 카드가 고치거나 래칫 기준선(§27.8 규칙 8)으로 두고, 억지로 켜지 않는다.
-- **`proof_failed`(`U51`):** 카드의 필수 증거 실패는 항목 없이 작업 실패로 세어 다시 시도한다(3연속이면 `unhold`). 필수 마일스톤 증거(병합된 `main`)가 떨어지면 M1 미리 보기나 완료 브리핑(M3이면 착지)이 막히고 '지금 결정'에 뜬다. 못 돈 증거와 흔들린 증거도 통과가 아니다(§27.8 규칙 15). 증거를 건너뛰는 키는 없다.
+- **`proof_failed`(`U51`):** 카드의 필수 증거 실패는 항목 없이 작업 실패로 세어 다시 시도한다(3연속이면 `unhold`). 필수 마일스톤 증거(병합된 `main`)가 떨어지면 M1 미리 보기나 완료 브리핑(M3이면 착지)이 막히고 '지금 결정'에 뜬다. 못 돈 증거와 흔들린 증거도 통과가 아니다(§27.8 규칙 15). 증거를 건너뛰는 키는 없다. 행의 `proof`(`ProofFailedRef`)가 그 행이 말하는 묶음과 마일스톤이다. 엔진은 현재 목표의 `proof_failed` 행 가운데 `proof_rerun`·`proof_fix_card`를 단 행(지금은 '지금 결정' 행)에만 채우고, 증거 보기만 단 참고·정리 메모에는 두지 않는다. 묶음이나 마일스톤이 바뀌면 `version`을 올린다. 화면은 `proof_rerun`·`proof_fix_card`의 `bundle_id`를 이 칸에서 가져오므로, 다시 붙은 뒤에도 최신 행만으로 다시 돌리기·고치기를 한 번 보낼 수 있다. 지난 질의나 이벤트 재전송으로 묶음을 되살리지 않는다. 칸이 없는 행(이 칸 전의 엔진이나 `contract_match`가 거짓인 연결)에서는 같은 구독에서 받은 그 목표의 유효한 `proof_ready`가 없으면 두 키를 막는다.
 - **`arena_result`(`U53`):** 보통은 고른 안과 가져오기 카드로 이미 진행하므로(§27.7) 바꿀 때만 `p`·`x`를 누른다. 두 작성 쪽 판정자가 모두 자기 안을 골라 정하지 못한 경우(§27.14)만 `urgency=decide_now`이고, 사람이 `p`로 고르기 전에는 어느 안도 병합하지 않는다.
 - **`one_way_review`(`U57`, §30 X35):** 언제 뜨는지는 §27.3이고, 펼친 모양은 `TodoItem.one_way`(`OneWayFlag`, §27.3)다. `Enter`·`x`는 중립 1키(사람 전용 확인 아님)다. `Auto`에는 이 항목이 없다(v4 §11.1 그대로).
 - **`hillclimb_decision`(`U53`, §30 X36):** M2가 목표치에 못 닿은 채 실험 예산(`HillclimbStop`, §27.7)을 다 쓰면 뜬다.
@@ -4248,7 +4252,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 3탭 진단 | `FailureDiagnosis`(`recommended_route`·`recommended_reason`), `hold_*`, `WorkspacePath`, `CauseExplain` | `hold_three_strikes`, `hold_blocked`, `s4_ask_ai_explain`(`5`를 누를 때만 묻고 답은 보기 전용, 사람이 고친 힌트도 사람 전용 확인), `s4_recommend_unseen_vendor`(카드 작업자가 아직 안 써 본 회사를 추천) |
 | 게이트 약화 감지(3탭 진단, `U55`) | `FailureDiagnosis`, `AttemptBrief.check_stage`(검사 코드 `gate_weakening`·`ratchet_regressed`, 파일·줄 사실) | `s4_gate_weakening` |
 | 전제 재점검(홈, 3탭 진단, `U54`) | `AttemptMode.PREMISE_REVIEW`, `CardRow.attempt_mode`, `premise_review_started`, `PremiseReport`, `PremiseBroken`(`Counterexample`·`weakens_acceptance`), `SpecAmendment`, `FailureDiagnosis.premise_report`, `hold_accept_replan` | `s4_premise_review`, `s4_premise_amendment_weaken`(기준 약화 재계획안이 Auto에서도 자동 적용되지 않고 사람 전용 확인을 기다림) |
-| 구동 증거 실패(`U51`) | `TodoItem(proof_failed)`, `proof_rerun`·`proof_fix_card`, `ProofArtifact`(`status="fail"`, `flaky`) | `s4_proof_failed`(정본 `main`의 필수 M1 증거 실패 → 미리 보기 대신 '지금 결정 필요' 항목) |
+| 구동 증거 실패(`U51`) | `TodoItem(proof_failed)`와 그 `proof`(`ProofFailedRef`), `proof_rerun`·`proof_fix_card`, `ProofArtifact`(`status="fail"`, `flaky`) | `s4_proof_failed`(정본 `main`의 필수 M1 증거 실패 → 미리 보기 대신 '지금 결정 필요' 항목) |
 | `hillclimb` 예산 소진(`U53`) | `TodoItem(hillclimb_decision)`, `hillclimb_decide`, `HillclimbStop`, `Outcome.NEGATIVE_RESULT` | `s4_hillclimb_decision` |
 | 되돌리기 어려운 변경(`U57`) | `CardRow.one_way`, `OneWayKind`, `OneWayFlag`, `TodoItem(one_way_review)`, `one_way_approve`·`one_way_hold`, `Briefing.one_way` | `s4_one_way_review` |
 | 화면 5, 착지, 되돌리기 | `Briefing`, `OutputBlock`, `landing`, `undo`, `undo_goal` | `s5_web`, `s5_ml`, `s5_landing_branch`, `s5_landing_main_refused_dirty`(사람의 기본 브랜치 이름이 `master`. 확인 모달 `confirm.landing.main`이 그 이름을 `branch`로 보임), `s5_undo`, `s5_undo_goal`(브랜치에 착지한 목표 전체를 역순으로 되돌림. 목표는 `running`으로 돌아가고 카드는 모두 실패 횟수 없이 `human_undo` 보류, 착지·M1 미리 보기·안 읽은 브리핑 항목은 지움. 착지 배너는 브랜치 정리 안내 `brief.landing.reverted_branch`로 바뀜) |

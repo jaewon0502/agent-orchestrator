@@ -202,6 +202,177 @@ fn every_display_text_in_the_scenarios_is_terminal_safe_as_written() {
 }
 
 #[test]
+fn a_proof_failed_row_names_its_bundle_exactly_when_it_offers_a_rerun_or_a_fix() {
+    // §27.4 `TodoItem.proof`: the engine fills it on the `proof_failed` rows that carry
+    // `proof_rerun` or `proof_fix_card`, naming a bundle of the row's own goal and milestone, and
+    // the screen sends those actions with that bundle. Read from the files, so the start
+    // snapshot, the script and every scripted response's events are all seen.
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    fn walk<'v>(v: &'v Value, out: &mut Vec<&'v serde_json::Map<String, Value>>) {
+        match v {
+            Value::Object(m) => {
+                out.push(m);
+                m.values().for_each(|x| walk(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    fn s<'v>(m: &'v serde_json::Map<String, Value>, k: &str) -> Option<&'v str> {
+        m.get(k).and_then(Value::as_str)
+    }
+    let (mut rows, mut answers) = (0, 0);
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let resolved_version = MockEngine::load(&name)
+            .unwrap()
+            .state()
+            .contract_version
+            .clone();
+        let mut objects = Vec::new();
+        walk(&v, &mut objects);
+        // Every bundle the scenario announces: `proof_ready` events and `ProofBundle` answers.
+        let bundles: BTreeSet<(&str, &str, &str)> = objects
+            .iter()
+            .filter_map(|m| Some((s(m, "goal_id")?, s(m, "milestone")?, s(m, "bundle_id")?)))
+            .collect();
+        let mut named: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        // The to-do rows (`TodoItem`): a request or a `todo_removed` also names an item.
+        let todo = |m: &&&serde_json::Map<String, Value>| {
+            ["item_id", "version", "actions"]
+                .iter()
+                .all(|k| m.contains_key(*k))
+        };
+        for m in objects.iter().filter(todo) {
+            if s(m, "kind") != Some("proof_failed") {
+                assert!(
+                    !m.contains_key("proof"),
+                    "{name}: a {:?} row with a proof ref",
+                    m["kind"]
+                );
+                continue;
+            }
+            rows += 1;
+            let item = s(m, "item_id").unwrap();
+            let acts = m["actions"].as_array().unwrap().iter().filter(|a| {
+                matches!(
+                    s(a.as_object().unwrap(), "action"),
+                    Some("proof_rerun" | "proof_fix_card")
+                )
+            });
+            let proof = m.get("proof").and_then(Value::as_object);
+            assert_eq!(
+                acts.count() > 0,
+                proof.is_some(),
+                "{name}: {item} has a proof ref exactly when it offers r or Enter on its bundle"
+            );
+            let Some(proof) = proof else {
+                assert!(
+                    !m.contains_key("proof"),
+                    "{name}: {item} must omit the `proof` key rather than writing null"
+                );
+                continue;
+            };
+            // §27.1 '판 고정 뒤 더한 칸': `proof` is only sent when the connection's contract
+            // version matches `CONTRACT_VERSION` (not merely `same_major`).
+            assert_eq!(
+                resolved_version, CONTRACT_VERSION,
+                "{name}: {item} carries a proof ref while advertising {resolved_version} instead of {CONTRACT_VERSION}"
+            );
+            let goal = s(m["target"].as_object().unwrap(), "id").unwrap();
+            let (milestone, bundle) = (
+                s(proof, "milestone").unwrap(),
+                s(proof, "bundle_id").unwrap(),
+            );
+            assert!(
+                bundles.contains(&(goal, milestone, bundle)),
+                "{name}: {item} names {bundle} ({milestone}), not a bundle of {goal}"
+            );
+            if let Some(title) = m["title"]["args"].get("milestone") {
+                assert_eq!(
+                    title, milestone,
+                    "{name}: {item}: the title counts another milestone"
+                );
+            }
+            named.entry(item).or_default().insert(bundle);
+        }
+        for r in v["responses"].as_array().into_iter().flatten() {
+            let m = r["match"].as_object().unwrap();
+            if !matches!(s(m, "action"), Some("proof_rerun" | "proof_fix_card")) {
+                continue;
+            }
+            answers += 1;
+            let (item, bundle) = (s(m, "item_id").unwrap(), m["params"]["bundle_id"].as_str());
+            assert!(
+                bundle.is_some_and(|b| named.get(item).is_some_and(|n| n.contains(b))),
+                "{name}: a scripted {:?} for {item} names {bundle:?}, not a bundle its rows name",
+                m["action"]
+            );
+        }
+    }
+    assert!(
+        rows >= 3 && answers >= 2,
+        "{rows} proof_failed rows, {answers} answers"
+    );
+}
+
+#[test]
+fn mismatched_contract_version_scenarios_omit_proof_key_in_snapshot_and_events() {
+    // §27.1 '판 고정 뒤 더한 칸': when a connection's `contract_version` differs from
+    // `CONTRACT_VERSION`, neither serialized `snapshot()` nor serialized `todo_upsert` events
+    // may carry the `proof` key at all.
+    let mut mismatched = 0usize;
+    let mut upserts = 0usize;
+    let mut snapshot_rows = 0usize;
+    let mut saw_brief_away_proof_failed = false;
+    for name in scenario_names().unwrap() {
+        let mut mock = MockEngine::load(&name).unwrap();
+        mock.play_to_end().unwrap();
+        let Ok(hello) = mock.hello() else { continue };
+        let snap = mock.snapshot().unwrap();
+        assert_eq!(hello, snap.contract_version, "{name}: hello vs snapshot");
+        if hello == CONTRACT_VERSION {
+            continue;
+        }
+        mismatched += 1;
+        let snap_v = serde_json::to_value(&snap).unwrap();
+        for list in ["decide_now", "fyi"] {
+            for row in snap_v["todo"][list].as_array().unwrap() {
+                snapshot_rows += 1;
+                let obj = row.as_object().unwrap();
+                assert!(
+                    !obj.contains_key("proof"),
+                    "{name} ({hello}): snapshot todo.{list} must omit `proof`"
+                );
+                if name == "brief_away"
+                    && obj.get("kind").and_then(|k| k.as_str()) == Some("proof_failed")
+                {
+                    saw_brief_away_proof_failed = true;
+                }
+            }
+        }
+        for event in mock.sent() {
+            if matches!(event.body, UxEventBody::TodoUpsert { .. }) {
+                upserts += 1;
+                let ev_v = serde_json::to_value(event).unwrap();
+                let obj = ev_v["body"]["item"].as_object().unwrap();
+                assert!(
+                    !obj.contains_key("proof"),
+                    "{name} ({hello}): todo_upsert must omit `proof`"
+                );
+            }
+        }
+    }
+    assert!(mismatched > 0 && upserts > 0 && snapshot_rows > 0);
+    assert!(
+        saw_brief_away_proof_failed,
+        "expected brief_away (older contract_version) to exercise a proof_failed row without `proof`"
+    );
+}
+
+#[test]
 fn home_quota_levels_shows_exact_lower_bound_and_unknown_and_moves_with_the_clock() {
     let mut mock = MockEngine::load("home_quota_levels").unwrap();
     let knowledge = |m: &MockEngine| -> Vec<(String, QuotaKnowledge)> {
@@ -7598,8 +7769,12 @@ mod hold_diagnosis_quality {
     #[test]
     fn s4_proof_failed_holds_back_the_m1_preview_and_no_key_passes_over_the_proof() {
         let mut mock = MockEngine::load("s4_proof_failed").unwrap();
+        assert_eq!(mock.hello().unwrap(), CONTRACT_VERSION);
+        assert_eq!(mock.snapshot().unwrap().contract_version, CONTRACT_VERSION);
         mock.play_to_end().unwrap();
-        let st = mock.state().clone();
+        assert_eq!(mock.hello().unwrap(), CONTRACT_VERSION);
+        let st = mock.snapshot().unwrap();
+        assert_eq!(st.contract_version, CONTRACT_VERSION);
         board_agrees(&st);
         let proof_ready = |m: &MockEngine| -> Vec<(Milestone, String)> {
             m.sent()
@@ -7700,26 +7875,40 @@ mod hold_diagnosis_quality {
                 .all(|a| !a.required)
         );
 
+        // The row names that bundle itself, so the keys need no event order (§27.4 `proof`).
+        let named = |i: &TodoItem| {
+            let r = i
+                .proof
+                .as_ref()
+                .expect("a proof_failed row with r and Enter names its bundle");
+            (r.bundle_id.clone(), r.milestone)
+        };
+        assert_eq!(named(item), (bundle.bundle_id.clone(), bundle.milestone));
+
         // r: rerun after fixing the environment; no longer flaky but still failing, still no preview.
         let r = act_item(
             &mut mock,
             "r",
             item,
             ActionParams::ProofRerun {
-                bundle_id: bundle.bundle_id.clone(),
+                bundle_id: named(item).0,
             },
         );
         assert_eq!(r.status, ActionStatus::Accepted);
+        assert_eq!(mock.hello().unwrap(), CONTRACT_VERSION);
+        assert_eq!(mock.snapshot().unwrap().contract_version, CONTRACT_VERSION);
         let ready = proof_ready(&mock);
         let (_, again) = ready.last().unwrap();
         assert_ne!(again, "b1", "a new bundle");
         no_preview(&mock);
-        let item = mock.state().todo.decide_now[0].clone();
+        let item = mock.snapshot().unwrap().todo.decide_now[0].clone();
         assert_eq!((item.kind, item.version), (TodoKind::ProofFailed, 2));
         assert_eq!(
             (arg(&item, "failed"), arg(&item, "flaky")),
             (int(1), int(0))
         );
+        // A new bundle is a new version of the row, which names it.
+        assert_eq!(named(&item), (again.clone(), Milestone::M1));
 
         // Enter: a fix card in M1 with its acceptance test card; the preview still waits.
         let r = act_item(
@@ -7727,7 +7916,7 @@ mod hold_diagnosis_quality {
             "f",
             &item,
             ActionParams::ProofFixCard {
-                bundle_id: again.clone(),
+                bundle_id: named(&item).0,
             },
         );
         assert_eq!(r.status, ActionStatus::Accepted);
