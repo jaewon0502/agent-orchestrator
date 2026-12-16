@@ -1157,6 +1157,29 @@ mod tests {
         }
     }
 
+    /// A source with a bug: dropping it panics.
+    struct Bomb;
+
+    impl EventSource for Bomb {
+        fn next(&mut self, wait: Duration) -> Option<UxEvent> {
+            std::thread::sleep(wait.min(Duration::from_millis(20)));
+            None
+        }
+
+        fn renew_lease(&mut self) -> bool {
+            false
+        }
+    }
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("source bug");
+        }
+    }
+
+    /// The `since_seq` that makes [`Fake`] hand out a [`Bomb`].
+    const BOMB_SEQ: i64 = 666;
+
     #[derive(Default)]
     struct Fake {
         acts: AtomicI64,
@@ -1209,6 +1232,9 @@ mod tests {
             lease: bool,
             _: &PeerContext,
         ) -> Result<Box<dyn EventSource>, WireError> {
+            if since_seq == Some(BOMB_SEQ) {
+                return Ok(Box::new(Bomb));
+            }
             Ok(Box::new(Ticks {
                 n: since_seq.unwrap_or(0),
                 lease,
@@ -1270,6 +1296,15 @@ mod tests {
             c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let r = BufReader::new(c.try_clone().unwrap());
             (c, r)
+        }
+
+        /// Whether a new connection gets a slot: a busy server answers at once, unasked.
+        fn has_slot(&self) -> bool {
+            let (c, mut r) = self.connect();
+            c.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut s = String::new();
+            !matches!(r.read_line(&mut s), Ok(n) if n > 0)
         }
 
         /// The stopped server and the directory holding its socket.
@@ -1533,6 +1568,29 @@ mod tests {
         let (mut c3, mut r3) = s.connect();
         let v = ask(&mut c3, &mut r3, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
         assert_eq!(v["ok"], true);
+        s.stop();
+    }
+
+    #[test]
+    fn a_connection_that_panics_gives_its_slot_back() {
+        let s = Running::start(PeerLevel::Operate, 1);
+        let (mut c, mut r) = s.connect();
+        let v = ask(
+            &mut c,
+            &mut r,
+            &format!(r#"{{"v":1,"id":"s","op":"ux_subscribe","args":{{"since_seq":{BOMB_SEQ}}}}}"#),
+        );
+        assert_eq!(v["result"]["subscribed"], true);
+        // Leaving ends the stream; dropping the source then panics on the connection's thread.
+        drop((c, r));
+        let t = Instant::now();
+        while !s.has_slot() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the connection that panicked kept its slot"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
         s.stop();
     }
 
