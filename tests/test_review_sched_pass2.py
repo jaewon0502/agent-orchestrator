@@ -275,8 +275,9 @@ def test_kept_worktree_is_recorded_and_removed_later(world, monkeypatch):
     failed: list[str] = []
 
     def final_snapshot(canonical, worktree, plan, *rest):
-        # Only this world's first attempt (a thread of an earlier test never matches).
-        if not failed and str(canonical.path).startswith(str(world.root)):
+        # Only the first attempt of this world's chore card. The e2e test card runs at the same
+        # time and can reach its snapshot first; a thread of an earlier test never matches.
+        if not failed and plan.card.id == "C00001" and str(canonical.path).startswith(str(world.root)):
             failed.append(plan.attempt_id)
             return None, "RepoLockTimeout: busy"
         return real(canonical, worktree, plan, *rest)
@@ -285,6 +286,7 @@ def test_kept_worktree_is_recorded_and_removed_later(world, monkeypatch):
     m = world.start()
     _, cids = world.ready(m, "CH1")
     c1 = cids[0]
+    assert c1 == "C00001"
     world.drive(m, lambda: bool(world.attempts(m, c1)) and world.attempts(m, c1)[0].ended_at is not None)
     a1 = world.attempts(m, c1)[0]
     wt = world.paths.worktree(a1.id)

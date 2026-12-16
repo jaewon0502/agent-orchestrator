@@ -195,6 +195,37 @@ fn pyproject_and_package_json_changes_match_the_reference() {
     }
 }
 
+/// Integers past `u64` keep every digit (#54 review): `serde_json` read them as `f64`, and
+/// `2**64` and `2**64 + 1` became the same number.
+#[test]
+fn package_json_big_integers_compare_exactly() {
+    let change =
+        |a: &str, b: &str| p::package_json_protected_change(Some(a.as_bytes()), Some(b.as_bytes()));
+    assert!(change(
+        r#"{"jest":{"n":18446744073709551616}}"#,
+        r#"{"jest":{"n":18446744073709551617}}"#
+    ));
+    // The same big integer, and only a key outside `jest` and `babel` edited.
+    assert!(!change(
+        r#"{"jest":{"n":18446744073709551616},"name":"a"}"#,
+        r#"{"jest":{"n":18446744073709551616},"name":"b"}"#
+    ));
+    assert!(!change(
+        r#"{"babel":[18446744073709551616],"name":"a"}"#,
+        r#"{"babel":[1.8446744073709552e19],"name":"b"}"#
+    ));
+    assert!(change(
+        r#"{"babel":[18446744073709551617]}"#,
+        r#"{"babel":[1.8446744073709552e19]}"#
+    ));
+    // The reference's decoder returns one shared NaN object, so NaN stays equal.
+    assert!(!change(
+        r#"{"jest":{"t":NaN},"name":"a"}"#,
+        r#"{"jest":{"t":NaN},"name":"b"}"#
+    ));
+    assert!(change(r#"{"jest":{"t":NaN}}"#, r#"{"jest":{"t":1.0}}"#));
+}
+
 #[test]
 fn constants_match_the_reference() {
     let consts = &REFERENCE["consts"];
@@ -280,4 +311,69 @@ fn case_folding_matches_python_for_every_code_point() {
         }
     }
     assert!(checked > 1_000_000);
+}
+
+#[test]
+fn pyproject_toml_rejects_bom_and_toml_1_1_extensions_like_tomllib() {
+    let base = br#"tool.pytest.ini_options = {addopts = "-q"}"#;
+    let trailing_comma = br#"tool.pytest.ini_options = {addopts = "-q",}"#;
+    let bom = b"\xef\xbb\xbftool.pytest.ini_options = {addopts = \"-q\"}";
+    let hex_escape = br#"tool.pytest.ini_options = {addopts = "\x2dq"}"#;
+    let esc_escape = br#"tool.pytest.ini_options = {addopts = "\eq"}"#;
+    let inline_nl = b"tool.pytest.ini_options = {\naddopts = \"-q\"\n}";
+    let no_seconds = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 12:30\n";
+    // Python's datetime has no leap second and no year 0, on every supported version.
+    let leap_second = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 23:59:60\n";
+    let year_zero = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nd = 0000-01-01\n";
+    // The same values inside an inline table in an array.
+    let nested =
+        b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nw = [{t = 23:59:60}, 0000-01-01]\n";
+
+    // Any difference where one side is rejected by Python tomllib (TOML 1.0) counts as a change.
+    for rejected in [
+        &trailing_comma[..],
+        &bom[..],
+        &hex_escape[..],
+        &esc_escape[..],
+        &inline_nl[..],
+        &no_seconds[..],
+        &leap_second[..],
+        &year_zero[..],
+        &nested[..],
+    ] {
+        assert!(
+            p::pyproject_protected_change(Some(base), Some(rejected)),
+            "{:?}",
+            String::from_utf8_lossy(rejected)
+        );
+        assert!(
+            p::pyproject_protected_change(Some(rejected), Some(base)),
+            "reverse {:?}",
+            String::from_utf8_lossy(rejected)
+        );
+        // Identical raw bytes remain unchanged even when unparseable.
+        assert!(!p::pyproject_protected_change(
+            Some(rejected),
+            Some(rejected)
+        ));
+    }
+
+    // Control cases: whitespace-only change and unprotected value change stay false; protected change is true.
+    let ws = br#"tool.pytest.ini_options = {  addopts = "-q"  }
+"#;
+    let edges = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 23:59:59\nd = 0001-01-01\n";
+    assert!(!p::pyproject_protected_change(Some(base), Some(edges)));
+    let other_changed =
+        b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.ruff]\nline-length = 100\n";
+    let value_changed = br#"tool.pytest.ini_options = {addopts = "-v"}"#;
+    assert!(!p::pyproject_protected_change(Some(base), Some(base)));
+    assert!(!p::pyproject_protected_change(Some(base), Some(ws)));
+    assert!(!p::pyproject_protected_change(
+        Some(base),
+        Some(other_changed)
+    ));
+    assert!(p::pyproject_protected_change(
+        Some(base),
+        Some(value_changed)
+    ));
 }

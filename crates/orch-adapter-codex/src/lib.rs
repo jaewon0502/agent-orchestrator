@@ -9,8 +9,9 @@ mod run;
 mod worker;
 
 pub use launch::{LaunchSpec, Role};
-pub use output::{Report, Usage};
+pub use output::{Report, UntrustedText, Usage};
 pub use rollout::Limit;
+pub use run::{Cancel, Stop};
 pub use worker::CodexAdapter;
 
 /// No raw CLI diagnostics, model output, or local paths in error messages.

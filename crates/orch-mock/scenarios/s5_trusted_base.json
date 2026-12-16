@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 'what this result rests on' and 'what changed from the request' (U50, U51, U54): engine facts only (12 fixed acceptance tests at their ref, the deterministic checks that ran, the judge's vendor, the stubbed map-tile service), two acceptance-test changes made by premise-review replans (plan cards C00022 and C00021 of the goal, both taken by the person in review mode) with the weakening first, two idle rules shown as clean-up candidates and never removed, a flaky HTTP proof and a DOM proof that did not run, both optional and neither counted as a pass (DESIGN.md §25.5 U54, §25.6, §27.8 rules 15-16, §27.10).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

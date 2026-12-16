@@ -1,7 +1,7 @@
 {
   "about": "Premise review in Auto: a replan that keeps the acceptance tests is used by itself as the one automatic replan, with no hold and no to-do item, but a replan that weakens a fixed acceptance test is never applied automatically, not even ten minutes later; it waits on the hold item (its diagnosis carries the weakening report) for the human-only confirm, which then takes the plan card (DESIGN.md §24.3, §25.5 U54 rule 5, §26.4, §27.4, §27.10).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

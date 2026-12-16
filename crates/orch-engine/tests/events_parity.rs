@@ -6,7 +6,9 @@
 //! through the reference (`tests/parity/events_driver.py`) on another, and compares each
 //! result, every stored row as text and the id counters. It also checks that the kind,
 //! level and subject lists are the reference's, and that a non-ASCII payload is refused
-//! here (see the module notes of `orch_engine::events`).
+//! here (see the module notes of `orch_engine::events`). Payloads with two keys that are stored
+//! as the same key are refused here; the driver does not emit them, and reports what the
+//! reference would have stored, which for some depends on the order of the keys.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
@@ -121,9 +123,11 @@ fn value(rng: &mut Rng, depth: u32) -> Value {
 fn object(rng: &mut Rng, depth: u32) -> Map<String, Value> {
     let mut m = Map::new();
     for _ in 0..rng.below(4) {
-        let key = match rng.below(4) {
+        let key = match rng.below(5) {
             0 => (*rng.pick(&["password", "Token", "api_key", "secret"])).to_string(),
             1 => text(rng),
+            // Keys that are stored as the same key "k".
+            2 => (*rng.pick(&["k", "k\x01", "\x1b[0mk"])).to_string(),
             _ => (*rng.pick(&["target", "reason", "attempts", "since"])).to_string(),
         };
         m.insert(key, value(rng, depth));
@@ -206,6 +210,7 @@ fn emit_here(conn: &mut orch_store::Connection, case: &[Value]) -> Value {
     match (id, refused) {
         (Some(id), _) => json!(id),
         (None, Some(EmitError::NotAscii)) => panic!("the script holds only ASCII"),
+        (None, Some(EmitError::KeyCollision)) => json!("collision"),
         (None, _) => json!("error"),
     }
 }
@@ -243,10 +248,11 @@ fn rows(path: &Path) -> (Value, Value) {
     (Value::Array(events), Value::Array(counters))
 }
 
-#[test]
-fn emit_matches_the_reference() {
-    let mut rng = Rng(0x00e7_e275_2026);
-    let script = cases(&mut rng);
+/// Store the cases (a JSON list, sent to the reference as it is written, so in its order)
+/// here and through the reference, and compare each result, every stored row and the id
+/// counters. Returns the results here and the reference's.
+fn compare(cases: &str) -> (Vec<Value>, Vec<Value>) {
+    let script: Vec<Value> = serde_json::from_str(cases).expect("cases");
     let dir = tempfile::tempdir().expect("a temp dir");
     let here = dir.path().join("rust.db");
     let mut conn = orch_store::open(&here).expect("open");
@@ -257,16 +263,17 @@ fn emit_matches_the_reference() {
         .collect();
     drop(conn);
 
-    let want = reference(
-        &dir.path().join("python.db"),
-        &serde_json::to_string(&script).expect("cases"),
-    );
-    let results = want["results"].as_array().expect("results");
-    for (i, (g, w)) in got.iter().zip(results).enumerate() {
+    let want = reference(&dir.path().join("python.db"), cases);
+    let results = want["results"].as_array().expect("results").clone();
+    for (i, (g, w)) in got.iter().zip(&results).enumerate() {
+        let w = if w.get("collision").is_some() {
+            &json!("collision")
+        } else {
+            w
+        };
         assert_eq!(g, w, "case {i}: {}", script[i]);
     }
-    assert!(got.iter().any(|r| r == "error"), "some cases are refused");
-    assert!(got.iter().any(|r| r != "error"), "some cases are stored");
+    assert_eq!(got.len(), results.len());
 
     let (events_here, counters_here) = rows(&here);
     let events_there = want["rows"].as_array().expect("rows");
@@ -280,6 +287,57 @@ fn emit_matches_the_reference() {
     }
     assert_eq!(events_here, want["rows"]);
     assert_eq!(counters_here, want["counters"]);
+    (got, results)
+}
+
+#[test]
+fn emit_matches_the_reference() {
+    let mut rng = Rng(0x00e7_e275_2026);
+    let script = cases(&mut rng);
+    let (got, _) = compare(&serde_json::to_string(&script).expect("cases"));
+    assert!(got.iter().any(|r| r == "error"), "some cases are refused");
+    assert!(got.iter().any(|r| r == "collision"), "some keys collide");
+    assert!(
+        got.iter()
+            .any(|r| r.as_str().is_some_and(|id| id.starts_with('E'))),
+        "some cases are stored"
+    );
+}
+
+#[test]
+fn keys_stored_alike_are_refused_whatever_their_order() {
+    let token = |c: &str| format!("ghp_{}", c.repeat(36));
+    let long = |n: usize| "x".repeat(n);
+    let payloads = [
+        // The same keys and values in two orders: the reference would store {"k": 2} for
+        // the first and {"k": 1} for the second.
+        r#"{"k\u0001": 1, "k": 2}"#.to_string(),
+        r#"{"k": 2, "k\u0001": 1}"#.to_string(),
+        format!(r#"{{"{}": 1, "{}": 2}}"#, long(1001), long(1002)),
+        format!(r#"{{"{}": 1, "{}": 2}}"#, token("a"), token("b")),
+        r#"{"a": [0, {"k": 1, "\u001b[0mk": 2}]}"#.to_string(),
+        r#"{"a": {"b": {"k\u0001": 1, "k": 2}}}"#.to_string(),
+        // Alike to the eye, but still different keys once masked, cleaned and cut: stored.
+        r#"{"k": 1, "K": 2, "k ": 3, "<k>": 4}"#.to_string(),
+        format!(r#"{{"{}": 1, "{}": 2}}"#, long(999), long(1000)),
+        // Masked before it is cleaned, so the first keeps "bbbb" after the token's marker.
+        format!(r#"{{"{}\u0001bbbb": 1, "{}": 2}}"#, token("a"), token("a")),
+        "{}".to_string(),
+    ];
+    let cases: Vec<String> = payloads
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!(r#"["paused", "info", {{}}, {p}, {i}.0]"#))
+        .collect();
+    let (got, want) = compare(&format!("[{}]", cases.join(", ")));
+    let collisions = got.iter().take_while(|r| *r == "collision").count();
+    assert_eq!(collisions, 6, "{got:?}");
+    assert_eq!(
+        &got[6..],
+        &[json!("E1"), json!("E2"), json!("E3"), json!("E4")]
+    );
+    assert_eq!(want[0], json!({"collision": {"k": 2}}));
+    assert_eq!(want[1], json!({"collision": {"k": 1}}));
 }
 
 #[test]
