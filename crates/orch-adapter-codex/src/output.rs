@@ -288,8 +288,15 @@ impl Turn {
         Ok(())
     }
 
+    pub fn refusal(&self, reason: Failure) -> RunFailure {
+        RunFailure {
+            usage: self.usage,
+            ..RunFailure::from(reason)
+        }
+    }
+
     pub fn finish(
-        self,
+        mut self,
         success: bool,
         stderr: &[u8],
         evidence: Rollout,
@@ -318,28 +325,24 @@ impl Turn {
         if let Some(reason) = failure {
             // A refusal can arrive before thread.started or turn_context. Keep
             // the refusal, but never attribute unverifiable windows to this run.
-            return Err(
-                if matches!(reason, Failure::LimitReached | Failure::Transient)
-                    && evidence.verify().is_ok()
-                {
-                    RunFailure {
-                        reason,
-                        limits: evidence.limits,
-                        rollout_reports_chatgpt: evidence.chatgpt,
-                    }
-                } else {
-                    reason.into()
-                },
-            );
+            let mut refusal = self.refusal(reason);
+            if matches!(reason, Failure::LimitReached | Failure::Transient)
+                && evidence.verify().is_ok()
+            {
+                refusal.limits = evidence.limits;
+                refusal.rollout_reports_chatgpt = evidence.chatgpt;
+            }
+            return Err(refusal);
         }
         if !self.completed {
-            return Err(Failure::MalformedOutput.into());
+            return Err(self.refusal(Failure::MalformedOutput));
         }
         let text = self
             .text
+            .take()
             .filter(|s| !s.trim().is_empty())
-            .ok_or(Failure::MalformedOutput)?;
-        evidence.verify()?;
+            .ok_or_else(|| self.refusal(Failure::MalformedOutput))?;
+        evidence.verify().map_err(|reason| self.refusal(reason))?;
         Ok(Report {
             text: UntrustedText(text),
             usage: self.usage.or(evidence.usage),
