@@ -1,0 +1,314 @@
+//! '지금 할 일' (DESIGN.md §26.4, §27.4) from schema 1 to 3: a resume row for each stop and for
+//! the queue pause, a hold row for each lineage held after three failures and each card held
+//! as blocked, and the manager's notices that are to-do kinds.
+//!
+//! Holds of the other kinds (`card_problem`, `infra`, `overlap`) show on their card row only:
+//! §26.4 gives `unhold` rows to the three-strike, `blocked`, `human_undo` and `one_way` holds,
+//! and the last two come with schema 4 (α15).
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use orch_contract::ids::Kind;
+use orch_contract::{
+    ActionKind, ActionParams, ActionSpec, ConfirmNeed, ConfirmState, DisplayText, Level,
+    MessageKey, MessageRef, PlainMessageRef, Scalar, TargetRef, TextOrigin, TodoBoard, TodoItem,
+    TodoKind, Urgency,
+};
+use orch_store::notices::Notice;
+use orch_store::read::{CardRow, StopRow};
+use sha2::{Digest, Sha256};
+
+use super::shown;
+
+/// The versions of the rows a manager run has shown (§27.4 `TodoItem.version`).
+///
+/// A row gets version 1 the first time its id is seen and one more each time its content
+/// differs from what was shown last. A row that leaves the board and comes back goes on
+/// from its last version, so within a run a screen never sees a row's version go down (the
+/// reducer refuses that, §27.6). A new run starts again at 1 under a new `run_id`, which makes
+/// every screen fetch a new snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct TodoVersions {
+    seen: HashMap<String, ([u8; 32], i64)>,
+}
+
+impl TodoVersions {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn stamp(&mut self, mut item: TodoItem) -> TodoItem {
+        item.version = 0;
+        let bytes = serde_json::to_vec(&item).expect("a built to-do item encodes");
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let (last, version) = self.seen.entry(item.item_id.clone()).or_insert((digest, 0));
+        if *version == 0 || *last != digest {
+            *last = digest;
+            *version += 1;
+        }
+        item.version = *version;
+        item
+    }
+}
+
+/// A held card that gets a row, with what its title says.
+pub(super) struct HoldRow<'a> {
+    pub card: &'a CardRow,
+    pub blocked: bool,
+    pub strikes: i64,
+}
+
+/// What the board is made from.
+pub(super) struct Inputs<'a> {
+    pub stops: &'a [StopRow],
+    /// When the queue was paused, if it is.
+    pub paused_since: Option<f64>,
+    pub holds: Vec<HoldRow<'a>>,
+    pub notices: &'a [Notice],
+    /// The ids of the cards in the snapshot: a row names only those.
+    pub cards: &'a BTreeSet<&'a str>,
+}
+
+pub(super) fn board(inputs: &Inputs<'_>, versions: &mut TodoVersions) -> TodoBoard {
+    let mut rows: BTreeMap<String, TodoItem> = BTreeMap::new();
+    let mut add = |item: TodoItem| {
+        rows.entry(item.item_id.clone()).or_insert(item);
+    };
+    // A full stop and a pause are one row: `resume` with scope `all` lifts both (v4
+    // `todo_items`).
+    let full = inputs.stops.iter().find(|s| s.scope == "all");
+    if let Some(stop) = full {
+        add(resume_row(
+            TodoKind::ResumeAll,
+            "all",
+            None,
+            Level::High,
+            stop.created_at,
+        ));
+    } else if let Some(since) = inputs.paused_since {
+        add(resume_row(
+            TodoKind::ResumePause,
+            "all",
+            None,
+            Level::Warn,
+            since,
+        ));
+    }
+    for stop in inputs.stops {
+        if let (false, Some(target)) = (stop.scope == "all", stop.target.as_deref()) {
+            let mut row = resume_row(
+                TodoKind::ResumeScope,
+                &stop.scope,
+                Some(target),
+                Level::Warn,
+                stop.created_at,
+            );
+            // A stopped card the snapshot does not show (merged long ago, or under a goal
+            // this program cannot read) is named by `engine.stops` alone.
+            if !inputs.cards.contains(target) {
+                row.target = None;
+            }
+            add(row);
+        }
+    }
+    for hold in &inputs.holds {
+        add(unhold_row(hold));
+    }
+    for notice in inputs.notices {
+        if let Some(item) = notice_row(notice) {
+            add(item);
+        }
+    }
+    let mut decide_now: Vec<TodoItem> = rows.into_values().map(|i| versions.stamp(i)).collect();
+    // §26.4: the higher level first, then the older.
+    decide_now.sort_by(|a, b| {
+        Reverse(rank(a.level))
+            .cmp(&Reverse(rank(b.level)))
+            .then(a.created_at.total_cmp(&b.created_at))
+            .then_with(|| a.item_id.cmp(&b.item_id))
+    });
+    TodoBoard {
+        decide_now,
+        fyi: Vec::new(),
+    }
+}
+
+fn rank(level: Level) -> u8 {
+    match level {
+        Level::High => 2,
+        Level::Warn => 1,
+        _ => 0,
+    }
+}
+
+/// `"<kind>:<target id>"` (§27.4), with `all` for the rows of the whole engine.
+fn item_id(kind: TodoKind, target: &str) -> String {
+    format!("{}:{target}", kind.as_str())
+}
+
+fn resume_row(
+    kind: TodoKind,
+    scope: &str,
+    target: Option<&str>,
+    level: Level,
+    created_at: f64,
+) -> TodoItem {
+    let key = match kind {
+        TodoKind::ResumeAll => MessageKey::TodoResumeAllTitle,
+        TodoKind::ResumePause => MessageKey::TodoResumePauseTitle,
+        _ => MessageKey::TodoResumeScopeTitle,
+    };
+    let params = ActionParams::Resume {
+        scope: scope.to_owned(),
+        target: target.map(str::to_owned),
+    };
+    let state = ConfirmState {
+        lifts_full_stop: kind == TodoKind::ResumeAll,
+        ..ConfirmState::default()
+    };
+    let action = action(
+        ActionKind::Resume,
+        MessageKey::ActionResumeLabel,
+        params.confirm_need(state),
+    );
+    // Only a card has a `TargetRef` kind; a screen finds an offering or vendor stop in
+    // `engine.stops`.
+    let target_ref = (scope == "card")
+        .then_some(target)
+        .flatten()
+        .and_then(|id| TargetRef::new(Kind::Card, id).ok());
+    row(
+        item_id(kind, target.unwrap_or("all")),
+        kind,
+        level,
+        target_ref,
+        message(key, &[], Vec::new()),
+        created_at,
+        vec![action],
+    )
+}
+
+fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
+    let card = hold.card;
+    let mut args = vec![
+        ("card", Scalar::Str(card.id.clone())),
+        ("lineage_id", Scalar::Str(card.lineage_id.clone())),
+    ];
+    let key = if hold.blocked {
+        MessageKey::TodoUnholdBlockedTitle
+    } else {
+        args.push(("strikes", Scalar::Int(hold.strikes)));
+        MessageKey::TodoUnholdTitle
+    };
+    let lineage = shown(&card.slug, TextOrigin::Model);
+    let diagnosis = ActionSpec {
+        action: None,
+        query: Some("diagnosis".to_owned()),
+        copy: None,
+        key: "enter".to_owned(),
+        label: plain(MessageKey::ViewDiagnosis),
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    };
+    row(
+        item_id(TodoKind::Unhold, &card.id),
+        TodoKind::Unhold,
+        Level::High,
+        TargetRef::new(Kind::Card, &card.id).ok(),
+        message(key, &args, vec![("lineage", lineage)]),
+        card.updated_at,
+        vec![diagnosis],
+    )
+}
+
+/// A notice whose kind is a to-do kind this version shows. §26.4 opens a guide with `Enter`
+/// for `state_root_instructions`, but no query or copy target names one yet, so the row has
+/// no action.
+fn notice_row(n: &Notice) -> Option<TodoItem> {
+    let kind: TodoKind = serde_json::from_value(serde_json::Value::String(n.kind.clone())).ok()?;
+    let key = match kind {
+        TodoKind::StateRootInstructions => MessageKey::TodoStateRootInstructionsTitle,
+        _ => return None,
+    };
+    let level = serde_json::from_value(serde_json::Value::String(n.level.clone())).ok()?;
+    Some(row(
+        n.key.clone(),
+        kind,
+        level,
+        None,
+        message(key, &[], Vec::new()),
+        n.created_at,
+        Vec::new(),
+    ))
+}
+
+fn row(
+    item_id: String,
+    kind: TodoKind,
+    level: Level,
+    target: Option<TargetRef>,
+    title: MessageRef,
+    created_at: f64,
+    actions: Vec<ActionSpec>,
+) -> TodoItem {
+    TodoItem {
+        item_id,
+        version: 0,
+        kind,
+        urgency: Urgency::DecideNow,
+        level,
+        target,
+        title,
+        detail: None,
+        created_at,
+        actions,
+        premise_report: None,
+        one_way: Vec::new(),
+        package: None,
+        proof: None,
+    }
+}
+
+/// The `Enter` key for `kind`, with the modal its confirmation needs (§27.5 '사람 확인').
+fn action(kind: ActionKind, label: MessageKey, need: ConfirmNeed) -> ActionSpec {
+    ActionSpec {
+        action: Some(kind),
+        query: None,
+        copy: None,
+        key: "enter".to_owned(),
+        label: plain(label),
+        human_only: need == ConfirmNeed::HumanOnly,
+        needs_confirm: need != ConfirmNeed::None,
+        destructive: false,
+        params: Vec::new(),
+    }
+}
+
+fn plain(key: MessageKey) -> PlainMessageRef {
+    PlainMessageRef {
+        key,
+        args: BTreeMap::new(),
+    }
+}
+
+fn message(
+    key: MessageKey,
+    args: &[(&str, Scalar)],
+    text_args: Vec<(&str, DisplayText)>,
+) -> MessageRef {
+    MessageRef {
+        key,
+        args: args
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+        text_args: text_args
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    }
+}

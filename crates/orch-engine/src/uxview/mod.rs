@@ -1,0 +1,148 @@
+//! The `Snapshot` a screen reads (DESIGN.md §27.3, §27.4), built from the database (S5b 2-alpha
+//! α08, PORTING.md S2a and O4). There is no Python reference for the snapshot itself: v4
+//! `human/render.py` `load_top_view` is the database read it starts from, and the field rules
+//! are DESIGN.md's and the Mock scenarios' (`crates/orch-mock/tests/scenarios.rs`).
+//!
+//! This first version reads schema 1 to 3. The fields those schemas have no data for are the
+//! contract's safe defaults: no limits, places, phase 0 sessions, banners or briefings, an empty
+//! orchestration view, no milestones and the `feature` playbook. Later 2-alpha items fill them
+//! from schema 4 (α14, α15) and keep the projection in memory (α08b).
+
+mod snapshot;
+mod todo;
+
+pub use snapshot::{RECENT_MERGED, snapshot};
+pub use todo::TodoVersions;
+
+use orch_contract::{
+    ApprovalMode, DisplayText, EngineState, JudgeDiversity, LeaseState, Locale, Modes, RunMode,
+    TextOrigin,
+};
+
+/// The verify-share target until settings are read (`[quality] verify_share_target`, §32.2).
+pub const DEFAULT_VERIFY_SHARE_TARGET: f64 = 0.7;
+
+/// What only the running manager knows, and the settings the snapshot shows until the control
+/// files are read (α30).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineFacts {
+    /// New at every manager start (§27.3 `EngineHealth.run_id`).
+    pub run_id: String,
+    /// The last event this snapshot reflects (§27.3 `Snapshot.seq`).
+    pub seq: i64,
+    /// `Starting`, `Running` or `Degraded`. A stop or a pause makes `Running` read `Paused`.
+    pub state: EngineState,
+    pub started_at: Option<f64>,
+    pub heartbeat_age_s: Option<f64>,
+    pub lease: LeaseState,
+    pub modes: Modes,
+    pub engine_version: String,
+    pub verify_share_target: f64,
+}
+
+impl EngineFacts {
+    /// A running manager of this build with the default settings (§32.2).
+    #[must_use]
+    pub fn new(run_id: impl Into<String>, started_at: f64) -> Self {
+        Self {
+            run_id: run_id.into(),
+            seq: 0,
+            state: EngineState::Running,
+            started_at: Some(started_at),
+            heartbeat_age_s: None,
+            lease: LeaseState::NotUsed,
+            modes: default_modes(),
+            engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+            verify_share_target: DEFAULT_VERIFY_SHARE_TARGET,
+        }
+    }
+}
+
+/// The settings' defaults (§32.2, §26.1): foreground, `review_important`, Korean, tier 1 and a
+/// 20% reserve. The judge diversity stays unknown until routes are read.
+#[must_use]
+pub fn default_modes() -> Modes {
+    Modes {
+        run_mode: RunMode::Foreground,
+        judge_diversity: JudgeDiversity::None,
+        approval_default: ApprovalMode::ReviewImportant,
+        locale: Locale::Ko,
+        onboarding_tier: 1,
+        human_reserve_pct: 20,
+    }
+}
+
+/// §27.1: a `DisplayText` keeps at most 2,000 characters.
+const TEXT_MAX: usize = 2_000;
+
+/// Text for a screen, cut to [`TEXT_MAX`] characters with `truncated` set when it was longer.
+fn shown(text: &str, origin: TextOrigin) -> DisplayText {
+    let mut chars = text.char_indices();
+    match chars.nth(TEXT_MAX) {
+        None => DisplayText::new(text, origin),
+        Some((end, _)) => {
+            let mut d = DisplayText::new(&text[..end], origin);
+            d.truncated = true;
+            d
+        }
+    }
+}
+
+/// The local midnight that starts the day `now` falls in (`Counters.merged_today`). When the
+/// local time cannot be read, the UTC day.
+fn day_start(now: f64) -> f64 {
+    #[allow(clippy::cast_possible_truncation)]
+    let t = now.floor() as libc::time_t;
+    // SAFETY: `tm` is a plain C struct that `localtime_r` fills; an all-zero one is valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to live locals; `localtime_r` keeps neither.
+    if unsafe { libc::localtime_r(&raw const t, &raw mut tm) }.is_null() {
+        return now - now.rem_euclid(86_400.0);
+    }
+    tm.tm_hour = 0;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    // SAFETY: as above; `mktime` reads and normalizes the struct it is given.
+    let start = unsafe { libc::mktime(&raw mut tm) };
+    if start == -1 {
+        return now - now.rem_euclid(86_400.0);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let start = start as f64;
+    start
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_text_is_cut_to_its_limit_and_says_so() {
+        let short = shown("abc", TextOrigin::Human);
+        assert_eq!((short.text(), short.truncated()), ("abc", false));
+        let exact = "가".repeat(TEXT_MAX);
+        assert!(!shown(&exact, TextOrigin::Human).truncated());
+        let long = shown(&"가".repeat(TEXT_MAX + 1), TextOrigin::Model);
+        assert_eq!(long.text().chars().count(), TEXT_MAX);
+        assert!(long.truncated() && long.tainted());
+    }
+
+    #[test]
+    fn the_day_starts_at_most_a_day_before_now() {
+        for now in [
+            1_765_399_400.0,
+            1_765_399_400.5,
+            1_700_000_000.0,
+            86_400.0 * 20_000.0,
+        ] {
+            let start = day_start(now);
+            assert!(
+                start <= now && now - start < 25.0 * 3_600.0,
+                "{now} {start}"
+            );
+            assert_eq!(start, start.floor());
+            assert_eq!(day_start(start), start, "{now}");
+        }
+    }
+}
