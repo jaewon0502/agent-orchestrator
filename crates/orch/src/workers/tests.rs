@@ -65,9 +65,9 @@ impl Adapter for Fake {
 
 fn fakes() -> Bindings {
     Bindings {
-        claude: Some(|_, _, _| Ok(Some(Box::new(Fake("claude"))))),
-        agy: Some(|_, _, _| Ok(Some(Box::new(Fake("agy"))))),
-        codex: Some(|_, _, _| Ok(Some(Box::new(Fake("codex"))))),
+        claude: Some(|_, _, _, _| Ok(Some(Box::new(Fake("claude"))))),
+        agy: Some(|_, _, _, _| Ok(Some(Box::new(Fake("agy"))))),
+        codex: Some(|_, _, _, _| Ok(Some(Box::new(Fake("codex"))))),
     }
 }
 
@@ -91,9 +91,9 @@ fn no_fallback_on_missing_busy_or_mismatched_routes() {
         assert!(matches!(bind(&Bindings::managed(), offering), Err(Drift)));
     }
     let mut registry = fakes();
-    registry.codex = Some(|_, _, _| Ok(None));
+    registry.codex = Some(|_, _, _, _| Ok(None));
     assert!(matches!(bind(&registry, &codex), Ok(None)));
-    registry.codex = Some(|_, _, _| Err(LoginRequired));
+    registry.codex = Some(|_, _, _, _| Err(LoginRequired));
     assert!(matches!(bind(&registry, &codex), Err(LoginRequired)));
     // Harness and model vendor are independent on this subscription.
     agy.model_vendor = "anthropic".into();
@@ -168,15 +168,45 @@ impl Adapter for Gated {
     }
 }
 
-fn next(pool: &mut InFlight) -> Completion {
+fn next(mut poll: impl FnMut() -> Option<Completion>) -> Completion {
     let deadline = Instant::now() + LIMIT;
     loop {
-        if let Some(done) = pool.try_join() {
+        if let Some(done) = poll() {
             return done;
         }
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn resident_pool_preserves_busy_seats_and_forwards_each_result_once() {
+    let Scratch(ref paths) = Scratch::new();
+    let [claude, _, codex] = offerings();
+    let mut bindings = fakes();
+    bindings.codex = Some(|_, _, _, _| Ok(None));
+    let mut pool = ManagedPool::with_bindings(paths, bindings);
+    assert!(matches!(pool.bind("C00001", &codex), Ok(None)));
+    assert!(pool.try_join().is_none());
+    let worker = pool.bind("C00002", &claude).unwrap().unwrap();
+    let (send, recv) = mpsc::channel();
+    pool.running
+        .launch(worker, "A2", move |_, _| {
+            recv.recv_timeout(LIMIT).unwrap();
+            WorkResult::Infra(WorkerFailure::Timeout)
+        })
+        .unwrap();
+    assert!(pool.try_join().is_none());
+    // No registered process was spawned for this worker.
+    assert!(pool.measurements().is_empty());
+    send.send(()).unwrap();
+    let done = next(|| pool.try_join());
+    assert_eq!(done.card_id, "C00002");
+    assert_eq!(done.attempt_id, "A2");
+    assert_eq!(done.offering_id, claude.id);
+    assert_eq!(done.result, WorkResult::Infra(WorkerFailure::Timeout));
+    assert!(pool.try_join().is_none());
+    assert!(pool.measurements().is_empty());
 }
 
 #[test]
@@ -235,7 +265,7 @@ fn three_overlapping_invocations_finish_independently_and_match_their_claims() {
     }
     for index in [1, 2, 0] {
         releases[index].send(()).unwrap();
-        let done = next(&mut pool);
+        let done = next(|| pool.try_join());
         assert_eq!(done.card_id, format!("C{:05}", index + 1));
         assert_eq!(done.attempt_id, format!("A{}", index + 1));
         assert_eq!(done.offering_id, routes[index].id);
@@ -275,7 +305,10 @@ fn refuse_cross_installation_and_join_failed_threads_before_reusing_a_card() {
     );
     pool.launch(bind(paths), "A1", |_, _| panic!("fake failure"))
         .unwrap();
-    assert_eq!(next(&mut pool).result, WorkResult::Infra(Transient));
+    assert_eq!(
+        next(|| pool.try_join()).result,
+        WorkResult::Infra(Transient)
+    );
     let (sent, received) = mpsc::channel();
     pool.launch(bind(paths), "A2", move |_, _| {
         sent.send(()).unwrap();
@@ -284,4 +317,153 @@ fn refuse_cross_installation_and_join_failed_threads_before_reusing_a_card() {
     .unwrap();
     drop(pool);
     received.try_recv().unwrap();
+}
+
+fn leader_exited(pid: u32) -> bool {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+}
+
+#[test]
+fn the_pool_reports_each_worker_group_once_and_cancel_ends_that_worker() {
+    use std::os::unix::process::CommandExt;
+    let Scratch(ref paths) = Scratch::new();
+    let route = &offerings()[0];
+    let mut pool = ManagedPool::with_bindings(paths, fakes());
+    let worker = pool.bind("C00001", route).unwrap().unwrap();
+    let (spawned, leader) = mpsc::channel();
+    pool.running
+        .launch(worker, "A1", move |bound, _| {
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            // The launcher's order: enter after spawn, leave before reaping.
+            let entered = bound.group.enter(child.id());
+            spawned.send(child.id()).unwrap();
+            let deadline = Instant::now() + LIMIT;
+            let mut ended = true;
+            while !leader_exited(child.id()) {
+                if Instant::now() >= deadline {
+                    ended = false;
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(entered);
+            child.wait().unwrap();
+            // A panic here would join as Transient too, so report a miss distinctly.
+            WorkResult::Infra(if ended {
+                Transient
+            } else {
+                WorkerFailure::Timeout
+            })
+        })
+        .unwrap();
+    let pid = leader.recv_timeout(LIMIT).unwrap();
+    assert_eq!(pool.spawned(), vec![("A1".to_owned(), i64::from(pid))]);
+    assert!(pool.spawned().is_empty());
+    pool.cancel("A2");
+    assert!(pool.try_join().is_none());
+    pool.cancel("A1");
+    let done = next(|| pool.try_join());
+    assert_eq!(done.attempt_id, "A1");
+    assert_eq!(done.result, WorkResult::Infra(Transient));
+}
+
+#[test]
+fn a_worker_cancelled_before_its_turn_never_launches() {
+    let Scratch(ref paths) = Scratch::new();
+    let route = &offerings()[0];
+    let mut worker = fakes().bind(paths, "C00001", route).unwrap().unwrap();
+    worker.group.stop();
+    assert!(matches!(
+        invoke(&mut worker, route),
+        Err(Failure::Infra(Transient))
+    ));
+}
+
+#[test]
+fn the_pool_reports_each_started_turn_once_for_the_admission_gate() {
+    use std::os::unix::process::CommandExt;
+    let Scratch(ref paths) = Scratch::new();
+    let route = &offerings()[0];
+    let mut pool = ManagedPool::with_bindings(paths, fakes());
+    let worker = pool.bind("C00001", route).unwrap().unwrap();
+    let (go, launch) = mpsc::channel();
+    let (spawned, leader) = mpsc::channel();
+    let (release, wait) = mpsc::channel::<()>();
+    pool.running
+        .launch(worker, "A1", move |bound, _| {
+            launch.recv_timeout(LIMIT).unwrap();
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let entered = bound.group.enter(child.id());
+            spawned.send(child.id()).unwrap();
+            let _ = wait.recv_timeout(LIMIT);
+            drop(entered);
+            let _ = child.kill();
+            child.wait().unwrap();
+            WorkResult::Infra(Transient)
+        })
+        .unwrap();
+    // Admitted but not started: the gate keeps waiting.
+    assert!(pool.initialized().is_empty());
+    go.send(()).unwrap();
+    let pid = leader.recv_timeout(LIMIT).unwrap();
+    assert_eq!(pool.initialized(), vec!["A1".to_owned()]);
+    assert!(pool.initialized().is_empty());
+    // Orphan cleanup reads the same group separately.
+    assert_eq!(pool.spawned(), vec![("A1".to_owned(), i64::from(pid))]);
+    release.send(()).unwrap();
+    assert_eq!(next(|| pool.try_join()).attempt_id, "A1");
+    assert!(pool.initialized().is_empty());
+}
+
+#[test]
+fn dropping_the_pool_stops_a_running_worker_before_joining_it() {
+    use std::os::unix::process::CommandExt;
+    let Scratch(ref paths) = Scratch::new();
+    let route = &offerings()[0];
+    let mut pool = InFlight::new(paths);
+    let worker = fakes().bind(paths, "C00001", route).unwrap().unwrap();
+    let (spawned, leader) = mpsc::channel();
+    let (sent, ended) = mpsc::channel();
+    pool.launch(worker, "A1", move |bound, _| {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let entered = bound.group.enter(child.id());
+        spawned.send(child.id()).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        let mut stopped = true;
+        while !leader_exited(child.id()) {
+            if Instant::now() >= deadline {
+                stopped = false;
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(entered);
+        child.wait().unwrap();
+        sent.send(stopped).unwrap();
+        WorkResult::Infra(Transient)
+    })
+    .unwrap();
+    leader.recv_timeout(LIMIT).unwrap();
+    // A supervisor that unwinds must not wait out the whole turn.
+    drop(pool);
+    assert_eq!(ended.try_recv(), Ok(true));
 }

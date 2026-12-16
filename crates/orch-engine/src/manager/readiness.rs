@@ -4,17 +4,13 @@
 
 use orch_store::{Connection, canon::dumps, read};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{applied::Snapshot, codec, ports::Check};
 use crate::model::{CardKind, CardState, DoneCriterion};
 use crate::{gitops::Canonical, mergeq::MAIN_REF};
 
 fn digest(s: &str) -> String {
-    Sha256::digest(s)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::hex::sha256(s)
 }
 
 pub(super) struct Place {
@@ -148,12 +144,17 @@ impl Place {
 
 fn baseline_key(place: Place, criterion: &Value) -> Option<String> {
     let c = codec::criterion(criterion).ok()?;
+    Some(full_test_key(&place, &c))
+}
+
+/// r2places `_baseline_key`: the stored baseline's config key.
+pub(super) fn full_test_key(place: &Place, c: &DoneCriterion) -> String {
     let inputs = json!({
-        "full_test": codec::criterion_value(&c),
+        "full_test": codec::criterion_value(c),
         "place": place.parts(),
         "rules": CHECK_RULES_VERSION,
     });
-    Some(format!("ck1:{}", digest(&dumps(&inputs))))
+    format!("ck1:{}", digest(&dumps(&inputs)))
 }
 
 fn usable(raw: &str) -> Option<bool> {
