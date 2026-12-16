@@ -241,35 +241,75 @@ fn a_permission_downgrade_during_folder_validation_prevents_the_write() {
 
 #[test]
 fn a_permission_downgrade_retires_the_dialog_even_if_access_returns() {
+    fn after_read<const STOP: bool>(client: &Client) -> LinkAccess {
+        if client.sent.lock().unwrap().len() != 2 {
+            LinkAccess::Operate { leased: true }
+        } else if STOP {
+            LinkAccess::StopOnly
+        } else {
+            LinkAccess::ReadOnly
+        }
+    }
     let mut data = base();
     data["queries"]["snapshot"] = data["snapshot"].clone();
-    let h = with_permissions(&data, None, |client| {
-        if client.sent.lock().unwrap().len() == 2 {
-            LinkAccess::ReadOnly
-        } else {
-            LinkAccess::Operate { leased: true }
-        }
-    });
-    let s = h.watch.latest().unwrap();
-    let id = answer(h.watch.act(resume(&s, "resume")))
-        .unwrap()
-        .challenge
-        .unwrap()
-        .challenge_id;
-    assert!(h.watch.latest_frame().unwrap().challenge().is_some());
-    answer(h.watch.query("settings", json!({}))).unwrap();
-    let restricted = h.watch.latest_frame().unwrap();
-    assert!(!restricted.writable() && !restricted.can_stop());
-    answer(h.watch.query("snapshot", json!({}))).unwrap();
-    let restored = h.watch.latest_frame().unwrap();
-    assert!(restored.writable());
-    assert_eq!(restored.snapshot.seq, s.seq);
-    assert_eq!(
-        answer(h.watch.confirm(&id, "old-enter".into(), h.now)),
-        Err(LinkError::NoConfirmation)
-    );
-    assert!(restricted.challenge().is_none() && restored.challenge().is_none());
-    assert_eq!(h.sent(), ["resume", "?settings", "?snapshot"]);
+    for can_stop in [false, true] {
+        let h = with_permissions(
+            &data,
+            None,
+            if can_stop {
+                after_read::<true>
+            } else {
+                after_read::<false>
+            },
+        );
+        let s = h.watch.latest().unwrap();
+        let id = answer(h.watch.act(resume(&s, "resume")))
+            .unwrap()
+            .challenge
+            .unwrap()
+            .challenge_id;
+        assert!(h.watch.latest_frame().unwrap().challenge().is_some());
+        answer(h.watch.query("settings", json!({}))).unwrap();
+        let restricted = h.watch.latest_frame().unwrap();
+        assert!(!restricted.writable());
+        assert_eq!(restricted.can_stop(), can_stop);
+        answer(h.watch.query("snapshot", json!({}))).unwrap();
+        let restored = h.watch.latest_frame().unwrap();
+        assert!(restored.writable());
+        assert_eq!(restored.snapshot.seq, s.seq);
+        assert_eq!(
+            answer(h.watch.confirm(&id, "old-enter".into(), h.now)),
+            Err(LinkError::NoConfirmation)
+        );
+        assert!(restricted.challenge().is_none() && restored.challenge().is_none());
+        assert_eq!(h.sent(), ["resume", "?settings", "?snapshot"]);
+    }
+}
+
+#[test]
+fn local_refusals_retire_consent_without_waiting_for_the_next_transport_read() {
+    for operation in ["query", "act", "confirm"] {
+        let mut link = EngineLink::new(MockEngine::load("confirm_modal_human_only").unwrap());
+        link.connect().unwrap();
+        let now = link.client_mut().now();
+        let req = resume(link.snapshot().unwrap(), "resume");
+        let id = link.act(&req).unwrap().challenge.unwrap().challenge_id;
+        let mut link = link.with_access(|_| LinkAccess::StopOnly);
+        assert!(link.can_stop() && !link.writable());
+        let err = match operation {
+            "query" => link.query("settings", &json!({})).unwrap_err(),
+            "act" => link.act(&req).unwrap_err(),
+            _ => link.confirm(&id, "enter".into(), now).unwrap_err(),
+        };
+        assert_eq!(err, LinkError::ReadOnly);
+        assert!(link.challenge().is_none());
+        let mut link = link.with_access(|_| LinkAccess::Operate { leased: true });
+        assert_eq!(
+            link.confirm(&id, "old".into(), now),
+            Err(LinkError::NoConfirmation)
+        );
+        assert_eq!(link.client_mut().requests(), &[req]);
+    }
 }
 
 #[test]
@@ -315,8 +355,7 @@ fn a_downgrade_retires_the_backlog_even_if_the_next_poll_restores_access() {
         }
     }
 
-    // Lose access either in the query itself or in the first write's preflight.
-    // The intervening poll after the query is poll 1.
+    // Poll 1 follows the query. At poll 2 both preflight and act can see the restriction.
     for access in [restrict::<0>, restrict::<2>] {
         let mut data = base();
         data["queries"]["snapshot"] = data["snapshot"].clone();
@@ -334,6 +373,80 @@ fn a_downgrade_retires_the_backlog_even_if_the_next_poll_restores_access() {
         answer(h.watch.query("snapshot", json!({}))).unwrap();
         assert!(h.watch.latest_frame().unwrap().writable());
     }
+}
+
+#[test]
+fn a_transient_read_only_turn_keeps_stops_already_accepted() {
+    for global in [true, false] {
+        let mut data = stopped_home();
+        data["queries"] = json!({"settings":{}});
+        let h = with_permissions(&data, Some(1), |client| {
+            if client.polls_since_query == Some(0) {
+                LinkAccess::ReadOnly
+            } else {
+                LinkAccess::Operate { leased: true }
+            }
+        });
+        let read = h.watch.query("settings", json!({}));
+        h.held();
+        let stop = if global {
+            h.watch.stop_all("stop".into())
+        } else {
+            h.watch.act(card_stop(&h.watch.latest().unwrap(), "stop"))
+        };
+        h.release.send(()).unwrap();
+        answer(read).unwrap();
+        answer(stop).unwrap();
+        assert_eq!(h.sent(), ["?settings", "stop"]);
+    }
+}
+
+#[test]
+fn a_stop_requested_on_a_read_only_frame_does_not_run_after_recovery() {
+    let mut data = base();
+    data["queries"]["snapshot"] = data["snapshot"].clone();
+    let h = with_permissions(&data, Some(2), |client| {
+        if client.sent.lock().unwrap().len() == 1 {
+            LinkAccess::ReadOnly
+        } else {
+            LinkAccess::Operate { leased: true }
+        }
+    });
+    answer(h.watch.query("settings", json!({}))).unwrap();
+    assert!(!h.watch.latest_frame().unwrap().can_stop());
+    let restore = h.watch.query("snapshot", json!({}));
+    h.held();
+    let stop = h.watch.stop_all("stop".into());
+    h.release.send(()).unwrap();
+    answer(restore).unwrap();
+    assert!(h.watch.latest_frame().unwrap().can_stop());
+    assert_eq!(answer(stop), Err(LinkError::ReadOnly));
+    assert_eq!(h.sent(), ["?settings", "?snapshot"]);
+}
+
+#[test]
+fn a_preflight_downgrade_retires_the_exit_even_if_the_scoped_stop_restores_access() {
+    let mut data = stopped_home();
+    data["queries"] = json!({"settings":{}});
+    let h = with_permissions(&data, Some(1), |client| {
+        // Only the preflight sees StopOnly. The permitted stop restores access
+        // before the command completes, so a later check cannot catch this loss.
+        if client.polls_since_query == Some(2) && client.sent.lock().unwrap().len() == 1 {
+            LinkAccess::StopOnly
+        } else {
+            LinkAccess::Operate { leased: true }
+        }
+    });
+    let read = h.watch.query("settings", json!({}));
+    h.held();
+    let stop = h.watch.act(card_stop(&h.watch.latest().unwrap(), "scoped"));
+    let exit = h.watch.exit_choice("exit".into(), ExitChoice::Background);
+    h.release.send(()).unwrap();
+    answer(read).unwrap();
+    answer(stop).unwrap();
+    assert_eq!(answer(exit), Err(LinkError::ReadOnly));
+    assert_eq!(h.sent(), ["?settings", "scoped"]);
+    assert!(h.watch.latest_frame().unwrap().writable());
 }
 
 #[test]
@@ -878,10 +991,25 @@ fn session_request(s: &Snapshot, id: &str, params: ActionParams) -> ActionReques
     }
 }
 
+fn stopped_home() -> Value {
+    let path = orch_mock::scenario_dir().join("home_stopped.json");
+    serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap()
+}
+
+fn card_stop(s: &Snapshot, id: &str) -> ActionRequest {
+    session_request(
+        s,
+        id,
+        ActionParams::Stop {
+            scope: "card".into(),
+            target: Some("C00024".into()),
+        },
+    )
+}
+
 #[test]
 fn the_generic_entry_refuses_exits_and_full_stops_but_not_scoped_stops() {
-    let path = orch_mock::scenario_dir().join("home_stopped.json");
-    let data: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let data = stopped_home();
     let h = start(&data, false);
     let s = h.watch.latest().unwrap();
     let exit = ActionParams::ExitChoice {
@@ -902,14 +1030,7 @@ fn the_generic_entry_refuses_exits_and_full_stops_but_not_scoped_stops() {
         assert_eq!(h.watch.act(request).unwrap_err(), LinkError::InvalidAction);
     }
     // A scoped stop keeps `EngineLink::act`'s own validation and answer.
-    let scoped = session_request(
-        &s,
-        "scoped",
-        ActionParams::Stop {
-            scope: "card".into(),
-            target: Some("C00024".into()),
-        },
-    );
+    let scoped = card_stop(&s, "scoped");
     let mut direct = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
     direct.connect().unwrap();
     let expected = direct.act(&scoped).map(|r| r.status);

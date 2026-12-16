@@ -196,12 +196,13 @@ impl Mailbox {
     /// Do not replay writes if a later read restores access on the same stream.
     fn revoke(&self, access: LinkAccess) -> VecDeque<Command> {
         let mut inbox = self.lock();
-        let (mut refused, rest): (VecDeque<_>, _) =
-            inbox.queue.drain(..).partition(|c| c.denied(access));
+        // Keep accepted full and scoped stops until dispatch. A temporary
+        // downgrade must not discard them. The link rechecks before sending.
+        let (refused, rest) = inbox.queue.drain(..).partition(|command| {
+            command.denied(access)
+                && !matches!(command, Command::Act(_, request, _) if request.action == ActionKind::Stop)
+        });
         inbox.queue = rest;
-        if !access.permits(ActionKind::Stop) {
-            refused.extend(inbox.stops.drain(..));
-        }
         refused
     }
 
@@ -273,7 +274,7 @@ impl ForegroundFrame {
 
     /// The emergency stop can be available even when other controls are disabled.
     pub fn can_stop(&self) -> bool {
-        self.access != LinkAccess::ReadOnly
+        self.access.permits(ActionKind::Stop)
     }
 
     /// Draw the dialog from this value. A row event can already have invalidated
