@@ -372,6 +372,14 @@ pub fn todo_item() -> TodoItem {
         premise_report: Some(premise_report()),
         one_way: vec![one_way_flag()],
         package: Some(package_request()),
+        proof: Some(proof_failed_ref()),
+    }
+}
+
+pub fn proof_failed_ref() -> ProofFailedRef {
+    ProofFailedRef {
+        bundle_id: "s".to_owned(),
+        milestone: Milestone::ALL[0],
     }
 }
 
@@ -2449,9 +2457,10 @@ pub fn check_every_type() {
     super::checks::check_struct::<ActionSpec>(&action_spec_query(), &["action", "copy", "params"]);
     super::checks::check_struct::<ActionSpec>(&action_spec_copy(), &["action", "query", "params"]);
     super::checks::check_struct::<PremiseReport>(&premise_report(), &[]);
+    super::checks::check_struct::<ProofFailedRef>(&proof_failed_ref(), &[]);
     super::checks::check_struct::<TodoItem>(
         &todo_item(),
-        &["premise_report", "one_way", "package"],
+        &["premise_report", "one_way", "package", "proof"],
     );
     super::checks::check_struct::<TodoBoard>(&todo_board(), &[]);
     super::checks::check_struct::<GoalStatus>(&goal_status(), &[]);
