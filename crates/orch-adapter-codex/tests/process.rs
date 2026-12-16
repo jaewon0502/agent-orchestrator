@@ -112,6 +112,7 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
         spec.prompt = Some(prompt.into());
         spec.effort = Some("high".into());
         let launch = adapter.build_launch(&spec).unwrap();
+        assert_eq!(launch.stdin, orch_harness::Stdin::Prompt);
         let lease = File::open(launch.home_lock.as_ref().unwrap()).unwrap();
         lease.try_lock().unwrap();
         inherited.push(lease.try_clone().unwrap());

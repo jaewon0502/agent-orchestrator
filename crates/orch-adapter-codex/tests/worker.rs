@@ -2,7 +2,7 @@
 use orch_adapter_codex::CodexAdapter;
 use orch_harness::{
     AuthCheckPoint, AuthConcurrency, Credential, ErrorKind, ErrorSource, EventBody, Init,
-    LaunchSpec, McpServer, Role, Stdin, WorkerAdapter,
+    LaunchSpec, McpServer, Role, Stdin, ThinkingInOutput, WorkerAdapter,
 };
 use serde_json::json;
 use std::path::Path;
@@ -50,7 +50,7 @@ fn worker_launch_pins_the_route_and_checks_the_managed_home() {
     assert!(!cap.serving_model_visible);
     let launch = ADAPTER.build_launch(&spec()).unwrap();
     assert!(ADAPTER.precheck(&launch).is_empty());
-    assert_eq!(launch.stdin, Stdin::Pipe);
+    assert_eq!(launch.stdin, Stdin::Prompt);
     assert_eq!(launch.argv.last().unwrap(), "-");
     assert!(!format!("{launch:?}").contains("private"));
     assert!(!launch.env.contains_key("CODEX_API_KEY"));
@@ -167,11 +167,12 @@ fn exec_has_no_input_stream_and_takes_the_prompt_verbatim() {
     assert_eq!(line.lines().count(), 1);
     assert!(!line.contains('\n') && !line.contains('\r'));
     assert_eq!(serde_json::from_str::<String>(&line).unwrap(), text);
-    // The one-shot prompt is not in the launch; the caller writes `spec.prompt` bytes as
-    // they are (tests/process.rs runs that path), which is not the encoded line.
+    // The launch advertises the input mode while the prompt bytes stay in the spec.
     let request = spec();
     let launch = ADAPTER.build_launch(&request).unwrap();
     let prompt = request.prompt.as_deref().unwrap();
+    assert_eq!(launch.stdin, Stdin::Prompt);
+    assert!(!launch.argv.iter().any(|arg| arg.contains(prompt)));
     assert!(!format!("{launch:?}").contains("second line"));
     assert_ne!(ADAPTER.encode_user_message(prompt), prompt);
 }
@@ -353,7 +354,12 @@ fn role_and_command_cannot_be_weakened_after_preparation() {
         |l| l.argv.clear(),
         |l| l.argv.push("--ephemeral".into()),
         |l| l.argv.insert(1, "--profile".into()),
+        |l| l.stdin = Stdin::Pipe,
         |l| l.stdin = Stdin::Devnull,
+        |l| *l.argv.last_mut().unwrap() = "inline".into(),
+        |l| {
+            l.argv.pop();
+        },
         |l| {
             l.env.insert("CODEX_API_KEY".into(), "unexpected".into());
         },
@@ -470,6 +476,8 @@ fn model_text_cannot_forge_errors_and_usage_does_not_claim_a_served_model() {
         (30, 12, 10, 3)
     );
     assert!(result.served_models.is_empty());
+    assert_eq!(ADAPTER.thinking_in_output(), ThinkingInOutput::Included);
+    assert_eq!(usage.output_total(ADAPTER.thinking_in_output()), Some(10));
     assert!(!result.is_error);
     let EventBody::ToolUse(tool) = one(
         r#"{"type":"item.started","item":{"type":"command_execution","id":"i","command":"echo unauthorized"}}"#,
@@ -596,6 +604,24 @@ fn thread_started_cannot_overwrite_a_reported_session_id() {
 }
 
 #[test]
+fn reasoning_is_included_even_when_it_accounts_for_the_entire_output() {
+    for (reasoning, expected) in [(json!(null), 0), (json!(0), 0), (json!(7), 7)] {
+        let line = json!({"type":"turn.completed","usage":{
+            "input_tokens":4,"cached_input_tokens":4,
+            "output_tokens":7,"reasoning_output_tokens":reasoning
+        }});
+        let EventBody::Result(result) = one(&line.to_string()) else {
+            panic!("expected usage for {reasoning}");
+        };
+        let usage = result.usage.unwrap();
+        assert_eq!(usage.input_tokens, 0);
+        assert_eq!(usage.cache_read_tokens, 4);
+        assert_eq!(usage.thinking_tokens, expected);
+        assert_eq!(usage.output_total(ADAPTER.thinking_in_output()), Some(7));
+    }
+}
+
+#[test]
 fn malformed_known_messages_and_unexpected_mcp_fail_closed() {
     for line in [
         "null",
@@ -605,6 +631,7 @@ fn malformed_known_messages_and_unexpected_mcp_fail_closed() {
         r#"{"type":"thread.started","thread_id":"bad"}"#,
         r#"{"type":"turn.completed","usage":{"input_tokens":-1}}"#,
         r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":2,"output_tokens":0}}"#,
+        r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":3}}"#,
         r#"{"type":"item.completed","item":{"type":"agent_message","text":42}}"#,
         r#"{"type":"item.started","item":{"type":"mcp_tool_call"}}"#,
         // web_search = "disabled" in the managed config: a search means it did not apply.
