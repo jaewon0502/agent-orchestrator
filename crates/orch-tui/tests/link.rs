@@ -6,7 +6,7 @@ use orch_contract::{
     ids::Kind,
 };
 use orch_mock::MockEngine;
-use orch_tui::link::{EngineLink, LinkError, Sync};
+use orch_tui::link::{EngineLink, LinkAccess, LinkError, Sync};
 use serde_json::{Value, json};
 
 fn resume(s: &Snapshot) -> ActionRequest {
@@ -111,6 +111,20 @@ fn explicit_confirmation_is_required_and_one_shot() {
         Err(LinkError::NoConfirmation)
     );
     assert_eq!(link.client_mut().requests().len(), 2);
+}
+
+#[test]
+fn a_stop_only_peer_cannot_confirm_an_earlier_resume() {
+    let mut link = connected();
+    let request = resume(link.snapshot().unwrap());
+    let displayed = link.act(&request).unwrap().challenge.unwrap().challenge_id;
+    let now = link.client_mut().now();
+    let mut restricted = link.with_access(|_| LinkAccess::StopOnly);
+    assert_eq!(
+        restricted.confirm(&displayed, "restricted".into(), now),
+        Err(LinkError::ReadOnly)
+    );
+    assert_eq!(restricted.client_mut().requests(), &[request]);
 }
 
 #[test]
@@ -321,19 +335,23 @@ fn with_fault(fault: &'static str) -> EngineLink<Faults> {
 #[test]
 fn incompatible_versions_allow_queries_but_never_write() {
     for fault in ["major", "bad snapshot"] {
-        let mut link = with_fault(fault);
-        assert!(!link.writable());
-        let request = resume(link.snapshot().unwrap());
-        assert_eq!(link.act(&request), Err(LinkError::ReadOnly));
-        assert_eq!(
-            link.query("peek", &json!({"card":1})),
-            Ok(json!({"card":1}))
-        );
-        assert_eq!(
-            link.query("not-a-query", &Value::Null),
-            Err(LinkError::UnknownQuery)
-        );
-        assert!(link.client_mut().mock.requests().is_empty());
+        for mut link in [
+            with_fault(fault),
+            with_fault(fault).with_access(|_| LinkAccess::Operate { leased: false }),
+        ] {
+            assert!(!link.writable());
+            let request = resume(link.snapshot().unwrap());
+            assert_eq!(link.act(&request), Err(LinkError::ReadOnly));
+            assert_eq!(
+                link.query("peek", &json!({"card":1})),
+                Ok(json!({"card":1}))
+            );
+            assert_eq!(
+                link.query("not-a-query", &Value::Null),
+                Err(LinkError::UnknownQuery)
+            );
+            assert!(link.client_mut().mock.requests().is_empty());
+        }
     }
 }
 
@@ -618,6 +636,205 @@ fn only_lifting_a_full_stop_needs_the_human_only_modal() {
     assert_eq!(reply.unwrap().status, ActionStatus::Done);
     assert!(link.writable());
     assert_eq!(link.client_mut().requests().len(), 6);
+}
+
+#[test]
+fn a_scoped_resume_cannot_lift_a_different_stop() {
+    let mut s = MockEngine::load("home_stopped").unwrap().state().clone();
+    s.limits.clear();
+    s.engine.stops[0].targets.push("C00025".into());
+    let data = json!({"about":"two card stops", "snapshot":s});
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    let card = row(link.snapshot().unwrap(), "resume_scope:C00024");
+    for (scope, target) in [
+        ("all", None),
+        ("card", Some("C00025")),
+        ("vendor", Some("C00024")),
+        ("card", None),
+    ] {
+        let wrong = ActionParams::Resume {
+            scope: scope.into(),
+            target: target.map(str::to_owned),
+        };
+        assert_eq!(
+            link.act(&request("wrong", Some(&card), wrong)),
+            Err(LinkError::InvalidAction)
+        );
+    }
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn a_resume_needs_a_matching_scope_even_without_a_typed_target() {
+    let mut s = MockEngine::load("home_stopped").unwrap().state().clone();
+    s.limits.clear();
+    let mut item = row(&s, "resume_scope:C00024");
+    item.target = None;
+    let scoped = ActionParams::Resume {
+        scope: "card".into(),
+        target: Some("C00024".into()),
+    };
+    for kind in [TodoKind::ResumeScope, TodoKind::ResumeAll] {
+        item.kind = kind;
+        s.todo.decide_now = vec![item.clone()];
+        let data = json!({"about":"check scope and target separately","snapshot":s});
+        let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+        link.connect().unwrap();
+        let wrong = if kind == TodoKind::ResumeScope {
+            all(true)
+        } else {
+            scoped.clone()
+        };
+        assert_eq!(
+            link.act(&request("wrong", Some(&item), wrong)),
+            Err(LinkError::InvalidAction)
+        );
+        assert!(link.client_mut().requests().is_empty());
+    }
+    s.todo.decide_now.clear();
+    let data = json!({"about":"no resume row","snapshot":s});
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    let mut global = request("global", None, all(true));
+    global.target = Some(TargetRef::new(Kind::Card, "C00024").unwrap());
+    assert_eq!(link.act(&global), Err(LinkError::InvalidAction));
+    let missing = ActionParams::Resume {
+        scope: "card".into(),
+        target: Some("C00025".into()),
+    };
+    assert_eq!(
+        link.act(&request("missing", None, missing)),
+        Err(LinkError::InvalidAction)
+    );
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn an_untyped_resume_row_must_identify_one_stopped_target() {
+    for (scope, first, other) in [
+        ("vendor", "anthropic", "google"),
+        ("offering", "fast", "slow"),
+    ] {
+        for ambiguous in [false, true] {
+            let mut s = MockEngine::load("home_stopped").unwrap().state().clone();
+            s.limits.clear();
+            let mut item = row(&s, "resume_scope:C00024");
+            item.item_id = "opaque".into();
+            item.target = None;
+            s.todo.decide_now = vec![item.clone()];
+            let stop = &mut s.engine.stops[0];
+            stop.scope = scope.into();
+            stop.targets = vec![first.into()];
+            if ambiguous {
+                stop.targets.push(other.into());
+                let mut second = item.clone();
+                second.item_id = "other".into();
+                s.todo.decide_now.push(second);
+            }
+            let data = json!({"about":"untyped resume", "snapshot":s});
+            let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+            link.connect().unwrap();
+            let resume = |id: &str| {
+                request(
+                    "resume",
+                    Some(&item),
+                    ActionParams::Resume {
+                        scope: scope.into(),
+                        target: Some(id.into()),
+                    },
+                )
+            };
+            assert_eq!(link.act(&resume(other)), Err(LinkError::InvalidAction));
+            if ambiguous {
+                assert_eq!(link.act(&resume(first)), Err(LinkError::InvalidAction));
+                assert!(link.client_mut().requests().is_empty());
+            } else {
+                assert_eq!(
+                    link.act(&resume(first)).unwrap().status,
+                    ActionStatus::Rejected
+                );
+                assert_eq!(link.client_mut().requests().len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_untyped_resume_row_cannot_choose_between_vendor_and_offering_stops() {
+    let mut s = MockEngine::load("home_stopped").unwrap().state().clone();
+    s.limits.clear();
+    let mut item = row(&s, "resume_scope:C00024");
+    item.item_id = "opaque".into();
+    item.target = None;
+    s.todo.decide_now = vec![item.clone()];
+    let mut vendor = s.engine.stops[0].clone();
+    vendor.scope = "vendor".into();
+    vendor.targets = vec!["anthropic".into()];
+    let mut offering = vendor.clone();
+    offering.scope = "offering".into();
+    offering.targets = vec!["fast".into()];
+    s.engine.stops = vec![vendor, offering];
+    let data = json!({"about":"ambiguous resume across scopes","snapshot":s});
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    for (scope, id) in [("vendor", "anthropic"), ("offering", "fast")] {
+        let params = ActionParams::Resume {
+            scope: scope.into(),
+            target: Some(id.into()),
+        };
+        assert_eq!(
+            link.act(&request("resume", Some(&item), params)),
+            Err(LinkError::InvalidAction)
+        );
+    }
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn a_stop_only_peer_can_stop_a_card_but_cannot_resume_or_pause() {
+    let mut link = EngineLink::new(MockEngine::load("home_stopped").unwrap())
+        .with_access(|_| LinkAccess::StopOnly);
+    link.connect().unwrap();
+    assert!(link.can_stop() && !link.writable());
+    let card = row(link.snapshot().unwrap(), "resume_scope:C00024");
+    let resume = ActionParams::Resume {
+        scope: "card".into(),
+        target: Some("C00024".into()),
+    };
+    assert_eq!(
+        link.act(&request("resume", Some(&card), resume)),
+        Err(LinkError::ReadOnly)
+    );
+    assert_eq!(
+        link.act(&request("pause", None, all(false))),
+        Err(LinkError::ReadOnly)
+    );
+    for (scope, target) in [
+        ("goal", Some("G1")),
+        ("card", None),
+        ("card", Some("G1")),
+        ("vendor", Some(" ")),
+    ] {
+        let stop = ActionParams::Stop {
+            scope: scope.into(),
+            target: target.map(str::to_owned),
+        };
+        assert_eq!(
+            link.act(&request("invalid", None, stop)),
+            Err(LinkError::InvalidAction)
+        );
+    }
+    let stop = request(
+        "stop",
+        None,
+        ActionParams::Stop {
+            scope: "card".into(),
+            target: Some("C00024".into()),
+        },
+    );
+    link.act(&stop).unwrap();
+    assert_eq!(link.client_mut().requests(), &[stop]);
 }
 
 fn reply(human_only: Option<bool>) -> Value {

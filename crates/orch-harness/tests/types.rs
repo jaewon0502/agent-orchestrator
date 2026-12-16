@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 
 use orch_harness::{
-    Credential, ErrorEvent, ErrorKind, ErrorSource, Event, EventBody, HARNESSES, Launch,
-    LaunchSpec, Role, Text, Usage, is_harness,
+    AuthCheckPoint, AuthConcurrency, Capability, Credential, ErrorEvent, ErrorKind, ErrorSource,
+    Event, EventBody, HARNESSES, Init, Launch, LaunchError, LaunchSpec, Problem, Role, Stdin, Text,
+    ThinkingInOutput, Usage, WorkerAdapter, is_harness,
 };
 use serde_json::json;
 
@@ -102,4 +103,143 @@ fn raw_never_shows_in_event_debug_but_is_still_serialized() {
 fn registry_lists_every_harness() {
     assert_eq!(HARNESSES, ["claude", "agy", "codex"]);
     assert!(is_harness("codex") && !is_harness("gemini"));
+}
+
+#[test]
+fn stdin_values_are_snake_case_and_devnull_by_default() {
+    for (stdin, wire) in [
+        (Stdin::Devnull, "devnull"),
+        (Stdin::Pipe, "pipe"),
+        (Stdin::Prompt, "prompt"),
+    ] {
+        assert_eq!(serde_json::to_value(stdin).unwrap(), json!(wire));
+        assert_eq!(serde_json::from_value::<Stdin>(json!(wire)).unwrap(), stdin);
+    }
+    assert!(serde_json::from_value::<Stdin>(json!("Prompt")).is_err());
+    assert_eq!(Stdin::default(), Stdin::Devnull);
+}
+
+#[test]
+fn thinking_statements_are_snake_case_and_unknown_by_default() {
+    for (thinking, wire) in [
+        (ThinkingInOutput::Included, "included"),
+        (ThinkingInOutput::Excluded, "excluded"),
+        (ThinkingInOutput::Unknown, "unknown"),
+    ] {
+        assert_eq!(serde_json::to_value(thinking).unwrap(), json!(wire));
+        assert_eq!(
+            serde_json::from_value::<ThinkingInOutput>(json!(wire)).unwrap(),
+            thinking
+        );
+    }
+    assert!(serde_json::from_value::<ThinkingInOutput>(json!("both")).is_err());
+    assert_eq!(ThinkingInOutput::default(), ThinkingInOutput::Unknown);
+}
+
+#[test]
+fn output_total_counts_reasoning_once() {
+    use ThinkingInOutput::{Excluded, Included, Unknown};
+    let usage = |output_tokens, thinking_tokens| Usage {
+        input_tokens: 7,
+        output_tokens,
+        cache_read_tokens: 5,
+        cache_write_tokens: 3,
+        thinking_tokens,
+    };
+    for (output, thinking, statement, total) in [
+        (10, 3, Included, Some(10)),
+        (10, 3, Excluded, Some(13)),
+        (10, 3, Unknown, Some(10)),
+        (10, 0, Included, Some(10)),
+        (10, 0, Excluded, Some(10)),
+        (10, 10, Included, Some(10)),
+        // More reasoning than output cannot be a part of it.
+        (10, 11, Included, None),
+        (10, 11, Excluded, Some(21)),
+        (10, 11, Unknown, Some(10)),
+        (u64::MAX, 1, Excluded, None),
+        (u64::MAX, 1, Included, Some(u64::MAX)),
+    ] {
+        assert_eq!(
+            usage(output, thinking).output_total(statement),
+            total,
+            "{output} {thinking} {statement:?}"
+        );
+    }
+}
+
+#[test]
+fn usage_keeps_its_wire_shape() {
+    let v = serde_json::to_value(Usage::default()).unwrap();
+    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "input_tokens",
+            "output_tokens",
+            "thinking_tokens"
+        ]
+    );
+}
+
+/// An adapter that states nothing about reasoning tokens.
+struct Silent(Capability);
+
+impl WorkerAdapter for Silent {
+    fn harness(&self) -> &'static str {
+        "test"
+    }
+    fn capability(&self) -> &Capability {
+        &self.0
+    }
+    fn build_launch(&self, _spec: &LaunchSpec) -> Result<Launch, LaunchError> {
+        Err(LaunchError("not used".into()))
+    }
+    fn precheck(&self, _launch: &Launch) -> Vec<Problem> {
+        Vec::new()
+    }
+    fn parse_stdout_line(&self, _line: &str) -> Vec<Event> {
+        Vec::new()
+    }
+    fn parse_stderr(&self, _text: &str) -> Vec<Event> {
+        Vec::new()
+    }
+    fn check_init(&self, _init: &Init, _launch: &Launch) -> Vec<Problem> {
+        Vec::new()
+    }
+    fn encode_user_message(&self, text: &str) -> String {
+        text.to_owned()
+    }
+}
+
+#[test]
+fn an_adapter_that_states_nothing_is_unknown() {
+    let adapter = Silent(Capability {
+        harness: "test",
+        auth_check_point: AuthCheckPoint::InitEvent,
+        auth_concurrency: AuthConcurrency::Unknown,
+        credential_delivery: "",
+        serving_model_visible: false,
+        limit_signals: &[],
+        commander_tool_lock: "",
+        halts_without_sandbox: None,
+        cache_ttl_s: None,
+        catalog_cmd: None,
+        tested_versions: "",
+        required_flags: &[],
+        autoupdate_env: &[],
+        workspace_rule_names: &[],
+        workspace_rule_root_names: &[],
+        text_chunks: false,
+    });
+    let dynamic: &dyn WorkerAdapter = &adapter;
+    assert_eq!(dynamic.thinking_in_output(), ThinkingInOutput::Unknown);
+    let usage = Usage {
+        output_tokens: 10,
+        thinking_tokens: 4,
+        ..Usage::default()
+    };
+    assert_eq!(usage.output_total(dynamic.thinking_in_output()), Some(10));
 }

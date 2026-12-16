@@ -36,7 +36,8 @@ pub struct LaunchSpec<'a> {
     pub effort: &'a str,
 }
 
-const CONFIG: &str = r#"forced_login_method = "chatgpt"
+pub(crate) const GUIDANCE: [&str; 2] = ["AGENTS.md", "AGENTS.override.md"];
+pub(crate) const CONFIG: &str = r#"forced_login_method = "chatgpt"
 cli_auth_credentials_store = "file"
 model_provider = "openai"
 service_tier = "default"
@@ -71,6 +72,14 @@ impl LoginLease {
             || (current.dev(), current.ino()) != (locked.dev(), locked.ino())
         {
             return Err(Failure::InvalidHome);
+        }
+
+        // A managed seat must not inject guidance from a previous session.
+        for name in GUIDANCE {
+            match login.join(name).symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(Failure::InvalidHome),
+            }
         }
 
         // Two separately locked directories must never share a rotating credential file.
@@ -112,6 +121,50 @@ fn is_personal_home(login: &Path, homes: &[PathBuf]) -> bool {
         .any(|path| path == login || path.canonicalize().is_ok_and(|target| target == login))
 }
 
+pub(crate) fn valid_options(model: &str, effort: &str) -> bool {
+    !model.is_empty()
+        && !model.starts_with('-')
+        && model.len() <= 160
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        && matches!(
+            effort,
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        )
+}
+
+pub(crate) fn worker_args(role: Role, model: &str, effort: &str) -> Vec<String> {
+    let mut args = [
+        "exec",
+        "--json",
+        "--strict-config",
+        "--color",
+        "never",
+        "--sandbox",
+        role.sandbox(),
+        "--model",
+        model,
+        "-c",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.push(format!("model_reasoning_effort=\"{effort}\""));
+    if matches!(role, Role::ReadOnly) {
+        args.push("--skip-git-repo-check".into());
+    }
+    // Only stdin carries the prompt. Rollout evidence requires a persistent session.
+    args.push("-".into());
+    args
+}
+
+pub(crate) const FIXED_ENV: [(&str, &str); 4] = [
+    ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+    ("LANG", "en_US.UTF-8"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
+
 /// Never leave a partial file: write a private temporary file next to it and link it
 /// into place only if no `config.toml` exists, so a failed write cannot cause lasting drift.
 fn install_config(
@@ -142,17 +195,7 @@ impl<'a> LaunchSpec<'a> {
         if !self.executable.is_absolute()
             || !self.login_home.is_absolute()
             || !self.workdir.is_absolute()
-            || self.model.is_empty()
-            || self.model.starts_with('-')
-            || self.model.len() > 160
-            || !self
-                .model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
-            || !matches!(
-                self.effort,
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
-            )
+            || !valid_options(self.model, self.effort)
         {
             return Err(Failure::InvalidLaunch);
         }
@@ -280,11 +323,8 @@ impl Prepared<'_> {
             .env("HOME", self.sandbox_home.path())
             .env("TMPDIR", self.sandbox_home.path())
             .env("CODEX_HOME", &self.login)
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("LANG", "en_US.UTF-8")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0");
+            .envs(FIXED_ENV);
         cmd
     }
 
@@ -297,24 +337,11 @@ impl Prepared<'_> {
 
     pub fn worker(&self) -> Command {
         let mut cmd = self.command();
-        cmd.args([
-            "exec",
-            "--json",
-            "--strict-config",
-            "--color",
-            "never",
-            "--sandbox",
-            self.spec.role.sandbox(),
-            "--model",
+        cmd.args(worker_args(
+            self.spec.role,
             self.spec.model,
-            "-c",
-            &format!("model_reasoning_effort=\"{}\"", self.spec.effort),
-        ]);
-        if matches!(self.spec.role, Role::ReadOnly) {
-            cmd.arg("--skip-git-repo-check");
-        }
-        // Only stdin carries the prompt. Rollout evidence requires a persistent session.
-        cmd.arg("-");
+            self.spec.effort,
+        ));
         cmd
     }
 }
