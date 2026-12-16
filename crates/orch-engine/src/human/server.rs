@@ -68,6 +68,10 @@ pub const REFUSAL_EVENT_INTERVAL: Duration = Duration::from_secs(60);
 const REFUSAL_KEYS_MAX: usize = 256;
 const NAME_MAX: usize = 40;
 const POLL: Duration = Duration::from_millis(200);
+/// Lines a streaming peer may have waiting for their answers. Only `ux_lease` belongs on a
+/// stream, one every 5 s (DESIGN.md §27.6); a peer this far ahead is not reading and is
+/// dropped.
+const STREAM_BACKLOG: usize = 64;
 
 /// `sun_path`'s size: a socket path must be shorter.
 #[cfg(target_os = "macos")]
@@ -807,10 +811,21 @@ fn stream(
     if read_half.set_read_timeout(None).is_err() {
         return;
     }
-    let (tx, rx) = mpsc::channel::<FromPeer>();
+    // Bounded, and neither side waits on the other: a peer whose lines pile up faster than
+    // the writer answers them (it sends but does not read) is dropped rather than queued
+    // without end, and the writer, with the event source behind it, never blocks on it.
+    let (tx, rx) = mpsc::sync_channel::<FromPeer>(STREAM_BACKLOG);
     let reader_thread = std::thread::Builder::new()
         .name("orch-human-lease".into())
         .spawn(move || {
+            let send = |msg: FromPeer| match tx.try_send(msg) {
+                Ok(()) => true,
+                Err(mpsc::TrySendError::Full(_)) => {
+                    let _ = read_half.shutdown(Shutdown::Both);
+                    false
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            };
             loop {
                 let msg = match reader.next(&read_half, None) {
                     Ok(Some(line)) => match decode_request(&line) {
@@ -826,7 +841,7 @@ fn stream(
                         Err(e) => FromPeer::Reply(error_line(UNKNOWN_ID, &e)),
                     },
                     Err(ReadError::TooLarge) => {
-                        let _ = tx.send(FromPeer::Reply(error_line(
+                        let _ = send(FromPeer::Reply(error_line(
                             UNKNOWN_ID,
                             &WireError::new(ErrorCode::TooLarge),
                         )));
@@ -835,7 +850,7 @@ fn stream(
                     Ok(None) | Err(ReadError::Io) => FromPeer::Closed,
                 };
                 let closed = matches!(msg, FromPeer::Closed);
-                if tx.send(msg).is_err() || closed {
+                if !send(msg) || closed {
                     return;
                 }
             }
@@ -1542,6 +1557,27 @@ mod tests {
             )
         };
         assert_eq!(v["error"]["code"], "bad_request");
+        s.stop();
+    }
+
+    #[test]
+    fn a_stream_peer_that_outpaces_its_answers_is_dropped() {
+        // A stuck subscriber keeps sending lines but never reads: the answers back up behind
+        // the events, and the peer is dropped instead of having them queued without end.
+        let s = Running::start(PeerLevel::Operate, 4);
+        let (mut c, mut r) = s.connect();
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"s","op":"ux_subscribe"}"#);
+        assert_eq!(v["result"]["subscribed"], true);
+        c.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+        let lines = b"{\"v\":1,\"id\":\"q\",\"op\":\"ux_hello\"}\n".repeat(16);
+        let t = Instant::now();
+        while c.write_all(&lines).is_ok() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the server keeps taking lines from a peer that does not read"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         s.stop();
     }
 
