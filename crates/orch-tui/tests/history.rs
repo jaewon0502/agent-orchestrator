@@ -80,18 +80,25 @@ fn malformed_or_mismatched_file_results_invalidate_the_session() {
     for issue in [
         "other path",
         "duplicate",
-        "count",
+        "added",
+        "removed",
+        "base",
+        "head",
         "origin",
         "taint",
         "parent",
     ] {
         let mut data = scenario("s5_web");
-        let files = &mut data.queries.get_mut("diff").unwrap()["files"];
+        let diff = data.queries.get_mut("diff").unwrap();
+        let files = &mut diff["files"];
         let mut path = None;
         match issue {
             "other path" => path = Some("other"),
             "duplicate" => files[1]["path"] = files[0]["path"].clone(),
-            "count" => files[0]["added"] = json!(-1),
+            "added" => files[0]["added"] = json!(-1),
+            "removed" => files[0]["removed"] = json!(-1),
+            "base" => diff["base_short"] = json!(" "),
+            "head" => diff["head_short"] = json!(""),
             "origin" => files[0]["hunks"]["origin"] = json!("engine"),
             "taint" => files[0]["hunks"]["tainted"] = json!(false),
             _ => files[0]["path"] = json!("../parent"),

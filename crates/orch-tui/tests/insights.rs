@@ -84,12 +84,23 @@ fn any_non_negative_recurrence_count_is_accepted_in_every_state() {
 }
 
 #[test]
+fn a_matching_lesson_id_does_not_bypass_state_validation() {
+    let mut link = record(MockEngine::load("s5_lesson_suggest").unwrap());
+    let mut item = json!(link.lesson("N3").unwrap());
+    item["state"] = json!("invalid");
+    let mut link = with_queries(json!({"lesson":item}));
+    assert_eq!(link.lesson("N3"), Err(LinkError::Protocol));
+    assert!(link.snapshot().is_none());
+}
+
+#[test]
 fn duplicates_and_invalid_lesson_states_reject_the_whole_list() {
     let mut link = record(MockEngine::load("s5_lesson_suggest").unwrap());
     let items = json!(link.lessons(None).unwrap());
     for (index, field, bad) in [
         (1, "lesson_id", json!("N3")),
         (1, "lesson_id", json!("N03")),
+        (1, "lesson_id", json!("G1")),
         (1, "occurrences", json!(1)),
         (0, "occurrences", json!(-1)),
         (0, "source", json!("unknown")),
@@ -143,19 +154,36 @@ fn an_arena_may_be_compared_pending_or_won_without_comparison() {
 
 #[test]
 fn arena_identity_options_and_scores_are_checked() {
-    let original = preview_arena();
+    let mut original = preview_arena();
+    original["graft"] = json!([original["rubric"][0]["criterion"]]);
+    let mut link = with_queries(json!({"arena":original}));
+    assert_eq!(json!(link.arena("G1").unwrap()), original);
     for (path, bad) in [
         ("/goal_id", json!("G2")),
         ("/card_id", json!("G1")),
         ("/attempt_ids/1", json!("A21")),
+        ("/attempt_ids/0", json!("G1")),
+        ("/attempt_ids/1", json!("G2")),
         ("/bundle_ids/1", json!("b1")),
+        ("/bundle_ids/0", json!(" ")),
+        ("/bundle_ids/1", json!("b\n2")),
+        ("/judge", Value::Null),
+        ("/rubric", json!([])),
+        ("/rubric", json!(vec![&original["rubric"][0]; 2])),
+        ("/rubric", json!(vec![&original["rubric"][0]; 7])),
+        ("/rubric/0/criterion/origin", json!("worker")),
+        ("/graft/0/origin", json!("worker")),
         ("/rubric/1/scores/0", json!(6)),
         ("/rubric/2/scores/1", json!(-1)),
         ("/winner", json!(2)),
+        ("/winner", Value::Null),
+        ("/by", Value::Null),
         ("/by", json!("unknown")),
     ] {
         let mut view = original.clone();
         *view.pointer_mut(path).unwrap() = bad;
+        // These are typed replies. Rejection must come from the link's invariants.
+        serde_json::from_value::<orch_contract::ArenaOutcome>(view.clone()).unwrap();
         let mut link = with_queries(json!({"arena":view}));
         assert_eq!(link.arena("G1"), Err(LinkError::Protocol), "{path}");
         assert!(link.snapshot().is_none());
@@ -210,6 +238,7 @@ fn feature_maps_are_references_and_preserve_the_stale_flag() {
     for (field, bad) in [
         ("updated_by_card", "R1"),
         ("sha256", "short"),
+        ("sha256", &"z".repeat(64)),
         ("path", ".orch/features/other.md"),
         ("area", "../other"),
     ] {
@@ -218,6 +247,11 @@ fn feature_maps_are_references_and_preserve_the_stale_flag() {
         let mut link = with_queries(json!({"feature_maps":[changed]}));
         assert_eq!(link.feature_maps("R1"), Err(LinkError::Protocol), "{field}");
     }
+    let mut newer = map.clone();
+    newer["stale"] = json!(false);
+    let mut link = with_queries(json!({"feature_maps":[map,newer]}));
+    assert_eq!(link.feature_maps("R1"), Err(LinkError::Protocol));
+    assert!(link.snapshot().is_none());
 }
 
 // Areas follow the same unresolved-path rule as diff paths: names are kept exactly.

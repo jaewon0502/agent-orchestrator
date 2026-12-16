@@ -46,11 +46,27 @@ fn a_wrong_goal_revision_or_empty_hash_retires_the_session() {
         assert_eq!(link.blueprint(goal, version), Err(LinkError::Protocol));
         assert!(link.snapshot().is_none());
     }
-    let mut data = scenario();
-    data.queries.get_mut("blueprint").unwrap()["hash"] = json!(" ");
-    let mut link = record(MockEngine::new(data).unwrap());
-    assert_eq!(link.blueprint("G1", None), Err(LinkError::Protocol));
-    assert!(link.snapshot().is_none());
+    let failed = with_plan("s3_plan_failed");
+    let violations = &failed.queries["plan"]["violations"];
+    assert!(!violations.as_array().unwrap().is_empty());
+    for (field, value) in [
+        ("hash", json!(" ")),
+        ("version", json!(0)),
+        ("violations", violations.clone()),
+    ] {
+        let mut data = scenario();
+        let blueprint = data.queries.get_mut("blueprint").unwrap();
+        assert!(!blueprint["confirmed"].is_null());
+        blueprint[field] = value;
+        serde_json::from_value::<orch_contract::Blueprint>(blueprint.clone()).unwrap();
+        let mut link = record(MockEngine::new(data).unwrap());
+        assert_eq!(
+            link.blueprint("G1", None),
+            Err(LinkError::Protocol),
+            "{field}"
+        );
+        assert!(link.snapshot().is_none());
+    }
 }
 
 // The official scenarios carry a PlanPreview in the phase0 update, not in queries.plan.
