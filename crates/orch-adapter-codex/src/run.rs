@@ -1,6 +1,7 @@
 //! The status probe and one worker share the same exclusive login-home lease.
 use crate::{
-    Failure, LaunchSpec, Report, RunFailure, launch::Prepared, output::Turn, rollout::Rollout,
+    Failure, LaunchSpec, Report, RunFailure, UntrustedText, launch::Prepared, output::Turn,
+    rollout::Rollout,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -101,6 +102,7 @@ impl LaunchSpec<'_> {
             Stop::default(),
             observe,
         )
+        .map(Report::into_legacy)
     }
 
     /// [`Self::run_observed`] with a cancellation handle and an explicit stop policy.
@@ -116,7 +118,7 @@ impl LaunchSpec<'_> {
         cancel: &Cancel,
         stop: Stop,
         observe: impl FnOnce(u32) -> G,
-    ) -> Result<Report, RunFailure> {
+    ) -> Result<Report<UntrustedText>, RunFailure> {
         let until = deadline(timeout)?;
         until
             .checked_add(stop.interrupt_grace)

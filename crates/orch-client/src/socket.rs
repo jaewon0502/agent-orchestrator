@@ -1,0 +1,506 @@
+//! One bounded, read-only transaction on the human socket (DESIGN §27.12).
+//! No subscription, lease or action, including when the peer grants those rights.
+
+use crate::ClientError;
+use orch_contract::{CONTRACT_VERSION, DisplayText, MessageRef, Snapshot};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+    net::{self, AddressFamily, SocketAddrUnix, SocketType},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const MAX_LINE: usize = 256 * 1024; // Server limit, including LF.
+const TIMEOUT: Duration = Duration::from_secs(2);
+const VERSION: u8 = 1;
+
+/// Read the human socket's current snapshot without acquiring a lease.
+///
+/// This blocks for at most one two-second I/O budget across connect, hello
+/// and query. Run on the engine task, not the terminal thread. A different
+/// contract major may still supply a decodable, strictly read-only view.
+///
+/// # Errors
+/// Transport failures (including timeouts) are offline. Unrecognized replies,
+/// invalid versions and malformed snapshots are protocol errors. Peer-supplied
+/// strings never become error messages.
+pub fn read_snapshot(path: &Path) -> Result<Snapshot, ClientError> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut stream = connect(path, deadline).map_err(offline)?;
+    let hello: Hello = request(
+        &mut stream,
+        deadline,
+        "hello",
+        "ux_hello",
+        json!({"contract_version": CONTRACT_VERSION}),
+    )?;
+    if hello.protocol != VERSION
+        || crate::major(&hello.contract_version).is_none()
+        || hello.contract_match != (hello.contract_version == CONTRACT_VERSION)
+        || !matches!(hello.level.as_str(), "readonly" | "stop_only" | "operate")
+    {
+        return Err(protocol());
+    }
+    let snapshot: Snapshot = request(
+        &mut stream,
+        deadline,
+        "snapshot",
+        "ux_query",
+        json!({"name": "snapshot"}),
+    )?;
+    if snapshot.contract_version != hello.contract_version
+        || snapshot.run_id.trim().is_empty()
+        || snapshot.engine.run_id != snapshot.run_id
+        || snapshot.seq < 0
+    {
+        return Err(protocol());
+    }
+    Ok(snapshot)
+}
+
+fn protocol() -> ClientError {
+    ClientError::Protocol("invalid human socket response".into())
+}
+
+fn offline(error: io::Error) -> ClientError {
+    ClientError::Offline(error.kind().to_string())
+}
+
+// The standard UnixStream::connect can wait indefinitely on a full accept
+// queue. Enable nonblocking mode *before* connecting, and use the same
+// monotonic deadline for every I/O operation, including short reads.
+fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    let addr = SocketAddrUnix::new(path)?;
+    let fd = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(true)?;
+    match net::connect(&stream, &addr) {
+        Ok(()) => {}
+        Err(Errno::INPROGRESS) => {
+            ready(&stream, PollFlags::OUT, deadline)?;
+            if let Some(err) = stream.take_error()? {
+                return Err(err);
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(stream)
+}
+
+fn ready(stream: &impl std::os::fd::AsFd, flags: PollFlags, deadline: Instant) -> io::Result<()> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let timeout = Timespec::try_from(left).map_err(|_| io::ErrorKind::InvalidInput)?;
+        match poll(&mut [PollFd::new(stream, flags)], Some(&timeout)) {
+            Ok(0) | Err(Errno::INTR) => continue,
+            Ok(_) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn retry(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    )
+}
+
+fn request<T: DeserializeOwned>(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    id: &str,
+    op: &str,
+    args: Value,
+) -> Result<T, ClientError> {
+    let outgoing = format!("{}\n", json!({"v": VERSION, "id":id, "op":op, "args":args}));
+    let mut remaining = outgoing.as_bytes();
+    while !remaining.is_empty() {
+        ready(stream, PollFlags::OUT, deadline).map_err(offline)?;
+        match stream.write(remaining) {
+            Ok(0) => return Err(offline(io::ErrorKind::WriteZero.into())),
+            Ok(n) => remaining = &remaining[n..],
+            Err(e) if retry(&e) => continue,
+            Err(e) => {
+                // A full accept queue can send a refusal and close before hello is
+                // written. Only accept a pre-request refusal, never a success.
+                if op == "ux_hello"
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    )
+                    && let Ok(bytes) = read_reply(stream, deadline)
+                    && let Err(err) = decode::<Hello>(&bytes, "-")
+                    && (err.is_busy() || err == ClientError::AccessDenied)
+                {
+                    return Err(err);
+                }
+                return Err(offline(e));
+            }
+        }
+    }
+    decode(&read_reply(stream, deadline)?, id)
+}
+
+fn read_reply(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, ClientError> {
+    let mut reply = Vec::new();
+    let mut buf = [0; 8192];
+    while reply.len() < MAX_LINE {
+        ready(stream, PollFlags::IN, deadline).map_err(offline)?;
+        let n = match stream.read(&mut buf) {
+            Ok(0) if reply.is_empty() => return Err(offline(io::ErrorKind::UnexpectedEof.into())),
+            Ok(0) => return Err(protocol()),
+            Ok(n) => n,
+            Err(e) if retry(&e) => continue,
+            Err(e) => return Err(offline(e)),
+        };
+        if reply.len() + n > MAX_LINE {
+            return Err(protocol());
+        }
+        reply.extend_from_slice(&buf[..n]);
+        if let Some(end) = buf[..n].iter().position(|&b| b == b'\n') {
+            // No unsolicited lines can be valid on an unsubscribed socket.
+            if end + 1 != n {
+                return Err(protocol());
+            }
+            return Ok(reply);
+        }
+    }
+    Err(protocol())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hello {
+    protocol: u8,
+    contract_version: String,
+    contract_match: bool,
+    level: String,
+    #[serde(rename = "reason")]
+    _reason: String,
+    #[serde(rename = "agent")]
+    _agent: Option<DisplayText>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Refusal {
+    code: String,
+    #[serde(rename = "message")]
+    _message: MessageRef,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
+struct Reply<T> {
+    v: u8,
+    id: String,
+    ok: bool,
+    #[serde(default, deserialize_with = "object")]
+    result: Option<T>,
+    #[serde(default, deserialize_with = "object")]
+    error: Option<Refusal>,
+}
+
+// Require an object when the field is present: null or a positional struct
+// (a sequence of field values) is not a valid payload.
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object(std::marker::PhantomData))
+        .map(Some)
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, ClientError> {
+    // Decode directly into the contract. Going through serde_json::Value
+    // first would silently discard duplicate fields and duplicate map keys.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(protocol());
+    }
+    let reply: Reply<T> = serde_json::from_slice(bytes).map_err(|_| protocol())?;
+    // The server may reject a busy or denied connection before reading its ID.
+    if reply.v != VERSION || (reply.id != expected_id && (reply.ok || reply.id != "-")) {
+        return Err(protocol());
+    }
+    match (reply.ok, reply.result, reply.error) {
+        (true, Some(data), None) => Ok(data),
+        (false, None, Some(err)) => Err(match err.code.as_str() {
+            "busy" => ClientError::Offline(ClientError::BUSY_REASON.into()),
+            "too_large" => ClientError::ResponseTooLarge,
+            "internal" => ClientError::ServerInternal,
+            "not_found" => ClientError::UnknownQuery("snapshot".into()),
+            "denied" => ClientError::AccessDenied,
+            _ => protocol(),
+        }),
+        _ => Err(protocol()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixListener,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
+
+    fn hello() -> Value {
+        json!({"v":1,"id":"hello","ok":true,"result":{
+            "protocol":1,"contract_version":CONTRACT_VERSION,"contract_match":true,
+            "level":"readonly","reason":"test"
+        }})
+    }
+
+    fn snapshot() -> Value {
+        json!({"v":1,"id":"snapshot","ok":true,"result":{
+            "contract_version":CONTRACT_VERSION,"run_id":"r","seq":3,"at":42.0,
+            "modes":{"run_mode":"foreground","judge_diversity":"cross_vendor",
+                "approval_default":"review_important","locale":"ko",
+                "onboarding_tier":1,"human_reserve_pct":20},
+            "engine":{"state":"running","run_id":"r","started_at":1.0,
+                "heartbeat_age_s":0.0,"lease":"held","stops":[],"paused_reason":null},
+            "orchestration":{"engine_version":"0.1.0","run_mode":"foreground",
+                "commander":{"state":"not_yet","generation":null,"route":null,
+                    "model":null,"context_pct":null,"last_turn_at":null,"actions_pending":0},
+                "roles":[],"workers_by_model":[],"verify_share":{"target":0.7,"actual":0.64}},
+            "counters":{"merged_today":0,"running":0,"judging":0,"merge_queue":0,
+                "held":0,"waiting_human":0},
+            "limits":[],"places":[],"goals":[],"cards":[],"todo":{"decide_now":[],"fyi":[]},
+            "phase0":[],"recovery":null,"banners":[],"unread_briefings":0
+        }})
+    }
+
+    // A real listener exercises the connect path. Assert the complete request
+    // allowlist and the absence of a trailing subscription/action, too.
+    fn serve(answers: &[String]) -> Result<Snapshot, ClientError> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "orch-sock-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let result = thread::scope(|scope| {
+            let client = scope.spawn(|| read_snapshot(&path));
+            ready(&listener, PollFlags::IN, Instant::now() + TIMEOUT).unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+            peer.set_write_timeout(Some(TIMEOUT)).unwrap();
+            let mut r = BufReader::new(peer);
+            let requests = [
+                json!({"v":1,"id":"hello","op":"ux_hello","args":{"contract_version":CONTRACT_VERSION}}),
+                json!({"v":1,"id":"snapshot","op":"ux_query","args":{"name":"snapshot"}}),
+            ];
+            for (index, answer) in answers.iter().enumerate() {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap(),
+                    requests[index]
+                );
+                for part in answer.as_bytes().chunks(512) {
+                    r.get_mut().write_all(part).unwrap();
+                }
+            }
+            // The client may already have closed on a complete or malformed reply.
+            if matches!(answers.last(), Some(last) if !last.ends_with('\n') && last.len() < MAX_LINE)
+            {
+                r.get_mut().shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            assert_eq!(r.read_line(&mut String::new()).unwrap(), 0);
+            client.join().unwrap()
+        });
+        std::fs::remove_file(&path).unwrap();
+        result
+    }
+
+    #[test]
+    fn reads_only_hello_and_snapshot_and_enforces_the_inclusive_limit() {
+        let mut line = snapshot().to_string();
+        line.push_str(&" ".repeat(MAX_LINE - line.len() - 1));
+        let snapshot = serve(&[format!("{}\n", hello()), format!("{line}\n")]).unwrap();
+        assert_eq!(snapshot.seq, 3);
+        assert!(matches!(
+            serve(&[format!("{}\n", hello()), format!("{line} ")]),
+            Err(ClientError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn a_compatible_shape_with_a_different_major_stays_read_only() {
+        let mut greetings = hello();
+        greetings["result"]["contract_version"] = json!("991.0");
+        greetings["result"]["contract_match"] = json!(false);
+        let mut data = snapshot();
+        data["result"]["contract_version"] = json!("991.0");
+        let reply = serve(&[format!("{greetings}\n"), format!("{data}\n")]).unwrap();
+        assert_eq!(reply.contract_version, "991.0");
+    }
+
+    #[test]
+    fn rejects_truncation_and_mismatched_versions_and_runs() {
+        let mut invalid_hello = hello();
+        invalid_hello["result"]["protocol"] = json!(2);
+        assert!(matches!(
+            serve(&[format!("{invalid_hello}\n")]),
+            Err(ClientError::Protocol(_))
+        ));
+        assert!(matches!(
+            serve(&[hello().to_string()]),
+            Err(ClientError::Protocol(_))
+        ));
+        for (field, value) in [
+            ("run_id", json!("other")),
+            ("seq", json!(-1)),
+            ("contract_version", json!("999.0")),
+        ] {
+            let mut bad = snapshot();
+            bad["result"][field] = value;
+            assert!(matches!(
+                serve(&[format!("{}\n", hello()), format!("{bad}\n")]),
+                Err(ClientError::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_duplicate_and_crossed_replies() {
+        let good = hello().to_string();
+        for bad in [
+            good.replace("\"hello\"", "\"other\""),
+            good.replace("\"v\":1", "\"v\":1.0"),
+            good.replace("\"v\":1", "\"v\":1,\"v\":1"),
+            good.replace("\"protocol\":1", "\"protocol\":2,\"protocol\":1"),
+            good.replace("\"v\":1", "\"v\":1,\"error\":null"),
+            good.replace("\"ok\":true", "\"ok\":false"),
+            good.replace("\"ok\":true", "\"ok\":true,\"extra\":0"),
+            good + "{}",
+        ] {
+            assert!(matches!(
+                decode::<Hello>(bad.as_bytes(), "hello"),
+                Err(ClientError::Protocol(_))
+            ));
+        }
+        let duplicate = snapshot()
+            .to_string()
+            .replace("\"seq\":3", "\"seq\":2,\"seq\":3");
+        assert!(matches!(
+            decode::<Snapshot>(duplicate.as_bytes(), "snapshot"),
+            Err(ClientError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn busy_is_offline_and_untrusted_error_text_is_not_displayed() {
+        let busy = br#"{"v":1,"id":"-","ok":false,"error":{"code":"busy","message":{"key":"error.busy","args":{"path":"sensitive"}}}}"#;
+        let Err(err @ ClientError::Offline(_)) = decode::<Hello>(busy, "hello") else {
+            panic!("busy response misclassified")
+        };
+        assert!(!err.to_string().contains("sensitive"));
+    }
+
+    #[test]
+    fn a_peer_can_refuse_before_hello_but_cannot_fake_a_success() {
+        let busy = json!({"v":1,"id":"-","ok":false,"error":{
+            "code":"busy","message":{"key":"error.busy","args":{}}
+        }});
+        let mut crossed = busy.clone();
+        crossed["id"] = json!("other");
+        for (line, is_busy) in [(busy, true), (crossed, false), (hello(), false)] {
+            let (mut stream, mut peer) = UnixStream::pair().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            writeln!(peer, "{line}").unwrap();
+            drop(peer);
+            let Err(err) = request::<Hello>(
+                &mut stream,
+                Instant::now() + TIMEOUT,
+                "hello",
+                "ux_hello",
+                json!({}),
+            ) else {
+                panic!("a closed socket cannot acknowledge an unsent hello")
+            };
+            assert_eq!(err.is_busy(), is_busy);
+            assert!(matches!(err, ClientError::Offline(_)));
+        }
+    }
+
+    #[test]
+    fn denied_hello_drops_the_server_reason_even_before_a_write_completes() {
+        let denied = json!({"v":1,"id":"-","ok":false,"error":{
+            "code":"denied","message":{"key":"error.denied","args":{"reason":"private"}}
+        }});
+        assert_eq!(
+            serve(&[format!("{denied}\n")]).unwrap_err(),
+            ClientError::AccessDenied
+        );
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        writeln!(peer, "{denied}").unwrap();
+        drop(peer);
+        let err = request::<Hello>(
+            &mut stream,
+            Instant::now() + TIMEOUT,
+            "hello",
+            "ux_hello",
+            json!({}),
+        )
+        .err()
+        .expect("a pre-request denial");
+        assert_eq!(err, ClientError::AccessDenied);
+    }
+
+    #[test]
+    fn snapshot_refusals_are_distinct_from_malformed_replies() {
+        for (code, expected) in [
+            ("too_large", ClientError::ResponseTooLarge),
+            ("internal", ClientError::ServerInternal),
+            ("denied", ClientError::AccessDenied),
+            ("conflict", protocol()),
+            ("unrecognized", protocol()),
+        ] {
+            let line = json!({"v":1,"id":"snapshot","ok":false,"error":{
+                "code":code,"message":{"key":format!("error.{code}"),"args":{"info":"private"}}
+            }});
+            let reply = serve(&[format!("{}\n", hello()), format!("{line}\n")]);
+            assert_eq!(reply.unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn stalled_read_is_bounded() {
+        let (mut stream, _peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let reply = request::<Hello>(
+            &mut stream,
+            Instant::now() + Duration::from_millis(10),
+            "hello",
+            "ux_hello",
+            json!({}),
+        );
+        assert!(matches!(reply, Err(ClientError::Offline(_))));
+    }
+}

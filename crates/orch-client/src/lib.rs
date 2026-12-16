@@ -2,9 +2,14 @@
 //! `orch stop` and `orch status` (which open the store read-only when no manager runs). These
 //! paths call neither the TUI nor the engine (docs/RUST_ARCHITECTURE.md §4).
 //!
-//! The socket implementation comes with the engine's `uxview` (Track A, DESIGN.md §28.4). The
-//! Mock engine (`orch-mock`) implements the same trait, so the TUI is written against this trait
-//! only (DESIGN.md §27.12).
+//! On Unix, [`read_snapshot`] performs one read-only transaction. Full subscriptions
+//! and actions use the client trait, also implemented by the Mock engine
+//! (`orch-mock`, DESIGN.md §27.12).
+
+#[cfg(unix)]
+mod socket;
+#[cfg(unix)]
+pub use socket::read_snapshot;
 
 use std::fmt;
 
@@ -22,6 +27,22 @@ pub enum ClientError {
     Protocol(String),
     /// A read-only query the engine does not know, or whose target does not exist.
     UnknownQuery(String),
+    /// The server refused a response that would exceed its line budget.
+    ResponseTooLarge,
+    /// The engine reported a failure while servicing the request.
+    ServerInternal,
+    /// The engine refused this peer. Reconnecting cannot change its permissions.
+    AccessDenied,
+}
+
+impl ClientError {
+    const BUSY_REASON: &str = "engine busy";
+
+    /// A busy engine remains offline for retry purposes.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Offline(reason) if reason == Self::BUSY_REASON)
+    }
 }
 
 impl fmt::Display for ClientError {
@@ -30,6 +51,9 @@ impl fmt::Display for ClientError {
             Self::Offline(why) => write!(f, "engine offline: {why}"),
             Self::Protocol(why) => write!(f, "protocol error: {why}"),
             Self::UnknownQuery(what) => write!(f, "unknown query: {what}"),
+            Self::ResponseTooLarge => f.write_str("engine response too large"),
+            Self::ServerInternal => f.write_str("internal engine error"),
+            Self::AccessDenied => f.write_str("human socket access denied"),
         }
     }
 }
@@ -63,15 +87,16 @@ pub trait EngineClient {
     ) -> Result<serde_json::Value, ClientError>;
 }
 
+fn major(v: &str) -> Option<u32> {
+    let (major, minor) = v.split_once('.')?;
+    minor.parse::<u32>().ok()?;
+    major.parse().ok()
+}
+
 /// Whether two contract versions `<major>.<minor>` share the major number. An unreadable version
 /// does not match.
 #[must_use]
 pub fn same_major(a: &str, b: &str) -> bool {
-    fn major(v: &str) -> Option<u32> {
-        let (major, minor) = v.split_once('.')?;
-        minor.parse::<u32>().ok()?;
-        major.parse().ok()
-    }
     matches!((major(a), major(b)), (Some(x), Some(y)) if x == y)
 }
 
