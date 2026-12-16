@@ -191,6 +191,22 @@ impl Judge for Fake {
     }
 }
 
+fn suite_report_matches(success: bool, report: &str, red: bool) -> bool {
+    if !report.contains("Ran 1 test") {
+        return false;
+    }
+    let last_line = report
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim);
+    if red {
+        !success && report.contains("FAILED (failures=1)")
+    } else {
+        success && last_line == Some("OK")
+    }
+}
+
 // The fixture uses unittest cases so the same tests run without a pytest installation.
 fn run_suite(repo: &Canonical, tree: &str, suite: &str, red: bool) {
     let dir = tempdir().unwrap();
@@ -207,15 +223,10 @@ fn run_suite(repo: &Canonical, tree: &str, suite: &str, red: bool) {
         .output()
         .unwrap();
     let report = String::from_utf8_lossy(&out.stderr);
-    assert!(report.contains("Ran 1 test"), "{report}");
-    if red {
-        assert!(
-            !out.status.success() && report.contains("FAILED (failures=1)"),
-            "{report}"
-        );
-    } else {
-        assert!(out.status.success(), "{report}");
-    }
+    assert!(
+        suite_report_matches(out.status.success(), &report, red),
+        "{report}"
+    );
 }
 
 #[derive(Default)]
@@ -456,4 +467,17 @@ fn run_flow(late: bool) {
         run_suite(&git, rev, "tests/acceptance", false);
     }
     run_suite(&git, MAIN_REF, "tests/e2e", false);
+}
+
+#[test]
+fn suite_report_rejects_skipped_unittest_output() {
+    let ok = ".\n----------------------------------------------------------------------\nRan 1 test in 0.001s\n\nOK\n";
+    let skipped = "s\n----------------------------------------------------------------------\nRan 1 test in 0.001s\n\nOK (skipped=1)\n";
+    let failed = "F\n----------------------------------------------------------------------\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n";
+
+    assert!(suite_report_matches(true, ok, false));
+    assert!(!suite_report_matches(true, skipped, false));
+    assert!(!suite_report_matches(false, ok, false));
+    assert!(suite_report_matches(false, failed, true));
+    assert!(!suite_report_matches(true, failed, true));
 }
