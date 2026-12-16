@@ -322,6 +322,9 @@ fn pyproject_toml_rejects_bom_and_toml_1_1_extensions_like_tomllib() {
     let esc_escape = br#"tool.pytest.ini_options = {addopts = "\eq"}"#;
     let inline_nl = b"tool.pytest.ini_options = {\naddopts = \"-q\"\n}";
     let no_seconds = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 12:30\n";
+    // Python's datetime has no leap second and no year 0, on every supported version.
+    let leap_second = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 23:59:60\n";
+    let year_zero = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nd = 0000-01-01\n";
 
     // Any difference where one side is rejected by Python tomllib (TOML 1.0) counts as a change.
     for rejected in [
@@ -331,6 +334,8 @@ fn pyproject_toml_rejects_bom_and_toml_1_1_extensions_like_tomllib() {
         &esc_escape[..],
         &inline_nl[..],
         &no_seconds[..],
+        &leap_second[..],
+        &year_zero[..],
     ] {
         assert!(
             p::pyproject_protected_change(Some(base), Some(rejected)),
@@ -352,6 +357,8 @@ fn pyproject_toml_rejects_bom_and_toml_1_1_extensions_like_tomllib() {
     // Control cases: whitespace-only change and unprotected value change stay false; protected change is true.
     let ws = br#"tool.pytest.ini_options = {  addopts = "-q"  }
 "#;
+    let edges = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 23:59:59\nd = 0001-01-01\n";
+    assert!(!p::pyproject_protected_change(Some(base), Some(edges)));
     let other_changed =
         b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.ruff]\nline-length = 100\n";
     let value_changed = br#"tool.pytest.ini_options = {addopts = "-v"}"#;

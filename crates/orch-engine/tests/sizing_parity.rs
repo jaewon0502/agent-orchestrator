@@ -325,6 +325,9 @@ fn pyproject_dependency_change_rejects_bom_and_toml_1_1_extensions_like_tomllib(
     let esc_escape = br#"tool.pytest.ini_options = {addopts = "\eq"}"#;
     let inline_nl = b"tool.pytest.ini_options = {\naddopts = \"-q\"\n}";
     let no_seconds = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 12:30\n";
+    // Python's datetime has no leap second and no year 0, on every supported version.
+    let leap_second = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 23:59:60\n";
+    let year_zero = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nd = 0000-01-01\n";
 
     for rejected in [
         &trailing_comma[..],
@@ -333,6 +336,8 @@ fn pyproject_dependency_change_rejects_bom_and_toml_1_1_extensions_like_tomllib(
         &esc_escape[..],
         &inline_nl[..],
         &no_seconds[..],
+        &leap_second[..],
+        &year_zero[..],
     ] {
         assert!(
             z::pyproject_dependency_change(Some(base), Some(rejected)),
@@ -352,6 +357,8 @@ fn pyproject_dependency_change_rejects_bom_and_toml_1_1_extensions_like_tomllib(
 
     let ws = br#"tool.pytest.ini_options = {  addopts = "-q"  }
 "#;
+    let edges = b"tool.pytest.ini_options = {addopts = \"-q\"}\n[tool.other]\nt = 23:59:59\nd = 0001-01-01\n";
+    assert!(!z::pyproject_dependency_change(Some(base), Some(edges)));
     let value_changed = br#"tool.pytest.ini_options = {addopts = "-v"}"#;
     let dep_changed =
         b"tool.pytest.ini_options = {addopts = \"-q\"}\n[project]\ndependencies = [\"httpx\"]\n";

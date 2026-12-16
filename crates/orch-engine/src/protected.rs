@@ -1415,12 +1415,17 @@ fn is_toml_1_0_syntax(text: &str) -> bool {
     stack.is_empty()
 }
 
-/// TOML 1.0.0 requires seconds on every time or datetime; TOML 1.1 made `second` optional.
-fn has_v1_1_time_without_seconds(value: &toml::Value) -> bool {
+/// A date or time `tomllib` refuses: TOML 1.0.0 requires seconds on every time (TOML 1.1
+/// made `second` optional), and on every supported Python `datetime` has no year 0 and no
+/// second 60, both of which the `toml` crate reads.
+fn has_time_tomllib_refuses(value: &toml::Value) -> bool {
     match value {
-        toml::Value::Datetime(dt) => dt.time.is_some_and(|t| t.second.is_none()),
-        toml::Value::Array(items) => items.iter().any(has_v1_1_time_without_seconds),
-        toml::Value::Table(map) => map.values().any(has_v1_1_time_without_seconds),
+        toml::Value::Datetime(dt) => {
+            dt.date.is_some_and(|d| d.year == 0)
+                || dt.time.is_some_and(|t| t.second.is_none_or(|s| s >= 60))
+        }
+        toml::Value::Array(items) => items.iter().any(has_time_tomllib_refuses),
+        toml::Value::Table(map) => map.values().any(has_time_tomllib_refuses),
         _ => false,
     }
 }
@@ -1432,7 +1437,7 @@ pub(crate) fn parse_toml_v1_0(bytes: &[u8]) -> Option<toml::Table> {
         return None;
     }
     let table: toml::Table = toml::from_str(text).ok()?;
-    if table.values().any(has_v1_1_time_without_seconds) {
+    if table.values().any(has_time_tomllib_refuses) {
         return None;
     }
     Some(table)
