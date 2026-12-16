@@ -247,7 +247,10 @@ impl MockEngine {
         Self::build(scenario, None)
     }
 
-    fn build(scenario: Scenario, name: Option<&str>) -> Result<Self, ScenarioError> {
+    fn build(mut scenario: Scenario, name: Option<&str>) -> Result<Self, ScenarioError> {
+        if scenario.snapshot.contract_version == "current" {
+            scenario.snapshot.contract_version = orch_contract::CONTRACT_VERSION.to_owned();
+        }
         check_limit_rows(&scenario).map_err(|(account, reason)| ScenarioError::LimitRow {
             scenario: name.map(str::to_owned),
             account,

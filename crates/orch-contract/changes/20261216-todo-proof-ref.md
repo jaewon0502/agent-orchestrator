@@ -34,16 +34,18 @@ shape (comment 7770791717).
   or with `null` is refused by the old reader; the new reader takes an old row, `null` and a
   value; a ref missing either key, with another key or an unknown milestone is refused. The
   generic round trip covers `ProofFailedRef` and the new default.
-- Mock: `s4_proof_failed` advertises `2.4` (`CONTRACT_VERSION`) in `hello()` and `snapshot()`, and
-  its two `proof_failed` rows carry their bundle, version 1 `b1` and version 2 `b2` (`M1`); the
-  `fyi` note of `brief_away` (`G3`, only `Enter` to the proof) and every scenario whose
-  `contract_version` differs from `CONTRACT_VERSION` omit the `proof` key in both `todo_upsert`
-  and `snapshot()`. `orch-mock` checks over every scenario that any row carrying `proof` comes from
-  a scenario whose `contract_version` matches `CONTRACT_VERSION`, that a `proof_failed` row has a
-  ref exactly when it carries `proof_rerun` or `proof_fix_card`, that the ref names a bundle the
-  scenario announces for the row's goal and milestone, and that every scripted `proof_rerun` and
-  `proof_fix_card` names the ref of a row of the item it answers; the `s4_proof_failed` flow test
-  now checks `CONTRACT_VERSION` parity and takes both bundle ids from the rows.
+- Mock: `s4_proof_failed` sets `snapshot.contract_version` to `"current"`, which `MockEngine`
+  resolves to `CONTRACT_VERSION` on load so `hello()` and `snapshot()` match the current contract
+  even as later additive notes bump the minor version; its two `proof_failed` rows carry their
+  bundle, version 1 `b1` and version 2 `b2` (`M1`). The `fyi` note of `brief_away` (`G3`, only
+  `Enter` to the proof) and every scenario whose `contract_version` differs from `CONTRACT_VERSION`
+  omit the `proof` key in both `todo_upsert` and `snapshot()`. `orch-mock` checks over every
+  scenario that any row carrying `proof` comes from a scenario whose resolved `contract_version`
+  matches `CONTRACT_VERSION`, that a `proof_failed` row has a ref exactly when it carries
+  `proof_rerun` or `proof_fix_card`, that the ref names a bundle the scenario announces for the
+  row's goal and milestone, and that every scripted `proof_rerun` and `proof_fix_card` names the
+  ref of a row of the item it answers; the `s4_proof_failed` flow test now checks
+  `CONTRACT_VERSION` parity and takes both bundle ids from the rows.
 
 Why additive: a new struct and a new `Option` field with a default, and nothing that decoded
 before is refused. Rows without a ref are what every engine sends today, and an older screen

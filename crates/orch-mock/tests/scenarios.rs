@@ -226,7 +226,11 @@ fn a_proof_failed_row_names_its_bundle_exactly_when_it_offers_a_rerun_or_a_fix()
     for name in scenario_names().unwrap() {
         let path = orch_mock::scenario_dir().join(format!("{name}.json"));
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let contract_version = s(v["snapshot"].as_object().unwrap(), "contract_version").unwrap();
+        let resolved_version = MockEngine::load(&name)
+            .unwrap()
+            .state()
+            .contract_version
+            .clone();
         let mut objects = Vec::new();
         walk(&v, &mut objects);
         // Every bundle the scenario announces: `proof_ready` events and `ProofBundle` answers.
@@ -274,8 +278,8 @@ fn a_proof_failed_row_names_its_bundle_exactly_when_it_offers_a_rerun_or_a_fix()
             // §27.1 '판 고정 뒤 더한 칸': `proof` is only sent when the connection's contract
             // version matches `CONTRACT_VERSION` (not merely `same_major`).
             assert_eq!(
-                contract_version, CONTRACT_VERSION,
-                "{name}: {item} carries a proof ref while advertising {contract_version} instead of {CONTRACT_VERSION}"
+                resolved_version, CONTRACT_VERSION,
+                "{name}: {item} carries a proof ref while advertising {resolved_version} instead of {CONTRACT_VERSION}"
             );
             let goal = s(m["target"].as_object().unwrap(), "id").unwrap();
             let (milestone, bundle) = (
