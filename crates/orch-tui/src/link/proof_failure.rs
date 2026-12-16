@@ -187,7 +187,9 @@ impl<C: EngineClient> EngineLink<C> {
             request.item_id.as_deref().ok_or(invalid)?,
         )
         .ok_or(invalid)?;
-        if self.failed_proof_id(row) != Some(bundle_id)
+        if request.expect.merge_id.is_some()
+            || request.expect.blueprint.is_some()
+            || self.failed_proof_id(row) != Some(bundle_id)
             || !matches!(confirmation, Confirmation::Optional)
             || row
                 .actions

@@ -1,6 +1,7 @@
 //! A proof decision needs both the displayed failure and its live milestone signal (§27.5).
 use orch_contract::{
-    ActionParams, ActionRequest, ActionStatus, Expect, Milestone, TodoItem, Urgency, UxEventBody,
+    ActionParams, ActionRequest, ActionStatus, BlueprintRef, Expect, Milestone, TodoItem, Urgency,
+    UxEventBody,
 };
 use orch_mock::{MockEngine, Scenario, ScriptStep, scenario_dir};
 use orch_tui::link::{
@@ -117,6 +118,39 @@ fn raw_proof_actions_require_a_current_row_version_and_bundle() {
     }
     assert!(link.client_mut().requests().is_empty());
     assert_eq!(link.act(&valid).unwrap().status, ActionStatus::Accepted);
+}
+
+#[test]
+fn unrelated_expectations_do_not_consume_the_live_proof_signal() {
+    let mut link = official();
+    let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+    for params in [
+        ActionParams::ProofRerun {
+            bundle_id: "b1".into(),
+        },
+        ActionParams::ProofFixCard {
+            bundle_id: "b1".into(),
+        },
+    ] {
+        let mut request = rerun(&row, "b1");
+        request.action = params.action();
+        request.params = params;
+        request.expect.merge_id = Some("M1".into());
+        assert_eq!(link.act(&request), Err(LinkError::InvalidAction));
+        request.expect.merge_id = None;
+        request.expect.blueprint = Some(BlueprintRef {
+            goal_id: row.target.as_ref().unwrap().id.clone(),
+            version: 1,
+            hash: "unrelated".into(),
+        });
+        assert_eq!(link.act(&request), Err(LinkError::InvalidAction));
+    }
+    assert!(link.client_mut().requests().is_empty());
+    assert_eq!(link.failed_proof_id(&row), Some("b1"));
+    assert_eq!(
+        link.act(&rerun(&row, "b1")).unwrap().status,
+        ActionStatus::Accepted
+    );
 }
 
 #[test]

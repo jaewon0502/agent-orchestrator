@@ -177,7 +177,10 @@ fn invalid_selectors_stay_local_and_untrusted_output_cannot_drop_its_taint() {
     for bad in [
         ProofTarget::Goal("C00009", None),
         ProofTarget::Card("G7"),
+        ProofTarget::Goal("G07", None),
+        ProofTarget::Card("C000009"),
         ProofTarget::Bundle(" "),
+        ProofTarget::Bundle("bundle\n7"),
     ] {
         assert_eq!(link.proof(bad), Err(LinkError::InvalidAction));
     }

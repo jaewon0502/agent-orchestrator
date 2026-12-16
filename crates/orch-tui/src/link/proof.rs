@@ -3,7 +3,7 @@ use super::{EngineLink, LinkError};
 use orch_client::EngineClient;
 use orch_contract::{
     DisplayText, Milestone, ProofBundle, ProofKind, TextOrigin,
-    ids::{Kind, parse_id},
+    ids::{Kind, parse_canonical_id, parse_id},
 };
 use serde_json::json;
 use std::collections::HashSet;
@@ -46,14 +46,18 @@ impl<C: EngineClient> EngineLink<C> {
     pub fn proof(&mut self, target: ProofTarget<'_>) -> Result<ProofBundle, LinkError> {
         let args = match target {
             ProofTarget::Bundle(id) if valid_id(id) => json!({"bundle_id":id}),
-            ProofTarget::Goal(id, milestone) if parse_id(id, Some(Kind::Goal)).is_ok() => {
+            // Replies echo the canonical spelling. Reject aliases before the query so a
+            // matching reply cannot look like a result for a different target.
+            ProofTarget::Goal(id, milestone)
+                if parse_canonical_id(id, Some(Kind::Goal)).is_ok() =>
+            {
                 let mut args = json!({"goal_id":id});
                 if let Some(m) = milestone {
                     args["milestone"] = json!(m);
                 }
                 args
             }
-            ProofTarget::Card(id) if parse_id(id, Some(Kind::Card)).is_ok() => {
+            ProofTarget::Card(id) if parse_canonical_id(id, Some(Kind::Card)).is_ok() => {
                 json!({"card_id":id})
             }
             _ => return Err(LinkError::InvalidAction),
