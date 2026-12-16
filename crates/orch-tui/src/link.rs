@@ -15,6 +15,7 @@ mod doctor;
 mod feedback;
 mod folder;
 mod peek;
+mod screenshot;
 mod session;
 mod settings;
 mod validate;
@@ -31,6 +32,8 @@ pub use peek::LivePeek;
 pub use session::ExitChoice;
 use validate::{Confirmation, Pending};
 pub use watch::{ForegroundFrame, ForegroundWatch};
+
+pub use screenshot::{ProofOpen, VerifiedProofPath};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkError {
@@ -253,12 +256,22 @@ impl<C: EngineClient> EngineLink<C> {
         request: &ActionRequest,
         menu: Option<&ActionSpec>,
     ) -> Result<ActionResponse, LinkError> {
+        self.act_checked(request, menu, None)
+    }
+
+    fn act_checked(
+        &mut self,
+        request: &ActionRequest,
+        menu: Option<&ActionSpec>,
+        screenshot: Option<&std::path::Path>,
+    ) -> Result<ActionResponse, LinkError> {
         let current = self.snapshot().ok_or(LinkError::Offline)?;
         if !self.writable() {
             return Err(LinkError::ReadOnly);
         }
         if request.request_id.trim().is_empty()
             || request.action == ActionKind::Confirm
+            || (request.action == ActionKind::ProofOpen) != screenshot.is_some()
             || request.action != request.params.action()
             || request
                 .expect
@@ -290,6 +303,14 @@ impl<C: EngineClient> EngineLink<C> {
         let confirmation = self.setting_confirmation(request, minimum)?;
         if let ActionParams::Phase0Start { folder_choice, .. } = &request.params {
             self.check_start_folder(folder_choice)?;
+        }
+        if let Some(expected) = screenshot {
+            let response = self.send(request, Confirmation::Never, None)?;
+            if !screenshot::matches_file(&response, expected) {
+                self.disconnect();
+                return Err(LinkError::Protocol);
+            }
+            return Ok(response);
         }
         let feedback_goal = match &request.params {
             ActionParams::FeedbackSubmit { goal_id, .. } => Some(goal_id.as_str()),
@@ -353,6 +374,11 @@ impl<C: EngineClient> EngineLink<C> {
         let response = self.receive(reply)?;
         if response.request_id != request.request_id
             || !confirmation.allows(&response)
+            || (request.action != ActionKind::ProofOpen
+                && matches!(
+                    response.result,
+                    Some(orch_contract::ActionResult::ProofFilePath { .. })
+                ))
             || (response.status == ActionStatus::NeedsConfirm) != response.challenge.is_some()
             || response.challenge.as_ref().is_some_and(|c| {
                 c.op != request.action
