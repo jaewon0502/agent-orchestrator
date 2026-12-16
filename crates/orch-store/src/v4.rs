@@ -523,10 +523,11 @@ pub fn ledger_tokens_by_role(
 
 // ------------------------------------------------------------------------------- merges.revert_of
 
-/// SQL for a `merges` row (alias `m`) that never recorded a commit of its own: a DN-35
-/// `close_in_main` row settles as `merged` without passing `committing`, so both SHAs stay
-/// `NULL`. There is nothing to undo, so undo listing and revert insertion both leave it out.
-const CLOSED_WITHOUT_COMMIT: &str = "(m.candidate_sha IS NULL AND m.expected_old_sha IS NULL)";
+/// SQL for a `merges` row (alias `m`) that lacks a complete landed-commit SHA pair: a DN-35
+/// `close_in_main` row settles as `merged` without passing `committing` (both SHAs `NULL`),
+/// and synthetic/partial rows missing either SHA likewise cannot be safely undone. Undo listing
+/// and revert insertion both require both `candidate_sha` and `expected_old_sha` to be present.
+const CLOSED_WITHOUT_COMMIT: &str = "(m.candidate_sha IS NULL OR m.expected_old_sha IS NULL)";
 
 /// A revert merge row to insert into `merges`.
 #[derive(Clone, Debug)]

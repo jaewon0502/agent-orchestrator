@@ -570,11 +570,14 @@ fn undo_order_follows_landing_time_and_skips_merges_without_a_commit() {
         ("C3", "c"),
         ("C4", "d"),
         ("C5", "e"),
+        ("C6", "f"),
+        ("C7", "g"),
     ] {
         seed_lineage_and_card(&mut conn, "R1", "G1", "L1", card, slug);
     }
     // Queued M1 then M2, but M2 landed first. M3 closed as already in main (DN-35): merged
-    // with no SHAs. M4 and M5 landed at the same moment; M5 was inserted later.
+    // with no SHAs. M4 and M5 landed at the same moment; M5 was inserted later. M6 and M7
+    // carry only one of the two SHAs and must likewise be excluded from undo and revert.
     orch_store::write(&mut conn, |tx| {
         for (id, card, cand, old, enq, at) in [
             ("M1", "C1", Some("c1"), Some("c2"), 110.0, 130.0),
@@ -582,6 +585,8 @@ fn undo_order_follows_landing_time_and_skips_merges_without_a_commit() {
             ("M3", "C3", None, None, 112.0, 140.0),
             ("M4", "C4", Some("c4"), Some("c1"), 113.0, 150.0),
             ("M5", "C5", Some("c5"), Some("c4"), 114.0, 150.0),
+            ("M6", "C6", Some("c6"), None, 115.0, 155.0),
+            ("M7", "C7", None, Some("o7"), 116.0, 156.0),
         ] {
             tx.execute(
                 "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, \
@@ -609,13 +614,15 @@ fn undo_order_follows_landing_time_and_skips_merges_without_a_commit() {
         status: "queued",
         now: 160.0,
     };
-    assert!(matches!(
-        orch_store::write(&mut conn, |tx| v4::insert_revert_merge(
-            tx,
-            &revert("R3", "C3", "M3")
-        )),
-        Err(StoreError::Invalid(_))
-    ));
+    for (rev_id, card, of) in [("R3", "C3", "M3"), ("R6", "C6", "M6"), ("R7", "C7", "M7")] {
+        assert!(matches!(
+            orch_store::write(&mut conn, |tx| v4::insert_revert_merge(
+                tx,
+                &revert(rev_id, card, of)
+            )),
+            Err(StoreError::Invalid(_))
+        ));
+    }
     orch_store::write(&mut conn, |tx| {
         v4::insert_revert_merge(tx, &revert("R1x", "C1", "M1"))
     })
