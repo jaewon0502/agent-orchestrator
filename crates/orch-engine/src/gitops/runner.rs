@@ -435,30 +435,7 @@ impl Git {
             }
         };
         let outcome = collect(child, opts.input, limit);
-        match outcome {
-            Collected::Done {
-                status,
-                stdout,
-                stderr,
-            } => {
-                let rc = returncode(status);
-                if !opts.ok.contains(&rc) {
-                    return Err(GitError::new(argv, rc, &stderr, None));
-                }
-                Ok(GitResult {
-                    argv,
-                    returncode: rc,
-                    stdout,
-                    stderr,
-                })
-            }
-            Collected::TimedOut { stderr } => Err(GitError::new(
-                argv,
-                -9,
-                &stderr,
-                Some(GitNote::TimedOut(limit)),
-            )),
-        }
+        finish_run(argv, opts.ok, limit, outcome)
     }
 
     /// `git patch-id --verbatim` of a diff (`--stable` before git 2.40, which ignores
@@ -489,8 +466,8 @@ impl Git {
 enum Collected {
     Done {
         status: ExitStatus,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
+        stdout: io::Result<Vec<u8>>,
+        stderr: io::Result<Vec<u8>>,
     },
     TimedOut {
         stderr: Vec<u8>,
@@ -498,16 +475,67 @@ enum Collected {
 }
 
 enum Event {
-    Stdout(Vec<u8>),
-    Stderr(Vec<u8>),
-    Exited(io::Result<ExitStatus>),
+    Stdout(io::Result<Vec<u8>>),
+    Stderr(io::Result<Vec<u8>>),
+    Exited,
+}
+
+fn finish_run(
+    argv: Vec<OsString>,
+    ok: &[i32],
+    limit: Duration,
+    outcome: Collected,
+) -> Result<GitResult, GitError> {
+    match outcome {
+        Collected::Done {
+            status,
+            stdout,
+            stderr,
+        } => {
+            let rc = returncode(status);
+            if !ok.contains(&rc) {
+                let err_bytes = stderr.unwrap_or_default();
+                return Err(GitError::new(argv, rc, &err_bytes, None));
+            }
+            let stderr = stderr.map_err(|e| {
+                GitError::new(
+                    argv.clone(),
+                    -1,
+                    b"",
+                    Some(GitNote::Other(format!("failed to read git stderr: {e}"))),
+                )
+            })?;
+            let stdout = stdout.map_err(|e| {
+                GitError::new(
+                    argv.clone(),
+                    -1,
+                    &stderr,
+                    Some(GitNote::Other(format!("failed to read git stdout: {e}"))),
+                )
+            })?;
+            Ok(GitResult {
+                argv,
+                returncode: rc,
+                stdout,
+                stderr,
+            })
+        }
+        Collected::TimedOut { stderr } => Err(GitError::new(
+            argv,
+            -9,
+            &stderr,
+            Some(GitNote::TimedOut(limit)),
+        )),
+    }
 }
 
 /// Feeds stdin and reads both pipes until git exits and closes them, or the deadline
 /// passes; then kills the group and waits [`KILL_WAIT`] for what stderr held.
+///
+/// Observes child exit via [`wait_exited`] (`WNOWAIT`) and reaps with `child.wait()` only
+/// after the loop ends, so `kill_group(pid)` can never signal a reused PID.
 fn collect(mut child: Child, input: Option<&[u8]>, limit: Duration) -> Collected {
     let pid = child.id();
-    let (tx, rx) = mpsc::channel::<Event>();
     if let (Some(mut stdin), Some(data)) = (child.stdin.take(), input) {
         let data = data.to_vec();
         // A git that exits without reading stdin closes the pipe; that is not an error.
@@ -515,72 +543,129 @@ fn collect(mut child: Child, input: Option<&[u8]>, limit: Duration) -> Collected
             let _ = stdin.write_all(&data);
         });
     }
-    let reader = |pipe: Option<Box<dyn Read + Send>>, wrap: fn(Vec<u8>) -> Event| {
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .map(|p| Box::new(p) as Box<dyn Read + Send>);
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .map(|p| Box::new(p) as Box<dyn Read + Send>);
+    collect_pipes(
+        stdout_pipe,
+        stderr_pipe,
+        move || wait_exited(pid),
+        || kill_group(pid),
+        |exited| {
+            if exited {
+                child.wait()
+            } else {
+                // Past KILL_WAIT without exit: kill_group will never run again, so reap
+                // asynchronously without blocking the caller further.
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                Err(io::Error::other("child did not exit before kill wait"))
+            }
+        },
+        limit,
+    )
+}
+
+fn collect_pipes<W, K, R>(
+    stdout_pipe: Option<Box<dyn Read + Send>>,
+    stderr_pipe: Option<Box<dyn Read + Send>>,
+    wait_exit: W,
+    mut kill: K,
+    reap: R,
+    limit: Duration,
+) -> Collected
+where
+    W: FnOnce() + Send + 'static,
+    K: FnMut(),
+    R: FnOnce(bool) -> io::Result<ExitStatus>,
+{
+    let (tx, rx) = mpsc::channel::<Event>();
+    let reader = |pipe: Option<Box<dyn Read + Send>>, wrap: fn(io::Result<Vec<u8>>) -> Event| {
         let tx = tx.clone();
         thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            let _ = tx.send(wrap(buf));
+            let res = match pipe {
+                Some(mut p) => p.read_to_end(&mut buf).map(|_| buf),
+                None => Ok(buf),
+            };
+            let _ = tx.send(wrap(res));
         });
     };
-    reader(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        Event::Stdout,
-    );
-    reader(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        Event::Stderr,
-    );
+    reader(stdout_pipe, Event::Stdout);
+    reader(stderr_pipe, Event::Stderr);
     let txw = tx.clone();
     thread::spawn(move || {
-        let _ = txw.send(Event::Exited(child.wait()));
+        wait_exit();
+        let _ = txw.send(Event::Exited);
     });
     drop(tx);
 
-    let (mut stdout, mut stderr, mut status) = (None, None, None);
+    let (mut stdout, mut stderr, mut exited) = (None, None, false);
     let deadline = Instant::now() + limit;
     let mut timed_out = false;
-    while stdout.is_none() || stderr.is_none() || status.is_none() {
+    while stdout.is_none() || stderr.is_none() || !exited {
         let left = if timed_out {
             KILL_WAIT
         } else {
             deadline.saturating_duration_since(Instant::now())
         };
         match rx.recv_timeout(left) {
-            Ok(Event::Stdout(b)) => stdout = Some(b),
-            Ok(Event::Stderr(b)) => stderr = Some(b),
-            Ok(Event::Exited(s)) => status = Some(s),
+            Ok(Event::Stdout(r)) => stdout = Some(r),
+            Ok(Event::Stderr(r)) => stderr = Some(r),
+            Ok(Event::Exited) => exited = true,
             Err(RecvTimeoutError::Timeout) if !timed_out => {
                 timed_out = true;
-                kill_group(pid);
+                kill();
             }
             Err(_) => break,
         }
     }
+    // Reap only after the loop exits so `kill` can never target a reused PID.
+    let status = reap(exited);
     if timed_out {
         return Collected::TimedOut {
-            stderr: stderr.unwrap_or_default(),
+            stderr: stderr.and_then(Result::ok).unwrap_or_default(),
         };
     }
     match status {
-        Some(Ok(status)) => Collected::Done {
+        Ok(status) => Collected::Done {
             status,
-            stdout: stdout.unwrap_or_default(),
-            stderr: stderr.unwrap_or_default(),
+            stdout: stdout.unwrap_or_else(|| Ok(Vec::new())),
+            stderr: stderr.unwrap_or_else(|| Ok(Vec::new())),
         },
-        _ => Collected::Done {
+        Err(_) => Collected::Done {
             status: ExitStatus::from_raw(0x7f00),
-            stdout: stdout.unwrap_or_default(),
-            stderr: stderr.unwrap_or_default(),
+            stdout: stdout.unwrap_or_else(|| Ok(Vec::new())),
+            stderr: stderr.unwrap_or_else(|| Ok(Vec::new())),
         },
+    }
+}
+
+/// Blocks until the child has exited, leaving it a zombie (its pid stays taken).
+pub(super) fn wait_exited(pid: u32) {
+    // `id_t` is an unsigned 32-bit pid on every platform the engine builds for.
+    let id: libc::id_t = pid;
+    loop {
+        // SAFETY: an all-zero siginfo_t is a valid value to hand to waitid, which fills it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: plain syscall on our own child; WNOWAIT leaves it to Child::wait to reap.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if r == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return;
+        }
     }
 }
 
@@ -701,5 +786,125 @@ fn trim_zeros(s: &str) -> String {
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
     } else {
         s.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    struct PartialThenError {
+        first: Option<Vec<u8>>,
+    }
+
+    impl Read for PartialThenError {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(chunk) = self.first.take() {
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "simulated read error",
+                ))
+            }
+        }
+    }
+
+    struct WaitUntilReleased {
+        rx: mpsc::Receiver<()>,
+    }
+
+    impl Read for WaitUntilReleased {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            let _ = self.rx.recv();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn stdout_read_error_after_partial_record_fails_even_on_exit_zero() {
+        let record = b":100644 100644 1111111 2222222 M\0a.txt\0".to_vec();
+        let outcome = collect_pipes(
+            Some(Box::new(PartialThenError {
+                first: Some(record),
+            })),
+            None,
+            || {},
+            || panic!("must not kill"),
+            |exited| {
+                assert!(exited);
+                Ok(ExitStatus::from_raw(0))
+            },
+            Duration::from_secs(5),
+        );
+        let err = finish_run(
+            vec![OsString::from("git"), OsString::from("diff-tree")],
+            &[0],
+            Duration::from_secs(5),
+            outcome,
+        )
+        .expect_err("partial stdout read error must fail even when git exited 0");
+        assert_eq!(err.returncode, -1);
+        assert!(matches!(
+            err.note,
+            Some(GitNote::Other(ref s)) if s.contains("stdout")
+        ));
+    }
+
+    #[test]
+    fn stderr_read_error_fails_even_on_exit_zero() {
+        let outcome = collect_pipes(
+            None,
+            Some(Box::new(PartialThenError { first: None })),
+            || {},
+            || panic!("must not kill"),
+            |_| Ok(ExitStatus::from_raw(0)),
+            Duration::from_secs(5),
+        );
+        let err = finish_run(
+            vec![OsString::from("git"), OsString::from("status")],
+            &[0],
+            Duration::from_secs(5),
+            outcome,
+        )
+        .expect_err("stderr read error must fail even when git exited 0");
+        assert_eq!(err.returncode, -1);
+        assert!(matches!(
+            err.note,
+            Some(GitNote::Other(ref s)) if s.contains("stderr")
+        ));
+    }
+
+    #[test]
+    fn timeout_kills_before_child_is_reaped() {
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (release_tx, release_rx) = mpsc::channel();
+        let events_wait = Arc::clone(&events);
+        let events_kill = Arc::clone(&events);
+        let events_reap = Arc::clone(&events);
+
+        let outcome = collect_pipes(
+            Some(Box::new(WaitUntilReleased { rx: release_rx })),
+            None,
+            move || {
+                events_wait.lock().unwrap().push("wait_exit");
+            },
+            move || {
+                events_kill.lock().unwrap().push("kill");
+                let _ = release_tx.send(());
+            },
+            move |exited| {
+                assert!(exited);
+                events_reap.lock().unwrap().push("reap");
+                Ok(ExitStatus::from_raw(0))
+            },
+            Duration::from_millis(30),
+        );
+        assert!(matches!(outcome, Collected::TimedOut { .. }));
+        assert_eq!(*events.lock().unwrap(), vec!["wait_exit", "kill", "reap"]);
     }
 }
