@@ -270,6 +270,16 @@ pub struct PremiseReport {
     pub weakens_acceptance: bool,
 }
 
+/// DESIGN.md §27.4 `ProofFailedRef`: the bundle a `proof_failed` row is about, so a screen sends
+/// `proof_rerun{bundle_id}` and `proof_fix_card{bundle_id}` from the row alone, also after it
+/// connects again (change note `20261216-todo-proof-ref.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofFailedRef {
+    pub bundle_id: String,
+    pub milestone: Milestone,
+}
+
 /// DESIGN.md §27.4 `TodoItem`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,6 +303,11 @@ pub struct TodoItem {
     pub one_way: Vec<OneWayFlag>,
     #[serde(default)]
     pub package: Option<PackageRequest>,
+    /// Added after the contract was fixed, so `None` writes no key: a peer built before it
+    /// refuses the key, `null` included. The engine sends a value only to a peer whose
+    /// `contract_version` is its own (§27.1 '판 고정 뒤 더한 칸').
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<ProofFailedRef>,
 }
 
 /// DESIGN.md §27.4 `TodoBoard`.

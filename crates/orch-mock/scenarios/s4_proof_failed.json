@@ -406,7 +406,11 @@
           ],
           "premise_report": null,
           "one_way": [],
-          "package": null
+          "package": null,
+          "proof": {
+            "bundle_id": "b1",
+            "milestone": "M1"
+          }
         }
       }
     },
@@ -745,7 +749,11 @@
             ],
             "premise_report": null,
             "one_way": [],
-            "package": null
+            "package": null,
+            "proof": {
+              "bundle_id": "b2",
+              "milestone": "M1"
+            }
           }
         }
       ]
