@@ -10,6 +10,9 @@ impl<C: EngineClient> EngineLink<C> {
         if path.trim().is_empty() || path.contains('\0') {
             return Err(LinkError::InvalidAction);
         }
+        // The resident engine may have a different working directory (§27.5).
+        let absolute = std::path::absolute(path).map_err(|_| LinkError::InvalidAction)?;
+        let path = absolute.to_str().ok_or(LinkError::InvalidAction)?;
         let reply = self.query("folder", &json!({ "path": path }))?;
         match serde_json::from_value::<FolderInfo>(reply) {
             Ok(info) if info.dirty_files.is_none_or(|n| n >= 0) => Ok(info),
