@@ -205,7 +205,7 @@ impl EngineClient for SocketClient {
     fn events(&mut self, since_seq: i64) -> Result<Vec<UxEvent>, ClientError> {
         let Some(sub) = self.subscription.as_mut() else {
             return if self.hello.is_some() && self.opening.is_none() {
-                Ok(Vec::new()) // A snapshot-only connection.
+                Ok(Vec::new()) // Connected without a subscription.
             } else {
                 Err(disconnected())
             };
@@ -239,7 +239,8 @@ impl EngineClient for SocketClient {
             let state = snapshot(&mut self.rpc(deadline)?, hello, deadline)?;
             return serde_json::to_value(state).map_err(|_| protocol());
         }
-        if !compatible(hello) || hello.level != SocketAccess::Operate {
+        // A foreign major still permits read-only queries at the peer's level (§27.1).
+        if hello.level != SocketAccess::Operate {
             return Err(ClientError::Protocol("query unavailable".into()));
         }
         args.insert("name".into(), name.into());

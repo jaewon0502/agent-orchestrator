@@ -275,8 +275,12 @@ fn an_initial_conflict_never_retries_and_a_handoff_retries_only_once() {
 }
 
 #[test]
-fn read_only_and_foreign_major_are_snapshot_only() {
-    for (level, version) in [("readonly", CONTRACT_VERSION), ("operate", "999.9")] {
+fn restricted_peers_without_a_stream_are_snapshot_only() {
+    for (level, version) in [
+        ("readonly", CONTRACT_VERSION),
+        ("readonly", "999.9"),
+        ("stop_only", "999.9"),
+    ] {
         exercise(
             |listener| {
                 let mut peer = Peer::hello(listener, level, version);
@@ -294,6 +298,52 @@ fn read_only_and_foreign_major_are_snapshot_only() {
                     Err(ClientError::Protocol(_))
                 ));
                 assert!(c.renew_lease().is_err());
+            },
+        );
+    }
+}
+
+#[test]
+fn foreign_major_keeps_operate_queries_but_no_stream_lease_or_actions() {
+    let version = "999.9";
+    let settings = json!({"rows": [], "clis": [], "promote": []});
+    exercise(
+        |listener| {
+            let mut peer = Peer::hello(listener, "operate", version);
+            peer.state(version, "foreground");
+            peer.closed();
+            let mut query = Peer::hello(listener, "operate", version);
+            query.expect("settings", "ux_query", json!({"name":"settings"}));
+            query.send(&ok("settings", settings.clone()));
+            query.closed();
+        },
+        |mut c| {
+            assert_eq!(c.snapshot().unwrap().contract_version, version);
+            assert_eq!(c.access(), Some(SocketAccess::Operate));
+            assert_eq!(c.query("settings", &json!({})).unwrap(), settings);
+            assert!(!c.subscribed());
+            assert!(!c.has_lease());
+            assert!(c.events(3).unwrap().is_empty());
+            assert!(c.renew_lease().is_err());
+            assert!(matches!(c.act(&stop()), Err(ClientError::Protocol(_))));
+        },
+    );
+}
+
+#[test]
+fn foreign_major_query_rechecks_peer_and_exact_version_before_sending() {
+    let version = "999.9";
+    for (level, next) in [("readonly", version), ("operate", "999.8")] {
+        exercise(
+            |listener| {
+                let mut peer = Peer::hello(listener, "operate", version);
+                peer.state(version, "foreground");
+                peer.closed();
+                Peer::hello(listener, level, next).closed();
+            },
+            |mut c| {
+                c.snapshot().unwrap();
+                assert_eq!(c.query("settings", &json!({})), Err(protocol()));
             },
         );
     }
