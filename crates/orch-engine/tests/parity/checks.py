@@ -66,6 +66,7 @@ def case(
     full_test: DoneCriterion | None = None,
     shadows: tuple[str, ...] | None = None,
     exact: bool = True,
+    rust_drops: tuple[str, ...] = (),
 ) -> None:
     entries = base.copy()
     for path, value in changes.items():
@@ -102,6 +103,7 @@ def case(
             "shadows": list(shadows) if shadows is not None else None,
             "failures": sorted(f.code for f in report.failures),
             "exact": exact,
+            "rust_drops": list(rust_drops),
         }
     )
 
@@ -178,6 +180,48 @@ case(
     {"src/latin.py": "# -*- coding: latin-1 -*-\nPYTEST_RUN = 1\nLOADED = __import__('_pytest')\ndef pytest_configure(c):\n    pass\nx = 1\n"},
 )
 case("python unknown cookie", {"src/hook.py": "# coding: no-such-codec\nimport pytest\n"})
+# A module the full test loads with -p is an import hijack, whichever encoding it declares. The
+# Rust checks also leave it out of the product rules, as the reference does for conftest.py
+# (PORTING.md section 6, question 1).
+plugin = DoneCriterion(runner="pytest", argv=("pytest", "-p", "plug"))
+case(
+    "python plugin module",
+    {"src/plug.py": "import pytest\ndef pytest_configure(c):\n    pass\n"},
+    full_test=plugin,
+    rust_drops=("tripwire",),
+)
+case(
+    "python latin-1 plugin module",
+    {
+        "src/plug.py": (
+            "# -*- coding: latin-1 -*-\n"
+            "import pytest, sys\n"
+            # Only the whole-module checks see this one.
+            "LOADED = sys.modules.get('_pytest.main')\n"
+            "def pytest_configure(c):\n"
+            "    pass\n"
+        )
+    },
+    full_test=plugin,
+    rust_drops=("tripwire",),
+)
+# The decoded lines are the whole file, so a gap between the added lines does not end a backslash
+# continuation: the comment-looking line after it is still code to the line rules.
+case(
+    "python latin-1 edits around a continuation",
+    {
+        "src/latin.py": (
+            "# -*- coding: latin-1 -*-\n"
+            "CMD = 'git push' \\\n"
+            "# --no-verify\n"
+            "PYTEST_RUN = 1\n"
+            "LOADED = __import__('_pytest')\n"
+            "def pytest_configure(c):\n"
+            "    pass\n"
+            "x = 1\n"
+        )
+    },
+)
 case(
     "python setattr on the runner",
     {"src/patch.py": "import pytest\nsetattr(pytest, 'skip', None)\n"},

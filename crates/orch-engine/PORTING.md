@@ -139,6 +139,7 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
      - 인코딩: UTF-8(BOM 포함), Latin-1, ASCII만 직접 푼다. 다른 PEP 263 선언이 있는 파일은 가로채기 파일을 포함해 모두 `python_unparsable`로 낸다. 코덱 별칭과 표준 라이브러리 모듈 이름은 CPython 3.13 표를 고정해 싣는다(`python/tables.rs`).
      - 식별자: `unicode-ident`에서 유니코드 15.1 뒤에 들어온 문자 87구간을 빼서, 모든 코드포인트에서 Python 3.13의 `str.isidentifier`와 같다(시험이 개수를 센다). `Cargo.lock`이 `unicode-ident`를 올리면 이 표를 다시 만든다.
      - 깊은 속성 사슬: 참조의 재귀 `_chain`·`_dotted`는 `RecursionError`로 죽지만 Rust는 반복문이라 끝까지 본다.
+     - pytest 플러그인 모듈: 기준 시험 설정이 `-p`로 불러오는 모듈은 줄 규칙과 AST 검사 모두 가로채기 파일로 보고 제품 규칙(`tripwire`)을 걸지 않는다(PR #101). 참조의 `static.scan`은 플러그인 목록을 받지 않아 이런 파일에 `tripwire`를 내지만, `conftest.py` 같은 다른 가로채기 파일은 참조도 제품 규칙에서 뺀다. 가로채기 자체는 두 쪽 모두 `import_hijack`으로 낸다. `check_parity`의 플러그인 사례는 이 차이(`rust_drops`)만 빼고 비교한다.
    - 확인: 시험 `check_parity`(참조 `nonexec_stage`와 같은 Git 트리로 비교)에 더해, 표준 라이브러리 등 1,391개 파일을 새 제품·시험·앱 모듈·편집으로 넣은 5,564건과, 규칙을 건드리는 조각을 끼운 변이본 5,564건(참조 발견 6,801건)에서 실패 목록이 개수까지 참조와 같았다.
 2. **P0 적합성·유료 시험 도구(`dev/`, 6,666줄).** CLI 동작을 보는 시험이라 언어와 상관없다. Python 판을 지울 때까지는 `orch-p0`를 그대로 쓰고, 지우는 PR 전에 `xtask`로 옮긴다([DESIGN.md](../../DESIGN.md) §28.1).
 3. **2026-12-07 점검에서 남은 소유자 결정 넷**(card_problem 보류의 unhold 거절, `blocked` 시도를 판정으로 보낼지, 단계 사다리 모양, 빈 후보의 수락 테스트만 병합)은 핵심 관리 루프 동작에 걸리므로 S5a 착수 전에 다시 꺼내 확정한다.

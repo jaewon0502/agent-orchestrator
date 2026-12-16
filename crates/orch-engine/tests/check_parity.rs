@@ -28,6 +28,9 @@ struct Case {
     failures: Vec<String>,
     /// The Rust result must equal the reference's; otherwise it may only leave some out.
     exact: bool,
+    /// Codes the Rust checks leave out on purpose (PORTING.md section 6, question 1): every
+    /// one of them, which the reference must report.
+    rust_drops: Vec<String>,
 }
 
 #[test]
@@ -75,11 +78,20 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
         )?;
         assert!(result.complete, "completeness of {}", case.name);
         result.failures.sort_unstable();
+        let mut expected = case.failures.clone();
+        for code in &case.rust_drops {
+            assert!(
+                expected.contains(code),
+                "{}: the reference reports no {code}",
+                case.name
+            );
+        }
+        expected.retain(|c| !case.rust_drops.contains(c));
         if case.exact {
-            assert_eq!(result.failures, case.failures, "{}", case.name);
+            assert_eq!(result.failures, expected, "{}", case.name);
         } else {
             // An incomplete inspection can find fewer failures, never other ones.
-            let mut rest = case.failures.clone();
+            let mut rest = expected;
             for code in &result.failures {
                 let at = rest.iter().position(|c| c == code);
                 assert!(at.is_some(), "{}: {code} beyond the reference", case.name);
