@@ -1,0 +1,598 @@
+//! The settings screen's rows (DESIGN.md §23.3, §27.10 `SettingRow`, §32.2): one row per
+//! [`SettingKey`], in the order of the §23.3 table (items 1 to 9), each with the value in force,
+//! the values it offers and what choosing each one does to the setting's strength.
+//!
+//! The grade is the engine's (§23.3 '보안 등급은 엔진이 코드로 정한다'): `weaken` asks for the
+//! human-only modal, `strengthen` and `neutral` for the plain one. A choice weakens when it lies
+//! further than the value in force along its key's weakening order: a higher API cap, API use
+//! `always`, approval `auto`, a smaller reserve, the API fallback on, landing on `main`, lighter
+//! Seed guardrails; the other way it strengthens. Any change of the run mode needs the
+//! human-only modal both ways (§23.3 item 4), so its other value is `weaken` as well. The
+//! choices of every other key are neutral (§32.2 for the quality keys, U17 and §23.3 item 2 for
+//! the save order and the pins).
+//!
+//! The values offered are each key's fixed steps and, for a number, the value in force when it
+//! is not one of them, so that keeping the value is always a choice. Their order is fixed: a
+//! row's choices do not move when its value changes. The Mock's `settings_default` scenario is
+//! these rows for the §32.2 defaults with a 20% reserve (`tests/settings_rows.rs`).
+//!
+//! `quota.save_order` offers the vendors with a subscription route connected. The contract has
+//! a label for `anthropic` and `google` only (`value.vendor.<vendor>`), so another vendor is
+//! not offered until it has one.
+
+use std::collections::BTreeMap;
+
+use orch_contract::{
+    MessageKey, MessageRef, RoleRouteView, Scalar, SettingKey, SettingOption, SettingRow,
+};
+
+use crate::policy::schema::Policy;
+
+/// The API daily caps offered, in dollars (§23.3 item 1, U11).
+pub const API_CAP_STEPS: [f64; 3] = [2.0, 5.0, 10.0];
+/// The reserves offered, in percent (§23.3 item 5).
+pub const RESERVE_STEPS: [i64; 5] = [0, 10, 20, 30, 50];
+/// The verify-share targets offered (§23.3 item 9, §26.12).
+pub const VERIFY_SHARE_STEPS: [f64; 4] = [0.5, 0.6, 0.7, 0.8];
+
+/// What the rows need besides the applied `policy.toml`.
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsInputs<'a> {
+    pub policy: &'a Policy,
+    /// Each role's routes in the snapshot's order (`Snapshot.orchestration.roles`): the
+    /// `parser.pins` choices.
+    pub roles: &'a [RoleRouteView],
+    /// The vendors with a subscription route connected: the `quota.save_order` choices.
+    pub vendors: &'a [String],
+}
+
+const NEUTRAL: &str = "neutral";
+const WEAKEN: &str = "weaken";
+const STRENGTHEN: &str = "strengthen";
+
+/// `weaken` past `current` on the weakening order, `strengthen` before it.
+fn grade<T: PartialOrd>(choice: T, current: T) -> &'static str {
+    if choice > current {
+        WEAKEN
+    } else if choice < current {
+        STRENGTHEN
+    } else {
+        NEUTRAL
+    }
+}
+
+fn message(key: MessageKey, args: &[(&str, Scalar)]) -> MessageRef {
+    MessageRef {
+        key,
+        args: args
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+        text_args: BTreeMap::new(),
+    }
+}
+
+fn choice(value: Scalar, label: MessageRef, security: &str) -> SettingOption {
+    SettingOption {
+        value,
+        label,
+        security: security.to_owned(),
+        entry: None,
+    }
+}
+
+fn row(key: SettingKey, value: Scalar, options: Vec<SettingOption>) -> SettingRow {
+    SettingRow {
+        key,
+        scope: None,
+        value,
+        options,
+        disabled_reason: None,
+        list: Vec::new(),
+        map: BTreeMap::new(),
+    }
+}
+
+/// A row of named values; `rank` is each value's place on the weakening order. With
+/// `any_change_weakens`, every value but the one in force is `weaken`.
+fn named(
+    key: SettingKey,
+    current: &str,
+    values: &[(&str, MessageKey, u8)],
+    any_change_weakens: bool,
+) -> SettingRow {
+    let now = values
+        .iter()
+        .find(|(v, _, _)| *v == current)
+        .map_or(0, |(_, _, rank)| *rank);
+    let options = values
+        .iter()
+        .map(|&(v, label, rank)| {
+            let security = if any_change_weakens {
+                if v == current { NEUTRAL } else { WEAKEN }
+            } else {
+                grade(rank, now)
+            };
+            choice(Scalar::Str(v.to_owned()), message(label, &[]), security)
+        })
+        .collect();
+    row(key, Scalar::Str(current.to_owned()), options)
+}
+
+/// An on/off row: the default first, then the other value. `on_weakens` puts on past off.
+fn toggle(key: SettingKey, current: bool, default: bool, on_weakens: bool) -> SettingRow {
+    let options = [default, !default]
+        .into_iter()
+        .map(|v| {
+            let label = if v {
+                MessageKey::ValueOn
+            } else {
+                MessageKey::ValueOff
+            };
+            let security = if on_weakens {
+                grade(v, current)
+            } else {
+                NEUTRAL
+            };
+            choice(Scalar::Bool(v), message(label, &[]), security)
+        })
+        .collect();
+    row(key, Scalar::Bool(current), options)
+}
+
+/// The steps with `current` among them, rising.
+fn with_current<T: PartialOrd + Copy>(steps: &[T], current: T) -> Vec<T> {
+    let mut all = steps.to_vec();
+    if !all.contains(&current) {
+        let at = all.iter().position(|s| *s > current).unwrap_or(all.len());
+        all.insert(at, current);
+    }
+    all
+}
+
+/// `value.percent` takes a whole percent.
+#[allow(clippy::cast_possible_truncation)]
+fn percent(share: f64) -> Scalar {
+    Scalar::Int((share * 100.0).round() as i64)
+}
+
+fn vendor_label(vendor: &str) -> Option<MessageKey> {
+    match vendor {
+        "anthropic" => Some(MessageKey::ValueVendorAnthropic),
+        "google" => Some(MessageKey::ValueVendorGoogle),
+        _ => None,
+    }
+}
+
+/// The rows of `SettingsView` (§27.10), in the §23.3 order.
+#[must_use]
+pub fn setting_rows(inputs: &SettingsInputs<'_>) -> Vec<SettingRow> {
+    use MessageKey as M;
+    use SettingKey as K;
+    let p = inputs.policy;
+    let d = Policy::default();
+
+    let cap = p.credits.api_daily_cap_usd;
+    let cap_row = row(
+        K::CreditsApiDailyCapUsd,
+        Scalar::Float(cap),
+        with_current(&API_CAP_STEPS, cap)
+            .into_iter()
+            .map(|v| {
+                let label = message(M::ValueUsd, &[("usd", Scalar::Str(v.to_string()))]);
+                choice(Scalar::Float(v), label, grade(v, cap))
+            })
+            .collect(),
+    );
+    let reserve = p.quota.human_reserve_pct;
+    let reserve_row = row(
+        K::HumanReservePct,
+        Scalar::Int(reserve),
+        with_current(&RESERVE_STEPS, reserve)
+            .into_iter()
+            .map(|v| {
+                let label = message(M::ValuePercent, &[("value", Scalar::Int(v))]);
+                choice(Scalar::Int(v), label, grade(-v, -reserve))
+            })
+            .collect(),
+    );
+    let share = p.quality.verify_share_target;
+    let share_row = row(
+        K::VerifyShareTarget,
+        Scalar::Float(share),
+        with_current(&VERIFY_SHARE_STEPS, share)
+            .into_iter()
+            .map(|v| {
+                let label = message(M::ValuePercent, &[("value", percent(v))]);
+                choice(Scalar::Float(v), label, NEUTRAL)
+            })
+            .collect(),
+    );
+    let premise_row = row(
+        K::PremiseReviewAfter,
+        Scalar::Int(p.quality.premise_review_after),
+        [2, 0]
+            .into_iter()
+            .map(|v| {
+                let label = if v == 0 {
+                    message(M::ValueOff, &[])
+                } else {
+                    message(M::ValuePremiseReviewAfter, &[("value", Scalar::Int(v))])
+                };
+                choice(Scalar::Int(v), label, NEUTRAL)
+            })
+            .collect(),
+    );
+    let save_order_row = SettingRow {
+        list: p.quota.save_order.clone(),
+        ..row(
+            K::QuotaSaveOrder,
+            Scalar::Null,
+            inputs
+                .vendors
+                .iter()
+                .filter_map(|v| {
+                    let label = vendor_label(v)?;
+                    Some(choice(Scalar::Str(v.clone()), message(label, &[]), NEUTRAL))
+                })
+                .collect(),
+        )
+    };
+    let pins_row = SettingRow {
+        map: p.parser.pins.clone(),
+        ..row(
+            K::ParserPins,
+            Scalar::Null,
+            inputs
+                .roles
+                .iter()
+                .flat_map(|r| {
+                    let auto = choice(Scalar::Null, message(M::ValuePinAuto, &[]), NEUTRAL);
+                    let pins = r.order.iter().map(|id| {
+                        let label = message(
+                            M::ValueOffering,
+                            &[("offering_id", Scalar::Str(id.clone()))],
+                        );
+                        choice(Scalar::Str(id.clone()), label, NEUTRAL)
+                    });
+                    std::iter::once(auto).chain(pins).map(|o| SettingOption {
+                        entry: Some(r.role.clone()),
+                        ..o
+                    })
+                })
+                .collect(),
+        )
+    };
+
+    vec![
+        cap_row,
+        named(
+            K::CreditsApiUseWhen,
+            p.credits.api_use_when.as_str(),
+            &[
+                ("after_subscription", M::ValueApiUseWhenAfterSubscription, 0),
+                ("always", M::ValueApiUseWhenAlways, 1),
+            ],
+            false,
+        ),
+        toggle(K::ParserEnabled, p.parser.enabled, d.parser.enabled, false),
+        pins_row,
+        named(
+            K::ApprovalDefault,
+            p.approval.default.as_str(),
+            &[
+                ("review_important", M::ValueApprovalReviewImportant, 0),
+                ("auto", M::ValueApprovalAuto, 1),
+            ],
+            false,
+        ),
+        named(
+            K::RunMode,
+            p.run.mode.as_str(),
+            &[
+                ("foreground", M::ValueRunModeForeground, 0),
+                ("unattended", M::ValueRunModeUnattended, 0),
+            ],
+            true,
+        ),
+        reserve_row,
+        save_order_row,
+        toggle(
+            K::AllowApiFallback,
+            p.credits.allow_api_fallback,
+            d.credits.allow_api_fallback,
+            true,
+        ),
+        toggle(
+            K::SkillsAutoScan,
+            p.skills.auto_scan,
+            d.skills.auto_scan,
+            false,
+        ),
+        named(
+            K::LandingDefault,
+            p.landing.default.as_str(),
+            &[
+                ("branch", M::ValueLandingBranch, 0),
+                ("draft_pr", M::ValueLandingDraftPr, 0),
+                ("main", M::ValueLandingMain, 1),
+            ],
+            false,
+        ),
+        toggle(K::AlertsDesktop, p.alerts.desktop, d.alerts.desktop, false),
+        named(
+            K::UiLocale,
+            p.ui.locale.as_str(),
+            &[
+                ("auto", M::ValueLocaleAuto, 0),
+                ("ko", M::ValueLocaleKo, 0),
+                ("en", M::ValueLocaleEn, 0),
+            ],
+            false,
+        ),
+        toggle(K::UiMouse, p.ui.mouse, d.ui.mouse, false),
+        named(
+            K::SeedGuardrails,
+            p.seed.guardrails.as_str(),
+            &[
+                ("strict", M::ValueGuardrailsStrict, 0),
+                ("light", M::ValueGuardrailsLight, 1),
+                ("off", M::ValueOff, 2),
+            ],
+            false,
+        ),
+        premise_row,
+        named(
+            K::Arena,
+            p.quality.arena.as_str(),
+            &[("ask", M::ValueArenaAsk, 0), ("off", M::ValueOff, 0)],
+            false,
+        ),
+        share_row,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_contract::{ApprovalMode, LandingTarget, RunMode};
+
+    use crate::policy::schema::{ApiUseWhen, ArenaSetting, Guardrails, LocaleSetting};
+
+    fn rows(policy: &Policy, roles: &[RoleRouteView], vendors: &[&str]) -> Vec<SettingRow> {
+        let vendors: Vec<String> = vendors.iter().map(|v| (*v).to_string()).collect();
+        setting_rows(&SettingsInputs {
+            policy,
+            roles,
+            vendors: &vendors,
+        })
+    }
+
+    fn of(rows: &[SettingRow], key: SettingKey) -> &SettingRow {
+        rows.iter().find(|r| r.key == key).unwrap()
+    }
+
+    /// Each choice's value and grade.
+    fn grades(row: &SettingRow) -> Vec<(Scalar, &str)> {
+        row.options
+            .iter()
+            .map(|o| (o.value.clone(), o.security.as_str()))
+            .collect()
+    }
+
+    fn s(t: &str) -> Scalar {
+        Scalar::Str(t.into())
+    }
+
+    #[test]
+    fn a_choice_past_the_value_in_force_weakens_and_one_before_it_strengthens() {
+        let mut p = Policy::default();
+        p.credits.api_daily_cap_usd = 7.5;
+        p.quota.human_reserve_pct = 25;
+        p.quality.verify_share_target = 0.57;
+        p.approval.default = ApprovalMode::Auto;
+        p.run.mode = RunMode::Unattended;
+        p.landing.default = LandingTarget::Main;
+        p.seed.guardrails = Guardrails::Light;
+        p.credits.allow_api_fallback = true;
+        p.credits.api_use_when = ApiUseWhen::Always;
+        let r = rows(&p, &[], &[]);
+        use SettingKey as K;
+        assert_eq!(
+            grades(of(&r, K::CreditsApiDailyCapUsd)),
+            [
+                (Scalar::Float(2.0), STRENGTHEN),
+                (Scalar::Float(5.0), STRENGTHEN),
+                (Scalar::Float(7.5), NEUTRAL),
+                (Scalar::Float(10.0), WEAKEN),
+            ]
+        );
+        assert_eq!(
+            of(&r, K::CreditsApiDailyCapUsd).options[2].label.args["usd"],
+            s("7.5")
+        );
+        assert_eq!(
+            grades(of(&r, K::HumanReservePct)),
+            [
+                (Scalar::Int(0), WEAKEN),
+                (Scalar::Int(10), WEAKEN),
+                (Scalar::Int(20), WEAKEN),
+                (Scalar::Int(25), NEUTRAL),
+                (Scalar::Int(30), STRENGTHEN),
+                (Scalar::Int(50), STRENGTHEN),
+            ]
+        );
+        let share = of(&r, K::VerifyShareTarget);
+        assert_eq!(share.value, Scalar::Float(0.57));
+        let shares: Vec<(Scalar, Scalar)> = share
+            .options
+            .iter()
+            .map(|o| (o.value.clone(), o.label.args["value"].clone()))
+            .collect();
+        assert_eq!(
+            shares,
+            [(0.5, 50), (0.57, 57), (0.6, 60), (0.7, 70), (0.8, 80)]
+                .map(|(v, pct)| (Scalar::Float(v), Scalar::Int(pct)))
+        );
+        assert!(share.options.iter().all(|o| o.security == NEUTRAL));
+        assert_eq!(
+            grades(of(&r, K::ApprovalDefault)),
+            [(s("review_important"), STRENGTHEN), (s("auto"), NEUTRAL)]
+        );
+        // Both ways of the run mode take the human-only modal (§23.3 item 4).
+        assert_eq!(
+            grades(of(&r, K::RunMode)),
+            [(s("foreground"), WEAKEN), (s("unattended"), NEUTRAL)]
+        );
+        assert_eq!(
+            grades(of(&rows(&Policy::default(), &[], &[]), K::RunMode)),
+            [(s("foreground"), NEUTRAL), (s("unattended"), WEAKEN)]
+        );
+        assert_eq!(
+            grades(of(&r, K::LandingDefault)),
+            [
+                (s("branch"), STRENGTHEN),
+                (s("draft_pr"), STRENGTHEN),
+                (s("main"), NEUTRAL)
+            ]
+        );
+        assert_eq!(
+            grades(of(&r, K::SeedGuardrails)),
+            [
+                (s("strict"), STRENGTHEN),
+                (s("light"), NEUTRAL),
+                (s("off"), WEAKEN)
+            ]
+        );
+        // A value in force past every step comes last.
+        let mut high = Policy::default();
+        high.credits.api_daily_cap_usd = 20.0;
+        assert_eq!(
+            grades(of(&rows(&high, &[], &[]), K::CreditsApiDailyCapUsd)),
+            [
+                (Scalar::Float(2.0), STRENGTHEN),
+                (Scalar::Float(5.0), STRENGTHEN),
+                (Scalar::Float(10.0), STRENGTHEN),
+                (Scalar::Float(20.0), NEUTRAL),
+            ]
+        );
+        assert_eq!(
+            grades(of(&r, K::CreditsApiUseWhen)),
+            [
+                (s("after_subscription"), STRENGTHEN),
+                (s("always"), NEUTRAL)
+            ]
+        );
+        let fallback = of(&r, K::AllowApiFallback);
+        assert_eq!(fallback.value, Scalar::Bool(true));
+        assert_eq!(
+            grades(fallback),
+            [
+                (Scalar::Bool(false), STRENGTHEN),
+                (Scalar::Bool(true), NEUTRAL)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_choices_keep_their_order_when_the_value_changes() {
+        let mut p = Policy::default();
+        p.ui.mouse = false;
+        p.alerts.desktop = true;
+        p.quality.premise_review_after = 0;
+        p.ui.locale = LocaleSetting::Ko;
+        p.quality.arena = ArenaSetting::Off;
+        let r = rows(&p, &[], &[]);
+        assert_eq!(
+            grades(of(&r, K::UiLocale)),
+            [(s("auto"), NEUTRAL), (s("ko"), NEUTRAL), (s("en"), NEUTRAL)]
+        );
+        assert_eq!(of(&r, K::UiLocale).value, s("ko"));
+        assert_eq!(of(&r, K::Arena).value, s("off"));
+        use SettingKey as K;
+        assert_eq!(
+            grades(of(&r, K::UiMouse)),
+            [
+                (Scalar::Bool(true), NEUTRAL),
+                (Scalar::Bool(false), NEUTRAL)
+            ]
+        );
+        assert_eq!(of(&r, K::UiMouse).value, Scalar::Bool(false));
+        assert_eq!(
+            grades(of(&r, K::AlertsDesktop)),
+            [
+                (Scalar::Bool(false), NEUTRAL),
+                (Scalar::Bool(true), NEUTRAL)
+            ]
+        );
+        let premise = of(&r, K::PremiseReviewAfter);
+        assert_eq!(premise.value, Scalar::Int(0));
+        assert_eq!(
+            grades(premise),
+            [(Scalar::Int(2), NEUTRAL), (Scalar::Int(0), NEUTRAL)]
+        );
+        assert_eq!(premise.options[1].label.key, MessageKey::ValueOff);
+    }
+
+    #[test]
+    fn the_save_order_and_the_pins_carry_their_value_and_offer_what_is_connected() {
+        let mut p = Policy::default();
+        p.quota.save_order = vec!["google".into(), "openai".into()];
+        p.parser.pins.insert("build".into(), "agy-b".into());
+        let route = |role: &str, order: &[&str]| RoleRouteView {
+            role: role.into(),
+            order: order.iter().map(|o| (*o).to_string()).collect(),
+            active: Vec::new(),
+            models: Vec::new(),
+            skipped: Vec::new(),
+            running_attempts: 0,
+        };
+        let roles = [route("build", &["claude-b", "agy-b"]), route("verify", &[])];
+        let r = rows(&p, &roles, &["anthropic", "openai", "google"]);
+        let order = of(&r, SettingKey::QuotaSaveOrder);
+        assert_eq!((&order.value, order.map.is_empty()), (&Scalar::Null, true));
+        assert_eq!(order.list, ["google", "openai"]);
+        // No label for openai yet: it is not offered.
+        assert_eq!(
+            grades(order),
+            [(s("anthropic"), NEUTRAL), (s("google"), NEUTRAL)]
+        );
+        let pins = of(&r, SettingKey::ParserPins);
+        assert_eq!((&pins.value, pins.list.is_empty()), (&Scalar::Null, true));
+        assert_eq!(pins.map.get("build").map(String::as_str), Some("agy-b"));
+        let offered: Vec<(Option<&str>, Scalar)> = pins
+            .options
+            .iter()
+            .map(|o| (o.entry.as_deref(), o.value.clone()))
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                (Some("build"), Scalar::Null),
+                (Some("build"), s("claude-b")),
+                (Some("build"), s("agy-b")),
+                (Some("verify"), Scalar::Null),
+            ]
+        );
+        assert!(pins.options.iter().all(|o| o.security == NEUTRAL));
+        let others = r
+            .iter()
+            .filter(|row| row.key != SettingKey::ParserPins)
+            .flat_map(|row| &row.options);
+        assert!(others.into_iter().all(|o| o.entry.is_none()));
+    }
+
+    #[test]
+    fn every_key_has_one_row_with_no_reason_to_disable_it() {
+        let r = rows(&Policy::default(), &[], &[]);
+        let mut keys: Vec<SettingKey> = r.iter().map(|row| row.key).collect();
+        keys.sort();
+        let mut all = SettingKey::ALL.to_vec();
+        all.sort();
+        assert_eq!(keys, all);
+        assert!(
+            r.iter()
+                .all(|row| row.scope.is_none() && row.disabled_reason.is_none())
+        );
+    }
+}

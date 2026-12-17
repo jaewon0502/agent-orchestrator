@@ -755,6 +755,16 @@ pub enum ArenaSetting {
     Off,
 }
 
+impl ArenaSetting {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ArenaSetting::Ask => "ask",
+            ArenaSetting::Off => "off",
+        }
+    }
+}
+
 /// `[seed] guardrails` (U49): how strong the guardrails of the next Seed are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Guardrails {
@@ -764,6 +774,17 @@ pub enum Guardrails {
     Off,
 }
 
+impl Guardrails {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Guardrails::Strict => "strict",
+            Guardrails::Light => "light",
+            Guardrails::Off => "off",
+        }
+    }
+}
+
 /// `[ui] locale` (U3): `auto` reads the system language (`LANG`; English when unknown).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LocaleSetting {
@@ -771,6 +792,17 @@ pub enum LocaleSetting {
     Auto,
     Ko,
     En,
+}
+
+impl LocaleSetting {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LocaleSetting::Auto => "auto",
+            LocaleSetting::Ko => "ko",
+            LocaleSetting::En => "en",
+        }
+    }
 }
 
 /// `[commander] soft_guard_mode`.
@@ -848,6 +880,16 @@ pub enum ApiUseWhen {
     AfterSubscription,
     /// For a vendor with no subscription.
     Always,
+}
+
+impl ApiUseWhen {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApiUseWhen::AfterSubscription => "after_subscription",
+            ApiUseWhen::Always => "always",
+        }
+    }
 }
 
 /// v5 `[parser]` (U6, U9).
