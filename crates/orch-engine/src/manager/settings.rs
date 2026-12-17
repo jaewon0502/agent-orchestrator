@@ -1,6 +1,8 @@
-//! The settings screen's `settings_set` (DESIGN §23.3, §27.5): the engine writes the one value
-//! into the control folder's `policy.toml` and applies the folder as `orch policy apply` does
-//! ([`super::apply`]), so the change is a policy snapshot like any other.
+//! The settings screen's `settings_set`, `settings_set_list` and `settings_pin` (DESIGN §23.3,
+//! §27.5): the engine writes the one value, list or pin into the control folder's
+//! `policy.toml` and applies the folder as `orch policy apply` does ([`super::apply`]), so the
+//! change is a policy snapshot like any other. A pin goes under `[parser.pins]`, and the
+//! automatic choice takes the role's pin away.
 //!
 //! [`act`] runs after the confirm gate, which asked with the grade the request's row shows
 //! ([`crate::uxview::settings::setting_change`]). It changes only a folder that is the bundle
@@ -20,7 +22,8 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, JudgeDiversity, MessageKey, Scalar, SettingKey,
+    ActionParams, ActionRequest, ActionResponse, JudgeDiversity, MessageKey, RoleRouteView, Scalar,
+    SettingKey,
 };
 use orch_store::Connection;
 
@@ -39,6 +42,42 @@ fn file_path(key: SettingKey) -> Option<(String, String)> {
     let name = serde_json::to_value(key).ok()?;
     let (section, key) = name.as_str()?.split_once('.')?;
     Some((section.to_owned(), key.to_owned()))
+}
+
+/// Where a settings request writes in `policy.toml`: `key` in the table at `tables`, set to
+/// `value` or taken away.
+#[derive(Debug, PartialEq)]
+struct Place {
+    tables: Vec<String>,
+    key: String,
+    value: Option<toml::Value>,
+}
+
+/// `None` for an action that is not a settings change, `Some(None)` for one with no place or
+/// value in the file.
+fn place(params: &ActionParams) -> Option<Option<Place>> {
+    let at = |key, value| {
+        file_path(key).map(|(section, key)| Place {
+            tables: vec![section],
+            key,
+            value: Some(value),
+        })
+    };
+    Some(match params {
+        ActionParams::SettingsSet { key, value } => toml_value(value).and_then(|v| at(*key, v)),
+        ActionParams::SettingsSetList { key, values } => {
+            let list = values.iter().cloned().map(toml::Value::String).collect();
+            at(*key, toml::Value::Array(list))
+        }
+        ActionParams::SettingsPin { role, offering_id } => {
+            file_path(SettingKey::ParserPins).map(|(section, name)| Place {
+                tables: vec![section, name],
+                key: role.clone(),
+                value: offering_id.clone().map(toml::Value::String),
+            })
+        }
+        _ => return None,
+    })
 }
 
 fn toml_value(value: &Scalar) -> Option<toml::Value> {
@@ -103,12 +142,24 @@ fn answer(
     }
 }
 
-/// Answers a `settings_set` action on the control folder `dir`. `None` for any other action.
+/// What the routes give now, that the screen's rows were built with.
+#[derive(Clone, Copy, Debug)]
+pub struct Live<'a> {
+    /// The judge diversity of the verify routes.
+    pub judge: JudgeDiversity,
+    /// Each role's offerings in order: the pins a role can take.
+    pub roles: &'a [RoleRouteView],
+    /// The vendors connected: the ones a save order can name.
+    pub vendors: &'a [String],
+}
+
+/// Answers a `settings_set`, `settings_set_list` or `settings_pin` action on the control folder
+/// `dir`. `None` for any other action.
 ///
-/// `done` when the value is applied, or was the value in force (then nothing is recorded);
-/// `rejected` with `conflict` when the folder is not the bundle applied last, before or while
-/// it is written; `rejected` as [`refusal`] answers under `judge`, the judge diversity the
-/// routes give now; `rejected` with `bad_request` for a bundle the apply refuses.
+/// `done` when the change is applied, or was in force (then nothing is recorded); `rejected`
+/// with `conflict` when the folder is not the bundle applied last, before or while it is
+/// written; `rejected` as [`refusal`] answers with what `live` gives; `rejected` with
+/// `bad_request` for a bundle the apply refuses, such as a pin the routes file does not offer.
 ///
 /// # Errors
 /// A folder or file that cannot be read or written, or a database failure, for the socket to
@@ -117,22 +168,19 @@ pub fn act(
     conn: &mut Connection,
     dir: &Path,
     req: &ActionRequest,
-    judge: JudgeDiversity,
+    live: Live<'_>,
     now: f64,
 ) -> Option<Result<ActionResponse, ApplyFailure>> {
-    let ActionParams::SettingsSet { key, value } = &req.params else {
-        return None;
-    };
-    Some(set(conn, dir, req, judge, *key, value, now))
+    let place = place(&req.params)?;
+    Some(write(conn, dir, req, live, place, now))
 }
 
-fn set(
+fn write(
     conn: &mut Connection,
     dir: &Path,
     req: &ActionRequest,
-    judge: JudgeDiversity,
-    key: SettingKey,
-    value: &Scalar,
+    live: Live<'_>,
+    place: Option<Place>,
     now: f64,
 ) -> Result<ActionResponse, ApplyFailure> {
     let id = req.request_id.clone();
@@ -148,17 +196,18 @@ fn set(
     }
     let inputs = SettingsInputs {
         policy: &before.config.policy,
-        roles: &[],
-        vendors: &[],
+        roles: live.roles,
+        vendors: live.vendors,
     };
-    if let Some(down) = refusal(&inputs, judge, req) {
+    if let Some(down) = refusal(&inputs, live.judge, req) {
         return Ok(rejected(id, down.code(), down.message()));
     }
-    let (Some((section, name)), Some(new)) = (file_path(key), toml_value(value)) else {
+    let Some(place) = place else {
         return bad(id);
     };
     let old = before.files.get(POLICY).cloned().unwrap_or_default();
-    let Ok(edited) = edit::set(&old, &section, &name, &new) else {
+    let tables: Vec<&str> = place.tables.iter().map(String::as_str).collect();
+    let Ok(edited) = edit::set_in(&old, &tables, &place.key, place.value.as_ref()) else {
         return bad(id);
     };
     if edited.text == old {
@@ -212,8 +261,52 @@ mod tests {
         }
     }
 
+    /// The roles of [`ROUTES`] as the routes give them, and two vendors.
+    fn live(judge: JudgeDiversity) -> Live<'static> {
+        static ROLES: std::sync::LazyLock<Vec<RoleRouteView>> = std::sync::LazyLock::new(|| {
+            let claude = "claude.claude_plan.critic.max";
+            [
+                ("plan", vec![claude]),
+                ("build", vec![claude]),
+                // The last is an offering the screen shows but the routes file does not have.
+                (
+                    "verify",
+                    vec![
+                        claude,
+                        "agy.google_plan.other.none",
+                        "codex.codex_chatgpt.writer.high",
+                    ],
+                ),
+            ]
+            .into_iter()
+            .map(|(role, order)| RoleRouteView {
+                role: role.into(),
+                order: order.into_iter().map(str::to_owned).collect(),
+                active: Vec::new(),
+                models: Vec::new(),
+                skipped: Vec::new(),
+                running_attempts: 0,
+            })
+            .collect()
+        });
+        static VENDORS: std::sync::LazyLock<Vec<String>> =
+            std::sync::LazyLock::new(|| vec!["anthropic".into(), "google".into()]);
+        Live {
+            judge,
+            roles: &ROLES,
+            vendors: &VENDORS,
+        }
+    }
+
+    fn with(params: ActionParams) -> ActionRequest {
+        let mut req = request(SettingKey::UiLocale, Scalar::Null);
+        req.action = params.action();
+        req.params = params;
+        req
+    }
+
     fn run(db: &mut Connection, dir: &Path, req: &ActionRequest) -> (ActionStatus, Option<String>) {
-        let r = act(db, dir, req, JudgeDiversity::CrossVendor, 9.0)
+        let r = act(db, dir, req, live(JudgeDiversity::CrossVendor), 9.0)
             .unwrap()
             .unwrap();
         assert_eq!(r.request_id, "r1");
@@ -306,9 +399,15 @@ mod tests {
         let req = request(K::RunMode, Scalar::Str("unattended".into()));
         assert_eq!(run(&mut db, dir.path(), &req), refused);
         let main = request(K::LandingDefault, Scalar::Str("main".into()));
-        let r = act(&mut db, dir.path(), &main, JudgeDiversity::SingleModel, 9.0)
-            .unwrap()
-            .unwrap();
+        let r = act(
+            &mut db,
+            dir.path(),
+            &main,
+            live(JudgeDiversity::SingleModel),
+            9.0,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(r.error.map(|e| e.code).as_deref(), Some("refused"));
         assert_eq!(
             (text(dir.path()), snapshots(&db)),
@@ -342,7 +441,7 @@ mod tests {
                 &mut db,
                 dir.path(),
                 &other,
-                JudgeDiversity::CrossVendor,
+                live(JudgeDiversity::CrossVendor),
                 9.0
             )
             .is_none()
@@ -359,7 +458,14 @@ mod tests {
         )
         .unwrap();
         let req = request(SettingKey::HumanReservePct, Scalar::Int(20));
-        let got = act(&mut db, dir.path(), &req, JudgeDiversity::CrossVendor, 9.0).unwrap();
+        let got = act(
+            &mut db,
+            dir.path(),
+            &req,
+            live(JudgeDiversity::CrossVendor),
+            9.0,
+        )
+        .unwrap();
         assert!(matches!(got, Err(ApplyFailure::Store(_))), "{got:?}");
         assert_eq!(
             (text(dir.path()), snapshots(&db)),
@@ -369,7 +475,14 @@ mod tests {
         // An unreadable folder is an error too, with nothing written.
         let rubrics = dir.path().join("rubrics");
         fs::set_permissions(&rubrics, fs::Permissions::from_mode(0o000)).unwrap();
-        let got = act(&mut db, dir.path(), &req, JudgeDiversity::CrossVendor, 9.0).unwrap();
+        let got = act(
+            &mut db,
+            dir.path(),
+            &req,
+            live(JudgeDiversity::CrossVendor),
+            9.0,
+        )
+        .unwrap();
         fs::set_permissions(&rubrics, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(got, Err(ApplyFailure::Io(_))), "{got:?}");
         assert_eq!(text(dir.path()), TEMPLATE);
@@ -474,6 +587,174 @@ mod tests {
         assert_eq!(
             toml_value(&Scalar::Bool(true)),
             Some(toml::Value::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn a_list_and_a_pin_go_into_the_file_and_the_automatic_choice_takes_the_pin_away() {
+        let mut db = db();
+        let dir = applied(&mut db);
+        let list = |values: &[&str]| {
+            with(ActionParams::SettingsSetList {
+                key: SettingKey::QuotaSaveOrder,
+                values: values.iter().map(|v| (*v).to_owned()).collect(),
+            })
+        };
+        let pin = |role: &str, id: Option<&str>| {
+            with(ActionParams::SettingsPin {
+                role: role.into(),
+                offering_id: id.map(str::to_owned),
+            })
+        };
+
+        assert_eq!(
+            run(&mut db, dir.path(), &list(&["google", "anthropic"])),
+            DONE
+        );
+        assert_eq!(
+            text(dir.path()),
+            TEMPLATE.replacen(
+                "[quota]\n",
+                "[quota]\nsave_order = [\"google\", \"anthropic\"]\n",
+                1
+            )
+        );
+        let now = plan(&db, dir.path()).unwrap();
+        assert_eq!(now.config.policy.quota.save_order, ["google", "anthropic"]);
+        assert_eq!(snapshots(&db), ["2"]);
+
+        let agy = "agy.google_plan.other.none";
+        assert_eq!(run(&mut db, dir.path(), &pin("verify", Some(agy))), DONE);
+        let pinned = text(dir.path());
+        assert!(pinned.ends_with(&format!("\n[parser.pins]\nverify = \"{agy}\"\n")));
+        let now = plan(&db, dir.path()).unwrap();
+        assert_eq!(
+            now.config.policy.parser.pins,
+            [("verify".to_string(), agy.to_string())].into()
+        );
+        assert_eq!(snapshots(&db), ["3"]);
+
+        assert_eq!(run(&mut db, dir.path(), &pin("verify", None)), DONE);
+        assert_eq!(
+            text(dir.path()),
+            pinned.replacen(&format!("verify = \"{agy}\"\n"), "", 1)
+        );
+        assert!(
+            plan(&db, dir.path())
+                .unwrap()
+                .config
+                .policy
+                .parser
+                .pins
+                .is_empty()
+        );
+        assert_eq!(snapshots(&db), ["4"]);
+
+        // No pin to take away, and the list in force: nothing to write or record.
+        let before = text(dir.path());
+        assert_eq!(run(&mut db, dir.path(), &pin("build", None)), DONE);
+        assert_eq!(
+            run(&mut db, dir.path(), &list(&["google", "anthropic"])),
+            DONE
+        );
+        assert_eq!(
+            (text(dir.path()), snapshots(&db)),
+            (before, vec!["4".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_list_or_pin_its_row_does_not_offer_writes_nothing() {
+        let mut db = db();
+        let dir = applied(&mut db);
+        let bad = (ActionStatus::Rejected, Some("bad_request".to_string()));
+        let list = |values: &[&str]| {
+            with(ActionParams::SettingsSetList {
+                key: SettingKey::QuotaSaveOrder,
+                values: values.iter().map(|v| (*v).to_owned()).collect(),
+            })
+        };
+        let pin = |role: &str, id: &str| {
+            with(ActionParams::SettingsPin {
+                role: role.into(),
+                offering_id: Some(id.to_owned()),
+            })
+        };
+        for req in [
+            list(&["google", "google"]),
+            list(&["openai"]),
+            pin("build", "agy.google_plan.other.none"),
+            pin("chore", "claude.claude_plan.critic.max"),
+            // Offered on the screen, but not by the routes file: the apply refuses it.
+            pin("verify", "codex.codex_chatgpt.writer.high"),
+        ] {
+            assert_eq!(run(&mut db, dir.path(), &req), bad, "{:?}", req.params);
+            assert_eq!(text(dir.path()), TEMPLATE, "{:?}", req.params);
+        }
+        assert_eq!(snapshots(&db), ["1"]);
+        assert!(!dir.path().join(POLICY_NEW).exists());
+    }
+
+    #[test]
+    fn each_settings_request_names_its_place_in_the_file() {
+        use SettingKey as K;
+        let at = |tables: &[&str], key: &str, value| {
+            Some(Some(Place {
+                tables: tables.iter().map(|t| (*t).to_owned()).collect(),
+                key: key.into(),
+                value,
+            }))
+        };
+        let s = |v: &str| toml::Value::String(v.into());
+        assert_eq!(
+            place(&ActionParams::SettingsSet {
+                key: K::HumanReservePct,
+                value: Scalar::Int(5),
+            }),
+            at(
+                &["quota"],
+                "human_reserve_pct",
+                Some(toml::Value::Integer(5))
+            )
+        );
+        assert_eq!(
+            place(&ActionParams::SettingsSet {
+                key: K::HumanReservePct,
+                value: Scalar::Null,
+            }),
+            Some(None)
+        );
+        assert_eq!(
+            place(&ActionParams::SettingsSetList {
+                key: K::QuotaSaveOrder,
+                values: vec!["google".into()],
+            }),
+            at(
+                &["quota"],
+                "save_order",
+                Some(toml::Value::Array(vec![s("google")]))
+            )
+        );
+        assert_eq!(
+            place(&ActionParams::SettingsPin {
+                role: "verify".into(),
+                offering_id: Some("x".into()),
+            }),
+            at(&["parser", "pins"], "verify", Some(s("x")))
+        );
+        assert_eq!(
+            place(&ActionParams::SettingsPin {
+                role: "verify".into(),
+                offering_id: None,
+            }),
+            at(&["parser", "pins"], "verify", None)
+        );
+        assert_eq!(
+            place(&ActionParams::Pause {
+                scope: "all".into(),
+                target: None,
+            }),
+            None
         );
     }
 }
