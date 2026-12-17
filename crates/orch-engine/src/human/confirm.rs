@@ -55,7 +55,9 @@ pub struct Ask {
 
 struct Pending {
     request: ActionRequest,
+    issued_need: ConfirmNeed,
     issued_at: f64,
+    order: u64,
     expires_at: f64,
 }
 
@@ -70,6 +72,7 @@ struct Kept {
 #[derive(Default)]
 pub struct ConfirmGate {
     pending: BTreeMap<String, Pending>,
+    next_order: u64,
     spent: VecDeque<String>,
     answers: VecDeque<Kept>,
 }
@@ -86,13 +89,19 @@ impl ConfirmGate {
         self.pending.values().filter(|p| now < p.expires_at).count()
     }
 
-    /// Decide what happens to `req`, which meets `state` (what the engine knows of the stop,
-    /// the hold and the setting it touches). `ask` is called only when a new challenge is
-    /// needed.
+    /// Decide what happens to `req`.
+    ///
+    /// `state` computes what the engine currently knows of the stop, hold or setting touched by
+    /// the action being evaluated: for an ordinary request it is called with `req`; for a live
+    /// `confirm` it is called with the **stored original request** so the gate can re-check
+    /// [`ActionParams::confirm_need`] against the latest state (§23.3, §27.5). If the original
+    /// request now requires a stronger confirmation than the challenge carried, the challenge is
+    /// consumed and the gate answers [`ActionStatus::Stale`] so the caller restarts from the
+    /// original request. `ask` is called only when a new challenge is needed.
     pub fn admit(
         &mut self,
         req: &ActionRequest,
-        state: ConfirmState,
+        state: impl FnOnce(&ActionRequest) -> ConfirmState,
         now: f64,
         ask: impl FnOnce() -> Ask,
     ) -> Admit {
@@ -109,7 +118,12 @@ impl ConfirmGate {
             return match self.pending.remove(challenge_id) {
                 Some(p) => {
                     self.spend(challenge_id.clone());
-                    Admit::Run(Box::new(p.request))
+                    let current_need = p.request.params.confirm_need(state(&p.request));
+                    if current_need > p.issued_need {
+                        Admit::Answer(Box::new(self.keep(req, hash, stale(&req.request_id))))
+                    } else {
+                        Admit::Run(Box::new(p.request))
+                    }
                 }
                 None => {
                     let (code, key) = if self.spent.contains(challenge_id) {
@@ -125,7 +139,8 @@ impl ConfirmGate {
                 }
             };
         }
-        let human_only = match req.params.confirm_need(state) {
+        let issued_need = req.params.confirm_need(state(req));
+        let human_only = match issued_need {
             ConfirmNeed::None => return Admit::Run(Box::new(req.clone())),
             ConfirmNeed::Enter => false,
             ConfirmNeed::HumanOnly => true,
@@ -134,7 +149,11 @@ impl ConfirmGate {
             let Some(oldest) = self
                 .pending
                 .iter()
-                .min_by(|a, b| a.1.issued_at.total_cmp(&b.1.issued_at).then(a.0.cmp(b.0)))
+                .min_by(|a, b| {
+                    a.1.issued_at
+                        .total_cmp(&b.1.issued_at)
+                        .then_with(|| a.1.order.cmp(&b.1.order))
+                })
                 .map(|(id, _)| id.clone())
             else {
                 break;
@@ -147,11 +166,15 @@ impl ConfirmGate {
             op_label,
         } = ask();
         let expires_at = now + TTL_S;
+        let order = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
         self.pending.insert(
             challenge_id.clone(),
             Pending {
                 request: req.clone(),
+                issued_need,
                 issued_at: now,
+                order,
                 expires_at,
             },
         );
@@ -232,6 +255,25 @@ fn rejected(request_id: &str, code: &str, key: MessageKey) -> ActionResponse {
             code: code.into(),
             message: MessageRef {
                 key,
+                args: BTreeMap::new(),
+                text_args: BTreeMap::new(),
+            },
+        }),
+        challenge: None,
+        effects: Vec::new(),
+        result: None,
+    }
+}
+
+fn stale(request_id: &str) -> ActionResponse {
+    ActionResponse {
+        request_id: request_id.to_owned(),
+        status: ActionStatus::Stale,
+        receipt: None,
+        error: Some(ActionError {
+            code: "conflict".into(),
+            message: MessageRef {
+                key: MessageKey::ErrorConflict,
                 args: BTreeMap::new(),
                 text_args: BTreeMap::new(),
             },
