@@ -322,7 +322,7 @@ fn main_full_test_baseline_is_measured_once_and_then_read_from_the_store() {
     fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\ncase \"$*\" in *'-m pytest -q'*) echo run >> '{}';; esac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *' -m pytest -q '*) echo run >> '{}';; esac\nexec '{}' \"$@\"\n",
             log.display(),
             python.display()
         ),
