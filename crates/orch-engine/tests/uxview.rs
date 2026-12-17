@@ -8,7 +8,7 @@ use orch_contract::{
 };
 use orch_engine::control;
 use orch_engine::human::wire;
-use orch_engine::uxview::{self, EngineFacts, RECENT_MERGED, TodoVersions};
+use orch_engine::uxview::{self, EngineFacts, RECENT_MERGED, SnapshotError, TodoVersions};
 use orch_store::db::MIGRATIONS;
 use orch_store::notices::{self, NewNotice};
 use orch_store::{Connection, write};
@@ -878,4 +878,86 @@ fn unreadable_goal_merged_card_does_not_displace_recent_merged_window() {
     assert!(shown.contains(&"C00001"));
     assert!(shown.contains(&"C00020"));
     assert!(!shown.contains(&"C00099"));
+}
+
+#[test]
+fn todo_version_bumps_when_wire_limit_truncates_item_text_and_stays_stable_on_reread() {
+    let db = db();
+    db.goal("G00001", "active", "Active goal");
+    db.lineage("L00001", 3, true);
+    db.card_in("C00001", "G00001", "L00001", "held", Some("strikes"), 50.0);
+    let mut versions = TodoVersions::new();
+    let f = EngineFacts::new("run-1", NOW - 600.0);
+
+    let first = db.snap(&f, &mut versions);
+    let before_row = item(&first, "unhold:C00001");
+    assert_eq!(before_row.version, 1);
+    assert_eq!(before_row.title.text_args["lineage"].text(), "slug-c00001");
+    assert!(!before_row.title.text_args["lineage"].truncated());
+
+    // Adding 599 done goals with 100-byte titles pushes the snapshot over the wire limit,
+    // forcing `unhold:C00001`'s lineage text to shrink while keeping the snapshot sendable.
+    let pad = "x".repeat(100);
+    for i in 2..=600 {
+        db.goal(&format!("G{i:05}"), "done", &pad);
+    }
+    let second = db.snap(&f, &mut versions);
+    let after_row = item(&second, "unhold:C00001");
+    assert!(
+        after_row.title.text_args["lineage"].truncated(),
+        "lineage text was trimmed to fit the wire limit"
+    );
+    assert!(after_row.title.text_args["lineage"].text().len() < "slug-c00001".len());
+    assert_eq!(
+        after_row.version, 2,
+        "version advances when final wire-ready row content changes"
+    );
+
+    // Re-reading the exact same database keeps the version at 2.
+    let third = db.snap(&f, &mut versions);
+    assert_eq!(item(&third, "unhold:C00001").version, 2);
+    assert_eq!(second.todo, third.todo);
+}
+
+#[test]
+fn snapshot_returns_too_large_without_advancing_todo_versions_when_even_empty_texts_exceed_limit() {
+    // 607 done goals alone cannot fit in 256 KiB even with every DisplayText emptied.
+    let db_bare = db();
+    for i in 1..=607 {
+        db_bare.goal(&format!("G{i:05}"), "done", "ok");
+    }
+    let mut bare_versions = TodoVersions::new();
+    let f = EngineFacts::new("run-1", NOW - 600.0);
+    let err = uxview::snapshot(&db_bare.conn, &f, NOW, &mut bare_versions)
+        .expect_err("607 goals exceed MAX_MESSAGE_BYTES even with empty titles");
+    assert!(matches!(err, SnapshotError::TooLarge { .. }), "{err:?}");
+    assert_eq!(bare_versions, TodoVersions::new());
+
+    // A failed build also leaves existing TodoVersions completely untouched.
+    let db = db();
+    db.goal("G00001", "active", "Active goal");
+    db.lineage("L00001", 3, true);
+    db.card_in("C00001", "G00001", "L00001", "held", Some("strikes"), 50.0);
+    let mut versions = TodoVersions::new();
+    let initial = db.snap(&f, &mut versions);
+    assert_eq!(item(&initial, "unhold:C00001").version, 1);
+    let saved_versions = versions.clone();
+
+    for i in 2..=608 {
+        db.goal(&format!("G{i:05}"), "done", "ok");
+    }
+    let err = uxview::snapshot(&db.conn, &f, NOW, &mut versions)
+        .expect_err("oversized snapshot must fail explicitly");
+    assert!(matches!(err, SnapshotError::TooLarge { .. }), "{err:?}");
+    assert_eq!(
+        versions, saved_versions,
+        "failed snapshot must not advance TodoVersions"
+    );
+
+    // Once the extra goals are gone, the original row still has version 1.
+    db.conn
+        .execute("DELETE FROM goals WHERE id != 'G00001'", [])
+        .expect("cleanup");
+    let recovered = db.snap(&f, &mut versions);
+    assert_eq!(item(&recovered, "unhold:C00001").version, 1);
 }
