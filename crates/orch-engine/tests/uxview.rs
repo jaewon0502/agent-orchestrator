@@ -7,7 +7,9 @@ use orch_contract::{
     MessageKey, Scalar, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency,
 };
 use orch_engine::control;
+use orch_engine::human::wire;
 use orch_engine::uxview::{self, EngineFacts, RECENT_MERGED, TodoVersions};
+use orch_store::db::MIGRATIONS;
 use orch_store::notices::{self, NewNotice};
 use orch_store::{Connection, write};
 use std::collections::BTreeMap;
@@ -225,6 +227,9 @@ fn assert_could_send(st: &Snapshot) {
     let text = serde_json::to_string(st).expect("encodes");
     let back: Snapshot = serde_json::from_str(&text).expect("decodes");
     assert_eq!(&back, st, "round trip");
+    let line = wire::ok_line("s", serde_json::to_value(st).expect("value"))
+        .expect("snapshot fits inside wire::ok_line limit");
+    assert!(line.len() <= wire::MAX_MESSAGE_BYTES);
     assert_eq!(st.contract_version, CONTRACT_VERSION);
     let count = |states: &[CardState]| {
         i64::try_from(
@@ -768,4 +773,112 @@ fn a_stop_stored_twice_is_one_row_from_its_first_time() {
     assert_eq!(ids(&st.todo.decide_now), ["resume_scope:C00001"]);
     assert_eq!(st.todo.decide_now[0].created_at, NOW - 300.0);
     assert_eq!(st.engine.stops.len(), 2, "the engine lists what is stored");
+}
+
+#[test]
+fn many_done_goals_with_long_titles_fit_inside_ok_line_wire_limit() {
+    let db = db();
+    let long_title = "가".repeat(2_000);
+    for i in 1..=44 {
+        db.goal(&format!("G{i:05}"), "done", &long_title);
+    }
+    db.goal("G00045", "done", "Short title");
+
+    let st = db.snap(
+        &EngineFacts::new("run-1", NOW - 600.0),
+        &mut TodoVersions::new(),
+    );
+    assert_eq!(st.goals.len(), 45, "every goal id is kept");
+    for i in 1..=44 {
+        let g = &st.goals[i - 1];
+        assert_eq!(g.goal_id, format!("G{i:05}"));
+        assert!(g.title.truncated(), "long goal title marks truncated");
+        assert!(
+            !g.title.text().is_empty() && g.title.text().len() < long_title.len(),
+            "long goal title is shortened while keeping prefix"
+        );
+        assert!(long_title.starts_with(g.title.text()));
+    }
+    let short = &st.goals[44];
+    assert_eq!(short.goal_id, "G00045");
+    assert_eq!(short.title.text(), "Short title");
+    assert!(!short.title.truncated(), "short goal title stays intact");
+
+    let max_id = "a".repeat(64);
+    let line = wire::ok_line(&max_id, serde_json::to_value(&st).expect("value"))
+        .expect("fits inside ok_line even with a max-length request id");
+    assert!(line.len() <= wire::MAX_MESSAGE_BYTES);
+}
+
+#[test]
+fn pre_v3_databases_with_held_cards_read_without_lineage_strikes() {
+    for version in [1usize, 2usize] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = orch_store::open(dir.path().join("orch.db")).expect("open");
+        for (idx, sql) in MIGRATIONS.iter().take(version).enumerate() {
+            conn.execute_batch(sql).expect("apply migration");
+            conn.pragma_update(None, "user_version", (idx + 1) as u32)
+                .expect("user_version");
+        }
+        conn.execute(
+            "INSERT INTO repos(id, source_path, canonical_path, default_branch, created_at) \
+             VALUES ('R00001', '/src', '/canonical', 'main', 1.0)",
+            [],
+        )
+        .expect("repo");
+        conn.execute(
+            "INSERT INTO goals(id, repo_id, prompt, state, allowed_effects, created_at, \
+             updated_at) VALUES ('G00001', 'R00001', 'Legacy goal', 'active', '[]', 10.0, 20.0)",
+            [],
+        )
+        .expect("goal");
+        conn.execute(
+            "INSERT INTO lineages(id, repo_id, owns_paths, test_ids, strikes, held, \
+             created_at, updated_at) VALUES ('L00001', 'R00001', '[]', '[]', 3, 1, 1.0, 1.0)",
+            [],
+        )
+        .expect("lineage");
+        let spec = serde_json::json!({"slug": "slug-c1", "kind": "build", "title": "Held card"});
+        conn.execute(
+            "INSERT INTO cards(id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+             acceptance_hashes, created_at, updated_at) \
+             VALUES ('C00001', 'G00001', 'R00001', 'L00001', 'slug-c1', 'build', ?, 'held', \
+             '[]', 1.0, 50.0)",
+            [spec.to_string()],
+        )
+        .expect("card");
+
+        let st = uxview::snapshot(&conn, &facts(), NOW, &mut TodoVersions::new())
+            .unwrap_or_else(|e| panic!("V{version} snapshot failed: {e}"));
+        assert_could_send(&st);
+        assert_eq!(st.cards.len(), 1);
+        let hold = st.cards[0].hold.as_ref().expect("hold brief");
+        assert_eq!(hold.hold_kind, HoldKind::Strikes);
+        assert_eq!(hold.strikes, 3);
+        assert_eq!(ids(&st.todo.decide_now), ["unhold:C00001"]);
+    }
+}
+
+#[test]
+fn unreadable_goal_merged_card_does_not_displace_recent_merged_window() {
+    let db = db();
+    db.goal("G00001", "done", "Readable goal");
+    db.goal("G00002", "someday", "Newer program goal");
+    for i in 0..RECENT_MERGED {
+        db.card(
+            &format!("C{:05}", i + 1),
+            "G00001",
+            "merged",
+            None,
+            100.0 + i as f64,
+        );
+    }
+    db.card("C00099", "G00002", "merged", None, 500.0);
+
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    let shown: Vec<&str> = st.cards.iter().map(|c| c.card_id.as_str()).collect();
+    assert_eq!(shown.len(), RECENT_MERGED);
+    assert!(shown.contains(&"C00001"));
+    assert!(shown.contains(&"C00020"));
+    assert!(!shown.contains(&"C00099"));
 }
