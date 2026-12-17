@@ -25,6 +25,13 @@
 //! NaN where a check is a `<=` or `<` comparison and an infinity where only a lower bound
 //! applies.
 //!
+//! Planned difference from the reference (DESIGN §32.2): `policy.toml` takes the v5 keys
+//! the screens' settings use, all optional: `[approval] default`, `[run] mode`, `[landing]
+//! default`, `[quality]` (`premise_review_after`, `verify_share_target`, `arena`), `[seed]
+//! guardrails`, `[ui]` `locale`, `mouse` and `autocomplete`, and `[alerts]` `desktop` and
+//! `tab_title_badge`. The reference refuses them as unknown keys. The other v5 keys
+//! (`[credits]`, `quota.save_order`, `[parser]`, `[skills]`) are still unknown here.
+//!
 //! Two smaller differences, neither changing which bundles pass:
 //! - Within a table, problems come in key order: [`toml::Table`] keeps its keys sorted,
 //!   where the reference's `dict` keeps the file's order.
@@ -35,6 +42,7 @@
 
 use std::cmp::Ordering;
 
+use orch_contract::{ApprovalMode, LandingTarget, RunMode};
 use toml::{Table, Value};
 
 use crate::protected::parse_toml_v1_0;
@@ -236,6 +244,11 @@ pub enum ProblemKind {
         hi: i64,
         got: Number,
     },
+    /// A whole number that is not one of `allowed`.
+    NotAllowedNumber {
+        allowed: &'static [i64],
+        got: i64,
+    },
     /// A number below `lo`, or at `lo` when `strict`.
     TooSmall {
         lo: i64,
@@ -402,6 +415,7 @@ impl ProblemKind {
             ProblemKind::WrongType { .. } => "wrong_type",
             ProblemKind::NotOneOf { .. } => "not_one_of",
             ProblemKind::NotBetween { .. } => "not_between",
+            ProblemKind::NotAllowedNumber { .. } => "not_allowed_number",
             ProblemKind::TooSmall { .. } => "too_small",
             ProblemKind::NotPositiveNumbers => "not_positive_numbers",
             ProblemKind::NotRising => "not_rising",
@@ -603,6 +617,7 @@ pub(super) fn unknown_keys(
 enum Check {
     None,
     OneOf(&'static [&'static str]),
+    AllowedNumbers(&'static [i64]),
     Between(i64, i64),
     AtLeast(i64),
     Above(i64),
@@ -620,6 +635,10 @@ impl Check {
                     allowed,
                     got: got.to_string(),
                 })
+            }
+            Check::AllowedNumbers(allowed) => {
+                let got = value.as_integer()?;
+                (!allowed.contains(&got)).then_some(ProblemKind::NotAllowedNumber { allowed, got })
             }
             Check::Between(lo, hi) => {
                 let got = Number::of(value)?;
@@ -682,6 +701,32 @@ impl MemoryMode {
             MemoryMode::Normal => "normal",
         }
     }
+}
+
+/// `[quality] arena` (U53): whether a `prototype` design offers two candidates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArenaSetting {
+    #[default]
+    Ask,
+    Off,
+}
+
+/// `[seed] guardrails` (U49): how strong the guardrails of the next Seed are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Guardrails {
+    #[default]
+    Strict,
+    Light,
+    Off,
+}
+
+/// `[ui] locale` (U3): `auto` reads the system language (`LANG`; English when unknown).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocaleSetting {
+    #[default]
+    Auto,
+    Ko,
+    En,
 }
 
 /// `[commander] soft_guard_mode`.
@@ -798,6 +843,10 @@ pub struct AlertsPolicy {
     pub cost_usd_thresholds: Vec<f64>,
     pub webhook_url_keychain_ref: String,
     pub notify_on_goal_complete: bool,
+    /// v5 (U25): a desktop notice too.
+    pub desktop: bool,
+    /// v5 (U25): a count in the terminal tab's title.
+    pub tab_title_badge: bool,
 }
 
 impl Default for AlertsPolicy {
@@ -806,6 +855,8 @@ impl Default for AlertsPolicy {
             cost_usd_thresholds: vec![20.0, 50.0, 100.0],
             webhook_url_keychain_ref: String::new(),
             notify_on_goal_complete: true,
+            desktop: false,
+            tab_title_badge: true,
         }
     }
 }
@@ -818,14 +869,94 @@ pub struct RemoteControlPolicy {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiPolicy {
     pub intent_enabled: bool,
+    /// v5 (U3).
+    pub locale: LocaleSetting,
+    /// v5 (U3): the mouse at start; `orch --mouse` and `--no-mouse` override it for one run.
+    pub mouse: bool,
+    /// v5 (U28).
+    pub autocomplete: bool,
 }
 
 impl Default for UiPolicy {
     fn default() -> Self {
         UiPolicy {
             intent_enabled: true,
+            locale: LocaleSetting::Auto,
+            mouse: true,
+            autocomplete: true,
         }
     }
+}
+
+/// v5 `[approval]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalPolicy {
+    pub default: ApprovalMode,
+}
+
+impl Default for ApprovalPolicy {
+    fn default() -> Self {
+        ApprovalPolicy {
+            default: ApprovalMode::ReviewImportant,
+        }
+    }
+}
+
+/// v5 `[run]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunPolicy {
+    pub mode: RunMode,
+}
+
+impl Default for RunPolicy {
+    fn default() -> Self {
+        RunPolicy {
+            mode: RunMode::Foreground,
+        }
+    }
+}
+
+/// v5 `[landing]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LandingPolicy {
+    pub default: LandingTarget,
+}
+
+impl Default for LandingPolicy {
+    fn default() -> Self {
+        LandingPolicy {
+            default: LandingTarget::Branch,
+        }
+    }
+}
+
+/// `[quality] premise_review_after` takes only these (U54): `2` (the default) or `0` (off).
+pub const PREMISE_REVIEW_AFTER: [i64; 2] = [0, 2];
+
+/// v5 `[quality]` (U53, U54, U56).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QualityPolicy {
+    /// Failures in a row at one gate before the next attempt reviews the premise; 0 is off.
+    pub premise_review_after: i64,
+    /// The share of verification to aim at, not a cap (§26.12).
+    pub verify_share_target: f64,
+    pub arena: ArenaSetting,
+}
+
+impl Default for QualityPolicy {
+    fn default() -> Self {
+        QualityPolicy {
+            premise_review_after: 2,
+            verify_share_target: 0.7,
+            arena: ArenaSetting::Ask,
+        }
+    }
+}
+
+/// v5 `[seed]` (U49).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeedPolicy {
+    pub guardrails: Guardrails,
 }
 
 /// `policy.toml`.
@@ -841,6 +972,11 @@ pub struct Policy {
     pub alerts: AlertsPolicy,
     pub remote_control: RemoteControlPolicy,
     pub ui: UiPolicy,
+    pub approval: ApprovalPolicy,
+    pub run: RunPolicy,
+    pub landing: LandingPolicy,
+    pub quality: QualityPolicy,
+    pub seed: SeedPolicy,
 }
 
 /// One key of a section: its type, the check after the type, and where a good value goes.
@@ -1013,6 +1149,18 @@ const POLICY_SPEC: &[Section<Policy>] = &[
                 check: Check::None,
                 set: |p, v| p.alerts.notify_on_goal_complete = bool_of(v),
             },
+            Key {
+                name: "desktop",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.alerts.desktop = bool_of(v),
+            },
+            Key {
+                name: "tab_title_badge",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.alerts.tab_title_badge = bool_of(v),
+            },
         ],
     },
     Section {
@@ -1026,11 +1174,126 @@ const POLICY_SPEC: &[Section<Policy>] = &[
     },
     Section {
         name: "ui",
+        keys: &[
+            Key {
+                name: "intent_enabled",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.ui.intent_enabled = bool_of(v),
+            },
+            Key {
+                name: "locale",
+                ty: Type::Str,
+                check: Check::OneOf(&["auto", "ko", "en"]),
+                set: |p, v| {
+                    p.ui.locale = match v.as_str() {
+                        Some("ko") => LocaleSetting::Ko,
+                        Some("en") => LocaleSetting::En,
+                        _ => LocaleSetting::Auto,
+                    };
+                },
+            },
+            Key {
+                name: "mouse",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.ui.mouse = bool_of(v),
+            },
+            Key {
+                name: "autocomplete",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.ui.autocomplete = bool_of(v),
+            },
+        ],
+    },
+    Section {
+        name: "approval",
         keys: &[Key {
-            name: "intent_enabled",
-            ty: Type::Bool,
-            check: Check::None,
-            set: |p, v| p.ui.intent_enabled = bool_of(v),
+            name: "default",
+            ty: Type::Str,
+            check: Check::OneOf(&["review_important", "auto"]),
+            set: |p, v| {
+                p.approval.default = if v.as_str() == Some("auto") {
+                    ApprovalMode::Auto
+                } else {
+                    ApprovalMode::ReviewImportant
+                };
+            },
+        }],
+    },
+    Section {
+        name: "run",
+        keys: &[Key {
+            name: "mode",
+            ty: Type::Str,
+            check: Check::OneOf(&["foreground", "unattended"]),
+            set: |p, v| {
+                p.run.mode = if v.as_str() == Some("unattended") {
+                    RunMode::Unattended
+                } else {
+                    RunMode::Foreground
+                };
+            },
+        }],
+    },
+    Section {
+        name: "landing",
+        keys: &[Key {
+            name: "default",
+            ty: Type::Str,
+            check: Check::OneOf(&["branch", "draft_pr", "main"]),
+            set: |p, v| {
+                p.landing.default = match v.as_str() {
+                    Some("draft_pr") => LandingTarget::DraftPr,
+                    Some("main") => LandingTarget::Main,
+                    _ => LandingTarget::Branch,
+                };
+            },
+        }],
+    },
+    Section {
+        name: "quality",
+        keys: &[
+            Key {
+                name: "premise_review_after",
+                ty: Type::Int,
+                check: Check::AllowedNumbers(&PREMISE_REVIEW_AFTER),
+                set: |p, v| p.quality.premise_review_after = int_of(v),
+            },
+            Key {
+                name: "verify_share_target",
+                ty: Type::Float,
+                check: Check::Between(0, 1),
+                set: |p, v| p.quality.verify_share_target = float_of(v),
+            },
+            Key {
+                name: "arena",
+                ty: Type::Str,
+                check: Check::OneOf(&["ask", "off"]),
+                set: |p, v| {
+                    p.quality.arena = if v.as_str() == Some("off") {
+                        ArenaSetting::Off
+                    } else {
+                        ArenaSetting::Ask
+                    };
+                },
+            },
+        ],
+    },
+    Section {
+        name: "seed",
+        keys: &[Key {
+            name: "guardrails",
+            ty: Type::Str,
+            check: Check::OneOf(&["strict", "light", "off"]),
+            set: |p, v| {
+                p.seed.guardrails = match v.as_str() {
+                    Some("light") => Guardrails::Light,
+                    Some("off") => Guardrails::Off,
+                    _ => Guardrails::Strict,
+                };
+            },
         }],
     },
 ];
@@ -1117,6 +1380,110 @@ mod tests {
         assert_eq!(policy.alerts.cost_usd_thresholds, vec![20.0, 50.0, 100.0]);
         assert_eq!(policy.agy.login_homes, 1);
         assert!(policy.quota.aimd_enabled && !policy.credits.allow_google_ai_credits);
+    }
+
+    #[test]
+    fn the_v5_keys_have_their_defaults_and_take_their_values() {
+        let d = Policy::default();
+        assert_eq!(d.approval.default, ApprovalMode::ReviewImportant);
+        assert_eq!(d.run.mode, RunMode::Foreground);
+        assert_eq!(d.landing.default, LandingTarget::Branch);
+        assert_eq!(
+            (
+                d.quality.premise_review_after,
+                d.quality.verify_share_target,
+                d.quality.arena
+            ),
+            (2, 0.7, ArenaSetting::Ask)
+        );
+        assert_eq!(d.seed.guardrails, Guardrails::Strict);
+        assert_eq!(
+            (d.ui.locale, d.ui.mouse, d.ui.autocomplete),
+            (LocaleSetting::Auto, true, true)
+        );
+        assert!(!d.alerts.desktop && d.alerts.tab_title_badge);
+
+        let (policy, problems) = read(
+            "[approval]\ndefault = \"auto\"\n[run]\nmode = \"unattended\"\n\
+             [landing]\ndefault = \"draft_pr\"\n\
+             [quality]\npremise_review_after = 0\nverify_share_target = 1\narena = \"off\"\n\
+             [seed]\nguardrails = \"light\"\n\
+             [ui]\nlocale = \"en\"\nmouse = false\nautocomplete = false\n\
+             [alerts]\ndesktop = true\ntab_title_badge = false\n",
+        );
+        assert_eq!(problems, vec![]);
+        let p = policy.unwrap();
+        assert_eq!(p.approval.default, ApprovalMode::Auto);
+        assert_eq!(p.run.mode, RunMode::Unattended);
+        assert_eq!(p.landing.default, LandingTarget::DraftPr);
+        assert_eq!(
+            (
+                p.quality.premise_review_after,
+                p.quality.verify_share_target,
+                p.quality.arena
+            ),
+            (0, 1.0, ArenaSetting::Off)
+        );
+        assert_eq!(p.seed.guardrails, Guardrails::Light);
+        assert_eq!(
+            (p.ui.locale, p.ui.mouse, p.ui.autocomplete),
+            (LocaleSetting::En, false, false)
+        );
+        assert!(p.alerts.desktop && !p.alerts.tab_title_badge);
+        for (text, want) in [
+            ("[landing]\ndefault = \"main\"\n", LandingTarget::Main),
+            ("[landing]\ndefault = \"branch\"\n", LandingTarget::Branch),
+        ] {
+            assert_eq!(read(text).0.unwrap().landing.default, want);
+        }
+        for (text, want) in [
+            ("[seed]\nguardrails = \"off\"\n", Guardrails::Off),
+            ("[seed]\nguardrails = \"strict\"\n", Guardrails::Strict),
+        ] {
+            assert_eq!(read(text).0.unwrap().seed.guardrails, want);
+        }
+        assert_eq!(
+            read("[ui]\nlocale = \"ko\"\n").0.unwrap().ui.locale,
+            LocaleSetting::Ko
+        );
+        assert_eq!(
+            read("[quality]\npremise_review_after = 2\nverify_share_target = 0\n")
+                .0
+                .unwrap()
+                .quality
+                .verify_share_target,
+            0.0
+        );
+    }
+
+    #[test]
+    fn bad_v5_values_are_problems_and_keep_the_defaults() {
+        let (policy, problems) = read(
+            "[quality]\npremise_review_after = 1\nverify_share_target = 1.5\narena = \"on\"\n\
+             [run]\nmode = \"daemon\"\n[ui]\nlocale = \"fr\"\n[seed]\nguardrails = 1\n\
+             [landing]\ntarget = \"main\"\n",
+        );
+        assert_eq!(
+            codes(&problems),
+            vec![
+                (key("ui.locale"), "not_one_of"),
+                (key("run.mode"), "not_one_of"),
+                (key("landing.target"), "unknown_key"),
+                (key("quality.premise_review_after"), "not_allowed_number"),
+                (key("quality.verify_share_target"), "not_between"),
+                (key("quality.arena"), "not_one_of"),
+                (key("seed.guardrails"), "wrong_type"),
+            ]
+        );
+        assert_eq!(policy.unwrap(), Policy::default());
+        let (_, problems) = read("[quality]\npremise_review_after = -2\n");
+        assert!(matches!(
+            problems[0].kind,
+            ProblemKind::NotAllowedNumber {
+                allowed: &[0, 2],
+                got: -2
+            }
+        ));
     }
 
     #[test]

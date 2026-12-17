@@ -52,6 +52,13 @@ const WHY: &[(&str, &str)] = &[
          models and an effort the Codex adapter takes, which it must name, as \
          manager/applied.rs reads snapshots",
     ),
+    (
+        "GA-3",
+        "DESIGN.md §32.2: policy.toml takes the v5 keys the screens' settings use ([approval], \
+         [run], [landing], [quality], [seed], ui.locale, ui.mouse, ui.autocomplete, \
+         alerts.desktop, alerts.tab_title_badge), all optional with the §32.2 defaults; the \
+         v4 reference refuses them as unknown keys",
+    ),
 ];
 
 /// A routes.toml of the driver's good alias for every role, `test` with a Codex offering
@@ -232,6 +239,33 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         ),
         &["routes.toml roles.test.offerings[1].route api_route"],
     ),
+    (
+        "GA-3",
+        sc::POLICY,
+        "[approval]\ndefault = \"auto\"\n[run]\nmode = \"unattended\"\n[landing]\ndefault = \"main\"\n\
+         [quality]\npremise_review_after = 0\nverify_share_target = 0.5\narena = \"off\"\n\
+         [seed]\nguardrails = \"off\"\n[ui]\nlocale = \"en\"\nmouse = false\nautocomplete = false\n\
+         [alerts]\ndesktop = true\ntab_title_badge = false\n",
+        &[],
+    ),
+    (
+        "GA-3",
+        sc::POLICY,
+        "[quality]\npremise_review_after = 1\nverify_share_target = 1.5\n",
+        &[
+            "policy.toml quality.premise_review_after not_allowed_number",
+            "policy.toml quality.verify_share_target not_between",
+        ],
+    ),
+    (
+        "GA-3",
+        sc::POLICY,
+        "[ui]\nlocale = \"fr\"\nintent_enabled = false\n[landing]\ndefault = \"pr\"\n",
+        &[
+            "policy.toml ui.locale not_one_of",
+            "policy.toml landing.default not_one_of",
+        ],
+    ),
 ];
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
@@ -346,6 +380,20 @@ fn type_name(t: Type) -> String {
 }
 
 /// The reference's sentence for a problem.
+/// The sections and keys of `policy.toml` that only v5 has (GA-3).
+const V5_POLICY_NAMES: &[&str] = &[
+    "approval",
+    "run",
+    "landing",
+    "quality",
+    "seed",
+    "locale",
+    "mouse",
+    "autocomplete",
+    "desktop",
+    "tab_title_badge",
+];
+
 fn ko(p: &Problem) -> String {
     let at = match &p.at {
         At::File => String::new(),
@@ -366,9 +414,16 @@ fn ko(p: &Problem) -> String {
         ProblemKind::Secret { kind } => {
             format!("비밀값처럼 보이는 값({kind})이 있습니다. 비밀값은 키체인에 넣으세요")
         }
-        ProblemKind::UnknownKey { allowed } => {
-            format!("모르는 키입니다. 쓸 수 있는 키: {}", allowed.join(", "))
-        }
+        // The reference does not list the v5 policy keys (GA-3).
+        ProblemKind::UnknownKey { allowed } => format!(
+            "모르는 키입니다. 쓸 수 있는 키: {}",
+            allowed
+                .iter()
+                .filter(|k| !(p.file == sc::POLICY && V5_POLICY_NAMES.contains(k)))
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         ProblemKind::WrongType { want } => format!("{} 값이어야 합니다", type_name(*want)),
         ProblemKind::NotOneOf { allowed, got } => format!(
             "{} 중 하나여야 합니다 (지금 {})",
@@ -377,6 +432,11 @@ fn ko(p: &Problem) -> String {
         ),
         ProblemKind::NotBetween { lo, hi, got } => {
             format!("{lo}~{hi} 사이여야 합니다 (지금 {})", number(*got))
+        }
+        // The reference has no sentence for it: only a v5 key has the check (GA-3).
+        ProblemKind::NotAllowedNumber { allowed, got } => {
+            let allowed: Vec<String> = allowed.iter().map(ToString::to_string).collect();
+            format!("{} 중 하나여야 합니다 (지금 {got})", allowed.join(" 또는 "))
         }
         ProblemKind::TooSmall { lo, strict, got } => {
             if *strict {

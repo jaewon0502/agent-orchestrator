@@ -19,6 +19,8 @@ use orch_contract::{
     TextOrigin,
 };
 
+use crate::policy::schema::{LocaleSetting, Policy};
+
 /// The verify-share target until settings are read (`[quality] verify_share_target`, §32.2).
 pub const DEFAULT_VERIFY_SHARE_TARGET: f64 = 0.7;
 
@@ -54,6 +56,38 @@ impl EngineFacts {
             modes: default_modes(),
             engine_version: env!("CARGO_PKG_VERSION").to_owned(),
             verify_share_target: DEFAULT_VERIFY_SHARE_TARGET,
+        }
+    }
+
+    /// The settings of an applied `policy.toml` in place of the defaults (§32.2): the run
+    /// mode, the approval default, the reserve, the verify-share target and the language.
+    /// `lang` is the system's `LANG`, which `[ui] locale = "auto"` follows.
+    #[must_use]
+    pub fn with_policy(mut self, policy: &Policy, lang: Option<&str>) -> Self {
+        self.modes.run_mode = policy.run.mode;
+        self.modes.approval_default = policy.approval.default;
+        self.modes.human_reserve_pct = policy.quota.human_reserve_pct;
+        self.modes.locale = locale_of(policy.ui.locale, lang);
+        self.verify_share_target = policy.quality.verify_share_target;
+        self
+    }
+}
+
+/// `[ui] locale` as a screen shows it: `auto` is Korean when `lang` names Korean (`ko`,
+/// `ko_KR.UTF-8`) and English otherwise, unknown included (§32.2, U3).
+fn locale_of(setting: LocaleSetting, lang: Option<&str>) -> Locale {
+    match setting {
+        LocaleSetting::Ko => Locale::Ko,
+        LocaleSetting::En => Locale::En,
+        LocaleSetting::Auto => {
+            let language = lang
+                .and_then(|l| l.split(['_', '-', '.', '@']).next())
+                .unwrap_or_default();
+            if language.eq_ignore_ascii_case("ko") {
+                Locale::Ko
+            } else {
+                Locale::En
+            }
         }
     }
 }
@@ -116,6 +150,63 @@ fn day_start(now: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_follows_the_system_language_and_a_set_one_does_not() {
+        for (lang, want) in [
+            (Some("ko_KR.UTF-8"), Locale::Ko),
+            (Some("ko"), Locale::Ko),
+            (Some("KO-kr"), Locale::Ko),
+            (Some("ko@euro"), Locale::Ko),
+            (Some("kok_IN"), Locale::En),
+            (Some("en_US.UTF-8"), Locale::En),
+            (Some("C"), Locale::En),
+            (Some(""), Locale::En),
+            (None, Locale::En),
+        ] {
+            assert_eq!(locale_of(LocaleSetting::Auto, lang), want, "{lang:?}");
+        }
+        assert_eq!(locale_of(LocaleSetting::En, Some("ko_KR")), Locale::En);
+        assert_eq!(locale_of(LocaleSetting::Ko, None), Locale::Ko);
+    }
+
+    #[test]
+    fn an_applied_policy_replaces_the_default_settings() {
+        let start = EngineFacts::new("run-1", 1.0);
+        assert_eq!(
+            start
+                .clone()
+                .with_policy(&Policy::default(), Some("ko_KR.UTF-8")),
+            EngineFacts {
+                modes: Modes {
+                    human_reserve_pct: 0,
+                    ..default_modes()
+                },
+                ..start.clone()
+            }
+        );
+        let mut policy = Policy::default();
+        policy.run.mode = RunMode::Unattended;
+        policy.approval.default = ApprovalMode::Auto;
+        policy.quota.human_reserve_pct = 30;
+        policy.quality.verify_share_target = 0.5;
+        let f = start.clone().with_policy(&policy, None);
+        assert_eq!(
+            f.modes,
+            Modes {
+                run_mode: RunMode::Unattended,
+                approval_default: ApprovalMode::Auto,
+                human_reserve_pct: 30,
+                locale: Locale::En,
+                ..default_modes()
+            }
+        );
+        assert_eq!(f.verify_share_target, 0.5);
+        assert_eq!(
+            (f.run_id, f.seq, f.lease),
+            (start.run_id, 0, LeaseState::NotUsed)
+        );
+    }
 
     #[test]
     fn a_long_text_is_cut_to_its_limit_and_says_so() {
