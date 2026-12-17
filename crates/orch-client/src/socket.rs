@@ -662,7 +662,7 @@ pub(crate) mod tests {
         let (mut stream, mut peer) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
         writeln!(peer, "{denied}").unwrap();
-        drop(peer);
+        hang_up(peer, &stream);
         let Err(ClientError::AccessDenied) = greet(&mut stream, Instant::now() + TIMEOUT) else {
             panic!("a wire denial must not authorize the offline stop path")
         };
