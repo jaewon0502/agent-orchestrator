@@ -1,0 +1,269 @@
+//! DN-33: remove changes the resumed worker cannot undo under its write restrictions.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
+
+use super::attempt::goal_inputs;
+use super::ports::Work;
+use super::pytest_collect;
+use crate::gitops::{CanonicalError, TreeEntry, glob_text};
+use crate::model::CardKind;
+use crate::{protected, testfiles};
+
+type Entries = BTreeMap<OsString, TreeEntry>;
+
+/// As in schedule._seed_without_denied, git trouble leaves the seed intact.
+/// Post-run checks still compare the result to the original start tree.
+pub(super) fn prepare(job: &Work<'_>) -> (String, Vec<String>) {
+    let Some(seed) = job.seed_tree else {
+        return (job.start_tree.to_owned(), Vec::new());
+    };
+    prepare_seed(job, seed).unwrap_or_else(|_| (seed.to_owned(), Vec::new()))
+}
+
+fn prepare_seed(job: &Work<'_>, seed: &str) -> Result<(String, Vec<String>), CanonicalError> {
+    let mut entries = job.git.ls_tree(seed)?;
+    let start = job.git.ls_tree(job.start_tree)?;
+    let (acceptance, _) = goal_inputs(job.card, job.cards);
+
+    // A config read failure leaves only the independent restrictions in
+    // force. Doctest text globs alone are never enough to deny a write.
+    let collect = if job.card.spec.kind == CardKind::Build {
+        let criteria = job.card.spec.done_criteria.iter().chain(job.full_test);
+        pytest_collect::from_entries(job.git, &start, criteria).ok()
+    } else {
+        None
+    };
+    let globs = write_deny_globs(
+        job.card.spec.kind,
+        &acceptance,
+        collect.as_ref().map_or(&[], |c| c.test_globs.as_slice()),
+        collect.as_ref().map(|c| c.test_roots.as_slice()),
+    );
+    let reset = restore(&mut entries, &start, &globs);
+    if reset.is_empty() {
+        return Ok((seed.to_owned(), reset));
+    }
+    Ok((job.git.write_tree(&entries)?, reset))
+}
+
+fn restore(seed: &mut Entries, start: &Entries, globs: &[String]) -> Vec<String> {
+    let paths: BTreeSet<_> = seed
+        .keys()
+        .chain(start.keys())
+        .filter(|p| seed.get(*p) != start.get(*p))
+        .filter(|p| protected::matches_any(&glob_text(p), globs, false))
+        .cloned()
+        .collect();
+    let mut reset = Vec::with_capacity(paths.len());
+    for path in paths {
+        reset.push(glob_text(&path).into_owned());
+        if let Some(original) = start.get(&path) {
+            seed.insert(path, original.clone());
+        } else {
+            seed.remove(&path);
+        }
+    }
+    reset
+}
+
+/// attempt.write_deny_globs. Keep the order and case of the first occurrence.
+pub(super) fn write_deny_globs(
+    kind: CardKind,
+    acceptance_paths: &[String],
+    test_globs: &[String],
+    test_roots: Option<&[String]>,
+) -> Vec<String> {
+    let mut out: Vec<String> = if kind == CardKind::Plan {
+        protected::CONTROL_GLOBS
+            .iter()
+            .map(|g| (*g).to_owned())
+            .collect()
+    } else {
+        // The protected list already starts with all control files.
+        protected::protected().map(|(g, _)| g.to_owned()).collect()
+    };
+    if matches!(kind, CardKind::Build | CardKind::Chore) {
+        out.extend_from_slice(acceptance_paths);
+    }
+    if kind == CardKind::Build {
+        out.extend(
+            [
+                "**/test_*.py",
+                "**/*_test.py",
+                "**/__tests__/**",
+                "**/*_test.go",
+                "**/testdata/**",
+            ]
+            .map(str::to_owned),
+        );
+        // A .spec.yaml or .test.json is product data. Only code suffixes count.
+        for word in ["test", "spec"] {
+            for (suffix, _) in testfiles::CODE_SUFFIXES {
+                out.push(format!("**/*.{word}{suffix}"));
+                out.push(format!("**/*.{word}.*{suffix}"));
+            }
+        }
+        out.extend_from_slice(test_globs);
+        if matches!(test_roots, Some([])) {
+            out.extend(["**/tests/**".to_owned(), "**/test/**".to_owned()]);
+        }
+    }
+    let mut seen = HashSet::new();
+    out.retain(|g| deny_glob_ok(g) && seen.insert(g.clone()));
+    out
+}
+
+fn deny_glob_ok(glob: &str) -> bool {
+    !glob.starts_with(['/', '~'])
+        && !glob.bytes().any(|b| b.is_ascii_control())
+        && glob
+            .strip_suffix('/')
+            .unwrap_or(glob)
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deny_rules_depend_on_kind_and_collection_roots() {
+        let acceptance = ["qa/**".into(), "qa/**".into(), "./bad".into()];
+        let globs =
+            |kind, roots| write_deny_globs(kind, &acceptance, &["**/check_*.py".into()], roots);
+        let plan = globs(CardKind::Plan, None);
+        assert_eq!(plan, protected::CONTROL_GLOBS);
+        let test = globs(CardKind::Test, None);
+        assert!(protected::matches_any("pytest.ini", &test, false));
+        assert!(!protected::matches_any("qa/data", &test, false));
+        let chore = globs(CardKind::Chore, None);
+        assert_eq!(&chore[test.len()..], ["qa/**"]);
+        assert!(!protected::matches_any("src/test_a.py", &chore, false));
+        let narrowed = ["qa/**".to_owned()];
+        for roots in [None, Some(&narrowed[..])] {
+            let build = globs(CardKind::Build, roots);
+            let denied = |p| protected::matches_any(p, &build, false);
+            assert!(denied("src/check_x.py") && denied("src/x.spec.unit.ts"));
+            assert!(!denied("api/x.spec.yaml") && !denied("src/test/client.py"));
+            assert!(!denied("src/TEST_A.PY"));
+        }
+        let whole = globs(CardKind::Build, Some(&[]));
+        assert!(protected::matches_any("src/test/client.py", &whole, false));
+    }
+
+    #[test]
+    fn restores_deleted_and_modified_paths_and_drops_additions_in_path_order() {
+        let entry = |oid: &str| TreeEntry {
+            mode: "100644".into(),
+            kind: "blob".into(),
+            oid: oid.into(),
+        };
+        let start = Entries::from([
+            ("pytest.ini".into(), entry("original")),
+            ("conftest.py".into(), entry("deleted")),
+        ]);
+        let mut seed = Entries::from([
+            ("pytest.ini".into(), entry("changed")),
+            ("qa/extra".into(), entry("added")),
+            ("notes.txt".into(), entry("draft")),
+        ]);
+        let globs = write_deny_globs(CardKind::Chore, &["qa/**".into()], &[], None);
+        assert_eq!(
+            restore(&mut seed, &start, &globs),
+            ["conftest.py", "pytest.ini", "qa/extra"]
+        );
+        let mut expected = start;
+        expected.insert("notes.txt".into(), entry("draft"));
+        assert_eq!(seed, expected);
+    }
+
+    #[test]
+    fn build_resets_files_collected_by_start_config_card_and_full_test()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::gitops::{CollectOpts, Git, GitOptions, Run};
+        use crate::model::{Card, CardSpec, CardState, DoneCriterion, Expect};
+        use crate::router::Offering;
+        use std::fs;
+
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo.git");
+        let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default())?;
+        git.run(
+            &["init", "--bare", "-q", repo.to_str().unwrap()],
+            &Run::default(),
+        )?;
+        let git = crate::gitops::Canonical::new(git, &repo);
+        let files = tmp.path().join("work");
+        for dir in ["qa/unit", "card", "full", "src/myfw/test"] {
+            fs::create_dir_all(files.join(dir))?;
+            fs::write(files.join(dir).join("existing.py"), "")?;
+        }
+        fs::write(
+            files.join("pytest.ini"),
+            "[pytest]\ntestpaths=qa/./unit\npython_files=check_*.py\naddopts=--doctest-glob=*.rst\n",
+        )?;
+        let snapshot = || git.collect_tree(&files, &CollectOpts::default());
+        let start = snapshot()?;
+
+        // Product modules outside test roots and prose survive even if the
+        // doctest plugin would inspect the prose for examples.
+        fs::write(files.join("src/myfw/test/client.py"), "product")?;
+        fs::write(files.join("qa/unit/guide.rst"), "documentation")?;
+        let expected = snapshot()?;
+        fs::write(files.join("pytest.ini"), "[pytest]\n")?;
+        for dir in ["qa/unit", "card", "full"] {
+            fs::write(files.join(dir).join("check_x.py"), "changed")?;
+        }
+        let seed = snapshot()?;
+        let criterion = |dir: &str| DoneCriterion {
+            runner: "pytest".into(),
+            argv: vec!["pytest".into(), dir.into()],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        let mut spec = CardSpec::new("app", CardKind::Build, "Build", "Implement");
+        spec.done_criteria.push(criterion("card"));
+        let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Running);
+        let job = Work {
+            git: &git,
+            card: &card,
+            cards: std::slice::from_ref(&card),
+            goal_prompt: "Build",
+            full_test: Some(&criterion("full")),
+            handoff: None,
+            e2e_after_build: false,
+            attempt_id: "A1",
+            offering: &Offering {
+                id: "fake".into(),
+                harness: "fake".into(),
+                route: "local".into(),
+                model_alias: "fake".into(),
+                model: "fake".into(),
+                effort: None,
+                model_vendor: "fake".into(),
+                limit_owner: "fake".into(),
+            },
+            effort: None,
+            base_sha: &start,
+            start_tree: &start,
+            seed_tree: Some(&seed),
+        };
+        let (tree, paths) = prepare(&job);
+        assert_eq!(
+            paths,
+            [
+                "card/check_x.py",
+                "full/check_x.py",
+                "pytest.ini",
+                "qa/unit/check_x.py"
+            ]
+        );
+        assert_eq!(tree, expected);
+        Ok(())
+    }
+}
