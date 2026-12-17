@@ -70,16 +70,34 @@ impl Feed {
     /// # Errors
     /// A database failure.
     pub fn start(conn: &Connection, facts: &EngineFacts, now: f64) -> Result<Self, StoreError> {
+        Self::start_with(conn, facts, now, snapshot)
+    }
+
+    fn start_with(
+        conn: &Connection,
+        facts: &EngineFacts,
+        now: f64,
+        build: impl FnOnce(
+            &Connection,
+            &EngineFacts,
+            f64,
+            &mut TodoVersions,
+        ) -> Result<Snapshot, StoreError>,
+    ) -> Result<Self, StoreError> {
         let mut versions = TodoVersions::new();
         let mut first = facts.clone();
         first.seq = 0;
-        let mut current = snapshot(conn, &first, now, &mut versions)?;
+        // Record the database change counters before reading the initial snapshot, matching
+        // `refresh`, so any concurrent write committed during `start` advances `data_version`
+        // past `self.seen` and is picked up by the next `refresh`.
+        let seen = Seen::of(conn, facts, now)?;
+        let mut current = build(conn, &first, now, &mut versions)?;
         prune_expired_banners(&mut current, now);
         Ok(Self {
             current,
             versions,
             ring: VecDeque::new(),
-            seen: Seen::of(conn, facts, now)?,
+            seen,
         })
     }
 
@@ -265,5 +283,54 @@ mod tests {
             )]
         );
         assert_eq!(next.seq, 1, "the resync is the one event sent");
+    }
+
+    #[test]
+    fn external_stop_committed_mid_start_is_picked_up_on_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("orch.db");
+        let mut conn_a = orch_store::open(&path).expect("open a");
+        orch_store::migrate(&mut conn_a).expect("migrate");
+        let conn_b = orch_store::open(&path).expect("open b");
+        let facts = EngineFacts::new("run-1", 10.0);
+
+        let mut feed = Feed::start_with(&conn_a, &facts, 20.0, |conn, f, now, versions| {
+            // 1. Initial read sees no stops yet.
+            let initial = snapshot(conn, f, now, versions)?;
+            assert!(initial.todo.decide_now.is_empty());
+            // 2. While `start` is still running (before a later query like merges count),
+            // another connection commits a full stop, and connection A observes the new WAL
+            // state during a subsequent query inside `start`.
+            let inserted = conn_b.execute(
+                "INSERT INTO stops(scope, target, created_at) VALUES ('all', NULL, 5.0)",
+                [],
+            )?;
+            assert_eq!(inserted, 1);
+            let _merges: i64 = conn.query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))?;
+            Ok(initial)
+        })
+        .expect("start");
+
+        // 3. Same day, same facts: the next refresh must see the concurrent stop and converge
+        // to a freshly built snapshot from the same connection.
+        let sent = feed.refresh(&conn_a, &facts, 21.0).expect("refresh 1");
+        assert!(sent > 0, "concurrent stop during start must emit events");
+        let decide_ids: Vec<&str> = feed
+            .snapshot()
+            .todo
+            .decide_now
+            .iter()
+            .map(|i| i.item_id.as_str())
+            .collect();
+        assert_eq!(decide_ids, ["resume_all:all"]);
+
+        let mut direct_facts = facts.clone();
+        direct_facts.seq = feed.seq();
+        let direct = snapshot(&conn_a, &direct_facts, 21.0, &mut TodoVersions::new())
+            .expect("direct snapshot");
+        assert_eq!(feed.snapshot(), &direct);
+
+        // Once caught up, a follow-up refresh with no further writes sends nothing.
+        assert_eq!(feed.refresh(&conn_a, &facts, 22.0).expect("refresh 2"), 0);
     }
 }
