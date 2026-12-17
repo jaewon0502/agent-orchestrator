@@ -19,7 +19,7 @@ use super::{backpressure, rules};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
-use crate::human::handler::{self, Desk};
+use crate::human::handler::{self, Desk, Ticket};
 use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
 use crate::model::{Card, CardKind, CardState, kind_str};
 use crate::peercheck::HumanCheck;
@@ -159,23 +159,63 @@ pub struct Resident<'a, P> {
     _lock: ManagerLock,
 }
 
-/// The process groups of the workers the manager runs now, for the human socket's peer
-/// check (DESIGN.md §2.1; the reference's `_spawned_pgids`). A worker that left the
-/// manager's process tree is still known by its group. Updated after each step.
+/// The process groups the manager started and that still run, for the human socket's peer
+/// check (DESIGN.md §2.1; the reference's `_spawned_pgids`): its workers', updated as soon as
+/// a step dispatches or collects one, and those of judges and other jobs that join with
+/// [`Groups::enter`] while they run. One that left the manager's process tree is still known
+/// by its group.
 #[derive(Clone, Debug, Default)]
-pub struct Groups(Arc<Mutex<BTreeSet<i64>>>);
+pub struct Groups(Arc<Mutex<Members>>);
+
+#[derive(Debug, Default)]
+struct Members {
+    workers: BTreeSet<i64>,
+    others: BTreeMap<u64, i64>,
+    next: u64,
+}
 
 impl Groups {
     #[must_use]
     pub fn current(&self) -> BTreeSet<i64> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let members = self.lock();
+        let mut all = members.workers.clone();
+        all.extend(members.others.values().copied());
+        all
+    }
+
+    /// Count `pgid` among the manager's groups until the returned guard drops: a judge's CLI
+    /// or another job the manager started outside its worker pool.
+    #[must_use]
+    pub fn enter(&self, pgid: i64) -> Member {
+        let mut members = self.lock();
+        members.next += 1;
+        let id = members.next;
+        members.others.insert(id, pgid);
+        Member {
+            groups: self.clone(),
+            id,
+        }
     }
 
     fn set(&self, groups: BTreeSet<i64>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = groups;
+        self.lock().workers = groups;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Members> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One group in [`Groups`] until it drops.
+#[derive(Debug)]
+pub struct Member {
+    groups: Groups,
+    id: u64,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.groups.lock().others.remove(&self.id);
     }
 }
 
@@ -196,23 +236,51 @@ impl Drop for Humans {
     }
 }
 
-/// Answers people from inside a check or a verifier's wait. No worker runs then (reviews
-/// wait for every worker to be collected), so a full stop has no attempt to tell.
+/// Answers people from inside a check, a verifier's wait or the baseline run before a
+/// dispatch. Checks and verifiers run only once every worker was collected; the baseline
+/// run may have workers running, counted in `running`.
 struct Answering<'b> {
     desk: &'b Desk,
     facts: &'b EngineFacts,
     clock: &'b dyn Clock,
+    running: i64,
 }
 
 impl Pump for Answering<'_> {
+    fn begin(&mut self, conn: &mut Connection) {
+        // A feed that cannot be read now is brought up to date after the step.
+        let _ = self
+            .desk
+            .board()
+            .publish(conn, self.facts, self.clock.now());
+    }
+
     fn serve(&mut self, conn: &mut Connection, wait: Duration) {
         if let Some(ticket) = self.desk.next(wait) {
             let now = self.clock.now();
-            ticket.answer(|req| handler::answer(conn, req, 0, now));
-            // A feed that cannot be read now is brought up to date after the step.
-            let _ = self.desk.board().publish(conn, self.facts, now);
+            reply(self.desk, self.facts, conn, ticket, self.running, now);
         }
     }
+}
+
+/// Answer one action on the manager thread. The feed is brought up to date before the
+/// answer goes out, so a screen that asks for the snapshot right after it sees what the
+/// action did.
+fn reply(
+    desk: &Desk,
+    facts: &EngineFacts,
+    conn: &mut Connection,
+    ticket: Ticket,
+    running: i64,
+    now: f64,
+) {
+    let board = desk.board();
+    ticket.answer(|req| {
+        let answer = handler::answer(conn, board, req, running, now);
+        // A feed that cannot be read now is brought up to date after the step.
+        let _ = board.publish(conn, facts, now);
+        answer
+    });
 }
 
 impl<'a, P: Pool> Resident<'a, P> {
@@ -371,8 +439,14 @@ impl<'a, P: Pool> Resident<'a, P> {
                 return;
             };
             let now = self.clock.now();
-            ticket.answer(|req| handler::answer(&mut self.conn, req, running, now));
-            let _ = humans.desk.board().publish(&self.conn, &humans.facts, now);
+            reply(
+                &humans.desk,
+                &humans.facts,
+                &mut self.conn,
+                ticket,
+                running,
+                now,
+            );
             if left.is_zero() {
                 return;
             }
@@ -387,7 +461,14 @@ impl<'a, P: Pool> Resident<'a, P> {
         let running = self.running.len() as i64;
         while let Some(ticket) = humans.desk.next(Duration::ZERO) {
             let now = self.clock.now();
-            ticket.answer(|req| handler::answer(&mut self.conn, req, running, now));
+            reply(
+                &humans.desk,
+                &humans.facts,
+                &mut self.conn,
+                ticket,
+                running,
+                now,
+            );
         }
     }
 
@@ -453,8 +534,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             // rather than counted as an infrastructure failure.
             self.mark_full_stop();
         }
+        self.stop_scoped()?;
         let (mut changed, collect_stopped) = self.collect()?;
         self.record_groups()?;
+        self.share_groups();
         for id in self.pool.initialized() {
             if self.running.contains_key(&id) {
                 self.places.gate.record_stable(&id, now);
@@ -529,6 +612,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         if !paused && !runtime::pending_stop(&self.paths) && self.places.gate.may_decide(now) {
             changed |= self.dispatch(&cards)?;
+            // A worker that reported its group at its start is known before the next step.
+            self.record_groups()?;
+            self.share_groups();
         }
         Ok(if changed { Step::Progress } else { Step::Idle })
     }
@@ -613,6 +699,35 @@ impl<'a, P: Pool> Resident<'a, P> {
                 now,
             )
         })?;
+        Ok(())
+    }
+
+    /// §11.2: a person's card, offering or vendor stop ends the running attempts it names, as
+    /// a full stop ends them all. The stop is in the store once it was answered.
+    fn stop_scoped(&mut self) -> Result<()> {
+        if self.running.is_empty() {
+            return Ok(());
+        }
+        let stops = read::active_stops(&self.conn)?;
+        for (id, running) in &self.running {
+            if running.claim.stop_requested() {
+                continue;
+            }
+            let job = running.claim.work();
+            let named = stops.iter().any(|s| {
+                let target = s.target.as_deref();
+                match s.scope.as_str() {
+                    "card" => target == Some(job.card.id.as_str()),
+                    "offering" => target == Some(job.offering.id.as_str()),
+                    "vendor" => target == Some(job.offering.model_vendor.as_str()),
+                    _ => false,
+                }
+            });
+            if named {
+                running.claim.request_stop(StopKind::Scoped);
+                self.pool.cancel(id);
+            }
+        }
         Ok(())
     }
 
@@ -705,6 +820,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 desk: &h.desk,
                 facts: &h.facts,
                 clock: self.clock,
+                running: 0,
             });
             let turn = runtime::advance(
                 PhaseContext {
@@ -762,11 +878,25 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.baseline.as_ref() == Some(&input) {
             return Ok(true);
         }
-        if !runner
-            .run(&self.git, &input.tree, &input.full, true)
-            .is_ok_and(|run| run.usable_baseline())
-            || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree
-        {
+        // People are answered during the baseline run too. Workers may be running: a stop
+        // answered now reaches them at the next step.
+        let mut answering = self.humans.as_ref().map(|h| Answering {
+            desk: &h.desk,
+            facts: &h.facts,
+            clock: self.clock,
+            running: self.running.len() as i64,
+        });
+        let git = &self.git;
+        let usable = super::ports::aside(
+            answering.as_mut().map(|a| a as &mut dyn Pump),
+            &mut self.conn,
+            || {
+                runner
+                    .run(git, &input.tree, &input.full, true)
+                    .is_ok_and(|run| run.usable_baseline())
+            },
+        );
+        if !usable || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree {
             return Ok(false);
         }
         self.baseline = Some(input);

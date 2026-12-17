@@ -117,6 +117,63 @@ fn stop() -> ActionRequest {
 }
 
 #[test]
+fn only_a_full_stop_uses_the_emergency_reply_timeout() {
+    let mut action = stop();
+    assert_eq!(reply_timeout(&action), Duration::from_secs(3));
+    action.params = ActionParams::Stop {
+        scope: "vendor".into(),
+        target: Some("openai".into()),
+    };
+    assert_eq!(reply_timeout(&action), Duration::from_secs(5));
+}
+
+#[test]
+fn a_stop_can_be_accepted_after_the_manager_waits_two_seconds() {
+    exercise(
+        |listener| {
+            let mut peer = Peer::hello(listener, "stop_only", CONTRACT_VERSION);
+            peer.expect("act", "ux_act", json!(stop()));
+            thread::sleep(Duration::from_millis(2_200));
+            peer.send(&ok(
+                "act",
+                json!({"request_id":"local-1","status":"accepted"}),
+            ));
+            peer.closed();
+        },
+        |c| {
+            let reply = crate::socket::stop(&c.path, &stop()).unwrap();
+            assert_eq!(reply.status, ActionStatus::Accepted);
+        },
+    );
+}
+
+#[test]
+fn a_queued_pause_can_answer_after_the_transport_deadline() {
+    let pause = ActionRequest {
+        action: ActionKind::Pause,
+        params: ActionParams::Pause {
+            scope: "all".into(),
+            target: None,
+        },
+        ..stop()
+    };
+    exercise(
+        |listener| {
+            let _opening = Peer::hello(listener, "operate", CONTRACT_VERSION);
+            let mut peer = Peer::hello(listener, "operate", CONTRACT_VERSION);
+            peer.expect("act", "ux_act", json!(pause));
+            thread::sleep(Duration::from_secs(4));
+            peer.send(&ok("act", json!({"request_id":"local-1","status":"done"})));
+            peer.closed();
+        },
+        |mut c| {
+            c.hello().unwrap();
+            assert_eq!(c.act(&pause).unwrap().status, ActionStatus::Done);
+        },
+    );
+}
+
+#[test]
 fn renews_in_place_while_queries_and_actions_have_their_own_channels() {
     exercise(
         |listener| {

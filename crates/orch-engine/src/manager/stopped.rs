@@ -28,7 +28,7 @@ impl Engine<'_> {
         kind: StopKind,
     ) -> Result<()> {
         let (outcome, reason) = match kind {
-            StopKind::All => ("superseded", STOPPED_REASON),
+            StopKind::All | StopKind::Scoped => ("superseded", STOPPED_REASON),
             StopKind::Shed => ("resource_pressure", SHED_REASON),
         };
         let a = read::get_attempt(self.conn, id)?
