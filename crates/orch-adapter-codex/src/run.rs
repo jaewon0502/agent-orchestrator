@@ -1,7 +1,9 @@
 //! The status probe and one worker share the same exclusive login-home lease.
 use crate::{
-    Failure, LaunchSpec, LoginLease, Report, RunFailure, UntrustedText, launch::Prepared,
-    output::Turn, rollout::Rollout,
+    Failure, LaunchSpec, LoginLease, Report, RunFailure, UntrustedText,
+    launch::{Admission, Prepared},
+    output::Turn,
+    rollout::Rollout,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -125,6 +127,28 @@ impl LaunchSpec<'_> {
         .map(Report::into_legacy)
     }
 
+    /// Run a reserved R1 worker with the same feature restrictions as the harness.
+    /// Only inline JSON objects are accepted. The worker receives its own private
+    /// schema file after the login probe, and the prompt once on stdin followed by EOF.
+    pub fn run_reserved_worker<G>(
+        &self,
+        lease: LoginLease,
+        prompt: &str,
+        timeout: Duration,
+        schema: &str,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report, RunFailure> {
+        self.run_with_lease(
+            Admission::Worker { lease, schema },
+            prompt,
+            timeout,
+            &Cancel::default(),
+            Stop::default(),
+            observe,
+        )
+        .map(Report::into_legacy)
+    }
+
     /// [`Self::run_observed`] with a cancellation handle and an explicit stop policy.
     /// `orch stop` and replacement cancel through `cancel`; the observed process group
     /// id lets the engine record the attempt and clean up orphans after a restart.
@@ -139,7 +163,14 @@ impl LaunchSpec<'_> {
         stop: Stop,
         observe: impl FnOnce(u32) -> G,
     ) -> Result<Report<UntrustedText>, RunFailure> {
-        self.run_with_lease(None, prompt, timeout, cancel, stop, observe)
+        self.run_with_lease(
+            Admission::Standalone(None),
+            prompt,
+            timeout,
+            cancel,
+            stop,
+            observe,
+        )
     }
 
     /// Apply the same stop policy while holding a reservation from admission.
@@ -153,12 +184,19 @@ impl LaunchSpec<'_> {
         stop: Stop,
         observe: impl FnOnce(u32) -> G,
     ) -> Result<Report<UntrustedText>, RunFailure> {
-        self.run_with_lease(Some(lease), prompt, timeout, cancel, stop, observe)
+        self.run_with_lease(
+            Admission::Standalone(Some(lease)),
+            prompt,
+            timeout,
+            cancel,
+            stop,
+            observe,
+        )
     }
 
     fn run_with_lease<G>(
         &self,
-        lease: Option<LoginLease>,
+        admission: Admission<'_>,
         prompt: &str,
         timeout: Duration,
         cancel: &Cancel,
@@ -176,8 +214,10 @@ impl LaunchSpec<'_> {
         if cancel.is_cancelled() || Instant::now() >= until {
             return Err(Failure::Timeout.into());
         }
-        let launch = self.prepare_with_lease(lease)?;
+        let launch = self.prepare_with_lease(admission)?;
         login(&launch, until, cancel)?;
+        // Keep the directory alive until pump has stopped and reaped the group.
+        let (command, _schema_dir) = launch.worker()?;
         let mut turn = Turn::default();
         let mut rollout = Rollout::starting_now();
         let control = Control {
@@ -185,23 +225,17 @@ impl LaunchSpec<'_> {
             cancel,
             stop,
         };
-        let result = pump(
-            launch.worker(),
-            prompt.as_bytes(),
-            control,
-            observe,
-            |data, eof| {
-                // Empty non-final reads are periodic ticks, even before thread.started.
-                if data.is_empty() && !eof {
-                    launch.check_config()?;
-                }
-                turn.feed(data, eof)?;
-                if let Some(id) = turn.thread_id() {
-                    rollout.observe(&launch, id, eof)?;
-                }
-                Ok(())
-            },
-        );
+        let result = pump(command, prompt.as_bytes(), control, observe, |data, eof| {
+            // Empty non-final reads are periodic ticks, even before thread.started.
+            if data.is_empty() && !eof {
+                launch.check_config()?;
+            }
+            turn.feed(data, eof)?;
+            if let Some(id) = turn.thread_id() {
+                rollout.observe(&launch, id, eof)?;
+            }
+            Ok(())
+        });
         let (exit, stderr) = result.map_err(|reason| turn.refusal(reason))?;
         launch
             .check_config()
