@@ -10,6 +10,7 @@ use std::time::Duration;
 use orch_engine::manager::blind::{self, Details};
 use orch_engine::manager::cli::{Adapter, Usage};
 use orch_engine::manager::ports::{LiveJudge, Review, Verdict, WorkerFailure};
+use orch_engine::manager::resident::Groups;
 use orch_engine::state::StatePaths;
 
 use crate::codex::Codex;
@@ -25,12 +26,21 @@ pub struct ManagedJudge<'a> {
     bindings: Bindings,
     details: Details,
     spend: Option<Usage>,
+    groups: Option<Groups>,
 }
 
 impl<'a> ManagedJudge<'a> {
     #[must_use]
     pub fn new(paths: &'a StatePaths) -> Self {
         Self::with_bindings(paths, Bindings::managed())
+    }
+
+    /// Count the review's CLI among the manager's groups while it runs, so that the human
+    /// socket's peer check refuses it (DESIGN.md §2.1).
+    #[must_use]
+    pub fn with_groups(mut self, groups: Groups) -> Self {
+        self.groups = Some(groups);
+        self
     }
 
     /// As for `ManagedPool`: tests bind synthetic CLIs.
@@ -41,6 +51,7 @@ impl<'a> ManagedJudge<'a> {
             bindings,
             details: Details::default(),
             spend: None,
+            groups: None,
         }
     }
 }
@@ -57,6 +68,9 @@ impl LiveJudge for ManagedJudge<'_> {
         // As for `Verifier`: a stop ends the running review's group (§11.2).
         // `Bound` refuses each launch once a stop is pending or requested.
         let group = bound.group();
+        if let Some(groups) = &self.groups {
+            group.count_in(groups.clone());
+        }
         let stopped = || orch_engine::manager::runtime::pending_stop(self.paths);
         let (result, usage) = while_watching(Some(&stopped), &group, || {
             blind::run_measured(job, summary, &workspace, |req| bound.invoke_verifier(req))
@@ -83,6 +97,7 @@ pub struct Verifier {
     details: Details,
     spend: Option<Usage>,
     stop: Option<orch_engine::state::StatePaths>,
+    groups: Option<Groups>,
 }
 
 impl Verifier {
@@ -95,12 +110,20 @@ impl Verifier {
             details: Details::default(),
             spend: None,
             stop: None,
+            groups: None,
         }
     }
 
     #[must_use]
     pub fn with_stop(mut self, paths: &orch_engine::state::StatePaths) -> Self {
         self.stop = Some(paths.clone());
+        self
+    }
+
+    /// As [`ManagedJudge::with_groups`].
+    #[must_use]
+    pub fn with_groups(mut self, groups: Groups) -> Self {
+        self.groups = Some(groups);
         self
     }
 }
@@ -113,6 +136,9 @@ impl LiveJudge for Verifier {
             return Err(WorkerFailure::Drift);
         }
         let group = Arc::new(Group::default());
+        if let Some(groups) = &self.groups {
+            group.count_in(groups.clone());
+        }
         let binding =
             Codex::new(&self.executable, job.offering, &self.homes)?.with_group(Arc::clone(&group));
         let workspace = binding.workspace(job.offering)?;

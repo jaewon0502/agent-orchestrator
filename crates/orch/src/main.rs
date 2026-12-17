@@ -6,6 +6,7 @@ use std::{env, ffi::OsString};
 
 use orch::verifier::ManagedJudge;
 use orch::workers::{Bindings, ManagedPool};
+use orch_engine::human::server::ServerOptions;
 use orch_engine::manager::ports::LiveJudge;
 use orch_engine::manager::resident::{Resident, Step};
 use orch_engine::manager::runtime::{self, Turn};
@@ -78,7 +79,6 @@ fn dispatch(
 fn resident(repo: &str, python: &Path) -> Result<(), Error> {
     runtime::install_stop_handlers()?;
     let paths = state_paths()?;
-    let mut judge = ManagedJudge::new(&paths);
     let mut measure = sample::local;
     let mut manager = Resident::open(
         &paths,
@@ -88,11 +88,16 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
         &mut measure,
         &runtime::WallClock,
     )?;
+    // A review's CLI is the manager's too: the peer check refuses it (DESIGN.md §2.1).
+    let mut judge = ManagedJudge::new(&paths).with_groups(manager.groups());
+    // DESIGN.md §22.4: `orch status` and `orch stop` ask this manager first.
+    let check = manager.peer_check();
+    manager.serve_humans(ServerOptions::new(check))?;
     let mut ticks = Ticks {
         manager: &mut manager,
         judge: &mut judge,
     };
-    drive(&mut ticks, std::thread::sleep)
+    drive(&mut ticks)
 }
 
 /// What the resident loop needs from the manager. A trait so the loop's
@@ -101,6 +106,8 @@ trait Ticker {
     fn step(&mut self) -> Result<Step, Error>;
     fn stopping(&self) -> bool;
     fn active(&self) -> usize;
+    /// Waits before the next step, answering people at the socket meanwhile.
+    fn wait(&mut self, wait: Duration);
 }
 
 struct Ticks<'a, M, J> {
@@ -120,9 +127,12 @@ impl<P: orch_engine::manager::resident::Pool, J: LiveJudge> Ticker
     fn active(&self) -> usize {
         self.manager.active()
     }
+    fn wait(&mut self, wait: Duration) {
+        self.manager.wait(wait);
+    }
 }
 
-fn drive(manager: &mut impl Ticker, mut pause: impl FnMut(Duration)) -> Result<(), Error> {
+fn drive(manager: &mut impl Ticker) -> Result<(), Error> {
     let mut failure = None;
     loop {
         match manager.step() {
@@ -145,7 +155,7 @@ fn drive(manager: &mut impl Ticker, mut pause: impl FnMut(Duration)) -> Result<(
             }
         }
         let ms = if manager.active() == 0 { 1000 } else { 250 };
-        pause(Duration::from_millis(ms));
+        manager.wait(Duration::from_millis(ms));
     }
     failure.map_or(Ok(()), Err)
 }
@@ -316,6 +326,7 @@ mod tests {
         stopping: bool,
         active: usize,
         steps: usize,
+        waits: Vec<Duration>,
     }
 
     impl Script {
@@ -325,6 +336,7 @@ mod tests {
                 stopping: false,
                 active: 0,
                 steps: 0,
+                waits: Vec::new(),
             }
         }
     }
@@ -343,11 +355,14 @@ mod tests {
         fn active(&self) -> usize {
             self.active
         }
+        fn wait(&mut self, wait: Duration) {
+            self.waits.push(wait);
+        }
     }
 
     fn run(script: &mut Script) -> (Result<(), Error>, Vec<Duration>) {
-        let mut pauses = Vec::new();
-        (drive(script, |d| pauses.push(d)), pauses)
+        let result = drive(script);
+        (result, std::mem::take(&mut script.waits))
     }
 
     #[test]
