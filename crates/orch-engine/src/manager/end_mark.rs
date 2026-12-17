@@ -16,6 +16,7 @@ use crate::events::Level;
 use crate::model::{Card, HoldKind};
 use crate::pystr::py_prefix;
 use crate::redact::redact;
+use crate::router::Offering;
 
 pub(super) const SNAPSHOT_FAILED: &str = "cannot collect result tree";
 
@@ -41,6 +42,7 @@ pub(super) struct EndMark {
 
 pub(super) enum Source<'a> {
     Worker(Usage<'a>),
+    PolicyBlock(&'a str, &'a [Offering]),
     Restart,
 }
 
@@ -87,10 +89,9 @@ impl EndMark {
             .map(|s| py_prefix(&redact(s), 500).to_owned());
         let outcome = enum_text(&self.outcome);
         let worker = matches!(&source, Source::Worker(u) if *u != Usage::default());
-        let (usage, level, payload) = match source {
+        let (level, payload) = match source {
             // `_after_attempt`: a counted failure or a dropped leak is a warning.
-            Source::Worker(served) => (
-                served,
+            Source::Worker(_) | Source::PolicyBlock(..) => (
                 if self.leaked || self.counts_as_failure {
                     Level::Warn
                 } else {
@@ -99,13 +100,17 @@ impl EndMark {
                 json!({"outcome":outcome,"changed":self.changed}),
             ),
             Source::Restart => (
-                Usage::default(),
                 Level::Warn,
                 json!({
                     "outcome":outcome, "counts":self.counts_as_failure, "recovered":true,
                     "reason":reason.as_deref().filter(|s| s.is_ascii()).map(|s| py_prefix(s, 300))
                 }),
             ),
+        };
+        let (usage, policy) = match source {
+            Source::Worker(served) => (served, None),
+            Source::PolicyBlock(vendor, routes) => (Usage::default(), Some((vendor, routes))),
+            Source::Restart => (Usage::default(), None),
         };
         if !work::finish_attempt(
             tx,
@@ -152,6 +157,27 @@ impl EndMark {
             h.spent(&usage);
             h.save(tx, &why, now)?;
         }
+        if let Some((vendor, routes)) = policy {
+            // Keep the refusal local to this card and model vendor. The same
+            // subscription can carry models from more than one vendor.
+            let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
+            retry.blocked_vendors.insert(vendor.into());
+            if !routes
+                .iter()
+                .any(|o| !retry.blocked_vendors.contains(&o.model_vendor))
+            {
+                return hold(
+                    tx,
+                    c,
+                    HoldKind::Infra,
+                    "provider refused the content and no other vendor is configured",
+                    None,
+                    None,
+                    now,
+                );
+            }
+            work::save_card_retry(tx, &c.id, &retry, now)?;
+        }
         if !self.blocked() && !self.counts_as_failure {
             return self.infra(tx, c, id, now);
         }
@@ -184,7 +210,10 @@ impl EndMark {
     /// also back off the card, without moving its lineage up the effort ladder.
     fn infra(&self, tx: &Transaction<'_>, c: &Card, id: &str, now: f64) -> Result<(), StoreError> {
         match self.outcome {
-            Outcome::AuthInvalid | Outcome::QuotaExhausted => return state(tx, c, "ready", now),
+            Outcome::AuthInvalid
+            | Outcome::QuotaExhausted
+            | Outcome::ModelUnavailable
+            | Outcome::BillingBlocked => return state(tx, c, "ready", now),
             Outcome::HarnessDrift => {
                 let repeated = read::list_attempts_for_card(tx, &c.id)?
                     .iter()
@@ -193,7 +222,7 @@ impl EndMark {
                     return state(tx, c, "ready", now);
                 }
             }
-            Outcome::Transient | Outcome::TimeoutInfra => {}
+            Outcome::Transient | Outcome::TimeoutInfra | Outcome::PolicyBlock => {}
             _ => return Err(StoreError::Invalid("unhandled attempt end mark")),
         }
         retry_infra(
@@ -233,8 +262,8 @@ pub(super) fn retry_infra(
         );
     }
     kv_set(tx, &streak, &json!(n), now)?;
-    if worker.is_some_and(|(mark, _)| mark.leaked) {
-        // A dropped result never becomes a seed and reveals no worker text.
+    if worker.is_some_and(|(mark, _)| mark.leaked || mark.outcome == Outcome::PolicyBlock) {
+        // A content refusal can move to a different vendor immediately.
         return state(tx, c, "ready", now);
     }
     let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();

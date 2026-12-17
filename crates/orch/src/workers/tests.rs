@@ -59,6 +59,7 @@ impl Adapter for Fake {
         Ok(Response {
             message: self.0.into(),
             usage: Usage::default(),
+            files_read: Default::default(),
         })
     }
 }
@@ -78,6 +79,7 @@ fn invoke(worker: &mut Bound, offering: &Offering) -> Result<Response, Failure> 
         offering,
         effort: Some("low"),
         prompt: "fixture",
+        write_deny: &[],
         timeout: LIMIT,
     })
 }
@@ -87,9 +89,18 @@ fn no_fallback_on_missing_busy_or_mismatched_routes() {
     let Scratch(ref paths) = Scratch::new();
     let [claude, mut agy, codex] = offerings();
     let bind = |registry: &Bindings, o| registry.bind(paths, "C00001", o);
-    for offering in [&claude, &agy] {
-        assert!(matches!(bind(&Bindings::managed(), offering), Err(Drift)));
-    }
+    assert!(matches!(
+        bind(&Bindings::managed(), &claude),
+        Err(Transient)
+    ));
+    assert!(matches!(bind(&Bindings::managed(), &agy), Err(Drift)));
+    let absent = Bindings {
+        claude: None,
+        agy: None,
+        codex: None,
+    };
+    assert!(matches!(bind(&absent, &claude), Err(Drift)));
+    assert!(matches!(bind(&absent, &agy), Err(Drift)));
     let mut registry = fakes();
     registry.codex = Some(|_, _, _, _| Ok(None));
     assert!(matches!(bind(&registry, &codex), Ok(None)));
@@ -236,7 +247,7 @@ fn three_overlapping_invocations_finish_independently_and_match_their_claims() {
                     served_model: Some(reply.message),
                 },
                 Err(Failure::Infra(e)) => WorkResult::Infra(e),
-                Err(Failure::Task) => panic!("unexpected task failure"),
+                Err(_) => panic!("unexpected failure"),
             }
         })
         .unwrap();
@@ -390,12 +401,13 @@ fn a_worker_cancelled_before_its_turn_never_launches() {
 }
 
 #[test]
-fn the_pool_reports_each_started_turn_once_for_the_admission_gate() {
+fn the_pool_reports_each_turn_once_its_init_passed_for_the_admission_gate() {
     use std::os::unix::process::CommandExt;
     let Scratch(ref paths) = Scratch::new();
     let route = &offerings()[0];
     let mut pool = ManagedPool::with_bindings(paths, fakes());
     let worker = pool.bind("C00001", route).unwrap().unwrap();
+    let group = worker.group();
     let (go, launch) = mpsc::channel();
     let (spawned, leader) = mpsc::channel();
     let (release, wait) = mpsc::channel::<()>();
@@ -407,7 +419,8 @@ fn the_pool_reports_each_started_turn_once_for_the_admission_gate() {
                 .process_group(0)
                 .spawn()
                 .unwrap();
-            let entered = bound.group.enter(child.id());
+            // The Claude and agy launchers' hook at spawn.
+            let entered = entry(&bound.group)(child.id());
             spawned.send(child.id()).unwrap();
             let _ = wait.recv_timeout(LIMIT);
             drop(entered);
@@ -420,13 +433,69 @@ fn the_pool_reports_each_started_turn_once_for_the_admission_gate() {
     assert!(pool.initialized().is_empty());
     go.send(()).unwrap();
     let pid = leader.recv_timeout(LIMIT).unwrap();
-    assert_eq!(pool.initialized(), vec!["A1".to_owned()]);
-    assert!(pool.initialized().is_empty());
-    // Orphan cleanup reads the same group separately.
+    // Stop and recovery get the group at spawn; the gate waits for the init.
     assert_eq!(pool.spawned(), vec![("A1".to_owned(), i64::from(pid))]);
+    assert!(pool.initialized().is_empty());
+    let init = initialized(&group);
+    init();
+    assert_eq!(pool.initialized(), vec!["A1".to_owned()]);
+    init();
+    assert!(pool.initialized().is_empty());
     release.send(()).unwrap();
     assert_eq!(next(|| pool.try_join()).attempt_id, "A1");
     assert!(pool.initialized().is_empty());
+}
+
+// When the next admission may be decided after a Claude or agy turn admitted
+// at 0 s, through their launchers' hooks, whose init passes at `init` seconds,
+// if at all. The manager ticks each second as in resident.rs. The leader's pid
+// is fake: nothing here stops the group.
+fn next_admission(init: Option<f64>) -> f64 {
+    use orch_engine::admission::{AdmissionGate, MAX_WAIT_S};
+    let Scratch(ref paths) = Scratch::new();
+    let mut pool = ManagedPool::with_bindings(paths, fakes());
+    let worker = pool.bind("C00001", &offerings()[0]).unwrap().unwrap();
+    let group = worker.group();
+    let (release, wait) = mpsc::channel::<()>();
+    pool.running
+        .launch(worker, "A1", move |_, _| {
+            let _ = wait.recv();
+            WorkResult::Infra(Transient)
+        })
+        .unwrap();
+    let mut gate = AdmissionGate::new();
+    gate.record_admit("A1", 0.);
+    // Declared after the pool, so it leaves first even when a check fails and
+    // the pool's drop finds no leader to signal.
+    let entered = entry(&group)(4242);
+    assert_eq!(pool.spawned(), vec![("A1".to_owned(), 4242)]);
+    let mut decided = None;
+    for now in (0..=MAX_WAIT_S as u32).map(f64::from) {
+        if init == Some(now) {
+            initialized(&group)();
+        }
+        for id in pool.initialized() {
+            gate.record_stable(&id, now);
+        }
+        if gate.may_decide(now) {
+            decided = Some(now);
+            break;
+        }
+    }
+    drop(entered);
+    release.send(()).unwrap();
+    assert_eq!(next(|| pool.try_join()).attempt_id, "A1");
+    decided.unwrap()
+}
+
+#[test]
+fn an_init_at_45_s_lets_the_next_admission_in_at_75_s() {
+    assert_eq!(next_admission(Some(45.)), 75.);
+}
+
+#[test]
+fn a_turn_whose_init_never_comes_holds_the_next_admission_for_2_minutes() {
+    assert_eq!(next_admission(None), 120.);
 }
 
 #[test]

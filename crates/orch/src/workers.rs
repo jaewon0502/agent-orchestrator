@@ -2,6 +2,7 @@
 //! selects routes, claims attempts, budgets memory and persists outcomes.
 //! No database connection or manager lock crosses the thread boundary.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 
@@ -12,6 +13,7 @@ use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, 
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
 pub use orch_engine::manager::resident::Completion;
 use orch_engine::manager::resident::Pool;
+use orch_engine::manager::turn::{Google, Login, Subscription, google_seats};
 use orch_engine::manager::{pinned, runtime};
 use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
@@ -45,14 +47,112 @@ fn codex(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>
     Ok(worker.try_reserve_home()?.map(|w| Box::new(w) as _))
 }
 
+fn account() -> Result<std::path::PathBuf, WorkerFailure> {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .ok_or(LoginRequired)
+}
+
+/// Claude and agy turns, worker or judge, enter the group as Codex turns do.
+fn entry(group: &Arc<Group>) -> impl Fn(u32) -> Option<Box<dyn Send>> + Send + 'static {
+    let group = Arc::clone(group);
+    move |leader| {
+        group
+            .enter(leader)
+            .map(|entered| Box::new(entered) as Box<dyn Send>)
+    }
+}
+
+/// Claude and agy turns mark the group only once their init event passed its
+/// check; Codex turns mark it at spawn.
+fn initialized(group: &Arc<Group>) -> impl Fn() + Send + 'static {
+    let group = Arc::clone(group);
+    move || group.mark_initialized()
+}
+
+/// Registers a turn's leader for memory sampling until it is reaped.
+type Observer<G> = fn(&Path, &str, &str, &Path, u32) -> Option<G>;
+
+fn claude(
+    paths: &StatePaths,
+    card: &str,
+    offering: &Offering,
+    group: &Arc<Group>,
+) -> BindingResult {
+    let observe = orch_client::local::observe_agent;
+    claude_with(paths, card, offering, group, &account()?, observe)
+}
+
+/// The Claude factory once its account and observer are chosen. Public so
+/// the coupling test drives this wiring with a synthetic account and no
+/// login rather than a copy of it.
+pub fn claude_with<G: 'static>(
+    paths: &StatePaths,
+    card: &str,
+    offering: &Offering,
+    group: &Arc<Group>,
+    account: &Path,
+    observe: Observer<G>,
+) -> BindingResult {
+    Ok(Subscription::bind(
+        paths,
+        card,
+        offering,
+        orch_adapter_claude::ClaudeAdapter,
+        account,
+        Login::Claude,
+        observe,
+    )?
+    .map(|worker| Box::new(worker.with_group(entry(group), initialized(group))) as _))
+}
+
+fn agy(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) -> BindingResult {
+    let slots = google_seats(paths)?;
+    let observe = orch_client::local::observe_agent;
+    agy_with(paths, card, offering, group, slots, &account()?, observe)
+}
+
+/// The agy factory once its seat count, account and observer are chosen
+/// (see [`claude_with`]).
+pub fn agy_with<G: 'static>(
+    paths: &StatePaths,
+    card: &str,
+    offering: &Offering,
+    group: &Arc<Group>,
+    slots: u8,
+    account: &Path,
+    observe: Observer<G>,
+) -> BindingResult {
+    let login = Login::Google {
+        slots,
+        adapter: Google {
+            prepare: orch_adapter_agy::prepare_home,
+            finish: orch_adapter_agy::finish_home,
+            usage_ready: orch_adapter_agy::usage_ready,
+            usage_auth_error: orch_adapter_agy::usage_auth_error,
+            quota_headroom: orch_adapter_agy::quota_headroom,
+        },
+    };
+    Ok(Subscription::bind(
+        paths,
+        card,
+        offering,
+        orch_adapter_agy::AgyAdapter,
+        account,
+        login,
+        observe,
+    )?
+    .map(|worker| Box::new(worker.with_group(entry(group), initialized(group))) as _))
+}
+
 impl Bindings {
-    /// Keep unimplemented harnesses unavailable until their pinned launchers
-    /// can enforce the same account, timeout and workspace rules.
+    /// Resolve only pinned copies under the selected installation.
     #[must_use]
     pub fn managed() -> Self {
         Self {
-            claude: None,
-            agy: None,
+            claude: Some(claude),
+            agy: Some(agy),
             codex: Some(codex),
         }
     }
@@ -107,6 +207,26 @@ pub struct Bound {
     group: Arc<Group>,
 }
 
+impl Bound {
+    /// The process group of the turn this binding launches.
+    #[must_use]
+    pub fn group(&self) -> Arc<Group> {
+        Arc::clone(&self.group)
+    }
+
+    fn take(&mut self, offering: &Offering) -> Result<Box<dyn Adapter + Send>, Failure> {
+        let adapter = self.adapter.take().ok_or(Failure::Infra(Drift))?;
+        if offering != &self.offering {
+            return Err(Failure::Infra(Drift));
+        }
+        // Materialization can outlast an intervening stop request.
+        if runtime::pending_stop(&self.paths) || self.group.stop_requested() {
+            return Err(Failure::Infra(Transient));
+        }
+        Ok(adapter)
+    }
+}
+
 impl Adapter for Bound {
     fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure> {
         if offering != &self.offering {
@@ -116,15 +236,11 @@ impl Adapter for Bound {
     }
 
     fn invoke(&mut self, request: Request<'_>) -> Result<Response, Failure> {
-        let mut adapter = self.adapter.take().ok_or(Failure::Infra(Drift))?;
-        if request.offering != &self.offering {
-            return Err(Failure::Infra(Drift));
-        }
-        // Materialization can outlast an intervening stop request.
-        if runtime::pending_stop(&self.paths) || self.group.stop_requested() {
-            return Err(Failure::Infra(Transient));
-        }
-        adapter.invoke(request)
+        self.take(request.offering)?.invoke(request)
+    }
+
+    fn invoke_verifier(&mut self, request: Request<'_>) -> Result<Response, Failure> {
+        self.take(request.offering)?.invoke_verifier(request)
     }
 }
 
@@ -347,20 +463,19 @@ impl InFlight {
             .collect()
     }
 
-    /// Each worker whose turn started, once, so the admission gate (§17.3) can
-    /// settle 30 s later instead of waiting out its 2 minutes. Only the Codex
-    /// launcher enters a group so far. Codex's first event, `thread.started`,
+    /// Each worker whose turn started and passed its init check, once, so the
+    /// admission gate (§17.3) can settle 30 s later instead of waiting out its
+    /// 2 minutes (schedule._on_attempt_init). Claude and agy turns are marked
+    /// once their stream's init event passed the adapter's check; a refused or
+    /// missing init never marks them. Codex's first event, `thread.started`,
     /// carries only a thread id, which the live launcher validates; no init
-    /// check like the reference's Claude check runs on it in this path. The
-    /// launcher checks the pin, the settings and the login before it spawns the
-    /// turn, so the turn's leader entering its group stands in for the
-    /// reference's "started and passed its init check". Claude and agy do have
-    /// init checks: when their launchers enter a group, decide whether this
-    /// report should wait for that check.
+    /// check runs on it in this path, so a Codex turn is marked when its leader
+    /// enters the group, after the launcher checked the pin, the settings and
+    /// the login. Every leader's group still comes at spawn ([`Self::spawned`]).
     pub fn initialized(&mut self) -> Vec<String> {
         self.active
             .iter()
-            .filter(|a| a.group.take_started())
+            .filter(|a| a.group.take_initialized())
             .map(|a| a.attempt_id.clone())
             .collect()
     }

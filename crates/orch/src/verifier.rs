@@ -1,4 +1,4 @@
-//! Bind one R0 verifier to the selected Codex subscription offering.
+//! Bind one R0 verifier to the selected subscription offering.
 //! Authentication, leasing, process supervision and rollout checks are
 //! shared with the worker. Only the verifier uses the read-only role.
 
@@ -10,12 +10,72 @@ use std::time::Duration;
 use orch_engine::manager::blind::{self, Details};
 use orch_engine::manager::cli::{Adapter, Usage};
 use orch_engine::manager::ports::{LiveJudge, Review, Verdict, WorkerFailure};
+use orch_engine::state::StatePaths;
 
 use crate::codex::Codex;
+use crate::workers::Bindings;
 use crate::workers::group::Group;
 
 // The reference polls its stop event about every 0.2 s (proc.run).
 const STOP_POLL: Duration = Duration::from_millis(200);
+
+/// A fresh binding for each blind review, independent of the builder's route.
+pub struct ManagedJudge<'a> {
+    paths: &'a StatePaths,
+    bindings: Bindings,
+    details: Details,
+    spend: Option<Usage>,
+}
+
+impl<'a> ManagedJudge<'a> {
+    #[must_use]
+    pub fn new(paths: &'a StatePaths) -> Self {
+        Self::with_bindings(paths, Bindings::managed())
+    }
+
+    /// As for `ManagedPool`: tests bind synthetic CLIs.
+    #[must_use]
+    pub fn with_bindings(paths: &'a StatePaths, bindings: Bindings) -> Self {
+        Self {
+            paths,
+            bindings,
+            details: Details::default(),
+            spend: None,
+        }
+    }
+}
+
+impl LiveJudge for ManagedJudge<'_> {
+    fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+        self.details = Details::default();
+        self.spend = None;
+        let mut bound = self
+            .bindings
+            .bind(self.paths, &job.card.id, job.offering)?
+            .ok_or(WorkerFailure::Transient)?;
+        let workspace = bound.workspace(job.offering)?;
+        // As for `Verifier`: a stop ends the running review's group (§11.2).
+        // `Bound` refuses each launch once a stop is pending or requested.
+        let group = bound.group();
+        let stopped = || orch_engine::manager::runtime::pending_stop(self.paths);
+        let (result, usage) = while_watching(Some(&stopped), &group, || {
+            blind::run_measured(job, summary, &workspace, |req| bound.invoke_verifier(req))
+        });
+        // Before the error returns: a refused answer still has its ledger row (§12).
+        self.spend = spent(usage, &group);
+        let (verdict, details) = result?;
+        self.details = details;
+        Ok(verdict)
+    }
+
+    fn details(&self) -> Details {
+        self.details.clone()
+    }
+
+    fn spend(&self) -> Option<Usage> {
+        self.spend.clone()
+    }
+}
 
 pub struct Verifier {
     executable: PathBuf,
@@ -56,7 +116,7 @@ impl LiveJudge for Verifier {
         let binding =
             Codex::new(&self.executable, job.offering, &self.homes)?.with_group(Arc::clone(&group));
         let workspace = binding.workspace(job.offering)?;
-        let binding = binding
+        let mut binding = binding
             .try_reserve_home()?
             .ok_or(WorkerFailure::Transient)?;
         let stopped = || {
@@ -75,10 +135,7 @@ impl LiveJudge for Verifier {
                 binding.invoke_verifier(req)
             })
         });
-        // An answer refused afterwards still spent tokens, so it keeps its usage (§12). A CLI
-        // that started and did not answer gets 0 tokens, as `_record_judge_run` records a
-        // started run; the group is this run's own, so an earlier run's start never counts.
-        self.spend = usage.or_else(|| group.take_started().then(Usage::default));
+        self.spend = spent(usage, &group);
         let (verdict, details) = result?;
         self.details = details;
         Ok(verdict)
@@ -91,6 +148,17 @@ impl LiveJudge for Verifier {
     fn spend(&self) -> Option<Usage> {
         self.spend.clone()
     }
+}
+
+/// A judge run's usage for its ledger row (§12), as `_record_judge_run` in
+/// src/orch/manager/judging.py writes one for `jr.started`, the CLI spawned:
+/// the answer's usage, a refused answer or a Codex turn refused after its
+/// `turn.completed` included; 0 tokens when the leader entered but reported
+/// none, a Claude or agy init refused or never sent included; none when no
+/// leader entered. The group is the run's own, so an earlier run never
+/// counts. Reading it takes neither of the group's reports.
+fn spent(usage: Option<Usage>, group: &Group) -> Option<Usage> {
+    usage.or_else(|| group.entered().then(Usage::default))
 }
 
 /// A review runs on the manager thread. Without this watch, `orch stop` would

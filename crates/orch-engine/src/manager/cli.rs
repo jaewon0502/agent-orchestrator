@@ -1,6 +1,7 @@
 //! One-shot R1 execution. The executable supplies the adapter and binds the
 //! selected route to a managed account. Only the manager owns the git trees.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,8 @@ pub struct Request<'a> {
     pub offering: &'a Offering,
     pub effort: Option<&'a str>,
     pub prompt: &'a str,
+    /// Restrictions derived from the card and the original start tree (DN-33).
+    pub write_deny: &'a [String],
     pub timeout: Duration,
 }
 
@@ -103,11 +106,18 @@ impl Usage {
 pub struct Response {
     pub message: String,
     pub usage: Usage,
+    /// DN-26: snapshot-relative paths that read calls of a read-only turn
+    /// named and that came back without a tool error.
+    pub files_read: BTreeSet<String>,
 }
 
 pub enum Failure {
     Task,
     Infra(WorkerFailure),
+    /// The boxed refusal of a turn whose CLI had already reported its usage, as Codex's
+    /// `RunFailure.usage`. Only a judge run's ledger row reads the usage (§12); the
+    /// refusal is otherwise the boxed one.
+    Spent(Box<Failure>, Usage),
 }
 
 /// Implemented at the composition root. The selected adapter owns process
@@ -119,6 +129,13 @@ pub trait Adapter {
     /// # Errors
     /// Return a classification without any diagnostic stream contents.
     fn invoke(&mut self, request: Request<'_>) -> Result<Response, Failure>;
+
+    /// A verifier must explicitly implement read-only execution.
+    /// # Errors
+    /// Reject unimplemented roles without starting a worker.
+    fn invoke_verifier(&mut self, _request: Request<'_>) -> Result<Response, Failure> {
+        Err(Failure::Infra(WorkerFailure::Drift))
+    }
 }
 
 pub struct CliWorker<A> {
@@ -147,9 +164,18 @@ impl<A: Adapter> Worker for CliWorker<A> {
         match self.collect(job) {
             Ok(turn) if turn.stopped => WorkResult::Stopped { tree: turn.tree },
             Ok(turn) => WorkResult::Collected(Box::new(turn)),
-            Err(Failure::Task) => WorkResult::Failed("worker task failed".into()),
-            Err(Failure::Infra(reason)) => WorkResult::Infra(reason),
+            Err(e) => failed(e),
         }
+    }
+}
+
+// `WorkResult::Infra` has no usage, so a refused worker turn keeps its 0-token
+// row even when its CLI reported usage (attempt.py would keep `final.usage`).
+fn failed(e: Failure) -> WorkResult {
+    match e {
+        Failure::Task => WorkResult::Failed("worker task failed".into()),
+        Failure::Infra(reason) => WorkResult::Infra(reason),
+        Failure::Spent(e, _) => failed(*e),
     }
 }
 
@@ -190,11 +216,17 @@ impl<A: Adapter> CliWorker<A> {
             .ok()
             .filter(|m| *m > 0)
             .ok_or(Failure::Infra(WorkerFailure::Transient))?;
+        let denied = if job.offering.harness == "claude" {
+            seed::restrictions(&job, None)
+        } else {
+            Vec::new()
+        };
         let (response, stopped) = match self.adapter.invoke(Request {
             workdir,
             offering: job.offering,
             effort: job.effort,
             prompt: &prompt::render(&job, &reset),
+            write_deny: &denied,
             timeout: Duration::from_secs(minutes.saturating_mul(60)),
         }) {
             Ok(response) => (response, false),
@@ -210,6 +242,7 @@ impl<A: Adapter> CliWorker<A> {
                 Response {
                     message: String::new(),
                     usage: Usage::default(),
+                    files_read: BTreeSet::new(),
                 },
                 true,
             ),

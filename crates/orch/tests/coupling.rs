@@ -2,3 +2,6 @@
 
 #[path = "coupling/codex.rs"]
 mod codex;
+
+#[path = "coupling/subscriptions.rs"]
+mod subscriptions;

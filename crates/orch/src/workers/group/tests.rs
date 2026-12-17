@@ -130,6 +130,23 @@ fn the_first_leader_is_reported_once_and_bad_ids_are_refused() {
 }
 
 #[test]
+fn entered_says_a_leader_entered_and_leaves_both_reports() {
+    let group = Arc::new(Group::default());
+    assert!(group.enter(1).is_none());
+    assert!(!group.entered());
+    drop(group.enter(4242));
+    group.mark_initialized();
+    // Read twice after the leader left, as a judge does after its run.
+    assert!(group.entered() && group.entered());
+    // Recovery still gets the PID and the admission gate the init, once each.
+    assert_eq!(group.take_spawned(), Some(4242));
+    assert!(group.take_initialized());
+    assert_eq!(group.take_spawned(), None);
+    assert!(!group.take_initialized());
+    assert!(group.entered());
+}
+
+#[test]
 fn a_controlled_leader_relies_on_cancel_without_duplicate_signals() {
     let group = Arc::new(Group::with_graces(SHORT, SHORT));
     let cancel = group.cancel_handle();
@@ -137,8 +154,10 @@ fn a_controlled_leader_relies_on_cancel_without_duplicate_signals() {
     let mut child = polite();
     let entered = group.enter_controlled(child.id()).unwrap();
     assert_eq!(group.take_spawned(), Some(i64::from(child.id())));
-    assert!(group.take_started());
-    assert!(!group.take_started());
+    assert!(!group.take_initialized());
+    group.mark_initialized();
+    assert!(group.take_initialized());
+    assert!(!group.take_initialized());
     group.stop();
     assert!(group.stop_requested());
     assert!(cancel.is_cancelled());

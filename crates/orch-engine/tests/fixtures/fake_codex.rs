@@ -12,11 +12,14 @@ mod rollout;
 
 const USAGE: &str = r#"{"input_tokens":340,"cached_input_tokens":100,"output_tokens":25,"reasoning_output_tokens":8}"#;
 
-fn write_rollout() -> io::Result<String> {
+// Without turn_context the adapter refuses the turn only after reading turn.completed.
+fn write_rollout(context: bool) -> io::Result<String> {
     let home = PathBuf::from(env::var_os("CODEX_HOME").expect("temporary fixture home"));
     let (mut log, thread) = rollout::start(&home, SystemTime::now())?;
-    let context = r#"{"type":"turn_context","payload":{"model":"test-model","approval_policy":"never","sandbox_policy":{"type":"workspace-write"},"effort":"high","auth_mode":"chatgpt"}}"#;
-    writeln!(log, "{context}")?;
+    if context {
+        let context = r#"{"type":"turn_context","payload":{"model":"test-model","approval_policy":"never","sandbox_policy":{"type":"workspace-write"},"effort":"high","auth_mode":"chatgpt"}}"#;
+        writeln!(log, "{context}")?;
+    }
     writeln!(
         log,
         r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{USAGE}}}}}}}"#
@@ -69,7 +72,7 @@ fn main() -> io::Result<()> {
         r#"{"status":"done","claims":{"done":"reviewed notes","remaining":"","caution":"","ruled_out":[]}}"#
     };
 
-    let thread = write_rollout()?;
+    let thread = write_rollout(!prompt.contains("FAKE_NO_CONTEXT"))?;
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
     // The CLI reports the final JSON object as a string in the message.

@@ -131,6 +131,37 @@ impl LiveJudge for Silent {
     }
 }
 
+/// A verifier whose adapter refused its turn after the CLI reported usage (this input,
+/// 20 cached and 30 output tokens), as a Codex run whose rollout lacks turn_context
+/// (#142). The real `blind::run_measured` takes it.
+struct Measured(u64, Option<orch_engine::manager::cli::Usage>);
+
+impl LiveJudge for Measured {
+    fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+        use orch_engine::manager::cli::{Failure, Usage, Workspace};
+        let workspace = Workspace {
+            rule_names: &[],
+            root_rule_names: &[],
+            refuse_links_into: Vec::new(),
+        };
+        let spent = Usage {
+            input: self.0,
+            cache_read: 20,
+            output: 30,
+            ..Usage::default()
+        };
+        let refused = Failure::Spent(Box::new(Failure::Infra(WorkerFailure::Drift)), spent);
+        let (result, usage) =
+            orch_engine::manager::blind::run_measured(job, summary, &workspace, |_| Err(refused));
+        self.1 = usage;
+        result.map(|(verdict, _)| verdict)
+    }
+
+    fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
+        self.1.clone()
+    }
+}
+
 fn judge_runs(f: &Registered) -> Vec<(String, i64)> {
     f.conn
         .prepare("SELECT offering_id, tokens_in FROM ledger WHERE attempt_id IS NULL")
@@ -783,6 +814,53 @@ fn a_refused_verifier_answer_still_has_its_ledger_row() {
     );
     // No verdict, but the tokens the answer cost are in the ledger (§12).
     assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 30)]);
+}
+
+#[test]
+fn a_verifier_turn_refused_after_it_reported_usage_has_one_row_per_run() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let mut judge = Measured(100, None);
+    for runs in 1..=2 {
+        // A refusal (here any one, since this fixture has no admission to tell a
+        // drift from a transient error): no verdict, still judging.
+        assert!(finish(&f, &python, CARD, &mut judge).is_err());
+        assert_eq!(
+            read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+            "judging"
+        );
+        assert!(
+            work::latest_verdict_for_card(&f.conn, CARD)
+                .unwrap()
+                .is_none()
+        );
+        // judging.py `_record_judge_run`: each started run has one row with the usage
+        // its CLI reported; a retry adds its own and never writes the first again.
+        assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 100); runs]);
+    }
+}
+
+#[test]
+fn a_refused_verifier_turn_keeps_the_largest_count_a_ledger_row_holds() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    // Team B's #146 review: a row stores each count as an i64, and finish_once skips a
+    // spend it cannot store. The largest count still has its row; codex.rs measures no
+    // count past it, so a started Codex run never reaches finish_once with one.
+    let mut judge = Measured(i64::MAX.unsigned_abs(), None);
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), i64::MAX)]);
 }
 
 #[test]

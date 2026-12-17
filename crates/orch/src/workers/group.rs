@@ -22,7 +22,9 @@ struct State {
     leader: Option<i32>,
     first: Option<i32>,
     reported: bool,
-    started: bool,
+    // How often the turn marked the group; it should be once.
+    initialized: u32,
+    init_reported: bool,
     stop: bool,
     cooperative: bool,
 }
@@ -136,13 +138,36 @@ impl Group {
         Some(i64::from(first))
     }
 
-    /// Whether a leader entered, reported once: the launcher ran its start checks
-    /// and spawned the turn (the §17.3 "stable" signal).
-    pub fn take_started(&self) -> bool {
+    /// Whether a leader entered: the turn's CLI was spawned. Unlike the two
+    /// reports it takes nothing, so a judge can ask after its run without hiding
+    /// the PID from recovery or the init from the admission gate.
+    #[must_use]
+    pub fn entered(&self) -> bool {
+        self.lock().first.is_some()
+    }
+
+    /// The turn passed its init check: Codex when its leader enters, Claude and
+    /// agy once their stream's init event is accepted. Entering alone never
+    /// marks it, so a turn whose init never comes holds the gate its 2 minutes.
+    pub fn mark_initialized(&self) {
         let mut state = self.lock();
-        let started = state.first.is_some() && !state.started;
-        state.started |= started;
-        started
+        state.initialized = state.initialized.saturating_add(1);
+    }
+
+    /// How often the turn marked the group initialized. Public so the coupling
+    /// test can check that a turn marks it once, after more events follow.
+    #[must_use]
+    pub fn init_marks(&self) -> u32 {
+        self.lock().initialized
+    }
+
+    /// Whether the turn was marked initialized, reported once (the §17.3
+    /// "stable" signal).
+    pub fn take_initialized(&self) -> bool {
+        let mut state = self.lock();
+        let initialized = state.initialized > 0 && !state.init_reported;
+        state.init_reported |= initialized;
+        initialized
     }
 
     #[must_use]

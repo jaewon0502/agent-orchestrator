@@ -42,17 +42,29 @@ pub enum WorkerFailure {
     Transient,
     Timeout,
     LoginRequired,
+    ModelUnavailable,
+    BillingBlocked,
     Drift,
     LimitReached,
     /// Account-wide reset in seconds since the Unix epoch.
     LimitUntil(i64),
+    /// A 429 with an affirmative quota probe. The manager counts prior
+    /// worker and judge refusals for this card before choosing the retry.
+    AgyQuotaLeft,
+    /// Explicit provider content refusal. Never counts as a task strike.
+    PolicyBlock,
     Snapshot,
     SensitiveOutput,
     /// A judge's pass that cannot be shown to cover the whole change: the
-    /// prompt left files out and the adapter reports no reads (DN-26).
+    /// prompt left out a file the judge did not read in the snapshot, or one
+    /// it could not name (DN-26).
     Unverified,
     /// A judge's PASS that lists a high finding contradicts itself (DN-08).
     PassWithHigh,
+    /// Deterministic verifier failure (post-tool timeout, tool cap, runaway,
+    /// R0 refusal, or missing structured verdict): exclude the verifier route
+    /// for 15 minutes (`JUDGE_EXCLUDE_S`) instead of retrying every 60 seconds.
+    VerifierError,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,9 +165,10 @@ pub trait LiveJudge {
     }
 
     /// The model usage of the run `try_judge` just made, for its ledger row (§12): what the
-    /// verifier reported when it answered, an answer that was then refused included, and 0
-    /// tokens when its CLI started but did not answer. `None` only for a run whose CLI never
-    /// started, never an earlier run's usage.
+    /// verifier reported when it answered, an answer or a measured turn that was then
+    /// refused included, and 0 tokens when its CLI was spawned but reported none, whether
+    /// or not its init passed.
+    /// `None` only for a run whose CLI was never spawned, never an earlier run's usage.
     fn spend(&self) -> Option<super::cli::Usage> {
         None
     }

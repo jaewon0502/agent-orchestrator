@@ -6,8 +6,10 @@ use std::hash::{BuildHasher, RandomState};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use orch::codex::Codex;
+use orch::workers::group::Group;
 use orch_engine::gitops::{Canonical, CollectOpts, Git, GitOptions, Run, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
@@ -18,7 +20,7 @@ use orch_engine::router::Offering;
 
 const RULES: [&str; 3] = ["AGENTS.md", "nested/AgEntS.md", ".codex/config.toml"];
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -26,12 +28,12 @@ impl Drop for Scratch {
     }
 }
 
-fn private_dir(path: PathBuf) -> PathBuf {
+pub(super) fn private_dir(path: PathBuf) -> PathBuf {
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
     path.canonicalize().unwrap()
 }
 
-fn compile_fake(root: &Path, fixture: &str) -> PathBuf {
+pub(super) fn compile_fake(root: &Path, fixture: &str) -> PathBuf {
     let exe = root.join("fake-cli");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture);
     assert!(
@@ -47,7 +49,7 @@ fn compile_fake(root: &Path, fixture: &str) -> PathBuf {
     exe
 }
 
-fn repository(root: &Path) -> (Canonical, String, String) {
+pub(super) fn repository(root: &Path) -> (Canonical, String, String) {
     let git = Git::new(&root.join("global"), GitOptions::default()).unwrap();
     let repo = Canonical::new(git, &root.join("canonical.git"));
     repo.run(
@@ -122,7 +124,10 @@ fn codex_worker_snapshots_only_completed_turns() {
         model_vendor: "openai".into(),
         limit_owner: "openai:subscription".into(),
     };
-    let adapter = Codex::new(&exe, &offering, &seats).unwrap();
+    let group = Arc::new(Group::default());
+    let adapter = Codex::new(&exe, &offering, &seats)
+        .unwrap()
+        .with_group(Arc::clone(&group));
     let [first, second] = seats.each_ref().map(|p| File::open(p).unwrap());
     first.try_lock().unwrap();
     assert_eq!(adapter.has_free_home(), Ok(true));
@@ -165,6 +170,8 @@ fn codex_worker_snapshots_only_completed_turns() {
         run("A1", ""),
         WorkResult::Infra(WorkerFailure::Transient)
     ));
+    // No seat, no spawn: nothing settles the admission gate yet.
+    assert!(!group.take_initialized());
     second.unlock().unwrap();
     for (attempt, mode, notes) in [
         ("A2", "", Some("done\n")),
@@ -183,11 +190,19 @@ fn codex_worker_snapshots_only_completed_turns() {
         );
         assert_eq!(entries, original);
     }
+    // Codex has no init check here: its spawn settled the gate, once.
+    assert!(group.take_initialized());
+    assert!(!group.take_initialized());
     assert!(matches!(
         run("A5", "FAKE_LOGIN_REQUIRED"),
         WorkResult::Infra(WorkerFailure::LoginRequired)
     ));
-    for attempt in ["A1", "A5"] {
+    // A turn refused after it reported usage (#142) is the same drift, with no snapshot.
+    assert!(matches!(
+        run("A6", "FAKE_NO_CONTEXT"),
+        WorkResult::Infra(WorkerFailure::Drift)
+    ));
+    for attempt in ["A1", "A5", "A6"] {
         assert!(
             git.ref_value(&format!("{WIP_PREFIX}{attempt}"))
                 .unwrap()
@@ -297,7 +312,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     // `_record_judge_run` writes for every started run; not the earlier run's usage.
     assert_eq!(
         judge.try_judge(job(), "passed SILENT"),
-        Err(WorkerFailure::Transient)
+        Err(WorkerFailure::VerifierError)
     );
     assert_eq!(judge.details(), Default::default());
     assert_eq!(judge.spend(), Some(Usage::default()));
@@ -311,6 +326,52 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
             served_model: None
         })
     );
+    assert_eq!(judge.spend(), Some(Usage::default()));
+    // Team B's #142 cases for a refused run. A rollout without turn_context is refused only
+    // at the end, after turn.completed was read, so the run's one row has the counts it
+    // reported, as judge.py `run_judge` keeps `final.usage` for every started outcome.
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_CONTEXT"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), reported);
+    // Its retry, refused the same way after a turn that reported nothing, has one 0-token
+    // row of its own and not the earlier run's counts.
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_CONTEXT NO_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.spend(), Some(Usage::default()));
+    // Team B's #146 review: the ledger writes each count as an i64. The largest one it
+    // holds is still the run's own row ...
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_CONTEXT MAX_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(
+        judge.spend(),
+        Some(Usage {
+            input: i64::MAX.unsigned_abs(),
+            output: 30,
+            ..Usage::default()
+        })
+    );
+    // ... and one past it is no measurement: the same refusal, and the started run's one
+    // 0-token row instead of none.
+    assert_eq!(
+        judge.try_judge(job(), "passed NO_CONTEXT HUGE_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.details(), Default::default());
+    assert_eq!(judge.spend(), Some(Usage::default()));
+    // An answer with such counts is refused as drift, as one with cached input past input,
+    // and has the same 0-token row rather than a verdict without one.
+    assert_eq!(
+        judge.try_judge(job(), "passed HUGE_USAGE"),
+        Err(WorkerFailure::Drift)
+    );
+    assert_eq!(judge.details(), Default::default());
     assert_eq!(judge.spend(), Some(Usage::default()));
     // A later run with no seat reports nothing, not the earlier usage, which the engine
     // would otherwise write to the ledger a second time.
@@ -330,13 +391,19 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
         Err(WorkerFailure::Transient)
     );
     assert_eq!(stopped.spend(), None);
-    // The CLI started and named another model. The adapter drops that report, so the run
-    // counts as one that never answered: 0 tokens.
+    // The rollout names another model before the CLI prints anything. The adapter may see
+    // it right after thread.started and stop the CLI before turn.completed, or only after
+    // reading it (Team A's review of #142), so the one row has 0 tokens or the reported
+    // counts. NO_CONTEXT above is the deterministic case.
     assert_eq!(
         judge.try_judge(job(), "passed DRIFT"),
         Err(WorkerFailure::Drift)
     );
-    assert_eq!(judge.spend(), Some(Usage::default()));
+    let spend = judge.spend();
+    assert!(
+        spend == Some(Usage::default()) || spend == reported,
+        "{spend:?}"
+    );
     // An offering this verifier cannot run is refused before launch: no row, and not the
     // earlier run's.
     let other = Offering {

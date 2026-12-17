@@ -335,7 +335,11 @@ impl Adapter for Fake<'_> {
         } else {
             Usage::default()
         };
-        Ok(Response { message, usage })
+        Ok(Response {
+            message,
+            usage,
+            files_read: Default::default(),
+        })
     }
 }
 

@@ -952,6 +952,74 @@ pub fn set_attempt_size(
     require(n, "attempt", attempt_id)
 }
 
+// -------------------------------------------------------------------------- DN-12 evidence
+
+/// Record the same-seat usage probe for a worker that ended with a 429.
+///
+/// # Errors
+/// A missing attempt or a database failure.
+pub fn set_attempt_agy_429(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    quota_left: Option<bool>,
+) -> Result<(), StoreError> {
+    let n = tx.execute(
+        "UPDATE attempts SET agy_429_quota_left = ? WHERE id = ?",
+        params![quota_left, attempt_id],
+    )?;
+    require(n, "attempt", attempt_id)
+}
+
+const JUDGE_AGY_429: &str = "judge_agy_429_quota_left";
+
+/// Count positive probes on this card across both roles, including judge
+/// refusals that produced no verdict. Exclude the worker being classified.
+///
+/// # Errors
+/// A database failure.
+pub fn agy_429_quota_left_count(
+    conn: &crate::Connection,
+    card_id: &str,
+    before_attempt: Option<&str>,
+) -> Result<i64, StoreError> {
+    Ok(conn.query_row(
+        "SELECT (SELECT count(*) FROM attempts \
+         WHERE card_id = ?1 AND agy_429_quota_left = 1 AND id IS NOT ?2) + \
+         (SELECT count(*) FROM judge_problems WHERE card_id = ?1 AND code = ?3)",
+        params![card_id, before_attempt, JUDGE_AGY_429],
+        |row| row.get(0),
+    )?)
+}
+
+/// Record a positive quota probe for a judge run, never a verdict.
+///
+/// # Errors
+/// A database failure.
+pub fn record_judge_agy_429(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    attempt_id: &str,
+    candidate_sha: Option<&str>,
+    offering_id: &str,
+    outcome: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO judge_problems(card_id, attempt_id, candidate_sha, offering_id, \
+         code, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![
+            card_id,
+            attempt_id,
+            candidate_sha,
+            offering_id,
+            JUDGE_AGY_429,
+            outcome,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------- verdicts
 
 /// A §8.5 verdict to store.

@@ -667,6 +667,99 @@ fn verifier_quota_defers_the_original_attempt_without_a_strike() {
 }
 
 #[test]
+fn agy_429_judge_evidence_survives_restart_without_a_verdict_or_strike() {
+    struct Refusal(WorkerFailure);
+    impl orch_engine::manager::ports::LiveJudge for Refusal {
+        fn try_judge(&mut self, job: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            assert_eq!(job.offering.harness, "agy");
+            Err(self.0)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    // Keep the same reviewer model but route it through the Google plan.
+    let files: String = f
+        .conn
+        .query_row("SELECT files FROM policy_snapshots", [], |r| r.get(0))
+        .unwrap();
+    let files = files
+        .replace("claude_plan", "google_plan")
+        .replace("claude", "agy");
+    let bundle: std::collections::BTreeMap<String, String> = serde_json::from_str(&files).unwrap();
+    let pairs = serde_json::to_vec(&bundle.iter().collect::<Vec<_>>()).unwrap();
+    let hash: String = Sha256::digest(pairs)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    f.conn
+        .execute("UPDATE policy_snapshots SET files=?, hash=?", [files, hash])
+        .unwrap();
+    let id = "agy.google_plan.critic.none";
+    f.conn
+        .execute(
+            "UPDATE offerings SET id=?, harness='agy', route='google_plan', \
+        limit_owner='google:subscription' WHERE model_alias='critic'",
+            [id],
+        )
+        .unwrap();
+
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = available;
+    let mut judge = Refusal(WorkerFailure::AgyQuotaLeft);
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut judge).unwrap();
+    drop(resident);
+    assert_eq!(
+        work::agy_429_quota_left_count(&f.conn, CARD, None).unwrap(),
+        1
+    );
+    let mut resumed = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    clock.0.set(clock.now() + 840.);
+    resumed.step(&mut judge).unwrap();
+    assert_eq!(
+        work::agy_429_quota_left_count(&f.conn, CARD, None).unwrap(),
+        1
+    );
+    clock.0.set(clock.now() + 60.);
+    resumed.step(&mut judge).unwrap();
+    let details: String = f
+        .conn
+        .query_row(
+            "SELECT group_concat(detail) FROM (SELECT detail FROM judge_problems WHERE \
+         candidate_sha IS NULL AND verdict_id IS NULL AND offering_id=? ORDER BY id)",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(details, "transient,policy_block");
+    clock.0.set(clock.now() + 900.);
+    resumed
+        .step(&mut Refusal(WorkerFailure::PolicyBlock))
+        .unwrap();
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(retry.judge_excluded[id], clock.now() + 900.);
+    assert!(retry.blocked_vendors.is_empty());
+    assert_eq!(
+        work::agy_429_quota_left_count(&f.conn, CARD, None).unwrap(),
+        2
+    );
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert_eq!(f.records(), 1);
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
 fn verifier_timeout_excludes_only_that_route_across_restart() {
     struct Timeout;
     impl orch_engine::manager::ports::LiveJudge for Timeout {
@@ -704,6 +797,128 @@ fn verifier_timeout_excludes_only_that_route_across_restart() {
     restarted.step(&mut judge).unwrap();
     assert_eq!(row(&f, CARD).state, "merged");
     assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn verifier_error_excludes_that_route_for_fifteen_minutes_across_restart() {
+    struct Broken;
+    impl orch_engine::manager::ports::LiveJudge for Broken {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            Err(WorkerFailure::VerifierError)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut Broken).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut Broken).unwrap();
+    drop(resident);
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(
+        retry.judge_excluded["claude.claude_plan.critic.none"],
+        Fixed.now() + 900.
+    );
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    let mut judge = Judges::default();
+    // Still excluded after 60s and 800s; eligible again at 900s.
+    clock.0.set(Fixed.now() + 800.);
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "judging");
+    clock.0.set(Fixed.now() + 900.);
+    judge.results.push_back(pass());
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+}
+
+#[test]
+fn malformed_verdict_from_blind_run_excludes_verifier_before_and_after_restart() {
+    use orch_engine::manager::cli::{Response, Usage, Workspace};
+    struct Malformed {
+        calls: usize,
+        spend: Option<Usage>,
+    }
+    impl orch_engine::manager::ports::LiveJudge for Malformed {
+        fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+            self.calls += 1;
+            let workspace = Workspace {
+                rule_names: &[],
+                root_rule_names: &[],
+                refuse_links_into: Vec::new(),
+            };
+            let usage = Usage {
+                served_model: Some("other-model".into()),
+                input: 42,
+                output: 7,
+                ..Usage::default()
+            };
+            let (result, spend) =
+                orch_engine::manager::blind::run_measured(job, summary, &workspace, |_| {
+                    Ok(Response {
+                        // A FAIL verdict with empty findings fails strict verdict parsing.
+                        message: r#"{"verdict":"FAIL","findings":[],"repro_tests":[]}"#.into(),
+                        usage,
+                        files_read: Default::default(),
+                    })
+                });
+            self.spend = spend;
+            result.map(|(v, _)| v)
+        }
+
+        fn spend(&self) -> Option<Usage> {
+            self.spend.clone()
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = available;
+    let mut judge = Malformed {
+        calls: 0,
+        spend: None,
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut judge).unwrap();
+    assert_eq!(judge.calls, 1);
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(
+        retry.judge_excluded["claude.claude_plan.critic.none"],
+        Fixed.now() + 900.
+    );
+    // Excluded before restart even after the 60s retry timer passes.
+    clock.0.set(Fixed.now() + 120.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(judge.calls, 1);
+    assert_eq!(row(&f, CARD).state, "judging");
+    drop(resident);
+
+    // Excluded after restart until the 15-minute window expires.
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    clock.0.set(Fixed.now() + 800.);
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(judge.calls, 1);
+    assert_eq!(row(&f, CARD).state, "judging");
+
+    clock.0.set(Fixed.now() + 900.);
+    let mut healthy = Judges::default();
+    healthy.results.push_back(pass());
+    restarted.step(&mut healthy).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
 }
 
 #[test]

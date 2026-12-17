@@ -338,7 +338,7 @@ impl Engine<'_> {
                 (Ok(judge.judge(review)), Default::default(), None)
             };
         // Judge runs have no attempt row. As in the reference's `_record_judge_run`, every
-        // run whose CLI started has one ledger row, whatever happens to the card next: the
+        // run whose CLI was spawned (`jr.started`) has one ledger row, whatever happens next: the
         // usage it reported, an answer that was then refused included, or 0 tokens when it
         // never answered. A run refused before launch has none (`spend` is `None`).
         if let Some(usage) = spend.as_ref().and_then(super::cli::Usage::ledger) {
@@ -367,6 +367,43 @@ impl Engine<'_> {
         // turn a transport failure into a negative verdict.
         let v = match outcome {
             Ok(verdict) => verdict,
+            Err(failure @ (WorkerFailure::AgyQuotaLeft | WorkerFailure::PolicyBlock)) => {
+                let now = self.now();
+                let mut retry = retry;
+                write(self.conn, |tx| {
+                    let classified = failure.for_card(tx, &c.id, None)?;
+                    let (outcome, reason) = if classified == WorkerFailure::PolicyBlock {
+                        ("policy_block", "provider refused the content")
+                    } else {
+                        ("transient", "agy 429 with quota left")
+                    };
+                    let mut payload = json!({"verdict":null,"outcome":outcome,"reason":reason});
+                    if failure == WorkerFailure::AgyQuotaLeft {
+                        // Only a merge recheck has a candidate SHA. A worker's
+                        // own head is already identified by the attempt.
+                        let target = read::kv_get(tx, &key(c, "judge_target"))?;
+                        let candidate = target.as_ref().and_then(|v| v["head"].as_str());
+                        work::record_judge_agy_429(
+                            tx, &c.id, &a.id, candidate, &o.id, outcome, now,
+                        )?;
+                        payload["problems"] =
+                            json!([crate::problem_codes::JUDGE_AGY_429_QUOTA_LEFT]);
+                    }
+                    // A judge refusal is not a verdict. Exclude only this
+                    // verifier for the card, leaving the tested tree intact.
+                    retry.judge_excluded.insert(o.id.clone(), now + 900.0);
+                    work::save_card_retry(tx, &c.id, &retry, now)?;
+                    event(
+                        tx,
+                        "verdict",
+                        Level::Info,
+                        &[("card", &c.id), ("attempt", &a.id), ("offering", &o.id)],
+                        payload,
+                        now,
+                    )
+                })?;
+                return Ok(false);
+            }
             Err(WorkerFailure::PassWithHigh) => {
                 // judge.py DN-08: an uncounted error, judged again. The
                 // manager holds the card on the second for one candidate
@@ -406,8 +443,9 @@ impl Engine<'_> {
             }
             Err(WorkerFailure::Unverified) => {
                 // judge.py DN-26 makes this an uncounted ERROR and holds the
-                // card on a repeat. This adapter can never show the reads, so
-                // the change goes to a person at once.
+                // card on a repeat. Here the change goes to a person at once,
+                // stricter than judge.py: a cut file the prompt could not name
+                // stays unverified on every run, and Codex reports no reads.
                 let now = self.now();
                 write(self.conn, |tx| {
                     kv_set(tx, &key(c, "judge_target"), &Value::Null, now)
@@ -424,15 +462,20 @@ impl Engine<'_> {
                 let mut retry = retry;
                 write(self.conn, |tx| {
                     match failure {
-                        WorkerFailure::LimitReached | WorkerFailure::LimitUntil(_) => {
+                        WorkerFailure::LimitReached
+                        | WorkerFailure::LimitUntil(_)
+                        | WorkerFailure::BillingBlocked
+                        | WorkerFailure::ModelUnavailable => {
                             failure.apply_route(tx, o, self.verifiers.iter(), now)?;
                         }
                         WorkerFailure::Drift
                         | WorkerFailure::LoginRequired
                         | WorkerFailure::Timeout
-                        | WorkerFailure::SensitiveOutput => {
-                            // A verifier can fail before launch. Exclude its route
-                            // for this review without disabling unrelated workers.
+                        | WorkerFailure::SensitiveOutput
+                        | WorkerFailure::VerifierError => {
+                            // A verifier can fail before launch or repeat a
+                            // deterministic failure. Exclude its route for
+                            // this review without disabling unrelated workers.
                             retry.judge_excluded.insert(o.id.clone(), now + 900.0);
                             work::save_card_retry(tx, &c.id, &retry, now)?;
                         }
