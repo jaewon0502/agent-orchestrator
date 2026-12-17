@@ -417,6 +417,28 @@ pub(crate) mod tests {
         }})
     }
 
+    // Close `peer` and wait until `stream` sees the hang-up. A test spawning a
+    // child at that moment hands it a copy of every descriptor until exec, so
+    // the socket can outlive the drop; meanwhile a write still succeeds and the
+    // client reads the queued reply as if the request had been answered.
+    fn hang_up(peer: UnixStream, stream: &UnixStream) {
+        drop(peer);
+        let deadline = Instant::now() + TIMEOUT;
+        let now = Timespec::try_from(Duration::ZERO).unwrap();
+        loop {
+            let mut fds = [PollFd::new(stream, PollFlags::IN)];
+            match poll(&mut fds, Some(&now)) {
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(err) => panic!("poll: {err}"),
+            }
+            if fds[0].revents().contains(PollFlags::HUP) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the peer never hung up");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     // A real listener exercises the connect path. Assert the complete request
     // allowlist and the absence of a trailing subscription/action, too.
     fn serve(answers: &[String]) -> Result<Snapshot, ClientError> {
@@ -575,7 +597,7 @@ pub(crate) mod tests {
             let (mut stream, mut peer) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
             writeln!(peer, "{line}").unwrap();
-            drop(peer);
+            hang_up(peer, &stream);
             let Err(err) = request::<Hello>(
                 &mut stream,
                 Instant::now() + TIMEOUT,
@@ -602,7 +624,7 @@ pub(crate) mod tests {
         let (mut stream, mut peer) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
         writeln!(peer, "{denied}").unwrap();
-        drop(peer);
+        hang_up(peer, &stream);
         let err = request::<Hello>(
             &mut stream,
             Instant::now() + TIMEOUT,
