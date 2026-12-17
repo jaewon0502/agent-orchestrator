@@ -127,6 +127,9 @@ impl LaunchSpec<'_> {
         if prompt.trim().is_empty() {
             return Err(Failure::InvalidLaunch.into());
         }
+        if cancel.is_cancelled() || Instant::now() >= until {
+            return Err(Failure::Timeout.into());
+        }
         let launch = self.prepare()?;
         login(&launch, until, cancel)?;
         let mut turn = Turn::default();

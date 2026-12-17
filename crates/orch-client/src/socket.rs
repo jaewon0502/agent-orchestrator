@@ -65,6 +65,14 @@ pub fn read_snapshot(path: &Path) -> Result<Snapshot, ClientError> {
     Ok(snapshot)
 }
 
+/// P0 has no UX handshake. This is an explicit, separate read-only protocol,
+/// never a retry after the resident endpoint has refused a request.
+pub(crate) fn read_p0_status<T: DeserializeOwned>(path: &Path) -> Result<T, ClientError> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut stream = connect(path, deadline).map_err(offline)?;
+    request(&mut stream, deadline, "status", "status", json!({}))
+}
+
 fn protocol() -> ClientError {
     ClientError::Protocol("invalid human socket response".into())
 }

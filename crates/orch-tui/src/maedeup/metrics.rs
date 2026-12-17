@@ -1,4 +1,4 @@
-//! Opt-in, single-process observations. A local PID is either supplied
+//! Opt-in process tree observations. A local root PID is either supplied
 //! explicitly or linked by the runner's attempt map, never by process name.
 
 use orch_contract::{
@@ -7,13 +7,53 @@ use orch_contract::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub use platform::METRIC;
+use orch_client::process as platform;
+
+#[cfg(target_os = "macos")]
+pub const METRIC: &str = "실제 점유";
+#[cfg(target_os = "linux")]
+pub const METRIC: &str = "RSS";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const METRIC: &str = "메모리";
 
 /// An unavailable or exited process must not keep its last known measurement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentMemory {
     pub label: String,
     pub bytes: Option<u64>,
+}
+
+pub(super) fn agent_code(harness: &str) -> &'static str {
+    match harness {
+        "claude" => "C",
+        "codex" => "X",
+        "agy" => "G",
+        _ => "—",
+    }
+}
+
+pub(super) fn worker_label(agent: &str, card: &str, attempt: &str) -> String {
+    format!("{agent}·{card}·{attempt}")
+}
+
+/// Batch all pinned roots together so a nested worker is charged once.
+/// Keep missing roots in the original positions, including their labels.
+fn tree_samples<'a>(
+    entries: impl Iterator<Item = (String, Option<&'a platform::Process>)>,
+) -> Vec<AgentMemory> {
+    let entries = entries.collect::<Vec<_>>();
+    let roots = entries
+        .iter()
+        .filter_map(|(_, root)| *root)
+        .collect::<Vec<_>>();
+    let mut readings = platform::sample_trees(&roots).into_iter();
+    entries
+        .into_iter()
+        .map(|(label, root)| AgentMemory {
+            label,
+            bytes: root.and_then(|_| readings.next().flatten().map(|tree| tree.bytes)),
+        })
+        .collect()
 }
 
 struct Target {
@@ -61,13 +101,7 @@ impl LocalAgents {
     }
 
     pub fn sample(&self) -> Vec<AgentMemory> {
-        self.0
-            .iter()
-            .map(|t| AgentMemory {
-                label: t.label.clone(),
-                bytes: t.process.as_ref().and_then(platform::Process::bytes),
-            })
-            .collect()
+        tree_samples(self.0.iter().map(|t| (t.label.clone(), t.process.as_ref())))
     }
 }
 
@@ -124,7 +158,7 @@ fn manifest(snapshot: &Snapshot, input: &str) -> Result<HashMap<String, i32>, &'
     Ok(workers)
 }
 
-fn valid_id(id: &str, kind: Kind) -> bool {
+pub(super) fn valid_id(id: &str, kind: Kind) -> bool {
     id.len() <= 21 && ids::parse_id(id, Some(kind)).is_ok()
 }
 
@@ -146,21 +180,25 @@ pub struct AttemptMap {
 impl AttemptMap {
     /// Sample only the intersection of the supplied manifest and current
     /// running local attempts. The caller clears the display on any error.
-    /// No I/O on application files, worker control or process enumeration.
+    /// No I/O on application files or worker control.
     pub fn sample(
         &mut self,
         snapshot: &Snapshot,
         input: &str,
     ) -> Result<Vec<AgentMemory>, &'static str> {
         let workers = manifest(snapshot, input)?;
-        let mut places = snapshot.places.iter().filter(|p| p.place == "local");
+        let mut places = snapshot
+            .places
+            .iter()
+            .filter(|p| matches!(p.place.as_str(), "local" | "mac"));
         let local = places.next();
         if places.next().is_some() {
             return Err(AMBIGUOUS);
         }
-        if local.is_none_or(|p| p.kind != "local")
-            || snapshot.engine.state == orch_contract::EngineState::Offline
-        {
+        let Some(local) = local.filter(|p| p.kind == p.place) else {
+            return Ok(vec![]);
+        };
+        if snapshot.engine.state == orch_contract::EngineState::Offline {
             return Ok(vec![]);
         }
         let mut attempts = HashSet::new();
@@ -176,7 +214,9 @@ impl AttemptMap {
             if !attempts.insert(id) {
                 return Err(AMBIGUOUS);
             }
-            if card.state != CardState::Running || card.place.as_deref() != Some("local") {
+            if card.state != CardState::Running
+                || card.place.as_deref() != Some(local.place.as_str())
+            {
                 continue;
             }
             if !valid_id(&card.card_id, Kind::Card)
@@ -189,12 +229,7 @@ impl AttemptMap {
             {
                 return Err(AMBIGUOUS);
             }
-            let model = match card.model.as_ref().map(|m| m.harness.as_str()) {
-                Some("claude") => "C",
-                Some("codex") => "X",
-                Some("agy") => "G",
-                _ => "—",
-            };
+            let model = card.model.as_ref().map_or("—", |m| agent_code(&m.harness));
             matches.push((id, pid, &card.card_id, model));
         }
         if snapshot
@@ -214,7 +249,7 @@ impl AttemptMap {
             self.run.clone_from(&snapshot.run_id);
         }
         let mut active = Vec::with_capacity(matches.len());
-        let mut readings = Vec::with_capacity(matches.len());
+        let mut labels = Vec::with_capacity(matches.len());
         for (id, pid, card, model) in matches {
             let pin = match self
                 .pins
@@ -229,136 +264,18 @@ impl AttemptMap {
                     process: platform::Process::open(pid),
                 },
             };
-            let bytes = pin.process.as_ref().and_then(platform::Process::bytes);
-            readings.push(AgentMemory {
-                label: format!("{model}·{card}"),
-                bytes,
-            });
+            labels.push(worker_label(model, card, id));
             active.push(pin);
         }
+        let readings = tree_samples(
+            labels
+                .into_iter()
+                .zip(active.iter().map(|pin| pin.process.as_ref())),
+        );
         let spare = WORKER_LIMIT - active.len();
         active.extend(self.pins.drain(..).take(spare));
         self.pins = active;
         Ok(readings)
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod platform {
-    use std::ffi::{c_int, c_void};
-
-    pub const METRIC: &str = "실제 점유";
-
-    // Darwin <sys/resource.h>, RUSAGE_INFO_V0. The seven preceding fields
-    // (user time through resident size) are all uint64_t. §17.2 uses footprint.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Usage {
-        uuid: [u8; 16],
-        counters: [u64; 7],
-        phys_footprint: u64,
-        start_abstime: u64,
-        exit_abstime: u64,
-    }
-
-    unsafe extern "C" {
-        fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut *mut c_void) -> c_int;
-    }
-
-    fn usage(pid: i32) -> Option<Usage> {
-        let mut info = Usage::default();
-        // SAFETY: libproc takes the address of a caller-owned rusage_info_v0
-        // for flavor 0, cast to rusage_info_t*. The live, aligned C buffer
-        // contains only integers. The call is synchronous and keeps no pointer.
-        let result = unsafe { proc_pid_rusage(pid, 0, (&raw mut info).cast()) };
-        (result == 0 && info.exit_abstime == 0 && info.start_abstime != 0).then_some(info)
-    }
-
-    pub(super) struct Process {
-        pid: i32,
-        start: u64,
-    }
-
-    impl Process {
-        pub(super) fn open(pid: i32) -> Option<Self> {
-            Some(Self {
-                pid,
-                start: usage(pid)?.start_abstime,
-            })
-        }
-
-        pub(super) fn bytes(&self) -> Option<u64> {
-            let current = usage(self.pid)?;
-            (current.start_abstime == self.start).then_some(current.phys_footprint)
-        }
-    }
-
-    #[test]
-    fn a_reused_pid_does_not_inherit_the_old_label() {
-        let mut process = Process::open(std::process::id() as i32).unwrap();
-        process.start = 0;
-        assert_eq!(process.bytes(), None);
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod platform {
-    use std::{fs::File, os::unix::fs::FileExt};
-
-    pub const METRIC: &str = "RSS";
-
-    // An open procfs file refers to this process even if its PID is reused.
-    pub(super) struct Process(File);
-
-    impl Process {
-        pub(super) fn open(pid: i32) -> Option<Self> {
-            File::open(format!("/proc/{pid}/status")).ok().map(Self)
-        }
-
-        pub(super) fn bytes(&self) -> Option<u64> {
-            let mut buf = [0; 8192];
-            let count = self.0.read_at(&mut buf, 0).ok()?;
-            rss(&buf[..count])
-        }
-    }
-
-    fn rss(status: &[u8]) -> Option<u64> {
-        let row = status
-            .split(|&b| b == b'\n')
-            .find_map(|line| line.strip_prefix(b"VmRSS:"))?;
-        let mut fields = std::str::from_utf8(row).ok()?.split_ascii_whitespace();
-        let kib = fields.next()?.parse::<u64>().ok()?;
-        if fields.next()? != "kB" || fields.next().is_some() {
-            return None;
-        }
-        kib.checked_mul(1024)
-    }
-
-    #[test]
-    fn only_the_resident_size_in_kib_is_counted() {
-        assert_eq!(
-            rss(b"Name:\t\xff\nVmSize: 9876 kB\nVmRSS:\t 42 kB\n"),
-            Some(42 * 1024)
-        );
-        assert_eq!(rss(b"VmSize: 128 kB"), None);
-        assert_eq!(rss(b"VmRSS: 42 MB"), None);
-        assert_eq!(rss(b"VmRSS: 18446744073709551615 kB"), None);
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-mod platform {
-    pub const METRIC: &str = "메모리";
-    pub(super) struct Process;
-
-    impl Process {
-        pub(super) fn open(_: i32) -> Option<Self> {
-            None
-        }
-
-        pub(super) fn bytes(&self) -> Option<u64> {
-            None
-        }
     }
 }
 
@@ -438,7 +355,7 @@ mod tests {
         assert_eq!(
             map.sample(&snap, &file).unwrap(),
             [AgentMemory {
-                label: "X·C00012".into(),
+                label: "X·C00012·A31".into(),
                 bytes: None
             }]
         );
@@ -453,7 +370,7 @@ mod tests {
         let mut map = AttemptMap::default();
         let current = worker(std::process::id());
         let actual = map.sample(&snap, &current).unwrap();
-        assert_eq!(actual[0].label, "C·C00012");
+        assert_eq!(actual[0].label, "C·C00012·A31");
         assert!(actual[0].bytes.is_some_and(|n| n > 0));
         // Model a PID becoming unreadable. Reopening the same number would
         // incorrectly pick up a different process (our test runner here).
@@ -515,13 +432,17 @@ mod tests {
     #[test]
     fn reads_the_current_test_process_without_invoking_an_agent() {
         let mut agents = LocalAgents::default();
+        // A missing root must not shift the next tree onto its label.
+        agents.add("missing=2147483647").unwrap();
         agents
             .add(&format!("probe={}", std::process::id()))
             .unwrap();
         for _ in 0..2 {
             let sample = agents.sample();
-            assert_eq!(sample[0].label, "probe");
-            assert!(sample[0].bytes.is_some_and(|n| n > 0));
+            assert_eq!(sample[0].label, "missing");
+            assert_eq!(sample[0].bytes, None);
+            assert_eq!(sample[1].label, "probe");
+            assert!(sample[1].bytes.is_some_and(|n| n > 0));
         }
     }
 }

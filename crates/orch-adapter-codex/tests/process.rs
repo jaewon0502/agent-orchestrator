@@ -221,6 +221,31 @@ fn worker_and_read_only_roles_use_stdin_and_rollout_accounting() {
 }
 
 #[test]
+fn an_observer_can_decline_to_track_a_worker() {
+    let f = Fixture::new();
+    let spec = f.spec();
+    assert!(spec.run_observed("build", TIME, |_| None::<()>).is_ok());
+}
+
+#[test]
+fn cancellation_or_expiry_before_launch_leaves_settings_untouched() {
+    let f = Fixture::new();
+    for timeout in [TIME, Duration::ZERO] {
+        let cancel = Cancel::new();
+        if !timeout.is_zero() {
+            cancel.cancel();
+        }
+        let result = f
+            .spec()
+            .run_controlled("build", timeout, &cancel, Stop::default(), |_| {
+                panic!("no worker may start")
+            });
+        assert_eq!(result.err().unwrap().reason, Failure::Timeout);
+        assert!(!f.login.join("config.toml").exists());
+    }
+}
+
+#[test]
 fn preflight_rejects_unmanaged_settings_busy_seats_and_unsafe_paths() {
     let f = Fixture::new();
     let spec = f.spec();
