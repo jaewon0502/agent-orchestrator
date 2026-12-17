@@ -357,6 +357,12 @@ fn run_flow(late: bool) {
     let root = tempdir().unwrap();
     let (git, mut conn, base) = setup(root.path());
     let routes = [offering("one", "writer"), offering("two", "reviewer")];
+    // What `ControlConfig::rubric_version` gives a `rubrics/default.md` holding `x\n`.
+    let digest: String = Sha256::digest(b"x\n")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let rubric = format!("default@{}", &digest[..12]);
     let worktrees = tempdir().unwrap();
     let mut worker = CliWorker {
         adapter: Fake,
@@ -370,8 +376,9 @@ fn run_flow(late: bool) {
             judge: &mut Fake,
             clock: &Fake,
         };
-        let mut engine =
-            Engine::new(&mut conn, "R1", &git, &routes[..1], ports).with_verifiers(&routes[1..]);
+        let mut engine = Engine::new(&mut conn, "R1", &git, &routes[..1], ports)
+            .with_verifiers(&routes[1..])
+            .with_rubric_version(&rubric);
         let mut cards = parse_cards(CARDS).unwrap();
         // The missing end-to-end card rejects the whole batch without using ids.
         let refused = engine.add_cards("G1", &cards[..2]).unwrap();
@@ -442,6 +449,7 @@ fn run_flow(late: bool) {
         assert_eq!(verdict.verifier_offering, routes[1].id);
         assert_eq!(verdict.served_model.as_deref(), Some("reviewer-1"));
         assert_eq!(verdict.diversity, "cross_vendor");
+        assert_eq!(verdict.rubric_version, rubric);
     }
     for (card, path, body) in [(&cards[0], TEST, MUL), (&cards[2], FLOW, COMBINED)] {
         let pin = format!("refs/orch/acceptance/{}", card.id);

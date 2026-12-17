@@ -85,6 +85,7 @@ pub struct Engine<'a> {
     pub(super) worker: &'a mut dyn Worker,
     pub(super) checker: Option<&'a mut dyn Checker>,
     pub(super) judge: Option<&'a mut dyn Judge>,
+    pub(super) rubric_version: &'a str,
     clock: &'a dyn Clock,
     pub(super) places: Option<super::places::Places<'a>>,
     pub(super) retry_at: BTreeMap<String, f64>,
@@ -128,6 +129,7 @@ impl<'a> Engine<'a> {
             worker,
             checker: None,
             judge: None,
+            rubric_version: "default",
             clock,
             places: None,
             retry_at: BTreeMap::new(),
@@ -144,6 +146,15 @@ impl<'a> Engine<'a> {
     #[must_use]
     pub fn with_verifiers(mut self, verifiers: &'a [Offering]) -> Self {
         self.verifiers = verifiers;
+        self
+    }
+
+    /// The applied rubric's version, recorded on each verdict: `<name>@<12 hex digits>`, as
+    /// `ControlConfig::rubric_version` gives it and the reference's judging job carries it. An
+    /// engine given its routes directly, with no applied config, records `default`.
+    #[must_use]
+    pub fn with_rubric_version(mut self, version: &'a str) -> Self {
+        self.rubric_version = version;
         self
     }
 

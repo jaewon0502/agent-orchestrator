@@ -224,7 +224,7 @@ impl Engine<'_> {
             verifier_offering: &o.id,
             served_model: v.served_model.as_deref(),
             diversity: diversity.as_str(),
-            rubric_version: "default",
+            rubric_version: self.rubric_version,
             verdict: if v.pass { "PASS" } else { "FAIL" },
             findings: &[],
             repro_tests: &[],
