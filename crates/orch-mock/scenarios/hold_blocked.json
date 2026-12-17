@@ -1,7 +1,7 @@
 {
   "about": "Three-tab hold for a worker that reported status blocked (spec_conflict) on the card's second attempt: its changed tree is checked first and the card is held with the one strike of the first attempt, the blocked attempt adding none; Enter opens the diagnosis with both attempts and the 1-5 menu; skipping the card (3) asks only the normal confirm, editing its card file (3) the human-only one, opening the human workspace (4) returns its folder under the state folder with no confirm, and 'done' (4) asks the human-only confirm before the human attempt goes to the checks (DESIGN.md §10, §25.5 three-tab table, §26.4, §27.5, §27.10).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

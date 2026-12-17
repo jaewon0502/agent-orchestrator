@@ -7,7 +7,6 @@ use std::sync::LazyLock;
 use orch_store::Connection;
 use regex::Regex;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use super::engine::{Error, Result};
 use crate::admission::Mode;
@@ -54,12 +53,7 @@ struct Alias {
 // control/snapshot.py: JSON of sorted [name, text] pairs, including rubrics.
 fn bundle_hash(files: &Files) -> Option<String> {
     let pairs = serde_json::to_vec(&files.iter().collect::<Vec<_>>()).ok()?;
-    Some(
-        Sha256::digest(pairs)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
+    Some(crate::hex::sha256(pairs))
 }
 
 fn mac_enabled(files: &Files) -> Option<bool> {
@@ -183,6 +177,7 @@ fn memory_mode(files: &Files) -> Option<Mode> {
 pub(super) struct Config {
     pub workers: Vec<Offering>,
     pub verifiers: Vec<Offering>,
+    pub all: Vec<Offering>,
     pub mode: Mode,
     pub snapshot: Snapshot,
 }
@@ -254,6 +249,7 @@ fn applied(conn: &Connection, role: &str) -> Option<Config> {
     Some(Config {
         workers: selected.remove(role)?,
         verifiers: selected.remove("verify")?,
+        all: active.into_values().collect(),
         mode: memory_mode(files)?,
         snapshot,
     })

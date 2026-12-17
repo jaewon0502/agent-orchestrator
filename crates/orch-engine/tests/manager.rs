@@ -1047,11 +1047,16 @@ fn restart_supersedes_unmarked_work_and_resumes_only_a_usable_snapshot() {
             Ok(())
         })
         .unwrap();
-        if !leaked {
-            f.git
-                .set_ref("refs/orch/wip/A1", &f.next_commit(&f.changed))
-                .unwrap();
-        }
+        // Review #77-4: the leaked case needs a snapshot to refuse, or the seed check
+        // below passes without one.
+        let tree = if leaked {
+            one_file(&f.git, "notes.txt", b"key = AKIAABCDEFGHIJKLMNOP\n")
+        } else {
+            f.changed.clone()
+        };
+        f.git
+            .set_ref("refs/orch/wip/A1", &f.next_commit(&tree))
+            .unwrap();
 
         assert!(f.engine().recover().unwrap());
         let a = f.recovered_attempt();
@@ -1059,6 +1064,12 @@ fn restart_supersedes_unmarked_work_and_resumes_only_a_usable_snapshot() {
         assert!(!a.counts_as_failure);
         assert_eq!(f.state(CARD), "ready");
         assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert_eq!(
+            read::kv_get(&f.conn, &format!("card:{CARD}:resume_seed"))
+                .unwrap()
+                .is_some_and(|v| !v.is_null()),
+            !leaked
+        );
         f.worker.results.push_back(blocked(None));
         assert!(f.engine().tick().unwrap());
         assert_eq!(f.worker.seeds, [(!leaked).then_some(f.changed)]);
@@ -1142,6 +1153,225 @@ fn restart_counts_a_failure_once_unless_stopped() {
             assert_eq!(strikes[0].attempt_id.as_deref(), Some("A1"));
         }
     }
+}
+
+fn handoff(f: &Fixture) -> serde_json::Value {
+    read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap_or_default()
+}
+
+#[test]
+fn every_ended_attempt_that_is_not_checked_leaves_a_handoff() {
+    // Review #77-1: a counted failure, an infrastructure outcome and a dropped result
+    // hand the next worker this attempt's outcome, as `_after_attempt` does.
+    for (result, outcome, reason) in [
+        (
+            WorkResult::Failed("bad result".into()),
+            "task_fail",
+            "bad result",
+        ),
+        (
+            WorkResult::Infra(WorkerFailure::Transient),
+            "transient",
+            "temporary worker failure",
+        ),
+    ] {
+        let mut f = Fixture::new(false);
+        f.worker.results.push_back(result);
+        assert!(f.engine().tick().unwrap());
+        let h = handoff(&f);
+        assert_eq!(h["last_outcome"]["outcome"], outcome);
+        assert_eq!(h["last_outcome"]["reason"], reason);
+        assert_eq!(h["attempt"], 1);
+    }
+
+    let mut f = Fixture::new(false);
+    let earlier = f.next_commit(&f.changed);
+    let key = format!("card:{CARD}:handoff");
+    let prev = serde_json::json!({"head_sha": earlier, "check_report": "red: test_a"});
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::write::kv_set(tx, &key, &prev, 1.0)
+    })
+    .unwrap();
+    f.git.set_ref("refs/orch/wip/A1", &earlier).unwrap();
+    f.worker
+        .results
+        .push_back(WorkResult::Infra(WorkerFailure::SensitiveOutput));
+    assert!(f.engine().tick().unwrap());
+    let h = handoff(&f);
+    assert!(
+        h["head_sha"].is_null(),
+        "a dropped result is never pointed at"
+    );
+    assert!(h["worker_claims"].is_null());
+    assert_eq!(h["check_report"], "red: test_a");
+    assert!(
+        h["last_outcome"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Secret-shaped text")
+    );
+}
+
+#[test]
+fn a_dropped_leak_is_a_high_event_and_its_end_a_warning() {
+    // `_on_leak` and `_after_attempt` in the reference.
+    let finished_and_leak = |result: WorkResult| {
+        let mut f = Fixture::new(false);
+        f.worker.results.push_back(result);
+        assert!(f.engine().tick().unwrap());
+        let events = read::list_events(&f.conn, None, None, 100).unwrap();
+        let finished = events
+            .iter()
+            .find(|e| e.kind == "attempt_finished")
+            .unwrap()
+            .clone();
+        let leak = events.iter().find(|e| e.kind == "leak_detected").cloned();
+        (f.offerings[0].id.clone(), finished, leak)
+    };
+    let (offering, finished, leak) =
+        finished_and_leak(WorkResult::Infra(WorkerFailure::SensitiveOutput));
+    assert_eq!(finished.level, "warn");
+    let leak = leak.expect("a leak is reported");
+    assert_eq!(leak.level, "high");
+    assert_eq!(leak.payload["registered"], false);
+    assert_eq!(leak.subject_ids["offering"], offering);
+    assert_eq!(leak.subject_ids["card"], CARD);
+    assert!(leak.n > finished.n);
+
+    let (_, finished, leak) = finished_and_leak(WorkResult::Failed("bad result".into()));
+    assert_eq!(finished.level, "warn");
+    assert!(leak.is_none());
+    let (_, finished, leak) = finished_and_leak(WorkResult::Infra(WorkerFailure::Transient));
+    assert_eq!(finished.level, "info");
+    assert!(leak.is_none());
+}
+
+#[test]
+fn restart_leaves_a_handoff_for_a_replayed_strike_and_a_resumed_snapshot() {
+    // Review #77-1: `_recover_marked` and `_save_restart_seed` in the reference.
+    let mut f = Fixture::new(false);
+    f.interrupt_finish(WorkResult::Failed("bad result".into()));
+    assert!(f.engine().recover().unwrap());
+    let h = handoff(&f);
+    assert_eq!(h["last_outcome"]["outcome"], "task_fail");
+    assert_eq!(h["last_outcome"]["reason"], "bad result");
+
+    let mut f = Fixture::new(false);
+    let base = f.git.rev_parse(MAIN).unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        let id = work::issue_id(tx, orch_store::write::IdKind::Attempt)?;
+        work::insert_attempt(
+            tx,
+            &work::NewAttempt {
+                id: &id,
+                card_id: CARD,
+                lineage_id: "L1",
+                role: "chore",
+                offering_id: &f.offerings[0].id,
+                host_id: "local",
+                base_sha: &base,
+                start_tree: &f.base,
+                started_at: 1000.0,
+                pgid: None,
+            },
+        )?;
+        work::set_card_state(tx, CARD, "running", None, 1000.0)
+    })
+    .unwrap();
+    let wip = f.next_commit(&f.changed);
+    f.git.set_ref("refs/orch/wip/A1", &wip).unwrap();
+    assert!(f.engine().recover().unwrap());
+    let h = handoff(&f);
+    assert_eq!(h["last_outcome"]["outcome"], "superseded");
+    assert_eq!(h["last_outcome"]["reason"], "manager restarted");
+    assert_eq!(h["head_sha"], wip.as_str());
+}
+
+fn strike(f: &mut Fixture, card: &str, reason: &str) {
+    orch_store::write(&mut f.conn, |tx| {
+        work::add_strike(
+            tx,
+            "L1",
+            &work::Strike {
+                card_id: Some(card),
+                test_ids: &[],
+                attempt_id: None,
+                verdict_id: None,
+                reason: Some(reason),
+            },
+            1.0,
+        )
+        .map(drop)
+    })
+    .unwrap();
+}
+
+fn merge_card(f: &mut Fixture) {
+    f.worker.results.push_back(f.success());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge.results.push_back(pass());
+    for _ in 0..8 {
+        if f.state(CARD) == "merged" {
+            return;
+        }
+        f.engine().tick().unwrap();
+    }
+    panic!("not merged: {}", f.state(CARD));
+}
+
+#[test]
+fn a_merge_clears_only_the_strikes_it_answers() {
+    // Review #77-4, from test_manager_holds.py: a merge clears its own strikes and those
+    // of a merged or cancelled card, never a live sibling's (DN-30), and the lineage
+    // counter follows the rows.
+    for sibling in ["stopped", "cancelled"] {
+        let mut f = Fixture::new(true);
+        orch_store::write(&mut f.conn, |tx| {
+            work::set_card_state(tx, SIBLING, sibling, None, 1.0)
+        })
+        .unwrap();
+        strike(&mut f, CARD, "own");
+        strike(&mut f, SIBLING, "sibling");
+        merge_card(&mut f);
+        let left: Vec<_> = work::open_strikes(&f.conn, "L1")
+            .unwrap()
+            .into_iter()
+            .map(|s| s.reason.unwrap())
+            .collect();
+        let lineage = read::get_lineage(&f.conn, "L1").unwrap().unwrap();
+        if sibling == "stopped" {
+            assert_eq!(left, ["sibling"]);
+            assert_eq!(lineage.strikes, 1);
+        } else {
+            assert!(left.is_empty());
+            assert_eq!(lineage.strikes, 0);
+        }
+    }
+}
+
+#[test]
+fn a_korean_title_merges_and_names_the_commit() {
+    let mut spec = chore(CARD);
+    spec.title = "메모 정리 <초안>".into();
+    let mut f = Fixture::with_cards(&[(CARD, spec)]);
+    merge_card(&mut f);
+    assert!(read::card_hold(&f.conn, CARD).unwrap().is_none());
+    let log = f
+        .git
+        .run(&["log", "-1", "--format=%s", MAIN], Run::default())
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(log.stdout).unwrap(),
+        "orch: C00001 메모 정리 \u{2039}초안\u{203a}\n"
+    );
+    let merged = read::list_events(&f.conn, None, None, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "merged")
+        .count();
+    assert_eq!(merged, 1);
 }
 
 #[test]

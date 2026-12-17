@@ -1,6 +1,8 @@
 //! Paths every adapter keeps from or opens to its CLI (Python reference
 //! `src/orch/adapters/base.py`, DESIGN.md §6, §7.2, §9.3).
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use crate::launch::Capability;
@@ -120,36 +122,79 @@ pub fn abspath(p: &Path) -> PathBuf {
     out
 }
 
-/// Python `os.path.realpath` (not strict): links resolved as far as the path exists, the
-/// missing rest appended.
+/// Python `os.path.realpath` (not strict, 3.13 and later): every link on the path resolved,
+/// also one whose target does not exist yet, and the missing rest kept as given. A link loop
+/// stays as the link. Not `canonicalize`, which stops at the first missing part and so keeps a
+/// dangling link instead of its target.
 pub fn realpath(p: &Path) -> PathBuf {
-    let abs = abspath(p);
-    let mut existing = abs.clone();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(real) = existing.canonicalize() {
-            let mut out = real;
-            for r in rest.iter().rev() {
-                out.push(r);
-            }
-            return abspath(&out);
-        }
-        match (
-            existing.file_name().map(|n| n.to_os_string()),
-            existing.parent(),
-        ) {
-            (Some(name), Some(parent)) => {
-                rest.push(name);
-                existing = parent.to_path_buf();
-            }
-            _ => return abs,
-        }
+    enum Step {
+        Name(OsString),
+        Up,
+        /// The link at this path is resolved once the steps pushed after it are done.
+        Resolved(PathBuf),
     }
+    fn steps(p: &Path) -> impl DoubleEndedIterator<Item = Step> + '_ {
+        p.components().filter_map(|c| match c {
+            Component::Normal(n) => Some(Step::Name(n.to_os_string())),
+            Component::ParentDir => Some(Step::Up),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+        })
+    }
+    let mut path = if p.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+    };
+    let mut rest: Vec<Step> = steps(p).rev().collect();
+    // Link path -> its resolved target; None while it is being resolved, so a loop shows.
+    let mut seen: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    while let Some(step) = rest.pop() {
+        let name = match step {
+            Step::Resolved(link) => {
+                seen.insert(link, Some(path.clone()));
+                continue;
+            }
+            Step::Up => {
+                path.pop();
+                continue;
+            }
+            Step::Name(name) => name,
+        };
+        let next = path.join(&name);
+        let is_link = std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link {
+            path = next;
+            continue;
+        }
+        match seen.get(&next) {
+            Some(Some(done)) => {
+                path = done.clone();
+                continue;
+            }
+            Some(None) => {
+                path = next;
+                continue;
+            }
+            None => {}
+        }
+        let Ok(target) = std::fs::read_link(&next) else {
+            path = next;
+            continue;
+        };
+        if target.is_absolute() {
+            path = PathBuf::from("/");
+        }
+        seen.insert(next.clone(), None);
+        rest.push(Step::Resolved(next));
+        rest.extend(steps(&target).rev());
+    }
+    path
 }
 
 /// Absolute credential paths for the adapters' secret path lists. `skip`: entries of
 /// `SECRET_HOME_PATHS` an adapter needs itself; `extra`: more paths. A path that is a symlink
-/// adds its target too. Missing paths stay listed: they may appear later.
+/// adds its target too, also a target that does not exist yet. Missing paths stay listed: they
+/// may appear later.
 pub fn home_secret_paths(home: &Path, skip: &[&str], extra: &[PathBuf]) -> Vec<PathBuf> {
     let base = abspath(home);
     let mut out: Vec<PathBuf> = Vec::new();

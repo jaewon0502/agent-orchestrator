@@ -841,7 +841,9 @@ pub struct Finish<'a> {
     pub reason: Option<&'a str>,
     pub result_tree: Option<&'a str>,
     pub counts_as_failure: bool,
-    pub usage: Usage<'a>,
+    /// `None` when the attempt's usage was not measured: its usage columns stay NULL (the
+    /// reference writes zeros), so the slop report counts it as unmeasured, not as free.
+    pub usage: Option<Usage<'a>>,
     pub ended_at: f64,
 }
 
@@ -855,7 +857,7 @@ pub fn finish_attempt(
     attempt_id: &str,
     f: &Finish<'_>,
 ) -> Result<bool, StoreError> {
-    let u = &f.usage;
+    let u = f.usage.as_ref();
     Ok(tx.execute(
         "UPDATE attempts SET ended_at = ?, outcome = ?, reason = ?, result_tree = ?, \
          counts_as_failure = ?, served_model = ?, tokens_in = ?, tokens_out = ?, \
@@ -867,15 +869,55 @@ pub fn finish_attempt(
             f.reason,
             f.result_tree,
             i64::from(f.counts_as_failure),
+            u.and_then(|u| u.served_model),
+            u.map(|u| u.tokens_in),
+            u.map(|u| u.tokens_out),
+            u.map(|u| u.cache_read_tokens),
+            u.map(|u| u.cache_write_tokens),
+            u.and_then(|u| u.usd_est),
+            attempt_id
+        ],
+    )? == 1)
+}
+
+/// One model call in the §12 ledger: a worker turn (`attempt_id` set) or a judge run
+/// (no attempt row; its verdict keeps the cost), as `ledger_append` in the reference.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LedgerRow<'a> {
+    pub attempt_id: Option<&'a str>,
+    pub offering_id: &'a str,
+    pub usage: Usage<'a>,
+    pub duration_s: Option<f64>,
+}
+
+/// Append a ledger row; returns its id.
+///
+/// # Errors
+/// A database failure.
+pub fn ledger_append(
+    tx: &Transaction<'_>,
+    row: &LedgerRow<'_>,
+    ts: f64,
+) -> Result<i64, StoreError> {
+    let u = &row.usage;
+    tx.execute(
+        "INSERT INTO ledger(ts, attempt_id, offering_id, served_model, tokens_in, tokens_out, \
+         cache_read_tokens, cache_write_tokens, usd_est, duration_s) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            ts,
+            row.attempt_id,
+            row.offering_id,
             u.served_model,
             u.tokens_in,
             u.tokens_out,
             u.cache_read_tokens,
             u.cache_write_tokens,
             u.usd_est,
-            attempt_id
+            row.duration_s
         ],
-    )? == 1)
+    )?;
+    Ok(tx.last_insert_rowid())
 }
 
 /// Record the attempt's `content_id` (an empty id is stored as NULL).

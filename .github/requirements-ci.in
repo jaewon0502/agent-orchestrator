@@ -1,0 +1,6 @@
+# The Python tools CI installs (.github/workflows/ci.yml installs requirements-ci.txt with
+# --require-hashes). To change a version: edit it here, regenerate requirements-ci.txt with
+# the command at its top (from the repository root), and commit both on a c/ branch.
+# verify.sh reads its version warnings from requirements-ci.txt.
+pytest==9.2.0
+ruff==0.17.6

@@ -1,7 +1,7 @@
 {
   "about": "Home while a goal runs (screen 4): badges from modes, the run-configuration line from orchestration, and card rows each with an activity line and the model's short name, among them a card being checked that shows its evidence progress (proving) and a lineage that failed twice at the same gate running its third attempt as a premise review on the other vendor's model, both lines as engine stages; activity events move the feed with worker paths and commands as tainted text at most twice a second per card, a card goes to judging and merges while the counters, worker counts, goal and milestone rows follow, and the to-do board (two holds and a package request in decide-now, a CLI update and an unread briefing in fyi) is split into the two columns numbered across both (DESIGN.md §25.5, §26, §26.1, §26.2, §26.4).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -170,10 +170,8 @@
               "alias": "default",
               "requested": "model-strong-g",
               "reported": "model-strong-g",
-              "served": [
-                "model-strong-g"
-              ],
-              "confidence": "served_confirmed",
+              "served": [],
+              "confidence": "cli_reported",
               "effort": "high",
               "mismatch": false
             },
@@ -608,10 +606,8 @@
           "alias": "alt_tier",
           "requested": "model-g",
           "reported": "model-g",
-          "served": [
-            "model-g"
-          ],
-          "confidence": "served_confirmed",
+          "served": [],
+          "confidence": "cli_reported",
           "effort": "high",
           "mismatch": false
         },
@@ -842,13 +838,16 @@
           "title": {
             "key": "todo.package_request.title",
             "args": {
-              "name": "leaflet",
-              "version_spec": "^1.9",
-              "change": "add",
-              "card_id": "C00017",
-              "ecosystem": "npm"
+              "card_id": "C00017"
             },
-            "text_args": {}
+            "text_args": {
+              "package": {
+                "text": "leaflet@^1.9",
+                "origin": "worker",
+                "tainted": true,
+                "truncated": false
+              }
+            }
           },
           "detail": null,
           "created_at": 1765399740.0,
@@ -1439,10 +1438,8 @@
                   "alias": "default",
                   "requested": "model-strong-g",
                   "reported": "model-strong-g",
-                  "served": [
-                    "model-strong-g"
-                  ],
-                  "confidence": "served_confirmed",
+                  "served": [],
+                  "confidence": "cli_reported",
                   "effort": "high",
                   "mismatch": false
                 },
@@ -1747,10 +1744,8 @@
                   "alias": "default",
                   "requested": "model-strong-g",
                   "reported": "model-strong-g",
-                  "served": [
-                    "model-strong-g"
-                  ],
-                  "confidence": "served_confirmed",
+                  "served": [],
+                  "confidence": "cli_reported",
                   "effort": "high",
                   "mismatch": false
                 },

@@ -269,13 +269,15 @@ def test_bad_request_keeps_connection(sockdir):
 
 def test_too_large_closes(sockdir):
     with running(sockdir) as s, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
-        data = b'{"v":1,"id":"a","op":"goal_add","args":{"repo":"R1","prompt":"' + b"x" * (
-            p.MAX_MESSAGE_BYTES + 100
-        )
+        # A line over the cap ends the connection. Exactly the cap with no newline is
+        # already over it, and the server reads every byte before it answers and closes,
+        # so the write cannot race the close (macOS fails a write after it: ENOTCONN).
+        head = b'{"v":1,"id":"a","op":"goal_add","args":{"repo":"R1","prompt":"'
+        data = head + b"x" * (p.MAX_MESSAGE_BYTES - len(head))
+        assert len(data) == p.MAX_MESSAGE_BYTES
         c.settimeout(5)
         c.connect(str(s.path))
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            c.sendall(data)  # the server stops reading at the cap and closes
+        c.sendall(data)
         r = json.loads(c.makefile("rb").readline())
         assert r["error"]["code"] == "too_large"
         assert s.handler.calls == []

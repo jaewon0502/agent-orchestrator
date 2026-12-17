@@ -5,25 +5,26 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::SystemTime;
+
+#[path = "../coupling_rollout.rs"]
+mod rollout;
 
 const USAGE: &str = r#"{"input_tokens":340,"cached_input_tokens":100,"output_tokens":25,"reasoning_output_tokens":8}"#;
 
-fn write_rollout(thread: &str) -> io::Result<()> {
+// Without turn_context the adapter refuses the turn only after reading turn.completed.
+fn write_rollout(context: bool) -> io::Result<String> {
     let home = PathBuf::from(env::var_os("CODEX_HOME").expect("temporary fixture home"));
-    let dir = home.join("sessions/2026/01/17");
-    fs::create_dir_all(&dir)?;
-    let mut log =
-        fs::File::create_new(dir.join(format!("rollout-2026-01-17T00-00-00-{thread}.jsonl")))?;
-    writeln!(
-        log,
-        r#"{{"type":"session_meta","payload":{{"id":"{thread}","model_provider":"openai"}}}}"#
-    )?;
-    let context = r#"{"type":"turn_context","payload":{"model":"test-model","approval_policy":"never","sandbox_policy":{"type":"workspace-write"},"effort":"high","auth_mode":"chatgpt"}}"#;
-    writeln!(log, "{context}")?;
+    let (mut log, thread) = rollout::start(&home, SystemTime::now())?;
+    if context {
+        let context = r#"{"type":"turn_context","payload":{"model":"test-model","approval_policy":"never","sandbox_policy":{"type":"workspace-write"},"effort":"high","auth_mode":"chatgpt"}}"#;
+        writeln!(log, "{context}")?;
+    }
     writeln!(
         log,
         r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{USAGE}}}}}}}"#
-    )
+    )?;
+    Ok(thread)
 }
 
 fn main() -> io::Result<()> {
@@ -71,8 +72,7 @@ fn main() -> io::Result<()> {
         r#"{"status":"done","claims":{"done":"reviewed notes","remaining":"","caution":"","ruled_out":[]}}"#
     };
 
-    let thread = format!("019bd247-ad49-7000-a000-{:012x}", process::id());
-    write_rollout(&thread)?;
+    let thread = write_rollout(!prompt.contains("FAKE_NO_CONTEXT"))?;
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
     // The CLI reports the final JSON object as a string in the message.

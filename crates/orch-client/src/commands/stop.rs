@@ -57,7 +57,9 @@ pub(super) fn request(
         };
         match socket::stop(&human_socket(root), &action) {
             Ok(reply) => return Ok(StopOutcome::Answered(Box::new(reply))),
-            Err(ClientError::Offline(_)) => (),
+            // The server could not service the request. Retain the checked,
+            // durable stop path without treating a refusal as a missing reply.
+            Err(ClientError::Offline(_) | ClientError::ServerInternal) => (),
             Err(other) => return Err(other),
         }
     }

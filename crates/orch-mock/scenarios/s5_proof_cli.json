@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 proof block for a CLI goal (U51): three CLI transcripts made on canonical main, each with its structured command (copyable with c, never run by the screens), the worker program's output as a tainted excerpt and the same result on both runs; the error path (a bad date, exit 2) is a proof too; Enter shows a whole transcript through proof_text, and the quick-check block is the same list command with its expected output (DESIGN.md §25.6, §26.11, §27.10).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

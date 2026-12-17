@@ -192,8 +192,20 @@ fn the_display_text_scan_sees_every_field() {
         "with",
         "into",
     ];
-    let mut seen = 0;
+    //
+    // One exception, the fields added after the contract was fixed (§27.1 '판 고정 뒤 더한 칸'):
+    // each writes no key while it is `None`, because a peer built before it refuses the key,
+    // `null` included. None is in a type the scan above covers, and each sample holds a value,
+    // so the field is on the wire wherever a scan looks.
+    const ADDED_LATER: [(&str, &str); 1] = [("src/todo.rs", "pub proof: Option<ProofFailedRef>,")];
+    const SKIP_NONE: &str = r#"#[serde(default, skip_serializing_if = "Option::is_none")]"#;
+    assert!(
+        samples::todo_item().proof.is_some(),
+        "TodoItem.proof sample"
+    );
+    let (mut seen, mut later) = (0, 0);
     for (path, text) in contract_sources() {
+        let lines: Vec<&str> = text.lines().collect();
         for (line, attr) in serde_attributes(&text) {
             seen += 1;
             assert!(
@@ -201,6 +213,13 @@ fn the_display_text_scan_sees_every_field() {
                 "{path}:{line}: `{attr}`: a schemars attribute can hide a field's type from the \
                  compile-time check"
             );
+            let field = lines.get(line).map(|l| l.trim());
+            if lines[line - 1].trim() == SKIP_NONE
+                && ADDED_LATER.contains(&(path.as_str(), field.unwrap_or_default()))
+            {
+                later += 1;
+                continue;
+            }
             let off_wire = attr
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .find(|w| OFF_WIRE.contains(w));
@@ -212,6 +231,11 @@ fn the_display_text_scan_sees_every_field() {
         }
     }
     assert!(seen > 0, "the attribute scan found nothing");
+    assert_eq!(
+        later,
+        ADDED_LATER.len(),
+        "a field added later lost `{SKIP_NONE}`"
+    );
 }
 
 /// The serde, schemars and `cfg_attr` attributes of a source file, with their line numbers:
@@ -339,6 +363,21 @@ fn proof_open_takes_only_an_artifact_id_and_replan_is_human_only() {
         .collect();
     let actions: Vec<&str> = ActionKind::ALL.iter().map(|a| a.as_str()).collect();
     assert_eq!(tags, actions);
+}
+
+#[test]
+fn proof_open_answers_one_path_and_nothing_beside_it() {
+    // §33, §27.5 proof_open and §31 I4, I5: the answer is the path of one file the engine made in
+    // its state folder, with no command, argv or text beside it for the screen to run or show.
+    let path = samples::action_result_all()
+        .into_iter()
+        .find(|r| matches!(r, ActionResult::ProofFilePath { .. }))
+        .unwrap();
+    let m = obj(&path);
+    let keys: Vec<&str> = m.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["kind", "path"]);
+    assert_eq!(m["kind"], "proof_file_path");
+    assert!(m["path"].is_string());
 }
 
 #[test]

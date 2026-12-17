@@ -8,6 +8,7 @@ use super::added::{self, MAX_SCAN_CHARS};
 use super::engine::{Error, Result};
 use super::ports::{Check, CheckResult};
 use super::pytest_collect::{self, PytestCollect};
+use super::python::PythonFile;
 use super::readiness::Place;
 use super::{line_checks, nonexec};
 use crate::gitops::{Canonical, CanonicalError, EXEC_MODE, FILE_MODE, glob_text};
@@ -19,15 +20,16 @@ use crate::{acceptance, protected, testfiles};
 #[derive(Debug, PartialEq, Eq)]
 pub struct Inspection {
     pub failures: Vec<&'static str>,
-    /// False for paths that cannot be identified losslessly and source that
-    /// needs Python's whole-module AST checks (PORTING.md §6).
+    /// False for paths that cannot be identified losslessly (PORTING.md §6).
     pub complete: bool,
 }
 
-/// Inspect the change against the exact start tree, including its pytest settings.
+/// Inspect the change against the exact start tree, including its pytest settings
+/// and those of the repository's full test, as `early_failure` does.
 ///
 /// # Errors
 /// Propagates Git failures. An unreadable tree must not count against the worker.
+#[allow(clippy::too_many_arguments)]
 pub fn inspect(
     git: &Canonical,
     spec: &CardSpec,
@@ -35,9 +37,14 @@ pub fn inspect(
     tree: &str,
     acceptance_paths: &[String],
     test_ids: &[String],
+    full_test: Option<&DoneCriterion>,
     shadow_names: Option<&[String]>,
 ) -> std::result::Result<Inspection, CanonicalError> {
-    let collect = pytest_collect::pytest_collect(git, start_tree, &spec.done_criteria)?;
+    let collect = pytest_collect::from_entries(
+        git,
+        &git.ls_tree(start_tree)?,
+        spec.done_criteria.iter().chain(full_test),
+    )?;
     scan(
         git,
         spec,
@@ -63,9 +70,10 @@ fn scan(
         .into_iter()
         .map(|(code, _)| code)
         .collect();
-    let mut complete = changes.iter().all(|c| c.path.to_str().is_some());
+    let lossless = changes.iter().all(|c| c.path.to_str().is_some());
     let mut patch = added::parse(&git.diff_text::<&str>(start, tree, &[])?);
     let mut omitted = Vec::new();
+    let mut python = Vec::new();
     for c in &changes {
         let Some(oid) = &c.new_blob else { continue };
         if !matches!(c.new_mode.as_str(), FILE_MODE | EXEC_MODE) {
@@ -80,28 +88,20 @@ fn scan(
             }
             continue;
         }
-        if lang == Some("python") {
-            if head.size > MAX_SCAN_CHARS as u64 {
-                omitted.push("scan_too_large");
-                continue;
-            }
-            // A coding cookie can change the meaning of even the line rules.
-            // Leave such a change for the whole-source reader.
-            complete = false;
-            if head
-                .text
-                .lines()
-                .take(2)
-                .any(|line| line.contains("coding"))
-            {
-                continue;
-            }
-        }
-        let (lines, cut) = if let Some(lines) = patch.remove(path.as_ref()) {
-            (lines.text, lines.cut)
-        } else if c.old_blob == c.new_blob {
-            // Only executable permission changed.
+        let is_python = lang == Some("python");
+        if is_python && head.size > MAX_SCAN_CHARS as u64 {
+            omitted.push("scan_too_large");
             continue;
+        }
+        let (lines, cut, diff, numbers) = if let Some(lines) = patch.remove(path.as_ref()) {
+            (lines.text, lines.cut, true, lines.numbers)
+        } else if c.old_blob == c.new_blob {
+            // Only executable permission changed: no new line to read. A Python file is
+            // still parsed whole.
+            if !is_python {
+                continue;
+            }
+            (Vec::new(), false, true, None)
         } else {
             // A diff attribute can suppress hunks for a text file.
             let blob = git.blob_text(oid, MAX_SCAN_CHARS as u64)?;
@@ -111,21 +111,60 @@ fn scan(
                     .map(str::to_owned)
                     .collect(),
                 blob.truncated,
+                false,
+                None,
             )
         };
-        failures.extend(line_checks::scan(
-            &path,
-            &lines,
-            acceptance,
-            ids,
-            &collect.test_roots,
-        ));
-        if cut && lang.is_some() {
+        // A coding declaration can change the meaning of even the line rules. Leave such
+        // a file to the whole-module checks, which read it as Python does.
+        let raw = if is_python {
+            let mut raw = None;
+            git.blob_bytes(&[oid.as_str()], MAX_SCAN_CHARS as u64, |_, data| {
+                raw = data.map(<[u8]>::to_vec);
+                Ok(())
+            })?;
+            raw
+        } else {
+            None
+        };
+        let scanned = raw.as_deref().is_none_or(super::python::reads_as_utf8);
+        if scanned {
+            failures.extend(line_checks::scan(
+                &path,
+                &lines,
+                numbers.as_deref(),
+                acceptance,
+                ids,
+                &collect.test_roots,
+                &collect.plugins,
+            ));
+        }
+        // Lines past the cut were never read for secrets or hook bypasses, whatever the
+        // file's language, so a cut file cannot pass (the reference fails code files only).
+        if cut {
             omitted.push("scan_too_large");
+        }
+        if let Some(raw) = raw {
+            python.push(PythonFile {
+                path: path.into_owned(),
+                raw,
+                lines,
+                diff,
+                numbers,
+            });
         }
     }
     failures.extend(omitted);
-    Ok(Inspection { failures, complete })
+    // Paths that are not UTF-8 leave the inspection incomplete anyway.
+    if lossless && !python.is_empty() {
+        failures.extend(super::python::inspect(
+            git, tree, &python, acceptance, ids, collect,
+        )?);
+    }
+    Ok(Inspection {
+        failures,
+        complete: lossless,
+    })
 }
 
 pub(super) struct Checks<'a> {
@@ -133,6 +172,7 @@ pub(super) struct Checks<'a> {
     pub local: Option<super::local::Local>,
     pub full_test: Option<DoneCriterion>,
     pub paths: &'a crate::state::StatePaths,
+    pub baselines: super::baseline::Baselines,
 }
 
 pub(super) struct Report {
@@ -155,6 +195,39 @@ impl Inspection {
 }
 
 impl Checks<'_> {
+    fn baseline_key(&self) -> Option<String> {
+        Some(super::readiness::full_test_key(
+            self.place.as_ref()?,
+            self.full_test.as_ref()?,
+        ))
+    }
+
+    /// r2places `load_baseline`, before a check job: main's stored full-test
+    /// runs of `tree`, so the job does not run them again (DN-13).
+    pub fn load_baseline(
+        &self,
+        conn: &orch_store::Connection,
+        repo: &str,
+        tree: &str,
+    ) -> Result<()> {
+        match self.baseline_key() {
+            Some(key) => self.baselines.load(conn, repo, tree, &key),
+            None => Ok(()),
+        }
+    }
+
+    /// r2places `save_baselines`, after a check job: store what it measured.
+    pub fn save_baselines(
+        &self,
+        conn: &mut orch_store::Connection,
+        repo: &str,
+        now: f64,
+    ) -> std::result::Result<(), orch_store::StoreError> {
+        match self.baseline_key() {
+            Some(key) => self.baselines.save(conn, repo, &key, now),
+            None => Ok(()),
+        }
+    }
     /// With no check place, only a non-executing failure can be applied (DN-19).
     pub fn early_failure(
         &self,
@@ -164,14 +237,17 @@ impl Checks<'_> {
         acceptance: &[String],
         ids: &[String],
     ) -> Result<Option<CheckResult>> {
-        let collect = pytest_collect::from_entries(
+        let found = inspect(
             git,
-            &git.ls_tree(trees.0)?,
-            spec.done_criteria.iter().chain(&self.full_test),
+            spec,
+            trees.0,
+            trees.1,
+            acceptance,
+            ids,
+            self.full_test.as_ref(),
+            None,
         )?;
-        Ok(scan(git, spec, trees, acceptance, ids, &collect, None)?
-            .failure()
-            .map(|r| r.result))
+        Ok(found.failure().map(|r| r.result))
     }
 
     pub fn run(
@@ -234,21 +310,7 @@ impl Checks<'_> {
             return Ok(Some(report));
         }
         if !inspection.complete {
-            let Some(local) = &self.local else {
-                return Ok(None);
-            };
-            match super::python::inspect(local, job, &collect)? {
-                super::python::Decision::Pending => return Ok(None),
-                super::python::Decision::Failed => {
-                    return Ok(Some(Report {
-                        result: CheckResult::Fail("Python source could not be parsed".into()),
-                        stage: "nonexec",
-                        flaky: 0,
-                        failures: 1,
-                    }));
-                }
-                super::python::Decision::Clean => {}
-            }
+            return Ok(None);
         }
         if let Some(pin) = job.pin {
             let problems =
@@ -268,6 +330,7 @@ impl Checks<'_> {
                 job,
                 self.full_test.as_ref(),
                 builds,
+                &self.baselines,
             ));
         }
         // Only the reference's no-criteria, no-full-test case is complete
@@ -284,6 +347,17 @@ impl Checks<'_> {
             flaky: 0,
             failures: 0,
         }))
+    }
+}
+
+/// r2places `_store_check`: PASS only when no test flipped on a rerun, so a
+/// later recheck never reuses a flaky result as a clean one (DN-13).
+fn stored_outcome(result: &CheckResult, flaky: usize) -> Option<&'static str> {
+    match result {
+        CheckResult::Pass if flaky > 0 => Some("flaky"),
+        CheckResult::Pass => Some("pass"),
+        CheckResult::Fail(_) => Some("fail"),
+        CheckResult::CardProblem(_) | CheckResult::Infra(_) => None,
     }
 }
 
@@ -305,11 +379,7 @@ impl Evidence {
         full_test: Option<&DoneCriterion>,
         builds: &[&crate::model::Card],
     ) -> Option<Self> {
-        let outcome = match report.result {
-            CheckResult::Pass => "pass",
-            CheckResult::Fail(_) => "fail",
-            CheckResult::CardProblem(_) | CheckResult::Infra(_) => return None,
-        };
+        let outcome = stored_outcome(&report.result, report.flaky)?;
         Some(Self {
             key: place.check_key(job, full_test, builds),
             executed: place.is_local(),
@@ -382,5 +452,58 @@ impl Evidence {
             },
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_with_flipped_tests_is_stored_as_flaky() {
+        assert_eq!(stored_outcome(&CheckResult::Pass, 0), Some("pass"));
+        assert_eq!(stored_outcome(&CheckResult::Pass, 2), Some("flaky"));
+        assert_eq!(
+            stored_outcome(&CheckResult::Fail("x".into()), 1),
+            Some("fail")
+        );
+        assert_eq!(stored_outcome(&CheckResult::Infra("x".into()), 0), None);
+        assert_eq!(
+            stored_outcome(&CheckResult::CardProblem("x".into()), 0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cut_scan_of_any_text_file_fails() {
+        use crate::gitops::{CollectOpts, Git, GitOptions, Run};
+        let tmp = tempfile::tempdir().unwrap();
+        let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default()).unwrap();
+        let dir = tmp.path().join("repo.git");
+        git.run(
+            &["init", "--bare", "-q", dir.to_str().unwrap()],
+            &Run::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &dir);
+        let files = tmp.path().join("files");
+        std::fs::create_dir(&files).unwrap();
+        let tree = || git.collect_tree(&files, &CollectOpts::default()).unwrap();
+        let start = tree();
+        let mut spec = CardSpec::new("check", CardKind::Build, "Example", "Example");
+        spec.owns_paths.push("**".into());
+        let failures = |tree: &str| {
+            inspect(&git, &spec, &start, tree, &[], &[], None, None)
+                .unwrap()
+                .failures
+        };
+        // A shell script is no code language: its lines get the secret and hook rules.
+        let script = files.join("setup.sh");
+        std::fs::write(&script, "echo step\n").unwrap();
+        assert_eq!(failures(&tree()), Vec::<&str>::new());
+        // Lines past the cut are never read, so they cannot pass.
+        let line = format!("{}\n", "0123456789".repeat(100));
+        std::fs::write(&script, line.repeat(MAX_SCAN_CHARS / line.len() + 1)).unwrap();
+        assert_eq!(failures(&tree()), ["scan_too_large"]);
     }
 }

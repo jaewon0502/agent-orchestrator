@@ -1,9 +1,24 @@
 //! Standalone rustc fixture. Only the private copy under a synthetic installation runs.
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+unsafe extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn _exit(status: i32) -> !;
+}
+
+extern "C" fn on_sigint_auth_wait(_: i32) {
+    let msg = b"waiting for authentication\n";
+    // SAFETY: POSIX async-signal-safe write(2) + _exit(2).
+    unsafe {
+        let _ = write(2, msg.as_ptr().cast(), msg.len());
+        _exit(1);
+    }
+}
 
 fn probe(mode: &Path) -> io::Result<()> {
     let (label, fraction) = match fs::read_to_string(mode)?.as_str() {
@@ -52,7 +67,7 @@ fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
             "accept-edits"
         };
         println!(
-            r#"{{"event":"init","init":{{"cwd":{cwd:?},"model":"test-model","version":"1.5.25","permission_mode":"{mode}","sandbox_available":true}}}}"#
+            r#"{{"event":"init","init":{{"cwd":{cwd:?},"model":"test-model","version":"1.5.25","permission_mode":"{mode}","tools":["view_file","write_to_file","run_command"],"sandbox_available":true}}}}"#
         );
     }
     Ok(())
@@ -102,6 +117,34 @@ fn review(claude: bool, prompt: &str) -> io::Result<&'static str> {
         println!(
             r#"{{"event":"step_update","step_update":{{"status":"done","tool_info":{{"name":"{tool}","parameters":{{"AbsolutePath":"{file}"}}}}}}}}"#
         );
+    }
+    // DN-26: read the file cut from the diff as recorded (claude 2.1.337 Read
+    // and its clean result, agy 1.5.25 read_file at DONE), with a call id.
+    // CUT_READ_EMPTY_ID sends an empty one (Claude's tool_use.id and
+    // tool_use_id "", agy's step_index ""); CUT_READ_STEP0 is agy's first
+    // step, index 0.
+    if prompt.contains("CUT_READ") {
+        let big = env::current_dir()?.join("zbig.txt");
+        assert!(big.is_file());
+        let (id, step) = if prompt.contains("CUT_READ_EMPTY_ID") {
+            ("", r#""""#)
+        } else if prompt.contains("CUT_READ_STEP0") {
+            ("cut-1", "0")
+        } else {
+            ("cut-1", "7")
+        };
+        if claude {
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Read","input":{{"file_path":{big:?}}}}}]}}}}"#
+            );
+            println!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","is_error":false}}]}}}}"#
+            );
+        } else {
+            println!(
+                r#"{{"event":"step_update","step_update":{{"step_index":{step},"state":"DONE","step_type":"tool","tool_info":{{"name":"read_file","parameters":{{"Path":{big:?}}}}}}}}}"#
+            );
+        }
     }
     Ok(if prompt.contains("FAIL_CASE") {
         r#"{"verdict":"FAIL","findings":[{"text":"Missing edge case","path":"notes.txt","severity":"high"}],"repro_tests":["assert False"]}"#
@@ -179,7 +222,7 @@ fn main() -> io::Result<()> {
     assert!(settings.starts_with(root));
     let config = fs::read_to_string(settings)?;
     if claude {
-        assert!(has("--safe-mode") && has("--strict-mcp-config"));
+        assert!(has("--safe-mode") && has("--strict-mcp-config") && has("--no-session-persistence"));
         assert_eq!(has("--restricted"), judge);
         assert_eq!(option("--permission-prompts"), "none");
         assert_eq!(
@@ -214,7 +257,37 @@ fn main() -> io::Result<()> {
         r#""event":"user""#
     }));
     assert!(!args.iter().any(|a| a.contains("Write notes.txt")));
+    if prompt.contains("NO_INIT") {
+        return Ok(());
+    }
     init(claude, judge, prompt.contains("BAD_INIT"))?;
+    if prompt.contains("DUPLICATE_INIT") {
+        init(claude, judge, false)?;
+    }
+    if prompt.contains("HANG") {
+        // Running: only a stop ends this turn before it answers.
+        fs::write(root.join("hanging"), "")?;
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+    if prompt.contains("SIGINT_AUTH_WAIT") {
+        // Emit a tool call so the turn has tool activity, then trap SIGINT and
+        // print only the login-prompt text on stderr when timed out.
+        if claude {
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Read","input":{{"file_path":"notes.txt"}}}}]}}}}"#
+            );
+        } else {
+            println!(
+                r#"{{"event":"step_update","step_update":{{"step_index":0,"state":"DONE","step_type":"tool","tool_info":{{"name":"read_file","parameters":{{"Path":"notes.txt"}}}}}}}}"#
+            );
+        }
+        io::stdout().flush()?;
+        // SAFETY: SIGINT is 2 on Linux and macOS; handler calls only write/_exit.
+        unsafe {
+            signal(2, on_sigint_auth_wait);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
     if prompt.contains("AUTH_FAILURE") {
         if claude {
             println!(r#"{{"type":"assistant","error":"authentication_failed"}}"#);
@@ -225,8 +298,14 @@ fn main() -> io::Result<()> {
     }
     if prompt.contains("QUOTA") || prompt.contains("THROTTLED") {
         if claude {
+            // A plausible window resets within a month of now.
+            let reset = std::time::UNIX_EPOCH
+                .elapsed()
+                .map_err(io::Error::other)?
+                .as_secs()
+                + 3600;
             println!(
-                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":1950000000}}}}"#
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset}}}}}"#
             );
         } else {
             if prompt.contains("MAPPED_QUOTA") {
@@ -241,12 +320,45 @@ fn main() -> io::Result<()> {
     if prompt.contains("TAMPER") {
         fs::write(settings, "{}")?;
     }
+    if prompt.contains("EXAMPLE_TOKEN") {
+        let example = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(4));
+        if claude {
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"fixture {example} AKIAABCDEFGHIJKLMNOP"}}]}}}}"#
+            );
+        } else {
+            println!(
+                r#"{{"event":"step_update","step_update":{{"status":"done","text":"fixture {example} AKIAABCDEFGHIJKLMNOP"}}}}"#
+            );
+        }
+        eprintln!("example diagnostic {example} AKIAABCDEFGHIJKLMNOP");
+    }
+    if prompt.contains("LEAK_STDOUT") {
+        if claude {
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"leaked registered-secret-value-42"}}]}}}}"#
+            );
+        } else {
+            println!(
+                r#"{{"event":"step_update","step_update":{{"status":"done","text":"leaked registered-secret-value-42"}}}}"#
+            );
+        }
+    }
+    if prompt.contains("LEAK_STDERR") {
+        eprintln!("leaked registered-secret-value-42");
+    }
     let report = if judge {
-        review(claude, &prompt)?
+        if prompt.contains("LEAK_JSON_ESCAPED") {
+            r#"{"verdict":"FAIL","findings":[{"text":"registered-\u0073ecret-value-42","severity":"high"}],"repro_tests":[]}"#
+        } else {
+            review(claude, &prompt)?
+        }
     } else {
         assert!(prompt.contains("Write notes.txt"));
         fs::write("notes.txt", "new notes\n")?;
-        if prompt.contains("BLOCKED_CASE") {
+        if prompt.contains("LEAK_JSON_ESCAPED") {
+            r#"{"status":"done","claims":{"done":"registered-\u0073ecret-value-42","remaining":"","caution":"","ruled_out":[]}}"#
+        } else if prompt.contains("BLOCKED_CASE") {
             r#"{"status":"blocked","blocked_reason":"missing_env","claims":{"done":"builder-claims","remaining":"waiting","caution":"","ruled_out":[]}}"#
         } else {
             r#"{"status":"done","claims":{"done":"builder-claims","remaining":"","caution":"","ruled_out":[]}}"#
