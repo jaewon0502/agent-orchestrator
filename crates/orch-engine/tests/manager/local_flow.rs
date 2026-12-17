@@ -322,7 +322,7 @@ fn main_full_test_baseline_is_measured_once_and_then_read_from_the_store() {
     fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\ncase \"$*\" in *'-m pytest -q'*) echo run >> '{}';; esac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *' -m pytest -q '*) echo run >> '{}';; esac\nexec '{}' \"$@\"\n",
             log.display(),
             python.display()
         ),
@@ -330,6 +330,19 @@ fn main_full_test_baseline_is_measured_once_and_then_read_from_the_store() {
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     let runs = || fs::read_to_string(&log).map_or(0, |s| s.lines().count());
+    // Only the suite's own runs count. The preflight runs pytest with `-qs`, and a parallel
+    // test run repeats it whenever other tests have filled the probe cache meanwhile.
+    for (args, counted) in [
+        (&["-B", "-m", "pytest", "-qs", "--version"][..], 0),
+        (&["-B", "-m", "pytest", "-q", "--version"][..], 1),
+    ] {
+        let out = std::process::Command::new(&wrapper)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(runs(), counted, "{args:?}");
+    }
     let mut f = pair();
     orch_store::write(&mut f.conn, |tx| {
         kv_set(
