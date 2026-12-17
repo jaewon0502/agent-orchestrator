@@ -35,9 +35,20 @@ fn policy(conn: &Connection) {
     );
 }
 
+/// A whole bundle, as `orch policy apply` takes one: `routes_toml` with the critic for every
+/// role it leaves out, and the default rubric.
 fn policy_with_routes(conn: &Connection, routes_toml: &str) {
+    let mut routes = routes_toml.to_string();
+    for role in ["plan", "test", "build", "verify", "chore"] {
+        if !routes.contains(&format!("[roles.{role}]")) {
+            routes.push_str(&format!(
+                "[roles.{role}]\nofferings = [{{ harness=\"claude\", route=\"claude_plan\", model=\"critic\" }}]\n"
+            ));
+        }
+    }
     let files = std::collections::BTreeMap::from([
-        ("routes.toml", routes_toml),
+        ("routes.toml", routes.as_str()),
+        ("rubrics/default.md", "x\n"),
         (
             "aliases.toml",
             r#"
