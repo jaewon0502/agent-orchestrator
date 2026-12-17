@@ -13,6 +13,8 @@ use orch_engine::manager::runtime::{self, Turn};
 use orch_engine::manager::{Error, sample};
 use orch_engine::state::StatePaths;
 use orch_tui::maedeup::terminal;
+
+mod light;
 use std::path::Path;
 use std::time::Duration;
 
@@ -229,10 +231,16 @@ fn main() -> ExitCode {
         [command, args @ ..] if command == "maedeup" => maedeup(args),
         [opt] if opt == "--help" || opt == "-h" => {
             println!(
-                "orch — agent orchestrator\n{MAEDEUP_USAGE}\nInternal manager dispatch is available to configured installations."
+                "orch — agent orchestrator\n{}\n{MAEDEUP_USAGE}\nInternal manager dispatch is available to configured installations.",
+                light::USAGE
             );
             ExitCode::SUCCESS
         }
+        // DESIGN §22.4: these call orch-client only, before any engine or
+        // screen code, and never touch the terminal mode.
+        [cmd] if cmd == "stop" => light::stop().emit(),
+        [cmd] if cmd == "status" => light::status(false).emit(),
+        [cmd, opt] if cmd == "status" && opt == "--json" => light::status(true).emit(),
         [cmd, action, repo, python] if cmd == "__manager" && action == "--resident-local" => {
             let Some(repo) = repo.to_str().filter(|s| !s.is_empty()) else {
                 return ExitCode::from(2);
