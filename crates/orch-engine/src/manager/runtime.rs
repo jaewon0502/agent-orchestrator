@@ -298,6 +298,7 @@ pub fn worker_once<A: Adapter>(
         &WallClock,
     )
     .with_verifiers(&config.verifiers)
+    .with_all_offerings(&config.all)
     .with_places(Places::new(measure, config.mode));
     if pending_stop(paths)
         || !rules::deps_ready(&c, &engine.cards()?)

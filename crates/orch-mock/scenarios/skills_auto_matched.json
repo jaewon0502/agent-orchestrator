@@ -1,7 +1,7 @@
 {
   "about": "Screen 1 (U35, U42, §24.4): the blueprint's ② panel names the personal skills the engine matched to the goal by itself (an AI-auto field): only confirmed skills whose content hash the person confirmed, with no host tool needed; a skill disabled by the secret scan, one whose content changed since it was confirmed and one new and not yet confirmed are never applied, even where they would fit, and wait in the skills list behind one fyi line; a confirmed skill that does not fit the goal is not applied either (DESIGN.md §24.4, §25.2 ②, §27.14 PersonalSkill, Blueprint.applied_skills).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

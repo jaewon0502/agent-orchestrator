@@ -1,7 +1,7 @@
 {
   "about": "Screen 1: Enter on version 1 after version 2 has arrived is refused as stale; the screen shows version 2 and the next Enter confirms it (DESIGN.md §25.2 Enter, §27.5 expect.blueprint).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

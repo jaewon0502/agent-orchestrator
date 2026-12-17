@@ -89,12 +89,39 @@ fn all_used(mock: &MockEngine) {
     );
 }
 
+/// The banner `id` has left the state: the engine sent it again with an expiry at or before that
+/// event's time, and the reducer dropped it (DESIGN.md §27.6).
+#[track_caller]
+fn banner_gone(mock: &MockEngine, id: &str) {
+    let last = mock.sent().iter().rev().find_map(|e| match &e.body {
+        UxEventBody::Banner { banner } if banner.banner_id == id => Some((e.at, banner.expires_at)),
+        _ => None,
+    });
+    assert!(
+        matches!(last, Some((at, Some(t))) if t <= at),
+        "{id}: last sent {last:?}"
+    );
+    assert!(
+        mock.state().banners.iter().all(|b| b.banner_id != id),
+        "{id} is still in the state"
+    );
+}
+
 #[test]
 fn every_scenario_plays_to_its_end_through_the_reducer() {
     let names = scenario_names().unwrap();
     assert!(names.len() >= 3, "{names:?}");
     for name in names {
         let mut mock = MockEngine::load(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // The start is a snapshot the engine could send: none of its banners has expired by its
+        // own time (DESIGN.md §27.6, the engine builds it with the reducer's rule).
+        let start = mock.scenario_start();
+        let mut pruned = start.clone();
+        prune_expired_banners(&mut pruned, start.at);
+        assert_eq!(
+            pruned.banners, start.banners,
+            "{name}: an expired banner at the start"
+        );
         mock.play_to_end().unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(mock.finished(), "{name}");
         mock.check_responses()
@@ -131,6 +158,312 @@ fn every_scenario_plays_to_its_end_through_the_reducer() {
             mock.state().contract_version
         );
     }
+}
+
+#[test]
+fn every_display_text_in_the_scenarios_is_terminal_safe_as_written() {
+    // Decoding strips terminal controls from a `DisplayText` without an error (DESIGN.md §27.2),
+    // so a scenario holding one would show the screens other text than its file says. Each
+    // scenario writes its texts as the screens get them.
+    fn walk(v: &serde_json::Value, at: &str, n: &mut usize) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let (Some(serde_json::Value::String(text)), true, true) = (
+                    m.get("text"),
+                    m.contains_key("origin"),
+                    m.contains_key("tainted"),
+                ) {
+                    *n += 1;
+                    assert!(
+                        orch_contract::text::is_terminal_safe(text),
+                        "{at}: {text:?} holds a terminal control character"
+                    );
+                }
+                for (k, v) in m {
+                    walk(v, &format!("{at}/{k}"), n);
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for (i, v) in a.iter().enumerate() {
+                    walk(v, &format!("{at}/{i}"), n);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut n = 0;
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        walk(&v, &name, &mut n);
+    }
+    assert!(n > 1000, "the scan found only {n} display texts");
+}
+
+#[test]
+fn every_scripted_answer_asks_for_the_confirmation_of_the_contract_table() {
+    // §27.5 '사람 확인', §31 I2: an action the Mock runs as sent needs no modal by
+    // `ActionParams::confirm_need`, and one it answers `needs_confirm` needs that modal, the
+    // human-only one exactly when its challenge says so. The state a request meets comes from
+    // the item it was sent from; what a `settings_set` does to the value in force may be any.
+    fn need(r: &serde_json::Value) -> Option<ConfirmNeed> {
+        match r["status"].as_str()? {
+            "done" | "accepted" => Some(ConfirmNeed::None),
+            "needs_confirm" => Some(if r["challenge"]["human_only"].as_bool()? {
+                ConfirmNeed::HumanOnly
+            } else {
+                ConfirmNeed::Enter
+            }),
+            _ => None, // A refusal or a stale answer runs nothing.
+        }
+    }
+    /// The params of `m`. `match.params` may leave out what a person types; each missing key
+    /// gets the first placeholder that decodes, which no row of the table reads.
+    fn params_of(m: &serde_json::Value) -> ActionParams {
+        use serde_json::Value as V;
+        let mut params = m["params"].as_object().cloned().unwrap_or_default();
+        params.insert("kind".into(), m["action"].clone());
+        let decode = |p: &serde_json::Map<String, V>| {
+            serde_json::from_value::<ActionParams>(V::Object(p.clone())).map_err(|e| e.to_string())
+        };
+        loop {
+            let err = match decode(&params) {
+                Ok(p) => return p,
+                Err(e) => e,
+            };
+            let field = err
+                .split("missing field `")
+                .nth(1)
+                .and_then(|s| s.split('`').next())
+                .unwrap_or_else(|| panic!("{m}: {err}"))
+                .to_owned();
+            let missing = format!("missing field `{field}`");
+            let mut placeholders = vec![V::Null, V::from(""), V::from(0), V::Array(vec![])];
+            let mut i = 0;
+            loop {
+                let v = placeholders.get(i).cloned();
+                params.insert(field.clone(), v.unwrap_or_else(|| panic!("{m}: {field}")));
+                match decode(&params) {
+                    Ok(_) => break,
+                    Err(e) if e.contains("missing field `") && !e.contains(&missing) => break,
+                    Err(e) => {
+                        // An enum: its first variant.
+                        let first = e.split("expected one of `").nth(1);
+                        if let Some(v) = first.and_then(|s| s.split('`').next()) {
+                            placeholders.push(V::from(v));
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    let (mut checked, mut modals, mut raised) = (0, 0, 0);
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for r in v["responses"].as_array().into_iter().flatten() {
+            let m = &r["match"];
+            let Some(got) = need(&r["response"]) else {
+                continue;
+            };
+            let p = params_of(m);
+            let item = m["item_id"].as_str().unwrap_or("");
+            let state = ConfirmState {
+                lifts_full_stop: item.starts_with("resume_all:"),
+                releases_one_way_hold: item.starts_with("unhold:"),
+                setting: SettingChange::Neutral,
+            };
+            let allowed: Vec<ConfirmNeed> = [SettingChange::Neutral, SettingChange::Weakens]
+                .into_iter()
+                .map(|setting| p.confirm_need(ConfirmState { setting, ..state }))
+                .collect();
+            assert!(
+                allowed.contains(&got),
+                "{name}: {m} is answered {got:?}, the table allows {allowed:?}"
+            );
+            checked += 1;
+            modals += usize::from(got != ConfirmNeed::None);
+            raised += usize::from(got > p.confirm_need(ConfirmState::default()));
+        }
+    }
+    assert!(
+        checked >= 100 && modals >= 25 && raised >= 5,
+        "checked {checked}, modals {modals}, raised by the state {raised}"
+    );
+}
+
+#[test]
+fn a_proof_failed_row_names_its_bundle_exactly_when_it_offers_a_rerun_or_a_fix() {
+    // §27.4 `TodoItem.proof`: the engine fills it on the `proof_failed` rows that carry
+    // `proof_rerun` or `proof_fix_card`, naming a bundle of the row's own goal and milestone, and
+    // the screen sends those actions with that bundle. Read from the files, so the start
+    // snapshot, the script and every scripted response's events are all seen.
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    fn walk<'v>(v: &'v Value, out: &mut Vec<&'v serde_json::Map<String, Value>>) {
+        match v {
+            Value::Object(m) => {
+                out.push(m);
+                m.values().for_each(|x| walk(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    fn s<'v>(m: &'v serde_json::Map<String, Value>, k: &str) -> Option<&'v str> {
+        m.get(k).and_then(Value::as_str)
+    }
+    let (mut rows, mut answers) = (0, 0);
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let resolved_version = MockEngine::load(&name)
+            .unwrap()
+            .state()
+            .contract_version
+            .clone();
+        let mut objects = Vec::new();
+        walk(&v, &mut objects);
+        // Every bundle the scenario announces: `proof_ready` events and `ProofBundle` answers.
+        let bundles: BTreeSet<(&str, &str, &str)> = objects
+            .iter()
+            .filter_map(|m| Some((s(m, "goal_id")?, s(m, "milestone")?, s(m, "bundle_id")?)))
+            .collect();
+        let mut named: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        // The to-do rows (`TodoItem`): a request or a `todo_removed` also names an item.
+        let todo = |m: &&&serde_json::Map<String, Value>| {
+            ["item_id", "version", "actions"]
+                .iter()
+                .all(|k| m.contains_key(*k))
+        };
+        for m in objects.iter().filter(todo) {
+            if s(m, "kind") != Some("proof_failed") {
+                assert!(
+                    !m.contains_key("proof"),
+                    "{name}: a {:?} row with a proof ref",
+                    m["kind"]
+                );
+                continue;
+            }
+            rows += 1;
+            let item = s(m, "item_id").unwrap();
+            let acts = m["actions"].as_array().unwrap().iter().filter(|a| {
+                matches!(
+                    s(a.as_object().unwrap(), "action"),
+                    Some("proof_rerun" | "proof_fix_card")
+                )
+            });
+            let proof = m.get("proof").and_then(Value::as_object);
+            assert_eq!(
+                acts.count() > 0,
+                proof.is_some(),
+                "{name}: {item} has a proof ref exactly when it offers r or Enter on its bundle"
+            );
+            let Some(proof) = proof else {
+                assert!(
+                    !m.contains_key("proof"),
+                    "{name}: {item} must omit the `proof` key rather than writing null"
+                );
+                continue;
+            };
+            // §27.1 '판 고정 뒤 더한 칸': `proof` is only sent when the connection's contract
+            // version matches `CONTRACT_VERSION` (not merely `same_major`).
+            assert_eq!(
+                resolved_version, CONTRACT_VERSION,
+                "{name}: {item} carries a proof ref while advertising {resolved_version} instead of {CONTRACT_VERSION}"
+            );
+            let goal = s(m["target"].as_object().unwrap(), "id").unwrap();
+            let (milestone, bundle) = (
+                s(proof, "milestone").unwrap(),
+                s(proof, "bundle_id").unwrap(),
+            );
+            assert!(
+                bundles.contains(&(goal, milestone, bundle)),
+                "{name}: {item} names {bundle} ({milestone}), not a bundle of {goal}"
+            );
+            if let Some(title) = m["title"]["args"].get("milestone") {
+                assert_eq!(
+                    title, milestone,
+                    "{name}: {item}: the title counts another milestone"
+                );
+            }
+            named.entry(item).or_default().insert(bundle);
+        }
+        for r in v["responses"].as_array().into_iter().flatten() {
+            let m = r["match"].as_object().unwrap();
+            if !matches!(s(m, "action"), Some("proof_rerun" | "proof_fix_card")) {
+                continue;
+            }
+            answers += 1;
+            let (item, bundle) = (s(m, "item_id").unwrap(), m["params"]["bundle_id"].as_str());
+            assert!(
+                bundle.is_some_and(|b| named.get(item).is_some_and(|n| n.contains(b))),
+                "{name}: a scripted {:?} for {item} names {bundle:?}, not a bundle its rows name",
+                m["action"]
+            );
+        }
+    }
+    assert!(
+        rows >= 3 && answers >= 2,
+        "{rows} proof_failed rows, {answers} answers"
+    );
+}
+
+#[test]
+fn mismatched_contract_version_scenarios_omit_proof_key_in_snapshot_and_events() {
+    // §27.1 '판 고정 뒤 더한 칸': when a connection's `contract_version` differs from
+    // `CONTRACT_VERSION`, neither serialized `snapshot()` nor serialized `todo_upsert` events
+    // may carry the `proof` key at all.
+    let mut mismatched = 0usize;
+    let mut upserts = 0usize;
+    let mut snapshot_rows = 0usize;
+    let mut saw_brief_away_proof_failed = false;
+    for name in scenario_names().unwrap() {
+        let mut mock = MockEngine::load(&name).unwrap();
+        mock.play_to_end().unwrap();
+        let Ok(hello) = mock.hello() else { continue };
+        let snap = mock.snapshot().unwrap();
+        assert_eq!(hello, snap.contract_version, "{name}: hello vs snapshot");
+        if hello == CONTRACT_VERSION {
+            continue;
+        }
+        mismatched += 1;
+        let snap_v = serde_json::to_value(&snap).unwrap();
+        for list in ["decide_now", "fyi"] {
+            for row in snap_v["todo"][list].as_array().unwrap() {
+                snapshot_rows += 1;
+                let obj = row.as_object().unwrap();
+                assert!(
+                    !obj.contains_key("proof"),
+                    "{name} ({hello}): snapshot todo.{list} must omit `proof`"
+                );
+                if name == "brief_away"
+                    && obj.get("kind").and_then(|k| k.as_str()) == Some("proof_failed")
+                {
+                    saw_brief_away_proof_failed = true;
+                }
+            }
+        }
+        for event in mock.sent() {
+            if matches!(event.body, UxEventBody::TodoUpsert { .. }) {
+                upserts += 1;
+                let ev_v = serde_json::to_value(event).unwrap();
+                let obj = ev_v["body"]["item"].as_object().unwrap();
+                assert!(
+                    !obj.contains_key("proof"),
+                    "{name} ({hello}): todo_upsert must omit `proof`"
+                );
+            }
+        }
+    }
+    assert!(mismatched > 0 && upserts > 0 && snapshot_rows > 0);
+    assert!(
+        saw_brief_away_proof_failed,
+        "expected brief_away (older contract_version) to exercise a proof_failed row without `proof`"
+    );
 }
 
 #[test]
@@ -572,10 +905,14 @@ fn s0_empty_folder_goes_on_with_unanswered_questions() {
 fn s0_plain_folder_starts_the_goal_with_git_init() {
     let mut mock = MockEngine::load("s0_plain_folder").unwrap();
     assert!(mock.snapshot().unwrap().goals.is_empty());
-    // Before starting, the screen asks the engine what the folder is (DESIGN.md §27.5 `folder`).
+    // Before starting, the screen asks the engine what the folder is (DESIGN.md §27.5 `folder`),
+    // by its absolute path: the resident engine does not share the screen's working directory.
     let folder: FolderInfo = serde_json::from_value(
-        mock.query("folder", &serde_json::json!({"path": "."}))
-            .unwrap(),
+        mock.query(
+            "folder",
+            &serde_json::json!({"path": "/home/demo/work/demo"}),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(folder.kind, FolderKind::Plain);
@@ -607,6 +944,65 @@ fn s0_plain_folder_starts_the_goal_with_git_init() {
         "nothing to ask: straight to the blueprint"
     );
     all_used(&mock);
+}
+
+/// §27.5 '`phase0_start`의 답': `effects` is either empty or contains only the new goal once.
+fn phase0_start_effects_ok(effects: &[TargetRef], goal: &TargetRef) -> bool {
+    effects.is_empty() || effects == std::slice::from_ref(goal)
+}
+
+/// Every scripted `phase0_start` answer has the engine's shape (DESIGN.md §27.5 '`phase0_start`의
+/// 답'): `accepted` with the new goal as its `result`, no `effects` but that goal, and the goal
+/// and its session in the events that come with it.
+#[test]
+fn every_scripted_goal_start_is_accepted_with_the_new_goal_and_its_session() {
+    let g1 = TargetRef::new(ids::Kind::Goal, "G1").unwrap();
+    let g2 = TargetRef::new(ids::Kind::Goal, "G2").unwrap();
+    assert!(phase0_start_effects_ok(&[], &g1));
+    assert!(phase0_start_effects_ok(std::slice::from_ref(&g1), &g1));
+    assert!(!phase0_start_effects_ok(&[g1.clone(), g1.clone()], &g1));
+    assert!(!phase0_start_effects_ok(std::slice::from_ref(&g2), &g1));
+    assert!(!phase0_start_effects_ok(&[g1.clone(), g2], &g1));
+
+    let mut checked = 0;
+    for name in scenario_names().unwrap() {
+        let text = std::fs::read_to_string(orch_mock::scenario_dir().join(format!("{name}.json")))
+            .unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for r in raw["responses"].as_array().into_iter().flatten() {
+            if r["match"]["action"] != "phase0_start" {
+                continue;
+            }
+            let answer: ActionResponse = serde_json::from_value(r["response"].clone()).unwrap();
+            assert_eq!(answer.status, ActionStatus::Accepted, "{name}");
+            let Some(ActionResult::Goal { goal_id }) = &answer.result else {
+                panic!("{name}: phase0_start answers without the new goal");
+            };
+            let goal = TargetRef::new(ids::Kind::Goal, goal_id).unwrap();
+            assert!(
+                phase0_start_effects_ok(&answer.effects, &goal),
+                "{name}: unexpected effects {:?}",
+                answer.effects
+            );
+            let events: Vec<UxEventBody> =
+                serde_json::from_value(r["events"].clone()).unwrap_or_default();
+            assert!(
+                events.iter().any(
+                    |e| matches!(e, UxEventBody::GoalUpsert { goal } if goal.goal_id == *goal_id)
+                ),
+                "{name}: no goal_upsert for {goal_id}"
+            );
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    UxEventBody::Phase0Update { session } if session.goal_id == *goal_id
+                )),
+                "{name}: no phase0_update for {goal_id}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 1, "no scenario starts a goal");
 }
 
 #[test]
@@ -1284,8 +1680,20 @@ fn s3_arena_runs_two_attempts_and_the_person_picks_when_judges_split() {
         goal_id: "G1".into(),
         option: 1,
     };
+    // §27.5 arena_pick: the ordinary Enter modal comes first, and nothing is picked before it.
+    let before = mock.state().clone();
+    let r = mock
+        .act(&request("p", ActionKind::ArenaPick, None, params))
+        .unwrap();
+    assert_eq!(r.status, ActionStatus::NeedsConfirm);
+    let c = r.challenge.unwrap();
+    assert_eq!((c.op, c.human_only), (ActionKind::ArenaPick, false));
+    assert_eq!(mock.state(), &before, "nothing is picked before confirm");
+    let confirm = ActionParams::Confirm {
+        challenge_id: c.challenge_id,
+    };
     assert_eq!(
-        act_ok(&mut mock, "p", ActionKind::ArenaPick, params),
+        act_ok(&mut mock, "pc", ActionKind::Confirm, confirm),
         ActionStatus::Done
     );
     let st = mock.state();
@@ -1762,6 +2170,68 @@ mod m1_preview_feedback_packages {
         );
     }
 
+    /// The title says the change in its key and the worker's requirement as worker text, so a
+    /// removal never reads as an addition (§27.12).
+    #[track_caller]
+    fn assert_title_says_the_request(item: &TodoItem, p: &PackageRequest) {
+        let want = match (item.kind, p.change) {
+            (TodoKind::PackageRequest, PackageChange::Add) => MessageKey::TodoPackageRequestTitle,
+            (TodoKind::PackageRequest, PackageChange::Upgrade) => {
+                MessageKey::TodoPackageRequestUpgradeTitle
+            }
+            (TodoKind::PackageRequest, PackageChange::Remove) => {
+                MessageKey::TodoPackageRequestRemoveTitle
+            }
+            (TodoKind::PackageAutoInstalled, PackageChange::Add) => {
+                MessageKey::TodoPackageAutoInstalledTitle
+            }
+            (TodoKind::PackageAutoInstalled, PackageChange::Upgrade) => {
+                MessageKey::TodoPackageAutoInstalledUpgradeTitle
+            }
+            (TodoKind::PackageAutoInstalled, PackageChange::Remove) => {
+                MessageKey::TodoPackageAutoInstalledRemoveTitle
+            }
+            (k, _) => panic!("{k:?} is not a package item"),
+        };
+        assert_eq!(item.title.key, want, "{}", p.request_id);
+        assert_eq!(
+            item.title.args.get("card_id"),
+            Some(&Scalar::Str(p.card_id.clone()))
+        );
+        let spec = p.version_spec.as_deref().unwrap_or_default();
+        let requirement = match p.ecosystem {
+            _ if spec.is_empty() => p.name.clone(),
+            Ecosystem::Pypi | Ecosystem::System => format!("{}{spec}", p.name),
+            _ => format!("{}@{spec}", p.name),
+        };
+        assert_eq!(
+            item.title.text_args.get("package"),
+            Some(&DisplayText::new(requirement, TextOrigin::Worker)),
+            "{}",
+            p.request_id
+        );
+    }
+
+    /// Every package to-do in every state of every scenario, so each ecosystem's notation and
+    /// every change's key are checked wherever a scenario shows one (home_running's npm D3
+    /// included), not only in the package flows.
+    #[test]
+    fn every_package_item_in_every_scenario_titles_its_request() {
+        let mut seen = std::collections::BTreeSet::new();
+        for name in scenario_names().unwrap() {
+            for st in states_of(&name) {
+                for item in st.todo.decide_now.iter().chain(&st.todo.fyi) {
+                    if let Some(p) = &item.package {
+                        assert_title_says_the_request(item, p);
+                        seen.insert((name.clone(), p.request_id.clone()));
+                    }
+                }
+            }
+        }
+        // home_running D3, package_request_review D7 and D8, package_auto_logged D7 and D8.
+        assert!(seen.len() >= 5, "{seen:?}");
+    }
+
     /// The card waiting for a package is the request's card, still holding the attempt that asked.
     #[track_caller]
     fn assert_waits_for_its_request(st: &Snapshot, p: &PackageRequest) {
@@ -1819,6 +2289,7 @@ mod m1_preview_feedback_packages {
             assert_eq!(p.reason.origin, TextOrigin::Worker);
             assert_waits_for_its_request(&st, p);
             assert_one_key_package_decision(item);
+            assert_title_says_the_request(item, p);
             changes.push((p.name.as_str(), p.change));
         }
         assert_eq!(
@@ -1863,6 +2334,7 @@ mod m1_preview_feedback_packages {
             .find(|i| i.kind == TodoKind::PackageAutoInstalled)
             .expect("the automatic install is logged");
         let p = logged.package.as_ref().unwrap();
+        assert_title_says_the_request(logged, p);
         assert_eq!(
             (
                 p.ecosystem,
@@ -1892,6 +2364,7 @@ mod m1_preview_feedback_packages {
         );
         assert_waits_for_its_request(&st, sys);
         assert_one_key_package_decision(ask);
+        assert_title_says_the_request(ask, sys);
         let r = mock.act(&decide("a", &sys.request_id, "approve")).unwrap();
         assert_eq!(r.status, ActionStatus::Accepted);
         assert_eq!(card_in(mock.state(), &sys.card_id).state, CardState::Ready);
@@ -2845,16 +3318,8 @@ mod screen5 {
             ActionStatus::Done
         );
         assert!(!fyi_has(mock.state(), "briefing_unread:B7"));
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.banner_id == "briefing:B7")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, "briefing:B7");
         let next = mock
             .act(&request(
                 "n",
@@ -3143,7 +3608,12 @@ mod screen5 {
     #[test]
     fn s5_landing_branch_asks_one_ordinary_confirm_then_lands_on_the_orch_branch() {
         let mut mock = MockEngine::load("s5_landing_branch").unwrap();
-        mock.play_to_end().unwrap();
+        // It starts where s5_web's script leaves the person, G3 in briefing with B7 unread
+        // (§33 item 8): nothing arrives before the person acts.
+        let mut web = MockEngine::load("s5_web").unwrap();
+        web.play_to_end().unwrap();
+        assert_eq!(&mock.scenario_start(), web.state());
+        assert!(mock.finished() && mock.sent().is_empty());
         let st = mock.state().clone();
         assert_eq!(goal_row(&st, "G3").phase, GoalPhase::Briefing);
         let pending = st
@@ -3211,9 +3681,10 @@ mod screen5 {
         let mut mock = MockEngine::load("s5_landing_main_refused_dirty").unwrap();
         mock.play_to_end().unwrap();
         let folder: FolderInfo = query_as(&mut mock, "folder");
-        assert_eq!(folder.default_branch.as_deref(), Some("main"));
+        // The person's default branch can have any name (§25.6, §30 X2).
+        assert_eq!(folder.default_branch.as_deref(), Some("master"));
         let dirty = folder.dirty_files.unwrap();
-        assert!(dirty > 0, "uncommitted files on the person's main");
+        assert!(dirty > 0, "uncommitted files on the default branch");
         let st = mock.state().clone();
         assert_eq!(goal_row(&st, "G3").landing_target, LandingTarget::Main);
         assert!(fyi_has(&st, "landing_pending:G3"));
@@ -3230,11 +3701,20 @@ mod screen5 {
         let ch = r.challenge.unwrap();
         assert!(r.status == ActionStatus::NeedsConfirm && !ch.human_only);
         assert_eq!(ch.op_label.key, MessageKey::ConfirmLandingMain);
+        // The modal names the real target, as the person's text (§27.12).
+        assert_eq!(
+            ch.op_label.text_args.get("branch"),
+            Some(&DisplayText::new(
+                folder.default_branch.clone().unwrap(),
+                TextOrigin::Human
+            ))
+        );
         assert_eq!(
             mock.act(&confirm_of("c", &ch)).unwrap().status,
             ActionStatus::Accepted
         );
-        // Fast-forward only: a dirty main is refused and the same apply lands on the branch.
+        // Fast-forward only: a dirty default branch is refused and the same apply lands on the
+        // engine's branch.
         use LandingStateKind as S;
         use LandingTarget as T;
         assert_eq!(
@@ -3525,7 +4005,8 @@ mod screen5 {
         );
         assert!(arg_num(limits, "memory_gb") <= arg_num(limits, "memory_limit_gb"));
         assert!(arg_int(limits, "submissions_left") >= 1);
-        assert_eq!(limits.args.get("format_ok"), Some(&Scalar::Bool(true)));
+        // The format matched: the key says so, no `format_ok` arg (§27.12).
+        assert!(!limits.args.contains_key("format_ok"));
         // The file name comes from the worker's code: text, never an engine arg.
         assert_eq!(
             limits.text_args.get("file"),
@@ -3591,7 +4072,13 @@ mod screen5 {
         assert!(start.banners.is_empty() && start.unread_briefings == 0);
         mock.play_to_end().unwrap();
         let st = mock.state().clone();
-        assert!(st.banners.iter().any(|b| b.kind == "away"));
+        let banner_id = st
+            .banners
+            .iter()
+            .find(|b| b.kind == "away")
+            .expect("an away banner")
+            .banner_id
+            .clone();
         assert_eq!(st.unread_briefings, 1);
         assert_eq!(st.todo, start.todo, "a banner, not a new item or a modal");
         let b = briefing_of(&mut mock);
@@ -3651,16 +4138,8 @@ mod screen5 {
             act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
             ActionStatus::Done
         );
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.kind == "away")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, &banner_id);
         all_used(&mock);
     }
 
@@ -3672,7 +4151,13 @@ mod screen5 {
         assert_eq!(start.unread_briefings, 1);
         mock.play_to_end().unwrap();
         let st = mock.state().clone();
-        assert!(st.banners.iter().any(|b| b.kind == "morning"));
+        let banner_id = st
+            .banners
+            .iter()
+            .find(|b| b.kind == "morning")
+            .expect("a morning banner")
+            .banner_id
+            .clone();
         assert_eq!(st.todo, start.todo, "a banner, not a new item or a modal");
         let b = briefing_of(&mut mock);
         assert_eq!(b.scope, BriefingScope::Morning);
@@ -3762,16 +4247,8 @@ mod screen5 {
             act_ok(&mut mock, "r", ActionKind::BriefingMarkRead, read),
             ActionStatus::Done
         );
-        let banner = mock
-            .state()
-            .banners
-            .iter()
-            .find(|x| x.kind == "morning")
-            .unwrap();
-        assert!(
-            banner.expires_at.is_some_and(|t| t <= mock.now()),
-            "read: the banner goes"
-        );
+        // Read: the banner goes.
+        banner_gone(&mock, &banner_id);
         all_used(&mock);
     }
 }
@@ -7461,8 +7938,12 @@ mod hold_diagnosis_quality {
     #[test]
     fn s4_proof_failed_holds_back_the_m1_preview_and_no_key_passes_over_the_proof() {
         let mut mock = MockEngine::load("s4_proof_failed").unwrap();
+        assert_eq!(mock.hello().unwrap(), CONTRACT_VERSION);
+        assert_eq!(mock.snapshot().unwrap().contract_version, CONTRACT_VERSION);
         mock.play_to_end().unwrap();
-        let st = mock.state().clone();
+        assert_eq!(mock.hello().unwrap(), CONTRACT_VERSION);
+        let st = mock.snapshot().unwrap();
+        assert_eq!(st.contract_version, CONTRACT_VERSION);
         board_agrees(&st);
         let proof_ready = |m: &MockEngine| -> Vec<(Milestone, String)> {
             m.sent()
@@ -7563,26 +8044,40 @@ mod hold_diagnosis_quality {
                 .all(|a| !a.required)
         );
 
+        // The row names that bundle itself, so the keys need no event order (§27.4 `proof`).
+        let named = |i: &TodoItem| {
+            let r = i
+                .proof
+                .as_ref()
+                .expect("a proof_failed row with r and Enter names its bundle");
+            (r.bundle_id.clone(), r.milestone)
+        };
+        assert_eq!(named(item), (bundle.bundle_id.clone(), bundle.milestone));
+
         // r: rerun after fixing the environment; no longer flaky but still failing, still no preview.
         let r = act_item(
             &mut mock,
             "r",
             item,
             ActionParams::ProofRerun {
-                bundle_id: bundle.bundle_id.clone(),
+                bundle_id: named(item).0,
             },
         );
         assert_eq!(r.status, ActionStatus::Accepted);
+        assert_eq!(mock.hello().unwrap(), CONTRACT_VERSION);
+        assert_eq!(mock.snapshot().unwrap().contract_version, CONTRACT_VERSION);
         let ready = proof_ready(&mock);
         let (_, again) = ready.last().unwrap();
         assert_ne!(again, "b1", "a new bundle");
         no_preview(&mock);
-        let item = mock.state().todo.decide_now[0].clone();
+        let item = mock.snapshot().unwrap().todo.decide_now[0].clone();
         assert_eq!((item.kind, item.version), (TodoKind::ProofFailed, 2));
         assert_eq!(
             (arg(&item, "failed"), arg(&item, "flaky")),
             (int(1), int(0))
         );
+        // A new bundle is a new version of the row, which names it.
+        assert_eq!(named(&item), (again.clone(), Milestone::M1));
 
         // Enter: a fix card in M1 with its acceptance test card; the preview still waits.
         let r = act_item(
@@ -7590,7 +8085,7 @@ mod hold_diagnosis_quality {
             "f",
             &item,
             ActionParams::ProofFixCard {
-                bundle_id: again.clone(),
+                bundle_id: named(&item).0,
             },
         );
         assert_eq!(r.status, ActionStatus::Accepted);
@@ -8262,11 +8757,14 @@ mod message_refs {
         Some(match name {
             // A path rule names a file of the person's own repository.
             "path" if key == MessageKey::PrepareDetailPathRule => TextOrigin::Human,
-            "words" => TextOrigin::Human,
+            // The person's default branch is a name in the person's own repository.
+            "branch" | "words" => TextOrigin::Human,
             "edges" | "lineage" | "route" | "selector" | "states_path" | "step" | "stub" => {
                 TextOrigin::Model
             }
-            "failed_test" | "field_from" | "field_to" | "file" | "path" => TextOrigin::Worker,
+            "failed_test" | "field_from" | "field_to" | "file" | "package" | "path" => {
+                TextOrigin::Worker
+            }
             _ => return None,
         })
     }
@@ -8365,12 +8863,10 @@ mod message_refs {
                     .insert(scalar_kind(v));
             }
         }
-        // One meaning per arg name across all keys: one kind, and null only where a value may be
-        // missing (`version_spec`, a package without a version).
+        // One meaning per arg name across all keys: one kind and never null (a package without
+        // a version spec is the bare name in its `package` text).
         for (name, k) in &kinds {
-            let null_ok = name == "version_spec";
-            let solid: Vec<&&str> = k.iter().filter(|k| **k != "null").collect();
-            if solid.len() != 1 || (k.contains("null") && !null_ok) {
+            if k.len() != 1 || k.contains("null") {
                 problems.push(format!("arg {name} has kinds {k:?}"));
             }
         }
@@ -8624,13 +9120,13 @@ mod message_refs {
 /// undo → automatic-stop recovery, laid out stop by stop in that order, each stop held against the
 /// phase the stop before it ended in.
 ///
-/// Not every stop starts there. Of the eleven pairs of neighbouring stops, ten hand off: the
-/// stop starts in the phase the stop before ended in. The one-click landing does not start where
-/// the completion briefing ended: no scenario starts in `briefing`, so s5_landing_branch starts in
-/// `running` and its script replays s5_web's arrival in `briefing` before the person lands
-/// (`Entry::Replays`). The undo starts where the landing ended: s5_undo_goal undoes a goal landed
-/// on its branch, which goes back to `running` (PR #42 question 1), where both recovery scenarios
-/// and s6_auto_resume_lease start.
+/// Every stop hands off: in each of the eleven pairs of neighbouring stops, the later stop starts
+/// in the phase the earlier one ended in. The one-click landing starts in `briefing`, where the
+/// completion briefing ended: s5_landing_branch's snapshot is the state s5_web's script leaves the
+/// person in (its flow test compares the two), so the person lands with no arrival played first.
+/// The undo starts where the landing ended: s5_undo_goal undoes a goal landed on its branch, which
+/// goes back to `running` (undo_goal sends a briefing or landed goal back to running, the owner's
+/// decision on PR #63 question 1), where both recovery scenarios and s6_auto_resume_lease start.
 ///
 /// "Phase" is DESIGN.md §25.0's: the `GoalPhase` of the goal a stop is about, the one state
 /// machine a goal goes through from screen 0 to landing. The §25.0 table gives each phase its
@@ -8641,9 +9137,9 @@ mod message_refs {
 /// four of them (M1 preview, feedback receipt, package request, diagnosis): feedback_applied,
 /// package_request_review and the holds all start before m1_preview_web's preview is up. What
 /// makes a scenario show its stop beyond the phases is the stop's `shows`; the rest of what it
-/// shows is its flow test's. Card rows are not compared across scenarios: each scenario is its
-/// own fixture of a goal, not one timeline, and goal ids differ between stops, so only the phase
-/// of the goal each scenario is about is compared, never ids.
+/// shows is its flow test's. This test compares no card rows across scenarios: most scenarios are
+/// their own fixture of a goal, not one timeline, and goal ids differ between stops, so only the
+/// phase of the goal each scenario is about is compared, never ids.
 mod hand_off {
     use super::*;
 
@@ -8669,10 +9165,6 @@ mod hand_off {
         First,
         /// Its scenarios start in the phase the stop before ended in.
         Hands,
-        /// Not a hand-off: its scenarios start where the stop before started and their script
-        /// plays that stop's arrival again, so the person acts in the phase the stop before ended
-        /// in. They end in `end`, so a stop that never gets there fails at itself.
-        Replays { end: GoalPhase, why: &'static str },
     }
 
     struct Stop {
@@ -8807,11 +9299,7 @@ mod hand_off {
         },
         Stop {
             name: "one-click landing",
-            entry: Entry::Replays {
-                end: GoalPhase::Landed,
-                why: "no scenario starts in briefing; s5_landing_branch replays s5_web's arrival \
-                      from running",
-            },
+            entry: Entry::Hands,
             shows: its_phases,
             plays: &[Play {
                 scenario: "s5_landing_branch",
@@ -8966,7 +9454,7 @@ mod hand_off {
     }
 
     #[test]
-    fn the_stops_of_the_path_hand_off_phase_by_phase_except_the_named_replay() {
+    fn every_stop_of_the_path_hands_off_phase_by_phase() {
         let mut before: Option<(&str, Leg)> = None;
         for stop in STOPS {
             let name = stop.name;
@@ -8987,14 +9475,6 @@ mod hand_off {
                     "{name} starts in {:?}, {prev_name} ended in {:?}",
                     leg.start, prev.end
                 ),
-                (Entry::Replays { end, why }, Some((prev_name, prev))) => {
-                    assert_eq!(
-                        (leg.start, leg.acts_in),
-                        (prev.start, prev.end),
-                        "{name} does not replay {prev_name} ({why})"
-                    );
-                    assert_eq!(leg.end, *end, "{name}");
-                }
                 _ => panic!("{name}: only the first stop is Entry::First"),
             }
             before = Some((name, leg));
@@ -9270,7 +9750,7 @@ mod setting_lists_doctor {
         // empty, and only a map row's options name their entry. What a list or map row offers
         // follows from the routes (D3), and no order of vendors and no pin weakens anything
         // (U17, §23.3 item 2).
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         for (name, view, roles) in settings_views() {
             for r in &view.rows {
                 let at = format!("{name} {}", r.key.as_str());
@@ -9889,8 +10369,8 @@ mod section_27_14 {
         );
         let diag: FailureDiagnosis = query_as(&mut mock, "diagnosis", json!({"card_id": "C00014"}));
         assert_eq!(diag.card_id, held.card_id);
-        // Tried: the companies of the models that worked on the card; a judge's is not one (a
-        // reading of U26 awaiting the owner).
+        // Tried: the companies of the models that worked on the card; a company that only judged
+        // it is not yet used (U26, the owner's decision on PR #63 question 2).
         let tried: BTreeSet<&str> = diag
             .attempts
             .iter()
@@ -10060,9 +10540,8 @@ mod section_27_14 {
         assert!(done.windows(2).all(|w| w[0].1 > w[1].1), "newest to oldest");
         assert!(queued.last().unwrap().0 < done[0].0);
         // Landed on the branch: the reverts go there too, as a new landing record that ends
-        // reverted (no force push or reset), and the 'landed' and 'goal done' banner lines go.
-        // No branch cleanup notice is shown: no message key carries it yet (U32 ②, a contract
-        // gap).
+        // reverted (no force push or reset); the 'landed' banner becomes the branch notice and the
+        // 'goal done' banner goes.
         let landings: Vec<(i64, LandingTarget, LandingStateKind)> = after
             .iter()
             .filter_map(|e| match e {
@@ -10084,11 +10563,32 @@ mod section_27_14 {
                 (n, LandingTarget::Branch, LandingStateKind::Reverted)
             ]
         );
+        banner_gone(&mock, "briefing:B7");
         let st = mock.state();
-        for id in ["landing:G3", "briefing:B7"] {
-            let b = st.banners.iter().find(|x| x.banner_id == id).unwrap();
-            assert!(b.expires_at.is_some_and(|t| t <= mock.now()), "{id}");
-        }
+        // The branch notice (U32 ②): the same landing banner, now saying the branch holds the
+        // revert commits, naming the branch as the landing did, live with no expiry like the
+        // other landing banners.
+        let landed = |s: &Snapshot| {
+            s.banners
+                .iter()
+                .find(|x| x.banner_id == "landing:G3")
+                .cloned()
+                .unwrap()
+        };
+        let (was, notice) = (landed(&mock.scenario_start()), landed(st));
+        assert_eq!(was.message.key, MessageKey::BriefLandingDoneBranch);
+        assert_eq!(
+            (notice.kind.as_str(), notice.message.key),
+            ("landing", MessageKey::BriefLandingRevertedBranch)
+        );
+        let branch = Scalar::Str("orch/G3".into());
+        assert_eq!(notice.message.args.get("ref"), Some(&branch));
+        assert_eq!(
+            notice.message.args, was.message.args,
+            "the branch it landed on"
+        );
+        assert!(notice.message.text_args.is_empty());
+        assert_eq!(notice.expires_at, None, "live after the confirm");
 
         // Every card of the goal waits held by the person's undo, with no strike, each on its own
         // decide-now line whose Enter opens the diagnosis.
@@ -10117,9 +10617,9 @@ mod section_27_14 {
                 c.card_id
             );
         }
-        // PR #42 question 1 (awaiting the owner; §25.0 has no edge out of landed): the goal runs
-        // again with no landing, M1 preview or unread-briefing line and no briefing of its own
-        // until it is briefed again.
+        // undo_goal sends a briefing or landed goal back to running (the owner's decision on PR #63
+        // question 1): the goal runs again with no landing, M1 preview or unread-briefing line and
+        // no briefing of its own; a new landing item comes when it is briefed again.
         assert!(
             after.iter().any(|e| matches!(
                 e,
@@ -10458,5 +10958,104 @@ mod section_27_14 {
         assert_eq!(list[0].source, "hold");
         // The scenario has no script: the candidates come from the start state as it is.
         assert!(mock.sent().is_empty());
+    }
+}
+
+/// What proof_open answers (DESIGN.md §33 item 5, §27.5 `proof_open`, §31 I4, I5): every scripted
+/// answer is `ProofFilePath`, the path of the file the engine made in its own state folder for
+/// the one artifact the request names, and no other action answers with a proof file path.
+mod proof_open_paths {
+    use super::*;
+    use orch_mock::{Scenario, scenario_dir};
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    /// The engine's state folder in every scenario: the root of its previews, human workspaces
+    /// and proofs (§25.5, §27.5).
+    const STATE_DIR: &str = "/work/orch-state";
+
+    /// Every artifact of every proof bundle anywhere in the scenario (start, script, responses,
+    /// queries), by id, with the goal of its bundle. An id given twice is the same artifact.
+    fn artifacts(v: &Value, out: &mut BTreeMap<String, (String, ProofArtifact)>) {
+        match v {
+            Value::Object(m) => {
+                if m.contains_key("bundle_id") && m.contains_key("artifacts") {
+                    let bundle: ProofBundle = serde_json::from_value(v.clone()).unwrap();
+                    for a in bundle.artifacts {
+                        let id = a.artifact_id.clone();
+                        let entry = (bundle.goal_id.clone(), a);
+                        let held = out.entry(id.clone()).or_insert_with(|| entry.clone());
+                        assert_eq!(*held, entry, "artifact {id} given twice, differently");
+                    }
+                }
+                m.values().for_each(|v| artifacts(v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| artifacts(v, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_proof_open_answer_is_a_file_the_engine_made_in_its_state_folder() {
+        let mut opened = Vec::new();
+        for name in scenario_names().unwrap() {
+            let path = scenario_dir().join(format!("{name}.json"));
+            let text = std::fs::read_to_string(path).unwrap();
+            let sc: Scenario = serde_json::from_str(&text).unwrap();
+            let mut known = BTreeMap::new();
+            artifacts(&serde_json::from_str(&text).unwrap(), &mut known);
+            for (i, r) in sc.responses.iter().enumerate() {
+                let at = format!("{name} response {i}");
+                let result = r.response.result.as_ref();
+                if r.when.action != ActionKind::ProofOpen {
+                    assert!(
+                        !matches!(result, Some(ActionResult::ProofFilePath { .. })),
+                        "{at}: {:?} answers a proof file path",
+                        r.when.action
+                    );
+                    continue;
+                }
+                // The answer is for the one artifact the request names, never for any id.
+                let id = r
+                    .when
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("artifact_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{at}: answers any artifact id"));
+                let Some(ActionResult::ProofFilePath { path }) = result else {
+                    panic!("{at}: proof_open answers {result:?}")
+                };
+                assert_eq!(r.response.status, ActionStatus::Done, "{at}");
+                let (goal_id, artifact) = known
+                    .get(id)
+                    .unwrap_or_else(|| panic!("{at}: no artifact {id} in the scenario"));
+                let file = artifact
+                    .file
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("{at}: artifact {id} has no file"));
+                // A picture: png or jpg, never a text kind or a format that runs scripts.
+                assert!(
+                    artifact.kind == ProofKind::Screenshot
+                        && (file.ends_with(".png") || file.ends_with(".jpg")),
+                    "{at}: artifact {id} is not a picture: {file}"
+                );
+                // The artifact's own file, in its goal's proofs folder of the state folder: no
+                // other root, and no `..` (or `.` or empty) component to climb out of it.
+                assert!(
+                    file.starts_with(&format!("proofs/{goal_id}/")),
+                    "{at}: {file}"
+                );
+                assert_eq!(*path, format!("{STATE_DIR}/{file}"), "{at}");
+                assert!(
+                    path.split('/')
+                        .skip(1)
+                        .all(|c| !["", ".", ".."].contains(&c)),
+                    "{at}: {path}"
+                );
+                opened.push(name.clone());
+            }
+        }
+        assert!(!opened.is_empty(), "no scenario answers proof_open");
     }
 }

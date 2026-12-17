@@ -116,7 +116,11 @@ impl Engine<'_> {
         write(self.conn, |tx| {
             work::set_attempt_end_mark(tx, id, &json!(mark))
         })?;
-        let all = self.offerings.iter().chain(self.verifiers);
+        let all = self
+            .offerings
+            .iter()
+            .chain(self.verifiers)
+            .chain(self.all_offerings);
         write(self.conn, |tx| {
             failure.apply_route(tx, used, all, now)?;
             mark.apply(

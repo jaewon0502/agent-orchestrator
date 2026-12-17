@@ -544,14 +544,10 @@ pub fn build_e2e_candidate(canonical: &Canonical, input: &E2eInput<'_>) -> Resul
         let mut want = BTreeMap::new();
         for (p, h) in &card.acceptance_hashes {
             if matches_any(p, globs)? {
-                want.insert(p.clone(), h.clone());
+                want.insert(OsString::from(p), h.clone());
             }
         }
-        let got: BTreeMap<String, String> = canonical
-            .file_hashes(&theirs_tree, globs)?
-            .into_iter()
-            .map(|(p, h)| (path_str(&p), h))
-            .collect();
+        let got = canonical.file_hashes(&theirs_tree, globs)?;
         if got != want {
             return Err(Refused::HashMismatch(card.id.clone()).into());
         }

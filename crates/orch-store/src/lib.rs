@@ -12,6 +12,7 @@ pub mod error;
 pub mod notices;
 pub mod read;
 pub mod routes;
+pub mod v4;
 pub mod work;
 pub mod write;
 

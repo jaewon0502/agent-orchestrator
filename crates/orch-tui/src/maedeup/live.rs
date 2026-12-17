@@ -4,8 +4,9 @@ use super::{
     Maedeup,
     metrics::{AgentMemory, AttemptMap},
 };
+use crate::i18n;
 use orch_client::{ClientError, same_major};
-use orch_contract::{CONTRACT_VERSION, Snapshot};
+use orch_contract::{CONTRACT_VERSION, Locale, Snapshot};
 use std::{
     fs,
     io::{self, Read},
@@ -22,6 +23,9 @@ const MAX_AGE: Duration = Duration::from_secs(5);
 const NO_STATUS: &str = "로컬 상태 확인 불가 · 다시 연결 중";
 const INVALID: &str = "응답 형식 오류 · 다시 연결 중";
 const DISCONNECTED: &str = "연결 끊김 · 다시 연결 중";
+const BUSY: &str = "엔진이 바쁩니다 · 다시 연결 중";
+const TOO_LARGE: &str = "상태 정보가 너무 큽니다";
+const INTERNAL: &str = "엔진 내부 오류 · 다시 연결 중";
 const MAP_ERROR: &str = "작업자 연결 정보 확인 필요";
 const LATE: &str = "상태 갱신 지연 · 다시 연결 중";
 
@@ -29,6 +33,7 @@ pub struct Observer {
     path: PathBuf,
     registry: Option<PathBuf>,
     attempts: AttemptMap,
+    locale: Locale,
     cursor: Option<(String, i64)>,
     installation: Option<Installation>,
 }
@@ -172,6 +177,7 @@ impl Observer {
             path,
             registry,
             attempts: AttemptMap::default(),
+            locale: Locale::Ko,
             cursor: None,
             installation: None,
         }
@@ -242,6 +248,12 @@ impl Observer {
                 return Frame::unavailable(DISCONNECTED, managed);
             }
             Ok(s) => s,
+            Err(err) if err.is_busy() => return Frame::unavailable(BUSY, managed),
+            Err(ClientError::ResponseTooLarge) => return Frame::unavailable(TOO_LARGE, managed),
+            Err(ClientError::AccessDenied) => {
+                return Frame::unavailable(i18n::access_denied(self.locale), managed);
+            }
+            Err(ClientError::ServerInternal) => return Frame::unavailable(INTERNAL, managed),
             Err(ClientError::Offline(_)) => return Frame::unavailable(DISCONNECTED, managed),
             Err(_) => return Frame::unavailable(INVALID, managed),
         };
@@ -253,6 +265,7 @@ impl Observer {
             return Frame::unavailable(LATE, managed);
         }
         self.cursor = Some((state.run_id.clone(), state.seq));
+        self.locale = state.modes.locale;
         let compatible = same_major(&state.contract_version, CONTRACT_VERSION);
         let mut notice = (!compatible).then_some("엔진과 화면 판이 다릅니다");
         let memory = self.registry.as_ref().map(|path| {
@@ -390,6 +403,37 @@ mod tests {
         }
         text
     }
+    #[test]
+    fn server_refusals_display_only_the_corresponding_fixed_notice() {
+        let mut observer = Observer::new(PathBuf::new(), None);
+        let mut ui = Maedeup::from_snapshot(None);
+        ui.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for (error, notice) in [
+            (ClientError::Offline("engine busy".into()), BUSY),
+            (ClientError::ResponseTooLarge, TOO_LARGE),
+            (ClientError::ServerInternal, INTERNAL),
+            (ClientError::AccessDenied, "접근 권한이 없습니다."),
+            (ClientError::Offline("private".into()), DISCONNECTED),
+            (ClientError::Protocol("private".into()), INVALID),
+        ] {
+            observer.project(Err(error)).apply(&mut ui);
+            let frame = screen(&ui);
+            assert!(frame.contains(notice), "{notice}");
+            assert!(!frame.contains("private"));
+        }
+    }
+
+    #[test]
+    fn access_denied_uses_the_last_accepted_locale() {
+        let mut observer = Observer::new(PathBuf::new(), None);
+        let mut snap = MockEngine::load("home_running").unwrap().state().clone();
+        snap.modes.locale = Locale::En;
+        observer.project(Ok(snap));
+        let frame = observer.project(Err(ClientError::AccessDenied));
+        assert_eq!(frame.notice, Some("Access denied."));
+        assert!(frame.state.is_none());
+    }
+
     #[test]
     fn automatic_lookup_never_reverts_to_the_store_after_a_socket_or_a_refusal() {
         use std::os::unix::fs::symlink;
