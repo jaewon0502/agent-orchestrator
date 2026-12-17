@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use orch_engine::admission::MacPoint;
 use orch_engine::control;
 use orch_engine::manager::cli::{Adapter, Failure, Request, Response, Usage, Workspace};
-use orch_engine::manager::runtime::{Turn, worker_once};
+use orch_engine::manager::runtime::{Turn, check_once, worker_once};
 use orch_engine::model::Size;
 use orch_engine::state::{ManagerLock, StatePaths, epoch_now};
 use orch_store::write::{StopScope, add_stop, clear_stop, kv_set};
@@ -29,6 +29,10 @@ fn policy(conn: &Connection) {
               { harness="codex", route="codex_chatgpt", model="writer", effort="high" },
               { harness="codex", route="codex_chatgpt", model="other", effort="high" },
             ]
+            [roles.test]
+            offerings = [{ harness="codex", route="codex_chatgpt", model="writer", effort="high" }]
+            [roles.build]
+            offerings = [{ harness="codex", route="codex_chatgpt", model="writer", effort="high" }]
             [roles.verify]
             offerings = [{ harness="claude", route="claude_plan", model="critic" }]
         "#,
@@ -108,14 +112,28 @@ struct Registered {
 
 impl Registered {
     fn new() -> Self {
-        Self::with_policy(policy)
+        Self::with_card(chore(CARD))
+    }
+
+    fn with_card(card: CardSpec) -> Self {
+        Self::with_cards(card, chore(SIBLING))
+    }
+
+    fn with_cards(card: CardSpec, sibling: CardSpec) -> Self {
+        Self::with_cards_and_policy(card, sibling, policy)
     }
 
     fn with_routes(routes_toml: &str) -> Self {
-        Self::with_policy(|conn| policy_with_routes(conn, routes_toml))
+        Self::with_cards_and_policy(chore(CARD), chore(SIBLING), |conn| {
+            policy_with_routes(conn, routes_toml)
+        })
     }
 
-    fn with_policy(apply: impl FnOnce(&Connection)) -> Self {
+    fn with_cards_and_policy(
+        mut card: CardSpec,
+        sibling: CardSpec,
+        apply: impl FnOnce(&Connection),
+    ) -> Self {
         let dir = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -141,12 +159,11 @@ impl Registered {
 
         let mut conn = orch_store::open(paths.db()).unwrap();
         orch_store::migrate(&mut conn).unwrap();
-        let mut card = chore(CARD);
         card.size_planned = Size::Standard;
         seed(
             &mut conn,
             repo.to_str().unwrap(),
-            &[(CARD, card), (SIBLING, chore(SIBLING))],
+            &[(CARD, card), (SIBLING, sibling)],
         );
         let baseline = git.integrity_baseline().unwrap();
         orch_store::write(&mut conn, |tx| {
@@ -204,6 +221,7 @@ fn available() -> Option<MacPoint> {
 
 enum Action {
     Write,
+    Change(&'static str, &'static str, bool),
     Block,
     Retry,
     Drift,
@@ -238,6 +256,17 @@ impl Adapter for Fake<'_> {
             Action::Write => {
                 fs::write(req.workdir.join("notes.txt"), "draft\n").unwrap();
                 "done".to_owned()
+            }
+            Action::Change(name, content, blocked) => {
+                fs::write(req.workdir.join(name), content).unwrap();
+                let mut report = json!({
+                    "status": if blocked {"blocked"} else {"done"},
+                    "claims": {"done":"partial", "remaining":"", "caution":"", "ruled_out":[]},
+                });
+                if blocked {
+                    report["blocked_reason"] = json!("missing_env");
+                }
+                report.to_string()
             }
             Action::Block => json!({
                 "status": "blocked", "blocked_reason": "missing_env",
@@ -493,6 +522,507 @@ fn only_a_matching_collectable_main_baseline_unlocks_full_test_work() {
         .unwrap();
     assert_eq!(f.dispatch().unwrap(), Turn::Checking);
     assert_eq!(f.calls.get(), 1);
+}
+
+impl Registered {
+    fn check(&self) -> Result<Turn, Error> {
+        let attempt = read::list_attempts_for_card(&self.conn, CARD)
+            .unwrap()
+            .pop()
+            .unwrap();
+        check_once(&self.paths, "R1", CARD, &attempt.id)
+    }
+
+    fn records(&self) -> i64 {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM check_results WHERE purpose='attempt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+}
+
+#[test]
+fn one_named_check_durably_records_the_inputs_without_judging_or_merging() {
+    let mut f = Registered::new();
+    let main = f.git.rev_parse(MAIN).unwrap();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    assert_eq!(
+        check_once(&f.paths, "R1", CARD, "A999").unwrap(),
+        Turn::Idle
+    );
+    assert_eq!(f.records(), 0);
+    // Pausing stops new worker turns. It does not prevent deterministic checks.
+    orch_store::write(&mut f.conn, |tx| {
+        kv_set(tx, control::PAUSE_KV_KEY, &json!({"since":1}), 1.)
+    })
+    .unwrap();
+    assert_eq!(f.check().unwrap(), Turn::Judging);
+    assert_eq!(f.check().unwrap(), Turn::Idle);
+    assert_eq!(f.records(), 1);
+    let a = read::list_attempts_for_card(&f.conn, CARD)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let (key, report): (String, String) = f
+        .conn
+        .query_row(
+            "SELECT config_key,report FROM check_results WHERE repo_id='R1' AND purpose='attempt'
+         AND from_tree=? AND tree=? AND outcome='pass' AND card_id=? AND attempt_id=?",
+            (&a.start_tree, &a.result_tree, CARD, &a.id),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    // r2places.check_key on the reference card and the empty Git tree.
+    assert_eq!(
+        key,
+        "ck1:7befe0d181b66956b805a5525f95b7b32caf2047626e0940219134492b67124f"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&report).unwrap(),
+        json!({"stage":"done","flaky":0,"failures":0})
+    );
+    assert!(
+        read::kv_get(&f.conn, "card:C00001:check_summary")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        read::get_card(&f.conn, SIBLING).unwrap().unwrap().state,
+        "waiting"
+    );
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), main);
+    assert_eq!(f.calls.get(), 1);
+}
+
+#[test]
+fn check_respects_stops_and_refuses_an_inconsistent_end_mark() {
+    let mut f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    for (scope, target) in [(StopScope::All, None), (StopScope::Card, Some(CARD))] {
+        orch_store::write(&mut f.conn, |tx| add_stop(tx, scope, target, Fixed.now())).unwrap();
+        assert_eq!(f.check().unwrap(), Turn::Idle);
+        orch_store::write(&mut f.conn, |tx| clear_stop(tx, scope, target, Fixed.now())).unwrap();
+    }
+    let lock = ManagerLock::acquire(&f.paths.manager_lock(), 42).unwrap();
+    assert!(f.check().is_err());
+    drop(lock);
+    f.conn
+        .execute("UPDATE cards SET state='red_check' WHERE id=?", [CARD])
+        .unwrap();
+    assert!(f.check().is_err());
+    f.conn
+        .execute("UPDATE cards SET state='checking' WHERE id=?", [CARD])
+        .unwrap();
+    f.conn
+        .execute("UPDATE attempts SET result_tree=start_tree", [])
+        .unwrap();
+    assert!(f.check().is_err());
+    assert_eq!(f.records(), 0);
+    assert_eq!(
+        read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+        "checking"
+    );
+}
+
+#[test]
+fn blocked_change_is_checked_and_retained_without_a_strike() {
+    for (name, want) in [("notes.txt", "pass"), ("unowned.txt", "fail")] {
+        let f = Registered::new();
+        assert_eq!(
+            f.run(
+                WRITER,
+                Action::Change(name, "partial", true),
+                &mut available
+            )
+            .unwrap(),
+            Turn::Checking
+        );
+        assert_eq!(f.check().unwrap(), Turn::Held);
+        assert_eq!(f.check().unwrap(), Turn::Idle);
+        let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+        assert_eq!(hold.kind.as_deref(), Some("blocked"));
+        assert_eq!(hold.facts.unwrap()["checks"], want);
+        assert!(
+            read::kv_get(&f.conn, "card:C00001:resume_seed")
+                .unwrap()
+                .is_some()
+        );
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert!(
+            work::latest_verdict_for_card(&f.conn, CARD)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(f.records(), 1);
+    }
+}
+
+#[test]
+fn unready_place_applies_failures_but_never_grants_a_pass_or_caches_it() {
+    for (name, want) in [("notes.txt", Turn::Checking), ("unowned.txt", Turn::Retry)] {
+        let f = Registered::new();
+        assert_eq!(
+            f.run(WRITER, Action::Change(name, "work", false), &mut available)
+                .unwrap(),
+            Turn::Checking
+        );
+        f.conn.execute("UPDATE r2_places SET down=1", []).unwrap();
+        assert_eq!(f.check().unwrap(), want);
+        assert_eq!(f.records(), 0);
+        assert_eq!(
+            work::open_strikes(&f.conn, "L1").unwrap().len(),
+            usize::from(want == Turn::Retry)
+        );
+        f.conn.execute("UPDATE r2_places SET down=0", []).unwrap();
+        if want == Turn::Checking {
+            assert_eq!(f.check().unwrap(), Turn::Judging);
+        } else {
+            assert_eq!(f.check().unwrap(), Turn::Idle);
+        }
+    }
+}
+
+#[test]
+fn static_rule_failure_counts_once_and_never_stores_the_changed_line() {
+    let mut spec = chore(CARD);
+    spec.owns_paths = vec!["lib.rs".into()];
+    let f = Registered::with_card(spec);
+    let action = Action::Change("lib.rs", "if cfg!(test) { untrusted_payload() }", false);
+    assert_eq!(
+        f.run(WRITER, action, &mut available).unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(f.check().unwrap(), Turn::Retry);
+    assert_eq!(f.check().unwrap(), Turn::Idle);
+    let failures = work::open_strikes(&f.conn, "L1").unwrap();
+    assert_eq!(failures.len(), 1);
+    let report: String = f
+        .conn
+        .query_row(
+            "SELECT report FROM check_results WHERE outcome='fail'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&report).unwrap(),
+        json!({"stage":"nonexec","flaky":0,"failures":1})
+    );
+    assert!(
+        !failures[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("untrusted_payload")
+    );
+}
+
+#[test]
+fn incomplete_ast_runner_or_full_test_work_remains_pending_without_a_strike() {
+    for (name, criteria, full) in [
+        ("mod.py", false, false),
+        ("notes.txt", true, false),
+        ("notes.txt", false, true),
+    ] {
+        let mut spec = chore(CARD);
+        spec.owns_paths = vec![name.into()];
+        if criteria {
+            spec.done_criteria
+                .push(orch_engine::criteria::DoneCriterion {
+                    runner: "pytest".into(),
+                    argv: vec!["pytest".into()],
+                    expect: orch_engine::criteria::Expect {
+                        tests_min: 1,
+                        failed: 0,
+                        skipped: 0,
+                    },
+                });
+        }
+        let mut f = Registered::with_card(spec);
+        assert_eq!(
+            f.run(
+                WRITER,
+                Action::Change(name, "value = 1", false),
+                &mut available
+            )
+            .unwrap(),
+            Turn::Checking
+        );
+        if full {
+            orch_store::write(&mut f.conn, |tx| {
+                kv_set(
+                    tx,
+                    "repo:R1:full_test",
+                    &json!({"runner":"pytest","argv":["pytest"]}),
+                    Fixed.now(),
+                )
+            })
+            .unwrap();
+        }
+        assert_eq!(f.check().unwrap(), Turn::Checking);
+        assert_eq!(f.check().unwrap(), Turn::Checking);
+        assert_eq!(f.records(), 0);
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert!(
+            read::kv_get(&f.conn, "card:C00001:check_infra_streak")
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn failed_evidence_write_cannot_leave_a_card_approved_for_review() {
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    f.conn
+        .execute_batch(
+            "CREATE TRIGGER fail_write BEFORE INSERT ON check_results
+        BEGIN SELECT RAISE(ABORT, 'write interrupted'); END;",
+        )
+        .unwrap();
+    assert!(f.check().is_err());
+    assert_eq!(f.records(), 0);
+    assert_eq!(
+        read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+        "checking"
+    );
+    assert!(
+        read::kv_get(&f.conn, "card:C00001:check_summary")
+            .unwrap()
+            .is_none()
+    );
+    f.conn.execute_batch("DROP TRIGGER fail_write;").unwrap();
+    assert_eq!(f.check().unwrap(), Turn::Judging);
+    assert_eq!(f.calls.get(), 1);
+}
+
+#[test]
+fn mutable_references_and_malformed_blocked_status_never_reach_review() {
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let a = read::list_attempts_for_card(&f.conn, CARD)
+        .unwrap()
+        .pop()
+        .unwrap();
+    for (result, status) in [
+        (&a.base_sha[..], "done"),
+        (MAIN, "done"),
+        (a.result_tree.as_deref().unwrap(), "blocked"),
+        (a.result_tree.as_deref().unwrap(), "unknown"),
+    ] {
+        f.conn
+            .execute(
+                "UPDATE attempts SET result_tree=?1,
+            end_mark=json_set(end_mark,'$.result_tree',?1,'$.worker_status',?2)",
+                [result, status],
+            )
+            .unwrap();
+        assert!(f.check().is_err());
+        assert_eq!(f.records(), 0);
+        assert_eq!(
+            read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+            "checking"
+        );
+    }
+}
+
+#[test]
+fn only_a_matching_nonempty_failed_content_id_skips_checks() {
+    for legacy in [true, false] {
+        let mut f = Registered::new();
+        assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+        let a = read::list_attempts_for_card(&f.conn, CARD)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let patch = f
+            .git
+            .diff_text::<&str>(&a.start_tree, a.result_tree.as_deref().unwrap(), &[])
+            .unwrap();
+        let cid = orch_engine::gitops::content_id(&patch);
+        assert!(!cid.is_empty());
+        orch_store::write(&mut f.conn, |tx| {
+            work::insert_verdict(
+                tx,
+                &work::NewVerdict {
+                    card_id: CARD,
+                    attempt_id: &a.id,
+                    head_sha: &a.base_sha,
+                    patch_id: "",
+                    diff_sha256: "digest",
+                    verifier_offering: "claude.claude_plan.critic.none",
+                    served_model: None,
+                    diversity: "cross_vendor",
+                    rubric_version: "1",
+                    verdict: "FAIL",
+                    findings: &[],
+                    repro_tests: &[],
+                    cost_usd: None,
+                    content_id: (!legacy).then_some(cid.as_str()),
+                },
+                Fixed.now(),
+            )
+        })
+        .unwrap();
+        if legacy {
+            assert_eq!(f.check().unwrap(), Turn::Judging);
+            assert_eq!(f.records(), 1);
+            assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        } else {
+            assert_eq!(f.check().unwrap(), Turn::Retry);
+            assert_eq!(f.records(), 0);
+            assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn clean_test_card_waits_for_red_execution_across_restarts() {
+    let mut spec = chore(CARD);
+    spec.kind = CardKind::Test;
+    spec.acceptance = Some(Acceptance {
+        card: CARD.into(),
+        paths: spec.owns_paths.clone(),
+        test_ids: vec!["test_notes".into()],
+    });
+    let f = Registered::with_card(spec);
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    for _ in 0..2 {
+        assert_eq!(f.check().unwrap(), Turn::Checking);
+        assert_eq!(
+            read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+            "red_check"
+        );
+    }
+    assert_eq!(f.records(), 0);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+fn registered_build() -> Registered {
+    use orch_engine::acceptance::{PinInput, pin};
+    use orch_engine::criteria::{DoneCriterion, Expect};
+
+    let paths = vec!["test_notes.py".to_string()];
+    let mut test = CardSpec::new(SIBLING, CardKind::Test, "Test notes", "Add a red test");
+    test.owns_paths = paths.clone();
+    let mut spec = chore(CARD);
+    spec.kind = CardKind::Build;
+    spec.acceptance = Some(Acceptance {
+        card: SIBLING.into(),
+        paths: paths.clone(),
+        test_ids: vec!["test_notes".into()],
+    });
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_absent.txt".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let mut f = Registered::with_cards(spec, test);
+    let tests = one_file(
+        &f.git,
+        "test_notes.py",
+        b"def test_notes():\n    assert False\n",
+    );
+    let pinned = pin(
+        &f.git,
+        &PinInput {
+            card_id: SIBLING,
+            base_commit: &f.git.rev_parse(MAIN).unwrap(),
+            test_result_tree: &tests,
+            acceptance_paths: &paths,
+            lock: None,
+        },
+    )
+    .unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        work::set_acceptance(
+            tx,
+            SIBLING,
+            &pinned.git_ref,
+            &pinned.hashes_record(),
+            Fixed.now(),
+        )?;
+        work::set_card_state(tx, SIBLING, "pinned", None, Fixed.now())
+    })
+    .unwrap();
+    f
+}
+
+#[test]
+fn build_with_a_missing_doctest_target_is_a_card_problem() {
+    let f = registered_build();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    assert_eq!(f.check().unwrap(), Turn::Held);
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(hold.kind.as_deref(), Some("card_problem"));
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert_eq!(f.records(), 0);
+}
+
+#[test]
+fn check_error_preserves_blocked_work_and_backs_off_other_builds() {
+    for blocked in [true, false] {
+        let f = registered_build();
+        assert_eq!(
+            f.run(
+                WRITER,
+                Action::Change("notes.txt", "partial", blocked),
+                &mut available
+            )
+            .unwrap(),
+            Turn::Checking
+        );
+        // Simulate a saved build start tree that lacks the pinned tests.
+        let start = f.git.tree_of(MAIN).unwrap();
+        f.conn
+            .execute("UPDATE attempts SET start_tree=?", [&start])
+            .unwrap();
+        let a = read::list_attempts_for_card(&f.conn, CARD)
+            .unwrap()
+            .pop()
+            .unwrap();
+        if blocked {
+            assert_eq!(f.check().unwrap(), Turn::Held);
+            let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+            assert_eq!(hold.kind.as_deref(), Some("blocked"));
+            let facts = hold.facts.unwrap();
+            assert_eq!(facts["checks"], "error");
+            assert_eq!(facts["check_report"], "");
+            assert_eq!(
+                read::kv_get(&f.conn, "card:C00001:resume_seed")
+                    .unwrap()
+                    .unwrap(),
+                json!({"attempt":a.id, "start_tree":start, "tree":a.result_tree})
+            );
+        } else {
+            let now = epoch_now();
+            assert_eq!(f.check().unwrap(), Turn::Retry);
+            let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+            assert!(retry.not_before >= now + 30.0);
+            assert!(retry.avoid.is_empty());
+        }
+        assert_eq!(f.check().unwrap(), Turn::Idle);
+        assert_eq!(f.records(), 0);
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert!(
+            work::latest_verdict_for_card(&f.conn, CARD)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]

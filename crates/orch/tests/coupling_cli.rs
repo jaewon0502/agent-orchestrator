@@ -38,13 +38,14 @@ impl Drop for Scratch {
 }
 
 #[test]
-fn only_the_explicit_worker_command_accesses_state() {
+fn only_explicit_phase_commands_access_state() {
     let d = Scratch::new();
     for (args, code) in [
         (vec![], 0),
         (vec!["--help"], 0),
         (vec!["__manager"], 2),
         (vec!["__manager", "--worker-once", "R1", "C1"], 2),
+        (vec!["__manager", "--check-once", "R1", "C1"], 2),
         (vec!["status", "unexpected"], 2),
     ] {
         let out = d.command().args(args).output().unwrap();
@@ -76,6 +77,15 @@ fn fail_closed_without_echoing_identifiers_or_falling_back_to_another_installati
     let out = d.command().args(invalid).output().unwrap();
     assert!(!out.status.success());
     assert_eq!(out.stderr, b"invalid worker request\n");
+    let mut check = args;
+    check[1] = "--check-once";
+    let out = d.command().args(check).output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(out.stderr, b"invalid check request\n");
+    check[4] = "A1";
+    let out = d.command().args(check).output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(out.stderr, b"manager state is missing or not private\n");
     d.empty();
 }
 

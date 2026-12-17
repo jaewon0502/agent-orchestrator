@@ -169,38 +169,56 @@ impl EndMark {
             Outcome::Transient | Outcome::TimeoutInfra => {}
             _ => return Err(StoreError::Invalid("unhandled attempt end mark")),
         }
-        let streak = key(c, "infra_streak");
-        let n = read::kv_get(tx, &streak)?
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0)
-            .saturating_add(1);
-        if n >= u64::from(INFRA_LIMIT) {
-            kv_set(tx, &streak, &json!(0), now)?;
-            let reason = self.reason.as_deref().unwrap_or_default();
-            return hold(
-                tx,
-                c,
-                HoldKind::Infra,
-                &format!("repeated infrastructure failure: {reason}"),
-                None,
-                None,
-                now,
-            );
-        }
-        kv_set(tx, &streak, &json!(n), now)?;
-        if self.leaked {
-            // A dropped result never becomes a seed and reveals no worker text.
-            return state(tx, c, "ready", now);
-        }
-        let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
-        retry.not_before = retry.not_before.max(now + 30.0 * f64::from(1 << (n - 1)));
-        // A failed local snapshot says nothing about the offering.
-        if self.reason.as_deref() != Some(SNAPSHOT_FAILED) {
-            let attempt =
-                read::get_attempt(tx, id)?.ok_or(StoreError::Invalid("missing attempt"))?;
-            retry.avoid.insert(attempt.offering_id);
-        }
-        work::save_card_retry(tx, &c.id, &retry, now)?;
-        state(tx, c, "ready", now)
+        retry_infra(
+            tx,
+            c,
+            now,
+            self.reason.as_deref().unwrap_or_default(),
+            Some((self, id)),
+        )
     }
+}
+
+/// Manager-side check errors share the infrastructure streak and delay, but
+/// provide no evidence against a worker offering.
+pub(super) fn retry_infra(
+    tx: &Transaction<'_>,
+    c: &Card,
+    now: f64,
+    reason: &str,
+    worker: Option<(&EndMark, &str)>,
+) -> Result<(), StoreError> {
+    let streak = key(c, "infra_streak");
+    let n = read::kv_get(tx, &streak)?
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .saturating_add(1);
+    if n >= u64::from(INFRA_LIMIT) {
+        kv_set(tx, &streak, &json!(0), now)?;
+        return hold(
+            tx,
+            c,
+            HoldKind::Infra,
+            &format!("repeated infrastructure failure: {reason}"),
+            None,
+            None,
+            now,
+        );
+    }
+    kv_set(tx, &streak, &json!(n), now)?;
+    if worker.is_some_and(|(mark, _)| mark.leaked) {
+        // A dropped result never becomes a seed and reveals no worker text.
+        return state(tx, c, "ready", now);
+    }
+    let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
+    retry.not_before = retry.not_before.max(now + 30.0 * f64::from(1 << (n - 1)));
+    // A failed local snapshot says nothing about the offering.
+    if let Some((mark, id)) = worker
+        && mark.reason.as_deref() != Some(SNAPSHOT_FAILED)
+    {
+        let attempt = read::get_attempt(tx, id)?.ok_or(StoreError::Invalid("missing attempt"))?;
+        retry.avoid.insert(attempt.offering_id);
+    }
+    work::save_card_retry(tx, &c.id, &retry, now)?;
+    state(tx, c, "ready", now)
 }

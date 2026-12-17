@@ -8,6 +8,7 @@ use orch_store::write;
 use orch_store::write::{IdKind, kv_set};
 use serde_json::{Value, json};
 
+use super::checker::{Checks, Evidence};
 use super::cli::Usage;
 use super::end_mark::{EndMark, Source};
 use super::engine::{
@@ -25,6 +26,12 @@ use crate::router::{self, Offering};
 use crate::{acceptance, cards, intake, sizing};
 
 pub(super) const INFRA_LIMIT: u32 = 5;
+
+struct Completion<'a> {
+    result: Result<CheckResult>,
+    evidence: Option<Evidence>,
+    paths: Option<&'a crate::state::StatePaths>,
+}
 
 impl Engine<'_> {
     pub(super) fn schedule(&mut self, target: Option<(&str, &str)>) -> Result<bool> {
@@ -223,7 +230,11 @@ impl Engine<'_> {
         if let Some(places) = &mut self.places {
             places.gate.record_admit(&id, now);
         }
-        let result = self.worker.run(job);
+        let result = self
+            .worker
+            .as_deref_mut()
+            .ok_or(Error::Invalid("worker is not connected"))?
+            .run(job);
         if let Some(places) = &mut self.places {
             places.gate.record_ended(&id);
         }
@@ -374,16 +385,46 @@ impl Engine<'_> {
         cards: &[Card],
         a: &AttemptRow,
     ) -> Result<bool> {
-        self.check_attempt(c, cards, a)?;
+        self.check_attempt(c, cards, a, None)?;
         Ok(true)
     }
 
-    fn check_attempt(&mut self, c: &Card, cards: &[Card], a: &AttemptRow) -> Result<()> {
+    pub(super) fn check_attempt(
+        &mut self,
+        c: &Card,
+        cards: &[Card],
+        a: &AttemptRow,
+        local: Option<&Checks<'_>>,
+    ) -> Result<()> {
         let now = self.now();
         let tree = a
             .result_tree
             .as_deref()
             .ok_or(Error::Invalid("missing worker tree"))?;
+        if let Some(checks) = local
+            && checks.place.is_none()
+        {
+            let (paths, ids) = goal_inputs(c, cards);
+            // A failed preliminary scan defers to the full check when a place is ready.
+            if let Ok(Some(fail)) =
+                checks.early_failure(self.git, &c.spec, (&a.start_tree, tree), &paths, &ids)
+                && !super::runtime::pending_stop(checks.paths)
+            {
+                let mark = EndMark::load(self.conn, &a.id)?;
+                self.checked(
+                    c,
+                    cards,
+                    a,
+                    mark.as_ref(),
+                    Completion {
+                        result: Ok(fail),
+                        evidence: None,
+                        paths: Some(checks.paths),
+                    },
+                )?;
+            }
+            return Ok(());
+        }
         let pins = if c.spec.kind == CardKind::Build {
             match self.pins(c, cards) {
                 Ok(Some(pins)) => Some(pins),
@@ -422,16 +463,24 @@ impl Engine<'_> {
             |(_, own)| own.paths.as_slice(),
         );
         let size = actual_size(self.git, &a.start_tree, tree, size_globs).ok();
+        if local.is_some_and(|checks| super::runtime::pending_stop(checks.paths)) {
+            return Ok(());
+        }
         write(self.conn, |tx| {
             work::set_attempt_content_id(tx, &a.id, cid.as_deref())?;
             work::set_attempt_size(tx, &a.id, size.map(Size::as_str))
         })?;
         if blocked.is_none()
             && cid.is_some()
-            && let Some(fail) =
-                work::lineage_fails_by_patch_id(self.conn, &c.id, "", cid.as_deref())?.last()
+            // DN-01 uses only exact, nonempty content IDs. A legacy verdict
+            // with a missing content ID can also match the empty patch key.
+            && let Some(fail) = work::lineage_fails_by_patch_id(self.conn, &c.id, "", cid.as_deref())?
+                .into_iter().rev().find(|v| v.content_id == cid)
         {
             write(self.conn, |tx| {
+                if local.is_some_and(|checks| super::runtime::pending_stop(checks.paths)) {
+                    return Ok(());
+                }
                 strike(
                     tx,
                     c,
@@ -455,25 +504,56 @@ impl Engine<'_> {
         } else {
             None
         };
-        let report = self
-            .checker
-            .as_deref_mut()
-            .ok_or(Error::Invalid("checker is not connected"))?
-            .check(Check {
-                git: self.git,
-                card: c,
-                attempt_id: &a.id,
-                base_tree: &self.git.tree_of(&a.base_sha)?,
-                red_base_tree: red_base.as_deref(),
-                pin: pins.as_ref().map(|(_, own)| own),
-                from_tree: &a.start_tree,
-                tree,
-                recheck: false,
-                acceptance_paths: &paths,
-                test_ids: &ids,
-                required_test_ids: &required,
-            });
-        self.checked(c, cards, a, mark.as_ref(), report)
+        let job = Check {
+            git: self.git,
+            card: c,
+            attempt_id: &a.id,
+            base_tree: &self.git.tree_of(&a.base_sha)?,
+            red_base_tree: red_base.as_deref(),
+            pin: pins.as_ref().map(|(_, own)| own),
+            from_tree: &a.start_tree,
+            tree,
+            recheck: false,
+            acceptance_paths: &paths,
+            test_ids: &ids,
+            required_test_ids: &required,
+        };
+        let (result, evidence) = if let Some(checks) = local {
+            let Some(place) = checks.place.as_ref() else {
+                return Ok(());
+            };
+            let outcome = checks.run(&job, place);
+            if super::runtime::pending_stop(checks.paths) {
+                return Ok(());
+            }
+            match outcome {
+                Ok(None) | Err(Error::Pin(acceptance::PinError::Lock(LockError::Busy(_)))) => {
+                    return Ok(());
+                }
+                Ok(Some(report)) => {
+                    let evidence = Evidence::new(&report, &job, place, checks.full_test.as_ref());
+                    (Ok(report.result), evidence)
+                }
+                Err(error) => (Err(error), None),
+            }
+        } else {
+            let checker = self
+                .checker
+                .as_deref_mut()
+                .ok_or(Error::Invalid("checker is not connected"))?;
+            (Ok(checker.check(job)), None)
+        };
+        self.checked(
+            c,
+            cards,
+            a,
+            mark.as_ref(),
+            Completion {
+                result,
+                evidence,
+                paths: local.map(|checks| checks.paths),
+            },
+        )
     }
 
     /// Undo only this goal's build paths, newest first. Tests, chores and
@@ -524,15 +604,21 @@ impl Engine<'_> {
         cards: &[Card],
         a: &AttemptRow,
         mark: Option<&EndMark>,
-        report: CheckResult,
+        completion: Completion<'_>,
     ) -> Result<()> {
+        let Completion {
+            result: report,
+            evidence,
+            paths,
+        } = completion;
         let now = self.now();
         let retry = key(c, "check_infra_streak");
         let (checks, text) = match &report {
-            CheckResult::Pass => ("pass", "checks passed".into()),
-            CheckResult::CardProblem(s) => ("card_problem", redact(s)),
-            CheckResult::Fail(s) => ("fail", redact(s)),
-            CheckResult::Infra(s) => {
+            Err(_) => ("error", String::new()),
+            Ok(CheckResult::Pass) => ("pass", "checks passed".into()),
+            Ok(CheckResult::CardProblem(s)) => ("card_problem", redact(s)),
+            Ok(CheckResult::Fail(s)) => ("fail", redact(s)),
+            Ok(CheckResult::Infra(s)) => {
                 let n = read::kv_get(self.conn, &retry)?
                     .filter(|p| p["attempt"] == a.id)
                     .and_then(|p| p["n"].as_u64())
@@ -551,7 +637,7 @@ impl Engine<'_> {
             }
         };
         let blocked = mark.filter(|m| m.blocked());
-        let problem = matches!(report, CheckResult::CardProblem(_));
+        let problem = matches!(report, Ok(CheckResult::CardProblem(_)));
         let feedback = if let Some(mark) = blocked {
             let mut h = self.handoff(c, a, "succeeded")?;
             h.check(
@@ -574,15 +660,45 @@ impl Engine<'_> {
         };
         let fp = problem.then(|| self.fingerprint(c, None)).transpose()?;
         write(self.conn, |tx| {
-            kv_set(tx, &retry, &Value::Null, now)?;
-            super::engine::reset_infra(tx, c, now)?;
-            if checks != "pass" {
+            // Handoff and fingerprint preparation can involve additional Git reads.
+            if paths.is_some_and(super::runtime::pending_stop) {
+                return Ok(());
+            }
+            if let Some(evidence) = &evidence {
+                evidence.store(tx, c, a, now)?;
+                if checks == "pass" && blocked.is_none() {
+                    let mut summary = String::from(
+                        "Path and static checks passed. No criteria or full test configured.",
+                    );
+                    if mark.is_some_and(|m| m.worker_status.is_none()) {
+                        summary.push_str(" The worker did not provide a structured status.");
+                    }
+                    kv_set(tx, &key(c, "check_summary"), &json!(summary), now)?;
+                }
+            }
+            if report.is_ok() || blocked.is_some() {
+                kv_set(tx, &retry, &Value::Null, now)?;
+                super::engine::reset_infra(tx, c, now)?;
+            }
+            if report.is_err() {
+                event(
+                    tx,
+                    "check_failed",
+                    Level::Warn,
+                    &[("card", &c.id), ("attempt", &a.id)],
+                    json!({"stage":"manager","reason":"manager error during checks"}),
+                    now,
+                )?;
+            } else if checks != "pass" {
                 event(
                     tx,
                     "check_failed",
                     Level::Info,
                     &[("card", &c.id), ("attempt", &a.id)],
-                    json!({"stage":checks,"infra":checks=="infra"}),
+                    evidence.as_ref().map_or_else(
+                        || json!({"stage":checks,"infra":checks=="infra"}),
+                        |ev| json!({"stage":ev.stage,"infra":false,"failures":ev.failures}),
+                    ),
                     now,
                 )?;
             }
@@ -631,12 +747,15 @@ impl Engine<'_> {
                 );
             }
             match report {
-                CheckResult::Pass => state(tx, c, "judging", now),
-                CheckResult::CardProblem(_) => {
+                Err(_) => {
+                    super::end_mark::retry_infra(tx, c, now, "manager error during checks", None)
+                }
+                Ok(CheckResult::Pass) => state(tx, c, "judging", now),
+                Ok(CheckResult::CardProblem(_)) => {
                     hold(tx, c, HoldKind::CardProblem, &text, fp.as_ref(), None, now)
                 }
-                CheckResult::Fail(_) => strike(tx, c, cards, &text, Some(&a.id), None, now),
-                CheckResult::Infra(_) => hold(tx, c, HoldKind::Infra, &text, None, None, now),
+                Ok(CheckResult::Fail(_)) => strike(tx, c, cards, &text, Some(&a.id), None, now),
+                Ok(CheckResult::Infra(_)) => hold(tx, c, HoldKind::Infra, &text, None, None, now),
             }
         })?;
         Ok(())

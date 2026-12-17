@@ -185,14 +185,16 @@ pub(super) struct Config {
     pub verifiers: Vec<Offering>,
     pub all: Vec<Offering>,
     pub mode: Mode,
+    pub snapshot: Snapshot,
+}
+
+pub(super) struct Snapshot {
     pub files: Files,
     pub applied_at: f64,
 }
 
-fn applied(conn: &Connection, role: &str) -> Option<Config> {
-    if !WORKER_ROLES.contains(&role) {
-        return None;
-    }
+// Reading an applied check policy does not depend on worker availability.
+pub(super) fn snapshot_of(conn: &Connection) -> Option<Snapshot> {
     let (hash, raw, applied_at): (String, String, f64) = conn
         .query_row(
             "SELECT hash, files, applied_at FROM policy_snapshots ORDER BY id DESC LIMIT 1",
@@ -201,7 +203,13 @@ fn applied(conn: &Connection, role: &str) -> Option<Config> {
         )
         .ok()?;
     let files: Files = serde_json::from_str(&raw).ok()?;
-    if hash != bundle_hash(&files)? || !mac_enabled(&files)? {
+    (hash == bundle_hash(&files)?).then_some(Snapshot { files, applied_at })
+}
+
+fn applied(conn: &Connection, role: &str) -> Option<Config> {
+    let snapshot = snapshot_of(conn)?;
+    let files = &snapshot.files;
+    if !WORKER_ROLES.contains(&role) || !mac_enabled(files)? {
         return None;
     }
     let routes: Routes = toml::from_str(files.get("routes.toml")?).ok()?;
@@ -242,9 +250,8 @@ fn applied(conn: &Connection, role: &str) -> Option<Config> {
         workers: selected.remove(role)?,
         verifiers: selected.remove("verify")?,
         all: active.into_values().collect(),
-        mode: memory_mode(&files)?,
-        files,
-        applied_at,
+        mode: memory_mode(files)?,
+        snapshot,
     })
 }
 

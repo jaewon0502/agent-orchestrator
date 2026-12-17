@@ -1,0 +1,310 @@
+//! Checks on immutable Git objects (pipeline.nonexec_stage, §8.1).
+//! Never materialize the candidate or interpret a command in this phase.
+//! An incomplete inspection can establish a failure but cannot establish a pass.
+
+use std::ffi::OsStr;
+
+use super::added::{self, MAX_SCAN_CHARS};
+use super::engine::{Error, Result};
+use super::ports::{Check, CheckResult};
+use super::pytest_collect::{self, PytestCollect};
+use super::readiness::Place;
+use super::{line_checks, nonexec};
+use crate::gitops::{Canonical, CanonicalError, EXEC_MODE, FILE_MODE, glob_text};
+use crate::model::{CardKind, CardSpec, DoneCriterion};
+use crate::pystr::py_lines;
+use crate::{acceptance, protected, testfiles};
+
+/// Stable rule identifiers only. A raw added line may contain sensitive data.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Inspection {
+    pub failures: Vec<&'static str>,
+    /// False for paths that cannot be identified losslessly and source that
+    /// needs Python's whole-module AST checks (PORTING.md §6).
+    pub complete: bool,
+}
+
+/// Inspect the change against the exact start tree, including its pytest settings.
+///
+/// # Errors
+/// Propagates Git failures. An unreadable tree must not count against the worker.
+pub fn inspect(
+    git: &Canonical,
+    spec: &CardSpec,
+    start_tree: &str,
+    tree: &str,
+    acceptance_paths: &[String],
+    test_ids: &[String],
+    shadow_names: Option<&[String]>,
+) -> std::result::Result<Inspection, CanonicalError> {
+    let collect = pytest_collect::pytest_collect(git, start_tree, &spec.done_criteria)?;
+    scan(
+        git,
+        spec,
+        (start_tree, tree),
+        acceptance_paths,
+        test_ids,
+        &collect,
+        shadow_names,
+    )
+}
+
+fn scan(
+    git: &Canonical,
+    spec: &CardSpec,
+    (start, tree): (&str, &str),
+    acceptance: &[String],
+    ids: &[String],
+    collect: &PytestCollect,
+    shadows: Option<&[String]>,
+) -> std::result::Result<Inspection, CanonicalError> {
+    let changes = git.changes::<&str>(start, tree, &[])?;
+    let mut failures: Vec<_> = nonexec::check(git, &changes, spec, acceptance, collect, shadows)?
+        .into_iter()
+        .map(|(code, _)| code)
+        .collect();
+    let mut complete = changes.iter().all(|c| c.path.to_str().is_some());
+    let mut patch = added::parse(&git.diff_text::<&str>(start, tree, &[])?);
+    let mut omitted = Vec::new();
+    for c in &changes {
+        let Some(oid) = &c.new_blob else { continue };
+        if !matches!(c.new_mode.as_str(), FILE_MODE | EXEC_MODE) {
+            continue;
+        }
+        let path = glob_text(&c.path);
+        let head = git.blob_text(oid, 8000)?;
+        let lang = testfiles::language(&path);
+        if head.binary {
+            if lang.is_some() {
+                omitted.push("binary_code");
+            }
+            continue;
+        }
+        if lang == Some("python") {
+            if head.size > MAX_SCAN_CHARS as u64 {
+                omitted.push("scan_too_large");
+                continue;
+            }
+            // A coding cookie can change the meaning of even the line rules.
+            // Leave such a change for the whole-source reader.
+            complete = false;
+            if head
+                .text
+                .lines()
+                .take(2)
+                .any(|line| line.contains("coding"))
+            {
+                continue;
+            }
+        }
+        let (lines, cut) = if let Some(lines) = patch.remove(path.as_ref()) {
+            (lines.text, lines.cut)
+        } else if c.old_blob == c.new_blob {
+            // Only executable permission changed.
+            continue;
+        } else {
+            // A diff attribute can suppress hunks for a text file.
+            let blob = git.blob_text(oid, MAX_SCAN_CHARS as u64)?;
+            (
+                py_lines(&blob.text)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                blob.truncated,
+            )
+        };
+        failures.extend(line_checks::scan(
+            &path,
+            &lines,
+            acceptance,
+            ids,
+            &collect.test_roots,
+        ));
+        if cut && lang.is_some() {
+            omitted.push("scan_too_large");
+        }
+    }
+    failures.extend(omitted);
+    Ok(Inspection { failures, complete })
+}
+
+pub(super) struct Checks<'a> {
+    pub place: Option<Place>,
+    pub full_test: Option<DoneCriterion>,
+    pub paths: &'a crate::state::StatePaths,
+}
+
+pub(super) struct Report {
+    pub result: CheckResult,
+    pub stage: &'static str,
+    pub failures: usize,
+}
+
+impl Inspection {
+    fn failure(&self) -> Option<Report> {
+        let code = self.failures.first()?;
+        Some(Report {
+            result: CheckResult::Fail(format!("non-executing check failed ({code})")),
+            stage: "nonexec",
+            failures: self.failures.len(),
+        })
+    }
+}
+
+impl Checks<'_> {
+    /// With no check place, only a non-executing failure can be applied (DN-19).
+    pub fn early_failure(
+        &self,
+        git: &Canonical,
+        spec: &CardSpec,
+        trees: (&str, &str),
+        acceptance: &[String],
+        ids: &[String],
+    ) -> Result<Option<CheckResult>> {
+        let collect = pytest_collect::from_entries(
+            git,
+            &git.ls_tree(trees.0)?,
+            spec.done_criteria.iter().chain(&self.full_test),
+        )?;
+        Ok(scan(git, spec, trees, acceptance, ids, &collect, None)?
+            .failure()
+            .map(|r| r.result))
+    }
+
+    pub fn run(&self, job: &Check<'_>, place: &Place) -> Result<Option<Report>> {
+        let spec = &job.card.spec;
+        let git = job.git;
+        let entries = git.ls_tree(job.from_tree)?;
+        let collect = pytest_collect::from_entries(
+            git,
+            &entries,
+            spec.done_criteria.iter().chain(&self.full_test),
+        )?;
+        if spec.kind == CardKind::Build {
+            let pin = job.pin.ok_or(Error::Invalid("missing build pin"))?;
+            if !acceptance::verify_hashes(git, job.from_tree, &pin.file_hashes, Some(&pin.paths))?
+                .is_empty()
+            {
+                return Err(Error::Invalid("start tree does not match acceptance pin"));
+            }
+            for criterion in spec.done_criteria.iter().filter(|c| c.runner == "pytest") {
+                for arg in pytest_collect::path_args(&criterion.argv) {
+                    let path = arg.split("::").next().unwrap_or_default();
+                    let path = path
+                        .strip_prefix("./")
+                        .unwrap_or(path)
+                        .trim_end_matches('/');
+                    if !path.is_empty()
+                        && !entries.contains_key(OsStr::new(path))
+                        && !pytest_collect::is_directory(&entries, path)
+                        && (testfiles::is_test_file::<&str>(path, &[])
+                            || protected::matches_any(path, &collect.test_globs, true)
+                            || protected::matches_any(path, &collect.doctest_globs, true))
+                    {
+                        return Ok(Some(Report {
+                            result: CheckResult::CardProblem(
+                                "criterion names a test missing from the start tree".into(),
+                            ),
+                            stage: "acceptance",
+                            failures: 0,
+                        }));
+                    }
+                }
+            }
+        }
+        let inspection = scan(
+            git,
+            spec,
+            (job.from_tree, job.tree),
+            job.acceptance_paths,
+            job.test_ids,
+            &collect,
+            Some(&place.shadows),
+        )?;
+        if let Some(report) = inspection.failure() {
+            return Ok(Some(report));
+        }
+        if !inspection.complete || spec.kind == CardKind::Test {
+            return Ok(None);
+        }
+        if let Some(pin) = job.pin {
+            let problems =
+                acceptance::verify_hashes(git, job.tree, &pin.file_hashes, Some(&pin.paths))?;
+            if !problems.is_empty() {
+                return Ok(Some(Report {
+                    result: CheckResult::Fail("acceptance files differ from the pin".into()),
+                    stage: "acceptance",
+                    failures: problems.len(),
+                }));
+            }
+        }
+        // Only the reference's no-criteria, no-full-test case is complete
+        // here. Never infer the result of an unexecuted runner or red check.
+        if !spec.done_criteria.is_empty()
+            || self.full_test.is_some()
+            || spec.kind == CardKind::Build
+        {
+            return Ok(None);
+        }
+        Ok(Some(Report {
+            result: CheckResult::Pass,
+            stage: "done",
+            failures: 0,
+        }))
+    }
+}
+
+// Commit DN-13 evidence in the same write as the card transition.
+pub(super) struct Evidence {
+    key: String,
+    outcome: &'static str,
+    pub stage: &'static str,
+    pub failures: usize,
+}
+
+impl Evidence {
+    pub fn new(
+        report: &Report,
+        job: &Check<'_>,
+        place: &Place,
+        full_test: Option<&DoneCriterion>,
+    ) -> Option<Self> {
+        let outcome = match report.result {
+            CheckResult::Pass => "pass",
+            CheckResult::Fail(_) => "fail",
+            CheckResult::CardProblem(_) | CheckResult::Infra(_) => return None,
+        };
+        Some(Self {
+            key: place.check_key(job, full_test),
+            outcome,
+            stage: report.stage,
+            failures: report.failures,
+        })
+    }
+
+    pub fn store(
+        &self,
+        tx: &orch_store::Transaction<'_>,
+        card: &crate::model::Card,
+        attempt: &orch_store::read::AttemptRow,
+        now: f64,
+    ) -> std::result::Result<(), orch_store::StoreError> {
+        use orch_store::work::{CheckRecord, put_check_result};
+        put_check_result(
+            tx,
+            &CheckRecord {
+                repo_id: &card.repo_id,
+                purpose: "attempt",
+                from_tree: &attempt.start_tree,
+                tree: attempt.result_tree.as_deref().expect("checked result"),
+                config_key: &self.key,
+                outcome: self.outcome,
+                report: &serde_json::json!({"stage":self.stage,"failures":self.failures,"flaky":0}),
+                card_id: Some(&card.id),
+                attempt_id: Some(&attempt.id),
+                checked_at: now,
+            },
+        )?;
+        Ok(())
+    }
+}
