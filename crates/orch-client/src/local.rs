@@ -124,7 +124,7 @@ fn valid(id: &str, kind: Kind) -> bool {
     ids::parse_id(id, Some(kind)).is_ok()
 }
 
-fn private(meta: &Metadata, dir: bool) -> bool {
+pub(crate) fn private(meta: &Metadata, dir: bool) -> bool {
     meta.uid() == rustix::process::getuid().as_raw()
         && meta.mode() & 0o077 == 0
         && if dir {
@@ -149,6 +149,18 @@ fn inspect<T, E>(value: Result<T, E>) -> Result<T, ClientError> {
 /// Only use this for S5a installations with no human socket. A server refusal
 /// or failed handshake must never fall through to a local status read.
 pub fn read(root: &Path) -> Result<Status, ClientError> {
+    read_transaction(root, |tx, installation| {
+        let now = inspect(SystemTime::now().duration_since(UNIX_EPOCH))?.as_secs_f64();
+        project(tx, root, now, installation)
+    })
+}
+
+// Keep status and the local screen on the same private, read-only path.
+// Each projects only the data it needs from one consistent transaction.
+pub(crate) fn read_transaction<T>(
+    root: &Path,
+    projection: impl FnOnce(&Connection, (u64, u64)) -> Result<T, ClientError>,
+) -> Result<T, ClientError> {
     if !root.is_absolute() || !root.symlink_metadata().is_ok_and(|m| private(&m, true)) {
         return Err(missing());
     }
@@ -163,11 +175,11 @@ pub fn read(root: &Path) -> Result<Status, ClientError> {
     if inspect(orch_store::user_version(&tx))? != orch_store::SCHEMA_VERSION {
         return Err(bad());
     }
-    let now = inspect(SystemTime::now().duration_since(UNIX_EPOCH))?.as_secs_f64();
-    let status = project(&tx, root, now, (meta.dev(), meta.ino()))?;
+    let installation = (meta.dev(), meta.ino());
+    let status = projection(&tx, installation)?;
     inspect(tx.commit())?;
     let after = db.symlink_metadata().map_err(|_| missing())?;
-    if !private(&after, false) || (after.dev(), after.ino()) != status.installation {
+    if !private(&after, false) || (after.dev(), after.ino()) != installation {
         return Err(bad());
     }
     Ok(status)
@@ -182,14 +194,7 @@ fn project(
     let pending = inspect(read::active_stops(conn))?;
     let stopped = pending.iter().any(|s| s.scope == "all")
         || !matches!(root.join("stop-request").symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
-    let paused = match inspect(read::kv_get(conn, "paused"))? {
-        None | Some(Value::Null) => false,
-        Some(Value::Object(v)) => !v.is_empty(),
-        Some(Value::Array(v)) => !v.is_empty(),
-        Some(Value::Bool(v)) => v,
-        Some(Value::Number(v)) => v.as_f64() != Some(0.0),
-        Some(Value::String(v)) => !v.is_empty(),
-    };
+    let paused = paused(conn)?;
     let mut attempts = HashMap::new();
     for attempt in inspect(read::list_running_attempts(conn))? {
         if !matches!(attempt.host_id.as_str(), "local" | "mac")
@@ -331,6 +336,17 @@ fn project(
         paused,
         stopped,
         last_denial,
+    })
+}
+
+pub(crate) fn paused(conn: &Connection) -> Result<bool, ClientError> {
+    Ok(match inspect(read::kv_get(conn, "paused"))? {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(v)) => !v.is_empty(),
+        Some(Value::Array(v)) => !v.is_empty(),
+        Some(Value::Bool(v)) => v,
+        Some(Value::Number(v)) => v.as_f64() != Some(0.0),
+        Some(Value::String(v)) => !v.is_empty(),
     })
 }
 
