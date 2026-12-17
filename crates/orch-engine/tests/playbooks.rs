@@ -8,7 +8,7 @@ use orch_contract::{
 use orch_engine::playbooks::{
     DefaultProofs, MIN_EXPERIMENTS, Surface, TEMPLATES, Template, polarity, template,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[test]
@@ -131,6 +131,27 @@ fn blueprints(value: &serde_json::Value, out: &mut Vec<Blueprint>) {
     }
 }
 
+fn check_red_on_base(t: &Template, red_on_base: &BTreeMap<R, BasePolarity>) -> Result<(), String> {
+    for role in red_on_base.keys() {
+        if !t.roles.contains(role) {
+            return Err(format!("red_on_base {role:?} is not in {:?}", t.kind));
+        }
+    }
+    for role in t.roles {
+        let effective = red_on_base
+            .get(&role)
+            .copied()
+            .unwrap_or(BasePolarity::MustFail);
+        let want = polarity(role);
+        if effective != want {
+            return Err(format!(
+                "red_on_base {role:?}: got {effective:?}, want {want:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn every_mock_blueprint_follows_its_template() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../orch-mock/scenarios");
@@ -158,9 +179,8 @@ fn every_mock_blueprint_follows_its_template() {
                     assert_eq!(stop.min_experiments, MIN_EXPERIMENTS, "{name}");
                 }
             }
-            for (role, want) in &bp.contracts.verification.red_on_base {
-                assert!(t.roles.contains(role), "{name}: red_on_base {role:?}");
-                assert_eq!(*want, polarity(*role), "{name}: red_on_base {role:?}");
+            if let Err(err) = check_red_on_base(t, &bp.contracts.verification.red_on_base) {
+                panic!("{name}: {err}");
             }
             assert!(bp.arena.is_none() || t.arena, "{name}: arena");
             let allowed = t.proofs.kinds(&Surface::ALL);
@@ -179,4 +199,36 @@ fn every_mock_blueprint_follows_its_template() {
     assert!(checked >= 30, "only {checked} blueprints");
     let all: BTreeSet<&str> = K::ALL.iter().map(|k| k.as_str()).collect();
     assert_eq!(seen, all, "the scenarios show every playbook");
+}
+
+#[test]
+fn red_on_base_omission_defaults_to_must_fail() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../orch-mock/scenarios/s5_lesson_suggest.json");
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut found = Vec::new();
+    blueprints(&raw, &mut found);
+    let gardening = found
+        .into_iter()
+        .find(|bp| bp.playbook == K::Gardening)
+        .expect("s5_lesson_suggest has a gardening blueprint");
+    let t = template(K::Gardening).unwrap();
+    let base = &gardening.contracts.verification.red_on_base;
+    assert_eq!(check_red_on_base(t, base), Ok(()));
+
+    // Omitting `lock` defaults to MustFail (§27.8), which contradicts polarity(Lock) == MustPass.
+    let mut without_lock = base.clone();
+    assert_eq!(without_lock.remove(&R::Lock), Some(BasePolarity::MustPass));
+    assert!(check_red_on_base(t, &without_lock).is_err());
+
+    // Omitting roles whose polarity is MustFail still matches the template.
+    let mut only_lock = BTreeMap::new();
+    only_lock.insert(R::Lock, BasePolarity::MustPass);
+    assert_eq!(check_red_on_base(t, &only_lock), Ok(()));
+
+    // Unknown role keys are still rejected.
+    let mut extra_role = only_lock;
+    extra_role.insert(R::Demo, BasePolarity::MustFail);
+    assert!(check_red_on_base(t, &extra_role).is_err());
 }
