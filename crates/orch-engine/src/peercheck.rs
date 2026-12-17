@@ -640,6 +640,22 @@ pub struct HumanCheck {
     pub own_home: Option<String>,
 }
 
+impl HumanCheck {
+    /// The check for the manager running in this process: its uid, pid and home, and
+    /// operate only from a terminal's foreground group. No spawned groups yet.
+    #[must_use]
+    pub fn this_manager() -> Self {
+        Self {
+            // SAFETY: getuid has no preconditions.
+            my_uid: i64::from(unsafe { libc::getuid() }),
+            manager_spawned_pgids: BTreeSet::new(),
+            manager_pid: i64::from(std::process::id()),
+            require_foreground: true,
+            own_home: own_home(),
+        }
+    }
+}
+
 /// The verdict for a connection on the human socket (DESIGN.md §2.1, §18.1).
 ///
 /// deny: another uid; the peer or an ancestor is an agent CLI, sits in a manager-spawned
@@ -993,6 +1009,17 @@ mod tests {
         // SAFETY: geteuid has no preconditions.
         assert_eq!(id.uid, i64::from(unsafe { libc::geteuid() }));
         assert!(same_process(&id, &id));
+    }
+
+    #[test]
+    fn this_manager_checks_for_this_process_with_the_foreground_rule() {
+        let ck = HumanCheck::this_manager();
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(ck.my_uid, i64::from(unsafe { libc::getuid() }));
+        assert_eq!(ck.manager_pid, i64::from(std::process::id()));
+        assert!(ck.require_foreground);
+        assert!(ck.manager_spawned_pgids.is_empty());
+        assert_eq!(ck.own_home, own_home());
     }
 
     #[test]

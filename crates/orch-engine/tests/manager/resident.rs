@@ -2241,3 +2241,64 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
     assert_eq!(row(&f, CARD).state, "queued");
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), initial);
 }
+
+#[test]
+fn the_running_workers_groups_are_kept_for_the_peer_check() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let groups = resident.groups();
+    resident.step(&mut judge).unwrap();
+    assert!(groups.current().is_empty());
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    // Group 1 is never a worker's own; the manager ignores it.
+    pool.groups.borrow_mut().extend([
+        (attempt.clone(), 4242),
+        ("A-other".into(), 4343),
+        (attempt, 1),
+    ]);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(groups.current(), [4242].into());
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 0);
+    assert!(groups.current().is_empty());
+}
+
+#[test]
+fn the_peer_check_denies_a_peer_in_a_running_workers_group() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let check = resident.peer_check();
+    let (peer, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+    // SAFETY: getpgrp cannot fail.
+    let own = i64::from(unsafe { libc::getpgrp() });
+    let reason = format!("manager_spawned_pgid:pid={},pgid={own}", std::process::id());
+    resident.step(&mut judge).unwrap();
+    let before = check(&peer);
+    // This test is the manager, so its peer (itself) is denied either way.
+    assert_eq!(before.level, orch_engine::peercheck::PeerLevel::Deny);
+    assert!(!before.reasons.contains(&reason), "{:?}", before.reasons);
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    pool.groups.borrow_mut().push((attempt, own));
+    resident.step(&mut judge).unwrap();
+    assert!(check(&peer).reasons.contains(&reason));
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut judge).unwrap();
+    assert!(!check(&peer).reasons.contains(&reason));
+}

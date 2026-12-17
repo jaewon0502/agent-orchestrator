@@ -1,9 +1,9 @@
 //! One installation lock, one database writer, and owned claims for local
 //! workers. Only the manager thread may apply a completion or advance main.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use orch_store::{Connection, read, work};
@@ -20,8 +20,9 @@ use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, 
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
 use crate::human::handler::{self, Desk};
-use crate::human::server::{HumanServer, ServerOptions, Stopper};
+use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
 use crate::model::{Card, CardKind, CardState, kind_str};
+use crate::peercheck::HumanCheck;
 use crate::router::Offering;
 use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
 use crate::uxview::EngineFacts;
@@ -152,7 +153,30 @@ pub struct Resident<'a, P> {
     /// The human socket, once [`Resident::serve_humans`] bound it. Stopped before the lock
     /// goes.
     humans: Option<Humans>,
+    /// The process group of each running attempt whose worker reported one.
+    pgids: BTreeMap<String, i64>,
+    groups: Groups,
     _lock: ManagerLock,
+}
+
+/// The process groups of the workers the manager runs now, for the human socket's peer
+/// check (DESIGN.md §2.1; the reference's `_spawned_pgids`). A worker that left the
+/// manager's process tree is still known by its group. Updated after each step.
+#[derive(Clone, Debug, Default)]
+pub struct Groups(Arc<Mutex<BTreeSet<i64>>>);
+
+impl Groups {
+    #[must_use]
+    pub fn current(&self) -> BTreeSet<i64> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, groups: BTreeSet<i64>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = groups;
+    }
 }
 
 /// A resident's human socket: the server thread and the manager thread's end of its inbox.
@@ -275,8 +299,31 @@ impl<'a, P: Pool> Resident<'a, P> {
             binding_retry: BTreeMap::new(),
             stopping,
             humans: None,
+            pgids: BTreeMap::new(),
+            groups: Groups::default(),
             _lock: lock,
         })
+    }
+
+    /// The running workers' process groups, kept current after each step.
+    #[must_use]
+    pub fn groups(&self) -> Groups {
+        self.groups.clone()
+    }
+
+    /// The human socket's peer check for this manager (DESIGN.md §2.1): this process's
+    /// uid, pid and home, the foreground rule, and the running workers' groups read
+    /// again on each connection.
+    #[must_use]
+    pub fn peer_check(&self) -> PeerCheck {
+        let groups = self.groups.clone();
+        live_peer_check(HumanCheck::this_manager(), move || groups.current())
+    }
+
+    fn share_groups(&mut self) {
+        let running = &self.running;
+        self.pgids.retain(|id, _| running.contains_key(id));
+        self.groups.set(self.pgids.values().copied().collect());
     }
 
     /// Bind the installation's human socket (DESIGN.md §27.12) and answer it from now on:
@@ -390,6 +437,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.stopping = true;
         }
+        self.share_groups();
         self.publish();
         result
     }
@@ -495,6 +543,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if groups.is_empty() {
             return Ok(());
         }
+        self.pgids.extend(groups.iter().cloned());
         orch_store::write(&mut self.conn, |tx| {
             groups
                 .iter()
