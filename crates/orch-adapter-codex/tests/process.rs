@@ -443,6 +443,17 @@ fn supervision_wraps_only_turns_and_never_falls_back_after_an_error() {
     let f = Fixture::new();
     f.spec().check_login(TIME).unwrap();
     assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+
+    let already_stopped = Cancel::new();
+    already_stopped.cancel();
+    let cancelled =
+        f.spec()
+            .run_controlled("build", TIME, &already_stopped, Stop::default(), |_| {
+                panic!("cancelled worker started")
+            });
+    assert!(matches!(cancelled, Err(error) if error.reason == Failure::Timeout));
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+
     for (role, prompt) in [(Role::WorkspaceWrite, "build"), (Role::ReadOnly, "judge")] {
         let spec = LaunchSpec { role, ..f.spec() };
         let released = Cell::new(false);
