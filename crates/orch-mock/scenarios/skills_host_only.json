@@ -1,7 +1,7 @@
 {
   "about": "Screen 1 (U35, U42, §24.4): personal skills that plainly need host tools (a network or deploy command, an MCP server name, a credentials path) are marked 'cannot be used here' and the engine does not match them automatically, though they are confirmed and fit a web demo; the mark is a quality filter, not a security one, so they stay confirmed rather than disabled, and only the confirmed skill with no mark is applied (DESIGN.md §24.4 automatic exclusion and marking, §27.14 PersonalSkill.host_only_hint).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

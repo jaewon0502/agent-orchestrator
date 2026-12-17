@@ -307,12 +307,7 @@ pub fn content_id(diff: &[u8]) -> String {
         h.update(&out);
         h.update(end);
     }
-    let digest = h.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    format!("{CONTENT_ID_SCHEME}:{hex}")
+    format!("{CONTENT_ID_SCHEME}:{}", crate::hex::encode(&h.finalize()))
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {

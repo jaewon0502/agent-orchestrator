@@ -15,26 +15,32 @@
 //! A refusal is answered with the level's code and recorded through `on_refusal`, at most once
 //! a minute per (reason, op, agent). A handler that panics is answered `internal`, without the
 //! panic's text (it may quote paths or worker output).
+//!
+//! Difference from the reference: a refusal sends its `error.*` key alone, since §27.12 gives
+//! those keys no arguments. A `readonly` or `stop_only` peer still learns the reason and the
+//! agent from `ux_hello`, but a denied peer, closed after its one refusal, no longer hears which
+//! agent CLI it was found inside (the reference named it). Naming it again needs a contract
+//! change that gives `error.denied` a text argument.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES, Scalar,
-    TextOrigin, UxEvent,
+    ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES, TextOrigin,
+    UxEvent,
 };
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::wire::{
@@ -46,7 +52,7 @@ use crate::peercheck::{
     peer_identity, primary_reason, process_table,
 };
 
-/// How long a connection may stay silent between requests.
+/// How long the next request line may take to arrive whole, waiting for it included.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A refused peer gets one answer; it does not hold a slot for the full read timeout.
 pub const DENY_READ_TIMEOUT: Duration = Duration::from_secs(1);
@@ -54,11 +60,18 @@ pub const DENY_READ_TIMEOUT: Duration = Duration::from_secs(1);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at once; the next one is answered `busy` and closed.
 pub const MAX_CONNECTIONS: usize = 16;
+/// How long a stopping server waits for its connection threads (the reference's
+/// `close(timeout=5.0)`).
+pub const STOP_WAIT: Duration = Duration::from_secs(5);
 /// The same refusal is recorded at most this often.
 pub const REFUSAL_EVENT_INTERVAL: Duration = Duration::from_secs(60);
 const REFUSAL_KEYS_MAX: usize = 256;
 const NAME_MAX: usize = 40;
 const POLL: Duration = Duration::from_millis(200);
+/// Lines a streaming peer may have waiting for their answers. Only `ux_lease` belongs on a
+/// stream, one every 5 s (DESIGN.md §27.6); a peer this far ahead is not reading and is
+/// dropped.
+const STREAM_BACKLOG: usize = 64;
 
 /// `sun_path`'s size: a socket path must be shorter.
 #[cfg(target_os = "macos")]
@@ -100,10 +113,14 @@ impl PeerContext {
 }
 
 /// Printable characters only, at most [`NAME_MAX`], trimmed; `None` when nothing is left.
+/// Python's non-printable set: every `C*` and `Z*` category except the ASCII space.
+static NOT_PRINTABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{C}\p{Z}&&[^ ]]").expect("static pattern"));
+
 fn safe_name(s: &str) -> Option<String> {
     let kept: String = s
         .chars()
-        .filter(|c| *c == ' ' || !(c.is_control() || c.is_whitespace()))
+        .filter(|c| !NOT_PRINTABLE.is_match(c.encode_utf8(&mut [0; 4])))
         .take(NAME_MAX)
         .collect();
     let kept = kept.trim();
@@ -241,10 +258,79 @@ struct Shared {
     opts: ServerOptions,
     refusals: RefusalLog,
     stop: AtomicBool,
-    conns: AtomicUsize,
+    conns: Mutex<Conns>,
+    /// Signalled each time a connection gives its slot back.
+    conn_done: Condvar,
 }
 
-/// Asks a running server to stop: the accept loop and every connection end within a poll.
+impl Shared {
+    fn conns(&self) -> MutexGuard<'_, Conns> {
+        self.conns.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shuts every open connection down, which ends a read under way, then waits at most
+    /// `wait` for all of them to give their slots back.
+    fn end_conns(&self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        let mut conns = self.conns();
+        for conn in conns.open.values() {
+            let _ = conn.shutdown(Shutdown::Both);
+        }
+        while !conns.open.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            conns = self
+                .conn_done
+                .wait_timeout(conns, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// The open connections, so that a stop can end them.
+#[derive(Default)]
+struct Conns {
+    next_id: u64,
+    open: HashMap<u64, Arc<UnixStream>>,
+}
+
+/// One connection's slot, given back when dropped: by its thread as it ends, panicking or not,
+/// or with the thread's closure when the thread cannot start.
+struct ConnSlot {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl ConnSlot {
+    /// `None` when every slot is taken.
+    fn take(shared: &Arc<Shared>, conn: &Arc<UnixStream>) -> Option<Self> {
+        let mut conns = shared.conns();
+        if conns.open.len() >= shared.opts.max_connections {
+            return None;
+        }
+        let id = conns.next_id;
+        conns.next_id += 1;
+        conns.open.insert(id, Arc::clone(conn));
+        Some(Self {
+            shared: Arc::clone(shared),
+            id,
+        })
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.shared.conns().open.remove(&self.id);
+        self.shared.conn_done.notify_all();
+    }
+}
+
+/// Asks a running server to stop. The accept loop sees it within a poll, and `serve` then
+/// ends every open connection before it returns; a line read once the stop is asked for is
+/// not acted on.
 #[derive(Clone)]
 pub struct Stopper(Arc<Shared>);
 
@@ -278,21 +364,33 @@ impl HumanServer {
         prepare_socket_dir(dir)?;
         remove_stale_socket(path)?;
         let listener = bind_private(path)?;
+        Self::from_bound(path, listener, handler, opts)
+    }
+
+    /// Wraps a freshly bound listener once its socket file passes the check. The server, whose
+    /// `Drop` unlinks the file it recorded, exists only after that: a file that fails the
+    /// check is not known to be the socket we bound and is never removed on our account.
+    fn from_bound(
+        path: &Path,
+        listener: UnixListener,
+        handler: Arc<dyn Handler>,
+        opts: ServerOptions,
+    ) -> io::Result<Self> {
         let meta = std::fs::symlink_metadata(path)?;
-        let file_id = (meta.dev(), meta.ino());
+        verify_socket(&meta)?;
         let server = Self {
             path: path.to_path_buf(),
             listener,
-            file_id,
+            file_id: (meta.dev(), meta.ino()),
             shared: Arc::new(Shared {
                 handler,
                 opts,
                 refusals: RefusalLog::default(),
                 stop: AtomicBool::new(false),
-                conns: AtomicUsize::new(0),
+                conns: Mutex::default(),
+                conn_done: Condvar::new(),
             }),
         };
-        verify_socket(&meta)?;
         server.listener.set_nonblocking(true)?;
         Ok(server)
     }
@@ -309,9 +407,23 @@ impl HumanServer {
 
     /// Accepts connections until stopped; each is served on its own thread.
     ///
+    /// Before it returns (stopped, or stopping because the listener failed) it shuts every
+    /// open connection down, as the reference's `close` does (`src/orch/human/server.py:401`),
+    /// and waits up to [`STOP_WAIT`] for their threads. A thread still inside a handler call
+    /// then is left to finish that call alone: its connection is already shut, so its answer
+    /// is lost and it reads nothing more. Waiting without a limit would let one handler that
+    /// never returns hold the stop for good; the reference bounds its joins too.
+    ///
     /// # Errors
     /// The listener failing (not a peer going away).
     pub fn serve(&self) -> io::Result<()> {
+        let served = self.accept_until_stopped();
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.end_conns(STOP_WAIT);
+        served
+    }
+
+    fn accept_until_stopped(&self) -> io::Result<()> {
         while !self.shared.stop.load(Ordering::SeqCst) {
             if !poll_readable(self.listener.as_raw_fd(), POLL)? {
                 continue;
@@ -334,25 +446,22 @@ impl HumanServer {
             if conn.set_nonblocking(false).is_err() {
                 continue;
             }
-            let shared = Arc::clone(&self.shared);
-            if shared.conns.fetch_add(1, Ordering::SeqCst) >= shared.opts.max_connections {
-                shared.conns.fetch_sub(1, Ordering::SeqCst);
+            let conn = Arc::new(conn);
+            let Some(slot) = ConnSlot::take(&self.shared, &conn) else {
                 send_and_close(
                     &conn,
                     &error_line(UNKNOWN_ID, &WireError::new(ErrorCode::Busy)),
                 );
                 continue;
-            }
-            let spawned = std::thread::Builder::new()
+            };
+            // A thread that cannot start drops its closure, and the slot with it.
+            let _ = std::thread::Builder::new()
                 .name("orch-human-conn".into())
                 .spawn(move || {
-                    serve_conn(&shared, &conn);
+                    serve_conn(&slot.shared, &conn);
                     let _ = conn.shutdown(Shutdown::Both);
-                    shared.conns.fetch_sub(1, Ordering::SeqCst);
+                    drop(slot);
                 });
-            if spawned.is_err() {
-                self.shared.conns.fetch_sub(1, Ordering::SeqCst);
-            }
         }
         Ok(())
     }
@@ -434,9 +543,19 @@ pub fn prepare_socket_dir(dir: &Path) -> io::Result<()> {
 
 /// Removes a socket left by a manager that is gone. Anything else in the way is refused.
 ///
+/// The probe never waits, like the reference's (`remove_stale_socket`,
+/// `src/orch/human/server.py:289-311`): there `probe.settimeout(1.0)` makes CPython's socket
+/// non-blocking, and a Unix-domain connect then completes or fails at once on Linux and macOS,
+/// so the 1 s bound is never reached. A blocking connect is not bounded: Linux holds it while
+/// the listener's backlog is full, for a hung manager without end. Non-blocking, that is
+/// `WouldBlock`, which like every error but `ConnectionRefused` and `NotFound` means the
+/// socket may be live. macOS answers a full backlog with `ConnectionRefused` instead, so there
+/// such a socket counts as stale, as in the reference; the manager lock is what keeps a second
+/// manager from getting this far.
+///
 /// # Errors
 /// `AlreadyExists` for a file that is not a socket, `PermissionDenied` for another user's
-/// socket, `AddrInUse` for a socket that still answers.
+/// socket, `AddrInUse` for a socket that still answers or may be live.
 pub fn remove_stale_socket(path: &Path) -> io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -452,8 +571,8 @@ pub fn remove_stale_socket(path: &Path) -> io::Result<()> {
     if meta.uid() != euid() {
         return Err(refused("the socket in the way belongs to another user"));
     }
-    match UnixStream::connect(path) {
-        Ok(_) => Err(io::Error::new(
+    match connect_nonblocking(path) {
+        Ok(()) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "another manager answers on the socket",
         )),
@@ -477,14 +596,70 @@ pub fn remove_stale_socket(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Connects a fresh non-blocking socket to `path` and closes it: `Ok` when a listener took
+/// the connection.
+fn connect_nonblocking(path: &Path) -> io::Result<()> {
+    // SAFETY: all zeroes is a valid sockaddr_un.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(invalid("socket path does not fit sun_path"));
+    }
+    addr.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).map_err(|_| invalid("AF_UNIX"))?;
+    for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = libc::c_char::from_ne_bytes([*src]);
+    }
+    let len = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_un>())
+        .map_err(|_| invalid("sockaddr_un"))?;
+    // Linux sets close-on-exec with the socket; macOS has no SOCK_CLOEXEC and sets it right
+    // after, as std does for its own sockets there.
+    #[cfg(target_os = "linux")]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let kind = libc::SOCK_STREAM;
+    // SAFETY: socket takes no pointers; the descriptor it returns is owned at once below.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let sock = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: F_SETFD on a descriptor we own.
+        if unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    sock.set_nonblocking(true)?;
+    let addr_ptr = (&raw const addr).cast::<libc::sockaddr>();
+    // SAFETY: `addr_ptr` points to a valid sockaddr_un of `len` bytes, alive for the call.
+    let rc = unsafe { libc::connect(sock.as_raw_fd(), addr_ptr, len) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The umask is the process's: two binds on different threads must not interleave their
+/// swaps, or the later restore puts the other bind's `077` back for good.
+static UMASK: Mutex<()> = Mutex::new(());
+
 /// Binds under umask `077`, so the socket is never open to others, then sets `0600`.
 fn bind_private(path: &Path) -> io::Result<UnixListener> {
-    // SAFETY: umask only swaps the process's file-creation mask; it is restored right after.
-    // Files other threads create meanwhile keep at most their owner bits.
-    let old = unsafe { libc::umask(0o077) };
-    let bound = UnixListener::bind(path);
-    // SAFETY: as above.
-    unsafe { libc::umask(old) };
+    let bound = {
+        let _umask = UMASK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: umask only swaps the process's file-creation mask; it is restored right
+        // after. Files other threads create meanwhile keep at most their owner bits.
+        let old = unsafe { libc::umask(0o077) };
+        let bound = UnixListener::bind(path);
+        // SAFETY: as above.
+        unsafe { libc::umask(old) };
+        bound
+    };
     let listener = bound?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
@@ -535,9 +710,16 @@ enum ReadError {
 }
 
 impl LineReader {
-    /// The next line with its newline, `None` at end of stream.
-    fn next(&mut self, r: &mut impl Read) -> Result<Option<Vec<u8>>, ReadError> {
+    /// The next line with its newline, `None` at end of stream. With a `deadline` the whole
+    /// line must be in by then: each read waits only for the time left, so a stuck client
+    /// that sends a byte now and then cannot hold the connection open past it.
+    fn next(
+        &mut self,
+        conn: &UnixStream,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
         let mut chunk = [0u8; 65536];
+        let mut r = conn;
         loop {
             if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
                 if i + 1 > MAX_MESSAGE_BYTES {
@@ -547,6 +729,12 @@ impl LineReader {
             }
             if self.buf.len() >= MAX_MESSAGE_BYTES {
                 return Err(ReadError::TooLarge);
+            }
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || conn.set_read_timeout(Some(left)).is_err() {
+                    return Err(ReadError::Io);
+                }
             }
             match r.read(&mut chunk) {
                 Ok(0) => return Ok(None),
@@ -585,7 +773,7 @@ fn serve_conn(shared: &Shared, conn: &UnixStream) {
     let mut reader = LineReader::default();
     let mut w = conn;
     while !shared.stop.load(Ordering::SeqCst) {
-        let line = match reader.next(&mut &*conn) {
+        let line = match reader.next(conn, Instant::now().checked_add(read_timeout)) {
             Ok(Some(l)) => l,
             Ok(None) | Err(ReadError::Io) => return,
             Err(ReadError::TooLarge) => {
@@ -596,6 +784,11 @@ fn serve_conn(shared: &Shared, conn: &UnixStream) {
                 return;
             }
         };
+        // The stop may have come while this read waited, and Linux still hands out what
+        // was queued before the shutdown: a line read now is not acted on.
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
         match handle_line(shared, &line, &peer) {
             Outcome::Line(l) => {
                 if w.write_all(&l).is_err() {
@@ -639,13 +832,23 @@ fn stream(
     if read_half.set_read_timeout(None).is_err() {
         return;
     }
-    let (tx, rx) = mpsc::channel::<FromPeer>();
+    // Bounded, and neither side waits on the other: a peer whose lines pile up faster than
+    // the writer answers them (it sends but does not read) is dropped rather than queued
+    // without end, and the writer, with the event source behind it, never blocks on it.
+    let (tx, rx) = mpsc::sync_channel::<FromPeer>(STREAM_BACKLOG);
     let reader_thread = std::thread::Builder::new()
         .name("orch-human-lease".into())
         .spawn(move || {
-            let mut r = &read_half;
+            let send = |msg: FromPeer| match tx.try_send(msg) {
+                Ok(()) => true,
+                Err(mpsc::TrySendError::Full(_)) => {
+                    let _ = read_half.shutdown(Shutdown::Both);
+                    false
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            };
             loop {
-                let msg = match reader.next(&mut r) {
+                let msg = match reader.next(&read_half, None) {
                     Ok(Some(line)) => match decode_request(&line) {
                         Ok(Request {
                             id,
@@ -654,12 +857,12 @@ fn stream(
                         }) => FromPeer::Lease(id),
                         Ok(req) => FromPeer::Reply(error_line(
                             &req.id,
-                            &WireError::with_field(ErrorCode::BadRequest, "op"),
+                            &WireError::new(ErrorCode::BadRequest),
                         )),
                         Err(e) => FromPeer::Reply(error_line(UNKNOWN_ID, &e)),
                     },
                     Err(ReadError::TooLarge) => {
-                        let _ = tx.send(FromPeer::Reply(error_line(
+                        let _ = send(FromPeer::Reply(error_line(
                             UNKNOWN_ID,
                             &WireError::new(ErrorCode::TooLarge),
                         )));
@@ -668,7 +871,7 @@ fn stream(
                     Ok(None) | Err(ReadError::Io) => FromPeer::Closed,
                 };
                 let closed = matches!(msg, FromPeer::Closed);
-                if tx.send(msg).is_err() || closed {
+                if !send(msg) || closed {
                     return;
                 }
             }
@@ -766,25 +969,11 @@ const fn refusal_code(level: PeerLevel) -> ErrorCode {
     }
 }
 
-/// The refusal for a level: its code, the reason code as an argument and the agent's name as
-/// external text.
-fn refusal_error(peer: &PeerContext) -> WireError {
-    let mut e = WireError::new(refusal_code(peer.level));
-    e.message
-        .args
-        .insert("reason".into(), Scalar::Str(peer.reason().to_string()));
-    if let Some(agent) = &peer.agent {
-        e.message.text_args.insert(
-            "agent".into(),
-            DisplayText::new(agent.clone(), TextOrigin::External),
-        );
-    }
-    e
-}
-
+/// The refusal for a level: its code and key alone, as `error.*` keys take no arguments
+/// (DESIGN.md §27.12). The reason and the agent's name reach the peer in the `ux_hello` answer.
 fn refuse(shared: &Shared, id: &str, op: Option<UxOp>, peer: &PeerContext) -> Vec<u8> {
     note_refusal(shared, op, peer, Instant::now());
-    error_line(id, &refusal_error(peer))
+    error_line(id, &WireError::new(refusal_code(peer.level)))
 }
 
 fn note_refusal(shared: &Shared, op: Option<UxOp>, peer: &PeerContext, now: Instant) {
@@ -814,8 +1003,8 @@ fn internal() -> WireError {
     WireError::new(ErrorCode::Internal)
 }
 
-fn bad(field: &str) -> WireError {
-    WireError::with_field(ErrorCode::BadRequest, field)
+fn bad() -> WireError {
+    WireError::new(ErrorCode::BadRequest)
 }
 
 fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext) -> Outcome {
@@ -828,7 +1017,7 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext) -> Outcome {
         UxOp::Query => {
             let name = match req.args.get("name") {
                 Some(Value::String(n)) if QUERIES.contains(&n.as_str()) => n.as_str(),
-                _ => return Outcome::Line(error_line(id, &bad("name"))),
+                _ => return Outcome::Line(error_line(id, &bad())),
             };
             let mut args = req.args.clone();
             args.remove("name");
@@ -838,7 +1027,7 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext) -> Outcome {
             let action: ActionRequest =
                 match serde_json::from_value(Value::Object(req.args.clone())) {
                     Ok(a) => a,
-                    Err(_) => return Outcome::Line(error_line(id, &bad("action"))),
+                    Err(_) => return Outcome::Line(error_line(id, &bad())),
                 };
             let request_id = action.request_id.clone();
             let result = call(&|| {
@@ -871,13 +1060,13 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext) -> Outcome {
 }
 
 fn hello(args: &Map<String, Value>, peer: &PeerContext) -> Result<Value, WireError> {
-    if let Some(k) = args.keys().find(|k| k.as_str() != "contract_version") {
-        return Err(bad(if k.len() <= NAME_MAX { k } else { "args" }));
+    if args.keys().any(|k| k.as_str() != "contract_version") {
+        return Err(bad());
     }
     let theirs = match args.get("contract_version") {
         None => None,
         Some(Value::String(v)) => Some(v.as_str()),
-        Some(_) => return Err(bad("contract_version")),
+        Some(_) => return Err(bad()),
     };
     let mut result = json!({
         "protocol": PROTOCOL_VERSION,
@@ -895,23 +1084,23 @@ fn hello(args: &Map<String, Value>, peer: &PeerContext) -> Result<Value, WireErr
 }
 
 fn subscribe_args(args: &Map<String, Value>) -> Result<(Option<i64>, bool), WireError> {
-    if let Some(k) = args
+    if args
         .keys()
-        .find(|k| !matches!(k.as_str(), "since_seq" | "lease"))
+        .any(|k| !matches!(k.as_str(), "since_seq" | "lease"))
     {
-        return Err(bad(if k.len() <= NAME_MAX { k } else { "args" }));
+        return Err(bad());
     }
     let since_seq = match args.get("since_seq") {
         None | Some(Value::Null) => None,
         Some(v) => match v.as_i64() {
             Some(n) if n >= 0 && !v.is_f64() => Some(n),
-            _ => return Err(bad("since_seq")),
+            _ => return Err(bad()),
         },
     };
     let lease = match args.get("lease") {
         None => false,
         Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(bad("lease")),
+        Some(_) => return Err(bad()),
     };
     Ok((since_seq, lease))
 }
@@ -968,9 +1157,34 @@ mod tests {
         }
     }
 
+    /// A source with a bug: dropping it panics.
+    struct Bomb;
+
+    impl EventSource for Bomb {
+        fn next(&mut self, wait: Duration) -> Option<UxEvent> {
+            std::thread::sleep(wait.min(Duration::from_millis(20)));
+            None
+        }
+
+        fn renew_lease(&mut self) -> bool {
+            false
+        }
+    }
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("source bug");
+        }
+    }
+
+    /// The `since_seq` that makes [`Fake`] hand out a [`Bomb`].
+    const BOMB_SEQ: i64 = 666;
+
     #[derive(Default)]
     struct Fake {
         acts: AtomicI64,
+        /// Counts the slow query's starts and ends: 1 while one runs, 2 once it is done.
+        slow: AtomicI64,
     }
 
     impl Handler for Fake {
@@ -983,6 +1197,12 @@ mod tests {
             match name {
                 "snapshot" => Ok(json!({"seq": 7})),
                 "peek" if args.contains_key("boom") => panic!("leaks /secret/path"),
+                "peek" if args.contains_key("slow") => {
+                    self.slow.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(500));
+                    self.slow.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({}))
+                }
                 "raw_log" => Ok(json!({"text": "x".repeat(MAX_MESSAGE_BYTES)})),
                 _ => Err(WireError::new(ErrorCode::NotFound)),
             }
@@ -1012,6 +1232,9 @@ mod tests {
             lease: bool,
             _: &PeerContext,
         ) -> Result<Box<dyn EventSource>, WireError> {
+            if since_seq == Some(BOMB_SEQ) {
+                return Ok(Box::new(Bomb));
+            }
             Ok(Box::new(Ticks {
                 n: since_seq.unwrap_or(0),
                 lease,
@@ -1031,6 +1254,7 @@ mod tests {
         stopper: Stopper,
         thread: Option<std::thread::JoinHandle<HumanServer>>,
         refusals: Arc<Mutex<Vec<Refusal>>>,
+        fake: Arc<Fake>,
     }
 
     impl Running {
@@ -1050,7 +1274,8 @@ mod tests {
             opts.on_refusal = Some(Box::new(move |r: &Refusal| {
                 seen.lock().unwrap().push(r.clone())
             }));
-            let server = HumanServer::bind(&path, Arc::new(Fake::default()), opts).unwrap();
+            let fake = Arc::new(Fake::default());
+            let server = HumanServer::bind(&path, Arc::clone(&fake) as _, opts).unwrap();
             let stopper = server.stopper();
             let thread = std::thread::spawn(move || {
                 server.serve().unwrap();
@@ -1062,6 +1287,7 @@ mod tests {
                 stopper,
                 thread: Some(thread),
                 refusals,
+                fake,
             }
         }
 
@@ -1070,6 +1296,20 @@ mod tests {
             c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let r = BufReader::new(c.try_clone().unwrap());
             (c, r)
+        }
+
+        /// Whether a new connection gets a slot: a busy server answers at once, unasked.
+        fn has_slot(&self) -> bool {
+            let c = UnixStream::connect(&self.path).unwrap();
+            // A busy server may have answered and closed already, and macOS then refuses
+            // the option (EINVAL): that connection got no slot.
+            if c.set_read_timeout(Some(Duration::from_millis(300)))
+                .is_err()
+            {
+                return false;
+            }
+            let mut s = String::new();
+            !matches!(BufReader::new(c).read_line(&mut s), Ok(n) if n > 0)
         }
 
         /// The stopped server and the directory holding its socket.
@@ -1092,9 +1332,16 @@ mod tests {
         serde_json::from_str(&s).unwrap()
     }
 
+    /// The server ended the connection without answering. Linux reports a reset instead of
+    /// the end of the stream when the server closed with bytes it had not read, such as an
+    /// action line cut short by the stop.
     fn at_eof(r: &mut BufReader<UnixStream>) -> bool {
         let mut s = String::new();
-        matches!(r.read_line(&mut s), Ok(0))
+        match r.read_line(&mut s) {
+            Ok(0) => true,
+            Err(e) => e.kind() == io::ErrorKind::ConnectionReset && s.is_empty(),
+            Ok(_) => false,
+        }
     }
 
     #[test]
@@ -1128,6 +1375,11 @@ mod tests {
             Some("Codex[31m")
         );
         assert_eq!(safe_name("\u{7}\t"), None);
+        // Format, private-use, unassigned and non-ASCII spaces are not printable.
+        assert_eq!(
+            safe_name("Co\u{202e}dex\u{200b}\u{e000}\u{378}\u{a0}x").as_deref(),
+            Some("Codexx")
+        );
         assert_eq!(safe_name(&"a".repeat(50)).unwrap().len(), NAME_MAX);
     }
 
@@ -1214,8 +1466,10 @@ mod tests {
         );
         let v = ask(&mut c, &mut r, r#"{"v":1,"id":"l","op":"ux_lease"}"#);
         assert_eq!(v["error"]["code"], "conflict");
-        // A line over the cap ends the connection.
-        c.write_all(&vec![b'a'; MAX_MESSAGE_BYTES + 1]).unwrap();
+        // A line over the cap ends the connection. Exactly the cap with no newline is
+        // already over it, and the server reads every byte before it closes, so the
+        // write cannot race the close (macOS fails a write after it).
+        c.write_all(&vec![b'a'; MAX_MESSAGE_BYTES]).unwrap();
         let v = read(&mut r);
         assert_eq!(v["error"]["code"], "too_large");
         assert!(at_eof(&mut r));
@@ -1235,13 +1489,15 @@ mod tests {
         assert_eq!(v["ok"], true);
         let v = ask(&mut c, &mut r, &act_line("a", "stop"));
         assert_eq!(v["error"]["code"], "readonly");
-        assert_eq!(v["error"]["message"]["key"], "error.readonly");
-        assert_eq!(v["error"]["message"]["args"]["reason"], "agent_host_app");
         assert_eq!(
-            v["error"]["message"]["text_args"]["agent"]["text"],
-            "Codex[31m"
+            v["error"]["message"],
+            json!({"key": "error.readonly", "args": {}, "text_args": {}})
         );
-        assert_eq!(v["error"]["message"]["text_args"]["agent"]["tainted"], true);
+        // The reason and the agent's name come with hello instead.
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
+        assert_eq!(v["result"]["reason"], "agent_host_app");
+        assert_eq!(v["result"]["agent"]["text"], "Codex[31m");
+        assert_eq!(v["result"]["agent"]["tainted"], true);
         let v = ask(&mut c, &mut r, &act_line("a2", "stop"));
         assert_eq!(v["error"]["code"], "readonly");
         let recs = s.refusals.lock().unwrap().clone();
@@ -1283,6 +1539,26 @@ mod tests {
     }
 
     #[test]
+    fn a_trickled_line_is_cut_off_at_the_read_timeout() {
+        // `Running` reads with a 2 s timeout. A stuck client that sends a byte now and then,
+        // each well inside the timeout but never a whole line, is still closed by then.
+        let s = Running::start(PeerLevel::Operate, 4);
+        let (c, mut r) = s.connect();
+        let mut w = c.try_clone().unwrap();
+        let trickle = std::thread::spawn(move || {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(6) && w.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let t = Instant::now();
+        assert!(at_eof(&mut r), "a trickling connection is kept open");
+        assert!(t.elapsed() < Duration::from_secs(4));
+        trickle.join().unwrap();
+        s.stop();
+    }
+
+    #[test]
     fn busy_past_the_connection_limit() {
         let s = Running::start(PeerLevel::Operate, 1);
         let (mut c, mut r) = s.connect();
@@ -1297,6 +1573,29 @@ mod tests {
         let (mut c3, mut r3) = s.connect();
         let v = ask(&mut c3, &mut r3, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
         assert_eq!(v["ok"], true);
+        s.stop();
+    }
+
+    #[test]
+    fn a_connection_that_panics_gives_its_slot_back() {
+        let s = Running::start(PeerLevel::Operate, 1);
+        let (mut c, mut r) = s.connect();
+        let v = ask(
+            &mut c,
+            &mut r,
+            &format!(r#"{{"v":1,"id":"s","op":"ux_subscribe","args":{{"since_seq":{BOMB_SEQ}}}}}"#),
+        );
+        assert_eq!(v["result"]["subscribed"], true);
+        // Leaving ends the stream; dropping the source then panics on the connection's thread.
+        drop((c, r));
+        let t = Instant::now();
+        while !s.has_slot() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the connection that panicked kept its slot"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
         s.stop();
     }
 
@@ -1346,6 +1645,50 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_peer_that_outpaces_its_answers_is_dropped() {
+        // A stuck subscriber keeps sending lines but never reads: the answers back up behind
+        // the events, and the peer is dropped instead of having them queued without end.
+        // One slot, so that the slot coming back shows the server ended the connection.
+        let s = Running::start(PeerLevel::Operate, 1);
+        let (mut c, mut r) = s.connect();
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"s","op":"ux_subscribe"}"#);
+        assert_eq!(v["result"]["subscribed"], true);
+        c.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+        let lines = b"{\"v\":1,\"id\":\"q\",\"op\":\"ux_hello\"}\n".repeat(16);
+        let t = Instant::now();
+        let err = loop {
+            match c.write_all(&lines) {
+                Ok(()) => {
+                    assert!(
+                        t.elapsed() < Duration::from_secs(5),
+                        "the server keeps taking lines from a peer that does not read"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => break e,
+            }
+        };
+        // A server that only stopped reading would let our own write timeout end the loop.
+        assert!(
+            !matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "the write timed out instead of finding the connection closed: {err:?}"
+        );
+        let t = Instant::now();
+        while !s.has_slot() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the dropped peer kept its slot"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop((c, r));
+        s.stop();
+    }
+
+    #[test]
     fn socket_file_is_private_and_cleaned_up() {
         let s = Running::start(PeerLevel::Operate, 4);
         let path = s.path.clone();
@@ -1369,6 +1712,141 @@ mod tests {
         assert!(path.exists());
         drop(server);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_stopped_server_closes_its_connections_and_acts_on_nothing_more() {
+        // Team B's repro on PR #49: an action's last byte arrives after serve() has returned
+        // and the socket file is gone.
+        let s = Running::start(PeerLevel::Operate, 4);
+        let (path, fake) = (s.path.clone(), Arc::clone(&s.fake));
+        let (mut c, mut r) = s.connect();
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
+        assert_eq!(v["ok"], true);
+        c.write_all(act_line("a", "pause").as_bytes()).unwrap();
+        let t = Instant::now();
+        let (server, _dir) = s.stop();
+        // Within a poll, not after the connection's read timeout (2 s here).
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        drop(server);
+        assert!(!path.exists());
+        let _ = c.write_all(b"\n"); // fails if the connection is already shut
+        let t = Instant::now();
+        assert!(at_eof(&mut r));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(fake.acts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_idle_connection_ends_with_the_stop_and_a_later_request_is_not_acted_on() {
+        // Team B's second case on PR #49: a connection with nothing pending when the stop
+        // came, then a whole request once serve() has returned.
+        let s = Running::start(PeerLevel::Operate, 4);
+        let fake = Arc::clone(&s.fake);
+        let (mut c, mut r) = s.connect();
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
+        assert_eq!(v["ok"], true);
+        let t = Instant::now();
+        let (server, _dir) = s.stop();
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        drop(server);
+        let _ = c.write_all(act_line("a", "pause").as_bytes());
+        let _ = c.write_all(b"\n");
+        assert!(at_eof(&mut r));
+        assert_eq!(fake.acts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_line_finished_after_the_stop_is_not_acted_on() {
+        let s = Running::start(PeerLevel::Operate, 4);
+        let fake = Arc::clone(&s.fake);
+        let (mut c, mut r) = s.connect();
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
+        assert_eq!(v["ok"], true);
+        c.write_all(act_line("a", "pause").as_bytes()).unwrap();
+        // The line ends before the accept loop sees the stop: it looks once a poll.
+        s.stopper.stop();
+        let _ = c.write_all(b"\n");
+        assert!(at_eof(&mut r));
+        s.stop();
+        assert_eq!(fake.acts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn serve_returns_once_its_connection_threads_are_done() {
+        let s = Running::start(PeerLevel::Operate, 4);
+        let fake = Arc::clone(&s.fake);
+        let (mut c, _r) = s.connect();
+        c.write_all(
+            b"{\"v\":1,\"id\":\"q\",\"op\":\"ux_query\",\"args\":{\"name\":\"peek\",\"slow\":1}}\n",
+        )
+        .unwrap();
+        let t = Instant::now();
+        while fake.slow.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (server, _dir) = s.stop();
+        // The handler call under way when the stop came has ended, and so has its thread.
+        assert_eq!(fake.slow.load(Ordering::SeqCst), 2);
+        assert!(server.shared.conns().open.is_empty());
+    }
+
+    #[test]
+    fn a_socket_file_that_fails_the_check_is_left_alone() {
+        let dir = tempfile::Builder::new()
+            .prefix("hs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("orch.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // Something else now sits where the socket was bound.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"not ours").unwrap();
+        let opts = ServerOptions::new(Arc::new(|_: &UnixStream| {
+            ctx(PeerLevel::Operate, &[], None)
+        }));
+        let err = HumanServer::from_bound(&path, listener, Arc::new(Fake::default()), opts)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn concurrent_binds_leave_the_umask_as_it_was() {
+        /// Sets the mask under the lock binds take; the old one is returned.
+        fn set(mask: libc::mode_t) -> libc::mode_t {
+            let _binds = UMASK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // SAFETY: umask only swaps the process's file-creation mask.
+            unsafe { libc::umask(mask) }
+        }
+        /// Puts the process's mask back however the test ends, a bind that panics included:
+        /// the other tests in this process create files under it.
+        struct Restore(libc::mode_t);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set(self.0);
+            }
+        }
+        // A mask other than the bind's `077`, so a swap left undone shows.
+        let _restore = Restore(set(0o022));
+        let dir = tempfile::Builder::new()
+            .prefix("hs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let dir = dir.path();
+                scope.spawn(move || {
+                    for i in 0..100 {
+                        drop(bind_private(&dir.join(format!("{t}-{i}.sock"))).unwrap());
+                    }
+                });
+            }
+        });
+        assert_eq!(set(0o022), 0o022);
     }
 
     #[test]
@@ -1403,7 +1881,21 @@ mod tests {
         );
         std::fs::remove_file(&file).unwrap();
         drop(UnixListener::bind(&file).unwrap()); // leaves a socket nobody answers
-        remove_stale_socket(&file).unwrap();
+        // A child that another test thread forks holds a copy of the listener until it
+        // execs, and until then the socket still answers. Wait that out; a socket that
+        // keeps answering still fails. Each try leaves one unaccepted connection, so stay
+        // well under the listen backlog: macOS refuses connections to a full backlog, and
+        // a refusal reads as a stale socket.
+        let mut tries = 0;
+        loop {
+            match remove_stale_socket(&file) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < 30 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                done => break done.unwrap(),
+            }
+        }
         assert!(!file.exists());
         remove_stale_socket(&file).unwrap();
 
@@ -1412,6 +1904,28 @@ mod tests {
             check_socket_path(&long).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn a_socket_with_a_full_backlog_is_live_and_not_waited_on() {
+        let dir = tempfile::Builder::new()
+            .prefix("hs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("orch.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // A manager that accepts nothing. On Linux one connection fills a backlog of 0, and a
+        // blocking connect then waits until the backlog drains: for a hung manager, never.
+        // macOS reads 0 as its default backlog, so there the probe just connects.
+        // SAFETY: listen on our own listening socket only sets its backlog.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _queued = UnixStream::connect(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let probed = path.clone();
+        std::thread::spawn(move || tx.send(remove_stale_socket(&probed).map_err(|e| e.kind())));
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(got, Ok(Err(io::ErrorKind::AddrInUse)));
+        assert!(path.exists());
     }
 
     #[test]

@@ -526,6 +526,22 @@ pub fn list_events(
     query(conn, &sql, &refs, event)
 }
 
+// ------------------------------------------------------------------------------------ merges
+
+/// Merges that reached main at or after `since` (`Counters.merged_today`, DESIGN.md §27.3).
+///
+/// # Errors
+/// A database failure.
+pub fn merged_since(conn: &Connection, since: f64) -> Result<i64, StoreError> {
+    let n = query_one(
+        conn,
+        "SELECT COUNT(*) FROM merges WHERE status = 'merged' AND merged_at >= ?",
+        &[&since],
+        |row| Ok(row.get::<_, i64>(0)?),
+    )?;
+    Ok(n.unwrap_or(0))
+}
+
 // ------------------------------------------------------------------------------------- stops
 
 /// One `stops` row.

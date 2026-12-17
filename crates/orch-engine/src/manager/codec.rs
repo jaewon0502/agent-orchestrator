@@ -7,7 +7,6 @@ use orch_store::read::{CardRow, GoalRow};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::criteria::{DoneCriterion, Expect};
 use crate::model::{
@@ -79,8 +78,7 @@ pub fn spec_to_value(spec: &CardSpec) -> Value {
 /// fingerprint.
 #[must_use]
 pub fn spec_sha256(spec: &CardSpec) -> String {
-    let digest = Sha256::digest(dumps(&spec_to_value(spec)).as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    crate::hex::sha256(dumps(&spec_to_value(spec)))
 }
 
 fn text_list(v: &Value, key: &str) -> Result<Vec<String>, String> {

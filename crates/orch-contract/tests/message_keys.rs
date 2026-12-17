@@ -69,20 +69,24 @@ fn the_variant_name_is_the_key_in_upper_camel_case() {
 #[test]
 fn arg_names_are_sorted_and_args_never_carry_person_model_or_worker_text() {
     // §27.12: `args` carry engine values only; paths, routes, selectors, test names, field names,
-    // stub names, lineage names, matched words and proof-step subjects travel as `text_args`.
-    const TEXT: [&str; 13] = [
+    // stub names, lineage names, package names and version specs, the person's branch names,
+    // matched words and proof-step subjects travel as `text_args`.
+    const TEXT: [&str; 16] = [
+        "branch",
         "edges",
         "failed_test",
         "field_from",
         "field_to",
         "file",
         "lineage",
+        "package",
         "path",
         "route",
         "selector",
         "states_path",
         "step",
         "stub",
+        "version_spec",
         "words",
     ];
     for k in MessageKey::ALL {
@@ -222,7 +226,7 @@ fn keys_of_one_family_take_the_argument_sets_the_design_gives_them() {
     // added name. Each family below is one wording per value with the same facts, so its
     // members share one argument set (design-keys section 3).
     type Set = (&'static [&'static str], &'static [&'static str]);
-    let families: [(&str, Set); 8] = [
+    let families: [(&str, Set); 7] = [
         ("stage.not_run.", (&[], &[])),
         ("proof.how.not_run.", (&["sha"], &[])),
         ("diagnosis.check.not_run.", (&["attempt"], &[])),
@@ -233,7 +237,6 @@ fn keys_of_one_family_take_the_argument_sets_the_design_gives_them() {
         ),
         ("prepare.detail.guardrail_failed.", (&["rule_id"], &[])),
         ("lesson.setup.", (&[], &[])),
-        ("brief.landing.done_", (&["ref"], &[])),
     ];
     for (prefix, want) in families {
         let members = suffixes(prefix);
@@ -245,6 +248,72 @@ fn keys_of_one_family_take_the_argument_sets_the_design_gives_them() {
     assert_eq!(
         suffixes("brief.landing.done_"),
         BTreeSet::from(["branch", "draft_pr", "main"])
+    );
+    // The engine names the branch it made (`orch/G3`) as the engine value `ref`; the person's
+    // default branch can have any name (§25.6, §30 X2), so it is the person's text `branch`
+    // (§27.12), on the modal and on every result that names it.
+    for k in ["brief.landing.done_branch", "brief.landing.done_draft_pr"] {
+        assert_eq!(arg_set(k), (&["ref"][..], &[][..]), "{k}");
+    }
+    assert_eq!(
+        arg_set("brief.item.landed"),
+        (&["goal_id", "ref"][..], &[][..])
+    );
+    for k in ["confirm.landing.branch", "confirm.landing.draft_pr"] {
+        assert_eq!(arg_set(k), (&["commits", "ref"][..], &[][..]), "{k}");
+    }
+    assert_eq!(
+        arg_set("confirm.landing.main"),
+        (&["commits"][..], &["branch"][..])
+    );
+    assert_eq!(
+        arg_set("brief.landing.done_main"),
+        (&[][..], &["branch"][..])
+    );
+    assert_eq!(
+        arg_set("brief.item.landed_main"),
+        (&["goal_id"][..], &["branch"][..])
+    );
+    // A package to-do says what changes in its key, one per `PackageChange` (`add` is the plain
+    // `.title`), and names the worker's requirement as text.
+    for base in ["todo.package_request", "todo.package_auto_installed"] {
+        let want: BTreeSet<String> = PackageChange::ALL
+            .iter()
+            .map(|c| match c {
+                PackageChange::Add => "title".to_owned(),
+                c => format!("{}.title", c.as_str()),
+            })
+            .collect();
+        let have: BTreeSet<String> = suffixes(&format!("{base}."))
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(have, want, "{base}");
+        for m in want {
+            assert_eq!(
+                arg_set(&format!("{base}.{m}")),
+                (&["card_id"][..], &["package"][..]),
+                "{base}.{m}"
+            );
+        }
+    }
+    // Format matched or not is the wording, not a fact (§25.6 '형식 맞음').
+    assert_eq!(
+        arg_set("proof.title.limit_check_submission"),
+        arg_set("proof.title.limit_check_format_mismatch")
+    );
+    // The package change and the format result are in the key, and the TUI draws the ecosystem
+    // from `TodoItem.package`: no key sends them as args.
+    for k in MessageKey::ALL {
+        for n in ["change", "ecosystem", "format_ok"] {
+            assert!(!k.args().contains(&n), "{}: {n}", k.as_str());
+        }
+    }
+    // The notice after undoing a goal landed on its branch names the branch as the landing did
+    // (U32 ②).
+    assert_eq!(
+        arg_set("brief.landing.reverted_branch"),
+        arg_set("brief.landing.done_branch")
     );
     // A problem and its fix print the same facts (`Blocker`, the doctor's findings).
     for c in suffixes("onboard.fix.") {

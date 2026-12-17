@@ -199,6 +199,10 @@ def test_goal_add_by_repo_id(world: World) -> None:
     first = world.ok(m, "goal_add", {"repo": str(world.source), "prompt": "하나"})
     again = world.ok(m, "goal_add", {"repo": first["repo_id"], "prompt": "둘"})
     assert again["repo_id"] == first["repo_id"] and again["goal_id"] != first["goal_id"]
+    if again.get("pending"):
+        # The import outlasted IMPORT_WAIT_S (a loaded machine): the goal row is written when
+        # it ends. The manager clock does not move while it runs.
+        world.drive(m, lambda: store.get_goal(m.conn, again["goal_id"]) is not None, timeout=30, step=0.0)
     assert store.get_goal(m.conn, again["goal_id"]).repo_id == first["repo_id"]
     missing = world.op(m, "goal_add", {"repo": "R99", "prompt": "셋"})
     assert not missing.ok and missing.error.code == ErrorCode.NOT_FOUND.value
