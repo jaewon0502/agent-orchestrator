@@ -21,14 +21,14 @@ fn installation() -> TempDir {
     dir
 }
 
-fn listener(root: &Path) -> UnixListener {
+fn prepare_socket_path(root: &Path) -> PathBuf {
     let socket = human_socket(root);
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(socket.parent().unwrap())
         .unwrap();
-    UnixListener::bind(socket).unwrap()
+    socket
 }
 
 fn store(root: &Path) -> orch_store::Connection {
@@ -74,7 +74,7 @@ fn serve<T>(
     respond: impl FnOnce(Value) -> Value + Send,
     run: impl FnOnce() -> T,
 ) -> T {
-    let server = listener(root);
+    let server = UnixListener::bind(prepare_socket_path(root)).unwrap();
     thread::scope(|scope| {
         let task = scope.spawn(move || {
             let timeout = Duration::from_secs(3);
@@ -222,10 +222,17 @@ fn offline_projection_is_read_only_and_counts_all_cards_but_one_decision_per_lin
 
 #[test]
 fn stale_socket_falls_back_but_live_refusal_and_invalid_state_do_not() {
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
+
     let dir = installation();
     let root = dir.path();
     let db = store(root);
-    drop(listener(root));
+    // Bind without listening. A concurrent fork could keep a dropped listener
+    // accepting connections until exec, turning a stale socket into a live one.
+    let stale = net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    let address = SocketAddrUnix::new(prepare_socket_path(root)).unwrap();
+    net::bind(&stale, &address).unwrap();
+    drop(stale);
     assert_eq!(status(root).unwrap().exit_code(), 3);
     fs::remove_file(human_socket(root)).unwrap();
     let denied = json!({"v":1,"id":"-","ok":false,"error":{"code":"denied","message":{"key":"error.denied"}}});
