@@ -8,11 +8,15 @@
 //! a settings change never carries those edits in with it. The value must be one its row
 //! offers; anything else, a target included, is `bad_request` and writes nothing.
 //!
-//! The file keeps its comments and order where it can ([`crate::policy::edit`]). It is
+//! The file keeps its comments and order ([`crate::policy::edit`]); a change that could not
+//! keep them (a section written without its `[section]` header, for one) is `refused` and
+//! writes nothing, for the person to make in the file and apply. The file is read again just
+//! before it is replaced: one saved since the plan is `conflict`, and their text stays. It is
 //! replaced whole through a file beside it, so a reader sees the old text or the new one.
 //! When the apply then records nothing, the old text goes back, unless the file changed again
 //! in the meantime.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -104,8 +108,9 @@ fn answer(
 ///
 /// `done` when the value is applied, or was the value in force (then nothing is recorded);
 /// `rejected` with `conflict` when the folder is not the bundle applied last, before or while
-/// it is written; `rejected` with `bad_request` for a target, a key that is not a single value,
-/// a value its row does not offer, or a bundle the apply refuses.
+/// it is written; `rejected` with `refused` for a change that would lose the file's comments or
+/// order; `rejected` with `bad_request` for a target, a key that is not a single value, a value
+/// its row does not offer, or a bundle the apply refuses.
 ///
 /// # Errors
 /// A folder or file that cannot be read or written, or a database failure, for the socket to
@@ -139,8 +144,54 @@ fn set(
     value: &Scalar,
     now: f64,
 ) -> Result<ActionResponse, ApplyFailure> {
-    let bad = |id| Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest));
-    let conflict = |id| Ok(rejected(id, "conflict", MessageKey::ErrorConflict));
+    match stage(conn, dir, id, aimed, key, value)? {
+        Next::Answer(r) => Ok(*r),
+        Next::Write(staged) => write(conn, dir, staged, now),
+    }
+}
+
+/// A `policy.toml` text to write over the one the plan read.
+#[derive(Debug)]
+struct Staged {
+    id: String,
+    /// The folder's files as planned, with the new text in place.
+    files: BTreeMap<String, String>,
+    old: String,
+    new: String,
+}
+
+/// What a request comes to before anything is written.
+#[derive(Debug)]
+enum Next {
+    Answer(Box<ActionResponse>),
+    Write(Staged),
+}
+
+impl Next {
+    fn answer(r: ActionResponse) -> Self {
+        Self::Answer(Box::new(r))
+    }
+}
+
+fn conflict(id: String) -> ActionResponse {
+    rejected(id, "conflict", MessageKey::ErrorConflict)
+}
+
+fn stage(
+    conn: &Connection,
+    dir: &Path,
+    id: String,
+    aimed: bool,
+    key: SettingKey,
+    value: &Scalar,
+) -> Result<Next, ApplyFailure> {
+    let bad = |id| {
+        Ok(Next::answer(rejected(
+            id,
+            "bad_request",
+            MessageKey::ErrorBadRequest,
+        )))
+    };
     if aimed {
         return bad(id);
     }
@@ -150,7 +201,7 @@ fn set(
         Err(e) => return Err(e),
     };
     if before.changed {
-        return conflict(id);
+        return Ok(Next::answer(conflict(id)));
     }
     let inputs = SettingsInputs {
         policy: &before.config.policy,
@@ -169,15 +220,47 @@ fn set(
         return bad(id);
     };
     if edited.text == old {
-        return Ok(done(id));
+        return Ok(Next::answer(done(id)));
+    }
+    if !edited.kept_layout {
+        let refused = rejected(id, "refused", MessageKey::ErrorRefused);
+        return Ok(Next::answer(refused));
     }
     let mut files = before.files;
     files.insert(POLICY.to_owned(), edited.text.clone());
+    Ok(Next::Write(Staged {
+        id,
+        files,
+        old,
+        new: edited.text,
+    }))
+}
+
+/// Writes `staged` and applies the folder, unless the file is no longer the text the plan read.
+fn write(
+    conn: &mut Connection,
+    dir: &Path,
+    staged: Staged,
+    now: f64,
+) -> Result<ActionResponse, ApplyFailure> {
+    let Staged {
+        id,
+        files,
+        old,
+        new,
+    } = staged;
     let path = dir.join(POLICY);
-    replace(&path, &edited.text).map_err(ApplyFailure::Io)?;
+    // Saved since the plan, or taken away: theirs stays, and nothing is applied.
+    match fs::read_to_string(&path) {
+        Ok(text) if text == old => {}
+        Ok(_) => return Ok(conflict(id)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(conflict(id)),
+        Err(e) => return Err(ApplyFailure::Io(e)),
+    }
+    replace(&path, &new).map_err(ApplyFailure::Io)?;
     let applied = apply(conn, dir, &bundle_hash(&files), now);
     if applied.is_err() {
-        put_back(&path, &edited.text, &old).map_err(ApplyFailure::Io)?;
+        put_back(&path, &new, &old).map_err(ApplyFailure::Io)?;
     }
     answer(id, applied)
 }
@@ -217,6 +300,26 @@ mod tests {
                 merge_id: None,
             },
         }
+    }
+
+    /// A folder with `policy` as its `policy.toml`, applied once.
+    fn applied_with(db: &mut Connection, policy: &str) -> tempfile::TempDir {
+        let dir = folder(HOSTS, ROUTES);
+        fs::write(dir.path().join(POLICY), policy).unwrap();
+        let hash = plan(db, dir.path()).unwrap().hash;
+        apply(db, dir.path(), &hash, 1.0).unwrap();
+        dir
+    }
+
+    fn staged(db: &Connection, dir: &Path, key: SettingKey, value: Scalar) -> Staged {
+        match stage(db, dir, "r1".into(), false, key, &value).unwrap() {
+            Next::Write(s) => s,
+            Next::Answer(r) => panic!("{r:?}"),
+        }
+    }
+
+    fn code(r: &ActionResponse) -> (ActionStatus, Option<&str>) {
+        (r.status, r.error.as_ref().map(|e| e.code.as_str()))
     }
 
     fn run(db: &mut Connection, dir: &Path, req: &ActionRequest) -> (ActionStatus, Option<String>) {
@@ -455,6 +558,85 @@ mod tests {
         assert_eq!(
             toml_value(&Scalar::Bool(true)),
             Some(toml::Value::Boolean(true))
+        );
+    }
+
+    #[test]
+    fn a_file_saved_since_the_plan_stays_and_nothing_is_applied() {
+        let mut db = db();
+        let dir = applied(&mut db);
+        let path = dir.path().join(POLICY);
+        let conflict = (ActionStatus::Rejected, Some("conflict"));
+        let theirs = format!("{TEMPLATE}# theirs\n");
+
+        let s = staged(
+            &db,
+            dir.path(),
+            SettingKey::HumanReservePct,
+            Scalar::Int(20),
+        );
+        fs::write(&path, &theirs).unwrap();
+        let r = write(&mut db, dir.path(), s, 9.0).unwrap();
+        assert_eq!(code(&r), conflict);
+        assert_eq!(
+            (text(dir.path()), snapshots(&db)),
+            (theirs, vec!["1".to_string()])
+        );
+
+        // Taken away since the plan.
+        fs::write(&path, TEMPLATE).unwrap();
+        let s = staged(
+            &db,
+            dir.path(),
+            SettingKey::HumanReservePct,
+            Scalar::Int(20),
+        );
+        fs::remove_file(&path).unwrap();
+        let r = write(&mut db, dir.path(), s, 9.0).unwrap();
+        assert_eq!(code(&r), conflict);
+        assert!(!path.exists());
+        assert_eq!(snapshots(&db), ["1"]);
+
+        // Unreadable: the socket answers `internal`.
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("x"), "x\n").unwrap();
+        let s = Staged {
+            id: "r1".into(),
+            files: BTreeMap::new(),
+            old: TEMPLATE.into(),
+            new: "x\n".into(),
+        };
+        assert!(matches!(
+            write(&mut db, dir.path(), s, 9.0),
+            Err(ApplyFailure::Io(_))
+        ));
+        assert_eq!(snapshots(&db), ["1"]);
+    }
+
+    #[test]
+    fn a_change_that_would_lose_the_layout_writes_nothing() {
+        let mut db = db();
+        // A section written without its header.
+        let policy = "credits.api_daily_cap_usd = 5.0 # a daily budget\n";
+        let dir = applied_with(&mut db, policy);
+        let refused = (ActionStatus::Rejected, Some("refused".to_string()));
+        let req = request(SettingKey::AllowApiFallback, Scalar::Bool(true));
+        assert_eq!(run(&mut db, dir.path(), &req), refused);
+        assert_eq!(
+            (text(dir.path()), snapshots(&db)),
+            (policy.to_string(), vec!["1".to_string()])
+        );
+        assert!(!dir.path().join(POLICY_NEW).exists());
+
+        // A value that is there is replaced where it stands, its comment kept.
+        let req = request(SettingKey::CreditsApiDailyCapUsd, Scalar::Float(2.0));
+        assert_eq!(run(&mut db, dir.path(), &req), DONE);
+        assert_eq!(
+            (text(dir.path()), snapshots(&db)),
+            (
+                "credits.api_daily_cap_usd = 2.0 # a daily budget\n".to_string(),
+                vec!["2".to_string()]
+            )
         );
     }
 }
