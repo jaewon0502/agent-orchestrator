@@ -1,5 +1,10 @@
 # Contract-first plan: C0 guardrails, C1 commander contract, C2 harness registry
 
+> **On hold (2026-12-09):** this plan assumes the Python code base (`src/orch/`, AST checks,
+> Python stub files). All new code is now Rust (docs/DECISIONS_2026-12-09.md), and the
+> commander (P1b) is outside the first Rust release. When P1b starts, rewrite this plan per
+> crate following docs/RUST_ARCHITECTURE.md. Until then it is a record, not a plan to follow.
+
 Shared and contract files change only on `c/` branches, and every commit on any branch stays
 inside its author's lanes (`scripts/lane_guard.py`). So a `c/` PR that needs the other team's
 stub files gets them as that team's commits on the same branch: C1 is co-authored, and Team
@@ -38,8 +43,8 @@ file may only gain enum members, with an additive note (the guard checks the AST
 
 | File | Content |
 |---|---|
-| `.github/workflows/guard.yml` | `lane-guard` on `pull_request_target` only (types opened, synchronize, reopened, ready_for_review): base-branch script and map, PR read as data, no secrets |
-| `.github/workflows/ci.yml` | `lint`, `test` (ubuntu 3.12, ubuntu 3.x, macOS 3.x) on pull_request/push/dispatch with no event-switched required job; advisory `ux` (macOS, `ORCH_UX_TESTS=1`) and `docker` (repo variable `ORCH_R2_IMAGE`) |
+| `.github/workflows/guard.yml` | `lane-guard` on `pull_request_target` only, for PRs into main (types opened, synchronize, reopened, ready_for_review, edited; no `if:`): main's script and map, PR head fetched by the event's SHA and read as data, no secrets |
+| `.github/workflows/ci.yml` | `lint`, `test` (ubuntu 3.12, ubuntu 3.x, macOS 3.x) on pull_request/push/dispatch with no event-switched required job; Python tools from the hashed `.github/requirements-ci.txt`; advisory `docker` (repo variable `ORCH_R2_IMAGE`) and `lane-guard (stacked, advisory)` (the `ux` job was deleted: nothing under `tests/ux` to run) |
 | `.github/lanes.toml` | lanes contract, infra, a1, a2, b1, b2, b3; real logins replace `TEAM_A_LOGIN`/`TEAM_B_LOGIN` before merge; emails only GitHub no-reply addresses (the guard refuses others) |
 | `.github/CODEOWNERS` | generated (`python3 scripts/lane_guard.py codeowners`) |
 | `.github/lane-cross-imports.txt` | 3 grandfathered pairs (a2 input-box tests importing `human/wordtable.py`); read from base and PR, only shrinks |

@@ -20,7 +20,10 @@
 > [!IMPORTANT]
 > **현재 상태: P1a(단일 흐름과 메모리)까지 구현했습니다.**
 > 사람이 치는 `orch`(설정 안내·홈 화면)와 `orch stop`이 동작하며, 목표 하나가 수동 카드 → 수락 테스트 ref 고정 → build → 비실행 검사 → 컨테이너 결정적 검사 → 타사 모델 판정 → 로컬 `main` 원자 병합까지 이어집니다.
-> 다만 지금까지의 종단 검증은 `claude`·`agy`를 흉내 내는 가짜 CLI(`tests/e2e/`)와 일부 유료 카나리 시험으로 수행했고, **실제 CLI로 목표를 끝까지 완주하는 실행과 지휘관(P1b)·원격 호스트(P1c)는 다음 단계**입니다. 중심 문서는 [DESIGN.md](DESIGN.md)(1,900+줄)와 [USAGE.md](USAGE.md)입니다.
+> 다만 지금까지의 종단 검증은 `claude`·`agy`를 흉내 내는 가짜 CLI(`tests/e2e/`)와 일부 유료 카나리 시험으로 수행했고, **실제 CLI로 목표를 끝까지 완주하는 실행과 지휘관(P1b)·원격 호스트(P1c)는 다음 단계**입니다. 중심 문서는 [DESIGN.md](DESIGN.md)와 [USAGE.md](USAGE.md)입니다. 설계서는 2026-12-09에 하나로 합쳤습니다. 0~19장은 지금 구조, 20~34장은 풀스크린 TUI·자유 양식 Phase 0 스캐폴딩·품질 전략을 담은 다음 개편이며, 합치기 전 원문과 뒤로 미룬 고급 보안 설계는 [docs/archive/](docs/archive/)에 있습니다.
+
+> [!NOTE]
+> **다음 판은 Rust로 새로 짭니다(2026-12-09 결정).** 지금 코드(`src/orch/`, Python)는 동작의 정답지로 얼려 두고, 새 코드는 전부 Rust로 짜며 화면은 Ratatui로 만듭니다. 크레이트 구조는 [docs/RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md), 그날 정한 것 전체(보안 격리는 빼고 품질 격리만 남기기 등)는 [docs/DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md)에 있습니다. 이 문서의 배지·설치·실행 안내는 지금의 Python 판 기준입니다.
 
 ---
 

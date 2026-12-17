@@ -431,6 +431,10 @@ _ROOT_STDLIB_SHADOWS = frozenset(
         "signal", "socket", "string", "struct", "subprocess", "tempfile", "termios", "textwrap",
         "threading", "token", "tokenize", "tomllib", "traceback", "types", "typing", "unittest",
         "urllib", "uuid", "warnings", "weakref", "xml", "zipfile",
+        # Python 3.15: traceback imports it at import time, and Python's own list of standard
+        # module names leaves it out. Listed ahead of a 3.15 image so a root module of that
+        # name cannot stand in for it.
+        "_missing_stdlib_info",
     }
 )  # fmt: skip
 #: Under ``src/`` only the modules the runner first imports after ``pythonpath`` is applied

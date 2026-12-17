@@ -1,0 +1,736 @@
+//! R1 binding for a single configured ChatGPT offering (§6.3, §17.6).
+//! No executable discovery or login selection from worker input.
+
+use std::fs::{File, TryLockError};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use orch_adapter_codex::{
+    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, LoginLease, Report, Role, RunFailure,
+    Stop as CodexStop,
+};
+use orch_engine::manager::cli::{
+    Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
+};
+use orch_engine::manager::ports::WorkerFailure;
+use orch_engine::router::Offering;
+
+use crate::workers::group::Group;
+use WorkerFailure::{Drift, LoginRequired, Timeout, Transient};
+
+/// The trusted manager selects the pinned executable and provisions these seats
+/// for the same account. Neither paths nor responses belong in diagnostics.
+pub struct Codex {
+    offering: Offering,
+    executable: PathBuf,
+    revision: Revision,
+    seats: Vec<Seat>,
+    reservation: Mutex<Option<(usize, LoginLease)>>,
+    monitor: Option<(PathBuf, String)>,
+    group: Option<Arc<Group>>,
+}
+
+struct Seat {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+// Extend the adapter's executable revision check across turns.
+type Revision = (u64, u64, u64, i64, i64);
+
+fn revision(path: &Path) -> Result<Revision, WorkerFailure> {
+    let m = path.symlink_metadata().map_err(|_| Drift)?;
+    if !m.is_file() || m.mode() & 0o111 == 0 {
+        return Err(Drift);
+    }
+    Ok((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+}
+
+// The adapter checks ownership under its directory lease. A successful
+// turn may change the directory's contents and mtime.
+fn seat_identity(path: &Path) -> Result<(u64, u64), WorkerFailure> {
+    let m = path.symlink_metadata().map_err(|_| LoginRequired)?;
+    if !m.is_dir() || m.mode() & 0o077 != 0 {
+        return Err(LoginRequired);
+    }
+    Ok((m.dev(), m.ino()))
+}
+
+fn overlaps(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+impl Codex {
+    /// Bind one trusted offering. Supply all private login directories for this
+    /// account, in preference order. No process is launched during registration.
+    pub fn new(
+        executable: &Path,
+        offering: &Offering,
+        homes: &[PathBuf],
+    ) -> Result<Self, WorkerFailure> {
+        if !executable.is_absolute()
+            || executable.is_symlink()
+            || offering.route.trim().is_empty()
+            || offering.limit_owner.trim().is_empty()
+            || offering.id
+                != Offering::make_id(
+                    &offering.harness,
+                    &offering.route,
+                    &offering.model_alias,
+                    offering.effort.as_deref(),
+                )
+        {
+            return Err(Drift);
+        }
+        if homes.is_empty() {
+            return Err(LoginRequired);
+        }
+        let executable = executable.canonicalize().map_err(|_| Drift)?;
+        let revision = revision(&executable)?;
+        let mut seats: Vec<Seat> = Vec::new();
+        for home in homes {
+            // Inspect the leaf before resolving it. A symlink must not become a
+            // valid seat merely because its target is private.
+            let home: PathBuf = home.components().collect();
+            if !home.is_absolute() || home.is_symlink() {
+                return Err(LoginRequired);
+            }
+            let path = home.canonicalize().map_err(|_| LoginRequired)?;
+            let identity = seat_identity(&path)?;
+            if executable.starts_with(&path)
+                || seats
+                    .iter()
+                    .any(|s| s.identity == identity || overlaps(&s.path, &path))
+            {
+                return Err(LoginRequired);
+            }
+            seats.push(Seat { path, identity });
+        }
+        workspace_for(&CodexAdapter, offering, Vec::new())?;
+        Ok(Self {
+            offering: offering.clone(),
+            executable,
+            revision,
+            seats,
+            reservation: Mutex::new(None),
+            monitor: None,
+            group: None,
+        })
+    }
+
+    /// Bind only manager-owned state and the explicitly dispatched card.
+    /// Observability is optional and cannot select a different seat or turn.
+    #[must_use]
+    pub fn with_monitor(mut self, root: &Path, card: &str) -> Self {
+        self.monitor = Some((root.to_owned(), card.to_owned()));
+        self
+    }
+
+    /// Record each launched turn's process group so the supervisor can end it.
+    #[must_use]
+    pub fn with_group(mut self, group: Arc<Group>) -> Self {
+        self.group = Some(group);
+        self
+    }
+
+    fn check(&self, offering: &Offering) -> Result<(), WorkerFailure> {
+        if offering != &self.offering {
+            return Err(Transient);
+        }
+        if revision(&self.executable)? != self.revision {
+            return Err(Drift);
+        }
+        for seat in &self.seats {
+            if seat_identity(&seat.path)? != seat.identity {
+                return Err(LoginRequired);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reserve one home for the next worker or verifier. A busy account
+    /// defers admission. Dropping the binding cancels an unused reservation.
+    pub fn try_reserve_home(mut self) -> Result<Option<Self>, WorkerFailure> {
+        self.check(&self.offering)?;
+        let reservation = self.reservation.get_mut().map_err(|_| Transient)?;
+        if reservation.is_some() {
+            return Ok(Some(self));
+        }
+        for (index, seat) in self.seats.iter().enumerate() {
+            match LoginLease::try_reserve(&seat.path, seat.identity) {
+                Ok(lease) => {
+                    *reservation = Some((index, lease));
+                    return Ok(Some(self));
+                }
+                Err(Refusal::HomeBusy) => continue,
+                Err(_) => return Err(LoginRequired),
+            }
+        }
+        Ok(None)
+    }
+
+    // The verifier invokes through a shared reference. Take ownership before
+    // validation so every exit releases the lease, even if the binding survives.
+    fn take_reservation(&self) -> Result<Option<(usize, LoginLease)>, WorkerFailure> {
+        Ok(self.reservation.lock().map_err(|_| Transient)?.take())
+    }
+
+    /// An availability probe only. To claim a seat use try_reserve_home.
+    pub fn has_free_home(&self) -> Result<bool, WorkerFailure> {
+        self.check(&self.offering)?;
+        for seat in &self.seats {
+            let dir = File::open(&seat.path).map_err(|_| LoginRequired)?;
+            let meta = dir.metadata().map_err(|_| LoginRequired)?;
+            if (meta.dev(), meta.ino()) != seat.identity {
+                return Err(LoginRequired);
+            }
+            match dir.try_lock() {
+                Ok(()) => {
+                    let current = seat_identity(&seat.path);
+                    dir.unlock().map_err(|_| Transient)?;
+                    if current? != seat.identity {
+                        return Err(LoginRequired);
+                    }
+                    return Ok(true);
+                }
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(_)) => return Err(LoginRequired),
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn invoke_verifier(&self, req: Request<'_>) -> Result<Response, Failure> {
+        self.invoke_role(req, Role::ReadOnly)
+    }
+
+    fn invoke_role(&self, req: Request<'_>, role: Role) -> Result<Response, Failure> {
+        let start = Instant::now();
+        let (cancel, stop) = match &self.group {
+            Some(group) => (group.cancel_handle(), group.stop_policy()),
+            None => (Cancel::new(), CodexStop::default()),
+        };
+        self.run(
+            req,
+            role,
+            || start.elapsed(),
+            |spec, lease, prompt, remaining| {
+                spec.run_reserved_controlled(lease, prompt, remaining, &cancel, stop, |pid| {
+                    // The leader leads its own group (process_group(0)), so its
+                    // pid is the group id. Both guards drop before it is reaped.
+                    // The adapter drives cancellation via `cancel` and `stop`, so
+                    // the group records the leader without spawning a second stop loop.
+                    let entered = self.group.as_ref().and_then(|g| g.enter_controlled(pid));
+                    let observed = match role {
+                        Role::ReadOnly => None,
+                        Role::WorkspaceWrite => self.monitor.as_ref().and_then(|(root, card)| {
+                            orch_client::local::observe_worker(root, card, spec.workdir, pid)
+                        }),
+                    };
+                    (observed, entered)
+                })
+                .map(|report| Report {
+                    text: report.text.into_untrusted(),
+                    usage: report.usage,
+                    rollout_usage: report.rollout_usage,
+                    limits: report.limits,
+                    rollout_reports_chatgpt: report.rollout_reports_chatgpt,
+                })
+            },
+        )
+    }
+
+    fn run(
+        &self,
+        req: Request<'_>,
+        role: Role,
+        mut elapsed: impl FnMut() -> Duration,
+        mut launch: impl FnMut(LaunchSpec<'_>, LoginLease, &str, Duration) -> Result<Report, RunFailure>,
+    ) -> Result<Response, Failure> {
+        let mut reservation = self.take_reservation().map_err(Failure::Infra)?;
+        let selected = reservation.as_ref().map(|(index, _)| *index);
+        // The effort ladder can change the selected effort without changing
+        // the configured offering or its quota owner.
+        let effort = req.effort.ok_or(Failure::Infra(Drift))?;
+        let workdir = req
+            .workdir
+            .canonicalize()
+            .map_err(|_| Failure::Infra(Drift))?;
+        if !req.workdir.is_absolute()
+            || self.executable.starts_with(&workdir)
+            || self.seats.iter().any(|s| overlaps(&workdir, &s.path))
+        {
+            return Err(Failure::Infra(Drift));
+        }
+        for (index, seat) in self.seats.iter().enumerate() {
+            if selected.is_some_and(|i| i != index) {
+                continue;
+            }
+            self.check(req.offering).map_err(Failure::Infra)?;
+            let lease = match reservation.take() {
+                Some((_, lease)) => Ok(lease),
+                None => LoginLease::try_reserve(&seat.path, seat.identity),
+            };
+            let remaining = req.timeout.saturating_sub(elapsed());
+            if remaining.is_zero() {
+                return Err(Failure::Infra(Timeout));
+            }
+            let spec = LaunchSpec {
+                executable: &self.executable,
+                workdir: &workdir,
+                login_home: &seat.path,
+                role,
+                model: &self.offering.model,
+                effort,
+            };
+            match lease
+                .map_err(RunFailure::from)
+                .and_then(|lease| launch(spec, lease, req.prompt, remaining))
+            {
+                Ok(report) => return response(report),
+                // HomeBusy precedes any process launch. Never replay a turn
+                // on another seat after an execution failure.
+                Err(e) if e.reason == Refusal::HomeBusy && selected.is_none() => continue,
+                Err(e) => return Err(classify(e)),
+            }
+        }
+        Err(Failure::Infra(Transient))
+    }
+}
+
+impl Adapter for Codex {
+    fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure> {
+        let result = self.check(offering).and_then(|()| {
+            let roots = self.seats.iter().map(|s| s.path.clone()).collect();
+            workspace_for(&CodexAdapter, offering, roots)
+        });
+        if result.is_err() {
+            drop(self.take_reservation()?);
+        }
+        result
+    }
+
+    fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
+        self.invoke_role(req, Role::WorkspaceWrite)
+    }
+}
+
+fn response(report: Report) -> Result<Response, Failure> {
+    let mut usage = Usage::default();
+    // Report.usage already falls back to rollout totals. Reasoning is part
+    // of output, and this CLI has no evidence of the serving model. A CLI
+    // that reports no usage leaves every count at 0, as the reference
+    // records it (`attempt.py` and `_record_judge_run` write 0 for no usage);
+    // the ledger's token columns are NOT NULL and cannot say "not reported".
+    if let Some(u) = report.usage {
+        usage.input = u
+            .input
+            .checked_sub(u.cached_input)
+            .ok_or(Failure::Infra(Drift))?;
+        usage.cache_read = u.cached_input;
+        usage.output = u.output;
+    }
+    Ok(Response {
+        message: report.text,
+        usage,
+    })
+}
+
+fn classify(err: RunFailure) -> Failure {
+    Failure::Infra(match err.reason {
+        Refusal::LoginRequired | Refusal::InvalidHome => LoginRequired,
+        Refusal::HomeBusy | Refusal::Io | Refusal::Transient => Transient,
+        Refusal::InvalidLaunch
+        | Refusal::Drift
+        | Refusal::MalformedOutput
+        | Refusal::OutputTooLarge => Drift,
+        Refusal::Timeout => Timeout,
+        Refusal::TaskFailed => return Failure::Task,
+        Refusal::LimitReached => err
+            .limits
+            .iter()
+            .filter(|w| w.used_percent >= 100.)
+            .filter_map(|w| w.resets_at)
+            .max()
+            .map_or(WorkerFailure::LimitReached, WorkerFailure::LimitUntil),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_adapter_codex::{Limit, Usage as Counts};
+    use std::fs;
+    use std::hash::{BuildHasher, RandomState};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+    // An empty file stands in for the pinned executable. Every launch is injected.
+    struct Fixture {
+        root: PathBuf,
+        exe: PathBuf,
+        work: PathBuf,
+        seats: [PathBuf; 2],
+        route: Offering,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let id = RandomState::new().hash_one(());
+            let root = std::env::temp_dir().join(format!("orch-binding-{id:016x}"));
+            let mut private = fs::DirBuilder::new();
+            private.mode(0o700).create(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let exe = root.join("fake");
+            fs::File::create_new(&exe)
+                .unwrap()
+                .set_permissions(fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let work = root.join("work");
+            private.create(&work).unwrap();
+            let seats = ["first", "second"].map(|name| root.join(name));
+            for path in &seats {
+                private.create(path).unwrap();
+            }
+            let route = Offering {
+                id: Offering::make_id("codex", "local", "writer", Some("high")),
+                harness: "codex".into(),
+                route: "local".into(),
+                model_alias: "writer".into(),
+                model: "test-model".into(),
+                effort: Some("high".into()),
+                model_vendor: "one".into(),
+                limit_owner: "account".into(),
+            };
+            Self {
+                root,
+                exe,
+                work,
+                seats,
+                route,
+            }
+        }
+
+        fn bind(&self) -> Codex {
+            Codex::new(&self.exe, &self.route, &self.seats).unwrap()
+        }
+
+        fn request(&self) -> Request<'_> {
+            Request {
+                workdir: &self.work,
+                offering: &self.route,
+                effort: Some("medium"),
+                prompt: "task",
+                timeout: Duration::from_secs(10),
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn availability_does_not_reserve_a_seat() {
+        let f = Fixture::new();
+        let binding = f.bind();
+        let [first, second] = f.seats.each_ref().map(|p| File::open(p).unwrap());
+        assert_eq!(binding.has_free_home(), Ok(true));
+        first.try_lock().unwrap();
+        assert_eq!(binding.has_free_home(), Ok(true));
+        second.try_lock().unwrap();
+        assert_eq!(binding.has_free_home(), Ok(false));
+        first.unlock().unwrap();
+        assert_eq!(binding.has_free_home(), Ok(true));
+        first.try_lock().unwrap();
+        first.unlock().unwrap();
+        second.unlock().unwrap();
+    }
+
+    #[test]
+    fn simultaneous_admissions_cannot_claim_the_same_home() {
+        let f = Fixture::new();
+        let bind = || Codex::new(&f.exe, &f.route, &f.seats[..1]).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let contenders = [(), ()].map(|()| {
+                scope.spawn(|| {
+                    let binding = bind();
+                    gate.wait();
+                    binding.try_reserve_home().unwrap()
+                })
+            });
+            // Each handle owns its reservation until the other attempt finishes.
+            contenders.map(|handle| handle.join().unwrap())
+        });
+        let mut winners = results.into_iter().flatten();
+        let mut winner = winners.next().unwrap();
+        assert!(winners.next().is_none());
+        assert!(bind().try_reserve_home().unwrap().is_none());
+        assert!(!f.seats[0].join("config.toml").exists());
+        assert!(matches!(
+            winner.invoke(Request {
+                timeout: Duration::ZERO,
+                ..f.request()
+            }),
+            Err(Failure::Infra(Timeout))
+        ));
+        // The binding is still alive. Timeout and cancellation both free its seat.
+        let next = bind().try_reserve_home().unwrap().unwrap();
+        drop(next);
+        assert_eq!(winner.has_free_home(), Ok(true));
+    }
+
+    #[test]
+    fn admission_sticks_to_the_selected_seat_and_releases_on_refusal() {
+        let f = Fixture::new();
+        let first = File::open(&f.seats[0]).unwrap();
+        first.try_lock().unwrap();
+        let reserved = f.bind().try_reserve_home().unwrap().unwrap();
+        assert!(f.bind().try_reserve_home().unwrap().is_none());
+        first.unlock().unwrap();
+        let second = File::open(&f.seats[1]).unwrap();
+        let workspace = reserved.workspace(&f.route).unwrap();
+        assert_eq!(workspace.refuse_links_into, f.seats);
+        let result = reserved.run(
+            f.request(),
+            Role::ReadOnly,
+            || Duration::ZERO,
+            |spec, _lease, _, _| {
+                assert!(matches!(spec.role, Role::ReadOnly));
+                assert_eq!(spec.login_home, f.seats[1]);
+                assert!(matches!(second.try_lock(), Err(TryLockError::WouldBlock)));
+                Err(Refusal::LoginRequired.into())
+            },
+        );
+        assert!(matches!(result, Err(Failure::Infra(LoginRequired))));
+        second.try_lock().unwrap();
+        let mut wrong = f.route.clone();
+        wrong.limit_owner = "another".into();
+        let cancelled = f.bind().try_reserve_home().unwrap().unwrap();
+        assert!(cancelled.workspace(&wrong).is_err());
+        first.try_lock().unwrap();
+    }
+
+    #[test]
+    fn guard_every_seat_and_refuse_aliases_overlaps_and_shared_directories() {
+        let f = Fixture::new();
+        let workspace = f.bind().workspace(&f.route).unwrap();
+        assert!(workspace.rule_names.contains(&"AGENTS.md"));
+        assert!(workspace.refuse_links_into == f.seats);
+        let alias = f.root.join("alias");
+        symlink(&f.seats[0], &alias).unwrap();
+        let nested = f.seats[0].join("nested");
+        fs::DirBuilder::new().mode(0o700).create(&nested).unwrap();
+        for second in [alias, nested, f.seats[0].clone()] {
+            assert!(Codex::new(&f.exe, &f.route, &[f.seats[0].clone(), second]).is_err());
+        }
+        assert!(Codex::new(&f.exe, &f.route, &[]).is_err());
+        fs::set_permissions(&f.seats[0], fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(Codex::new(&f.exe, &f.route, &f.seats).is_err());
+    }
+
+    #[test]
+    fn revalidate_the_offering_program_and_seats_before_launch() {
+        let f = Fixture::new();
+        let binding = f.bind();
+        let mut other = f.route.clone();
+        other.limit_owner = "another".into();
+        assert!(binding.workspace(&other).is_err());
+        let refused = |request| {
+            binding.run(
+                request,
+                Role::WorkspaceWrite,
+                || Duration::ZERO,
+                |_, _, _, _| panic!("unexpected launch"),
+            )
+        };
+        assert!(matches!(
+            refused(Request {
+                offering: &other,
+                ..f.request()
+            }),
+            Err(Failure::Infra(Transient))
+        ));
+        assert!(matches!(
+            refused(Request {
+                workdir: &f.seats[1],
+                ..f.request()
+            }),
+            Err(Failure::Infra(Drift))
+        ));
+        fs::rename(&f.seats[1], f.root.join("old")).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&f.seats[1])
+            .unwrap();
+        assert!(matches!(
+            refused(f.request()),
+            Err(Failure::Infra(LoginRequired))
+        ));
+        fs::write(&f.exe, "changed").unwrap();
+        assert!(matches!(refused(f.request()), Err(Failure::Infra(Drift))));
+    }
+
+    #[test]
+    fn only_busy_moves_to_the_next_seat_with_the_remaining_budget() {
+        let f = Fixture::new();
+        let binding = f.bind();
+        for (reason, elapsed, calls, expected) in [
+            (Refusal::HomeBusy, 3, 2, Transient),
+            (Refusal::HomeBusy, 10, 1, Timeout),
+            (Refusal::Transient, 3, 1, Transient),
+            (Refusal::LoginRequired, 3, 1, LoginRequired),
+            (Refusal::MalformedOutput, 3, 1, Drift),
+        ] {
+            let mut n = 0;
+            let mut times = [0, elapsed].into_iter();
+            let result = binding.run(
+                f.request(),
+                Role::WorkspaceWrite,
+                || Duration::from_secs(times.next().unwrap()),
+                |spec, _lease, prompt, remaining| {
+                    assert!(spec.login_home == f.seats[n]);
+                    assert!(matches!(spec.role, Role::WorkspaceWrite));
+                    assert_eq!(
+                        (spec.effort, spec.model, prompt),
+                        ("medium", "test-model", "task")
+                    );
+                    assert_eq!(remaining.as_secs(), if n == 0 { 10 } else { 7 });
+                    n += 1;
+                    Err(reason.into())
+                },
+            );
+            assert_eq!(n, calls);
+            assert!(matches!(result, Err(Failure::Infra(failure)) if failure == expected));
+        }
+    }
+
+    #[test]
+    fn split_cached_input_and_use_only_exhausted_windows_for_reset() {
+        let report = |cached_input| Report {
+            text: String::new(),
+            usage: Some(Counts {
+                input: 12,
+                cached_input,
+                output: 4,
+                reasoning_output: Some(2),
+            }),
+            rollout_usage: None,
+            limits: vec![],
+            rollout_reports_chatgpt: false,
+        };
+        let usage = response(report(5)).ok().unwrap().usage;
+        assert_eq!(
+            usage,
+            Usage {
+                input: 7,
+                output: 4,
+                cache_read: 5,
+                ..Usage::default()
+            }
+        );
+        assert!(matches!(response(report(13)), Err(Failure::Infra(Drift))));
+        let mut limited = RunFailure::from(Refusal::LimitReached);
+        limited.limits = [(75., 500), (100., 400), (100., 300)]
+            .map(|(used_percent, reset)| Limit {
+                window_minutes: 300,
+                used_percent,
+                resets_at: Some(reset),
+            })
+            .into();
+        assert!(matches!(
+            classify(limited),
+            Failure::Infra(WorkerFailure::LimitUntil(400))
+        ));
+        assert!(matches!(
+            classify(Refusal::TaskFailed.into()),
+            Failure::Task
+        ));
+    }
+
+    #[test]
+    fn cancelling_during_login_aborts_promptly_and_never_spawns_worker() {
+        for delayed_success in [false, true] {
+            let f = Fixture::new();
+            let started = f.root.join("login-started");
+            let release = f.root.join("login-release");
+            let exec_ran = f.root.join("exec-ran");
+            let script = if delayed_success {
+                // Wait for an explicit release file written only after `group.stop()`, so
+                // ordering is deterministic regardless of CI load.
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  : > '{}'\n  while [ ! -f '{}' ]; do sleep 0.01; done\n  printf 'Logged in using ChatGPT\\n'\n  exit 0\nfi\n: > '{}'\nexit 0\n",
+                    started.display(),
+                    release.display(),
+                    exec_ran.display()
+                )
+            } else {
+                // A stalled login probe must end promptly instead of waiting out the turn timeout.
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  : > '{}'\n  exec sleep 30\nfi\n: > '{}'\nexit 0\n",
+                    started.display(),
+                    exec_ran.display()
+                )
+            };
+            fs::write(&f.exe, script).unwrap();
+            fs::set_permissions(&f.exe, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let group = Arc::new(Group::with_graces(
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+            ));
+            let mut binding = Codex::new(&f.exe, &f.route, &f.seats[..1])
+                .unwrap()
+                .with_group(Arc::clone(&group))
+                .try_reserve_home()
+                .unwrap()
+                .expect("reserved seat");
+            let work = f.work.clone();
+            let route = f.route.clone();
+            let started_at = Instant::now();
+            let handle = std::thread::spawn(move || {
+                binding.invoke(Request {
+                    workdir: &work,
+                    offering: &route,
+                    effort: Some("medium"),
+                    prompt: "task",
+                    timeout: Duration::from_secs(4),
+                })
+            });
+
+            let wait_until = Instant::now() + Duration::from_secs(3);
+            while !started.exists() {
+                assert!(Instant::now() < wait_until, "login probe did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            group.stop();
+            if delayed_success {
+                fs::write(&release, "").unwrap();
+            }
+            let result = handle.join().unwrap();
+            let elapsed = started_at.elapsed();
+
+            assert!(
+                matches!(result, Err(Failure::Infra(Timeout))),
+                "expected Timeout for delayed_success={delayed_success}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "cancellation waited too long: {elapsed:?}"
+            );
+            assert_eq!(group.take_spawned(), None);
+            assert!(!exec_ran.exists(), "worker exec should never have spawned");
+            assert!(
+                Codex::new(&f.exe, &f.route, &f.seats[..1])
+                    .unwrap()
+                    .has_free_home()
+                    .unwrap(),
+                "seat lease must be released after cancelled login"
+            );
+        }
+    }
+}

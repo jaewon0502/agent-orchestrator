@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -140,7 +141,7 @@ def test_junit_read_timeout_is_infra(tmp_path):
     assert res.infra_error is not None
 
 
-def test_junit_read_only_reads_regular_files(tmp_path):
+def test_junit_read_refuses_a_fifo(tmp_path):
     """A FIFO at the JUnit path is refused at once (a read that hangs anyway ends inside the container)."""
     fifo = tmp_path / "j.xml"
     os.mkfifo(fifo)
@@ -149,6 +150,11 @@ def test_junit_read_only_reads_regular_files(tmp_path):
     script_and_args = args[args.index("sh") :]
     p = subprocess.run(script_and_args, capture_output=True, timeout=10)
     assert p.returncode == 3 and p.stdout == b""
+
+
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="needs timeout(1)")
+def test_junit_read_reads_a_regular_file(tmp_path):
+    """The bounded read (``timeout ... head``, as in the R2 image) returns the file."""
     regular = tmp_path / "r.xml"
     regular.write_bytes(b"<testsuite/>")
     plan = CommandPlan(argv=("x",), junit_path=str(regular))

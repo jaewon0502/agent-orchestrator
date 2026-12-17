@@ -1,0 +1,5 @@
+# One pinned stable toolchain for verify.sh and CI (rustup reads this file).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

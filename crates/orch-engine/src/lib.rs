@@ -1,0 +1,32 @@
+//! The manager program: card intake, routing, admission and measurement, watching,
+//! deterministic checks, judging, merging (git), landing, the human socket server and the
+//! platform boundary (daemon, notifications, secrets). Never depends on the TUI
+//! (docs/RUST_ARCHITECTURE.md §5 rule 5).
+
+pub mod acceptance;
+pub mod admission;
+pub mod cards;
+pub mod casefold;
+mod clean;
+pub mod control;
+pub mod criteria;
+pub mod events;
+pub mod gitops;
+mod hex;
+pub mod human;
+pub mod intake;
+pub mod junit;
+pub mod manager;
+pub mod mergeq;
+pub mod model;
+pub mod peercheck;
+pub mod problem_codes;
+pub mod protected;
+mod pyjson;
+mod pystr;
+pub mod redact;
+pub mod router;
+pub mod sizing;
+pub mod state;
+pub mod testfiles;
+pub mod uxview;

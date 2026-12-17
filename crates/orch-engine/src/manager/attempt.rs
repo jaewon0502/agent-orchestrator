@@ -1,0 +1,1038 @@
+//! READY -> RUNNING -> CHECKING (or RED_CHECK) -> JUDGING.
+//! Hold blocked changes only after their checks and retain the snapshot for resume.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
+
+use orch_contract::Outcome;
+use orch_store::read::{self, AttemptRow};
+use orch_store::work::{self, NewAttempt};
+use orch_store::write;
+use orch_store::write::{IdKind, kv_set};
+use serde_json::{Value, json};
+
+use super::checker::{Checks, Evidence};
+use super::claim::{Claim, Inputs, StopKind};
+use super::cli::Usage;
+use super::end_mark::{EndMark, Source};
+use super::engine::{
+    Engine, Error, LOCK, Result, event, key, last_success, state, test_ids, tree_paths,
+};
+use super::holds::{hold, strike};
+use super::ports::{Check, CheckResult, Work, WorkResult, WorkerFailure};
+use super::rules;
+use crate::events::Level;
+use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
+use crate::mergeq::MAIN_REF;
+use crate::model::{Card, CardKind, CardState, HoldKind, Size, kind_str};
+use crate::pystr::py_prefix;
+use crate::redact::redact;
+use crate::router::{self, Offering};
+use crate::{acceptance, cards, intake, sizing};
+
+pub(super) const INFRA_LIMIT: u32 = 5;
+
+struct Completion<'a> {
+    result: Result<CheckResult>,
+    evidence: Option<Evidence>,
+    paths: Option<&'a crate::state::StatePaths>,
+}
+
+enum Scheduled {
+    Idle,
+    Held,
+    Issued(Box<Inputs>),
+}
+
+impl Engine<'_> {
+    pub(super) fn schedule(&mut self, target: Option<(&str, &str)>) -> Result<bool> {
+        let scheduled = self.issue_worker(
+            self.cards()?,
+            target.map(|(card, _)| card),
+            target.map(|(_, offering)| offering),
+            |_| true,
+        )?;
+        let inputs = match scheduled {
+            Scheduled::Idle => return Ok(false),
+            Scheduled::Held => return Ok(true),
+            Scheduled::Issued(inputs) => inputs,
+        };
+        let job = inputs.work(self.git);
+        let result = self
+            .worker
+            .as_deref_mut()
+            .ok_or(Error::Invalid("worker is not connected"))?
+            .run(job);
+        if let Some(places) = &mut self.places {
+            places.gate.record_ended(job.attempt_id);
+        }
+        if let Err(e) = self.finish(job, result) {
+            // A failed store write may leave a live row even without a process restart.
+            self.recovered = false;
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Reserve the selected route before issuing an attempt. A busy seat
+    /// consumes no id, admission or retry budget.
+    pub(super) fn claim_worker(
+        &mut self,
+        git: &Arc<Canonical>,
+        card: &str,
+        bind: impl FnMut(&Offering) -> bool,
+    ) -> Result<Option<Claim>> {
+        self.check_repo()?;
+        if !std::ptr::eq(self.git, git.as_ref()) {
+            return Err(Error::Invalid("claim repository mismatch"));
+        }
+        self.refresh_routes()?;
+        if !self.due(card) || self.interrupted() || crate::control::paused(self.conn)? {
+            return Ok(None);
+        }
+        let cards = self.cards()?;
+        let Some(c) = cards
+            .iter()
+            .find(|c| c.id == card && c.state == CardState::Ready)
+        else {
+            return Ok(None);
+        };
+        if !rules::deps_ready(c, &cards)
+            || !read::get_goal(self.conn, &c.goal_id)?
+                .is_some_and(|g| g.repo_id == self.repo && g.state == "active")
+            || read::list_running_attempts(self.conn)?
+                .iter()
+                .any(|a| a.card_id == card)
+        {
+            return Ok(None);
+        }
+        Ok(match self.issue_worker(cards, Some(card), None, bind)? {
+            Scheduled::Issued(inputs) => Some(Claim {
+                git: Arc::clone(git),
+                inputs,
+                stop: AtomicU8::new(0),
+            }),
+            Scheduled::Idle | Scheduled::Held => None,
+        })
+    }
+
+    fn issue_worker(
+        &mut self,
+        cards: Vec<Card>,
+        target: Option<&str>,
+        expected: Option<&str>,
+        mut bind: impl FnMut(&Offering) -> bool,
+    ) -> Result<Scheduled> {
+        let cards: Arc<[Card]> = cards.into();
+        let mut ready: Vec<_> = cards
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.state == CardState::Ready && target.is_none_or(|id| id == c.id))
+            .collect();
+        ready.sort_by(|(_, a), (_, b)| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        for (index, card) in ready {
+            if !self.due(&card.id)
+                || cards.iter().any(|c| {
+                    (c.lineage_id == card.lineage_id
+                        || c.spec.owns_paths.iter().any(|p| {
+                            card.spec
+                                .owns_paths
+                                .iter()
+                                .any(|q| crate::protected::globs_may_overlap(p, q, true))
+                        }))
+                        && matches!(
+                            c.state,
+                            CardState::Running
+                                | CardState::Checking
+                                | CardState::RedCheck
+                                | CardState::Judging
+                                | CardState::Queued
+                                | CardState::Merging
+                        )
+                })
+            {
+                continue;
+            }
+            let Some(lin) = read::get_lineage(self.conn, &card.lineage_id)? else {
+                continue;
+            };
+            if lin.held {
+                continue;
+            }
+            let retry = work::get_card_retry(self.conn, &card.id)?.unwrap_or_default();
+            if retry.not_before > self.now() {
+                continue;
+            }
+            let mut routes: Vec<_> = self
+                .offerings
+                .iter()
+                .filter(|o| {
+                    self.available(o)
+                        && !retry.blocked_vendors.contains(&o.model_vendor)
+                        && (card.spec.kind != CardKind::Build
+                            || self.verifiers.iter().any(|v| {
+                                self.available(v) && !router::same_model(&o.model, &v.model)
+                            }))
+                })
+                .cloned()
+                .collect();
+            if card.spec.kind == CardKind::Build
+                && let Some(a) = &card.spec.acceptance
+                && let Some(author) = last_success(self.conn, &a.card)?
+                && routes.iter().any(|o| o.id != author.offering_id)
+            {
+                routes.retain(|o| o.id != author.offering_id);
+            }
+            // When both preferences cannot hold, avoid the test author first.
+            if routes.iter().any(|o| !retry.avoid.contains(&o.id)) {
+                routes.retain(|o| !retry.avoid.contains(&o.id));
+            }
+            let ladder = router::effort_ladder(&routes, card.spec.size_planned);
+            let Some((o, effort)) = router::ladder_step(&ladder, lin.strikes as usize) else {
+                continue;
+            };
+            // The requested id is an assertion about the normal scheduler's
+            // choice, never an override of policy, blocked routes or effort.
+            if expected.is_some_and(|id| id != o.id) {
+                return Ok(Scheduled::Idle);
+            }
+            let peak = crate::admission::prior_peak(&o.harness, card.spec.kind, None, None);
+            if !self.may_start_worker(peak)? {
+                break;
+            }
+            match self.attempt(index, &cards, o, effort.as_deref(), &mut bind)? {
+                Scheduled::Idle => continue,
+                issued => return Ok(issued),
+            }
+        }
+        Ok(Scheduled::Idle)
+    }
+
+    fn attempt(
+        &mut self,
+        index: usize,
+        cards: &Arc<[Card]>,
+        o: &Offering,
+        effort: Option<&str>,
+        bind: &mut impl FnMut(&Offering) -> bool,
+    ) -> Result<Scheduled> {
+        let c = &cards[index];
+        if cards::placement_problem(&c.spec, cards::WORKER_RUNNERS).is_some() {
+            self.hold(c, HoldKind::CardProblem, "no supported worker placement")?;
+            return Ok(Scheduled::Held);
+        }
+        let pins = if c.spec.kind == CardKind::Build {
+            match self.pins(c, cards) {
+                Ok(Some((_, own))) => vec![own],
+                Ok(None) => return Ok(Scheduled::Idle),
+                Err(e) => {
+                    self.hold(c, HoldKind::Infra, &format!("cannot load acceptance: {e}"))?;
+                    return Ok(Scheduled::Held);
+                }
+            }
+        } else {
+            vec![]
+        };
+        let (base, start, seed) = {
+            let _lock = match self.git.lock(LOCK) {
+                Ok(l) => l,
+                Err(LockError::Busy(_)) => return Ok(Scheduled::Idle),
+                Err(e) => return Err(Error::Candidate(e.into())),
+            };
+            let base = self.git.rev_parse(MAIN_REF)?;
+            let start = if pins.is_empty() {
+                self.git.tree_of(&base)?
+            } else {
+                acceptance::build_start_tree(self.git, &base, &pins, None)?
+            };
+            let seed = read::kv_get(self.conn, &key(c, "resume_seed"))?
+                .filter(|v| v["start_tree"] == start)
+                .and_then(|v| self.git.tree_of(v["tree"].as_str()?).ok());
+            (base, start, seed)
+        };
+        let problems = intake::base_tree_problems(&c.spec, &tree_paths(self.git, &start)?);
+        if !problems.is_empty() {
+            self.hold(
+                c,
+                HoldKind::CardProblem,
+                &format!("invalid start tree: {problems:?}"),
+            )?;
+            return Ok(Scheduled::Held);
+        }
+        let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
+        let full_test = read::kv_get(self.conn, &format!("repo:{}:full_test", self.repo))?
+            .filter(Value::is_object)
+            .as_ref()
+            .map(super::codec::criterion)
+            .transpose()
+            .map_err(|_| Error::Invalid("invalid full test criterion"))?;
+        let handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
+        let e2e_after_build =
+            c.spec.end_to_end && self.red_base(c, cards, &base).ok().flatten().is_some();
+        if self.interrupted() || !bind(o) || self.interrupted() {
+            return Ok(Scheduled::Idle);
+        }
+        let now = self.now();
+        let id = write(self.conn, |tx| {
+            let id = work::issue_id(tx, IdKind::Attempt)?;
+            work::insert_attempt(
+                tx,
+                &NewAttempt {
+                    id: &id,
+                    card_id: &c.id,
+                    lineage_id: &c.lineage_id,
+                    role: kind_str(c.spec.kind),
+                    offering_id: &o.id,
+                    host_id: "local",
+                    base_sha: &base,
+                    start_tree: &start,
+                    started_at: now,
+                    pgid: None,
+                },
+            )?;
+            kv_set(
+                tx,
+                &format!("attempt:{id}:builder"),
+                &json!({"model_vendor":o.model_vendor, "model":o.model}),
+                now,
+            )?;
+            state(tx, c, "running", now)?;
+            event(
+                tx,
+                "attempt_started",
+                Level::Info,
+                &[("card", &c.id), ("attempt", &id)],
+                json!({"effort":effort}),
+                now,
+            )?;
+            Ok(id)
+        })?;
+        if let Some(places) = &mut self.places {
+            places.gate.record_admit(&id, now);
+        }
+        Ok(Scheduled::Issued(Box::new(Inputs {
+            cards: Arc::clone(cards),
+            index,
+            goal_prompt: goal.prompt,
+            full_test,
+            handoff,
+            e2e_after_build,
+            attempt_id: id,
+            started_at: now,
+            offering: o.clone(),
+            effort: effort.map(str::to_owned),
+            base_sha: base,
+            start_tree: start,
+            seed_tree: seed,
+        })))
+    }
+
+    /// Only a still-current running attempt can consume a completion. An
+    /// existing end mark belongs to recovery, even if the row is still open.
+    pub(super) fn finish_claim(&mut self, claim: &Claim, result: WorkResult) -> Result<()> {
+        let job = claim.work();
+        let stale = || Error::Invalid("stale worker completion");
+        if !std::ptr::eq(self.git, job.git) || job.card.repo_id != self.repo {
+            return Err(stale());
+        }
+        let cards = self.cards()?;
+        let card = cards
+            .iter()
+            .find(|c| c.id == job.card.id)
+            .ok_or_else(stale)?;
+        let mut attempts = read::list_attempts_for_card(self.conn, &card.id)?;
+        let a = attempts.pop().ok_or_else(stale)?;
+        if card.state != CardState::Running
+            || card.goal_id != job.card.goal_id
+            || card.lineage_id != job.card.lineage_id
+            || card.spec != job.card.spec
+            || a.id != job.attempt_id
+            || a.lineage_id != card.lineage_id
+            || a.role != kind_str(card.spec.kind)
+            || a.offering_id != job.offering.id
+            || a.host_id != "local"
+            || a.base_sha != job.base_sha
+            || a.start_tree != job.start_tree
+            || a.started_at != claim.inputs.started_at
+            || a.ended_at.is_some()
+            || a.outcome.is_some()
+            || attempts.iter().any(|other| other.ended_at.is_none())
+            || work::attempt_end_mark(self.conn, job.attempt_id)?.is_some()
+        {
+            return Err(stale());
+        }
+        // A worker the manager ended may report the kill as a failure; it is never the
+        // card's fault (§11.2, §17.5), as the reference treats an external stop.
+        // Preserve critical/route failures (leaks, auth, drift, quota) that a stop
+        // cannot manufacture and that already happened before the stop took effect.
+        if let Some(kind) = claim.stop_kind() {
+            match result {
+                WorkResult::Stopped { tree } => {
+                    return self.finish_stopped(card, &a.id, job.base_sha, tree, kind);
+                }
+                WorkResult::Infra(
+                    WorkerFailure::Transient | WorkerFailure::Timeout | WorkerFailure::Snapshot,
+                )
+                | WorkResult::Failed(_) => {
+                    return self.finish_stopped(card, &a.id, job.base_sha, None, kind);
+                }
+                _ => {}
+            }
+        }
+        // The worker's immutable input may predate changes to siblings. Use
+        // their current states when a strike could hold a whole lineage.
+        self.finish(
+            Work {
+                card,
+                cards: &cards,
+                ..job
+            },
+            result,
+        )
+    }
+
+    fn finish(&mut self, job: Work<'_>, result: WorkResult) -> Result<()> {
+        let Work {
+            card: c,
+            cards,
+            attempt_id: id,
+            base_sha: base,
+            start_tree: start,
+            offering,
+            ..
+        } = job;
+        let infra =
+            |engine: &mut Self, failure| engine.worker_failure(c, cards, id, offering, failure);
+        let mut status = None;
+        let mut claims = Value::Null;
+        let mut blocked = None;
+        let mut failed = None;
+        let mut usage = Usage::default();
+        let anchored = matches!(result, WorkResult::Collected(_));
+        let tree = match result {
+            WorkResult::Succeeded { tree, served_model } => {
+                usage.served_model = served_model;
+                status = Some("done".to_owned());
+                Some(tree)
+            }
+            WorkResult::Blocked { tree, reason } => {
+                status = Some("blocked".to_owned());
+                blocked = Some(redact(&reason));
+                tree
+            }
+            WorkResult::Failed(reason) => {
+                failed = Some(redact(&reason));
+                None
+            }
+            WorkResult::Infra(failure) => return infra(self, failure),
+            WorkResult::Stopped { tree } => {
+                return self.finish_stopped(c, id, base, tree, StopKind::All);
+            }
+            WorkResult::Collected(turn) => {
+                usage = turn.usage;
+                if let Some(report) = turn.status {
+                    status = Some(report.status);
+                    claims = report.claims;
+                    blocked = report.blocked_reason;
+                }
+                if turn.tree.is_none() {
+                    if self.worktrees.is_none_or(|root| {
+                        root.symlink_metadata().is_ok_and(|m| m.is_dir())
+                            && root.join(id).symlink_metadata().is_ok_and(|m| m.is_dir())
+                    }) {
+                        self.record_kept_worktree(c, id)?;
+                    }
+                    if blocked.is_none() {
+                        if turn.refused {
+                            failed = Some("worker tree refused".into());
+                        } else if status.is_none() {
+                            failed = Some("missing worker report".into());
+                        } else {
+                            return infra(self, WorkerFailure::Snapshot);
+                        }
+                    }
+                }
+                turn.tree
+            }
+        };
+        let Some(usage) = usage.ledger() else {
+            return infra(self, WorkerFailure::Drift);
+        };
+        // Anchor the snapshot so git gc cannot remove a pending check or resume seed.
+        let snapshot = tree
+            .map(|tree| {
+                if anchored {
+                    return Ok(tree);
+                }
+                let _lock = self
+                    .git
+                    .lock(LOCK)
+                    .map_err(|e| Error::Candidate(e.into()))?;
+                let tree = self.git.tree_of(&tree)?;
+                let head = self.git.commit_for_tree(&tree, Some(base))?;
+                self.git.set_ref(&format!("{WIP_PREFIX}{id}"), &head)?;
+                Ok::<_, Error>(tree)
+            })
+            .transpose();
+        let Ok(tree) = snapshot else {
+            return infra(self, WorkerFailure::Snapshot);
+        };
+        let changed = tree.as_deref().is_some_and(|t| t != start);
+        let mut reason = blocked.as_deref().map(|s| format!("worker blocked: {s}"));
+        if blocked.is_none() && tree.is_some() {
+            // DN-17(a): a clean turn without a valid report can only advance
+            // on a visible change. Keep status absent in the durable mark.
+            if status.is_none() {
+                if changed {
+                    reason = Some("missing worker report, checking changes".into());
+                } else {
+                    failed = Some("missing worker report".into());
+                }
+            } else if !changed {
+                failed = Some("no change".into());
+            }
+        }
+        let now = self.now();
+        let mark = EndMark {
+            outcome: if failed.is_some() {
+                Outcome::TaskFail
+            } else {
+                Outcome::Succeeded
+            },
+            counts_as_failure: failed.is_some(),
+            reason: failed.or(reason).map(|s| py_prefix(&s, 500).to_owned()),
+            worker_status: status,
+            blocked_reason: blocked,
+            leaked: false,
+            result_tree: tree,
+            changed,
+            claims,
+            at: now,
+        };
+        // DN-15: the mark must survive a rollback of the second transaction.
+        write(self.conn, |tx| {
+            work::set_attempt_end_mark(tx, id, &json!(mark))
+        })?;
+        let handoff = self.end_handoff(c, id, &mark, false)?;
+        write(self.conn, |tx| {
+            mark.apply(tx, c, cards, id, Source::Worker(usage), handoff, now)
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn record_kept_worktree(&mut self, card: &Card, id: &str) -> Result<()> {
+        use super::kept::KEPT;
+        let now = self.now();
+        write(self.conn, |tx| {
+            let mut entries = read::kv_get(tx, KEPT)?
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            entries[id] = json!({"card":card.id,"at":now});
+            kv_set(tx, KEPT, &entries, now)
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn dispatch_check(
+        &mut self,
+        c: &Card,
+        cards: &[Card],
+        a: &AttemptRow,
+    ) -> Result<bool> {
+        self.check_attempt(c, cards, a, None)?;
+        Ok(true)
+    }
+
+    pub(super) fn check_attempt(
+        &mut self,
+        c: &Card,
+        cards: &[Card],
+        a: &AttemptRow,
+        local: Option<&Checks<'_>>,
+    ) -> Result<()> {
+        let now = self.now();
+        let tree = a
+            .result_tree
+            .as_deref()
+            .ok_or(Error::Invalid("missing worker tree"))?;
+        if let Some(checks) = local
+            && checks.place.is_none()
+        {
+            let (paths, ids) = goal_inputs(c, cards);
+            // A failed preliminary scan defers to the full check when a place is ready.
+            if let Ok(Some(fail)) =
+                checks.early_failure(self.git, &c.spec, (&a.start_tree, tree), &paths, &ids)
+                && !super::runtime::pending_stop(checks.paths)
+            {
+                let mark = EndMark::load(self.conn, &a.id)?;
+                self.checked(
+                    c,
+                    cards,
+                    a,
+                    mark.as_ref(),
+                    Completion {
+                        result: Ok(fail),
+                        evidence: None,
+                        paths: Some(checks.paths),
+                    },
+                )?;
+            }
+            return Ok(());
+        }
+        let pins = if c.spec.kind == CardKind::Build {
+            match self.pins(c, cards) {
+                Ok(Some(pins)) => Some(pins),
+                Ok(None) => {
+                    write(self.conn, |tx| state(tx, c, "waiting", now))?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    return self.hold(c, HoldKind::Infra, &format!("cannot load acceptance: {e}"));
+                }
+            }
+        } else {
+            None
+        };
+        let globs = pins
+            .as_ref()
+            .map_or(&[][..], |(full, _)| full.paths.as_slice());
+        if c.spec.kind == CardKind::Test && c.state == CardState::Checking {
+            write(self.conn, |tx| state(tx, c, "red_check", now))?;
+        }
+        let mark = EndMark::load(self.conn, &a.id)?;
+        let blocked = mark.as_ref().filter(|m| m.blocked());
+        let cid = self
+            .git
+            .diff_text(&a.start_tree, tree, globs)
+            .ok()
+            .map(|d| content_id(&d))
+            .filter(|s| !s.is_empty());
+        let size_globs = pins.as_ref().map_or_else(
+            || {
+                c.spec
+                    .acceptance
+                    .as_ref()
+                    .map_or(&[][..], |a| a.paths.as_slice())
+            },
+            |(_, own)| own.paths.as_slice(),
+        );
+        let size = actual_size(self.git, &a.start_tree, tree, size_globs).ok();
+        if local.is_some_and(|checks| super::runtime::pending_stop(checks.paths)) {
+            return Ok(());
+        }
+        write(self.conn, |tx| {
+            work::set_attempt_content_id(tx, &a.id, cid.as_deref())?;
+            work::set_attempt_size(tx, &a.id, size.map(Size::as_str))
+        })?;
+        if blocked.is_none()
+            && cid.is_some()
+            // DN-01 uses only exact, nonempty content IDs. A legacy verdict
+            // with a missing content ID can also match the empty patch key.
+            && let Some(fail) = work::lineage_fails_by_patch_id(self.conn, &c.id, "", cid.as_deref())?
+                .into_iter().rev().find(|v| v.content_id == cid)
+        {
+            // Hand over the earlier FAIL's findings: the worker repeated that change (DN-01).
+            let mut feedback = self.handoff(c, a, "verifier_fail")?;
+            feedback.verdict(&fail.verdict, &fail.findings, &fail.repro_tests);
+            write(self.conn, |tx| {
+                if local.is_some_and(|checks| super::runtime::pending_stop(checks.paths)) {
+                    return Ok(());
+                }
+                feedback.save(tx, "same change as a failed verdict", now)?;
+                strike(
+                    tx,
+                    c,
+                    cards,
+                    "same change as a failed verdict",
+                    Some(&a.id),
+                    Some(&fail.id),
+                    now,
+                )
+            })?;
+            return Ok(());
+        }
+        let (paths, ids) = goal_inputs(c, cards);
+        let required = if c.spec.kind == CardKind::Test {
+            rules::test_card_ids(c, cards)
+        } else {
+            test_ids(c).to_vec()
+        };
+        let red_base = if c.spec.end_to_end {
+            self.red_base(c, cards, &a.base_sha)?
+        } else {
+            None
+        };
+        let job = Check {
+            git: self.git,
+            card: c,
+            attempt_id: &a.id,
+            base_tree: &self.git.tree_of(&a.base_sha)?,
+            red_base_tree: red_base.as_deref(),
+            pin: pins.as_ref().map(|(_, own)| own),
+            from_tree: &a.start_tree,
+            tree,
+            recheck: false,
+            acceptance_paths: &paths,
+            test_ids: &ids,
+            required_test_ids: &required,
+        };
+        let (result, evidence) = if let Some(checks) = local {
+            let Some(place) = checks.place.as_ref() else {
+                return Ok(());
+            };
+            let builds = rules::red_check_builds(c, cards);
+            checks.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
+            let outcome = checks.run(&job, place, &builds);
+            let now = self.now();
+            checks.save_baselines(self.conn, &c.repo_id, now)?;
+            if super::runtime::pending_stop(checks.paths) {
+                return Ok(());
+            }
+            match outcome {
+                Ok(None) | Err(Error::Pin(acceptance::PinError::Lock(LockError::Busy(_)))) => {
+                    return Ok(());
+                }
+                Ok(Some(report)) => {
+                    let evidence =
+                        Evidence::new(&report, &job, place, checks.full_test.as_ref(), &builds);
+                    (Ok(report.result), evidence)
+                }
+                Err(error) => (Err(error), None),
+            }
+        } else {
+            let checker = self
+                .checker
+                .as_deref_mut()
+                .ok_or(Error::Invalid("checker is not connected"))?;
+            (Ok(checker.check(job)), None)
+        };
+        self.checked(
+            c,
+            cards,
+            a,
+            mark.as_ref(),
+            Completion {
+                result,
+                evidence,
+                paths: local.map(|checks| checks.paths),
+            },
+        )
+    }
+
+    /// Undo only this goal's build paths, newest first. Tests, chores and
+    /// unrelated goals must still be present when the checker looks for red.
+    fn red_base(&self, c: &Card, cards: &[Card], base: &str) -> Result<Option<String>> {
+        use crate::gitops::{CanonicalError, Run, check_oid};
+        let mut tree = None;
+        for row in work::goal_build_merges(self.conn, &c.goal_id)?
+            .into_iter()
+            .rev()
+        {
+            let (Some(head), Some(old)) = (row.candidate_sha, row.expected_old_sha) else {
+                continue;
+            };
+            let result = self
+                .git
+                .run(
+                    &[
+                        "merge-base",
+                        "--is-ancestor",
+                        check_oid(&head).map_err(CanonicalError::from)?,
+                        base,
+                    ],
+                    Run {
+                        ok: &[0, 1, 128],
+                        ..Default::default()
+                    },
+                )
+                .map_err(CanonicalError::from)?;
+            if result.returncode != 0 {
+                continue;
+            }
+            let Some(build) = cards.iter().find(|b| b.id == row.card_id) else {
+                continue;
+            };
+            tree = Some(self.git.overlay(
+                tree.as_deref().unwrap_or(base),
+                &old,
+                &build.spec.owns_paths,
+            )?);
+        }
+        Ok(tree)
+    }
+
+    /// A delayed review may only consume the success recorded for these
+    /// exact immutable trees, pin, criteria, complete goal and local interpreter.
+    pub(super) fn has_local_pass(
+        &self,
+        c: &Card,
+        cards: &[Card],
+        a: &AttemptRow,
+        checks: &Checks<'_>,
+    ) -> Result<bool> {
+        let Some(place) = checks.place.as_ref().filter(|p| p.is_local()) else {
+            return Ok(false);
+        };
+        let pins = if c.spec.kind == CardKind::Build {
+            let Some(pins) = self.pins(c, cards)? else {
+                return Ok(false);
+            };
+            Some(pins)
+        } else {
+            None
+        };
+        let (paths, ids) = goal_inputs(c, cards);
+        let red_base = if c.spec.end_to_end {
+            self.red_base(c, cards, &a.base_sha)?
+        } else {
+            None
+        };
+        let job = Check {
+            git: self.git,
+            card: c,
+            attempt_id: &a.id,
+            base_tree: &self.git.tree_of(&a.base_sha)?,
+            red_base_tree: red_base.as_deref(),
+            pin: pins.as_ref().map(|(_, own)| own),
+            from_tree: &a.start_tree,
+            tree: a
+                .result_tree
+                .as_deref()
+                .ok_or(Error::Invalid("missing result tree"))?,
+            recheck: false,
+            acceptance_paths: &paths,
+            test_ids: &ids,
+            required_test_ids: test_ids(c),
+        };
+        let key = place.check_key(
+            &job,
+            checks.full_test.as_ref(),
+            &rules::red_check_builds(c, cards),
+        );
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM check_results WHERE repo_id=? AND card_id=?
+             AND attempt_id=? AND from_tree=? AND tree=? AND config_key=?
+             AND purpose='attempt' AND outcome IN ('pass', 'flaky'))",
+                (&c.repo_id, &c.id, &a.id, job.from_tree, job.tree, key),
+                |row| row.get(0),
+            )
+            .map_err(|_| Error::Invalid("cannot validate local check evidence"))
+    }
+
+    fn checked(
+        &mut self,
+        c: &Card,
+        cards: &[Card],
+        a: &AttemptRow,
+        mark: Option<&EndMark>,
+        completion: Completion<'_>,
+    ) -> Result<()> {
+        let Completion {
+            result: report,
+            evidence,
+            paths,
+        } = completion;
+        let now = self.now();
+        let retry = key(c, "check_infra_streak");
+        let (checks, text) = match &report {
+            Err(_) => ("error", String::new()),
+            Ok(CheckResult::Pass) => ("pass", "checks passed".into()),
+            Ok(CheckResult::CardProblem(s)) => ("card_problem", redact(s)),
+            Ok(CheckResult::Fail(s)) => ("fail", redact(s)),
+            Ok(CheckResult::Infra(s)) => {
+                let n = read::kv_get(self.conn, &retry)?
+                    .filter(|p| p["attempt"] == a.id)
+                    .and_then(|p| p["n"].as_u64())
+                    .unwrap_or(0)
+                    .min(5) as u32
+                    + 1;
+                if n < INFRA_LIMIT {
+                    write(self.conn, |tx| {
+                        kv_set(tx, &retry, &json!({"attempt":a.id,"n":n}), now)
+                    })?;
+                    self.retry_at
+                        .insert(c.id.clone(), now + 30.0 * f64::from(1 << (n - 1)));
+                    return Ok(());
+                }
+                ("infra", redact(s))
+            }
+        };
+        let blocked = mark.filter(|m| m.blocked());
+        let problem = matches!(report, Ok(CheckResult::CardProblem(_)));
+        let feedback = if let Some(mark) = blocked {
+            let mut h = self.handoff(c, a, "succeeded")?;
+            h.check(
+                &text,
+                Some(mark.blocked_reason.as_deref().unwrap_or_default()),
+                Some(&mark.claims),
+            );
+            Some(h)
+        } else if checks == "fail" {
+            let mut h = self.handoff(c, a, "task_fail")?;
+            let empty = Value::Null;
+            h.check(
+                &text,
+                None,
+                mark.filter(|m| m.worker_status.is_none()).map(|_| &empty),
+            );
+            Some(h)
+        } else {
+            None
+        };
+        let fp = problem.then(|| self.fingerprint(c, None)).transpose()?;
+        write(self.conn, |tx| {
+            // Handoff and fingerprint preparation can involve additional Git reads.
+            if paths.is_some_and(super::runtime::pending_stop) {
+                return Ok(());
+            }
+            if let Some(evidence) = &evidence {
+                evidence.store(tx, c, a, now)?;
+                if checks == "pass" && blocked.is_none() {
+                    let mut summary = String::from(if evidence.executed {
+                        if c.spec.kind == CardKind::Test {
+                            "Path, static and red checks passed on a disposable local copy."
+                        } else {
+                            "Path and static checks and all configured local tests passed."
+                        }
+                    } else {
+                        "Path and static checks passed. No criteria or full test configured."
+                    });
+                    if mark.is_some_and(|m| m.worker_status.is_none()) {
+                        summary.push_str(" The worker did not provide a structured status.");
+                    }
+                    kv_set(tx, &key(c, "check_summary"), &json!(summary), now)?;
+                }
+            }
+            if report.is_ok() || blocked.is_some() {
+                kv_set(tx, &retry, &Value::Null, now)?;
+                super::engine::reset_infra(tx, c, now)?;
+            }
+            if report.is_err() {
+                event(
+                    tx,
+                    "check_failed",
+                    Level::Warn,
+                    &[("card", &c.id), ("attempt", &a.id)],
+                    json!({"stage":"manager","reason":"manager error during checks"}),
+                    now,
+                )?;
+            } else if checks != "pass" {
+                event(
+                    tx,
+                    "check_failed",
+                    Level::Info,
+                    &[("card", &c.id), ("attempt", &a.id)],
+                    evidence.as_ref().map_or_else(
+                        || json!({"stage":checks,"infra":checks=="infra"}),
+                        |ev| json!({"stage":ev.stage,"infra":false,"failures":ev.failures}),
+                    ),
+                    now,
+                )?;
+            }
+            if let Some(feedback) = feedback {
+                let reason = match blocked {
+                    Some(m) if !problem => format!(
+                        "blocked: {}",
+                        m.blocked_reason.as_deref().unwrap_or_default()
+                    ),
+                    _ => text.clone(),
+                };
+                feedback.save(tx, &reason, now)?;
+            }
+            if let Some(mark) = blocked {
+                let reason = mark.blocked_reason.as_deref().unwrap_or_default();
+                let mut facts = json!({"checks":checks,"check_report":py_prefix(&text, 4000)});
+                if checks == "fail" {
+                    facts["test_ids"] = json!(test_ids(c));
+                }
+                kv_set(
+                    tx,
+                    &key(c, "resume_seed"),
+                    &json!({"attempt":a.id,"start_tree":a.start_tree,"tree":a.result_tree}),
+                    now,
+                )?;
+                if problem {
+                    facts["blocked_reason"] = json!(reason);
+                    return hold(
+                        tx,
+                        c,
+                        HoldKind::CardProblem,
+                        &text,
+                        fp.as_ref(),
+                        Some(&facts),
+                        now,
+                    );
+                }
+                return hold(
+                    tx,
+                    c,
+                    HoldKind::Blocked,
+                    &format!("blocked: {reason}"),
+                    None,
+                    Some(&facts),
+                    now,
+                );
+            }
+            match report {
+                Err(_) => {
+                    super::end_mark::retry_infra(tx, c, now, "manager error during checks", None)
+                }
+                Ok(CheckResult::Pass) => state(tx, c, "judging", now),
+                Ok(CheckResult::CardProblem(_)) => {
+                    hold(tx, c, HoldKind::CardProblem, &text, fp.as_ref(), None, now)
+                }
+                Ok(CheckResult::Fail(_)) => strike(tx, c, cards, &text, Some(&a.id), None, now),
+                Ok(CheckResult::Infra(_)) => hold(tx, c, HoldKind::Infra, &text, None, None, now),
+            }
+        })?;
+        Ok(())
+    }
+}
+
+pub(super) fn goal_inputs(c: &Card, cards: &[Card]) -> (Vec<String>, Vec<String>) {
+    let goal: Vec<_> = cards
+        .iter()
+        .filter(|other| other.goal_id == c.goal_id)
+        .cloned()
+        .collect();
+    rules::goal_acceptance(&goal)
+}
+
+pub(super) fn actual_size(
+    git: &Canonical,
+    from: &str,
+    tree: &str,
+    globs: &[String],
+) -> Result<Size> {
+    let stats: Vec<_> = git
+        .numstat(from, tree, globs)?
+        .into_iter()
+        .map(|s| sizing::NumStat {
+            path: glob_text(&s.path).into_owned(),
+            added: s.added,
+            deleted: s.deleted,
+        })
+        .collect();
+    let mut paths = Vec::new();
+    let mut texts = Vec::new();
+    for change in git.changes(from, tree, globs)? {
+        let path = glob_text(&change.path).into_owned();
+        if path
+            .rsplit('/')
+            .next()
+            .is_some_and(|p| p.eq_ignore_ascii_case("pyproject.toml"))
+        {
+            let read = |blob: &str| git.blob_text(blob, u64::MAX).map(|b| b.text.into_bytes());
+            texts.push((
+                path.clone(),
+                (
+                    change.old_blob.as_deref().map(read).transpose()?,
+                    change.new_blob.as_deref().map(read).transpose()?,
+                ),
+            ));
+        }
+        paths.push(path);
+    }
+    Ok(sizing::actual_size(&stats, &paths, globs, &texts, &sizing::DEFAULT_THRESHOLDS).size)
+}
