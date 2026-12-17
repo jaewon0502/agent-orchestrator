@@ -1,7 +1,7 @@
 {
   "about": "Screen 2 for an ML goal that chose competition Docker scoring while Docker is off: the environment step fails with the metric_docker_down menu ([1] start Docker and retry, [2] score locally this time, which goes back to the blueprint); [1] after Docker is up finishes preparation. Checks themselves never need Docker (DESIGN.md §25.3).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

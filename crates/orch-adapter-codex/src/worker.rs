@@ -5,12 +5,13 @@ mod events;
 use crate::launch::{CONFIG, FIXED_ENV, GUIDANCE, Role, valid_options, worker_args};
 use orch_harness::{
     AuthCheckPoint, AuthConcurrency, Capability, Event, Init, Launch, LaunchError, LaunchSpec,
-    Problem, Role as WorkerRole, Stdin, WorkerAdapter, version,
+    Problem, Role as WorkerRole, Stdin, ThinkingInOutput, WorkerAdapter, version,
 };
 use std::path::{Component, Path, PathBuf};
 
-/// One-shot Codex exec for an orch-managed ChatGPT login. With S0b the caller retains the
-/// spec: write its prompt verbatim to the pipe, then close stdin. There is no input stream.
+/// One-shot Codex exec for an orch-managed ChatGPT login. With `Stdin::Prompt` the
+/// runner writes `LaunchSpec::prompt` verbatim to stdin (`-`) once, then closes it.
+/// `build_launch` refuses `stream_input`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CodexAdapter;
 
@@ -40,6 +41,8 @@ const CAPABILITY: Capability = Capability {
         "--sandbox",
         "--model",
         "--skip-git-repo-check",
+        "--output-schema",
+        "--disable",
     ],
     autoupdate_env: &[],
     workspace_rule_names: &["AGENTS.md", "AGENTS.override.md", ".codex", ".agents"],
@@ -47,12 +50,59 @@ const CAPABILITY: Capability = Capability {
     text_chunks: false,
 };
 
+/// R0 is refused: `--sandbox read-only` still gives the model a shell that reads the whole
+/// file system, while §7.2 locks shell, write and web tools for R0. Which Codex settings
+/// implement that lock is an open DESIGN decision.
 fn role(role: WorkerRole) -> Option<Role> {
     match role {
-        WorkerRole::R0 => Some(Role::ReadOnly),
         WorkerRole::R1 => Some(Role::WorkspaceWrite),
         _ => None,
     }
+}
+
+const SCHEMA_FILE: &str = "codex-output-schema.json";
+
+/// Features turned off for this invocation only (`codex exec --disable <FEATURE>`, checked
+/// offline against 0.175.0 feature metadata). The managed `config.toml` stays unchanged, so
+/// the standalone runner and existing login homes are unaffected.
+const DISABLED_FEATURES: [&str; 3] = ["apps", "memories", "multi_agent"];
+
+/// `worker_args`, the per-invocation `--disable` flags and `--output-schema <file>`, all
+/// before the stdin marker. `precheck` requires exactly this argv.
+fn exec_args(role: Role, model: &str, effort: &str, schema: Option<&str>) -> Vec<String> {
+    let mut args = worker_args(role, model, effort);
+    let stdin_marker = args.pop();
+    for feature in DISABLED_FEATURES {
+        args.extend(["--disable".to_owned(), feature.to_owned()]);
+    }
+    if let Some(path) = schema {
+        args.extend(["--output-schema".to_owned(), path.to_owned()]);
+    }
+    args.extend(stdin_marker);
+    args
+}
+
+/// Only an inline JSON object is accepted: the adapter does no I/O, and a schema path the
+/// engine owns could change after `precheck`. Normalized so `precheck` can compare it.
+fn schema_text(text: &str) -> Option<String> {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(schema @ serde_json::Value::Object(_)) => Some(schema.to_string()),
+        _ => None,
+    }
+}
+
+/// The user's own Codex home, by text only (no I/O). The standalone runner also resolves
+/// links (`launch::is_personal_home`); the engine hands over resolved paths.
+fn personal_home(login: &Path, source_env: &std::collections::BTreeMap<String, String>) -> bool {
+    let home = source_env.get("HOME").map(Path::new);
+    [
+        home.map(Path::to_path_buf),
+        home.map(|home| home.join(".codex")),
+        source_env.get("CODEX_HOME").map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|path| path == login)
 }
 
 // The manager provides resolved paths. Refuse ambiguous or lossy representations in the
@@ -115,7 +165,25 @@ fn valid_layout(launch: &Launch) -> bool {
         && launch.link_guard == [login.as_path(), Path::new(home), Path::new(tmp)]
         && launch.watched_files == [Path::new(exe), Path::new(git_config)]
         && launch.home_scrub.is_empty()
-        && launch.files.is_empty()
+        // `Launch` carries no `state_dir`, so this cannot check that the schema file sits in
+        // the attempt's private state directory: the caller writing `files` must (#87).
+        && match (
+            option(launch, "--output-schema"),
+            launch.files.iter().next(),
+        ) {
+            (None, None) => true,
+            (Some(path), Some((file, text))) => {
+                launch.files.len() == 1
+                    // Byte-exact: `Path` equality ignores `.` and repeated separators.
+                    && path_text(file) == Some(path)
+                    && file.file_name() == Some(SCHEMA_FILE.as_ref())
+                    && separate(file, work)
+                    && separate(file, login)
+                    && protected.iter().all(|path| separate(file, path))
+                    && schema_text(text).as_deref() == Some(text.as_str())
+            }
+            _ => false,
+        }
 }
 
 fn option<'a>(launch: &'a Launch, flag: &str) -> Option<&'a str> {
@@ -132,9 +200,10 @@ fn valid_command(launch: &Launch) -> Option<()> {
     let effort = option(launch, "-c")?
         .strip_prefix("model_reasoning_effort=\"")?
         .strip_suffix('"')?;
+    let schema = option(launch, "--output-schema");
     (valid_options(model, effort)
-        && launch.argv.get(1..)? == worker_args(role, model, effort)
-        && launch.stdin == Stdin::Pipe
+        && launch.argv.get(1..)? == exec_args(role, model, effort, schema)
+        && launch.stdin == Stdin::Prompt
         && launch.expected_mcp.is_empty()
         && launch.expected_tools.is_none()
         && launch.expected_auth_sources.is_none()
@@ -151,20 +220,35 @@ impl WorkerAdapter for CodexAdapter {
         &CAPABILITY
     }
 
+    fn thinking_in_output(&self) -> ThinkingInOutput {
+        ThinkingInOutput::Included
+    }
+
     fn build_launch(&self, spec: &LaunchSpec) -> Result<Launch, LaunchError> {
         let invalid = || LaunchError("invalid Codex worker launch".into());
         let worker_role = role(spec.role).ok_or_else(invalid)?;
         let effort = spec.effort.as_deref().ok_or_else(invalid)?;
         let login = spec.login_home.as_deref().ok_or_else(invalid)?;
+        let schema = match spec.json_schema.as_deref() {
+            None => None,
+            Some(text) => Some((
+                spec.state_dir.join(SCHEMA_FILE),
+                schema_text(text).ok_or_else(invalid)?,
+            )),
+        };
+        let schema_path = match &schema {
+            None => None,
+            Some((path, _)) => Some(path_text(path).ok_or_else(invalid)?),
+        };
         if spec.credential.kind != Self::CREDENTIAL_KIND
             || spec.credential.value.is_some()
             || !valid_options(&spec.model, effort)
+            || personal_home(login, &spec.source_env)
             || spec
                 .prompt
                 .as_deref()
                 .is_none_or(|prompt| prompt.trim().is_empty())
             || spec.stream_input
-            || spec.json_schema.is_some()
             || !spec.mcp_servers.is_empty()
             || spec.tools.is_some()
             || !spec.extra_settings.is_empty()
@@ -173,7 +257,7 @@ impl WorkerAdapter for CodexAdapter {
             return Err(invalid());
         }
         let mut argv = vec![path_text(&spec.exe).ok_or_else(invalid)?.to_owned()];
-        argv.extend(worker_args(worker_role, &spec.model, effort));
+        argv.extend(exec_args(worker_role, &spec.model, effort, schema_path));
         let mut env =
             std::collections::BTreeMap::from(FIXED_ENV.map(|(k, v)| (k.to_owned(), v.to_owned())));
         for (name, path) in [
@@ -189,11 +273,12 @@ impl WorkerAdapter for CodexAdapter {
         }
         let mut launch = Launch::new(argv, env, &spec.workdir);
         launch.role = Some(spec.role);
-        launch.stdin = Stdin::Pipe;
+        launch.stdin = Stdin::Prompt;
         launch.home_lock = Some(login.to_owned());
         launch.home_files = home_files(login);
         launch.link_guard = vec![login.to_owned(), spec.home.clone(), spec.tmpdir.clone()];
         launch.watched_files = vec![spec.exe.clone(), spec.git_config_global.clone()];
+        launch.files.extend(schema);
         launch
             .allowed_cli_versions
             .clone_from(&spec.allowed_cli_versions);
@@ -250,10 +335,12 @@ impl WorkerAdapter for CodexAdapter {
                 .auth_source
                 .as_deref()
                 .is_some_and(|auth| auth != "chatgpt")
+            // The contract reports sandbox state, not the requested mode. Codex does not
+            // report it today; any state but "enabled" (or a mode string) is drift.
             || init
                 .sandbox
                 .as_deref()
-                .is_some_and(|sandbox| Some(sandbox) != option(launch, "--sandbox"))
+                .is_some_and(|sandbox| sandbox != "enabled")
             || init
                 .permission_mode
                 .as_deref()
@@ -295,9 +382,10 @@ impl WorkerAdapter for CodexAdapter {
         line.contains("run `codex login`") || line.contains("please run codex login")
     }
 
+    /// Kept only for the trait's one-JSON-line invariant. Exec has no input stream
+    /// (`build_launch` refuses `stream_input`), and the one-shot prompt goes to stdin
+    /// verbatim, never through this encoding.
     fn encode_user_message(&self, text: &str) -> String {
-        // Keep the trait's single-JSON-line invariant. Exec refuses stream_input and takes
-        // the original prompt bytes; a runner must never send this encoding to exec.
         serde_json::Value::String(text.to_owned()).to_string()
     }
 }

@@ -1,13 +1,43 @@
 //! Only a locally compiled Rust fake is executed. No user login is required or opened.
-use orch_adapter_codex::{Failure, LaunchSpec, Role};
+use orch_adapter_codex::{Cancel, Failure, LaunchSpec, Role, Stop};
+use rustix::process::{Pid, WaitId, WaitIdOptions, getpgid, test_kill_process, waitid};
 use std::{
+    cell::Cell,
     fs::{self, File, Permissions},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 use tempfile::{TempDir, tempdir};
+
+/// Compile the synthetic CLI once per test binary, then give each fixture its own copy
+/// because some tests replace or rename the program.
+fn compiled_fake() -> &'static Path {
+    static FAKE: OnceLock<PathBuf> = OnceLock::new();
+    FAKE.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let out = dir.join("orch-adapter-codex-fake");
+        let staging = dir.join(format!("orch-adapter-codex-fake.{}", std::process::id()));
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        assert!(
+            Command::new(rustc)
+                .args([
+                    "--edition=2024",
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake.rs"),
+                    "-o",
+                ])
+                .arg(&staging)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Concurrent test binaries build the same program; the rename is atomic.
+        fs::rename(&staging, &out).unwrap();
+        out
+    })
+}
 
 struct Fixture {
     _root: TempDir,
@@ -27,14 +57,7 @@ impl Fixture {
         fs::create_dir(&work).unwrap();
         fs::create_dir(&login).unwrap();
         fs::set_permissions(&login, Permissions::from_mode(0o700)).unwrap();
-        assert!(
-            Command::new("rustc")
-                .args(["--edition=2024", "tests/fixtures/fake.rs", "-o"])
-                .arg(&cli)
-                .status()
-                .unwrap()
-                .success()
-        );
+        fs::copy(compiled_fake(), &cli).unwrap();
         Self {
             _root: root,
             cli,
@@ -70,7 +93,8 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
     f.spec().check_login(TIME).unwrap();
     // Simulate a concurrent fork retaining the directory descriptor past the next launch.
     let mut inherited = Vec::new();
-    for (role, prompt) in [(WorkerRole::R0, "judge"), (WorkerRole::R1, "build\n한글")] {
+    // R0 stays refused until DESIGN decides Codex's R0 tool lock (§7.2).
+    for (role, prompt) in [(WorkerRole::R1, "build"), (WorkerRole::R1, "build\n한글")] {
         let mut spec = orch_harness::LaunchSpec::new(
             role,
             &f.cli,
@@ -88,6 +112,7 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
         spec.prompt = Some(prompt.into());
         spec.effort = Some("high".into());
         let launch = adapter.build_launch(&spec).unwrap();
+        assert_eq!(launch.stdin, orch_harness::Stdin::Prompt);
         let lease = File::open(launch.home_lock.as_ref().unwrap()).unwrap();
         lease.try_lock().unwrap();
         inherited.push(lease.try_clone().unwrap());
@@ -127,6 +152,8 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
             .lines()
             .flat_map(|line| adapter.parse_stdout_line(line))
             .map(|event| event.body)
+            // Lines without a normalized event carry only their raw object (leak scan).
+            .filter(|body| *body != EventBody::Unknown)
             .collect();
         let [
             EventBody::Init(init),
@@ -150,6 +177,20 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
         assert_eq!(f.spec().check_login(TIME), Err(Failure::InvalidHome));
         fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn only_controlled_turns_return_wrapped_text_to_the_caller() {
+    let f = Fixture::new();
+    let spec = f.spec();
+    let legacy: orch_adapter_codex::Report = spec.run_with_limits("build", TIME).unwrap();
+    let text: String = legacy.text;
+    let controlled = spec
+        .run_controlled("build", TIME, &Cancel::default(), Stop::default(), |_| ())
+        .unwrap();
+    assert_eq!(controlled.text.as_untrusted(), text);
+    assert_eq!(controlled.text.into_untrusted(), "완료 · UsageLimitReached");
+    assert_eq!(legacy.usage, controlled.usage);
 }
 
 #[test]
@@ -250,6 +291,7 @@ fn rejects_drift_missing_evidence_and_nonzero_exits_without_disclosing_output() 
         ("incomplete", Failure::MalformedOutput),
         ("failed", Failure::TaskFailed),
         ("drift", Failure::Drift),
+        ("web-search", Failure::Drift),
     ] {
         assert_eq!(spec.run(mode, TIME).err(), Some(expected), "{mode}");
     }
@@ -439,4 +481,222 @@ fn timeout_releases_the_login_seat() {
         Some(Failure::Timeout)
     );
     assert_eq!(f.spec().check_login(TIME), Ok(()));
+}
+
+/// Records, when the adapter drops it, whether the observed PID was still ours
+/// (running or an unreaped exit), so the group id could not have been reused.
+struct Observation<'a>(Pid, &'a Cell<bool>);
+
+impl Drop for Observation<'_> {
+    fn drop(&mut self) {
+        let flags = WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT | WaitIdOptions::EXITED;
+        let result = loop {
+            match waitid(WaitId::Pid(self.0), flags) {
+                Err(rustix::io::Errno::INTR) => continue,
+                result => break result,
+            }
+        };
+        self.1.set(result.is_ok());
+    }
+}
+
+fn observe<'a>(released: &'a Cell<bool>) -> impl FnOnce(u32) -> Observation<'a> {
+    move |pid| {
+        let pid = Pid::from_raw(pid.try_into().unwrap()).unwrap();
+        // The worker leads its own group, so this id is what `orch stop` kills.
+        assert_eq!(getpgid(Some(pid)).unwrap(), pid);
+        Observation(pid, released)
+    }
+}
+
+fn gone(pid: Pid) -> bool {
+    let start = Instant::now();
+    // A killed orphan is reaped by init shortly after.
+    while start.elapsed() < Duration::from_secs(3) {
+        if test_kill_process(pid).is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// The first exec of a fresh program copy can be slow (e.g. a macOS scan), so a short
+/// deadline could expire during the login probe. Probe once before timing anything.
+fn warmed() -> Fixture {
+    let f = Fixture::new();
+    assert_eq!(f.spec().check_login(TIME), Ok(()));
+    f
+}
+
+#[test]
+fn a_timed_out_worker_is_interrupted_first_and_may_finish_its_turn() {
+    let f = warmed();
+    let released = Cell::new(false);
+    let start = Instant::now();
+    let result = f
+        .spec()
+        .run_observed("graceful", Duration::from_millis(1500), observe(&released));
+    assert_eq!(result.err().map(|e| e.reason), Some(Failure::Timeout));
+    assert!(f.login.join("armed").exists());
+    // SIGINT arrived and the CLI exited on its own, long before the 30 s grace.
+    assert!(f.login.join("interrupted").exists());
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(released.get());
+    assert_eq!(f.spec().check_login(TIME), Ok(()));
+}
+
+#[test]
+fn a_stubborn_worker_is_escalated_to_group_sigterm_then_sigkill() {
+    let f = warmed();
+    let released = Cell::new(false);
+    let stop = Stop {
+        interrupt_grace: Duration::from_millis(300),
+        term_grace: Duration::from_millis(300),
+    };
+    let timeout = Duration::from_millis(1500);
+    let start = Instant::now();
+    let result = f.spec().run_controlled(
+        "stubborn",
+        timeout,
+        &Cancel::new(),
+        stop,
+        observe(&released),
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(result.err().map(|e| e.reason), Some(Failure::Timeout));
+    assert!(f.login.join("armed").exists());
+    assert!(f.login.join("interrupted").exists());
+    assert!(f.login.join("terminated").exists());
+    // Both graces were waited for after the deadline, and nothing longer.
+    assert!(
+        elapsed >= timeout + stop.interrupt_grace + stop.term_grace,
+        "{elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    let grandchild: i32 = fs::read_to_string(f.login.join("grandchild"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(gone(Pid::from_raw(grandchild).unwrap()));
+    assert!(released.get());
+    assert_eq!(f.spec().check_login(TIME), Ok(()));
+}
+
+#[test]
+fn cancellation_stops_the_worker_like_a_timeout_and_frees_the_seat() {
+    let f = Fixture::new();
+    let cancel = Cancel::new();
+    let released = Cell::new(false);
+    let start = Instant::now();
+    let armed = f.login.join("armed");
+    let result = std::thread::scope(|scope| {
+        let handle = cancel.clone();
+        let armed = &armed;
+        scope.spawn(move || {
+            // Cancel once the worker runs, however slowly it started.
+            while !armed.exists() && start.elapsed() < TIME {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            handle.cancel();
+        });
+        f.spec().run_controlled(
+            "graceful",
+            TIME,
+            &cancel,
+            Stop::default(),
+            observe(&released),
+        )
+    });
+    assert_eq!(result.err().map(|e| e.reason), Some(Failure::Timeout));
+    assert!(f.login.join("interrupted").exists());
+    assert!(start.elapsed() < TIME);
+    assert!(released.get());
+    assert_eq!(f.spec().check_login(TIME), Ok(()));
+    // An already cancelled run starts neither the probe nor the worker.
+    let result = f
+        .spec()
+        .run_controlled("build", TIME, &cancel, Stop::default(), |_| {
+            panic!("no worker may start")
+        });
+    assert_eq!(result.err().map(|e| e.reason), Some(Failure::Timeout));
+}
+
+#[test]
+fn a_cancellation_from_the_observer_stops_the_worker_before_any_prompt_byte() {
+    let f = warmed();
+    fs::write(f.login.join("record-stdin"), "").unwrap();
+    let (cancel, released) = (Cancel::new(), Cell::new(false));
+    let armed = f.login.join("armed");
+    let stop = Stop {
+        interrupt_grace: TIME,
+        term_grace: Duration::ZERO,
+    };
+    let result = f
+        .spec()
+        .run_controlled("build", TIME, &cancel, stop, |pid| {
+            // Cancel only once the fake survives SIGINT and is reading stdin, so it can
+            // report whatever reached the pipe: a prompt written now would be recorded.
+            let start = Instant::now();
+            while !armed.exists() && start.elapsed() < TIME {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel.cancel();
+            observe(&released)(pid)
+        });
+    assert_eq!(result.err().map(|e| e.reason), Some(Failure::Timeout));
+    assert_eq!(fs::read(f.login.join("received")).unwrap(), b"");
+    assert!(released.get());
+    assert_eq!(f.spec().check_login(TIME), Ok(()));
+}
+
+#[test]
+fn a_stop_grace_beyond_the_clock_is_refused_before_anything_starts() {
+    let f = Fixture::new();
+    for stop in [
+        Stop {
+            interrupt_grace: Duration::MAX,
+            term_grace: Duration::ZERO,
+        },
+        Stop {
+            interrupt_grace: Duration::ZERO,
+            term_grace: Duration::MAX,
+        },
+    ] {
+        let result = f
+            .spec()
+            .run_controlled("build", TIME, &Cancel::new(), stop, |_| {
+                panic!("no worker may start")
+            });
+        assert_eq!(result.err().map(|e| e.reason), Some(Failure::InvalidLaunch));
+    }
+    // Not even the login home was prepared.
+    assert!(!f.login.join("config.toml").exists());
+}
+
+#[test]
+fn only_the_worker_is_observed_and_released_before_reaping_on_every_outcome() {
+    let f = Fixture::new();
+    let spec = f.spec();
+    fs::write(f.login.join("other-route"), "").unwrap();
+    let rejected = spec.run_observed("build", TIME, |_| panic!("observed a login probe"));
+    assert_eq!(rejected.err().unwrap().reason, Failure::LoginRequired);
+    fs::remove_file(f.login.join("other-route")).unwrap();
+    for (mode, expected) in [
+        ("build\n한글", None),
+        ("background", None),
+        ("malformed", Some(Failure::MalformedOutput)),
+        ("auth", Some(Failure::LoginRequired)),
+        // A live worker is killed at once on a periodic configuration check.
+        ("drift-silent", Some(Failure::Drift)),
+        ("web-search", Some(Failure::Drift)),
+    ] {
+        let released = Cell::new(false);
+        let result = spec.run_observed(mode, TIME, observe(&released));
+        assert_eq!(result.err().map(|e| e.reason), expected, "{mode}");
+        assert!(released.get(), "{mode}");
+        if mode == "drift-silent" {
+            fs::remove_file(f.login.join("config.toml")).unwrap();
+        }
+    }
 }

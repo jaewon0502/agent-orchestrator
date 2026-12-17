@@ -11,6 +11,8 @@
 //! them.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -20,7 +22,10 @@ use orch_engine::acceptance::{
     HashProblem, Pin, PinError, PinInput, build_start_tree, load_pin, narrow, pin, preview_pin,
     verify_hashes,
 };
-use orch_engine::gitops::{Canonical, CanonicalError, DEFAULT_LOCK_TIMEOUT, Git, GitOptions};
+use orch_engine::gitops::{
+    Canonical, CanonicalError, DEFAULT_LOCK_TIMEOUT, FILE_MODE, Git, GitOptions, Invalid, Run,
+    TreeEntry,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -318,4 +323,191 @@ fn pins_match_the_reference() {
         let (ok, err) = seen.get(op).copied().unwrap_or_default();
         assert!(ok > 0 && err > 0, "{op}: {ok} worked, {err} failed");
     }
+}
+
+#[test]
+fn pin_and_verify_refuse_non_utf8_acceptance_paths() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let cfg = tmp.path().join("gitconfig");
+    std::fs::write(&cfg, "").expect("gitconfig");
+    let bare = tmp.path().join("canon.git");
+    let git = Git::new(&cfg, GitOptions::default()).expect("git on PATH");
+    git.run(
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "--template=",
+            bare.to_str().expect("utf8 path"),
+        ],
+        &Run::default(),
+    )
+    .expect("init bare");
+    let canonical = Canonical::new(git, &bare);
+
+    let hash_blob = |bytes: &[u8]| -> String {
+        let res = canonical
+            .run(
+                &["hash-object", "-w", "--stdin"],
+                Run {
+                    input: Some(bytes),
+                    ..Run::default()
+                },
+            )
+            .expect("hash-object");
+        String::from_utf8(res.stdout)
+            .expect("utf8 oid")
+            .trim()
+            .to_owned()
+    };
+    let blob_a = hash_blob(b"fn a() {}\n");
+    let blob_b = hash_blob(b"fn b() {}\n");
+    let blob_a_edited = hash_blob(b"fn a() { panic!() }\n");
+    let entry = |oid: &str| TreeEntry {
+        mode: FILE_MODE.to_owned(),
+        kind: "blob".to_owned(),
+        oid: oid.to_owned(),
+    };
+
+    let base_tree = canonical
+        .write_tree(&BTreeMap::from([(
+            OsString::from("src/lib.rs"),
+            entry(&blob_a),
+        )]))
+        .expect("base tree");
+    let base_commit = canonical
+        .commit_for_tree(&base_tree, None)
+        .expect("base commit");
+    let globs = vec!["tests/*.rs".to_owned()];
+
+    // Case 1: two distinct non-UTF-8 paths (0xFE vs 0xFF) that would collide under glob_text.
+    let path_fe = OsString::from_vec(b"tests/\xfe.rs".to_vec());
+    let path_ff = OsString::from_vec(b"tests/\xff.rs".to_vec());
+    let bad_tree = canonical
+        .write_tree(&BTreeMap::from([
+            (OsString::from("src/lib.rs"), entry(&blob_a)),
+            (path_fe.clone(), entry(&blob_a)),
+            (path_ff.clone(), entry(&blob_b)),
+        ]))
+        .expect("bad tree");
+    let bad_input = PinInput {
+        card_id: "C00001",
+        base_commit: &base_commit,
+        test_result_tree: &bad_tree,
+        acceptance_paths: &globs,
+        lock: Some(DEFAULT_LOCK_TIMEOUT),
+    };
+    assert!(matches!(
+        preview_pin(&canonical, &bad_input),
+        Err(PinError::Canonical(CanonicalError::Invalid(
+            Invalid::NonUtf8Path(_)
+        )))
+    ));
+    assert!(matches!(
+        pin(&canonical, &bad_input),
+        Err(PinError::Canonical(CanonicalError::Invalid(
+            Invalid::NonUtf8Path(_)
+        )))
+    ));
+    // Ref must not be written when pin creation fails.
+    assert_eq!(
+        canonical
+            .ref_value("refs/orch/acceptance/C00001")
+            .expect("ref_value"),
+        None
+    );
+
+    // Case 2: valid UTF-8 U+FFFD name pinned cleanly, then swapped for a single 0xFF byte name
+    // with the exact same blob content — verify_hashes must refuse instead of reporting intact.
+    let fffd_name = "tests/\u{fffd}.rs".to_owned();
+    let fffd_tree = canonical
+        .write_tree(&BTreeMap::from([
+            (OsString::from("src/lib.rs"), entry(&blob_a)),
+            (OsString::from(&fffd_name), entry(&blob_a)),
+        ]))
+        .expect("fffd tree");
+    let fffd_pin = pin(
+        &canonical,
+        &PinInput {
+            card_id: "C00002",
+            base_commit: &base_commit,
+            test_result_tree: &fffd_tree,
+            acceptance_paths: &globs,
+            lock: Some(DEFAULT_LOCK_TIMEOUT),
+        },
+    )
+    .expect("valid UTF-8 U+FFFD name pins");
+    assert_eq!(fffd_pin.file_hashes.len(), 1);
+    assert!(fffd_pin.file_hashes.contains_key(&fffd_name));
+    assert_eq!(
+        verify_hashes(&canonical, &fffd_tree, &fffd_pin.file_hashes, Some(&globs))
+            .expect("unchanged valid UTF-8"),
+        vec![]
+    );
+
+    let swapped_ff_tree = canonical
+        .write_tree(&BTreeMap::from([
+            (OsString::from("src/lib.rs"), entry(&blob_a)),
+            (path_ff.clone(), entry(&blob_a)),
+        ]))
+        .expect("swapped 0xFF tree");
+    assert!(matches!(
+        verify_hashes(
+            &canonical,
+            &swapped_ff_tree,
+            &fffd_pin.file_hashes,
+            Some(&globs)
+        ),
+        Err(CanonicalError::Invalid(Invalid::NonUtf8Path(_)))
+    ));
+    assert!(matches!(
+        verify_hashes(&canonical, &swapped_ff_tree, &fffd_pin.file_hashes, None),
+        Err(CanonicalError::Invalid(Invalid::NonUtf8Path(_)))
+    ));
+    assert!(matches!(
+        verify_hashes(&canonical, &bad_tree, &fffd_pin.file_hashes, Some(&globs)),
+        Err(CanonicalError::Invalid(Invalid::NonUtf8Path(_)))
+    ));
+
+    // Control: normal UTF-8 names (including non-ASCII) work even when an unrelated non-UTF-8
+    // path exists outside acceptance_paths, and content changes are still caught.
+    let unrelated_non_utf8 = OsString::from_vec(b"data/\xff.bin".to_vec());
+    let ok_tree = canonical
+        .write_tree(&BTreeMap::from([
+            (OsString::from("src/lib.rs"), entry(&blob_a)),
+            (unrelated_non_utf8.clone(), entry(&blob_b)),
+            (OsString::from("tests/ok.rs"), entry(&blob_a)),
+            (OsString::from("tests/caf\u{e9}.rs"), entry(&blob_b)),
+        ]))
+        .expect("ok tree");
+    let ok_pin = pin(
+        &canonical,
+        &PinInput {
+            card_id: "C00003",
+            base_commit: &base_commit,
+            test_result_tree: &ok_tree,
+            acceptance_paths: &globs,
+            lock: Some(DEFAULT_LOCK_TIMEOUT),
+        },
+    )
+    .expect("normal UTF-8 names pin");
+    assert_eq!(ok_pin.file_hashes.len(), 2);
+    assert_eq!(
+        verify_hashes(&canonical, &ok_tree, &ok_pin.file_hashes, Some(&globs))
+            .expect("normal unchanged"),
+        vec![]
+    );
+    let edited_tree = canonical
+        .write_tree(&BTreeMap::from([
+            (OsString::from("src/lib.rs"), entry(&blob_a)),
+            (unrelated_non_utf8, entry(&blob_b)),
+            (OsString::from("tests/ok.rs"), entry(&blob_a_edited)),
+            (OsString::from("tests/caf\u{e9}.rs"), entry(&blob_b)),
+        ]))
+        .expect("edited tree");
+    assert_eq!(
+        verify_hashes(&canonical, &edited_tree, &ok_pin.file_hashes, Some(&globs))
+            .expect("normal edited"),
+        vec![HashProblem::Differs("tests/ok.rs".to_owned())]
+    );
 }

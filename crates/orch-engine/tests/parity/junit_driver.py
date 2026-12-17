@@ -6,13 +6,15 @@ Builds seeded cases and prints, as JSON, each with the frozen reference's answer
 - JUnit files in every supported format, with the reference's report or the kind of error;
 - pytest terminal output against a report (``pytest_output_problem``), deselected counts
   and import errors;
-- expat's name characters and the characters ``str.isdigit`` accepts that ``int()`` refuses.
+- expat's name characters (with the XML 1.0 fifth edition's, which the Rust reader follows), the
+  Python and expat versions, and the characters ``str.isdigit`` accepts that ``int()`` refuses.
 
 Usage: python3 -I junit_driver.py <repository>/src
 """
 
 from __future__ import annotations
 
+import bisect
 import json
 import pyexpat
 import random
@@ -42,6 +44,105 @@ def bad_version(checked: bytes) -> bool:
     """Whether an older expat accepts ``checked``'s XML declaration only because it is old."""
     m = XML_DECL_VERSION.match(checked)
     return OLD_EXPAT and m is not None and re.fullmatch(rb"1\.[0-9]+", m.group(2)) is None
+
+
+def merged(rs: list[tuple[int, int]]) -> list[list[int]]:
+    """Sorted inclusive ranges with touching ones joined, ``:`` left out as the reader does."""
+    out: list[list[int]] = []
+    for a, b in sorted(rs):
+        for lo, hi in ((a, min(b, 0x39)), (max(a, 0x3B), b)) if a <= 0x3A <= b else ((a, b),):
+            if lo > hi:
+                continue
+            if out and lo <= out[-1][1] + 1:
+                out[-1][1] = max(out[-1][1], hi)
+            else:
+                out.append([lo, hi])
+    return out
+
+
+# XML 1.0 fifth edition, productions [4] NameStartChar and [4a] NameChar. expat 2.11.0 (in
+# CPython 3.15.3) checks names against these, outside the Basic Multilingual Plane too; an
+# older one (2.7.4 in CPython 3.15.2) against its own smaller table from before the fifth
+# edition, which these contain. The Rust reader follows the newer expat, so with an older one
+# the driver leaves out each document that expat refuses and that holds a character only the
+# fifth edition lets into a name: whether it is well formed depends on the expat.
+FIFTH_START = merged(
+    [
+        (0x3A, 0x3A),
+        (0x41, 0x5A),
+        (0x5F, 0x5F),
+        (0x61, 0x7A),
+        (0xC0, 0xD6),
+        (0xD8, 0xF6),
+        (0xF8, 0x2FF),
+        (0x370, 0x37D),
+        (0x37F, 0x1FFF),
+        (0x200C, 0x200D),
+        (0x2070, 0x218F),
+        (0x2C00, 0x2FEF),
+        (0x3001, 0xD7FF),
+        (0xF900, 0xFDCF),
+        (0xFDF0, 0xFFFD),
+        (0x10000, 0xEFFFF),
+    ]
+)
+FIFTH_CHAR = merged(
+    [tuple(r) for r in FIFTH_START]
+    + [(0x2D, 0x2E), (0x30, 0x39), (0xB7, 0xB7), (0x300, 0x36F), (0x203F, 0x2040)]
+)
+
+
+def accepted(doc: str) -> bool:
+    parser = ET.XMLParser()
+    try:
+        parser.feed(doc.encode())
+        parser.close()
+    except ET.ParseError:
+        return False
+    return True
+
+
+def ranges(pred) -> list[list[int]]:
+    """The characters outside the surrogates, ``:`` aside, that ``pred`` takes."""
+    out: list[list[int]] = []
+    for cp in range(sys.maxunicode + 1):
+        if 0xD800 <= cp < 0xE000 or cp == 0x3A or not pred(chr(cp)):
+            continue
+        if out and out[-1][1] == cp - 1:
+            out[-1][1] = cp
+        else:
+            out.append([cp, cp])
+    return out
+
+
+def within(rs: list[list[int]], cp: int) -> bool:
+    i = bisect.bisect_right(rs, [cp, sys.maxunicode + 1]) - 1
+    return i >= 0 and rs[i][0] <= cp <= rs[i][1]
+
+
+NAME_START = ranges(lambda c: accepted(f"<{c}a/>"))
+NAME_CHAR = ranges(lambda c: accepted(f'<x a{c}b="1"/>'))
+FIFTH_EDITION = NAME_START == FIFTH_START and NAME_CHAR == FIFTH_CHAR
+
+
+def newer_name(cp: int) -> bool:
+    """Whether the fifth edition lets ``cp`` into a name where this expat does not."""
+    return (within(FIFTH_START, cp) and not within(NAME_START, cp)) or (
+        within(FIFTH_CHAR, cp) and not within(NAME_CHAR, cp)
+    )
+
+
+def depends_on_expat(checked: bytes, answer: dict) -> bool:
+    """Whether an older expat refuses ``checked`` perhaps only because its table is older: it
+    takes the document once each such character is \u4e01 (a name character in every table,
+    which the documents never hold otherwise)."""
+    if FIFTH_EDITION or "err" not in answer:
+        return False
+    text = checked.decode("utf-8")
+    if not any(newer_name(ord(c)) for c in text):
+        return False
+    swapped = "".join("\u4e01" if newer_name(ord(c)) else c for c in text)
+    return "tree" in et_tree(swapped.encode())
 
 
 def et_tree(checked: bytes) -> dict:
@@ -453,6 +554,12 @@ FIXED = [
     "<\U00010000/>",
     "<a\U00010000/>",
     "<a>\U00010000</a>",
+    # Only the fifth edition lets U+203F follow a name's first character; with an older expat
+    # the driver leaves these out. The last one would repeat an attribute if the character
+    # were swapped for an ASCII letter.
+    "<a\u203f/>",
+    "<\u203f/>",
+    '<x a\U00010000="1" aa="2"/>',
     "<a>\ufffd</a>",
     "<a>\uffff</a>",
     "<a/>\xa0",
@@ -504,14 +611,18 @@ for doc in FIXED:
         checked = j._check_bytes(data, j.MAX_JUNIT_BYTES)
     except j.JUnitError:
         continue
-    xml_cases.append([checked.hex(), et_tree(checked)])
+    answer = et_tree(checked)
+    if not depends_on_expat(checked, answer):
+        xml_cases.append([checked.hex(), answer])
 while len(xml_cases) < 8000 + len(FIXED):
     data = document() if len(xml_cases) < 4000 + len(FIXED) else token_document()
     try:
         checked = j._check_bytes(data, j.MAX_JUNIT_BYTES)
     except j.JUnitError:
         continue
-    xml_cases.append([checked.hex(), et_tree(checked)])
+    answer = et_tree(checked)
+    if not depends_on_expat(checked, answer):
+        xml_cases.append([checked.hex(), answer])
 
 # ---------------------------------------------------------------------------
 # JUnit files
@@ -814,36 +925,19 @@ runner_cases = [
 # ---------------------------------------------------------------------------
 # Tables
 
-
-def ranges(pred) -> list[list[int]]:
-    out: list[list[int]] = []
-    for cp in range(0x10000):
-        if 0xD800 <= cp < 0xE000 or cp == 0x3A or not pred(chr(cp)):
-            continue
-        if out and out[-1][1] == cp - 1:
-            out[-1][1] = cp
-        else:
-            out.append([cp, cp])
-    return out
-
-
-def accepted(doc: str) -> bool:
-    parser = ET.XMLParser()
-    try:
-        parser.feed(doc.encode())
-        parser.close()
-    except ET.ParseError:
-        return False
-    return True
-
-
 digit_not_decimal = [cp for cp in range(sys.maxunicode + 1) if chr(cp).isdigit() and not chr(cp).isdecimal()]
 
 json.dump(
     {
+        "python": sys.version.split()[0],
+        "expat": pyexpat.EXPAT_VERSION,
         "unicode": unicodedata.unidata_version,
-        "name_start": ranges(lambda c: accepted(f"<{c}a/>")),
-        "name_char": ranges(lambda c: accepted(f'<x a{c}b="1"/>')),
+        "name_start": NAME_START,
+        "name_char": NAME_CHAR,
+        "fifth_edition": FIFTH_EDITION,
+        "plane_1_names": accepted("<\U00010000/>"),
+        "fifth_start": FIFTH_START,
+        "fifth_char": FIFTH_CHAR,
         "digit_not_decimal": digit_not_decimal,
         "xml": xml_cases,
         "junit": junit_cases,

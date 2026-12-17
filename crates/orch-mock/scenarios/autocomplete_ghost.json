@@ -1,7 +1,7 @@
 {
   "about": "Input field Tab completion (U28, U29): for the typed prefix 'C' the engine answers, by rule and with no model call, the commands the current state suggests: the held card's unhold first (the faint ghost), then the resume of the card the person stopped, whose item waits in decide-now; each candidate extends the prefix, says where it comes from and names only ids the state has, never a card title or other worker or model text; asking sends no event (DESIGN.md §18.1 input field, §26.8, §27.14 AutocompleteCandidate, U28, U29).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

@@ -27,12 +27,16 @@
 //! the same float, `true` equals 1), with one strict difference: two TOML date-times are
 //! equal only when they have the same form (offset, local date-time, date or time) and the
 //! same value to the microsecond, where Python also equals two offset date-times that name
-//! the same instant. A parse the reference accepts and this one refuses (or the other way)
-//! counts as a change, the strict side.
+//! the same instant. A `package.json` is read with `pyjson::loads_plain`, so its
+//! integers keep every digit (`2**64` and `2**64 + 1` differ, as in Python) and `NaN` equals
+//! `NaN` as the reference's shared decoder constant does. A parse the reference accepts and
+//! this one refuses (or the other way) counts as a change, the strict side: here a lone
+//! surrogate escape or nesting deeper than `pyjson` allows.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::casefold::casefold;
+use crate::pyjson::{self, Json};
 use crate::pystr::{py_lines, py_space};
 
 // ---------------------------------------------------------------------------
@@ -1211,38 +1215,232 @@ fn datetime_eq(a: &toml::value::Datetime, b: &toml::value::Datetime) -> bool {
         && offset(&a.offset) == offset(&b.offset)
 }
 
-impl PyEq for serde_json::Value {
+impl PyEq for Json {
     fn py_eq(&self, other: &Self) -> bool {
-        use serde_json::Value as V;
-        let num = |v: &V| match v {
-            V::Number(n) => n
-                .as_i64()
-                .map(|i| Num::Int(i128::from(i)))
-                .or_else(|| n.as_u64().map(|u| Num::Int(i128::from(u))))
-                .or_else(|| n.as_f64().map(Num::Float)),
-            V::Bool(b) => Some(Num::Int(i128::from(*b))),
-            _ => None,
-        };
-        if let (Some(a), Some(b)) = (num(self), num(other)) {
-            return num_eq(a, b);
-        }
-        match (self, other) {
-            (V::Null, V::Null) => true,
-            (V::String(a), V::String(b)) => a == b,
-            (V::Array(a), V::Array(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.py_eq(y))
-            }
-            (V::Object(a), V::Object(b)) => {
-                a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| v.py_eq(w)))
-            }
-            _ => false,
-        }
+        self.python_eq(other)
     }
 }
 
 /// Python's `==` on two parsed TOML values (for `crate::sizing`).
 pub(crate) fn toml_py_eq(a: &toml::Value, b: &toml::Value) -> bool {
     a.py_eq(b)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlContainer {
+    InlineTable,
+    Array,
+}
+
+/// Checks that `text` uses only TOML 1.0.0 syntax accepted by Python's `tomllib`
+/// (rejecting UTF-8 BOM, TOML 1.1 `\xHH`/`\e` escapes, inline-table trailing commas,
+/// and inline-table newlines/comments).
+fn is_toml_1_0_syntax(text: &str) -> bool {
+    if text.starts_with('\u{feff}') {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut stack: Vec<TomlContainer> = Vec::new();
+    while i < len {
+        match bytes[i] {
+            b'#' => {
+                if stack.last() == Some(&TomlContainer::InlineTable) {
+                    return false;
+                }
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' if bytes[i..].starts_with(b"\"\"\"") => {
+                i += 3;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        let Some(&esc) = bytes.get(i) else {
+                            return false;
+                        };
+                        match esc {
+                            b'b' | b't' | b'n' | b'f' | b'r' | b'"' | b'\\' | b'u' | b'U' => {
+                                i += 1;
+                            }
+                            b' ' | b'\t' | b'\r' | b'\n' => {
+                                // TOML 1.0 line-ending backslash: optional spaces/tabs then newline.
+                                while i < len && matches!(bytes[i], b' ' | b'\t') {
+                                    i += 1;
+                                }
+                                if i < len && bytes[i] == b'\r' {
+                                    i += 1;
+                                }
+                                if i >= len || bytes[i] != b'\n' {
+                                    return false;
+                                }
+                                i += 1;
+                            }
+                            _ => return false,
+                        }
+                    } else if bytes[i..].starts_with(b"\"\"\"") {
+                        let mut quotes = 0usize;
+                        while i + quotes < len && bytes[i + quotes] == b'"' {
+                            quotes += 1;
+                        }
+                        if quotes > 5 {
+                            return false;
+                        }
+                        i += quotes;
+                        closed = true;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'"' => {
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 1;
+                            let Some(&esc) = bytes.get(i) else {
+                                return false;
+                            };
+                            if !matches!(
+                                esc,
+                                b'b' | b't' | b'n' | b'f' | b'r' | b'"' | b'\\' | b'u' | b'U'
+                            ) {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b'\n' | b'\r' => return false,
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'\'' if bytes[i..].starts_with(b"'''") => {
+                i += 3;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i..].starts_with(b"'''") {
+                        let mut quotes = 0usize;
+                        while i + quotes < len && bytes[i + quotes] == b'\'' {
+                            quotes += 1;
+                        }
+                        if quotes > 5 {
+                            return false;
+                        }
+                        i += quotes;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'\'' => {
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    match bytes[i] {
+                        b'\'' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b'\n' | b'\r' => return false,
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'{' => {
+                stack.push(TomlContainer::InlineTable);
+                i += 1;
+            }
+            b'}' => {
+                if stack.pop() != Some(TomlContainer::InlineTable) {
+                    return false;
+                }
+                i += 1;
+            }
+            b'[' => {
+                stack.push(TomlContainer::Array);
+                i += 1;
+            }
+            b']' => {
+                if stack.pop() != Some(TomlContainer::Array) {
+                    return false;
+                }
+                i += 1;
+            }
+            b',' => {
+                i += 1;
+                if stack.last() == Some(&TomlContainer::InlineTable) {
+                    let mut j = i;
+                    while j < len && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'}') {
+                        return false;
+                    }
+                }
+            }
+            b'\n' | b'\r' => {
+                if stack.last() == Some(&TomlContainer::InlineTable) {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    stack.is_empty()
+}
+
+/// A date or time `tomllib` refuses: TOML 1.0.0 requires seconds on every time (TOML 1.1
+/// made `second` optional), and on every supported Python `datetime` has no year 0 and no
+/// second 60, both of which the `toml` crate reads.
+fn has_time_tomllib_refuses(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Datetime(dt) => {
+            dt.date.is_some_and(|d| d.year == 0)
+                || dt.time.is_some_and(|t| t.second.is_none_or(|s| s >= 60))
+        }
+        toml::Value::Array(items) => items.iter().any(has_time_tomllib_refuses),
+        toml::Value::Table(map) => map.values().any(has_time_tomllib_refuses),
+        _ => false,
+    }
+}
+
+/// Parse TOML bytes with TOML 1.0.0 strictness matching Python's `tomllib`.
+pub(crate) fn parse_toml_v1_0(bytes: &[u8]) -> Option<toml::Table> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !is_toml_1_0_syntax(text) {
+        return None;
+    }
+    let table: toml::Table = toml::from_str(text).ok()?;
+    if table.values().any(has_time_tomllib_refuses) {
+        return None;
+    }
+    Some(table)
 }
 
 fn map_eq<V: PyEq>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -> bool {
@@ -1256,8 +1454,7 @@ fn test_tables(text: Option<&[u8]>) -> Option<BTreeMap<String, toml::Value>> {
     let Some(bytes) = text else {
         return Some(BTreeMap::new());
     };
-    let text = std::str::from_utf8(bytes).ok()?;
-    let data: toml::Table = toml::from_str(text).ok()?;
+    let data = parse_toml_v1_0(bytes)?;
     let mut out = BTreeMap::new();
     if let Some(toml::Value::Table(tool)) = data.get("tool") {
         for (key, value) in tool {
@@ -1304,8 +1501,10 @@ pub fn is_package_json(path: &str) -> bool {
     casefold(basename(path)) == "package.json"
 }
 
-/// The protected keys of a `package.json`, or `None` when it is not a JSON object.
-fn package_json_keys(text: Option<&[u8]>) -> Option<BTreeMap<String, serde_json::Value>> {
+/// The protected keys of a `package.json`, or `None` when it is not a JSON object. Read as
+/// the reference's `json.loads` does: integers of any size, `NaN` and the infinities, the
+/// last value of a repeated key.
+fn package_json_keys(text: Option<&[u8]>) -> Option<BTreeMap<String, Json>> {
     let Some(bytes) = text else {
         return Some(BTreeMap::new());
     };
@@ -1313,13 +1512,13 @@ fn package_json_keys(text: Option<&[u8]>) -> Option<BTreeMap<String, serde_json:
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).ok()?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let serde_json::Value::Object(data) = serde_json::from_str(text).ok()? else {
+    let data @ Json::Object(_) = pyjson::loads_plain(text).ok()? else {
         return None;
     };
     Some(
         PACKAGE_JSON_TEST_KEYS
             .iter()
-            .filter_map(|k| data.get(*k).map(|v| ((*k).to_string(), v.clone())))
+            .filter_map(|k| data.get(k).map(|v| ((*k).to_string(), v.clone())))
             .collect(),
     )
 }

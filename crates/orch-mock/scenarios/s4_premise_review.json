@@ -1,7 +1,7 @@
 {
   "about": "Premise review on the home screen in review mode: after two failures at the same acceptance test the third attempt runs as premise_review on the other connected vendor's model (its card row, then premise_review_started, feed verb premise_review), ends premise_broken, and the hold item carries the premise report and a plan-card replan that keeps the acceptance tests; d opens the diagnosis with the shared gate, the three attempts and the report; Enter takes the replan only through the human-only confirm, the lineage keeps its count and the card waits for the plan card (DESIGN.md §25.5 U54, §26.2, §26.4, §27.4, §27.10, §27.14).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
