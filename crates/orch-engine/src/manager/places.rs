@@ -125,7 +125,7 @@ impl<'a> Places<'a> {
 const LOW_DISK: &str = "free disk below the floor";
 
 // Stable descriptions suppress duplicate board events as measurements fluctuate.
-fn reason(why: &Why) -> &'static str {
+pub(super) fn reason(why: &Why) -> &'static str {
     match why {
         Why::NoSample => "no measurement available",
         Why::Stale { .. } => "stale measurement",

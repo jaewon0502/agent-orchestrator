@@ -1,19 +1,25 @@
 //! Normalize a single stream-json turn without retaining raw CLI diagnostics.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind::NotFound;
 use std::path::Path;
 use std::process::ExitStatus;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use orch_harness::{
-    ErrorKind, EventBody, Launch, RateStatus, ResultEvent, Role, ToolUse, WorkerAdapter,
+    ErrorKind, EventBody, Launch, RateStatus, ResultEvent, Role, ToolResult, ToolUse, WorkerAdapter,
 };
 use serde_json::{Value, json};
 
 use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerFailure};
+use crate::gitops::glob_text;
 use crate::manager::cli::Usage;
 use crate::manager::worker_status::{BLOCKED_REASONS, parse_worker_status};
 use crate::router::same_model;
+
+// The longest provider window is a month. A later reset (a millisecond
+// value, a wrong clock) is no evidence of one and takes the default.
+const MAX_RESET_AHEAD: Duration = Duration::from_secs(32 * 24 * 3600);
 
 // Match the worker report and the subset of verdicts accepted by blind::run.
 pub(super) fn schema(role: Role) -> String {
@@ -66,27 +72,198 @@ fn contained(root: &Path, item: &str) -> bool {
     false
 }
 
-fn inside(root: &Path, obj: &Value, glob: bool, path: bool) -> bool {
-    match obj {
-        Value::String(s) if path && !s.is_empty() => {
-            let item = s.strip_prefix("file://").unwrap_or(s);
-            if item.starts_with('~') || item.contains("://") || item.contains('\0') {
-                return false;
-            }
-            contained(root, item)
+// Strict percent decoding. None for a malformed escape or non-UTF-8 bytes.
+fn decode(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
         }
+        let digits = [bytes.next()?, bytes.next()?];
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        out.push(u8::from_str_radix(std::str::from_utf8(&digits).ok()?, 16).ok()?);
+    }
+    String::from_utf8(out).ok()
+}
+
+// Every way a read-only tool may resolve a path argument: as written and
+// percent-decoded. A file URI names a local path only with an empty host.
+// None marks an unrecognised form, which never counts as allowed.
+fn forms(raw: &str) -> Option<Vec<String>> {
+    let uri = raw.strip_prefix("file://");
+    let path = match uri {
+        Some(rest) if rest.starts_with('/') => rest,
+        Some(_) => return None,
+        None => raw,
+    };
+    let decoded = decode(path);
+    if uri.is_some() && decoded.is_none() {
+        return None;
+    }
+    let mut forms = vec![path.to_owned()];
+    forms.extend(decoded.filter(|d| d != path));
+    forms
+        .iter()
+        .all(|p| {
+            !(p.starts_with('~')
+                || p.contains("://")
+                || p.contains('\0')
+                || p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")))
+        })
+        .then_some(forms)
+}
+
+// Brace alternatives as a glob tool expands them (bash and brace-expansion
+// rules), nested ones included. An unmatched brace stays literal while later
+// groups still expand. Escapes, sequences such as {a..z}, long patterns and
+// too many alternatives are unrecognised and fail closed.
+fn alternatives(glob: &str, out: &mut Vec<String>) -> bool {
+    if !glob.contains('{') {
+        out.push(glob.to_owned());
+        return out.len() <= 256;
+    }
+    !glob.contains('\\')
+        && glob.len() <= 4096
+        && glob.matches('{').count() <= 64
+        && expand(glob, 0, out)
+}
+
+fn expand(glob: &str, from: usize, out: &mut Vec<String>) -> bool {
+    let Some(open) = glob[from..].find('{').map(|i| from + i) else {
+        out.push(glob.to_owned());
+        return out.len() <= 256;
+    };
+    let (mut depth, mut start, mut parts) = (0, open + 1, Vec::new());
+    for (i, c) in glob[open..].char_indices() {
+        let i = open + i;
+        match c {
+            '{' => depth += 1,
+            ',' if depth == 1 => {
+                parts.push(&glob[start..i]);
+                start = i + 1;
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let last = &glob[start..i];
+                    if parts.is_empty() && last.contains("..") {
+                        return false;
+                    }
+                    parts.push(last);
+                    let (head, tail) = (&glob[..open], &glob[i + 1..]);
+                    return parts
+                        .iter()
+                        .all(|part| expand(&format!("{head}{part}{tail}"), open, out));
+                }
+            }
+            _ => {}
+        }
+    }
+    expand(glob, open + 1, out)
+}
+
+// Argument names that mark a path, matched as substrings so that matching
+// errs towards "path" (judge._PATH_KEY_PARTS).
+fn path_key(key: &str) -> bool {
+    [
+        "path", "dir", "file", "folder", "cwd", "root", "uri", "target",
+    ]
+    .iter()
+    .any(|p| key.contains(p))
+}
+
+// File patterns a search tool expands like paths: Claude Glob `pattern` and
+// Grep `glob`, agy find_by_name `Pattern` and grep_search `Includes`. A
+// Grep `pattern` is a regular expression over contents and names no file.
+fn glob_key(tool: &str, key: &str) -> bool {
+    matches!(
+        (tool, key),
+        ("Glob" | "find_by_name", "pattern") | ("Grep", "glob") | ("grep_search", "includes")
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Arg {
+    Other,
+    Path,
+    Glob,
+}
+
+// Blind judging: a judge argument counts only when every form a tool may
+// resolve stays in the snapshot. A form that leaves it (`..`, a link, an
+// absolute path, a decoded escape, a brace alternative) is a read outside
+// the allowed scope. A form with no single local meaning (a URI host,
+// another scheme, `~`, an escaped or sequence brace) is an unrecognised
+// read. Both fail closed.
+fn inside(root: &Path, tool: &str, obj: &Value, arg: Arg) -> bool {
+    match obj {
+        Value::String(s) if arg != Arg::Other && !s.is_empty() => {
+            let Some(forms) = forms(s) else {
+                return false;
+            };
+            let mut items = Vec::new();
+            if arg == Arg::Glob {
+                if !forms.iter().all(|f| alternatives(f, &mut items)) {
+                    return false;
+                }
+            } else {
+                items = forms;
+            }
+            items.iter().all(|item| contained(root, item))
+        }
+        // Fields of an object under a path argument stay path arguments.
         Value::Object(fields) => fields.iter().all(|(k, v)| {
             let key = k.to_ascii_lowercase();
-            let is_path = (glob && key == "pattern")
-                || [
-                    "path", "dir", "file", "folder", "cwd", "root", "uri", "target",
-                ]
-                .iter()
-                .any(|p| key.contains(p));
-            inside(root, v, glob, is_path)
+            let arg = if glob_key(tool, &key) {
+                Arg::Glob
+            } else if path_key(&key) {
+                Arg::Path
+            } else {
+                arg
+            };
+            inside(root, tool, v, arg)
         }),
-        Value::Array(items) => items.iter().all(|v| inside(root, v, glob, path)),
+        Value::Array(items) => items.iter().all(|v| inside(root, tool, v, arg)),
         _ => true,
+    }
+}
+
+// DN-26 (judge.FILE_READ_TOOLS, FILE_GREP_TOOLS): calls that read the file
+// their path argument names. A grep over a directory reads no single file.
+const READS: [&str; 5] = ["Read", "view_file", "read_file", "Grep", "grep_search"];
+
+// The id that ties a tool call to its result, as judge.files_read keys
+// both: only a non-empty string (`if e.tool_use_id`, `if ev.id`,
+// judge.py:1132, 1140). An empty id (Claude "", agy step_index "") is no
+// id; a blank one and agy's step 0 ("0") still are.
+fn call_id(id: Option<&String>) -> Option<&String> {
+    id.filter(|id| !id.is_empty())
+}
+
+// DN-26 (judge.files_read): repository paths of the snapshot entries that
+// the path arguments name. An ambiguous form proves no read.
+fn named(root: &Path, obj: &Value, path: bool, out: &mut BTreeSet<String>) {
+    match obj {
+        Value::String(s) if path => {
+            if let Some([item]) = forms(s).as_deref()
+                && let (Ok(base), Ok(real)) = (root.canonicalize(), root.join(item).canonicalize())
+                && let Ok(rel) = real.strip_prefix(base)
+                && !rel.as_os_str().is_empty()
+            {
+                out.insert(glob_text(rel.as_os_str()).into_owned());
+            }
+        }
+        Value::Object(fields) => {
+            for (k, v) in fields {
+                named(root, v, path_key(&k.to_ascii_lowercase()), out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| named(root, v, path, out)),
+        _ => {}
     }
 }
 
@@ -110,7 +287,8 @@ fn read_only(launch: &Launch, t: &ToolUse) -> bool {
                 | "read_file"
         ),
     };
-    permitted && inside(&launch.cwd, &t.input, t.name == "Glob", false)
+    // An input that is not an object has no recognised arguments.
+    permitted && t.input.is_object() && inside(&launch.cwd, &t.name, &t.input, Arg::Other)
 }
 
 // A Value parser keeps only the last occurrence of a repeated key. Check
@@ -156,7 +334,14 @@ pub(super) struct Stream {
     transient: bool,
     timed_out: bool,
     tools: u64,
+    // The tool name and DN-26 read paths each call id first came with.
+    tool_ids: BTreeMap<String, (String, BTreeSet<String>)>,
     tool_limit: u64,
+    // DN-26: paths of R0 read calls until their results arrive.
+    pending: BTreeMap<String, BTreeSet<String>>,
+    // Whether each such call then came back with an error.
+    resolved: BTreeMap<String, bool>,
+    reads: BTreeSet<String>,
 }
 
 impl Stream {
@@ -206,9 +391,57 @@ impl Stream {
         {
             return Err(Drift);
         }
+        let reads = launch.role == Some(Role::R0) && READS.contains(&tool.name.as_str());
+        let mut paths = BTreeSet::new();
+        if reads {
+            named(&launch.cwd, &tool.input, false, &mut paths);
+        }
+        // A CLI may report one call at several states (agy: when it starts
+        // and when it ends), each time with the same name and arguments.
+        // Check every report, count each call id once. An id that comes back
+        // with another tool or other read paths names no single call: fail
+        // the turn rather than pick one report's reads (judge.files_read
+        // would take the reads of every report).
+        let id = call_id(tool.id.as_ref());
+        if let Some(id) = id {
+            match self.tool_ids.get(id) {
+                Some((name, seen)) if *name == tool.name && *seen == paths => return Ok(()),
+                Some(_) => return Err(Drift),
+                None => {
+                    self.tool_ids
+                        .insert(id.clone(), (tool.name.clone(), paths.clone()));
+                }
+            }
+        }
         self.tools += 1;
         if self.tools > self.tool_limit {
             return Err(Timeout);
+        }
+        if reads && let Some(id) = id {
+            self.pending.insert(id.clone(), paths);
+        }
+        Ok(())
+    }
+
+    // Only a call that came back without an error read its file. A read
+    // call that comes back once with and once without an error has no
+    // single outcome: fail the turn rather than pick one (judge.files_read
+    // would take the last).
+    fn done(&mut self, result: ToolResult) -> Result<(), WorkerFailure> {
+        let Some(id) = call_id(result.tool_use_id.as_ref()) else {
+            return Ok(());
+        };
+        if let Some(paths) = self.pending.remove(id) {
+            if !result.is_error {
+                self.reads.extend(paths);
+            }
+            self.resolved.insert(id.clone(), result.is_error);
+        } else if self
+            .resolved
+            .get(id)
+            .is_some_and(|seen| *seen != result.is_error)
+        {
+            return Err(Drift);
         }
         Ok(())
     }
@@ -234,6 +467,7 @@ impl Stream {
                     self.initialized = true;
                 }
                 EventBody::ToolUse(tool) => self.tool(launch, &tool)?,
+                EventBody::ToolResult(done) => self.done(done)?,
                 EventBody::Result(result) => {
                     if result.structured.is_some() {
                         unambiguous(line, adapter.harness() == "agy")?;
@@ -255,13 +489,25 @@ impl Stream {
                     || (rate.utilization.is_some_and(|u| u >= 1.)
                         && rate.using_overage != Some(true)) =>
             {
-                self.limit = Some(
-                    rate.resets_at
-                        .filter(|t| t.is_finite() && *t > 0. && *t < i64::MAX as f64)
-                        .map_or(WorkerFailure::LimitReached, |t| {
-                            WorkerFailure::LimitUntil(t.ceil() as i64)
-                        }),
-                );
+                // Every exhausted window must reset before a retry, so keep
+                // the latest valid reset seen. A window without one adds none.
+                let now = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let reset = rate
+                    .resets_at
+                    .filter(|t| {
+                        t.is_finite() && *t > 0. && *t <= (now + MAX_RESET_AHEAD).as_secs_f64()
+                    })
+                    .map(|t| t.ceil() as i64);
+                self.limit = Some(match (self.limit, reset) {
+                    (Some(WorkerFailure::LimitUntil(seen)), Some(t)) => {
+                        WorkerFailure::LimitUntil(seen.max(t))
+                    }
+                    (Some(until @ WorkerFailure::LimitUntil(_)), None) => until,
+                    (_, Some(t)) => WorkerFailure::LimitUntil(t),
+                    (_, None) => WorkerFailure::LimitReached,
+                });
             }
             EventBody::Error(error) => match error.kind {
                 ErrorKind::Harness => return Err(Drift),
@@ -359,7 +605,11 @@ impl Stream {
                 if usage.ledger().is_none() {
                     return Err(Failure::Infra(Drift));
                 }
-                return Ok(Response { message, usage });
+                return Ok(Response {
+                    message,
+                    usage,
+                    files_read: std::mem::take(&mut self.reads),
+                });
             }
         }
         Err(Failure::Infra(if let Some(reason) = self.refusal() {
@@ -585,6 +835,26 @@ mod tests {
     }
 
     #[test]
+    fn a_call_reported_at_each_state_counts_once_and_is_checked_each_time() {
+        let mut s = Stream::new(Role::R0, Duration::from_secs(600));
+        s.initialized = true;
+        let launch = launch(Role::R0);
+        let call = ToolUse {
+            id: Some("2".into()),
+            ..read(json!({}))
+        };
+        for _ in 0..=200 {
+            assert_eq!(s.tool(&launch, &call), Ok(()));
+        }
+        assert_eq!(s.tools, 1);
+        let moved = ToolUse {
+            input: json!({"path":"../outside"}),
+            ..call.clone()
+        };
+        assert_eq!(s.tool(&launch, &moved), Err(Drift));
+    }
+
+    #[test]
     fn cli_and_manager_deadlines_share_the_tool_activity_rule() {
         for active in [false, true] {
             let mut s = stream();
@@ -638,5 +908,431 @@ mod tests {
         };
         assert!(read_only(&launch, &glob("local/**/*.rs")));
         assert!(!read_only(&launch, &glob("escape/**/*.rs")));
+    }
+
+    #[test]
+    fn judge_paths_fail_closed_on_hosts_escapes_braces_search_patterns_and_bare_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir(&launch.cwd).unwrap();
+        fs::create_dir(dir.path().join("outside")).unwrap();
+        fs::write(launch.cwd.join("notes.txt"), "x").unwrap();
+        let root = launch.cwd.to_str().unwrap().to_owned();
+        let outside = dir.path().join("outside").to_str().unwrap().to_owned();
+        let call = |name: &str, input: Value| ToolUse {
+            id: None,
+            name: name.into(),
+            input,
+        };
+        launch.expected_tools = None;
+        for path in [
+            format!("file://localhost{outside}/x"),
+            format!("file://host{outside}"),
+            format!("file:{outside}"),
+            "%2e%2e/outside/x".to_owned(),
+            format!("file://{root}/%2e%2e/outside"),
+            format!("file://{root}/bad%zz"),
+        ] {
+            assert!(!read_only(&launch, &read(json!({"Path": path}))), "{path}");
+        }
+        for (name, input) in [
+            (
+                "find_by_name",
+                json!({"SearchDirectory": root, "Pattern": "../outside/*"}),
+            ),
+            (
+                "find_by_name",
+                json!({"SearchDirectory": root, "Pattern": format!("{outside}/*")}),
+            ),
+            (
+                "grep_search",
+                json!({"SearchPath": root, "Query": "x", "Includes": [outside]}),
+            ),
+            ("read_file", json!(format!("{outside}/x"))),
+            ("read_file", json!([format!("{outside}/x")])),
+            ("read_file", Value::Null),
+            (
+                "read_file",
+                json!({"Path": {"name": format!("{outside}/x")}}),
+            ),
+        ] {
+            assert!(!read_only(&launch, &call(name, input.clone())), "{input}");
+        }
+        for path in [
+            format!("file://{root}/notes.txt"),
+            "a%20b.txt".to_owned(),
+            "100%.txt".to_owned(),
+        ] {
+            assert!(read_only(&launch, &read(json!({"Path": path}))), "{path}");
+        }
+        assert!(read_only(
+            &launch,
+            &call(
+                "find_by_name",
+                json!({"SearchDirectory": root, "Pattern": "*.{rs,md}"})
+            )
+        ));
+        launch.expected_tools = Some(["Glob".into(), "Grep".into()].into());
+        // Outside the scope after expansion, then unrecognised forms: an
+        // escape, a sequence and too many alternatives.
+        for pattern in [
+            "{../outside,local}/*",
+            "src/{a,{b,../../outside}}/*",
+            &format!("{{src,{outside}}}/*.rs"),
+            "{q/.{.,y}/.{.,y}/outside/*",
+            "\\{a,b}/*",
+            ".{-..0}/outside/*",
+            &"{a,b}".repeat(9),
+        ] {
+            assert!(
+                !read_only(&launch, &call("Glob", json!({"pattern": pattern}))),
+                "{pattern}"
+            );
+            let grep = json!({"pattern": "x", "path": ".", "glob": pattern});
+            assert!(!read_only(&launch, &call("Grep", grep)), "{pattern}");
+        }
+        for pattern in ["**/*.{rs,toml}", "local/{a,b}/*.rs", "src/{a"] {
+            assert!(
+                read_only(&launch, &call("Glob", json!({"pattern": pattern}))),
+                "{pattern}"
+            );
+        }
+        // A Grep pattern is a regular expression over contents, not a path.
+        let grep = json!({"pattern": "https://|^/etc|\\.\\./", "path": "."});
+        assert!(read_only(&launch, &call("Grep", grep)));
+    }
+
+    #[test]
+    fn judge_reads_reach_the_response_only_for_named_files_that_came_back_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir_all(launch.cwd.join("docs")).unwrap();
+        for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            fs::write(launch.cwd.join(format!("docs/{name}.txt")), name).unwrap();
+        }
+        launch.expected_tools = Some(
+            ["Read", "read_file", "find_by_name", "grep_search"]
+                .map(String::from)
+                .into(),
+        );
+        let mut s = Stream::new(Role::R0, Duration::from_secs(600));
+        s.initialized = true;
+        let abs = |name: &str| launch.cwd.join(name).to_str().unwrap().to_owned();
+        for (id, name, input, error) in [
+            (
+                Some("1"),
+                "Read",
+                json!({"file_path": abs("docs/a.txt")}),
+                Some(false),
+            ),
+            (
+                Some("2"),
+                "read_file",
+                json!({"Path": format!("file://{}", abs("docs/b.txt"))}),
+                Some(false),
+            ),
+            (
+                Some("3"),
+                "Read",
+                json!({"file_path": "docs/c.txt"}),
+                Some(true),
+            ),
+            (Some("4"), "Read", json!({"file_path": "docs/d.txt"}), None),
+            (
+                Some("5"),
+                "find_by_name",
+                json!({"Pattern": "docs/e.txt"}),
+                Some(false),
+            ),
+            (
+                None,
+                "Read",
+                json!({"file_path": "docs/f.txt"}),
+                Some(false),
+            ),
+            (
+                Some("7"),
+                "grep_search",
+                json!({"SearchPath": "docs/g.txt", "Query": "g"}),
+                Some(false),
+            ),
+        ] {
+            let tool = ToolUse {
+                id: id.map(Into::into),
+                name: name.into(),
+                input,
+            };
+            s.tool(&launch, &tool).unwrap();
+            if let Some(is_error) = error {
+                s.done(ToolResult {
+                    tool_use_id: id.map(Into::into),
+                    is_error,
+                })
+                .unwrap();
+            }
+        }
+        s.result = Some(ResultEvent {
+            structured: Some(json!({"verdict":"PASS","findings":[],"repro_tests":[]})),
+            ..ResultEvent::default()
+        });
+        let response = s
+            .classify(false, &launch, "model", ExitStatus::from_raw(0), || None)
+            .ok()
+            .unwrap();
+        assert_eq!(
+            response.files_read,
+            ["docs/a.txt", "docs/b.txt", "docs/g.txt"]
+                .map(String::from)
+                .into()
+        );
+    }
+
+    // Feed calls and results to a judge turn as the turn loop does: an error
+    // ends the turn through `failure`, otherwise a clean PASS ends it.
+    fn judged(launch: &Launch, events: &[EventBody]) -> Result<(u64, BTreeSet<String>), Failure> {
+        let mut s = Stream::new(Role::R0, Duration::from_secs(600));
+        s.initialized = true;
+        for event in events {
+            match event {
+                EventBody::ToolUse(call) => s.tool(launch, call).map_err(|e| s.failure(e))?,
+                EventBody::ToolResult(done) => s.done(done.clone()).map_err(|e| s.failure(e))?,
+                _ => unreachable!(),
+            }
+        }
+        let tools = s.tools;
+        s.result = Some(ResultEvent {
+            structured: Some(json!({"verdict":"PASS","findings":[],"repro_tests":[]})),
+            ..ResultEvent::default()
+        });
+        let response = s.classify(false, launch, "model", ExitStatus::from_raw(0), || None)?;
+        Ok((tools, response.files_read))
+    }
+
+    #[test]
+    fn a_call_id_that_names_another_tool_or_file_fails_the_turn_and_a_repeat_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir_all(launch.cwd.join("docs")).unwrap();
+        for name in ["a", "b"] {
+            fs::write(launch.cwd.join(format!("docs/{name}.txt")), name).unwrap();
+        }
+        launch.expected_tools = Some(["Read", "Grep", "read_file"].map(String::from).into());
+        let abs = |name: &str| launch.cwd.join(name).to_str().unwrap().to_owned();
+        let call = |name: &str, input: Value| {
+            EventBody::ToolUse(ToolUse {
+                id: Some("2".into()),
+                name: name.into(),
+                input,
+            })
+        };
+        let ok = EventBody::ToolResult(ToolResult {
+            tool_use_id: Some("2".into()),
+            is_error: false,
+        });
+        let a = call("Read", json!({"file_path": abs("docs/a.txt")}));
+        let b = call("Read", json!({"file_path": abs("docs/b.txt")}));
+        let grep = call("Grep", json!({"pattern": "a", "path": "docs/a.txt"}));
+        // Both files are in the snapshot. Another file, another tool on the
+        // same file, or another file after the result: no one call is named.
+        for events in [
+            [a.clone(), b.clone(), ok.clone()],
+            [a.clone(), grep, ok.clone()],
+            [a.clone(), ok.clone(), b],
+        ] {
+            let outcome = judged(&launch, &events);
+            assert!(
+                matches!(outcome, Err(Failure::Infra(Drift))),
+                "{:?}",
+                outcome.ok()
+            );
+        }
+        // agy reports a call when it starts and when it ends, with the same
+        // name and arguments (recorded agy-r0-plan-json-schema). An identical
+        // Claude repeat, even after the result, is the same call.
+        let agy = call("read_file", json!({"Path": abs("docs/a.txt")}));
+        for events in [
+            vec![agy.clone(), agy, ok.clone()],
+            vec![a.clone(), ok.clone()],
+            vec![a.clone(), a.clone(), ok, a],
+        ] {
+            let (tools, read) = judged(&launch, &events).ok().unwrap();
+            assert_eq!((tools, read), (1, ["docs/a.txt".to_owned()].into()));
+        }
+    }
+
+    #[test]
+    fn a_read_call_whose_results_disagree_fails_the_turn_and_a_repeated_result_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir_all(launch.cwd.join("docs")).unwrap();
+        fs::write(launch.cwd.join("docs/a.txt"), "a").unwrap();
+        launch.expected_tools = Some(["Read".to_owned()].into());
+        let a = EventBody::ToolUse(ToolUse {
+            id: Some("2".into()),
+            name: "Read".into(),
+            input: json!({"file_path": launch.cwd.join("docs/a.txt").to_str().unwrap()}),
+        });
+        let done = |is_error| {
+            EventBody::ToolResult(ToolResult {
+                tool_use_id: Some("2".into()),
+                is_error,
+            })
+        };
+        let (ok, err) = (done(false), done(true));
+        // judge.files_read takes the last result of an id. Here a call that
+        // came back both ways fails the turn; a repeated result is one result.
+        let outcomes = [
+            vec![a.clone(), ok.clone(), err.clone()],
+            vec![a.clone(), err.clone(), a.clone(), ok.clone()],
+            vec![a.clone(), ok.clone(), ok],
+            vec![a, err.clone(), err],
+        ]
+        .map(|events| match judged(&launch, &events) {
+            Ok(read) => Ok(read),
+            Err(Failure::Infra(e)) => Err(Some(e)),
+            Err(_) => Err(None),
+        });
+        let read = |paths: &[&str]| Ok((1, paths.iter().map(|p| p.to_string()).collect()));
+        assert_eq!(
+            outcomes,
+            [
+                Err(Some(Drift)),
+                Err(Some(Drift)),
+                read(&["docs/a.txt"]),
+                read(&[])
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_call_id_counts_like_a_missing_one_and_step_zero_is_an_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = launch(Role::R0);
+        launch.cwd = dir.path().join("snapshot");
+        fs::create_dir_all(launch.cwd.join("docs")).unwrap();
+        for name in ["a", "b"] {
+            fs::write(launch.cwd.join(format!("docs/{name}.txt")), name).unwrap();
+        }
+        launch.expected_tools = Some(["Read", "read_file"].map(String::from).into());
+        let abs = |name: &str| launch.cwd.join(name).to_str().unwrap().to_owned();
+        // Claude's Read and agy's read_file as recorded, under one call id.
+        let call = |id: Option<&str>, name: &str, file: &str| {
+            let key = if name == "Read" { "file_path" } else { "Path" };
+            EventBody::ToolUse(ToolUse {
+                id: id.map(Into::into),
+                name: name.into(),
+                input: json!({key: abs(file)}),
+            })
+        };
+        let done = |id: Option<&str>, is_error| {
+            EventBody::ToolResult(ToolResult {
+                tool_use_id: id.map(Into::into),
+                is_error,
+            })
+        };
+        let turns = |id: Option<&str>| {
+            [
+                // Claude: tool_use.id and the result's tool_use_id.
+                vec![call(id, "Read", "docs/a.txt"), done(id, false)],
+                // agy: step_index, reported when the step starts and at DONE.
+                vec![
+                    call(id, "read_file", "docs/a.txt"),
+                    call(id, "read_file", "docs/a.txt"),
+                    done(id, false),
+                ],
+                // Two calls on two files, and two outcomes, under one id.
+                vec![
+                    call(id, "Read", "docs/a.txt"),
+                    done(id, false),
+                    call(id, "Read", "docs/b.txt"),
+                    done(id, true),
+                ],
+            ]
+            .map(|events| match judged(&launch, &events) {
+                Ok(read) => Ok(read),
+                Err(Failure::Infra(e)) => Err(Some(e)),
+                Err(Failure::Task | Failure::Spent(..)) => Err(None),
+            })
+        };
+        // judge.files_read keys a call and a result only by a truthy id
+        // (judge.py:1132, 1140): an empty one names no call, so nothing is
+        // read, each report counts and no two calls collide.
+        let empty = turns(Some(""));
+        assert_eq!(empty, turns(None));
+        let unread = |tools| Ok((tools, BTreeSet::new()));
+        assert_eq!(empty, [unread(1), unread(2), unread(2)]);
+        // agy's first step (step_index 0) and any other non-empty string,
+        // blank or not, is an id: its clean result reads the file once.
+        for id in ["0", " "] {
+            for events in [
+                vec![call(Some(id), "Read", "docs/a.txt"), done(Some(id), false)],
+                vec![
+                    call(Some(id), "read_file", "docs/a.txt"),
+                    call(Some(id), "read_file", "docs/a.txt"),
+                    done(Some(id), false),
+                ],
+            ] {
+                let read = judged(&launch, &events).ok();
+                assert_eq!(read, Some((1, ["docs/a.txt".to_owned()].into())), "{id:?}");
+            }
+        }
+        // A result under an empty id resolves no call that has one.
+        let events = [call(Some("0"), "Read", "docs/a.txt"), done(Some(""), false)];
+        assert_eq!(judged(&launch, &events).ok(), Some((1, BTreeSet::new())));
+    }
+
+    #[test]
+    fn an_empty_result_id_resolves_no_call_even_one_pending_under_it() {
+        // Each side drops an empty id on its own, as judge.files_read's two
+        // filters do (judge.py:1132, 1140), so a call that got past the
+        // first still reads nothing.
+        let mut s = Stream::new(Role::R0, Duration::from_secs(600));
+        s.initialized = true;
+        s.pending
+            .insert(String::new(), ["docs/a.txt".to_owned()].into());
+        let empty = ToolResult {
+            tool_use_id: Some(String::new()),
+            is_error: false,
+        };
+        assert_eq!(s.done(empty), Ok(()));
+        assert!(s.reads.is_empty() && s.resolved.is_empty());
+    }
+
+    #[test]
+    fn exhausted_windows_keep_the_latest_plausible_reset() {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let month = now + 31. * 24. * 3600.;
+        for (resets, expected) in [
+            (vec![Some(100.), Some(50.)], LimitUntil(100)),
+            (vec![Some(100.), None], LimitUntil(100)),
+            (vec![None, Some(70.)], LimitUntil(70)),
+            (vec![Some(1e12)], LimitReached),
+            (vec![Some(100.), Some(1e12)], LimitUntil(100)),
+            (vec![Some(month)], LimitUntil(month.ceil() as i64)),
+        ] {
+            let mut s = stream();
+            for resets_at in resets.iter().copied() {
+                s.signal(EventBody::RateLimit(RateLimit {
+                    status: RateStatus::Rejected,
+                    utilization: None,
+                    using_overage: None,
+                    resets_at,
+                    window: None,
+                    overage_enabled: None,
+                }))
+                .unwrap();
+            }
+            assert!(
+                matches!(classify(s, 1), Err(Failure::Infra(reason)) if reason == expected),
+                "{resets:?}"
+            );
+        }
     }
 }

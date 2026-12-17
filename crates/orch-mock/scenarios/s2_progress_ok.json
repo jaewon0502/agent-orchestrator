@@ -1,7 +1,7 @@
 {
   "about": "Screen 2 on an empty folder: the six preparation steps (canonical, seed tree, environment, baseline checks, seed commit, folder land) each go running then ok in order, with no paid model call, and the goal moves to planning (DESIGN.md §25.3).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

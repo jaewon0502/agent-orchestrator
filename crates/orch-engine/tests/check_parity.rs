@@ -21,7 +21,16 @@ struct Case {
     name: String,
     tree: String,
     spec: Value,
+    /// The repository's full test, which `Checks::early_failure` adds to the criteria.
+    full_test: Option<Value>,
+    /// Import-shadow names measured on the check image (DN-32).
+    shadows: Option<Vec<String>>,
     failures: Vec<String>,
+    /// The Rust result must equal the reference's; otherwise it may only leave some out.
+    exact: bool,
+    /// Codes the Rust checks leave out on purpose (PORTING.md section 6, question 1): every
+    /// one of them, which the reference must report.
+    rust_drops: Vec<String>,
 }
 
 #[test]
@@ -45,8 +54,18 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
     let repo = Canonical::new(git, &tmp.path().join("canon.git"));
     assert!(reference.cases.iter().any(|c| c.failures.is_empty()));
     assert!(reference.cases.iter().any(|c| c.failures.len() > 1));
+    assert!(reference.cases.iter().any(|c| c.full_test.is_some()));
+    assert!(reference.cases.iter().any(|c| c.shadows.is_some()));
     for case in reference.cases {
         let spec = spec_from_value(&case.spec)?;
+        let full_test = match &case.full_test {
+            Some(criterion) => {
+                let mut v = case.spec.clone();
+                v["done_criteria"] = serde_json::json!([criterion]);
+                spec_from_value(&v)?.done_criteria.pop()
+            }
+            None => None,
+        };
         let mut result = inspect(
             &repo,
             &spec,
@@ -54,11 +73,31 @@ fn nonexec_findings_match_python_including_multiplicity() -> Result<(), Box<dyn 
             &case.tree,
             &reference.paths,
             &reference.ids,
-            None,
+            full_test.as_ref(),
+            case.shadows.as_deref(),
         )?;
-        assert!(result.complete, "incomplete inspection for {}", case.name);
+        assert!(result.complete, "completeness of {}", case.name);
         result.failures.sort_unstable();
-        assert_eq!(result.failures, case.failures, "{}", case.name);
+        let mut expected = case.failures.clone();
+        for code in &case.rust_drops {
+            assert!(
+                expected.contains(code),
+                "{}: the reference reports no {code}",
+                case.name
+            );
+        }
+        expected.retain(|c| !case.rust_drops.contains(c));
+        if case.exact {
+            assert_eq!(result.failures, expected, "{}", case.name);
+        } else {
+            // An incomplete inspection can find fewer failures, never other ones.
+            let mut rest = expected;
+            for code in &result.failures {
+                let at = rest.iter().position(|c| c == code);
+                assert!(at.is_some(), "{}: {code} beyond the reference", case.name);
+                rest.remove(at.unwrap_or_default());
+            }
+        }
     }
     Ok(())
 }

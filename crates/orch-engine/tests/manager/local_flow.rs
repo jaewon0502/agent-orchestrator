@@ -1,4 +1,6 @@
 //! Synthetic worker and judge around real Git, local pytest and JUnit.
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use orch_engine::criteria::{DoneCriterion, Expect};
@@ -65,6 +67,7 @@ impl LiveJudge for ReviewScript {
         assert_eq!(job.offering.id, CRITIC);
         assert!(!job.diff.is_empty());
         assert!(summary.contains("passed"));
+        assert_eq!(job.rubric, RUBRIC);
         if job.card.spec.kind == CardKind::Build {
             assert!(!String::from_utf8_lossy(job.diff).contains("test_calc.py"));
         }
@@ -73,6 +76,100 @@ impl LiveJudge for ReviewScript {
             served_model: Some("other-model".into()),
         })
     }
+
+    fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
+        if self.verdict == Some(false) {
+            let finding = serde_json::json!({"text":"add ignores b","severity":"high"});
+            (vec![finding], vec!["test_calc.py::test_add".into()])
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    // A run with no verdict stands for a transport failure before the CLI started (no
+    // seat), so it spent nothing and has no ledger row.
+    fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
+        self.verdict.map(|_| review_usage())
+    }
+}
+
+fn review_usage() -> orch_engine::manager::cli::Usage {
+    orch_engine::manager::cli::Usage {
+        served_model: Some("other-model".into()),
+        input: 30,
+        output: 4,
+        cache_read: 0,
+        cache_write: 0,
+    }
+}
+
+/// A verifier that answered with a decision the engine refused (one that does not parse).
+struct Refused(usize);
+
+impl LiveJudge for Refused {
+    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        self.0 += 1;
+        Err(WorkerFailure::Transient)
+    }
+
+    fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
+        Some(review_usage())
+    }
+}
+
+/// A verifier whose CLI started and failed without an answer: it spent 0 tokens.
+struct Silent(usize);
+
+impl LiveJudge for Silent {
+    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        self.0 += 1;
+        Err(WorkerFailure::Transient)
+    }
+
+    fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
+        Some(orch_engine::manager::cli::Usage::default())
+    }
+}
+
+/// A verifier whose adapter refused its turn after the CLI reported usage (this input,
+/// 20 cached and 30 output tokens), as a Codex run whose rollout lacks turn_context
+/// (#142). The real `blind::run_measured` takes it.
+struct Measured(u64, Option<orch_engine::manager::cli::Usage>);
+
+impl LiveJudge for Measured {
+    fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+        use orch_engine::manager::cli::{Failure, Usage, Workspace};
+        let workspace = Workspace {
+            rule_names: &[],
+            root_rule_names: &[],
+            refuse_links_into: Vec::new(),
+        };
+        let spent = Usage {
+            input: self.0,
+            cache_read: 20,
+            output: 30,
+            ..Usage::default()
+        };
+        let refused = Failure::Spent(Box::new(Failure::Infra(WorkerFailure::Drift)), spent);
+        let (result, usage) =
+            orch_engine::manager::blind::run_measured(job, summary, &workspace, |_| Err(refused));
+        self.1 = usage;
+        result.map(|(verdict, _)| verdict)
+    }
+
+    fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
+        self.1.clone()
+    }
+}
+
+fn judge_runs(f: &Registered) -> Vec<(String, i64)> {
+    f.conn
+        .prepare("SELECT offering_id, tokens_in FROM ledger WHERE attempt_id IS NULL")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
 }
 
 fn criterion() -> DoneCriterion {
@@ -170,11 +267,15 @@ fn red_pin_build_acceptance_and_exact_candidate_recheck_reach_main() {
     assert_eq!(f.calls.get(), 2);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.records(), 2);
+    // Main did not move since the attempt's own PASS, so the merge recheck
+    // reuses it instead of running the same inputs again (DN-13).
     let checked_tree: String = f.conn.query_row(
-        "SELECT tree FROM check_results WHERE purpose='recheck' AND attempt_id=? AND outcome='pass'",
-        [build], |r| r.get(0)
+        "SELECT tree FROM check_results WHERE purpose='attempt' AND attempt_id=? AND outcome='pass'",
+        [&build], |r| r.get(0)
     ).unwrap();
     assert_eq!(checked_tree, f.git.tree_of(&merged).unwrap());
+    assert_eq!(rechecks(&f), 0);
+    assert_eq!(reused(&f), vec![build]);
     assert_eq!(
         read::get_goal(&f.conn, "G1").unwrap().unwrap().state,
         "done"
@@ -208,11 +309,118 @@ fn verifier_transport_failure_is_retryable_and_a_real_rejection_strikes_once() {
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
     judge.verdict = Some(false);
     assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+    // control/schema.py `rubric_version`: the rubric's name and digest.
+    let digest: String = Sha256::digest(RUBRIC.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .unwrap()
+            .rubric_version,
+        format!("default@{digest}")
+    );
     assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Idle);
     assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+    // The rejection's findings wait in the handoff for the next attempt (§10).
+    let h = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(h["last_verdict"]["verdict"], "FAIL");
+    assert_eq!(
+        h["last_verdict"]["findings"],
+        serde_json::json!(["add ignores b"])
+    );
+    assert_eq!(h["last_outcome"]["outcome"], "verifier_fail");
+    // §12: each verifier run whose CLI started has a ledger row with no attempt; the
+    // first run never started.
+    assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 30)]);
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), start);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.calls.get(), 1);
+}
+
+#[test]
+fn main_full_test_baseline_is_measured_once_and_then_read_from_the_store() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("pytest_runs");
+    let wrapper = dir.path().join("python3");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *'-m pytest -q'*) echo run >> '{}';; esac\nexec '{}' \"$@\"\n",
+            log.display(),
+            python.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let runs = || fs::read_to_string(&log).map_or(0, |s| s.lines().count());
+    let mut f = pair();
+    orch_store::write(&mut f.conn, |tx| {
+        kv_set(
+            tx,
+            "repo:R1:full_test",
+            &json!({"runner":"pytest","argv":["pytest","-q"]}),
+            Fixed.now(),
+        )
+    })
+    .unwrap();
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    assert_eq!(
+        local_worker(
+            &f,
+            &wrapper,
+            CARD,
+            Action::Change("test_calc.py", TEST, false)
+        )
+        .unwrap(),
+        Turn::Checking
+    );
+    assert_eq!(
+        finish(&f, &wrapper, CARD, &mut judge).unwrap(),
+        Turn::Pinned
+    );
+    // The first dispatch measured main's full suite and stored it (DN-13).
+    let stored: (String, String) = f
+        .conn
+        .query_row(
+            "SELECT tree, outcome FROM check_results WHERE purpose='baseline'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored.0, f.git.tree_of(MAIN).unwrap());
+    assert_eq!(stored.1, "pass");
+    let before = runs();
+    let code = "def add(a, b):\n    return a + b\n";
+    assert_eq!(
+        local_worker(
+            &f,
+            &wrapper,
+            SIBLING,
+            Action::Change("calc.py", code, false)
+        )
+        .unwrap(),
+        Turn::Checking
+    );
+    // The next dispatch on the same main reads it instead of running it.
+    assert_eq!(runs(), before);
+    let build = attempt(&f, SIBLING);
+    assert_eq!(
+        check_local(&f.paths, "R1", SIBLING, &build, &wrapper).unwrap(),
+        Turn::Judging
+    );
+    // The check reads main's side from the store too: only the candidate ran.
+    assert_eq!(runs(), before + 1);
 }
 
 #[test]
@@ -310,6 +518,207 @@ fn stale_check_and_wrong_offering_do_not_authorize_review() {
     assert_ne!(f.git.rev_parse(MAIN).unwrap(), before);
 }
 
+#[test]
+fn a_flaky_pass_still_authorizes_its_own_review() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let id = attempt(&f, CARD);
+    assert_eq!(
+        finish_once(
+            &f.paths,
+            "R1",
+            CARD,
+            &id,
+            &python,
+            Finish {
+                expected_verifier: WRITER,
+                judge: &mut judge,
+                measure: &mut available
+            }
+        )
+        .unwrap(),
+        Turn::Judging
+    );
+    // The check passed after a test flipped on a rerun (r2places FLAKY).
+    let changed = f
+        .conn
+        .execute(
+            "UPDATE check_results SET outcome='flaky' WHERE purpose='attempt' AND attempt_id=?",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
+    assert_eq!(judge.calls, 1);
+    // A flaky pass is never reused: the merge ran its own recheck.
+    assert_eq!(rechecks(&f), 1);
+    assert!(reused(&f).is_empty());
+}
+
+#[test]
+fn an_earlier_recheck_pass_is_reused_only_from_the_same_from_tree() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for same_from in [true, false] {
+        let f = Registered::new();
+        let mut judge = ReviewScript {
+            calls: 0,
+            verdict: Some(true),
+        };
+        assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+        let id = attempt(&f, CARD);
+        assert_eq!(
+            finish_once(
+                &f.paths,
+                "R1",
+                CARD,
+                &id,
+                &python,
+                Finish {
+                    expected_verifier: WRITER,
+                    judge: &mut judge,
+                    measure: &mut available
+                }
+            )
+            .unwrap(),
+            Turn::Judging
+        );
+        // The attempt's own pass is flaky, so only an earlier recheck of
+        // this tree and key could stand in for the merge recheck.
+        let from = if same_from { "from_tree" } else { "'0'" };
+        let copied = f
+            .conn
+            .execute(
+                &format!(
+                    "INSERT INTO check_results (repo_id, purpose, from_tree, tree, config_key,
+                     outcome, report, card_id, attempt_id, checked_at)
+                     SELECT repo_id, 'recheck', {from}, tree, config_key, 'pass', report,
+                     card_id, attempt_id, checked_at FROM check_results
+                     WHERE purpose='attempt' AND attempt_id=?"
+                ),
+                [&id],
+            )
+            .unwrap();
+        assert_eq!(copied, 1);
+        f.conn
+            .execute(
+                "UPDATE check_results SET outcome='flaky' WHERE purpose='attempt' AND attempt_id=?",
+                [&id],
+            )
+            .unwrap();
+        assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
+        if same_from {
+            assert_eq!(rechecks(&f), 1);
+            assert_eq!(reused(&f), vec![id]);
+        } else {
+            assert_eq!(rechecks(&f), 2);
+            assert!(reused(&f).is_empty());
+        }
+    }
+}
+
+fn rechecks(f: &Registered) -> i64 {
+    f.conn
+        .query_row(
+            "SELECT count(*) FROM check_results WHERE purpose='recheck'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn reused(f: &Registered) -> Vec<String> {
+    let mut q = f
+        .conn
+        .prepare("SELECT payload FROM events WHERE kind='recheck_reused' ORDER BY n")
+        .unwrap();
+    q.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|p| {
+            let p: serde_json::Value = serde_json::from_str(&p.unwrap()).unwrap();
+            p["from_attempt"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+struct Unread(usize);
+
+impl LiveJudge for Unread {
+    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        self.0 += 1;
+        Err(WorkerFailure::Unverified)
+    }
+}
+
+#[test]
+fn an_unverified_pass_or_a_missing_rubric_holds_the_card_without_a_strike() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for with_rubric in [true, false] {
+        let f = Registered::new();
+        if !with_rubric {
+            apply_files(&f.conn, "", 2, false);
+        }
+        assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+        let mut judge = Unread(0);
+        let _ = finish(&f, &python, CARD, &mut judge);
+        let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
+        assert_eq!(card.state, "held", "{with_rubric}");
+        assert_eq!(card.hold_kind.as_deref(), Some("infra"));
+        // The judge is not paid for when the rubric is missing.
+        assert_eq!(judge.0, usize::from(with_rubric));
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert!(
+            work::latest_verdict_for_card(&f.conn, CARD)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+struct Contradicted(usize);
+
+impl LiveJudge for Contradicted {
+    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        self.0 += 1;
+        Err(WorkerFailure::PassWithHigh)
+    }
+}
+
+#[test]
+fn a_pass_with_a_high_finding_is_judged_again_and_held_on_the_second() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let mut judge = Contradicted(0);
+    let _ = finish(&f, &python, CARD, &mut judge);
+    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(judge.0, 1);
+    assert_eq!(card.state, "judging");
+    let _ = finish(&f, &python, CARD, &mut judge);
+    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(judge.0, 2);
+    assert_eq!(card.state, "held");
+    assert_eq!(card.hold_kind.as_deref(), Some("infra"));
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+}
+
 struct StopAtReview<'a>(&'a StatePaths);
 
 impl LiveJudge for StopAtReview<'_> {
@@ -369,4 +778,124 @@ fn a_context_change_needs_a_second_named_turn_on_the_rebuilt_candidate() {
     assert!(judge.results.is_empty());
     assert_eq!(f.git.rev_parse("refs/heads/main^").unwrap(), newer);
     assert_eq!(f.calls.get(), 1);
+}
+
+#[test]
+fn a_refused_verifier_answer_still_has_its_ledger_row() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let mut judge = Refused(0);
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    assert_eq!(judge.0, 1);
+    assert_eq!(
+        read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+        "judging"
+    );
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+    // No verdict, but the tokens the answer cost are in the ledger (§12).
+    assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 30)]);
+}
+
+#[test]
+fn a_verifier_turn_refused_after_it_reported_usage_has_one_row_per_run() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let mut judge = Measured(100, None);
+    for runs in 1..=2 {
+        // A refusal (here any one, since this fixture has no admission to tell a
+        // drift from a transient error): no verdict, still judging.
+        assert!(finish(&f, &python, CARD, &mut judge).is_err());
+        assert_eq!(
+            read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+            "judging"
+        );
+        assert!(
+            work::latest_verdict_for_card(&f.conn, CARD)
+                .unwrap()
+                .is_none()
+        );
+        // judging.py `_record_judge_run`: each started run has one row with the usage
+        // its CLI reported; a retry adds its own and never writes the first again.
+        assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 100); runs]);
+    }
+}
+
+#[test]
+fn a_refused_verifier_turn_keeps_the_largest_count_a_ledger_row_holds() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    // Team B's #146 review: a row stores each count as an i64, and finish_once skips a
+    // spend it cannot store. The largest count still has its row; codex.rs measures no
+    // count past it, so a started Codex run never reaches finish_once with one.
+    let mut judge = Measured(i64::MAX.unsigned_abs(), None);
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), i64::MAX)]);
+}
+
+#[test]
+fn a_started_verifier_run_has_one_ledger_row_and_an_unstarted_one_none() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    // Each judge run's row: offering, input tokens, other tokens, and whether it has a duration.
+    let rows = |f: &Registered| -> Vec<(String, i64, i64, bool)> {
+        f.conn
+            .prepare(
+                "SELECT offering_id, tokens_in, tokens_out + cache_read_tokens + cache_write_tokens,
+                 duration_s IS NOT NULL FROM ledger WHERE attempt_id IS NULL ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let silent = (CRITIC.to_owned(), 0, 0, true);
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let mut unstarted = ReviewScript {
+        calls: 0,
+        verdict: None,
+    };
+    assert!(finish(&f, &python, CARD, &mut unstarted).is_err());
+    assert!(rows(&f).is_empty());
+    // judging.py `_record_judge_run`: a CLI that started and never answered still has one
+    // 0-token row, with its duration and no attempt, for each run.
+    let mut judge = Silent(0);
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    assert_eq!(rows(&f), vec![silent.clone()]);
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    assert_eq!(judge.0, 2);
+    assert_eq!(rows(&f), vec![silent.clone(); 2]);
+    // An answer adds its own row only, and the earlier runs are not written again.
+    let mut answered = ReviewScript {
+        calls: 0,
+        verdict: Some(false),
+    };
+    assert_eq!(
+        finish(&f, &python, CARD, &mut answered).unwrap(),
+        Turn::Retry
+    );
+    assert_eq!(
+        rows(&f),
+        vec![silent.clone(), silent, (CRITIC.to_owned(), 30, 4, true)]
+    );
 }

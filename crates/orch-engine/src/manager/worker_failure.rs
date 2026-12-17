@@ -37,6 +37,8 @@ impl WorkerFailure {
             Self::PolicyBlock => (Outcome::PolicyBlock, "provider refused the content"),
             Self::Snapshot => (Outcome::Transient, SNAPSHOT_FAILED),
             Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),
+            Self::Unverified => (Outcome::VerifierError, "judge pass left cut files unread"),
+            Self::PassWithHigh => (Outcome::VerifierError, "judge pass listed a high finding"),
             Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
             Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
@@ -141,7 +143,12 @@ impl Engine<'_> {
             }
             work::set_attempt_end_mark(tx, id, &json!(mark))
         })?;
-        let all = self.offerings.iter().chain(self.verifiers);
+        let handoff = self.end_handoff(c, id, &mark, false)?;
+        let all = self
+            .offerings
+            .iter()
+            .chain(self.verifiers)
+            .chain(self.all_offerings);
         write(self.conn, |tx| {
             failure.apply_route(tx, used, all, now)?;
             let source = if failure == WorkerFailure::PolicyBlock {
@@ -149,7 +156,26 @@ impl Engine<'_> {
             } else {
                 Source::Worker(work::Usage::default())
             };
-            mark.apply(tx, c, cards, id, source, now)
+            mark.apply(tx, c, cards, id, source, handoff, now)?;
+            if mark.leaked {
+                // `_on_leak`: any secret in the output is a high event. The engine
+                // registers no credential values, so `registered` is always false
+                // here and the offering stays on.
+                event(
+                    tx,
+                    "leak_detected",
+                    Level::High,
+                    &[
+                        ("card", &c.id),
+                        ("lineage", &c.lineage_id),
+                        ("attempt", id),
+                        ("offering", &used.id),
+                    ],
+                    json!({"registered": false}),
+                    now,
+                )?;
+            }
+            Ok(())
         })?;
         Ok(())
     }

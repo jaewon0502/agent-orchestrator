@@ -1,6 +1,8 @@
 //! Synchronous boundaries of the manager. Implementations do not own the database.
 //! The worker and checker exchange git tree ids with the manager, never working directories.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use crate::{gitops::Canonical, model::Card, router::Offering};
 
 #[derive(Clone, Copy)]
@@ -20,6 +22,18 @@ pub struct Work<'a> {
     pub start_tree: &'a str,
     /// Continue blocked work only when the original start tree still matches.
     pub seed_tree: Option<&'a str>,
+    /// Set by the manager when it ends this attempt: a person's full stop or memory
+    /// shedding. Zero while the attempt may run.
+    pub stop: Option<&'a AtomicU8>,
+}
+
+impl Work<'_> {
+    /// Whether the manager ended this attempt (§11.2, §17.5).
+    #[must_use]
+    pub fn stop_requested(&self) -> bool {
+        self.stop
+            .is_some_and(|flag| flag.load(Ordering::Acquire) != 0)
+    }
 }
 
 /// The adapter reports categories only. Never store raw CLI diagnostics.
@@ -41,6 +55,12 @@ pub enum WorkerFailure {
     PolicyBlock,
     Snapshot,
     SensitiveOutput,
+    /// A judge's pass that cannot be shown to cover the whole change: the
+    /// prompt left out a file the judge did not read in the snapshot, or one
+    /// it could not name (DN-26).
+    Unverified,
+    /// A judge's PASS that lists a high finding contradicts itself (DN-08).
+    PassWithHigh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +79,10 @@ pub enum WorkResult {
     Failed(String),
     /// A refusal or infrastructure failure never spends a task strike.
     Infra(WorkerFailure),
+    /// The manager ended the turn (a full stop or memory shedding). The tree is the
+    /// final snapshot of the partial work, if one could be taken; the next attempt
+    /// continues from it.
+    Stopped { tree: Option<String> },
 }
 
 pub trait Worker {
@@ -110,6 +134,8 @@ pub struct Review<'a> {
     pub tree: &'a str,
     /// The exact patch being judged, with the build's pinned tests left out.
     pub diff: &'a [u8],
+    /// The applied default rubric (control `rubrics/default.md`).
+    pub rubric: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +158,15 @@ pub trait LiveJudge {
 
     fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
         (Vec::new(), Vec::new())
+    }
+
+    /// The model usage of the run `try_judge` just made, for its ledger row (§12): what the
+    /// verifier reported when it answered, an answer or a measured turn that was then
+    /// refused included, and 0 tokens when its CLI was spawned but reported none, whether
+    /// or not its init passed.
+    /// `None` only for a run whose CLI was never spawned, never an earlier run's usage.
+    fn spend(&self) -> Option<super::cli::Usage> {
+        None
     }
 }
 

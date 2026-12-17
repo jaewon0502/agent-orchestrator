@@ -135,11 +135,11 @@ fn only_current_attempts_can_open_and_worker_text_stays_tainted() {
     assert!(link.client_mut().calls.is_empty());
     let peek = link.peek(CARD, B, now).unwrap();
     assert!(peek.view().entries[0].summary.tainted);
-    for page in [-1, 3] {
+    for page in [-1, 2, 3] {
         assert_eq!(link.raw_log(&peek, page), Err(LinkError::InvalidAction));
     }
     let line = DisplayText::new("../../untrusted", TextOrigin::Worker);
-    link.client_mut().reply = json!({"attempt_id":B, "page":1, "pages":3, "lines":[line]});
+    link.client_mut().reply = json!({"attempt_id":B, "page":1, "pages":2, "lines":[line]});
     assert_eq!(link.raw_log(&peek, 1).unwrap().lines, [line]);
     assert_eq!(link.client_mut().calls.len(), 2);
     assert_eq!(
@@ -195,12 +195,65 @@ fn a_bad_batch_cannot_replace_the_last_good_view() {
 }
 
 #[test]
+fn the_only_page_is_zero_and_out_of_range_requests_stay_local() {
+    let mut view = batch(A, 0..0, 0);
+    view["raw_pages"] = json!(1);
+    let mut link = connected(view);
+    let peek = link.peek(CARD, A, Instant::now()).unwrap();
+    assert_eq!(link.raw_log(&peek, 1), Err(LinkError::InvalidAction));
+    assert_eq!(link.client_mut().calls.len(), 1);
+    link.client_mut().reply = json!({"attempt_id":A,"page":0,"pages":1,"lines":[]});
+    assert_eq!(link.raw_log(&peek, 0).unwrap().page, 0);
+    assert_eq!(
+        link.client_mut().calls[1],
+        ("raw_log".into(), json!({"attempt_id":A,"page":0}))
+    );
+}
+
+#[test]
+fn peek_scenario_accepts_page_two_of_three_and_rejects_page_three() {
+    let mut mock = MockEngine::load("peek_testing").unwrap();
+    mock.play_to_end().unwrap();
+    let mut link = EngineLink::new(mock);
+    link.connect().unwrap();
+    let peek = link.peek("C00012", "A31", Instant::now()).unwrap();
+    let count = peek.view().raw_pages;
+    assert_eq!(link.raw_log(&peek, count), Err(LinkError::InvalidAction));
+    let last = link.raw_log(&peek, count - 1).unwrap();
+    assert_eq!((last.page, last.pages), (2, 3));
+}
+
+#[test]
+fn a_growing_log_can_answer_an_earlier_page_before_the_next_peek() {
+    let start = Instant::now();
+    let mut link = connected(batch(A, 0..0, 0));
+    let mut peek = link.peek(CARD, A, start).unwrap();
+    assert_eq!(peek.view().raw_pages, 2);
+
+    // A running attempt gained a page after the last peek (§27.10).
+    link.client_mut().reply = json!({"attempt_id":A,"page":1,"pages":3,"lines":[]});
+    let page = link.raw_log(&peek, 1).unwrap();
+    assert_eq!((page.page, page.pages), (1, 3));
+    assert_eq!(link.raw_log(&peek, 2), Err(LinkError::InvalidAction));
+    assert_eq!(link.client_mut().calls.len(), 2);
+
+    let mut next = batch(A, 0..0, 0);
+    next["raw_pages"] = json!(3);
+    link.client_mut().reply = next;
+    assert!(link.poll_peek(&mut peek, start + SECOND).unwrap());
+    link.client_mut().reply = json!({"attempt_id":A,"page":2,"pages":3,"lines":[]});
+    assert_eq!(link.raw_log(&peek, 2).unwrap().page, 2);
+    assert_eq!(link.raw_log(&peek, 3), Err(LinkError::InvalidAction));
+    assert_eq!(link.client_mut().calls.len(), 4);
+}
+
+#[test]
 fn a_log_page_must_match_the_requested_attempt_and_page() {
-    for (id, page, pages) in [(B, 2, 2), (A, 1, 2), (A, 2, 1)] {
+    for (id, page, pages) in [(B, 1, 2), (A, 0, 2), (A, 1, 1), (A, 1, 0)] {
         let mut link = connected(batch(A, 0..0, 0));
         let peek = link.peek(CARD, A, Instant::now()).unwrap();
         link.client_mut().reply = json!({"attempt_id":id,"page":page,"pages":pages,"lines":[]});
-        assert_eq!(link.raw_log(&peek, 2), Err(LinkError::Protocol));
+        assert_eq!(link.raw_log(&peek, 1), Err(LinkError::Protocol));
         assert!(link.snapshot().is_none());
     }
 }

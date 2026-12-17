@@ -235,7 +235,7 @@ fn stale_socket_falls_back_but_live_refusal_and_invalid_state_do_not() {
         |_| panic!("unexpected query"),
         || status(root),
     );
-    assert!(matches!(result, Err(ClientError::Protocol(_))));
+    assert!(matches!(result, Err(ClientError::AccessDenied)));
     fs::remove_file(human_socket(root)).unwrap();
     db.execute(
         "UPDATE stops SET target = 'private text' WHERE scope='card'",
@@ -324,6 +324,7 @@ fn refusal_or_unreadable_reply_never_uses_offline_stop() {
         json!({"v":1,"id":"-","ok":false,"error":{"code":"denied","message":{"key":"error.denied"}}}),
         json!({"v":2,"id":"hello","ok":true,"result":{}}),
     ] {
+        let is_denied = greeting["error"]["code"] == "denied";
         let dir = installation();
         let root = dir.path();
         let outcome = serve(
@@ -332,7 +333,11 @@ fn refusal_or_unreadable_reply_never_uses_offline_stop() {
             |_| panic!("unexpected action"),
             || stop::request(root, || panic!("unexpected fallback"), || Ok(1.)),
         );
-        assert!(matches!(outcome, Err(ClientError::Protocol(_))));
+        if is_denied {
+            assert!(matches!(outcome, Err(ClientError::AccessDenied)));
+        } else {
+            assert!(matches!(outcome, Err(ClientError::Protocol(_))));
+        }
         assert!(!root.join("stop-request").exists());
     }
 }
@@ -364,11 +369,97 @@ fn a_busy_manager_does_not_authorize_an_independent_database_read() {
     let busy =
         json!({"v":1,"id":"-","ok":false,"error":{"code":"busy","message":{"key":"error.busy"}}});
     let result = serve(root, busy, |_| panic!("unexpected query"), || status(root));
-    assert!(matches!(result, Err(ClientError::Offline(_))));
+    assert!(result.unwrap_err().is_busy());
+}
+
+#[test]
+fn a_busy_hello_never_advances_to_goal_submission() {
+    let dir = installation();
+    let root = dir.path();
+    let result = serve(
+        root,
+        refusal(&json!({"id":"-"}), "busy"),
+        |_| panic!("unexpected request after busy"),
+        || submit_goal(root, "R1", "sample"),
+    );
+    assert!(result.unwrap_err().is_busy());
+    assert!(!root.join("orch.db").exists());
+}
+
+#[test]
+fn status_reports_server_errors_without_reading_a_local_database() {
+    for (code, expected) in [
+        ("too_large", ClientError::ResponseTooLarge),
+        ("internal", ClientError::ServerInternal),
+    ] {
+        let dir = installation();
+        let root = dir.path();
+        let _db = store(root);
+        let result = serve(
+            root,
+            fixture::hello(),
+            |msg| {
+                assert_eq!(msg["op"], "ux_query");
+                assert_eq!(msg["args"]["name"], "snapshot");
+                refusal(&msg, code)
+            },
+            || status(root),
+        );
+        assert_eq!(result.unwrap_err(), expected);
+    }
+}
+
+fn refusal(msg: &Value, code: &str) -> Value {
+    json!({"v":1,"id":msg["id"],"ok":false,"error":{
+        "code":code,"message":{"key":format!("error.{code}"),"args":{"info":"private"}}
+    }})
 }
 
 fn offline_stop(root: &Path) -> Result<StopOutcome, ClientError> {
     stop::request(root, || Ok(()), || Ok(42.))
+}
+
+#[test]
+fn stop_keeps_the_checked_fallback_for_internal_failures_but_not_oversized_replies() {
+    for (code, allowed) in [("internal", true), ("internal", false), ("too_large", true)] {
+        let dir = installation();
+        let root = dir.path();
+        let mut hello = fixture::hello();
+        hello["result"]["level"] = json!("operate");
+        let result = serve(
+            root,
+            hello,
+            |msg| {
+                assert_eq!(msg["op"], "ux_act");
+                assert_eq!(msg["args"]["action"], "stop");
+                refusal(&msg, code)
+            },
+            || {
+                stop::request(
+                    root,
+                    || {
+                        assert_eq!(code, "internal");
+                        if allowed {
+                            Ok(())
+                        } else {
+                            Err(ClientError::Protocol("denied".into()))
+                        }
+                    },
+                    || Ok(42.),
+                )
+            },
+        );
+        let path = root.join("stop-request");
+        match (code, allowed) {
+            ("internal", true) => {
+                assert!(matches!(result, Ok(StopOutcome::Requested)));
+                assert_eq!(fs::read_to_string(&path).unwrap(), "stop 42\n");
+            }
+            ("internal", false) => assert!(matches!(result, Err(ClientError::Protocol(_)))),
+            _ => assert!(matches!(result, Err(ClientError::ResponseTooLarge))),
+        }
+        assert_eq!(path.exists(), code == "internal" && allowed);
+    }
 }
 
 #[test]

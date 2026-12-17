@@ -5,6 +5,10 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[path = "../../../orch-engine/tests/coupling_rollout.rs"]
+mod rollout;
 
 fn main() -> io::Result<()> {
     let argv: Vec<_> = env::args().skip(1).collect();
@@ -65,24 +69,20 @@ fn main() -> io::Result<()> {
     }
 
     let home = PathBuf::from(env::var_os("CODEX_HOME").expect("temporary fixture"));
-    let dir = home.join("sessions/2026/01/17");
-    fs::create_dir_all(&dir)?;
-    let thread = format!("019bd247-ad49-7000-a000-{:012x}", std::process::id());
-    let mut log =
-        fs::File::create_new(dir.join(format!("rollout-2026-01-17T00-00-00-{thread}.jsonl")))?;
-    writeln!(
-        log,
-        r#"{{"type":"session_meta","payload":{{"id":"{thread}","model_provider":"openai"}}}}"#
-    )?;
+    let (mut log, thread) = rollout::start(&home, SystemTime::now())?;
     let model = if prompt.contains("DRIFT") {
         "other"
     } else {
         "test-critic"
     };
-    writeln!(
-        log,
-        r#"{{"type":"turn_context","payload":{{"model":"{model}","approval_policy":"never","sandbox_policy":{{"type":"read-only"}},"effort":"high","auth_mode":"chatgpt"}}}}"#
-    )?;
+    // NO_CONTEXT stands for a rollout without turn_context. Nothing in the stream shows
+    // it, so the adapter refuses the run only at the end, after reading turn.completed.
+    if !prompt.contains("NO_CONTEXT") {
+        writeln!(
+            log,
+            r#"{{"type":"turn_context","payload":{{"model":"{model}","approval_policy":"never","sandbox_policy":{{"type":"read-only"}},"effort":"high","auth_mode":"chatgpt"}}}}"#
+        )?;
+    }
     let report = if prompt.contains("FAIL_CASE") {
         r#"{"verdict":"FAIL","findings":[{"text":"Missing edge case","path":"notes.txt","severity":"high"}],"repro_tests":["assert False"]}"#
     } else if prompt.contains("INVALID") {
@@ -93,7 +93,31 @@ fn main() -> io::Result<()> {
     let text = report.replace('"', "\\\"");
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
+    // SILENT stands for a CLI that started its turn and failed without an answer.
+    if prompt.contains("SILENT") {
+        std::process::exit(1);
+    }
     println!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{text}"}}}}"#);
-    println!(r#"{{"type":"turn.completed"}}"#);
+    // The CLI's totals are inclusive: 120 input tokens, 20 of them cached, and 30 output
+    // tokens, 5 of them reasoning. NO_USAGE stands for a CLI that reports none. MAX_USAGE
+    // and HUGE_USAGE report the largest input the ledger's i64 columns hold and one past it.
+    let input = if prompt.contains("HUGE_USAGE") {
+        Some(1_u64 << 63)
+    } else if prompt.contains("MAX_USAGE") {
+        Some((1_u64 << 63) - 1)
+    } else {
+        None
+    };
+    if prompt.contains("NO_USAGE") {
+        println!(r#"{{"type":"turn.completed"}}"#);
+    } else if let Some(input) = input {
+        println!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":{input},"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":5}}}}"#
+        );
+    } else {
+        println!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":120,"cached_input_tokens":20,"output_tokens":30,"reasoning_output_tokens":5}}}}"#
+        );
+    }
     Ok(())
 }

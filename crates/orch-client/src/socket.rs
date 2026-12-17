@@ -128,10 +128,6 @@ fn protocol() -> ClientError {
     ClientError::Protocol("invalid human socket response".into())
 }
 
-fn denied() -> ClientError {
-    ClientError::Protocol("human socket access denied".into())
-}
-
 fn lease_conflict() -> ClientError {
     ClientError::Offline("lease unavailable".into())
 }
@@ -220,8 +216,8 @@ fn write_request(
             Ok(n) => remaining = &remaining[n..],
             Err(e) if retry(&e) => continue,
             Err(e) => {
-                // A queued denial wins over the write error. Otherwise a stop
-                // could fall back to a file after the manager refused access.
+                // An early refusal may be waiting even after a write failure.
+                // Never allow the offline stop path after a denial.
                 if op == "ux_hello"
                     && matches!(
                         e.kind(),
@@ -229,7 +225,7 @@ fn write_request(
                     )
                     && let Ok(bytes) = read_reply(stream, deadline)
                     && let Err(err) = decode::<Hello>(&bytes, "-")
-                    && err == denied()
+                    && (err.is_busy() || err == ClientError::AccessDenied)
                 {
                     return Err(err);
                 }
@@ -369,15 +365,16 @@ fn envelope<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, C
     match (reply.ok, reply.result, reply.error) {
         (true, Some(data), None) => Ok(data),
         (false, None, Some(Object(err))) => Err(match err.code.as_str() {
-            "busy" => ClientError::Offline("engine busy".into()),
-            "internal" => ClientError::Offline("engine unavailable".into()),
+            "busy" => ClientError::Offline(ClientError::BUSY_REASON.into()),
+            "too_large" => ClientError::ResponseTooLarge,
+            "internal" => ClientError::ServerInternal,
             "conflict" if expected_id == "subscribe" || expected_id.starts_with("lease-") => {
                 lease_conflict()
             }
             "not_found" if orch_contract::QUERIES.contains(&expected_id) => {
                 ClientError::UnknownQuery(expected_id.into())
             }
-            "denied" => denied(),
+            "denied" => ClientError::AccessDenied,
             _ => protocol(),
         }),
         _ => Err(protocol()),
@@ -568,6 +565,74 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_peer_can_refuse_before_hello_but_cannot_fake_a_success() {
+        let busy = json!({"v":1,"id":"-","ok":false,"error":{
+            "code":"busy","message":{"key":"error.busy","args":{}}
+        }});
+        let mut crossed = busy.clone();
+        crossed["id"] = json!("other");
+        for (line, is_busy) in [(busy, true), (crossed, false), (hello(), false)] {
+            let (mut stream, mut peer) = UnixStream::pair().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            writeln!(peer, "{line}").unwrap();
+            drop(peer);
+            let Err(err) = request::<Hello>(
+                &mut stream,
+                Instant::now() + TIMEOUT,
+                "hello",
+                "ux_hello",
+                json!({}),
+            ) else {
+                panic!("a closed socket cannot acknowledge an unsent hello")
+            };
+            assert_eq!(err.is_busy(), is_busy);
+            assert!(matches!(err, ClientError::Offline(_)));
+        }
+    }
+
+    #[test]
+    fn denied_hello_drops_the_server_reason_even_before_a_write_completes() {
+        let denied = json!({"v":1,"id":"-","ok":false,"error":{
+            "code":"denied","message":{"key":"error.denied","args":{"reason":"private"}}
+        }});
+        assert_eq!(
+            serve(&[format!("{denied}\n")]).unwrap_err(),
+            ClientError::AccessDenied
+        );
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        writeln!(peer, "{denied}").unwrap();
+        drop(peer);
+        let err = request::<Hello>(
+            &mut stream,
+            Instant::now() + TIMEOUT,
+            "hello",
+            "ux_hello",
+            json!({}),
+        )
+        .err()
+        .expect("a pre-request denial");
+        assert_eq!(err, ClientError::AccessDenied);
+    }
+
+    #[test]
+    fn snapshot_refusals_are_distinct_from_malformed_replies() {
+        for (code, expected) in [
+            ("too_large", ClientError::ResponseTooLarge),
+            ("internal", ClientError::ServerInternal),
+            ("denied", ClientError::AccessDenied),
+            ("conflict", protocol()),
+            ("unrecognized", protocol()),
+        ] {
+            let line = json!({"v":1,"id":"snapshot","ok":false,"error":{
+                "code":code,"message":{"key":format!("error.{code}"),"args":{"info":"private"}}
+            }});
+            let reply = serve(&[format!("{}\n", hello()), format!("{line}\n")]);
+            assert_eq!(reply.unwrap_err(), expected);
+        }
+    }
+
+    #[test]
     fn an_early_denial_is_final_even_when_hello_cannot_be_written() {
         let denied = json!({"v":1,"id":"-","ok":false,"error":{
             "code":"denied","message":{"key":"error.denied","args":{"reason":"sensitive"}}
@@ -576,11 +641,9 @@ pub(crate) mod tests {
         stream.set_nonblocking(true).unwrap();
         writeln!(peer, "{denied}").unwrap();
         drop(peer);
-        let Err(ClientError::Protocol(reason)) = greet(&mut stream, Instant::now() + TIMEOUT)
-        else {
+        let Err(ClientError::AccessDenied) = greet(&mut stream, Instant::now() + TIMEOUT) else {
             panic!("a wire denial must not authorize the offline stop path")
         };
-        assert_eq!(reason, "human socket access denied");
     }
 
     #[test]

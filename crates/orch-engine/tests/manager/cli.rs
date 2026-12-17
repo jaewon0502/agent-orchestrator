@@ -108,6 +108,7 @@ impl Adapter for Fake {
                 cache_read: cached,
                 ..Usage::default()
             },
+            files_read: Default::default(),
         })
     }
 }
@@ -281,6 +282,7 @@ impl Adapter for Answer {
         Ok(Response {
             message: self.message.clone(),
             usage: Usage::default(),
+            files_read: Default::default(),
         })
     }
 }
@@ -380,6 +382,7 @@ impl Adapter for Resume {
             }})
             .to_string(),
             usage: Usage::default(),
+            files_read: Default::default(),
         })
     }
 }

@@ -16,7 +16,7 @@
 //! [`SensitiveLabel`] keys, and the raise note is a [`RaiseNote`] value.
 
 use crate::casefold::casefold;
-use crate::protected::{self, toml_py_eq};
+use crate::protected::{self, parse_toml_v1_0, toml_py_eq};
 
 /// A card's size (DESIGN §8.3), smallest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -278,8 +278,7 @@ fn dependency_tables(text: Option<&[u8]>) -> Option<Vec<Part>> {
     let Some(bytes) = text else {
         return Some(Vec::new());
     };
-    let text = std::str::from_utf8(bytes).ok()?;
-    let doc: toml::Table = toml::from_str(text).ok()?;
+    let doc = parse_toml_v1_0(bytes)?;
     let table = |v: Option<&toml::Value>| match v {
         Some(toml::Value::Table(t)) => Some(t.clone()),
         _ => None,

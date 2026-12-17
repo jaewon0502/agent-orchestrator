@@ -86,6 +86,8 @@ fn the_largest_worker_survives_clipping_and_the_panel_retains_every_reading() {
 fn a_place_blocks_once_then_disappears_without_hiding_independent_decisions() {
     let mut s = MockEngine::load("home_running").unwrap().state().clone();
     let mut reason = s.todo.decide_now[0].title.clone();
+    reason.args.clear();
+    reason.text_args.clear();
     reason.key = MessageKey::PlaceBlockedMemory;
     let mut second = s.places[0].clone();
     second.place = "build".into();
@@ -119,6 +121,8 @@ fn a_place_blocks_once_then_disappears_without_hiding_independent_decisions() {
 fn stale_capacity_is_not_shown_and_queue_counts_are_not_extra_blockers() {
     let mut s = MockEngine::load("home_running").unwrap().state().clone();
     let mut reason = s.todo.decide_now[0].title.clone();
+    reason.args.clear();
+    reason.text_args.clear();
     reason.key = MessageKey::PlaceBlockedStaleSample;
     s.places[0].blocked_reason = Some(reason);
     s.counters.judging = 2;
@@ -132,7 +136,7 @@ fn stale_capacity_is_not_shown_and_queue_counts_are_not_extra_blockers() {
     s.places[0].blocked_reason.as_mut().unwrap().key = MessageKey::PlaceBlockedMergeQueue;
     ui.refresh(Some(&s));
     let backed_up = screen(&ui, 100, 30);
-    assert!(backed_up.contains("병합 대기열 확인 필요") && backed_up.contains("여유 182.0 GiB"));
+    assert!(backed_up.contains("병합 대기열이 밀림") && backed_up.contains("여유 182.0 GiB"));
 }
 
 #[test]
