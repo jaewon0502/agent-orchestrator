@@ -57,7 +57,17 @@ impl Fixture {
         fs::create_dir(&work).unwrap();
         fs::create_dir(&login).unwrap();
         fs::set_permissions(&login, Permissions::from_mode(0o700)).unwrap();
-        fs::copy(compiled_fake(), &cli).unwrap();
+        // Keep the writable executable descriptor in a separate process. On Linux a
+        // sibling test forking during an in-process copy can inherit it until exec
+        // and cause ETXTBSY when this test immediately launches the fake.
+        assert!(
+            Command::new("cp")
+                .arg(compiled_fake())
+                .arg(&cli)
+                .status()
+                .expect("copy the fake CLI")
+                .success()
+        );
         Self {
             _root: root,
             cli,
