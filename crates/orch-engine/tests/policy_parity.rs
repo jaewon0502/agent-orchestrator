@@ -27,8 +27,9 @@ use serde_json::{Value, json};
 const WHY: &[(&str, &str)] = &[(
     "GA-1",
     "PORT_DEFECTS.md P4b-18: a nan or an infinity anywhere in a control file is refused with \
-     its own problem and the key holding it is not read further; the reference took NaN \
-     behind `<=`/`<` checks and infinities where only a lower bound applies",
+     its own problem, and a value holding one outside any table is not read further (a \
+     table still is); the reference took NaN behind `<=`/`<` checks and infinities where \
+     only a lower bound applies",
 )];
 
 /// The cases: id, `policy.toml` text, the engine's problems as `<file> <where> <code>`.
@@ -57,6 +58,22 @@ const DEPARTURES: &[(&str, &str, &[&str])] = &[
         "GA-1",
         "[quota]\nhuman_reserve_pct = -inf\n",
         &["policy.toml quota.human_reserve_pct non_finite"],
+    ),
+    (
+        "GA-1",
+        "[ui]\nintent_enabled = { a = nan }\n",
+        &[
+            "policy.toml ui.intent_enabled wrong_type",
+            "policy.toml ui.intent_enabled.a non_finite",
+        ],
+    ),
+    (
+        "GA-1",
+        "[alerts]\ncost_usd_thresholds = [1, { a = -inf }]\n",
+        &[
+            "policy.toml alerts.cost_usd_thresholds not_positive_numbers",
+            "policy.toml alerts.cost_usd_thresholds[1].a non_finite",
+        ],
     ),
     (
         "GA-1",

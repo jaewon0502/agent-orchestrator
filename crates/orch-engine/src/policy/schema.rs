@@ -19,9 +19,11 @@
 //! the text.
 //!
 //! Planned difference from the reference (PORT_DEFECTS.md P4b-18): a `nan` or an infinity
-//! anywhere in a file is refused with its own problem ([`ProblemKind::NonFinite`]), and the
-//! key that holds it is not read further. The reference takes NaN where a check is a `<=` or
-//! `<` comparison and an infinity where only a lower bound applies.
+//! anywhere in a file is refused with its own problem ([`ProblemKind::NonFinite`]), and a
+//! value that holds one outside any table (the float itself, or a list of them) is not read
+//! further. A table is still read, so its other keys get their problems. The reference takes
+//! NaN where a check is a `<=` or `<` comparison and an infinity where only a lower bound
+//! applies.
 //!
 //! Two smaller differences, neither changing which bundles pass:
 //! - Within a table, problems come in key order: [`toml::Table`] keeps its keys sorted,
@@ -344,15 +346,28 @@ fn walk(file: &str, value: &Value, path: &str, problems: &mut Vec<Problem>) {
     }
 }
 
-/// Whether `value` holds no `nan` and no infinity. A value that does was reported by
-/// [`read_toml`] and is not checked again.
+/// Whether `value` holds no `nan` and no infinity outside a table: [`read_toml`] reported
+/// those, and a value holding one is not checked again. What a table holds is checked by
+/// the reader of that table.
 fn finite(value: &Value) -> bool {
     match value {
         Value::Float(f) => f.is_finite(),
         Value::Array(items) => items.iter().all(finite),
-        Value::Table(t) => t.values().all(finite),
         _ => true,
     }
+}
+
+/// Whether `value` is a `ty`, reporting it at `at` when not. A value that is not
+/// [`finite`] is passed over without a problem.
+fn typed(file: &str, at: At, value: &Value, ty: Type, problems: &mut Vec<Problem>) -> bool {
+    if !finite(value) {
+        return false;
+    }
+    if ty.holds(value) {
+        return true;
+    }
+    push(problems, file, at, ProblemKind::WrongType { want: ty });
+    false
 }
 
 /// Secrets never live in control files (§19.1): an apply copies the files into the
@@ -848,15 +863,11 @@ fn read_sections<T: 'static>(
         let Some(value) = doc.get(section.name) else {
             continue;
         };
+        let at = At::Table(section.name.to_string());
+        if !typed(file, at, value, Type::Table, problems) {
+            continue;
+        }
         let Some(table) = value.as_table() else {
-            if finite(value) {
-                push(
-                    problems,
-                    file,
-                    At::Table(section.name.to_string()),
-                    ProblemKind::WrongType { want: Type::Table },
-                );
-            }
             continue;
         };
         let keys: Vec<&'static str> = section.keys.iter().map(|k| k.name).collect();
@@ -865,17 +876,8 @@ fn read_sections<T: 'static>(
             let Some(v) = table.get(key.name) else {
                 continue;
             };
-            if !finite(v) {
-                continue;
-            }
             let at = || At::Key(format!("{}.{}", section.name, key.name));
-            if !key.ty.holds(v) {
-                push(
-                    problems,
-                    file,
-                    at(),
-                    ProblemKind::WrongType { want: key.ty },
-                );
+            if !typed(file, at(), v, key.ty, problems) {
                 continue;
             }
             if let Some(kind) = key.check.run(v) {
@@ -1103,6 +1105,20 @@ mod tests {
         // A section that is not a table and not finite is reported once.
         let (_, problems) = read("quota = nan\n");
         assert_eq!(codes(&problems), vec![(key("quota"), "non_finite")]);
+        // A table holding one is still read: its other problems are not hidden.
+        let (_, problems) =
+            read("[ui]\nintent_enabled = { a = nan }\n[quota]\nhuman_reserve_pct = 99\nx = nan\n");
+        let mut got = codes(&problems);
+        got.sort();
+        let mut want = vec![
+            (key("ui.intent_enabled.a"), "non_finite"),
+            (key("ui.intent_enabled"), "wrong_type"),
+            (key("quota.human_reserve_pct"), "not_between"),
+            (key("quota.x"), "non_finite"),
+            (key("quota.x"), "unknown_key"),
+        ];
+        want.sort();
+        assert_eq!(got, want);
     }
 
     #[test]
