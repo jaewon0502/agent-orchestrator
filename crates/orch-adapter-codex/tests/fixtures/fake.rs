@@ -138,6 +138,9 @@ fn check_managed_worker(home: &Path, args: &[String]) {
 
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["--fixture-ready"] {
+        return;
+    }
     if args == ["--linger"] {
         std::thread::sleep(std::time::Duration::from_secs(30));
         return;

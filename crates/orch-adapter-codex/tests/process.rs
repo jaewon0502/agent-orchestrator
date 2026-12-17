@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 use tempfile::{TempDir, tempdir};
@@ -15,8 +15,7 @@ use tempfile::{TempDir, tempdir};
 #[path = "process/schema.rs"]
 mod schema;
 
-/// Compile the synthetic CLI once per test binary, then give each fixture its own copy
-/// because some tests replace or rename the program.
+/// Compile the synthetic CLI once per test binary.
 fn compiled_fake() -> &'static Path {
     static FAKE: OnceLock<PathBuf> = OnceLock::new();
     FAKE.get_or_init(|| {
@@ -42,8 +41,46 @@ fn compiled_fake() -> &'static Path {
     })
 }
 
+/// Pay the first launch cost of each new image before timing login or work.
+fn copy_fake(src: &Path, dst: &Path) {
+    // Keep the writable executable descriptor in a separate process. On Linux a
+    // sibling test forking during an in-process copy can inherit it until exec
+    // and cause ETXTBSY when this test immediately launches the fake.
+    assert!(
+        Command::new("cp")
+            .arg(src)
+            .arg(dst)
+            .status()
+            .expect("copy the fake CLI")
+            .success()
+    );
+    assert!(
+        Command::new(dst)
+            .env_clear()
+            .arg("--fixture-ready")
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// Share one immutable copy for overlapping tests.
+/// The last fixture removes it, independently of other test binaries that
+/// might replace the compiler output in CARGO_TARGET_TMPDIR.
+fn shared_fake(images: &Mutex<Weak<TempDir>>) -> Arc<TempDir> {
+    let mut active = images.lock().unwrap();
+    if let Some(image) = active.upgrade() {
+        return image;
+    }
+    let image = Arc::new(tempdir().unwrap());
+    copy_fake(compiled_fake(), &image.path().join("synthetic-worker"));
+    *active = Arc::downgrade(&image);
+    image
+}
+
 struct Fixture {
-    _root: TempDir,
+    root: TempDir,
+    _image: Arc<TempDir>,
     cli: PathBuf,
     work: PathBuf,
     login: PathBuf,
@@ -53,26 +90,22 @@ const TIME: Duration = Duration::from_secs(5);
 
 impl Fixture {
     fn new() -> Self {
+        static ACTIVE: Mutex<Weak<TempDir>> = Mutex::new(Weak::new());
+        Self::using(&ACTIVE)
+    }
+
+    fn using(images: &Mutex<Weak<TempDir>>) -> Self {
         let root = tempdir().unwrap();
-        let cli = root.path().join("synthetic-worker");
+        let image = shared_fake(images);
+        let cli = image.path().join("synthetic-worker");
         let work = root.path().join("example repo");
         let login = root.path().join("test seat");
         fs::create_dir(&work).unwrap();
         fs::create_dir(&login).unwrap();
         fs::set_permissions(&login, Permissions::from_mode(0o700)).unwrap();
-        // Keep the writable executable descriptor in a separate process. On Linux a
-        // sibling test forking during an in-process copy can inherit it until exec
-        // and cause ETXTBSY when this test immediately launches the fake.
-        assert!(
-            Command::new("cp")
-                .arg(compiled_fake())
-                .arg(&cli)
-                .status()
-                .expect("copy the fake CLI")
-                .success()
-        );
         Self {
-            _root: root,
+            root,
+            _image: image,
             cli,
             login,
             work,
@@ -94,6 +127,29 @@ impl Fixture {
             effort: "high",
         }
     }
+}
+
+#[test]
+fn overlapping_fixtures_share_only_the_program_until_the_last_one_drops() {
+    // Local ownership makes cleanup observable even when other tests are running.
+    let images = Mutex::new(Weak::new());
+    let first = Fixture::using(&images);
+    let second = std::thread::scope(|s| s.spawn(|| Fixture::using(&images)).join().unwrap());
+    assert_eq!(first.cli, second.cli);
+    assert_ne!(first.work, second.work);
+    let seat = first.reserve().unwrap();
+    assert!(second.reserve().is_ok());
+    drop(seat);
+
+    let image = first.cli.parent().unwrap().to_owned();
+    let first_root = first.root.path().to_owned();
+    let second_root = second.root.path().to_owned();
+    drop(first);
+    assert!(!first_root.exists());
+    assert_eq!(second.spec().check_login(TIME), Ok(()));
+    drop(second);
+    assert!(!second_root.exists());
+    assert!(!image.exists());
 }
 
 #[test]
@@ -485,8 +541,15 @@ fn rejects_drift_missing_evidence_and_nonzero_exits_without_disclosing_output() 
 
 #[test]
 fn login_cannot_redirect_the_worker_to_a_replacement_program_or_workdir() {
-    let f = Fixture::new();
-    for change in ["replace-program", "replace-workdir"] {
+    // This probe renames its own executable. Give it a private copy.
+    let mut f = Fixture::new();
+    let peer = Fixture::new();
+    let original = peer.cli.metadata().unwrap().ino();
+    let private = f.root.path().join("synthetic-worker");
+    copy_fake(&f.cli, &private);
+    f.cli = private;
+    // Run the executable replacement last so both probes use the prepared image.
+    for change in ["replace-workdir", "replace-program"] {
         fs::write(f.login.join("probe-change"), change).unwrap();
         assert_eq!(
             f.spec().run("build", TIME).err(),
@@ -496,6 +559,8 @@ fn login_cannot_redirect_the_worker_to_a_replacement_program_or_workdir() {
         assert!(!f.login.join("worker-ran").exists());
         File::open(&f.login).unwrap().try_lock().unwrap();
     }
+    assert_eq!(peer.cli.metadata().unwrap().ino(), original);
+    assert_eq!(peer.spec().check_login(TIME), Ok(()));
 }
 
 #[test]
@@ -779,7 +844,7 @@ fn gone(pid: Pid) -> bool {
     false
 }
 
-/// The first exec of a fresh program copy can be slow (e.g. a macOS scan), so a short
+/// The first exec of a fresh program can be slow (e.g. a macOS scan), so a short
 /// deadline could expire during the login probe. Probe once before timing anything.
 fn warmed() -> Fixture {
     let f = Fixture::new();
