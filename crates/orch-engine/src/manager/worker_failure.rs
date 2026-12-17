@@ -39,6 +39,10 @@ impl WorkerFailure {
             Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),
             Self::Unverified => (Outcome::VerifierError, "judge pass left cut files unread"),
             Self::PassWithHigh => (Outcome::VerifierError, "judge pass listed a high finding"),
+            Self::VerifierError => (
+                Outcome::VerifierError,
+                "verifier failed to produce a verdict",
+            ),
             Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
             Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),

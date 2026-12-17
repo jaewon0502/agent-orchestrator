@@ -471,9 +471,11 @@ impl Engine<'_> {
                         WorkerFailure::Drift
                         | WorkerFailure::LoginRequired
                         | WorkerFailure::Timeout
-                        | WorkerFailure::SensitiveOutput => {
-                            // A verifier can fail before launch. Exclude its route
-                            // for this review without disabling unrelated workers.
+                        | WorkerFailure::SensitiveOutput
+                        | WorkerFailure::VerifierError => {
+                            // A verifier can fail before launch or repeat a
+                            // deterministic failure. Exclude its route for
+                            // this review without disabling unrelated workers.
                             retry.judge_excluded.insert(o.id.clone(), now + 900.0);
                             work::save_card_retry(tx, &c.id, &retry, now)?;
                         }

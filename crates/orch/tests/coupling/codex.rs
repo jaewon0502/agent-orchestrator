@@ -312,7 +312,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     // `_record_judge_run` writes for every started run; not the earlier run's usage.
     assert_eq!(
         judge.try_judge(job(), "passed SILENT"),
-        Err(WorkerFailure::Transient)
+        Err(WorkerFailure::VerifierError)
     );
     assert_eq!(judge.details(), Default::default());
     assert_eq!(judge.spend(), Some(Usage::default()));

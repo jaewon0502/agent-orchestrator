@@ -61,6 +61,10 @@ pub enum WorkerFailure {
     Unverified,
     /// A judge's PASS that lists a high finding contradicts itself (DN-08).
     PassWithHigh,
+    /// Deterministic verifier failure (post-tool timeout, tool cap, runaway,
+    /// R0 refusal, or missing structured verdict): exclude the verifier route
+    /// for 15 minutes (`JUDGE_EXCLUDE_S`) instead of retrying every 60 seconds.
+    VerifierError,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

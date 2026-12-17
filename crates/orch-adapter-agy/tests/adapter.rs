@@ -125,6 +125,48 @@ fn stdin_profiles_keep_workers_and_judges_separate() {
 }
 
 #[test]
+fn personal_home_secrets_including_gemini_are_denied_in_both_roles() {
+    for role in [Role::R0, Role::R1] {
+        let (_tmp, s) = spec(role);
+        let person = std::path::PathBuf::from(&s.source_env["HOME"]);
+        let seat = s.login_home.clone().unwrap();
+        let launch = AgyAdapter.build_launch(&s).unwrap();
+        assert!(AgyAdapter.precheck(&launch).is_empty());
+        assert_eq!(launch.home_lock.as_deref(), Some(seat.as_path()));
+        assert_eq!(launch.env["HOME"], seat.to_str().unwrap());
+
+        let settings: Value =
+            serde_json::from_str(&launch.files[&launch.watched_files[0]]).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        let gemini = person.join(".gemini");
+        let ssh = person.join(".ssh");
+        for protected in [&gemini, &ssh, &seat, &s.state_dir] {
+            let p = protected.to_str().unwrap();
+            assert!(
+                deny.contains(&json!(format!("read_file({p})")))
+                    && deny.contains(&json!(format!("read_file({p}/**)"))),
+                "{role:?}: missing read deny for {p}"
+            );
+            if role == Role::R1 {
+                assert!(
+                    deny.contains(&json!(format!("write_file({p})")))
+                        && deny.contains(&json!(format!("write_file({p}/**)"))),
+                    "R1: missing write deny for {p}"
+                );
+            }
+        }
+        if role == Role::R0 {
+            assert!(deny.contains(&json!("write_file(*)")));
+        }
+
+        // The separate login seat cannot alias the person's own HOME.
+        let mut aliased = s.clone();
+        aliased.login_home = Some(person);
+        assert!(AgyAdapter.build_launch(&aliased).is_err());
+    }
+}
+
+#[test]
 fn refuses_bad_routes_layouts_and_tampered_launches() {
     let (_tmp, s) = spec(Role::R1);
     let mut bad = s.clone();

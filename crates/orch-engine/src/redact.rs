@@ -758,6 +758,25 @@ impl Redactor {
         findings
     }
 
+    /// Whether any secret value or fingerprint was registered on this redactor.
+    #[must_use]
+    pub fn has_secrets(&self) -> bool {
+        self.known.is_some() || !self.known_fps.is_empty()
+    }
+
+    /// Whether `text` contains a registered secret (exact value or registered
+    /// fingerprint), ignoring unregistered pattern-only matches.
+    #[must_use]
+    pub fn has_registered(&self, text: &str) -> bool {
+        if !self.has_secrets() {
+            return false;
+        }
+        if self.known.as_ref().is_some_and(|re| re.is_match(text)) {
+            return true;
+        }
+        self.find(text).iter().any(|f| f.registered)
+    }
+
     /// Replaces every finding with `[REDACTED:<kind>]`.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
@@ -860,6 +879,24 @@ mod tests {
             "[REDACTED:aws_access_key_id]"
         );
         assert_eq!(redact("AKIAABCDEFGHIJKLMNOPQ"), "AKIAABCDEFGHIJKLMNOPQ");
+    }
+
+    #[test]
+    fn has_registered_ignores_unregistered_pattern_examples() {
+        let example = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(4));
+        let empty = Redactor::new([], []).unwrap();
+        assert!(!empty.has_secrets());
+        assert!(!empty.has_registered(&example));
+        assert!(!empty.has_registered("AKIAABCDEFGHIJKLMNOP"));
+
+        let live = Redactor::new(["live-secret-token-1234"], []).unwrap();
+        assert!(live.has_secrets());
+        assert!(!live.has_registered(&example));
+        assert!(live.has_registered("leaked live-secret-token-1234 here"));
+
+        let by_fp = Redactor::new([], [fingerprint(&example)]).unwrap();
+        assert!(by_fp.has_registered(&format!("token={example}")));
+        assert!(!by_fp.has_registered("AKIAABCDEFGHIJKLMNOP"));
     }
 
     #[test]
