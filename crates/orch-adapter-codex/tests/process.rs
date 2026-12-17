@@ -649,6 +649,22 @@ fn login_requires_consistent_route_evidence_from_both_streams() {
 }
 
 #[test]
+fn login_never_discards_conflicting_evidence_before_a_long_stderr_tail() {
+    let f = Fixture::new();
+    let change = f.login.join("probe-change");
+    fs::write(&change, "padded").unwrap();
+    assert_eq!(f.spec().check_login(TIME), Ok(()));
+    fs::write(&change, "padded-conflict").unwrap();
+    assert_eq!(f.spec().check_login(TIME), Err(Failure::OutputTooLarge));
+    assert_eq!(
+        f.spec().run("build", TIME).err(),
+        Some(Failure::OutputTooLarge)
+    );
+    assert!(!f.login.join("worker-ran").exists());
+    File::open(&f.login).unwrap().try_lock().unwrap();
+}
+
+#[test]
 fn a_success_line_does_not_end_the_login_probe_early() {
     let f = Fixture::new();
     fs::write(f.login.join("probe-change"), "change-after-output").unwrap();
@@ -782,6 +798,20 @@ fn a_refusal_keeps_only_completed_turn_counts_for_accounting() {
         assert_eq!(error.usage, expected, "{mode}");
         assert!(error.limits.is_empty(), "{mode}");
         assert!(!error.rollout_reports_chatgpt, "{mode}");
+    }
+}
+
+#[test]
+fn stale_stderr_warnings_cannot_turn_a_failed_worker_into_a_quota_refusal() {
+    let f = Fixture::new();
+    for (mode, reason) in [
+        ("limit-then-auth", Failure::LoginRequired),
+        ("old-limit", Failure::TaskFailed),
+    ] {
+        let failure = f.spec().run_with_limits(mode, TIME).err().unwrap();
+        assert_eq!(failure.reason, reason, "{mode}");
+        assert!(failure.limits.is_empty(), "{mode}");
+        assert!(!failure.rollout_reports_chatgpt, "{mode}");
     }
 }
 
