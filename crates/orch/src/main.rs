@@ -79,7 +79,6 @@ fn dispatch(
 fn resident(repo: &str, python: &Path) -> Result<(), Error> {
     runtime::install_stop_handlers()?;
     let paths = state_paths()?;
-    let mut judge = ManagedJudge::new(&paths);
     let mut measure = sample::local;
     let mut manager = Resident::open(
         &paths,
@@ -89,6 +88,8 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
         &mut measure,
         &runtime::WallClock,
     )?;
+    // A review's CLI is the manager's too: the peer check refuses it (DESIGN.md §2.1).
+    let mut judge = ManagedJudge::new(&paths).with_groups(manager.groups());
     // DESIGN.md §22.4: `orch status` and `orch stop` ask this manager first.
     let check = manager.peer_check();
     manager.serve_humans(ServerOptions::new(check))?;
