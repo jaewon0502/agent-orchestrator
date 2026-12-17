@@ -1,0 +1,139 @@
+//! Noninteractive input for a registered project. A sentence creates an
+//! unconfirmed draft. It is never a command, confirmation or path.
+use super::{endpoint_exists, human_socket, invalid};
+use crate::{ClientError, EngineClient, SocketAccess, SocketClient};
+use orch_contract::{
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, ApprovalMode, Expect,
+    FolderInfo, FolderKind, Snapshot, TargetRef, ids::Kind,
+};
+use std::{
+    hash::{BuildHasher, RandomState},
+    path::Path,
+};
+
+fn request(repo: &str, text: &str, view: &Snapshot) -> Result<ActionRequest, ClientError> {
+    if text.trim().is_empty()
+        || text.len() > 64 * 1024
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(invalid());
+    }
+    let params = ActionParams::Phase0Start {
+        text: text.to_owned(),
+        attachments: Vec::new(),
+        folder_choice: "here".into(),
+        // This process exits before it can display a review countdown.
+        approval_mode: Some(ApprovalMode::ReviewImportant),
+    };
+    let id = RandomState::new().hash_one(());
+    Ok(ActionRequest {
+        request_id: format!("sentence-{}-{id:016x}", std::process::id()),
+        action: params.action(),
+        params,
+        item_id: None,
+        target: Some(TargetRef::new(Kind::Repo, repo).map_err(|_| invalid())?),
+        expect: Expect {
+            snapshot_seq: Some(view.seq),
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    })
+}
+
+fn accepted(id: &str, result: ActionResponse) -> Result<String, ClientError> {
+    if result.status != ActionStatus::Done
+        || result.request_id != id
+        || result.error.is_some()
+        || result.challenge.is_some()
+    {
+        return Err(invalid());
+    }
+    let Some(ActionResult::Goal { goal_id }) = result.result else {
+        return Err(invalid());
+    };
+    let target = TargetRef::new(Kind::Goal, &goal_id).map_err(|_| invalid())?;
+    if result.effects != [target] {
+        return Err(invalid());
+    }
+    Ok(goal_id)
+}
+
+/// Submit one sentence without acquiring a screen lease. Never replay a
+/// write when the outcome is unknown.
+///
+/// # Errors
+/// The manager is absent, refuses the action or cannot identify the draft.
+pub fn submit_goal(root: &Path, repo: &str, text: &str) -> Result<String, ClientError> {
+    if !endpoint_exists(root)? {
+        return Err(ClientError::Offline("manager unavailable".into()));
+    }
+    let mut client = SocketClient::new(human_socket(root));
+    client.hello()?;
+    if client.access() != Some(SocketAccess::Operate) {
+        return Err(invalid());
+    }
+    let folder: FolderInfo =
+        serde_json::from_value(client.query("folder", &serde_json::json!({"path":"."}))?)
+            .map_err(|_| invalid())?;
+    if !matches!(folder.kind, FolderKind::Git | FolderKind::Empty) {
+        return Err(invalid());
+    }
+    let view: Snapshot = serde_json::from_value(client.query("snapshot", &serde_json::json!({}))?)
+        .map_err(|_| invalid())?;
+    let req = request(repo, text, &view)?;
+    accepted(&req.request_id, client.act(&req)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn input_is_only_a_draft_for_the_selected_project() {
+        let view: Snapshot =
+            serde_json::from_value(crate::socket::tests::snapshot()["result"].take()).unwrap();
+        assert!(request("R1", " ", &view).is_err());
+        assert!(request("G1", "hello", &view).is_err());
+        assert!(request("R1", "\x1b[20m", &view).is_err());
+        let a = request("R1", "한글 목표", &view).unwrap();
+        assert_eq!(a.expect.snapshot_seq, Some(view.seq));
+        assert_eq!(a.target.unwrap(), TargetRef::new(Kind::Repo, "R1").unwrap());
+        assert!(matches!(
+            a.params,
+            ActionParams::Phase0Start {
+                approval_mode: Some(ApprovalMode::ReviewImportant),
+                ..
+            }
+        ));
+        assert_ne!(
+            a.request_id,
+            request("R1", "한글 목표", &view).unwrap().request_id
+        );
+    }
+    #[test]
+    fn mismatched_replies_cannot_echo_text_or_confirm_another_goal() {
+        let mut reply = ActionResponse {
+            request_id: "one".into(),
+            status: ActionStatus::Done,
+            receipt: None,
+            error: None,
+            challenge: None,
+            effects: vec![TargetRef::new(Kind::Goal, "G1").unwrap()],
+            result: Some(ActionResult::Goal {
+                goal_id: "G1".into(),
+            }),
+        };
+        assert_eq!(accepted("one", reply.clone()).unwrap(), "G1");
+        assert!(accepted("two", reply.clone()).is_err());
+        reply.result = Some(ActionResult::Goal {
+            goal_id: "G2".into(),
+        });
+        assert!(accepted("one", reply.clone()).is_err());
+        reply.result = Some(ActionResult::Goal {
+            goal_id: "untrusted text".into(),
+        });
+        assert!(accepted("one", reply).is_err());
+    }
+}

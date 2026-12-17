@@ -2,17 +2,22 @@
 //! `orch stop` and `orch status` (which open the store read-only when no manager runs). These
 //! paths call neither the TUI nor the engine (docs/RUST_ARCHITECTURE.md §4).
 //!
-//! On Unix, [`read_snapshot`] performs one read-only transaction. Full subscriptions
-//! and actions use the client trait, also implemented by the Mock engine
-//! (`orch-mock`, DESIGN.md §27.12).
+//! On Unix, [`read_snapshot`] performs one read-only transaction. [`SocketClient`]
+//! implements [`EngineClient`] for a live screen (DESIGN.md §27.12).
 
+#[cfg(unix)]
+mod commands;
+#[cfg(unix)]
+pub use commands::{
+    StatusReport, StopOutcome, human_socket, state_root, status, stop, submit_goal,
+};
 #[cfg(unix)]
 pub mod local;
 pub mod process;
 #[cfg(unix)]
 mod socket;
 #[cfg(unix)]
-pub use socket::read_snapshot;
+pub use socket::{SocketAccess, SocketClient, read_snapshot};
 
 use std::fmt;
 

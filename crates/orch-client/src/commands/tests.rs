@@ -1,0 +1,525 @@
+use super::*;
+use crate::socket::{self, tests as fixture};
+use orch_contract::{ActionRequest, ActionStatus, EngineState, GoalPhase, StatusJson, TodoKind};
+use rustix::event::PollFlags;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::{
+        fs::{DirBuilderExt, PermissionsExt, symlink},
+        net::{UnixListener, UnixStream},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+fn installation() -> TempDir {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn prepare_socket_path(root: &Path) -> PathBuf {
+    let socket = human_socket(root);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(socket.parent().unwrap())
+        .unwrap();
+    socket
+}
+
+fn listener(root: &Path) -> UnixListener {
+    UnixListener::bind(prepare_socket_path(root)).unwrap()
+}
+
+fn store(root: &Path) -> orch_store::Connection {
+    let mut conn = orch_store::open(root.join("orch.db")).unwrap();
+    orch_store::migrate(&mut conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO repos(id,source_path,canonical_path,default_branch,created_at)
+               VALUES ('R1','/src','/repo','main',1);
+         INSERT INTO goals(id,repo_id,prompt,state,allowed_effects,created_at,updated_at)
+               VALUES ('G1','R1','private prompt','active','[]',1,1),
+                      ('G2','R1','private prompt','needs_cards','[]',1,1);
+         INSERT INTO lineages(id,repo_id,owns_paths,test_ids,held,created_at,updated_at)
+               VALUES ('L1','R1','[]','[]',1,1,1),('L2','R1','[]','[]',0,1,1);
+         INSERT INTO cards(id,goal_id,repo_id,lineage_id,slug,kind,spec,state,created_at,updated_at)
+               VALUES ('C00001','G1','R1','L1','a','build','{}','held',1,1),
+                      ('C00002','G1','R1','L1','b','test','{}','held',1,1),
+                      ('C00003','G1','R1','L2','c','build','{}','merged',1,1),
+                      ('C00004','G1','R1','L2','d','build','{}','judging',1,1),
+                      ('C00005','G1','R1','L2','e','build','{}','held',1,1);
+         INSERT INTO attempts(id,card_id,lineage_id,role,offering_id,host_id,base_sha,start_tree,started_at)
+               VALUES ('A1','C00004','L2','judge','example','local','base','tree',1);
+         INSERT INTO merges(id,repo_id,card_id,status,enqueued_at,updated_at,merged_at)
+               VALUES ('M1','R1','C00003','merged',1,1,2),
+                      ('M2','R1','C00004','committing',1,1,NULL);
+         INSERT INTO stops(scope,target,created_at)
+               VALUES ('all',NULL,1),('card','C00001',2);
+         INSERT INTO kv(key,value,updated_at) VALUES ('paused','true',1);
+         INSERT INTO events(n,id,ts,kind,level,subject_ids,payload)
+               VALUES (1,'E1',1,'paused','info','{}','{}');",
+    ).unwrap();
+    conn
+}
+
+fn read(peer: &mut BufReader<UnixStream>) -> Value {
+    let mut line = String::new();
+    peer.read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+fn serve<T>(
+    root: &Path,
+    hello: Value,
+    respond: impl FnOnce(Value) -> Value + Send,
+    run: impl FnOnce() -> T,
+) -> T {
+    let server = listener(root);
+    thread::scope(|scope| {
+        let task = scope.spawn(move || {
+            let timeout = Duration::from_secs(3);
+            socket::ready(&server, PollFlags::IN, Instant::now() + timeout).unwrap();
+            let (conn, _) = server.accept().unwrap();
+            conn.set_read_timeout(Some(timeout)).unwrap();
+            conn.set_write_timeout(Some(timeout)).unwrap();
+            let mut peer = BufReader::new(conn);
+            assert_eq!(read(&mut peer)["op"], "ux_hello");
+            writeln!(peer.get_mut(), "{hello}").unwrap();
+            let mut line = String::new();
+            if peer.read_line(&mut line).unwrap() != 0 {
+                let response = respond(serde_json::from_str(&line).unwrap());
+                writeln!(peer.get_mut(), "{response}").unwrap();
+                assert_eq!(peer.read_line(&mut String::new()).unwrap(), 0);
+            }
+        });
+        let result = run();
+        task.join().unwrap();
+        result
+    })
+}
+
+#[test]
+fn resolves_override_relative_tilde_and_default_installations() {
+    let cwd = Path::new("/example");
+    assert_eq!(
+        resolve(Some("state"), None, cwd).unwrap(),
+        cwd.join("state")
+    );
+    assert_eq!(
+        resolve(Some("~/state"), Some("/h"), cwd).unwrap(),
+        Path::new("/h/state")
+    );
+    assert_eq!(
+        resolve(Some("/other"), None, cwd).unwrap(),
+        Path::new("/other")
+    );
+    assert_eq!(
+        resolve(None, Some("/h"), cwd).unwrap(),
+        Path::new("/h/.local/state/agent-orchestrator")
+    );
+    assert!(resolve(None, None, cwd).is_err());
+    assert_eq!(human_socket(cwd), cwd.join("sockets/human/orch.sock"));
+}
+
+#[test]
+fn unresolved_home_never_selects_a_state_directory_under_the_working_tree() {
+    let cwd = Path::new("/work");
+    for (path, home) in [
+        ("~", None),
+        ("~/state", None),
+        ("~other/state", Some("/h")),
+        ("~other", None),
+    ] {
+        assert!(matches!(
+            resolve(Some(path), home, cwd),
+            Err(ClientError::Protocol(_))
+        ));
+    }
+    assert_eq!(
+        resolve(Some("~"), Some("/h"), cwd).unwrap(),
+        Path::new("/h")
+    );
+    assert_eq!(
+        resolve(Some("./~literal/state"), None, cwd).unwrap(),
+        cwd.join("~literal/state")
+    );
+}
+
+#[test]
+fn missing_installation_returns_four_without_creating_anything() {
+    let dir = installation();
+    for root in [dir.path().to_owned(), dir.path().join("missing")] {
+        let report = status(&root).unwrap();
+        assert_eq!(report.exit_code(), 4);
+        assert!(report.to_json().unwrap().is_none());
+    }
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn offline_projection_is_read_only_and_counts_all_cards_but_one_decision_per_lineage() {
+    let dir = installation();
+    let root = dir.path();
+    let db = store(root);
+    let version = || {
+        db.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = version();
+    let report = status(root).unwrap();
+    assert_eq!(report.exit_code(), 3);
+    let document = report.to_json().unwrap().unwrap();
+    assert!(!document.contains("private prompt"));
+    let s: StatusJson = serde_json::from_str(&document).unwrap();
+    assert_eq!(s.engine.state, EngineState::Offline);
+    assert_eq!(s.engine.stops.len(), 2);
+    assert_eq!(s.engine.paused_reason.as_deref(), Some("human"));
+    assert_eq!(s.goals[0].phase, GoalPhase::Running);
+    assert_eq!(s.goals[1].phase, GoalPhase::Planning);
+    assert_eq!(
+        (
+            s.goals[0].cards_total,
+            s.goals[0].cards_merged,
+            s.goals[0].held
+        ),
+        (5, 1, 3)
+    );
+    assert_eq!(s.goals[1].cards_total, 0);
+    assert_eq!(
+        (
+            s.counters.running,
+            s.counters.judging,
+            s.counters.held,
+            s.counters.merge_queue
+        ),
+        (1, 1, 3, 1)
+    );
+    assert_eq!(s.counters.waiting_human, 5);
+    assert_eq!(
+        s.todo
+            .iter()
+            .map(|t| t.item_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "unhold:L1",
+            "unhold:C00005",
+            "resume_all:1",
+            "resume_scope:2",
+            "resume_pause:all"
+        ]
+    );
+    assert_eq!(s.todo[1].target.as_ref().unwrap().id, "C00005");
+    assert_eq!(s.todo[4].kind, TodoKind::ResumePause);
+    assert_eq!(version(), before);
+    local::read_transaction(root, |conn, _| {
+        assert!(conn.execute("UPDATE goals SET prompt=prompt", []).is_err());
+        assert_eq!(status::offline(conn, 2.)?.counters.merged_today, 1);
+        assert_eq!(status::offline(conn, 172_802.)?.counters.merged_today, 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn stale_socket_falls_back_but_live_refusal_and_invalid_state_do_not() {
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
+
+    let dir = installation();
+    let root = dir.path();
+    let db = store(root);
+    // Bind without listening. A concurrent fork could keep a dropped listener
+    // accepting connections until exec, turning a stale socket into a live one.
+    let stale = net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    rustix::io::fcntl_setfd(&stale, rustix::io::FdFlags::CLOEXEC).unwrap();
+    let address = SocketAddrUnix::new(prepare_socket_path(root)).unwrap();
+    net::bind(&stale, &address).unwrap();
+    drop(stale);
+    assert_eq!(status(root).unwrap().exit_code(), 3);
+    fs::remove_file(human_socket(root)).unwrap();
+    let denied = json!({"v":1,"id":"-","ok":false,"error":{"code":"denied","message":{"key":"error.denied"}}});
+    let result = serve(
+        root,
+        denied,
+        |_| panic!("unexpected query"),
+        || status(root),
+    );
+    assert!(matches!(result, Err(ClientError::AccessDenied)));
+    fs::remove_file(human_socket(root)).unwrap();
+    db.execute(
+        "UPDATE stops SET target = 'private text' WHERE scope='card'",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(status(root), Err(ClientError::Protocol(_))));
+}
+
+#[test]
+fn live_status_uses_only_hello_and_snapshot_and_drops_display_fields() {
+    let dir = installation();
+    let root = dir.path();
+    fs::write(root.join("orch.db"), b"unreadable").unwrap();
+    let report = serve(root, fixture::hello(), |query| {
+        assert_eq!(query["op"], "ux_query");
+        assert_eq!(query["args"], json!({"name":"snapshot"}));
+        let mut reply = fixture::snapshot();
+        let text = json!({"origin":"model","tainted":true,"text":"private caption"});
+        reply["result"]["goals"] = json!([{
+            "goal_id":"G1","repo_id":"R1","title":text,"phase":"running","approval_mode":"review_important",
+            "metric_scoring":null,"landing_target":"branch","form":null,"playbook":"feature",
+            "verify_share":{"target":0.7,"actual":null},"milestones":[],"cards_total":53,
+            "cards_merged":52,"started_at":1,"updated_at":2,"interrupted":false,
+            "preview_ready":false,"briefing_id":null
+        }]);
+        reply["result"]["cards"] = json!([{
+            "card_id":"C00001","goal_id":"G1","lineage_id":"L1","lineage_name":text,"title":text,
+            "state":"held","kind":"build","playbook":"feature","milestone":null,"activity":null,
+            "attempt_id":null,"attempt_mode":null,"route":null,"model":null,"place":null,
+            "elapsed_s":null,"hold":null
+        }]);
+        let mut todo = json!({"item_id":"unhold:L1","version":1,"kind":"unhold","urgency":"decide_now",
+            "level":"warn","target":{"kind":"L","id":"L1"},"title":{"key":"todo.unhold.title"},
+            "detail":text,"created_at":2,"actions":[]});
+        reply["result"]["todo"]["decide_now"] = json!([todo]);
+        todo["item_id"] = json!("unhold:C00001");
+        todo["urgency"] = json!("fyi");
+        reply["result"]["todo"]["fyi"] = json!([todo]);
+        reply
+    }, || status(root)).unwrap();
+    assert_eq!(report.exit_code(), 0);
+    let output = report.to_json().unwrap().unwrap();
+    assert!(!output.contains("private caption"));
+    let data: StatusJson = serde_json::from_str(&output).unwrap();
+    assert_eq!(data.goals[0].held, 1);
+    assert_eq!(data.goals[0].cards_merged, 52);
+    assert_eq!(data.todo.len(), 2);
+    assert_eq!(data.todo[1].item_id, "unhold:C00001");
+}
+
+#[test]
+fn live_stop_sends_one_typed_request_and_never_turns_any_answer_into_a_file() {
+    for status in [
+        ActionStatus::Accepted,
+        ActionStatus::Rejected,
+        ActionStatus::Stale,
+        ActionStatus::Done,
+    ] {
+        let dir = installation();
+        let root = dir.path();
+        let mut greeting = fixture::hello();
+        greeting["result"]["level"] = json!("stop_only");
+        let outcome = serve(root, greeting, |msg| {
+            assert_eq!(msg["op"], "ux_act");
+            assert_eq!(msg["args"]["params"], json!({"kind":"stop","scope":"all","target":null}));
+            let action: ActionRequest = serde_json::from_value(msg["args"].clone()).unwrap();
+            assert_eq!(action.request_id.len(), 32);
+            assert!(action.request_id.bytes().all(|c| c.is_ascii_hexdigit()));
+            assert_eq!(&action.request_id[12..13], "4");
+            assert!(matches!(action.request_id.as_bytes()[16], b'8'|b'9'|b'a'|b'b'));
+            json!({"v":1,"id":"act","ok":true,"result":{"request_id":action.request_id,"status":status}})
+        }, || stop(root)).unwrap();
+        let StopOutcome::Answered(response) = outcome else {
+            panic!("expected an answer")
+        };
+        assert_eq!(response.status, status);
+        assert!(!root.join("stop-request").exists());
+    }
+}
+
+#[test]
+fn refusal_or_unreadable_reply_never_uses_offline_stop() {
+    for greeting in [
+        fixture::hello(),
+        json!({"v":1,"id":"-","ok":false,"error":{"code":"denied","message":{"key":"error.denied"}}}),
+        json!({"v":2,"id":"hello","ok":true,"result":{}}),
+    ] {
+        let is_denied = greeting["error"]["code"] == "denied";
+        let dir = installation();
+        let root = dir.path();
+        let outcome = serve(
+            root,
+            greeting,
+            |_| panic!("unexpected action"),
+            || stop::request(root, || panic!("unexpected fallback"), || Ok(1.)),
+        );
+        if is_denied {
+            assert!(matches!(outcome, Err(ClientError::AccessDenied)));
+        } else {
+            assert!(matches!(outcome, Err(ClientError::Protocol(_))));
+        }
+        assert!(!root.join("stop-request").exists());
+    }
+}
+
+#[test]
+fn a_wire_level_stop_refusal_is_final_even_after_an_operating_hello() {
+    let dir = installation();
+    let root = dir.path();
+    let mut greeting = fixture::hello();
+    greeting["result"]["level"] = json!("operate");
+    let result = serve(
+        root,
+        greeting,
+        |msg| {
+            assert_eq!(msg["op"], "ux_act");
+            json!({"v":1,"id":"act","ok":false,"error":{"code":"refused","message":{"key":"error.refused"}}})
+        },
+        || stop::request(root, || panic!("unexpected fallback"), || Ok(1.)),
+    );
+    assert!(matches!(result, Err(ClientError::Protocol(_))));
+    assert!(!root.join("stop-request").exists());
+}
+
+#[test]
+fn a_busy_manager_does_not_authorize_an_independent_database_read() {
+    let dir = installation();
+    let root = dir.path();
+    let _db = store(root);
+    let busy =
+        json!({"v":1,"id":"-","ok":false,"error":{"code":"busy","message":{"key":"error.busy"}}});
+    let result = serve(root, busy, |_| panic!("unexpected query"), || status(root));
+    assert!(result.unwrap_err().is_busy());
+}
+
+#[test]
+fn a_busy_hello_never_advances_to_goal_submission() {
+    let dir = installation();
+    let root = dir.path();
+    let result = serve(
+        root,
+        refusal(&json!({"id":"-"}), "busy"),
+        |_| panic!("unexpected request after busy"),
+        || submit_goal(root, "R1", "sample"),
+    );
+    assert!(result.unwrap_err().is_busy());
+    assert!(!root.join("orch.db").exists());
+}
+
+#[test]
+fn status_reports_server_errors_without_reading_a_local_database() {
+    for (code, expected) in [
+        ("too_large", ClientError::ResponseTooLarge),
+        ("internal", ClientError::ServerInternal),
+    ] {
+        let dir = installation();
+        let root = dir.path();
+        let _db = store(root);
+        let result = serve(
+            root,
+            fixture::hello(),
+            |msg| {
+                assert_eq!(msg["op"], "ux_query");
+                assert_eq!(msg["args"]["name"], "snapshot");
+                refusal(&msg, code)
+            },
+            || status(root),
+        );
+        assert_eq!(result.unwrap_err(), expected);
+    }
+}
+
+fn refusal(msg: &Value, code: &str) -> Value {
+    json!({"v":1,"id":msg["id"],"ok":false,"error":{
+        "code":code,"message":{"key":format!("error.{code}"),"args":{"info":"private"}}
+    }})
+}
+
+fn offline_stop(root: &Path) -> Result<StopOutcome, ClientError> {
+    stop::request(root, || Ok(()), || Ok(42.))
+}
+
+#[test]
+fn stop_keeps_the_checked_fallback_for_internal_failures_but_not_oversized_replies() {
+    for (code, allowed) in [("internal", true), ("internal", false), ("too_large", true)] {
+        let dir = installation();
+        let root = dir.path();
+        let mut hello = fixture::hello();
+        hello["result"]["level"] = json!("operate");
+        let result = serve(
+            root,
+            hello,
+            |msg| {
+                assert_eq!(msg["op"], "ux_act");
+                assert_eq!(msg["args"]["action"], "stop");
+                refusal(&msg, code)
+            },
+            || {
+                stop::request(
+                    root,
+                    || {
+                        assert_eq!(code, "internal");
+                        if allowed {
+                            Ok(())
+                        } else {
+                            Err(ClientError::Protocol("denied".into()))
+                        }
+                    },
+                    || Ok(42.),
+                )
+            },
+        );
+        let path = root.join("stop-request");
+        match (code, allowed) {
+            ("internal", true) => {
+                assert!(matches!(result, Ok(StopOutcome::Requested)));
+                assert_eq!(fs::read_to_string(&path).unwrap(), "stop 42\n");
+            }
+            ("internal", false) => assert!(matches!(result, Err(ClientError::Protocol(_)))),
+            _ => assert!(matches!(result, Err(ClientError::ResponseTooLarge))),
+        }
+        assert_eq!(path.exists(), code == "internal" && allowed);
+    }
+}
+
+#[test]
+fn busy_or_offline_stop_checks_the_caller_then_preserves_one_private_file() {
+    let dir = installation();
+    let root = dir.path().join("new");
+    let denied = stop::request(
+        &root,
+        || Err(ClientError::Protocol("denied".into())),
+        || Ok(1.),
+    );
+    assert!(denied.is_err());
+    assert!(!root.exists());
+    assert!(matches!(offline_stop(&root), Ok(StopOutcome::Requested)));
+    let file = root.join("stop-request");
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(root.metadata().unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "stop 42\n");
+    fs::write(&file, b"pending").unwrap();
+    let busy =
+        json!({"v":1,"id":"-","ok":false,"error":{"code":"busy","message":{"key":"error.busy"}}});
+    let outcome = serve(
+        &root,
+        busy,
+        |_| panic!("unexpected action"),
+        || offline_stop(&root),
+    );
+    assert!(matches!(outcome, Ok(StopOutcome::AlreadyRequested)));
+    assert_eq!(fs::read(&file).unwrap(), b"pending");
+    assert!(!root.join("orch.db").exists());
+}
+
+#[test]
+fn neither_path_follows_links_or_mistakes_a_collision_for_a_stop() {
+    let dir = installation();
+    let root = dir.path();
+    let target = root.join("sentinel");
+    fs::write(&target, b"unchanged").unwrap();
+    for name in ["stop-request", "orch.db", "sockets"] {
+        symlink(&target, root.join(name)).unwrap();
+    }
+    assert!(status(root).is_err());
+    assert!(offline_stop(root).is_err());
+    fs::remove_file(root.join("sockets")).unwrap();
+    assert!(status(root).is_err());
+    assert!(offline_stop(root).is_err());
+    fs::remove_file(root.join("stop-request")).unwrap();
+    fs::create_dir(root.join("stop-request")).unwrap();
+    assert!(offline_stop(root).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"unchanged");
+}
