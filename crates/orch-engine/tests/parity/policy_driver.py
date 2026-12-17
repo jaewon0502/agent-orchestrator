@@ -6,7 +6,8 @@ each case with the reference's answer:
 - one ``policy.toml`` text through the steps ``parse_control`` takes for a file (``tomllib``,
   the banned-key walk, ``parse_policy``): the error list and the policy it builds;
 - ``_secret_scan`` on texts with token-shaped strings on chosen lines;
-- texts ``tomllib`` refuses.
+- texts ``tomllib`` refuses, and texts only TOML 1.1 allows, which ``tomllib`` reads from
+  Python 3.15.
 
 It also prints the type names the reference's sentences use. The test sends, on standard
 input, the texts of its departure table (``{"departures": [text, ...]}``); the driver answers
@@ -302,20 +303,25 @@ def secret_cases() -> list[dict[str, object]]:
     return out
 
 
+# Refused by tomllib on every Python.
 SYNTAX = [
     "a = \n",
     "[x\n",
     "a = 1\na = 2\n",
-    "x = { a = 1,\n b = 2 }\n",
-    "x = { a = 1, }\n",
-    "t = 07:32\n",
-    'e = "\\e"\n',
     "d = 1979-05-27T07:32:60Z\n",
     "d = 0000-01-01\n",
     "[quota]\n[quota]\n",
     "a.b = 1\na = 2\n",
     "x = 1__0\n",
     "s = 'it''s'\n",
+]
+# Allowed by TOML 1.1 only: tomllib refuses them up to Python 3.14 and reads them from 3.15.
+TOML_1_1 = [
+    "x = { a = 1,\n b = 2 }\n",
+    "x = { a = 1, }\n",
+    "t = 07:32\n",
+    'e = "\\e"\n',
+    'h = "\\x41"\n',
 ]
 
 
@@ -329,6 +335,9 @@ def main() -> None:
                 "policy": policy_cases(),
                 "secrets": secret_cases(),
                 "syntax": [check_policy(text) for text in SYNTAX],
+                "python": sys.version.split()[0],
+                "tomllib_reads_toml_1_1": sys.version_info >= (3, 15),
+                "toml_1_1": [check_policy(text) for text in TOML_1_1],
                 # The policy is left out: the reference builds one holding the infinities.
                 "departures": [{"text": text, "errors": check_policy(text)["errors"]} for text in departures],
             },

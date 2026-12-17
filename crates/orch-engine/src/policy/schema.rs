@@ -29,8 +29,9 @@
 //! - Within a table, problems come in key order: [`toml::Table`] keeps its keys sorted,
 //!   where the reference's `dict` keeps the file's order.
 //! - A syntax problem carries the `toml` crate's message, not `tomllib`'s. Which texts parse
-//!   is `tomllib`'s (TOML 1.0, [`crate::protected`]): a text only TOML 1.1 allows is a syntax
-//!   problem with no message.
+//!   is `tomllib`'s on the project's Python 3.12 (TOML 1.0, [`crate::protected`]): a text only
+//!   TOML 1.1 allows is a syntax problem with no message. `tomllib` reads TOML 1.1 from
+//!   Python 3.15, so the reference run there takes such a text.
 
 use std::cmp::Ordering;
 
@@ -1182,7 +1183,7 @@ mod tests {
                 ..
             }]
         ));
-        // TOML 1.1 only: a newline in an inline table. `tomllib` refuses it.
+        // TOML 1.1 only: a newline in an inline table. `tomllib` refuses it up to Python 3.14.
         let (policy, problems) = read("x = { a = 1,\n b = 2 }\n");
         assert!(policy.is_none());
         assert_eq!(
