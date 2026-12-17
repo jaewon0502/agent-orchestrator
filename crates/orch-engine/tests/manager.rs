@@ -5,6 +5,8 @@
 pub(crate) mod cli;
 #[path = "manager/merge_infra.rs"]
 mod merge_infra;
+#[path = "manager/worker_once.rs"]
+mod worker_once;
 
 use std::collections::VecDeque;
 

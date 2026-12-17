@@ -174,16 +174,20 @@ impl Engine<'_> {
             return Ok(false);
         }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
-        let v = self.ports.judge.judge(Review {
-            git: self.git,
-            card: c,
-            goal_prompt: &goal.prompt,
-            attempt_id: &a.id,
-            offering: o,
-            from_tree: &t.from,
-            tree: &t.tree,
-            diff: &t.diff,
-        });
+        let v = self
+            .judge
+            .as_deref_mut()
+            .ok_or(Error::Invalid("judge is not connected"))?
+            .judge(Review {
+                git: self.git,
+                card: c,
+                goal_prompt: &goal.prompt,
+                attempt_id: &a.id,
+                offering: o,
+                from_tree: &t.from,
+                tree: &t.tree,
+                diff: &t.diff,
+            });
         let served = v
             .served_model
             .as_deref()

@@ -27,11 +27,11 @@ use crate::{acceptance, cards, intake, sizing};
 pub(super) const INFRA_LIMIT: u32 = 5;
 
 impl Engine<'_> {
-    pub(super) fn schedule(&mut self) -> Result<bool> {
+    pub(super) fn schedule(&mut self, target: Option<(&str, &str)>) -> Result<bool> {
         let cards = self.cards()?;
         let mut ready: Vec<_> = cards
             .iter()
-            .filter(|c| c.state == CardState::Ready)
+            .filter(|c| c.state == CardState::Ready && target.is_none_or(|(id, _)| id == c.id))
             .collect();
         ready.sort_by(|a, b| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
         for card in ready {
@@ -95,6 +95,11 @@ impl Engine<'_> {
             let Some((o, effort)) = router::ladder_step(&ladder, lin.strikes as usize) else {
                 continue;
             };
+            // The requested id is an assertion about the normal scheduler's
+            // choice, never an override of policy, blocked routes or effort.
+            if target.is_some_and(|(_, expected)| expected != o.id) {
+                return Ok(false);
+            }
             let peak = crate::admission::prior_peak(&o.harness, card.spec.kind, None, None);
             if !self.may_start_worker(peak)? {
                 break;
@@ -218,7 +223,7 @@ impl Engine<'_> {
         if let Some(places) = &mut self.places {
             places.gate.record_admit(&id, now);
         }
-        let result = self.ports.worker.run(job);
+        let result = self.worker.run(job);
         if let Some(places) = &mut self.places {
             places.gate.record_ended(&id);
         }
@@ -450,20 +455,24 @@ impl Engine<'_> {
         } else {
             None
         };
-        let report = self.ports.checker.check(Check {
-            git: self.git,
-            card: c,
-            attempt_id: &a.id,
-            base_tree: &self.git.tree_of(&a.base_sha)?,
-            red_base_tree: red_base.as_deref(),
-            pin: pins.as_ref().map(|(_, own)| own),
-            from_tree: &a.start_tree,
-            tree,
-            recheck: false,
-            acceptance_paths: &paths,
-            test_ids: &ids,
-            required_test_ids: &required,
-        });
+        let report = self
+            .checker
+            .as_deref_mut()
+            .ok_or(Error::Invalid("checker is not connected"))?
+            .check(Check {
+                git: self.git,
+                card: c,
+                attempt_id: &a.id,
+                base_tree: &self.git.tree_of(&a.base_sha)?,
+                red_base_tree: red_base.as_deref(),
+                pin: pins.as_ref().map(|(_, own)| own),
+                from_tree: &a.start_tree,
+                tree,
+                recheck: false,
+                acceptance_paths: &paths,
+                test_ids: &ids,
+                required_test_ids: &required,
+            });
         self.checked(c, cards, a, mark.as_ref(), report)
     }
 

@@ -13,7 +13,7 @@ use orch_store::{Connection, StoreError, Transaction, write};
 use serde_json::{Value, json};
 
 use super::codec::{self, card_from_row, goal_from_row, spec_to_value};
-use super::ports::Ports;
+use super::ports::{Checker, Clock, Judge, Ports, Worker};
 use super::{CommitError, rules};
 use crate::acceptance::{self, Pin, PinError};
 use crate::events::{self, EmitError, Level};
@@ -81,7 +81,11 @@ pub struct Engine<'a> {
     pub(super) git: &'a Canonical,
     pub(super) offerings: &'a [Offering],
     pub(super) verifiers: &'a [Offering],
-    pub(super) ports: Ports<'a>,
+    pub(super) all_offerings: &'a [Offering],
+    pub(super) worker: &'a mut dyn Worker,
+    pub(super) checker: Option<&'a mut dyn Checker>,
+    pub(super) judge: Option<&'a mut dyn Judge>,
+    clock: &'a dyn Clock,
     pub(super) places: Option<super::places::Places<'a>>,
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
@@ -100,13 +104,31 @@ impl<'a> Engine<'a> {
         offerings: &'a [Offering],
         ports: Ports<'a>,
     ) -> Self {
+        let mut engine = Self::worker_only(conn, repo, git, offerings, ports.worker, ports.clock);
+        engine.checker = Some(ports.checker);
+        engine.judge = Some(ports.judge);
+        engine
+    }
+
+    pub(super) fn worker_only(
+        conn: &'a mut Connection,
+        repo: &'a str,
+        git: &'a Canonical,
+        offerings: &'a [Offering],
+        worker: &'a mut dyn Worker,
+        clock: &'a dyn Clock,
+    ) -> Self {
         Self {
             conn,
             repo,
             git,
             offerings,
             verifiers: offerings,
-            ports,
+            all_offerings: &[],
+            worker,
+            checker: None,
+            judge: None,
+            clock,
             places: None,
             retry_at: BTreeMap::new(),
             stops: Vec::new(),
@@ -125,13 +147,21 @@ impl<'a> Engine<'a> {
         self
     }
 
+    /// Supply all distinct offerings in the validated active configuration so harness-wide
+    /// disables (`harness_drift`) reach offerings configured only in other roles.
+    #[must_use]
+    pub fn with_all_offerings(mut self, all_offerings: &'a [Offering]) -> Self {
+        self.all_offerings = all_offerings;
+        self
+    }
+
     #[must_use]
     pub fn connection(&self) -> &Connection {
         self.conn
     }
 
     pub(super) fn now(&self) -> f64 {
-        self.ports.clock.now()
+        self.clock.now()
     }
 
     pub(super) fn cards(&self) -> Result<Vec<Card>> {
@@ -258,6 +288,31 @@ impl<'a> Engine<'a> {
         })?)
     }
 
+    /// A single explicit dispatch ends at the durable worker boundary. It
+    /// never consumes pending checks, verdicts or merge rows for any card.
+    pub(super) fn dispatch_worker(
+        &mut self,
+        card: &str,
+        offering: &str,
+        paths: &crate::state::StatePaths,
+    ) -> Result<bool> {
+        self.check_repo()?;
+        self.stops = read::active_stops(self.conn)?;
+        if !self.due(card) || crate::control::paused(self.conn)? {
+            return Ok(false);
+        }
+        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
+        let now = self.now();
+        if let Some(places) = &mut self.places {
+            places.sample(now, &[]);
+        }
+        if super::runtime::pending_stop(paths) {
+            return Ok(false);
+        }
+        self.promote(Some(card))?;
+        self.schedule(Some((card, offering)))
+    }
+
     /// Run each phase once. Returns whether any work advanced. A pause still
     /// allows deterministic checks, but no new worker, judge or merge.
     ///
@@ -298,10 +353,10 @@ impl<'a> Engine<'a> {
             places.sample(now, &[]);
         }
         phase(self.setup_tick());
-        phase(self.promote());
+        phase(self.promote(None));
         if !paused {
             phase(self.dispatch(&[CardState::Judging], Self::dispatch_judge));
-            phase(self.schedule());
+            phase(self.schedule(None));
         }
         phase(self.dispatch(
             &[CardState::Checking, CardState::RedCheck],
@@ -346,12 +401,15 @@ impl<'a> Engine<'a> {
         first.map_or(Ok(changed), Err)
     }
 
-    fn promote(&mut self) -> Result<bool> {
-        self.sweep_kept_worktrees(false)?;
+    fn promote(&mut self, target: Option<&str>) -> Result<bool> {
+        if target.is_none() {
+            self.sweep_kept_worktrees(false)?;
+        }
         let cards = self.cards()?;
         let mut advanced = false;
         for c in cards.iter().filter(|c| c.state == CardState::Waiting) {
-            if self.due(&c.id)
+            if target.is_none_or(|id| c.id == id)
+                && self.due(&c.id)
                 && rules::deps_ready(c, &cards)
                 && read::get_goal(self.conn, &c.goal_id)?.is_some_and(|g| g.state == "active")
                 && read::get_lineage(self.conn, &c.lineage_id)?.is_some_and(|l| !l.held)

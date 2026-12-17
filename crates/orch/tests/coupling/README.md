@@ -1,41 +1,20 @@
 # Codex 작업자 결합 시험
 
-이 시험은 팀 A의 `CliWorker`와 팀 B의 `CodexAdapter`, `LaunchSpec::run_with_limits`를 연결한다. 임시 Git 저장소와 SQLite DB를 만들고 [가짜 실행 파일](../../../orch-engine/tests/fixtures/fake_codex.rs)을 직접 컴파일한다. 로그인 확인과 작업 실행 모두 이 파일만 호출한다. 실제 계정이나 모델은 사용하지 않는다.
-
-일반 `cargo test --locked -p orch-engine --test manager`는 같은 네 가지 시나리오를 가짜 어댑터로 실행한다. [시나리오](../../../orch-engine/tests/manager/cli.rs)는 정상 변경의 검사·판정·재검사·병합, 변경이 있는 `blocked`의 검사 후 보류, 변경 없는 완료의 실패 집계, 로그인 거절 시 경로 비활성화를 확인한다. 작업 폴더에서 숨긴 규칙 파일의 보존과 캐시 입력의 중복 집계 여부도 확인한다.
-
-## 두 브랜치의 코드로 시험하기
-
-S5a 브랜치에는 Codex 크레이트가 없고 팀 B 브랜치에는 이 엔진이 없다. 두 브랜치의 기존 잠금 파일로 각각 빌드하고 시험 바이너리 하나에 두 결과를 연결한다. 이 시험은 현재 워크스페이스의 자동 실행 대상에서 빠져 있다. 공용 워크스페이스에 두 구현이 들어오면 `orch`의 결합 시험 대상으로 등록하고 실행 파일에서 같은 방식으로 어댑터를 주입한다.
-
-팀 B의 검증 기준은 `c/team-b-codex-harness`의 `ac8ea4a`다. 해당 커밋이 로컬에 있는 상태에서 저장소 루트의 Bash 셸로 아래 블록을 실행한다. 임시 빌드 디렉터리는 서브셸 종료 시 지워진다.
+저장소 루트에서 다음 명령을 실행한다. 두 팀의 구현이 같은 워크스페이스에 있어 별도로 브랜치를 내려받거나 시험 바이너리를 연결할 필요가 없다.
 
 ```bash
-(
-set -euo pipefail
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-mkdir "$tmp/b"
-git archive ac8ea4a1287b2722c07b9cb8216e8364a81813af | tar -x -C "$tmp/b"
-cargo build --locked -q -p orch-engine --target-dir "$tmp/engine"
-cargo build --locked -q -p orch-adapter-codex --manifest-path "$tmp/b/Cargo.toml" --target-dir "$tmp/adapter"
-args=()
-while IFS= read -r dir; do
-  args+=(-L "dependency=$dir")
-done < <(find "$tmp/engine/debug" "$tmp/adapter/debug" -type f \( -name '*.rlib' -o -name '*.so' -o -name '*.dylib' \) -exec dirname {} \; | sort -u)
-for crate in orch_engine orch_store serde_json tempfile orch_harness orch_adapter_codex; do
-  case "$crate" in
-    orch_harness|orch_adapter_codex) dir="$tmp/adapter/debug" ;;
-    *) dir="$tmp/engine/debug" ;;
-  esac
-  lib="$dir/lib$crate.rlib"
-  if [[ ! -f "$lib" ]]; then
-    lib=$(find "$dir" -name "lib$crate-*.rlib" -print -quit)
-  fi
-  args+=(--extern "$crate=$lib")
-done
-CARGO_MANIFEST_DIR="$PWD/crates/orch-engine" rustc --edition 2024 --test \
-  crates/orch/tests/coupling/codex.rs "${args[@]}" -o "$tmp/coupling"
-"$tmp/coupling" --exact external_codex_adapter
-)
+cargo test --locked -p orch --test coupling --test coupling_cli
+cargo test --locked -p orch-engine --test manager
 ```
+
+- [작업자 결합 시험](codex.rs)은 임시 Git 저장소에서 엔진의 `CliWorker`, 실행 파일의 `Codex`, 팀 B의 `CodexAdapter`와 `LaunchSpec::run_with_limits`를 연결한다. 로그인 확인과 작업 실행은 모두 [가짜 실행 파일](../../../orch-engine/tests/fixtures/fake_codex.rs)을 쓴다. 두 자리가 모두 사용 중인 경우, 정상 완료, 변경을 남긴 차단, 변경 없는 완료, 로그인 거절을 검사한다. 숨긴 규칙 파일 보존과 캐시 사용량 중복 집계도 확인한다.
+- [명령 시험](../coupling_cli.rs)은 잘못된 인수나 상태 경로 때문에 다른 설치를 사용하거나 상태를 만들지 않는지 확인한다. 임시 디렉터리로 자리 번호 정렬과 접근 권한도 확인한다.
+- [단일 작업 시험](../../../orch-engine/tests/manager/worker_once.rs)은 임시 SQLite DB와 Git 저장소에서 적용된 설정과 검사 환경, 중지 요청, 자원 측정, 관리자 잠금, 재시도와 카드 상태를 검사한다. [전체 루프 시험](../../../orch-engine/tests/manager/cli.rs)은 가짜 검사기와 판정기를 연결해 병합까지 확인한다.
+
+## 내부 명령의 범위
+
+`__manager --worker-once`는 저장소 ID, 카드 ID, 예상 offering ID를 순서대로 받는다. 적용된 역할과 스케줄러가 선택한 offering이 일치할 때만 해당 카드 한 건을 실행한다. 이번 연결은 macOS와 `codex_chatgpt` 구독 경로를 대상으로 한다. 기본 실행과 도움말은 작업자를 호출하지 않는다.
+
+이미 초기화된 비공개 상태 저장소, 등록된 원본 저장소, 관리 프로그램이 검증한 실행 파일 사본과 같은 계정의 번호가 붙은 전용 자리가 필요하다. 이 명령은 계정 설정이나 사본 설치를 하지 않는다. 검사 환경은 적용된 정책 이후에 기록한 준비 확인과 이미지 측정 결과를 사용한다. 전체 테스트가 지정됐다면 현재 메인 트리와 검사 환경에 맞는 수집 가능한 기준 결과도 필요하다. 이 명령이 Docker에서 준비 확인을 새로 실행하지는 않는다.
+
+변경은 검사 대기 상태에 남긴다. 다른 카드의 처리, 검사·판정·병합, 상주 관리자와 화면 연결은 이 명령의 범위 밖이다. 중지 요청을 인계 직전까지 다시 확인한다. 어댑터에 인계한 뒤에는 실행이 끝나거나 제한 시간에 도달해 자식 프로세스가 정리될 때까지 관리자 잠금을 유지한다.
