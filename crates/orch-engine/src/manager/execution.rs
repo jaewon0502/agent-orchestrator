@@ -68,11 +68,12 @@ pub(super) fn run(
     job: &Check<'_>,
     full_test: Option<&DoneCriterion>,
     builds: &[&Card],
+    baselines: &super::baseline::Baselines,
 ) -> Option<Report> {
     let result = if job.card.spec.kind == CardKind::Test && !job.recheck {
         red(local, job, full_test, builds).map(|()| 0)
     } else {
-        acceptance_and_full(local, job, full_test)
+        acceptance_and_full(local, job, full_test, baselines)
     };
     match result {
         Ok(flaky) => Some(Report {
@@ -137,6 +138,7 @@ fn acceptance_and_full(
     local: &Local,
     job: &Check<'_>,
     full_test: Option<&DoneCriterion>,
+    baselines: &super::baseline::Baselines,
 ) -> Checked<usize> {
     let spec = &job.card.spec;
     let git = job.git;
@@ -180,9 +182,18 @@ fn acceptance_and_full(
                 }
             }
         }
+        // pipeline._full_test: the base tree's runs come from the job's
+        // baseline cache, in order, and are measured only once (DN-13).
+        let mut base_runs = 0;
         return compare_full(job.required_test_ids, paths, &pinned, |baseline| {
-            let target = if baseline { job.base_tree } else { &tree };
-            execute(local, git, target, full, FULL, baseline).map(|run| run.report)
+            if baseline {
+                base_runs += 1;
+                baselines.run(job.base_tree, base_runs - 1, || {
+                    execute(local, git, job.base_tree, full, FULL, true).map(|run| run.report)
+                })
+            } else {
+                execute(local, git, &tree, full, FULL, false).map(|run| run.report)
+            }
         });
     }
     Ok(0)
@@ -1181,7 +1192,7 @@ mod tests {
                 test_ids: &ids,
                 required_test_ids: &ids,
             };
-            run(&local, &job, Some(&criterion(1)), &[]).unwrap()
+            run(&local, &job, Some(&criterion(1)), &[], &Default::default()).unwrap()
         };
         let missing_fix = check(&snapshot("a", "a - b"));
         assert_eq!(missing_fix.stage, ACCEPTANCE);

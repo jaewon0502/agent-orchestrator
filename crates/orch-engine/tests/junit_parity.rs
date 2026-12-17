@@ -5,6 +5,7 @@
 //! reference's answer: raw XML documents (ElementTree's tree or a refusal), JUnit files in
 //! every format (the report or the kind of error), pytest output against a report,
 //! deselected counts, import errors and runner names. It also prints expat's name characters
+//! (and the XML 1.0 fifth edition's, which the reader follows), the Python and expat versions,
 //! and the characters `str.isdigit` accepts that `int()` refuses.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
@@ -61,10 +62,56 @@ fn ranges(v: &Value) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// The Python and expat the reference ran with, for failure messages.
+fn versions() -> String {
+    format!(
+        "Python {}, {}",
+        REFERENCE["python"].as_str().unwrap_or("?"),
+        REFERENCE["expat"].as_str().unwrap_or("?")
+    )
+}
+
+/// Whether every character of `inner` is in `outer`.
+fn within(inner: &[(u32, u32)], outer: &[(u32, u32)]) -> bool {
+    inner
+        .iter()
+        .all(|&(a, b)| outer.iter().any(|&(lo, hi)| lo <= a && b <= hi))
+}
+
 #[test]
 fn name_tables_are_expats() {
-    assert_eq!(xml::NAME_START, ranges(&REFERENCE["name_start"]).as_slice());
-    assert_eq!(xml::NAME_CHAR, ranges(&REFERENCE["name_char"]).as_slice());
+    // expat 2.11.0 checks names against the XML 1.0 fifth edition, and the reader follows it.
+    // An older expat has a smaller table of its own: the reader's must still contain it, and the
+    // driver leaves out the documents whose answer depends on which one runs.
+    let v = versions();
+    assert_eq!(
+        REFERENCE["fifth_edition"], REFERENCE["plane_1_names"],
+        "{v}: an expat that takes names outside the Basic Multilingual Plane takes the fifth \
+         edition's exactly"
+    );
+    let fifth = (
+        ranges(&REFERENCE["fifth_start"]),
+        ranges(&REFERENCE["fifth_char"]),
+    );
+    assert_eq!(xml::NAME_START, fifth.0.as_slice(), "fifth edition ({v})");
+    assert_eq!(xml::NAME_CHAR, fifth.1.as_slice(), "fifth edition ({v})");
+    let live = (
+        ranges(&REFERENCE["name_start"]),
+        ranges(&REFERENCE["name_char"]),
+    );
+    if REFERENCE["fifth_edition"] == true {
+        assert_eq!(xml::NAME_START, live.0.as_slice(), "{v}");
+        assert_eq!(xml::NAME_CHAR, live.1.as_slice(), "{v}");
+    } else {
+        assert!(
+            within(&live.0, xml::NAME_START),
+            "{v}: a name start the reader refuses"
+        );
+        assert!(
+            within(&live.1, xml::NAME_CHAR),
+            "{v}: a name character the reader refuses"
+        );
+    }
 }
 
 #[test]
@@ -112,7 +159,7 @@ fn xml_matches_elementtree() {
         if got.get("tree").is_some() {
             accepted += 1;
         }
-        assert_eq!(got, c[1], "document {text:?}");
+        assert_eq!(got, c[1], "document {text:?} ({})", versions());
     }
     assert!(accepted > 500, "too few well-formed documents: {accepted}");
 }

@@ -7,7 +7,7 @@ use orch_mergeq::{CommitOutcome, RecoveryKind};
 use orch_store::work::{MergeMove, MergeRow};
 use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, Transaction, read, work, write};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::attempt::{INFRA_LIMIT, actual_size, goal_inputs};
 use super::engine::{Engine, Error, LOCK, Result, event, key, last_success, state, test_ids};
@@ -21,6 +21,7 @@ use crate::mergeq::{
     ReuseCode, Stamp, VerdictLookup,
 };
 use crate::model::{Card, CardKind, CardState, HoldKind};
+use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::sizing::effective_size;
 
@@ -61,7 +62,7 @@ fn failed(
     reason: &str,
     now: f64,
 ) -> std::result::Result<(), StoreError> {
-    let reason: String = redact(reason).chars().take(300).collect();
+    let reason = py_prefix(&redact(reason), 300).to_owned();
     work::set_merge_status(
         tx,
         &row.id,
@@ -373,6 +374,87 @@ impl Engine<'_> {
             &from,
         )
     }
+}
+
+/// A stored check: its from tree, outcome and attempt.
+type Stored = (String, String, String);
+
+impl Engine<'_> {
+    /// r2places `reusable_check` (DN-13): an earlier PASS of exactly these
+    /// inputs, either the attempt's own check while main has not moved or an
+    /// earlier recheck of this tree. A flaky pass is never reused, and a test
+    /// card's merge always runs its full checks. Returns the attempt it was
+    /// recorded for.
+    fn reusable_check(
+        &self,
+        c: &Card,
+        cand: &Candidate,
+        job: &Check<'_>,
+        key: &str,
+    ) -> Result<Option<String>> {
+        let Some(tree) = cand
+            .tree
+            .as_deref()
+            .filter(|_| c.spec.kind != CardKind::Test)
+        else {
+            return Ok(None);
+        };
+        let attempt = match cand.attempt_id.as_deref() {
+            Some(id) => read::get_attempt(self.conn, id)?,
+            None => None,
+        };
+        let mut found = None;
+        if let Some(a) = attempt
+            .filter(|a| a.base_sha == cand.main_old && a.result_tree.as_deref() == Some(tree))
+        {
+            found = self
+                .conn
+                .prepare(
+                    "SELECT from_tree, outcome, attempt_id FROM check_results WHERE repo_id=?
+                     AND purpose='attempt' AND tree=? AND config_key=? AND from_tree=?",
+                )
+                .and_then(|mut q| {
+                    q.query_map((&c.repo_id, tree, key, &a.start_tree), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        ))
+                    })?
+                    .next()
+                    .transpose()
+                })
+                .map_err(|_| Error::Invalid("cannot read stored checks"))?
+                .filter(|(_, outcome, _): &Stored| outcome == "pass");
+        }
+        if found.is_none() {
+            found = self
+                .conn
+                .prepare(
+                    "SELECT from_tree, outcome, attempt_id FROM check_results WHERE repo_id=?
+                     AND purpose='recheck' AND tree=? AND config_key=?
+                     ORDER BY checked_at DESC, id DESC LIMIT 1",
+                )
+                .and_then(|mut q| {
+                    q.query_map((&c.repo_id, tree, key), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        ))
+                    })?
+                    .next()
+                    .transpose()
+                })
+                .map_err(|_| Error::Invalid("cannot read stored checks"))?
+                .filter(|(_, outcome, _): &Stored| outcome == "pass");
+        }
+        // merging.py `_recheck_job`: the from tree computed for this recheck
+        // must match too.
+        Ok(found
+            .filter(|(from, _, _)| from == job.from_tree)
+            .map(|(_, _, attempt)| attempt))
+    }
 
     fn recheck(
         &mut self,
@@ -419,7 +501,22 @@ impl Engine<'_> {
                 .place
                 .as_ref()
                 .ok_or(Error::Invalid("missing local environment"))?;
-            let outcome = local.run(&job, place, &[])?;
+            let key = place.check_key(&job, local.full_test.as_ref(), &[]);
+            let reused = self.reusable_check(c, cand, &job, &key)?;
+            let outcome = if reused.is_some() {
+                Some(super::checker::Report {
+                    result: CheckResult::Pass,
+                    stage: "reused",
+                    failures: 0,
+                    flaky: 0,
+                })
+            } else {
+                local.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
+                let outcome = local.run(&job, place, &[]);
+                let now = self.now();
+                local.save_baselines(self.conn, &c.repo_id, now)?;
+                outcome?
+            };
             self.stops = read::active_stops(self.conn)?;
             if self.interrupted()
                 || self.stopped("card", &c.id)
@@ -431,13 +528,36 @@ impl Engine<'_> {
                 return Ok(false);
             }
             let report = outcome.expect("checked above");
-            if let Some(evidence) =
+            if let Some(from_attempt) = reused {
+                // merging.py `_on_recheck_reused`: the same inputs passed
+                // before, so this recheck did not run them again (DN-13).
+                let now = self.now();
+                write(self.conn, |tx| {
+                    event(
+                        tx,
+                        "recheck_reused",
+                        Level::Info,
+                        &[
+                            ("card", &c.id),
+                            ("goal", &c.goal_id),
+                            ("repo", &c.repo_id),
+                            ("lineage", &c.lineage_id),
+                            ("merge", &row.id),
+                        ],
+                        json!({"from_attempt": from_attempt}),
+                        now,
+                    )
+                })?;
+                report.result
+            } else if let Some(evidence) =
                 super::checker::Evidence::new(&report, &job, place, local.full_test.as_ref(), &[])
             {
                 let now = self.now();
                 write(self.conn, |tx| evidence.recheck(tx, &job, now))?;
+                report.result
+            } else {
+                report.result
             }
-            report.result
         } else {
             self.checker
                 .as_deref_mut()
@@ -628,7 +748,11 @@ impl Engine<'_> {
             failed(tx, row, why, now)?;
             match action {
                 Failure::Hold(kind) => hold(tx, c, kind, why, fp.as_ref(), None, now),
-                Failure::Strike(id) => strike(tx, c, cards, why, None, id, now),
+                Failure::Strike(id) => {
+                    // A struck card is judged afresh on its next attempt.
+                    kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
+                    strike(tx, c, cards, why, None, id, now)
+                }
                 Failure::MissingWork => state(tx, c, "ready", now),
             }
         })?;
@@ -645,6 +769,7 @@ impl Engine<'_> {
         write(self.conn, |tx| {
             reset_answered(tx, c, &cards, now)?;
             work::save_card_retry(tx, &c.id, &work::CardRetry::default(), now)?;
+            kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
             kv_set(tx, &key(c, "infra_streak"), &json!(0), now)
         })?;
         self.git_failures = 0;

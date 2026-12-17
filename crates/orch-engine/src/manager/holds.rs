@@ -11,6 +11,7 @@ use super::rules;
 use crate::events::Level;
 use crate::mergeq::MAIN_REF;
 use crate::model::{Card, CardKind, CardState, HoldKind};
+use crate::pystr::py_prefix;
 use crate::redact::redact;
 
 impl Engine<'_> {
@@ -172,7 +173,7 @@ pub(super) fn hold(
     now: f64,
 ) -> std::result::Result<(), StoreError> {
     let text = enum_text(&kind);
-    let reason: String = redact(why).chars().take(300).collect();
+    let reason = py_prefix(&redact(why), 300).to_owned();
     if work::hold_card(
         tx,
         &c.id,
@@ -217,7 +218,7 @@ pub(super) fn strike(
     } else {
         test_ids(card).to_vec()
     };
-    let reason: String = redact(why).chars().take(300).collect();
+    let reason = py_prefix(&redact(why), 300).to_owned();
     let n = work::add_strike(
         tx,
         &card.lineage_id,

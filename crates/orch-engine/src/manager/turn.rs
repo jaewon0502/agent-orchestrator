@@ -26,9 +26,28 @@ use seat::Seat;
 
 type Result<T> = std::result::Result<T, WorkerFailure>;
 type Observer<G> = fn(&Path, &str, &str, &Path, u32) -> Option<G>;
+/// Hands each turn's leader, worker or judge, which leads its own process
+/// group, to the supervisor right after the spawn so a stop or a shed can end
+/// that group (§11.2, §17.5). The guard it returns leaves before the reap.
+type Enter = Box<dyn Fn(u32) -> Option<Box<dyn Send>> + Send>;
+/// Tells the supervisor, once, that the turn's init event passed the adapter's
+/// init check: the §17.3 "stable" signal (schedule._on_attempt_init).
+type Initialized = Box<dyn Fn() + Send>;
 
 const PROBE_BUDGET: Duration = Duration::from_secs(30);
 const USAGE: &[&str] = &["usage", "--output-format", "json"];
+// envbuild.MANAGER_GITCONFIG: git that a CLI runs during a turn gets no
+// credential helper, hooks or fsmonitor by default. A repository's own
+// config can still turn them on: a guard rail for the turn, not a sandbox.
+const GITCONFIG: &[u8] = b"\
+# Written by agent-orchestrator. Workers use this file as GIT_CONFIG_GLOBAL.
+# No credential.helper on purpose (DESIGN 7.2).
+[core]
+\thooksPath = /dev/null
+\tfsmonitor = false
+[credential]
+\thelper =
+";
 
 /// Home checks and quota parsing belong to the agy adapter. The engine
 /// enforces their ordering relative to the lease and child process.
@@ -79,12 +98,15 @@ struct Session<A> {
     account: PathBuf,
     offering: Offering,
     adapter: A,
+    live: crate::redact::Redactor,
 }
 
 pub struct Subscription<A, G> {
     session: Session<A>,
     card: String,
     observe: Observer<G>,
+    enter: Option<Enter>,
+    initialized: Option<Initialized>,
     google: Option<Reservation>,
     consumed: bool,
 }
@@ -184,6 +206,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             account: account.to_owned(),
             offering: o.clone(),
             adapter,
+            live: crate::redact::Redactor::new([], []).expect("no secrets"),
         };
         let google = match login {
             Login::Claude => None,
@@ -205,9 +228,33 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             session,
             card: card.into(),
             observe,
+            enter: None,
+            initialized: None,
             google,
             consumed: false,
         }))
+    }
+
+    /// Call `enter` with each turn's leader right after it spawns. Its guard
+    /// drops before the leader is reaped. Call `initialized` once the turn's
+    /// init event passed its check, never for a refused or missing one.
+    #[must_use]
+    pub fn with_group(
+        mut self,
+        enter: impl Fn(u32) -> Option<Box<dyn Send>> + Send + 'static,
+        initialized: impl Fn() + Send + 'static,
+    ) -> Self {
+        self.enter = Some(Box::new(enter));
+        self.initialized = Some(Box::new(initialized));
+        self
+    }
+
+    /// Supply registered secrets for live output checks (DESIGN §6.4).
+    /// Pattern-only matches in repository fixtures never abort a running turn.
+    #[must_use]
+    pub fn with_redactor(mut self, live: crate::redact::Redactor) -> Self {
+        self.session.live = live;
+        self
     }
 
     fn invoke_role(
@@ -241,14 +288,16 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         let seen = Cell::new(false);
         let result = run.supervise(&launch, google, || {
             // A stop that arrived during preparation prevents the last
-            // handoff. Once spawned, drain this turn under its own deadline.
+            // handoff. Once spawned, drain this turn under its own deadline
+            // unless the supervisor ends the group it entered.
             stop(&run.paths)?;
-            process::run(
+            Ok(process::run(
                 &mut cmd,
                 input.as_bytes(),
                 req.timeout.saturating_sub(started.elapsed()),
                 |pid| {
-                    if role == Role::R1 {
+                    let entered = self.enter.as_ref().and_then(|enter| enter(pid));
+                    let observed = if role == Role::R1 {
                         (self.observe)(
                             &run.paths.root,
                             run.adapter.harness(),
@@ -258,11 +307,19 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                         )
                     } else {
                         None
-                    }
+                    };
+                    (observed, entered)
                 },
                 |line| {
-                    stream.line(&run.adapter, &launch, line)?;
-                    seen.set(stream.initialized);
+                    stream.line(&run.adapter, &launch, line, &run.live)?;
+                    // Only an init that passed its check sets this (a failed
+                    // or second one fails the turn); `seen` reports it once.
+                    if stream.initialized
+                        && !seen.replace(true)
+                        && let Some(initialized) = &self.initialized
+                    {
+                        initialized();
+                    }
                     Ok(())
                 },
                 |s| run.check_stderr(s),
@@ -272,10 +329,22 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                     }
                     files_intact(&launch)
                 },
-            )
+            ))
         });
-        let (status, stderr) = result.map_err(|error| stream.failure(error))?;
-        if !crate::redact::find(&stderr).is_empty() {
+        let (status, stderr) = match result {
+            Ok(Ok(done)) => done,
+            Ok(Err((error, stderr))) => {
+                if error != Drift && run.has_registered_secret(&stderr) {
+                    return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
+                }
+                return Err(stream.finish_error(&run.adapter, error, &stderr, || {
+                    let (provider, seat) = google?;
+                    run.quota_after_limit(provider, seat)
+                }));
+            }
+            Err(error) => return Err(stream.failure(error)),
+        };
+        if run.has_registered_secret(&stderr) {
             return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
         }
         stream.finish(
@@ -400,7 +469,7 @@ impl<A: WorkerAdapter> Session<A> {
                 .create(dir)
                 .map_err(|_| Transient)?;
         }
-        create(&spec.git_config_global, b"[credential]\n\thelper =\n")?;
+        create(&spec.git_config_global, GITCONFIG)?;
         spec.effort = req.effort.map(str::to_owned);
         spec.stream_input = true;
         spec.write_deny = req.write_deny.to_vec();
@@ -454,7 +523,17 @@ impl<A: WorkerAdapter> Session<A> {
         cmd
     }
 
+    fn has_registered_secret(&self, text: &str) -> bool {
+        self.live.has_secrets()
+            && self
+                .live
+                .has_registered(&crate::clean::strip_controls(text))
+    }
+
     fn check_stderr(&self, text: &str) -> Result<()> {
+        if self.has_registered_secret(text) {
+            return Err(WorkerFailure::SensitiveOutput);
+        }
         if self.adapter.login_prompt(text) {
             Err(LoginRequired)
         } else {
@@ -586,6 +665,15 @@ impl<A: WorkerAdapter> Session<A> {
                 |s| self.check_stderr(s),
                 || stop(&self.paths),
             )
+            .map_err(|(error, stderr)| {
+                if matches!(error, Timeout | Transient)
+                    && (self.adapter.login_prompt(&stderr) || (provider.usage_auth_error)(&stderr))
+                {
+                    LoginRequired
+                } else {
+                    error
+                }
+            })
         })?;
         if status.success() && (args != USAGE || (provider.usage_ready)(&text)) {
             return Ok(text);
