@@ -282,6 +282,9 @@ impl Codex {
                 // HomeBusy precedes any process launch. Never replay a turn
                 // on another seat after an execution failure.
                 Err(e) if e.reason == Refusal::HomeBusy && selected.is_none() => continue,
+                // The worker matches the failure before saving a stopped turn's
+                // partial tree. Only judge refusals carry usage to the ledger.
+                Err(e) if matches!(role, Role::WorkspaceWrite) => return Err(classify(e)),
                 Err(e) => return Err(refused(e)),
             }
         }
@@ -630,13 +633,13 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_keeps_its_completed_turn_counts_beside_the_same_reason() {
+    fn a_refusal_keeps_its_reason_and_only_the_judge_reports_the_counts() {
         let f = Fixture::new();
         let binding = f.bind();
-        let refuse = |reason: Refusal, usage| {
+        let refuse = |role, reason: Refusal, usage| {
             binding.run(
                 f.request(),
-                Role::ReadOnly,
+                role,
                 || Duration::ZERO,
                 |_, _, _, _| {
                     Err(RunFailure {
@@ -659,17 +662,26 @@ mod tests {
             ..Usage::default()
         };
         assert!(matches!(
-            refuse(Refusal::Drift, counts),
+            refuse(Role::WorkspaceWrite, Refusal::Timeout, counts),
+            Err(Failure::Infra(Timeout))
+        ));
+        assert!(matches!(
+            refuse(Role::ReadOnly, Refusal::Timeout, counts),
+            Err(Failure::Spent(failure, usage))
+                if usage == spent && matches!(*failure, Failure::Infra(Timeout))
+        ));
+        assert!(matches!(
+            refuse(Role::ReadOnly, Refusal::Drift, counts),
             Err(Failure::Spent(failure, usage))
                 if usage == spent && matches!(*failure, Failure::Infra(Drift))
         ));
         assert!(matches!(
-            refuse(Refusal::TaskFailed, counts),
+            refuse(Role::ReadOnly, Refusal::TaskFailed, counts),
             Err(Failure::Spent(failure, usage))
                 if usage == spent && matches!(*failure, Failure::Task)
         ));
         assert!(matches!(
-            refuse(Refusal::Drift, None),
+            refuse(Role::ReadOnly, Refusal::Drift, None),
             Err(Failure::Infra(Drift))
         ));
     }
