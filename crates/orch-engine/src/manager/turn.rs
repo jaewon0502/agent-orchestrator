@@ -347,7 +347,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         if run.has_registered_secret(&stderr) {
             return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
         }
-        stream.finish(
+        let response = stream.finish(
             &run.adapter,
             &launch,
             &req.offering.model,
@@ -357,7 +357,11 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                 let (provider, seat) = google?;
                 run.quota_after_limit(provider, seat)
             },
-        )
+        )?;
+        if run.has_registered_secret(&response.message) {
+            return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
+        }
+        Ok(response)
     }
 }
 
@@ -524,10 +528,7 @@ impl<A: WorkerAdapter> Session<A> {
     }
 
     fn has_registered_secret(&self, text: &str) -> bool {
-        self.live.has_secrets()
-            && self
-                .live
-                .has_registered(&crate::clean::strip_controls(text))
+        events::contains_registered_secret(text, &self.live)
     }
 
     fn check_stderr(&self, text: &str) -> Result<()> {
