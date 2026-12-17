@@ -280,6 +280,95 @@ mod tests {
         vendor = "anthropic"
     "#;
 
+    const WRITER: &str =
+        r#"{ harness = "codex", route = "codex_chatgpt", model = "writer", effort = "high" }"#;
+
+    /// Per role, each entry's offering as this reader resolves it.
+    type Here = BTreeMap<String, Vec<Option<Offering>>>;
+    /// Per role, the policy parser's offerings, or its problem codes.
+    type Parser = std::result::Result<BTreeMap<String, Vec<Offering>>, Vec<&'static str>>;
+
+    /// What this reader and the policy parser that is to replace it (`policy::control`,
+    /// DESIGN §19.3) make of a whole bundle.
+    fn both_readers(aliases: &str, routes: &str) -> (Here, Parser) {
+        let parsed: Aliases = toml::from_str(aliases).unwrap();
+        let here = toml::from_str::<Routes>(routes)
+            .unwrap()
+            .roles
+            .into_iter()
+            .map(|(name, role)| {
+                let items = role.offerings.into_iter().map(|e| e.resolve(&parsed));
+                (name, items.collect())
+            })
+            .collect();
+        let files: Files = [
+            ("policy.toml", ""),
+            ("hosts.toml", "[hosts.mac]\nkind = \"mac\"\n"),
+            ("aliases.toml", aliases),
+            ("routes.toml", routes),
+            ("rubrics/default.md", "x\n"),
+        ]
+        .into_iter()
+        .map(|(name, text)| (name.to_string(), text.to_string()))
+        .collect();
+        let parser = crate::policy::control::parse_control(&files)
+            .map(|config| {
+                config
+                    .routes
+                    .into_iter()
+                    .map(|(role, items)| (role.to_string(), items))
+                    .collect()
+            })
+            .map_err(|problems| problems.iter().map(|p| p.kind.code()).collect());
+        (here, parser)
+    }
+
+    #[test]
+    fn the_policy_parser_reads_codex_offerings_as_this_reader_does() {
+        let critic =
+            r#"{ harness = "claude", route = "claude_plan", model = "critic", effort = "max" }"#;
+        let mut routes = ROUTES.to_string();
+        for role in ["plan", "build", "chore"] {
+            routes.push_str(&format!("[roles.{role}]\nofferings = [{critic}]\n"));
+        }
+        assert_eq!(routes.matches(WRITER).count(), 1);
+        let (here, parser) = both_readers(ALIASES, &routes);
+        let parser = parser.expect("a whole, good bundle");
+        let here: BTreeMap<String, Vec<Offering>> = here
+            .into_iter()
+            .map(|(role, items)| (role, items.into_iter().map(Option::unwrap).collect()))
+            .collect();
+        assert_eq!(parser, here);
+        let writer = &parser["test"][0];
+        assert_eq!(writer.id, "codex.codex_chatgpt.writer.high");
+        assert_eq!(writer.limit_owner, "openai:subscription");
+        // Both refuse an API route, another vendor, a missing effort and one Codex lacks.
+        let wrong_vendor = ALIASES.replace(r#"vendor = "openai""#, r#"vendor = "anthropic""#);
+        for (aliases, writer, code) in [
+            (
+                ALIASES,
+                WRITER.replace("codex_chatgpt", "openai_api"),
+                "api_route",
+            ),
+            (&*wrong_vendor, WRITER.to_string(), "wrong_vendor"),
+            (
+                ALIASES,
+                WRITER.replace(r#", effort = "high""#, ""),
+                "effort_missing",
+            ),
+            (
+                ALIASES,
+                WRITER.replace(r#""high""#, r#""max""#),
+                "unknown_effort",
+            ),
+        ] {
+            let (here, parser) = both_readers(aliases, &routes.replace(WRITER, &writer));
+            assert_eq!(here["test"][0], None, "{code}");
+            // An alias with another vendor is left out, and its use reported missing too.
+            assert!(parser.expect_err(code).contains(&code), "{code}");
+        }
+    }
+
     fn fixture() -> Connection {
         let mut db = Connection::open_in_memory().unwrap();
         orch_store::migrate(&mut db).unwrap();

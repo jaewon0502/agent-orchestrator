@@ -250,10 +250,6 @@ pub enum ProblemKind {
     UrlNotKeychainItem,
     /// A key the entry must have.
     Missing,
-    /// A harness of the design that the person turned off.
-    HarnessOff {
-        harness: String,
-    },
     /// A harness that is not one of [`super::routes::HARNESSES`].
     UnknownHarness {
         got: String,
@@ -293,6 +289,10 @@ pub enum ProblemKind {
     RouteHarness {
         route: String,
         harness: &'static str,
+    },
+    /// An offering of a harness that must name its effort names none.
+    EffortMissing {
+        harness: String,
     },
     /// An effort level the harness does not take.
     UnknownEffort {
@@ -407,7 +407,6 @@ impl ProblemKind {
             ProblemKind::NotRising => "not_rising",
             ProblemKind::UrlNotKeychainItem => "url_not_keychain_item",
             ProblemKind::Missing => "missing",
-            ProblemKind::HarnessOff { .. } => "harness_off",
             ProblemKind::UnknownHarness { .. } => "unknown_harness",
             ProblemKind::BadAliasName { .. } => "bad_alias_name",
             ProblemKind::WrongVendor { .. } => "wrong_vendor",
@@ -417,6 +416,7 @@ impl ProblemKind {
             ProblemKind::DuplicateOffering { .. } => "duplicate_offering",
             ProblemKind::ApiRoute { .. } => "api_route",
             ProblemKind::UnknownRoute { .. } => "unknown_route",
+            ProblemKind::EffortMissing { .. } => "effort_missing",
             ProblemKind::RouteHarness { .. } => "route_harness",
             ProblemKind::UnknownEffort { .. } => "unknown_effort",
             ProblemKind::AliasMissing { .. } => "alias_missing",

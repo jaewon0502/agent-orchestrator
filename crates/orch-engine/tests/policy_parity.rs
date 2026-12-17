@@ -33,13 +33,37 @@ use orch_engine::router::Offering;
 use serde_json::{Value, json};
 
 /// Why the engine departs from the reference.
-const WHY: &[(&str, &str)] = &[(
-    "GA-1",
-    "PORT_DEFECTS.md P4b-18: a nan or an infinity anywhere in a control file is refused with \
-     its own problem, and a value holding one outside any table is not read further (a \
-     table still is); the reference took NaN behind `<=`/`<` checks and infinities where \
-     only a lower bound applies",
-)];
+const WHY: &[(&str, &str)] = &[
+    (
+        "GA-1",
+        "PORT_DEFECTS.md P4b-18: a nan or an infinity anywhere in a control file is refused \
+         with its own problem, and a value holding one outside any table is not read further \
+         (a table still is); the reference took NaN behind `<=`/`<` checks and infinities \
+         where only a lower bound applies",
+    ),
+    (
+        "GA-2",
+        "DECISIONS_2026-12-09.md §4 item 2: Codex is on. The reference turns the codex \
+         harness off; the engine takes it on the codex_chatgpt subscription route with openai \
+         models and an effort the Codex adapter takes, which it must name, as \
+         manager/applied.rs reads snapshots",
+    ),
+];
+
+/// A routes.toml of the driver's good alias for every role, `test` with a Codex offering
+/// after it (GA-2).
+macro_rules! codex_routes {
+    ($codex:literal) => {
+        concat!(
+            "[roles.plan]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"opus\" }]\n",
+            "[roles.test]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"opus\" }, ",
+            $codex,
+            "]\n[roles.build]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"opus\" }]\n",
+            "[roles.verify]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"opus\" }]\n",
+            "[roles.chore]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"opus\" }]\n",
+        )
+    };
+}
 
 /// The cases: id, file, its text, the engine's problems as `<file> <where> <code>`. For
 /// `aliases.toml` or `routes.toml` the driver gives the bundle's other file, a good one.
@@ -159,6 +183,50 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         sc::HOSTS,
         "[hosts.v]\nkind = \"ssh_vm\"\nssh_target = \"vm\"\nagy_worker_users = [nan]\n",
         &["hosts.toml hosts.v.agy_worker_users[0] non_finite"],
+    ),
+    (
+        "GA-2",
+        sc::ALIASES,
+        "[harness.claude.opus]\nmodel = \"claude-opus-5-5\"\nvendor = \"anthropic\"\n\
+         [harness.codex.writer]\nmodel = \"test-model\"\nvendor = \"openai\"\n",
+        &[],
+    ),
+    (
+        "GA-2",
+        sc::ALIASES,
+        "[harness.claude.opus]\nmodel = \"claude-opus-5-5\"\nvendor = \"anthropic\"\n\
+         [harness.codex.writer]\nmodel = \"test-model\"\nvendor = \"anthropic\"\n",
+        &["aliases.toml harness.codex.writer.vendor wrong_vendor"],
+    ),
+    (
+        "GA-2",
+        sc::ROUTES,
+        codex_routes!(
+            "{ harness = \"codex\", route = \"codex_chatgpt\", model = \"writer\", effort = \"high\" }"
+        ),
+        &["aliases.toml Table(\"harness.codex.writer\") alias_missing"],
+    ),
+    (
+        "GA-2",
+        sc::ROUTES,
+        codex_routes!("{ harness = \"codex\", route = \"codex_chatgpt\", model = \"writer\" }"),
+        &["routes.toml roles.test.offerings[1].effort effort_missing"],
+    ),
+    (
+        "GA-2",
+        sc::ROUTES,
+        codex_routes!(
+            "{ harness = \"codex\", route = \"codex_chatgpt\", model = \"writer\", effort = \"max\" }"
+        ),
+        &["routes.toml roles.test.offerings[1].effort unknown_effort"],
+    ),
+    (
+        "GA-2",
+        sc::ROUTES,
+        codex_routes!(
+            "{ harness = \"codex\", route = \"openai_api\", model = \"writer\", effort = \"high\" }"
+        ),
+        &["routes.toml roles.test.offerings[1].route api_route"],
     ),
 ];
 
@@ -317,13 +385,9 @@ fn ko(p: &Problem) -> String {
         ProblemKind::NotRising => "작은 값부터 커지는 순서여야 합니다".to_string(),
         ProblemKind::UrlNotKeychainItem => "URL이 아니라 키체인 항목 이름을 적으세요".to_string(),
         ProblemKind::Missing => "빠졌습니다".to_string(),
-        ProblemKind::HarnessOff { harness } => format!(
-            "\"{harness}\" 하네스는 {}",
-            s(&REFERENCE["tables"]["off_harnesses"][harness.as_str()])
-        ),
         ProblemKind::UnknownHarness { got } => format!(
             "하네스는 {}만 쓸 수 있습니다 (지금 {})",
-            rt::HARNESSES.join(" 또는 "),
+            without_codex(&rt::HARNESSES).join(" 또는 "),
             py_str(got)
         ),
         ProblemKind::BadAliasName { got } => {
@@ -352,13 +416,15 @@ fn ko(p: &Problem) -> String {
         }
         ProblemKind::ApiRoute { route, allowed } => format!(
             "\"{route}\"는 API 경로라 P3부터 씁니다. 지금은 {}만 씁니다",
-            allowed.join(", ")
+            without_codex(allowed).join(", ")
         ),
         ProblemKind::UnknownRoute { got, allowed } => format!(
             "모르는 경로입니다 ({}). 쓸 수 있는 값: {}",
             py_str(got),
-            allowed.join(", ")
+            without_codex(allowed).join(", ")
         ),
+        // The reference has no sentence for it: Codex is off there (GA-2).
+        ProblemKind::EffortMissing { harness } => format!("{harness}에는 effort를 적어야 합니다"),
         ProblemKind::RouteHarness { route, harness } => {
             format!("\"{route}\"는 {harness} 하네스로만 씁니다")
         }
@@ -911,7 +977,6 @@ fn aliases_and_routes_match_the_reference() {
         "unknown_key",
         "wrong_type",
         "missing",
-        "harness_off",
         "unknown_harness",
         "bad_alias_name",
         "wrong_vendor",
@@ -935,15 +1000,34 @@ fn aliases_and_routes_match_the_reference() {
 #[test]
 fn effort_levels_and_tables_are_the_references() {
     let r = &REFERENCE["tables"];
-    assert_eq!(strings(&r["harnesses"]), rt::HARNESSES);
-    assert_eq!(strings(&r["vendors"]), rt::VENDORS);
+    // GA-2: Codex, off in the reference, is on; everything else is the reference's.
+    let off: Vec<String> = r["off_harnesses"]
+        .as_object()
+        .expect("a map")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(off, ["codex"]);
+    assert_eq!([strings(&r["harnesses"]), off].concat(), rt::HARNESSES);
+    assert_eq!(
+        [strings(&r["vendors"]), vec!["openai".to_string()]].concat(),
+        rt::VENDORS
+    );
+    assert_eq!(rt::efforts("codex"), rt::CODEX_EFFORTS);
+    assert_eq!(rt::harness_vendors("codex"), ["openai"]);
+    assert_eq!(
+        rt::HARNESSES.map(rt::effort_required),
+        [false, false, true],
+        "{:?}",
+        rt::HARNESSES
+    );
     assert_eq!(
         strings(&r["api_routes"]),
         sorted(rt::API_ROUTES.map(String::from).to_vec())
     );
     assert_eq!(strings(&r["role_names"]), rt::ROLE_NAMES);
     assert_eq!(strings(&r["commander_roles"]), rt::COMMANDER_ROLES);
-    for h in rt::HARNESSES {
+    for h in without_codex(&rt::HARNESSES) {
         assert_eq!(strings(&r["efforts"][h]), rt::efforts(h), "{h}");
         assert_eq!(
             strings(&r["harness_vendors"][h]),
@@ -951,18 +1035,11 @@ fn effort_levels_and_tables_are_the_references() {
             "{h}"
         );
     }
-    let routes: Vec<Value> = rt::ROUTE_TABLE
-        .iter()
-        .map(|(n, h, o)| json!([n, h, o]))
-        .collect();
+    let (codex, routes): (Vec<_>, Vec<_>) =
+        rt::ROUTE_TABLE.into_iter().partition(|r| r.1 == "codex");
+    let routes: Vec<Value> = routes.iter().map(|(n, h, o)| json!([n, h, o])).collect();
     assert_eq!(r["route_table"], Value::Array(routes));
-    let off: Vec<String> = r["off_harnesses"]
-        .as_object()
-        .expect("a map")
-        .keys()
-        .cloned()
-        .collect();
-    assert_eq!(off, rt::OFF_HARNESSES);
+    assert_eq!(codex, [("codex_chatgpt", "codex", "openai:subscription")]);
     let kinds: Vec<&str> = HostKind::ALL.map(HostKind::as_str).to_vec();
     assert_eq!(strings(&r["host_kinds"]), kinds);
     for kind in HostKind::ALL {
@@ -1391,4 +1468,12 @@ fn folders_match_the_reference() {
         sn::prepare_apply(&root.path().join("good/policy.toml/sub"), None),
         Err(sn::ApplyError::Io(_))
     ));
+}
+
+/// A list of the engine's harnesses or routes as the reference has it: without Codex (GA-2).
+fn without_codex<'a>(list: &[&'a str]) -> Vec<&'a str> {
+    list.iter()
+        .copied()
+        .filter(|x| !matches!(*x, "codex" | "codex_chatgpt"))
+        .collect()
 }

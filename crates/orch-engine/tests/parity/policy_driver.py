@@ -344,7 +344,8 @@ TOML_1_1 = [
 
 # ------------------------------------------------------------------------- aliases and routes
 
-HARNESS_NAMES = ["claude", "agy", "codex", "gemini", "Claude", "workers"]
+# No "codex": the engine has it on, the reference off (the test's GA-2 departures).
+HARNESS_NAMES = ["claude", "agy", "opencode", "gemini", "Claude", "workers"]
 ALIAS_NAMES = [
     "opus",
     "sonnet",
