@@ -431,7 +431,7 @@ impl Stream {
     ) -> Failure {
         if error == Timeout {
             if adapter.login_prompt(stderr) {
-                return Failure::Infra(LoginRequired);
+                self.auth = true;
             }
             for event in adapter.parse_stderr(stderr) {
                 if let Err(e) = self.signal(event.body) {
@@ -1546,6 +1546,13 @@ mod tests {
                 Some("waiting for authentication"),
                 None,
                 LoginRequired,
+            ),
+            (vec![ErrorKind::Harness], None, None, Drift),
+            (
+                vec![ErrorKind::Harness],
+                Some("waiting for authentication"),
+                None,
+                Drift,
             ),
         ];
         for (stderr_events, login_text, headroom, expected) in cases {
