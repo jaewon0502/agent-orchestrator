@@ -19,7 +19,7 @@ use super::worker_status::clean_text;
 use crate::model::{CardSpec, kind_str};
 use crate::router::same_model;
 
-use WorkerFailure::{Drift, PassWithHigh, Transient, Unverified};
+use WorkerFailure::{Drift, PassWithHigh, Transient, Unverified, VerifierError};
 
 /// Cleaned findings and reproductions. Reproductions are evidence only.
 pub type Details = (Vec<Value>, Vec<String>);
@@ -441,7 +441,7 @@ pub fn run(
 
 fn refusal(failure: Failure) -> WorkerFailure {
     match failure {
-        Failure::Task => Transient,
+        Failure::Task => VerifierError,
         Failure::Infra(f) => f,
         Failure::Spent(failure, _) => refusal(*failure),
     }
@@ -894,7 +894,7 @@ GIT binary patch\nliteral 5\nMcmZ?wbhEHbM\n\nliteral 0\nHcmV?d00001\n\n";
                 WorkerFailure::LimitUntil(9),
                 Some(&spent),
             ),
-            (measured(Failure::Task), Transient, Some(&spent)),
+            (measured(Failure::Task), VerifierError, Some(&spent)),
             (Failure::Infra(Drift), Drift, None),
         ] {
             let review = Review {

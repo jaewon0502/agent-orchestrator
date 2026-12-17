@@ -800,6 +800,46 @@ fn verifier_timeout_excludes_only_that_route_across_restart() {
 }
 
 #[test]
+fn verifier_error_excludes_that_route_for_fifteen_minutes_across_restart() {
+    struct Broken;
+    impl orch_engine::manager::ports::LiveJudge for Broken {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            Err(WorkerFailure::VerifierError)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut Broken).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut Broken).unwrap();
+    drop(resident);
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(
+        retry.judge_excluded["claude.claude_plan.critic.none"],
+        Fixed.now() + 900.
+    );
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    let mut judge = Judges::default();
+    // Still excluded after 60s and 800s; eligible again at 900s.
+    clock.0.set(Fixed.now() + 800.);
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "judging");
+    clock.0.set(Fixed.now() + 900.);
+    judge.results.push_back(pass());
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+}
+
+#[test]
 fn a_failed_main_probe_defers_merge_even_after_the_lock_is_gone() {
     let Some(python) = pytest::python() else {
         return;

@@ -110,26 +110,45 @@ struct Group<G> {
 }
 
 impl<G> Group<G> {
-    fn wait_for_exit(&mut self, grace: Duration) {
+    fn drain_stderr(&mut self, stderr: &mut Stderr) {
+        let mut buf = [0; 8192];
+        let mut drained = 0;
+        while drained < STDERR_TAIL {
+            match read(&mut self.child.stderr, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    stderr.push(&buf[..n]);
+                    drained += n;
+                }
+            }
+        }
+    }
+
+    fn wait_for_exit(&mut self, grace: Duration, stderr: &mut Stderr) {
         let start = Instant::now();
         while start.elapsed() < grace && sys::exited(self.child.id()) == Ok(false) {
-            // Leave space for the CLI's final response to the interrupt.
+            // Leave space for the CLI's final response to the interrupt and keep
+            // stderr diagnostics (such as AGY_ERROR) for post-timeout classification.
             let mut discard = [0; 8192];
             let _ = read(&mut self.child.stdout, &mut discard);
-            let _ = read(&mut self.child.stderr, &mut discard);
+            if let Ok(n) = read(&mut self.child.stderr, &mut discard)
+                && n > 0
+            {
+                stderr.push(&discard[..n]);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    fn stop(&mut self, interrupt: bool) {
+    fn stop(&mut self, interrupt: bool, stderr: &mut Stderr) {
         if interrupt {
             sys::signal(self.child.id(), libc::SIGINT);
             self.child.stdin.take();
-            self.wait_for_exit(Duration::from_secs(30));
+            self.wait_for_exit(Duration::from_secs(30), stderr);
         }
         if sys::exited(self.child.id()) == Ok(false) {
             sys::signal(self.child.id(), libc::SIGTERM);
-            self.wait_for_exit(Duration::from_secs(10));
+            self.wait_for_exit(Duration::from_secs(10), stderr);
         }
     }
 
@@ -140,11 +159,12 @@ impl<G> Group<G> {
     // timeout's task strike or a login, limit or billing refusal into a
     // retry that counts nothing. Keeping such a seat out of use is a
     // follow-up for supervise().
-    fn fail(&mut self, failure: WorkerFailure) -> WorkerFailure {
+    fn fail(&mut self, failure: WorkerFailure, stderr: &mut Stderr) -> WorkerFailure {
         if !matches!(failure, Drift | SensitiveOutput) {
-            self.stop(failure == Timeout);
+            self.stop(failure == Timeout, stderr);
         }
         let _ = self.reap();
+        self.drain_stderr(stderr);
         failure
     }
 
@@ -236,11 +256,15 @@ struct Stderr {
 }
 
 impl Stderr {
-    fn feed(&mut self, bytes: &[u8], mut scan: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    fn push(&mut self, bytes: &[u8]) {
         self.tail.extend_from_slice(bytes);
         if self.tail.len() > 2 * STDERR_TAIL {
             self.tail.drain(..self.tail.len() - STDERR_TAIL);
         }
+    }
+
+    fn feed(&mut self, bytes: &[u8], mut scan: impl FnMut(&str) -> Result<()>) -> Result<()> {
+        self.push(bytes);
         // A login prompt can wait without a newline, so scan a line as it
         // grows and once more when it ends.
         for part in bytes.split_inclusive(|b| *b == b'\n') {
@@ -269,14 +293,16 @@ pub(super) fn run<G>(
     mut on_line: impl FnMut(&str) -> Result<()>,
     mut on_stderr: impl FnMut(&str) -> Result<()>,
     mut on_tick: impl FnMut() -> Result<()>,
-) -> Result<(ExitStatus, String)> {
+) -> std::result::Result<(ExitStatus, String), (WorkerFailure, String)> {
     let start = Instant::now();
     if input.len() > MAX_INPUT {
-        return Err(Drift);
+        return Err((Drift, String::new()));
     }
-    on_tick()?;
+    if let Err(e) = on_tick() {
+        return Err((e, String::new()));
+    }
     if start.elapsed() >= timeout {
-        return Err(Timeout);
+        return Err((Timeout, String::new()));
     }
     sys::session(cmd);
     let stdin = if input.is_empty() {
@@ -289,7 +315,7 @@ pub(super) fn run<G>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| Transient)?;
+        .map_err(|_| (Transient, String::new()))?;
     let mut group = Group {
         child,
         observation: None,
@@ -297,12 +323,12 @@ pub(super) fn run<G>(
     };
     let child = &mut group.child;
     group.observation = Some(observe(child.id()));
+    let mut stderr = Stderr::default();
     if let Err(failure) = pipes(child) {
-        return Err(group.fail(failure));
+        return Err((group.fail(failure, &mut stderr), stderr.text()));
     }
 
     let mut lines = Lines::default();
-    let mut stderr = Stderr::default();
     let mut remaining = MAX_OUTPUT;
     let mut tick = start;
     let mut draining = None;
@@ -358,11 +384,12 @@ pub(super) fn run<G>(
         sys::wait_io(child, wait)?;
     })();
     if let Err(failure) = result {
-        return Err(group.fail(failure));
+        let failure = group.fail(failure, &mut stderr);
+        return Err((failure, stderr.text()));
     }
-    let status = group.reap()?;
+    let status = group.reap().map_err(|e| (e, stderr.text()))?;
     if status.success() && !input.is_empty() {
-        return Err(Transient);
+        return Err((Transient, stderr.text()));
     }
     Ok((status, stderr.text()))
 }
@@ -433,7 +460,7 @@ mod tests {
             },
             || Ok(()),
         );
-        assert!(matches!(outcome, Err(LoginRequired)));
+        assert!(matches!(outcome, Err((LoginRequired, _))));
         assert!(crate::manager::runtime::group_gone(i64::from(pid)));
     }
 
@@ -452,7 +479,7 @@ mod tests {
             |_| Ok(()),
             || Ok(()),
         );
-        assert!(matches!(outcome, Err(Drift)));
+        assert!(matches!(outcome, Err((Drift, _))));
         assert_eq!(seen, 1);
     }
 
@@ -495,7 +522,7 @@ mod tests {
                 }
             },
         );
-        assert!(matches!(outcome, Err(Transient)));
+        assert!(matches!(outcome, Err((Transient, _))));
         assert!(crate::manager::runtime::group_gone(i64::from(pid.get())));
     }
 
@@ -511,8 +538,33 @@ mod tests {
             |_| Ok(()),
             || Ok(()),
         );
-        assert!(matches!(outcome, Err(Timeout)));
+        assert!(matches!(outcome, Err((Timeout, _))));
         assert!(crate::manager::runtime::group_gone(i64::from(pid)));
+    }
+
+    #[test]
+    fn timeout_retains_stderr_from_before_and_after_sigint() {
+        let outcome = run(
+            &mut fake(
+                "trap 'printf \"after-int\\n\" >&2; exit 1' INT; printf 'before-int\\n' >&2; while true; do /bin/sleep 0.05; done",
+            ),
+            &[],
+            Duration::from_millis(250),
+            |_| (),
+            |_| Ok(()),
+            |_| Ok(()),
+            || Ok(()),
+        );
+        let (failure, tail) = outcome.unwrap_err();
+        assert_eq!(failure, Timeout);
+        assert!(
+            tail.contains("before-int"),
+            "missing pre-int stderr: {tail:?}"
+        );
+        assert!(
+            tail.contains("after-int"),
+            "missing post-int stderr: {tail:?}"
+        );
     }
 
     #[test]
@@ -550,7 +602,7 @@ mod tests {
                 |_| Ok(()),
                 || Ok(()),
             );
-            assert_eq!(outcome.map(|_| ()), Err(failure));
+            assert_eq!(outcome.map(|_| ()).map_err(|(e, _)| e), Err(failure));
             assert!(!marker.exists(), "{failure:?}");
             assert!(crate::manager::runtime::group_gone(i64::from(pid)));
         }
@@ -595,7 +647,11 @@ time.sleep(60)";
             unsafe {
                 libc::kill(stray.get(), libc::SIGKILL);
             }
-            assert_eq!(outcome.map(|_| ()), Err(failure), "{failure:?}");
+            assert_eq!(
+                outcome.map(|_| ()).map_err(|(e, _)| e),
+                Err(failure),
+                "{failure:?}"
+            );
         }
     }
 
@@ -637,6 +693,6 @@ time.sleep(60)";
             |_| Ok(()),
             || Ok(()),
         );
-        assert!(matches!(oversized, Err(Drift)));
+        assert!(matches!(oversized, Err((Drift, _))));
     }
 }

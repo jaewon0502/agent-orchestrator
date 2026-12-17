@@ -3,7 +3,8 @@
 
 use super::codex::{Scratch, compile_fake, private_dir, repository};
 use WorkerFailure::{
-    AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient, Unverified,
+    AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, SensitiveOutput, Transient,
+    Unverified, VerifierError,
 };
 use orch::verifier::ManagedJudge;
 use orch::workers::group::Group;
@@ -408,8 +409,8 @@ fn exercise(harness: &str) {
     assert_eq!(last.take(), (answered.clone(), true));
     assert_eq!(review("OUTSIDE"), Err(Drift));
     assert_eq!(review("WRITER_TOOL"), Err(Drift));
+    assert_eq!(review("PROSE_ONLY"), Err(VerifierError));
     for case in [
-        "PROSE_ONLY",
         "DUPLICATE_OBJECT",
         "DUPLICATE_STRING",
         "BAD_DENIALS",
@@ -510,4 +511,71 @@ fn claude_managed_worker_and_blind_review() {
 #[test]
 fn gemini_managed_worker_and_blind_review() {
     exercise("agy");
+}
+
+#[test]
+fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
+    use orch_adapter_claude::ClaudeAdapter;
+    use orch_engine::manager::turn::{Login, Subscription};
+    use orch_engine::redact::Redactor;
+
+    let id = RandomState::new().hash_one(());
+    let root = Scratch(private_dir(
+        std::env::temp_dir().join(format!("orch-redact-{id:016x}")),
+    ));
+    let paths = StatePaths::new(private_dir(root.0.join("state")));
+    let account = private_dir(paths.root.join("account"));
+    private_dir(account.join(".claude"));
+    fs::write(paths.root.join("fixture-mode"), "ready").unwrap();
+    install(&paths, "claude", "2.1.337");
+    let workdir = private_dir(paths.root.join("work"));
+    let offering = Offering {
+        id: "claude.claude_plan.default.high".into(),
+        harness: "claude".into(),
+        route: "claude_plan".into(),
+        model_alias: "default".into(),
+        model: "test-model".into(),
+        effort: Some("high".into()),
+        model_vendor: "anthropic".into(),
+        limit_owner: "anthropic:subscription".into(),
+    };
+    let invoke = |prompt: &str, live: Option<Redactor>| {
+        let mut sub = Subscription::bind(
+            &paths,
+            "C1",
+            &offering,
+            ClaudeAdapter,
+            &account,
+            Login::Claude,
+            observe,
+        )
+        .unwrap()
+        .unwrap();
+        if let Some(redactor) = live {
+            sub = sub.with_redactor(redactor);
+        }
+        sub.invoke(Request {
+            workdir: &workdir,
+            offering: &offering,
+            effort: offering.effort.as_deref(),
+            prompt,
+            write_deny: &[],
+            timeout: std::time::Duration::from_secs(30),
+        })
+    };
+
+    // Unregistered example tokens on stdout and stderr do not abort the turn.
+    assert!(invoke("Write notes.txt EXAMPLE_TOKEN", None).is_ok());
+    let live = || Redactor::new(["registered-secret-value-42"], []).unwrap();
+    assert!(invoke("Write notes.txt EXAMPLE_TOKEN", Some(live())).is_ok());
+
+    // A registered secret on stdout or stderr still aborts with SensitiveOutput.
+    assert!(matches!(
+        invoke("Write notes.txt LEAK_STDOUT", Some(live())),
+        Err(Failure::Infra(SensitiveOutput))
+    ));
+    assert!(matches!(
+        invoke("Write notes.txt LEAK_STDERR", Some(live())),
+        Err(Failure::Infra(SensitiveOutput))
+    ));
 }
