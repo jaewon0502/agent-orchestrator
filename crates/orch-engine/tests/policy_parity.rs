@@ -1786,7 +1786,9 @@ fn templates_are_the_references_and_written_alike() {
         );
         assert_eq!(ma.file_type(), mb.file_type(), "{name}");
         assert_eq!(ma.permissions().mode(), mb.permissions().mode(), "{name}");
-        if ma.is_file() && departs(name) {
+        // A departing template each side wrote holds that side's text; anything else, a
+        // file of the person's kept in place of one included, is the same on both sides.
+        if ma.is_file() && departs(name) && got.written.contains(&a) {
             let (ours, theirs) = (std::fs::read_to_string(&a), std::fs::read_to_string(&b));
             assert_eq!(ours.ok().as_deref(), init::template_text(name), "{name}");
             assert_eq!(
