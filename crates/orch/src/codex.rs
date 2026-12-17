@@ -657,12 +657,15 @@ mod tests {
         for delayed_success in [false, true] {
             let f = Fixture::new();
             let started = f.root.join("login-started");
+            let release = f.root.join("login-release");
             let exec_ran = f.root.join("exec-ran");
             let script = if delayed_success {
-                // Even if login succeeds right after stop, the worker must never start.
+                // Wait for an explicit release file written only after `group.stop()`, so
+                // ordering is deterministic regardless of CI load.
                 format!(
-                    "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  : > '{}'\n  sleep 0.05\n  printf 'Logged in using ChatGPT\\n'\n  exit 0\nfi\n: > '{}'\nexit 0\n",
+                    "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  : > '{}'\n  while [ ! -f '{}' ]; do sleep 0.01; done\n  printf 'Logged in using ChatGPT\\n'\n  exit 0\nfi\n: > '{}'\nexit 0\n",
                     started.display(),
+                    release.display(),
                     exec_ran.display()
                 )
             } else {
@@ -705,6 +708,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             group.stop();
+            if delayed_success {
+                fs::write(&release, "").unwrap();
+            }
             let result = handle.join().unwrap();
             let elapsed = started_at.elapsed();
 

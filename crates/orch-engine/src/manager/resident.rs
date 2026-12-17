@@ -280,14 +280,14 @@ impl<'a, P: Pool> Resident<'a, P> {
             // rather than counted as an infrastructure failure.
             self.mark_full_stop();
         }
-        let mut changed = self.collect()?;
+        let (mut changed, collect_stopped) = self.collect()?;
         self.record_groups()?;
         for id in self.pool.initialized() {
             if self.running.contains_key(&id) {
                 self.places.gate.record_stable(&id, now);
             }
         }
-        let stopped = stopped?;
+        let stopped = stopped? || collect_stopped;
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
         if self.stopping {
@@ -451,8 +451,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
     }
 
-    fn collect(&mut self) -> Result<bool> {
+    fn collect(&mut self) -> Result<(bool, bool)> {
         let mut changed = false;
+        let mut recorded_stop = false;
         let mut first_error = None;
         while let Some(done) = self.pool.try_join() {
             // A stop file may arrive while draining completions; persist it and
@@ -461,6 +462,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 match record_stop(&self.paths, &mut self.conn, self.clock.now()) {
                     Ok(true) => {
                         self.stopping = true;
+                        recorded_stop = true;
                         self.mark_full_stop();
                     }
                     Ok(false) => {}
@@ -486,7 +488,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 }
             }
         }
-        first_error.map_or(Ok(changed), Err)
+        first_error.map_or(Ok((changed, recorded_stop)), Err)
     }
 
     fn finish(&mut self, running: &Running, result: WorkResult) -> Result<()> {
@@ -697,6 +699,15 @@ impl<'a, P: Pool> Resident<'a, P> {
             match self.pool.start(seat, Arc::clone(&running.claim)) {
                 Ok(()) => {
                     self.running.insert(id, running);
+                }
+                Err(WorkerFailure::Transient) if runtime::pending_stop(&self.paths) => {
+                    self.places.gate.record_ended(&id);
+                    if record_stop(&self.paths, &mut self.conn, self.clock.now())? {
+                        self.stopping = true;
+                        self.mark_full_stop();
+                    }
+                    running.claim.request_stop(StopKind::All);
+                    self.finish(&running, WorkResult::Stopped { tree: None })?;
                 }
                 Err(failure) => {
                     self.places.gate.record_ended(&id);

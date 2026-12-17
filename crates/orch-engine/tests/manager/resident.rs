@@ -23,6 +23,8 @@ struct Script {
     groups: RefCell<Vec<(String, i64)>>,
     cancelled: RefCell<Vec<String>>,
     initialized: RefCell<Vec<String>>,
+    stop_on_start: RefCell<Option<std::path::PathBuf>>,
+    stop_on_join: RefCell<Option<std::path::PathBuf>>,
 }
 
 impl Pool for &Script {
@@ -45,6 +47,9 @@ impl Pool for &Script {
         assert_eq!(bound.0, job.card.id);
         assert_eq!(&bound.1, job.offering);
         self.starts.borrow_mut().push(claim);
+        if let Some(path) = self.stop_on_start.borrow_mut().take() {
+            assert!(control::write_stop_file(&path, Fixed.now()).unwrap());
+        }
         match self.spawn_error.take() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -52,7 +57,13 @@ impl Pool for &Script {
     }
 
     fn try_join(&mut self) -> Option<Completion> {
-        self.done.borrow_mut().pop_front()
+        let done = self.done.borrow_mut().pop_front();
+        if done.is_some()
+            && let Some(path) = self.stop_on_join.borrow_mut().take()
+        {
+            assert!(control::write_stop_file(&path, Fixed.now()).unwrap());
+        }
+        done
     }
 
     fn measurements(&self) -> Vec<(String, i64)> {
@@ -463,6 +474,120 @@ fn a_worker_aborted_on_a_stop_file_before_the_next_tick_is_not_counted_as_infra(
             .is_none_or(|v| v.is_null())
     );
     assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+}
+
+#[test]
+fn a_critical_leak_warning_is_preserved_when_a_full_stop_arrives() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, WorkResult::Infra(WorkerFailure::SensitiveOutput));
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    let leaks: i64 = f
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'leak_detected'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaks, 1);
+}
+
+#[test]
+fn a_pre_start_stop_closes_the_attempt_as_superseded_while_real_start_failures_retry() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    // Case 1: stop file arrives right before Pool::start returns Transient.
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    *pool.stop_on_start.borrow_mut() = Some(f.paths.stop_request());
+    pool.spawn_error.set(Some(WorkerFailure::Transient));
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert!(!f.paths.stop_request().exists());
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    assert_eq!(row(&f, CARD).state, "stopped");
+    let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("superseded"));
+    assert!(!a.counts_as_failure);
+    assert!(
+        read::kv_get(&f.conn, &format!("card:{CARD}:infra_streak"))
+            .unwrap()
+            .is_none_or(|v| v.is_null())
+    );
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+
+    // Case 2: real start failure with no stop file preserves retry backoff.
+    let f2 = Registered::new();
+    let pool2 = Script::default();
+    pool2.spawn_error.set(Some(WorkerFailure::Transient));
+    let mut resident2 =
+        Resident::open(&f2.paths, "R1", &python, &pool2, &mut measure, &Fixed).unwrap();
+    resident2.step(&mut judge).unwrap();
+    let attempt2 = pool2.starts.borrow()[0].work().attempt_id.to_owned();
+    assert_eq!(row(&f2, CARD).state, "ready");
+    let a2 = read::get_attempt(&f2.conn, &attempt2).unwrap().unwrap();
+    assert_eq!(a2.outcome.as_deref(), Some("transient"));
+    assert!(work::get_card_retry(&f2.conn, CARD).unwrap().is_some());
+}
+
+#[test]
+fn a_stop_recorded_while_collecting_the_last_completion_cleans_up_its_request_file() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    // Create the stop file right as try_join pops the final completion.
+    *pool.stop_on_join.borrow_mut() = Some(f.paths.stop_request());
+    pool.finish(0, WorkResult::Infra(WorkerFailure::Transient));
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert!(
+        !f.paths.stop_request().exists(),
+        "handled stop_request file must be removed before returning Step::Stopped"
+    );
+    assert_eq!(row(&f, CARD).state, "stopped");
+    let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("superseded"));
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+    drop(resident);
+
+    // Clearing the DB stop and restarting must not re-trigger a stale stop.
+    orch_store::write(&mut f.conn, |tx| {
+        clear_stop(tx, StopScope::All, None, Fixed.now())
+    })
+    .unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        tx.execute("UPDATE cards SET state='ready' WHERE id=?", [CARD])
+            .map(|_| ())
+            .map_err(Into::into)
+    })
+    .unwrap();
+    pool.busy.set(true);
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    assert_ne!(restarted.step(&mut judge).unwrap(), Step::Stopped);
+    assert!(read::active_stops(&f.conn).unwrap().is_empty());
 }
 
 #[test]

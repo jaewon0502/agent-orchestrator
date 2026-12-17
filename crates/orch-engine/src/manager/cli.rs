@@ -199,8 +199,14 @@ impl<A: Adapter> CliWorker<A> {
         }) {
             Ok(response) => (response, false),
             // The pool ended the process group for a full stop. Keep the partial work
-            // for the next attempt, as the reference takes a final snapshot (§11.2).
-            Err(_) if job.stop_requested() => (
+            // for the next attempt, as the reference takes a final snapshot (§11.2),
+            // while preserving critical/route failures a stop cannot cause.
+            Err(
+                Failure::Task
+                | Failure::Infra(
+                    WorkerFailure::Transient | WorkerFailure::Timeout | WorkerFailure::Snapshot,
+                ),
+            ) if job.stop_requested() => (
                 Response {
                     message: String::new(),
                     usage: Usage::default(),
