@@ -346,6 +346,25 @@ pub enum ProblemKind {
     TwoMacs {
         ids: Vec<String>,
     },
+    /// A control file the bundle must have, absent.
+    FileMissing,
+    /// A rubric file whose name (without `.md`) is not 1 to 64 ASCII letters, digits, `_`
+    /// or `-`.
+    BadRubricName,
+    /// No `rubrics/default.md`, the rubric a judge falls back to.
+    DefaultRubricMissing,
+    /// Two aliases of the same model with different vendors: the problem is at the first,
+    /// `other` is the second, `models` and `vendors` are theirs in that order.
+    SameModelOtherVendor {
+        other: String,
+        models: [String; 2],
+        vendors: [String; 2],
+    },
+    /// A build, test or chore offering with no verify offering of another model.
+    NoCrossVerifier {
+        offering: String,
+        model: String,
+    },
 }
 
 impl ProblemKind {
@@ -393,6 +412,11 @@ impl ProblemKind {
             ProblemKind::DuplicateUnixUsers => "duplicate_unix_users",
             ProblemKind::BadParent { .. } => "bad_parent",
             ProblemKind::TwoMacs { .. } => "two_macs",
+            ProblemKind::FileMissing => "file_missing",
+            ProblemKind::BadRubricName => "bad_rubric_name",
+            ProblemKind::DefaultRubricMissing => "default_rubric_missing",
+            ProblemKind::SameModelOtherVendor { .. } => "same_model_other_vendor",
+            ProblemKind::NoCrossVerifier { .. } => "no_cross_verifier",
         }
     }
 }

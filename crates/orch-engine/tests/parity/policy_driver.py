@@ -12,7 +12,8 @@ each case with the reference's answer:
   (``tomllib``, the banned-key walk, ``parse_routes``, ``parse_aliases``,
   ``resolve_offerings``): the error list, the entries, the aliases and the offerings;
 - one ``hosts.toml`` through ``tomllib``, the banned-key walk and ``parse_hosts``: the error
-  list and the places.
+  list and the places;
+- one bundle through ``parse_control``, and ``apply_problems`` on the config it builds.
 
 It also prints the type names and the tables the reference's sentences use. The test sends,
 on standard input, the files and texts of its departure table
@@ -671,6 +672,113 @@ def hosts_cases() -> list[dict[str, object]]:
     return [check_hosts(dumps(hosts_doc())) for _ in range(1500)]
 
 
+# ------------------------------------------------------------------------- bundle cases
+
+GOOD_HOSTS_TEXT = dumps({"hosts": {i: GOOD_HOSTS[i] for i in sorted(GOOD_HOSTS)}})
+RUBRIC_NAMES = ["strict", "ok-2", "bad name", "", "a/b", "x" * 65]
+
+
+def bundle_files() -> dict[str, str]:
+    """A bundle: each TOML file good, random, unreadable or missing; rubrics; maybe a secret."""
+    makers = {
+        s.POLICY: ("", lambda: dumps(policy_doc())),
+        s.ROUTES: (GOOD_ROUTES_TEXT, lambda: dumps(routes_doc(RNG.random() < 0.3))),
+        s.HOSTS: (GOOD_HOSTS_TEXT, lambda: dumps(hosts_doc())),
+        s.ALIASES: (GOOD_ALIASES_TEXT, lambda: dumps(aliases_doc(RNG.random() < 0.3))),
+    }
+    files: dict[str, str] = {}
+    for name, (good, make) in makers.items():
+        r = RNG.random()
+        if r < 0.05:
+            continue
+        if r < 0.09:
+            files[name] = RNG.choice(SYNTAX)
+        elif r < 0.3:
+            files[name] = make()
+        else:
+            files[name] = good
+    if RNG.random() < 0.92:
+        files[s.rubric_file(s.DEFAULT_RUBRIC)] = "판정 기준\n"
+    for n in RNG.sample(RUBRIC_NAMES, RNG.randint(0, 2)):
+        files[f"{s.RUBRIC_DIR}/{n}.md"] = f"{n}\n"
+    if files and RNG.random() < 0.06:
+        name = RNG.choice(sorted(files))
+        files[name] += "\n# " + RNG.choice(tokens()) + "\n"
+    return dict(sorted(files.items()))
+
+
+# Aliases whose models a check of the whole bundle compares: the same model under two
+# vendors (DN-04) and worker roles without a verifier of another model (DN-24).
+APPLY_ALIASES = {"agy": ["copus", "gflash", "gpro"], "claude": ["opus", "sonnet"]}
+APPLY_MODELS = {
+    "claude": ["claude-opus-5-5", "opus", "claude-opus-5-5-20260101", "sonnet", "claude-sonnet-5-5"],
+    "agy": ["gemini-3-pro", "gemini-3-pro@001", "gemini-3-flash", "opus", "claude-opus-5-5", "sonnet"],
+}
+ROUTE_OF = {"claude": "claude_plan", "agy": "google_plan"}
+
+
+def apply_files() -> dict[str, str]:
+    """A bundle the schema takes, with aliases and routes drawn for the whole-bundle checks.
+    Harnesses and aliases are written in sorted order, as the engine reads them."""
+    aliases: dict[str, object] = {}
+    for h in sorted(APPLY_ALIASES):
+        per = {
+            a: {"model": RNG.choice(APPLY_MODELS[h]), "vendor": RNG.choice(s.HARNESS_VENDORS[h])}
+            for a in APPLY_ALIASES[h]
+        }
+        if RNG.random() < 0.3:
+            per["spare"] = {"model": "", "vendor": s.HARNESS_VENDORS[h][0]}
+        aliases[h] = dict(sorted(per.items()))
+    pairs = [(h, a) for h in sorted(APPLY_ALIASES) for a in APPLY_ALIASES[h]]
+    roles = {
+        role: {
+            "offerings": [
+                {"harness": h, "route": ROUTE_OF[h], "model": a}
+                for h, a in RNG.sample(pairs, RNG.randint(1, 2))
+            ]
+        }
+        for role in s.ROLE_NAMES
+    }
+    return {
+        s.ALIASES: dumps({"harness": aliases}),
+        s.HOSTS: GOOD_HOSTS_TEXT,
+        s.POLICY: "",
+        s.ROUTES: dumps({"roles": roles}),
+        s.rubric_file(s.DEFAULT_RUBRIC): "판정 기준\n",
+    }
+
+
+def config_json(c: s.ControlConfig) -> dict[str, object]:
+    def roles(m: dict[object, tuple[object, ...]]) -> list[object]:
+        return [[getattr(r, "value", r), [dataclasses.asdict(o) for o in items]] for r, items in m.items()]
+
+    return {
+        "policy": dataclasses.asdict(c.policy),
+        "routes": roles(c.routes),
+        "commander_routes": roles(c.commander_routes),
+        "hosts": {i: dataclasses.asdict(h) for i, h in c.hosts.items()},
+        "aliases": {h: {a: dataclasses.asdict(x) for a, x in per.items()} for h, per in c.aliases.items()},
+        "rubrics": dict(c.rubrics),
+        "offerings": [o.id for o in c.offerings()],
+        "rubric_version": c.rubric_version(),
+    }
+
+
+def check_bundle(files: dict[str, str]) -> dict[str, object]:
+    """``parse_control`` on a bundle, then ``apply_problems`` on the config it builds."""
+    try:
+        config = s.parse_control(files)
+    except s.ControlError as e:
+        return {"files": files, "errors": e.errors, "config": None, "apply": None}
+    return {"files": files, "errors": [], "config": config_json(config), "apply": s.apply_problems(config)}
+
+
+def bundle_cases() -> list[dict[str, object]]:
+    return [check_bundle(bundle_files()) for _ in range(1000)] + [
+        check_bundle(apply_files()) for _ in range(500)
+    ]
+
+
 def main() -> None:
     departures = json.load(sys.stdin)["departures"]
     print(
@@ -687,6 +795,7 @@ def main() -> None:
                 "toml_1_1": [check_policy(text) for text in TOML_1_1],
                 "routes": routes_cases(),
                 "hosts": hosts_cases(),
+                "bundles": bundle_cases(),
                 # Only the errors: the reference's policy would hold the infinities.
                 "departures": [departure(d["file"], d["text"]) for d in departures],
             },

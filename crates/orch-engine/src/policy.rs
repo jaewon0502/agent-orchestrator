@@ -4,8 +4,9 @@
 //!
 //! [`schema`] reads and checks the files' contents (PORTING.md R8) and `policy.toml`;
 //! [`routes`] reads `aliases.toml` and `routes.toml` and resolves the offerings; [`hosts`]
-//! reads `hosts.toml`.
+//! reads `hosts.toml`; [`control`] checks the whole bundle.
 
+pub mod control;
 pub mod hosts;
 pub mod routes;
 pub mod schema;

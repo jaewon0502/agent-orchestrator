@@ -2,7 +2,7 @@
 //! Python reference (`src/orch/control/schema.py`): concurrency-key names, one `policy.toml`
 //! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses or only
 //! TOML 1.1 allows, one `aliases.toml` with one `routes.toml` read and resolved into
-//! offerings, and one `hosts.toml`.
+//! offerings, one `hosts.toml`, and whole bundles with the checks `orch policy apply` adds.
 //!
 //! The driver (`tests/parity/policy_driver.py`) builds seeded cases and prints each with the
 //! reference's answer. The engine holds no sentence, so this test words each problem the
@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+use orch_engine::policy::control as ct;
 use orch_engine::policy::hosts::{self as hs, HostConfig, HostKind};
 use orch_engine::policy::routes as rt;
 use orch_engine::policy::schema::{self as sc, At, Number, Policy, Problem, ProblemKind, Type};
@@ -273,6 +274,11 @@ fn ko(p: &Problem) -> String {
         At::Key(path) => format!(" {path}"),
         At::Line(n) => format!(" {n}번째 줄"),
     };
+    // A pair of aliases is named by both places.
+    let at = match &p.kind {
+        ProblemKind::SameModelOtherVendor { other, .. } => format!("{at} / {other}"),
+        _ => at,
+    };
     let what = match &p.kind {
         ProblemKind::Syntax { .. } => "TOML 문법 오류: ".to_string(),
         ProblemKind::ConcurrencyKey => {
@@ -397,6 +403,25 @@ fn ko(p: &Problem) -> String {
         ProblemKind::TwoMacs { ids } => format!(
             "kind = \"mac\" 장소는 하나만 둡니다 (지금 {})",
             ids.join(", ")
+        ),
+        ProblemKind::FileMissing => {
+            "파일이 없습니다. `orch init`으로 기본 파일을 만들 수 있습니다".to_string()
+        }
+        ProblemKind::BadRubricName => "루브릭 파일 이름은 영문, 숫자, _, -만 씁니다".to_string(),
+        ProblemKind::DefaultRubricMissing => {
+            "파일이 없습니다. 판정 기본 루브릭이 필요합니다".to_string()
+        }
+        ProblemKind::SameModelOtherVendor {
+            models, vendors, ..
+        } => format!(
+            "같은 모델({} / {})인데 vendor가 다릅니다({} / {}). 모델을 만든 회사 하나로 \
+             맞추세요(§8.4)",
+            models[0], models[1], vendors[0], vendors[1]
+        ),
+        ProblemKind::NoCrossVerifier { offering, model } => format!(
+            "{offering}({model})와 모델이 다른 verify offering이 없습니다. 같은 모델의 판정은 \
+             병합 조건(다른 모델의 PASS, 결정 3)을 채우지 못하니 roles.verify에 다른 모델을 \
+             더하세요"
         ),
         other => panic!("no reference sentence for {other:?}"),
     };
@@ -723,27 +748,120 @@ fn aliases_json(aliases: &rt::Aliases) -> Value {
     Value::Object(map)
 }
 
+fn offering_json(o: &Offering) -> Value {
+    json!({
+        "id": o.id,
+        "harness": o.harness,
+        "route": o.route,
+        "model_alias": o.model_alias,
+        "model": o.model,
+        "effort": o.effort,
+        "model_vendor": o.model_vendor,
+        "limit_owner": o.limit_owner,
+    })
+}
+
 fn offerings_json(resolved: &[(&str, Vec<Offering>)]) -> Value {
     let mut map = serde_json::Map::new();
     for (role, items) in resolved {
-        let items: Vec<Value> = items
-            .iter()
-            .map(|o| {
-                json!({
-                    "id": o.id,
-                    "harness": o.harness,
-                    "route": o.route,
-                    "model_alias": o.model_alias,
-                    "model": o.model,
-                    "effort": o.effort,
-                    "model_vendor": o.model_vendor,
-                    "limit_owner": o.limit_owner,
-                })
-            })
-            .collect();
-        map.insert((*role).to_string(), Value::Array(items));
+        map.insert(
+            (*role).to_string(),
+            items.iter().map(offering_json).collect(),
+        );
     }
     Value::Object(map)
+}
+
+/// Roles and their offerings as a list, so the order is compared too.
+fn roles_list(roles: &[(&str, Vec<Offering>)]) -> Value {
+    roles
+        .iter()
+        .map(|(role, items)| json!([role, items.iter().map(offering_json).collect::<Vec<_>>()]))
+        .collect()
+}
+
+fn config_json(c: &ct::ControlConfig) -> Value {
+    json!({
+        "policy": policy_json(&c.policy),
+        "routes": roles_list(&c.routes),
+        "commander_routes": roles_list(&c.commander_routes),
+        "hosts": hosts_json(&c.hosts),
+        "aliases": aliases_json(&c.aliases),
+        "rubrics": c.rubrics,
+        "offerings": c.offerings().iter().map(|o| o.id.clone()).collect::<Vec<_>>(),
+        "rubric_version": c.rubric_version(ct::DEFAULT_RUBRIC),
+    })
+}
+
+/// A reference sentence with `tomllib`'s message cut: the engine carries another parser's.
+fn without_syntax_message(line: &str) -> String {
+    const SYNTAX: &str = ": TOML 문법 오류: ";
+    line.find(SYNTAX).map_or_else(
+        || line.to_string(),
+        |i| line[..i + SYNTAX.len()].to_string(),
+    )
+}
+
+#[test]
+fn bundles_match_the_reference() {
+    let all = cases("bundles");
+    assert!(all.len() >= 1500);
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut built, mut refused_on_apply) = (0, 0);
+    for c in all {
+        let files: BTreeMap<String, String> = c["files"]
+            .as_object()
+            .expect("files")
+            .iter()
+            .map(|(name, text)| (name.clone(), s(text).to_string()))
+            .collect();
+        let case = format!("{files:#?}");
+        match ct::parse_control(&files) {
+            Err(problems) => {
+                let want: Vec<String> = strings(&c["errors"])
+                    .iter()
+                    .map(|e| without_syntax_message(e))
+                    .collect();
+                assert_eq!(
+                    sorted(problems.iter().map(ko).collect()),
+                    sorted(want),
+                    "{case}"
+                );
+                assert!(c["config"].is_null(), "{case}");
+                seen.extend(problems.iter().map(|p| p.kind.code()));
+            }
+            Ok(config) => {
+                assert_eq!(c["errors"], json!([]), "{case}");
+                assert_eq!(config_json(&config), c["config"], "{case}");
+                // Sorted files, so the pairs and roles come in the reference's order too.
+                let problems = ct::apply_problems(&config);
+                assert_eq!(
+                    problems.iter().map(ko).collect::<Vec<_>>(),
+                    strings(&c["apply"]),
+                    "{case}"
+                );
+                seen.extend(problems.iter().map(|p| p.kind.code()));
+                built += 1;
+                refused_on_apply += usize::from(!problems.is_empty());
+            }
+        }
+    }
+    for code in [
+        "file_missing",
+        "toml_syntax",
+        "secret",
+        "bad_rubric_name",
+        "default_rubric_missing",
+        "same_model_other_vendor",
+        "no_cross_verifier",
+    ] {
+        assert!(seen.contains(code), "no case has {code}");
+    }
+    assert!(built > 500, "{built} configs built");
+    assert!(
+        refused_on_apply > 300 && refused_on_apply + 50 < built,
+        "{refused_on_apply} of {built} refused on apply"
+    );
 }
 
 #[test]
