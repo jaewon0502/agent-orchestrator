@@ -17,6 +17,16 @@ use std::time::{Duration, Instant};
 use orch_contract::CONTRACT_VERSION;
 use serde_json::{Value, json};
 
+/// A message as the binary prints it in Korean, the settings' default.
+fn ko(key: &str, args: &[(&str, &str)]) -> String {
+    let table: toml::Table = include_str!("../messages/ko.toml").parse().unwrap();
+    let mut text = table[key].as_str().unwrap().to_owned();
+    for (name, value) in args {
+        text = text.replace(&format!("{{{name}}}"), value);
+    }
+    text
+}
+
 struct Root(PathBuf);
 
 impl Root {
@@ -137,6 +147,20 @@ fn stopped(request: &Value) -> Value {
     json!({"request_id": request["args"]["request_id"], "status": "done"})
 }
 
+/// A done stop that also claims a result: §27.5 gives a stop none.
+fn done_with_a_result(request: &Value) -> Value {
+    json!({"request_id": request["args"]["request_id"], "status": "done",
+        "result": {"kind": "goal", "goal_id": "G1"}})
+}
+
+/// An accepted stop with a challenge, which belongs to needs_confirm only.
+fn accepted_with_a_challenge(request: &Value) -> Value {
+    json!({"request_id": request["args"]["request_id"], "status": "accepted",
+        "challenge": {"challenge_id": "c1", "op": "stop",
+            "op_label": {"key": "todo.resume_all.title"}, "human_only": true,
+            "expires_at": 9.0}})
+}
+
 /// The terminal settings a program could change: modes and control chars.
 type Settings = (u64, u64, u64, u64, Vec<u8>);
 
@@ -158,9 +182,14 @@ fn settings(fd: &File) -> Settings {
     )
 }
 
-/// Run `cmd` with stdin, stdout and stderr on a new pseudo-terminal.
-/// Returns the exit code, all it wrote, and the settings before and after.
-fn on_a_terminal(mut cmd: Command) -> (Option<i32>, Vec<u8>, Settings, Settings) {
+/// Where `ptsname_r` is missing, `ptsname` answers in one buffer for the
+/// whole process: hold this from the call until its name is copied, or a test
+/// on another thread may overwrite it.
+#[cfg(not(target_os = "linux"))]
+static PTSNAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A new nonblocking pseudo-terminal master and the path of its slave.
+fn open_pty() -> (File, String) {
     // SAFETY: plain libc calls on a descriptor this function owns.
     let master = unsafe {
         let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
@@ -171,12 +200,44 @@ fn on_a_terminal(mut cmd: Command) -> (Option<i32>, Vec<u8>, Settings, Settings)
         assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
         <File as std::os::fd::FromRawFd>::from_raw_fd(fd)
     };
-    // SAFETY: ptsname returns a NUL-terminated name for an unlocked master.
+    let name = slave_name(&master);
+    (master, name)
+}
+
+/// The path of an unlocked master's slave. Linux writes it into this call's
+/// own buffer (`ptsname_r`), so no other thread can change it.
+#[cfg(target_os = "linux")]
+fn slave_name(master: &File) -> String {
+    let mut buf: [libc::c_char; 256] = [0; 256];
+    // SAFETY: ptsname_r writes at most buf.len() bytes, the NUL included.
+    let rc = unsafe { libc::ptsname_r(master.as_raw_fd(), buf.as_mut_ptr(), buf.len()) };
+    assert_eq!(rc, 0);
+    // SAFETY: on success the buffer holds a NUL-terminated name.
+    let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    name.to_str().unwrap().to_owned()
+}
+
+/// The path of an unlocked master's slave, copied under [`PTSNAME`].
+#[cfg(not(target_os = "linux"))]
+fn slave_name(master: &File) -> String {
+    let held = PTSNAME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: ptsname returns a NUL-terminated name for an unlocked master,
+    // copied before the lock that keeps other callers out is released.
     let name = unsafe {
         let p = libc::ptsname(master.as_raw_fd());
         assert!(!p.is_null());
         std::ffi::CStr::from_ptr(p).to_str().unwrap().to_owned()
     };
+    drop(held);
+    name
+}
+
+/// Run `cmd` with stdin, stdout and stderr on a new pseudo-terminal.
+/// Returns the exit code, all it wrote, and the settings before and after.
+fn on_a_terminal(mut cmd: Command) -> (Option<i32>, Vec<u8>, Settings, Settings) {
+    let (master, name) = open_pty();
     let slave = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -210,7 +271,12 @@ fn on_a_terminal(mut cmd: Command) -> (Option<i32>, Vec<u8>, Settings, Settings)
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        assert!(Instant::now() < deadline, "the command did not finish");
+        if Instant::now() >= deadline {
+            // End and reap it before failing, so no orphan holds the terminal.
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the command did not finish");
+        }
         thread::sleep(Duration::from_millis(10));
     };
     drain(&mut written);
@@ -230,10 +296,9 @@ fn without_an_installation_status_is_four_and_creates_nothing() {
         assert_eq!(code, Some(4));
         assert_eq!(before, after);
         assert_plain(&written);
-        assert!(
-            String::from_utf8(written)
-                .unwrap()
-                .contains("orch 설치가 없습니다")
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            format!("{}\r\n", ko("status_not_installed", &[]))
         );
         assert!(!root.0.exists());
     }
@@ -309,12 +374,66 @@ fn stop_on_a_terminal_sends_one_stop_and_leaves_no_request_file() {
     assert_eq!(code, Some(0));
     assert_eq!(before, after);
     assert_plain(&written);
-    assert!(
-        String::from_utf8(written)
-            .unwrap()
-            .contains("전체 정지했습니다.")
+    assert_eq!(
+        String::from_utf8(written).unwrap(),
+        format!("{}\r\n", ko("stop_done", &[]))
     );
     assert!(!root.0.join("stop-request").exists());
+}
+
+#[test]
+fn a_stop_answer_that_contradicts_itself_is_exit_one_and_sent_once() {
+    for answer in [done_with_a_result, accepted_with_a_challenge] {
+        let root = Root::new();
+        let server = manager(&root, "stop_only", answer);
+        let out = root.command(&["stop"]).output().unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(request["op"], "ux_act");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            ko("stop_unclear", &[]) + "\n"
+        );
+        // One connection only: the fake answers once, so a retry would fail it.
+        assert!(!root.0.join("stop-request").exists());
+    }
+}
+
+#[test]
+fn terminals_opened_at_once_keep_their_own_names() {
+    let opened: Vec<(File, String)> = thread::scope(|s| {
+        let handles: Vec<_> = (0..8).map(|_| s.spawn(open_pty)).collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut names: Vec<&str> = opened.iter().map(|(_, n)| n.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), opened.len());
+    // Each name is its own master's slave: what is written there comes back here.
+    for (i, (master, name)) in opened.iter().enumerate() {
+        let mut slave = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(name)
+            .unwrap();
+        let mark = [b'a' + u8::try_from(i).unwrap()];
+        slave.write_all(&mark).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got = [0_u8; 1];
+        loop {
+            match (&*master).read(&mut got) {
+                Ok(1) => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "nothing came back on {name}");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(got, mark, "{name}");
+    }
 }
 
 #[test]
@@ -325,8 +444,42 @@ fn the_human_summary_uses_the_same_answer() {
     server.join().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.starts_with("관리 프로그램: 응답함, 엔진 running\n병합 1, "));
-    assert!(text.ends_with("목표: 0\n지금 할 일: 0\n"));
+    let online = ko("summary_online", &[]);
+    let first = ko(
+        "summary_manager",
+        &[("answer", &online), ("state", "running")],
+    );
+    assert!(text.starts_with(&format!("{first}\n")), "{text}");
+    assert!(text.ends_with(&empty_tail()), "{text}");
+}
+
+/// The summary's last lines with no goal and nothing to do.
+fn empty_tail() -> String {
+    format!(
+        "\n{}\n{}\n",
+        ko("summary_goals", &[("count", "0")]),
+        ko("summary_todo", &[("count", "0")])
+    )
+}
+
+#[test]
+fn a_paused_queue_shows_in_the_summary_from_the_store() {
+    let root = Root::new();
+    let mut conn = orch_store::open(root.0.join("orch.db")).unwrap();
+    orch_store::migrate(&mut conn).unwrap();
+    conn.execute_batch("INSERT INTO kv(key, value, updated_at) VALUES ('paused', 'true', 1);")
+        .unwrap();
+    drop(conn);
+    let out = root.command(&["status"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let paused = ko("summary_paused", &[]);
+    let line = ko("summary_stops", &[("stops", &paused)]);
+    assert!(text.contains(&format!("\n{line}\n")), "{text}");
+    let json = root.command(&["status", "--json"]).output().unwrap();
+    let doc: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(doc["engine"]["paused_reason"], "human");
+    assert!(!text.contains("human"));
 }
 
 #[test]
@@ -339,8 +492,10 @@ fn without_a_manager_the_summary_says_it_read_the_store() {
     let out = root.command(&["status"]).output().unwrap();
     assert_eq!(out.status.code(), Some(3));
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.starts_with("관리 프로그램: 응답 없음(저장된 상태를 읽음), 엔진 "));
-    assert!(text.ends_with("목표: 0\n지금 할 일: 0\n"));
+    let offline = ko("summary_offline", &[]);
+    let first = ko("summary_manager", &[("answer", &offline), ("state", "")]);
+    assert!(text.starts_with(&first), "{text}");
+    assert!(text.ends_with(&empty_tail()), "{text}");
     // A reader of a WAL database opens SQLite's own -wal and -shm files.
     let after: Vec<_> = root
         .entries()
