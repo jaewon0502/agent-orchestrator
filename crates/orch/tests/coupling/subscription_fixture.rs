@@ -146,6 +146,10 @@ fn review(claude: bool, prompt: &str) -> io::Result<&'static str> {
             );
         }
     }
+    // SLOW stands for a review long enough to be seen running.
+    if prompt.contains("SLOW") {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
     Ok(if prompt.contains("FAIL_CASE") {
         r#"{"verdict":"FAIL","findings":[{"text":"Missing edge case","path":"notes.txt","severity":"high"}],"repro_tests":["assert False"]}"#
     } else {

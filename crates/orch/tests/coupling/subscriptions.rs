@@ -396,6 +396,37 @@ fn exercise(harness: &str) {
         ))
     );
     assert_eq!(last.take(), (answered.clone(), true));
+    // While the review's CLI runs its group is the manager's, so the human socket's peer
+    // check refuses a peer in it (DESIGN.md §2.1); it leaves with the CLI.
+    let groups = orch_engine::manager::resident::Groups::default();
+    let mut counted = ManagedJudge::with_bindings(
+        &paths,
+        Bindings {
+            claude: Some(bind),
+            agy: Some(bind),
+            codex: None,
+        },
+    )
+    .with_groups(groups.clone());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let seen = std::thread::scope(|s| {
+        let watch = s.spawn(|| {
+            let mut seen = std::collections::BTreeSet::new();
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                seen.extend(groups.current());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            seen
+        });
+        let verdict = counted.try_judge(job(), "passed SLOW");
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(verdict.is_ok_and(|v| v.pass));
+        watch.join().unwrap()
+    });
+    assert!(BOUND.take().is_some());
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen.iter().all(|&g| g > 1), "{seen:?}");
+    assert!(groups.current().is_empty());
     let (verdict, (findings, tests)) = review("FAIL_CASE").unwrap();
     assert_eq!(
         verdict,
