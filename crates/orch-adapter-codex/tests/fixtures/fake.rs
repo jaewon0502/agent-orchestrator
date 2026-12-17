@@ -138,6 +138,9 @@ fn check_managed_worker(home: &Path, args: &[String]) {
 
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["--fixture-ready"] {
+        return;
+    }
     if args == ["--linger"] {
         std::thread::sleep(std::time::Duration::from_secs(30));
         return;
@@ -193,6 +196,14 @@ fn main() {
                         eprintln!("Logged in with an API key");
                         return;
                     }
+                }
+                "padded" | "padded-conflict" => {
+                    println!("Logged in using ChatGPT");
+                    if change == "padded-conflict" {
+                        eprintln!("Logged in with an API key");
+                    }
+                    std::io::stderr().write_all(&[b' '; 64 * 1024]).unwrap();
+                    return;
                 }
                 "change-after-output" => {
                     println!("Logged in using ChatGPT");
@@ -430,6 +441,15 @@ fn main() {
     }
     if mode == "terminal" {
         println!(r#"{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}"#);
+    }
+    if mode == "old-limit" || mode == "limit-then-auth" {
+        eprintln!("UsageLimitReached");
+        if mode == "limit-then-auth" {
+            eprintln!("unauthorized\n");
+        } else {
+            eprintln!("worker exited\n");
+        }
+        exit(1);
     }
     if mode == "empty-text" {
         println!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":""}}}}"#);
