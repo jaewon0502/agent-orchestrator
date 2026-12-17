@@ -439,17 +439,17 @@ mod tests {
         let was = mode(&dir.path().join(POLICY));
         use SettingKey as K;
 
-        let req = request(K::HumanReservePct, Scalar::Int(20));
+        let req = request(K::HumanReservePct, Scalar::Int(30));
         assert_eq!(run(&mut db, dir.path(), &req), DONE);
         assert_eq!(
             text(dir.path()),
-            TEMPLATE.replacen("human_reserve_pct = 0 ", "human_reserve_pct = 20 ", 1),
+            TEMPLATE.replacen("human_reserve_pct = 20 ", "human_reserve_pct = 30 ", 1),
             "only the value changes, the comments stay"
         );
         assert_eq!(snapshots(&db), ["2"]);
         let now = plan(&db, dir.path()).unwrap();
         assert!(!now.changed, "the file written is the bundle applied");
-        assert_eq!(now.config.policy.quota.human_reserve_pct, 20);
+        assert_eq!(now.config.policy.quota.human_reserve_pct, 30);
 
         // A key the file lacks, in a table it lacks.
         let req = request(K::SeedGuardrails, Scalar::Str("light".into()));
@@ -461,7 +461,7 @@ mod tests {
         let before = text(dir.path());
         let inode = |dir: &Path| fs::metadata(dir.join(POLICY)).unwrap().ino();
         let was_file = inode(dir.path());
-        let req = request(K::HumanReservePct, Scalar::Int(20));
+        let req = request(K::HumanReservePct, Scalar::Int(30));
         assert_eq!(run(&mut db, dir.path(), &req), DONE);
         assert_eq!(
             (text(dir.path()), snapshots(&db)),
@@ -481,7 +481,7 @@ mod tests {
         let bad = (ActionStatus::Rejected, Some("bad_request".to_string()));
         let conflict = (ActionStatus::Rejected, Some("conflict".to_string()));
 
-        let mut aimed = request(K::HumanReservePct, Scalar::Int(20));
+        let mut aimed = request(K::HumanReservePct, Scalar::Int(30));
         aimed.target = Some(TargetRef::new(Kind::Card, "C00001").unwrap());
         for req in [
             aimed,
@@ -520,7 +520,7 @@ mod tests {
 
         // An edit not yet applied would be carried in with the setting.
         fs::write(dir.path().join("rubrics/strict.md"), "y\n").unwrap();
-        let req = request(K::HumanReservePct, Scalar::Int(20));
+        let req = request(K::HumanReservePct, Scalar::Int(30));
         assert_eq!(run(&mut db, dir.path(), &req), conflict);
         assert_eq!(
             (text(dir.path()), snapshots(&db)),
@@ -535,7 +535,7 @@ mod tests {
         assert_eq!(run(&mut fresh, refused.path(), &req), bad);
         assert_eq!(snapshots(&fresh), ["0"]);
 
-        let mut other = request(K::HumanReservePct, Scalar::Int(20));
+        let mut other = request(K::HumanReservePct, Scalar::Int(30));
         other.params = ActionParams::Pause {
             scope: "all".to_string(),
             target: None,
@@ -561,7 +561,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
         )
         .unwrap();
-        let req = request(SettingKey::HumanReservePct, Scalar::Int(20));
+        let req = request(SettingKey::HumanReservePct, Scalar::Int(30));
         let got = act(
             &mut db,
             dir.path(),
@@ -874,7 +874,7 @@ mod tests {
             &db,
             dir.path(),
             SettingKey::HumanReservePct,
-            Scalar::Int(20),
+            Scalar::Int(30),
         );
         fs::write(&path, &theirs).unwrap();
         let r = write(&mut db, dir.path(), s, 9.0).unwrap();
@@ -890,7 +890,7 @@ mod tests {
             &db,
             dir.path(),
             SettingKey::HumanReservePct,
-            Scalar::Int(20),
+            Scalar::Int(30),
         );
         fs::remove_file(&path).unwrap();
         let r = write(&mut db, dir.path(), s, 9.0).unwrap();
