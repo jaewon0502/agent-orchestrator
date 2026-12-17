@@ -1,6 +1,7 @@
 //! Synchronous P1a manager loop, from card intake to a durable main merge.
 
 mod applied;
+pub mod apply;
 mod attempt;
 mod backpressure;
 pub mod cli;
