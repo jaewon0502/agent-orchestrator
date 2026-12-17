@@ -354,6 +354,7 @@ pub fn worker_with_environment<A: Adapter>(
         &WallClock,
     )
     .with_verifiers(&config.verifiers)
+    .with_all_offerings(&config.all)
     .with_places(Places::new(measure, config.mode));
     if pending_stop(paths)
         || !rules::deps_ready(&c, &engine.cards()?)

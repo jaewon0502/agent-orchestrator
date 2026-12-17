@@ -1,10 +1,11 @@
-//! Actions on the current blueprint, preparation failure or launch plan (§25.2–4).
+//! Actions on the current goal and its planning session (§24.3, §25).
 use super::{EngineLink, LinkError};
 use orch_client::EngineClient;
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, Blueprint,
     BlueprintRef, Expect, GoalPhase as Phase, LimitPreset, Phase0Session, Scalar, Snapshot,
-    TargetRef, ids::Kind,
+    TargetRef,
+    ids::{Kind, parse_id},
 };
 
 use LinkError::InvalidAction;
@@ -55,7 +56,7 @@ fn session<'a>(s: &'a Snapshot, r: &ActionRequest, phases: &[Phase]) -> Option<&
     sessions.next().is_none().then_some(first)
 }
 
-fn matches_revision(bp: &Blueprint, displayed: &BlueprintRef) -> bool {
+pub(super) fn matches_revision(bp: &Blueprint, displayed: &BlueprintRef) -> bool {
     bp.goal_id == displayed.goal_id
         && bp.version == displayed.version
         && !bp.hash.trim().is_empty()
@@ -117,6 +118,7 @@ pub(super) fn selected<'a>(
     r: &ActionRequest,
 ) -> Result<Option<&'a Phase0Session>, LinkError> {
     let phases: &[Phase] = match &r.params {
+        P::Phase0Cancel {} => &[Phase::Intake, Phase::Questioning],
         P::Phase0QuestionsDone {} | P::Phase0Answer { .. } => &[Phase::Questioning],
         P::BlueprintConfirm {}
         | P::BlueprintRevise { .. }
@@ -134,6 +136,52 @@ pub(super) fn selected<'a>(
         _ => return Ok(None),
     };
     session(s, r, phases).map(Some).ok_or(InvalidAction)
+}
+
+/// The phase of a unique goal that can still change. A supplied revision must match the
+/// blueprint of that goal's only session in the same phase.
+pub(super) fn current_goal(s: &Snapshot, r: &ActionRequest, id: &str) -> Option<Phase> {
+    let mut goals = s.goals.iter().filter(|g| g.goal_id == id);
+    let phase = goals.next()?.phase;
+    if goals.next().is_some()
+        || matches!(
+            phase,
+            Phase::Cancelled | Phase::Done | Phase::Landed | Phase::SeedOnly
+        )
+    {
+        return None;
+    }
+    if let Some(revision) = &r.expect.blueprint {
+        let mut sessions = s
+            .phase0
+            .iter()
+            .filter(|p| p.goal_id == id && p.phase == phase);
+        let bp = sessions.next()?.blueprint.as_ref()?;
+        if sessions.next().is_some() || revision.goal_id != id || !matches_revision(bp, revision) {
+            return None;
+        }
+    }
+    Some(phase)
+}
+
+/// The goal menu can change the approval mode after planning (§24.3).
+/// Follow-up starts a new intake from a completed goal's briefing (§25.6).
+pub(super) fn valid_goal_action(s: &Snapshot, r: &ActionRequest) -> bool {
+    if r.expect.merge_id.is_some() {
+        return false;
+    }
+    match &r.params {
+        P::GoalFollowup { goal_id } => {
+            let mut goals = s.goals.iter().filter(|g| g.goal_id == *goal_id);
+            matches!(
+                goals.next().map(|g| g.phase),
+                Some(Phase::Briefing | Phase::Landed | Phase::Done)
+            ) && goals.next().is_none()
+                && r.expect.blueprint.is_none()
+        }
+        P::GoalSetApprovalMode { goal_id, .. } => current_goal(s, r, goal_id).is_some(),
+        _ => false,
+    }
 }
 
 // Only the engine can offer a recovery action. A todo row alone may be out of date.
@@ -169,6 +217,14 @@ pub(super) fn check<'a>(
     r: &ActionRequest,
     session: Option<&'a Phase0Session>,
 ) -> Result<Option<&'a ActionSpec>, LinkError> {
+    if matches!(r.params, P::Phase0Cancel {}) {
+        let p = session.ok_or(InvalidAction)?;
+        return (parse_id(&p.goal_id, Some(Kind::Goal)).is_ok()
+            && r.expect.blueprint.is_none()
+            && r.expect.merge_id.is_none())
+        .then_some(None)
+        .ok_or(InvalidAction);
+    }
     let Some(p) = session.filter(|p| p.phase != Phase::Questioning) else {
         return Ok(None);
     };

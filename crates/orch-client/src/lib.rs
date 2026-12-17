@@ -30,6 +30,22 @@ pub enum ClientError {
     Protocol(String),
     /// A read-only query the engine does not know, or whose target does not exist.
     UnknownQuery(String),
+    /// The server refused a response that would exceed its line budget.
+    ResponseTooLarge,
+    /// The engine reported a failure while servicing the request.
+    ServerInternal,
+    /// The engine refused this peer. Reconnecting cannot change its permissions.
+    AccessDenied,
+}
+
+impl ClientError {
+    const BUSY_REASON: &str = "engine busy";
+
+    /// A busy engine remains offline for retry purposes.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Offline(reason) if reason == Self::BUSY_REASON)
+    }
 }
 
 impl fmt::Display for ClientError {
@@ -38,6 +54,9 @@ impl fmt::Display for ClientError {
             Self::Offline(why) => write!(f, "engine offline: {why}"),
             Self::Protocol(why) => write!(f, "protocol error: {why}"),
             Self::UnknownQuery(what) => write!(f, "unknown query: {what}"),
+            Self::ResponseTooLarge => f.write_str("engine response too large"),
+            Self::ServerInternal => f.write_str("internal engine error"),
+            Self::AccessDenied => f.write_str("human socket access denied"),
         }
     }
 }

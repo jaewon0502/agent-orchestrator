@@ -30,15 +30,7 @@ const SECOND: &str = "codex.codex_chatgpt.other.high";
 /// The applied default rubric the live judge receives.
 pub(super) const RUBRIC: &str = "Block a change that misses the card.\n";
 
-fn apply_policy(conn: &Connection, policy: &str, at: i64) {
-    apply_files(conn, policy, at, true);
-}
-
-fn apply_files(conn: &Connection, policy: &str, at: i64, with_rubric: bool) {
-    let mut files = std::collections::BTreeMap::from([
-        (
-            "routes.toml",
-            r#"
+const DEFAULT_ROUTES: &str = r#"
             [roles.chore]
             offerings = [
               { harness="codex", route="codex_chatgpt", model="writer", effort="high" },
@@ -50,8 +42,25 @@ fn apply_files(conn: &Connection, policy: &str, at: i64, with_rubric: bool) {
             offerings = [{ harness="codex", route="codex_chatgpt", model="writer", effort="high" }]
             [roles.verify]
             offerings = [{ harness="claude", route="claude_plan", model="critic" }]
-        "#,
-        ),
+        "#;
+
+fn apply_policy(conn: &Connection, policy: &str, at: i64) {
+    apply_files(conn, policy, at, true);
+}
+
+fn apply_files(conn: &Connection, policy: &str, at: i64, with_rubric: bool) {
+    apply_files_with_routes(conn, DEFAULT_ROUTES, policy, at, with_rubric);
+}
+
+fn apply_files_with_routes(
+    conn: &Connection,
+    routes_toml: &str,
+    policy: &str,
+    at: i64,
+    with_rubric: bool,
+) {
+    let mut files = std::collections::BTreeMap::from([
+        ("routes.toml", routes_toml),
         (
             "aliases.toml",
             r#"
@@ -96,6 +105,10 @@ fn apply_files(conn: &Connection, policy: &str, at: i64, with_rubric: bool) {
 }
 
 fn policy(conn: &Connection) {
+    policy_with_routes(conn, DEFAULT_ROUTES);
+}
+
+fn policy_with_routes(conn: &Connection, routes_toml: &str) {
     conn.execute_batch(
         r#"
         INSERT INTO hosts(id,kind,enabled,config,updated_at)
@@ -107,7 +120,7 @@ fn policy(conn: &Connection) {
     "#,
     )
     .unwrap();
-    apply_policy(conn, "", 1);
+    apply_files_with_routes(conn, routes_toml, "", 1, true);
     conn.execute(
         "INSERT INTO offerings
             (id,harness,route,model_alias,model,effort,model_vendor,limit_owner,updated_at)
@@ -137,7 +150,21 @@ impl Registered {
         Self::with_cards(card, chore(SIBLING))
     }
 
-    fn with_cards(mut card: CardSpec, sibling: CardSpec) -> Self {
+    fn with_cards(card: CardSpec, sibling: CardSpec) -> Self {
+        Self::with_cards_and_policy(card, sibling, policy)
+    }
+
+    fn with_routes(routes_toml: &str) -> Self {
+        Self::with_cards_and_policy(chore(CARD), chore(SIBLING), |conn| {
+            policy_with_routes(conn, routes_toml)
+        })
+    }
+
+    fn with_cards_and_policy(
+        mut card: CardSpec,
+        sibling: CardSpec,
+        apply: impl FnOnce(&Connection),
+    ) -> Self {
         let dir = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -174,7 +201,7 @@ impl Registered {
             kv_set(tx, "repo:R1:integrity", &baseline, Fixed.now())
         })
         .unwrap();
-        policy(&conn);
+        apply(&conn);
         Self {
             paths,
             conn,
@@ -230,6 +257,8 @@ enum Action {
     Retry,
     /// A done report with no change and measured usage: a counted failure.
     Idle,
+    Drift,
+    LoginRequired,
     StopOnWorkspace(StatePaths),
     /// Write a file, then fail as a worker whose process group was killed.
     Killed(&'static str, &'static str),
@@ -292,6 +321,8 @@ impl Adapter for Fake<'_> {
                 fs::write(req.workdir.join(name), content).unwrap();
                 return Err(Failure::Infra(WorkerFailure::Transient));
             }
+            Action::Drift => return Err(Failure::Infra(WorkerFailure::Drift)),
+            Action::LoginRequired => return Err(Failure::Infra(WorkerFailure::LoginRequired)),
         };
         let usage = if matches!(self.action, Action::Idle) {
             Usage {
@@ -1139,4 +1170,92 @@ fn check_error_preserves_blocked_work_and_backs_off_other_builds() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn harness_drift_disables_same_harness_offerings_across_roles_while_login_stays_scoped() {
+    let split_routes = r#"
+        [roles.chore]
+        offerings = [
+          { harness="codex", route="codex_chatgpt", model="writer", effort="high" },
+        ]
+        [roles.test]
+        offerings = [
+          { harness="codex", route="codex_chatgpt", model="other", effort="high" },
+        ]
+        [roles.verify]
+        offerings = [{ harness="claude", route="claude_plan", model="critic" }]
+    "#;
+    let disabled_by_alias = |conn: &Connection| -> Vec<(String, i64)> {
+        let mut stmt = conn
+            .prepare("SELECT model_alias, disabled FROM offerings ORDER BY model_alias")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+
+    // Drift on the chore writer disables every distinct Codex offering across all roles,
+    // without touching Claude or allowing the test-only offering to be scheduled for chore.
+    let f = Registered::with_routes(split_routes);
+    assert!(
+        f.run(SECOND, Action::Write, &mut available).is_err(),
+        "scheduling stays restricted to the selected role"
+    );
+    assert_eq!(
+        f.run(WRITER, Action::Drift, &mut available).unwrap(),
+        Turn::Retry
+    );
+    assert_eq!(
+        disabled_by_alias(&f.conn),
+        vec![
+            ("critic".to_owned(), 0),
+            ("other".to_owned(), 1),
+            ("writer".to_owned(), 1),
+        ]
+    );
+    let mut stmt = f
+        .conn
+        .prepare(
+            "SELECT json_extract(subject_ids, '$.offering') FROM events \
+             WHERE kind = 'offering_disabled' ORDER BY 1",
+        )
+        .unwrap();
+    let disabled_events: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(disabled_events, vec![SECOND.to_owned(), WRITER.to_owned()]);
+
+    // LoginRequired stays scoped to the single failing offering id.
+    let f_login = Registered::with_routes(split_routes);
+    assert_eq!(
+        f_login
+            .run(WRITER, Action::LoginRequired, &mut available)
+            .unwrap(),
+        Turn::Retry
+    );
+    assert_eq!(
+        disabled_by_alias(&f_login.conn),
+        vec![
+            ("critic".to_owned(), 0),
+            ("other".to_owned(), 0),
+            ("writer".to_owned(), 1),
+        ]
+    );
+    let mut stmt = f_login
+        .conn
+        .prepare(
+            "SELECT json_extract(subject_ids, '$.offering') FROM events \
+             WHERE kind = 'offering_disabled' ORDER BY 1",
+        )
+        .unwrap();
+    let login_events: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(login_events, vec![WRITER.to_owned()]);
 }

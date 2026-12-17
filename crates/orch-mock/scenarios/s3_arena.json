@@ -1,7 +1,7 @@
 {
-  "about": "Screen 3 two-option comparison (prototype, one key choice Leaflet vs MapLibre): the plan marks the M1 map card arena; Enter starts the goal, the card runs as two attempts (arena_peer), the two writer-side judges each pick their own option so the result lands in decide-now, and the person picks option B with p (DESIGN.md §25.2 arena, §25.5, §27.14).",
+  "about": "Screen 3 two-option comparison (prototype, one key choice Leaflet vs MapLibre): the plan marks the M1 map card arena; Enter starts the goal, the card runs as two attempts (arena_peer), the two writer-side judges each pick their own option so the result lands in decide-now, and the person picks option B with p, through the ordinary Enter modal (DESIGN.md §25.2 arena, §25.5, §27.5 arena_pick, §27.14).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -1016,6 +1016,29 @@
     {
       "match": {
         "action": "arena_pick"
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-1",
+          "op": "arena_pick",
+          "op_label": {
+            "key": "action.arena_pick.label",
+            "args": {},
+            "text_args": {}
+          },
+          "human_only": false,
+          "expires_at": 1765400420.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-1"
+        }
       },
       "response": {
         "request_id": "",

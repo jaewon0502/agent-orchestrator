@@ -177,6 +177,7 @@ fn memory_mode(files: &Files) -> Option<Mode> {
 pub(super) struct Config {
     pub workers: Vec<Offering>,
     pub verifiers: Vec<Offering>,
+    pub all: Vec<Offering>,
     pub mode: Mode,
     pub snapshot: Snapshot,
 }
@@ -248,6 +249,7 @@ fn applied(conn: &Connection, role: &str) -> Option<Config> {
     Some(Config {
         workers: selected.remove(role)?,
         verifiers: selected.remove("verify")?,
+        all: active.into_values().collect(),
         mode: memory_mode(files)?,
         snapshot,
     })

@@ -10,16 +10,21 @@
 //! Needs python3 3.12 or newer and git on PATH; the test fails rather than skips without
 //! them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use orch_engine::gitops::{Canonical, CanonicalError, DEFAULT_LOCK_TIMEOUT, Git, GitOptions};
+use orch_engine::acceptance::{PinInput, pin as make_pin};
+use orch_engine::gitops::{
+    Canonical, CanonicalError, DEFAULT_LOCK_TIMEOUT, FILE_MODE, Git, GitOptions, Run, TreeEntry,
+};
 use orch_engine::mergeq::{
-    BuildInput, Candidate, CandidateError, E2eInput, Stamp, build_candidate, build_e2e_candidate,
-    predict_conflicts, verdict_patch_id, with_verdict,
+    BuildInput, Candidate, CandidateError, E2eInput, Refused, Stamp, build_candidate,
+    build_e2e_candidate, predict_conflicts, verdict_patch_id, with_verdict,
 };
 use orch_engine::model::{Acceptance, Card, CardSpec, CardState, parse_kind};
 use serde_json::{Map, Value, json};
@@ -350,4 +355,138 @@ fn candidates_match_the_reference() {
         assert!(*worked > 0, "{op} never worked");
         assert!(*failed > 0, "{op} never failed");
     }
+}
+#[test]
+fn build_e2e_candidate_refuses_non_utf8_path_renaming_a_pinned_fffd_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = dir.path().join("gitconfig");
+    std::fs::write(&cfg, "").expect("gitconfig");
+    let bare = dir.path().join("canon.git");
+    let git = Git::new(&cfg, GitOptions::default()).expect("git");
+    git.run(
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "--template=",
+            bare.to_str().expect("utf8 path"),
+        ],
+        &Run::default(),
+    )
+    .expect("init bare");
+    let canonical = Canonical::new(git, &bare);
+
+    let hash_blob = |bytes: &[u8]| -> String {
+        let res = canonical
+            .run(
+                &["hash-object", "-w", "--stdin"],
+                Run {
+                    input: Some(bytes),
+                    ..Run::default()
+                },
+            )
+            .expect("hash-object");
+        String::from_utf8(res.stdout)
+            .expect("utf8 oid")
+            .trim()
+            .to_owned()
+    };
+    let blob_src = hash_blob(b"fn lib() {}\n");
+    let blob_test = hash_blob(b"#[test] fn e2e() {}\n");
+    let entry = |oid: &str| TreeEntry {
+        mode: FILE_MODE.to_owned(),
+        kind: "blob".to_owned(),
+        oid: oid.to_owned(),
+    };
+
+    let base_tree = canonical
+        .write_tree(&BTreeMap::from([(
+            OsString::from("src/lib.rs"),
+            entry(&blob_src),
+        )]))
+        .expect("base tree");
+    let base_commit = canonical
+        .commit_for_tree(&base_tree, None)
+        .expect("base commit");
+    canonical
+        .update_ref_cas("refs/heads/main", &base_commit, None)
+        .expect("seed main");
+
+    let globs = vec!["tests/*.rs".to_owned()];
+    let fffd_name = "tests/\u{fffd}.rs".to_owned();
+    let fffd_tree = canonical
+        .write_tree(&BTreeMap::from([
+            (OsString::from("src/lib.rs"), entry(&blob_src)),
+            (OsString::from(&fffd_name), entry(&blob_test)),
+        ]))
+        .expect("fffd tree");
+    let pinned = make_pin(
+        &canonical,
+        &PinInput {
+            card_id: "C00001",
+            base_commit: &base_commit,
+            test_result_tree: &fffd_tree,
+            acceptance_paths: &globs,
+            lock: Some(DEFAULT_LOCK_TIMEOUT),
+        },
+    )
+    .expect("valid UTF-8 U+FFFD name pins");
+
+    let card = make_card(&json!({
+        "id": "C00001",
+        "kind": "test",
+        "title": "e2e acceptance test",
+        "e2e": true,
+        "acc": ["tests/*.rs"],
+        "context": [],
+        "ref": pinned.git_ref,
+        "hashes": pinned.hashes_record(),
+    }));
+
+    // Normal pinned commit with valid UTF-8 U+FFFD path succeeds cleanly.
+    let ok = build_e2e_candidate(
+        &canonical,
+        &E2eInput {
+            card: &card,
+            base_commit: &base_commit,
+            acceptance_commit: Some(&pinned.commit),
+            acceptance_globs: None,
+            main_ref: "refs/heads/main",
+            stamp: Stamp::default(),
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+        },
+    )
+    .expect("valid pinned UTF-8 commit builds candidate");
+    assert!(ok.tree.is_some());
+    assert!(ok.commit.is_some());
+    assert!(ok.conflicts.is_empty());
+
+    // Same blob content under raw byte 0xFF instead of UTF-8 U+FFFD must be refused.
+    let swapped_tree = canonical
+        .write_tree(&BTreeMap::from([
+            (OsString::from("src/lib.rs"), entry(&blob_src)),
+            (
+                OsString::from_vec(b"tests/\xff.rs".to_vec()),
+                entry(&blob_test),
+            ),
+        ]))
+        .expect("swapped 0xFF tree");
+    let swapped_commit = canonical
+        .commit_for_tree(&swapped_tree, Some(&base_commit))
+        .expect("swapped commit");
+    assert!(matches!(
+        build_e2e_candidate(
+            &canonical,
+            &E2eInput {
+                card: &card,
+                base_commit: &base_commit,
+                acceptance_commit: Some(&swapped_commit),
+                acceptance_globs: None,
+                main_ref: "refs/heads/main",
+                stamp: Stamp::default(),
+                lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            },
+        ),
+        Err(CandidateError::Refused(Refused::HashMismatch(id))) if id == "C00001"
+    ));
 }
