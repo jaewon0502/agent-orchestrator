@@ -4,13 +4,14 @@ use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::manager::ports::WorkerFailure::{self, Drift, Timeout, Transient};
+use crate::manager::ports::WorkerFailure::{self, Drift, SensitiveOutput, Timeout, Transient};
 
 const POLL: Duration = Duration::from_millis(200);
 const MAX_INPUT: usize = 8 << 20;
 const MAX_LINE: usize = 4 << 20;
 const MAX_OUTPUT: usize = 64 << 20;
 const STDERR_TAIL: usize = 256 << 10;
+const STDERR_LINE: usize = 4 << 10;
 
 type Result<T> = std::result::Result<T, WorkerFailure>;
 
@@ -109,27 +110,62 @@ struct Group<G> {
 }
 
 impl<G> Group<G> {
-    fn wait_for_exit(&mut self, grace: Duration) {
+    fn drain_stderr(&mut self, stderr: &mut Stderr) {
+        let mut buf = [0; 8192];
+        let mut drained = 0;
+        while drained < STDERR_TAIL {
+            match read(&mut self.child.stderr, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    stderr.push(&buf[..n]);
+                    drained += n;
+                }
+            }
+        }
+    }
+
+    fn wait_for_exit(&mut self, grace: Duration, stderr: &mut Stderr) {
         let start = Instant::now();
         while start.elapsed() < grace && sys::exited(self.child.id()) == Ok(false) {
-            // Leave space for the CLI's final response to the interrupt.
+            // Leave space for the CLI's final response to the interrupt and keep
+            // stderr diagnostics (such as AGY_ERROR) for post-timeout classification.
             let mut discard = [0; 8192];
             let _ = read(&mut self.child.stdout, &mut discard);
-            let _ = read(&mut self.child.stderr, &mut discard);
+            if let Ok(n) = read(&mut self.child.stderr, &mut discard)
+                && n > 0
+            {
+                stderr.push(&discard[..n]);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    fn stop(&mut self, interrupt: bool) {
+    fn stop(&mut self, interrupt: bool, stderr: &mut Stderr) {
         if interrupt {
             sys::signal(self.child.id(), libc::SIGINT);
             self.child.stdin.take();
-            self.wait_for_exit(Duration::from_secs(30));
+            self.wait_for_exit(Duration::from_secs(30), stderr);
         }
         if sys::exited(self.child.id()) == Ok(false) {
             sys::signal(self.child.id(), libc::SIGTERM);
-            self.wait_for_exit(Duration::from_secs(10));
+            self.wait_for_exit(Duration::from_secs(10), stderr);
         }
+    }
+
+    // Drift (a judge tool outside its rules, changed launch files, an
+    // unexpected init or stream) and a secret on stdout get no grace: the
+    // CLI must not keep editing the tree or printing. The failure stands
+    // even if the group outlives SIGKILL: the reap's Transient would turn a
+    // timeout's task strike or a login, limit or billing refusal into a
+    // retry that counts nothing. Keeping such a seat out of use is a
+    // follow-up for supervise().
+    fn fail(&mut self, failure: WorkerFailure, stderr: &mut Stderr) -> WorkerFailure {
+        if !matches!(failure, Drift | SensitiveOutput) {
+            self.stop(failure == Timeout, stderr);
+        }
+        let _ = self.reap();
+        self.drain_stderr(stderr);
+        failure
     }
 
     fn reap(&mut self) -> Result<ExitStatus> {
@@ -178,6 +214,14 @@ fn read(pipe: &mut Option<impl Read>, buf: &mut [u8]) -> Result<usize> {
     Ok(0)
 }
 
+fn pipes(child: &Child) -> Result<()> {
+    if let Some(stdin) = child.stdin.as_ref() {
+        sys::nonblocking(stdin)?;
+    }
+    sys::nonblocking(child.stdout.as_ref().ok_or(Transient)?)?;
+    sys::nonblocking(child.stderr.as_ref().ok_or(Transient)?)
+}
+
 #[derive(Default)]
 struct Lines(Vec<u8>);
 
@@ -203,6 +247,42 @@ impl Lines {
     }
 }
 
+// The diagnostic tail and its unterminated line. A read scans its own
+// bytes and at most STDERR_LINE before them, never the whole tail again.
+#[derive(Default)]
+struct Stderr {
+    tail: Vec<u8>,
+    line: Vec<u8>,
+}
+
+impl Stderr {
+    fn push(&mut self, bytes: &[u8]) {
+        self.tail.extend_from_slice(bytes);
+        if self.tail.len() > 2 * STDERR_TAIL {
+            self.tail.drain(..self.tail.len() - STDERR_TAIL);
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8], mut scan: impl FnMut(&str) -> Result<()>) -> Result<()> {
+        self.push(bytes);
+        // A login prompt can wait without a newline, so scan a line as it
+        // grows and once more when it ends.
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            let line = part.strip_suffix(b"\n");
+            self.line.extend_from_slice(line.unwrap_or(part));
+            scan(&String::from_utf8_lossy(&self.line))?;
+            let keep = if line.is_some() { 0 } else { STDERR_LINE };
+            self.line.drain(..self.line.len().saturating_sub(keep));
+        }
+        Ok(())
+    }
+
+    fn text(&self) -> String {
+        let tail = &self.tail[self.tail.len().saturating_sub(STDERR_TAIL)..];
+        String::from_utf8_lossy(tail).into_owned()
+    }
+}
+
 // A command supplies only its trusted executable, arguments, directory and
 // allowlisted environment. No command or stream content enters diagnostics.
 pub(super) fn run<G>(
@@ -213,14 +293,16 @@ pub(super) fn run<G>(
     mut on_line: impl FnMut(&str) -> Result<()>,
     mut on_stderr: impl FnMut(&str) -> Result<()>,
     mut on_tick: impl FnMut() -> Result<()>,
-) -> Result<(ExitStatus, String)> {
+) -> std::result::Result<(ExitStatus, String), (WorkerFailure, String)> {
     let start = Instant::now();
     if input.len() > MAX_INPUT {
-        return Err(Drift);
+        return Err((Drift, String::new()));
     }
-    on_tick()?;
+    if let Err(e) = on_tick() {
+        return Err((e, String::new()));
+    }
     if start.elapsed() >= timeout {
-        return Err(Timeout);
+        return Err((Timeout, String::new()));
     }
     sys::session(cmd);
     let stdin = if input.is_empty() {
@@ -233,7 +315,7 @@ pub(super) fn run<G>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| Transient)?;
+        .map_err(|_| (Transient, String::new()))?;
     let mut group = Group {
         child,
         observation: None,
@@ -241,14 +323,12 @@ pub(super) fn run<G>(
     };
     let child = &mut group.child;
     group.observation = Some(observe(child.id()));
-    if let Some(stdin) = child.stdin.as_ref() {
-        sys::nonblocking(stdin)?;
+    let mut stderr = Stderr::default();
+    if let Err(failure) = pipes(child) {
+        return Err((group.fail(failure, &mut stderr), stderr.text()));
     }
-    sys::nonblocking(child.stdout.as_ref().ok_or(Transient)?)?;
-    sys::nonblocking(child.stderr.as_ref().ok_or(Transient)?)?;
 
     let mut lines = Lines::default();
-    let mut stderr = Vec::new();
     let mut remaining = MAX_OUTPUT;
     let mut tick = start;
     let mut draining = None;
@@ -278,12 +358,7 @@ pub(super) fn run<G>(
         }
         let n = read(&mut child.stderr, &mut buf)?;
         remaining = remaining.checked_sub(n).ok_or(Drift)?;
-        if n != 0 {
-            let discard = (stderr.len() + n).saturating_sub(STDERR_TAIL);
-            stderr.drain(..discard);
-            stderr.extend_from_slice(&buf[..n]);
-            on_stderr(&String::from_utf8_lossy(&stderr))?;
-        }
+        stderr.feed(&buf[..n], &mut on_stderr)?;
         let n = read(&mut child.stdout, &mut buf)?;
         remaining = remaining.checked_sub(n).ok_or(Drift)?;
         lines.feed(&buf[..n], &mut on_line)?;
@@ -309,14 +384,14 @@ pub(super) fn run<G>(
         sys::wait_io(child, wait)?;
     })();
     if let Err(failure) = result {
-        group.stop(failure == Timeout);
-        return Err(failure);
+        let failure = group.fail(failure, &mut stderr);
+        return Err((failure, stderr.text()));
     }
-    let status = group.reap()?;
+    let status = group.reap().map_err(|e| (e, stderr.text()))?;
     if status.success() && !input.is_empty() {
-        return Err(Transient);
+        return Err((Transient, stderr.text()));
     }
-    Ok((status, String::from_utf8_lossy(&stderr).into_owned()))
+    Ok((status, stderr.text()))
 }
 
 #[cfg(test)]
@@ -385,7 +460,7 @@ mod tests {
             },
             || Ok(()),
         );
-        assert!(matches!(outcome, Err(LoginRequired)));
+        assert!(matches!(outcome, Err((LoginRequired, _))));
         assert!(crate::manager::runtime::group_gone(i64::from(pid)));
     }
 
@@ -404,7 +479,7 @@ mod tests {
             |_| Ok(()),
             || Ok(()),
         );
-        assert!(matches!(outcome, Err(Drift)));
+        assert!(matches!(outcome, Err((Drift, _))));
         assert_eq!(seen, 1);
     }
 
@@ -447,7 +522,7 @@ mod tests {
                 }
             },
         );
-        assert!(matches!(outcome, Err(Transient)));
+        assert!(matches!(outcome, Err((Transient, _))));
         assert!(crate::manager::runtime::group_gone(i64::from(pid.get())));
     }
 
@@ -463,8 +538,33 @@ mod tests {
             |_| Ok(()),
             || Ok(()),
         );
-        assert!(matches!(outcome, Err(Timeout)));
+        assert!(matches!(outcome, Err((Timeout, _))));
         assert!(crate::manager::runtime::group_gone(i64::from(pid)));
+    }
+
+    #[test]
+    fn timeout_retains_stderr_from_before_and_after_sigint() {
+        let outcome = run(
+            &mut fake(
+                "trap 'printf \"after-int\\n\" >&2; exit 1' INT; printf 'before-int\\n' >&2; while true; do /bin/sleep 0.05; done",
+            ),
+            &[],
+            Duration::from_millis(250),
+            |_| (),
+            |_| Ok(()),
+            |_| Ok(()),
+            || Ok(()),
+        );
+        let (failure, tail) = outcome.unwrap_err();
+        assert_eq!(failure, Timeout);
+        assert!(
+            tail.contains("before-int"),
+            "missing pre-int stderr: {tail:?}"
+        );
+        assert!(
+            tail.contains("after-int"),
+            "missing post-int stderr: {tail:?}"
+        );
     }
 
     #[test]
@@ -484,6 +584,100 @@ mod tests {
     }
 
     #[test]
+    fn a_violation_kills_the_group_without_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        for failure in [Drift, SensitiveOutput] {
+            let marker = dir.path().join(format!("{failure:?}"));
+            let mut pid = 0;
+            let outcome = run(
+                // The CLI ignores SIGTERM and keeps editing after the line.
+                &mut fake(&format!(
+                    "trap '' TERM; printf 'line\\n'; /bin/sleep 1; : > '{}'; exec /bin/sleep 60",
+                    marker.display()
+                )),
+                &[],
+                Duration::from_secs(30),
+                |id| pid = id,
+                |_| Err(failure),
+                |_| Ok(()),
+                || Ok(()),
+            );
+            assert_eq!(outcome.map(|_| ()).map_err(|(e, _)| e), Err(failure));
+            assert!(!marker.exists(), "{failure:?}");
+            assert!(crate::manager::runtime::group_gone(i64::from(pid)));
+        }
+    }
+
+    #[test]
+    fn a_group_that_outlives_the_kill_keeps_the_turn_failure() {
+        // A child leaves the group and never reaps its exited child, so the
+        // group cannot be confirmed gone.
+        const STRAY: &str = "import os, time
+if os.fork() == 0:
+    if os.fork() == 0:
+        os._exit(0)
+    os.setsid()
+    print(os.getpid(), flush=True)
+    os.closerange(0, 3)
+    time.sleep(30)
+    os._exit(0)
+time.sleep(60)";
+        for failure in [LoginRequired, Timeout, SensitiveOutput] {
+            let mut cmd = fake(&format!("exec python3 -c '{STRAY}'"));
+            cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+            let stray = Cell::new(0);
+            let outcome = run(
+                &mut cmd,
+                &[],
+                Duration::from_secs(if failure == Timeout { 5 } else { 30 }),
+                |_| (),
+                |line| {
+                    stray.set(line.parse().unwrap());
+                    if failure == Timeout {
+                        Ok(())
+                    } else {
+                        Err(failure)
+                    }
+                },
+                |_| Ok(()),
+                || Ok(()),
+            );
+            assert!(stray.get() > 1);
+            // SAFETY: plain syscall on the session leader this test started.
+            unsafe {
+                libc::kill(stray.get(), libc::SIGKILL);
+            }
+            assert_eq!(
+                outcome.map(|_| ()).map_err(|(e, _)| e),
+                Err(failure),
+                "{failure:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stderr_is_scanned_once_not_again_on_every_read() {
+        let input = b"0123456789abcde\n".repeat(STDERR_TAIL * 4 / 16);
+        let mut scanned = 0;
+        let (status, tail) = run(
+            &mut fake("/bin/cat >&2"),
+            &input,
+            Duration::from_secs(10),
+            |_| (),
+            |_| Ok(()),
+            |s| {
+                scanned += s.len();
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert!(scanned <= 2 * input.len(), "{scanned}");
+        assert_eq!(tail.len(), STDERR_TAIL);
+    }
+
+    #[test]
     fn oversized_data_never_becomes_a_partial_event() {
         let mut lines = Lines::default();
         lines
@@ -499,6 +693,6 @@ mod tests {
             |_| Ok(()),
             || Ok(()),
         );
-        assert!(matches!(oversized, Err(Drift)));
+        assert!(matches!(oversized, Err((Drift, _))));
     }
 }

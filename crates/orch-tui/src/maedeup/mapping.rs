@@ -1,8 +1,9 @@
 //! Read-only projection of the current contract snapshot. No display string is an action.
 use super::{Board, Decision, Goal, Job, Resource, metrics};
+use crate::i18n::{self, Part};
 use orch_contract::{
-    ActivityVerb, CardKind, CardRow, CardState, EngineState, Level, MessageKey, Scalar, Snapshot,
-    TodoItem, TodoKind, ids::Kind,
+    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, Locale, MessageKey,
+    MessageRef, PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -19,31 +20,29 @@ pub(super) fn plain(value: &str) -> String {
         .collect()
 }
 
-fn notice(key: &str) -> String {
-    match key {
-        "one_way.db_migration.why" => {
-            "데이터를 변환하면 이전 구조로 복귀할 때 값이 유실될 수 있습니다."
+// Expand only catalog placeholders. Untrusted text remains a labelled, single-line
+// value even when it contains another placeholder or terminal controls.
+fn notice(locale: Locale, message: &MessageRef) -> String {
+    let Some(parts) = i18n::message(locale, message) else {
+        return message.key.as_str().to_owned();
+    };
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            Part::Literal(literal) => out.push_str(literal),
+            Part::Value(value) => out.push_str(&plain(&i18n::format_value(value))),
+            Part::Text(text) => {
+                out.push('[');
+                out.push_str(i18n::source_label(locale, text.origin));
+                out.push_str("] ");
+                out.push_str(&plain(&text.text));
+                if text.truncated {
+                    out.push('…');
+                }
+            }
         }
-        "one_way.db_migration.undo" => "역방향 마이그레이션과 백업 복원 가능 여부를 확인하세요.",
-        "one_way.public_api.why" => "기존 호출자가 이전 규격에 의존할 수 있습니다.",
-        "one_way.public_api.undo" => "이전 API와 호환되는 경로를 확인하세요.",
-        "one_way.dependency_major.why" => {
-            "주 버전이 달라지면 기존 코드와 호환되지 않을 수 있습니다."
-        }
-        "one_way.dependency_major.undo" => "이전 버전과 잠금 파일로 복구 가능한지 확인하세요.",
-        "one_way.data_format.why" => "기존 데이터의 형식이 달라집니다.",
-        "one_way.data_format.undo" => "기존 형식으로 역변환할 수 있는지 확인하세요.",
-        "one_way.auth_permission.why" => "인증 절차나 접근 권한이 변경됩니다.",
-        "one_way.auth_permission.undo" => "변경 전 권한 설정과 복구 절차를 확인하세요.",
-        "one_way.destructive_data.why" => "삭제한 데이터를 복구하지 못할 수 있습니다.",
-        "one_way.destructive_data.undo" => "백업과 복원 절차를 확인하세요.",
-        "one_way.license.why" => "배포 조건이 변경될 수 있습니다.",
-        "one_way.license.undo" => "기존 라이선스와 배포 기록을 확인하세요.",
-        "one_way.ci_release.why" => "빌드 및 배포 경로가 변경됩니다.",
-        "one_way.ci_release.undo" => "직전 배포 설정으로 되돌릴 수 있는지 확인하세요.",
-        other => other,
     }
-    .into()
+    out
 }
 
 // A package request targets a D id, not the card waiting for the package.
@@ -65,14 +64,31 @@ fn affected_card(item: &TodoItem) -> Option<&str> {
         })
 }
 
+fn ecosystem_label(ecosystem: Ecosystem) -> &'static str {
+    match ecosystem {
+        Ecosystem::Pypi => "PyPI",
+        Ecosystem::Npm => "npm",
+        Ecosystem::Crates => "crates.io",
+        Ecosystem::Go => "Go",
+        Ecosystem::System => "시스템",
+        _ => "생태계 미상",
+    }
+}
+
 fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     use TodoKind::*;
+    let fallback;
     let kind = match item.kind {
         ResumeAll => "전체 정지 해제",
         ResumePause => "일시정지 해제",
         ResumeScope => "범위 정지 해제",
         Unhold => "보류 검토",
-        PackageRequest => "패키지 요청",
+        PackageRequest => match item.package.as_ref().map(|request| request.change) {
+            Some(PackageChange::Add) => "패키지 추가 요청",
+            Some(PackageChange::Upgrade) => "패키지 버전 올림 요청",
+            Some(PackageChange::Remove) => "패키지 제거 요청",
+            _ => "패키지 요청",
+        },
         OneWayReview => "되돌리기 어려운 변경 검토",
         ProofFailed => "구동 증거 실패",
         HillclimbDecision => "실험 예산 결정",
@@ -88,13 +104,27 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         DecisionConfirm => "결정 확인",
         ArenaResult => "두 안 비교",
         LandingPending => "반영 대기",
-        _ => item.title.key.as_str(),
+        _ => {
+            fallback = notice(snapshot.modes.locale, &item.title);
+            fallback.as_str()
+        }
     };
     let mut title = plain(kind);
-    if let Some(text) = item.title.text_args.get("lineage") {
+    if let Some(request) = &item.package {
+        // Keep the typed ecosystem visible before potentially long worker text.
+        let name = item
+            .title
+            .text_args
+            .get("package")
+            .filter(|text| text.origin == TextOrigin::Worker)
+            .map_or(&request.name, |text| &text.text);
+        title.push_str(&format!(
+            " · {} · {}",
+            ecosystem_label(request.ecosystem),
+            plain(name)
+        ));
+    } else if let Some(text) = item.title.text_args.get("lineage") {
         title.push_str(&format!(" · {}", plain(&text.text)));
-    } else if let Some(Scalar::Str(name)) = item.title.args.get("name") {
-        title.push_str(&format!(" · {}", plain(name)));
     }
     let id = item
         .target
@@ -114,8 +144,8 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
                 .collect::<Vec<_>>()
                 .join(" · "),
         ));
-        fields.push(("위험", notice(flag.why.key.as_str())));
-        fields.push(("복구 확인", notice(flag.undo.key.as_str())));
+        fields.push(("위험", notice(snapshot.modes.locale, &flag.why)));
+        fields.push(("복구 확인", notice(snapshot.modes.locale, &flag.undo)));
         if let Some(note) = &flag.judge_note {
             fields.push(("판정 의견", plain(&note.text)));
         }
@@ -124,8 +154,9 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         fields.push((
             "요청",
             format!(
-                "{} · {} {}",
+                "{} · {} · {} {}",
                 plain(&package.card_id),
+                ecosystem_label(package.ecosystem),
                 plain(&package.name),
                 plain(package.version_spec.as_deref().unwrap_or(""))
             ),
@@ -314,20 +345,6 @@ fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow]) {
     board.jobs.sort_by_key(|j| !j.issue);
 }
 
-fn place_blocked(key: MessageKey) -> &'static str {
-    match key {
-        MessageKey::PlaceBlockedMemory => "메모리 부족",
-        MessageKey::PlaceBlockedCpu => "CPU 여유 부족",
-        MessageKey::PlaceBlockedDisk => "디스크 여유 부족",
-        MessageKey::PlaceBlockedLimit => "사용 한도 대기",
-        MessageKey::PlaceBlockedLoginHome => "로그인 환경 확인 필요",
-        MessageKey::PlaceBlockedSsh => "SSH 연결 확인 필요",
-        MessageKey::PlaceBlockedStaleSample => "자원 측정값 갱신 필요",
-        MessageKey::PlaceBlockedMergeQueue => "병합 대기열 확인 필요",
-        other => other.as_str(),
-    }
-}
-
 pub(super) fn project(snapshot: &Snapshot) -> Board {
     let all_stopped = snapshot.engine.stops.iter().any(|stop| stop.scope == "all");
     let stopped = matches!(
@@ -401,13 +418,16 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot) {
     rows.sort_by_key(|p| p.blocked_reason.is_none());
     for p in rows {
         let name = plain(&p.place);
-        let blocked = p.blocked_reason.as_ref().map(|r| r.key);
-        if let Some(key) = blocked
-            && seen.insert((p.place.as_str(), key))
+        let blocked = p.blocked_reason.as_ref();
+        if let Some(reason) = blocked
+            && seen.insert((p.place.as_str(), reason.key))
         {
-            places.push(format!("{name} · {}", place_blocked(key)));
+            places.push(format!(
+                "{name} · {}",
+                notice(snapshot.modes.locale, reason)
+            ));
         }
-        let note = if blocked == Some(MessageKey::PlaceBlockedStaleSample) {
+        let note = if blocked.is_some_and(|r| r.key == MessageKey::PlaceBlockedStaleSample) {
             "측정 만료 · 여유 미상".into()
         } else {
             host_memory(p.free_gib, p.pressure.as_deref())
@@ -497,7 +517,7 @@ mod tests {
             assert!(row.starts_with(id), "{row}");
             assert!(row.contains(&format!("결정 {}번", i + 1)));
         }
-        assert!(board.blockers[2].contains("패키지 요청"));
+        assert!(board.blockers[2].contains("패키지 추가 요청 · npm · leaflet"));
         assert!(board.blockers[2].contains("환경 대기"));
         assert!(
             board.decisions[2]
@@ -505,6 +525,133 @@ mod tests {
                 .iter()
                 .any(|(label, _)| *label == "관련 카드")
         );
+    }
+
+    #[test]
+    fn package_worker_text_is_display_only_and_keeps_the_typed_ecosystem() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut request = mock
+            .state()
+            .todo
+            .decide_now
+            .iter()
+            .find(|item| item.kind == TodoKind::PackageRequest)
+            .unwrap()
+            .clone();
+        request.title.text_args.insert(
+            "package".into(),
+            orch_contract::DisplayText::new("lib\u{202e}x\x07@^2 · C99999", TextOrigin::Worker),
+        );
+        let cases = [
+            (Ecosystem::Pypi, "PyPI", PackageChange::Add, "추가"),
+            (Ecosystem::Npm, "npm", PackageChange::Upgrade, "버전 올림"),
+            (
+                Ecosystem::Crates,
+                "crates.io",
+                PackageChange::Remove,
+                "제거",
+            ),
+            (Ecosystem::Go, "Go", PackageChange::Add, "추가"),
+            (
+                Ecosystem::System,
+                "시스템",
+                PackageChange::Upgrade,
+                "버전 올림",
+            ),
+        ];
+        assert_eq!(cases.len(), Ecosystem::ALL.len());
+        for (ecosystem, label, change, verb) in cases {
+            let package = request.package.as_mut().unwrap();
+            package.ecosystem = ecosystem;
+            package.change = change;
+            let row = decision(&request, mock.state());
+            assert_eq!(
+                row.title,
+                format!("패키지 {verb} 요청 · {label} · libx@^2 · C99999")
+            );
+            assert_eq!(row.subject, "C00017");
+            assert_eq!(
+                row.identity,
+                Some((request.item_id.clone(), request.version))
+            );
+            assert!(
+                row.fields
+                    .iter()
+                    .any(|(k, v)| *k == "요청" && v.contains(label))
+            );
+        }
+        request.title.text_args.get_mut("package").unwrap().origin = TextOrigin::Human;
+        let row = decision(&request, mock.state());
+        assert_eq!(row.title, "패키지 버전 올림 요청 · 시스템 · leaflet");
+        assert_eq!(row.subject, "C00017");
+    }
+
+    #[test]
+    fn auto_keeps_system_requests_visible_and_installed_packages_out_of_decisions() {
+        let mut mock = MockEngine::load("package_auto_logged").unwrap();
+        mock.advance(12.).unwrap();
+        let board = project(mock.state());
+        assert_eq!(mock.state().todo.fyi.len(), 1);
+        assert_eq!(board.decisions.len(), 1);
+        assert_eq!(
+            board.decisions[0].title,
+            "패키지 추가 요청 · 시스템 · libomp"
+        );
+        assert_eq!(board.decisions[0].subject, "C00015");
+    }
+
+    #[test]
+    fn localized_flags_keep_untrusted_arguments_and_blocker_reasons() {
+        use orch_contract::{DisplayText, Locale, MessageRef, OneWayFlag, OneWayKind, Scalar};
+        let mut snap = MockEngine::load("home_running").unwrap().state().clone();
+        let mut field = DisplayText::new("{field_to}", TextOrigin::Worker);
+        field.text.push('\u{202e}');
+        field.truncated = true;
+        let item = &mut snap.todo.decide_now[0];
+        item.one_way = vec![OneWayFlag {
+            kind: OneWayKind::DataFormat,
+            paths: vec!["file".into()],
+            why: MessageRef {
+                key: MessageKey::OneWayDataFormatWhy,
+                args: Default::default(),
+                text_args: [
+                    ("field_from".into(), field),
+                    (
+                        "field_to".into(),
+                        DisplayText::new("next", TextOrigin::Human),
+                    ),
+                ]
+                .into(),
+            },
+            undo: MessageRef {
+                key: MessageKey::OneWayDataFormatUndo,
+                args: [("cards".into(), Scalar::Int(7))].into(),
+                text_args: Default::default(),
+            },
+            judge_note: None,
+        }];
+        snap.places[0].blocked_reason = Some(MessageRef {
+            key: MessageKey::PlaceBlockedLimit,
+            args: Default::default(),
+            text_args: Default::default(),
+        });
+        for (locale, why, undo, reason) in [
+            (Locale::Ko, "저장 필드", "7장", "사용 한도 소진"),
+            (Locale::En, "stored field", "7", "Usage limit reached"),
+        ] {
+            snap.modes.locale = locale;
+            let d = decision(&snap.todo.decide_now[0], &snap);
+            let risk = &d.fields[1].1;
+            assert!(
+                risk.contains(why) && risk.contains("{field_to}") && risk.contains("next"),
+                "{risk}"
+            );
+            assert!(risk.contains(i18n::source_label(locale, TextOrigin::Worker)));
+            assert!(risk.contains(i18n::source_label(locale, TextOrigin::Human)));
+            assert!(risk.contains('…') && !risk.contains('\u{202e}'));
+            assert!(d.fields[2].1.contains(undo), "{:?}", d.fields);
+            assert!(project(&snap).blockers.iter().any(|s| s.ends_with(reason)));
+        }
     }
 
     #[test]
@@ -518,6 +665,8 @@ mod tests {
         snap.todo.decide_now = vec![request];
         let mut reason = snap.todo.decide_now[0].title.clone();
         reason.key = MessageKey::PlaceBlockedMemory;
+        reason.args.clear();
+        reason.text_args.clear();
         snap.places[0].blocked_reason = Some(reason);
         let board = project(&snap);
         // One unbound request, three issue cards and a host constraint.

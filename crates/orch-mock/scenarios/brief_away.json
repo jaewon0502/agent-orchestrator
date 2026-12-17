@@ -1,7 +1,7 @@
 {
   "about": "Coming back after 70 minutes: the engine writes an away briefing from events and the ledger with no model call and the screen shows one banner line, not a modal; b lists past briefings newest first, down to the goal-done briefing of G2, which landed yesterday; the briefing has what happened meanwhile (four merges with the hard-to-undo change marked, a three-strike hold that is also the most urgent decide-now item for the 1 button, the M1 preview, the M1 proof results with a flaky optional check and an unexercised transition, a new lesson, limit use and the verification share) and reading it sends briefing_mark_read, which lets the banner expire (DESIGN.md §26.6, U34).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

@@ -2,27 +2,28 @@
 //! checks).
 //!
 //! An event is one summary line: a kind, a level, subject ids and a small payload. Its
-//! payload is cleaned before it is stored: secrets masked (`redact`), control characters
-//! and ANSI sequences dropped, `<` and `>` turned into `‹` and `›`, and each string cut to
-//! [`PAYLOAD_STR_MAX`] characters.
+//! payload is cleaned before it is stored, as the reference cleans it (`session.clean_text`)
+//! for text in any script, Korean included: secrets masked (`redact`), ANSI sequences and
+//! control, format and private-use characters dropped, NFKC applied, `<` and `>` turned
+//! into `‹` and `›`, and each string cut to [`PAYLOAD_STR_MAX`] characters. Subject ids are
+//! read with ASCII digits only, where the reference's `\d` also takes other scripts' digits.
 //!
-//! The reference's cleaning (`session.clean_text`) also normalizes NFKC and drops Unicode
-//! format, private-use and unassigned characters, which needs Unicode tables this crate does
-//! not have yet. Until it does, [`emit`] cleans ASCII strings exactly as the reference does
-//! and refuses a payload holding any other string ([`EmitError::NotAscii`]) rather than
-//! store it cleaned differently. Subject ids are likewise read with ASCII digits only, where
-//! the reference's `\d` also takes other scripts' digits.
+//! Two keys of one payload object can be stored as the same key once they are masked and
+//! cleaned (`"k\u{1}"` and `"k"`, `"key"` and `"\u{ff4b}\u{ff45}\u{ff59}"`, two different
+//! tokens, two long keys cut alike). The reference then keeps the value of whichever comes
+//! later in its dict's order, so what it stores depends on the order the caller built the
+//! payload in, which a [`Map`] here does not keep. [`emit`] refuses such a payload
+//! ([`EmitError::KeyCollision`]) rather than store a value the reference might not have.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::sync::LazyLock;
 
 use orch_store::StoreError;
 use orch_store::Transaction;
 use orch_store::write::{self, IdKind, NewEvent};
-use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::clean::clean_text;
 use crate::redact;
 
 /// One payload string is cut to this many characters (P1a-DEFAULT: details live in logs).
@@ -121,8 +122,8 @@ pub enum EmitError {
     /// A subject key outside [`ID_SUBJECTS`] and [`NAME_SUBJECTS`], or a value of the wrong
     /// shape for its key (the key is named; the value is not).
     BadSubject(String),
-    /// A payload string that is not ASCII (see the module notes).
-    NotAscii,
+    /// Two keys of one payload object that are stored as the same key (see the module notes).
+    KeyCollision,
     Store(StoreError),
 }
 
@@ -131,9 +132,7 @@ impl fmt::Display for EmitError {
         match self {
             Self::UnknownKind(k) => write!(f, "unknown event kind {k:?}"),
             Self::BadSubject(k) => write!(f, "bad event subject {k:?}"),
-            Self::NotAscii => {
-                f.write_str("a non-ASCII event payload string needs the full cleaner")
-            }
+            Self::KeyCollision => f.write_str("two event payload keys clean to the same key"),
             Self::Store(e) => write!(f, "{e}"),
         }
     }
@@ -188,75 +187,64 @@ fn check_subjects(subjects: &BTreeMap<String, String>) -> Result<(), EmitError> 
     Ok(())
 }
 
-static ANSI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]")
-        .expect("the ANSI pattern")
-});
-
-/// `session._strip_controls` for ASCII text: ANSI sequences out, tab to space, other control
-/// characters out, newlines kept.
-fn strip_controls(text: &str) -> String {
-    ANSI.replace_all(text, "")
-        .chars()
-        .filter_map(|c| match c {
-            '\n' => Some('\n'),
-            '\t' => Some(' '),
-            c if c.is_ascii_control() => None,
-            c => Some(c),
-        })
-        .collect()
-}
-
-/// `session.clean_text` for ASCII text; `None` for any other text.
-#[must_use]
-pub fn clean_text_ascii(text: &str) -> Option<String> {
-    if !text.is_ascii() {
-        return None;
-    }
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    // NFKC leaves ASCII as it is.
-    let text = strip_controls(&strip_controls(&text));
-    let text = redact::redact(&text);
-    Some(text.replace('<', "\u{2039}").replace('>', "\u{203a}"))
-}
-
-fn clean_string(text: &str) -> Result<String, EmitError> {
-    let mut text = clean_text_ascii(text).ok_or(EmitError::NotAscii)?;
+fn clean_string(text: &str) -> String {
+    let mut text = clean_text(text);
     if text.chars().count() > PAYLOAD_STR_MAX {
-        text = text.chars().take(PAYLOAD_STR_MAX).collect();
+        text = crate::pystr::py_prefix(&text, PAYLOAD_STR_MAX).to_owned();
         text.push('\u{2026}');
     }
-    Ok(text)
+    text
 }
 
-/// `events._clean` (strings and keys cleaned and cut). Keys come in order, so when two keys
-/// clean to the same text the later one's value stays, as in the reference.
-fn clean(value: &Value) -> Result<Value, EmitError> {
-    Ok(match value {
-        Value::String(s) => Value::String(clean_string(s)?),
+/// `events._clean` (strings and keys cleaned and cut). [`clean_payload`] has already refused
+/// a payload with two keys that clean to the same text.
+fn clean(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(clean_string(s)),
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
-                out.insert(clean_string(k)?, clean(v)?);
+                out.insert(clean_string(k), clean(v));
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.iter().map(clean).collect::<Result<_, _>>()?),
+        Value::Array(items) => Value::Array(items.iter().map(clean).collect()),
         other => other.clone(),
-    })
+    }
+}
+
+/// Refuse a value in which two keys of one object are stored as the same key: masked, then
+/// cleaned and cut, as [`clean_payload`] stores keys.
+fn check_keys(value: &Value) -> Result<(), EmitError> {
+    match value {
+        Value::Object(map) => {
+            let mut stored = HashSet::with_capacity(map.len());
+            for (k, v) in map {
+                if !stored.insert(clean_string(&redact::redact(k))) {
+                    return Err(EmitError::KeyCollision);
+                }
+                check_keys(v)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => items.iter().try_for_each(check_keys),
+        _ => Ok(()),
+    }
 }
 
 /// The payload as [`emit`] stores it: secrets masked, then every string cleaned and cut.
 ///
 /// # Errors
-/// [`EmitError::NotAscii`] for a payload holding a non-ASCII string.
+/// [`EmitError::KeyCollision`] for a payload with two keys stored as the same key.
 pub fn clean_payload(payload: &Map<String, Value>) -> Result<Value, EmitError> {
-    clean(&redact::redact_obj(&Value::Object(payload.clone())))
+    let payload = Value::Object(payload.clone());
+    check_keys(&payload)?;
+    Ok(clean(&redact::redact_obj(&payload)))
 }
 
 /// Store one event in the caller's transaction and return its id ("E1", ...), so a state
 /// change and its event commit together. Nothing is stored, and no event number is used,
-/// when the kind, a subject or the payload is refused.
+/// when the kind or a subject is refused.
 ///
 /// # Errors
 /// [`EmitError`].
@@ -300,14 +288,5 @@ mod tests {
         assert!(is_config_name("claude.opus:1"));
         assert!(!is_config_name(""));
         assert!(!is_config_name("a b"));
-    }
-
-    #[test]
-    fn ascii_text_is_cleaned_as_the_reference_cleans_it() {
-        assert_eq!(
-            clean_text_ascii("a\x1b[31mred\x1b[0m\tb\r\nc<d>\x07").as_deref(),
-            Some("ared b\nc\u{2039}d\u{203a}")
-        );
-        assert_eq!(clean_text_ascii("\u{e9}"), None);
     }
 }

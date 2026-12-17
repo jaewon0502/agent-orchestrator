@@ -11,6 +11,10 @@
 //! Where the reference crashes (a bare `ValueError` from the run plan on an empty argv
 //! entry), the engine must refuse the file with `bad_argv` instead.
 //!
+//! Where the engine refuses a Jest or Vitest option on purpose that the reference lets
+//! through, the entry is in `FLAG_DEPARTURES` with the engine's refusal; everything else is
+//! still compared with the reference.
+//!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
@@ -18,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 
-use orch_engine::cards::{self as c, Code, IntakeError, Why};
+use orch_engine::cards::{self as c, Code, FlagRefusal, IntakeError, Why};
 use orch_engine::criteria::Refused;
 use orch_engine::model::{CardKind, CardSpec, Effect, Runner, kind_str};
 use serde_json::{Value, json};
@@ -56,6 +60,56 @@ fn arr(v: &Value) -> &Vec<Value> {
 
 fn strings(v: &Value) -> Vec<String> {
     arr(v).iter().map(|x| s(x).to_owned()).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Departures
+
+/// Why `refused_flag` departs from the reference, by id. Each Jest or Vitest entry sets the
+/// config file or rewrites snapshots, which would let a build card pass its own criteria
+/// without the tests it may not edit.
+const WHY: &[(&str, &str)] = &[
+    ("GA-3", "-c or -u with a value after ="),
+    ("GA-4", "-c with its value attached"),
+    ("GA-5", "-c in a cluster not all letters"),
+    ("GA-8", "-c or -u spelled with two dashes"),
+];
+
+/// (id, argv entry, the engine's refusal of it).
+type FlagDeparture = (&'static str, &'static str, fn(String) -> FlagRefusal);
+
+/// Jest and Vitest argv entries the engine refuses where the reference lets them through.
+const FLAG_DEPARTURES: &[FlagDeparture] = &[
+    ("GA-3", "-c=x.js", FlagRefusal::ConfigOrSnapshot),
+    ("GA-3", "-u=all", FlagRefusal::ConfigOrSnapshot),
+    ("GA-4", "-cx.js", FlagRefusal::ConfigOrSnapshot),
+    ("GA-4", "-c./x.js", FlagRefusal::ConfigOrSnapshot),
+    ("GA-4", "-c\u{2160}", FlagRefusal::ConfigOrSnapshot),
+    ("GA-5", "-xc=x.js", FlagRefusal::ConfigOrSnapshot),
+    ("GA-5", "-t5c", FlagRefusal::ConfigOrSnapshot),
+    ("GA-5", "-=c", FlagRefusal::ConfigOrSnapshot),
+    ("GA-8", "--c", FlagRefusal::ConfigOrSnapshot),
+    ("GA-8", "--c=x.js", FlagRefusal::ConfigOrSnapshot),
+    ("GA-8", "--u", FlagRefusal::ConfigOrSnapshot),
+];
+
+fn why(id: &str) -> &'static str {
+    WHY.iter().find(|(i, _)| *i == id).expect("a reason").1
+}
+
+fn flag_departure(runner: &str, arg: &str) -> Option<&'static FlagDeparture> {
+    if !matches!(runner, "jest" | "vitest") {
+        return None;
+    }
+    FLAG_DEPARTURES.iter().find(|(_, a, _)| *a == arg)
+}
+
+/// A refusal in a card file that only the engine makes (a `FLAG_DEPARTURES` entry).
+fn departed_refusal(e: &IntakeError) -> bool {
+    e.code == Code::ReportFlag
+        && FLAG_DEPARTURES
+            .iter()
+            .any(|(_, arg, engine)| e.why == Why::Flag(engine((*arg).to_owned())))
 }
 
 // ---------------------------------------------------------------------------
@@ -140,7 +194,7 @@ fn as_python_312(e: Value, text: &str) -> Value {
 fn card_files_match_python() {
     let python_312 = REFERENCE["python"] == json!([3, 12]);
     let files = arr(&REFERENCE["files"]);
-    let (mut ok, mut refused, mut crashed) = (0, 0, 0);
+    let (mut ok, mut refused, mut crashed, mut departed) = (0, 0, 0, 0);
     for (n, case) in files.iter().enumerate() {
         let text = s(&case["text"]);
         let got = c::parse_cards(text);
@@ -165,7 +219,10 @@ fn card_files_match_python() {
             ok += 1;
         } else {
             let want: Vec<Value> = arr(&case["errors"]).iter().map(reference_error).collect();
-            let errs = got.expect_err(&format!("case {n}: {text:?} must be refused"));
+            let mut errs = got.expect_err(&format!("case {n}: {text:?} must be refused"));
+            let before = errs.len();
+            errs.retain(|e| !departed_refusal(e));
+            departed += before - errs.len();
             let mut got: Vec<Value> = errs.iter().map(error_json).collect();
             if python_312 {
                 got = got.into_iter().map(|e| as_python_312(e, text)).collect();
@@ -175,19 +232,36 @@ fn card_files_match_python() {
         }
     }
     assert!(
-        ok > 1000 && refused > 2000 && crashed > 0,
-        "{ok} {refused} {crashed}"
+        ok > 1000 && refused > 2000 && crashed > 0 && departed > 0,
+        "{ok} {refused} {crashed} {departed}"
     );
 }
 
 #[test]
 fn refused_flags_match_python() {
+    let mut departed = std::collections::HashSet::new();
     for case in arr(&REFERENCE["flags"]) {
         let argv = strings(&case["argv"]);
         let index = usize::try_from(case["index"].as_u64().expect("index")).expect("index");
-        let got = c::refused_flag(s(&case["runner"]), &argv, index).map(|f| flag_ko(&f));
-        assert_eq!(got.as_deref(), case["out"].as_str(), "{case}");
+        let runner = s(&case["runner"]);
+        let got = c::refused_flag(runner, &argv, index);
+        if let Some(row) = flag_departure(runner, &argv[index]) {
+            let (id, arg, engine) = *row;
+            assert_eq!(
+                got,
+                Some(engine(arg.to_owned())),
+                "{id} ({}): {case}",
+                why(id)
+            );
+            assert!(case["out"].is_null(), "{id} no longer departs: {case}");
+            departed.insert((runner, arg));
+        } else {
+            let got = got.map(|f| flag_ko(&f));
+            assert_eq!(got.as_deref(), case["out"].as_str(), "{case}");
+        }
     }
+    // Every entry is a driver case under both runners.
+    assert_eq!(departed.len(), 2 * FLAG_DEPARTURES.len(), "{departed:?}");
 }
 
 #[test]

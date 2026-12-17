@@ -52,7 +52,7 @@ fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
             "accept-edits"
         };
         println!(
-            r#"{{"event":"init","init":{{"cwd":{cwd:?},"model":"test-model","version":"1.5.25","permission_mode":"{mode}","sandbox_available":true}}}}"#
+            r#"{{"event":"init","init":{{"cwd":{cwd:?},"model":"test-model","version":"1.5.25","permission_mode":"{mode}","tools":["view_file","write_to_file","run_command"],"sandbox_available":true}}}}"#
         );
     }
     Ok(())
@@ -102,6 +102,34 @@ fn review(claude: bool, prompt: &str) -> io::Result<&'static str> {
         println!(
             r#"{{"event":"step_update","step_update":{{"status":"done","tool_info":{{"name":"{tool}","parameters":{{"AbsolutePath":"{file}"}}}}}}}}"#
         );
+    }
+    // DN-26: read the file cut from the diff as recorded (claude 2.1.337 Read
+    // and its clean result, agy 1.5.25 read_file at DONE), with a call id.
+    // CUT_READ_EMPTY_ID sends an empty one (Claude's tool_use.id and
+    // tool_use_id "", agy's step_index ""); CUT_READ_STEP0 is agy's first
+    // step, index 0.
+    if prompt.contains("CUT_READ") {
+        let big = env::current_dir()?.join("zbig.txt");
+        assert!(big.is_file());
+        let (id, step) = if prompt.contains("CUT_READ_EMPTY_ID") {
+            ("", r#""""#)
+        } else if prompt.contains("CUT_READ_STEP0") {
+            ("cut-1", "0")
+        } else {
+            ("cut-1", "7")
+        };
+        if claude {
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Read","input":{{"file_path":{big:?}}}}}]}}}}"#
+            );
+            println!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","is_error":false}}]}}}}"#
+            );
+        } else {
+            println!(
+                r#"{{"event":"step_update","step_update":{{"step_index":{step},"state":"DONE","step_type":"tool","tool_info":{{"name":"read_file","parameters":{{"Path":{big:?}}}}}}}}}"#
+            );
+        }
     }
     Ok(if prompt.contains("FAIL_CASE") {
         r#"{"verdict":"FAIL","findings":[{"text":"Missing edge case","path":"notes.txt","severity":"high"}],"repro_tests":["assert False"]}"#
@@ -179,7 +207,7 @@ fn main() -> io::Result<()> {
     assert!(settings.starts_with(root));
     let config = fs::read_to_string(settings)?;
     if claude {
-        assert!(has("--safe-mode") && has("--strict-mcp-config"));
+        assert!(has("--safe-mode") && has("--strict-mcp-config") && has("--no-session-persistence"));
         assert_eq!(has("--restricted"), judge);
         assert_eq!(option("--permission-prompts"), "none");
         assert_eq!(
@@ -214,7 +242,18 @@ fn main() -> io::Result<()> {
         r#""event":"user""#
     }));
     assert!(!args.iter().any(|a| a.contains("Write notes.txt")));
+    if prompt.contains("NO_INIT") {
+        return Ok(());
+    }
     init(claude, judge, prompt.contains("BAD_INIT"))?;
+    if prompt.contains("DUPLICATE_INIT") {
+        init(claude, judge, false)?;
+    }
+    if prompt.contains("HANG") {
+        // Running: only a stop ends this turn before it answers.
+        fs::write(root.join("hanging"), "")?;
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
     if prompt.contains("AUTH_FAILURE") {
         if claude {
             println!(r#"{{"type":"assistant","error":"authentication_failed"}}"#);
@@ -225,8 +264,14 @@ fn main() -> io::Result<()> {
     }
     if prompt.contains("QUOTA") || prompt.contains("THROTTLED") {
         if claude {
+            // A plausible window resets within a month of now.
+            let reset = std::time::UNIX_EPOCH
+                .elapsed()
+                .map_err(io::Error::other)?
+                .as_secs()
+                + 3600;
             println!(
-                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":1950000000}}}}"#
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset}}}}}"#
             );
         } else {
             if prompt.contains("MAPPED_QUOTA") {
@@ -240,6 +285,33 @@ fn main() -> io::Result<()> {
     }
     if prompt.contains("TAMPER") {
         fs::write(settings, "{}")?;
+    }
+    if prompt.contains("EXAMPLE_TOKEN") {
+        let example = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(4));
+        if claude {
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"fixture {example} AKIAABCDEFGHIJKLMNOP"}}]}}}}"#
+            );
+        } else {
+            println!(
+                r#"{{"event":"step_update","step_update":{{"status":"done","text":"fixture {example} AKIAABCDEFGHIJKLMNOP"}}}}"#
+            );
+        }
+        eprintln!("example diagnostic {example} AKIAABCDEFGHIJKLMNOP");
+    }
+    if prompt.contains("LEAK_STDOUT") {
+        if claude {
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"leaked registered-secret-value-42"}}]}}}}"#
+            );
+        } else {
+            println!(
+                r#"{{"event":"step_update","step_update":{{"status":"done","text":"leaked registered-secret-value-42"}}}}"#
+            );
+        }
+    }
+    if prompt.contains("LEAK_STDERR") {
+        eprintln!("leaked registered-secret-value-42");
     }
     let report = if judge {
         review(claude, &prompt)?

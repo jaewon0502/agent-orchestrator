@@ -1,6 +1,10 @@
 //! One manager-provisioned ChatGPT login per active CLI (DESIGN.md §6.3, §7.2, §17.6).
 use crate::Failure;
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::fs::{
+    AtFlags, Mode, OFlags, RenameFlags, open, openat, renameat_with, statat, unlinkat,
+};
+use rustix::io::Errno;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -72,6 +76,8 @@ impl LoginLease {
         if !login.is_absolute() {
             return Err(Failure::InvalidHome);
         }
+        let resolved = login.canonicalize().map_err(|_| Failure::InvalidHome)?;
+        protect_personal_home(&resolved)?;
         let file = File::from(
             open(
                 login,
@@ -133,10 +139,30 @@ fn private(meta: &fs::Metadata) -> bool {
     meta.uid() == rustix::process::getuid().as_raw() && meta.mode() & 0o077 == 0
 }
 
-fn is_personal_home(login: &Path, home: &Path) -> bool {
-    [home, &home.join(".codex")]
-        .into_iter()
+/// The person's own Codex homes: `$HOME`, `$HOME/.codex` and the manager's own
+/// `$CODEX_HOME`. Without a known home directory nothing can be ruled out, so `None`.
+fn personal_homes(home: Option<PathBuf>, codex_home: Option<OsString>) -> Option<Vec<PathBuf>> {
+    let home = home.filter(|h| h.is_absolute())?;
+    let mut homes = vec![home.join(".codex"), home];
+    if let Some(codex) = codex_home.filter(|v| !v.is_empty()) {
+        homes.push(std::path::absolute(codex).ok()?);
+    }
+    Some(homes)
+}
+
+fn is_personal_home(login: &Path, homes: &[PathBuf]) -> bool {
+    homes
+        .iter()
         .any(|path| path == login || path.canonicalize().is_ok_and(|target| target == login))
+}
+
+fn protect_personal_home(login: &Path) -> Result<(), Failure> {
+    let homes = personal_homes(std::env::home_dir(), std::env::var_os("CODEX_HOME"))
+        .ok_or(Failure::InvalidLaunch)?;
+    if is_personal_home(login, &homes) {
+        return Err(Failure::InvalidLaunch);
+    }
+    Ok(())
 }
 
 pub(crate) fn valid_options(model: &str, effort: &str) -> bool {
@@ -183,6 +209,44 @@ pub(crate) const FIXED_ENV: [(&str, &str); 4] = [
     ("GIT_TERMINAL_PROMPT", "0"),
 ];
 
+/// Stage a complete private file and publish it without replacing any existing entry.
+/// All names are relative to the locked directory, even if a parent is renamed.
+fn install_config(
+    dir: &File,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<(), Failure> {
+    let name = "config.toml";
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => return Ok(()), // check_config validates the existing entry.
+        Err(Errno::NOENT) => {}
+        Err(_) => return Err(Failure::InvalidHome),
+    }
+    let mut nonce = [0; 8];
+    File::open("/dev/urandom")
+        .and_then(|mut rng| rng.read_exact(&mut nonce))
+        .map_err(|_| Failure::Io)?;
+    let temp = format!(".config.toml.{:016x}", u64::from_ne_bytes(nonce));
+    let mut file = File::from(
+        openat(
+            dir,
+            temp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| Failure::InvalidHome)?,
+    );
+    let result = match write(&mut file) {
+        Ok(()) => match renameat_with(dir, temp.as_str(), dir, name, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::EXIST) => Ok(()),
+            Err(_) => Err(Failure::InvalidHome),
+        },
+        Err(_) => Err(Failure::Io),
+    };
+    unlinkat(dir, temp.as_str(), AtFlags::empty()).map_err(|_| Failure::Io)?;
+    result
+}
+
 impl<'a> LaunchSpec<'a> {
     pub(crate) fn prepare(&'a self) -> Result<Prepared<'a>, Failure> {
         self.prepare_with_lease(None)
@@ -225,12 +289,12 @@ impl<'a> LaunchSpec<'a> {
             || self.login_home.is_symlink()
             || executable.starts_with(&workdir)
             || executable.starts_with(&login)
-            || std::env::home_dir().is_some_and(|home| is_personal_home(&login, &home))
         {
             return Err(Failure::InvalidLaunch);
         }
         let lease = if let Some(lease) = reservation {
             // The directory or its contents may have changed since admission.
+            protect_personal_home(&login)?;
             lease.check(&login)?;
             lease
         } else {
@@ -255,20 +319,7 @@ impl<'a> LaunchSpec<'a> {
 
 impl Prepared<'_> {
     fn ensure_config(&self) -> Result<(), Failure> {
-        // Create only in the directory we actually locked, even if a path
-        // component is renamed between validation and the write.
-        match openat(
-            &self.lease.0,
-            "config.toml",
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        ) {
-            Ok(file) => File::from(file)
-                .write_all(CONFIG.as_bytes())
-                .map_err(|_| Failure::Io)?,
-            Err(rustix::io::Errno::EXIST) => {}
-            Err(_) => return Err(Failure::InvalidHome),
-        }
+        install_config(&self.lease.0, |file| file.write_all(CONFIG.as_bytes()))?;
         self.check_launch()
     }
 
@@ -442,12 +493,101 @@ mod tests {
         fs::create_dir(&personal).unwrap();
         symlink(&home, &alias).unwrap();
         symlink(&personal, home.join(".codex")).unwrap();
-        assert!(is_personal_home(&home.canonicalize().unwrap(), &alias));
-        assert!(is_personal_home(&personal.canonicalize().unwrap(), &alias));
+        let homes = personal_homes(Some(alias.clone()), None).unwrap();
+        assert!(is_personal_home(&home.canonicalize().unwrap(), &homes));
+        assert!(is_personal_home(&personal.canonicalize().unwrap(), &homes));
         assert!(!is_personal_home(
             &root.path().canonicalize().unwrap(),
-            &alias
+            &homes
         ));
+    }
+
+    #[test]
+    fn the_managers_own_codex_home_is_protected_and_an_unknown_home_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("user");
+        let own = root.path().join("own-codex");
+        let alias = root.path().join("own-alias");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&own).unwrap();
+        symlink(&own, &alias).unwrap();
+        let own = own.canonicalize().unwrap();
+        let without = personal_homes(Some(home.clone()), None).unwrap();
+        assert!(!is_personal_home(&own, &without));
+        for codex_home in [own.clone(), alias] {
+            let homes = personal_homes(Some(home.clone()), Some(codex_home.into())).unwrap();
+            assert!(is_personal_home(&own, &homes));
+        }
+        // An empty variable is the same as an unset one.
+        let empty = personal_homes(Some(home.clone()), Some(OsString::new())).unwrap();
+        assert_eq!(empty.len(), 2);
+        assert!(personal_homes(None, None).is_none());
+        assert!(personal_homes(Some(PathBuf::from("relative")), None).is_none());
+    }
+
+    #[test]
+    fn a_failed_settings_write_leaves_no_partial_file_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let locked = File::open(dir.path()).unwrap();
+        let failing = |file: &mut File| {
+            file.write_all(&CONFIG.as_bytes()[..10])?;
+            Err(std::io::Error::other("disk full"))
+        };
+        assert_eq!(install_config(&locked, failing), Err(Failure::Io));
+        assert!(!config.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        // The next attempt installs the complete, private file.
+        let write = |file: &mut File| file.write_all(CONFIG.as_bytes());
+        assert_eq!(install_config(&locked, write), Ok(()));
+        assert_eq!(fs::read(&config).unwrap(), CONFIG.as_bytes());
+        let meta = config.symlink_metadata().unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+        // An existing file is never replaced.
+        fs::write(&config, "# person's settings").unwrap();
+        assert_eq!(install_config(&locked, write), Ok(()));
+        assert_eq!(fs::read(&config).unwrap(), b"# person's settings");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn installing_settings_stays_inside_the_reserved_directory_during_a_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("seat");
+        let moved = root.path().join("moved");
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        let meta = login.metadata().unwrap();
+        let lease = LoginLease::try_reserve(&login, (meta.dev(), meta.ino())).unwrap();
+        install_config(&lease.0, |file| {
+            fs::rename(&login, &moved)?;
+            fs::create_dir(&login)?;
+            file.write_all(CONFIG.as_bytes())
+        })
+        .unwrap();
+        assert_eq!(lease.check(&login), Err(Failure::InvalidHome));
+        assert_eq!(fs::read_dir(&login).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(moved.join("config.toml")).unwrap(),
+            CONFIG.as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_competing_config_wins_without_being_overwritten_or_leaving_a_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = File::open(dir.path()).unwrap();
+        let config = dir.path().join("config.toml");
+        install_config(&locked, |file| {
+            file.write_all(CONFIG.as_bytes())?;
+            assert!(!config.exists());
+            fs::write(&config, b"settings from another writer")
+        })
+        .unwrap();
+        assert_eq!(fs::read(config).unwrap(), b"settings from another writer");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
