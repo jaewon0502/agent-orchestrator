@@ -1,6 +1,6 @@
 # 별칭표 (DESIGN §4.1). routes.toml의 model 칸 별칭을 각 CLI가 받는 모델 이름으로 바꿉니다.
 # 코드에는 모델 이름이 없습니다. 모델을 바꿀 때는 이 파일만 고쳐 반영합니다.
-# vendor는 모델을 만든 회사("anthropic" | "google")로, 판정자 다양성(§8.4)에 씁니다.
+# vendor는 모델을 만든 회사("anthropic" | "google" | "openai")로, 판정자 다양성(§8.4)에 씁니다.
 
 [harness.claude.default]
 model = "opus"                     # Claude CLI 별칭
@@ -14,3 +14,9 @@ vendor = "anthropic"
 # P0-CONFIRM: agy가 보여 주는 Gemini 모델 이름을 적으세요. 비어 있으면 반영할 때 이 칸을 채우라고 알려 줍니다.
 model = ""
 vendor = "google"
+
+# Codex(ChatGPT 구독)를 쓸 때만 아래 주석을 풀고, codex가 받는 모델 이름을 적으세요.
+# routes.toml 예시의 model = "writer"가 이 별칭입니다. 비어 있으면 반영할 때 이 칸을 채우라고 알려 줍니다.
+# [harness.codex.writer]
+# model = ""
+# vendor = "openai"
