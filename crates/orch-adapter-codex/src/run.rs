@@ -12,10 +12,22 @@ use rustix::process::{
 };
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+type TurnSupervisor = fn(Command, Duration) -> std::io::Result<Command>;
+static TURN_SUPERVISOR: OnceLock<TurnSupervisor> = OnceLock::new();
+
+/// Install the host's process wrapper before starting any turns. The wrapper
+/// receives the prepared command and the time left after login. Login probes
+/// are never wrapped. Returns false if the host already installed a wrapper.
+#[must_use]
+pub fn install_turn_supervisor(supervisor: TurnSupervisor) -> bool {
+    TURN_SUPERVISOR.set(supervisor).is_ok()
+}
 
 /// Cooperative cancellation shared between the engine and one run. A cancelled run is
 /// stopped like a timed-out one (see [`Stop`]) and reports [`Failure::Timeout`]: the
@@ -217,7 +229,16 @@ impl LaunchSpec<'_> {
         let launch = self.prepare_with_lease(admission)?;
         login(&launch, until, cancel)?;
         // Keep the directory alive until pump has stopped and reaped the group.
-        let (command, _schema_dir) = launch.worker()?;
+        let (mut command, _schema_dir) = launch.worker()?;
+        if let Some(supervise) = TURN_SUPERVISOR.get() {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || cancel.is_cancelled() {
+                return Err(Failure::Timeout.into());
+            }
+            command = supervise(command, remaining).map_err(|_| Failure::Io)?;
+            // The observer and shutdown path must address the wrapper's group.
+            command.process_group(0);
+        }
         let mut turn = Turn::default();
         let mut rollout = Rollout::starting_now();
         let control = Control {
