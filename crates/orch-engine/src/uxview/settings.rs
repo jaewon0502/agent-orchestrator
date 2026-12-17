@@ -19,11 +19,17 @@
 //! `quota.save_order` offers the vendors with a subscription route connected. The contract has
 //! a label for `anthropic` and `google` only (`value.vendor.<vendor>`), so another vendor is
 //! not offered until it has one.
+//!
+//! [`change`] grades a `settings_set` with the same rows, so the modal a request meets is the
+//! grade its row showed. A `settings_set` takes one of its row's choices: another value, or a
+//! list or map key, is refused (`bad_request`, §27.5), and the confirm gate counts it as
+//! weakening ([`setting_change`]).
 
 use std::collections::BTreeMap;
 
 use orch_contract::{
-    MessageKey, MessageRef, RoleRouteView, Scalar, SettingKey, SettingOption, SettingRow,
+    ActionParams, MessageKey, MessageRef, RoleRouteView, Scalar, SettingChange, SettingKey,
+    SettingOption, SettingRow, SettingShape,
 };
 
 use crate::policy::schema::Policy;
@@ -352,10 +358,45 @@ pub fn setting_rows(inputs: &SettingsInputs<'_>) -> Vec<SettingRow> {
     ]
 }
 
+/// What setting `key` to `value` does (§23.3, §27.5 `settings_set`): the grade of that choice
+/// in the key's row, `weaken` as [`SettingChange::Weakens`] and `strengthen` or `neutral` as
+/// [`SettingChange::Neutral`]. `None` when `key` is a list or a map or its row does not offer
+/// `value`: the engine refuses that request.
+#[must_use]
+pub fn change(
+    inputs: &SettingsInputs<'_>,
+    key: SettingKey,
+    value: &Scalar,
+) -> Option<SettingChange> {
+    if key.shape() != SettingShape::Scalar {
+        return None;
+    }
+    let row = setting_rows(inputs).into_iter().find(|r| r.key == key)?;
+    let option = row.options.into_iter().find(|o| o.value == *value)?;
+    Some(if option.security == WEAKEN {
+        SettingChange::Weakens
+    } else {
+        SettingChange::Neutral
+    })
+}
+
+/// [`orch_contract::ConfirmState::setting`] for `params`: a `settings_set`'s [`change`], and
+/// [`SettingChange::Weakens`] for one the engine will refuse, so that it never asks for less
+/// than the human-only modal. Any other action changes no single value.
+#[must_use]
+pub fn setting_change(inputs: &SettingsInputs<'_>, params: &ActionParams) -> SettingChange {
+    match params {
+        ActionParams::SettingsSet { key, value } => {
+            change(inputs, *key, value).unwrap_or(SettingChange::Weakens)
+        }
+        _ => SettingChange::Neutral,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_contract::{ApprovalMode, LandingTarget, RunMode};
+    use orch_contract::{ApprovalMode, ConfirmNeed, ConfirmState, LandingTarget, RunMode};
 
     use crate::policy::schema::{ApiUseWhen, ArenaSetting, Guardrails, LocaleSetting};
 
@@ -593,6 +634,171 @@ mod tests {
         assert!(
             r.iter()
                 .all(|row| row.scope.is_none() && row.disabled_reason.is_none())
+        );
+    }
+
+    #[test]
+    fn a_change_has_the_grade_its_row_shows() {
+        let mut p = Policy::default();
+        p.credits.api_daily_cap_usd = 7.5;
+        p.quota.human_reserve_pct = 25;
+        p.seed.guardrails = Guardrails::Light;
+        p.run.mode = RunMode::Unattended;
+        let inputs = SettingsInputs {
+            policy: &p,
+            roles: &[],
+            vendors: &[],
+        };
+        let mut seen = 0;
+        for row in rows(&p, &[], &[]) {
+            if row.key.shape() != SettingShape::Scalar {
+                continue;
+            }
+            for o in &row.options {
+                let want = if o.security == WEAKEN {
+                    SettingChange::Weakens
+                } else {
+                    SettingChange::Neutral
+                };
+                assert_eq!(
+                    change(&inputs, row.key, &o.value),
+                    Some(want),
+                    "{:?} {:?}",
+                    row.key,
+                    o.value
+                );
+                seen += 1;
+            }
+        }
+        // Sixteen single-value rows; the cap and the reserve offer the value in force too.
+        assert_eq!(seen, 43);
+        use SettingKey as K;
+        let f = Scalar::Float;
+        assert_eq!(
+            change(&inputs, K::CreditsApiDailyCapUsd, &f(10.0)),
+            Some(SettingChange::Weakens)
+        );
+        assert_eq!(
+            change(&inputs, K::CreditsApiDailyCapUsd, &f(2.0)),
+            Some(SettingChange::Neutral)
+        );
+        assert_eq!(
+            change(&inputs, K::HumanReservePct, &Scalar::Int(0)),
+            Some(SettingChange::Weakens)
+        );
+        assert_eq!(
+            change(&inputs, K::SeedGuardrails, &s("off")),
+            Some(SettingChange::Weakens)
+        );
+        assert_eq!(
+            change(&inputs, K::SeedGuardrails, &s("strict")),
+            Some(SettingChange::Neutral)
+        );
+        assert_eq!(
+            change(&inputs, K::RunMode, &s("foreground")),
+            Some(SettingChange::Weakens)
+        );
+        assert_eq!(
+            change(&inputs, K::RunMode, &s("unattended")),
+            Some(SettingChange::Neutral)
+        );
+    }
+
+    #[test]
+    fn a_value_the_row_does_not_offer_is_no_change() {
+        let p = Policy::default();
+        // With a vendor and a route, so that the list and the map rows offer something.
+        let roles = [RoleRouteView {
+            role: "verify".into(),
+            order: vec!["claude-v".into()],
+            active: Vec::new(),
+            models: Vec::new(),
+            skipped: Vec::new(),
+            running_attempts: 0,
+        }];
+        let vendors = ["anthropic".to_string()];
+        let inputs = SettingsInputs {
+            policy: &p,
+            roles: &roles,
+            vendors: &vendors,
+        };
+        use SettingKey as K;
+        for (key, value) in [
+            // Not a step, and not the value in force.
+            (K::CreditsApiDailyCapUsd, Scalar::Float(7.0)),
+            // The right number in the wrong type.
+            (K::CreditsApiDailyCapUsd, Scalar::Int(5)),
+            (K::HumanReservePct, Scalar::Float(20.0)),
+            (K::PremiseReviewAfter, Scalar::Int(1)),
+            (K::UiLocale, s("fr")),
+            (K::AlertsDesktop, s("true")),
+            (K::RunMode, Scalar::Null),
+            // A list and a map take their own actions.
+            (K::QuotaSaveOrder, s("anthropic")),
+            (K::ParserPins, s("claude-v")),
+            (K::ParserPins, Scalar::Null),
+        ] {
+            assert_eq!(change(&inputs, key, &value), None, "{key:?} {value:?}");
+        }
+        assert_eq!(
+            change(&inputs, K::CreditsApiDailyCapUsd, &Scalar::Float(5.0)),
+            Some(SettingChange::Neutral)
+        );
+    }
+
+    #[test]
+    fn the_gate_asks_what_the_row_shows() {
+        let p = Policy::default();
+        let inputs = SettingsInputs {
+            policy: &p,
+            roles: &[],
+            vendors: &[],
+        };
+        let need = |params: ActionParams| {
+            let setting = setting_change(&inputs, &params);
+            params.confirm_need(ConfirmState {
+                setting,
+                ..ConfirmState::default()
+            })
+        };
+        let set = |key, value| ActionParams::SettingsSet { key, value };
+        use SettingKey as K;
+        assert_eq!(
+            need(set(K::CreditsApiDailyCapUsd, Scalar::Float(10.0))),
+            ConfirmNeed::HumanOnly
+        );
+        assert_eq!(
+            need(set(K::CreditsApiDailyCapUsd, Scalar::Float(2.0))),
+            ConfirmNeed::Enter
+        );
+        assert_eq!(
+            need(set(K::AllowApiFallback, Scalar::Bool(true))),
+            ConfirmNeed::HumanOnly
+        );
+        assert_eq!(need(set(K::UiLocale, s("ko"))), ConfirmNeed::Enter);
+        assert_eq!(need(set(K::Arena, s("off"))), ConfirmNeed::Enter);
+        assert_eq!(
+            need(set(K::RunMode, s("unattended"))),
+            ConfirmNeed::HumanOnly
+        );
+        // Refused when it runs: never less than the human-only modal before that.
+        assert_eq!(
+            need(set(K::CreditsApiDailyCapUsd, Scalar::Float(7.0))),
+            ConfirmNeed::HumanOnly
+        );
+        assert_eq!(
+            need(set(K::QuotaSaveOrder, s("google"))),
+            ConfirmNeed::HumanOnly
+        );
+        assert_eq!(
+            setting_change(
+                &inputs,
+                &ActionParams::SettingsSetList {
+                    key: K::QuotaSaveOrder,
+                    values: vec!["google".into()],
+                }
+            ),
+            SettingChange::Neutral
         );
     }
 }
