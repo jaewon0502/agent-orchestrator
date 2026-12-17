@@ -160,7 +160,8 @@ mod tests {
 
     #[test]
     fn a_value_that_is_there_changes_where_it_stands() {
-        let got = kept(TEMPLATE, "quota", "human_reserve_pct", &Value::Integer(20));
+        // The template holds a 20% reserve (§32.2): set it to 30.
+        let got = kept(TEMPLATE, "quota", "human_reserve_pct", &Value::Integer(30));
         let line = |t: &str| {
             t.lines()
                 .find(|l| l.starts_with("human_reserve_pct"))
@@ -169,11 +170,11 @@ mod tests {
         };
         assert_eq!(
             line(&got),
-            line(TEMPLATE).replacen("= 0 ", "= 20 ", 1),
+            line(TEMPLATE).replacen("= 20 ", "= 30 ", 1),
             "the comment stays"
         );
         assert_eq!(
-            got.replacen("= 20 ", "= 0 ", 1),
+            got.replacen("= 30 ", "= 20 ", 1),
             TEMPLATE,
             "nothing else moves"
         );
