@@ -17,3 +17,6 @@ orch-adapter-codex = { workspace = true }
 orch-client = { workspace = true }
 orch-engine = { workspace = true }
 orch-tui = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

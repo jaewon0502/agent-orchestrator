@@ -398,7 +398,15 @@ class World:
         return self.ok(m, "policy_apply", {"plan_hash": diff["plan_hash"]}, verified=True)
 
     def goal(self, m: Manager, prompt: str = "calc에 mul을 더한다") -> str:
-        return self.ok(m, "goal_add", {"repo": str(self.source), "prompt": prompt})["goal_id"]
+        """A goal that takes cards. The first goal imports the source repository, and on a
+        loaded machine the import can outlast goal_add's IMPORT_WAIT_S: the answer is then
+        "pending" and the goal is written when the import ends, so wait for it here (the
+        manager clock does not move). Tests of the pending answer call goal_add directly."""
+        res = self.ok(m, "goal_add", {"repo": str(self.source), "prompt": prompt})
+        gid = res["goal_id"]
+        if res.get("pending"):
+            self.drive(m, lambda: store.get_goal(m.conn, gid) is not None, timeout=30, step=0.0)
+        return gid
 
     def add_cards(self, m: Manager, goal_id: str, cards: list[dict[str, Any]]) -> list[str]:
         res = self.ok(

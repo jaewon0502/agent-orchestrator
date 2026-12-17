@@ -140,10 +140,28 @@ fn request<T: DeserializeOwned>(
             Ok(0) => return Err(offline(io::ErrorKind::WriteZero.into())),
             Ok(n) => remaining = &remaining[n..],
             Err(e) if retry(&e) => continue,
-            Err(e) => return Err(offline(e)),
+            Err(e) => {
+                // A full accept queue can send a refusal and close before hello is
+                // written. Only accept a pre-request refusal, never a success.
+                if op == "ux_hello"
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    )
+                    && let Ok(bytes) = read_reply(stream, deadline)
+                    && let Err(err) = decode::<Hello>(&bytes, "-")
+                    && (err.is_busy() || err == ClientError::AccessDenied)
+                {
+                    return Err(err);
+                }
+                return Err(offline(e));
+            }
         }
     }
+    decode(&read_reply(stream, deadline)?, id)
+}
 
+fn read_reply(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, ClientError> {
     let mut reply = Vec::new();
     let mut buf = [0; 8192];
     while reply.len() < MAX_LINE {
@@ -164,7 +182,7 @@ fn request<T: DeserializeOwned>(
             if end + 1 != n {
                 return Err(protocol());
             }
-            return decode(&reply, id);
+            return Ok(reply);
         }
     }
     Err(protocol())
@@ -236,9 +254,11 @@ fn decode<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, Cli
     match (reply.ok, reply.result, reply.error) {
         (true, Some(data), None) => Ok(data),
         (false, None, Some(err)) => Err(match err.code.as_str() {
-            "busy" => ClientError::Offline("engine busy".into()),
+            "busy" => ClientError::Offline(ClientError::BUSY_REASON.into()),
+            "too_large" => ClientError::ResponseTooLarge,
+            "internal" => ClientError::ServerInternal,
             "not_found" => ClientError::UnknownQuery("snapshot".into()),
-            "denied" => ClientError::Protocol("human socket access denied".into()),
+            "denied" => ClientError::AccessDenied,
             _ => protocol(),
         }),
         _ => Err(protocol()),
@@ -279,6 +299,28 @@ mod tests {
             "limits":[],"places":[],"goals":[],"cards":[],"todo":{"decide_now":[],"fyi":[]},
             "phase0":[],"recovery":null,"banners":[],"unread_briefings":0
         }})
+    }
+
+    // Close `peer` and wait until `stream` sees the hang-up. A test spawning a
+    // child at that moment hands it a copy of every descriptor until exec, so
+    // the socket can outlive the drop; meanwhile a write still succeeds and the
+    // client reads the queued reply as if the request had been answered.
+    fn hang_up(peer: UnixStream, stream: &UnixStream) {
+        drop(peer);
+        let deadline = Instant::now() + TIMEOUT;
+        let now = Timespec::try_from(Duration::ZERO).unwrap();
+        loop {
+            let mut fds = [PollFd::new(stream, PollFlags::IN)];
+            match poll(&mut fds, Some(&now)) {
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(err) => panic!("poll: {err}"),
+            }
+            if fds[0].revents().contains(PollFlags::HUP) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the peer never hung up");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     // A real listener exercises the connect path. Assert the complete request
@@ -408,6 +450,74 @@ mod tests {
             panic!("busy response misclassified")
         };
         assert!(!err.to_string().contains("sensitive"));
+    }
+
+    #[test]
+    fn a_peer_can_refuse_before_hello_but_cannot_fake_a_success() {
+        let busy = json!({"v":1,"id":"-","ok":false,"error":{
+            "code":"busy","message":{"key":"error.busy","args":{}}
+        }});
+        let mut crossed = busy.clone();
+        crossed["id"] = json!("other");
+        for (line, is_busy) in [(busy, true), (crossed, false), (hello(), false)] {
+            let (mut stream, mut peer) = UnixStream::pair().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            writeln!(peer, "{line}").unwrap();
+            hang_up(peer, &stream);
+            let Err(err) = request::<Hello>(
+                &mut stream,
+                Instant::now() + TIMEOUT,
+                "hello",
+                "ux_hello",
+                json!({}),
+            ) else {
+                panic!("a closed socket cannot acknowledge an unsent hello")
+            };
+            assert_eq!(err.is_busy(), is_busy);
+            assert!(matches!(err, ClientError::Offline(_)));
+        }
+    }
+
+    #[test]
+    fn denied_hello_drops_the_server_reason_even_before_a_write_completes() {
+        let denied = json!({"v":1,"id":"-","ok":false,"error":{
+            "code":"denied","message":{"key":"error.denied","args":{"reason":"private"}}
+        }});
+        assert_eq!(
+            serve(&[format!("{denied}\n")]).unwrap_err(),
+            ClientError::AccessDenied
+        );
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        writeln!(peer, "{denied}").unwrap();
+        hang_up(peer, &stream);
+        let err = request::<Hello>(
+            &mut stream,
+            Instant::now() + TIMEOUT,
+            "hello",
+            "ux_hello",
+            json!({}),
+        )
+        .err()
+        .expect("a pre-request denial");
+        assert_eq!(err, ClientError::AccessDenied);
+    }
+
+    #[test]
+    fn snapshot_refusals_are_distinct_from_malformed_replies() {
+        for (code, expected) in [
+            ("too_large", ClientError::ResponseTooLarge),
+            ("internal", ClientError::ServerInternal),
+            ("denied", ClientError::AccessDenied),
+            ("conflict", protocol()),
+            ("unrecognized", protocol()),
+        ] {
+            let line = json!({"v":1,"id":"snapshot","ok":false,"error":{
+                "code":code,"message":{"key":format!("error.{code}"),"args":{"info":"private"}}
+            }});
+            let reply = serve(&[format!("{}\n", hello()), format!("{line}\n")]);
+            assert_eq!(reply.unwrap_err(), expected);
+        }
     }
 
     #[test]

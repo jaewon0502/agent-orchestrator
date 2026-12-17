@@ -1,7 +1,7 @@
 {
   "about": "Screen 1 for an ML goal: hillclimb playbook (baseline, experiments, confirm) with local metric scoring, so the goal row carries the weak-metric-isolation badge; Enter confirms (DESIGN.md §25.2, §26.1).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

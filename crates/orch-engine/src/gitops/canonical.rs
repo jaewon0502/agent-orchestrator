@@ -166,6 +166,8 @@ pub enum Invalid {
     /// The canonical repository and the source would be inside one another.
     NestedRepository,
     ParentMissing(PathBuf),
+    /// A git tree path under acceptance checks is not valid UTF-8 and cannot be keyed unambiguously.
+    NonUtf8Path(OsString),
 }
 
 impl fmt::Display for Invalid {
@@ -183,6 +185,7 @@ impl fmt::Display for Invalid {
                 f.write_str("canonical repository must be outside the source repository")
             }
             Self::ParentMissing(p) => write!(f, "parent directory missing: {}", p.display()),
+            Self::NonUtf8Path(p) => write!(f, "non-UTF-8 path: {}", glob_text(p)),
         }
     }
 }

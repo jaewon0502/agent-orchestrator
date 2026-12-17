@@ -14,9 +14,10 @@
 //!   error (Python's fallback decoder for those names is single-byte).
 //! - No DTD: the caller refuses `<!DOCTYPE` and `<!ENTITY` before parsing, so only the five
 //!   predefined entities and character references exist.
-//! - Names from expat's own table ([`super::xml_names`]); a name holds at most one `:`, not
-//!   first or last, and the part after it starts like a name. Processing-instruction targets
-//!   hold none, and one spelled `xml` in any case is an error.
+//! - Names from the XML 1.0 fifth edition, as expat 2.11.0 checks them ([`super::xml_names`];
+//!   an older expat's own table is smaller). A name holds at most one `:`, not first or last,
+//!   and the part after it starts like a name. Processing-instruction targets hold none, and
+//!   one spelled `xml` in any case is an error.
 //! - Namespaces: `{uri}local` tags and attribute keys, `xmlns` attributes dropped, `xml`
 //!   bound in advance, and expat's errors (unbound prefix, an undeclared prefix, the reserved
 //!   prefixes and namespace names, a namespace name holding `}`, duplicate expanded names).
@@ -838,7 +839,9 @@ mod tests {
             "<a>\u{fffe}</a>",
             "<a b='1'c='2'/>",
             "<?xml version='1.0' encoding='ascii'?><a>\u{e9}</a>",
-            "<a\u{10000}/>",
+            "<\u{f0000}/>",
+            "<a\u{f0000}/>",
+            "<\u{300}/>",
         ] {
             assert!(parse(doc).is_err(), "{doc:?}");
         }
@@ -879,5 +882,19 @@ mod tests {
             parse(&doc).unwrap_err(),
             XmlError("expanded name limit exceeded")
         );
+    }
+
+    #[test]
+    fn takes_fifth_edition_names_outside_the_basic_plane() {
+        for doc in [
+            "<\u{10000}/>",
+            "<a\u{10000}/>",
+            "<a\u{effff}/>",
+            "<a\u{300}/>",
+            "<\u{370}/>",
+            "<a b\u{10000}='1'/>",
+        ] {
+            assert!(parse(doc).is_ok(), "{doc:?}");
+        }
     }
 }

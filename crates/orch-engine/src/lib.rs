@@ -29,3 +29,4 @@ pub mod router;
 pub mod sizing;
 pub mod state;
 pub mod testfiles;
+pub mod uxview;

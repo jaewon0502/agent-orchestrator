@@ -1,16 +1,16 @@
 //! Parity with the frozen Python reference (`src/orch/adapters/base.py`).
 //!
-//! The same cases go to the reference, through `parity/driver.py`, and to this crate's
+//! Captured answers from `parity/driver.py` cover this crate's
 //! helpers: version ranges, forced-upgrade lines, `--help` reading (the recorded help
 //! captures under `tests/fixtures` and made-up ones), workspace rule paths and the home path
 //! lists. Every answer must agree.
 //!
-//! A missing `python3` or an unimportable reference fails the test with the reason: it never
-//! skips.
+//! `realpath` follows Python 3.13 and later. Python 3.12, which CI also runs, resolves the
+//! rest of a path after a link loop differently (`loop//x`, `loop/../link`), so a loop case
+//! here must be one both versions answer alike, such as a loop link with a plain name after
+//! it.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use orch_harness::launch::{AuthCheckPoint, AuthConcurrency, Capability};
 use orch_harness::paths::{
@@ -27,36 +27,30 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn reference(cases: &[Value]) -> Vec<Value> {
-    let root = repo_root();
-    let mut child = Command::new("python3")
-        .arg("-I")
-        .arg(root.join("crates/orch-harness/tests/parity/driver.py"))
-        .arg(root.join("src"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("python3 must be on PATH for the parity test");
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        for c in cases {
-            writeln!(stdin, "{c}").unwrap();
-        }
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "reference driver failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let lines: Vec<Value> = String::from_utf8(out.stdout)
-        .unwrap()
+fn reference(cases: &[Value], root: &Path, captured: &str) -> Vec<Value> {
+    let answers: Vec<_> = captured
         .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
+        .map(|line| serde_json::from_str::<(String, Value)>(line).expect("frozen answer"))
         .collect();
-    assert_eq!(lines.len(), cases.len(), "one answer per case");
-    lines
+    assert_eq!(answers.len(), cases.len(), "one answer per input");
+    cases
+        .iter()
+        .zip(answers)
+        .map(|(case, (op, mut value))| {
+            assert_eq!(case["op"], op, "case order changed");
+            if matches!(op.as_str(), "secret_paths" | "toolchain_paths") {
+                for path in value.as_array_mut().expect("list of paths") {
+                    let relative = path
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("@TMP@/")
+                        .expect("fixture root");
+                    *path = json!(root.join(relative));
+                }
+            }
+            value
+        })
+        .collect()
 }
 
 fn leak(v: &[String]) -> &'static [&'static str] {
@@ -287,12 +281,21 @@ fn home_cases(tmp: &Path) -> Vec<Value> {
     ] {
         std::fs::create_dir_all(home.join(d)).unwrap();
     }
-    std::os::unix::fs::symlink(home.join("real_ssh"), home.join(".ssh")).unwrap();
-    std::os::unix::fs::symlink(home.join("tools"), home.join(".pyenv")).unwrap();
+    let link = |to: &Path, at: &str| std::os::unix::fs::symlink(to, home.join(at)).unwrap();
+    link(&home.join("real_ssh"), ".ssh");
+    link(&home.join("tools"), ".pyenv");
+    // Links whose targets do not exist: absolute with a missing parent, relative, a chain and
+    // a loop.
+    link(&tmp.join("vault/aws"), ".aws");
+    link(Path::new("../kube-later"), ".kube");
+    link(Path::new("docker-link"), ".docker");
+    link(Path::new("missing-docker"), "docker-link");
+    link(Path::new(".netrc"), ".netrc");
     let h = home.to_string_lossy().into_owned();
     let mut c = vec![
         json!({"op": "secret_paths", "home": h, "skip": [], "extra": []}),
         json!({"op": "secret_paths", "home": format!("{h}/./x/.."), "skip": [".claude", ".ssh"], "extra": [format!("{h}/id_ed25519"), format!("{h}/.ssh/key")]}),
+        json!({"op": "secret_paths", "home": h, "skip": [], "extra": [format!("{h}/.aws/credentials"), format!("{h}/.kube/../x"), format!("{h}/.netrc/y")]}),
     ];
     let path_env = format!(
         "{h}/tools/bin:/usr/bin::relative/bin:{h}/secret/bin:{h}:{h}/missing:{h}/.local/bin"
@@ -308,12 +311,23 @@ fn home_cases(tmp: &Path) -> Vec<Value> {
     c
 }
 
+fn all_cases(root: &Path) -> Vec<Value> {
+    let mut all = cases();
+    let direct = root.join("direct");
+    let alias = root.join("alias");
+    std::fs::create_dir(root.join("target")).unwrap();
+    std::os::unix::fs::symlink(root.join("target"), &alias).unwrap();
+    all.extend(home_cases(&direct));
+    all.extend(home_cases(&alias));
+    all
+}
+
 #[test]
 fn helpers_agree_with_the_reference() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut all = cases();
-    all.extend(home_cases(tmp.path()));
-    let want = reference(&all);
+    let real = tmp.path().canonicalize().unwrap();
+    let all = all_cases(&real);
+    let want = reference(&all, &real, include_str!("parity/answers.jsonl"));
     let mut bad = Vec::new();
     for (c, w) in all.iter().zip(&want) {
         let got = ours(c);
@@ -327,6 +341,43 @@ fn helpers_agree_with_the_reference() {
         bad.len(),
         all.len(),
         bad.join("\n")
+    );
+}
+
+/// A secret link whose target is made only later: the link and its target are both listed
+/// before the target exists, the same as after, as in the reference.
+#[test]
+fn a_secret_link_lists_its_target_before_the_target_exists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let target = root.join("vault/aws");
+    std::os::unix::fs::symlink(&target, home.join(".aws")).unwrap();
+    let case =
+        json!({"op": "secret_paths", "home": home.to_string_lossy(), "skip": [], "extra": []});
+    // The reference returns the same paths before and after the target exists.
+    let want = reference(
+        std::slice::from_ref(&case),
+        &root,
+        include_str!("parity/dangling.jsonl"),
+    );
+    let before = ours(&case);
+    assert_eq!(before, want[0]);
+    std::fs::create_dir_all(&target).unwrap();
+    let after = ours(&case);
+    assert_eq!(after, want[0]);
+    assert_eq!(before, after);
+    let listed = strs(&before);
+    let link = home.join(".aws").to_string_lossy().into_owned();
+    let real = target
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        listed.contains(&link) && listed.contains(&real),
+        "{listed:?}"
     );
 }
 

@@ -19,7 +19,7 @@ use super::worker_status::clean_text;
 use crate::model::{CardSpec, kind_str};
 use crate::router::same_model;
 
-use WorkerFailure::{Drift, PassWithHigh, Transient, Unverified};
+use WorkerFailure::{Drift, PassWithHigh, Transient, Unverified, VerifierError};
 
 /// Cleaned findings and reproductions. Reproductions are evidence only.
 pub type Details = (Vec<Value>, Vec<String>);
@@ -208,7 +208,7 @@ struct Finding {
 fn checked(text: &str, max: usize) -> Result<String, WorkerFailure> {
     let cleaned = clean_text(text);
     if cleaned.trim().is_empty() || text.chars().count() > max || cleaned.chars().count() > max {
-        return Err(Transient);
+        return Err(VerifierError);
     }
     Ok(cleaned)
 }
@@ -217,18 +217,18 @@ fn parse(text: &str, root: &Path) -> Result<(bool, Details), WorkerFailure> {
     // Typed deserialization rejects duplicate and unknown fields. Serde
     // also accepts tuples for structs and null for optional fields, which
     // the reference schema disallows.
-    let parsed: Submission = serde_json::from_str(text).map_err(|_| Transient)?;
+    let parsed: Submission = serde_json::from_str(text).map_err(|_| VerifierError)?;
     let pass = match parsed.verdict.as_str() {
         "PASS" => true,
         // There is no conditional fix yet: its fix list blocks the merge
         // and goes to the next attempt, as a FAIL does.
         "FAIL" | "PASS_CONDITIONAL" if !parsed.findings.is_empty() => false,
-        _ => return Err(Transient),
+        _ => return Err(VerifierError),
     };
     if parsed.findings.len() > 100 || parsed.repro_tests.len() > 20 {
-        return Err(Transient);
+        return Err(VerifierError);
     }
-    let shape: Value = serde_json::from_str(text).map_err(|_| Transient)?;
+    let shape: Value = serde_json::from_str(text).map_err(|_| VerifierError)?;
     if !shape.is_object()
         || shape["findings"].as_array().is_none_or(|items| {
             items
@@ -236,13 +236,13 @@ fn parse(text: &str, root: &Path) -> Result<(bool, Details), WorkerFailure> {
                 .any(|f| !f.is_object() || f.get("path").is_some_and(Value::is_null))
         })
     {
-        return Err(Transient);
+        return Err(VerifierError);
     }
     let mut findings = Vec::new();
     let mut high = false;
     for f in parsed.findings {
         if !matches!(f.severity.as_str(), "high" | "medium" | "low") {
-            return Err(Transient);
+            return Err(VerifierError);
         }
         high |= f.severity == "high";
         let mut finding = json!({"text":checked(&f.text, 4_000)?, "severity":f.severity});
@@ -257,7 +257,7 @@ fn parse(text: &str, root: &Path) -> Result<(bool, Details), WorkerFailure> {
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
             {
-                return Err(Transient);
+                return Err(VerifierError);
             }
             finding["path"] = json!(relative);
         }
@@ -411,10 +411,7 @@ pub fn run(
     if snapshot.fingerprint(false).map_err(|_| Drift)? != before {
         return Err(Drift);
     }
-    let response = reply.map_err(|e| match e {
-        Failure::Task => Transient,
-        Failure::Infra(f) => f,
-    })?;
+    let response = reply.map_err(refusal)?;
     let served_model = response.usage.served_model;
     if served_model
         .as_deref()
@@ -442,9 +439,18 @@ pub fn run(
     Ok((Verdict { pass, served_model }, details))
 }
 
+fn refusal(failure: Failure) -> WorkerFailure {
+    match failure {
+        Failure::Task => VerifierError,
+        Failure::Infra(f) => f,
+        Failure::Spent(failure, _) => refusal(*failure),
+    }
+}
+
 /// [`run`], also returning the usage the CLI reported when it answered. An answer that
 /// `run` then refuses (a changed snapshot, another model, a decision that does not parse)
-/// still spent its tokens, so its usage comes back with the error (§12).
+/// still spent its tokens, so its usage comes back with the error (§12), as does a turn
+/// the adapter refused after its CLI reported usage ([`Failure::Spent`]).
 pub fn run_measured(
     job: Review<'_>,
     summary: &str,
@@ -457,9 +463,11 @@ pub fn run_measured(
     let mut usage = None;
     let result = run(job, summary, workspace, |request| {
         let reply = invoke(request);
-        if let Ok(response) = &reply {
-            usage = Some(response.usage.clone());
-        }
+        usage = match &reply {
+            Ok(response) => Some(response.usage.clone()),
+            Err(Failure::Spent(_, spent)) => Some(spent.clone()),
+            Err(_) => None,
+        };
         reply
     });
     (result, usage)
@@ -493,7 +501,7 @@ mod tests {
             r#"{"verdict":"PASS","findings":[],"repro_tests":[" "]}"#,
             r#"["PASS",[],[]]"#,
         ] {
-            assert_eq!(parse(text, root), Err(Transient));
+            assert_eq!(parse(text, root), Err(VerifierError));
         }
         // judge.py DN-08: a well-formed PASS with a high finding is its own error.
         let contradicted =
@@ -519,12 +527,12 @@ mod tests {
         let mut reply = json!({"verdict":"PASS","findings":[],"repro_tests":[]});
         let item = json!({"text":"x","severity":"low"});
         reply["findings"] = json!(vec![item; 101]);
-        assert_eq!(parse(&reply.to_string(), root), Err(Transient));
+        assert_eq!(parse(&reply.to_string(), root), Err(VerifierError));
         reply["findings"] = json!([{"text":"x".repeat(4001),"severity":"low"}]);
-        assert_eq!(parse(&reply.to_string(), root), Err(Transient));
+        assert_eq!(parse(&reply.to_string(), root), Err(VerifierError));
         reply["findings"] = json!([]);
         reply["repro_tests"] = json!(vec!["try"; 21]);
-        assert_eq!(parse(&reply.to_string(), root), Err(Transient));
+        assert_eq!(parse(&reply.to_string(), root), Err(VerifierError));
     }
 
     #[test]
@@ -829,6 +837,80 @@ GIT binary patch\nliteral 5\nMcmZ?wbhEHbM\n\nliteral 0\nHcmV?d00001\n\n";
             }
             assert!(!location.exists());
             assert_eq!(fs::read_to_string(src.join("docs/a.txt")).unwrap(), "hello");
+        }
+    }
+
+    #[test]
+    fn a_turn_refused_after_it_reported_usage_keeps_that_usage_and_its_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(&dir.path().join("config"), GitOptions::default()).unwrap();
+        let repo = dir.path().join("source.git");
+        git.run(
+            &["init", "--bare", "-q", repo.to_str().unwrap()],
+            &Run::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &repo);
+        let src = dir.path().join("files");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "hello").unwrap();
+        let tree = git.collect_tree(&src, &CollectOpts::default()).unwrap();
+        let card = Card::new(
+            "C1",
+            "G1",
+            "R1",
+            "L1",
+            CardSpec::new("one", CardKind::Chore, "read", "review a"),
+            CardState::Judging,
+        );
+        let offering = Offering {
+            id: Offering::make_id("codex", "codex_chatgpt", "critic", Some("high")),
+            harness: "codex".into(),
+            route: "codex_chatgpt".into(),
+            model_alias: "critic".into(),
+            model: "m".into(),
+            effort: Some("high".into()),
+            model_vendor: "openai".into(),
+            limit_owner: "test".into(),
+        };
+        let workspace = Workspace {
+            rule_names: &[],
+            root_rule_names: &[],
+            refuse_links_into: vec![],
+        };
+        let spent = super::super::cli::Usage {
+            input: 100,
+            cache_read: 20,
+            output: 30,
+            ..Default::default()
+        };
+        let measured = |failure| Failure::Spent(Box::new(failure), spent.clone());
+        // The refusal is the boxed one, as if no usage had come with it; only the usage
+        // for the run's ledger row is new.
+        for (reply, refusal, usage) in [
+            (measured(Failure::Infra(Drift)), Drift, Some(&spent)),
+            (
+                measured(Failure::Infra(WorkerFailure::LimitUntil(9))),
+                WorkerFailure::LimitUntil(9),
+                Some(&spent),
+            ),
+            (measured(Failure::Task), VerifierError, Some(&spent)),
+            (Failure::Infra(Drift), Drift, None),
+        ] {
+            let review = Review {
+                git: &git,
+                card: &card,
+                goal_prompt: "Review a",
+                attempt_id: "a",
+                offering: &offering,
+                from_tree: &tree,
+                tree: &tree,
+                diff: b"diff --git a/a.txt b/a.txt\n+hello",
+                rubric: "rubric",
+            };
+            let (result, reported) = run_measured(review, "passed", &workspace, |_| Err(reply));
+            assert_eq!(result, Err(refusal));
+            assert_eq!(reported.as_ref(), usage);
         }
     }
 }

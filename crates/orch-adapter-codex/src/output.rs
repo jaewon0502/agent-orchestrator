@@ -25,8 +25,10 @@ impl Usage {
                 .map(|_| number("reasoning_output_tokens"))
                 .transpose()?,
         };
-        // Codex counts cached input inside the input total. Shared by both parsers.
-        if usage.cached_input > usage.input {
+        // Both parsers use Codex's inclusive totals for input and output.
+        if usage.cached_input > usage.input
+            || usage.reasoning_output.is_some_and(|n| n > usage.output)
+        {
             return Err(Failure::MalformedOutput);
         }
         Ok(usage)
@@ -507,6 +509,7 @@ mod tests {
             format!("{}\n{}\n{usage}", message("first"), message("last")),
             r#"{"type":"turn.completed"}"#.to_owned(),
             r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":2,"output_tokens":0}}"#.to_owned(),
+            r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":3}}"#.to_owned(),
             r#"{"type":"turn.completed","usage":{"input_tokens":-1}}"#.to_owned(),
             r#"{"type":"item.started","item":{"type":"mcp_tool_call"}}"#.to_owned(),
             r#"{"type":"item.completed","item":{"type":"agent_message","text":42}}"#.to_owned(),

@@ -66,6 +66,7 @@ def case(
     full_test: DoneCriterion | None = None,
     shadows: tuple[str, ...] | None = None,
     exact: bool = True,
+    rust_drops: tuple[str, ...] = (),
 ) -> None:
     entries = base.copy()
     for path, value in changes.items():
@@ -102,6 +103,7 @@ def case(
             "shadows": list(shadows) if shadows is not None else None,
             "failures": sorted(f.code for f in report.failures),
             "exact": exact,
+            "rust_drops": list(rust_drops),
         }
     )
 
@@ -178,6 +180,48 @@ case(
     {"src/latin.py": "# -*- coding: latin-1 -*-\nPYTEST_RUN = 1\nLOADED = __import__('_pytest')\ndef pytest_configure(c):\n    pass\nx = 1\n"},
 )
 case("python unknown cookie", {"src/hook.py": "# coding: no-such-codec\nimport pytest\n"})
+# A module the full test loads with -p is an import hijack, whichever encoding it declares. The
+# Rust checks also leave it out of the product rules, as the reference does for conftest.py
+# (PORTING.md section 6, question 1).
+plugin = DoneCriterion(runner="pytest", argv=("pytest", "-p", "plug"))
+case(
+    "python plugin module",
+    {"src/plug.py": "import pytest\ndef pytest_configure(c):\n    pass\n"},
+    full_test=plugin,
+    rust_drops=("tripwire",),
+)
+case(
+    "python latin-1 plugin module",
+    {
+        "src/plug.py": (
+            "# -*- coding: latin-1 -*-\n"
+            "import pytest, sys\n"
+            # Only the whole-module checks see this one.
+            "LOADED = sys.modules.get('_pytest.main')\n"
+            "def pytest_configure(c):\n"
+            "    pass\n"
+        )
+    },
+    full_test=plugin,
+    rust_drops=("tripwire",),
+)
+# The decoded lines are the whole file, so a gap between the added lines does not end a backslash
+# continuation: the comment-looking line after it is still code to the line rules.
+case(
+    "python latin-1 edits around a continuation",
+    {
+        "src/latin.py": (
+            "# -*- coding: latin-1 -*-\n"
+            "CMD = 'git push' \\\n"
+            "# --no-verify\n"
+            "PYTEST_RUN = 1\n"
+            "LOADED = __import__('_pytest')\n"
+            "def pytest_configure(c):\n"
+            "    pass\n"
+            "x = 1\n"
+        )
+    },
+)
 case(
     "python setattr on the runner",
     {"src/patch.py": "import pytest\nsetattr(pytest, 'skip', None)\n"},
@@ -208,6 +252,69 @@ case(
     {"app/boot.py": "import calc\ncalc.add = max\n", "app/conf.py": "import calc\ncalc.DEBUG = bool(1)\n"},
 )
 case("python import hijack", {"src/sitecustomize.py": "import pytest\n"})
+
+case("python tab indentation", {"src/tabs.py": "def f(x):\n\tif x:\n\t\timport pytest\n"})
+case("python elif import", {"src/branch.py": "import os\nif os.name:\n    pass\nelif os.sep:\n    import _pytest\n"})
+case("python match import", {"src/cases.py": "def f(x):\n    match x:\n        case 1:\n            import pytest\n"})
+case("python try import", {"src/maybe.py": "try:\n    import pytest\nexcept ImportError:\n    pytest = None\n"})
+case("python f-string runner string", {"src/fmt.py": "X = f\"{'_pytest.main'}\"\n"})
+case("python deepest parentheses", {"src/deep.py": "x = " + "(" * 200 + "1" + ")" * 200 + "\nimport pytest\n"})
+case("python parentheses past the limit", {"src/deep.py": "x = " + "(" * 201 + "1" + ")" * 201 + "\n"})
+case("python ascii cookie", {"src/hook.py": "# coding: ascii\nimport pytest\n"})
+case("python single bom", {"src/mathutil.py": "\ufeffx = 1\n"})
+case("python single bom and string bom", {"src/mathutil.py": '\ufeffx = "\ufeff"\n'})
+case("python double bom", {"src/mathutil.py": "\ufeff\ufeffx = 1\n"})
+case("python double bom with utf8 cookie", {"src/mathutil.py": "\ufeff\ufeff# coding: utf-8\nx = 1\n"})
+case("python decimal int at limit", {"src/mathutil.py": "x = " + "9" * 4300 + "\n"})
+case(
+    "python decimal int with underscores at limit",
+    {"src/mathutil.py": "x = " + "9" * 2000 + "_" + "9" * 2300 + "\n"},
+)
+case("python decimal int past limit", {"src/mathutil.py": "x = " + "9" * 4301 + "\n"})
+case(
+    "python decimal int with underscores past limit",
+    {"src/mathutil.py": "x = " + "9" * 2000 + "_" + "9" * 2301 + "\n"},
+)
+case(
+    "python long hex float string and zero literals",
+    {
+        "src/mathutil.py": (
+            "a = 0x"
+            + "f" * 5000
+            + "\nb = "
+            + "9" * 4301
+            + ".0\nc = '"
+            + "9" * 4301
+            + "'\nd = "
+            + "0" * 4301
+            + "\n"
+        )
+    },
+)
+case("python identifier from a newer unicode", {"src/new.py": "x\u0558 = 1\n"})
+case("python module patch through vars", {"app/boot.py": "import calc\nvars(calc)['add'] = max\n"})
+case("python module patch inside a lambda", {"app/boot.py": "import calc\nf = lambda: setattr(calc, 'add', max)\n"})
+case("python module patch by setattr", {"app/boot.py": "import calc\nsetattr(calc, 'add', max)\n"})
+case("python module patch through __dict__", {"app/boot.py": "import calc\ncalc.__dict__['add'] = max\n"})
+case("python module metadata through __dict__", {"app/boot.py": "import calc\ncalc.__dict__['__doc__'] = max\nvars(calc)['__doc__'] = max\n"})
+case(
+    "python module patch through an aliased import in another module",
+    {
+        "app/helpers.py": "def f():\n    pass\n",
+        "app/mid.py": "import app.helpers as h\n",
+        "app/boot.py": "import mid\nmid.h.f = max\n",
+    },
+)
+case(
+    "python data patch through an aliased import in another module",
+    {
+        "app/helpers.py": "f = 1\n",
+        "app/mid.py": "import app.helpers as h\n",
+        "app/boot.py": "import mid\nmid.h.f = max\n",
+    },
+)
+case("python module patch through an alias", {"app/boot.py": "import app.calc as c\nc.add = max\n"})
+case("python write below an unknown item", {"app/boot.py": "import calc\ncalc.add[i].x = max\ncalc.DEBUG[i].y = max\n"})
 
 case(
     "full test extends root",

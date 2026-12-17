@@ -268,7 +268,8 @@ pub fn banner() -> Banner {
         banner_id: "s".to_owned(),
         kind: "s".to_owned(),
         message: message_ref(),
-        expires_at: Some(1.5),
+        // Later than every test event: an expired banner leaves the snapshot (DESIGN.md §27.6).
+        expires_at: Some(1.0e10),
     }
 }
 
@@ -371,6 +372,14 @@ pub fn todo_item() -> TodoItem {
         premise_report: Some(premise_report()),
         one_way: vec![one_way_flag()],
         package: Some(package_request()),
+        proof: Some(proof_failed_ref()),
+    }
+}
+
+pub fn proof_failed_ref() -> ProofFailedRef {
+    ProofFailedRef {
+        bundle_id: "s".to_owned(),
+        milestone: Milestone::ALL[0],
     }
 }
 
@@ -1615,7 +1624,8 @@ pub fn peek_view() -> PeekView {
 pub fn raw_log_page() -> RawLogPage {
     RawLogPage {
         attempt_id: "s".to_owned(),
-        page: 1,
+        // Pages count from 0, so the only page of one is 0 (DESIGN.md §27.10).
+        page: 0,
         pages: 1,
         lines: vec![DisplayText::new("t", TextOrigin::Model)],
     }
@@ -2447,9 +2457,10 @@ pub fn check_every_type() {
     super::checks::check_struct::<ActionSpec>(&action_spec_query(), &["action", "copy", "params"]);
     super::checks::check_struct::<ActionSpec>(&action_spec_copy(), &["action", "query", "params"]);
     super::checks::check_struct::<PremiseReport>(&premise_report(), &[]);
+    super::checks::check_struct::<ProofFailedRef>(&proof_failed_ref(), &[]);
     super::checks::check_struct::<TodoItem>(
         &todo_item(),
-        &["premise_report", "one_way", "package"],
+        &["premise_report", "one_way", "package", "proof"],
     );
     super::checks::check_struct::<TodoBoard>(&todo_board(), &[]);
     super::checks::check_struct::<GoalStatus>(&goal_status(), &[]);

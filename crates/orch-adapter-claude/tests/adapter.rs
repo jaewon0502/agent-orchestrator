@@ -75,6 +75,7 @@ fn subscription_inherits_no_environment_route_or_additional_settings() {
     assert_eq!(launch.env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"], "1");
     assert_eq!(launch.env["DISABLE_AUTOUPDATER"], "1");
     assert_eq!(launch.stdin, Stdin::Pipe);
+    assert!(launch.argv.iter().any(|s| s == "--no-session-persistence"));
     assert!(launch.argv.iter().any(|s| s == "--safe-mode"));
     assert_eq!(option(&launch, "--setting-sources"), "");
     assert_eq!(option(&launch, "--permission-prompts"), "none");
@@ -122,6 +123,10 @@ fn subscription_inherits_no_environment_route_or_additional_settings() {
     }
     for (flag, code) in [
         ("--strict-mcp-config", "flag_strict_mcp_missing"),
+        (
+            "--no-session-persistence",
+            "flag_no_session_persistence_missing",
+        ),
         ("-p", "flag_print_missing"),
         ("--settings", "flag_missing"),
     ] {
@@ -180,8 +185,12 @@ fn the_spec_cannot_weaken_a_role_or_put_manager_files_in_the_worktree() {
         s.extra_settings.insert("env".into(), Value::Null);
     });
     let launch = ClaudeAdapter.build_launch(&spec(Role::R0)).unwrap();
+    assert!(launch.argv.iter().any(|s| s == "--no-session-persistence"));
     assert_eq!(option(&launch, "--tools"), "Read,Glob,Grep");
     assert!(settings(&launch)["permissions"]["allow"].is_null());
+    let mut broken = launch.clone();
+    broken.argv.retain(|v| v != "--no-session-persistence");
+    assert!(problem(&broken, "flag_no_session_persistence_missing"));
     let mut broken = launch.clone();
     broken.argv.retain(|v| v != "--restricted");
     assert!(problem(&broken, "flag_restricted_missing"));

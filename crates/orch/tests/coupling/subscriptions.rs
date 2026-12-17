@@ -3,7 +3,8 @@
 
 use super::codex::{Scratch, compile_fake, private_dir, repository};
 use WorkerFailure::{
-    AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, Transient, Unverified,
+    AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, SensitiveOutput, Transient,
+    Unverified, VerifierError,
 };
 use orch::verifier::ManagedJudge;
 use orch::workers::group::Group;
@@ -408,8 +409,8 @@ fn exercise(harness: &str) {
     assert_eq!(last.take(), (answered.clone(), true));
     assert_eq!(review("OUTSIDE"), Err(Drift));
     assert_eq!(review("WRITER_TOOL"), Err(Drift));
+    assert_eq!(review("PROSE_ONLY"), Err(VerifierError));
     for case in [
-        "PROSE_ONLY",
         "DUPLICATE_OBJECT",
         "DUPLICATE_STRING",
         "BAD_DENIALS",
@@ -432,6 +433,7 @@ fn exercise(harness: &str) {
     );
     let (verdict, _) = review_of("CUT_READ", &cut, &cut_diff).unwrap();
     assert!(verdict.pass);
+    assert_eq!(last.take(), (answered.clone(), true));
     if !claude {
         // agy's first step, index 0, is an id like any other.
         let (verdict, _) = review_of("CUT_READ_STEP0", &cut, &cut_diff).unwrap();
@@ -509,4 +511,170 @@ fn claude_managed_worker_and_blind_review() {
 #[test]
 fn gemini_managed_worker_and_blind_review() {
     exercise("agy");
+}
+
+#[test]
+fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
+    use orch_adapter_claude::ClaudeAdapter;
+    use orch_engine::manager::turn::{Login, Subscription};
+    use orch_engine::redact::Redactor;
+
+    let id = RandomState::new().hash_one(());
+    let root = Scratch(private_dir(
+        std::env::temp_dir().join(format!("orch-redact-{id:016x}")),
+    ));
+    let paths = StatePaths::new(private_dir(root.0.join("state")));
+    let account = private_dir(paths.root.join("account"));
+    private_dir(account.join(".claude"));
+    fs::write(paths.root.join("fixture-mode"), "ready").unwrap();
+    install(&paths, "claude", "2.1.337");
+    let workdir = private_dir(paths.root.join("work"));
+    let offering = Offering {
+        id: "claude.claude_plan.default.high".into(),
+        harness: "claude".into(),
+        route: "claude_plan".into(),
+        model_alias: "default".into(),
+        model: "test-model".into(),
+        effort: Some("high".into()),
+        model_vendor: "anthropic".into(),
+        limit_owner: "anthropic:subscription".into(),
+    };
+    let invoke = |prompt: &str, live: Option<Redactor>| {
+        let mut sub = Subscription::bind(
+            &paths,
+            "C1",
+            &offering,
+            ClaudeAdapter,
+            &account,
+            Login::Claude,
+            observe,
+        )
+        .unwrap()
+        .unwrap();
+        if let Some(redactor) = live {
+            sub = sub.with_redactor(redactor);
+        }
+        sub.invoke(Request {
+            workdir: &workdir,
+            offering: &offering,
+            effort: offering.effort.as_deref(),
+            prompt,
+            write_deny: &[],
+            timeout: std::time::Duration::from_secs(30),
+        })
+    };
+
+    // Unregistered example tokens on stdout and stderr do not abort R1 or R0 turns.
+    assert!(invoke("Write notes.txt EXAMPLE_TOKEN", None).is_ok());
+    let live = || Redactor::new(["registered-secret-value-42"], []).unwrap();
+    assert!(invoke("Write notes.txt EXAMPLE_TOKEN", Some(live())).is_ok());
+
+    // Plain and JSON-escaped registered secrets on stdout/stderr abort R1 with SensitiveOutput.
+    for case in ["LEAK_STDOUT", "LEAK_STDERR", "LEAK_JSON_ESCAPED"] {
+        assert!(
+            matches!(
+                invoke(&format!("Write notes.txt {case}"), Some(live())),
+                Err(Failure::Infra(SensitiveOutput))
+            ),
+            "R1 {case}"
+        );
+    }
+
+    // R0 judge path: allow pattern-only example tokens, block plain and JSON-escaped registered secrets.
+    let invoke_judge = |prompt: &str, live: Option<Redactor>| {
+        let mut sub = Subscription::bind(
+            &paths,
+            "C1",
+            &offering,
+            ClaudeAdapter,
+            &account,
+            Login::Claude,
+            observe,
+        )
+        .unwrap()
+        .unwrap();
+        if let Some(redactor) = live {
+            sub = sub.with_redactor(redactor);
+        }
+        sub.invoke_verifier(Request {
+            workdir: &workdir,
+            offering: &offering,
+            effort: offering.effort.as_deref(),
+            prompt,
+            write_deny: &[],
+            timeout: std::time::Duration::from_secs(30),
+        })
+    };
+    fs::write(workdir.join("notes.txt"), "new notes\n").unwrap();
+    fs::set_permissions(workdir.join("notes.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+    let judge_prompt =
+        |extra: &str| format!("from=goal from=diff from=check_summary +new notes passed {extra}");
+    assert!(invoke_judge(&judge_prompt("EXAMPLE_TOKEN"), Some(live())).is_ok());
+    for case in ["LEAK_STDOUT", "LEAK_STDERR", "LEAK_JSON_ESCAPED"] {
+        assert!(
+            matches!(
+                invoke_judge(&judge_prompt(case), Some(live())),
+                Err(Failure::Infra(SensitiveOutput))
+            ),
+            "R0 {case}"
+        );
+    }
+}
+
+#[test]
+fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
+    use orch_adapter_agy::{
+        AgyAdapter, finish_home, prepare_home, quota_headroom, usage_auth_error, usage_ready,
+    };
+    use orch_engine::manager::turn::{Google, Login, Subscription};
+
+    let id = RandomState::new().hash_one(());
+    let root = Scratch(private_dir(
+        std::env::temp_dir().join(format!("orch-agy-sigint-{id:016x}")),
+    ));
+    let paths = StatePaths::new(private_dir(root.0.join("state")));
+    let account = private_dir(paths.root.join("account"));
+    private_dir(private_dir(paths.root.join("agy-homes")).join("1"));
+    fs::write(paths.root.join("fixture-mode"), "ready").unwrap();
+    install(&paths, "agy", "1.5.25");
+    let workdir = private_dir(paths.root.join("work"));
+    let offering = Offering {
+        id: "agy.google_plan.default.high".into(),
+        harness: "agy".into(),
+        route: "google_plan".into(),
+        model_alias: "default".into(),
+        model: "test-model".into(),
+        effort: Some("high".into()),
+        model_vendor: "google".into(),
+        limit_owner: "google:subscription".into(),
+    };
+    let mut sub = Subscription::bind(
+        &paths,
+        "C1",
+        &offering,
+        AgyAdapter,
+        &account,
+        Login::Google {
+            slots: 1,
+            adapter: Google {
+                prepare: prepare_home,
+                finish: finish_home,
+                usage_ready,
+                usage_auth_error,
+                quota_headroom,
+            },
+        },
+        observe,
+    )
+    .unwrap()
+    .unwrap();
+    let result = sub.invoke(Request {
+        workdir: &workdir,
+        offering: &offering,
+        effort: offering.effort.as_deref(),
+        prompt: "Write notes.txt SIGINT_AUTH_WAIT",
+        write_deny: &[],
+        timeout: std::time::Duration::from_millis(1500),
+    });
+    assert!(matches!(result, Err(Failure::Infra(LoginRequired))));
 }

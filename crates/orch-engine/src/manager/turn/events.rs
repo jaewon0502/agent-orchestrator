@@ -320,6 +320,44 @@ fn unambiguous(line: &str, agy: bool) -> Result<(), WorkerFailure> {
     Ok(())
 }
 
+fn string_has_registered_secret(text: &str, live: &crate::redact::Redactor, depth: usize) -> bool {
+    if live.has_registered(&crate::clean::strip_controls(text)) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.starts_with(['{', '[', '"'])
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        return value_has_registered_secret(&parsed, live, depth - 1);
+    }
+    false
+}
+
+fn value_has_registered_secret(
+    value: &Value,
+    live: &crate::redact::Redactor,
+    depth: usize,
+) -> bool {
+    match value {
+        Value::String(s) => string_has_registered_secret(s, live, depth),
+        Value::Array(items) => items
+            .iter()
+            .any(|v| value_has_registered_secret(v, live, depth)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            string_has_registered_secret(k, live, depth)
+                || value_has_registered_secret(v, live, depth)
+        }),
+        _ => false,
+    }
+}
+
+pub(super) fn contains_registered_secret(text: &str, live: &crate::redact::Redactor) -> bool {
+    live.has_secrets() && string_has_registered_secret(text, live, 3)
+}
+
 #[derive(Default)]
 pub(super) struct Stream {
     pub initialized: bool,
@@ -382,6 +420,36 @@ impl Stream {
             }
         }
         Failure::Infra(error)
+    }
+
+    pub fn finish_error(
+        mut self,
+        adapter: &impl WorkerAdapter,
+        error: WorkerFailure,
+        stderr: &str,
+        headroom: impl FnOnce() -> Option<bool>,
+    ) -> Failure {
+        if error == Timeout {
+            if adapter.login_prompt(stderr) {
+                self.auth = true;
+            }
+            for event in adapter.parse_stderr(stderr) {
+                if let Err(e) = self.signal(event.body) {
+                    return Failure::Infra(e);
+                }
+            }
+            if let Some(reason) = self.refusal() {
+                return Failure::Infra(reason);
+            }
+            if adapter.harness() == "agy" && self.rate {
+                return Failure::Infra(match headroom() {
+                    Some(true) => WorkerFailure::AgyQuotaLeft,
+                    Some(false) => WorkerFailure::LimitReached,
+                    None => Transient,
+                });
+            }
+        }
+        self.failure(error)
     }
 
     fn tool(&mut self, launch: &Launch, tool: &ToolUse) -> Result<(), WorkerFailure> {
@@ -451,8 +519,9 @@ impl Stream {
         adapter: &impl WorkerAdapter,
         launch: &Launch,
         line: &str,
+        live: &crate::redact::Redactor,
     ) -> Result<(), WorkerFailure> {
-        if !crate::redact::find(line).is_empty() {
+        if contains_registered_secret(line, live) {
             return Err(WorkerFailure::SensitiveOutput);
         }
         for event in adapter.parse_stdout_line(line) {
@@ -469,6 +538,14 @@ impl Stream {
                 EventBody::ToolUse(tool) => self.tool(launch, &tool)?,
                 EventBody::ToolResult(done) => self.done(done)?,
                 EventBody::Result(result) => {
+                    if live.has_secrets()
+                        && result
+                            .structured
+                            .as_ref()
+                            .is_some_and(|v| value_has_registered_secret(v, live, 2))
+                    {
+                        return Err(WorkerFailure::SensitiveOutput);
+                    }
                     if result.structured.is_some() {
                         unambiguous(line, adapter.harness() == "agy")?;
                     }
@@ -543,6 +620,9 @@ impl Stream {
         stderr: &str,
         headroom: impl FnOnce() -> Option<bool>,
     ) -> Result<Response, Failure> {
+        if adapter.login_prompt(stderr) {
+            self.auth = true;
+        }
         for event in adapter.parse_stderr(stderr) {
             self.signal(event.body).map_err(Failure::Infra)?;
         }
@@ -1194,7 +1274,7 @@ mod tests {
         .map(|events| match judged(&launch, &events) {
             Ok(read) => Ok(read),
             Err(Failure::Infra(e)) => Err(Some(e)),
-            Err(Failure::Task) => Err(None),
+            Err(_) => Err(None),
         });
         let read = |paths: &[&str]| Ok((1, paths.iter().map(|p| p.to_string()).collect()));
         assert_eq!(
@@ -1255,7 +1335,7 @@ mod tests {
             .map(|events| match judged(&launch, &events) {
                 Ok(read) => Ok(read),
                 Err(Failure::Infra(e)) => Err(Some(e)),
-                Err(Failure::Task) => Err(None),
+                Err(Failure::Task | Failure::Spent(..)) => Err(None),
             })
         };
         // judge.files_read keys a call and a result only by a truthy id
@@ -1334,5 +1414,173 @@ mod tests {
                 "{resets:?}"
             );
         }
+    }
+
+    struct StubAdapter {
+        harness: &'static str,
+        stderr_events: Vec<ErrorKind>,
+        login_text: Option<&'static str>,
+    }
+
+    impl WorkerAdapter for StubAdapter {
+        fn capability(&self) -> &'static orch_harness::Capability {
+            unreachable!()
+        }
+
+        fn harness(&self) -> &'static str {
+            self.harness
+        }
+
+        fn encode_user_message(&self, _: &str) -> String {
+            String::new()
+        }
+
+        fn build_launch(
+            &self,
+            _: &orch_harness::LaunchSpec,
+        ) -> Result<Launch, orch_harness::LaunchError> {
+            unreachable!()
+        }
+
+        fn precheck(&self, _: &Launch) -> Vec<orch_harness::Problem> {
+            Vec::new()
+        }
+
+        fn parse_stdout_line(&self, _: &str) -> Vec<orch_harness::Event> {
+            Vec::new()
+        }
+
+        fn parse_stderr(&self, stderr: &str) -> Vec<orch_harness::Event> {
+            if stderr.is_empty() {
+                return Vec::new();
+            }
+            self.stderr_events
+                .iter()
+                .map(|&kind| orch_harness::Event {
+                    harness: self.harness.to_owned(),
+                    raw: None,
+                    body: EventBody::Error(ErrorEvent {
+                        kind,
+                        source: ErrorSource::Stderr,
+                        http_status: (kind == ErrorKind::RateLimit).then_some(429),
+                        message: String::new(),
+                    }),
+                })
+                .collect()
+        }
+
+        fn login_prompt(&self, text: &str) -> bool {
+            self.login_text.is_some_and(|needle| text.contains(needle))
+        }
+
+        fn check_init(&self, _: &orch_harness::Init, _: &Launch) -> Vec<orch_harness::Problem> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn live_stdout_allows_unregistered_example_tokens_and_blocks_registered_secrets() {
+        let adapter = StubAdapter {
+            harness: "claude",
+            stderr_events: Vec::new(),
+            login_text: None,
+        };
+        let launch = launch(Role::R1);
+        let example = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(4));
+        let repo_line =
+            format!(r#"{{"type":"assistant","text":"example {example} AKIAABCDEFGHIJKLMNOP"}}"#);
+
+        // Pattern-only example strings from repository files do not kill the turn.
+        let empty = crate::redact::Redactor::new([], []).unwrap();
+        let mut s = stream();
+        assert_eq!(s.line(&adapter, &launch, &repo_line, &empty), Ok(()));
+
+        // Even with an active registered secret, an unrelated example token is allowed.
+        let live = crate::redact::Redactor::new(["registered-live-secret-9999"], []).unwrap();
+        assert_eq!(s.line(&adapter, &launch, &repo_line, &live), Ok(()));
+
+        // Plain, ANSI-wrapped, JSON-escaped, and nested JSON-escaped registered secrets all abort.
+        let leaked = r#"{"type":"assistant","text":"leaked registered-live-secret-9999"}"#;
+        assert_eq!(
+            s.line(&adapter, &launch, leaked, &live),
+            Err(WorkerFailure::SensitiveOutput)
+        );
+        let json_escaped =
+            r#"{"type":"assistant","text":"leaked registered-live-\u0073ecret-9999"}"#;
+        assert_eq!(
+            s.line(&adapter, &launch, json_escaped, &live),
+            Err(WorkerFailure::SensitiveOutput)
+        );
+        let nested_escaped = r#"{"type":"result","structured_output":"{\"verdict\":\"FAIL\",\"findings\":[{\"text\":\"registered-live-\\u0073ecret-9999\"}]}"}"#;
+        assert_eq!(
+            s.line(&adapter, &launch, nested_escaped, &live),
+            Err(WorkerFailure::SensitiveOutput)
+        );
+        let ansi_leaked = "prefix \x1b[31mregistered-live-secret-9999\x1b[0m suffix";
+        assert_eq!(
+            s.line(&adapter, &launch, ansi_leaked, &live),
+            Err(WorkerFailure::SensitiveOutput)
+        );
+
+        // Storage/display redaction still masks the pattern-matched example token.
+        assert!(
+            crate::redact::redact(&repo_line).contains("[REDACTED:anthropic_api_key]")
+                && crate::redact::redact(&repo_line).contains("[REDACTED:aws_access_key_id]")
+        );
+    }
+
+    #[test]
+    fn timeout_stderr_classifies_account_refusals_even_after_tool_calls() {
+        let cases = [
+            (vec![ErrorKind::Quota], None, None, LimitReached),
+            (
+                vec![ErrorKind::Billing],
+                None,
+                None,
+                WorkerFailure::BillingBlocked,
+            ),
+            (vec![ErrorKind::RateLimit], None, Some(true), AgyQuotaLeft),
+            (vec![ErrorKind::RateLimit], None, Some(false), LimitReached),
+            (
+                Vec::new(),
+                Some("waiting for authentication"),
+                None,
+                LoginRequired,
+            ),
+            (vec![ErrorKind::Harness], None, None, Drift),
+            (
+                vec![ErrorKind::Harness],
+                Some("waiting for authentication"),
+                None,
+                Drift,
+            ),
+        ];
+        for (stderr_events, login_text, headroom, expected) in cases {
+            let adapter = StubAdapter {
+                harness: "agy",
+                stderr_events,
+                login_text,
+            };
+            let mut s = stream();
+            s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
+            let stderr = login_text.unwrap_or("AGY_ERROR");
+            let result = s.finish_error(&adapter, Timeout, stderr, || headroom);
+            assert!(
+                matches!(result, Failure::Infra(reason) if reason == expected),
+                "expected {expected:?}"
+            );
+        }
+        // Without account or login evidence on stderr, post-tool timeout remains Failure::Task.
+        let adapter = StubAdapter {
+            harness: "agy",
+            stderr_events: Vec::new(),
+            login_text: Some("waiting for authentication"),
+        };
+        let mut s = stream();
+        s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
+        assert!(matches!(
+            s.finish_error(&adapter, Timeout, "ordinary timeout", || None),
+            Failure::Task
+        ));
     }
 }

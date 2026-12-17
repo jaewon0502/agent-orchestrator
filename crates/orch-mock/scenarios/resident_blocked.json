@@ -1,7 +1,7 @@
 {
   "about": "Three independent chores run in one resident manager. The second worker reports missing_env with no changes. Only its card is held, with no strike or verdict. The other two attempts continue editing their own files (DN-17).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

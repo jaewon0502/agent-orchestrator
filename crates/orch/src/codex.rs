@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{
-    CodexAdapter, Failure as Refusal, LaunchSpec, LoginLease, Report, Role, RunFailure,
+    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, LoginLease, Report, Role, RunFailure,
+    Stop as CodexStop, Usage as Counts,
 };
 use orch_engine::manager::cli::{
     Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
@@ -203,18 +204,22 @@ impl Codex {
 
     fn invoke_role(&self, req: Request<'_>, role: Role) -> Result<Response, Failure> {
         let start = Instant::now();
+        let (cancel, stop) = match &self.group {
+            Some(group) => (group.cancel_handle(), group.stop_policy()),
+            None => (Cancel::new(), CodexStop::default()),
+        };
         self.run(
             req,
             role,
             || start.elapsed(),
             |spec, lease, prompt, remaining| {
-                spec.run_reserved(lease, prompt, remaining, |pid| {
+                spec.run_reserved_controlled(lease, prompt, remaining, &cancel, stop, |pid| {
                     // The leader leads its own group (process_group(0)), so its
                     // pid is the group id. Both guards drop before it is reaped.
-                    // No init check runs on Codex's `thread.started` in this
-                    // path, so the spawn after the launcher's checks is its start.
+                    // The adapter owns cancellation. Only the worker spawn after
+                    // the login checks counts as initialization for admission.
                     let entered = self.group.as_ref().and_then(|g| {
-                        let entered = g.enter(pid)?;
+                        let entered = g.enter_controlled(pid)?;
                         g.mark_initialized();
                         Some(entered)
                     });
@@ -225,6 +230,13 @@ impl Codex {
                         }),
                     };
                     (observed, entered)
+                })
+                .map(|report| Report {
+                    text: report.text.into_untrusted(),
+                    usage: report.usage,
+                    rollout_usage: report.rollout_usage,
+                    limits: report.limits,
+                    rollout_reports_chatgpt: report.rollout_reports_chatgpt,
                 })
             },
         )
@@ -281,7 +293,10 @@ impl Codex {
                 // HomeBusy precedes any process launch. Never replay a turn
                 // on another seat after an execution failure.
                 Err(e) if e.reason == Refusal::HomeBusy && selected.is_none() => continue,
-                Err(e) => return Err(classify(e)),
+                // The worker matches the failure before saving a stopped turn's
+                // partial tree. Only judge refusals carry usage to the ledger.
+                Err(e) if matches!(role, Role::WorkspaceWrite) => return Err(classify(e)),
+                Err(e) => return Err(refused(e)),
             }
         }
         Err(Failure::Infra(Transient))
@@ -309,27 +324,51 @@ impl Adapter for Codex {
     }
 }
 
+// Reasoning is part of output, and this CLI has no evidence of the serving model.
+// Each count must fit the ledger's columns, SQLite INTEGERs written as i64: a
+// larger one is no measurement of a real turn, and no row could hold it.
+fn counts(u: Counts) -> Option<Usage> {
+    let stored = |n: u64| i64::try_from(n).is_ok().then_some(n);
+    Some(Usage {
+        input: stored(u.input.checked_sub(u.cached_input)?)?,
+        cache_read: stored(u.cached_input)?,
+        output: stored(u.output)?,
+        ..Usage::default()
+    })
+}
+
 fn response(report: Report) -> Result<Response, Failure> {
-    let mut usage = Usage::default();
-    // Report.usage already falls back to rollout totals. Reasoning is part
-    // of output, and this CLI has no evidence of the serving model. A CLI
-    // that reports no usage leaves every count at 0, as the reference
-    // records it (`attempt.py` and `_record_judge_run` write 0 for no usage);
-    // the ledger's token columns are NOT NULL and cannot say "not reported".
-    if let Some(u) = report.usage {
-        usage.input = u
-            .input
-            .checked_sub(u.cached_input)
-            .ok_or(Failure::Infra(Drift))?;
-        usage.cache_read = u.cached_input;
-        usage.output = u.output;
-    }
+    // Report.usage already falls back to rollout totals. A CLI that reports
+    // no usage leaves every count at 0, as the reference records it
+    // (`attempt.py` and `_record_judge_run` write 0 for no usage); the
+    // ledger's token columns are NOT NULL and cannot say "not reported".
+    // Counts that cannot be measured (cached input past input, or a count
+    // the ledger cannot hold) refuse the answer as drift, as `CliWorker` and
+    // the stream-json turn refuse an answer whose usage has no ledger row.
+    let usage = match report.usage {
+        Some(u) => counts(u).ok_or(Failure::Infra(Drift))?,
+        None => Usage::default(),
+    };
     Ok(Response {
         message: report.text,
         usage,
         // Codex reports no file reads (DN-26).
         files_read: Default::default(),
     })
+}
+
+// RunFailure.usage is only stdout's turn.completed, never rollout totals.
+// Take it before classifying so a refused judge run's ledger row has the
+// tokens, as judge.py keeps `final.usage` on every started outcome. Counts
+// that cannot be measured leave the plain refusal, so a started judge run
+// still gets its one 0-token row (verifier.rs `spent`).
+fn refused(err: RunFailure) -> Failure {
+    let usage = err.usage.and_then(counts);
+    let failure = classify(err);
+    match usage {
+        Some(usage) => Failure::Spent(Box::new(failure), usage),
+        None => failure,
+    }
 }
 
 fn classify(err: RunFailure) -> Failure {
@@ -355,7 +394,7 @@ fn classify(err: RunFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_adapter_codex::{Limit, Usage as Counts};
+    use orch_adapter_codex::Limit;
     use std::fs;
     use std::hash::{BuildHasher, RandomState};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
@@ -605,6 +644,119 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_keeps_its_reason_and_only_the_judge_reports_the_counts() {
+        let f = Fixture::new();
+        let binding = f.bind();
+        let refuse = |role, reason: Refusal, usage| {
+            binding.run(
+                f.request(),
+                role,
+                || Duration::ZERO,
+                |_, _, _, _| {
+                    Err(RunFailure {
+                        usage,
+                        ..reason.into()
+                    })
+                },
+            )
+        };
+        let counts = Some(Counts {
+            input: 12,
+            cached_input: 5,
+            output: 4,
+            reasoning_output: Some(2),
+        });
+        let spent = Usage {
+            input: 7,
+            cache_read: 5,
+            output: 4,
+            ..Usage::default()
+        };
+        assert!(matches!(
+            refuse(Role::WorkspaceWrite, Refusal::Timeout, counts),
+            Err(Failure::Infra(Timeout))
+        ));
+        assert!(matches!(
+            refuse(Role::ReadOnly, Refusal::Timeout, counts),
+            Err(Failure::Spent(failure, usage))
+                if usage == spent && matches!(*failure, Failure::Infra(Timeout))
+        ));
+        assert!(matches!(
+            refuse(Role::ReadOnly, Refusal::Drift, counts),
+            Err(Failure::Spent(failure, usage))
+                if usage == spent && matches!(*failure, Failure::Infra(Drift))
+        ));
+        assert!(matches!(
+            refuse(Role::ReadOnly, Refusal::TaskFailed, counts),
+            Err(Failure::Spent(failure, usage))
+                if usage == spent && matches!(*failure, Failure::Task)
+        ));
+        assert!(matches!(
+            refuse(Role::ReadOnly, Refusal::Drift, None),
+            Err(Failure::Infra(Drift))
+        ));
+    }
+
+    // Team B's #146 review: a count past the ledger's i64 range cannot be written, so
+    // a refused judge run that carried one lost its only ledger row.
+    #[test]
+    fn only_counts_the_ledger_can_hold_are_measured() {
+        const MAX: u64 = i64::MAX.unsigned_abs();
+        let usage = |(input, cache_read, output)| Usage {
+            input,
+            cache_read,
+            output,
+            ..Usage::default()
+        };
+        // The CLI's inclusive (input, cached input, output), and the disjoint counts
+        // measured from them: input after cache, the cache read and the output, each
+        // at the edge and one past it. Raw input above the edge is fine.
+        for ((input, cached_input, output), measured) in [
+            ((MAX + 5, 5, 4), Some((MAX, 5, 4))),
+            ((MAX + 6, 5, 4), None),
+            ((MAX, MAX, 4), Some((0, MAX, 4))),
+            ((MAX + 1, MAX + 1, 4), None),
+            ((12, 5, MAX), Some((7, 5, MAX))),
+            ((12, 5, MAX + 1), None),
+            ((u64::MAX, 0, 4), None),
+        ] {
+            let counts = Counts {
+                input,
+                cached_input,
+                output,
+                reasoning_output: Some(2),
+            };
+            let measured = measured.map(usage);
+            let refusal = refused(RunFailure {
+                usage: Some(counts),
+                ..Refusal::TaskFailed.into()
+            });
+            // Out of range, the plain classified refusal: the verifier gives a started
+            // run its 0-token row, as for a turn that reported nothing.
+            match &measured {
+                Some(spent) => assert!(matches!(
+                    refusal,
+                    Failure::Spent(failure, usage)
+                        if usage == *spent && matches!(*failure, Failure::Task)
+                )),
+                None => assert!(matches!(refusal, Failure::Task)),
+            }
+            // An answer with such counts is drift, as one with cached input past input.
+            let answer = response(Report {
+                text: String::new(),
+                usage: Some(counts),
+                rollout_usage: None,
+                limits: vec![],
+                rollout_reports_chatgpt: false,
+            });
+            match &measured {
+                Some(spent) => assert!(matches!(answer, Ok(r) if r.usage == *spent)),
+                None => assert!(matches!(answer, Err(Failure::Infra(Drift)))),
+            }
+        }
+    }
+
+    #[test]
     fn split_cached_input_and_use_only_exhausted_windows_for_reset() {
         let report = |cached_input| Report {
             text: String::new(),
@@ -645,5 +797,88 @@ mod tests {
             classify(Refusal::TaskFailed.into()),
             Failure::Task
         ));
+    }
+
+    #[test]
+    fn cancelling_during_login_aborts_promptly_and_never_spawns_worker() {
+        for delayed_success in [false, true] {
+            let f = Fixture::new();
+            let started = f.root.join("login-started");
+            let release = f.root.join("login-release");
+            let exec_ran = f.root.join("exec-ran");
+            let script = if delayed_success {
+                // Wait for an explicit release file written only after `group.stop()`, so
+                // ordering is deterministic regardless of CI load.
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  : > '{}'\n  while [ ! -f '{}' ]; do sleep 0.01; done\n  printf 'Logged in using ChatGPT\\n'\n  exit 0\nfi\n: > '{}'\nexit 0\n",
+                    started.display(),
+                    release.display(),
+                    exec_ran.display()
+                )
+            } else {
+                // A stalled login probe must end promptly instead of waiting out the turn timeout.
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  : > '{}'\n  exec sleep 30\nfi\n: > '{}'\nexit 0\n",
+                    started.display(),
+                    exec_ran.display()
+                )
+            };
+            fs::write(&f.exe, script).unwrap();
+            fs::set_permissions(&f.exe, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let group = Arc::new(Group::with_graces(
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+            ));
+            let mut binding = Codex::new(&f.exe, &f.route, &f.seats[..1])
+                .unwrap()
+                .with_group(Arc::clone(&group))
+                .try_reserve_home()
+                .unwrap()
+                .expect("reserved seat");
+            let work = f.work.clone();
+            let route = f.route.clone();
+            let started_at = Instant::now();
+            let handle = std::thread::spawn(move || {
+                binding.invoke(Request {
+                    workdir: &work,
+                    offering: &route,
+                    effort: Some("medium"),
+                    prompt: "task",
+                    write_deny: &[],
+                    timeout: Duration::from_secs(4),
+                })
+            });
+
+            let wait_until = Instant::now() + Duration::from_secs(3);
+            while !started.exists() {
+                assert!(Instant::now() < wait_until, "login probe did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            group.stop();
+            if delayed_success {
+                fs::write(&release, "").unwrap();
+            }
+            let result = handle.join().unwrap();
+            let elapsed = started_at.elapsed();
+
+            assert!(
+                matches!(result, Err(Failure::Infra(Timeout))),
+                "expected Timeout for delayed_success={delayed_success}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "cancellation waited too long: {elapsed:?}"
+            );
+            assert_eq!(group.take_spawned(), None);
+            assert!(!exec_ran.exists(), "worker exec should never have spawned");
+            assert!(
+                Codex::new(&f.exe, &f.route, &f.seats[..1])
+                    .unwrap()
+                    .has_free_home()
+                    .unwrap(),
+                "seat lease must be released after cancelled login"
+            );
+        }
     }
 }
