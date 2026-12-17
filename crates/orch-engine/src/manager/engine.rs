@@ -81,6 +81,7 @@ pub struct Engine<'a> {
     pub(super) git: &'a Canonical,
     pub(super) offerings: &'a [Offering],
     pub(super) verifiers: &'a [Offering],
+    pub(super) all_offerings: &'a [Offering],
     pub(super) worker: &'a mut dyn Worker,
     pub(super) checker: Option<&'a mut dyn Checker>,
     pub(super) judge: Option<&'a mut dyn Judge>,
@@ -123,6 +124,7 @@ impl<'a> Engine<'a> {
             git,
             offerings,
             verifiers: offerings,
+            all_offerings: &[],
             worker,
             checker: None,
             judge: None,
@@ -142,6 +144,14 @@ impl<'a> Engine<'a> {
     #[must_use]
     pub fn with_verifiers(mut self, verifiers: &'a [Offering]) -> Self {
         self.verifiers = verifiers;
+        self
+    }
+
+    /// Supply all distinct offerings in the validated active configuration so harness-wide
+    /// disables (`harness_drift`) reach offerings configured only in other roles.
+    #[must_use]
+    pub fn with_all_offerings(mut self, all_offerings: &'a [Offering]) -> Self {
+        self.all_offerings = all_offerings;
         self
     }
 
