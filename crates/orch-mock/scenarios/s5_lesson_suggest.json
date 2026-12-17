@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 rule clean-up (U50): the same judge finding on two of the goal's cards (C00017, C00019) became lesson N3 while M2 ran, so its 'for your information' item (Enter accept, x dismiss, d evidence) is there before the last card merges; the goal-done briefing shows N3 with a lint-rule guard; after this first briefing the missing type checker of the existing repository is suggested once (source setup, no occurrences); Enter on N3 makes a gardening goal whose blueprint that Enter confirms, so it goes straight to preparation, and x dismisses N4 (DESIGN.md §25.6, §26.4 lesson_suggest, §27.5 lesson_accept, §27.10).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

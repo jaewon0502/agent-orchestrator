@@ -193,11 +193,13 @@ impl<'a, P: Pool> Resident<'a, P> {
             // A worker starts only once its directory exists. Its group is the one the store
             // recorded, else the one the launcher recorded at the spawn. Without either, a
             // process of ours in that directory keeps the attempt unresolved.
-            let pgid = attempt
-                .pgid
-                .or_else(|| runtime::launched_group(paths, &attempt.card_id, &attempt.id));
-            if (pgid.is_some() || (present && EndMark::load(&conn, &attempt.id)?.is_none()))
-                && !runtime::stop_orphan(pgid, attempt.started_at, &dirs)
+            let launched = runtime::launched_worker(paths, &attempt.card_id, &attempt.id);
+            let pgid = attempt.pgid.or(launched.map(|l| l.pgid));
+            let trusted_live = launched.and_then(|l| l.live);
+            if (pgid.is_some()
+                || trusted_live.is_some()
+                || (present && EndMark::load(&conn, &attempt.id)?.is_none()))
+                && !runtime::stop_orphan(pgid, attempt.started_at, &dirs, trusted_live)
             {
                 return Err(unresolved());
             }
@@ -270,27 +272,24 @@ impl<'a, P: Pool> Resident<'a, P> {
     fn tick(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
         let now = self.clock.now();
         let stopped = record_stop(&self.paths, &mut self.conn, now);
-        let mut changed = self.collect()?;
+        let full_stop = stopped.as_ref().is_ok_and(|&s| s) || runtime::pending_stop(&self.paths);
+        self.stopping |= full_stop;
+        if full_stop {
+            // A full stop ends every worker before collecting completions, so an
+            // attempt aborted on the stop file is finished as superseded/stopped
+            // rather than counted as an infrastructure failure.
+            self.mark_full_stop();
+        }
+        let (mut changed, collect_stopped) = self.collect()?;
         self.record_groups()?;
         for id in self.pool.initialized() {
             if self.running.contains_key(&id) {
                 self.places.gate.record_stable(&id, now);
             }
         }
-        let stopped = stopped?;
+        let stopped = stopped? || collect_stopped;
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
-        let full_stop = stopped || runtime::pending_stop(&self.paths);
-        self.stopping |= full_stop;
-        if full_stop {
-            // A full stop ends every worker; any other stop lets them finish.
-            for (id, running) in &self.running {
-                if running.claim.stop_kind() != Some(StopKind::All) {
-                    running.claim.request_stop(StopKind::All);
-                    self.pool.cancel(id);
-                }
-            }
-        }
         if self.stopping {
             return Ok(if self.running.is_empty() {
                 if stopped {
@@ -443,10 +442,35 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(())
     }
 
-    fn collect(&mut self) -> Result<bool> {
+    fn mark_full_stop(&mut self) {
+        for (id, running) in &self.running {
+            if running.claim.stop_kind() != Some(StopKind::All) {
+                running.claim.request_stop(StopKind::All);
+                self.pool.cancel(id);
+            }
+        }
+    }
+
+    fn collect(&mut self) -> Result<(bool, bool)> {
         let mut changed = false;
+        let mut recorded_stop = false;
         let mut first_error = None;
         while let Some(done) = self.pool.try_join() {
+            // A stop file may arrive while draining completions; persist it and
+            // mark every running claim before applying an abort as infra.
+            if !self.stopping && runtime::pending_stop(&self.paths) {
+                match record_stop(&self.paths, &mut self.conn, self.clock.now()) {
+                    Ok(true) => {
+                        self.stopping = true;
+                        recorded_stop = true;
+                        self.mark_full_stop();
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
             // A completed earlier generation cannot consume a current claim.
             let Some(running) = self.running.remove(&done.attempt_id) else {
                 continue;
@@ -464,7 +488,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 }
             }
         }
-        first_error.map_or(Ok(changed), Err)
+        first_error.map_or(Ok((changed, recorded_stop)), Err)
     }
 
     fn finish(&mut self, running: &Running, result: WorkResult) -> Result<()> {
@@ -675,6 +699,15 @@ impl<'a, P: Pool> Resident<'a, P> {
             match self.pool.start(seat, Arc::clone(&running.claim)) {
                 Ok(()) => {
                     self.running.insert(id, running);
+                }
+                Err(WorkerFailure::Transient) if runtime::pending_stop(&self.paths) => {
+                    self.places.gate.record_ended(&id);
+                    if record_stop(&self.paths, &mut self.conn, self.clock.now())? {
+                        self.stopping = true;
+                        self.mark_full_stop();
+                    }
+                    running.claim.request_stop(StopKind::All);
+                    self.finish(&running, WorkResult::Stopped { tree: None })?;
                 }
                 Err(failure) => {
                     self.places.gate.record_ended(&id);

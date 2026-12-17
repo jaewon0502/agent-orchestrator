@@ -43,7 +43,17 @@ fn compiled_fake() -> &'static Path {
 
 /// Pay the first launch cost of each new image before timing login or work.
 fn copy_fake(src: &Path, dst: &Path) {
-    fs::copy(src, dst).unwrap();
+    // Keep the writable executable descriptor in a separate process. On Linux a
+    // sibling test forking during an in-process copy can inherit it until exec
+    // and cause ETXTBSY when this test immediately launches the fake.
+    assert!(
+        Command::new("cp")
+            .arg(src)
+            .arg(dst)
+            .status()
+            .expect("copy the fake CLI")
+            .success()
+    );
     assert!(
         Command::new(dst)
             .env_clear()
@@ -309,6 +319,7 @@ fn harness_runs_the_same_fake_with_one_shot_stdin_and_a_shared_lease() {
             spec.json_schema = Some(r#"{ "type": "object" }"#.into());
         }
         let launch = adapter.build_launch(&spec).unwrap();
+        assert_eq!(launch.stdin, orch_harness::Stdin::Prompt);
         let lease = File::open(launch.home_lock.as_ref().unwrap()).unwrap();
         lease.try_lock().unwrap();
         inherited.push(lease.try_clone().unwrap());

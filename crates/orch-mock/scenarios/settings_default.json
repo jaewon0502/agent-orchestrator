@@ -1,7 +1,7 @@
 {
   "about": "Settings [o] with the defaults: one row per setting key in the order of the settings table, each with its current value and its options graded as the engine grades a change (Auto, unattended, a smaller reserve, a higher API cap or using the API always, API fallback, landing on main and lighter seed guardrails weaken; a lower API cap and a larger reserve strengthen; the quality switches are neutral), the save order a list of the connected vendors and the role pins a map of each role's routes plus the parser's own choice, both unset and neutral, both connected CLIs, and the five promotion steps pending (DESIGN.md §23.3, §27.10, §32.2).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

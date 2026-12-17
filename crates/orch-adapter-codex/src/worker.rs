@@ -5,17 +5,13 @@ mod events;
 use crate::launch::{CONFIG, FIXED_ENV, GUIDANCE, Role, valid_options, worker_args};
 use orch_harness::{
     AuthCheckPoint, AuthConcurrency, Capability, Event, Init, Launch, LaunchError, LaunchSpec,
-    Problem, Role as WorkerRole, Stdin, WorkerAdapter, version,
+    Problem, Role as WorkerRole, Stdin, ThinkingInOutput, WorkerAdapter, version,
 };
 use std::path::{Component, Path, PathBuf};
 
-/// One-shot Codex exec for an orch-managed ChatGPT login. The caller writes
-/// `LaunchSpec::prompt` verbatim to stdin (`-`) and closes it; `build_launch` refuses
-/// `stream_input`. `encode_user_message` is never the way to send that prompt.
-///
-/// Contract requests (not expressible today): a `Stdin::Prompt` variant so the launch itself
-/// says "write the prompt and close", and a fallible `encode_user_message` so an adapter
-/// without an input stream can answer `Unsupported` instead of a line.
+/// One-shot Codex exec for an orch-managed ChatGPT login. With `Stdin::Prompt` the
+/// runner writes `LaunchSpec::prompt` verbatim to stdin (`-`) once, then closes it.
+/// `build_launch` refuses `stream_input`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CodexAdapter;
 
@@ -212,7 +208,7 @@ fn valid_command(launch: &Launch) -> Option<()> {
     let schema = option(launch, "--output-schema");
     (valid_options(model, effort)
         && launch.argv.get(1..)? == exec_args(role, model, effort, schema)
-        && launch.stdin == Stdin::Pipe
+        && launch.stdin == Stdin::Prompt
         && launch.expected_mcp.is_empty()
         && launch.expected_tools.is_none()
         && launch.expected_auth_sources.is_none()
@@ -227,6 +223,10 @@ impl WorkerAdapter for CodexAdapter {
 
     fn capability(&self) -> &Capability {
         &CAPABILITY
+    }
+
+    fn thinking_in_output(&self) -> ThinkingInOutput {
+        ThinkingInOutput::Included
     }
 
     fn build_launch(&self, spec: &LaunchSpec) -> Result<Launch, LaunchError> {
@@ -278,7 +278,7 @@ impl WorkerAdapter for CodexAdapter {
         }
         let mut launch = Launch::new(argv, env, &spec.workdir);
         launch.role = Some(spec.role);
-        launch.stdin = Stdin::Pipe;
+        launch.stdin = Stdin::Prompt;
         launch.home_lock = Some(login.to_owned());
         launch.home_files = home_files(login);
         launch.link_guard = vec![login.to_owned(), spec.home.clone(), spec.tmpdir.clone()];

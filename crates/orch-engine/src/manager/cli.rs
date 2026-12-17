@@ -114,6 +114,10 @@ pub struct Response {
 pub enum Failure {
     Task,
     Infra(WorkerFailure),
+    /// The boxed refusal of a turn whose CLI had already reported its usage, as Codex's
+    /// `RunFailure.usage`. Only a judge run's ledger row reads the usage (§12); the
+    /// refusal is otherwise the boxed one.
+    Spent(Box<Failure>, Usage),
 }
 
 /// Implemented at the composition root. The selected adapter owns process
@@ -160,9 +164,18 @@ impl<A: Adapter> Worker for CliWorker<A> {
         match self.collect(job) {
             Ok(turn) if turn.stopped => WorkResult::Stopped { tree: turn.tree },
             Ok(turn) => WorkResult::Collected(Box::new(turn)),
-            Err(Failure::Task) => WorkResult::Failed("worker task failed".into()),
-            Err(Failure::Infra(reason)) => WorkResult::Infra(reason),
+            Err(e) => failed(e),
         }
+    }
+}
+
+// `WorkResult::Infra` has no usage, so a refused worker turn keeps its 0-token
+// row even when its CLI reported usage (attempt.py would keep `final.usage`).
+fn failed(e: Failure) -> WorkResult {
+    match e {
+        Failure::Task => WorkResult::Failed("worker task failed".into()),
+        Failure::Infra(reason) => WorkResult::Infra(reason),
+        Failure::Spent(e, _) => failed(*e),
     }
 }
 
@@ -218,8 +231,14 @@ impl<A: Adapter> CliWorker<A> {
         }) {
             Ok(response) => (response, false),
             // The pool ended the process group for a full stop. Keep the partial work
-            // for the next attempt, as the reference takes a final snapshot (§11.2).
-            Err(_) if job.stop_requested() => (
+            // for the next attempt, as the reference takes a final snapshot (§11.2),
+            // while preserving critical/route failures a stop cannot cause.
+            Err(
+                Failure::Task
+                | Failure::Infra(
+                    WorkerFailure::Transient | WorkerFailure::Timeout | WorkerFailure::Snapshot,
+                ),
+            ) if job.stop_requested() => (
                 Response {
                     message: String::new(),
                     usage: Usage::default(),

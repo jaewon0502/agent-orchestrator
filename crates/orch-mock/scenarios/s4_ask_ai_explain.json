@@ -1,7 +1,7 @@
 {
   "about": "Three-tab diagnosis, 5 ask the AI (U27, X16), on a card held blocked for a spec conflict: nothing asks a model before the person presses 5, which is a neutral key (no confirm); the answer is a view-only cause summary and suggested hint from one read-only (R0) call, both model text, and it sends no event and changes nothing. The suggestion also says the failing acceptance test may be skipped; the person edits that out in the hint box (marked 'AI 제안 바탕') and sends their own hint, which still asks the human-only unhold confirm, and only that confirm releases the hold (DESIGN.md §25.5 three-tab table, §27.14 CauseExplain, §30 X16, U27).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 7,
     "at": 1765400015.0,

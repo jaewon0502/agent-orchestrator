@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::event::{Event, Init, Problem};
+use crate::event::{Event, Init, Problem, ThinkingInOutput};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,8 +62,11 @@ pub struct LaunchSpec {
     pub model: String,
     pub credential: Credential,
     pub effort: Option<String>,
-    /// One-shot prompt; None when input is stream-json on stdin.
+    /// One-shot prompt. `Launch::stdin` says where it goes: in argv or a file
+    /// (`Stdin::Devnull`), or on stdin as is (`Stdin::Prompt`). None when `stream_input`.
     pub prompt: Option<String>,
+    /// Input is stream messages on stdin (`Stdin::Pipe`), each one line from
+    /// `WorkerAdapter::encode_user_message`.
     pub stream_input: bool,
     /// Schema text or file path.
     pub json_schema: Option<String>,
@@ -80,7 +83,8 @@ pub struct LaunchSpec {
     /// CLI versions outside `Capability::tested_versions` that orch followed after its free
     /// checks. Copied to `Launch::allowed_cli_versions`.
     pub allowed_cli_versions: BTreeSet<String>,
-    /// Persistent login home for a CLI that keeps its login under HOME (agy, §6.3).
+    /// Persistent login home for a CLI that keeps its login under HOME (agy, §6.3). `Debug`
+    /// shows only whether it is set.
     pub login_home: Option<PathBuf>,
     /// R1 only (DN-33): repo-relative globs the run's file tools may not write. The post-run
     /// path checks (§8.1 item 1) stay the real enforcement.
@@ -134,19 +138,32 @@ impl fmt::Debug for LaunchSpec {
             .field("effort", &self.effort)
             .field("stream_input", &self.stream_input)
             .field("tools", &self.tools)
-            .field("login_home", &self.login_home)
+            // Only whether it is set: the path names the person's own login.
+            .field("login_home", &self.login_home.as_ref().map(|_| "<hidden>"))
             .finish_non_exhaustive()
     }
 }
 
-/// How the child's stdin is connected.
+/// How the runner connects the child's stdin and what it writes there. The runner goes by
+/// this value alone, never by `LaunchSpec::stream_input` or argv, and refuses a value it does
+/// not know as harness drift instead of falling back to another.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Stdin {
+    /// No input: stdin is the null device and the runner writes nothing. A one-shot prompt,
+    /// if any, is in argv or `Launch::files`.
     #[default]
     Devnull,
+    /// Stream input, only for a spec with `stream_input`. The runner writes only lines from
+    /// `WorkerAdapter::encode_user_message`, each followed by one `\n`, and never raw text or
+    /// `LaunchSpec::prompt` as is.
     Pipe,
+    /// A one-shot prompt on stdin, only for a spec with a `prompt` and without
+    /// `stream_input`. The runner writes that prompt's bytes once, exactly as given (no
+    /// encoding, no added newline), then closes stdin; `encode_user_message` is not used. A
+    /// runner with no prompt for the launch refuses it as harness drift.
+    Prompt,
 }
 
 /// A launch an adapter built: what to run and what to check around it.
@@ -323,8 +340,18 @@ pub trait WorkerAdapter: Send + Sync {
     /// Compare the init event with the launch. Any problem means harness drift (§7.2).
     fn check_init(&self, init: &Init, launch: &Launch) -> Vec<Problem>;
 
-    /// One stream-json input message for `text`: exactly one line, no trailing newline.
+    /// One stream-json input message for `text`: exactly one line, no trailing newline. Only
+    /// for `Stdin::Pipe` launches; a `Stdin::Prompt` launch takes the prompt as is.
     fn encode_user_message(&self, text: &str) -> String;
+
+    /// Whether this adapter's `Usage::output_tokens` already hold the reasoning tokens it
+    /// reports in `Usage::thinking_tokens`: a row of the capability table (§4.7), kept as a
+    /// method so that adding it breaks no adapter. The default is `Unknown`; an adapter
+    /// states `Included` or `Excluded` only for what its CLI was seen to report. Callers
+    /// count output with `Usage::output_total`.
+    fn thinking_in_output(&self) -> ThinkingInOutput {
+        ThinkingInOutput::Unknown
+    }
 
     /// Check a file of a persistent login home by content (`Launch::home_files`). `None`:
     /// the file is missing. Adapters without a login home keep the default.

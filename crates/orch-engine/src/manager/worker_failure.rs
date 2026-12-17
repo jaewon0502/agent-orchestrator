@@ -39,6 +39,10 @@ impl WorkerFailure {
             Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),
             Self::Unverified => (Outcome::VerifierError, "judge pass left cut files unread"),
             Self::PassWithHigh => (Outcome::VerifierError, "judge pass listed a high finding"),
+            Self::VerifierError => (
+                Outcome::VerifierError,
+                "verifier failed to produce a verdict",
+            ),
             Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
             Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
@@ -144,7 +148,11 @@ impl Engine<'_> {
             work::set_attempt_end_mark(tx, id, &json!(mark))
         })?;
         let handoff = self.end_handoff(c, id, &mark, false)?;
-        let all = self.offerings.iter().chain(self.verifiers);
+        let all = self
+            .offerings
+            .iter()
+            .chain(self.verifiers)
+            .chain(self.all_offerings);
         write(self.conn, |tx| {
             failure.apply_route(tx, used, all, now)?;
             let source = if failure == WorkerFailure::PolicyBlock {

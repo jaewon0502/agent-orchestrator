@@ -93,7 +93,7 @@ pub(super) fn build(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
         if !spec.source_env.contains_key("ORCH_STATE_DIR") {
             protected.push(home.join(".local/state/agent-orchestrator"));
         }
-        protected.extend(paths::home_secret_paths(home, &[".gemini"], &[]));
+        protected.extend(paths::home_secret_paths(home, &[], &[]));
     }
     protected.push(spec.state_dir.clone());
     protected.push(spec.login_home.clone().ok_or_else(invalid)?);

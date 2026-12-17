@@ -9,6 +9,7 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use orch_adapter_codex::{Cancel, Stop as CodexStop};
 use orch_client::process::{Stop, signal_worker};
 
 /// The reference's stop sequence (proc.terminate): SIGINT to the leader and
@@ -25,12 +26,14 @@ struct State {
     initialized: u32,
     init_reported: bool,
     stop: bool,
+    cooperative: bool,
 }
 
 pub struct Group {
     state: Mutex<State>,
     left: Condvar,
     graces: (Duration, Duration),
+    cancel: Cancel,
 }
 
 impl Default for Group {
@@ -50,6 +53,7 @@ impl Drop for Entered {
         let mut state = self.group.lock();
         if state.leader == Some(self.leader) {
             state.leader = None;
+            state.cooperative = false;
         }
         drop(state);
         self.group.left.notify_all();
@@ -63,6 +67,23 @@ impl Group {
             state: Mutex::default(),
             left: Condvar::new(),
             graces: (interrupt, terminate),
+            cancel: Cancel::new(),
+        }
+    }
+
+    /// Cooperative cancellation flag tripped by [`Self::stop`], including
+    /// during pre-launch probes before a worker leader enters the group.
+    #[must_use]
+    pub fn cancel_handle(&self) -> Cancel {
+        self.cancel.clone()
+    }
+
+    /// The same interrupt/terminate grace policy in the Codex adapter's format.
+    #[must_use]
+    pub fn stop_policy(&self) -> CodexStop {
+        CodexStop {
+            interrupt_grace: self.graces.0,
+            term_grace: self.graces.1,
         }
     }
 
@@ -78,11 +99,28 @@ impl Group {
         let mut state = self.lock();
         state.leader = Some(leader);
         state.first.get_or_insert(leader);
+        state.cooperative = false;
         let stop = state.stop;
         drop(state);
         if stop {
             self.spawn_stop(leader);
         }
+        Some(Entered {
+            group: Arc::clone(self),
+            leader,
+        })
+    }
+
+    /// Record a leader whose adapter drives the stop sequence cooperatively via
+    /// [`Self::cancel_handle`], so [`Self::stop`] does not send duplicate signals.
+    #[must_use]
+    pub fn enter_controlled(self: &Arc<Self>, leader: u32) -> Option<Entered> {
+        let leader = i32::try_from(leader).ok().filter(|&id| id > 1)?;
+        let mut state = self.lock();
+        state.leader = Some(leader);
+        state.first.get_or_insert(leader);
+        state.cooperative = true;
+        drop(state);
         Some(Entered {
             group: Arc::clone(self),
             leader,
@@ -144,8 +182,9 @@ impl Group {
         if std::mem::replace(&mut state.stop, true) {
             return;
         }
-        let leader = state.leader;
+        let leader = (!state.cooperative).then_some(state.leader).flatten();
         drop(state);
+        self.cancel.cancel();
         if let Some(leader) = leader {
             self.spawn_stop(leader);
         }

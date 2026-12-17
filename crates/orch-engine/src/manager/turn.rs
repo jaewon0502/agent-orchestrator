@@ -98,6 +98,7 @@ struct Session<A> {
     account: PathBuf,
     offering: Offering,
     adapter: A,
+    live: crate::redact::Redactor,
 }
 
 pub struct Subscription<A, G> {
@@ -205,6 +206,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             account: account.to_owned(),
             offering: o.clone(),
             adapter,
+            live: crate::redact::Redactor::new([], []).expect("no secrets"),
         };
         let google = match login {
             Login::Claude => None,
@@ -247,6 +249,14 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         self
     }
 
+    /// Supply registered secrets for live output checks (DESIGN §6.4).
+    /// Pattern-only matches in repository fixtures never abort a running turn.
+    #[must_use]
+    pub fn with_redactor(mut self, live: crate::redact::Redactor) -> Self {
+        self.session.live = live;
+        self
+    }
+
     fn invoke_role(
         &mut self,
         req: Request<'_>,
@@ -281,7 +291,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             // handoff. Once spawned, drain this turn under its own deadline
             // unless the supervisor ends the group it entered.
             stop(&run.paths)?;
-            process::run(
+            Ok(process::run(
                 &mut cmd,
                 input.as_bytes(),
                 req.timeout.saturating_sub(started.elapsed()),
@@ -301,7 +311,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                     (observed, entered)
                 },
                 |line| {
-                    stream.line(&run.adapter, &launch, line)?;
+                    stream.line(&run.adapter, &launch, line, &run.live)?;
                     // Only an init that passed its check sets this (a failed
                     // or second one fails the turn); `seen` reports it once.
                     if stream.initialized
@@ -319,13 +329,25 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                     }
                     files_intact(&launch)
                 },
-            )
+            ))
         });
-        let (status, stderr) = result.map_err(|error| stream.failure(error))?;
-        if !crate::redact::find(&stderr).is_empty() {
+        let (status, stderr) = match result {
+            Ok(Ok(done)) => done,
+            Ok(Err((error, stderr))) => {
+                if error != Drift && run.has_registered_secret(&stderr) {
+                    return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
+                }
+                return Err(stream.finish_error(&run.adapter, error, &stderr, || {
+                    let (provider, seat) = google?;
+                    run.quota_after_limit(provider, seat)
+                }));
+            }
+            Err(error) => return Err(stream.failure(error)),
+        };
+        if run.has_registered_secret(&stderr) {
             return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
         }
-        stream.finish(
+        let response = stream.finish(
             &run.adapter,
             &launch,
             &req.offering.model,
@@ -335,7 +357,11 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                 let (provider, seat) = google?;
                 run.quota_after_limit(provider, seat)
             },
-        )
+        )?;
+        if run.has_registered_secret(&response.message) {
+            return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
+        }
+        Ok(response)
     }
 }
 
@@ -501,7 +527,14 @@ impl<A: WorkerAdapter> Session<A> {
         cmd
     }
 
+    fn has_registered_secret(&self, text: &str) -> bool {
+        events::contains_registered_secret(text, &self.live)
+    }
+
     fn check_stderr(&self, text: &str) -> Result<()> {
+        if self.has_registered_secret(text) {
+            return Err(WorkerFailure::SensitiveOutput);
+        }
         if self.adapter.login_prompt(text) {
             Err(LoginRequired)
         } else {
@@ -633,6 +666,15 @@ impl<A: WorkerAdapter> Session<A> {
                 |s| self.check_stderr(s),
                 || stop(&self.paths),
             )
+            .map_err(|(error, stderr)| {
+                if matches!(error, Timeout | Transient)
+                    && (self.adapter.login_prompt(&stderr) || (provider.usage_auth_error)(&stderr))
+                {
+                    LoginRequired
+                } else {
+                    error
+                }
+            })
         })?;
         if status.success() && (args != USAGE || (provider.usage_ready)(&text)) {
             return Ok(text);

@@ -11,7 +11,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use super::runner::{Git, GitError, GitNote, absolute, kill_group, new_session, returncode};
+use super::runner::{
+    Git, GitError, GitNote, absolute, kill_group, new_session, returncode, wait_exited,
+};
 
 /// How much of stderr a successful stream hands to `stderr_sink` (warnings).
 const SINK_BYTES: u64 = 1 << 20;
@@ -215,26 +217,4 @@ fn read_all(f: &mut File) -> Vec<u8> {
         let _ = f.read_to_end(&mut buf);
     }
     buf
-}
-
-/// Blocks until the child has exited, leaving it a zombie (its pid stays taken).
-pub(super) fn wait_exited(pid: u32) {
-    // `id_t` is an unsigned 32-bit pid on every platform the engine builds for.
-    let id: libc::id_t = pid;
-    loop {
-        // SAFETY: an all-zero siginfo_t is a valid value to hand to waitid, which fills it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: plain syscall on our own child; WNOWAIT leaves it to Child::wait to reap.
-        let r = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                id,
-                &raw mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if r == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return;
-        }
-    }
 }
