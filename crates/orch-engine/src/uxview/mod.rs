@@ -242,10 +242,29 @@ mod tests {
     }
 
     #[test]
-    fn the_modes_show_the_reserve_the_file_holds() {
+    fn the_modes_and_the_settings_row_show_the_reserve_the_file_holds() {
+        use orch_contract::{Scalar, SettingKey};
         for (text, want) in reserve_cases() {
-            let facts = EngineFacts::new("run-1", 1.0).with_policy(&read_policy(&text), None);
+            let policy = read_policy(&text);
+            let facts = EngineFacts::new("run-1", 1.0).with_policy(&policy, None);
             assert_eq!(facts.modes.human_reserve_pct, want, "{text}");
+            let rows = settings::setting_rows(&settings::SettingsInputs {
+                policy: &policy,
+                roles: &[],
+                vendors: &[],
+            });
+            let row = rows
+                .iter()
+                .find(|r| r.key == SettingKey::HumanReservePct)
+                .unwrap();
+            assert_eq!(row.value, Scalar::Int(want), "{text}");
+            let kept: Vec<_> = row
+                .options
+                .iter()
+                .filter(|o| o.value == row.value)
+                .collect();
+            assert_eq!(kept.len(), 1, "{text}");
+            assert_eq!(kept[0].security, "neutral", "{text}");
         }
     }
 
