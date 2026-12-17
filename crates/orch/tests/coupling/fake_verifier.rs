@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[path = "../../../orch-engine/tests/coupling_rollout.rs"]
 mod rollout;
@@ -93,6 +93,10 @@ fn main() -> io::Result<()> {
     let text = report.replace('"', "\\\"");
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
+    // SLOW stands for a review long enough to be seen running.
+    if prompt.contains("SLOW") {
+        std::thread::sleep(Duration::from_millis(500));
+    }
     // SILENT stands for a CLI that started its turn and failed without an answer.
     if prompt.contains("SILENT") {
         std::process::exit(1);
