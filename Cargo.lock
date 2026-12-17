@@ -39,6 +39,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -174,6 +180,7 @@ version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87b"
 dependencies = [
+ "base64",
  "bitflags",
  "crossterm_winapi",
  "derive_more",
@@ -643,6 +650,7 @@ dependencies = [
  "orch-client",
  "orch-engine",
  "orch-tui",
+ "serde_json",
 ]
 
 [[package]]
@@ -772,13 +780,21 @@ dependencies = [
 name = "orch-tui"
 version = "0.0.1"
 dependencies = [
+ "crossterm",
  "orch-client",
  "orch-contract",
  "orch-mock",
  "ratatui",
+ "regex-lite",
+ "rustix",
  "serde",
  "serde_json",
+ "shlex",
+ "tempfile",
  "toml",
+ "unicode-normalization",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]
@@ -1068,6 +1084,12 @@ dependencies = [
  "memchr",
  "regex-syntax",
 ]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "regex-syntax"
