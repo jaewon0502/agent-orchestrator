@@ -57,7 +57,9 @@ const WHY: &[(&str, &str)] = &[
         "DESIGN.md §32.2: policy.toml takes the v5 keys the screens' settings use ([approval], \
          [run], [landing], [quality], [seed], ui.locale, ui.mouse, ui.autocomplete, \
          alerts.desktop, alerts.tab_title_badge), all optional with the §32.2 defaults; the \
-         v4 reference refuses them as unknown keys",
+         v4 reference refuses them as unknown keys. The policy.toml template orch init writes \
+         holds the first onboarding's 20% reserve where the reference's holds 0; a file \
+         without the key still reads 0",
     ),
 ];
 
@@ -269,8 +271,13 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
 ];
 
 /// The templates whose text departs from the reference's, with the id of why: the
-/// reference's `routes.toml` keeps Codex off and its example on an API route.
-const TEMPLATE_DEPARTURES: &[(&str, &str)] = &[("GA-2", sc::ROUTES), ("GA-2", sc::ALIASES)];
+/// reference's `routes.toml` keeps Codex off and its example on an API route, and its
+/// `policy.toml` keeps no reserve.
+const TEMPLATE_DEPARTURES: &[(&str, &str)] = &[
+    ("GA-2", sc::ROUTES),
+    ("GA-2", sc::ALIASES),
+    ("GA-3", sc::POLICY),
+];
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
     let departures: Vec<Value> = DEPARTURES
