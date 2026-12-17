@@ -19,6 +19,28 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// Sample the manager's live launcher registrations in one pass without
+/// reading card rows or opening the state database. Each key is the claimed
+/// (card, attempt, harness). A missing or ambiguous pin stays unknown.
+#[must_use]
+pub fn registered_memory(root: &Path, keys: &[(&str, &str, &str)]) -> Vec<Option<u64>> {
+    let mut bytes = vec![None; keys.len()];
+    if keys.is_empty() || lease::manager(root) != Some(std::process::id()) {
+        return bytes;
+    }
+    let targets: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(index, &(card, id, harness))| {
+            manager::Target::new(index, card, id, harness, manager::Source::Registered)
+        })
+        .collect();
+    for (index, value) in manager::measure(root, &targets) {
+        bytes[index] = Some(value);
+    }
+    bytes
+}
+
 /// Minimal read model for the single-turn manager. There is no socket
 /// Snapshot between turns. Do not invent approvals, host counters or PGIDs.
 #[derive(Debug)]

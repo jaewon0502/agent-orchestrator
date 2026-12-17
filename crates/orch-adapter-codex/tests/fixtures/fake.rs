@@ -112,6 +112,10 @@ fn main() {
     if args == ["login", "status"] {
         if let Ok(change) = fs::read_to_string(home.join("probe-change")) {
             match change.as_str() {
+                "wait-for-cancel" => {
+                    fs::write(home.join("probe-ready"), "").unwrap();
+                    std::thread::sleep(Duration::from_secs(30));
+                }
                 "replace-program" => {
                     let program = env::current_exe().unwrap();
                     let original = program.with_extension("original");
@@ -193,6 +197,17 @@ fn main() {
             .any(|p| p == ["-c", "model_reasoning_effort=\"high\""])
     );
 
+    let schema = args.windows(2).find(|pair| pair[0] == "--output-schema");
+    if let Some(pair) = schema {
+        assert_eq!(mode, "build\n한글");
+        assert_eq!(
+            fs::read_to_string(&pair[1]).unwrap(),
+            r#"{"type":"object"}"#
+        );
+        for feature in ["apps", "memories", "multi_agent"] {
+            assert!(args.windows(2).any(|p| p == ["--disable", feature]));
+        }
+    }
     if mode == "timeout" {
         std::thread::sleep(std::time::Duration::from_secs(30));
     }
@@ -269,7 +284,7 @@ fn main() {
                 context.replace("\"payload\":{", "\"payload\":{\"auth_mode\":\"api\",")
             }
             "tier" => context.replace("\"payload\":{", "\"payload\":{\"service_tier\":\"fast\","),
-            "partial" => {
+            "partial" | "terminal" => {
                 context.replace("\"payload\":{", "\"payload\":{\"auth_mode\":\"chatgpt\",")
             }
             _ => context,
@@ -279,7 +294,10 @@ fn main() {
         } else {
             count
         };
-        let mut events = if mode == "limit-no-context" {
+        let mut events = if matches!(
+            mode.as_str(),
+            "limit-no-context" | "no-context" | "no-context-no-usage"
+        ) {
             format!("{meta}\n")
         } else {
             format!("{meta}\n{context}\n")
@@ -346,15 +364,44 @@ fn main() {
     if mode == "terminal" {
         println!(r#"{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}"#);
     }
-    println!(
-        r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"완료 · UsageLimitReached"}}}}"#
-    );
-    if mode != "incomplete" {
+    if mode == "empty-text" {
+        println!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":""}}}}"#);
+    } else if schema.is_some() {
+        println!(
+            r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{{\"status\":\"done\"}}"}}}}"#
+        );
+    } else {
+        println!(
+            r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"완료 · UsageLimitReached"}}}}"#
+        );
+    }
+    if mode == "bad-usage" {
+        println!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":1,"cached_input_tokens":2,"output_tokens":2}}}}"#
+        );
+    } else if mode == "failed-counts" {
+        println!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens":5,"output_tokens":2,"reasoning_output_tokens":1}}}}"#
+        );
+    } else if mode == "no-context-no-usage" {
+        println!(r#"{{"type":"turn.completed"}}"#);
+    } else if mode != "incomplete" {
         println!(
             r#"{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens":0,"output_tokens":2}}}}"#
         );
     }
-    if mode == "failed" {
+    if mode == "drift-after-completion" {
+        std::io::stdout().flush().unwrap();
+        fs::write(home.join("config.toml"), "# changed after completion").unwrap();
+    }
+    if mode == "duplicate-completion" {
+        println!(r#"{{"type":"turn.completed"}}"#);
+    }
+    if mode == "timeout-after-completion" {
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+    if matches!(mode.as_str(), "failed" | "failed-counts") {
         exit(1);
     }
 }

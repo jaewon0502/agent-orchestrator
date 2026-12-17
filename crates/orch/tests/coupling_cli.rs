@@ -44,8 +44,27 @@ fn only_explicit_phase_commands_access_state() {
         (vec![], 0),
         (vec!["--help"], 0),
         (vec!["__manager"], 2),
+        (vec!["__manager", "--resident-local", "R1"], 2),
+        (vec!["__manager", "--resident-local", "R1", "python"], 2),
+        (vec!["__manager", "--resident-local", "", "/tmp/python"], 2),
+        (
+            vec![
+                "__manager",
+                "--resident-local",
+                "R1",
+                "/tmp/python",
+                "extra",
+            ],
+            2,
+        ),
         (vec!["__manager", "--worker-once", "R1", "C1"], 2),
         (vec!["__manager", "--check-once", "R1", "C1"], 2),
+        (vec!["__manager", "--check-local", "R1", "C1", "A1"], 2),
+        (vec!["__manager", "--worker-local", "R1", "C1", "worker"], 2),
+        (
+            vec!["__manager", "--finish-once", "R1", "C1", "A1", "python"],
+            2,
+        ),
         (vec!["status", "unexpected"], 2),
     ] {
         let out = d.command().args(args).output().unwrap();

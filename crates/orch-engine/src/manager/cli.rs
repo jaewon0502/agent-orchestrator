@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::engine::LOCK;
 use super::ports::{Work, WorkResult, Worker, WorkerFailure};
 use super::worker_status::{WorkerStatus, parse_worker_status};
 use super::{prompt, seed, snapshot};
 use crate::casefold::casefold;
-use crate::gitops::{CanonicalError, CollectOpts, LockError, check_attempt_id, glob_text};
+use crate::gitops::{
+    CanonicalError, CollectOpts, DEFAULT_LOCK_TIMEOUT, LockError, check_attempt_id, glob_text,
+};
 use crate::router::Offering;
 
 /// Per-adapter rule files to omit from a worker's view. Sensitive directory
@@ -46,7 +47,7 @@ pub fn workspace_for(
 }
 
 impl Workspace {
-    fn hidden(&self, path: &OsStr) -> bool {
+    pub(super) fn hidden(&self, path: &OsStr) -> bool {
         glob_text(path).split('/').enumerate().any(|(i, part)| {
             let name = casefold(part);
             self.rule_names.iter().any(|n| casefold(n) == name)
@@ -133,6 +134,8 @@ pub struct Collected {
     pub(super) refused: bool,
     pub(super) status: Option<WorkerStatus>,
     pub(super) usage: Usage,
+    /// A person's full stop ended the turn; the tree is its partial work.
+    pub(super) stopped: bool,
 }
 
 impl<A: Adapter> Worker for CliWorker<A> {
@@ -142,6 +145,7 @@ impl<A: Adapter> Worker for CliWorker<A> {
 
     fn run(&mut self, job: Work<'_>) -> WorkResult {
         match self.collect(job) {
+            Ok(turn) if turn.stopped => WorkResult::Stopped { tree: turn.tree },
             Ok(turn) => WorkResult::Collected(Box::new(turn)),
             Err(Failure::Task) => WorkResult::Failed("worker task failed".into()),
             Err(Failure::Infra(reason)) => WorkResult::Infra(reason),
@@ -170,9 +174,11 @@ impl<A: Adapter> CliWorker<A> {
         let workdir = tmp.path();
         let hide = |path: &OsStr| workspace.hidden(path);
         let (seed, reset) = {
+            // A worker thread waits as long as the reference does: the manager is not
+            // blocked, and a short wait failed attempts while a merge held the lock.
             let _lock = job
                 .git
-                .lock(LOCK)
+                .lock(DEFAULT_LOCK_TIMEOUT)
                 .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
             let seed = seed::prepare(&job);
             job.git
@@ -184,14 +190,32 @@ impl<A: Adapter> CliWorker<A> {
             .ok()
             .filter(|m| *m > 0)
             .ok_or(Failure::Infra(WorkerFailure::Transient))?;
-        let response = self.adapter.invoke(Request {
+        let (response, stopped) = match self.adapter.invoke(Request {
             workdir,
             offering: job.offering,
             effort: job.effort,
             prompt: &prompt::render(&job, &reset),
             timeout: Duration::from_secs(minutes.saturating_mul(60)),
-        })?;
-        if response.usage.ledger().is_none() {
+        }) {
+            Ok(response) => (response, false),
+            // The pool ended the process group for a full stop. Keep the partial work
+            // for the next attempt, as the reference takes a final snapshot (§11.2),
+            // while preserving critical/route failures a stop cannot cause.
+            Err(
+                Failure::Task
+                | Failure::Infra(
+                    WorkerFailure::Transient | WorkerFailure::Timeout | WorkerFailure::Snapshot,
+                ),
+            ) if job.stop_requested() => (
+                Response {
+                    message: String::new(),
+                    usage: Usage::default(),
+                },
+                true,
+            ),
+            Err(e) => return Err(e),
+        };
+        if response.usage.ledger().is_none() && !stopped {
             return Err(Failure::Infra(WorkerFailure::Drift));
         }
         let result = final_snapshot(job, workdir, &seed, &workspace, &response.message);
@@ -199,6 +223,7 @@ impl<A: Adapter> CliWorker<A> {
             Ok(tree) => (Some(tree), false),
             Err(Failure::Task) => (None, true),
             Err(Failure::Infra(WorkerFailure::Snapshot)) => (None, false),
+            Err(_) if stopped => (None, false),
             Err(e) => return Err(e),
         };
         if tree.is_none() {
@@ -210,6 +235,7 @@ impl<A: Adapter> CliWorker<A> {
             refused,
             status: parse_worker_status(&Value::String(response.message)),
             usage: response.usage,
+            stopped,
         })
     }
 }
@@ -247,7 +273,7 @@ fn final_snapshot(
     }
     // A busy lock is retried without re-reading a potentially large tree.
     for _ in 0..5 {
-        let _guard = match job.git.lock(LOCK) {
+        let _guard = match job.git.lock(DEFAULT_LOCK_TIMEOUT) {
             Ok(lock) => lock,
             Err(LockError::Busy(_)) => continue,
             Err(_) => break,

@@ -1,7 +1,7 @@
 //! The status probe and one worker share the same exclusive login-home lease.
 use crate::{
-    Failure, LaunchSpec, Report, RunFailure, UntrustedText, launch::Prepared, output::Turn,
-    rollout::Rollout,
+    Failure, LaunchSpec, LoginLease, Report, RunFailure, UntrustedText, launch::Prepared,
+    output::Turn, rollout::Rollout,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -105,6 +105,26 @@ impl LaunchSpec<'_> {
         .map(Report::into_legacy)
     }
 
+    /// Consume an admission reservation. No second lock is acquired and a
+    /// different login directory is rejected before writing settings.
+    pub fn run_reserved<G>(
+        &self,
+        lease: LoginLease,
+        prompt: &str,
+        timeout: Duration,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report, RunFailure> {
+        self.run_reserved_controlled(
+            lease,
+            prompt,
+            timeout,
+            &Cancel::default(),
+            Stop::default(),
+            observe,
+        )
+        .map(Report::into_legacy)
+    }
+
     /// [`Self::run_observed`] with a cancellation handle and an explicit stop policy.
     /// `orch stop` and replacement cancel through `cancel`; the observed process group
     /// id lets the engine record the attempt and clean up orphans after a restart.
@@ -113,6 +133,32 @@ impl LaunchSpec<'_> {
     /// from the deadline is refused as [`Failure::InvalidLaunch`] before anything starts.
     pub fn run_controlled<G>(
         &self,
+        prompt: &str,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
+        self.run_with_lease(None, prompt, timeout, cancel, stop, observe)
+    }
+
+    /// Apply the same stop policy while holding a reservation from admission.
+    /// The lease is consumed even if the launch is refused or already cancelled.
+    pub fn run_reserved_controlled<G>(
+        &self,
+        lease: LoginLease,
+        prompt: &str,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
+        self.run_with_lease(Some(lease), prompt, timeout, cancel, stop, observe)
+    }
+
+    fn run_with_lease<G>(
+        &self,
+        lease: Option<LoginLease>,
         prompt: &str,
         timeout: Duration,
         cancel: &Cancel,
@@ -130,7 +176,7 @@ impl LaunchSpec<'_> {
         if cancel.is_cancelled() || Instant::now() >= until {
             return Err(Failure::Timeout.into());
         }
-        let launch = self.prepare()?;
+        let launch = self.prepare_with_lease(lease)?;
         login(&launch, until, cancel)?;
         let mut turn = Turn::default();
         let mut rollout = Rollout::starting_now();
@@ -156,8 +202,10 @@ impl LaunchSpec<'_> {
                 Ok(())
             },
         );
-        let (exit, stderr) = result?;
-        launch.check_config()?;
+        let (exit, stderr) = result.map_err(|reason| turn.refusal(reason))?;
+        launch
+            .check_config()
+            .map_err(|reason| turn.refusal(reason))?;
         turn.finish(exit.success(), &stderr, rollout)
     }
 }

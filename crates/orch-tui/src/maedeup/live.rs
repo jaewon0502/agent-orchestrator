@@ -520,9 +520,10 @@ mod tests {
         let mut s = MockEngine::load("home_running").unwrap().state().clone();
         s.contract_version = CONTRACT_VERSION.into();
         let sent = s.clone();
+        let child = super::super::metrics::TestWorker::ready();
         fs::write(
             &map,
-            json!({"run_id":s.run_id, "workers":[{"attempt_id":"A31","pid":std::process::id()}]})
+            json!({"run_id":s.run_id, "workers":[{"attempt_id":"A31","pid":child.pid()}]})
                 .to_string(),
         )
         .unwrap();

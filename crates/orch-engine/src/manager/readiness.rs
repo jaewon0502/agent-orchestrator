@@ -4,23 +4,20 @@
 
 use orch_store::{Connection, canon::dumps, read};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{applied::Snapshot, codec, ports::Check};
-use crate::model::{CardKind, DoneCriterion};
+use crate::model::{CardKind, CardState, DoneCriterion};
 use crate::{gitops::Canonical, mergeq::MAIN_REF};
 
 fn digest(s: &str) -> String {
-    Sha256::digest(s)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::hex::sha256(s)
 }
 
 pub(super) struct Place {
     id: String,
     image: String,
     image_id: String,
+    local_policy: Option<String>,
     pub shadows: Vec<String>,
 }
 
@@ -60,6 +57,7 @@ pub(super) fn place(conn: &Connection, config: &Snapshot, now: f64) -> Option<Pl
             id,
             image: image.into(),
             image_id: row.get(3).ok()?,
+            local_policy: None,
             shadows: serde_json::from_str(&row.get::<_, String>(4).ok()?).ok()?,
         });
     }
@@ -69,9 +67,30 @@ pub(super) fn place(conn: &Connection, config: &Snapshot, now: f64) -> Option<Pl
 const CHECK_RULES_VERSION: u32 = 1;
 
 impl Place {
+    pub(super) fn local(runner: &super::local::Local, policy: &Snapshot) -> Self {
+        Self {
+            id: "local".into(),
+            image: String::new(),
+            image_id: runner.identity().into(),
+            local_policy: Some(policy.hash.clone()),
+            shadows: runner.shadows().to_vec(),
+        }
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.local_policy.is_some()
+    }
+
     fn parts(&self) -> Value {
         let mut shadows: Vec<_> = self.shadows.iter().map(String::as_str).collect();
         shadows.sort_unstable();
+        if let Some(policy) = &self.local_policy {
+            return json!({
+                "runner": "local-pytest-v1", "environment": self.image_id,
+                "policy": policy,
+                "shadows": digest(&shadows.join("\n")),
+            });
+        }
         json!({
             "host": self.id, "image": self.image, "image_id": self.image_id,
             "memory_mb": 2048, "cpus": 2.0, "pids": 512, "timeout_s": 1800.0,
@@ -81,13 +100,18 @@ impl Place {
 
     // r2places.check_key: red checks of a test card and candidate rechecks
     // are distinct. Other cards may share a result across phases.
-    pub(super) fn check_key(&self, job: &Check<'_>, full: Option<&DoneCriterion>) -> String {
+    pub(super) fn check_key(
+        &self,
+        job: &Check<'_>,
+        full: Option<&DoneCriterion>,
+        builds: &[&crate::model::Card],
+    ) -> String {
         let phase = match (job.card.spec.kind, job.recheck) {
             (CardKind::Test, true) => "merge",
             (CardKind::Test, false) => "attempt",
             _ => "",
         };
-        let inputs = json!({
+        let mut inputs = json!({
             "spec": codec::spec_sha256(&job.card.spec),
             "phase": phase,
             "base_tree": job.red_base_tree.unwrap_or(job.base_tree),
@@ -100,18 +124,37 @@ impl Place {
             "place": self.parts(),
             "rules": CHECK_RULES_VERSION,
         });
+        if self.is_local() && job.card.spec.kind == CardKind::Test {
+            let mut previews: Vec<_> = builds
+                .iter()
+                .map(|b| {
+                    (
+                        &b.id,
+                        b.state == CardState::Cancelled,
+                        codec::spec_sha256(&b.spec),
+                    )
+                })
+                .collect();
+            previews.sort_unstable();
+            inputs["build_previews"] = json!(previews);
+        }
         format!("ck1:{}", digest(&dumps(&inputs)))
     }
 }
 
 fn baseline_key(place: Place, criterion: &Value) -> Option<String> {
     let c = codec::criterion(criterion).ok()?;
+    Some(full_test_key(&place, &c))
+}
+
+/// r2places `_baseline_key`: the stored baseline's config key.
+pub(super) fn full_test_key(place: &Place, c: &DoneCriterion) -> String {
     let inputs = json!({
-        "full_test": codec::criterion_value(&c),
+        "full_test": codec::criterion_value(c),
         "place": place.parts(),
         "rules": CHECK_RULES_VERSION,
     });
-    Some(format!("ck1:{}", digest(&dumps(&inputs))))
+    format!("ck1:{}", digest(&dumps(&inputs)))
 }
 
 fn usable(raw: &str) -> Option<bool> {
