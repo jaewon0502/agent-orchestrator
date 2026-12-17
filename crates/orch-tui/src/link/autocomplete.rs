@@ -1,23 +1,25 @@
 //! Read suggestions for one prefix and one subscription (§26.8, §27.14).
-use super::{EngineLink, LinkError};
+use super::{EngineLink, LinkAccess, LinkError};
 use crate::interaction::{completion_query, completion_suffix, editor::MAX_BYTES, paste};
 use crate::state::{ScreenState, StreamId};
 use orch_client::EngineClient;
-use orch_contract::{AutocompleteCandidate, MessageKey};
+use orch_contract::{ActionKind, AutocompleteCandidate, MessageKey};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone)]
 pub struct Completions {
     stream: StreamId,
+    grant: Weak<()>,
     prefix: Arc<str>,
     items: Arc<[AutocompleteCandidate]>,
 }
 
 impl Completions {
     pub(crate) fn on(&self, state: Option<&ScreenState>) -> bool {
-        state.is_some_and(|s| s.on_stream(&self.stream) && s.current().is_some())
+        self.grant.strong_count() != 0
+            && state.is_some_and(|s| s.on_stream(&self.stream) && s.current().is_some())
     }
 
     pub(crate) fn matching(&self, prefix: &str) -> &[AutocompleteCandidate] {
@@ -38,13 +40,19 @@ impl Completions {
 /// the engine connection and cannot mix results from different subscriptions.
 #[derive(Clone, Default)]
 pub struct InputFrame {
-    writable_stream: Option<StreamId>,
+    stream: Option<StreamId>,
+    grant: Weak<()>,
+    writable: bool,
     choices: Option<Completions>,
 }
 
 impl InputFrame {
     pub fn writable(&self) -> bool {
-        self.writable_stream.as_ref().is_some_and(StreamId::is_live)
+        self.writable && self.can_stop()
+    }
+
+    pub fn can_stop(&self) -> bool {
+        self.grant.strong_count() != 0 && self.stream.as_ref().is_some_and(StreamId::is_live)
     }
 
     pub(crate) fn choices(&self) -> Option<&Completions> {
@@ -91,11 +99,14 @@ impl<C: EngineClient> EngineLink<C> {
     /// Call on the engine task for each publication, including after reconnect.
     /// Drop cancelled request IDs before passing the latest reply here.
     pub fn input_frame(&self, latest: Option<&Completions>) -> InputFrame {
-        let writable = self.writable();
+        let (access, grant) = self.access_grant();
+        let writable = matches!(access, LinkAccess::Operate { .. });
         InputFrame {
-            writable_stream: self
+            grant,
+            writable,
+            stream: self
                 .input_state()
-                .filter(|_| writable)
+                .filter(|_| access.permits(ActionKind::Stop))
                 .map(ScreenState::stream_id),
             choices: latest
                 .filter(|list| writable && list.on(self.input_state()))
@@ -106,11 +117,15 @@ impl<C: EngineClient> EngineLink<C> {
     /// Only the input prefix goes to the engine. Never parse a displayed sentence into a command.
     pub fn autocomplete(&mut self, prefix: &str) -> Result<Completions, LinkError> {
         let stream = self.state.as_ref().ok_or(LinkError::Offline)?.stream_id();
-        if !self.writable() {
+        let frame = self.input_frame(None);
+        if !frame.writable() {
             return Err(LinkError::ReadOnly);
         }
         let prefix = completion_query(prefix).ok_or(LinkError::InvalidAction)?;
         let reply = self.query("autocomplete", &json!({"prefix":prefix}))?;
+        if !frame.writable() {
+            return Err(LinkError::ReadOnly);
+        }
         let Ok(mut items) = serde_json::from_value::<Vec<AutocompleteCandidate>>(reply) else {
             self.disconnect();
             return Err(LinkError::Protocol);
@@ -118,6 +133,7 @@ impl<C: EngineClient> EngineLink<C> {
         items.retain(|c| offered(c, &prefix));
         Ok(Completions {
             stream,
+            grant: frame.grant,
             prefix: prefix.into(),
             items: items.into(),
         })

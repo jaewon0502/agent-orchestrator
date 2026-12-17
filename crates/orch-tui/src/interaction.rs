@@ -85,7 +85,7 @@ pub fn row_action(row: &TodoItem, key: KeyCode) -> Option<&ActionSpec> {
 
 enum InputSource<'a> {
     Link {
-        writable: bool,
+        frame: InputFrame,
         state: Option<&'a ScreenState>,
         list: Option<&'a Completions>,
     },
@@ -103,7 +103,7 @@ impl<'a> Context<'a> {
     pub fn new<C: EngineClient>(link: &'a EngineLink<C>) -> Self {
         Self {
             source: InputSource::Link {
-                writable: link.writable(),
+                frame: link.input_frame(None),
                 state: link.input_state(),
                 list: None,
             },
@@ -112,11 +112,19 @@ impl<'a> Context<'a> {
         }
     }
 
-    pub fn writable(&self) -> bool {
-        match self.source {
-            InputSource::Link { writable, .. } => writable,
-            InputSource::Frame(frame) => frame.writable(),
+    fn frame(&self) -> &InputFrame {
+        match &self.source {
+            InputSource::Link { frame, .. } => frame,
+            InputSource::Frame(frame) => frame,
         }
+    }
+
+    pub fn writable(&self) -> bool {
+        self.frame().writable()
+    }
+
+    pub fn can_stop(&self) -> bool {
+        self.frame().can_stop()
     }
 
     fn completion(&self) -> Option<(&'a Completions, usize)> {
@@ -552,7 +560,7 @@ impl Interaction {
             && (self.modal.is_none() || c == '!')
         {
             return match self.home.character(c) {
-                KeyAction::StopAll if !context.writable() => Intent::Unavailable,
+                KeyAction::StopAll if !context.can_stop() => Intent::Unavailable,
                 KeyAction::StopAll => {
                     if self.modal == Some(Modal::Confirmation) {
                         self.modal = None;

@@ -39,7 +39,9 @@
 
 ## 통합과 검증
 
-포커스와 단축키는 `HomeInput`이 관리한다. `EngineLink::autocomplete`로 조회한 후보 중 화면에 표시한 항목만 `Context::new(&link).with_completion(&list, index)`로 넘긴다. 화면과 엔진이 별도로 동작할 때는 `EngineLink::input_frame`으로 만든 프레임을 사용하고 `Context::from_frame(&frame, Some(index))`에 같은 항목의 위치를 전달한다. 후보가 보이지 않으면 `None`을 넘긴다. 연결이 끊기면 보관해 둔 프레임도 쓰기 권한과 후보를 잃는다.
+포커스와 단축키는 `HomeInput`이 관리한다. `EngineLink::autocomplete`로 조회한 후보 중 화면에 표시한 항목만 `Context::new(&link).with_completion(&list, index)`로 넘긴다. 화면과 엔진이 별도로 동작할 때는 `EngineLink::input_frame`으로 만든 프레임을 사용하고 `Context::from_frame(&frame, Some(index))`에 같은 항목의 위치를 전달한다. 후보가 보이지 않으면 `None`을 넘긴다.
+
+정지 전용 연결에서는 `!`로 전체 정지를 요청할 수 있다. 입력 제출과 자동완성은 허용하지 않는다. 연결이 끊기거나 같은 연결에서 권한 변경이 감지되면 기존 프레임과 입력 문맥, 자동완성 후보가 만료된다. 권한이 돌아오면 초안은 그대로 두고 새 프레임과 후보를 받는다.
 
 ```sh
 cargo test --locked -p orch-tui --lib --test input --test interaction

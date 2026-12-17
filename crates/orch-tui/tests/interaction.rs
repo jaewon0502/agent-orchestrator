@@ -14,7 +14,7 @@ use orch_tui::{
         Command, Context, Focus, Intent, Interaction, Modal, editor::MAX_BYTES, mouse::Rect,
         row_action,
     },
-    link::{EngineLink, InputFrame, LinkError},
+    link::{EngineLink, InputFrame, LinkAccess, LinkError},
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -741,6 +741,91 @@ fn a_held_enter_cannot_open_and_approve_a_challenge_in_one_burst() {
         s.send(key(Enter)),
         Intent::DialogKey(Modal::Confirmation, Enter)
     );
+}
+
+#[test]
+fn access_changes_retire_cached_frames_and_choices_without_a_reconnect() {
+    let mut s = Session::new();
+    s.link = EngineLink::new(MockEngine::load("autocomplete_ghost").unwrap());
+    s.link.connect().unwrap();
+    s.type_text("/C");
+    let list = s.link.autocomplete("C").unwrap();
+    let old = s.link.input_frame(Some(&list));
+    let queued = Context::from_frame(&old, Some(1));
+    s.link.poll().unwrap();
+    assert!(old.suffix("C", 1).is_some());
+    s.link = s.link.with_access(|_| LinkAccess::StopOnly);
+    assert!(!old.writable());
+    assert!(!old.can_stop());
+    assert!(old.candidates("C").is_empty());
+    let restricted = s.link.input_frame(Some(&list));
+    assert!(restricted.can_stop());
+    assert!(!restricted.writable());
+    s.link = s.link.with_access(|_| LinkAccess::Operate { leased: true });
+    assert!(!restricted.can_stop());
+    assert!(s.link.writable());
+    assert!(s.link.candidates(&list, "C").is_empty());
+    assert!(s.link.input_frame(Some(&list)).candidates("C").is_empty());
+    assert_eq!(s.ui.handle(key(Right), s.now, queued, true), Intent::None);
+    assert_eq!(s.ui.draft().text(), "C");
+    let direct = Context::new(&s.link).with_completion(&list, 1);
+    assert_eq!(s.ui.handle(key(Right), s.now, direct, true), Intent::None);
+    assert_eq!(s.ui.draft().text(), "C");
+    let fresh = s.link.autocomplete("C").unwrap();
+    assert!(!s.link.candidates(&fresh, "C").is_empty());
+}
+
+#[test]
+fn direct_contexts_do_not_regain_access_after_a_live_downgrade() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACCESS: Cell<LinkAccess> = const { Cell::new(LinkAccess::Operate { leased: true }) };
+    }
+    let mut s = Session::new();
+    s.link = s.link.with_access(|_| ACCESS.get());
+    s.type_text("/초안");
+    let submit = Context::new(&s.link);
+    let interrupt = Context::new(&s.link);
+    assert!(submit.writable() && interrupt.can_stop());
+
+    ACCESS.set(LinkAccess::ReadOnly);
+    assert!(!s.link.can_stop());
+    ACCESS.set(LinkAccess::Operate { leased: true });
+    assert!(s.link.writable());
+    assert_eq!(
+        s.ui.handle(key(Enter), s.now, submit, true),
+        Intent::Unavailable
+    );
+    assert_eq!(
+        s.ui.handle(key(Char('!')), s.now, interrupt, true),
+        Intent::Unavailable
+    );
+    assert_eq!(s.ui.draft().text(), "초안");
+    assert_eq!(s.send(key(Char('!'))), Intent::StopAll);
+}
+
+#[test]
+fn stop_only_allows_interrupt_but_not_submission_and_retires_on_reconnect() {
+    let mut s = Session::new();
+    s.link = s.link.with_access(|_| LinkAccess::StopOnly);
+    let frame = s.link.input_frame(None);
+    s.type_text("/초안");
+    assert_eq!(s.send(key(Enter)), Intent::Unavailable);
+    assert_eq!(s.send(key(Char('!'))), Intent::StopAll);
+    let from_frame = Context::from_frame(&frame, None);
+    assert_eq!(
+        s.ui.handle(key(Char('!')), s.now, from_frame, true),
+        Intent::StopAll
+    );
+    let queued = Context::from_frame(&frame, None);
+    s.link.connect().unwrap();
+    assert_eq!(
+        s.ui.handle(key(Char('!')), s.now, queued, true),
+        Intent::Unavailable
+    );
+    assert_eq!(s.ui.draft().text(), "초안");
+    assert!(s.link.client_mut().requests().is_empty());
 }
 
 #[test]

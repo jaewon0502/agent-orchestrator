@@ -8,6 +8,7 @@ use orch_contract::{
     ids::{Kind, format_id, parse_id},
 };
 use serde_json::Value;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Refuse a malformed request id, or an alias such as `G01`, before anything is sent.
 /// Replies echo the request and are compared as strings, so only the `format_id` spelling
@@ -128,6 +129,7 @@ pub struct EngineLink<C> {
     state: Option<ScreenState>,
     compatible: bool,
     read_access: Option<fn(&C) -> LinkAccess>,
+    input_grant: Mutex<(LinkAccess, Arc<()>)>,
     pending: Option<Pending>,
     resume_rows: validate::ResumeRows,
     feedback: feedback::FeedbackLog,
@@ -141,6 +143,7 @@ impl<C: EngineClient> EngineLink<C> {
             state: None,
             compatible: false,
             read_access: None,
+            input_grant: Mutex::new((LinkAccess::ReadOnly, Arc::new(()))),
             pending: None,
             resume_rows: validate::ResumeRows::default(),
             feedback: feedback::FeedbackLog::default(),
@@ -153,6 +156,9 @@ impl<C: EngineClient> EngineLink<C> {
     #[must_use]
     pub fn with_access(mut self, read_access: fn(&C) -> LinkAccess) -> Self {
         self.read_access = Some(read_access);
+        if !self.writable() {
+            self.cancel();
+        }
         self
     }
 
@@ -166,17 +172,32 @@ impl<C: EngineClient> EngineLink<C> {
     }
 
     fn access(&self) -> LinkAccess {
-        if !self.compatible || self.snapshot().is_none() {
-            return LinkAccess::ReadOnly;
-        }
-        self.peer_access()
+        self.access_grant().0
     }
 
-    fn peer_access(&self) -> LinkAccess {
-        self.read_access
+    fn access_grant(&self) -> (LinkAccess, Weak<()>) {
+        if !self.compatible || self.snapshot().is_none() {
+            return (LinkAccess::ReadOnly, Weak::new());
+        }
+        self.peer_grant()
+    }
+
+    // The transport may revoke access without advancing the stream. Only the
+    // link owns the grant, so a later restoration cannot revive queued input.
+    fn peer_grant(&self) -> (LinkAccess, Weak<()>) {
+        let access = self
+            .read_access
             .map_or(LinkAccess::Operate { leased: true }, |read| {
                 read(&self.client)
-            })
+            });
+        let mut grant = self
+            .input_grant
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if grant.0 != access {
+            *grant = (access, Arc::new(()));
+        }
+        (access, Arc::downgrade(&grant.1))
     }
 
     pub fn writable(&self) -> bool {
@@ -207,7 +228,7 @@ impl<C: EngineClient> EngineLink<C> {
     fn receive<T>(&mut self, result: Result<T, ClientError>) -> Result<T, LinkError> {
         // A transport can revoke access without changing the event cursor.
         // Restoring it must never restore consent from the previous session state.
-        if self.pending.is_some() && !self.writable() {
+        if !self.writable() {
             self.cancel();
         }
         match result {
@@ -286,7 +307,7 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::UnknownQuery);
         }
         // A major mismatch disables writes, but does not downgrade the peer's queries.
-        if name != "snapshot" && !matches!(self.peer_access(), LinkAccess::Operate { .. }) {
+        if name != "snapshot" && !matches!(self.peer_grant().0, LinkAccess::Operate { .. }) {
             self.cancel();
             return Err(LinkError::ReadOnly);
         }

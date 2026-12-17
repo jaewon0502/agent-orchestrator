@@ -4,7 +4,7 @@ use orch_contract::{ActionRequest, ActionResponse, Snapshot, UxEvent};
 use orch_mock::MockEngine;
 use orch_tui::input::{Focus, HomeInput, KeyAction};
 use orch_tui::interaction::editor::MAX_BYTES;
-use orch_tui::link::{EngineLink, LinkError};
+use orch_tui::link::{EngineLink, LinkAccess, LinkError};
 use serde_json::{Value, json};
 
 struct Client {
@@ -203,6 +203,26 @@ fn unsafe_or_oversized_queries_never_reach_the_client() {
     }
     assert!(link.client_mut().calls.is_empty());
     assert!(link.writable());
+}
+
+#[test]
+fn a_downgrade_during_the_query_retires_the_answer_and_the_old_grant() {
+    let mut link = connected(json!([candidate("goal", "목표 G1")])).with_access(|client| {
+        if client.calls.is_empty() {
+            LinkAccess::Operate { leased: true }
+        } else {
+            LinkAccess::ReadOnly
+        }
+    });
+    let frame = link.input_frame(None);
+    assert!(frame.writable());
+    assert!(matches!(link.autocomplete("목"), Err(LinkError::ReadOnly)));
+    assert!(!frame.writable());
+    assert!(!frame.can_stop());
+    assert!(link.snapshot().is_some());
+    link.client_mut().calls.clear();
+    assert!(link.input_frame(None).writable());
+    assert!(!frame.writable());
 }
 
 #[test]
