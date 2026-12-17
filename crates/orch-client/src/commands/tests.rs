@@ -523,3 +523,82 @@ fn neither_path_follows_links_or_mistakes_a_collision_for_a_stop() {
     assert!(offline_stop(root).is_err());
     assert_eq!(fs::read(&target).unwrap(), b"unchanged");
 }
+
+fn submit_in_folder(kind: &str) -> Result<String, ClientError> {
+    let dir = installation();
+    let server = listener(dir.path());
+    thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            // SocketClient handshakes on the opening socket and again for each RPC.
+            let connect = || {
+                let timeout = Duration::from_secs(3);
+                socket::ready(&server, PollFlags::IN, Instant::now() + timeout).unwrap();
+                let (conn, _) = server.accept().unwrap();
+                conn.set_read_timeout(Some(timeout)).unwrap();
+                conn.set_write_timeout(Some(timeout)).unwrap();
+                let mut peer = BufReader::new(conn);
+                assert_eq!(read(&mut peer)["op"], "ux_hello");
+                let mut greeting = fixture::hello();
+                greeting["result"]["level"] = json!("operate");
+                writeln!(peer.get_mut(), "{greeting}").unwrap();
+                peer
+            };
+            let mut opening = connect();
+            let mut peer = connect();
+            let query = read(&mut peer);
+            assert_eq!(query["op"], "ux_query");
+            assert_eq!(query["args"]["name"], "folder");
+            let sent = Path::new(query["args"]["path"].as_str().unwrap());
+            assert!(sent.is_absolute() && sent == std::env::current_dir().unwrap());
+            let folder = json!({"v":1,"id":"folder","ok":true,"result":{
+                "kind":kind,"path_display":".","manifests":[],"languages":[],
+                "default_branch":(kind == "git").then_some("main"),
+                "dirty_files":(kind == "git").then_some(0)
+            }});
+            writeln!(peer.get_mut(), "{folder}").unwrap();
+            if kind != "git" {
+                // Both existing connections must close without another request.
+                assert_eq!(peer.read_line(&mut String::new()).unwrap(), 0);
+                assert_eq!(opening.read_line(&mut String::new()).unwrap(), 0);
+                return;
+            }
+            let mut peer = connect();
+            assert_eq!(read(&mut peer)["args"], json!({"name":"snapshot"}));
+            writeln!(peer.get_mut(), "{}", fixture::snapshot()).unwrap();
+            let mut peer = connect();
+            let request = read(&mut peer);
+            assert_eq!(request["op"], "ux_act");
+            let action: ActionRequest = serde_json::from_value(request["args"].clone()).unwrap();
+            assert!(matches!(
+                action.params,
+                orch_contract::ActionParams::Phase0Start { .. }
+            ));
+            assert_eq!(action.target.unwrap().id, "R1");
+            let answer = json!({"v":1,"id":"act","ok":true,"result":{
+                "request_id":action.request_id,"status":"accepted",
+                "result":{"kind":"goal","goal_id":"G1"},"effects":[]
+            }});
+            writeln!(peer.get_mut(), "{answer}").unwrap();
+        });
+        let result = submit_goal(dir.path(), "R1", "start a draft");
+        task.join().unwrap();
+        // After the synchronous call returns, no further RPC may be queued.
+        server.set_nonblocking(true).unwrap();
+        let error = server.accept().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        result
+    })
+}
+
+#[test]
+fn sentence_queries_the_absolute_folder_and_accepts_one_queued_goal() {
+    assert_eq!(submit_in_folder("git").unwrap(), "G1");
+}
+
+#[test]
+fn sentence_stops_before_snapshot_or_action_outside_git() {
+    for kind in ["empty", "plain", "refused"] {
+        let result = submit_in_folder(kind);
+        assert!(matches!(result, Err(ClientError::Protocol(_))));
+    }
+}

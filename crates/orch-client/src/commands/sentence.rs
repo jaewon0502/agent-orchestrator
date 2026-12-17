@@ -44,7 +44,7 @@ fn request(repo: &str, text: &str, view: &Snapshot) -> Result<ActionRequest, Cli
 }
 
 fn accepted(id: &str, result: ActionResponse) -> Result<String, ClientError> {
-    if result.status != ActionStatus::Done
+    if !matches!(result.status, ActionStatus::Accepted | ActionStatus::Done)
         || result.request_id != id
         || result.error.is_some()
         || result.challenge.is_some()
@@ -55,7 +55,7 @@ fn accepted(id: &str, result: ActionResponse) -> Result<String, ClientError> {
         return Err(invalid());
     };
     let target = TargetRef::new(Kind::Goal, &goal_id).map_err(|_| invalid())?;
-    if result.effects != [target] {
+    if !result.effects.is_empty() && result.effects != [target] {
         return Err(invalid());
     }
     Ok(goal_id)
@@ -75,10 +75,14 @@ pub fn submit_goal(root: &Path, repo: &str, text: &str) -> Result<String, Client
     if client.access() != Some(SocketAccess::Operate) {
         return Err(invalid());
     }
+    // The installation root and the manager's working directory are not the project.
+    let cwd = std::env::current_dir().map_err(|_| invalid())?;
+    let path = cwd.to_str().ok_or_else(invalid)?;
     let folder: FolderInfo =
-        serde_json::from_value(client.query("folder", &serde_json::json!({"path":"."}))?)
+        serde_json::from_value(client.query("folder", &serde_json::json!({"path":path}))?)
             .map_err(|_| invalid())?;
-    if !matches!(folder.kind, FolderKind::Git | FolderKind::Empty) {
+    // Empty folders require the interactive screen 0 flow (§27.5).
+    if folder.kind != FolderKind::Git {
         return Err(invalid());
     }
     let view: Snapshot = serde_json::from_value(client.query("snapshot", &serde_json::json!({}))?)
@@ -125,7 +129,25 @@ mod tests {
                 goal_id: "G1".into(),
             }),
         };
-        assert_eq!(accepted("one", reply.clone()).unwrap(), "G1");
+        let target = reply.effects[0].clone();
+        for status in [ActionStatus::Accepted, ActionStatus::Done] {
+            reply.status = status;
+            reply.effects.clear();
+            assert_eq!(accepted("one", reply.clone()).unwrap(), "G1");
+            reply.effects.push(target.clone());
+            assert_eq!(accepted("one", reply.clone()).unwrap(), "G1");
+            reply.effects.push(target.clone());
+            assert!(accepted("one", reply.clone()).is_err());
+            reply.effects.pop();
+            reply.effects[0] = TargetRef::new(Kind::Goal, "G2").unwrap();
+            assert!(accepted("one", reply.clone()).is_err());
+        }
+        reply.effects = vec![target];
+        for status in [ActionStatus::Rejected, ActionStatus::Stale] {
+            reply.status = status;
+            assert!(accepted("one", reply.clone()).is_err());
+        }
+        reply.status = ActionStatus::Done;
         assert!(accepted("two", reply.clone()).is_err());
         reply.result = Some(ActionResult::Goal {
             goal_id: "G2".into(),
