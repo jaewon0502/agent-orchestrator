@@ -31,6 +31,10 @@ fn prepare_socket_path(root: &Path) -> PathBuf {
     socket
 }
 
+fn listener(root: &Path) -> UnixListener {
+    UnixListener::bind(prepare_socket_path(root)).unwrap()
+}
+
 fn store(root: &Path) -> orch_store::Connection {
     let mut conn = orch_store::open(root.join("orch.db")).unwrap();
     orch_store::migrate(&mut conn).unwrap();
@@ -74,7 +78,7 @@ fn serve<T>(
     respond: impl FnOnce(Value) -> Value + Send,
     run: impl FnOnce() -> T,
 ) -> T {
-    let server = UnixListener::bind(prepare_socket_path(root)).unwrap();
+    let server = listener(root);
     thread::scope(|scope| {
         let task = scope.spawn(move || {
             let timeout = Duration::from_secs(3);
@@ -230,6 +234,7 @@ fn stale_socket_falls_back_but_live_refusal_and_invalid_state_do_not() {
     // Bind without listening. A concurrent fork could keep a dropped listener
     // accepting connections until exec, turning a stale socket into a live one.
     let stale = net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    rustix::io::fcntl_setfd(&stale, rustix::io::FdFlags::CLOEXEC).unwrap();
     let address = SocketAddrUnix::new(prepare_socket_path(root)).unwrap();
     net::bind(&stale, &address).unwrap();
     drop(stale);
