@@ -520,6 +520,11 @@ mod tests {
                 ErrorKind::Unknown,
             ),
             ("HTTP 429\n\nRetry-After: 60", ErrorKind::Unknown),
+            (
+                "HTTP 429\nContent-Type mismatch: expected json",
+                ErrorKind::Unknown,
+            ),
+            ("HTTP 429\nRetry-After:", ErrorKind::Unknown),
             ("HTTP 429\nerror: worker exited", ErrorKind::Unknown),
             (
                 "HTTP 529\nRetry-After: 60\nfatal: worker exited",

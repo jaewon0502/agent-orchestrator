@@ -22,8 +22,10 @@ type TurnSupervisor = fn(Command, Duration) -> std::io::Result<Command>;
 static TURN_SUPERVISOR: OnceLock<TurnSupervisor> = OnceLock::new();
 
 /// Install the host's process wrapper before starting any turns. The wrapper
-/// receives the prepared command and the time left after login. Login probes
-/// are never wrapped. Returns false if the host already installed a wrapper.
+/// receives the prepared command and the time left after login. The worker must
+/// stay in the wrapper's process group so shutdown signals reach both of them.
+/// Login probes are never wrapped. Returns false if the host already installed
+/// a wrapper.
 #[must_use]
 pub fn install_turn_supervisor(supervisor: TurnSupervisor) -> bool {
     TURN_SUPERVISOR.set(supervisor).is_ok()
@@ -230,14 +232,9 @@ impl LaunchSpec<'_> {
         login(&launch, until, cancel)?;
         // Keep the directory alive until pump has stopped and reaped the group.
         let (mut command, _schema_dir) = launch.worker()?;
-        if let Some(supervise) = TURN_SUPERVISOR.get() {
+        if let Some(&supervise) = TURN_SUPERVISOR.get() {
             let remaining = until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || cancel.is_cancelled() {
-                return Err(Failure::Timeout.into());
-            }
-            command = supervise(command, remaining).map_err(|_| Failure::Io)?;
-            // The observer and shutdown path must address the wrapper's group.
-            command.process_group(0);
+            command = wrap_turn(command, remaining, cancel, supervise)?;
         }
         let mut turn = Turn::default();
         let mut rollout = Rollout::starting_now();
@@ -264,6 +261,21 @@ impl LaunchSpec<'_> {
             .map_err(|reason| turn.refusal(reason))?;
         turn.finish(exit.success(), &stderr, rollout)
     }
+}
+
+fn wrap_turn(
+    command: Command,
+    remaining: Duration,
+    cancel: &Cancel,
+    supervise: TurnSupervisor,
+) -> Result<Command, Failure> {
+    if remaining.is_zero() || cancel.is_cancelled() {
+        return Err(Failure::Timeout);
+    }
+    let mut wrapped = supervise(command, remaining).map_err(|_| Failure::Io)?;
+    // The observer and shutdown path must address the wrapper's group.
+    wrapped.process_group(0);
+    Ok(wrapped)
 }
 
 fn deadline(timeout: Duration) -> Result<Instant, Failure> {
@@ -606,6 +618,21 @@ fn retry(e: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_supervisor_call_when_login_used_the_deadline_or_the_turn_was_cancelled() {
+        let cancelled = Cancel::new();
+        cancelled.cancel();
+        for (remaining, cancel) in [
+            (Duration::ZERO, Cancel::new()),
+            (Duration::from_secs(1), cancelled),
+        ] {
+            let result = wrap_turn(Command::new("fake-worker"), remaining, &cancel, |_, _| {
+                panic!("supervisor called for a stopped turn")
+            });
+            assert!(matches!(result, Err(Failure::Timeout)));
+        }
+    }
 
     #[test]
     fn a_worker_with_closed_outputs_is_polled_with_growing_idle_periods() {
