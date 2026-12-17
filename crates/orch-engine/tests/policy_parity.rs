@@ -56,8 +56,9 @@ const WHY: &[(&str, &str)] = &[
         "GA-3",
         "DESIGN.md §32.2: policy.toml takes the v5 keys the screens' settings use ([approval], \
          [run], [landing], [quality], [seed], ui.locale, ui.mouse, ui.autocomplete, \
-         alerts.desktop, alerts.tab_title_badge), all optional with the §32.2 defaults; the \
-         v4 reference refuses them as unknown keys",
+         alerts.desktop, alerts.tab_title_badge, quota.save_order, the v5 [credits] keys, \
+         [parser], [skills]), all optional with the §32.2 defaults; the v4 reference refuses \
+         them as unknown keys",
     ),
 ];
 
@@ -266,6 +267,27 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
             "policy.toml landing.default not_one_of",
         ],
     ),
+    (
+        "GA-3",
+        sc::POLICY,
+        "[quota]\nhuman_reserve_pct = 20\nsave_order = [\"google\", \"anthropic\"]\n\
+         [credits]\nallow_api_fallback = true\napi_daily_cap_usd = 2.5\napi_use_when = \"always\"\n\
+         [parser]\nenabled = false\npins = { build = \"claude.claude_plan.opus.none\" }\n\
+         [skills]\nauto_scan = false\ndisabled = [\"K1\"]\n",
+        &[],
+    ),
+    (
+        "GA-3",
+        sc::POLICY,
+        "[quota]\nsave_order = [\"google\", \"google\"]\n[credits]\napi_daily_cap_usd = 0\n\
+         [parser]\npins = { review = \"x\" }\n[skills]\ndisabled = [\"\"]\n",
+        &[
+            "policy.toml quota.save_order not_distinct_choices",
+            "policy.toml credits.api_daily_cap_usd too_small",
+            "policy.toml parser.pins not_role_map",
+            "policy.toml skills.disabled not_distinct_texts",
+        ],
+    ),
 ];
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
@@ -392,6 +414,12 @@ const V5_POLICY_NAMES: &[&str] = &[
     "autocomplete",
     "desktop",
     "tab_title_badge",
+    "save_order",
+    "allow_api_fallback",
+    "api_daily_cap_usd",
+    "api_use_when",
+    "parser",
+    "skills",
 ];
 
 fn ko(p: &Problem) -> String {
@@ -433,10 +461,26 @@ fn ko(p: &Problem) -> String {
         ProblemKind::NotBetween { lo, hi, got } => {
             format!("{lo}~{hi} 사이여야 합니다 (지금 {})", number(*got))
         }
-        // The reference has no sentence for it: only a v5 key has the check (GA-3).
+        // The reference has no sentence for these: only v5 keys have the checks (GA-3).
         ProblemKind::NotAllowedNumber { allowed, got } => {
             let allowed: Vec<String> = allowed.iter().map(ToString::to_string).collect();
             format!("{} 중 하나여야 합니다 (지금 {got})", allowed.join(" 또는 "))
+        }
+        ProblemKind::NotDistinctChoices { allowed } => {
+            format!(
+                "{} 중에서 겹치지 않게 적어야 합니다",
+                joined_quoted(allowed)
+            )
+        }
+        ProblemKind::NotDistinctTexts => "빈 글 없이 겹치지 않게 적어야 합니다".to_string(),
+        ProblemKind::NotRoleMap { roles } => {
+            format!(
+                "{} 역할마다 offering 하나를 적어야 합니다",
+                roles.join(", ")
+            )
+        }
+        ProblemKind::PinNotInRole { offering } => {
+            format!("이 역할의 offering이 아닙니다 ({})", py_str(offering))
         }
         ProblemKind::TooSmall { lo, strict, got } => {
             if *strict {

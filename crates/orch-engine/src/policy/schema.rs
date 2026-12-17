@@ -29,8 +29,8 @@
 //! the screens' settings use, all optional: `[approval] default`, `[run] mode`, `[landing]
 //! default`, `[quality]` (`premise_review_after`, `verify_share_target`, `arena`), `[seed]
 //! guardrails`, `[ui]` `locale`, `mouse` and `autocomplete`, and `[alerts]` `desktop` and
-//! `tab_title_badge`. The reference refuses them as unknown keys. The other v5 keys
-//! (`[credits]`, `quota.save_order`, `[parser]`, `[skills]`) are still unknown here.
+//! `tab_title_badge`, `quota.save_order`, the v5 `[credits]` keys, `[parser]` and `[skills]`.
+//! The reference refuses them as unknown keys.
 //!
 //! Two smaller differences, neither changing which bundles pass:
 //! - Within a table, problems come in key order: [`toml::Table`] keeps its keys sorted,
@@ -41,10 +41,12 @@
 //!   Python 3.15, so the reference run there takes such a text.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use orch_contract::{ApprovalMode, LandingTarget, RunMode};
 use toml::{Table, Value};
 
+use super::routes::{ROLE_NAMES, VENDORS};
 use crate::protected::parse_toml_v1_0;
 use crate::redact;
 
@@ -244,6 +246,20 @@ pub enum ProblemKind {
         hi: i64,
         got: Number,
     },
+    /// A list whose entries are not distinct entries of `allowed`.
+    NotDistinctChoices {
+        allowed: &'static [&'static str],
+    },
+    /// A list whose entries are not distinct, non-empty texts.
+    NotDistinctTexts,
+    /// A table that does not map some of `roles` to a non-empty text each.
+    NotRoleMap {
+        roles: &'static [&'static str],
+    },
+    /// A `parser.pins` entry naming an offering its role does not have in `routes.toml`.
+    PinNotInRole {
+        offering: String,
+    },
     /// A whole number that is not one of `allowed`.
     NotAllowedNumber {
         allowed: &'static [i64],
@@ -416,6 +432,10 @@ impl ProblemKind {
             ProblemKind::NotOneOf { .. } => "not_one_of",
             ProblemKind::NotBetween { .. } => "not_between",
             ProblemKind::NotAllowedNumber { .. } => "not_allowed_number",
+            ProblemKind::NotDistinctChoices { .. } => "not_distinct_choices",
+            ProblemKind::NotDistinctTexts => "not_distinct_texts",
+            ProblemKind::NotRoleMap { .. } => "not_role_map",
+            ProblemKind::PinNotInRole { .. } => "pin_not_in_role",
             ProblemKind::TooSmall { .. } => "too_small",
             ProblemKind::NotPositiveNumbers => "not_positive_numbers",
             ProblemKind::NotRising => "not_rising",
@@ -618,6 +638,9 @@ enum Check {
     None,
     OneOf(&'static [&'static str]),
     AllowedNumbers(&'static [i64]),
+    Choices(&'static [&'static str]),
+    Texts,
+    RoleMap,
     Between(i64, i64),
     AtLeast(i64),
     Above(i64),
@@ -639,6 +662,27 @@ impl Check {
             Check::AllowedNumbers(allowed) => {
                 let got = value.as_integer()?;
                 (!allowed.contains(&got)).then_some(ProblemKind::NotAllowedNumber { allowed, got })
+            }
+            Check::Choices(allowed) => {
+                let items = value.as_array()?;
+                let ok = items.iter().enumerate().all(|(i, x)| {
+                    x.as_str().is_some_and(|t| allowed.contains(&t)) && !items[..i].contains(x)
+                });
+                (!ok).then_some(ProblemKind::NotDistinctChoices { allowed })
+            }
+            Check::Texts => {
+                let items = value.as_array()?;
+                let ok = items.iter().enumerate().all(|(i, x)| {
+                    x.as_str().is_some_and(|t| !t.is_empty()) && !items[..i].contains(x)
+                });
+                (!ok).then_some(ProblemKind::NotDistinctTexts)
+            }
+            Check::RoleMap => {
+                let ok = value.as_table()?.iter().all(|(role, id)| {
+                    ROLE_NAMES.contains(&role.as_str())
+                        && id.as_str().is_some_and(|t| !t.is_empty())
+                });
+                (!ok).then_some(ProblemKind::NotRoleMap { roles: &ROLE_NAMES })
             }
             Check::Between(lo, hi) => {
                 let got = Number::of(value)?;
@@ -757,6 +801,8 @@ pub struct QuotaPolicy {
     pub aimd_enabled: bool,
     pub reserve_at_90pct: bool,
     pub human_reserve_pct: i64,
+    /// v5 (U17): the vendors whose limits to spend first, first first; empty is unset.
+    pub save_order: Vec<String>,
 }
 
 impl Default for QuotaPolicy {
@@ -765,6 +811,7 @@ impl Default for QuotaPolicy {
             aimd_enabled: true,
             reserve_at_90pct: true,
             human_reserve_pct: 0,
+            save_order: Vec::new(),
         }
     }
 }
@@ -773,6 +820,12 @@ impl Default for QuotaPolicy {
 pub struct CreditsPolicy {
     pub allow_claude_overage_fallback: bool,
     pub allow_google_ai_credits: bool,
+    /// v5 (U11, X6): whether work may move to a paid API route.
+    pub allow_api_fallback: bool,
+    /// v5 (U11): the daily spend cap of the API key routes, in dollars.
+    pub api_daily_cap_usd: f64,
+    /// v5 (U11).
+    pub api_use_when: ApiUseWhen,
 }
 
 impl Default for CreditsPolicy {
@@ -780,6 +833,53 @@ impl Default for CreditsPolicy {
         CreditsPolicy {
             allow_claude_overage_fallback: true,
             allow_google_ai_credits: false,
+            allow_api_fallback: false,
+            api_daily_cap_usd: 5.0,
+            api_use_when: ApiUseWhen::AfterSubscription,
+        }
+    }
+}
+
+/// `[credits] api_use_when` (U11): when an API key route is used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ApiUseWhen {
+    /// Only once the vendor's subscription limit is spent.
+    #[default]
+    AfterSubscription,
+    /// For a vendor with no subscription.
+    Always,
+}
+
+/// v5 `[parser]` (U6, U9).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParserPolicy {
+    pub enabled: bool,
+    /// Role to the offering id it always takes; a role not here is the parser's choice.
+    pub pins: BTreeMap<String, String>,
+}
+
+impl Default for ParserPolicy {
+    fn default() -> Self {
+        ParserPolicy {
+            enabled: true,
+            pins: BTreeMap::new(),
+        }
+    }
+}
+
+/// v5 `[skills]` (U42).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkillsPolicy {
+    pub auto_scan: bool,
+    /// The personal skills turned off.
+    pub disabled: Vec<String>,
+}
+
+impl Default for SkillsPolicy {
+    fn default() -> Self {
+        SkillsPolicy {
+            auto_scan: true,
+            disabled: Vec::new(),
         }
     }
 }
@@ -977,6 +1077,8 @@ pub struct Policy {
     pub landing: LandingPolicy,
     pub quality: QualityPolicy,
     pub seed: SeedPolicy,
+    pub parser: ParserPolicy,
+    pub skills: SkillsPolicy,
 }
 
 /// One key of a section: its type, the check after the type, and where a good value goes.
@@ -1006,6 +1108,12 @@ fn float_of(v: &Value) -> f64 {
 
 fn str_of(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
+}
+
+fn texts_of(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|items| items.iter().map(str_of).collect())
+        .unwrap_or_default()
 }
 
 /// The setters run only on a value that passed its type and check.
@@ -1046,6 +1154,12 @@ const POLICY_SPEC: &[Section<Policy>] = &[
                 check: Check::Between(0, 50),
                 set: |p, v| p.quota.human_reserve_pct = int_of(v),
             },
+            Key {
+                name: "save_order",
+                ty: Type::List,
+                check: Check::Choices(&VENDORS),
+                set: |p, v| p.quota.save_order = texts_of(v),
+            },
         ],
     },
     Section {
@@ -1062,6 +1176,30 @@ const POLICY_SPEC: &[Section<Policy>] = &[
                 ty: Type::Bool,
                 check: Check::None,
                 set: |p, v| p.credits.allow_google_ai_credits = bool_of(v),
+            },
+            Key {
+                name: "allow_api_fallback",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.credits.allow_api_fallback = bool_of(v),
+            },
+            Key {
+                name: "api_daily_cap_usd",
+                ty: Type::Float,
+                check: Check::Above(0),
+                set: |p, v| p.credits.api_daily_cap_usd = float_of(v),
+            },
+            Key {
+                name: "api_use_when",
+                ty: Type::Str,
+                check: Check::OneOf(&["after_subscription", "always"]),
+                set: |p, v| {
+                    p.credits.api_use_when = if v.as_str() == Some("always") {
+                        ApiUseWhen::Always
+                    } else {
+                        ApiUseWhen::AfterSubscription
+                    };
+                },
             },
         ],
     },
@@ -1296,6 +1434,45 @@ const POLICY_SPEC: &[Section<Policy>] = &[
             },
         }],
     },
+    Section {
+        name: "parser",
+        keys: &[
+            Key {
+                name: "enabled",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.parser.enabled = bool_of(v),
+            },
+            Key {
+                name: "pins",
+                ty: Type::Table,
+                check: Check::RoleMap,
+                set: |p, v| {
+                    p.parser.pins = v
+                        .as_table()
+                        .map(|t| t.iter().map(|(r, id)| (r.clone(), str_of(id))).collect())
+                        .unwrap_or_default();
+                },
+            },
+        ],
+    },
+    Section {
+        name: "skills",
+        keys: &[
+            Key {
+                name: "auto_scan",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.skills.auto_scan = bool_of(v),
+            },
+            Key {
+                name: "disabled",
+                ty: Type::List,
+                check: Check::Texts,
+                set: |p, v| p.skills.disabled = texts_of(v),
+            },
+        ],
+    },
 ];
 
 /// Reads the sections of `spec` from `doc` into `out`: every key of a known section is
@@ -1483,6 +1660,146 @@ mod tests {
                 allowed: &[0, 2],
                 got: -2
             }
+        ));
+    }
+
+    #[test]
+    fn the_v5_lists_and_maps_have_their_defaults_and_take_their_values() {
+        let d = Policy::default();
+        assert!(d.quota.save_order.is_empty());
+        assert_eq!(
+            (
+                d.credits.allow_api_fallback,
+                d.credits.api_daily_cap_usd,
+                d.credits.api_use_when
+            ),
+            (false, 5.0, ApiUseWhen::AfterSubscription)
+        );
+        assert!(d.parser.enabled && d.parser.pins.is_empty());
+        assert!(d.skills.auto_scan && d.skills.disabled.is_empty());
+
+        let (policy, problems) = read(
+            "[quota]\nsave_order = [\"google\", \"anthropic\"]\n\
+             [credits]\nallow_api_fallback = true\napi_daily_cap_usd = 2\napi_use_when = \"always\"\n\
+             [parser]\nenabled = false\npins = { plan = \"claude.claude_plan.opus.none\", verify = \"v\" }\n\
+             [skills]\nauto_scan = false\ndisabled = [\"K1\", \"K2\"]\n",
+        );
+        assert_eq!(problems, vec![]);
+        let p = policy.unwrap();
+        assert_eq!(p.quota.save_order, ["google", "anthropic"]);
+        assert_eq!(
+            (
+                p.credits.allow_api_fallback,
+                p.credits.api_daily_cap_usd,
+                p.credits.api_use_when
+            ),
+            (true, 2.0, ApiUseWhen::Always)
+        );
+        assert!(!p.parser.enabled);
+        assert_eq!(
+            p.parser.pins.into_iter().collect::<Vec<_>>(),
+            [
+                (
+                    "plan".to_string(),
+                    "claude.claude_plan.opus.none".to_string()
+                ),
+                ("verify".to_string(), "v".to_string())
+            ]
+        );
+        assert!(!p.skills.auto_scan);
+        assert_eq!(p.skills.disabled, ["K1", "K2"]);
+        let (policy, problems) = read("[quota]\nsave_order = []\n[skills]\ndisabled = []\n");
+        assert_eq!(problems, vec![]);
+        assert_eq!(policy.unwrap(), Policy::default());
+        assert_eq!(
+            read("[credits]\napi_use_when = \"after_subscription\"\n")
+                .0
+                .unwrap()
+                .credits
+                .api_use_when,
+            ApiUseWhen::AfterSubscription
+        );
+    }
+
+    #[test]
+    fn bad_v5_lists_and_maps_are_one_problem_each() {
+        for (text, at, code) in [
+            (
+                "[quota]\nsave_order = [\"google\", \"google\"]\n",
+                "quota.save_order",
+                "not_distinct_choices",
+            ),
+            (
+                "[quota]\nsave_order = [\"azure\"]\n",
+                "quota.save_order",
+                "not_distinct_choices",
+            ),
+            (
+                "[quota]\nsave_order = [\"openai\", 1]\n",
+                "quota.save_order",
+                "not_distinct_choices",
+            ),
+            (
+                "[quota]\nsave_order = \"google\"\n",
+                "quota.save_order",
+                "wrong_type",
+            ),
+            (
+                "[skills]\ndisabled = [\"a\", \"b\", \"a\"]\n",
+                "skills.disabled",
+                "not_distinct_texts",
+            ),
+            (
+                "[skills]\ndisabled = [\"\"]\n",
+                "skills.disabled",
+                "not_distinct_texts",
+            ),
+            (
+                "[skills]\ndisabled = [1]\n",
+                "skills.disabled",
+                "not_distinct_texts",
+            ),
+            (
+                "[parser]\npins = { review = \"x\" }\n",
+                "parser.pins",
+                "not_role_map",
+            ),
+            (
+                "[parser]\npins = { plan = \"x\", build = \"\" }\n",
+                "parser.pins",
+                "not_role_map",
+            ),
+            (
+                "[parser]\npins = { plan = 1 }\n",
+                "parser.pins",
+                "not_role_map",
+            ),
+            ("[parser]\npins = \"plan\"\n", "parser.pins", "wrong_type"),
+            (
+                "[credits]\napi_daily_cap_usd = 0\n",
+                "credits.api_daily_cap_usd",
+                "too_small",
+            ),
+            (
+                "[credits]\napi_use_when = \"never\"\n",
+                "credits.api_use_when",
+                "not_one_of",
+            ),
+            ("[parser]\nmodel = \"x\"\n", "parser.model", "unknown_key"),
+        ] {
+            let (policy, problems) = read(text);
+            assert_eq!(codes(&problems), vec![(key(at), code)], "{text}");
+            assert_eq!(policy.unwrap(), Policy::default(), "{text}");
+        }
+        let (_, problems) = read("[parser]\npins = { plan = 1 }\n");
+        assert!(matches!(
+            problems[0].kind,
+            ProblemKind::NotRoleMap { roles } if roles == ROLE_NAMES
+        ));
+        let (_, problems) = read("[quota]\nsave_order = [\"x\"]\n");
+        assert!(matches!(
+            problems[0].kind,
+            ProblemKind::NotDistinctChoices { allowed } if allowed == VENDORS
         ));
     }
 
