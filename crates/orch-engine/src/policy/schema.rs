@@ -310,6 +310,42 @@ pub enum ProblemKind {
         harness: String,
         uses: Vec<String>,
     },
+    /// A place name that is not 1 to 64 ASCII letters, digits, `_` or `-`.
+    BadHostName,
+    /// A place with no `kind`.
+    HostKindMissing,
+    /// A `kind` that is not one of [`super::hosts::HostKind`].
+    UnknownHostKind {
+        got: String,
+    },
+    /// A number that is not above 0.
+    NotPositive,
+    /// A number below 0.
+    Negative,
+    /// A Docker place with no `r2_image` (or an empty one).
+    ImageMissing,
+    /// An `r2_image` that is not an image reference.
+    BadImage {
+        got: String,
+    },
+    /// A remote place with no `ssh_target` (or an empty one).
+    SshTargetMissing,
+    /// An `ssh_target` that is not `user@host` or that the R2 runner refuses.
+    BadSshTarget {
+        got: String,
+    },
+    /// An `agy_worker_users` entry that is not a Unix user name.
+    BadUnixUsers,
+    /// The same name twice in `agy_worker_users`.
+    DuplicateUnixUsers,
+    /// A `parent` that is not another place of the file.
+    BadParent {
+        got: String,
+    },
+    /// Two or more `mac` places; `ids` are theirs, in key order.
+    TwoMacs {
+        ids: Vec<String>,
+    },
 }
 
 impl ProblemKind {
@@ -344,6 +380,19 @@ impl ProblemKind {
             ProblemKind::UnknownEffort { .. } => "unknown_effort",
             ProblemKind::AliasMissing { .. } => "alias_missing",
             ProblemKind::AliasModelEmpty { .. } => "alias_model_empty",
+            ProblemKind::BadHostName => "bad_host_name",
+            ProblemKind::HostKindMissing => "host_kind_missing",
+            ProblemKind::UnknownHostKind { .. } => "unknown_host_kind",
+            ProblemKind::NotPositive => "not_positive",
+            ProblemKind::Negative => "negative",
+            ProblemKind::ImageMissing => "image_missing",
+            ProblemKind::BadImage { .. } => "bad_image",
+            ProblemKind::SshTargetMissing => "ssh_target_missing",
+            ProblemKind::BadSshTarget { .. } => "bad_ssh_target",
+            ProblemKind::BadUnixUsers => "bad_unix_users",
+            ProblemKind::DuplicateUnixUsers => "duplicate_unix_users",
+            ProblemKind::BadParent { .. } => "bad_parent",
+            ProblemKind::TwoMacs { .. } => "two_macs",
         }
     }
 }
@@ -1146,8 +1195,7 @@ mod tests {
 
     #[test]
     fn non_finite_floats_are_refused() {
-        // PORT_DEFECTS.md P4b-18: the reference took these. `parse_hosts` gets the same
-        // test when hosts.toml is ported.
+        // PORT_DEFECTS.md P4b-18: the reference took these (`parse_hosts` below).
         for (text, at) in [
             (
                 "[placement]\ntransfer_time_to_gib_per_min = inf\n",
@@ -1186,6 +1234,22 @@ mod tests {
         ];
         want.sort();
         assert_eq!(got, want);
+        // hosts.toml: the reference took NaN behind `<= 0` and `< 0`, and infinities.
+        for (text, at) in [
+            ("memory_gib_hint = nan", "hosts.m.memory_gib_hint"),
+            ("memory_gib_hint = inf", "hosts.m.memory_gib_hint"),
+            ("usd_per_hour = nan", "hosts.m.usd_per_hour"),
+            ("usd_per_hour = inf", "hosts.m.usd_per_hour"),
+            ("memory_gib_hint = -inf", "hosts.m.memory_gib_hint"),
+        ] {
+            let text = format!("[hosts.m]\nkind = \"ssh_vm\"\nssh_target = \"vm\"\n{text}\n");
+            let mut problems = Vec::new();
+            let doc = read_toml(HOSTS, &text, &mut problems).expect("TOML");
+            let hosts = crate::policy::hosts::parse_hosts(&doc, &mut problems);
+            assert_eq!(codes(&problems), vec![(key(at), "non_finite")], "{text}");
+            let m = &hosts["m"];
+            assert_eq!((m.memory_gib_hint, m.usd_per_hour), (None, None), "{text}");
+        }
         // A section that is not a table and not finite is reported once.
         let (_, problems) = read("quota = nan\n");
         assert_eq!(codes(&problems), vec![(key("quota"), "non_finite")]);
