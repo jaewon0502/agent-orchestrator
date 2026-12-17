@@ -200,6 +200,8 @@ pub struct Ports<'a> {
 /// decision 29 of the S5b plan): the slow part runs on a helper thread, the manager thread
 /// keeps the only database writer and serves the human inbox until it returns.
 pub trait Pump {
+    /// Before the slow part starts: show the screens the state it runs in.
+    fn begin(&mut self, conn: &mut orch_store::Connection);
     /// Answer what arrives within `wait`, on `conn`. No transaction is open.
     fn serve(&mut self, conn: &mut orch_store::Connection, wait: std::time::Duration);
 }
@@ -217,6 +219,7 @@ pub(super) fn aside<'p, T: Send>(
     let Some(pump) = pump else {
         return work();
     };
+    pump.begin(conn);
     let slot = std::sync::Mutex::new(Some(work));
     let take = || {
         slot.lock()

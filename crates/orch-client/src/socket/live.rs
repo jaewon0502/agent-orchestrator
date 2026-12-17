@@ -1,8 +1,8 @@
 //! Screen-side sessions. Only a subscription keeps a socket open between
 //! polls. A quiet screen can outlive the server's 10-second RPC idle timeout.
 use super::{
-    ClientError, Hello, SocketAccess, TIMEOUT, envelope, handshake, json::QueryResult, protocol,
-    read_reply, request, snapshot, stream::Subscription, write_request,
+    ClientError, Hello, SocketAccess, TIMEOUT, decode, envelope, handshake, json::QueryResult,
+    protocol, read_reply, snapshot, stream::Subscription, write_request,
 };
 use crate::{EngineClient, same_major};
 use orch_contract::{
@@ -18,6 +18,19 @@ use std::{
 
 // The server checks a closed subscription between source polls (200 ms).
 const HANDOFF: Duration = Duration::from_millis(250);
+
+// Give the manager's two- and four-second waits one second of headroom
+// (backend.py STOP_TIMEOUT_S / CALL_TIMEOUT_S). Only a full stop has the
+// shorter wait and a file fallback. A scoped stop uses the normal inbox.
+fn reply_timeout(action: &ActionRequest) -> Duration {
+    match &action.params {
+        orch_contract::ActionParams::Stop {
+            scope,
+            target: None,
+        } if scope == "all" && action.target.is_none() => Duration::from_secs(3),
+        _ => Duration::from_secs(5),
+    }
+}
 
 /// Unix transport for one screen. Call [`EngineClient::hello`] followed by
 /// [`EngineClient::snapshot`] to connect or reconnect, and pass the current
@@ -177,7 +190,9 @@ pub(super) fn act(
 ) -> Result<ActionResponse, ClientError> {
     authorize(hello, action)?;
     let args = serde_json::to_value(action).map_err(|_| protocol())?;
-    let response: ActionResponse = request(stream, deadline, "act", "ux_act", args)?;
+    write_request(stream, deadline, "act", "ux_act", args)?;
+    let reply = read_reply(stream, Instant::now() + reply_timeout(action))?;
+    let response: ActionResponse = decode(&reply, "act")?;
     if response.request_id != action.request_id {
         return Err(protocol());
     }

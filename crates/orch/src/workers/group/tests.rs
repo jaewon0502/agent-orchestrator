@@ -147,6 +147,32 @@ fn entered_says_a_leader_entered_and_leaves_both_reports() {
 }
 
 #[test]
+fn a_counted_leader_is_among_the_managers_groups_while_it_runs() {
+    let groups = orch_engine::manager::resident::Groups::default();
+    for controlled in [false, true] {
+        let group = Arc::new(Group::default());
+        let mut child = polite();
+        // Not counted: a worker's group reaches the manager through its pool.
+        let entered = group.enter(child.id()).unwrap();
+        assert!(groups.current().is_empty());
+        drop(entered);
+        group.count_in(groups.clone());
+        let pid = child.id();
+        let entered = if controlled {
+            group.enter_controlled(pid)
+        } else {
+            group.enter(pid)
+        }
+        .unwrap();
+        assert_eq!(groups.current(), [i64::from(pid)].into());
+        drop(entered);
+        assert!(groups.current().is_empty(), "left with its leader");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
+#[test]
 fn a_controlled_leader_relies_on_cancel_without_duplicate_signals() {
     let group = Arc::new(Group::with_graces(SHORT, SHORT));
     let cancel = group.cancel_handle();

@@ -21,6 +21,8 @@ use super::{EngineFacts, SnapshotError, TodoVersions, day_start, snapshot};
 
 /// §27.6: the events the engine keeps for a screen catching up; one further behind resyncs.
 pub const RING: usize = 1_000;
+/// §27.6: a subscribed screen hears from the engine at least this often.
+pub const HEARTBEAT_S: f64 = 5.0;
 
 /// What a screen that has seen up to some `seq` gets next.
 #[derive(Clone, Debug, PartialEq)]
@@ -156,13 +158,35 @@ impl Feed {
         let events = checked(&self.current, events, &mut next);
         let sent = events.len();
         for e in events {
-            self.ring.push_back(e);
-        }
-        while self.ring.len() > RING {
-            self.ring.pop_front();
+            self.push(e);
         }
         self.current = next;
         Ok(sent)
+    }
+
+    /// Send a `heartbeat` at `at` (no earlier than the last event): it raises only `seq` and
+    /// drops the banners expired by then (§27.6), so a screen that hears nothing else still
+    /// hears that the engine is there, and every screen hears the same one.
+    pub fn beat(&mut self, at: f64) {
+        let event = UxEvent {
+            run_id: self.current.run_id.clone(),
+            seq: self.current.seq + 1,
+            at: at.max(self.current.at),
+            body: UxEventBody::Heartbeat {},
+        };
+        // A heartbeat always applies; the reducer is the screens' own, so the snapshot
+        // stays the one they reach.
+        if let Ok(next) = orch_contract::reduce(&self.current, &event) {
+            self.push(event);
+            self.current = next;
+        }
+    }
+
+    fn push(&mut self, event: UxEvent) {
+        self.ring.push_back(event);
+        while self.ring.len() > RING {
+            self.ring.pop_front();
+        }
     }
 
     /// The events after `seq` for a screen that has applied up to it (§27.6 "이어 받기").
@@ -284,6 +308,35 @@ mod tests {
             )]
         );
         assert_eq!(next.seq, 1, "the resync is the one event sent");
+    }
+
+    #[test]
+    fn a_heartbeat_raises_only_seq_and_is_kept_for_catching_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("orch.db");
+        let mut conn = orch_store::open(&path).expect("open");
+        orch_store::migrate(&mut conn).expect("migrate");
+        let facts = EngineFacts::new("run-1", 10.0);
+        let mut feed = Feed::start(&conn, &facts, 20.0).expect("start");
+        let before = feed.snapshot().clone();
+        // A clock behind the feed's does not take its time back.
+        feed.beat(5.0);
+        feed.beat(25.0);
+        let Catchup::Events(sent) = feed.since(0) else {
+            panic!("the heartbeats are kept");
+        };
+        assert_eq!(
+            sent.iter().map(|e| (e.seq, e.at)).collect::<Vec<_>>(),
+            [(1, 20.0), (2, 25.0)]
+        );
+        assert!(sent.iter().all(|e| e.body == UxEventBody::Heartbeat {}));
+        assert_eq!(feed.seq(), 2);
+        assert_eq!(
+            reduce_all(&before, &sent).expect("reduce"),
+            *feed.snapshot()
+        );
+        // Nothing else changed, so a refresh sends nothing after them.
+        assert_eq!(feed.refresh(&conn, &facts, 26.0).expect("refresh"), 0);
     }
 
     #[test]

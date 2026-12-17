@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{Cancel, Stop as CodexStop};
 use orch_client::process::{Stop, signal_worker};
+use orch_engine::manager::resident::{Groups, Member};
 
 /// The reference's stop sequence (proc.terminate): SIGINT to the leader and
 /// 30 s, SIGTERM to the group and 10 s, then SIGKILL to the group.
@@ -34,6 +35,9 @@ pub struct Group {
     left: Condvar,
     graces: (Duration, Duration),
     cancel: Cancel,
+    /// The manager's groups a leader joins while it runs, for the human socket's peer
+    /// check: set for a judge's CLI, which the worker pool does not report.
+    counted: Mutex<Option<Groups>>,
 }
 
 impl Default for Group {
@@ -46,6 +50,7 @@ impl Default for Group {
 pub struct Entered {
     group: Arc<Group>,
     leader: i32,
+    _counted: Option<Member>,
 }
 
 impl Drop for Entered {
@@ -68,7 +73,21 @@ impl Group {
             left: Condvar::new(),
             graces: (interrupt, terminate),
             cancel: Cancel::new(),
+            counted: Mutex::default(),
         }
+    }
+
+    /// Count each leader that enters among `groups` until it leaves.
+    pub fn count_in(&self, groups: Groups) {
+        *self.counted.lock().unwrap_or_else(PoisonError::into_inner) = Some(groups);
+    }
+
+    fn member(&self, leader: i32) -> Option<Member> {
+        self.counted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|groups| groups.enter(i64::from(leader)))
     }
 
     /// Cooperative cancellation flag tripped by [`Self::stop`], including
@@ -108,6 +127,7 @@ impl Group {
         Some(Entered {
             group: Arc::clone(self),
             leader,
+            _counted: self.member(leader),
         })
     }
 
@@ -124,6 +144,7 @@ impl Group {
         Some(Entered {
             group: Arc::clone(self),
             leader,
+            _counted: self.member(leader),
         })
     }
 

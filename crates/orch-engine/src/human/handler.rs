@@ -18,6 +18,11 @@
 //! stop over so that the manager thread records it (§31 I3; the reference's
 //! `_stop_off_main`). When the manager does not answer in time the stop is answered
 //! `accepted`: requested and durable, not yet recorded.
+//!
+//! Before anything an action would do, its `request_id` is looked up (§27.5): the same
+//! request sent again gets the answer it got, and another request with that id is
+//! `bad_request` and does nothing. While a screen is subscribed and nothing else is sent, the
+//! feed sends one `heartbeat` every [`HEARTBEAT`], whatever the manager thread is doing.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -32,9 +37,10 @@ use orch_contract::{
 use orch_store::Connection;
 use serde_json::{Map, Value};
 
+use super::confirm::{ConfirmGate, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
-use crate::uxview::{Catchup, EngineFacts, Feed, SnapshotError};
+use crate::uxview::{Catchup, EngineFacts, Feed, HEARTBEAT_S, SnapshotError};
 
 /// How long an action waits for the manager thread (the reference's `HUMAN_TIMEOUT_S`).
 pub const HUMAN_WAIT: Duration = Duration::from_secs(4);
@@ -42,6 +48,10 @@ pub const HUMAN_WAIT: Duration = Duration::from_secs(4);
 pub const STOP_WAIT: Duration = Duration::from_secs(2);
 /// A screen lease ends this long after its last renewal (DESIGN.md §27.6).
 pub const LEASE_TTL: Duration = Duration::from_secs(15);
+/// The longest a subscribed screen goes without an event (§27.6).
+pub const HEARTBEAT: Duration = Duration::from_millis((HEARTBEAT_S * 1000.0) as u64);
+/// Requests whose `request_id` a socket thread remembers until the manager answers them.
+const ASKED_KEPT: usize = 256;
 
 /// What the manager thread receives besides worker completions.
 pub enum Inbox {
@@ -86,21 +96,29 @@ impl Ticket {
 }
 
 /// The manager's answer to one action, on the manager thread: stop and pause as
-/// [`crate::control::act`] records them; anything else is refused until its port lands.
+/// [`crate::control::act`] records them; anything else is refused until its port lands. An
+/// answer is kept by `request_id` (§27.5): the same request sent again gets it back without
+/// running again. No action handled here asks for a confirmation (§27.5's table), so the
+/// gate's challenges join with the first one that does.
 ///
 /// # Errors
-/// A database failure, answered `internal`.
+/// A database failure, answered `internal` and not kept, so a retry runs.
 pub fn answer(
     conn: &mut Connection,
+    board: &Board,
     req: &ActionRequest,
     running: i64,
     now: f64,
 ) -> Result<ActionResponse, WireError> {
-    match crate::control::act(conn, req, running, now) {
-        Some(Ok(response)) => Ok(response),
-        Some(Err(_)) => Err(WireError::new(ErrorCode::Internal)),
-        None => Ok(refused(req)),
+    if let Some(kept) = lock(&board.gate).answered(req) {
+        return Ok(kept);
     }
+    let response = match crate::control::act(conn, req, running, now) {
+        Some(Ok(response)) => response,
+        Some(Err(_)) => return Err(WireError::new(ErrorCode::Internal)),
+        None => refused(req),
+    };
+    Ok(lock(&board.gate).finish(req, response))
 }
 
 fn refused(req: &ActionRequest) -> ActionResponse {
@@ -118,21 +136,32 @@ struct Lease {
     state: Option<LeaseState>,
 }
 
-/// The feed the manager publishes and the socket threads read, and the screen lease.
+/// The feed the manager publishes and the socket threads read, the screen lease, and the
+/// answers kept by `request_id`.
 pub struct Board {
     feed: Mutex<Option<Feed>>,
+    /// When the feed last sent an event (or started), for the heartbeat.
+    sent: Mutex<Instant>,
     changed: Condvar,
     lease: Mutex<Lease>,
     ttl: Duration,
+    beat: Duration,
+    gate: Mutex<ConfirmGate>,
+    /// The `request_id` and hash of requests handed to the manager thread, newest last.
+    asked: Mutex<VecDeque<(String, String)>>,
 }
 
 impl Default for Board {
     fn default() -> Self {
         Self {
             feed: Mutex::default(),
+            sent: Mutex::new(Instant::now()),
             changed: Condvar::new(),
             lease: Mutex::default(),
             ttl: LEASE_TTL,
+            beat: HEARTBEAT,
+            gate: Mutex::default(),
+            asked: Mutex::default(),
         }
     }
 }
@@ -164,14 +193,44 @@ impl Board {
             Some(feed) => feed.refresh(conn, facts, now)?,
             None => {
                 *feed = Some(Feed::start(conn, facts, now)?);
+                *lock(&self.sent) = Instant::now();
                 0
             }
         };
+        if sent > 0 {
+            *lock(&self.sent) = Instant::now();
+        }
         drop(feed);
         if sent > 0 {
             self.changed.notify_all();
         }
         Ok(sent)
+    }
+
+    /// What a request gets before it does anything: the answer kept for its `request_id`,
+    /// or `bad_request` when another request with that id is still with the manager thread.
+    /// Otherwise the request is remembered and `None` lets it go on.
+    fn admit(&self, req: &ActionRequest) -> Option<ActionResponse> {
+        if let Some(kept) = lock(&self.gate).answered(req) {
+            return Some(kept);
+        }
+        let hash = request_hash(req);
+        let mut asked = lock(&self.asked);
+        if asked
+            .iter()
+            .any(|(id, seen)| *id == req.request_id && *seen != hash)
+        {
+            return Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                orch_contract::MessageKey::ErrorBadRequest,
+            ));
+        }
+        if asked.len() >= ASKED_KEPT {
+            asked.pop_front();
+        }
+        asked.push_back((req.request_id.clone(), hash));
+        None
     }
 
     /// The lease as the snapshot reports it.
@@ -317,22 +376,38 @@ impl Handler for EngineHandler {
         if matches!(req.params, ActionParams::Se4Decide { .. }) {
             return Ok(refused(&req));
         }
+        if let Some(answer) = self.board.admit(&req) {
+            return Ok(answer);
+        }
         if full_stop(&req) {
-            let id = req.request_id.clone();
-            // Running workers and verifiers see the file at once (§31 I3). One already
-            // there is the same request.
-            let left = crate::control::write_stop_file(&self.stop_file, (self.now)()).is_ok();
+            let received = req.clone();
+            // Running workers and verifiers see the file at once (§31 I3). A file already
+            // there is the same request; anything else in its place (a directory, a link)
+            // the manager refuses, so it is no request at all.
+            let left = match crate::control::write_stop_file(&self.stop_file, (self.now)()) {
+                Ok(true) => true,
+                Ok(false) => self
+                    .stop_file
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_file()),
+                Err(_) => false,
+            };
             return match self.forward(req, self.stop_wait) {
                 Some(result) => result,
-                None if left => Ok(ActionResponse {
-                    request_id: id,
-                    status: ActionStatus::Accepted,
-                    receipt: None,
-                    error: None,
-                    challenge: None,
-                    effects: Vec::new(),
-                    result: None,
-                }),
+                // Kept like the manager's answers: the manager records this stop from its
+                // file, so the same request sent again must not record it a second time.
+                None if left => Ok(lock(&self.board.gate).finish(
+                    &received,
+                    ActionResponse {
+                        request_id: received.request_id.clone(),
+                        status: ActionStatus::Accepted,
+                        receipt: None,
+                        error: None,
+                        challenge: None,
+                        effects: Vec::new(),
+                        result: None,
+                    },
+                )),
                 None => Err(WireError::new(ErrorCode::Busy)),
             };
         }
@@ -379,7 +454,17 @@ impl EventSource for Stream {
         let deadline = Instant::now() + wait;
         let mut feed = lock(&self.board.feed);
         loop {
-            if let Some(f) = feed.as_ref() {
+            if let Some(f) = feed.as_mut() {
+                // The first stream to find the feed quiet for a heartbeat's time sends it
+                // into the feed, where every stream reads the same one.
+                let mut sent = lock(&self.board.sent);
+                let quiet = sent.elapsed();
+                if quiet >= self.board.beat {
+                    f.beat(f.snapshot().at + quiet.as_secs_f64());
+                    *sent = Instant::now();
+                    self.board.changed.notify_all();
+                }
+                drop(sent);
                 match f.since(self.last) {
                     Catchup::Events(events) if !events.is_empty() => {
                         self.last = events.last().map_or(self.last, |e| e.seq);
@@ -398,6 +483,11 @@ impl EventSource for Stream {
             if left.is_zero() {
                 return None;
             }
+            let beat = self
+                .board
+                .beat
+                .saturating_sub(lock(&self.board.sent).elapsed());
+            let left = left.min(beat.max(Duration::from_millis(1)));
             feed = self
                 .board
                 .changed
@@ -550,7 +640,7 @@ mod tests {
     fn manager(desk: &Desk, conn: &mut Connection, done: &AtomicBool) {
         while !done.load(Ordering::SeqCst) {
             if let Some(ticket) = desk.next(Duration::from_millis(10)) {
-                ticket.answer(|req| answer(conn, req, 0, 2_000.0));
+                ticket.answer(|req| answer(conn, desk.board(), req, 0, 2_000.0));
             }
         }
     }
@@ -578,7 +668,7 @@ mod tests {
                 let ticket = desk.next(Duration::from_secs(5)).unwrap();
                 assert!(ticket.answer(|req| {
                     std::thread::sleep(SHORT * 3);
-                    answer(&mut conn, req, 0, 2_000.0)
+                    answer(&mut conn, desk.board(), req, 0, 2_000.0)
                 }));
             });
             handler.act(pause(), &peer())
@@ -608,9 +698,14 @@ mod tests {
                 .unwrap()
                 .answer(|_| unreachable!())
         );
-        // A second stop finds the file there and is the same request.
+        // The same stop sent again gets the same answer and is not handed over again.
+        assert_eq!(handler.act(stop("all", None), &peer()).unwrap(), response);
+        assert!(desk.next(Duration::ZERO).is_none());
+        // Another stop finds the file there and is the same request.
+        let mut other = stop("all", None);
+        other.request_id = "r-2".into();
         assert_eq!(
-            handler.act(stop("all", None), &peer()).unwrap().status,
+            handler.act(other, &peer()).unwrap().status,
             ActionStatus::Accepted
         );
     }
@@ -695,11 +790,17 @@ mod tests {
                 decision: "approve".into(),
             },
         );
-        let response = answer(&mut conn, &req, 0, 2_000.0).unwrap();
+        let board = Board::new();
+        let response = answer(&mut conn, &board, &req, 0, 2_000.0).unwrap();
         assert_eq!(response.status, ActionStatus::Rejected);
         assert_eq!(response.error.unwrap().code, "refused");
+        // Another request needs its own id: this one already has an answer.
+        let mut other = pause();
+        other.request_id = "r-other".into();
         assert_eq!(
-            answer(&mut conn, &pause(), 0, 2_000.0).unwrap().status,
+            answer(&mut conn, &board, &other, 0, 2_000.0)
+                .unwrap()
+                .status,
             ActionStatus::Done
         );
     }
@@ -737,7 +838,7 @@ mod tests {
         desk.board().publish(&conn, &facts, 1_000.0).unwrap();
         let mut stream = handler.subscribe(None, false, &peer()).unwrap();
         assert!(stream.next(SHORT).is_none());
-        answer(&mut conn, &pause(), 0, 1_001.0).unwrap();
+        answer(&mut conn, desk.board(), &pause(), 0, 1_001.0).unwrap();
         let started = Instant::now();
         let sent = std::thread::scope(|s| {
             let waiting = s.spawn(move || stream.next(Duration::from_secs(5)));
@@ -758,6 +859,167 @@ mod tests {
             "{resync:?}"
         );
         assert!(ahead.next(SHORT).is_none());
+    }
+
+    fn stopped_events(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM events WHERE kind='stopped'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A handler around a published board that beats every [`SHORT`], and its inbox.
+    fn beating(f: &Fixture) -> (EngineHandler, Receiver<Inbox>) {
+        let (send, inbox) = mpsc::channel();
+        let board = Arc::new(Board {
+            beat: SHORT,
+            ..Board::default()
+        });
+        let handler = EngineHandler::new(Arc::clone(&board), send, f.stop_file.clone(), || 1.0);
+        board
+            .publish(&f.conn(), &EngineFacts::new("run-1", 1_000.0), 1_000.0)
+            .unwrap();
+        (handler, inbox)
+    }
+
+    #[test]
+    fn an_idle_feed_sends_every_screen_the_same_heartbeat() {
+        let f = Fixture::new();
+        let (handler, _inbox) = beating(&f);
+        let start = handler.query("snapshot", &Map::new(), &peer()).unwrap();
+        let start: orch_contract::Snapshot = serde_json::from_value(start).unwrap();
+        let mut a = handler.subscribe(None, false, &peer()).unwrap();
+        let mut b = handler.subscribe(None, false, &peer()).unwrap();
+        // Nothing is published: the beat comes from the socket threads alone, whatever the
+        // manager thread is doing.
+        let started = Instant::now();
+        let first = a.next(Duration::from_secs(5)).expect("a heartbeat");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the stream's own wait"
+        );
+        assert!(matches!(first.body, UxEventBody::Heartbeat {}), "{first:?}");
+        assert_eq!(first.seq, 1);
+        assert!(first.at >= 1_000.0);
+        let mut heard = vec![first.clone()];
+        heard.extend(a.next(Duration::from_secs(5)));
+        let other = b.next(Duration::from_secs(5)).unwrap();
+        assert_eq!((other.seq, other.at), (first.seq, first.at));
+        // A screen that subscribes again from the start gets the same history.
+        let mut again = handler.subscribe(Some(0), false, &peer()).unwrap();
+        let replay = again.next(SHORT).unwrap();
+        assert_eq!((replay.seq, replay.at), (first.seq, first.at));
+        // The screens' own reducer over what they heard reaches the engine's snapshot.
+        let reduced = orch_contract::reduce_all(&start, &heard).unwrap();
+        let now = handler.query("snapshot", &Map::new(), &peer()).unwrap();
+        let now: orch_contract::Snapshot = serde_json::from_value(now).unwrap();
+        assert!(now.seq >= reduced.seq);
+        let mut tail = handler
+            .subscribe(Some(reduced.seq), false, &peer())
+            .unwrap();
+        let mut rest = Vec::new();
+        while let Some(e) = tail.next(Duration::ZERO) {
+            if e.seq > now.seq {
+                break;
+            }
+            rest.push(e);
+        }
+        assert_eq!(orch_contract::reduce_all(&reduced, &rest).unwrap(), now);
+    }
+
+    #[test]
+    fn a_full_stop_where_its_file_cannot_be_is_busy_without_the_manager() {
+        let f = Fixture::new();
+        let (handler, _desk) = f.pair();
+        // A directory where the file would be: no request a worker or the manager reads.
+        std::fs::create_dir(&f.stop_file).unwrap();
+        let err = handler.act(stop("all", None), &peer()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+        std::fs::remove_dir(&f.stop_file).unwrap();
+        // A link to nothing, likewise; it is left as it is.
+        std::os::unix::fs::symlink(f.stop_file.with_extension("gone"), &f.stop_file).unwrap();
+        let (handler, _desk) = f.pair();
+        let err = handler.act(stop("all", None), &peer()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+        assert!(f.stop_file.symlink_metadata().unwrap().is_symlink());
+        std::fs::remove_file(&f.stop_file).unwrap();
+        // A request already there is kept as it was, and the stop is accepted.
+        std::fs::write(&f.stop_file, "stop 1\n").unwrap();
+        let (handler, _desk) = f.pair();
+        let response = handler.act(stop("all", None), &peer()).unwrap();
+        assert_eq!(response.status, ActionStatus::Accepted);
+        assert_eq!(std::fs::read_to_string(&f.stop_file).unwrap(), "stop 1\n");
+    }
+
+    #[test]
+    fn a_request_id_runs_once_and_never_for_another_request() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        let mut conn = f.conn();
+        let done = &AtomicBool::new(false);
+        let (paused, again, other, stopped, resent) = std::thread::scope(|s| {
+            s.spawn(move || manager(&desk, &mut conn, done));
+            let paused = handler.act(pause(), &peer()).unwrap();
+            let again = handler.act(pause(), &peer()).unwrap();
+            // Another request under the pause's id: refused before it leaves a file.
+            let other = handler.act(stop("all", None), &peer()).unwrap();
+            let mut fresh = stop("all", None);
+            fresh.request_id = "r-2".into();
+            let stopped = handler.act(fresh.clone(), &peer()).unwrap();
+            let resent = handler.act(fresh, &peer()).unwrap();
+            done.store(true, Ordering::SeqCst);
+            (paused, again, other, stopped, resent)
+        });
+        assert_eq!(paused.status, ActionStatus::Done);
+        assert_eq!(again, paused);
+        assert_eq!(other.status, ActionStatus::Rejected);
+        assert_eq!(other.error.unwrap().code, "bad_request");
+        assert_eq!(stopped.status, ActionStatus::Done);
+        assert_eq!(resent, stopped);
+        let conn = f.conn();
+        assert_eq!(read::active_stops(&conn).unwrap().len(), 1);
+        assert_eq!(stopped_events(&conn), 1);
+    }
+
+    #[test]
+    fn the_same_request_handed_over_twice_runs_once() {
+        let f = Fixture::new();
+        let (mut handler, desk) = f.pair();
+        handler.stop_wait = Duration::from_secs(5);
+        let mut conn = f.conn();
+        let (first, second) = std::thread::scope(|s| {
+            // Both copies reach the manager before it answers either.
+            let a = s.spawn(|| handler.act(stop("all", None), &peer()));
+            let b = s.spawn(|| handler.act(stop("all", None), &peer()));
+            for _ in 0..2 {
+                let ticket = desk.next(Duration::from_secs(5)).expect("both handed over");
+                assert!(ticket.answer(|req| answer(&mut conn, desk.board(), req, 0, 2_000.0)));
+            }
+            (a.join().unwrap().unwrap(), b.join().unwrap().unwrap())
+        });
+        assert_eq!(first.status, ActionStatus::Done);
+        assert_eq!(first, second);
+        let conn = f.conn();
+        assert_eq!(read::active_stops(&conn).unwrap().len(), 1);
+        assert_eq!(stopped_events(&conn), 1);
+    }
+
+    #[test]
+    fn a_request_id_still_with_the_manager_refuses_another_request() {
+        let f = Fixture::new();
+        let (handler, _desk) = f.pair();
+        // Withdrawn after its wait: never answered, but its id is taken.
+        assert_eq!(
+            handler.act(pause(), &peer()).unwrap_err().code,
+            ErrorCode::Busy
+        );
+        let other = handler.act(stop("all", None), &peer()).unwrap();
+        assert_eq!(other.status, ActionStatus::Rejected);
+        assert_eq!(other.error.unwrap().code, "bad_request");
+        assert!(!f.stop_file.exists());
+        assert!(read::active_stops(&f.conn()).unwrap().is_empty());
     }
 
     #[test]
