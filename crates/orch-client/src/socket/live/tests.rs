@@ -117,6 +117,17 @@ fn stop() -> ActionRequest {
 }
 
 #[test]
+fn only_a_full_stop_uses_the_emergency_reply_timeout() {
+    let mut action = stop();
+    assert_eq!(reply_timeout(&action), Duration::from_secs(3));
+    action.params = ActionParams::Stop {
+        scope: "vendor".into(),
+        target: Some("openai".into()),
+    };
+    assert_eq!(reply_timeout(&action), Duration::from_secs(5));
+}
+
+#[test]
 fn a_stop_can_be_accepted_after_the_manager_waits_two_seconds() {
     exercise(
         |listener| {

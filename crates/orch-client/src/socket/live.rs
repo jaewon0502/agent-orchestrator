@@ -19,10 +19,18 @@ use std::{
 // The server checks a closed subscription between source polls (200 ms).
 const HANDOFF: Duration = Duration::from_millis(250);
 
-// The manager may wait two seconds before acknowledging a full stop, or
-// four for other actions. Match the reference client's five-second read
-// budget only after the request is sent. Never resend an uncertain action.
-const ACTION_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+// Give the manager's two- and four-second waits one second of headroom
+// (backend.py STOP_TIMEOUT_S / CALL_TIMEOUT_S). Only a full stop has the
+// shorter wait and a file fallback. A scoped stop uses the normal inbox.
+fn reply_timeout(action: &ActionRequest) -> Duration {
+    match &action.params {
+        orch_contract::ActionParams::Stop {
+            scope,
+            target: None,
+        } if scope == "all" && action.target.is_none() => Duration::from_secs(3),
+        _ => Duration::from_secs(5),
+    }
+}
 
 /// Unix transport for one screen. Call [`EngineClient::hello`] followed by
 /// [`EngineClient::snapshot`] to connect or reconnect, and pass the current
@@ -183,7 +191,7 @@ pub(super) fn act(
     authorize(hello, action)?;
     let args = serde_json::to_value(action).map_err(|_| protocol())?;
     write_request(stream, deadline, "act", "ux_act", args)?;
-    let reply = read_reply(stream, Instant::now() + ACTION_REPLY_TIMEOUT)?;
+    let reply = read_reply(stream, Instant::now() + reply_timeout(action))?;
     let response: ActionResponse = decode(&reply, "act")?;
     if response.request_id != action.request_id {
         return Err(protocol());
