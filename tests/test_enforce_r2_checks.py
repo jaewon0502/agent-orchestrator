@@ -287,11 +287,12 @@ def test_a_missing_test_executable_is_a_todo_not_retries(world: World) -> None:
     m = world.start(r2_factory=lambda host: r2)
     r2.fail = f"{dk.EXE_MISSING_KO}: pytest (r2_image 확인 필요)"
     _gid, ids = world.ready(m, "CH1")
+    world.ok(m, "stop", {"scope": "card", "target": ids[-1]})
     world.drive(m, lambda: bool(_notices(m, NoticeKind.R2_EXE_MISSING)), timeout=120)
     (todo,) = _notices(m, NoticeKind.R2_EXE_MISSING)
     assert todo.kind.value.startswith("setup_") and "pytest" in todo.text_ko and todo.level == "high"
     fails = [e for e in world.events(m, "check_failed") if e["payload"].get("infra")]
-    assert len(fails) == 1 and not world.events(m, "held")
+    assert len(fails) == 1 and fails[0]["subjects"]["card"] == ids[0] and not world.events(m, "held")
     assert store.get_r2_place(m.conn, "docker_local").down
 
 
