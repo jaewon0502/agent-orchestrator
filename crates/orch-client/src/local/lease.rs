@@ -39,10 +39,16 @@ fn path(root: &Path, attempt: &str) -> Option<PathBuf> {
 }
 
 fn locked(file: &File) -> bool {
-    matches!(
-        file.try_lock_shared(),
-        Err(std::fs::TryLockError::WouldBlock)
-    )
+    match file.try_lock_shared() {
+        Ok(()) => {
+            // A concurrent fork can keep the descriptor alive after this probe.
+            // Release our shared lock before the launcher tries to take it.
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(_) => false,
+    }
 }
 
 fn record(path: &Path) -> Option<(File, String)> {
@@ -202,6 +208,20 @@ mod tests {
         },
         process::{Command, Stdio},
     };
+
+    #[test]
+    fn probing_an_idle_lease_releases_the_lock_even_if_a_descriptor_copy_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manager.lock");
+        let manager = File::create(&path).unwrap();
+        let observer = File::open(&path).unwrap();
+        // A concurrent fork can keep a copy until the child calls exec.
+        let inherited = observer.try_clone().unwrap();
+        assert!(!locked(&observer));
+        drop(observer);
+        manager.try_lock().unwrap();
+        assert!(locked(&inherited));
+    }
 
     #[test]
     fn reject_wrong_birth_replaced_database_and_unlocked_or_linked_files() {

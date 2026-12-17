@@ -840,6 +840,88 @@ fn verifier_error_excludes_that_route_for_fifteen_minutes_across_restart() {
 }
 
 #[test]
+fn malformed_verdict_from_blind_run_excludes_verifier_before_and_after_restart() {
+    use orch_engine::manager::cli::{Response, Usage, Workspace};
+    struct Malformed {
+        calls: usize,
+        spend: Option<Usage>,
+    }
+    impl orch_engine::manager::ports::LiveJudge for Malformed {
+        fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+            self.calls += 1;
+            let workspace = Workspace {
+                rule_names: &[],
+                root_rule_names: &[],
+                refuse_links_into: Vec::new(),
+            };
+            let usage = Usage {
+                served_model: Some("other-model".into()),
+                input: 42,
+                output: 7,
+                ..Usage::default()
+            };
+            let (result, spend) =
+                orch_engine::manager::blind::run_measured(job, summary, &workspace, |_| {
+                    Ok(Response {
+                        // A FAIL verdict with empty findings fails strict verdict parsing.
+                        message: r#"{"verdict":"FAIL","findings":[],"repro_tests":[]}"#.into(),
+                        usage,
+                        files_read: Default::default(),
+                    })
+                });
+            self.spend = spend;
+            result.map(|(v, _)| v)
+        }
+
+        fn spend(&self) -> Option<Usage> {
+            self.spend.clone()
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = available;
+    let mut judge = Malformed {
+        calls: 0,
+        spend: None,
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut judge).unwrap();
+    assert_eq!(judge.calls, 1);
+    let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(
+        retry.judge_excluded["claude.claude_plan.critic.none"],
+        Fixed.now() + 900.
+    );
+    // Excluded before restart even after the 60s retry timer passes.
+    clock.0.set(Fixed.now() + 120.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(judge.calls, 1);
+    assert_eq!(row(&f, CARD).state, "judging");
+    drop(resident);
+
+    // Excluded after restart until the 15-minute window expires.
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    clock.0.set(Fixed.now() + 800.);
+    restarted.step(&mut judge).unwrap();
+    assert_eq!(judge.calls, 1);
+    assert_eq!(row(&f, CARD).state, "judging");
+
+    clock.0.set(Fixed.now() + 900.);
+    let mut healthy = Judges::default();
+    healthy.results.push_back(pass());
+    restarted.step(&mut healthy).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+}
+
+#[test]
 fn a_failed_main_probe_defers_merge_even_after_the_lock_is_gone() {
     let Some(python) = pytest::python() else {
         return;
