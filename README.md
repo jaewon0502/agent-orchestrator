@@ -131,7 +131,7 @@ flowchart LR
 |---|---|---|---|
 | Anthropic | Claude Code (`claude -p`) | Claude 구독 | 작업자, 첫 지휘관 후보 |
 | Google | Antigravity CLI (`agy -p`) | Google AI Pro | Anthropic이 아닌 두 번째 회사의 작업자, 교차 판정의 기본 경로 |
-| OpenAI | Codex | 없음 | 선택 어댑터라 꺼 둠 (자격증명 등록 후 활성화 가능) |
+| OpenAI | Codex | ChatGPT 구독(Rust 판) | Python 참조판(`orch`)에서는 꺼 둠: 설정 검사가 `codex` 하네스를 거절하므로 자격증명을 등록해도 쓸 수 없음. Rust 판은 ChatGPT 구독 로그인 경로(`codex_chatgpt`)로 작업자를 연결함 |
 
 이것은 기본 설정일 뿐이며, 구독이 바뀌면 코드는 두고 `routes.toml`과 자격증명 등록만 바꿉니다. 교차 검증에서 '다른 회사' 여부는 구독을 판 곳이 아니라 **답을 만든 모델의 제작사**로 판정합니다(`agy`로 Claude 모델을 부르면 Anthropic 판정으로 계산).
 
@@ -202,7 +202,7 @@ flowchart LR
 ## 검증
 
 ```bash
-# 1. 무료 전체 검증 (ruff lint + 병렬 pytest, 약 3,000+ 테스트, LLM 호출 없음)
+# 1. 무료 전체 검증 (LLM 호출 없음): Rust 포맷·Clippy·크레이트별 검사·워크스페이스 시험·의존성·워크플로 검사, ruff, 병렬 pytest
 ./verify.sh
 
 # 2. 실제 Docker 컨테이너 기반 R2 검사 포함
@@ -211,6 +211,8 @@ ORCH_DOCKER_TESTS=1 ORCH_R2_IMAGE=orch-r2:local ./verify.sh
 # 3. 실제 유료 모델을 호출하는 P0 적합성 시험 (터미널에서 'yes' 직접 입력 필요)
 orch-p0 checks run --kind paid --confirm-paid-tests
 ```
+
+`./verify.sh`에는 Python 3.12 이상, ruff, pytest와 Rust 도구 체인(rustup으로 설치한 `cargo`. 판은 [`rust-toolchain.toml`](rust-toolchain.toml)이 고정)이 필요합니다. `cargo`가 없으면 Rust 검사를 건너뛰지 않고 이유를 알리며 멈춥니다.
 
 P1a 완료 기준 종단 테스트는 [`tests/e2e/`](tests/e2e/)에서 가짜 `claude`·`agy`로 검증하며, 원격 VM 전송 시험은 `ORCH_R2_SSH_TARGET`을 추가로 지정해 실행합니다.
 
