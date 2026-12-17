@@ -3,8 +3,9 @@
 //! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses or only
 //! TOML 1.1 allows, one `aliases.toml` with one `routes.toml` read and resolved into
 //! offerings, one `hosts.toml`, whole bundles with the checks `orch policy apply` adds, the
-//! diff and hash of two bundles, control folders on disk read and prepared for an apply, and
-//! applies recorded in a database (`orch_engine::manager::apply`).
+//! diff and hash of two bundles, control folders on disk read and prepared for an apply,
+//! applies recorded in a database (`orch_engine::manager::apply`), and the templates
+//! `orch init` writes (`orch_engine::policy::init`).
 //!
 //! The driver (`tests/parity/policy_driver.py`) builds seeded cases and prints each with the
 //! reference's answer. The engine holds no sentence, so this test words each problem the
@@ -28,6 +29,7 @@ use std::sync::LazyLock;
 use orch_engine::manager::apply::{self as ap, Applied, ApplyFailure};
 use orch_engine::policy::control as ct;
 use orch_engine::policy::hosts::{self as hs, HostConfig, HostKind};
+use orch_engine::policy::init;
 use orch_engine::policy::routes as rt;
 use orch_engine::policy::schema::{self as sc, At, Number, Policy, Problem, ProblemKind, Type};
 use orch_engine::policy::snapshot::{self as sn, Files};
@@ -1360,6 +1362,12 @@ fn folders(root: &Path, restore: &mut Restore) -> Vec<Folder> {
     put(&same.join(sc::ROUTES), folder_routes("opus"), 0o644);
     add("no verifier of another model", same, false, None);
 
+    let fresh = root.join("templates");
+    make_dir(&fresh, 0o700);
+    make_dir(&fresh.join("rubrics"), 0o700);
+    init::write_templates(&fresh).expect("the templates");
+    add("the templates orch init writes", fresh, false, None);
+
     let shut = root.join("unlistable");
     good_folder(&shut);
     make_dir(&shut, 0o300);
@@ -1654,4 +1662,62 @@ fn applies_match_the_reference() {
         "first written in the files' order"
     );
     assert_eq!(a["events"].as_array().map(Vec::len), Some(4));
+}
+
+/// The templates and what `orch init` writes of them into a control folder that already holds
+/// a file of the person's, a link, and a folder where a template goes: the same list, the same
+/// texts, the same files written and kept, with the same bytes and modes.
+#[test]
+fn templates_are_the_references_and_written_alike() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let root = tempfile::tempdir().expect("a temp dir");
+    let prepare = |name: &str| {
+        let control = root.path().join(name);
+        make_dir(&control.join("rubrics"), 0o700);
+        put(&control.join(sc::POLICY), "# 내 정책\n", 0o644);
+        symlink(root.path().join("nowhere"), control.join(sc::HOSTS)).expect("a link");
+        make_dir(&control.join(sc::ALIASES), 0o700);
+        control
+    };
+    let (here, there) = (prepare("here"), prepare("there"));
+    let got = init::write_templates(&here).expect("written");
+    let want = run_driver(&json!({ "templates": there }))["templates"].clone();
+
+    assert_eq!(json!(init::TEMPLATE_FILES), want["files"]);
+    for name in init::TEMPLATE_FILES {
+        assert_eq!(
+            init::template_text(name),
+            want["texts"][name].as_str(),
+            "{name}"
+        );
+    }
+    let names: Vec<String> = got
+        .written
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&here)
+                .expect("inside")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(json!(names), want["written"]);
+    assert_eq!(names, ["routes.toml", "rubrics/default.md"]);
+    assert_eq!(
+        got.kept,
+        [sc::POLICY, sc::HOSTS, sc::ALIASES].map(|n| here.join(n))
+    );
+    for name in init::TEMPLATE_FILES {
+        let (a, b) = (here.join(name), there.join(name));
+        let (ma, mb) = (
+            std::fs::symlink_metadata(&a).expect("there"),
+            std::fs::symlink_metadata(&b).expect("there"),
+        );
+        assert_eq!(ma.file_type(), mb.file_type(), "{name}");
+        assert_eq!(ma.permissions().mode(), mb.permissions().mode(), "{name}");
+        if ma.is_file() {
+            assert_eq!(std::fs::read(&a).ok(), std::fs::read(&b).ok(), "{name}");
+        }
+    }
+    assert!(!root.path().join("nowhere").exists());
 }
