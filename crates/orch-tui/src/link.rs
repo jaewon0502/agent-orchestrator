@@ -130,7 +130,7 @@ pub struct EngineLink<C> {
     compatible: bool,
     read_access: Option<fn(&C) -> LinkAccess>,
     input_grant: Mutex<(LinkAccess, Arc<()>)>,
-    pending: Option<Pending>,
+    pending: Option<(Weak<()>, Pending)>,
     resume_rows: validate::ResumeRows,
     feedback: feedback::FeedbackLog,
     proofs: proof_failure::Failures,
@@ -209,8 +209,16 @@ impl<C: EngineClient> EngineLink<C> {
         self.access().permits(ActionKind::Stop)
     }
 
+    // A read-only observation can retire the input grant between two polls.
+    // Restoring write access must not restore a dialog from the old grant.
+    fn pending_for(&self, grant: &Weak<()>) -> Option<&Pending> {
+        let (issued, pending) = self.pending.as_ref()?;
+        issued.ptr_eq(grant).then_some(pending)
+    }
+
     pub fn challenge(&self) -> Option<&ConfirmChallenge> {
-        self.pending.as_ref().map(|p| p.challenge.as_ref())
+        self.pending_for(&self.access_grant().1)
+            .map(|p| p.challenge.as_ref())
     }
 
     pub fn cancel(&mut self) {
@@ -267,7 +275,7 @@ impl<C: EngineClient> EngineLink<C> {
         let state = self.state.as_mut().ok_or(LinkError::Offline)?;
         let stream = state.stream_id();
         for event in &events {
-            if let Some(pending) = &self.pending
+            if let Some((_, pending)) = &self.pending
                 && state
                     .current()
                     .is_some_and(|s| pending.superseded(s, &event.body))
@@ -292,7 +300,7 @@ impl<C: EngineClient> EngineLink<C> {
             self.feedback.observe(&event.body);
             // A replaced or removed row invalidates its challenge immediately, even
             // when the same ID reappears later in this batch. Heartbeats do not.
-            if let Some(pending) = &self.pending
+            if let Some((_, pending)) = &self.pending
                 && !state.current().is_some_and(|s| pending.current(s))
             {
                 self.pending = None;
@@ -415,7 +423,8 @@ impl<C: EngineClient> EngineLink<C> {
         screenshot: Option<&std::path::Path>,
     ) -> Result<ActionResponse, LinkError> {
         let current = self.snapshot().ok_or(LinkError::Offline)?;
-        if !self.access().permits(request.action) {
+        let (access, grant) = self.access_grant();
+        if !access.permits(request.action) {
             self.cancel();
             return Err(LinkError::ReadOnly);
         }
@@ -453,7 +462,7 @@ impl<C: EngineClient> EngineLink<C> {
             self.cancel();
             return self.send(request, confirmation, None);
         }
-        if self.pending.is_some() {
+        if self.pending_for(&grant).is_some() {
             return Err(LinkError::InvalidAction);
         }
         let minimum = validate::check(current, request, menu)?;
@@ -494,7 +503,8 @@ impl<C: EngineClient> EngineLink<C> {
         request_id: String,
         now: f64,
     ) -> Result<ActionResponse, LinkError> {
-        if !self.writable() {
+        let (access, grant) = self.access_grant();
+        if !matches!(access, LinkAccess::Operate { .. }) {
             self.cancel();
             return Err(LinkError::ReadOnly);
         }
@@ -502,12 +512,12 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::InvalidAction);
         }
         if self
-            .challenge()
-            .is_none_or(|c| c.challenge_id != displayed_id)
+            .pending_for(&grant)
+            .is_none_or(|p| p.challenge.challenge_id != displayed_id)
         {
             return Err(LinkError::NoConfirmation);
         }
-        let pending = self.pending.take().ok_or(LinkError::NoConfirmation)?;
+        let (_, pending) = self.pending.take().ok_or(LinkError::NoConfirmation)?;
         let challenge = pending.challenge;
         if !now.is_finite() || now >= challenge.expires_at {
             return Err(LinkError::Expired);
@@ -540,7 +550,8 @@ impl<C: EngineClient> EngineLink<C> {
         feedback_goal: Option<&str>,
     ) -> Result<ActionResponse, LinkError> {
         // Folder and settings checks can perform I/O after the initial access check.
-        if !self.access().permits(request.action) {
+        let (access, grant) = self.access_grant();
+        if !access.permits(request.action) {
             return Err(LinkError::ReadOnly);
         }
         let reply = self.client.act(request);
@@ -577,16 +588,12 @@ impl<C: EngineClient> EngineLink<C> {
         if response.status == ActionStatus::Stale {
             self.connect()?;
         } else if let Some(challenge) = &response.challenge {
-            if !self.writable() {
+            if !self.writable() || grant.strong_count() == 0 {
                 return Err(LinkError::ReadOnly);
             }
             let current = self.snapshot().ok_or(LinkError::Offline)?;
-            self.pending = Some(Pending::new(
-                challenge.clone(),
-                request,
-                current,
-                feedback_goal,
-            )?);
+            let pending = Pending::new(challenge.clone(), request, current, feedback_goal)?;
+            self.pending = Some((grant, pending));
         }
         Ok(response)
     }

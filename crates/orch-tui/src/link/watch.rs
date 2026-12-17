@@ -446,11 +446,12 @@ impl Drop for ForegroundWatch {
 
 impl<C: EngineClient + Send + 'static> EngineLink<C> {
     fn frame(&self) -> View {
+        let (access, grant) = self.access_grant();
         Ok(ForegroundFrame {
             snapshot: Arc::new(self.snapshot().ok_or(LinkError::Offline)?.clone()),
             stream: self.state.as_ref().ok_or(LinkError::Offline)?.stream_id(),
-            access: self.access(),
-            challenge: self.pending.as_ref().map(|p| Arc::clone(&p.challenge)),
+            access,
+            challenge: self.pending_for(&grant).map(|p| Arc::clone(&p.challenge)),
             feedback: self.feedback.clone(),
         })
     }
@@ -462,13 +463,14 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
     /// A reconnect, a dialog change or an acknowledged receipt needs a new frame
     /// even when the cursor stays the same.
     fn unchanged(&self, shown: &ForegroundFrame) -> bool {
-        let same_challenge = match (&self.pending, &shown.challenge) {
+        let (access, grant) = self.access_grant();
+        let same_challenge = match (self.pending_for(&grant), &shown.challenge) {
             (Some(pending), Some(displayed)) => Arc::ptr_eq(&pending.challenge, displayed),
             (None, None) => true,
             _ => false,
         };
         same_challenge
-            && self.access() == shown.access
+            && access == shown.access
             && self.on_stream(&shown.stream)
             && self.snapshot().is_some_and(|s| s.seq == shown.snapshot.seq)
             && Arc::ptr_eq(&self.feedback.0, &shown.feedback.0)
@@ -507,7 +509,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                 let Some(challenge) = displayed.filter(|c| {
                     self.pending
                         .as_ref()
-                        .is_some_and(|p| Arc::ptr_eq(c, &p.challenge))
+                        .is_some_and(|(_, p)| Arc::ptr_eq(c, &p.challenge))
                 }) else {
                     return answer(reply, Err(LinkError::NoConfirmation));
                 };
@@ -1029,6 +1031,49 @@ mod tests {
             inbox.take(Duration::ZERO, || panic!("stop must precede preflight")),
             Some(Turn::Execute(Command::StopAll(..)))
         ));
+    }
+
+    #[test]
+    fn observing_a_downgrade_retires_the_dialog_even_when_access_returns_before_poll() {
+        const WRITE: LinkAccess = LinkAccess::Operate { leased: true };
+        thread_local! {
+            static ACCESS: std::cell::Cell<LinkAccess> = const { std::cell::Cell::new(WRITE) };
+        }
+        let path = orch_mock::scenario_dir().join("confirm_modal_human_only.json");
+        let mut data: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        let mut fresh = data["responses"][0].clone();
+        fresh["response"]["challenge"]["challenge_id"] = "fresh-challenge".into();
+        data["responses"].as_array_mut().unwrap().push(fresh);
+        for restricted in [LinkAccess::ReadOnly, LinkAccess::StopOnly] {
+            let mock = MockEngine::from_json(&data.to_string()).unwrap();
+            let mut link = EngineLink::new(mock).with_access(|_| ACCESS.get());
+            link.connect().unwrap();
+            let mut request = resume_request(link.snapshot().unwrap());
+            let id = link.act(&request).unwrap().challenge.unwrap().challenge_id;
+            let shown = link.frame().unwrap();
+            let now = link.client_mut().now();
+            assert!(shown.challenge().is_some() && link.unchanged(&shown));
+
+            // Only the screen reads the new permission. No event or reconnect intervenes.
+            ACCESS.set(restricted);
+            let limited = link.frame().unwrap();
+            ACCESS.set(WRITE);
+            assert_eq!(
+                link.confirm(&id, "old".into(), now),
+                Err(LinkError::NoConfirmation)
+            );
+            assert_eq!(link.client_mut().requests(), std::slice::from_ref(&request));
+            assert!(limited.challenge().is_none() && link.challenge().is_none());
+            assert!(!link.unchanged(&shown));
+            assert!(link.frame().unwrap().challenge().is_none());
+
+            request.request_id = "fresh".into();
+            let fresh = link.act(&request).unwrap().challenge.unwrap();
+            let reply = link
+                .confirm(&fresh.challenge_id, "new".into(), now)
+                .unwrap();
+            assert_eq!(reply.status, ActionStatus::Done);
+        }
     }
 
     #[test]
