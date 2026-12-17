@@ -1,0 +1,1202 @@
+//! Control file checks (DESIGN §4.1, §4.2, §19.2; port of the v4 reference
+//! `src/orch/control/schema.py`, PORTING.md R8).
+//!
+//! The person edits four TOML files and rubric markdown under the control folder; they take
+//! effect only through an apply, which checks them here first. The checks are strict:
+//! unknown keys, wrong types and out-of-range values are problems, every problem names the
+//! file and the key, and all problems come back at once rather than the first one.
+//!
+//! Each TOML file is read as a [`toml::Table`] first ([`read_toml`]), and the checks on the
+//! whole tree run there, before any section is read: a key anywhere that fixes a concurrency
+//! count (§14 P1a: concurrency comes from measurement and admission, never from a setting)
+//! and a float that is not finite. [`secret_scan`] looks at the raw text of every file. The
+//! section readers ([`parse_policy`]) then check each key they know and keep the §19.2
+//! default where a key is missing or has a problem.
+//!
+//! A problem is a [`Problem`]: the file, where in it, and a [`ProblemKind`] carrying what the
+//! sentence needs. The engine holds no sentence (as PORTING.md R5 has it for events); the
+//! screens word them. `tests/policy_parity.rs` words them as the reference does and compares
+//! the text.
+//!
+//! Planned difference from the reference (PORT_DEFECTS.md P4b-18): a `nan` or an infinity
+//! anywhere in a file is refused with its own problem ([`ProblemKind::NonFinite`]), and the
+//! key that holds it is not read further. The reference takes NaN where a check is a `<=` or
+//! `<` comparison and an infinity where only a lower bound applies.
+//!
+//! Two smaller differences, neither changing which bundles pass:
+//! - Within a table, problems come in key order: [`toml::Table`] keeps its keys sorted,
+//!   where the reference's `dict` keeps the file's order.
+//! - A syntax problem carries the `toml` crate's message, not `tomllib`'s. Which texts parse
+//!   is `tomllib`'s (TOML 1.0, [`crate::protected`]): a text only TOML 1.1 allows is a syntax
+//!   problem with no message.
+
+use std::cmp::Ordering;
+
+use toml::{Table, Value};
+
+use crate::protected::parse_toml_v1_0;
+use crate::redact;
+
+pub const POLICY: &str = "policy.toml";
+pub const ROUTES: &str = "routes.toml";
+pub const HOSTS: &str = "hosts.toml";
+pub const ALIASES: &str = "aliases.toml";
+/// The four TOML files of a control bundle, in the order they are checked.
+pub const TOML_FILES: [&str; 4] = [POLICY, ROUTES, HOSTS, ALIASES];
+
+/// Keys that fix a concurrency count (§14 P1a, §4.3 step 2 "고정된 동시 개수는 없다").
+pub const BANNED_CONCURRENCY_KEYS: [&str; 8] = [
+    "max_workers",
+    "concurrency",
+    "parallel",
+    "parallelism",
+    "max_concurrent",
+    "workers",
+    "slots",
+    "max_parallel",
+];
+/// Name parts that make any key a concurrency count, e.g. `worker_slots`, `maxConcurrent`.
+const BANNED_PARTS: [&str; 6] = [
+    "concurrency",
+    "concurrent",
+    "parallel",
+    "parallelism",
+    "workers",
+    "slots",
+];
+
+/// Whether a key fixes a concurrency count: one of [`BANNED_CONCURRENCY_KEYS`] in any case,
+/// or a name with one of the banned parts once camel case and every run of characters other
+/// than ASCII letters and digits split it.
+#[must_use]
+pub fn is_concurrency_key(name: &str) -> bool {
+    if BANNED_CONCURRENCY_KEYS.contains(&name.to_lowercase().as_str()) {
+        return true;
+    }
+    // The reference's `([a-z0-9])([A-Z])` -> `\1_\2`, ASCII classes only. A match never
+    // shares a character with the one before it, so looking at the previous character is
+    // the same substitution.
+    let mut split = String::with_capacity(name.len() + 4);
+    let mut prev = None;
+    for c in name.chars() {
+        if c.is_ascii_uppercase()
+            && prev.is_some_and(|p: char| p.is_ascii_lowercase() || p.is_ascii_digit())
+        {
+            split.push('_');
+        }
+        split.push(c);
+        prev = Some(c);
+    }
+    split
+        .to_lowercase()
+        .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+        .any(|part| BANNED_PARTS.contains(&part))
+}
+
+/// Where in a file a problem is.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum At {
+    /// The file as a whole.
+    File,
+    /// A table, by its dotted path (`quota`); the reference writes it `[quota]`.
+    Table(String),
+    /// A key, by its dotted path with list indexes (`alerts.cost_usd_thresholds[1]`).
+    Key(String),
+    /// A line, counted from 1.
+    Line(usize),
+}
+
+/// The value types the checks ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Type {
+    /// `true` or `false`.
+    Bool,
+    /// An integer.
+    Int,
+    /// A number: an integer or a float.
+    Float,
+    Str,
+    List,
+    Table,
+}
+
+impl Type {
+    /// Whether `value` is of this type. A boolean is never a number.
+    #[must_use]
+    pub fn holds(self, value: &Value) -> bool {
+        match self {
+            Type::Bool => value.is_bool(),
+            Type::Int => value.is_integer(),
+            Type::Float => value.is_integer() || value.is_float(),
+            Type::Str => value.is_str(),
+            Type::List => value.is_array(),
+            Type::Table => value.is_table(),
+        }
+    }
+}
+
+/// A number as the file wrote it, for a sentence that quotes the value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Number {
+    Int(i64),
+    Float(f64),
+}
+
+impl Number {
+    fn of(value: &Value) -> Option<Number> {
+        match value {
+            Value::Integer(i) => Some(Number::Int(*i)),
+            Value::Float(f) => Some(Number::Float(*f)),
+            _ => None,
+        }
+    }
+
+    /// The exact order of two numbers, as Python compares an `int` with a `float`: no
+    /// rounding of a large integer. `None` only for NaN.
+    #[must_use]
+    pub fn cmp_exact(self, other: Number) -> Option<Ordering> {
+        match (self, other) {
+            (Number::Int(a), Number::Int(b)) => Some(a.cmp(&b)),
+            (Number::Float(a), Number::Float(b)) => a.partial_cmp(&b),
+            (Number::Int(a), Number::Float(b)) => int_float_cmp(a, b),
+            (Number::Float(a), Number::Int(b)) => int_float_cmp(b, a).map(Ordering::reverse),
+        }
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            // The reference's `float(v)`: the nearest float.
+            #[allow(clippy::cast_precision_loss)]
+            Number::Int(i) => i as f64,
+            Number::Float(f) => f,
+        }
+    }
+}
+
+/// `i` against `f` without rounding `i`.
+fn int_float_cmp(i: i64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    // 2^63 is exact as a float; every i64 is below it and at or above -2^63.
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    if f >= TWO_63 {
+        return Some(Ordering::Less);
+    }
+    if f < -TWO_63 {
+        return Some(Ordering::Greater);
+    }
+    let whole = f.trunc();
+    // In range and integral, so the cast is exact.
+    #[allow(clippy::cast_possible_truncation)]
+    let w = whole as i64;
+    Some(match i.cmp(&w) {
+        Ordering::Equal if f > whole => Ordering::Less,
+        Ordering::Equal if f < whole => Ordering::Greater,
+        o => o,
+    })
+}
+
+/// What is wrong. The values are the ones the reference's sentence quotes.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum ProblemKind {
+    /// The text is not TOML that `tomllib` reads. `message` is the `toml` crate's, `None`
+    /// for a text only TOML 1.1 allows.
+    Syntax {
+        message: Option<String>,
+    },
+    /// A key that fixes a concurrency count, at any depth.
+    ConcurrencyKey,
+    /// A `nan` or an infinity (PORT_DEFECTS.md P4b-18).
+    NonFinite,
+    /// A token pattern of [`redact`] matched: `kind` is the pattern's.
+    Secret {
+        kind: &'static str,
+    },
+    /// A key the table does not have; `allowed` is the table's keys in the order the
+    /// reference lists them.
+    UnknownKey {
+        allowed: Vec<&'static str>,
+    },
+    WrongType {
+        want: Type,
+    },
+    /// A text that is not one of `allowed`.
+    NotOneOf {
+        allowed: &'static [&'static str],
+        got: String,
+    },
+    /// A number outside `lo..=hi`.
+    NotBetween {
+        lo: i64,
+        hi: i64,
+        got: Number,
+    },
+    /// A number below `lo`, or at `lo` when `strict`.
+    TooSmall {
+        lo: i64,
+        strict: bool,
+        got: Number,
+    },
+    /// A threshold list with an entry that is not a number above 0.
+    NotPositiveNumbers,
+    /// A threshold list that does not rise strictly.
+    NotRising,
+    /// A keychain item name that is a URL (holds `://`).
+    UrlNotKeychainItem,
+}
+
+impl ProblemKind {
+    /// A stable name for logs and for the message key a screen words it with.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            ProblemKind::Syntax { .. } => "toml_syntax",
+            ProblemKind::ConcurrencyKey => "concurrency_key",
+            ProblemKind::NonFinite => "non_finite",
+            ProblemKind::Secret { .. } => "secret",
+            ProblemKind::UnknownKey { .. } => "unknown_key",
+            ProblemKind::WrongType { .. } => "wrong_type",
+            ProblemKind::NotOneOf { .. } => "not_one_of",
+            ProblemKind::NotBetween { .. } => "not_between",
+            ProblemKind::TooSmall { .. } => "too_small",
+            ProblemKind::NotPositiveNumbers => "not_positive_numbers",
+            ProblemKind::NotRising => "not_rising",
+            ProblemKind::UrlNotKeychainItem => "url_not_keychain_item",
+        }
+    }
+}
+
+/// One problem of a control bundle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    /// The file's name in the bundle (`policy.toml`, `rubrics/default.md`).
+    pub file: String,
+    pub at: At,
+    pub kind: ProblemKind,
+}
+
+fn push(problems: &mut Vec<Problem>, file: &str, at: At, kind: ProblemKind) {
+    problems.push(Problem {
+        file: file.to_string(),
+        at,
+        kind,
+    });
+}
+
+/// Reads one control TOML file and runs the checks on its whole tree: a key that fixes a
+/// concurrency count and a float that is not finite, wherever they are. `None` when the
+/// text does not parse; the tree otherwise, whatever the checks found, so the section
+/// readers can report the rest.
+pub fn read_toml(file: &str, text: &str, problems: &mut Vec<Problem>) -> Option<Table> {
+    let Some(doc) = parse_toml_v1_0(text.as_bytes()) else {
+        let message = toml::from_str::<Table>(text)
+            .err()
+            .map(|e| e.message().to_string());
+        push(problems, file, At::File, ProblemKind::Syntax { message });
+        return None;
+    };
+    walk_table(file, &doc, "", problems);
+    Some(doc)
+}
+
+fn child(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_string()
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+fn walk_table(file: &str, table: &Table, path: &str, problems: &mut Vec<Problem>) {
+    for (key, value) in table {
+        let here = child(path, key);
+        if is_concurrency_key(key) {
+            push(
+                problems,
+                file,
+                At::Key(here.clone()),
+                ProblemKind::ConcurrencyKey,
+            );
+        }
+        walk(file, value, &here, problems);
+    }
+}
+
+fn walk(file: &str, value: &Value, path: &str, problems: &mut Vec<Problem>) {
+    match value {
+        Value::Table(t) => walk_table(file, t, path, problems),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                walk(file, item, &format!("{path}[{i}]"), problems);
+            }
+        }
+        Value::Float(f) if !f.is_finite() => {
+            push(
+                problems,
+                file,
+                At::Key(path.to_string()),
+                ProblemKind::NonFinite,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Whether `value` holds no `nan` and no infinity. A value that does was reported by
+/// [`read_toml`] and is not checked again.
+fn finite(value: &Value) -> bool {
+    match value {
+        Value::Float(f) => f.is_finite(),
+        Value::Array(items) => items.iter().all(finite),
+        Value::Table(t) => t.values().all(finite),
+        _ => true,
+    }
+}
+
+/// Secrets never live in control files (§19.1): an apply copies the files into the
+/// database. Each token-pattern match is a problem on its line (P1a-DEFAULT: a hit refuses
+/// the bundle).
+pub fn secret_scan(file: &str, text: &str, problems: &mut Vec<Problem>) {
+    for f in redact::find(text) {
+        let before = text.as_bytes().get(..f.start).unwrap_or_default();
+        let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+        push(
+            problems,
+            file,
+            At::Line(line),
+            ProblemKind::Secret { kind: f.kind },
+        );
+    }
+}
+
+/// Every key of `table` that is not in `allowed`, but for concurrency keys, which
+/// [`read_toml`] reports.
+fn unknown_keys(
+    file: &str,
+    path: &str,
+    table: &Table,
+    allowed: &[&'static str],
+    problems: &mut Vec<Problem>,
+) {
+    for key in table.keys() {
+        if allowed.contains(&key.as_str()) || is_concurrency_key(key) {
+            continue;
+        }
+        push(
+            problems,
+            file,
+            At::Key(child(path, key)),
+            ProblemKind::UnknownKey {
+                allowed: allowed.to_vec(),
+            },
+        );
+    }
+}
+
+/// The check on a value of the right type, after the type.
+#[derive(Clone, Copy, Debug)]
+enum Check {
+    None,
+    OneOf(&'static [&'static str]),
+    Between(i64, i64),
+    AtLeast(i64),
+    Above(i64),
+    Thresholds,
+    KeychainRef,
+}
+
+impl Check {
+    fn run(self, value: &Value) -> Option<ProblemKind> {
+        match self {
+            Check::None => None,
+            Check::OneOf(allowed) => {
+                let got = value.as_str()?;
+                (!allowed.contains(&got)).then(|| ProblemKind::NotOneOf {
+                    allowed,
+                    got: got.to_string(),
+                })
+            }
+            Check::Between(lo, hi) => {
+                let got = Number::of(value)?;
+                let inside = got.cmp_exact(Number::Int(lo)).is_some_and(Ordering::is_ge)
+                    && got.cmp_exact(Number::Int(hi)).is_some_and(Ordering::is_le);
+                (!inside).then_some(ProblemKind::NotBetween { lo, hi, got })
+            }
+            Check::AtLeast(lo) | Check::Above(lo) => {
+                let strict = matches!(self, Check::Above(_));
+                let got = Number::of(value)?;
+                let order = got.cmp_exact(Number::Int(lo));
+                let ok = if strict {
+                    order.is_some_and(Ordering::is_gt)
+                } else {
+                    order.is_some_and(Ordering::is_ge)
+                };
+                (!ok).then_some(ProblemKind::TooSmall { lo, strict, got })
+            }
+            Check::Thresholds => {
+                let items = value.as_array()?;
+                let numbers: Option<Vec<Number>> = items
+                    .iter()
+                    .map(|x| {
+                        Number::of(x)
+                            .filter(|n| n.cmp_exact(Number::Int(0)).is_some_and(Ordering::is_gt))
+                    })
+                    .collect();
+                let Some(numbers) = numbers else {
+                    return Some(ProblemKind::NotPositiveNumbers);
+                };
+                let rising = numbers
+                    .windows(2)
+                    .all(|w| w[1].cmp_exact(w[0]).is_some_and(Ordering::is_gt));
+                (!rising).then_some(ProblemKind::NotRising)
+            }
+            Check::KeychainRef => value
+                .as_str()?
+                .contains("://")
+                .then_some(ProblemKind::UrlNotKeychainItem),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// policy.toml (§19.2). The defaults are the §19.2 values.
+
+/// `[memory] mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryMode {
+    #[default]
+    Max,
+    Normal,
+}
+
+impl MemoryMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryMode::Max => "max",
+            MemoryMode::Normal => "normal",
+        }
+    }
+}
+
+/// `[commander] soft_guard_mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoftGuardMode {
+    #[default]
+    Warn,
+    Reject,
+}
+
+impl SoftGuardMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SoftGuardMode::Warn => "warn",
+            SoftGuardMode::Reject => "reject",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemoryPolicy {
+    pub mode: MemoryMode,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaPolicy {
+    pub aimd_enabled: bool,
+    pub reserve_at_90pct: bool,
+    pub human_reserve_pct: i64,
+}
+
+impl Default for QuotaPolicy {
+    fn default() -> Self {
+        QuotaPolicy {
+            aimd_enabled: true,
+            reserve_at_90pct: true,
+            human_reserve_pct: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreditsPolicy {
+    pub allow_claude_overage_fallback: bool,
+    pub allow_google_ai_credits: bool,
+}
+
+impl Default for CreditsPolicy {
+    fn default() -> Self {
+        CreditsPolicy {
+            allow_claude_overage_fallback: true,
+            allow_google_ai_credits: false,
+        }
+    }
+}
+
+/// P1a-DEFAULT: one agy login home (owner decision 2026-12-07, §6.3, §17.6).
+pub const AGY_LOGIN_HOMES_DEFAULT: i64 = 1;
+pub const AGY_LOGIN_HOMES_MAX: i64 = 8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgyPolicy {
+    /// How many orch-owned agy login homes (`agy-homes/1..n`) workers and judges use; one
+    /// agy process per home at a time. Each needs one login.
+    pub login_homes: i64,
+}
+
+impl Default for AgyPolicy {
+    fn default() -> Self {
+        AgyPolicy {
+            login_homes: AGY_LOGIN_HOMES_DEFAULT,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeQueuePolicy {
+    pub backpressure_enabled: bool,
+    pub backpressure_threshold_min: i64,
+}
+
+impl Default for MergeQueuePolicy {
+    fn default() -> Self {
+        MergeQueuePolicy {
+            backpressure_enabled: true,
+            backpressure_threshold_min: 60,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacementPolicy {
+    pub transfer_time_to_gib_per_min: f64,
+    pub mac_large_artifact_wait_max_min: i64,
+}
+
+impl Default for PlacementPolicy {
+    fn default() -> Self {
+        PlacementPolicy {
+            transfer_time_to_gib_per_min: 0.25,
+            mac_large_artifact_wait_max_min: 30,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommanderPolicy {
+    pub soft_guard_mode: SoftGuardMode,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlertsPolicy {
+    pub cost_usd_thresholds: Vec<f64>,
+    pub webhook_url_keychain_ref: String,
+    pub notify_on_goal_complete: bool,
+}
+
+impl Default for AlertsPolicy {
+    fn default() -> Self {
+        AlertsPolicy {
+            cost_usd_thresholds: vec![20.0, 50.0, 100.0],
+            webhook_url_keychain_ref: String::new(),
+            notify_on_goal_complete: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RemoteControlPolicy {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiPolicy {
+    pub intent_enabled: bool,
+}
+
+impl Default for UiPolicy {
+    fn default() -> Self {
+        UiPolicy {
+            intent_enabled: true,
+        }
+    }
+}
+
+/// `policy.toml`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Policy {
+    pub memory: MemoryPolicy,
+    pub quota: QuotaPolicy,
+    pub credits: CreditsPolicy,
+    pub agy: AgyPolicy,
+    pub merge_queue: MergeQueuePolicy,
+    pub placement: PlacementPolicy,
+    pub commander: CommanderPolicy,
+    pub alerts: AlertsPolicy,
+    pub remote_control: RemoteControlPolicy,
+    pub ui: UiPolicy,
+}
+
+/// One key of a section: its type, the check after the type, and where a good value goes.
+struct Key<T> {
+    name: &'static str,
+    ty: Type,
+    check: Check,
+    set: fn(&mut T, &Value),
+}
+
+struct Section<T: 'static> {
+    name: &'static str,
+    keys: &'static [Key<T>],
+}
+
+fn bool_of(v: &Value) -> bool {
+    v.as_bool().unwrap_or_default()
+}
+
+fn int_of(v: &Value) -> i64 {
+    v.as_integer().unwrap_or_default()
+}
+
+fn float_of(v: &Value) -> f64 {
+    Number::of(v).map_or(0.0, Number::as_f64)
+}
+
+fn str_of(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+/// The setters run only on a value that passed its type and check.
+const POLICY_SPEC: &[Section<Policy>] = &[
+    Section {
+        name: "memory",
+        keys: &[Key {
+            name: "mode",
+            ty: Type::Str,
+            check: Check::OneOf(&["max", "normal"]),
+            set: |p, v| {
+                p.memory.mode = if v.as_str() == Some("normal") {
+                    MemoryMode::Normal
+                } else {
+                    MemoryMode::Max
+                };
+            },
+        }],
+    },
+    Section {
+        name: "quota",
+        keys: &[
+            Key {
+                name: "aimd_enabled",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.quota.aimd_enabled = bool_of(v),
+            },
+            Key {
+                name: "reserve_at_90pct",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.quota.reserve_at_90pct = bool_of(v),
+            },
+            Key {
+                name: "human_reserve_pct",
+                ty: Type::Int,
+                check: Check::Between(0, 50),
+                set: |p, v| p.quota.human_reserve_pct = int_of(v),
+            },
+        ],
+    },
+    Section {
+        name: "credits",
+        keys: &[
+            Key {
+                name: "allow_claude_overage_fallback",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.credits.allow_claude_overage_fallback = bool_of(v),
+            },
+            Key {
+                name: "allow_google_ai_credits",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.credits.allow_google_ai_credits = bool_of(v),
+            },
+        ],
+    },
+    Section {
+        name: "agy",
+        keys: &[Key {
+            name: "login_homes",
+            ty: Type::Int,
+            check: Check::Between(1, AGY_LOGIN_HOMES_MAX),
+            set: |p, v| p.agy.login_homes = int_of(v),
+        }],
+    },
+    Section {
+        name: "merge_queue",
+        keys: &[
+            Key {
+                name: "backpressure_enabled",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.merge_queue.backpressure_enabled = bool_of(v),
+            },
+            Key {
+                name: "backpressure_threshold_min",
+                ty: Type::Int,
+                check: Check::AtLeast(1),
+                set: |p, v| p.merge_queue.backpressure_threshold_min = int_of(v),
+            },
+        ],
+    },
+    Section {
+        name: "placement",
+        keys: &[
+            Key {
+                name: "transfer_time_to_gib_per_min",
+                ty: Type::Float,
+                check: Check::Above(0),
+                set: |p, v| p.placement.transfer_time_to_gib_per_min = float_of(v),
+            },
+            Key {
+                name: "mac_large_artifact_wait_max_min",
+                ty: Type::Int,
+                check: Check::AtLeast(0),
+                set: |p, v| p.placement.mac_large_artifact_wait_max_min = int_of(v),
+            },
+        ],
+    },
+    Section {
+        name: "commander",
+        keys: &[Key {
+            name: "soft_guard_mode",
+            ty: Type::Str,
+            check: Check::OneOf(&["warn", "reject"]),
+            set: |p, v| {
+                p.commander.soft_guard_mode = if v.as_str() == Some("reject") {
+                    SoftGuardMode::Reject
+                } else {
+                    SoftGuardMode::Warn
+                };
+            },
+        }],
+    },
+    Section {
+        name: "alerts",
+        keys: &[
+            Key {
+                name: "cost_usd_thresholds",
+                ty: Type::List,
+                check: Check::Thresholds,
+                set: |p, v| {
+                    p.alerts.cost_usd_thresholds = v
+                        .as_array()
+                        .map(|items| items.iter().map(float_of).collect())
+                        .unwrap_or_default();
+                },
+            },
+            Key {
+                name: "webhook_url_keychain_ref",
+                ty: Type::Str,
+                check: Check::KeychainRef,
+                set: |p, v| p.alerts.webhook_url_keychain_ref = str_of(v),
+            },
+            Key {
+                name: "notify_on_goal_complete",
+                ty: Type::Bool,
+                check: Check::None,
+                set: |p, v| p.alerts.notify_on_goal_complete = bool_of(v),
+            },
+        ],
+    },
+    Section {
+        name: "remote_control",
+        keys: &[Key {
+            name: "enabled",
+            ty: Type::Bool,
+            check: Check::None,
+            set: |p, v| p.remote_control.enabled = bool_of(v),
+        }],
+    },
+    Section {
+        name: "ui",
+        keys: &[Key {
+            name: "intent_enabled",
+            ty: Type::Bool,
+            check: Check::None,
+            set: |p, v| p.ui.intent_enabled = bool_of(v),
+        }],
+    },
+];
+
+/// Reads the sections of `spec` from `doc` into `out`: every key of a known section is
+/// checked for its type and then its check, and a good value is set. A section or key
+/// that is missing keeps what `out` has.
+fn read_sections<T: 'static>(
+    file: &str,
+    spec: &[Section<T>],
+    doc: &Table,
+    out: &mut T,
+    problems: &mut Vec<Problem>,
+) {
+    let names: Vec<&'static str> = spec.iter().map(|s| s.name).collect();
+    unknown_keys(file, "", doc, &names, problems);
+    for section in spec {
+        let Some(value) = doc.get(section.name) else {
+            continue;
+        };
+        let Some(table) = value.as_table() else {
+            if finite(value) {
+                push(
+                    problems,
+                    file,
+                    At::Table(section.name.to_string()),
+                    ProblemKind::WrongType { want: Type::Table },
+                );
+            }
+            continue;
+        };
+        let keys: Vec<&'static str> = section.keys.iter().map(|k| k.name).collect();
+        unknown_keys(file, section.name, table, &keys, problems);
+        for key in section.keys {
+            let Some(v) = table.get(key.name) else {
+                continue;
+            };
+            if !finite(v) {
+                continue;
+            }
+            let at = || At::Key(format!("{}.{}", section.name, key.name));
+            if !key.ty.holds(v) {
+                push(
+                    problems,
+                    file,
+                    at(),
+                    ProblemKind::WrongType { want: key.ty },
+                );
+                continue;
+            }
+            if let Some(kind) = key.check.run(v) {
+                push(problems, file, at(), kind);
+                continue;
+            }
+            (key.set)(out, v);
+        }
+    }
+}
+
+/// `policy.toml` from its tree ([`read_toml`]). Missing sections and keys take the §19.2
+/// defaults (P1a-DEFAULT), and so does a key with a problem.
+#[must_use]
+pub fn parse_policy(doc: &Table, problems: &mut Vec<Problem>) -> Policy {
+    let mut policy = Policy::default();
+    read_sections(POLICY, POLICY_SPEC, doc, &mut policy, problems);
+    policy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(text: &str) -> (Option<Policy>, Vec<Problem>) {
+        let mut problems = Vec::new();
+        let policy =
+            read_toml(POLICY, text, &mut problems).map(|doc| parse_policy(&doc, &mut problems));
+        (policy, problems)
+    }
+
+    fn codes(problems: &[Problem]) -> Vec<(At, &'static str)> {
+        problems
+            .iter()
+            .map(|p| (p.at.clone(), p.kind.code()))
+            .collect()
+    }
+
+    fn key(path: &str) -> At {
+        At::Key(path.to_string())
+    }
+
+    #[test]
+    fn an_empty_file_is_the_defaults() {
+        let (policy, problems) = read("");
+        assert_eq!(problems, vec![]);
+        let policy = policy.unwrap();
+        assert_eq!(policy, Policy::default());
+        assert_eq!(policy.alerts.cost_usd_thresholds, vec![20.0, 50.0, 100.0]);
+        assert_eq!(policy.agy.login_homes, 1);
+        assert!(policy.quota.aimd_enabled && !policy.credits.allow_google_ai_credits);
+    }
+
+    #[test]
+    fn good_values_are_set() {
+        let (policy, problems) = read(
+            "[memory]\nmode = \"normal\"\n[quota]\nhuman_reserve_pct = 50\n[agy]\nlogin_homes = 8\n\
+             [placement]\ntransfer_time_to_gib_per_min = 2\n[commander]\nsoft_guard_mode = \"reject\"\n\
+             [alerts]\ncost_usd_thresholds = [1, 2.5]\nwebhook_url_keychain_ref = \"orch-hook\"\n",
+        );
+        assert_eq!(problems, vec![]);
+        let p = policy.unwrap();
+        assert_eq!(p.memory.mode, MemoryMode::Normal);
+        assert_eq!(p.quota.human_reserve_pct, 50);
+        assert_eq!(p.agy.login_homes, 8);
+        assert_eq!(p.placement.transfer_time_to_gib_per_min, 2.0);
+        assert_eq!(p.commander.soft_guard_mode, SoftGuardMode::Reject);
+        assert_eq!(p.alerts.cost_usd_thresholds, vec![1.0, 2.5]);
+        assert_eq!(p.alerts.webhook_url_keychain_ref, "orch-hook");
+    }
+
+    #[test]
+    fn every_problem_comes_back_and_the_key_keeps_its_default() {
+        let (policy, problems) = read(
+            "[quota]\nhuman_reserve_pct = 51\naimd_enabled = 1\nextra = true\n[agy]\nlogin_homes = 0\n\
+             [placement]\ntransfer_time_to_gib_per_min = 0\nmac_large_artifact_wait_max_min = -1\n\
+             [merge_queue]\nbackpressure_threshold_min = 0\n[memory]\nmode = \"fast\"\n\
+             [alerts]\ncost_usd_thresholds = [2, 2.0]\nwebhook_url_keychain_ref = \"https://x\"\n\
+             [ui]\nintent_enabled = \"yes\"\n",
+        );
+        let p = policy.unwrap();
+        assert_eq!(p, Policy::default());
+        let mut got = codes(&problems);
+        got.sort();
+        let mut want = vec![
+            (key("quota.human_reserve_pct"), "not_between"),
+            (key("quota.aimd_enabled"), "wrong_type"),
+            (key("quota.extra"), "unknown_key"),
+            (key("agy.login_homes"), "not_between"),
+            (key("placement.transfer_time_to_gib_per_min"), "too_small"),
+            (
+                key("placement.mac_large_artifact_wait_max_min"),
+                "too_small",
+            ),
+            (key("merge_queue.backpressure_threshold_min"), "too_small"),
+            (key("memory.mode"), "not_one_of"),
+            (key("alerts.cost_usd_thresholds"), "not_rising"),
+            (
+                key("alerts.webhook_url_keychain_ref"),
+                "url_not_keychain_item",
+            ),
+            (key("ui.intent_enabled"), "wrong_type"),
+        ];
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_section_that_is_not_a_table_and_an_unknown_section() {
+        let (_, problems) = read("quota = 3\nother = 1\n");
+        let mut got = codes(&problems);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (At::Table("quota".into()), "wrong_type"),
+                (key("other"), "unknown_key")
+            ]
+        );
+        assert_eq!(
+            problems
+                .iter()
+                .find(|p| p.at == key("other"))
+                .map(|p| &p.kind),
+            Some(&ProblemKind::UnknownKey {
+                allowed: POLICY_SPEC.iter().map(|s| s.name).collect()
+            })
+        );
+    }
+
+    #[test]
+    fn concurrency_keys_are_refused_at_any_depth_and_not_as_unknown() {
+        let (_, problems) = read(
+            "max_workers = 3\n[quota]\nworkerSlots = 2\nx = [{ parallel = 1 }, 2]\n[ui]\nintent_enabled = { slots = 1 }\n",
+        );
+        let mut got = codes(&problems);
+        got.sort();
+        let mut want = vec![
+            (key("max_workers"), "concurrency_key"),
+            (key("quota.workerSlots"), "concurrency_key"),
+            (key("quota.x"), "unknown_key"),
+            (key("quota.x[0].parallel"), "concurrency_key"),
+            (key("ui.intent_enabled.slots"), "concurrency_key"),
+            (key("ui.intent_enabled"), "wrong_type"),
+        ];
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn concurrency_key_names() {
+        for name in [
+            "max_workers",
+            "MAX_WORKERS",
+            "Slots",
+            "workerSlots",
+            "maxConcurrent",
+            "num-parallel",
+            "a1Parallelism",
+            "x__workers__",
+            "concurrency_limit",
+            "abcParallelX",
+            "ÉSlots",
+        ] {
+            assert!(is_concurrency_key(name), "{name}");
+        }
+        for name in [
+            "worker",
+            "slot",
+            "inconcurrent",
+            "parallelx",
+            "WORKERSx",
+            "max_worker",
+            "",
+        ] {
+            assert!(!is_concurrency_key(name), "{name}");
+        }
+        // Only a lower-case letter or digit before a capital splits a name.
+        assert!(is_concurrency_key("abcWorkers"));
+        assert!(!is_concurrency_key("ABCWorkers"));
+    }
+
+    #[test]
+    fn non_finite_floats_are_refused() {
+        // PORT_DEFECTS.md P4b-18: the reference took these. `parse_hosts` gets the same
+        // test when hosts.toml is ported.
+        for (text, at) in [
+            (
+                "[placement]\ntransfer_time_to_gib_per_min = inf\n",
+                "placement.transfer_time_to_gib_per_min",
+            ),
+            (
+                "[placement]\ntransfer_time_to_gib_per_min = nan\n",
+                "placement.transfer_time_to_gib_per_min",
+            ),
+            (
+                "[alerts]\ncost_usd_thresholds = [1.0, inf]\n",
+                "alerts.cost_usd_thresholds[1]",
+            ),
+            (
+                "[alerts]\ncost_usd_thresholds = [nan]\n",
+                "alerts.cost_usd_thresholds[0]",
+            ),
+            (
+                "[quota]\nhuman_reserve_pct = -inf\n",
+                "quota.human_reserve_pct",
+            ),
+        ] {
+            let (policy, problems) = read(text);
+            assert_eq!(codes(&problems), vec![(key(at), "non_finite")], "{text}");
+            assert_eq!(policy.unwrap(), Policy::default(), "{text}");
+        }
+        // Anywhere in the tree, a key the readers do not know included.
+        let (_, problems) = read("x = { y = [-nan] }\n[ui]\nzoom = inf\n");
+        let mut got = codes(&problems);
+        got.sort();
+        let mut want = vec![
+            (key("x"), "unknown_key"),
+            (key("x.y[0]"), "non_finite"),
+            (key("ui.zoom"), "unknown_key"),
+            (key("ui.zoom"), "non_finite"),
+        ];
+        want.sort();
+        assert_eq!(got, want);
+        // A section that is not a table and not finite is reported once.
+        let (_, problems) = read("quota = nan\n");
+        assert_eq!(codes(&problems), vec![(key("quota"), "non_finite")]);
+    }
+
+    #[test]
+    fn numbers_compare_exactly() {
+        let big = Number::Int(i64::MAX);
+        assert_eq!(
+            big.cmp_exact(Number::Float(2f64.powi(63))),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            Number::Int(1).cmp_exact(Number::Float(1.0)),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            Number::Int(1).cmp_exact(Number::Float(1.5)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            Number::Int(-1).cmp_exact(Number::Float(-1.5)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            Number::Float(0.5).cmp_exact(Number::Int(0)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            Number::Int(i64::MIN).cmp_exact(Number::Float(-1e300)),
+            Some(Ordering::Greater)
+        );
+        // A float of a large integer is not the integer next to it.
+        assert_eq!(
+            Number::Int((1 << 53) + 1).cmp_exact(Number::Float(9_007_199_254_740_992.0)),
+            Some(Ordering::Greater)
+        );
+    }
+
+    #[test]
+    fn thresholds() {
+        let run = |text: &str| {
+            let v: Value = toml::from_str::<Table>(&format!("v = {text}")).unwrap()["v"].clone();
+            Check::Thresholds.run(&v).map(|k| k.code())
+        };
+        assert_eq!(run("[]"), None);
+        assert_eq!(run("[1, 2.5, 3]"), None);
+        assert_eq!(run("[0, 1]"), Some("not_positive_numbers"));
+        assert_eq!(run("[true]"), Some("not_positive_numbers"));
+        assert_eq!(run("[\"1\"]"), Some("not_positive_numbers"));
+        assert_eq!(run("[3, 2]"), Some("not_rising"));
+        assert_eq!(run("[1, 1.0]"), Some("not_rising"));
+    }
+
+    #[test]
+    fn syntax() {
+        let (policy, problems) = read("a = \n");
+        assert!(policy.is_none());
+        assert!(matches!(
+            problems.as_slice(),
+            [Problem {
+                at: At::File,
+                kind: ProblemKind::Syntax { message: Some(_) },
+                ..
+            }]
+        ));
+        // TOML 1.1 only: a newline in an inline table. `tomllib` refuses it.
+        let (policy, problems) = read("x = { a = 1,\n b = 2 }\n");
+        assert!(policy.is_none());
+        assert_eq!(
+            problems,
+            vec![Problem {
+                file: POLICY.into(),
+                at: At::File,
+                kind: ProblemKind::Syntax { message: None }
+            }]
+        );
+    }
+
+    #[test]
+    fn secrets_are_found_on_their_line() {
+        let token = format!("gh{}_{}", 'p', "a1".repeat(18));
+        let text = format!("# notes\n\n[alerts]\nwebhook_url_keychain_ref = \"{token}\"\n");
+        let mut problems = Vec::new();
+        secret_scan(POLICY, &text, &mut problems);
+        assert_eq!(
+            problems,
+            vec![Problem {
+                file: POLICY.into(),
+                at: At::Line(4),
+                kind: ProblemKind::Secret {
+                    kind: "github_token"
+                }
+            }]
+        );
+        let mut problems = Vec::new();
+        secret_scan("rubrics/default.md", "nothing here\n", &mut problems);
+        assert_eq!(problems, vec![]);
+    }
+}
