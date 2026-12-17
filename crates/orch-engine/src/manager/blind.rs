@@ -208,7 +208,7 @@ struct Finding {
 fn checked(text: &str, max: usize) -> Result<String, WorkerFailure> {
     let cleaned = clean_text(text);
     if cleaned.trim().is_empty() || text.chars().count() > max || cleaned.chars().count() > max {
-        return Err(Transient);
+        return Err(VerifierError);
     }
     Ok(cleaned)
 }
@@ -217,18 +217,18 @@ fn parse(text: &str, root: &Path) -> Result<(bool, Details), WorkerFailure> {
     // Typed deserialization rejects duplicate and unknown fields. Serde
     // also accepts tuples for structs and null for optional fields, which
     // the reference schema disallows.
-    let parsed: Submission = serde_json::from_str(text).map_err(|_| Transient)?;
+    let parsed: Submission = serde_json::from_str(text).map_err(|_| VerifierError)?;
     let pass = match parsed.verdict.as_str() {
         "PASS" => true,
         // There is no conditional fix yet: its fix list blocks the merge
         // and goes to the next attempt, as a FAIL does.
         "FAIL" | "PASS_CONDITIONAL" if !parsed.findings.is_empty() => false,
-        _ => return Err(Transient),
+        _ => return Err(VerifierError),
     };
     if parsed.findings.len() > 100 || parsed.repro_tests.len() > 20 {
-        return Err(Transient);
+        return Err(VerifierError);
     }
-    let shape: Value = serde_json::from_str(text).map_err(|_| Transient)?;
+    let shape: Value = serde_json::from_str(text).map_err(|_| VerifierError)?;
     if !shape.is_object()
         || shape["findings"].as_array().is_none_or(|items| {
             items
@@ -236,13 +236,13 @@ fn parse(text: &str, root: &Path) -> Result<(bool, Details), WorkerFailure> {
                 .any(|f| !f.is_object() || f.get("path").is_some_and(Value::is_null))
         })
     {
-        return Err(Transient);
+        return Err(VerifierError);
     }
     let mut findings = Vec::new();
     let mut high = false;
     for f in parsed.findings {
         if !matches!(f.severity.as_str(), "high" | "medium" | "low") {
-            return Err(Transient);
+            return Err(VerifierError);
         }
         high |= f.severity == "high";
         let mut finding = json!({"text":checked(&f.text, 4_000)?, "severity":f.severity});
@@ -257,7 +257,7 @@ fn parse(text: &str, root: &Path) -> Result<(bool, Details), WorkerFailure> {
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
             {
-                return Err(Transient);
+                return Err(VerifierError);
             }
             finding["path"] = json!(relative);
         }
@@ -501,7 +501,7 @@ mod tests {
             r#"{"verdict":"PASS","findings":[],"repro_tests":[" "]}"#,
             r#"["PASS",[],[]]"#,
         ] {
-            assert_eq!(parse(text, root), Err(Transient));
+            assert_eq!(parse(text, root), Err(VerifierError));
         }
         // judge.py DN-08: a well-formed PASS with a high finding is its own error.
         let contradicted =
@@ -527,12 +527,12 @@ mod tests {
         let mut reply = json!({"verdict":"PASS","findings":[],"repro_tests":[]});
         let item = json!({"text":"x","severity":"low"});
         reply["findings"] = json!(vec![item; 101]);
-        assert_eq!(parse(&reply.to_string(), root), Err(Transient));
+        assert_eq!(parse(&reply.to_string(), root), Err(VerifierError));
         reply["findings"] = json!([{"text":"x".repeat(4001),"severity":"low"}]);
-        assert_eq!(parse(&reply.to_string(), root), Err(Transient));
+        assert_eq!(parse(&reply.to_string(), root), Err(VerifierError));
         reply["findings"] = json!([]);
         reply["repro_tests"] = json!(vec!["try"; 21]);
-        assert_eq!(parse(&reply.to_string(), root), Err(Transient));
+        assert_eq!(parse(&reply.to_string(), root), Err(VerifierError));
     }
 
     #[test]
