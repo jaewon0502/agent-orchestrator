@@ -1,6 +1,7 @@
-//! Parity of `orch_engine::policy::schema` with the frozen Python reference
-//! (`src/orch/control/schema.py`): concurrency-key names, one `policy.toml` through the
-//! checks a bundle's file gets, the secret scan, and texts `tomllib` refuses.
+//! Parity of `orch_engine::policy::schema` and `orch_engine::policy::routes` with the frozen
+//! Python reference (`src/orch/control/schema.py`): concurrency-key names, one `policy.toml`
+//! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses, and one
+//! `aliases.toml` with one `routes.toml` read and resolved into offerings.
 //!
 //! The driver (`tests/parity/policy_driver.py`) builds seeded cases and prints each with the
 //! reference's answer. The engine holds no sentence, so this test words each problem the
@@ -20,7 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+use orch_engine::policy::routes as rt;
 use orch_engine::policy::schema::{self as sc, At, Number, Policy, Problem, ProblemKind, Type};
+use orch_engine::router::Offering;
 use serde_json::{Value, json};
 
 /// Why the engine departs from the reference.
@@ -32,35 +35,42 @@ const WHY: &[(&str, &str)] = &[(
      only a lower bound applies",
 )];
 
-/// The cases: id, `policy.toml` text, the engine's problems as `<file> <where> <code>`.
-const DEPARTURES: &[(&str, &str, &[&str])] = &[
+/// The cases: id, file, its text, the engine's problems as `<file> <where> <code>`. For
+/// `aliases.toml` or `routes.toml` the driver gives the bundle's other file, a good one.
+const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
     (
         "GA-1",
+        sc::POLICY,
         "[placement]\ntransfer_time_to_gib_per_min = inf\n",
         &["policy.toml placement.transfer_time_to_gib_per_min non_finite"],
     ),
     (
         "GA-1",
+        sc::POLICY,
         "[placement]\ntransfer_time_to_gib_per_min = nan\n",
         &["policy.toml placement.transfer_time_to_gib_per_min non_finite"],
     ),
     (
         "GA-1",
+        sc::POLICY,
         "[alerts]\ncost_usd_thresholds = [1.0, inf]\n",
         &["policy.toml alerts.cost_usd_thresholds[1] non_finite"],
     ),
     (
         "GA-1",
+        sc::POLICY,
         "[alerts]\ncost_usd_thresholds = [nan, 2]\n",
         &["policy.toml alerts.cost_usd_thresholds[0] non_finite"],
     ),
     (
         "GA-1",
+        sc::POLICY,
         "[quota]\nhuman_reserve_pct = -inf\n",
         &["policy.toml quota.human_reserve_pct non_finite"],
     ),
     (
         "GA-1",
+        sc::POLICY,
         "[ui]\nintent_enabled = { a = nan }\n",
         &[
             "policy.toml ui.intent_enabled wrong_type",
@@ -69,6 +79,7 @@ const DEPARTURES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "GA-1",
+        sc::POLICY,
         "[alerts]\ncost_usd_thresholds = [1, { a = -inf }]\n",
         &[
             "policy.toml alerts.cost_usd_thresholds not_positive_numbers",
@@ -77,11 +88,34 @@ const DEPARTURES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "GA-1",
+        sc::POLICY,
         "[ui]\nzoom = inf\n",
         &[
             "policy.toml ui.zoom non_finite",
             "policy.toml ui.zoom unknown_key",
         ],
+    ),
+    (
+        "GA-1",
+        sc::ALIASES,
+        "[harness.claude.opus]\nmodel = \"m\"\nvendor = \"anthropic\"\n\
+         [harness.claude.x]\nmodel = inf\nvendor = \"anthropic\"\n",
+        &["aliases.toml harness.claude.x.model non_finite"],
+    ),
+    (
+        "GA-1",
+        sc::ALIASES,
+        "[harness.claude.opus]\nmodel = \"m\"\nvendor = \"anthropic\"\nz = { a = nan }\n",
+        &[
+            "aliases.toml harness.claude.opus.z unknown_key",
+            "aliases.toml harness.claude.opus.z.a non_finite",
+        ],
+    ),
+    (
+        "GA-1",
+        sc::ROUTES,
+        "roles = nan\n",
+        &["routes.toml roles non_finite"],
     ),
 ];
 
@@ -96,12 +130,15 @@ static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
         .stderr(Stdio::piped())
         .spawn()
         .expect("python3 must be on PATH for the parity test");
-    let texts: Vec<&str> = DEPARTURES.iter().map(|d| d.1).collect();
+    let departures: Vec<Value> = DEPARTURES
+        .iter()
+        .map(|d| json!({ "file": d.1, "text": d.2 }))
+        .collect();
     child
         .stdin
         .take()
         .expect("stdin")
-        .write_all(json!({ "departures": texts }).to_string().as_bytes())
+        .write_all(json!({ "departures": departures }).to_string().as_bytes())
         .expect("the driver reads the departures");
     let out = child.wait_with_output().expect("the driver runs");
     assert!(
@@ -210,11 +247,7 @@ fn ko(p: &Problem) -> String {
         ProblemKind::WrongType { want } => format!("{} 값이어야 합니다", type_name(*want)),
         ProblemKind::NotOneOf { allowed, got } => format!(
             "{} 중 하나여야 합니다 (지금 {})",
-            allowed
-                .iter()
-                .map(|a| format!("\"{a}\""))
-                .collect::<Vec<_>>()
-                .join(" 또는 "),
+            joined_quoted(allowed),
             py_str(got)
         ),
         ProblemKind::NotBetween { lo, hi, got } => {
@@ -230,6 +263,72 @@ fn ko(p: &Problem) -> String {
         ProblemKind::NotPositiveNumbers => "0보다 큰 숫자 목록이어야 합니다".to_string(),
         ProblemKind::NotRising => "작은 값부터 커지는 순서여야 합니다".to_string(),
         ProblemKind::UrlNotKeychainItem => "URL이 아니라 키체인 항목 이름을 적으세요".to_string(),
+        ProblemKind::Missing => "빠졌습니다".to_string(),
+        ProblemKind::HarnessOff { harness } => format!(
+            "\"{harness}\" 하네스는 {}",
+            s(&REFERENCE["tables"]["off_harnesses"][harness.as_str()])
+        ),
+        ProblemKind::UnknownHarness { got } => format!(
+            "하네스는 {}만 쓸 수 있습니다 (지금 {})",
+            rt::HARNESSES.join(" 또는 "),
+            py_str(got)
+        ),
+        ProblemKind::BadAliasName { got } => {
+            let name = "별칭 이름은 영문, 숫자, _, -만 씁니다";
+            match got {
+                None => name.to_string(),
+                Some(got) => format!("{name} (지금 {})", py_str(got)),
+            }
+        }
+        ProblemKind::WrongVendor {
+            harness,
+            allowed,
+            got,
+        } => format!(
+            "{harness} 하네스에는 {}만 씁니다 (지금 {})",
+            joined_quoted(allowed),
+            py_str(got)
+        ),
+        ProblemKind::BadModelName => "공백이나 '-'로 시작하는 이름은 쓸 수 없습니다".to_string(),
+        ProblemKind::MissingRole => {
+            "빠졌습니다. 이 역할의 offering을 하나 이상 적으세요".to_string()
+        }
+        ProblemKind::EmptyOfferings => "비어 있습니다. offering을 하나 이상 적으세요".to_string(),
+        ProblemKind::DuplicateOffering { id } => {
+            format!("같은 offering이 이 역할에 두 번 있습니다 ({id})")
+        }
+        ProblemKind::ApiRoute { route, allowed } => format!(
+            "\"{route}\"는 API 경로라 P3부터 씁니다. 지금은 {}만 씁니다",
+            allowed.join(", ")
+        ),
+        ProblemKind::UnknownRoute { got, allowed } => format!(
+            "모르는 경로입니다 ({}). 쓸 수 있는 값: {}",
+            py_str(got),
+            allowed.join(", ")
+        ),
+        ProblemKind::RouteHarness { route, harness } => {
+            format!("\"{route}\"는 {harness} 하네스로만 씁니다")
+        }
+        ProblemKind::UnknownEffort {
+            harness,
+            allowed,
+            got,
+        } => format!(
+            "{harness}에는 {} 중 하나를 씁니다 (지금 {})",
+            allowed.join(", "),
+            py_str(got)
+        ),
+        ProblemKind::AliasMissing { uses } => format!(
+            "없습니다. model과 vendor를 적어 추가하세요 (쓰는 곳: {} {})",
+            sc::ROUTES,
+            uses.join(", ")
+        ),
+        ProblemKind::AliasModelEmpty { harness, uses } => format!(
+            "비어 있습니다. {} (쓰는 곳: {} {})",
+            s(&REFERENCE["tables"]["model_hint"][harness.as_str()]),
+            sc::ROUTES,
+            uses.join(", ")
+        ),
         other => panic!("no reference sentence for {other:?}"),
     };
     format!("{}{at}: {what}", p.file)
@@ -245,6 +344,33 @@ fn check(text: &str) -> (Option<Policy>, Vec<Problem>) {
     let policy = sc::read_toml(sc::POLICY, text, &mut problems)
         .map(|doc| sc::parse_policy(&doc, &mut problems));
     (policy, problems)
+}
+
+/// An alias and route bundle through the engine: the problems, how many came before
+/// [`rt::resolve_offerings`], and what each step built.
+struct Bundle {
+    problems: Vec<Problem>,
+    before_resolve: usize,
+    entries: Vec<(&'static str, Vec<rt::RouteEntry>)>,
+    aliases: rt::Aliases,
+    offerings: Vec<(&'static str, Vec<Offering>)>,
+}
+
+fn bundle(aliases_text: &str, routes_text: &str) -> Bundle {
+    let mut problems = Vec::new();
+    let routes = sc::read_toml(sc::ROUTES, routes_text, &mut problems).expect("TOML");
+    let aliases = sc::read_toml(sc::ALIASES, aliases_text, &mut problems).expect("TOML");
+    let entries = rt::parse_routes(&routes, &mut problems);
+    let aliases = rt::parse_aliases(&aliases, &mut problems);
+    let before_resolve = problems.len();
+    let offerings = rt::resolve_offerings(&entries, &aliases, &mut problems);
+    Bundle {
+        problems,
+        before_resolve,
+        entries,
+        aliases,
+        offerings,
+    }
 }
 
 fn policy_json(p: &Policy) -> Value {
@@ -376,10 +502,15 @@ fn texts_tomllib_refuses_are_syntax_problems() {
 fn departures_differ_from_the_reference_as_the_table_says() {
     let answers = cases("departures");
     assert_eq!(answers.len(), DEPARTURES.len());
-    for ((id, text, engine), reference) in DEPARTURES.iter().zip(answers) {
+    for ((id, file, text, engine), reference) in DEPARTURES.iter().zip(answers) {
         assert!(WHY.iter().any(|(w, _)| w == id), "{id} has a reason");
+        assert_eq!(s(&reference["file"]), *file);
         assert_eq!(s(&reference["text"]), *text);
-        let (_, problems) = check(text);
+        let problems = if *file == sc::POLICY {
+            check(text).1
+        } else {
+            bundle(s(&reference["aliases_text"]), s(&reference["routes_text"])).problems
+        };
         let got = sorted(
             problems
                 .iter()
@@ -410,4 +541,159 @@ fn departures_differ_from_the_reference_as_the_table_says() {
             "{id}: the reference answers {text:?} the same way"
         );
     }
+}
+
+fn joined_quoted(items: &[&str]) -> String {
+    items
+        .iter()
+        .map(|a| format!("\"{a}\""))
+        .collect::<Vec<_>>()
+        .join(" 또는 ")
+}
+
+fn routes_json(entries: &[(&str, Vec<rt::RouteEntry>)]) -> Value {
+    let mut map = serde_json::Map::new();
+    for (role, items) in entries {
+        let items: Vec<Value> = items
+            .iter()
+            .map(|e| {
+                json!({
+                    "role": e.role,
+                    "index": e.index,
+                    "harness": e.harness,
+                    "route": e.route,
+                    "model_alias": e.model_alias,
+                    "effort": e.effort,
+                })
+            })
+            .collect();
+        map.insert((*role).to_string(), Value::Array(items));
+    }
+    Value::Object(map)
+}
+
+fn aliases_json(aliases: &rt::Aliases) -> Value {
+    let mut map = serde_json::Map::new();
+    for (harness, per) in aliases {
+        let mut inner = serde_json::Map::new();
+        for (name, a) in per {
+            inner.insert(
+                name.clone(),
+                json!({ "model": a.model, "vendor": a.vendor }),
+            );
+        }
+        map.insert(harness.clone(), Value::Object(inner));
+    }
+    Value::Object(map)
+}
+
+fn offerings_json(resolved: &[(&str, Vec<Offering>)]) -> Value {
+    let mut map = serde_json::Map::new();
+    for (role, items) in resolved {
+        let items: Vec<Value> = items
+            .iter()
+            .map(|o| {
+                json!({
+                    "id": o.id,
+                    "harness": o.harness,
+                    "route": o.route,
+                    "model_alias": o.model_alias,
+                    "model": o.model,
+                    "effort": o.effort,
+                    "model_vendor": o.model_vendor,
+                    "limit_owner": o.limit_owner,
+                })
+            })
+            .collect();
+        map.insert((*role).to_string(), Value::Array(items));
+    }
+    Value::Object(map)
+}
+
+#[test]
+fn aliases_and_routes_match_the_reference() {
+    let all = cases("routes");
+    assert!(all.len() >= 1500);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut clean = 0;
+    let mut resolved_cases = 0;
+    for c in all {
+        let (aliases_text, routes_text) = (s(&c["aliases_text"]), s(&c["routes_text"]));
+        let b = bundle(aliases_text, routes_text);
+        let case = format!("aliases.toml:\n{aliases_text}\nroutes.toml:\n{routes_text}");
+        assert_eq!(
+            sorted(b.problems.iter().map(ko).collect()),
+            sorted(strings(&c["errors"])),
+            "{case}"
+        );
+        assert_eq!(routes_json(&b.entries), c["entries"], "{case}");
+        assert_eq!(aliases_json(&b.aliases), c["aliases"], "{case}");
+        // The reference raises when an alias is missing or empty, so it has offerings only
+        // when resolving found nothing to report.
+        if b.problems.len() == b.before_resolve {
+            assert_eq!(offerings_json(&b.offerings), c["offerings"], "{case}");
+            resolved_cases += 1;
+        } else {
+            assert!(c["offerings"].is_null(), "{case}");
+        }
+        seen.extend(b.problems.iter().map(|p| p.kind.code()));
+        clean += usize::from(b.problems.is_empty());
+    }
+    for code in [
+        "concurrency_key",
+        "unknown_key",
+        "wrong_type",
+        "missing",
+        "harness_off",
+        "unknown_harness",
+        "bad_alias_name",
+        "wrong_vendor",
+        "bad_model_name",
+        "missing_role",
+        "empty_offerings",
+        "duplicate_offering",
+        "api_route",
+        "unknown_route",
+        "route_harness",
+        "unknown_effort",
+        "alias_missing",
+        "alias_model_empty",
+    ] {
+        assert!(seen.contains(code), "no case has {code}");
+    }
+    assert!(clean > 100, "{clean} clean bundles");
+    assert!(resolved_cases > clean, "{resolved_cases} resolved");
+}
+
+#[test]
+fn effort_levels_and_tables_are_the_references() {
+    let r = &REFERENCE["tables"];
+    assert_eq!(strings(&r["harnesses"]), rt::HARNESSES);
+    assert_eq!(strings(&r["vendors"]), rt::VENDORS);
+    assert_eq!(
+        strings(&r["api_routes"]),
+        sorted(rt::API_ROUTES.map(String::from).to_vec())
+    );
+    assert_eq!(strings(&r["role_names"]), rt::ROLE_NAMES);
+    assert_eq!(strings(&r["commander_roles"]), rt::COMMANDER_ROLES);
+    for h in rt::HARNESSES {
+        assert_eq!(strings(&r["efforts"][h]), rt::efforts(h), "{h}");
+        assert_eq!(
+            strings(&r["harness_vendors"][h]),
+            rt::harness_vendors(h),
+            "{h}"
+        );
+    }
+    let routes: Vec<Value> = rt::ROUTE_TABLE
+        .iter()
+        .map(|(n, h, o)| json!([n, h, o]))
+        .collect();
+    assert_eq!(r["route_table"], Value::Array(routes));
+    let off: Vec<String> = r["off_harnesses"]
+        .as_object()
+        .expect("a map")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(off, rt::OFF_HARNESSES);
 }

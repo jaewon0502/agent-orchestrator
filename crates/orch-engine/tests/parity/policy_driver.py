@@ -6,12 +6,16 @@ each case with the reference's answer:
 - one ``policy.toml`` text through the steps ``parse_control`` takes for a file (``tomllib``,
   the banned-key walk, ``parse_policy``): the error list and the policy it builds;
 - ``_secret_scan`` on texts with token-shaped strings on chosen lines;
-- texts ``tomllib`` refuses.
+- texts ``tomllib`` refuses;
+- one ``aliases.toml`` and one ``routes.toml`` through the reference's steps for them
+  (``tomllib``, the banned-key walk, ``parse_routes``, ``parse_aliases``,
+  ``resolve_offerings``): the error list, the entries, the aliases and the offerings.
 
-It also prints the type names the reference's sentences use. The test sends, on standard
-input, the texts of its departure table (``{"departures": [text, ...]}``); the driver answers
-them the same way under ``departures``. Token-shaped strings are made at run time, so this
-file holds no secret-shaped literal.
+It also prints the type names and the tables the reference's sentences use. The test sends,
+on standard input, the files and texts of its departure table
+(``{"departures": [{"file": ..., "text": ...}, ...]}``); the driver answers them the same way
+under ``departures``, with a good file for the other half of an alias and route bundle.
+Token-shaped strings are made at run time, so this file holds no secret-shaped literal.
 
 Usage: python3 -I policy_driver.py <repository>/src < departures.json
 """
@@ -319,18 +323,233 @@ SYNTAX = [
 ]
 
 
+# ------------------------------------------------------------------------- aliases and routes
+
+HARNESS_NAMES = ["claude", "agy", "codex", "gemini", "Claude", "workers"]
+ALIAS_NAMES = [
+    "opus",
+    "sonnet",
+    "gpro",
+    "copus",
+    "x_1",
+    "g-flash",
+    "bad name",
+    "ok\n",
+    "a" * 64,
+    "b" * 65,
+    "",
+    "slots",
+]
+MODELS = [
+    "claude-opus-5-5",
+    "opus",
+    "gemini-3-pro",
+    "",
+    "  opus  ",
+    "-x",
+    " -x",
+    "two words",
+    "tab\tx",
+    "x​y",
+    "　y　",
+    "a\x1cb",
+    "\x1copus",
+    "ok-1",
+]
+VENDOR_VALUES = ["anthropic", "google", "openai", "Google", 1]
+ROUTE_NAMES = ["claude_plan", "google_plan", "anthropic_api", "x_plan", "CLAUDE_PLAN"]
+EFFORT_VALUES = [None, None, None, "low", "max", "xhigh", "ultra", "", "High", 3]
+ROLE_KEYS = [*s.ROLE_NAMES, *s.COMMANDER_ROLES, "review", "Build"]
+
+GOOD_ALIASES = {
+    "claude": {
+        "opus": {"model": "claude-opus-5-5", "vendor": "anthropic"},
+        "sonnet": {"model": "claude-sonnet-5-5", "vendor": "anthropic"},
+    },
+    "agy": {
+        "gpro": {"model": "gemini-3-pro", "vendor": "google"},
+        "copus": {"model": " claude-opus-5-5 ", "vendor": "anthropic"},
+    },
+}
+GOOD_OFFERINGS = [
+    {"harness": "claude", "route": "claude_plan", "model": "opus"},
+    {"harness": "claude", "route": "claude_plan", "model": "sonnet", "effort": "high"},
+    {"harness": "claude", "route": "claude_plan", "model": "opus", "effort": "low"},
+    {"harness": "agy", "route": "google_plan", "model": "gpro"},
+    {"harness": "agy", "route": "google_plan", "model": "copus", "effort": "max"},
+]
+
+
+def alias_entry() -> object:
+    if RNG.random() < 0.08:
+        return RNG.choice(WRONG[:9])
+    e: dict[str, object] = {}
+    if RNG.random() < 0.92:
+        e["model"] = RNG.choice(MODELS) if RNG.random() < 0.92 else RNG.choice(WRONG[:9])
+    if RNG.random() < 0.92:
+        e["vendor"] = RNG.choice(VENDOR_VALUES)
+    if RNG.random() < 0.08:
+        e[RNG.choice(OTHER_NAMES + BANNED_NAMES)] = 1
+    return e
+
+
+def aliases_doc(clean: bool) -> dict[str, object]:
+    if clean:
+        return {"harness": {h: dict(t) for h, t in GOOD_ALIASES.items()}}
+    harness: dict[str, object] = {}
+    for h in RNG.sample(HARNESS_NAMES, RNG.randint(0, 4)):
+        if RNG.random() < 0.06:
+            harness[h] = RNG.choice(WRONG[:9])
+            continue
+        table: dict[str, object] = {}
+        if h in GOOD_ALIASES and RNG.random() < 0.6:
+            table.update(RNG.sample(sorted(GOOD_ALIASES[h].items()), RNG.randint(1, 2)))
+            if RNG.random() < 0.25:  # one the person has not filled in yet
+                name = RNG.choice(sorted(table))
+                table[name] = {**table[name], "model": RNG.choice(["", "  "])}
+        for a in RNG.sample(ALIAS_NAMES, RNG.randint(0, 3)):
+            table[a] = alias_entry()
+        harness[h] = table
+    doc: dict[str, object] = {"harness": harness}
+    if RNG.random() < 0.04:
+        doc = {"harness": RNG.choice(WRONG[:8])}
+    if RNG.random() < 0.08:
+        doc[RNG.choice(OTHER_NAMES)] = 1
+    return doc
+
+
+def random_offering() -> object:
+    if RNG.random() < 0.05:
+        return RNG.choice(WRONG)
+    o: dict[str, object] = {}
+    pools = (
+        ("harness", [*HARNESS_NAMES, "claude", "claude", "agy", "agy"]),
+        ("route", [*ROUTE_NAMES, "claude_plan", "google_plan"]),
+        ("model", [*ALIAS_NAMES[:6], *ALIAS_NAMES]),
+    )
+    for k, pool in pools:
+        if RNG.random() < 0.95:
+            o[k] = RNG.choice(pool) if RNG.random() < 0.94 else RNG.choice(WRONG[:9])
+    effort = RNG.choice(EFFORT_VALUES)
+    if effort is not None:
+        o["effort"] = effort
+    if RNG.random() < 0.05:
+        o[RNG.choice(OTHER_NAMES + BANNED_NAMES)] = 1
+    return o
+
+
+def routes_doc(clean: bool) -> dict[str, object]:
+    roles: dict[str, object] = {}
+    for role in ROLE_KEYS:
+        named = role in s.ROLE_NAMES
+        if clean:
+            if not named and (role not in s.COMMANDER_ROLES or RNG.random() < 0.8):
+                continue
+            roles[role] = {"offerings": [dict(o) for o in RNG.sample(GOOD_OFFERINGS, RNG.randint(1, 3))]}
+            continue
+        if RNG.random() >= (0.85 if named else 0.1):
+            continue
+        r = RNG.random()
+        if r < 0.04:
+            roles[role] = RNG.choice(WRONG[:8])
+            continue
+        table: dict[str, object] = {}
+        if r < 0.08:
+            pass
+        elif r < 0.12:
+            table["offerings"] = RNG.choice(WRONG[:9])
+        else:
+            table["offerings"] = [
+                dict(RNG.choice(GOOD_OFFERINGS)) if RNG.random() < 0.5 else random_offering()
+                for _ in range(RNG.randint(0, 3))
+            ]
+        if RNG.random() < 0.05:
+            table[RNG.choice(OTHER_NAMES)] = 1
+        roles[role] = table
+    doc: dict[str, object] = {"roles": roles}
+    if not clean and RNG.random() < 0.04:
+        doc = {} if RNG.random() < 0.5 else {"roles": RNG.choice(WRONG[:8])}
+    if not clean and RNG.random() < 0.06:
+        doc[RNG.choice(OTHER_NAMES)] = 1
+    return doc
+
+
+def check_routes(aliases_text: str, routes_text: str) -> dict[str, object]:
+    """The steps ``parse_control`` takes for routes.toml and aliases.toml."""
+    errors: list[str] = []
+    docs = {}
+    for name, text in ((s.ROUTES, routes_text), (s.ALIASES, aliases_text)):
+        docs[name] = tomllib.loads(text)
+        s._ban_walk(name, docs[name], "", errors)
+    entries = s.parse_routes(docs[s.ROUTES], errors)
+    aliases = s.parse_aliases(docs[s.ALIASES], errors)
+    offerings = None
+    try:
+        resolved = s.resolve_offerings(entries, aliases)
+        offerings = {r: [dataclasses.asdict(o) for o in items] for r, items in resolved.items()}
+    except s.ControlError as e:
+        errors += e.errors
+    return {
+        "aliases_text": aliases_text,
+        "routes_text": routes_text,
+        "errors": errors,
+        "entries": {r: [dataclasses.asdict(e) for e in items] for r, items in entries.items()},
+        "aliases": {h: {a: dataclasses.asdict(x) for a, x in per.items()} for h, per in aliases.items()},
+        "offerings": offerings,
+    }
+
+
+GOOD_ALIASES_TEXT = dumps({"harness": GOOD_ALIASES})
+GOOD_ROUTES_TEXT = dumps({"roles": {r: {"offerings": [GOOD_OFFERINGS[0]]} for r in s.ROLE_NAMES}})
+
+
+def departure(file: str, text: str) -> dict[str, object]:
+    """One departure text, with the reference's errors; the bundle's other file is a good one."""
+    if file == s.POLICY:
+        return {"file": file, "text": text, "errors": check_policy(text)["errors"]}
+    aliases_text, routes_text = (text, GOOD_ROUTES_TEXT) if file == s.ALIASES else (GOOD_ALIASES_TEXT, text)
+    answer = check_routes(aliases_text, routes_text)
+    return {"file": file, "text": text, **{k: answer[k] for k in ("aliases_text", "routes_text", "errors")}}
+
+
+def tables() -> dict[str, object]:
+    return {
+        "harnesses": list(s.HARNESSES),
+        "off_harnesses": dict(s.OFF_HARNESSES),
+        "vendors": list(s.VENDORS),
+        "harness_vendors": {h: list(v) for h, v in s.HARNESS_VENDORS.items()},
+        "efforts": {h: sorted(e, key=s._effort_rank) for h, e in s.EFFORTS.items()},
+        "route_table": [[name, *rest] for name, rest in s.ROUTE_TABLE.items()],
+        "api_routes": sorted(s.API_ROUTES),
+        "role_names": list(s.ROLE_NAMES),
+        "commander_roles": list(s.COMMANDER_ROLES),
+        "model_hint": dict(s._MODEL_HINT),
+    }
+
+
+def routes_cases() -> list[dict[str, object]]:
+    out = []
+    for _ in range(1500):
+        clean = RNG.random() < 0.2
+        texts = [dumps(aliases_doc(clean)), dumps(routes_doc(clean))]
+        out.append(check_routes(*texts))
+    return out
+
+
 def main() -> None:
     departures = json.load(sys.stdin)["departures"]
     print(
         json.dumps(
             {
                 "type_names": {t.__name__: name for t, name in s._TYPE_NAMES.items()},
+                "tables": tables(),
                 "concurrency_keys": concurrency_names(),
                 "policy": policy_cases(),
                 "secrets": secret_cases(),
                 "syntax": [check_policy(text) for text in SYNTAX],
-                # The policy is left out: the reference builds one holding the infinities.
-                "departures": [{"text": text, "errors": check_policy(text)["errors"]} for text in departures],
+                "routes": routes_cases(),
+                # Only the errors: the reference's policy would hold the infinities.
+                "departures": [departure(d["file"], d["text"]) for d in departures],
             },
             ensure_ascii=False,
         )
