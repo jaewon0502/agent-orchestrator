@@ -892,6 +892,26 @@ mod tests {
             change(&inputs, K::CreditsApiDailyCapUsd, &Scalar::Float(5.0)),
             Some(SettingChange::Neutral)
         );
+
+        // A cap in force that is not a step stays a choice; another number is not one.
+        let mut p = Policy::default();
+        p.credits.api_daily_cap_usd = 7.5;
+        let inputs = SettingsInputs {
+            policy: &p,
+            roles: &roles,
+            vendors: &vendors,
+        };
+        assert_eq!(
+            change(&inputs, K::CreditsApiDailyCapUsd, &Scalar::Float(7.5)),
+            Some(SettingChange::Neutral)
+        );
+        for value in [Scalar::Float(8.0), Scalar::Int(8), Scalar::Float(7.0)] {
+            assert_eq!(
+                change(&inputs, K::CreditsApiDailyCapUsd, &value),
+                None,
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
