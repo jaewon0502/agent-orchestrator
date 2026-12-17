@@ -6,12 +6,16 @@ use std::{env, ffi::OsString};
 
 use orch::verifier::ManagedJudge;
 use orch::workers::{Bindings, ManagedPool};
+use orch_engine::manager::ports::LiveJudge;
 use orch_engine::manager::resident::{Resident, Step};
 use orch_engine::manager::runtime::{self, Turn};
 use orch_engine::manager::{Error, sample};
 use orch_engine::state::StatePaths;
 use orch_tui::maedeup::terminal;
+
+mod light;
 use std::path::Path;
+use std::time::Duration;
 
 fn state_paths() -> Result<StatePaths, Error> {
     // A malformed override must never select a different installation.
@@ -72,7 +76,6 @@ fn dispatch(
 }
 
 fn resident(repo: &str, python: &Path) -> Result<(), Error> {
-    use std::time::Duration;
     runtime::install_stop_handlers()?;
     let paths = state_paths()?;
     let mut judge = ManagedJudge::new(&paths);
@@ -85,25 +88,83 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
         &mut measure,
         &runtime::WallClock,
     )?;
+    let mut ticks = Ticks {
+        manager: &mut manager,
+        judge: &mut judge,
+    };
+    drive(&mut ticks, std::thread::sleep)
+}
+
+/// What the resident loop needs from the manager. A trait so the loop's
+/// error handling can be tested without an installation.
+trait Ticker {
+    fn step(&mut self) -> Result<Step, Error>;
+    fn stopping(&self) -> bool;
+    fn active(&self) -> usize;
+}
+
+struct Ticks<'a, M, J> {
+    manager: &'a mut M,
+    judge: &'a mut J,
+}
+
+impl<P: orch_engine::manager::resident::Pool, J: LiveJudge> Ticker
+    for Ticks<'_, Resident<'_, P>, J>
+{
+    fn step(&mut self) -> Result<Step, Error> {
+        self.manager.step(self.judge)
+    }
+    fn stopping(&self) -> bool {
+        self.manager.stopping()
+    }
+    fn active(&self) -> usize {
+        self.manager.active()
+    }
+}
+
+fn drive(manager: &mut impl Ticker, mut pause: impl FnMut(Duration)) -> Result<(), Error> {
     let mut failure = None;
     loop {
-        match manager.step(&mut judge) {
+        match manager.step() {
             Ok(Step::Stopped) => break,
             Ok(Step::Progress) => continue,
             Ok(Step::Idle | Step::Draining) => {}
             Err(error) => {
-                // step latches shutdown first. Keep collecting other workers
-                // before the lock goes away, even if a result failed to save.
-                failure.get_or_insert(error);
-                if manager.active() == 0 {
-                    break;
+                // Like the reference's run_forever, one broken tick does not end
+                // the manager: the card it concerned was already backed off or held.
+                eprintln!("manager tick failed: {}", diagnostic(&error));
+                if manager.stopping() {
+                    // This error latched shutdown, or came while draining. Keep
+                    // collecting other workers before the lock goes away, even
+                    // if a result failed to save.
+                    failure.get_or_insert(error);
+                    if manager.active() == 0 {
+                        break;
+                    }
                 }
             }
         }
         let ms = if manager.active() == 0 { 1000 } else { 250 };
-        std::thread::sleep(Duration::from_millis(ms));
+        pause(Duration::from_millis(ms));
     }
     failure.map_or(Ok(()), Err)
+}
+
+/// Invalid carries a fixed diagnostic. Other errors can include local
+/// filenames, model output or arbitrary database values, so only their kind
+/// is printed.
+fn diagnostic(error: &Error) -> &'static str {
+    match error {
+        Error::Invalid(reason) => reason,
+        Error::Store(_) => "store error",
+        Error::Row(_) => "unreadable row",
+        Error::Git(_) => "git error",
+        Error::Pin(_) => "pin error",
+        Error::Candidate(_) => "merge candidate error",
+        Error::Commit(_) => "commit error",
+        Error::NoteRequired => "note required",
+        Error::Unchanged => "unchanged",
+    }
 }
 
 const MAEDEUP_USAGE: &str = "orch maedeup [--p0] [--dump 100x30] [--still] [--no-save]";
@@ -161,10 +222,16 @@ fn main() -> ExitCode {
         [command, args @ ..] if command == "maedeup" => maedeup(args),
         [opt] if opt == "--help" || opt == "-h" => {
             println!(
-                "orch — agent orchestrator\n{MAEDEUP_USAGE}\nInternal manager dispatch is available to configured installations."
+                "orch — agent orchestrator\n{}\n{MAEDEUP_USAGE}\nInternal manager dispatch is available to configured installations.",
+                light::USAGE
             );
             ExitCode::SUCCESS
         }
+        // DESIGN §22.4: these call orch-client only, before any engine or
+        // screen code, and never touch the terminal mode.
+        [cmd] if cmd == "stop" => light::stop().emit(),
+        [cmd] if cmd == "status" => light::status(false).emit(),
+        [cmd, opt] if cmd == "status" && opt == "--json" => light::status(true).emit(),
         [cmd, action, repo, python] if cmd == "__manager" && action == "--resident-local" => {
             let Some(repo) = repo.to_str().filter(|s| !s.is_empty()) else {
                 return ExitCode::from(2);
@@ -234,5 +301,87 @@ fn main() -> ExitCode {
             eprintln!("Unsupported command or invalid arguments");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Error, Step, Ticker, drive};
+    use std::collections::VecDeque;
+
+    // Each scripted tick: its result, whether it latches shutdown, and the
+    // workers still running after it.
+    struct Script {
+        ticks: VecDeque<(Result<Step, Error>, bool, usize)>,
+        stopping: bool,
+        active: usize,
+        steps: usize,
+    }
+
+    impl Script {
+        fn new(ticks: Vec<(Result<Step, Error>, bool, usize)>) -> Self {
+            Self {
+                ticks: ticks.into(),
+                stopping: false,
+                active: 0,
+                steps: 0,
+            }
+        }
+    }
+
+    impl Ticker for Script {
+        fn step(&mut self) -> Result<Step, Error> {
+            self.steps += 1;
+            let (result, latch, active) = self.ticks.pop_front().expect("the loop ran too long");
+            self.stopping |= latch;
+            self.active = active;
+            result
+        }
+        fn stopping(&self) -> bool {
+            self.stopping
+        }
+        fn active(&self) -> usize {
+            self.active
+        }
+    }
+
+    fn run(script: &mut Script) -> (Result<(), Error>, Vec<Duration>) {
+        let mut pauses = Vec::new();
+        (drive(script, |d| pauses.push(d)), pauses)
+    }
+
+    #[test]
+    fn a_recoverable_tick_error_keeps_the_manager_running() {
+        let mut script = Script::new(vec![
+            (Err(Error::Unchanged), false, 0),
+            (Ok(Step::Idle), false, 1),
+            (Err(Error::Unchanged), false, 1),
+            (Ok(Step::Stopped), true, 0),
+        ]);
+        let (result, pauses) = run(&mut script);
+        assert!(result.is_ok());
+        assert_eq!(script.steps, 4);
+        assert_eq!(pauses, [1000, 250, 250].map(Duration::from_millis).to_vec());
+    }
+
+    #[test]
+    fn a_latching_error_drains_the_running_workers_then_ends_with_it() {
+        let mut script = Script::new(vec![
+            (Ok(Step::Progress), false, 2),
+            (Err(Error::Invalid("first")), true, 2),
+            (Ok(Step::Draining), false, 1),
+            (Err(Error::Invalid("second")), false, 0),
+        ]);
+        let (result, _) = run(&mut script);
+        assert!(matches!(result, Err(Error::Invalid("first"))));
+        assert_eq!(script.steps, 4);
+    }
+
+    #[test]
+    fn a_latching_error_with_no_workers_ends_at_once() {
+        let mut script = Script::new(vec![(Err(Error::Invalid("store")), true, 0)]);
+        let (result, pauses) = run(&mut script);
+        assert!(matches!(result, Err(Error::Invalid("store"))));
+        assert!(pauses.is_empty());
     }
 }

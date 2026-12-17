@@ -14,6 +14,10 @@
 //!
 //! Error wording follows Python 3.13 and later, which names a trailing comma; 3.12 reports
 //! the closing bracket after it instead.
+//!
+//! [`loads_plain`] is `json.loads` with no hooks, as the reference reads a `package.json`:
+//! a repeated key keeps its first place and its last value, and `NaN` and the infinities are
+//! floats. [`Json::python_eq`] is Python's `==` on two decoded values.
 
 /// Deepest nesting accepted (the reference's recursion limit is near 1000).
 pub(crate) const MAX_DEPTH: usize = 500;
@@ -47,6 +51,32 @@ impl PyInt {
             .unwrap_or(if self.neg { i64::MIN } else { i64::MAX })
     }
 
+    fn from_bool(b: bool) -> Self {
+        Self {
+            neg: false,
+            digits: if b { "1" } else { "0" }.to_string(),
+        }
+    }
+
+    /// `int == int`. A JSON `-0` is the integer zero.
+    fn python_eq(&self, other: &Self) -> bool {
+        (self.is_zero() && other.is_zero())
+            || (self.neg == other.neg && self.digits == other.digits)
+    }
+
+    /// `int == float`, exact as Python compares them: the float must be finite, whole and
+    /// the same value to the last digit (`2**53 + 1 != 2.0**53`).
+    fn python_eq_float(&self, f: f64) -> bool {
+        if !f.is_finite() || f.fract() != 0.0 {
+            return false;
+        }
+        if f == 0.0 {
+            return self.is_zero();
+        }
+        // `{:.0}` prints a whole f64 exactly, every digit.
+        self.neg == (f < 0.0) && format!("{:.0}", f.abs()) == self.digits
+    }
+
     /// `float(int)`: correctly rounded; `None` where Python raises `OverflowError`.
     #[must_use]
     pub(crate) fn to_f64(&self) -> Option<f64> {
@@ -68,6 +98,41 @@ pub(crate) enum Json {
 }
 
 impl Json {
+    /// Python's `==` between two decoded values where the reference compares them: inside a
+    /// dict or a list, through `PyObject_RichCompareBool`. That call answers equal for the
+    /// same object, and every `NaN` the decoder returns is the one `json.decoder.NaN`, so two
+    /// `NaN`s are equal here. `bool` is an `int` (`True == 1 == 1.0`).
+    #[must_use]
+    pub(crate) fn python_eq(&self, other: &Self) -> bool {
+        let int = |v: &Self| match v {
+            Self::Int(i) => Some(i.clone()),
+            Self::Bool(b) => Some(PyInt::from_bool(*b)),
+            _ => None,
+        };
+        match (self, other) {
+            (Self::Float(a), Self::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+            (Self::Float(f), x) | (x, Self::Float(f)) => {
+                int(x).is_some_and(|i| i.python_eq_float(*f))
+            }
+            (Self::Null, Self::Null) => true,
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.python_eq(y))
+            }
+            (Self::Object(a), Self::Object(b)) => {
+                // Keys are unique here: `loads_plain` keeps one value per key, `loads`
+                // refuses a repeat.
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(k, v)| other.get(k).is_some_and(|w| v.python_eq(w)))
+            }
+            (x, y) => match (int(x), int(y)) {
+                (Some(i), Some(j)) => i.python_eq(&j),
+                _ => false,
+            },
+        }
+    }
+
     /// Python's truth value of the decoded object.
     #[must_use]
     pub(crate) fn truthy(&self) -> bool {
@@ -127,6 +192,8 @@ impl std::fmt::Display for JsonError {
 }
 
 struct Scanner {
+    /// `json.loads` without hooks ([`loads_plain`]).
+    plain: bool,
     s: Vec<char>,
 }
 
@@ -169,10 +236,23 @@ impl Scanner {
             'n' if self.word(i, "null") => (Json::Null, i + 4),
             't' if self.word(i, "true") => (Json::Bool(true), i + 4),
             'f' if self.word(i, "false") => (Json::Bool(false), i + 5),
-            'N' if self.word(i, "NaN") => return Err(JsonError::Constant("NaN")),
-            'I' if self.word(i, "Infinity") => return Err(JsonError::Constant("Infinity")),
+            'N' if self.word(i, "NaN") => {
+                if !self.plain {
+                    return Err(JsonError::Constant("NaN"));
+                }
+                (Json::Float(f64::NAN), i + 3)
+            }
+            'I' if self.word(i, "Infinity") => {
+                if !self.plain {
+                    return Err(JsonError::Constant("Infinity"));
+                }
+                (Json::Float(f64::INFINITY), i + 8)
+            }
             '-' if self.word(i + 1, "Infinity") => {
-                return Err(JsonError::Constant("-Infinity"));
+                if !self.plain {
+                    return Err(JsonError::Constant("-Infinity"));
+                }
+                (Json::Float(f64::NEG_INFINITY), i + 9)
             }
             _ => return self.number(i),
         };
@@ -324,7 +404,11 @@ impl Scanner {
                 let Some((value, after)) = self.value(i, depth)? else {
                     return Err(syntax("Expecting value", i));
                 };
-                pairs.push((key, value));
+                match pairs.iter_mut().find(|(k, _)| *k == key) {
+                    // `dict(pairs)`: the first place, the last value.
+                    Some(slot) if self.plain => slot.1 = value,
+                    _ => pairs.push((key, value)),
+                }
                 i = self.ws(after);
                 match self.at(i) {
                     Some('}') => break,
@@ -383,7 +467,23 @@ impl Scanner {
 /// [`JsonError`] for everything the reference refuses, plus the two differences in the
 /// module documentation.
 pub(crate) fn loads(text: &str) -> Result<Json, JsonError> {
+    parse(text, false)
+}
+
+/// `json.loads(text)` with no hooks: a repeated key keeps its last value, `NaN` and the
+/// infinities are floats. Never [`JsonError::DuplicateKey`] or [`JsonError::Constant`].
+///
+/// # Errors
+///
+/// [`JsonError`] where `json.loads` raises `ValueError`, plus the two differences in the
+/// module documentation (a lone surrogate, deep nesting).
+pub(crate) fn loads_plain(text: &str) -> Result<Json, JsonError> {
+    parse(text, true)
+}
+
+fn parse(text: &str, plain: bool) -> Result<Json, JsonError> {
     let sc = Scanner {
+        plain,
         s: text.chars().collect(),
     };
     if sc.at(0) == Some('\u{feff}') {
@@ -458,5 +558,68 @@ mod tests {
             loads(&"[".repeat(MAX_DEPTH + 1)),
             Err(JsonError::TooDeep { .. })
         ));
+    }
+
+    #[test]
+    fn plain_reads_like_json_loads_without_hooks() {
+        let v = loads_plain("{\"a\": 1, \"b\": NaN, \"a\": [Infinity, -Infinity]}").unwrap();
+        let Json::Object(pairs) = &v else {
+            panic!("object")
+        };
+        // `dict(pairs)`: `a` keeps its first place and takes its last value.
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].0, "a");
+        assert_eq!(
+            pairs[0].1,
+            Json::Array(vec![
+                Json::Float(f64::INFINITY),
+                Json::Float(f64::NEG_INFINITY)
+            ])
+        );
+        assert!(matches!(pairs[1].1, Json::Float(f) if f.is_nan()));
+        for bad in ["{\"a\":1,}", "nan", "-NaN", "\"\\ud800\""] {
+            assert!(loads_plain(bad).is_err(), "{bad:?}");
+        }
+        // The card reader still refuses both.
+        assert!(loads("[NaN]").is_err());
+        assert!(loads("{\"a\":1,\"a\":2}").is_err());
+    }
+
+    #[test]
+    fn python_eq_compares_numbers_as_python_does() {
+        let eq = |a: &str, b: &str| loads_plain(a).unwrap().python_eq(&loads_plain(b).unwrap());
+        // Integers past u64 keep every digit.
+        assert!(!eq("18446744073709551616", "18446744073709551617"));
+        assert!(eq("18446744073709551616", "18446744073709551616"));
+        assert!(!eq("-18446744073709551616", "18446744073709551616"));
+        assert!(eq("-0", "0"));
+        // An int equals a float only when the float is the same whole value.
+        assert!(eq("18446744073709551616", "1.8446744073709552e19"));
+        assert!(!eq("18446744073709551617", "1.8446744073709552e19"));
+        assert!(!eq("9007199254740993", "9007199254740992.0"));
+        assert!(eq("9007199254740992", "9007199254740992.0"));
+        assert!(eq("0", "-0.0"));
+        assert!(!eq("1", "1.5"));
+        assert!(!eq("1", "Infinity"));
+        // bool is an int.
+        assert!(eq("true", "1"));
+        assert!(eq("true", "1.0"));
+        assert!(eq("false", "-0"));
+        assert!(!eq("true", "2"));
+        // The decoder's one NaN object compares equal to itself.
+        assert!(eq("[NaN]", "[NaN]"));
+        assert!(!eq("[NaN]", "[1.0]"));
+        assert!(eq("Infinity", "1e400"));
+        // Containers: lengths, keys, order of lists but not of keys.
+        assert!(eq(
+            "{\"a\": [1, 2], \"b\": null}",
+            "{\"b\": null, \"a\": [1.0, 2]}"
+        ));
+        assert!(!eq("[1, 2]", "[2, 1]"));
+        assert!(!eq("{\"a\": 1}", "{\"a\": 1, \"b\": 1}"));
+        assert!(!eq("{\"a\": 1}", "{\"b\": 1}"));
+        assert!(!eq("\"1\"", "1"));
+        assert!(!eq("null", "0"));
+        assert!(!eq("[]", "{}"));
     }
 }

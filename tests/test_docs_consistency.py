@@ -40,6 +40,8 @@ PUBLIC_DOCS = (
     REPO / "tests" / "fixtures" / "claude" / "SOURCES.md",
 )
 CLAUDE_FIXTURES = REPO / "tests" / "fixtures" / "claude"
+README = REPO / "README.md"
+VERIFY = REPO / "verify.sh"
 
 #: Well-known addresses and ranges the design names (metadata, resolver, loopback,
 #: private and CGNAT ranges for egress rules). Anything else may be someone's host.
@@ -261,6 +263,40 @@ def test_docs_state_the_watchdog_time() -> None:
 
 
 _MANUAL_LINUX = sorted(i for i in checks.MANUAL_STEPS if i.startswith("manual-linux-"))
+
+
+def _readme_section(heading: str) -> str:
+    """From the line that is exactly ``heading`` to the next ``## `` heading."""
+    text = _text(README)
+    start = text.index(f"\n{heading}\n") + 1
+    nxt = re.compile(r"^## ", re.M).search(text, start + len(heading))
+    return text[start : nxt.start() if nxt else len(text)]
+
+
+def test_readme_says_codex_is_off_in_the_python_reference() -> None:
+    """The control schema refuses the codex harness (§4.1), so a credential does not turn it
+    on in the Python reference; the Rust build binds it on the ChatGPT subscription route."""
+    from orch.control import schema
+
+    assert "codex" in schema.OFF_HARNESSES and "codex" not in schema.HARNESSES
+    rows = [line for line in _text(README).splitlines() if line.startswith("| OpenAI | Codex |")]
+    assert len(rows) == 1
+    row = rows[0]
+    assert "활성화 가능" not in row
+    assert "Python 참조판" in row and "쓸 수 없음" in row
+    workers = _text(REPO / "crates" / "orch" / "src" / "workers.rs")
+    assert '("codex", "codex_chatgpt", "openai", "openai:subscription")' in workers
+    assert "`codex_chatgpt`" in row
+
+
+def test_readme_names_the_rust_toolchain_verify_needs() -> None:
+    """verify.sh stops without cargo and runs the Rust workspace checks before pytest."""
+    verify = _text(VERIFY)
+    assert "if ! command -v cargo >/dev/null; then" in verify
+    assert "cargo test --workspace --locked" in verify
+    section = _readme_section("## 검증")
+    assert "Rust 도구 체인" in section and "`cargo`" in section
+    assert "rust-toolchain.toml" in section and "Python 3.12" in section
 
 
 def test_there_are_manual_linux_checks() -> None:

@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::{Launch, LaunchError};
@@ -161,6 +161,60 @@ fn blank(value: &Value) -> bool {
     }
 }
 
+fn no_hooks(value: &Value) -> bool {
+    value.as_object().is_some_and(|o| o.values().all(blank))
+}
+
+fn no_servers(value: &Value) -> bool {
+    value.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+// The keys that decide the route, the sandbox, the permission and agent
+// modes, hooks and MCP servers of a turn. Which source wins when agy merges
+// the login home with --settings is not documented, so a home file may leave
+// a key out or repeat exactly what orch wrote for this turn, nothing else.
+const SESSION: &[&str] = &[
+    "useG1Credits",
+    "modelProvider",
+    "enableTerminalSandbox",
+    "toolPermission",
+    "agentMode",
+    "hooks",
+    "mcpServers",
+];
+
+fn permission(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(|s| s.to_ascii_lowercase().replace('_', "-"))
+}
+
+fn repeats_session(launch: &Launch, home: &Value) -> bool {
+    let Some(orch) = launch
+        .argv
+        .iter()
+        .position(|a| a == "--settings")
+        .and_then(|i| launch.argv.get(i + 1))
+        .and_then(|file| launch.files.get(Path::new(file)))
+        .and_then(|text| object(text))
+    else {
+        return false;
+    };
+    SESSION
+        .iter()
+        .all(|&key| match (home.get(key), orch.get(key)) {
+            (None, _) => true,
+            // orch never writes hooks or servers; an empty entry adds none.
+            (Some(v), None) if key == "hooks" => no_hooks(v),
+            (Some(v), None) if key == "mcpServers" => no_servers(v),
+            (Some(_), None) => false,
+            (Some(v), Some(want)) if key == "toolPermission" => {
+                permission(v).is_some_and(|got| Some(got) == permission(want))
+            }
+            (Some(v), Some(want)) => v == want,
+        })
+}
+
 fn fingerprint(exe: &Path) -> io::Result<[u8; 32]> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -210,24 +264,36 @@ fn valid_shim(launch: &Launch, text: &str) -> bool {
     if names(exe, named) {
         return true;
     }
-    // Some installs name the first agy on the launch PATH instead of the
-    // pinned copy. Compare only those two binaries, never an arbitrary path
+    // Some installs name an agy on the launch PATH instead of the pinned
+    // copy. Compare only PATH entries and the pin, never an arbitrary path
     // taken from the wrapper, and never run the wrapper itself.
     let Some(path) = launch.env.get("PATH") else {
         return false;
     };
-    let Some(found) = std::env::split_paths(path)
+    let installed: Vec<PathBuf> = std::env::split_paths(path)
         .map(|dir| dir.join("agy"))
-        .find(|p| {
+        .filter(|p| {
             p.metadata()
                 .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
         })
-    else {
+        .collect();
+    // An entry that resolves to the pinned binary wins, so an upgraded agy
+    // earlier on PATH does not make the pinned copy's own wrapper foreign.
+    let pinned = exe.canonicalize().ok();
+    if installed.iter().any(|p| {
+        p.is_absolute()
+            && p.to_str() == Some(named)
+            && pinned.is_some()
+            && p.canonicalize().ok() == pinned
+    }) {
+        return true;
+    }
+    let Some(found) = installed.first() else {
         return false;
     };
     found.is_absolute()
-        && names(&found, named)
-        && fingerprint(exe).is_ok_and(|pin| fingerprint(&found).is_ok_and(|f| f == pin))
+        && names(found, named)
+        && fingerprint(exe).is_ok_and(|pin| fingerprint(found).is_ok_and(|f| f == pin))
 }
 
 fn safe(launch: &Launch, rel: &str, text: &str) -> bool {
@@ -241,17 +307,9 @@ fn safe(launch: &Launch, rel: &str, text: &str) -> bool {
         return false;
     };
     match rel {
-        SETTINGS => {
-            obj.get("modelProvider").is_none()
-                && obj.get("useG1Credits").is_none_or(|v| v == false)
-                && obj["toolPermission"] != "always-proceed"
-                && blank(&obj["permissions"]["allow"])
-        }
-        MCP => obj
-            .get("mcpServers")
-            .is_none_or(|v| v.as_object().is_some_and(|o| o.is_empty())),
-        SHARED => blank(&obj["permissions"]["allow"]),
-        HOOKS | CLI_HOOKS => obj.as_object().is_some_and(|o| o.values().all(blank)),
+        SETTINGS | SHARED => blank(&obj["permissions"]["allow"]) && repeats_session(launch, &obj),
+        MCP => obj.get("mcpServers").is_none_or(no_servers),
+        HOOKS | CLI_HOOKS => no_hooks(&obj),
         _ => false,
     }
 }
@@ -308,21 +366,65 @@ fn existing(home: &Path, rel: &str) -> io::Result<Option<fs::Metadata>> {
     Err(io::ErrorKind::InvalidInput.into())
 }
 
-fn scrub(home: &Path) -> Result<(), LaunchError> {
-    for &rel in SCRUB {
-        let Some(meta) = existing(home, rel).map_err(|_| invalid())? else {
-            continue;
-        };
-        let path = home.join(rel);
+// A store left read-only (a 0o555 module cache, or a worker's chmod) would
+// keep carryover for the next turn. The seat is private to orch, so owner
+// access is restored on a directory, never through a link.
+fn reopen(dir: &Path, meta: &fs::Metadata) -> bool {
+    meta.mode() & 0o700 == 0o700
+        || fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_ok()
+}
+
+// Keep removing past an entry that cannot go, so one stuck file never
+// leaves the rest of a store behind.
+fn remove(path: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_dir() {
         // A symlink at the leaf is itself carryover. Never follow it.
-        if meta.is_dir() {
-            fs::remove_dir_all(path)
-        } else {
-            fs::remove_file(path)
-        }
-        .map_err(|_| invalid())?;
+        return fs::remove_file(path).is_ok();
     }
-    Ok(())
+    let mut clean = reopen(path, &meta);
+    match fs::read_dir(path) {
+        Ok(listing) => {
+            // Close the listing first: a deep tree must not hold one open
+            // directory per level.
+            let entries: Vec<_> = listing.map(|e| e.map(|e| e.path())).collect();
+            for entry in entries {
+                clean &= entry.is_ok_and(|p| remove(&p));
+            }
+        }
+        Err(_) => clean = false,
+    }
+    // Full paths stop at PATH_MAX. The descriptor-relative remove_dir_all
+    // reaches deeper, also never follows a link, and still fails on an
+    // entry that cannot go.
+    (clean && fs::remove_dir(path).is_ok()) || fs::remove_dir_all(path).is_ok()
+}
+
+// Parents must be real directories, as in `existing`.
+fn clear(home: &Path, rel: &str) -> bool {
+    let mut path = home.to_owned();
+    let mut components = Path::new(rel).components().peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        match path.symlink_metadata() {
+            Ok(_) if components.peek().is_none() => return remove(&path),
+            Ok(meta) if meta.is_dir() && reopen(&path, &meta) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+// Clear every store even after one fails, then report the failure.
+fn scrub(home: &Path) -> Result<(), LaunchError> {
+    let mut clean = true;
+    for &rel in SCRUB {
+        clean &= clear(home, rel);
+    }
+    if clean { Ok(()) } else { Err(invalid()) }
 }
 
 fn validate(launch: &Launch, home: &Path) -> Result<(), LaunchError> {

@@ -258,8 +258,10 @@ impl LaunchSpec<'_> {
             }
             Ok(())
         });
-        let (exit, stderr) = result?;
-        launch.check_config()?;
+        let (exit, stderr) = result.map_err(|reason| turn.refusal(reason))?;
+        launch
+            .check_config()
+            .map_err(|reason| turn.refusal(reason))?;
         turn.finish(exit.success(), &stderr, rollout)
     }
 }

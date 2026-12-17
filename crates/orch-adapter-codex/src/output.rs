@@ -25,8 +25,10 @@ impl Usage {
                 .map(|_| number("reasoning_output_tokens"))
                 .transpose()?,
         };
-        // Codex counts cached input inside the input total. Shared by both parsers.
-        if usage.cached_input > usage.input {
+        // Both parsers use Codex's inclusive totals for input and output.
+        if usage.cached_input > usage.input
+            || usage.reasoning_output.is_some_and(|n| n > usage.output)
+        {
             return Err(Failure::MalformedOutput);
         }
         Ok(usage)
@@ -325,8 +327,15 @@ impl Turn {
         Ok(())
     }
 
+    pub fn refusal(&self, reason: Failure) -> RunFailure {
+        RunFailure {
+            usage: self.usage,
+            ..RunFailure::from(reason)
+        }
+    }
+
     pub fn finish(
-        self,
+        mut self,
         success: bool,
         stderr: &[u8],
         evidence: Rollout,
@@ -345,28 +354,24 @@ impl Turn {
         if let Some(reason) = failure {
             // A refusal can arrive before thread.started or turn_context. Keep
             // the refusal, but never attribute unverifiable windows to this run.
-            return Err(
-                if matches!(reason, Failure::LimitReached | Failure::Transient)
-                    && evidence.verify().is_ok()
-                {
-                    RunFailure {
-                        reason,
-                        limits: evidence.limits,
-                        rollout_reports_chatgpt: evidence.chatgpt,
-                    }
-                } else {
-                    reason.into()
-                },
-            );
+            let mut refusal = self.refusal(reason);
+            if matches!(reason, Failure::LimitReached | Failure::Transient)
+                && evidence.verify().is_ok()
+            {
+                refusal.limits = evidence.limits;
+                refusal.rollout_reports_chatgpt = evidence.chatgpt;
+            }
+            return Err(refusal);
         }
         if !self.completed {
-            return Err(Failure::MalformedOutput.into());
+            return Err(self.refusal(Failure::MalformedOutput));
         }
         let text = self
             .text
+            .take()
             .filter(|s| !s.trim().is_empty())
-            .ok_or(Failure::MalformedOutput)?;
-        evidence.verify()?;
+            .ok_or_else(|| self.refusal(Failure::MalformedOutput))?;
+        evidence.verify().map_err(|reason| self.refusal(reason))?;
         Ok(Report {
             text: UntrustedText(text),
             usage: self.usage.or(evidence.usage),
@@ -602,6 +607,7 @@ mod tests {
             format!("{}\n{}\n{usage}", message("first"), message("last")),
             r#"{"type":"turn.completed"}"#.to_owned(),
             r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":2,"output_tokens":0}}"#.to_owned(),
+            r#"{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":2,"reasoning_output_tokens":3}}"#.to_owned(),
             r#"{"type":"turn.completed","usage":{"input_tokens":-1}}"#.to_owned(),
             r#"{"type":"item.started","item":{"type":"mcp_tool_call"}}"#.to_owned(),
             r#"{"type":"item.completed","item":{"type":"agent_message","text":42}}"#.to_owned(),

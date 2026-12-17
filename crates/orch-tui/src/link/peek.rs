@@ -110,8 +110,7 @@ impl<C: EngineClient> EngineLink<C> {
     pub fn raw_log(&mut self, peek: &LivePeek, page: i64) -> Result<RawLogPage, LinkError> {
         self.check_peek(peek)?;
         let view = &peek.view;
-        // The contract specifies a count, but does not yet choose a page-number base.
-        if view.raw_pages == 0 || !(0..=view.raw_pages).contains(&page) {
+        if !(0..view.raw_pages).contains(&page) {
             return Err(LinkError::InvalidAction);
         }
         let args = json!({"attempt_id": view.attempt_id, "page": page});
@@ -120,8 +119,7 @@ impl<C: EngineClient> EngineLink<C> {
             Ok(log)
                 if log.attempt_id == view.attempt_id
                     && log.page == page
-                    && log.pages > 0
-                    && page <= log.pages =>
+                    && (0..log.pages).contains(&log.page) =>
             {
                 Ok(log)
             }
