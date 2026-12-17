@@ -371,16 +371,22 @@ pub fn change(
     key: SettingKey,
     value: &Scalar,
 ) -> Option<SettingChange> {
-    if key.shape() != SettingShape::Scalar {
-        return None;
-    }
-    let row = setting_rows(inputs).into_iter().find(|r| r.key == key)?;
-    let option = row.options.into_iter().find(|o| o.value == *value)?;
+    let option = offered(inputs, key, value)?;
     Some(if option.security == WEAKEN {
         SettingChange::Weakens
     } else {
         SettingChange::Neutral
     })
+}
+
+/// The choice of `key`'s row with `value`: `None` for a key that is not a single value, and for
+/// a value its row does not offer.
+fn offered(inputs: &SettingsInputs<'_>, key: SettingKey, value: &Scalar) -> Option<SettingOption> {
+    if key.shape() != SettingShape::Scalar {
+        return None;
+    }
+    let row = setting_rows(inputs).into_iter().find(|r| r.key == key)?;
+    row.options.into_iter().find(|o| o.value == *value)
 }
 
 /// [`orch_contract::ConfirmState::setting`] for `params`: a `settings_set`'s [`change`], and
@@ -510,7 +516,8 @@ pub fn op_label(inputs: &SettingsInputs<'_>, params: &ActionParams) -> Option<Me
     use SettingKey as K;
     let key = match params {
         ActionParams::SettingsSet { key, value } => {
-            let weakens = change(inputs, *key, value) == Some(SettingChange::Weakens);
+            let option = offered(inputs, *key, value);
+            let weakens = option.as_ref().is_some_and(|o| o.security == WEAKEN);
             let named = |want| str_is(value, want);
             let specific = match key {
                 K::ApprovalDefault if named("auto") => Some(M::ConfirmSettingApprovalDefaultAuto),
@@ -526,8 +533,17 @@ pub fn op_label(inputs: &SettingsInputs<'_>, params: &ActionParams) -> Option<Me
                 K::SeedGuardrails if named("off") => Some(M::ConfirmSettingSeedGuardrailsOff),
                 _ => None,
             };
-            match specific {
-                Some(m) if weakens => m,
+            match (specific, option) {
+                // The new value as its choice says it (`value`, `usd`), with only the
+                // arguments the line takes.
+                (Some(m), Some(choice)) if weakens => {
+                    let args: Vec<(&str, Scalar)> = m
+                        .args()
+                        .iter()
+                        .filter_map(|a| choice.label.args.get(*a).map(|v| (*a, v.clone())))
+                        .collect();
+                    return Some(message(m, &args));
+                }
                 _ => setting_label(*key),
             }
         }
@@ -1140,11 +1156,8 @@ mod tests {
             roles: &[],
             vendors: &[],
         };
-        let label = |key, value| {
-            op_label(&inputs, &ActionParams::SettingsSet { key, value })
-                .unwrap()
-                .key
-        };
+        let label =
+            |key, value| op_label(&inputs, &ActionParams::SettingsSet { key, value }).unwrap();
         use MessageKey as M;
         use SettingKey as K;
         let f = Scalar::Float;
@@ -1220,8 +1233,27 @@ mod tests {
             (K::SeedGuardrails, s("light"), M::SettingSeedGuardrails),
             (K::UiLocale, s("ko"), M::SettingUiLocale),
         ] {
-            assert_eq!(label(key, value.clone()), want, "{key:?} {value:?}");
+            let got = label(key, value.clone());
+            assert_eq!(got.key, want, "{key:?} {value:?}");
+            // Each line has the arguments the contract names for it, and no others.
+            let names: Vec<&str> = got.args.keys().map(String::as_str).collect();
+            assert_eq!(names, want.args(), "{key:?} {value:?}");
         }
+        // The new value, as the choice shows it.
+        assert_eq!(
+            label(K::HumanReservePct, Scalar::Int(10)),
+            message(
+                M::ConfirmSettingQuotaHumanReservePctLower,
+                &[("value", Scalar::Int(10))]
+            )
+        );
+        assert_eq!(
+            label(K::CreditsApiDailyCapUsd, f(10.0)),
+            message(
+                M::ConfirmSettingCreditsApiDailyCapUsdRaise,
+                &[("usd", s("10"))]
+            )
+        );
         p.seed.guardrails = Guardrails::Strict;
         let inputs = SettingsInputs {
             policy: &p,
