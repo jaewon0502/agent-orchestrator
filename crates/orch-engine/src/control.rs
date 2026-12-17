@@ -218,7 +218,7 @@ fn message(key: MessageKey) -> MessageRef {
     }
 }
 
-fn rejected(request_id: String, code: &str, key: MessageKey) -> ActionResponse {
+pub(crate) fn rejected(request_id: String, code: &str, key: MessageKey) -> ActionResponse {
     ActionResponse {
         request_id,
         status: ActionStatus::Rejected,

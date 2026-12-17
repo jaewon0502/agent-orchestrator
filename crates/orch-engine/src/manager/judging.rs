@@ -328,8 +328,11 @@ impl Engine<'_> {
         let started = std::time::Instant::now();
         let (outcome, (findings, repro_tests), spend) =
             if let Some(judge) = self.live_judge.as_deref_mut() {
-                let outcome = judge.try_judge(review, summary);
-                (outcome, judge.details(), judge.spend())
+                // The model call runs aside while the manager thread answers people.
+                super::ports::aside(self.pump.as_deref_mut(), self.conn, || {
+                    let outcome = judge.try_judge(review, summary);
+                    (outcome, judge.details(), judge.spend())
+                })
             } else {
                 let judge = self
                     .judge

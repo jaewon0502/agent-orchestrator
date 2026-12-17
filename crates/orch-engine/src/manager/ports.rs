@@ -152,7 +152,7 @@ pub trait Judge {
     fn judge(&mut self, job: Review<'_>) -> Verdict;
 }
 
-pub trait LiveJudge {
+pub trait LiveJudge: Send {
     /// Infrastructure failure is never a negative verdict.
     ///
     /// # Errors
@@ -174,7 +174,7 @@ pub trait LiveJudge {
     }
 }
 
-impl<T: Judge + ?Sized> LiveJudge for T {
+impl<T: Judge + Send + ?Sized> LiveJudge for T {
     fn try_judge(
         &mut self,
         job: Review<'_>,
@@ -194,4 +194,48 @@ pub struct Ports<'a> {
     pub checker: &'a mut dyn Checker,
     pub judge: &'a mut dyn Judge,
     pub clock: &'a dyn Clock,
+}
+
+/// Answers people while the manager thread waits for a check or a verifier (PORTING.md R3,
+/// decision 29 of the S5b plan): the slow part runs on a helper thread, the manager thread
+/// keeps the only database writer and serves the human inbox until it returns.
+pub trait Pump {
+    /// Answer what arrives within `wait`, on `conn`. No transaction is open.
+    fn serve(&mut self, conn: &mut orch_store::Connection, wait: std::time::Duration);
+}
+
+/// How long the manager thread waits on its inbox between looks at the helper thread.
+const ASIDE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Runs `work` on a helper thread while `pump` answers people on this one; without a pump,
+/// or when no thread can be started, runs it here. A panic in `work` is this thread's.
+pub(super) fn aside<'p, T: Send>(
+    pump: Option<&mut (dyn Pump + 'p)>,
+    conn: &mut orch_store::Connection,
+    work: impl FnOnce() -> T + Send,
+) -> T {
+    let Some(pump) = pump else {
+        return work();
+    };
+    let slot = std::sync::Mutex::new(Some(work));
+    let take = || {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the work runs once")
+    };
+    std::thread::scope(|s| {
+        let helper = std::thread::Builder::new()
+            .name("orch-aside".into())
+            .spawn_scoped(s, || take()());
+        let Ok(helper) = helper else {
+            return take()();
+        };
+        while !helper.is_finished() {
+            pump.serve(conn, ASIDE_POLL);
+        }
+        helper
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }

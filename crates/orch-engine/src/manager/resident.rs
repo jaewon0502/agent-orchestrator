@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use orch_store::{Connection, read, work};
 
@@ -12,15 +13,18 @@ use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{Engine, Error, Result};
 use super::places::Places;
-use super::ports::{Clock, LiveJudge, WorkResult, WorkerFailure};
+use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, rules};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
+use crate::human::handler::{self, Desk};
+use crate::human::server::{HumanServer, ServerOptions, Stopper};
 use crate::model::{Card, CardKind, CardState, kind_str};
 use crate::router::Offering;
-use crate::state::{ManagerLock, StatePaths, write_heartbeat};
+use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
+use crate::uxview::EngineFacts;
 
 /// Identifiers are copied from the issued claim by the supervisor.
 #[must_use]
@@ -145,7 +149,46 @@ pub struct Resident<'a, P> {
     baseline_retry: Option<f64>,
     binding_retry: BTreeMap<String, f64>,
     stopping: bool,
+    /// The human socket, once [`Resident::serve_humans`] bound it. Stopped before the lock
+    /// goes.
+    humans: Option<Humans>,
     _lock: ManagerLock,
+}
+
+/// A resident's human socket: the server thread and the manager thread's end of its inbox.
+struct Humans {
+    desk: Desk,
+    facts: EngineFacts,
+    stopper: Stopper,
+    thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl Drop for Humans {
+    fn drop(&mut self) {
+        self.stopper.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Answers people from inside a check or a verifier's wait. No worker runs then (reviews
+/// wait for every worker to be collected), so a full stop has no attempt to tell.
+struct Answering<'b> {
+    desk: &'b Desk,
+    facts: &'b EngineFacts,
+    clock: &'b dyn Clock,
+}
+
+impl Pump for Answering<'_> {
+    fn serve(&mut self, conn: &mut Connection, wait: Duration) {
+        if let Some(ticket) = self.desk.next(wait) {
+            let now = self.clock.now();
+            ticket.answer(|req| handler::answer(conn, req, 0, now));
+            // A feed that cannot be read now is brought up to date after the step.
+            let _ = self.desk.board().publish(conn, self.facts, now);
+        }
+    }
 }
 
 impl<'a, P: Pool> Resident<'a, P> {
@@ -231,8 +274,88 @@ impl<'a, P: Pool> Resident<'a, P> {
             baseline_retry: None,
             binding_retry: BTreeMap::new(),
             stopping,
+            humans: None,
             _lock: lock,
         })
+    }
+
+    /// Bind the installation's human socket (DESIGN.md §27.12) and answer it from now on:
+    /// queries and streams on the server's threads, actions on this one, between steps
+    /// ([`Self::wait`], [`Self::step`]) and while a check or a verifier runs.
+    ///
+    /// # Errors
+    /// The socket cannot be bound (another manager answers, or its directory is not
+    /// private), its thread cannot start, or the first snapshot cannot be read.
+    pub fn serve_humans(&mut self, opts: ServerOptions) -> Result<()> {
+        let now = self.clock.now();
+        let (handler, desk) = Desk::pair(self.paths.stop_request(), epoch_now);
+        let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        desk.board()
+            .publish(&self.conn, &facts, now)
+            .map_err(|_| Error::Invalid("cannot read the human feed"))?;
+        let server = HumanServer::bind(&self.paths.human_socket(), Arc::new(handler), opts)
+            .map_err(|_| Error::Invalid("cannot bind the human socket"))?;
+        let stopper = server.stopper();
+        let thread = std::thread::Builder::new()
+            .name("orch-human".into())
+            .spawn(move || server.serve())
+            .map_err(|_| Error::Invalid("cannot start the human socket"))?;
+        self.humans = Some(Humans {
+            desk,
+            facts,
+            stopper,
+            thread: Some(thread),
+        });
+        Ok(())
+    }
+
+    /// Wait up to `wait` before the next step, answering every action that arrives
+    /// meanwhile. Without a human socket this only sleeps.
+    pub fn wait(&mut self, wait: Duration) {
+        let Some(humans) = self.humans.as_ref() else {
+            std::thread::sleep(wait);
+            return;
+        };
+        let deadline = Instant::now() + wait;
+        let running = self.running.len() as i64;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(ticket) = humans.desk.next(left) else {
+                return;
+            };
+            let now = self.clock.now();
+            ticket.answer(|req| handler::answer(&mut self.conn, req, running, now));
+            let _ = humans.desk.board().publish(&self.conn, &humans.facts, now);
+            if left.is_zero() {
+                return;
+            }
+        }
+    }
+
+    /// Answer the actions already waiting, before a step reads the database.
+    fn answer_waiting(&mut self) {
+        let Some(humans) = self.humans.as_ref() else {
+            return;
+        };
+        let running = self.running.len() as i64;
+        while let Some(ticket) = humans.desk.next(Duration::ZERO) {
+            let now = self.clock.now();
+            ticket.answer(|req| handler::answer(&mut self.conn, req, running, now));
+        }
+    }
+
+    /// Bring the screens' feed up to date after a step. A recorded stop or pause already
+    /// shows as `paused` (`EngineFacts::state`).
+    fn publish(&mut self) {
+        let Some(humans) = self.humans.as_mut() else {
+            return;
+        };
+        humans.facts.lease = humans.desk.board().lease_state();
+        // A feed that cannot be read now is brought up to date after the next step.
+        let _ = humans
+            .desk
+            .board()
+            .publish(&self.conn, &humans.facts, self.clock.now());
     }
 
     #[must_use]
@@ -262,10 +385,12 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// error refuses further dispatch ([`Self::stopping`]); outstanding claims may still
     /// be drained.
     pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
+        self.answer_waiting();
         let result = self.tick(judge);
         if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.stopping = true;
         }
+        self.publish();
         result
     }
 
@@ -527,6 +652,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
             self.places.set_mode(config.mode);
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+            let mut answering = self.humans.as_ref().map(|h| Answering {
+                desk: &h.desk,
+                facts: &h.facts,
+                clock: self.clock,
+            });
             let turn = runtime::advance(
                 PhaseContext {
                     paths: &self.paths,
@@ -541,6 +671,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                     judge,
                     places: &mut self.places,
                     delays: &mut self.delays,
+                    pump: answering.as_mut().map(|a| a as &mut dyn Pump),
                 }),
             )?;
             if turn != previous && turn != Turn::Idle {

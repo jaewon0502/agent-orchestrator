@@ -86,6 +86,8 @@ pub struct Engine<'a> {
     pub(super) checker: Option<&'a mut dyn Checker>,
     pub(super) judge: Option<&'a mut dyn Judge>,
     pub(super) live_judge: Option<&'a mut dyn super::ports::LiveJudge>,
+    /// Answers people while a check or a verifier runs on a helper thread (resident only).
+    pub(super) pump: Option<&'a mut dyn super::ports::Pump>,
     /// Explicit local turns must not pick another card or verifier.
     pub(super) local: Option<&'a super::checker::Checks<'a>>,
     pub(super) expected_verifier: Option<&'a str>,
@@ -136,6 +138,7 @@ impl<'a> Engine<'a> {
             checker: None,
             judge: None,
             live_judge: None,
+            pump: None,
             local: None,
             expected_verifier: None,
             clock,
