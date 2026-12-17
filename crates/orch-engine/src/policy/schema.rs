@@ -43,6 +43,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use orch_contract::ids::{Kind, format_id, parse_id};
 use orch_contract::{ApprovalMode, LandingTarget, RunMode};
 use toml::{Table, Value};
 
@@ -250,8 +251,8 @@ pub enum ProblemKind {
     NotDistinctChoices {
         allowed: &'static [&'static str],
     },
-    /// A list whose entries are not distinct, non-empty texts.
-    NotDistinctTexts,
+    /// A list whose entries are not distinct personal skill ids (`K…`, §27.14).
+    NotDistinctSkillIds,
     /// A table that does not map some of `roles` to a non-empty text each.
     NotRoleMap {
         roles: &'static [&'static str],
@@ -433,7 +434,7 @@ impl ProblemKind {
             ProblemKind::NotBetween { .. } => "not_between",
             ProblemKind::NotAllowedNumber { .. } => "not_allowed_number",
             ProblemKind::NotDistinctChoices { .. } => "not_distinct_choices",
-            ProblemKind::NotDistinctTexts => "not_distinct_texts",
+            ProblemKind::NotDistinctSkillIds => "not_distinct_skill_ids",
             ProblemKind::NotRoleMap { .. } => "not_role_map",
             ProblemKind::PinNotInRole { .. } => "pin_not_in_role",
             ProblemKind::TooSmall { .. } => "too_small",
@@ -632,6 +633,15 @@ pub(super) fn unknown_keys(
     }
 }
 
+/// A personal skill id as the manager writes it (`K7`): one that `parse_id` takes but spells
+/// otherwise (`K07`) would let two entries name one skill.
+fn is_skill_id(text: &str) -> bool {
+    parse_id(text, Some(Kind::Skill))
+        .ok()
+        .and_then(|(kind, n)| format_id(kind, n))
+        .is_some_and(|id| id == text)
+}
+
 /// The check on a value of the right type, after the type.
 #[derive(Clone, Copy, Debug)]
 enum Check {
@@ -639,7 +649,7 @@ enum Check {
     OneOf(&'static [&'static str]),
     AllowedNumbers(&'static [i64]),
     Choices(&'static [&'static str]),
-    Texts,
+    SkillIds,
     RoleMap,
     Between(i64, i64),
     AtLeast(i64),
@@ -670,12 +680,13 @@ impl Check {
                 });
                 (!ok).then_some(ProblemKind::NotDistinctChoices { allowed })
             }
-            Check::Texts => {
+            Check::SkillIds => {
                 let items = value.as_array()?;
-                let ok = items.iter().enumerate().all(|(i, x)| {
-                    x.as_str().is_some_and(|t| !t.is_empty()) && !items[..i].contains(x)
-                });
-                (!ok).then_some(ProblemKind::NotDistinctTexts)
+                let ok = items
+                    .iter()
+                    .enumerate()
+                    .all(|(i, x)| x.as_str().is_some_and(is_skill_id) && !items[..i].contains(x));
+                (!ok).then_some(ProblemKind::NotDistinctSkillIds)
             }
             Check::RoleMap => {
                 let ok = value.as_table()?.iter().all(|(role, id)| {
@@ -871,7 +882,8 @@ impl Default for ParserPolicy {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkillsPolicy {
     pub auto_scan: bool,
-    /// The personal skills turned off.
+    /// The personal skills turned off, by the id the screen's exclude action sends
+    /// (`skill_set_excluded{skill_id}`, `K…`): it tells two skills of one name apart.
     pub disabled: Vec<String>,
 }
 
@@ -1468,7 +1480,7 @@ const POLICY_SPEC: &[Section<Policy>] = &[
             Key {
                 name: "disabled",
                 ty: Type::List,
-                check: Check::Texts,
+                check: Check::SkillIds,
                 set: |p, v| p.skills.disabled = texts_of(v),
             },
         ],
@@ -1747,17 +1759,52 @@ mod tests {
             (
                 "[skills]\ndisabled = [\"a\", \"b\", \"a\"]\n",
                 "skills.disabled",
-                "not_distinct_texts",
+                "not_distinct_skill_ids",
             ),
             (
                 "[skills]\ndisabled = [\"\"]\n",
                 "skills.disabled",
-                "not_distinct_texts",
+                "not_distinct_skill_ids",
             ),
             (
                 "[skills]\ndisabled = [1]\n",
                 "skills.disabled",
-                "not_distinct_texts",
+                "not_distinct_skill_ids",
+            ),
+            (
+                "[skills]\ndisabled = [\"K1\", \"K1\"]\n",
+                "skills.disabled",
+                "not_distinct_skill_ids",
+            ),
+            (
+                "[skills]\ndisabled = [\"review\"]\n",
+                "skills.disabled",
+                "not_distinct_skill_ids",
+            ),
+            (
+                "[skills]\ndisabled = [\"K0\"]\n",
+                "skills.disabled",
+                "not_distinct_skill_ids",
+            ),
+            (
+                "[skills]\ndisabled = [\"K1\", \"K01\"]\n",
+                "skills.disabled",
+                "not_distinct_skill_ids",
+            ),
+            (
+                "[skills]\ndisabled = [\"k1\"]\n",
+                "skills.disabled",
+                "not_distinct_skill_ids",
+            ),
+            (
+                "[skills]\ndisabled = [\"C00001\"]\n",
+                "skills.disabled",
+                "not_distinct_skill_ids",
+            ),
+            (
+                "[skills]\ndisabled = [\"K1 \"]\n",
+                "skills.disabled",
+                "not_distinct_skill_ids",
             ),
             (
                 "[parser]\npins = { review = \"x\" }\n",
@@ -1777,6 +1824,11 @@ mod tests {
             ("[parser]\npins = \"plan\"\n", "parser.pins", "wrong_type"),
             (
                 "[credits]\napi_daily_cap_usd = 0\n",
+                "credits.api_daily_cap_usd",
+                "too_small",
+            ),
+            (
+                "[credits]\napi_daily_cap_usd = -2.5\n",
                 "credits.api_daily_cap_usd",
                 "too_small",
             ),
@@ -1955,6 +2007,15 @@ mod tests {
             (
                 "[quota]\nhuman_reserve_pct = -inf\n",
                 "quota.human_reserve_pct",
+            ),
+            // The API cap is a finite amount: no infinity lifts it (§23.3 item 1).
+            (
+                "[credits]\napi_daily_cap_usd = inf\n",
+                "credits.api_daily_cap_usd",
+            ),
+            (
+                "[credits]\napi_daily_cap_usd = nan\n",
+                "credits.api_daily_cap_usd",
             ),
         ] {
             let (policy, problems) = read(text);

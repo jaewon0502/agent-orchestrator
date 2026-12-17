@@ -287,7 +287,7 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
             "policy.toml quota.save_order not_distinct_choices",
             "policy.toml credits.api_daily_cap_usd too_small",
             "policy.toml parser.pins not_role_map",
-            "policy.toml skills.disabled not_distinct_texts",
+            "policy.toml skills.disabled not_distinct_skill_ids",
         ],
     ),
 ];
@@ -483,7 +483,7 @@ fn ko(p: &Problem) -> String {
                 joined_quoted(allowed)
             )
         }
-        ProblemKind::NotDistinctTexts => "빈 글 없이 겹치지 않게 적어야 합니다".to_string(),
+        ProblemKind::NotDistinctSkillIds => "스킬 ID(K…)를 겹치지 않게 적어야 합니다".to_string(),
         ProblemKind::NotRoleMap { roles } => {
             format!(
                 "{} 역할마다 offering 하나를 적어야 합니다",
