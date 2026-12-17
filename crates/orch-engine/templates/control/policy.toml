@@ -7,7 +7,7 @@ mode = "max"                       # "max"(기본, 최대 사용) | "normal"(일
 [quota]
 aimd_enabled = true                # false로 두면 속도 조절(§17.6) 끔 (P1c)
 reserve_at_90pct = true            # false로 두면 사용률 0.9 build/test 중단 규칙 끔 (P1c)
-human_reserve_pct = 0              # 0~50, 본인 몫으로 남겨 둘 주간 한도 %(기본 0=꺼짐, P1c)
+human_reserve_pct = 20             # 0~50, 본인 몫으로 남겨 둘 주간 한도 %(새 제어 폴더는 20, 0=꺼짐, P1c)
 
 [credits]
 allow_claude_overage_fallback = true   # 다른 구독도 소진됐을 때만 사용 크레딧 경로 허용(§12. P1a는 아직 쓰지 않음)

@@ -209,6 +209,65 @@ mod tests {
         );
     }
 
+    /// The `policy.toml` texts of the reserve's cases (§32.2): the key left out, an explicit
+    /// 0, a person's 25, the template a new control folder gets, and a file with 0 that
+    /// `orch init` ran over again. Each with the reserve it holds.
+    pub(crate) fn reserve_cases() -> Vec<(String, i64)> {
+        use crate::policy::init::{template_text, write_templates};
+        use crate::policy::schema::POLICY;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("rubrics")).unwrap();
+        let zero = "[quota]\nhuman_reserve_pct = 0\n";
+        std::fs::write(dir.path().join(POLICY), zero).unwrap();
+        let written = write_templates(dir.path()).unwrap();
+        assert!(written.kept.contains(&dir.path().join(POLICY)));
+        let again = std::fs::read_to_string(dir.path().join(POLICY)).unwrap();
+        vec![
+            (String::new(), 0),
+            (zero.to_owned(), 0),
+            ("[quota]\nhuman_reserve_pct = 25\n".to_owned(), 25),
+            (template_text(POLICY).unwrap().to_owned(), 20),
+            (again, 0),
+        ]
+    }
+
+    /// A `policy.toml` read without a problem.
+    pub(crate) fn read_policy(text: &str) -> Policy {
+        use crate::policy::schema::{POLICY, parse_policy, read_toml};
+        let mut problems = Vec::new();
+        let doc = read_toml(POLICY, text, &mut problems).unwrap();
+        let policy = parse_policy(&doc, &mut problems);
+        assert_eq!(problems, vec![], "{text}");
+        policy
+    }
+
+    #[test]
+    fn the_modes_and_the_settings_row_show_the_reserve_the_file_holds() {
+        use orch_contract::{Scalar, SettingKey};
+        for (text, want) in reserve_cases() {
+            let policy = read_policy(&text);
+            let facts = EngineFacts::new("run-1", 1.0).with_policy(&policy, None);
+            assert_eq!(facts.modes.human_reserve_pct, want, "{text}");
+            let rows = settings::setting_rows(&settings::SettingsInputs {
+                policy: &policy,
+                roles: &[],
+                vendors: &[],
+            });
+            let row = rows
+                .iter()
+                .find(|r| r.key == SettingKey::HumanReservePct)
+                .unwrap();
+            assert_eq!(row.value, Scalar::Int(want), "{text}");
+            let kept: Vec<_> = row
+                .options
+                .iter()
+                .filter(|o| o.value == row.value)
+                .collect();
+            assert_eq!(kept.len(), 1, "{text}");
+            assert_eq!(kept[0].security, "neutral", "{text}");
+        }
+    }
+
     #[test]
     fn a_long_text_is_cut_to_its_limit_and_says_so() {
         let short = shown("abc", TextOrigin::Human);

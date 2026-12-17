@@ -14,7 +14,8 @@
 //! The values offered are each key's fixed steps and, for a number, the value in force when it
 //! is not one of them, so that keeping the value is always a choice. Their order is fixed: a
 //! row's choices do not move when its value changes. The Mock's `settings_default` scenario is
-//! these rows for the §32.2 defaults with a 20% reserve (`tests/settings_rows.rs`).
+//! these rows for the `policy.toml` a new control folder gets, the §32.2 defaults with a 20%
+//! reserve (`tests/settings_rows.rs`).
 //!
 //! `quota.save_order` offers the vendors with a subscription route connected. The contract has
 //! a label for `anthropic` and `google` only (`value.vendor.<vendor>`), so another vendor is
