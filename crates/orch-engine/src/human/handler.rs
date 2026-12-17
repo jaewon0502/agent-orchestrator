@@ -20,9 +20,11 @@
 //! `accepted`: requested and durable, not yet recorded.
 //!
 //! Before anything an action would do, its `request_id` is looked up (§27.5): the same
-//! request sent again gets the answer it got, and another request with that id is
-//! `bad_request` and does nothing. While a screen is subscribed and nothing else is sent, the
-//! feed sends one `heartbeat` every [`HEARTBEAT`], whatever the manager thread is doing.
+//! request sent again gets the answer it got, or the one its first copy still waits for, and
+//! another request with that id is `bad_request` and does nothing. An answer is given out
+//! only once the feed shows what it did. While a screen is subscribed and nothing else is
+//! sent, the feed sends one `heartbeat` every [`HEARTBEAT`], whatever the manager thread is
+//! doing.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -50,8 +52,10 @@ pub const STOP_WAIT: Duration = Duration::from_secs(2);
 pub const LEASE_TTL: Duration = Duration::from_secs(15);
 /// The longest a subscribed screen goes without an event (§27.6).
 pub const HEARTBEAT: Duration = Duration::from_millis((HEARTBEAT_S * 1000.0) as u64);
-/// Requests whose `request_id` a socket thread remembers until the manager answers them.
-const ASKED_KEPT: usize = 256;
+/// Requests the socket threads remember by `request_id` while they run or after they failed.
+/// A finished answer is kept by the gate instead, the newest
+/// [`ANSWERS_KEPT`](crate::human::confirm::ANSWERS_KEPT).
+const TAKEN_KEPT: usize = 256;
 
 /// What the manager thread receives besides worker completions.
 pub enum Inbox {
@@ -95,32 +99,6 @@ impl Ticket {
     }
 }
 
-/// The manager's answer to one action, on the manager thread: stop and pause as
-/// [`crate::control::act`] records them; anything else is refused until its port lands. An
-/// answer is kept by `request_id` (§27.5): the same request sent again gets it back without
-/// running again. No action handled here asks for a confirmation (§27.5's table), so the
-/// gate's challenges join with the first one that does.
-///
-/// # Errors
-/// A database failure, answered `internal` and not kept, so a retry runs.
-pub fn answer(
-    conn: &mut Connection,
-    board: &Board,
-    req: &ActionRequest,
-    running: i64,
-    now: f64,
-) -> Result<ActionResponse, WireError> {
-    if let Some(kept) = lock(&board.gate).answered(req) {
-        return Ok(kept);
-    }
-    let response = match crate::control::act(conn, req, running, now) {
-        Some(Ok(response)) => response,
-        Some(Err(_)) => return Err(WireError::new(ErrorCode::Internal)),
-        None => refused(req),
-    };
-    Ok(lock(&board.gate).finish(req, response))
-}
-
 fn refused(req: &ActionRequest) -> ActionResponse {
     crate::control::rejected(
         req.request_id.clone(),
@@ -147,8 +125,56 @@ pub struct Board {
     ttl: Duration,
     beat: Duration,
     gate: Mutex<ConfirmGate>,
-    /// The `request_id` and hash of requests handed to the manager thread, newest last.
-    asked: Mutex<VecDeque<(String, String)>>,
+    /// The requests running or failed, oldest first. Taken before the gate when both are.
+    taken: Mutex<Taking>,
+    /// How many requests may be running or failed at once.
+    room: usize,
+    landed: Condvar,
+}
+
+#[derive(Default)]
+struct Taking {
+    entries: VecDeque<Taken>,
+    next: u64,
+}
+
+/// A request a socket thread took and has no answer for: still running, or failed.
+struct Taken {
+    /// Which run this is, so that only its own answer lands on it.
+    run: u64,
+    request_id: String,
+    hash: String,
+    /// It ended in an error and so took no effect: the same request runs again.
+    failed: bool,
+}
+
+/// What [`Board::take`] says about a request.
+enum Take {
+    /// Give this answer: the request, or another with its id, was taken before.
+    Answer(Box<Result<ActionResponse, WireError>>),
+    /// Run it, then [`Board::land`] its answer on this run.
+    Run(u64),
+}
+
+/// Lands `internal` for a request whose run ended without an answer (a panic), so that
+/// its copies do not wait for ever.
+struct Landing<'a> {
+    board: &'a Board,
+    run: u64,
+    req: ActionRequest,
+    landed: bool,
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        if !self.landed {
+            self.board.land(
+                self.run,
+                &self.req,
+                &Err(WireError::new(ErrorCode::Internal)),
+            );
+        }
+    }
 }
 
 impl Default for Board {
@@ -161,7 +187,9 @@ impl Default for Board {
             ttl: LEASE_TTL,
             beat: HEARTBEAT,
             gate: Mutex::default(),
-            asked: Mutex::default(),
+            taken: Mutex::default(),
+            room: TAKEN_KEPT,
+            landed: Condvar::new(),
         }
     }
 }
@@ -207,30 +235,113 @@ impl Board {
         Ok(sent)
     }
 
-    /// What a request gets before it does anything: the answer kept for its `request_id`,
-    /// or `bad_request` when another request with that id is still with the manager thread.
-    /// Otherwise the request is remembered and `None` lets it go on.
-    fn admit(&self, req: &ActionRequest) -> Option<ActionResponse> {
+    /// The manager's answer to one action, on the manager thread: stop and pause as
+    /// [`crate::control::act`] records them; anything else is refused until its port lands.
+    /// The feed is brought up to date before the answer is kept by `request_id` (§27.5) and
+    /// returned, so whoever gets it, its asker or a copy of the request, sees what it did. A
+    /// request kept already gets its answer without running again. No action handled here
+    /// asks for a confirmation (§27.5's table), so the gate's challenges join with the first
+    /// one that does.
+    ///
+    /// # Errors
+    /// A database failure, answered `internal` and not kept, so a retry runs.
+    pub fn answer(
+        &self,
+        conn: &mut Connection,
+        facts: &EngineFacts,
+        req: &ActionRequest,
+        running: i64,
+        now: f64,
+    ) -> Result<ActionResponse, WireError> {
         if let Some(kept) = lock(&self.gate).answered(req) {
-            return Some(kept);
+            return Ok(kept);
         }
+        let response = match crate::control::act(conn, req, running, now) {
+            Some(Ok(response)) => response,
+            Some(Err(_)) => return Err(WireError::new(ErrorCode::Internal)),
+            None => refused(req),
+        };
+        // A feed that cannot be read now is brought up to date after the step.
+        let _ = self.publish(conn, facts, now);
+        Ok(lock(&self.gate).finish(req, response))
+    }
+
+    /// What a request gets before it does anything (§27.5). The same request gets the answer
+    /// it got, or waits for the answer of its copy still running; another request with that
+    /// `request_id` is `bad_request`. A request whose copy failed (an error, so it took no
+    /// effect) runs. A running request keeps its id however many come after it: when every
+    /// place is taken by one, a new request does nothing and is `busy`.
+    fn take(&self, req: &ActionRequest) -> Take {
         let hash = request_hash(req);
-        let mut asked = lock(&self.asked);
-        if asked
-            .iter()
-            .any(|(id, seen)| *id == req.request_id && *seen != hash)
-        {
-            return Some(crate::control::rejected(
-                req.request_id.clone(),
-                ErrorCode::BadRequest.as_str(),
-                orch_contract::MessageKey::ErrorBadRequest,
-            ));
+        let mut taking = lock(&self.taken);
+        loop {
+            // Looked up with the requests running held, so that an answer cannot move from
+            // them to the gate in between.
+            if let Some(kept) = lock(&self.gate).answered(req) {
+                return Take::Answer(Box::new(Ok(kept)));
+            }
+            match taking
+                .entries
+                .iter_mut()
+                .find(|t| t.request_id == req.request_id)
+            {
+                Some(first) if first.hash != hash => {
+                    return Take::Answer(Box::new(Ok(crate::control::rejected(
+                        req.request_id.clone(),
+                        ErrorCode::BadRequest.as_str(),
+                        orch_contract::MessageKey::ErrorBadRequest,
+                    ))));
+                }
+                Some(first) if first.failed => {
+                    first.failed = false;
+                    return Take::Run(first.run);
+                }
+                Some(_) => {}
+                None => {
+                    if taking.entries.len() >= self.room {
+                        let Some(old) = taking.entries.iter().position(|t| t.failed) else {
+                            return Take::Answer(Box::new(Err(WireError::new(ErrorCode::Busy))));
+                        };
+                        taking.entries.remove(old);
+                    }
+                    taking.next += 1;
+                    let run = taking.next;
+                    taking.entries.push_back(Taken {
+                        run,
+                        request_id: req.request_id.clone(),
+                        hash,
+                        failed: false,
+                    });
+                    return Take::Run(run);
+                }
+            }
+            taking = self
+                .landed
+                .wait(taking)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        if asked.len() >= ASKED_KEPT {
-            asked.pop_front();
+    }
+
+    /// The answer of a run [`Board::take`] let go, for its copies: kept by the gate, or, an
+    /// error, marked failed so that the same request runs again.
+    fn land(&self, run: u64, req: &ActionRequest, answer: &Result<ActionResponse, WireError>) {
+        let mut taking = lock(&self.taken);
+        if let Some(at) = taking.entries.iter().position(|t| t.run == run) {
+            match answer {
+                Ok(response) => {
+                    let mut gate = lock(&self.gate);
+                    // The manager keeps its own answers when it gives them.
+                    if gate.answered(req).is_none() {
+                        gate.finish(req, response.clone());
+                    }
+                    drop(gate);
+                    taking.entries.remove(at);
+                }
+                Err(_) => taking.entries[at].failed = true,
+            }
         }
-        asked.push_back((req.request_id.clone(), hash));
-        None
+        drop(taking);
+        self.landed.notify_all();
     }
 
     /// The lease as the snapshot reports it.
@@ -346,6 +457,43 @@ impl EngineHandler {
             Err(RecvTimeoutError::Disconnected) => None,
         }
     }
+
+    /// A request [`Board::take`] let run.
+    fn run(&self, req: ActionRequest) -> Result<ActionResponse, WireError> {
+        if matches!(req.params, ActionParams::Se4Decide { .. }) {
+            return Ok(refused(&req));
+        }
+        if full_stop(&req) {
+            let id = req.request_id.clone();
+            // Running workers and verifiers see the file at once (§31 I3). A file already
+            // there is the same request; anything else in its place (a directory, a link)
+            // the manager refuses, so it is no request at all.
+            let left = match crate::control::write_stop_file(&self.stop_file, (self.now)()) {
+                Ok(true) => true,
+                Ok(false) => self
+                    .stop_file
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_file()),
+                Err(_) => false,
+            };
+            return match self.forward(req, self.stop_wait) {
+                Some(result) => result,
+                // The manager records this stop from its file.
+                None if left => Ok(ActionResponse {
+                    request_id: id,
+                    status: ActionStatus::Accepted,
+                    receipt: None,
+                    error: None,
+                    challenge: None,
+                    effects: Vec::new(),
+                    result: None,
+                }),
+                None => Err(WireError::new(ErrorCode::Busy)),
+            };
+        }
+        self.forward(req, self.human_wait)
+            .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)))
+    }
 }
 
 /// A stop of everything, as the screen sends it: no target anywhere.
@@ -373,46 +521,20 @@ impl Handler for EngineHandler {
     }
 
     fn act(&self, req: ActionRequest, _peer: &PeerContext) -> Result<ActionResponse, WireError> {
-        if matches!(req.params, ActionParams::Se4Decide { .. }) {
-            return Ok(refused(&req));
-        }
-        if let Some(answer) = self.board.admit(&req) {
-            return Ok(answer);
-        }
-        if full_stop(&req) {
-            let received = req.clone();
-            // Running workers and verifiers see the file at once (§31 I3). A file already
-            // there is the same request; anything else in its place (a directory, a link)
-            // the manager refuses, so it is no request at all.
-            let left = match crate::control::write_stop_file(&self.stop_file, (self.now)()) {
-                Ok(true) => true,
-                Ok(false) => self
-                    .stop_file
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_file()),
-                Err(_) => false,
-            };
-            return match self.forward(req, self.stop_wait) {
-                Some(result) => result,
-                // Kept like the manager's answers: the manager records this stop from its
-                // file, so the same request sent again must not record it a second time.
-                None if left => Ok(lock(&self.board.gate).finish(
-                    &received,
-                    ActionResponse {
-                        request_id: received.request_id.clone(),
-                        status: ActionStatus::Accepted,
-                        receipt: None,
-                        error: None,
-                        challenge: None,
-                        effects: Vec::new(),
-                        result: None,
-                    },
-                )),
-                None => Err(WireError::new(ErrorCode::Busy)),
-            };
-        }
-        self.forward(req, self.human_wait)
-            .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)))
+        let run = match self.board.take(&req) {
+            Take::Answer(answer) => return *answer,
+            Take::Run(run) => run,
+        };
+        let mut landing = Landing {
+            board: &self.board,
+            run,
+            req: req.clone(),
+            landed: false,
+        };
+        let answer = self.run(req);
+        self.board.land(run, &landing.req, &answer);
+        landing.landed = true;
+        answer
     }
 
     fn subscribe(
@@ -421,18 +543,26 @@ impl Handler for EngineHandler {
         lease: bool,
         _peer: &PeerContext,
     ) -> Result<Box<dyn EventSource>, WireError> {
-        let last = {
+        // What the screen missed is decided now, under the feed's lock: a heartbeat sent
+        // before its first read would make a number ahead of the feed look current.
+        let (last, pending) = {
             let feed = lock(&self.board.feed);
             let feed = feed
                 .as_ref()
                 .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
-            since_seq.unwrap_or_else(|| feed.seq())
+            match since_seq.map(|seq| (seq, feed.since(seq))) {
+                None => (feed.seq(), VecDeque::new()),
+                Some((_, Catchup::Resync(event))) => (feed.seq(), VecDeque::from([*event])),
+                Some((seq, Catchup::Events(events))) => {
+                    (events.last().map_or(seq, |e| e.seq), events.into())
+                }
+            }
         };
         let lease = lease.then(|| self.board.take_lease()).transpose()?;
         Ok(Box::new(Stream {
             board: Arc::clone(&self.board),
             last,
-            pending: VecDeque::new(),
+            pending,
             lease,
         }))
     }
@@ -556,6 +686,27 @@ mod tests {
     use crate::peercheck::{PeerLevel, PeerVerdict};
 
     const SHORT: Duration = Duration::from_millis(60);
+
+    /// The manager's answer, publishing to `board` as the resident does.
+    fn answer(
+        conn: &mut Connection,
+        board: &Board,
+        req: &ActionRequest,
+        running: i64,
+        now: f64,
+    ) -> Result<ActionResponse, WireError> {
+        board.answer(conn, &EngineFacts::new("run-1", now), req, running, now)
+    }
+
+    fn se4() -> ActionRequest {
+        request(
+            ActionKind::Se4Decide,
+            ActionParams::Se4Decide {
+                item_id: "i-1".into(),
+                decision: "approve".into(),
+            },
+        )
+    }
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -781,6 +932,32 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_se4_decide_takes_its_request_id_and_so_does_a_stop() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        // No manager: every action that reaches the inbox is answered at once.
+        drop(desk);
+        assert_eq!(
+            handler.act(se4(), &peer()).unwrap().error.unwrap().code,
+            "refused"
+        );
+        // The same id for a stop is another request: refused before it leaves a file.
+        let other = handler.act(stop("all", None), &peer()).unwrap();
+        assert_eq!(other.error.unwrap().code, "bad_request");
+        assert!(!f.stop_file.exists());
+        // And the other way round.
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        drop(desk);
+        assert_eq!(
+            handler.act(stop("all", None), &peer()).unwrap().status,
+            ActionStatus::Accepted
+        );
+        let other = handler.act(se4(), &peer()).unwrap();
+        assert_eq!(other.error.unwrap().code, "bad_request");
+    }
+
+    #[test]
     fn anything_else_the_manager_does_not_handle_yet_is_refused() {
         let mut conn = Fixture::new().conn();
         let req = request(
@@ -838,7 +1015,9 @@ mod tests {
         desk.board().publish(&conn, &facts, 1_000.0).unwrap();
         let mut stream = handler.subscribe(None, false, &peer()).unwrap();
         assert!(stream.next(SHORT).is_none());
-        answer(&mut conn, desk.board(), &pause(), 0, 1_001.0).unwrap();
+        crate::control::act(&mut conn, &pause(), 0, 1_001.0)
+            .unwrap()
+            .unwrap();
         let started = Instant::now();
         let sent = std::thread::scope(|s| {
             let waiting = s.spawn(move || stream.next(Duration::from_secs(5)));
@@ -930,6 +1109,32 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_ahead_of_the_feed_resyncs_even_after_a_quiet_spell() {
+        let f = Fixture::new();
+        let (handler, _inbox) = beating(&f);
+        let mut ahead = handler.subscribe(Some(1), false, &peer()).unwrap();
+        let first = ahead.next(SHORT).unwrap();
+        assert!(
+            matches!(first.body, UxEventBody::ResyncRequired { .. }),
+            "{first:?}"
+        );
+        drop(ahead);
+        // Long enough without a screen for the next read to send a heartbeat first.
+        std::thread::sleep(SHORT + Duration::from_millis(50));
+        let mut ahead = handler.subscribe(Some(1), false, &peer()).unwrap();
+        let first = ahead.next(SHORT).unwrap();
+        assert!(
+            matches!(first.body, UxEventBody::ResyncRequired { .. }),
+            "{first:?}"
+        );
+        // A screen on time hears that heartbeat.
+        let mut current = handler.subscribe(Some(0), false, &peer()).unwrap();
+        let beat = current.next(Duration::from_secs(5)).unwrap();
+        assert!(matches!(beat.body, UxEventBody::Heartbeat {}), "{beat:?}");
+        assert_eq!(beat.seq, 1);
+    }
+
+    #[test]
     fn a_full_stop_where_its_file_cannot_be_is_busy_without_the_manager() {
         let f = Fixture::new();
         let (handler, _desk) = f.pair();
@@ -984,23 +1189,210 @@ mod tests {
     }
 
     #[test]
-    fn the_same_request_handed_over_twice_runs_once() {
+    fn a_copy_sent_while_its_request_runs_shares_its_answer() {
         let f = Fixture::new();
         let (mut handler, desk) = f.pair();
         handler.stop_wait = Duration::from_secs(5);
         let mut conn = f.conn();
         let (first, second) = std::thread::scope(|s| {
-            // Both copies reach the manager before it answers either.
             let a = s.spawn(|| handler.act(stop("all", None), &peer()));
+            let ticket = desk.next(Duration::from_secs(5)).expect("the first copy");
+            // The second copy arrives while the first is with the manager.
             let b = s.spawn(|| handler.act(stop("all", None), &peer()));
-            for _ in 0..2 {
-                let ticket = desk.next(Duration::from_secs(5)).expect("both handed over");
-                assert!(ticket.answer(|req| answer(&mut conn, desk.board(), req, 0, 2_000.0)));
-            }
+            std::thread::sleep(SHORT);
+            assert!(desk.next(Duration::ZERO).is_none(), "handed over once");
+            assert!(ticket.answer(|req| answer(&mut conn, desk.board(), req, 0, 2_000.0)));
             (a.join().unwrap().unwrap(), b.join().unwrap().unwrap())
         });
         assert_eq!(first.status, ActionStatus::Done);
         assert_eq!(first, second);
+        assert!(desk.next(Duration::ZERO).is_none());
+        let conn = f.conn();
+        assert_eq!(read::active_stops(&conn).unwrap().len(), 1);
+        assert_eq!(stopped_events(&conn), 1);
+    }
+
+    #[test]
+    fn a_request_answered_before_is_answered_again_without_its_file() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        let mut conn = f.conn();
+        let done = &AtomicBool::new(false);
+        let first = std::thread::scope(|s| {
+            // The manager's end goes with it: from then on nothing is answered.
+            s.spawn(move || manager(&desk, &mut conn, done));
+            let first = handler.act(stop("all", None), &peer());
+            done.store(true, Ordering::SeqCst);
+            first
+        })
+        .unwrap();
+        assert_eq!(first.status, ActionStatus::Done);
+        // The manager took the file in; as many answers since as are kept with it.
+        std::fs::remove_file(&f.stop_file).unwrap();
+        for n in 0..crate::human::confirm::ANSWERS_KEPT - 1 {
+            let mut other = se4();
+            other.request_id = format!("r-se4-{n}");
+            handler.act(other, &peer()).unwrap();
+        }
+        assert_eq!(handler.act(stop("all", None), &peer()).unwrap(), first);
+        assert!(!f.stop_file.exists());
+    }
+
+    #[test]
+    fn a_running_request_keeps_its_id_however_many_come_after_it() {
+        for others in [TAKEN_KEPT, TAKEN_KEPT + 1] {
+            let f = Fixture::new();
+            let (mut handler, desk) = f.pair();
+            handler.human_wait = Duration::from_secs(10);
+            let mut conn = f.conn();
+            let (paused, again) = std::thread::scope(|s| {
+                let first = s.spawn(|| handler.act(pause(), &peer()));
+                let ticket = desk.next(Duration::from_secs(5)).expect("the pause");
+                for n in 0..others {
+                    handler
+                        .act(with_id(se4(), &format!("r-se4-{n}")), &peer())
+                        .unwrap();
+                }
+                let stopped = handler.act(stop("all", None), &peer()).unwrap();
+                assert_eq!(stopped.error.unwrap().code, "bad_request", "{others}");
+                assert!(desk.next(Duration::ZERO).is_none(), "{others}");
+                assert!(!f.stop_file.exists(), "{others}");
+                // The same pause again waits for the first: one ticket, one answer.
+                let copy = s.spawn(|| handler.act(pause(), &peer()));
+                std::thread::sleep(SHORT);
+                assert!(desk.next(Duration::ZERO).is_none(), "{others}");
+                assert!(ticket.answer(|req| answer(&mut conn, desk.board(), req, 0, 2_000.0)));
+                (
+                    first.join().unwrap().unwrap(),
+                    copy.join().unwrap().unwrap(),
+                )
+            });
+            assert_eq!(paused.status, ActionStatus::Done, "{others}");
+            assert_eq!(again, paused, "{others}");
+            assert!(!f.stop_file.exists(), "{others}");
+            assert!(read::active_stops(&f.conn()).unwrap().is_empty());
+        }
+    }
+
+    /// A handler and desk whose board has `room` places for running requests.
+    fn cramped(f: &Fixture, room: usize) -> (EngineHandler, Desk) {
+        let (send, inbox) = mpsc::channel();
+        let board = Arc::new(Board {
+            room,
+            ..Board::default()
+        });
+        let mut handler = EngineHandler::new(Arc::clone(&board), send, f.stop_file.clone(), || {
+            1_765_400_000.0
+        });
+        handler.human_wait = Duration::from_secs(10);
+        handler.stop_wait = SHORT;
+        (handler, Desk { inbox, board })
+    }
+
+    fn with_id(mut req: ActionRequest, id: &str) -> ActionRequest {
+        req.request_id = id.into();
+        req
+    }
+
+    #[test]
+    fn with_every_place_running_a_new_request_is_busy_and_only_a_failed_one_makes_room() {
+        let f = Fixture::new();
+        let (handler, desk) = cramped(&f, 2);
+        let mut conn = f.conn();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| handler.act(with_id(pause(), "r-a"), &peer()));
+            let a = desk.next(Duration::from_secs(5)).expect("r-a");
+            let second =
+                s.spawn(|| handler.act(with_id(stop("card", Some("C00001")), "r-b"), &peer()));
+            let b = desk.next(Duration::from_secs(5)).expect("r-b");
+            // Both places run: a third request does nothing.
+            let third = handler.act(with_id(stop("all", None), "r-c"), &peer());
+            assert_eq!(third.unwrap_err().code, ErrorCode::Busy);
+            assert!(!f.stop_file.exists());
+            assert!(desk.next(Duration::ZERO).is_none());
+            // The second fails, so its place may go; the first still runs and keeps its id.
+            assert!(b.answer(|_| Err(WireError::new(ErrorCode::Internal))));
+            assert_eq!(
+                second.join().unwrap().unwrap_err().code,
+                ErrorCode::Internal
+            );
+            let refused = handler.act(with_id(se4(), "r-c"), &peer()).unwrap();
+            assert_eq!(refused.error.unwrap().code, "refused");
+            let other = handler.act(with_id(stop("all", None), "r-a"), &peer());
+            assert_eq!(other.unwrap().error.unwrap().code, "bad_request");
+            assert!(!f.stop_file.exists());
+            assert!(a.answer(|req| answer(&mut conn, desk.board(), req, 0, 2_000.0)));
+            assert_eq!(first.join().unwrap().unwrap().status, ActionStatus::Done);
+        });
+        assert!(desk.next(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn the_manager_runs_a_request_it_answered_once() {
+        let f = Fixture::new();
+        let board = Board::new();
+        let mut conn = f.conn();
+        let mut fresh = stop("all", None);
+        fresh.request_id = "r-2".into();
+        let first = answer(&mut conn, &board, &fresh, 0, 2_000.0).unwrap();
+        assert_eq!(first.status, ActionStatus::Done);
+        // Lifted since: running it again would stop everything again.
+        orch_store::write(&mut conn, |tx| {
+            orch_store::write::clear_stop(tx, orch_store::write::StopScope::All, None, 2_000.5)
+                .map(|_| ())
+        })
+        .unwrap();
+        let again = answer(&mut conn, &board, &fresh, 0, 2_001.0).unwrap();
+        assert_eq!(again, first);
+        assert!(read::active_stops(&conn).unwrap().is_empty());
+        assert_eq!(stopped_events(&conn), 1);
+    }
+
+    #[test]
+    fn an_answer_is_kept_only_once_the_feed_shows_it() {
+        let f = Fixture::new();
+        let board = Board::new();
+        let facts = EngineFacts::new("run-1", 1_000.0);
+        board.publish(&f.conn(), &facts, 1_000.0).unwrap();
+        let mut conn = f.conn();
+        let held = lock(&board.feed);
+        std::thread::scope(|s| {
+            let manager = s.spawn(|| answer(&mut conn, &board, &pause(), 0, 1_001.0));
+            // Recorded, and now waiting for the feed.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !crate::control::paused(&f.conn()).unwrap() {
+                assert!(Instant::now() < deadline, "the pause never ran");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(SHORT);
+            assert!(lock(&board.gate).answered(&pause()).is_none());
+            drop(held);
+            assert_eq!(manager.join().unwrap().unwrap().status, ActionStatus::Done);
+        });
+        assert!(lock(&board.gate).answered(&pause()).is_some());
+        assert!(lock(&board.feed).as_ref().unwrap().seq() > 0);
+    }
+
+    #[test]
+    fn a_full_stop_its_file_recorded_first_is_told_once() {
+        let f = Fixture::new();
+        let (mut handler, desk) = f.pair();
+        handler.stop_wait = Duration::from_secs(5);
+        let mut conn = f.conn();
+        let response = std::thread::scope(|s| {
+            let asker = s.spawn(|| handler.act(stop("all", None), &peer()));
+            let ticket = desk.next(Duration::from_secs(5)).expect("handed over");
+            // The step reads the file before it reaches the ticket, as `record_stop` does.
+            orch_store::write(&mut conn, |tx| {
+                crate::control::stop(tx, "all", None, 1, 2_000.0)
+                    .map(|_| ())
+                    .map_err(|_| orch_store::StoreError::Invalid("stop"))
+            })
+            .unwrap();
+            assert!(ticket.answer(|req| answer(&mut conn, desk.board(), req, 1, 2_001.0)));
+            asker.join().unwrap()
+        });
+        assert_eq!(response.unwrap().status, ActionStatus::Done);
         let conn = f.conn();
         assert_eq!(read::active_stops(&conn).unwrap().len(), 1);
         assert_eq!(stopped_events(&conn), 1);
@@ -1009,7 +1401,7 @@ mod tests {
     #[test]
     fn a_request_id_still_with_the_manager_refuses_another_request() {
         let f = Fixture::new();
-        let (handler, _desk) = f.pair();
+        let (handler, desk) = f.pair();
         // Withdrawn after its wait: never answered, but its id is taken.
         assert_eq!(
             handler.act(pause(), &peer()).unwrap_err().code,
@@ -1020,6 +1412,21 @@ mod tests {
         assert_eq!(other.error.unwrap().code, "bad_request");
         assert!(!f.stop_file.exists());
         assert!(read::active_stops(&f.conn()).unwrap().is_empty());
+        // The withdrawn request never ran, so sent again it runs.
+        assert!(
+            desk.next(Duration::ZERO)
+                .is_some_and(|t| !t.answer(|_| unreachable!()))
+        );
+        let mut conn = f.conn();
+        let done = &AtomicBool::new(false);
+        let again = std::thread::scope(|s| {
+            s.spawn(move || manager(&desk, &mut conn, done));
+            let again = handler.act(pause(), &peer());
+            done.store(true, Ordering::SeqCst);
+            again
+        });
+        assert_eq!(again.unwrap().status, ActionStatus::Done);
+        assert!(crate::control::paused(&f.conn()).unwrap());
     }
 
     #[test]

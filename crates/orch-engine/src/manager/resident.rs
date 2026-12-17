@@ -19,7 +19,7 @@ use super::{backpressure, rules};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
-use crate::human::handler::{self, Desk, Ticket};
+use crate::human::handler::{Desk, Ticket};
 use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
 use crate::model::{Card, CardKind, CardState, kind_str};
 use crate::peercheck::HumanCheck;
@@ -263,9 +263,9 @@ impl Pump for Answering<'_> {
     }
 }
 
-/// Answer one action on the manager thread. The feed is brought up to date before the
-/// answer goes out, so a screen that asks for the snapshot right after it sees what the
-/// action did.
+/// Answer one action on the manager thread ([`crate::human::handler::Board::answer`]): the
+/// feed shows what
+/// it did before the answer goes out.
 fn reply(
     desk: &Desk,
     facts: &EngineFacts,
@@ -274,13 +274,7 @@ fn reply(
     running: i64,
     now: f64,
 ) {
-    let board = desk.board();
-    ticket.answer(|req| {
-        let answer = handler::answer(conn, board, req, running, now);
-        // A feed that cannot be read now is brought up to date after the step.
-        let _ = board.publish(conn, facts, now);
-        answer
-    });
+    ticket.answer(|req| desk.board().answer(conn, facts, req, running, now));
 }
 
 impl<'a, P: Pool> Resident<'a, P> {
