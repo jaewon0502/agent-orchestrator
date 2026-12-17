@@ -885,3 +885,236 @@ fn a_full_stop_in_the_snapshot_keeps_the_human_only_modal_for_any_resume_row_or_
         }
     }
 }
+
+fn resume_snapshot(scope: &str, id: &str) -> Snapshot {
+    let mut s = MockEngine::load("home_stopped").unwrap().state().clone();
+    s.limits.clear();
+    let mut item = row(&s, "resume_scope:C00024");
+    item.item_id = "opaque".into();
+    item.target = None;
+    s.todo.decide_now = vec![item];
+    s.todo.fyi.clear();
+    s.engine.stops[0].scope = scope.into();
+    s.engine.stops[0].targets = vec![id.into()];
+    s
+}
+
+fn resume_link(s: &Snapshot, events: &[UxEventBody]) -> EngineLink<MockEngine> {
+    let script: Vec<_> = events
+        .iter()
+        .enumerate()
+        .map(|(i, event)| json!({"after_s": i + 1, "event": event}))
+        .collect();
+    let data = json!({"about":"resume target changes","snapshot":s,"script":script});
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    link
+}
+
+fn advance_resume(link: &mut EngineLink<MockEngine>) {
+    link.client_mut().advance(1.0).unwrap();
+    assert_eq!(link.poll(), Ok(Sync::Events(1)));
+}
+
+fn check_provider(link: &mut EngineLink<MockEngine>, scope: &str, send: bool) {
+    let item = row(link.snapshot().unwrap(), "opaque");
+    let before = link.client_mut().requests().len();
+    let params = ActionParams::Resume {
+        scope: scope.into(),
+        target: Some("remote".into()),
+    };
+    let result = link.act(&request("resume", Some(&item), params));
+    if send {
+        // Without a scripted reply the mock rejects a request it received.
+        assert_eq!(result.unwrap().status, ActionStatus::Rejected);
+    } else {
+        assert_eq!(result, Err(LinkError::InvalidAction));
+    }
+    assert_eq!(
+        link.client_mut().requests().len(),
+        before + usize::from(send)
+    );
+}
+
+#[test]
+fn stopped_cards_need_their_own_typed_rows_before_a_provider_can_resume() {
+    let mut s = resume_snapshot("vendor", "remote");
+    let original = MockEngine::load("home_stopped").unwrap();
+    let card = row(original.state(), "resume_scope:C00024");
+    s.engine
+        .stops
+        .push(original.state().engine.stops[0].clone());
+    let visible = s
+        .cards
+        .remove(s.cards.iter().position(|c| c.card_id == "C00024").unwrap());
+    let mut link = resume_link(
+        &s,
+        &[
+            UxEventBody::CardUpsert { card: visible },
+            UxEventBody::TodoUpsert { item: card },
+        ],
+    );
+    check_provider(&mut link, "vendor", false);
+    advance_resume(&mut link);
+    check_provider(&mut link, "vendor", false);
+    advance_resume(&mut link);
+    check_provider(&mut link, "vendor", true);
+}
+
+#[test]
+fn shrinking_an_ambiguous_stop_list_cannot_reassign_a_lone_row() {
+    for (scope, id) in [("vendor", "other"), ("card", "C00999")] {
+        let mut s = resume_snapshot("offering", "remote");
+        let engine = s.engine.clone();
+        s.engine
+            .stops
+            .push(resume_snapshot(scope, id).engine.stops.remove(0));
+        let mut link = resume_link(&s, &[UxEventBody::EngineHealth { engine }]);
+        check_provider(&mut link, "offering", false);
+        advance_resume(&mut link);
+        check_provider(&mut link, "offering", false);
+    }
+}
+
+#[test]
+fn a_second_stop_does_not_permanently_invalidate_the_unchanged_row() {
+    let s = resume_snapshot("vendor", "remote");
+    let mut both = s.engine.clone();
+    both.stops
+        .push(resume_snapshot("offering", "other").engine.stops.remove(0));
+    let mut other = s.todo.decide_now[0].clone();
+    other.item_id = "also-opaque".into();
+    let mut link = resume_link(
+        &s,
+        &[
+            UxEventBody::EngineHealth { engine: both },
+            UxEventBody::TodoUpsert {
+                item: other.clone(),
+            },
+            UxEventBody::EngineHealth {
+                engine: s.engine.clone(),
+            },
+            UxEventBody::TodoRemoved {
+                item_id: other.item_id,
+            },
+        ],
+    );
+    for _ in 0..3 {
+        advance_resume(&mut link);
+        check_provider(&mut link, "vendor", false);
+    }
+    advance_resume(&mut link);
+    check_provider(&mut link, "vendor", true);
+}
+
+#[test]
+fn a_partial_health_update_cannot_retarget_an_old_resume_row() {
+    for (old_scope, old_id, next_scope) in [
+        ("card", "C00999", "vendor"),
+        ("vendor", "previous", "vendor"),
+        ("vendor", "remote", "offering"),
+        ("offering", "old", "offering"),
+        ("vendor", "remote", "vendor"),
+    ] {
+        let s = resume_snapshot(old_scope, old_id);
+        let mut engine = resume_snapshot(next_scope, "remote").engine;
+        if old_scope == next_scope && old_id == "remote" {
+            // The same provider was stopped again.
+            engine.stops[0].since += 1.0;
+        }
+        let mut item = s.todo.decide_now[0].clone();
+        let same = UxEventBody::TodoUpsert { item: item.clone() };
+        item.version += 1;
+        item.created_at = engine.stops[0].since;
+        let mut link = resume_link(
+            &s,
+            &[
+                UxEventBody::EngineHealth { engine },
+                UxEventBody::Heartbeat {},
+                same,
+                UxEventBody::TodoUpsert { item },
+            ],
+        );
+        for _ in 0..3 {
+            advance_resume(&mut link);
+            check_provider(&mut link, next_scope, false);
+        }
+        advance_resume(&mut link);
+        check_provider(&mut link, next_scope, true);
+    }
+}
+
+#[test]
+fn a_fresh_snapshot_or_replaced_row_can_establish_the_new_binding() {
+    let s = resume_snapshot("card", "C00999");
+    let item = s.todo.decide_now[0].clone();
+    let events = [
+        UxEventBody::EngineHealth {
+            engine: resume_snapshot("vendor", "remote").engine,
+        },
+        UxEventBody::TodoRemoved {
+            item_id: item.item_id.clone(),
+        },
+        UxEventBody::TodoUpsert { item },
+    ];
+    for reconnect in [true, false] {
+        let mut link = resume_link(&s, &events);
+        advance_resume(&mut link);
+        check_provider(&mut link, "vendor", false);
+        if reconnect {
+            link.connect().unwrap();
+        } else {
+            advance_resume(&mut link);
+            advance_resume(&mut link);
+        }
+        check_provider(&mut link, "vendor", true);
+    }
+}
+
+#[test]
+fn a_remaining_row_can_resume_after_the_other_row_is_removed() {
+    let mut s = resume_snapshot("vendor", "remote");
+    let single = s.engine.clone();
+    let mut second = s.todo.decide_now[0].clone();
+    second.item_id = "another".into();
+    s.todo.decide_now.push(second.clone());
+    s.engine.stops[0].targets.push("other".into());
+    let mut link = resume_link(
+        &s,
+        &[
+            UxEventBody::EngineHealth {
+                engine: single.clone(),
+            },
+            UxEventBody::TodoRemoved {
+                item_id: second.item_id,
+            },
+            UxEventBody::EngineHealth { engine: single },
+        ],
+    );
+    advance_resume(&mut link);
+    check_provider(&mut link, "vendor", false);
+    advance_resume(&mut link);
+    check_provider(&mut link, "vendor", true);
+    advance_resume(&mut link);
+    check_provider(&mut link, "vendor", true);
+}
+
+#[test]
+fn even_an_identical_stop_cannot_reuse_a_row_after_a_gap() {
+    let s = resume_snapshot("vendor", "remote");
+    let mut cleared = s.engine.clone();
+    cleared.stops.clear();
+    let mut link = resume_link(
+        &s,
+        &[
+            UxEventBody::EngineHealth { engine: cleared },
+            UxEventBody::EngineHealth {
+                engine: s.engine.clone(),
+            },
+        ],
+    );
+    advance_resume(&mut link);
+    check_provider(&mut link, "vendor", false);
+    advance_resume(&mut link);
+    check_provider(&mut link, "vendor", false);
+}
