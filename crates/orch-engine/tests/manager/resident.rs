@@ -25,6 +25,8 @@ struct Script {
     initialized: RefCell<Vec<String>>,
     stop_on_start: RefCell<Option<std::path::PathBuf>>,
     stop_on_join: RefCell<Option<std::path::PathBuf>>,
+    /// The group each started worker reports at its start.
+    start_group: Cell<Option<i64>>,
 }
 
 impl Pool for &Script {
@@ -46,6 +48,11 @@ impl Pool for &Script {
         let job = claim.work();
         assert_eq!(bound.0, job.card.id);
         assert_eq!(&bound.1, job.offering);
+        if let Some(group) = self.start_group.get() {
+            self.groups
+                .borrow_mut()
+                .push((job.attempt_id.to_owned(), group));
+        }
         self.starts.borrow_mut().push(claim);
         if let Some(path) = self.stop_on_start.borrow_mut().take() {
             assert!(control::write_stop_file(&path, Fixed.now()).unwrap());
@@ -1910,4 +1917,698 @@ fn restart_holds_reassignment_when_a_trusted_live_worker_changed_cwd_outside_its
     let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
     assert_eq!(old.outcome.as_deref(), Some("superseded"));
     assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+/// The human socket's options for a test: every peer may operate.
+fn operate() -> orch_engine::human::server::ServerOptions {
+    use orch_engine::human::server::{PeerContext, ServerOptions};
+    use orch_engine::peercheck::{PeerLevel, PeerVerdict};
+    ServerOptions::new(Arc::new(|_: &std::os::unix::net::UnixStream| {
+        PeerContext::new(
+            None,
+            PeerVerdict {
+                level: PeerLevel::Operate,
+                reasons: Vec::new(),
+                agent: None,
+            },
+        )
+    }))
+}
+
+/// One request over the manager's human socket and its answer.
+fn ask(socket: &std::path::Path, line: &str) -> serde_json::Value {
+    use std::io::{BufRead, Write};
+    let mut c = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    c.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    c.write_all(format!("{line}\n").as_bytes()).unwrap();
+    let mut answer = String::new();
+    std::io::BufReader::new(c).read_line(&mut answer).unwrap();
+    serde_json::from_str(&answer).unwrap()
+}
+
+const SNAPSHOT: &str = r#"{"v":1,"id":"q-1","op":"ux_query","args":{"name":"snapshot"}}"#;
+
+fn act_line(action: &str) -> String {
+    format!(
+        r#"{{"v":1,"id":"a-1","op":"ux_act","args":{{"request_id":"r-1","action":"{action}","item_id":null,"target":null,"params":{{"kind":"{action}","scope":"all"}},"expect":{{}}}}}}"#
+    )
+}
+
+#[test]
+fn a_person_is_answered_while_the_verifier_runs() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Holds the verifier's answer until the test lets it go.
+    struct Slow {
+        entered: mpsc::Sender<()>,
+        gate: mpsc::Receiver<()>,
+    }
+    impl orch_engine::manager::ports::LiveJudge for Slow {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.entered.send(()).unwrap();
+            self.gate.recv_timeout(Duration::from_secs(30)).unwrap();
+            Ok(pass())
+        }
+    }
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    assert_eq!(ask(&socket, SNAPSHOT)["result"]["counters"]["running"], 0);
+    resident.step(&mut judge).unwrap();
+    // Each step brings the screens' feed up to date.
+    assert_eq!(ask(&socket, SNAPSHOT)["result"]["counters"]["running"], 1);
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let (entered, judging) = mpsc::channel();
+    let (open, gate) = mpsc::channel();
+    let mut slow = Slow { entered, gate };
+    let person = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            judging.recv_timeout(Duration::from_secs(30)).unwrap();
+            let snapshot = ask(&socket, SNAPSHOT);
+            let started = Instant::now();
+            let stop = ask(&socket, &act_line("stop"));
+            let took = started.elapsed();
+            // The feed shows the stop before the verifier returns.
+            let after = ask(&socket, SNAPSHOT);
+            open.send(()).unwrap();
+            (snapshot, stop, took, after)
+        }
+    });
+    resident.step(&mut slow).unwrap();
+    let (snapshot, stop, took, after) = person.join().unwrap();
+    assert_eq!(snapshot["ok"], true, "{snapshot}");
+    // Published before the verifier started: the card is shown judging, not running.
+    assert_eq!(snapshot["result"]["counters"]["judging"], 1, "{snapshot}");
+    assert_eq!(snapshot["result"]["counters"]["running"], 0, "{snapshot}");
+    assert_eq!(after["result"]["engine"]["state"], "paused", "{after}");
+    // §31 I3: recorded by the manager thread itself, well inside the stop's own wait.
+    assert_eq!(stop["result"]["status"], "done", "{stop}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(f.paths.stop_request().is_file());
+    assert_eq!(read::active_stops(&f.conn).unwrap()[0].scope, "all");
+    // The verdict that came back after the stop is not acted on.
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    drop(resident);
+    assert!(!socket.exists());
+}
+
+#[test]
+fn a_person_is_answered_between_steps() {
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    // Without a socket the wait is a plain pause.
+    let started = Instant::now();
+    resident.wait(Duration::from_millis(50));
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    let person = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let started = Instant::now();
+            (ask(&socket, &act_line("pause")), started.elapsed())
+        }
+    });
+    let started = Instant::now();
+    resident.wait(Duration::from_millis(1500));
+    let waited = started.elapsed();
+    let (pause, took) = person.join().unwrap();
+    assert_eq!(pause["result"]["status"], "done", "{pause}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(waited >= Duration::from_millis(1500), "{waited:?}");
+    assert!(control::paused(&f.conn).unwrap());
+    // The feed shows the pause before the next step, which starts no work.
+    let snapshot = ask(&socket, SNAPSHOT);
+    assert_eq!(
+        snapshot["result"]["engine"]["state"], "paused",
+        "{snapshot}"
+    );
+    resident.step(&mut judge).unwrap();
+    assert!(pool.starts.borrow().is_empty());
+}
+
+#[test]
+fn an_action_asked_while_no_one_waits_is_answered_before_the_next_step() {
+    use std::io::{BufRead, Write};
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    // A screen that holds the lease: the snapshot reports it once a step published.
+    let mut screen = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    screen
+        .write_all(br#"{"v":1,"id":"s-1","op":"ux_subscribe","args":{"lease":true}}"#)
+        .unwrap();
+    screen.write_all(b"\n").unwrap();
+    screen
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut first = String::new();
+    std::io::BufReader::new(screen.try_clone().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert!(first.contains(r#""ok":true"#), "{first}");
+    let person = std::thread::spawn({
+        let socket = socket.clone();
+        move || ask(&socket, &act_line("pause"))
+    });
+    // The pause waits in the inbox; the step answers it before it reads the queue.
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    resident.step(&mut judge).unwrap();
+    let pause = person.join().unwrap();
+    assert_eq!(pause["result"]["status"], "done", "{pause}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(pool.starts.borrow().is_empty());
+    assert_eq!(ask(&socket, SNAPSHOT)["result"]["engine"]["lease"], "held");
+    drop(screen);
+}
+
+#[test]
+fn a_person_is_answered_while_a_check_runs() {
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_slow.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let f = Registered::with_card(spec);
+    let tree = one_file(
+        &f.git,
+        "test_slow.py",
+        b"import time\n\ndef test_slow():\n    time.sleep(3)\n",
+    );
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let socket = f.paths.human_socket();
+    let db = f.paths.db();
+    let person = std::thread::spawn(move || {
+        // Ask once the step has taken the completion and its check is under way.
+        let conn = orch_store::open(&db).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while read::get_card(&conn, CARD).unwrap().unwrap().state != "checking" {
+            assert!(Instant::now() < deadline, "the check never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // An action, unlike a query, is answered on the manager thread only.
+        let started = Instant::now();
+        (ask(&socket, &act_line("pause")), started.elapsed())
+    });
+    let started = Instant::now();
+    resident.step(&mut judge).unwrap();
+    let stepped = started.elapsed();
+    let (pause, took) = person.join().unwrap();
+    assert_eq!(pause["result"]["status"], "done", "{pause}");
+    assert!(stepped >= Duration::from_secs(3), "{stepped:?}");
+    assert!(took < Duration::from_secs(1), "{took:?} of {stepped:?}");
+    // The check's result stands; the pause keeps the verifier from starting.
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert_eq!(judge.results.len(), 1);
+}
+
+#[test]
+fn a_person_is_answered_while_a_merge_recheck_runs() {
+    use std::time::{Duration, Instant};
+
+    /// Passes, after marking the attempt's own check flaky so that the merge
+    /// cannot reuse it and runs the recheck.
+    struct Flaky(std::path::PathBuf);
+    impl orch_engine::manager::ports::LiveJudge for Flaky {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            let conn = orch_store::open(&self.0).unwrap();
+            let marked = conn
+                .execute(
+                    "UPDATE check_results SET outcome='flaky' WHERE purpose='attempt'",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(marked, 1);
+            Ok(pass())
+        }
+    }
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_slow.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let f = Registered::with_card(spec);
+    let tree = one_file(
+        &f.git,
+        "test_slow.py",
+        b"import time\n\ndef test_slow():\n    time.sleep(2)\n",
+    );
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let socket = f.paths.human_socket();
+    let db = f.paths.db();
+    let person = std::thread::spawn(move || {
+        let conn = orch_store::open(&db).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while read::get_card(&conn, CARD).unwrap().unwrap().state != "merging" {
+            assert!(Instant::now() < deadline, "the merge never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = Instant::now();
+        (ask(&socket, &act_line("pause")), started.elapsed())
+    });
+    let mut flaky = Flaky(f.paths.db());
+    resident.step(&mut flaky).unwrap();
+    let (pause, took) = person.join().unwrap();
+    assert_eq!(pause["result"]["status"], "done", "{pause}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    // The pause, seen once the recheck returned, keeps the change off main.
+    assert_eq!(row(&f, CARD).state, "queued");
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), initial);
+}
+
+#[test]
+fn the_running_workers_groups_are_kept_for_the_peer_check() {
+    use orch_engine::manager::resident::Groups;
+
+    /// What the peer check would count while the verifier runs.
+    struct Peek(Groups, Option<std::collections::BTreeSet<i64>>);
+    impl orch_engine::manager::ports::LiveJudge for Peek {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.1 = Some(self.0.current());
+            Ok(pass())
+        }
+    }
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let groups = resident.groups();
+    assert!(groups.current().is_empty());
+    // A worker that reports its group as it starts is counted once the step that
+    // started it ends.
+    pool.start_group.set(Some(4242));
+    resident.step(&mut judge).unwrap();
+    pool.start_group.set(None);
+    assert_eq!(groups.current(), [4242].into());
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    // Group 1 is never a worker's own, and another attempt's is not this manager's.
+    pool.groups
+        .borrow_mut()
+        .extend([("A-other".into(), 4343), (attempt, 1)]);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(groups.current(), [4242].into());
+    // A judge's CLI counts while it runs.
+    let judging = groups.enter(5151);
+    assert_eq!(groups.current(), [4242, 5151].into());
+    drop(judging);
+    assert_eq!(groups.current(), [4242].into());
+    // The collected worker is gone before the verifier that follows it starts.
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let mut peek = Peek(groups.clone(), None);
+    resident.step(&mut peek).unwrap();
+    assert_eq!(peek.1, Some([].into()), "the verifier ran in this step");
+    assert_eq!(resident.active(), 0);
+    assert!(groups.current().is_empty());
+}
+
+#[test]
+fn the_peer_check_denies_a_peer_in_a_running_workers_group() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let check = resident.peer_check();
+    let (peer, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+    // SAFETY: getpgrp cannot fail.
+    let own = i64::from(unsafe { libc::getpgrp() });
+    let reason = format!("manager_spawned_pgid:pid={},pgid={own}", std::process::id());
+    resident.step(&mut judge).unwrap();
+    let before = check(&peer);
+    // This test is the manager, so its peer (itself) is denied either way.
+    assert_eq!(before.level, orch_engine::peercheck::PeerLevel::Deny);
+    assert!(!before.reasons.contains(&reason), "{:?}", before.reasons);
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    pool.groups.borrow_mut().push((attempt, own));
+    resident.step(&mut judge).unwrap();
+    assert!(check(&peer).reasons.contains(&reason));
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut judge).unwrap();
+    assert!(!check(&peer).reasons.contains(&reason));
+    // So is a peer in a judge's group, while that judge runs.
+    let judging = resident.groups().enter(own);
+    assert!(check(&peer).reasons.contains(&reason));
+    drop(judging);
+    assert!(!check(&peer).reasons.contains(&reason));
+}
+
+/// A person's stop of one card, offering or vendor, as the screen sends it.
+fn scoped_stop(id: &str, scope: &str, target: &str) -> String {
+    format!(
+        r#"{{"v":1,"id":"a-{id}","op":"ux_act","args":{{"request_id":"{id}","action":"stop","item_id":null,"target":null,"params":{{"kind":"stop","scope":"{scope}","target":"{target}"}},"expect":{{}}}}}}"#
+    )
+}
+
+/// Ask `line` while the resident waits between steps, as the executable's loop does.
+fn ask_while_waiting(resident: &mut Resident<'_, &Script>, socket: &std::path::Path, line: String) {
+    let person = std::thread::spawn({
+        let socket = socket.to_owned();
+        move || ask(&socket, &line)
+    });
+    resident.wait(std::time::Duration::from_millis(1200));
+    let answer = person.join().unwrap();
+    assert_eq!(answer["result"]["status"], "done", "{answer}");
+}
+
+#[test]
+fn a_stop_of_one_card_offering_or_vendor_ends_only_the_workers_it_names() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for scope in ["card", "offering", "vendor"] {
+        let f = competing_cards();
+        let clock = Manual(Cell::new(Fixed.now()));
+        let mut measure = || {
+            Some(MacPoint {
+                ts: clock.now(),
+                ..available().unwrap()
+            })
+        };
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+        resident.serve_humans(operate()).unwrap();
+        let socket = f.paths.human_socket();
+        // Two workers, the second let in once the first is stable.
+        resident.step(&mut judge).unwrap();
+        let first = pool.starts.borrow()[0].work().attempt_id.to_owned();
+        pool.initialized.borrow_mut().push(first);
+        clock.0.set(Fixed.now() + 1.);
+        resident.step(&mut judge).unwrap();
+        clock.0.set(Fixed.now() + 1. + STABLE_S);
+        resident.step(&mut judge).unwrap();
+        assert_eq!(resident.active(), 2, "{scope}");
+        let started: Vec<(String, String, Offering)> = pool
+            .starts
+            .borrow()
+            .iter()
+            .map(|c| {
+                let job = c.work();
+                (
+                    job.attempt_id.to_owned(),
+                    job.card.id.clone(),
+                    job.offering.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(started[1].1, "C00003");
+        let named = &started[1].2;
+        // First a stop that names neither worker: nothing ends.
+        let (missed, hit) = match scope {
+            "card" => (SIBLING.to_owned(), "C00003".to_owned()),
+            "offering" => {
+                let other = [WRITER, SECOND]
+                    .into_iter()
+                    .find(|o| *o != named.id)
+                    .unwrap();
+                assert!(started.iter().all(|s| s.2.id != other), "{started:?}");
+                (other.to_owned(), named.id.clone())
+            }
+            _ => ("anthropic".to_owned(), named.model_vendor.clone()),
+        };
+        ask_while_waiting(&mut resident, &socket, scoped_stop("r-1", scope, &missed));
+        resident.step(&mut judge).unwrap();
+        assert!(pool.cancelled.borrow().is_empty(), "{scope}");
+        ask_while_waiting(&mut resident, &socket, scoped_stop("r-2", scope, &hit));
+        resident.step(&mut judge).unwrap();
+        let ended: Vec<&(String, String, Offering)> = started
+            .iter()
+            .filter(|s| match scope {
+                "card" => s.1 == hit,
+                "offering" => s.2.id == hit,
+                _ => s.2.model_vendor == hit,
+            })
+            .collect();
+        assert_eq!(
+            *pool.cancelled.borrow(),
+            ended.iter().map(|s| s.0.clone()).collect::<Vec<_>>(),
+            "{scope}"
+        );
+        if scope == "card" {
+            assert_eq!(ended.len(), 1, "only the named card's worker");
+        }
+        // A step later the stop is not sent again.
+        resident.step(&mut judge).unwrap();
+        assert_eq!(pool.cancelled.borrow().len(), ended.len(), "{scope}");
+        // The ended workers report their kill; it is never counted against the card.
+        for (i, s) in started.iter().enumerate() {
+            if ended.iter().any(|e| e.0 == s.0) {
+                pool.finish(i, WorkResult::Infra(WorkerFailure::Transient));
+            }
+        }
+        resident.step(&mut judge).unwrap();
+        for (attempt, card, _) in &ended {
+            let a = read::get_attempt(&f.conn, attempt).unwrap().unwrap();
+            assert_eq!(a.outcome.as_deref(), Some("superseded"), "{scope}");
+            assert!(!a.counts_as_failure, "{scope}");
+            // A stopped card waits for its resume; a stopped route lets another take it.
+            if scope == "card" {
+                assert_eq!(row(&f, card).state, "stopped");
+            }
+        }
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+        assert!(work::open_strikes(&f.conn, "L3").unwrap().is_empty());
+        let running = read::list_running_attempts(&f.conn).unwrap();
+        if scope == "card" {
+            // The other worker runs on.
+            assert!(running.iter().any(|r| r.id == started[0].0), "{running:?}");
+        }
+        // Nothing runs again on what the stop names.
+        for s in pool.starts.borrow().iter().skip(started.len()) {
+            let job = s.work();
+            assert_ne!(job.card.id, hit, "{scope}");
+            assert_ne!(job.offering.id, hit, "{scope}");
+            assert_ne!(job.offering.model_vendor, hit, "{scope}");
+        }
+    }
+}
+
+#[test]
+fn a_card_stopped_while_its_check_runs_keeps_its_place_and_is_checked_after_the_resume() {
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_slow.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let mut f = Registered::with_card(spec);
+    let tree = one_file(
+        &f.git,
+        "test_slow.py",
+        b"import time\n\ndef test_slow():\n    time.sleep(2)\n",
+    );
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let socket = f.paths.human_socket();
+    let db = f.paths.db();
+    let person = std::thread::spawn(move || {
+        let conn = orch_store::open(&db).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while read::get_card(&conn, CARD).unwrap().unwrap().state != "checking" {
+            assert!(Instant::now() < deadline, "the check never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = Instant::now();
+        (
+            ask(&socket, &scoped_stop("r-1", "card", CARD)),
+            started.elapsed(),
+        )
+    });
+    resident.step(&mut judge).unwrap();
+    let (stop, took) = person.join().unwrap();
+    assert_eq!(stop["result"]["status"], "done", "{stop}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    // The check's result neither moves the card nor counts.
+    assert_eq!(row(&f, CARD).state, "checking");
+    let checked = |f: &Registered| -> i64 {
+        f.conn
+            .query_row(
+                "SELECT count(*) FROM check_results WHERE purpose='attempt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(checked(&f), 0);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert_eq!(judge.results.len(), 1);
+    // While the stop holds, the check is not run again.
+    let started = Instant::now();
+    resident.step(&mut judge).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(row(&f, CARD).state, "checking");
+    // After the resume it is checked and goes on.
+    orch_store::write(&mut f.conn, |tx| {
+        clear_stop(tx, StopScope::Card, Some(CARD), Fixed.now())
+    })
+    .unwrap();
+    // A card that did not move waits 10 s before it is looked at again.
+    clock.0.set(Fixed.now() + 11.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(checked(&f), 1);
+    assert!(judge.results.is_empty());
+    assert_eq!(row(&f, CARD).state, "merged");
+}
+
+#[test]
+fn a_person_is_answered_while_the_baseline_runs_and_a_pause_then_holds_the_dispatch() {
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let mark = f.paths.root.join("baseline-started");
+    let test = format!(
+        "import pathlib, time\n\ndef test_slow():\n    pathlib.Path({:?}).touch()\n    time.sleep(3)\n",
+        mark.to_str().unwrap()
+    );
+    let tree = one_file(&f.git, "test_slow.py", test.as_bytes());
+    f.git
+        .set_ref(MAIN, &f.git.commit_for_tree(&tree, None).unwrap())
+        .unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        kv_set(
+            tx,
+            "repo:R1:full_test",
+            &json!({"runner":"pytest","argv":["pytest","-q","test_slow.py"]}),
+            Fixed.now(),
+        )
+    })
+    .unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    let person = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !mark.exists() {
+            assert!(Instant::now() < deadline, "the baseline never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = Instant::now();
+        (ask(&socket, &act_line("pause")), started.elapsed())
+    });
+    let started = Instant::now();
+    resident.step(&mut judge).unwrap();
+    let stepped = started.elapsed();
+    let (pause, took) = person.join().unwrap();
+    assert_eq!(pause["result"]["status"], "done", "{pause}");
+    assert!(stepped >= Duration::from_secs(3), "{stepped:?}");
+    assert!(took < Duration::from_secs(1), "{took:?} of {stepped:?}");
+    // The baseline passed, but the pause answered during it holds the dispatch: the claim
+    // refuses before anything is bound.
+    assert!(control::paused(&f.conn).unwrap());
+    assert!(pool.starts.borrow().is_empty());
+    assert_eq!(pool.binds.get(), 0);
 }

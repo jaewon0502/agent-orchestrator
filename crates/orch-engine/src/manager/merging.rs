@@ -512,7 +512,10 @@ impl Engine<'_> {
                 })
             } else {
                 local.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
-                let outcome = local.run(&job, place, &[]);
+                // The recheck runs aside while the manager thread answers people.
+                let outcome = super::ports::aside(self.pump.as_deref_mut(), self.conn, || {
+                    local.run(&job, place, &[])
+                });
                 let now = self.now();
                 local.save_baselines(self.conn, &c.repo_id, now)?;
                 outcome?

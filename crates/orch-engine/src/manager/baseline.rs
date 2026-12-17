@@ -3,8 +3,8 @@
 //! then read from `check_results`, so a dispatch, a check and a restart do
 //! not run main's full tests again.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use orch_store::work::{CheckRecord, put_check_result};
 use orch_store::{Connection, StoreError, Transaction};
@@ -162,21 +162,27 @@ pub(super) fn save(
 
 /// One check's baseline cache: base tree to its full-test runs, the first
 /// report and then its reruns, and how many of them are already stored.
+/// Shared, so that a check can run on a helper thread (`ports::aside`); no lock is
+/// held while a run is measured.
 #[derive(Default)]
 pub(super) struct Baselines {
-    runs: RefCell<BTreeMap<String, Vec<JunitReport>>>,
-    saved: RefCell<BTreeMap<String, usize>>,
+    runs: Mutex<BTreeMap<String, Vec<JunitReport>>>,
+    saved: Mutex<BTreeMap<String, usize>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Baselines {
     /// r2places `load_baseline`: put the stored baseline of `tree` into the cache.
     pub fn load(&self, conn: &Connection, repo: &str, tree: &str, key: &str) -> Result<()> {
-        if self.runs.borrow().contains_key(tree) {
+        if lock(&self.runs).contains_key(tree) {
             return Ok(());
         }
         if let Some(runs) = stored(conn, repo, tree, key)? {
-            self.saved.borrow_mut().insert(tree.to_owned(), runs.len());
-            self.runs.borrow_mut().insert(tree.to_owned(), runs);
+            lock(&self.saved).insert(tree.to_owned(), runs.len());
+            lock(&self.runs).insert(tree.to_owned(), runs);
         }
         Ok(())
     }
@@ -188,11 +194,12 @@ impl Baselines {
         n: usize,
         measure: impl FnOnce() -> std::result::Result<JunitReport, E>,
     ) -> std::result::Result<JunitReport, E> {
-        if let Some(report) = self.runs.borrow().get(tree).and_then(|r| r.get(n)) {
-            return Ok(report.clone());
+        let cached = lock(&self.runs).get(tree).and_then(|r| r.get(n)).cloned();
+        if let Some(report) = cached {
+            return Ok(report);
         }
         let report = measure()?;
-        let mut runs = self.runs.borrow_mut();
+        let mut runs = lock(&self.runs);
         let runs = runs.entry(tree.to_owned()).or_default();
         // Only a run in order extends the cache.
         if runs.len() == n {
@@ -210,9 +217,8 @@ impl Baselines {
         now: f64,
     ) -> std::result::Result<(), StoreError> {
         let pending: Vec<(String, Vec<JunitReport>)> = {
-            let saved = self.saved.borrow();
-            self.runs
-                .borrow()
+            let saved = lock(&self.saved);
+            lock(&self.runs)
                 .iter()
                 .filter(|(tree, runs)| !runs.is_empty() && saved.get(*tree) != Some(&runs.len()))
                 .map(|(tree, runs)| (tree.clone(), runs.clone()))
@@ -220,7 +226,7 @@ impl Baselines {
         };
         for (tree, runs) in pending {
             orch_store::write(conn, |tx| save(tx, repo, &tree, key, &runs, now))?;
-            self.saved.borrow_mut().insert(tree, runs.len());
+            lock(&self.saved).insert(tree, runs.len());
         }
         Ok(())
     }
@@ -290,6 +296,6 @@ mod tests {
         assert_eq!(calls, 2);
         // A run out of order is measured but not kept.
         cache.run("T", 5, || Ok::<_, ()>(report(5))).unwrap();
-        assert_eq!(cache.runs.borrow()["T"].len(), 2);
+        assert_eq!(lock(&cache.runs)["T"].len(), 2);
     }
 }

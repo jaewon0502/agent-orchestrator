@@ -1,9 +1,10 @@
 //! One installation lock, one database writer, and owned claims for local
 //! workers. Only the manager thread may apply a completion or advance main.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use orch_store::{Connection, read, work};
 
@@ -12,15 +13,19 @@ use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{Engine, Error, Result};
 use super::places::Places;
-use super::ports::{Clock, LiveJudge, WorkResult, WorkerFailure};
+use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, rules};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
+use crate::human::handler::{Desk, Ticket};
+use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
 use crate::model::{Card, CardKind, CardState, kind_str};
+use crate::peercheck::HumanCheck;
 use crate::router::Offering;
-use crate::state::{ManagerLock, StatePaths, write_heartbeat};
+use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
+use crate::uxview::EngineFacts;
 
 /// Identifiers are copied from the issued claim by the supervisor.
 #[must_use]
@@ -145,7 +150,131 @@ pub struct Resident<'a, P> {
     baseline_retry: Option<f64>,
     binding_retry: BTreeMap<String, f64>,
     stopping: bool,
+    /// The human socket, once [`Resident::serve_humans`] bound it. Stopped before the lock
+    /// goes.
+    humans: Option<Humans>,
+    /// The process group of each running attempt whose worker reported one.
+    pgids: BTreeMap<String, i64>,
+    groups: Groups,
     _lock: ManagerLock,
+}
+
+/// The process groups the manager started and that still run, for the human socket's peer
+/// check (DESIGN.md §2.1; the reference's `_spawned_pgids`): its workers', updated as soon as
+/// a step dispatches or collects one, and those of judges and other jobs that join with
+/// [`Groups::enter`] while they run. One that left the manager's process tree is still known
+/// by its group.
+#[derive(Clone, Debug, Default)]
+pub struct Groups(Arc<Mutex<Members>>);
+
+#[derive(Debug, Default)]
+struct Members {
+    workers: BTreeSet<i64>,
+    others: BTreeMap<u64, i64>,
+    next: u64,
+}
+
+impl Groups {
+    #[must_use]
+    pub fn current(&self) -> BTreeSet<i64> {
+        let members = self.lock();
+        let mut all = members.workers.clone();
+        all.extend(members.others.values().copied());
+        all
+    }
+
+    /// Count `pgid` among the manager's groups until the returned guard drops: a judge's CLI
+    /// or another job the manager started outside its worker pool.
+    #[must_use]
+    pub fn enter(&self, pgid: i64) -> Member {
+        let mut members = self.lock();
+        members.next += 1;
+        let id = members.next;
+        members.others.insert(id, pgid);
+        Member {
+            groups: self.clone(),
+            id,
+        }
+    }
+
+    fn set(&self, groups: BTreeSet<i64>) {
+        self.lock().workers = groups;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Members> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One group in [`Groups`] until it drops.
+#[derive(Debug)]
+pub struct Member {
+    groups: Groups,
+    id: u64,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.groups.lock().others.remove(&self.id);
+    }
+}
+
+/// A resident's human socket: the server thread and the manager thread's end of its inbox.
+struct Humans {
+    desk: Desk,
+    facts: EngineFacts,
+    stopper: Stopper,
+    thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl Drop for Humans {
+    fn drop(&mut self) {
+        self.stopper.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Answers people from inside a check, a verifier's wait or the baseline run before a
+/// dispatch. Checks and verifiers run only once every worker was collected; the baseline
+/// run may have workers running, counted in `running`.
+struct Answering<'b> {
+    desk: &'b Desk,
+    facts: &'b EngineFacts,
+    clock: &'b dyn Clock,
+    running: i64,
+}
+
+impl Pump for Answering<'_> {
+    fn begin(&mut self, conn: &mut Connection) {
+        // A feed that cannot be read now is brought up to date after the step.
+        let _ = self
+            .desk
+            .board()
+            .publish(conn, self.facts, self.clock.now());
+    }
+
+    fn serve(&mut self, conn: &mut Connection, wait: Duration) {
+        if let Some(ticket) = self.desk.next(wait) {
+            let now = self.clock.now();
+            reply(self.desk, self.facts, conn, ticket, self.running, now);
+        }
+    }
+}
+
+/// Answer one action on the manager thread ([`crate::human::handler::Board::answer`]): the
+/// feed shows what
+/// it did before the answer goes out.
+fn reply(
+    desk: &Desk,
+    facts: &EngineFacts,
+    conn: &mut Connection,
+    ticket: Ticket,
+    running: i64,
+    now: f64,
+) {
+    ticket.answer(|req| desk.board().answer(conn, facts, req, running, now));
 }
 
 impl<'a, P: Pool> Resident<'a, P> {
@@ -231,8 +360,124 @@ impl<'a, P: Pool> Resident<'a, P> {
             baseline_retry: None,
             binding_retry: BTreeMap::new(),
             stopping,
+            humans: None,
+            pgids: BTreeMap::new(),
+            groups: Groups::default(),
             _lock: lock,
         })
+    }
+
+    /// The running workers' process groups, kept current after each step.
+    #[must_use]
+    pub fn groups(&self) -> Groups {
+        self.groups.clone()
+    }
+
+    /// The human socket's peer check for this manager (DESIGN.md §2.1): this process's
+    /// uid, pid and home, the foreground rule, and the running workers' groups read
+    /// again on each connection.
+    #[must_use]
+    pub fn peer_check(&self) -> PeerCheck {
+        let groups = self.groups.clone();
+        live_peer_check(HumanCheck::this_manager(), move || groups.current())
+    }
+
+    fn share_groups(&mut self) {
+        let running = &self.running;
+        self.pgids.retain(|id, _| running.contains_key(id));
+        self.groups.set(self.pgids.values().copied().collect());
+    }
+
+    /// Bind the installation's human socket (DESIGN.md §27.12) and answer it from now on:
+    /// queries and streams on the server's threads, actions on this one, between steps
+    /// ([`Self::wait`], [`Self::step`]) and while a check or a verifier runs.
+    ///
+    /// # Errors
+    /// The socket cannot be bound (another manager answers, or its directory is not
+    /// private), its thread cannot start, or the first snapshot cannot be read.
+    pub fn serve_humans(&mut self, opts: ServerOptions) -> Result<()> {
+        let now = self.clock.now();
+        let (handler, desk) = Desk::pair(self.paths.stop_request(), epoch_now);
+        let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        desk.board()
+            .publish(&self.conn, &facts, now)
+            .map_err(|_| Error::Invalid("cannot read the human feed"))?;
+        let server = HumanServer::bind(&self.paths.human_socket(), Arc::new(handler), opts)
+            .map_err(|_| Error::Invalid("cannot bind the human socket"))?;
+        let stopper = server.stopper();
+        let thread = std::thread::Builder::new()
+            .name("orch-human".into())
+            .spawn(move || server.serve())
+            .map_err(|_| Error::Invalid("cannot start the human socket"))?;
+        self.humans = Some(Humans {
+            desk,
+            facts,
+            stopper,
+            thread: Some(thread),
+        });
+        Ok(())
+    }
+
+    /// Wait up to `wait` before the next step, answering every action that arrives
+    /// meanwhile. Without a human socket this only sleeps.
+    pub fn wait(&mut self, wait: Duration) {
+        let Some(humans) = self.humans.as_ref() else {
+            std::thread::sleep(wait);
+            return;
+        };
+        let deadline = Instant::now() + wait;
+        let running = self.running.len() as i64;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(ticket) = humans.desk.next(left) else {
+                return;
+            };
+            let now = self.clock.now();
+            reply(
+                &humans.desk,
+                &humans.facts,
+                &mut self.conn,
+                ticket,
+                running,
+                now,
+            );
+            if left.is_zero() {
+                return;
+            }
+        }
+    }
+
+    /// Answer the actions already waiting, before a step reads the database.
+    fn answer_waiting(&mut self) {
+        let Some(humans) = self.humans.as_ref() else {
+            return;
+        };
+        let running = self.running.len() as i64;
+        while let Some(ticket) = humans.desk.next(Duration::ZERO) {
+            let now = self.clock.now();
+            reply(
+                &humans.desk,
+                &humans.facts,
+                &mut self.conn,
+                ticket,
+                running,
+                now,
+            );
+        }
+    }
+
+    /// Bring the screens' feed up to date after a step. A recorded stop or pause already
+    /// shows as `paused` (`EngineFacts::state`).
+    fn publish(&mut self) {
+        let Some(humans) = self.humans.as_mut() else {
+            return;
+        };
+        humans.facts.lease = humans.desk.board().lease_state();
+        // A feed that cannot be read now is brought up to date after the next step.
+        let _ = humans
+            .desk
+            .board()
+            .publish(&self.conn, &humans.facts, self.clock.now());
     }
 
     #[must_use]
@@ -262,10 +507,13 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// error refuses further dispatch ([`Self::stopping`]); outstanding claims may still
     /// be drained.
     pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
+        self.answer_waiting();
         let result = self.tick(judge);
         if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.stopping = true;
         }
+        self.share_groups();
+        self.publish();
         result
     }
 
@@ -280,8 +528,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             // rather than counted as an infrastructure failure.
             self.mark_full_stop();
         }
+        self.stop_scoped()?;
         let (mut changed, collect_stopped) = self.collect()?;
         self.record_groups()?;
+        self.share_groups();
         for id in self.pool.initialized() {
             if self.running.contains_key(&id) {
                 self.places.gate.record_stable(&id, now);
@@ -356,6 +606,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         if !paused && !runtime::pending_stop(&self.paths) && self.places.gate.may_decide(now) {
             changed |= self.dispatch(&cards)?;
+            // A worker that reported its group at its start is known before the next step.
+            self.record_groups()?;
+            self.share_groups();
         }
         Ok(if changed { Step::Progress } else { Step::Idle })
     }
@@ -370,6 +623,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if groups.is_empty() {
             return Ok(());
         }
+        self.pgids.extend(groups.iter().cloned());
         orch_store::write(&mut self.conn, |tx| {
             groups
                 .iter()
@@ -439,6 +693,35 @@ impl<'a, P: Pool> Resident<'a, P> {
                 now,
             )
         })?;
+        Ok(())
+    }
+
+    /// §11.2: a person's card, offering or vendor stop ends the running attempts it names, as
+    /// a full stop ends them all. The stop is in the store once it was answered.
+    fn stop_scoped(&mut self) -> Result<()> {
+        if self.running.is_empty() {
+            return Ok(());
+        }
+        let stops = read::active_stops(&self.conn)?;
+        for (id, running) in &self.running {
+            if running.claim.stop_requested() {
+                continue;
+            }
+            let job = running.claim.work();
+            let named = stops.iter().any(|s| {
+                let target = s.target.as_deref();
+                match s.scope.as_str() {
+                    "card" => target == Some(job.card.id.as_str()),
+                    "offering" => target == Some(job.offering.id.as_str()),
+                    "vendor" => target == Some(job.offering.model_vendor.as_str()),
+                    _ => false,
+                }
+            });
+            if named {
+                running.claim.request_stop(StopKind::Scoped);
+                self.pool.cancel(id);
+            }
+        }
         Ok(())
     }
 
@@ -527,6 +810,12 @@ impl<'a, P: Pool> Resident<'a, P> {
             let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
             self.places.set_mode(config.mode);
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+            let mut answering = self.humans.as_ref().map(|h| Answering {
+                desk: &h.desk,
+                facts: &h.facts,
+                clock: self.clock,
+                running: 0,
+            });
             let turn = runtime::advance(
                 PhaseContext {
                     paths: &self.paths,
@@ -541,6 +830,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                     judge,
                     places: &mut self.places,
                     delays: &mut self.delays,
+                    pump: answering.as_mut().map(|a| a as &mut dyn Pump),
                 }),
             )?;
             if turn != previous && turn != Turn::Idle {
@@ -582,11 +872,25 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.baseline.as_ref() == Some(&input) {
             return Ok(true);
         }
-        if !runner
-            .run(&self.git, &input.tree, &input.full, true)
-            .is_ok_and(|run| run.usable_baseline())
-            || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree
-        {
+        // People are answered during the baseline run too. Workers may be running: a stop
+        // answered now reaches them at the next step.
+        let mut answering = self.humans.as_ref().map(|h| Answering {
+            desk: &h.desk,
+            facts: &h.facts,
+            clock: self.clock,
+            running: self.running.len() as i64,
+        });
+        let git = &self.git;
+        let usable = super::ports::aside(
+            answering.as_mut().map(|a| a as &mut dyn Pump),
+            &mut self.conn,
+            || {
+                runner
+                    .run(git, &input.tree, &input.full, true)
+                    .is_ok_and(|run| run.usable_baseline())
+            },
+        );
+        if !usable || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree {
             return Ok(false);
         }
         self.baseline = Some(input);

@@ -26,6 +26,8 @@ pub(super) enum StopKind {
     All = 1,
     /// Memory pressure shed the attempt (§17.5).
     Shed = 2,
+    /// A person stopped its card, offering or vendor (§11.2). It ends as a full stop does.
+    Scoped = 3,
 }
 
 impl Claim {
@@ -48,6 +50,7 @@ impl Claim {
         match self.stop.load(Ordering::Acquire) {
             1 => Some(StopKind::All),
             2 => Some(StopKind::Shed),
+            3 => Some(StopKind::Scoped),
             _ => None,
         }
     }

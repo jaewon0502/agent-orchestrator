@@ -984,6 +984,7 @@ pub(super) enum ReviewMode<'a> {
         judge: &'a mut dyn super::ports::LiveJudge,
         places: &'a mut dyn super::places::Admission,
         delays: &'a mut Delays,
+        pump: Option<&'a mut dyn super::ports::Pump>,
     },
 }
 
@@ -994,8 +995,12 @@ pub(super) fn advance(
     c: &crate::model::Card,
     attempt: &str,
     python: Option<&Path>,
-    finish: Option<ReviewMode<'_>>,
+    mut finish: Option<ReviewMode<'_>>,
 ) -> Result<Turn> {
+    let pump = match &mut finish {
+        Some(ReviewMode::Resident { pump, .. }) => pump.take(),
+        _ => None,
+    };
     let PhaseContext {
         paths,
         conn,
@@ -1077,6 +1082,11 @@ pub(super) fn advance(
     };
     let workers = config.as_ref().map_or(&[][..], |c| &c.workers);
     let mut engine = Engine::for_phase(conn, repo, canonical, workers, None, clock);
+    // A shorter-lived engine takes the pump as its own (the object lifetime shrinks).
+    engine.pump = match pump {
+        Some(pump) => Some(pump),
+        None => None,
+    };
     if pending_stop(paths) {
         return Ok(Turn::Idle);
     }
@@ -1099,6 +1109,7 @@ pub(super) fn advance(
                 judge,
                 places,
                 delays,
+                pump: _,
             } => {
                 engine.live_judge = Some(judge);
                 engine.admission = Some(places);

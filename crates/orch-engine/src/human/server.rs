@@ -22,7 +22,7 @@
 //! agent CLI it was found inside (the reference named it). Naming it again needs a contract
 //! change that gives `error.denied` a text argument.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -134,13 +134,31 @@ pub type PeerCheck = Arc<dyn Fn(&UnixStream) -> PeerContext + Send + Sync>;
 /// [`check_human_peer`]. Fails closed: a missing identity or table is `deny`.
 #[must_use]
 pub fn human_peer_check(ck: HumanCheck) -> PeerCheck {
+    let spawned = ck.manager_spawned_pgids.clone();
+    live_peer_check(ck, move || spawned.clone())
+}
+
+/// [`human_peer_check`], asking `spawned` for the manager's spawned process groups on each
+/// connection: workers start and end while the socket serves (the reference's
+/// `spawned_pgids` callback). Its answer replaces `ck.manager_spawned_pgids`.
+#[must_use]
+pub fn live_peer_check(
+    ck: HumanCheck,
+    spawned: impl Fn() -> BTreeSet<i64> + Send + Sync + 'static,
+) -> PeerCheck {
     Arc::new(move |conn: &UnixStream| {
         let ident = match peer_identity(conn.as_fd()) {
             Ok(i) => i,
             Err(e) => return PeerContext::new(None, identity_unavailable(&e)),
         };
         match process_table() {
-            Ok(table) => PeerContext::new(Some(&ident), check_human_peer(&ident, &table, &ck)),
+            Ok(table) => {
+                let ck = HumanCheck {
+                    manager_spawned_pgids: spawned(),
+                    ..ck.clone()
+                };
+                PeerContext::new(Some(&ident), check_human_peer(&ident, &table, &ck))
+            }
             Err(_) => PeerContext::new(
                 Some(&ident),
                 PeerVerdict::deny("process_table_unavailable:ProcessTableError"),
@@ -1941,5 +1959,31 @@ mod tests {
         let peer = human_peer_check(ck)(&a);
         assert_eq!(peer.pid, Some(i64::from(std::process::id())));
         assert!(!peer.reasons.is_empty() || peer.level == PeerLevel::Operate);
+    }
+
+    #[test]
+    fn a_live_peer_check_asks_for_the_spawned_groups_on_each_connection() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        // SAFETY: getpgrp cannot fail.
+        let own = i64::from(unsafe { libc::getpgrp() });
+        let spawned = Arc::new(Mutex::new(BTreeSet::new()));
+        let asked = Arc::clone(&spawned);
+        let check = live_peer_check(
+            HumanCheck {
+                my_uid: i64::from(euid()),
+                // Replaced by what the callback answers.
+                manager_spawned_pgids: [own].into(),
+                ..HumanCheck::default()
+            },
+            move || asked.lock().unwrap().clone(),
+        );
+        let reason = format!("manager_spawned_pgid:pid={},pgid={own}", std::process::id());
+        assert!(!check(&a).reasons.contains(&reason));
+        spawned.lock().unwrap().insert(own);
+        let peer = check(&a);
+        assert_eq!(peer.level, PeerLevel::Deny);
+        assert!(peer.reasons.contains(&reason), "{:?}", peer.reasons);
+        spawned.lock().unwrap().clear();
+        assert!(!check(&a).reasons.contains(&reason));
     }
 }

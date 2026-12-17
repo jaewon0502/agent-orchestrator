@@ -682,10 +682,16 @@ impl Engine<'_> {
             };
             let builds = rules::red_check_builds(c, cards);
             checks.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
-            let outcome = checks.run(&job, place, &builds);
+            // Local checks run aside while the manager thread answers people.
+            let outcome = super::ports::aside(self.pump.as_deref_mut(), self.conn, || {
+                checks.run(&job, place, &builds)
+            });
             let now = self.now();
             checks.save_baselines(self.conn, &c.repo_id, now)?;
-            if super::runtime::pending_stop(checks.paths) {
+            // A stop of the card (or of everything) answered while the checks ran leaves the
+            // card where it is: its result neither moves it nor counts (§11.2).
+            self.refresh_routes()?;
+            if super::runtime::pending_stop(checks.paths) || self.stopped("card", &c.id) {
                 return Ok(());
             }
             match outcome {
