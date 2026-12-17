@@ -3,8 +3,8 @@
 use super::{LinkError, decisions, diagnosis, workflow};
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
-    AnswerChoice, BlueprintRef, ConfirmChallenge, GoalPhase, ParamSpec, Snapshot, TargetRef,
-    TodoItem, TodoKind, UxEventBody as Event,
+    AnswerChoice, BlueprintRef, ConfirmChallenge, ConfirmNeed, ConfirmState, GoalPhase, ParamSpec,
+    Snapshot, TargetRef, TodoItem, TodoKind, UxEventBody as Event,
     ids::{Kind, parse_id},
 };
 use std::sync::Arc;
@@ -673,57 +673,38 @@ pub(super) fn check(
         return Ok(Confirmation::Never);
     }
 
-    // Only lifting a full stop is human-only (§26.4, §27.5); an ordinary queue pause is not.
-    // Trust neither a row's flags nor the reply to lower it while the snapshot shows the stop.
-    let lifts_full_stop = matches!(&r.params, P::Resume { scope, .. } if scope == "all")
-        && (s.engine.stops.iter().any(|stop| stop.scope == "all")
-            || row.is_some_and(|(i, _)| i.kind == TodoKind::ResumeAll));
-    Ok(
-        if r.action.always_human_only()
-            || specs.iter().flatten().any(|a| a.human_only)
-            || lifts_full_stop
-            || matches!(&r.params, P::Se4Decide { decision, .. } if decision != "reject")
-        {
-            Confirmation::Human
-        } else if specs.iter().flatten().any(|a| a.needs_confirm)
-            || (matches!(r.params, P::OneWayApprove { .. })
-                && row.is_some_and(|(i, _)| i.kind == TodoKind::Unhold))
-            || matches!(
-                r.params,
-                P::Se4Decide { .. }
-                    | P::GoalSetApprovalMode { .. }
-                    | P::OfferingEnable { .. }
-                    | P::OfferingDisable { .. }
-                    | P::HoldSkipCard { .. }
-                    | P::LandingApply { .. }
-                    | P::UndoGoal { .. }
-                    | P::UndoLastMerge { .. }
-                    | P::BlueprintCancel {}
-                    | P::ArenaPick { .. }
-                    | P::ArenaDropGraft { .. }
-            )
-            || confirm_modal(&r.params)
-        {
-            Confirmation::Required
-        } else {
-            Confirmation::Optional
-        },
-    )
+    // The snapshot can establish a minimum even when the row omits its flags.
+    // The settings query supplies option-specific information later (§23.3).
+    let state = ConfirmState {
+        lifts_full_stop: matches!(&r.params, P::Resume { scope, .. } if scope == "all")
+            && (s.engine.stops.iter().any(|stop| stop.scope == "all")
+                || row.is_some_and(|(i, _)| i.kind == TodoKind::ResumeAll)),
+        releases_one_way_hold: row.is_some_and(|(i, _)| i.kind == TodoKind::Unhold),
+        ..ConfirmState::default()
+    };
+    Ok(minimum_confirmation(&r.params, state, &specs))
 }
 
-/// §27.5 'no (confirm modal)': these actions always need a confirmation, whatever a row or
-/// menu says. Until this table lives in the contract beside `ActionKind::always_human_only`,
-/// keep it in step by hand. A separate predicate, so the rule is testable without a valid
-/// request and other confirmation lists in `check` may overlap it.
-fn confirm_modal(params: &P) -> bool {
-    matches!(
-        params,
-        P::GoalSetApprovalMode { .. }
-            | P::SettingsSetList { .. }
-            | P::SettingsPin { .. }
-            | P::OfferingEnable { .. }
-            | P::OfferingDisable { .. }
-    )
+/// A row, menu or diagnostic action can raise the contract minimum (§27.5).
+fn minimum_confirmation(
+    params: &P,
+    state: ConfirmState,
+    specs: &[Option<&ActionSpec>],
+) -> Confirmation {
+    let mut need = params.confirm_need(state);
+    for spec in specs.iter().flatten() {
+        if spec.human_only {
+            return Confirmation::Human;
+        }
+        if spec.needs_confirm {
+            need = need.max(ConfirmNeed::Enter);
+        }
+    }
+    match need {
+        ConfirmNeed::None => Confirmation::Optional,
+        ConfirmNeed::Enter => Confirmation::Required,
+        ConfirmNeed::HumanOnly => Confirmation::Human,
+    }
 }
 
 #[cfg(test)]
@@ -776,6 +757,51 @@ mod tests {
     }
 
     #[test]
+    fn neutral_settings_require_confirmation_without_menu_flags() {
+        let params = P::SettingsSet {
+            key: SettingKey::UiMouse,
+            value: orch_contract::Scalar::Bool(false),
+        };
+        let minimum = minimum_confirmation(&params, ConfirmState::default(), &[]);
+        assert!(matches!(minimum, Confirmation::Required));
+        assert!(!minimum.allows(&reply(None)));
+        assert!(minimum.allows(&reply(Some(false))));
+    }
+
+    #[test]
+    fn run_mode_needs_a_human_before_reading_setting_options() {
+        let snapshot = orch_mock::MockEngine::load("settings_default")
+            .unwrap()
+            .scenario_start();
+        let request = ActionRequest {
+            request_id: "run-mode".into(),
+            action: ActionKind::SettingsSet,
+            params: P::SettingsSet {
+                key: SettingKey::RunMode,
+                value: orch_contract::Scalar::Str("unattended".into()),
+            },
+            item_id: None,
+            target: None,
+            expect: orch_contract::Expect {
+                snapshot_seq: Some(snapshot.seq),
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        let ordinary: ActionSpec = serde_json::from_value(json!({
+            "action":"settings_set","label":{"key":"action.settings_set.label"},
+            "key":"enter","human_only":false,"needs_confirm":true,"destructive":false
+        }))
+        .unwrap();
+        let minimum = check(&snapshot, &request, Some(&ordinary)).unwrap();
+        assert!(matches!(minimum, Confirmation::Human));
+        assert!(!minimum.allows(&reply(None)));
+        assert!(!minimum.allows(&reply(Some(false))));
+        assert!(minimum.allows(&reply(Some(true))));
+    }
+
+    #[test]
     fn section_27_5_confirm_modal_actions_cannot_skip_their_confirmation() {
         for params in [
             P::GoalSetApprovalMode {
@@ -798,17 +824,18 @@ mod tests {
             },
         ] {
             let op = params.action();
-            // A confirm modal, not a human-only one.
-            assert!(confirm_modal(&params) && !op.always_human_only(), "{op:?}");
-            // `check` maps the predicate to `Required`: a reply that skips the challenge is
-            // refused, an ordinary challenge is accepted.
-            assert!(!Confirmation::Required.allows(&reply(None)), "{op:?}");
-            assert!(Confirmation::Required.allows(&reply(Some(false))), "{op:?}");
+            let minimum = minimum_confirmation(&params, ConfirmState::default(), &[]);
+            assert!(matches!(minimum, Confirmation::Required), "{op:?}");
+            assert!(!minimum.allows(&reply(None)), "{op:?}");
+            assert!(minimum.allows(&reply(Some(false))), "{op:?}");
         }
         let plain = P::Pause {
             scope: "all".into(),
             target: None,
         };
-        assert!(!confirm_modal(&plain));
+        assert!(matches!(
+            minimum_confirmation(&plain, ConfirmState::default(), &[]),
+            Confirmation::Optional
+        ));
     }
 }

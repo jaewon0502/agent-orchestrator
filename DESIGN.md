@@ -2810,7 +2810,7 @@ ML 목표의 구동 증거 블록 예:
 
 | 항목 종류(`TodoKind`, §27.4) | 칸 | 기본 동작 키 | v4 대응 |
 |---|---|---|---|
-| `resume_all`, `resume_pause`, `resume_scope` | 지금 결정 | `Enter` 재개(전체 정지 해제는 사람 전용 확인, 범위 정지는 v4 규칙대로, §27.5). 정본 무결성 어긋남으로 멈춘 병합 큐도 정지 항목으로 뜨고, 다시 돌리기는 전체 정지 해제처럼 사람 전용 확인이다(§24.2 1번) | v4 같은 이름 |
+| `resume_all`, `resume_pause`, `resume_scope` | 지금 결정 | `Enter` 재개(전체 정지 해제는 사람 전용 확인, 범위 정지·큐 일시정지 해제는 확인 없음, §27.5). 정본 무결성 어긋남으로 멈춘 병합 큐도 정지 항목으로 뜨고, 다시 돌리기는 전체 정지 해제처럼 사람 전용 확인이다(§24.2 1번) | v4 같은 이름 |
 | `unhold`(3회 실패·`blocked`·`human_undo`·`one_way`) | 지금 결정 | `Enter` 3탭 진단(§25.5). `one_way`(사람이 붙잡은 되돌리기 어려운 변경)는 3연속 보류가 아니라서 풀기(다시 병합 대기열로, `one_way_approve{card_id}`)가 보통 확인 모달(`Enter`)이고 사람 전용이 아니다 | v4 `unhold` |
 | `unhold` + `premise_report`(전제 재점검 뒤 3연속 보류) | 지금 결정 | `Enter` 재계획 받기(`hold_accept_replan{card_id}`, 사람 전용 확인), `d` 3탭 진단 | `unhold`의 새 변형(`U54`) |
 | `package_request` | 지금 결정 | `Enter` 승인, `x` 거절, `d` 자세히 | 새 항목 |
