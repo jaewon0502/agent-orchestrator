@@ -6,10 +6,13 @@
 //! through the reference (`tests/parity/events_driver.py`) on another, and compares each
 //! result, every stored row as text and the id counters. A fixed list of Unicode payloads
 //! (Korean text, NFKC forms, format and private-use characters, line separators, Korean
-//! keys) is compared the same way. It also checks that the kind, level and subject lists
-//! are the reference's. The port's intentional departures from the reference
-//! (`departures`) are asserted with the port's own answer, and the reference gets the
-//! payloads with those values already masked, so the rest compares exactly.
+//! keys) is compared the same way. Payloads with two keys that are stored as the same key
+//! are refused here; the driver does not emit them, and reports what the reference would
+//! have stored, which for some depends on the order of the keys. It also checks that the
+//! kind, level and subject lists are the reference's. The port's intentional departures
+//! from the reference (`departures`) are asserted with the port's own answer, and the
+//! reference gets the payloads with those values already masked, so the rest compares
+//! exactly.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
@@ -125,9 +128,11 @@ fn value(rng: &mut Rng, depth: u32) -> Value {
 fn object(rng: &mut Rng, depth: u32) -> Map<String, Value> {
     let mut m = Map::new();
     for _ in 0..rng.below(4) {
-        let key = match rng.below(4) {
+        let key = match rng.below(5) {
             0 => (*rng.pick(&["password", "Token", "api_key", "secret"])).to_string(),
             1 => text(rng),
+            // Keys that are stored as the same key "k".
+            2 => (*rng.pick(&["k", "k\x01", "\x1b[0mk"])).to_string(),
             _ => (*rng.pick(&["target", "reason", "attempts", "since"])).to_string(),
         };
         m.insert(key, value(rng, depth));
@@ -209,6 +214,7 @@ fn emit_here(conn: &mut orch_store::Connection, case: &[Value]) -> Value {
     .expect("the store works");
     match (id, refused) {
         (Some(id), _) => json!(id),
+        (None, Some(EmitError::KeyCollision)) => json!("collision"),
         (None, _) => json!("error"),
     }
 }
@@ -271,7 +277,7 @@ fn departures() -> Vec<(&'static str, &'static str, Value, Value)> {
 fn departures_from_the_reference_give_the_ports_answer() {
     for (id, reason, payload, port) in departures() {
         let payload = payload.as_object().expect("an object");
-        let stored = events::clean_payload(payload);
+        let stored = events::clean_payload(payload).expect("no key collision");
         assert_eq!(stored, port, "{id}: {reason}");
     }
 }
@@ -310,10 +316,11 @@ fn with_departures(value: &Value) -> Value {
     }
 }
 
-#[test]
-fn emit_matches_the_reference() {
-    let mut rng = Rng(0x00e7_e275_2026);
-    let script = cases(&mut rng);
+/// Store the cases (a JSON list, sent to the reference as it is written when
+/// `apply_departures` is false so key order stays untouched) here and through the
+/// reference, and compare each result, every stored row and the id counters.
+fn compare_with(cases: &str, apply_departures: bool) -> (Vec<Value>, Vec<Value>) {
+    let script: Vec<Value> = serde_json::from_str(cases).expect("cases");
     let dir = tempfile::tempdir().expect("a temp dir");
     let here = dir.path().join("rust.db");
     let mut conn = orch_store::open(&here).expect("open");
@@ -324,24 +331,32 @@ fn emit_matches_the_reference() {
         .collect();
     drop(conn);
 
-    let sent: Vec<Value> = script
-        .iter()
-        .map(|c| {
-            let mut c = c.clone();
-            c[3] = with_departures(&c[3]);
-            c
-        })
-        .collect();
-    let want = reference(
-        &dir.path().join("python.db"),
-        &serde_json::to_string(&sent).expect("cases"),
-    );
-    let results = want["results"].as_array().expect("results");
-    for (i, (g, w)) in got.iter().zip(results).enumerate() {
+    let sent_owned;
+    let sent_cases = if apply_departures {
+        let sent: Vec<Value> = script
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                c[3] = with_departures(&c[3]);
+                c
+            })
+            .collect();
+        sent_owned = serde_json::to_string(&sent).expect("cases");
+        sent_owned.as_str()
+    } else {
+        cases
+    };
+    let want = reference(&dir.path().join("python.db"), sent_cases);
+    let results = want["results"].as_array().expect("results").clone();
+    for (i, (g, w)) in got.iter().zip(&results).enumerate() {
+        let w = if w.get("collision").is_some() {
+            &json!("collision")
+        } else {
+            w
+        };
         assert_eq!(g, w, "case {i}: {}", script[i]);
     }
-    assert!(got.iter().any(|r| r == "error"), "some cases are refused");
-    assert!(got.iter().any(|r| r != "error"), "some cases are stored");
+    assert_eq!(got.len(), results.len());
 
     let (events_here, counters_here) = rows(&here);
     let events_there = want["rows"].as_array().expect("rows");
@@ -355,6 +370,61 @@ fn emit_matches_the_reference() {
     }
     assert_eq!(events_here, want["rows"]);
     assert_eq!(counters_here, want["counters"]);
+    (got, results)
+}
+
+fn compare(cases: &str) -> (Vec<Value>, Vec<Value>) {
+    compare_with(cases, false)
+}
+
+#[test]
+fn emit_matches_the_reference() {
+    let mut rng = Rng(0x00e7_e275_2026);
+    let script = cases(&mut rng);
+    let (got, _) = compare_with(&serde_json::to_string(&script).expect("cases"), true);
+    assert!(got.iter().any(|r| r == "error"), "some cases are refused");
+    assert!(got.iter().any(|r| r == "collision"), "some keys collide");
+    assert!(
+        got.iter()
+            .any(|r| r.as_str().is_some_and(|id| id.starts_with('E'))),
+        "some cases are stored"
+    );
+}
+
+#[test]
+fn keys_stored_alike_are_refused_whatever_their_order() {
+    let token = |c: &str| format!("ghp_{}", c.repeat(36));
+    let long = |n: usize| "x".repeat(n);
+    let payloads = [
+        // The same keys and values in two orders: the reference would store {"k": 2} for
+        // the first and {"k": 1} for the second.
+        r#"{"k\u0001": 1, "k": 2}"#.to_string(),
+        r#"{"k": 2, "k\u0001": 1}"#.to_string(),
+        format!(r#"{{"{}": 1, "{}": 2}}"#, long(1001), long(1002)),
+        format!(r#"{{"{}": 1, "{}": 2}}"#, token("a"), token("b")),
+        r#"{"a": [0, {"k": 1, "\u001b[0mk": 2}]}"#.to_string(),
+        r#"{"a": {"b": {"k\u0001": 1, "k": 2}}}"#.to_string(),
+        // Alike to the eye, but still different keys once masked, cleaned and cut: stored.
+        r#"{"k": 1, "K": 2, "k ": 3, "<k>": 4}"#.to_string(),
+        format!(r#"{{"{}": 1, "{}": 2}}"#, long(999), long(1000)),
+        // Masked before it is cleaned, so the first keeps "bbbb" after the token's marker.
+        format!(r#"{{"{}\u0001bbbb": 1, "{}": 2}}"#, token("a"), token("a")),
+        "{}".to_string(),
+    ];
+    let cases: Vec<String> = payloads
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!(r#"["paused", "info", {{}}, {p}, {i}.0]"#))
+        .collect();
+    let (got, want) = compare(&format!("[{}]", cases.join(", ")));
+    let collisions = got.iter().take_while(|r| *r == "collision").count();
+    assert_eq!(collisions, 6, "{got:?}");
+    assert_eq!(
+        &got[6..],
+        &[json!("E1"), json!("E2"), json!("E3"), json!("E4")]
+    );
+    assert_eq!(want[0], json!({"collision": {"k": 2}}));
+    assert_eq!(want[1], json!({"collision": {"k": 1}}));
 }
 
 #[test]
@@ -396,7 +466,7 @@ fn unicode_cases() -> Vec<Value> {
         json!({"long": "가".repeat(1001), "edge": "가".repeat(1000)}),
         // NFKC turns the ligature into two letters, so the string passes the cap.
         json!({"ligature": format!("{}\u{fb01}", "가".repeat(999))}),
-        // Two keys that clean to the same text: the later one's value stays.
+        // Two keys that clean to the same text via NFKC are refused with KeyCollision.
         json!({"key": 1, "\u{ff4b}\u{ff45}\u{ff59}": 2}),
         json!({"msg": format!("토큰 ghp_{} 끝", "a".repeat(36))}),
         json!({"paths": ["문서/메모.txt", ["ㄱㅏ"]], "n": 3}),
@@ -422,31 +492,23 @@ fn unicode_cases() -> Vec<Value> {
 #[test]
 fn unicode_payloads_match_the_reference() {
     let script = unicode_cases();
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let here = dir.path().join("rust.db");
-    let mut conn = orch_store::open(&here).expect("open");
-    orch_store::migrate(&mut conn).expect("migrate");
-    let got: Vec<Value> = script
-        .iter()
-        .map(|c| emit_here(&mut conn, c.as_array().expect("a case")))
-        .collect();
-    drop(conn);
-    let want = reference(
-        &dir.path().join("python.db"),
-        &serde_json::to_string(&script).expect("cases"),
+    let (got, want) = compare(&serde_json::to_string(&script).expect("cases"));
+    assert!(
+        got.iter().all(|r| r != "error"),
+        "no unexpected error: {got:?}"
     );
-    let results = want["results"].as_array().expect("results");
-    for (i, (g, w)) in got.iter().zip(results).enumerate() {
-        assert_eq!(g, w, "case {i}: {}", script[i]);
-    }
-    assert!(got.iter().all(|r| r != "error"), "every case is stored");
-    let (events_here, counters_here) = rows(&here);
-    assert_eq!(events_here, want["rows"]);
-    assert_eq!(counters_here, want["counters"]);
-    let first: Value =
-        serde_json::from_str(events_here[0][6].as_str().expect("payload text")).expect("JSON");
+    assert_eq!(got[6], json!("collision"));
+    assert_eq!(want[6], json!({"collision": {"key": 2}}));
+    assert!(
+        got.iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 6)
+            .all(|(_, r)| r.as_str().is_some_and(|id| id.starts_with('E'))),
+        "all non-colliding unicode cases are stored: {got:?}"
+    );
+    let stored = events::clean_payload(script[0][3].as_object().expect("obj")).expect("clean");
     assert_eq!(
-        first["why"],
+        stored["why"],
         "카드 제목 \u{2039}b\u{203a}굵게\u{2039}/b\u{203a}"
     );
 }

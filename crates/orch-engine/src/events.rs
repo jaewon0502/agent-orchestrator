@@ -7,8 +7,15 @@
 //! control, format and private-use characters dropped, NFKC applied, `<` and `>` turned
 //! into `‹` and `›`, and each string cut to [`PAYLOAD_STR_MAX`] characters. Subject ids are
 //! read with ASCII digits only, where the reference's `\d` also takes other scripts' digits.
+//!
+//! Two keys of one payload object can be stored as the same key once they are masked and
+//! cleaned (`"k\u{1}"` and `"k"`, `"key"` and `"\u{ff4b}\u{ff45}\u{ff59}"`, two different
+//! tokens, two long keys cut alike). The reference then keeps the value of whichever comes
+//! later in its dict's order, so what it stores depends on the order the caller built the
+//! payload in, which a [`Map`] here does not keep. [`emit`] refuses such a payload
+//! ([`EmitError::KeyCollision`]) rather than store a value the reference might not have.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use orch_store::StoreError;
@@ -115,6 +122,8 @@ pub enum EmitError {
     /// A subject key outside [`ID_SUBJECTS`] and [`NAME_SUBJECTS`], or a value of the wrong
     /// shape for its key (the key is named; the value is not).
     BadSubject(String),
+    /// Two keys of one payload object that are stored as the same key (see the module notes).
+    KeyCollision,
     Store(StoreError),
 }
 
@@ -123,6 +132,7 @@ impl fmt::Display for EmitError {
         match self {
             Self::UnknownKind(k) => write!(f, "unknown event kind {k:?}"),
             Self::BadSubject(k) => write!(f, "bad event subject {k:?}"),
+            Self::KeyCollision => f.write_str("two event payload keys clean to the same key"),
             Self::Store(e) => write!(f, "{e}"),
         }
     }
@@ -186,8 +196,8 @@ fn clean_string(text: &str) -> String {
     text
 }
 
-/// `events._clean` (strings and keys cleaned and cut). Keys come in order, so when two keys
-/// clean to the same text the later one's value stays, as in the reference.
+/// `events._clean` (strings and keys cleaned and cut). [`clean_payload`] has already refused
+/// a payload with two keys that clean to the same text.
 fn clean(value: &Value) -> Value {
     match value {
         Value::String(s) => Value::String(clean_string(s)),
@@ -203,10 +213,33 @@ fn clean(value: &Value) -> Value {
     }
 }
 
+/// Refuse a value in which two keys of one object are stored as the same key: masked, then
+/// cleaned and cut, as [`clean_payload`] stores keys.
+fn check_keys(value: &Value) -> Result<(), EmitError> {
+    match value {
+        Value::Object(map) => {
+            let mut stored = HashSet::with_capacity(map.len());
+            for (k, v) in map {
+                if !stored.insert(clean_string(&redact::redact(k))) {
+                    return Err(EmitError::KeyCollision);
+                }
+                check_keys(v)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => items.iter().try_for_each(check_keys),
+        _ => Ok(()),
+    }
+}
+
 /// The payload as [`emit`] stores it: secrets masked, then every string cleaned and cut.
-#[must_use]
-pub fn clean_payload(payload: &Map<String, Value>) -> Value {
-    clean(&redact::redact_obj(&Value::Object(payload.clone())))
+///
+/// # Errors
+/// [`EmitError::KeyCollision`] for a payload with two keys stored as the same key.
+pub fn clean_payload(payload: &Map<String, Value>) -> Result<Value, EmitError> {
+    let payload = Value::Object(payload.clone());
+    check_keys(&payload)?;
+    Ok(clean(&redact::redact_obj(&payload)))
 }
 
 /// Store one event in the caller's transaction and return its id ("E1", ...), so a state
@@ -227,7 +260,7 @@ pub fn emit(
         return Err(EmitError::UnknownKind(kind.to_string()));
     }
     check_subjects(subjects)?;
-    let body = clean_payload(payload);
+    let body = clean_payload(payload)?;
     Ok(write::insert_event(
         tx,
         &NewEvent {

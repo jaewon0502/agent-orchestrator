@@ -1,7 +1,7 @@
 {
-  "about": "Landing on the person's main with two uncommitted files: the goal planned main, [2] main asks the ordinary Enter modal, the fast-forward is refused because the work tree is dirty, so the engine lands on orch/G3 instead in the same apply, the landing item goes and the banner says why; main is never touched. Whether main is checked out is not shown: FolderInfo has no current-branch field, and the dirty files matter only when it is (DESIGN.md §25.6 landing table, main row).",
+  "about": "Landing on the person's default branch (target main; the branch is named master here) with two uncommitted files: the goal planned main, [2] main asks the ordinary Enter modal, which names master as the person's text, the fast-forward is refused because the work tree is dirty, so the engine lands on orch/G3 instead in the same apply, the landing item goes and the banner says why; master is never touched. Whether master is checked out is not shown: FolderInfo has no current-branch field, and the dirty files matter only when it is (DESIGN.md §25.6 landing table, main row).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -715,7 +715,14 @@
             "args": {
               "commits": 9
             },
-            "text_args": {}
+            "text_args": {
+              "branch": {
+                "text": "master",
+                "origin": "human",
+                "tainted": false,
+                "truncated": false
+              }
+            }
           },
           "human_only": false,
           "expires_at": 1765400152.0
@@ -1528,7 +1535,7 @@
     "folder": {
       "path_display": "/work/demo",
       "kind": "git",
-      "default_branch": "main",
+      "default_branch": "master",
       "dirty_files": 2,
       "manifests": [
         "package.json"

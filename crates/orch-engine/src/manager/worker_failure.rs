@@ -144,7 +144,11 @@ impl Engine<'_> {
             work::set_attempt_end_mark(tx, id, &json!(mark))
         })?;
         let handoff = self.end_handoff(c, id, &mark, false)?;
-        let all = self.offerings.iter().chain(self.verifiers);
+        let all = self
+            .offerings
+            .iter()
+            .chain(self.verifiers)
+            .chain(self.all_offerings);
         write(self.conn, |tx| {
             failure.apply_route(tx, used, all, now)?;
             let source = if failure == WorkerFailure::PolicyBlock {

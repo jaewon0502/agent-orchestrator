@@ -363,12 +363,17 @@ impl Engine<'_> {
         }
         // A worker the manager ended may report the kill as a failure; it is never the
         // card's fault (§11.2, §17.5), as the reference treats an external stop.
+        // Preserve critical/route failures (leaks, auth, drift, quota) that a stop
+        // cannot manufacture and that already happened before the stop took effect.
         if let Some(kind) = claim.stop_kind() {
             match result {
                 WorkResult::Stopped { tree } => {
                     return self.finish_stopped(card, &a.id, job.base_sha, tree, kind);
                 }
-                WorkResult::Infra(_) | WorkResult::Failed(_) => {
+                WorkResult::Infra(
+                    WorkerFailure::Transient | WorkerFailure::Timeout | WorkerFailure::Snapshot,
+                )
+                | WorkResult::Failed(_) => {
                     return self.finish_stopped(card, &a.id, job.base_sha, None, kind);
                 }
                 _ => {}
