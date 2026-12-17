@@ -2,8 +2,8 @@
 //! (`src/orch/control/schema.py`, `snapshot.py`): concurrency-key names, one `policy.toml`
 //! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses or only
 //! TOML 1.1 allows, one `aliases.toml` with one `routes.toml` read and resolved into
-//! offerings, one `hosts.toml`, whole bundles with the checks `orch policy apply` adds, and
-//! the diff and hash of two bundles.
+//! offerings, one `hosts.toml`, whole bundles with the checks `orch policy apply` adds, the
+//! diff and hash of two bundles, and control folders on disk read and prepared for an apply.
 //!
 //! The driver (`tests/parity/policy_driver.py`) builds seeded cases and prints each with the
 //! reference's answer. The engine holds no sentence, so this test words each problem the
@@ -163,6 +163,15 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
 ];
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
+    let departures: Vec<Value> = DEPARTURES
+        .iter()
+        .map(|d| json!({ "file": d.1, "text": d.2 }))
+        .collect();
+    run_driver(&json!({ "departures": departures }))
+});
+
+/// The driver's answer to `input`, sent on its standard input.
+fn run_driver(input: &Value) -> Value {
     let root: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut child = Command::new("python3")
         .arg("-I")
@@ -173,16 +182,12 @@ static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
         .stderr(Stdio::piped())
         .spawn()
         .expect("python3 must be on PATH for the parity test");
-    let departures: Vec<Value> = DEPARTURES
-        .iter()
-        .map(|d| json!({ "file": d.1, "text": d.2 }))
-        .collect();
     child
         .stdin
         .take()
         .expect("stdin")
-        .write_all(json!({ "departures": departures }).to_string().as_bytes())
-        .expect("the driver reads the departures");
+        .write_all(input.to_string().as_bytes())
+        .expect("the driver reads its input");
     let out = child.wait_with_output().expect("the driver runs");
     assert!(
         out.status.success(),
@@ -190,7 +195,7 @@ static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).expect("the driver prints JSON")
-});
+}
 
 fn s(v: &Value) -> &str {
     v.as_str().expect("a string")
@@ -420,6 +425,17 @@ fn ko(p: &Problem) -> String {
              맞추세요(§8.4)",
             models[0], models[1], vendors[0], vendors[1]
         ),
+        ProblemKind::DirMissing => "폴더가 없습니다. `orch init`으로 만들 수 있습니다".to_string(),
+        ProblemKind::Symlink => "심볼릭 링크는 쓸 수 없습니다".to_string(),
+        ProblemKind::NotDir => "폴더가 아닙니다".to_string(),
+        ProblemKind::NotOwned => "다른 사용자 소유입니다. 내 계정 소유여야 합니다".to_string(),
+        ProblemKind::WritableByOthers => {
+            "그룹이나 다른 사용자가 쓸 수 있습니다. chmod go-w 로 고치세요".to_string()
+        }
+        ProblemKind::CannotOpen { errno } => format!("열 수 없습니다 ({})", strerror(*errno)),
+        ProblemKind::NotRegularFile => "일반 파일이 아닙니다".to_string(),
+        ProblemKind::TooLarge { max_kib } => format!("너무 큽니다 ({max_kib}KiB 이하)"),
+        ProblemKind::NotUtf8 => "UTF-8 글이 아닙니다".to_string(),
         ProblemKind::NoCrossVerifier { offering, model } => format!(
             "{offering}({model})와 모델이 다른 verify offering이 없습니다. 같은 모델의 판정은 \
              병합 조건(다른 모델의 PASS, 결정 3)을 채우지 못하니 roles.verify에 다른 모델을 \
@@ -1035,4 +1051,344 @@ fn diffs_and_hashes_match_the_reference() {
         autojunk >= 20,
         "{autojunk} cases where difflib's autojunk changes the diff"
     );
+}
+
+/// The C library's message for `errno`, as Python's `OSError.strerror` gives it.
+fn strerror(errno: i32) -> String {
+    let text = std::io::Error::from_raw_os_error(errno).to_string();
+    text.rsplit_once(" (os error ")
+        .map_or_else(|| text.clone(), |(message, _)| message.to_string())
+}
+
+/// The Python exception class the reference raises for `e`.
+fn py_error_name(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::NotADirectory => "NotADirectoryError",
+        std::io::ErrorKind::PermissionDenied => "PermissionError",
+        std::io::ErrorKind::NotFound => "FileNotFoundError",
+        _ => "OSError",
+    }
+}
+
+const GOOD_FOLDER: [(&str, &str); 6] = [
+    (sc::POLICY, ""),
+    // Written by folder_routes.
+    (sc::ROUTES, ""),
+    (sc::HOSTS, "[hosts.mac]\nkind = \"mac\"\n"),
+    (
+        sc::ALIASES,
+        "[harness.claude.opus]\nmodel = \"claude-opus-5-5\"\nvendor = \"anthropic\"\n\
+         [harness.agy.gpro]\nmodel = \"gemini-3-pro\"\nvendor = \"google\"\n",
+    ),
+    ("rubrics/default.md", "판정 기준\n"),
+    ("rubrics/strict.md", "더 엄격하게\n"),
+];
+
+/// `routes.toml` with one offering a role, `verify_model` for verify.
+fn folder_routes(verify: &str) -> String {
+    rt::ROLE_NAMES
+        .iter()
+        .map(|role| {
+            let (harness, route, model) = if *role == "verify" && verify == "gpro" {
+                ("agy", "google_plan", "gpro")
+            } else {
+                ("claude", "claude_plan", "opus")
+            };
+            format!(
+                "[roles.{role}]\nofferings = [{{ harness = \"{harness}\", route = \"{route}\", model = \"{model}\" }}]\n"
+            )
+        })
+        .collect()
+}
+
+/// One control folder the test makes, read as `other_owner` or as its owner.
+struct Folder {
+    name: &'static str,
+    path: PathBuf,
+    other_owner: bool,
+    last: Option<Files>,
+}
+
+/// Puts every mode the test took away back, so the temporary folder can be removed.
+struct Restore(Vec<PathBuf>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        for path in &self.0 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+fn put(path: &Path, bytes: impl AsRef<[u8]>, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, bytes).expect("write a test file");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+fn make_dir(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(path).expect("make a test folder");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// A folder the schema and the apply checks take; its files.
+fn good_folder(dir: &Path) -> Files {
+    make_dir(dir, 0o755);
+    make_dir(&dir.join("rubrics"), 0o755);
+    let mut files = Files::new();
+    for (name, text) in GOOD_FOLDER {
+        let text = if name == sc::ROUTES {
+            folder_routes("gpro")
+        } else {
+            text.to_string()
+        };
+        put(&dir.join(name), &text, 0o644);
+        files.insert(name.to_string(), text);
+    }
+    files
+}
+
+fn folders(root: &Path, restore: &mut Restore) -> Vec<Folder> {
+    use std::os::unix::fs::symlink;
+    let mut out = Vec::new();
+    let mut add = |name: &'static str, path: PathBuf, other_owner: bool, last: Option<Files>| {
+        out.push(Folder {
+            name,
+            path,
+            other_owner,
+            last,
+        });
+    };
+    let good = root.join("good");
+    let files = good_folder(&good);
+    for (name, bytes) in [
+        ("commander.toml", "x = 1\n"),
+        (".DS_Store", ""),
+        ("policy.toml~", ""),
+    ] {
+        put(&good.join(name), bytes, 0o644);
+    }
+    make_dir(&good.join("notes"), 0o755);
+    put(&good.join("rubrics/.hidden.md"), "", 0o644);
+    put(&good.join("rubrics/readme.txt"), "", 0o644);
+    make_dir(&good.join("rubrics/old"), 0o755);
+    add("good", good.clone(), false, None);
+    add(
+        "good, the same applied",
+        good.clone(),
+        false,
+        Some(files.clone()),
+    );
+    let mut older = files.clone();
+    older.insert(sc::POLICY.into(), "# 예전 정책\n".into());
+    older.insert("rubrics/gone.md".into(), "지운 루브릭\n".into());
+    older.remove("rubrics/strict.md");
+    add("good, another applied", good.clone(), false, Some(older));
+    add("good, another user's", good.clone(), true, None);
+    add("missing", root.join("missing"), false, None);
+    add(
+        "missing, untidy path",
+        root.join("./missing//"),
+        false,
+        None,
+    );
+    add("through a file", good.join("policy.toml/sub"), false, None);
+    put(&root.join("plain"), "", 0o644);
+    add("a file", root.join("plain"), false, None);
+    symlink(&good, root.join("link")).expect("symlink");
+    add("a link", root.join("link"), false, None);
+
+    let loose = root.join("loose");
+    good_folder(&loose);
+    make_dir(&loose, 0o775);
+    add("writable folder", loose, false, None);
+    let loose = root.join("loose-files");
+    good_folder(&loose);
+    put(&loose.join(sc::POLICY), "", 0o666);
+    put(&loose.join(sc::ALIASES), "", 0o620);
+    make_dir(&loose.join("rubrics"), 0o757);
+    add("writable files", loose, false, None);
+
+    let linked = root.join("links-inside");
+    good_folder(&linked);
+    std::fs::remove_file(linked.join(sc::POLICY)).expect("rm");
+    symlink(good.join(sc::POLICY), linked.join(sc::POLICY)).expect("symlink");
+    std::fs::remove_file(linked.join("rubrics/default.md")).expect("rm");
+    symlink(
+        good.join("rubrics/default.md"),
+        linked.join("rubrics/default.md"),
+    )
+    .expect("symlink");
+    // Links to what would otherwise be ignored are refused too.
+    symlink(good.join("notes"), linked.join("notes")).expect("symlink");
+    symlink(
+        good.join("rubrics/readme.txt"),
+        linked.join("rubrics/readme.txt"),
+    )
+    .expect("symlink");
+    add("links inside", linked, false, None);
+    let linked = root.join("rubrics-link");
+    good_folder(&linked);
+    std::fs::remove_dir_all(linked.join("rubrics")).expect("rm");
+    symlink(good.join("rubrics"), linked.join("rubrics")).expect("symlink");
+    add("rubrics a link", linked, false, None);
+    let odd = root.join("rubrics-file");
+    good_folder(&odd);
+    std::fs::remove_dir_all(odd.join("rubrics")).expect("rm");
+    put(&odd.join("rubrics"), "", 0o644);
+    add("rubrics a file", odd, false, None);
+
+    let odd = root.join("specials");
+    good_folder(&odd);
+    std::fs::remove_file(odd.join(sc::ROUTES)).expect("rm");
+    let made = Command::new("mkfifo")
+        .arg(odd.join(sc::ROUTES))
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success());
+    std::fs::remove_file(odd.join(sc::HOSTS)).expect("rm");
+    make_dir(&odd.join(sc::HOSTS), 0o755);
+    add("a FIFO and a folder for files", odd, false, None);
+    let odd = root.join("sizes");
+    good_folder(&odd);
+    let limit = usize::try_from(sn::MAX_FILE_BYTES).expect("small");
+    put(&odd.join(sc::ALIASES), "#".repeat(limit + 1), 0o644);
+    put(&odd.join("rubrics/default.md"), "a".repeat(limit), 0o644);
+    add("sizes", odd, false, None);
+    let odd = root.join("encodings");
+    good_folder(&odd);
+    put(&odd.join(sc::POLICY), b"\xff\xfe", 0o644);
+    put(&odd.join("rubrics/strict.md"), b"x\xed\xa0\x80", 0o644);
+    put(&odd.join("rubrics/bom.md"), "\u{feff}# 기준\n", 0o644);
+    add("encodings", odd, false, None);
+    let odd = root.join("unreadable");
+    good_folder(&odd);
+    put(&odd.join(sc::ROUTES), "", 0o000);
+    restore.0.push(odd.join(sc::ROUTES));
+    add("an unreadable file", odd, false, None);
+
+    let empty = root.join("empty");
+    make_dir(&empty, 0o755);
+    add("empty", empty, false, None);
+    let named = root.join("rubric-name");
+    good_folder(&named);
+    put(&named.join("rubrics/한글 이름.md"), "x\n", 0o644);
+    add("a rubric name the schema refuses", named, false, None);
+    let same = root.join("same-model");
+    good_folder(&same);
+    put(&same.join(sc::ROUTES), folder_routes("opus"), 0o644);
+    add("no verifier of another model", same, false, None);
+
+    let shut = root.join("unlistable");
+    good_folder(&shut);
+    make_dir(&shut, 0o300);
+    restore.0.push(shut.clone());
+    add("a folder that cannot be listed", shut, false, None);
+    let shut = root.join("rubrics-unlistable");
+    good_folder(&shut);
+    make_dir(&shut.join("rubrics"), 0o300);
+    restore.0.push(shut.join("rubrics"));
+    add("rubrics that cannot be listed", shut, false, None);
+    out
+}
+
+#[test]
+fn folders_match_the_reference() {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = tempfile::tempdir().expect("a temporary folder");
+    let mut restore = Restore(Vec::new());
+    let folders = folders(root.path(), &mut restore);
+    let input: Vec<Value> = folders
+        .iter()
+        .map(|f| json!({ "path": f.path, "other_owner": f.other_owner, "last": f.last }))
+        .collect();
+    let answer = run_driver(&json!({ "folders": input }));
+    let answers = answer["folders"].as_array().expect("folders");
+    assert_eq!(answers.len(), folders.len());
+    let uid = std::fs::metadata(root.path()).expect("stat").uid();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut planned = 0;
+    for (f, want) in folders.iter().zip(answers) {
+        let case = f.name;
+        let owner = if f.other_owner { uid + 1 } else { uid };
+        let bundle = match (
+            sn::read_bundle_owned_by(&f.path, owner),
+            want["raised"].as_str(),
+        ) {
+            (Err(e), Some(name)) => {
+                assert_eq!(py_error_name(&e), name, "{case}: {e}");
+                seen.insert("raised");
+                continue;
+            }
+            (Ok(bundle), None) => bundle,
+            (got, _) => panic!("{case}: engine {got:?}, reference {want}"),
+        };
+        assert_eq!(bundle.files, files_of(&want["files"]), "{case}");
+        assert_eq!(bundle.ignored, strings(&want["ignored"]), "{case}");
+        let problems: Vec<String> = bundle.problems.iter().map(ko).collect();
+        assert_eq!(problems, strings(&want["errors"]), "{case}");
+        seen.extend(bundle.problems.iter().map(|p| p.kind.code()));
+        let apply = &want["apply"];
+        match sn::plan_apply(bundle, f.last.as_ref()) {
+            Err(problems) => {
+                let want: Vec<String> = strings(&apply["refused"])
+                    .iter()
+                    .map(|e| without_syntax_message(e))
+                    .collect();
+                assert_eq!(
+                    sorted(problems.iter().map(ko).collect()),
+                    sorted(want),
+                    "{case}"
+                );
+                seen.extend(problems.iter().map(|p| p.kind.code()));
+            }
+            Ok(plan) => {
+                assert!(apply["refused"].is_null(), "{case}: {apply}");
+                assert_eq!(config_json(&plan.config), apply["config"], "{case}");
+                assert_eq!(plan.files, files_of(&apply["files"]), "{case}");
+                assert_eq!(plan.hash, s(&apply["hash"]), "{case}");
+                assert_eq!(plan.diff_text, s(&apply["diff"]), "{case}");
+                assert_eq!(json!(plan.changed), apply["changed"], "{case}");
+                assert_eq!(plan.ignored, strings(&apply["ignored"]), "{case}");
+                planned += 1;
+            }
+        }
+    }
+    assert_eq!(
+        planned, 3,
+        "the good folder against no, the same and another snapshot"
+    );
+    let mut must = vec![
+        "dir_missing",
+        "symlink",
+        "not_dir",
+        "not_owned",
+        "writable_by_others",
+        "not_regular_file",
+        "too_large",
+        "not_utf8",
+        "file_missing",
+        "bad_rubric_name",
+        "no_cross_verifier",
+    ];
+    // Root opens and lists what its mode refuses to others.
+    if uid != 0 {
+        must.extend(["cannot_open", "raised"]);
+    }
+    for code in must {
+        assert!(seen.contains(code), "no case has {code}");
+    }
+    // prepare_apply is read_bundle, then plan_apply.
+    let plan = sn::prepare_apply(&root.path().join("good"), None).expect("a plan");
+    assert_eq!(plan.hash, sn::bundle_hash(&plan.files));
+    assert!(matches!(
+        sn::prepare_apply(&root.path().join("missing"), None),
+        Err(sn::ApplyError::Refused(_))
+    ));
+    assert!(matches!(
+        sn::prepare_apply(&root.path().join("good/policy.toml/sub"), None),
+        Err(sn::ApplyError::Io(_))
+    ));
 }

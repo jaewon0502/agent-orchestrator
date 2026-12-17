@@ -17,6 +17,10 @@ prints, as JSON, each case with the reference's answer:
 - two bundles through ``snapshot.diff`` and ``snapshot.bundle_hash``, and whether
   ``difflib``'s autojunk changes the diff of a file in them.
 
+Given ``{"folders": [{"path": ..., "other_owner": ..., "last": ...}, ...]}`` instead, it
+answers only those: ``snapshot.read_bundle`` on each control folder the test made (as
+another user when ``other_owner``), and ``snapshot.prepare_apply`` against ``last``.
+
 It also prints the type names and the tables the reference's sentences use. The test sends,
 on standard input, the files and texts of its departure table
 (``{"departures": [{"file": ..., "text": ...}, ...]}``); the driver answers them the same way
@@ -32,11 +36,13 @@ import dataclasses
 import datetime
 import difflib
 import json
+import os
 import random
 import re
 import string
 import sys
 import tomllib
+from pathlib import Path
 
 if sys.version_info < (3, 12):  # noqa: UP036 (the python3 on PATH may be older)
     sys.exit(f"python3 is {sys.version.split()[0]}; the orch reference needs Python 3.12 or newer")
@@ -899,8 +905,51 @@ def diff_cases() -> list[dict[str, object]]:
     return [diff_case(*diff_pair()) for _ in range(700)] + [diff_case(*big_pair()) for _ in range(150)]
 
 
+# ------------------------------------------------------------------------- folder cases
+
+
+def folder_case(path: str, other_owner: bool, last: dict[str, str] | None) -> dict[str, object]:
+    """``read_bundle`` and ``prepare_apply`` on a folder; an OSError they let out is named."""
+    real = os.getuid
+    if other_owner:
+        os.getuid = lambda: real() + 1
+    try:
+        try:
+            b = sn.read_bundle(Path(path))
+        except OSError as e:
+            return {"raised": type(e).__name__}
+        out: dict[str, object] = {
+            "raised": None,
+            "files": b.files,
+            "ignored": list(b.ignored),
+            "errors": list(b.errors),
+        }
+        try:
+            plan = sn.prepare_apply(Path(path), last)
+        except s.ControlError as e:
+            out["apply"] = {"refused": e.errors}
+        else:
+            out["apply"] = {
+                "refused": None,
+                "config": config_json(plan.config),
+                "files": plan.files,
+                "hash": plan.hash,
+                "diff": plan.diff_text,
+                "changed": plan.changed,
+                "ignored": list(plan.ignored),
+            }
+        return out
+    finally:
+        os.getuid = real
+
+
 def main() -> None:
-    departures = json.load(sys.stdin)["departures"]
+    given = json.load(sys.stdin)
+    if "folders" in given:
+        folders = [folder_case(f["path"], f["other_owner"], f["last"]) for f in given["folders"]]
+        print(json.dumps({"folders": folders}, ensure_ascii=False))
+        return
+    departures = given["departures"]
     print(
         json.dumps(
             {

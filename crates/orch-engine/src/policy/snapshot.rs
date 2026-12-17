@@ -1,20 +1,303 @@
-//! Bundle hashes and diffs for `orch policy diff|apply` (DESIGN §19.3; port of the v4
-//! reference `src/orch/control/snapshot.py`: `bundle_hash`, `diff`).
+//! Control folders, bundle hashes and diffs for `orch policy diff|apply` (DESIGN §19.3;
+//! port of the v4 reference `src/orch/control/snapshot.py`).
+//!
+//! [`read_bundle`] reads the four TOML files and `rubrics/*.md` of a control folder under the
+//! reference's file rules: no symbolic link anywhere, every folder and file read owned by the
+//! current user and not writable by its group or others, files regular, UTF-8 and at most
+//! [`MAX_FILE_BYTES`]. Problems are reported and nothing is chmod-ed: the person fixes them.
+//! Other entries are listed as ignored. An error the reference lets out (a path through a
+//! file, a folder it may not list) is an [`io::Error`] here.
+//!
+//! [`prepare_apply`] is apply's all-or-nothing first step: the bundle is read and checked
+//! whole ([`parse_control`], [`apply_problems`]), with every problem, before anything reaches
+//! the database, and is hashed and diffed against the last applied snapshot.
 //!
 //! The diff is the reference's to the byte: Python's `difflib.unified_diff` with three lines
 //! of context, over `difflib.SequenceMatcher` with no junk function and `autojunk` on. Both
 //! are ported here without a crate (PORTING.md §5), so a diff a person read before applying
-//! is the one the reference would have shown. Reading a control folder and applying it come
-//! in a later part.
+//! is the one the reference would have shown.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, DirEntry, Metadata, OpenOptions};
+use std::io::{self, Read as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Component, Path};
 
 use sha2::{Digest, Sha256};
 
+use super::control::{ControlConfig, RUBRIC_DIR, apply_problems, parse_control};
+use super::schema::{At, Problem, ProblemKind, TOML_FILES, push};
 use crate::pystr::py_lines_keepends;
 
 /// A bundle: file name (`policy.toml`, `rubrics/default.md`, ...) to its text.
 pub type Files = BTreeMap<String, String>;
+
+/// A control file larger than this is refused (P1a-DEFAULT).
+pub const MAX_FILE_BYTES: u64 = 1 << 20;
+
+/// A control folder as read from disk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bundle {
+    /// The TOML files and `rubrics/*.md` read, by name relative to the folder.
+    pub files: Files,
+    /// Other entries, not applied (`commander.toml`, editor backups, `.DS_Store`), in name
+    /// order; a folder ends in `/`.
+    pub ignored: Vec<String>,
+    /// File problems, in name order; none when the folder could be read.
+    pub problems: Vec<Problem>,
+}
+
+/// An apply checked and ready to be recorded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApplyPlan {
+    pub config: ControlConfig,
+    pub files: Files,
+    /// [`bundle_hash`] of `files`.
+    pub hash: String,
+    /// [`diff`] from the last applied snapshot; empty when no line differs.
+    pub diff_text: String,
+    /// No snapshot was applied yet, or its hash differs.
+    pub changed: bool,
+    pub ignored: Vec<String>,
+}
+
+/// Why [`prepare_apply`] gave no plan.
+#[derive(Debug)]
+pub enum ApplyError {
+    /// File or schema problems: nothing may be applied.
+    Refused(Vec<Problem>),
+    /// An error the reference does not catch.
+    Io(io::Error),
+}
+
+impl From<io::Error> for ApplyError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Reads a control folder with the file rules, for the current user. A missing TOML file is
+/// no problem here; [`parse_control`] reports it.
+///
+/// # Errors
+///
+/// What the reference lets out: the folder's path cannot be looked up (other than a missing
+/// folder), or a folder cannot be listed.
+pub fn read_bundle(dir: &Path) -> io::Result<Bundle> {
+    // SAFETY: getuid has no preconditions.
+    read_bundle_owned_by(dir, unsafe { libc::getuid() })
+}
+
+/// [`read_bundle`] with `owner` as the user every folder and file must belong to.
+///
+/// # Errors
+///
+/// As [`read_bundle`].
+pub fn read_bundle_owned_by(dir: &Path, owner: u32) -> io::Result<Bundle> {
+    let mut bundle = Bundle {
+        files: Files::new(),
+        ignored: Vec::new(),
+        problems: Vec::new(),
+    };
+    if !check_dir(dir, &py_path(dir), owner, &mut bundle.problems)? {
+        return Ok(bundle);
+    }
+    for (name, entry) in entries(dir)? {
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            push(&mut bundle.problems, &name, At::File, ProblemKind::Symlink);
+        } else if TOML_FILES.contains(&name.as_str()) {
+            if let Some(text) = read_file(&entry.path(), &name, owner, &mut bundle.problems)? {
+                bundle.files.insert(name, text);
+            }
+        } else if name == RUBRIC_DIR {
+            read_rubrics(&dir.join(RUBRIC_DIR), owner, &mut bundle)?;
+        } else {
+            bundle.ignored.push(entry_name(name, kind.is_dir()));
+        }
+    }
+    Ok(bundle)
+}
+
+fn read_rubrics(rdir: &Path, owner: u32, bundle: &mut Bundle) -> io::Result<()> {
+    if !check_dir(rdir, RUBRIC_DIR, owner, &mut bundle.problems)? {
+        return Ok(());
+    }
+    for (name, entry) in entries(rdir)? {
+        let rel = format!("{RUBRIC_DIR}/{name}");
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            push(&mut bundle.problems, &rel, At::File, ProblemKind::Symlink);
+        } else if name.ends_with(".md") && !name.starts_with('.') {
+            if let Some(text) = read_file(&entry.path(), &rel, owner, &mut bundle.problems)? {
+                bundle.files.insert(rel, text);
+            }
+        } else {
+            bundle.ignored.push(entry_name(rel, kind.is_dir()));
+        }
+    }
+    Ok(())
+}
+
+fn entry_name(name: String, dir: bool) -> String {
+    if dir { format!("{name}/") } else { name }
+}
+
+/// A folder's entries in name order. A name that is not UTF-8 is written lossily (the
+/// reference keeps it with surrogate escapes); the entry's path still opens it.
+fn entries(dir: &Path) -> io::Result<Vec<(String, DirEntry)>> {
+    let mut out = fs::read_dir(dir)?
+        .map(|e| e.map(|e| (e.file_name(), e)))
+        .collect::<io::Result<Vec<_>>>()?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out
+        .into_iter()
+        .map(|(name, e)| (name.to_string_lossy().into_owned(), e))
+        .collect())
+}
+
+/// A folder that is there, not a link, the owner's and not writable by others.
+fn check_dir(
+    path: &Path,
+    label: &str,
+    owner: u32,
+    problems: &mut Vec<Problem>,
+) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            push(problems, label, At::File, ProblemKind::DirMissing);
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        push(problems, label, At::File, ProblemKind::Symlink);
+        return Ok(false);
+    }
+    if !meta.is_dir() {
+        push(problems, label, At::File, ProblemKind::NotDir);
+        return Ok(false);
+    }
+    Ok(owner_and_mode(label, &meta, owner, problems))
+}
+
+fn owner_and_mode(label: &str, meta: &Metadata, owner: u32, problems: &mut Vec<Problem>) -> bool {
+    let mut ok = true;
+    if meta.uid() != owner {
+        push(problems, label, At::File, ProblemKind::NotOwned);
+        ok = false;
+    }
+    if meta.mode() & 0o022 != 0 {
+        push(problems, label, At::File, ProblemKind::WritableByOthers);
+        ok = false;
+    }
+    ok
+}
+
+/// One file's text, or a problem. Opened without following a link (one swapped in after
+/// the listing fails here) and without blocking (a FIFO does not hang).
+fn read_file(
+    path: &Path,
+    label: &str,
+    owner: u32,
+    problems: &mut Vec<Problem>,
+) -> io::Result<Option<String>> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(e) => {
+            let kind = match e.raw_os_error() {
+                Some(libc::ELOOP) => ProblemKind::Symlink,
+                errno => ProblemKind::CannotOpen {
+                    errno: errno.unwrap_or(0),
+                },
+            };
+            push(problems, label, At::File, kind);
+            return Ok(None);
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        push(problems, label, At::File, ProblemKind::NotRegularFile);
+        return Ok(None);
+    }
+    if !owner_and_mode(label, &meta, owner, problems) {
+        return Ok(None);
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        push(
+            problems,
+            label,
+            At::File,
+            ProblemKind::TooLarge {
+                max_kib: MAX_FILE_BYTES / 1024,
+            },
+        );
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if let Ok(text) = String::from_utf8(bytes) {
+        Ok(Some(text))
+    } else {
+        push(problems, label, At::File, ProblemKind::NotUtf8);
+        Ok(None)
+    }
+}
+
+/// `str(pathlib.Path(path))`: no `.` part but a lone one, no trailing `/`.
+fn py_path(path: &Path) -> String {
+    let parts: Vec<_> = path
+        .components()
+        .filter(|c| *c != Component::CurDir)
+        .collect();
+    if parts.is_empty() {
+        return ".".to_string();
+    }
+    let mut out = std::path::PathBuf::new();
+    out.extend(parts);
+    out.to_string_lossy().into_owned()
+}
+
+/// Reads the folder and checks it whole: [`read_bundle`], then [`plan_apply`].
+///
+/// # Errors
+///
+/// [`ApplyError::Refused`] with every file problem, or every schema and apply problem;
+/// [`ApplyError::Io`] as [`read_bundle`].
+pub fn prepare_apply(dir: &Path, last: Option<&Files>) -> Result<ApplyPlan, ApplyError> {
+    plan_apply(read_bundle(dir)?, last).map_err(ApplyError::Refused)
+}
+
+/// The plan for a bundle read from disk, against the files of the last applied snapshot.
+///
+/// # Errors
+///
+/// The bundle's file problems when it has any; then [`parse_control`]'s problems; then
+/// [`apply_problems`] (DN-04, DN-24), which apply refuses but a snapshot still loads with.
+pub fn plan_apply(bundle: Bundle, last: Option<&Files>) -> Result<ApplyPlan, Vec<Problem>> {
+    if !bundle.problems.is_empty() {
+        return Err(bundle.problems);
+    }
+    let config = parse_control(&bundle.files)?;
+    let problems = apply_problems(&config);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    let hash = bundle_hash(&bundle.files);
+    Ok(ApplyPlan {
+        config,
+        diff_text: diff(last, &bundle.files),
+        changed: last.is_none_or(|l| bundle_hash(l) != hash),
+        hash,
+        files: bundle.files,
+        ignored: bundle.ignored,
+    })
+}
 
 /// SHA-256 hex over JSON of the sorted `[name, text]` pairs, as the reference's
 /// `json.dumps(..., ensure_ascii=False, separators=(",", ":"))` writes them.
@@ -391,6 +674,79 @@ mod tests {
         assert_eq!(removed(197, 3), (Some("@@ -1,3 +1,200 @@".into()), 0));
         // Four times in 199 lines: no autojunk below 200 lines.
         assert_eq!(removed(195, 4), (Some("@@ -1,3 +1,198 @@".into()), 0));
+    }
+
+    #[test]
+    fn folder_names_are_written_as_pathlib_writes_them() {
+        for (path, want) in [
+            ("./x//y/", "x/y"),
+            (".", "."),
+            ("", "."),
+            ("./", "."),
+            ("/", "/"),
+            ("/a/b/", "/a/b"),
+            ("a/../b", "a/../b"),
+            ("a/./b/.", "a/b"),
+        ] {
+            assert_eq!(py_path(Path::new(path)), want, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_bundle_with_file_problems_is_refused_as_it_is() {
+        let problems = vec![Problem {
+            file: "policy.toml".into(),
+            at: At::File,
+            kind: ProblemKind::NotUtf8,
+        }];
+        let bundle = Bundle {
+            files: files(&[("rubrics/default.md", "x")]),
+            ignored: vec!["notes/".into()],
+            problems: problems.clone(),
+        };
+        assert_eq!(plan_apply(bundle, None), Err(problems));
+    }
+
+    #[test]
+    fn a_link_swapped_in_after_the_listing_is_still_refused() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let owner = fs::metadata(dir.path()).expect("stat").uid();
+        fs::write(dir.path().join("real"), "x = 1\n").expect("write");
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("policy.toml"))
+            .expect("symlink");
+        let mut problems = Vec::new();
+        let read = read_file(
+            &dir.path().join("policy.toml"),
+            "policy.toml",
+            owner,
+            &mut problems,
+        );
+        assert_eq!(read.expect("no error"), None);
+        assert_eq!(
+            problems,
+            vec![Problem {
+                file: "policy.toml".into(),
+                at: At::File,
+                kind: ProblemKind::Symlink,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_rubric_whose_name_is_not_utf8_is_still_read() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        fs::create_dir(dir.path().join(RUBRIC_DIR)).expect("mkdir");
+        let name = OsStr::from_bytes(b"\xff.md");
+        // APFS refuses such a name; Linux takes it.
+        if fs::write(dir.path().join(RUBRIC_DIR).join(name), "x\n").is_err() {
+            return;
+        }
+        let bundle = read_bundle(dir.path()).expect("read");
+        assert_eq!(bundle.problems, []);
+        assert_eq!(bundle.files, files(&[("rubrics/\u{fffd}.md", "x\n")]));
     }
 
     #[test]
