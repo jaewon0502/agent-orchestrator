@@ -673,6 +673,14 @@ impl Desk {
         };
         message.map(|Inbox::Human(ticket)| ticket)
     }
+
+    /// Lets go of every action still waiting for the manager thread and of any sent from
+    /// now on: their askers answer without it, as when it does not take them in time (a
+    /// full stop whose file is there is accepted, anything else is busy).
+    pub fn close(&mut self) {
+        let (_, closed) = mpsc::channel();
+        drop(std::mem::replace(&mut self.inbox, closed));
+    }
 }
 
 #[cfg(test)]
@@ -1324,6 +1332,30 @@ mod tests {
             assert!(a.answer(|req| answer(&mut conn, desk.board(), req, 0, 2_000.0)));
             assert_eq!(first.join().unwrap().unwrap().status, ActionStatus::Done);
         });
+        assert!(desk.next(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn a_closed_desk_lets_go_of_the_actions_waiting_and_to_come() {
+        let f = Fixture::new();
+        let (mut handler, mut desk) = f.pair();
+        handler.stop_wait = Duration::from_secs(10);
+        handler.human_wait = Duration::from_secs(10);
+        let (stopped, paused) = std::thread::scope(|s| {
+            let stopped = s.spawn(|| handler.act(stop("all", None), &peer()));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !f.stop_file.exists() {
+                assert!(Instant::now() < deadline, "the stop left no file");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let started = Instant::now();
+            desk.close();
+            let stopped = stopped.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(1));
+            (stopped, handler.act(with_id(pause(), "r-2"), &peer()))
+        });
+        assert_eq!(stopped.unwrap().status, ActionStatus::Accepted);
+        assert_eq!(paused.unwrap_err().code, ErrorCode::Busy);
         assert!(desk.next(Duration::ZERO).is_none());
     }
 

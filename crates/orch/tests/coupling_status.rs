@@ -248,15 +248,22 @@ fn a_person_at_a_terminal_stops_the_manager_that_answers_status() {
     assert!(manager.running());
     assert!(!install.0.join("stop-request").exists());
 
-    // A person at a terminal stops it: done, and the manager ends on its own.
+    // A person at a terminal stops the idle manager: done, and it ends on its own,
+    // taking its socket and leaving no stop request for the next one.
     let stopped = install.detached(&[ORCH, "stop"], true);
+    assert_eq!(stopped.code, 0, "{stopped:?}");
     assert!(stopped.stdout.contains(&ko("stop_done")), "{stopped:?}");
     assert!(manager.ended().success());
     assert!(!install.socket().exists());
+    assert!(!install.0.join("stop-request").exists());
 
     // The store keeps the stop: without the manager, status reads it there.
     let after = install.detached(&[ORCH, "status", "--json"], false);
     assert_eq!(after.code, 3, "{after:?}");
+    assert_eq!(
+        after.json()["engine"]["stops"].as_array().map(Vec::len),
+        Some(1)
+    );
     assert_eq!(
         after.json()["engine"]["stops"][0]["scope"],
         "all",

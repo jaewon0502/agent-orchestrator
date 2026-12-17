@@ -229,6 +229,10 @@ struct Humans {
 
 impl Drop for Humans {
     fn drop(&mut self) {
+        // Whoever still waits for the manager is answered without it before the server
+        // shuts the connections, which would lose the answer: a person who asked for a
+        // full stop would then leave its file a second time.
+        self.desk.close();
         self.stopper.stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -513,6 +517,9 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.stopping = true;
         }
         self.share_groups();
+        // Asked during the step: answered now, before an executable whose manager stopped
+        // ends and takes the socket with it.
+        self.answer_waiting();
         self.publish();
         result
     }
