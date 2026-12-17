@@ -17,6 +17,8 @@ Commands:
                  (counters, id formats, events, stops, kv); print each op's result
   work <db>      the same for the manager loop's writes (repos, goals, cards, holds,
                  lineages, strikes, attempts, verdicts, merges)
+  apply <db>     the same for what ``orch policy apply`` records (snapshots, offerings,
+                 hosts), offerings disabled between applies (tests/apply_parity.rs)
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import json
 import sqlite3
 import sys
 from dataclasses import asdict
+from types import SimpleNamespace
 
 if sys.version_info < (3, 12):  # noqa: UP036 (the python3 on PATH may be older)
     sys.exit(f"python3 is {sys.version.split()[0]}; the orch reference needs Python 3.12 or newer")
@@ -681,6 +684,36 @@ def work(conn: store.Connection, script: list[list]) -> list:
     return out
 
 
+def apply(conn: store.Connection, script: list[list]) -> list:
+    """Run the records of ``orch policy apply`` the Rust test lists (read from stdin), with
+    offerings disabled between applies; return each op's result: a snapshot's id, or
+    "not_found" for a disable with no row."""
+    db.migrate(conn)
+    out: list = []
+    for op, *args in script:
+        if op == "snapshot":
+            digest, files, now = args
+            out.append(store.insert_policy_snapshot(conn, digest, files, now=now))
+        elif op == "offerings":
+            items, now = args
+            store.upsert_offerings(conn, [SimpleNamespace(**o) for o in items], now=now)
+            out.append(None)
+        elif op == "hosts":
+            items, now = args
+            store.upsert_hosts(conn, dict(items), now=now)
+            out.append(None)
+        elif op == "disable":
+            offering_id, reason, now = args
+            try:
+                store.disable_offering(conn, offering_id, reason, now=now)
+                out.append(None)
+            except KeyError:
+                out.append("not_found")
+        else:
+            sys.exit(f"unknown op {op!r}")
+    return out
+
+
 cmd, path = sys.argv[2], sys.argv[3]
 if cmd == "schema":
     conn = db.open_db(path)
@@ -697,6 +730,8 @@ elif cmd == "dump":
     result = dump(db.open_db(path, readonly=True))
 elif cmd == "ops":
     result = ops(db.open_db(path), json.load(sys.stdin))
+elif cmd == "apply":
+    result = apply(db.open_db(path), json.load(sys.stdin))
 elif cmd == "work":
     result = work(db.open_db(path), json.load(sys.stdin))
 elif cmd == "write":
