@@ -234,6 +234,10 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
     ),
 ];
 
+/// The templates whose text departs from the reference's, with the id of why: the
+/// reference's `routes.toml` keeps Codex off and its example on an API route.
+const TEMPLATE_DEPARTURES: &[(&str, &str)] = &[("GA-2", sc::ROUTES), ("GA-2", sc::ALIASES)];
+
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
     let departures: Vec<Value> = DEPARTURES
         .iter()
@@ -1666,7 +1670,8 @@ fn applies_match_the_reference() {
 
 /// The templates and what `orch init` writes of them into a control folder that already holds
 /// a file of the person's, a link, and a folder where a template goes: the same list, the same
-/// texts, the same files written and kept, with the same bytes and modes.
+/// texts but those of [`TEMPLATE_DEPARTURES`], the same files written and kept, with the same
+/// modes and the bytes of each side's text.
 #[test]
 fn templates_are_the_references_and_written_alike() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -1684,12 +1689,18 @@ fn templates_are_the_references_and_written_alike() {
     let want = run_driver(&json!({ "templates": there }))["templates"].clone();
 
     assert_eq!(json!(init::TEMPLATE_FILES), want["files"]);
+    let departs = |name: &str| TEMPLATE_DEPARTURES.iter().any(|d| d.1 == name);
+    for (id, _) in TEMPLATE_DEPARTURES {
+        assert!(WHY.iter().any(|(w, _)| w == id), "{id} has a reason");
+    }
     for name in init::TEMPLATE_FILES {
-        assert_eq!(
-            init::template_text(name),
-            want["texts"][name].as_str(),
-            "{name}"
-        );
+        let (ours, theirs) = (init::template_text(name), want["texts"][name].as_str());
+        assert!(theirs.is_some(), "{name}");
+        if departs(name) {
+            assert_ne!(ours, theirs, "{name} departs");
+        } else {
+            assert_eq!(ours, theirs, "{name}");
+        }
     }
     let names: Vec<String> = got
         .written
@@ -1715,7 +1726,15 @@ fn templates_are_the_references_and_written_alike() {
         );
         assert_eq!(ma.file_type(), mb.file_type(), "{name}");
         assert_eq!(ma.permissions().mode(), mb.permissions().mode(), "{name}");
-        if ma.is_file() {
+        if ma.is_file() && departs(name) {
+            let (ours, theirs) = (std::fs::read_to_string(&a), std::fs::read_to_string(&b));
+            assert_eq!(ours.ok().as_deref(), init::template_text(name), "{name}");
+            assert_eq!(
+                theirs.ok().as_deref(),
+                want["texts"][name].as_str(),
+                "{name}"
+            );
+        } else if ma.is_file() {
             assert_eq!(std::fs::read(&a).ok(), std::fs::read(&b).ok(), "{name}");
         }
     }
