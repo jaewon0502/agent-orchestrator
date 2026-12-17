@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use orch_contract::{
-    CONTRACT_VERSION, CardRow, CardState, CommanderState, CommanderView, Counters, EngineHealth,
-    EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, LandingTarget, LeaseState,
-    OrchestrationView, PlaybookKind, Snapshot, StopState, TextOrigin, VerifyShare,
+    CONTRACT_VERSION, CardRow, CardState, CommanderState, CommanderView, Counters, DisplayText,
+    EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, LandingTarget, LeaseState,
+    MessageRef, OrchestrationView, PlaybookKind, Snapshot, StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, CardFilter, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, work};
@@ -16,10 +16,15 @@ use serde_json::Value;
 use super::todo::{self, HoldRow, Inputs};
 use super::{EngineFacts, TodoVersions, day_start, shown};
 use crate::control::PAUSE_KV_KEY;
+use crate::human::wire::MAX_MESSAGE_BYTES;
 use crate::model::{GoalState, parse_kind};
 
 /// §27.1: a snapshot holds every unfinished card and the most recently merged ones.
 pub const RECENT_MERGED: usize = 20;
+
+/// Worst-case byte overhead of `wire::ok_line` around `result` (`{"id":"<64B>","ok":true,"result":,"v":1}\n`).
+const WIRE_ENVELOPE_MAX: usize = 100;
+const MAX_SNAPSHOT_BYTES: usize = MAX_MESSAGE_BYTES - WIRE_ENVELOPE_MAX;
 
 /// Build the snapshot at `now`. `versions` keeps the to-do rows' versions between calls of
 /// one manager run.
@@ -41,23 +46,23 @@ pub fn snapshot(
         .into_iter()
         .map(|a| (a.card_id.clone(), a))
         .collect();
-    // The cards shown (§27.1) whose goal this program can read, then every count and row
-    // from those, so that no counter or to-do row names a card the snapshot lacks.
-    let merged = recent_merged(&cards);
-    let visible: Vec<&Card<'_>> = cards
-        .iter()
-        .filter(|c| !c.done() || merged.contains(c.row.id.as_str()))
-        .collect();
-    // Every goal: §27.1 bounds only the cards, and no event removes a goal (§27.6), so a goal
-    // a snapshot has stays in every later one.
+    // Every goal this program can read: §27.1 bounds only the cards, and no event removes a goal
+    // (§27.6), so a goal a snapshot has stays in every later one.
     let goal_rows: Vec<GoalRow> = goals
         .iter()
         .filter_map(|g| Some(goal_row(g, GoalState::parse(&g.state)?, &cards, facts)))
         .collect();
     let listed: BTreeSet<&str> = goal_rows.iter().map(|g| g.goal_id.as_str()).collect();
-    let shown: Vec<&Card<'_>> = visible
-        .into_iter()
+    // Filter to readable goals before taking the RECENT_MERGED window so an unreadable goal's
+    // merged card never displaces a visible one, then derive every count and row from those.
+    let listed_cards: Vec<&Card<'_>> = cards
+        .iter()
         .filter(|c| listed.contains(c.row.goal_id.as_str()))
+        .collect();
+    let merged = recent_merged(&listed_cards);
+    let shown: Vec<&Card<'_>> = listed_cards
+        .into_iter()
+        .filter(|c| !c.done() || merged.contains(c.row.id.as_str()))
         .collect();
     let shown_ids: BTreeSet<&str> = shown.iter().map(|c| c.row.id.as_str()).collect();
 
@@ -104,7 +109,7 @@ pub fn snapshot(
         held: count(&[CardState::Held]),
         waiting_human: i64::try_from(todo.decide_now.len()).unwrap_or(i64::MAX),
     };
-    Ok(Snapshot {
+    let mut snap = Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
         run_id: facts.run_id.clone(),
         seq: facts.seq,
@@ -122,7 +127,9 @@ pub fn snapshot(
         recovery: None,
         banners: Vec::new(),
         unread_briefings: 0,
-    })
+    };
+    fit_wire_limit(&mut snap);
+    Ok(snap)
 }
 
 /// A card row whose state and kind this program knows. A row a newer program wrote with a
@@ -152,9 +159,10 @@ fn text_enum<T: DeserializeOwned>(text: &str) -> Option<T> {
 }
 
 /// The ids of the [`RECENT_MERGED`] cards merged last.
-fn recent_merged<'a>(cards: &[Card<'a>]) -> BTreeSet<&'a str> {
+fn recent_merged<'a>(cards: &[&Card<'a>]) -> BTreeSet<&'a str> {
     let mut merged: Vec<&Card<'a>> = cards
         .iter()
+        .copied()
         .filter(|c| c.state == CardState::Merged)
         .collect();
     // Later updates first; insertion order breaks ties, the later card first.
@@ -322,11 +330,16 @@ fn holds<'a>(
             _ => {}
         }
     }
+    let has_strikes = !struck.is_empty() && conn.table_exists(None, "lineage_strikes")?;
     for (lineage_id, held) in struck {
-        let last = work::open_strikes(conn, lineage_id)?
-            .into_iter()
-            .filter_map(|s| s.card_id)
-            .next_back();
+        let last = if has_strikes {
+            work::open_strikes(conn, lineage_id)?
+                .into_iter()
+                .filter_map(|s| s.card_id)
+                .next_back()
+        } else {
+            None
+        };
         let card = last
             .and_then(|id| held.iter().find(|c| c.id == id))
             .unwrap_or(&held[0]);
@@ -392,4 +405,117 @@ fn elapsed(now: f64, since: f64) -> u64 {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let s = if s.is_finite() { s as u64 } else { 0 };
     s
+}
+
+/// Trim long `DisplayText` values evenly (at UTF-8 char boundaries, marking `truncated = true`)
+/// so the snapshot fits inside [`MAX_MESSAGE_BYTES`] together with the `wire::ok_line` envelope
+/// while keeping every goal id (§27.1).
+fn fit_wire_limit(snap: &mut Snapshot) {
+    let Ok(bytes) = serde_json::to_vec(snap) else {
+        return;
+    };
+    if bytes.len() <= MAX_SNAPSHOT_BYTES {
+        return;
+    }
+    let excess = bytes.len() - MAX_SNAPSHOT_BYTES;
+    let mut texts = collect_display_texts(snap);
+    let max_len = texts.iter().map(|d| d.text.len()).max().unwrap_or(0);
+    if max_len == 0 {
+        return;
+    }
+    let orig_json_lens: Vec<usize> = texts.iter().map(|d| json_str_len(&d.text)).collect();
+    let savings_at = |cap: usize| -> usize {
+        texts
+            .iter()
+            .zip(&orig_json_lens)
+            .map(|(d, &orig_len)| {
+                if d.text.len() <= cap {
+                    0
+                } else {
+                    let cut = floor_char_boundary(&d.text, cap);
+                    let new_len = json_str_len(&d.text[..cut]);
+                    // Flipping `truncated` from `false` (5 bytes) to `true` (4 bytes) saves 1 byte.
+                    orig_len.saturating_sub(new_len) + usize::from(!d.truncated)
+                }
+            })
+            .sum()
+    };
+    let mut lo = 0usize;
+    let mut hi = max_len;
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if savings_at(mid) >= excess {
+            best = mid;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    for d in &mut texts {
+        if d.text.len() > best {
+            let cut = floor_char_boundary(&d.text, best);
+            d.text.truncate(cut);
+            d.truncated = true;
+        }
+    }
+}
+
+fn collect_display_texts(snap: &mut Snapshot) -> Vec<&mut DisplayText> {
+    let mut out = Vec::new();
+    for g in &mut snap.goals {
+        out.push(&mut g.title);
+    }
+    for c in &mut snap.cards {
+        out.push(&mut c.title);
+        out.push(&mut c.lineage_name);
+    }
+    for item in snap
+        .todo
+        .decide_now
+        .iter_mut()
+        .chain(snap.todo.fyi.iter_mut())
+    {
+        collect_message_texts(&mut item.title, &mut out);
+        if let Some(detail) = &mut item.detail {
+            out.push(detail);
+        }
+    }
+    out
+}
+
+fn collect_message_texts<'a>(msg: &'a mut MessageRef, out: &mut Vec<&'a mut DisplayText>) {
+    for text in msg.text_args.values_mut() {
+        out.push(text);
+    }
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut i = max_bytes;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn json_str_len(s: &str) -> usize {
+    serde_json::to_string(s).map_or(s.len() + 2, |encoded| encoded.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::human::wire;
+
+    #[test]
+    fn wire_envelope_reserve_matches_max_id_ok_line() {
+        let max_id = "a".repeat(64);
+        let line = wire::ok_line(&max_id, Value::Null).expect("fits");
+        assert_eq!(line.len() - "null".len(), WIRE_ENVELOPE_MAX);
+    }
 }
