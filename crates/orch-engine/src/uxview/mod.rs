@@ -14,7 +14,7 @@ mod snapshot;
 mod todo;
 
 pub use feed::{Catchup, Feed, RING};
-pub use snapshot::{RECENT_MERGED, snapshot};
+pub use snapshot::{RECENT_MERGED, SnapshotError, snapshot};
 pub use todo::TodoVersions;
 
 use orch_contract::{

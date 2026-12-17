@@ -17,7 +17,7 @@ use orch_contract::{Snapshot, UxEvent, UxEventBody, prune_expired_banners, reduc
 use orch_store::{Connection, StoreError};
 
 use super::diff::{Unsent, diff};
-use super::{EngineFacts, TodoVersions, day_start, snapshot};
+use super::{EngineFacts, SnapshotError, TodoVersions, day_start, snapshot};
 
 /// §27.6: the events the engine keeps for a screen catching up; one further behind resyncs.
 pub const RING: usize = 1_000;
@@ -68,8 +68,8 @@ impl Feed {
     /// The run's first snapshot, at `seq` 0.
     ///
     /// # Errors
-    /// A database failure.
-    pub fn start(conn: &Connection, facts: &EngineFacts, now: f64) -> Result<Self, StoreError> {
+    /// A database failure or [`SnapshotError::TooLarge`].
+    pub fn start(conn: &Connection, facts: &EngineFacts, now: f64) -> Result<Self, SnapshotError> {
         Self::start_with(conn, facts, now, snapshot)
     }
 
@@ -82,8 +82,8 @@ impl Feed {
             &EngineFacts,
             f64,
             &mut TodoVersions,
-        ) -> Result<Snapshot, StoreError>,
-    ) -> Result<Self, StoreError> {
+        ) -> Result<Snapshot, SnapshotError>,
+    ) -> Result<Self, SnapshotError> {
         let mut versions = TodoVersions::new();
         let mut first = facts.clone();
         first.seq = 0;
@@ -116,13 +116,14 @@ impl Feed {
     /// Send what changed since the last refresh. Returns how many events were sent.
     ///
     /// # Errors
-    /// A database failure; nothing is sent and the next refresh tries again.
+    /// A database failure or [`SnapshotError::TooLarge`]; nothing is sent and the next refresh
+    /// tries again.
     pub fn refresh(
         &mut self,
         conn: &Connection,
         facts: &EngineFacts,
         now: f64,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<usize, SnapshotError> {
         let seen = Seen::of(conn, facts, now)?;
         if seen == self.seen {
             return Ok(0);
@@ -301,12 +302,16 @@ mod tests {
             // 2. While `start` is still running (before a later query like merges count),
             // another connection commits a full stop, and connection A observes the new WAL
             // state during a subsequent query inside `start`.
-            let inserted = conn_b.execute(
-                "INSERT INTO stops(scope, target, created_at) VALUES ('all', NULL, 5.0)",
-                [],
-            )?;
+            let inserted = conn_b
+                .execute(
+                    "INSERT INTO stops(scope, target, created_at) VALUES ('all', NULL, 5.0)",
+                    [],
+                )
+                .map_err(StoreError::from)?;
             assert_eq!(inserted, 1);
-            let _merges: i64 = conn.query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))?;
+            let _merges: i64 = conn
+                .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+                .map_err(StoreError::from)?;
             Ok(initial)
         })
         .expect("start");

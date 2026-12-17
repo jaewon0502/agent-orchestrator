@@ -28,7 +28,7 @@ use super::shown;
 /// from its last version, so within a run a screen never sees a row's version go down (the
 /// reducer refuses that, §27.6). A new run starts again at 1 under a new `run_id`, which makes
 /// every screen fetch a new snapshot.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TodoVersions {
     seen: HashMap<String, ([u8; 32], i64)>,
 }
@@ -39,9 +39,9 @@ impl TodoVersions {
         Self::default()
     }
 
-    fn stamp(&mut self, mut item: TodoItem) -> TodoItem {
+    fn stamp_in_place(&mut self, item: &mut TodoItem) {
         item.version = 0;
-        let bytes = serde_json::to_vec(&item).expect("a built to-do item encodes");
+        let bytes = serde_json::to_vec(&*item).expect("a built to-do item encodes");
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let (last, version) = self.seen.entry(item.item_id.clone()).or_insert((digest, 0));
         if *version == 0 || *last != digest {
@@ -49,7 +49,12 @@ impl TodoVersions {
             *version += 1;
         }
         item.version = *version;
-        item
+    }
+}
+
+pub(super) fn stamp_board(board: &mut TodoBoard, versions: &mut TodoVersions) {
+    for item in board.decide_now.iter_mut().chain(&mut board.fyi) {
+        versions.stamp_in_place(item);
     }
 }
 
@@ -71,7 +76,7 @@ pub(super) struct Inputs<'a> {
     pub cards: &'a BTreeSet<&'a str>,
 }
 
-pub(super) fn board(inputs: &Inputs<'_>, versions: &mut TodoVersions) -> TodoBoard {
+pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     let mut rows: BTreeMap<String, TodoItem> = BTreeMap::new();
     let mut add = |item: TodoItem| {
         rows.entry(item.item_id.clone()).or_insert(item);
@@ -121,7 +126,7 @@ pub(super) fn board(inputs: &Inputs<'_>, versions: &mut TodoVersions) -> TodoBoa
             add(item);
         }
     }
-    let mut decide_now: Vec<TodoItem> = rows.into_values().map(|i| versions.stamp(i)).collect();
+    let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.
     decide_now.sort_by(|a, b| {
         Reverse(rank(a.level))

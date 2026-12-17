@@ -2,6 +2,7 @@
 //! from schema 1 to 3 with read-only queries.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 
 use orch_contract::{
     CONTRACT_VERSION, CardRow, CardState, CommanderState, CommanderView, Counters, DisplayText,
@@ -25,18 +26,65 @@ pub const RECENT_MERGED: usize = 20;
 /// Worst-case byte overhead of `wire::ok_line` around `result` (`{"id":"<64B>","ok":true,"result":,"v":1}\n`).
 const WIRE_ENVELOPE_MAX: usize = 100;
 const MAX_SNAPSHOT_BYTES: usize = MAX_MESSAGE_BYTES - WIRE_ENVELOPE_MAX;
+/// Worst-case JSON digit width of an `i64` (`-9223372036854775808`), reserved for `Snapshot.seq`
+/// and each `TodoItem.version` so bumping `seq` or stamping versions never invalidates the wire
+/// budget or causes a feed snapshot to diverge from a freshly built snapshot.
+const MAX_I64_DIGITS: usize = 20;
+
+/// Why a snapshot could not be built for the wire.
+#[derive(Debug)]
+pub enum SnapshotError {
+    Store(StoreError),
+    /// Even after trimming every `DisplayText` to empty, the snapshot cannot fit inside
+    /// [`MAX_MESSAGE_BYTES`] together with the `wire::ok_line` envelope.
+    TooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(err) => err.fmt(f),
+            Self::TooLarge { bytes, limit } => {
+                write!(
+                    f,
+                    "snapshot exceeds wire size limit even with empty display texts ({bytes} > {limit})"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(err) => Some(err),
+            Self::TooLarge { .. } => None,
+        }
+    }
+}
+
+impl From<StoreError> for SnapshotError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
 
 /// Build the snapshot at `now`. `versions` keeps the to-do rows' versions between calls of
-/// one manager run.
+/// one manager run and is only updated once the final wire-ready snapshot fits within the
+/// transport limit.
 ///
 /// # Errors
-/// A database failure, or a stored JSON value that does not parse.
+/// A database failure, a stored JSON value that does not parse, or [`SnapshotError::TooLarge`]
+/// if the snapshot cannot fit inside [`MAX_MESSAGE_BYTES`] even with every `DisplayText` empty.
 pub fn snapshot(
     conn: &Connection,
     facts: &EngineFacts,
     now: f64,
     versions: &mut TodoVersions,
-) -> Result<Snapshot, StoreError> {
+) -> Result<Snapshot, SnapshotError> {
     let stops = read::active_stops(conn)?;
     let paused_since = paused_since(conn, facts)?;
     let all = read::list_cards(conn, CardFilter::default())?;
@@ -87,16 +135,13 @@ pub fn snapshot(
         .collect();
 
     let notices = notices::list(conn)?;
-    let todo = todo::board(
-        &Inputs {
-            stops: &stops,
-            paused_since,
-            holds,
-            notices: &notices,
-            cards: &shown_ids,
-        },
-        versions,
-    );
+    let todo = todo::board(&Inputs {
+        stops: &stops,
+        paused_since,
+        holds,
+        notices: &notices,
+        cards: &shown_ids,
+    });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())
             .unwrap_or(i64::MAX)
@@ -128,7 +173,8 @@ pub fn snapshot(
         banners: Vec::new(),
         unread_briefings: 0,
     };
-    fit_wire_limit(&mut snap);
+    fit_wire_limit(&mut snap)?;
+    todo::stamp_board(&mut snap.todo, versions);
     Ok(snap)
 }
 
@@ -407,21 +453,42 @@ fn elapsed(now: f64, since: f64) -> u64 {
     s
 }
 
+fn effective_len(snap: &Snapshot) -> Result<usize, SnapshotError> {
+    let bytes = serde_json::to_vec(snap)
+        .map_err(|_| SnapshotError::TooLarge {
+            bytes: usize::MAX,
+            limit: MAX_SNAPSHOT_BYTES,
+        })?
+        .len();
+    let seq_slack = MAX_I64_DIGITS.saturating_sub(snap.seq.to_string().len());
+    let version_slack: usize = snap
+        .todo
+        .decide_now
+        .iter()
+        .chain(&snap.todo.fyi)
+        .map(|i| MAX_I64_DIGITS.saturating_sub(i.version.to_string().len()))
+        .sum();
+    Ok(bytes + seq_slack + version_slack)
+}
+
 /// Trim long `DisplayText` values evenly (at UTF-8 char boundaries, marking `truncated = true`)
 /// so the snapshot fits inside [`MAX_MESSAGE_BYTES`] together with the `wire::ok_line` envelope
-/// while keeping every goal id (§27.1).
-fn fit_wire_limit(snap: &mut Snapshot) {
-    let Ok(bytes) = serde_json::to_vec(snap) else {
-        return;
-    };
-    if bytes.len() <= MAX_SNAPSHOT_BYTES {
-        return;
+/// while keeping every goal id (§27.1). Reserves worst-case `i64` widths for `seq` and every
+/// `TodoItem.version` so later sequence growth and version stamping never exceed the wire limit
+/// or change truncation decisions.
+fn fit_wire_limit(snap: &mut Snapshot) -> Result<(), SnapshotError> {
+    let base = effective_len(snap)?;
+    if base <= MAX_SNAPSHOT_BYTES {
+        return Ok(());
     }
-    let excess = bytes.len() - MAX_SNAPSHOT_BYTES;
+    let excess = base - MAX_SNAPSHOT_BYTES;
     let mut texts = collect_display_texts(snap);
     let max_len = texts.iter().map(|d| d.text.len()).max().unwrap_or(0);
     if max_len == 0 {
-        return;
+        return Err(SnapshotError::TooLarge {
+            bytes: base,
+            limit: MAX_SNAPSHOT_BYTES,
+        });
     }
     let orig_json_lens: Vec<usize> = texts.iter().map(|d| json_str_len(&d.text)).collect();
     let savings_at = |cap: usize| -> usize {
@@ -440,6 +507,13 @@ fn fit_wire_limit(snap: &mut Snapshot) {
             })
             .sum()
     };
+    let max_savings = savings_at(0);
+    if max_savings < excess {
+        return Err(SnapshotError::TooLarge {
+            bytes: base - max_savings,
+            limit: MAX_SNAPSHOT_BYTES,
+        });
+    }
     let mut lo = 0usize;
     let mut hi = max_len;
     let mut best = 0usize;
@@ -461,6 +535,14 @@ fn fit_wire_limit(snap: &mut Snapshot) {
             d.truncated = true;
         }
     }
+    let final_len = effective_len(snap)?;
+    if final_len > MAX_SNAPSHOT_BYTES {
+        return Err(SnapshotError::TooLarge {
+            bytes: final_len,
+            limit: MAX_SNAPSHOT_BYTES,
+        });
+    }
+    Ok(())
 }
 
 fn collect_display_texts(snap: &mut Snapshot) -> Vec<&mut DisplayText> {

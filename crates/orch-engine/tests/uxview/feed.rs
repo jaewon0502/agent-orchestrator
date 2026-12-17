@@ -5,7 +5,8 @@
 use orch_contract::{
     EngineState, GoalPhase, LeaseState, Snapshot, UxEvent, UxEventBody, reduce, reduce_all,
 };
-use orch_engine::uxview::{Catchup, Feed, RING};
+use orch_engine::human::wire;
+use orch_engine::uxview::{self, Catchup, EngineFacts, Feed, RING, TodoVersions};
 
 use super::{DAY, Db, NOW, assert_could_send, db, facts, ids};
 
@@ -357,5 +358,64 @@ fn a_write_on_another_connection_is_seen() {
     assert_eq!(
         ids(&feed.snapshot().todo.decide_now),
         ["resume_scope:C00001"]
+    );
+}
+
+#[test]
+fn feed_snapshot_stays_sendable_and_matches_direct_snapshot_when_seq_grows_digits() {
+    let db = db();
+    let f = EngineFacts::new("run-1", NOW - 600.0);
+    let mut feed = Feed::start(&db.conn, &f, NOW).expect("start");
+    assert_eq!(feed.seq(), 0);
+
+    // Seed 120 done goals with short titles, measure the seq=0 JSON size, then pad titles up to
+    // the exact 262,144-byte wire::ok_line boundary for a 64-byte request id.
+    for i in 1..=120 {
+        db.goal(&format!("G{i:05}"), "done", "x");
+    }
+    let baseline = uxview::snapshot(&db.conn, &f, NOW + 1.0, &mut TodoVersions::new())
+        .expect("baseline snapshot");
+    let baseline_bytes = serde_json::to_vec(&baseline).expect("json").len();
+    let max_id = "a".repeat(64);
+    let envelope = wire::ok_line(&max_id, serde_json::Value::Null)
+        .expect("envelope")
+        .len()
+        - "null".len();
+    let mut remaining = (wire::MAX_MESSAGE_BYTES - envelope).saturating_sub(baseline_bytes);
+    for i in 1..=120 {
+        if remaining == 0 {
+            break;
+        }
+        let add = remaining.min(1_999);
+        remaining -= add;
+        let prompt = format!("x{}", "a".repeat(add));
+        db.conn
+            .execute(
+                "UPDATE goals SET prompt = ? WHERE id = ?",
+                (&prompt, format!("G{i:05}")),
+            )
+            .expect("pad goal");
+    }
+
+    // One refresh emits 120 goal_upsert events, moving seq from 0 (1 digit) to 120 (3 digits).
+    let sent = feed.refresh(&db.conn, &f, NOW + 1.0).expect("refresh");
+    assert_eq!(sent, 120);
+    assert_eq!(feed.seq(), 120);
+
+    let line = wire::ok_line(
+        &max_id,
+        serde_json::to_value(feed.snapshot()).expect("value"),
+    )
+    .expect("feed snapshot with multi-digit seq still fits inside wire::ok_line");
+    assert!(line.len() <= wire::MAX_MESSAGE_BYTES);
+
+    let mut direct_facts = f.clone();
+    direct_facts.seq = feed.seq();
+    let direct = uxview::snapshot(&db.conn, &direct_facts, NOW + 1.0, &mut TodoVersions::new())
+        .expect("direct snapshot");
+    assert_eq!(
+        feed.snapshot(),
+        &direct,
+        "feed snapshot after seq digit growth must match direct snapshot byte-for-byte"
     );
 }
