@@ -24,12 +24,15 @@
 //! grade its row showed. A `settings_set` takes one of its row's choices: another value, or a
 //! list or map key, is refused (`bad_request`, §27.5), and the confirm gate counts it as
 //! weakening ([`setting_change`]).
+//!
+//! [`refusal`] turns a settings request down before any modal, as the Mock's answers do
+//! (`tests/settings_actions.rs`); [`op_label`] is the modal's line.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use orch_contract::{
-    ActionParams, MessageKey, MessageRef, RoleRouteView, Scalar, SettingChange, SettingKey,
-    SettingOption, SettingRow, SettingShape,
+    ActionParams, ActionRequest, JudgeDiversity, MessageKey, MessageRef, RoleRouteView, Scalar,
+    SettingChange, SettingKey, SettingOption, SettingRow, SettingShape,
 };
 
 use crate::policy::schema::Policy;
@@ -393,10 +396,155 @@ pub fn setting_change(inputs: &SettingsInputs<'_>, params: &ActionParams) -> Set
     }
 }
 
+/// Why the engine turns a settings request down before any modal (§27.5): the answer is
+/// `rejected` with [`Refusal::code`] and [`Refusal::message`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The request does not fit its row: a key of another shape, a value, list or pin the row
+    /// does not offer, or a target (`error.bad_request`).
+    BadRequest,
+    /// A value the row offers that the engine does not take now (`error.refused`): the switch
+    /// to unattended, which is the promotion wizard's last step (§23.2), and landing on `main`
+    /// with a single judge or none (§23.1, §34 question 2).
+    Refused,
+}
+
+impl Refusal {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad_request",
+            Self::Refused => "refused",
+        }
+    }
+
+    #[must_use]
+    pub const fn message(self) -> MessageKey {
+        match self {
+            Self::BadRequest => MessageKey::ErrorBadRequest,
+            Self::Refused => MessageKey::ErrorRefused,
+        }
+    }
+}
+
+/// What turns `req` down before the confirm gate asks anything (§27.5): `None` for a settings
+/// request that may go on, and for any other action. `judge` is the judge diversity the routes
+/// give now (`Modes.judge_diversity`).
+#[must_use]
+pub fn refusal(
+    inputs: &SettingsInputs<'_>,
+    judge: JudgeDiversity,
+    req: &ActionRequest,
+) -> Option<Refusal> {
+    let row = |key| {
+        setting_rows(inputs)
+            .into_iter()
+            .find(|r: &SettingRow| r.key == key)
+    };
+    let fits = match &req.params {
+        ActionParams::SettingsSet { key, value } => {
+            if change(inputs, *key, value).is_none() {
+                false
+            } else if is(*key, value, SettingKey::RunMode, "unattended")
+                || (is(*key, value, SettingKey::LandingDefault, "main")
+                    && matches!(judge, JudgeDiversity::SingleModel | JudgeDiversity::None))
+            {
+                return Some(Refusal::Refused);
+            } else {
+                true
+            }
+        }
+        ActionParams::SettingsSetList { key, values } => {
+            let mut seen = BTreeSet::new();
+            key.shape() == SettingShape::List
+                && row(*key).is_some_and(|row| {
+                    values.iter().all(|v| {
+                        seen.insert(v)
+                            && row
+                                .options
+                                .iter()
+                                .any(|o| matches!(&o.value, Scalar::Str(s) if s == v))
+                    })
+                })
+        }
+        ActionParams::SettingsPin { role, offering_id } => {
+            let want = offering_id.clone().map_or(Scalar::Null, Scalar::Str);
+            row(SettingKey::ParserPins).is_some_and(|row| {
+                row.options
+                    .iter()
+                    .any(|o| o.entry.as_ref() == Some(role) && o.value == want)
+            })
+        }
+        _ => return None,
+    };
+    if !fits || req.target.is_some() || req.item_id.is_some() {
+        Some(Refusal::BadRequest)
+    } else {
+        None
+    }
+}
+
+fn is(key: SettingKey, value: &Scalar, want_key: SettingKey, want: &str) -> bool {
+    key == want_key && str_is(value, want)
+}
+
+fn str_is(value: &Scalar, want: &str) -> bool {
+    matches!(value, Scalar::Str(v) if v == want)
+}
+
+/// The settings label `setting.<key>`.
+fn setting_label(key: SettingKey) -> MessageKey {
+    serde_json::from_value(serde_json::Value::String(format!(
+        "setting.{}",
+        key.as_str()
+    )))
+    .expect("every setting key has its setting.<key> label")
+}
+
+/// The modal's `op_label` for a settings request (§27.5 `ConfirmChallenge.op_label`): a change
+/// that weakens its setting names what it does (`confirm.setting.<key>.<value>`), any other the
+/// setting it changes (`setting.<key>`). `None` for any other action.
+#[must_use]
+pub fn op_label(inputs: &SettingsInputs<'_>, params: &ActionParams) -> Option<MessageRef> {
+    use MessageKey as M;
+    use SettingKey as K;
+    let key = match params {
+        ActionParams::SettingsSet { key, value } => {
+            let weakens = change(inputs, *key, value) == Some(SettingChange::Weakens);
+            let named = |want| str_is(value, want);
+            let specific = match key {
+                K::ApprovalDefault if named("auto") => Some(M::ConfirmSettingApprovalDefaultAuto),
+                K::RunMode if named("foreground") => Some(M::ConfirmSettingRunModeForeground),
+                K::HumanReservePct => Some(M::ConfirmSettingQuotaHumanReservePctLower),
+                K::AllowApiFallback => Some(M::ConfirmSettingCreditsAllowApiFallbackOn),
+                K::CreditsApiUseWhen if named("always") => {
+                    Some(M::ConfirmSettingCreditsApiUseWhenAlways)
+                }
+                K::CreditsApiDailyCapUsd => Some(M::ConfirmSettingCreditsApiDailyCapUsdRaise),
+                K::LandingDefault if named("main") => Some(M::ConfirmSettingLandingDefaultMain),
+                K::SeedGuardrails if named("light") => Some(M::ConfirmSettingSeedGuardrailsLight),
+                K::SeedGuardrails if named("off") => Some(M::ConfirmSettingSeedGuardrailsOff),
+                _ => None,
+            };
+            match specific {
+                Some(m) if weakens => m,
+                _ => setting_label(*key),
+            }
+        }
+        ActionParams::SettingsSetList { key, .. } => setting_label(*key),
+        ActionParams::SettingsPin { .. } => M::SettingParserPins,
+        _ => return None,
+    };
+    Some(message(key, &[]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_contract::{ApprovalMode, ConfirmNeed, ConfirmState, LandingTarget, RunMode};
+    use orch_contract::ids::Kind;
+    use orch_contract::{
+        ApprovalMode, ConfirmNeed, ConfirmState, LandingTarget, RunMode, TargetRef,
+    };
 
     use crate::policy::schema::{ApiUseWhen, ArenaSetting, Guardrails, LocaleSetting};
 
@@ -800,5 +948,300 @@ mod tests {
             ),
             SettingChange::Neutral
         );
+    }
+
+    fn req(params: ActionParams) -> ActionRequest {
+        ActionRequest {
+            request_id: "r1".to_string(),
+            action: params.action(),
+            item_id: None,
+            target: None,
+            params,
+            expect: orch_contract::Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        }
+    }
+
+    fn connected() -> (Vec<RoleRouteView>, Vec<String>) {
+        let route = |role: &str, order: &[&str]| RoleRouteView {
+            role: role.into(),
+            order: order.iter().map(|o| (*o).to_string()).collect(),
+            active: Vec::new(),
+            models: Vec::new(),
+            skipped: Vec::new(),
+            running_attempts: 0,
+        };
+        (
+            vec![
+                route("build", &["claude-b", "agy-b"]),
+                route("verify", &["agy-v"]),
+            ],
+            vec!["anthropic".to_string(), "google".to_string()],
+        )
+    }
+
+    #[test]
+    fn a_request_that_does_not_fit_its_row_is_a_bad_request() {
+        let p = Policy::default();
+        let (roles, vendors) = connected();
+        let inputs = SettingsInputs {
+            policy: &p,
+            roles: &roles,
+            vendors: &vendors,
+        };
+        let down = |params| refusal(&inputs, JudgeDiversity::CrossVendor, &req(params));
+        use SettingKey as K;
+        let list = |key, values: &[&str]| ActionParams::SettingsSetList {
+            key,
+            values: values.iter().map(|v| (*v).to_string()).collect(),
+        };
+        let pin = |role: &str, id: Option<&str>| ActionParams::SettingsPin {
+            role: role.into(),
+            offering_id: id.map(str::to_owned),
+        };
+        let bad = Some(Refusal::BadRequest);
+        for (params, want) in [
+            (list(K::QuotaSaveOrder, &["google", "anthropic"]), None),
+            (list(K::QuotaSaveOrder, &[]), None),
+            (list(K::QuotaSaveOrder, &["google", "google"]), bad),
+            (list(K::QuotaSaveOrder, &["openai"]), bad),
+            (list(K::ParserPins, &["agy-b"]), bad),
+            (pin("build", Some("agy-b")), None),
+            (pin("build", None), None),
+            (pin("build", Some("agy-v")), bad),
+            (pin("plan", None), bad),
+            (
+                ActionParams::SettingsSet {
+                    key: K::CreditsApiDailyCapUsd,
+                    value: Scalar::Float(7.0),
+                },
+                bad,
+            ),
+            (
+                ActionParams::SettingsSet {
+                    key: K::UiLocale,
+                    value: s("ko"),
+                },
+                None,
+            ),
+            (
+                ActionParams::Pause {
+                    scope: "all".into(),
+                    target: None,
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(down(params.clone()), want, "{params:?}");
+        }
+        let ok = ActionParams::SettingsSet {
+            key: K::UiLocale,
+            value: s("ko"),
+        };
+        let mut aimed = req(ok.clone());
+        aimed.target = Some(TargetRef::new(Kind::Card, "C00001").unwrap());
+        assert_eq!(refusal(&inputs, JudgeDiversity::CrossVendor, &aimed), bad);
+        let mut item = req(ok);
+        item.item_id = Some("x".into());
+        assert_eq!(refusal(&inputs, JudgeDiversity::CrossVendor, &item), bad);
+    }
+
+    #[test]
+    fn unattended_and_main_with_a_single_judge_are_refused() {
+        let mut p = Policy::default();
+        let inputs = SettingsInputs {
+            policy: &p,
+            roles: &[],
+            vendors: &[],
+        };
+        let set = |key, value: &str| {
+            req(ActionParams::SettingsSet {
+                key,
+                value: s(value),
+            })
+        };
+        use JudgeDiversity as J;
+        use SettingKey as K;
+        let refused = Some(Refusal::Refused);
+        for judge in [
+            J::CrossVendor,
+            J::SameVendorDiffModel,
+            J::SingleModel,
+            J::None,
+        ] {
+            assert_eq!(
+                refusal(&inputs, judge, &set(K::RunMode, "unattended")),
+                refused
+            );
+            let single = matches!(judge, J::SingleModel | J::None);
+            assert_eq!(
+                refusal(&inputs, judge, &set(K::LandingDefault, "main")),
+                single.then_some(Refusal::Refused),
+                "{judge:?}"
+            );
+            assert_eq!(
+                refusal(&inputs, judge, &set(K::LandingDefault, "draft_pr")),
+                None
+            );
+        }
+        // Back to the foreground is a settings change like any other.
+        p.run.mode = RunMode::Unattended;
+        let inputs = SettingsInputs {
+            policy: &p,
+            roles: &[],
+            vendors: &[],
+        };
+        assert_eq!(
+            refusal(&inputs, J::SingleModel, &set(K::RunMode, "foreground")),
+            None
+        );
+        assert_eq!(
+            (Refusal::Refused.code(), Refusal::Refused.message()),
+            ("refused", MessageKey::ErrorRefused)
+        );
+        assert_eq!(
+            (Refusal::BadRequest.code(), Refusal::BadRequest.message()),
+            ("bad_request", MessageKey::ErrorBadRequest)
+        );
+    }
+
+    #[test]
+    fn a_weakening_modal_says_what_it_does_and_any_other_names_its_setting() {
+        let mut p = Policy::default();
+        p.run.mode = RunMode::Unattended;
+        p.quota.human_reserve_pct = 20;
+        p.seed.guardrails = Guardrails::Light;
+        let inputs = SettingsInputs {
+            policy: &p,
+            roles: &[],
+            vendors: &[],
+        };
+        let label = |key, value| {
+            op_label(&inputs, &ActionParams::SettingsSet { key, value })
+                .unwrap()
+                .key
+        };
+        use MessageKey as M;
+        use SettingKey as K;
+        let f = Scalar::Float;
+        for (key, value, want) in [
+            (
+                K::ApprovalDefault,
+                s("auto"),
+                M::ConfirmSettingApprovalDefaultAuto,
+            ),
+            (
+                K::ApprovalDefault,
+                s("review_important"),
+                M::SettingApprovalDefault,
+            ),
+            (
+                K::RunMode,
+                s("foreground"),
+                M::ConfirmSettingRunModeForeground,
+            ),
+            (K::RunMode, s("unattended"), M::SettingRunMode),
+            (
+                K::HumanReservePct,
+                Scalar::Int(10),
+                M::ConfirmSettingQuotaHumanReservePctLower,
+            ),
+            (
+                K::HumanReservePct,
+                Scalar::Int(30),
+                M::SettingQuotaHumanReservePct,
+            ),
+            (
+                K::AllowApiFallback,
+                Scalar::Bool(true),
+                M::ConfirmSettingCreditsAllowApiFallbackOn,
+            ),
+            (
+                K::AllowApiFallback,
+                Scalar::Bool(false),
+                M::SettingCreditsAllowApiFallback,
+            ),
+            (
+                K::CreditsApiUseWhen,
+                s("always"),
+                M::ConfirmSettingCreditsApiUseWhenAlways,
+            ),
+            (
+                K::CreditsApiUseWhen,
+                s("after_subscription"),
+                M::SettingCreditsApiUseWhen,
+            ),
+            (
+                K::CreditsApiDailyCapUsd,
+                f(10.0),
+                M::ConfirmSettingCreditsApiDailyCapUsdRaise,
+            ),
+            (
+                K::CreditsApiDailyCapUsd,
+                f(2.0),
+                M::SettingCreditsApiDailyCapUsd,
+            ),
+            (
+                K::LandingDefault,
+                s("main"),
+                M::ConfirmSettingLandingDefaultMain,
+            ),
+            (K::LandingDefault, s("draft_pr"), M::SettingLandingDefault),
+            (
+                K::SeedGuardrails,
+                s("off"),
+                M::ConfirmSettingSeedGuardrailsOff,
+            ),
+            (K::SeedGuardrails, s("strict"), M::SettingSeedGuardrails),
+            (K::SeedGuardrails, s("light"), M::SettingSeedGuardrails),
+            (K::UiLocale, s("ko"), M::SettingUiLocale),
+        ] {
+            assert_eq!(label(key, value.clone()), want, "{key:?} {value:?}");
+        }
+        p.seed.guardrails = Guardrails::Strict;
+        let inputs = SettingsInputs {
+            policy: &p,
+            roles: &[],
+            vendors: &[],
+        };
+        assert_eq!(
+            op_label(
+                &inputs,
+                &ActionParams::SettingsSet {
+                    key: K::SeedGuardrails,
+                    value: s("light"),
+                }
+            )
+            .unwrap()
+            .key,
+            M::ConfirmSettingSeedGuardrailsLight
+        );
+        let list = ActionParams::SettingsSetList {
+            key: K::QuotaSaveOrder,
+            values: vec![],
+        };
+        assert_eq!(
+            op_label(&inputs, &list).unwrap().key,
+            M::SettingQuotaSaveOrder
+        );
+        let pin = ActionParams::SettingsPin {
+            role: "build".into(),
+            offering_id: None,
+        };
+        assert_eq!(op_label(&inputs, &pin).unwrap().key, M::SettingParserPins);
+        let pause = ActionParams::Pause {
+            scope: "all".into(),
+            target: None,
+        };
+        assert_eq!(op_label(&inputs, &pause), None);
+        // Every key has its label, and only its own.
+        for row in rows(&p, &[], &[]) {
+            let name = serde_json::to_value(setting_label(row.key)).unwrap();
+            assert_eq!(name, format!("setting.{}", row.key.as_str()));
+        }
     }
 }

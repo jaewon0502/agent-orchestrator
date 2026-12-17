@@ -5,8 +5,9 @@
 //! [`act`] runs after the confirm gate, which asked with the grade the request's row shows
 //! ([`crate::uxview::settings::setting_change`]). It changes only a folder that is the bundle
 //! applied last: a folder with edits not yet applied, or never applied, is `conflict`, so that
-//! a settings change never carries those edits in with it. The value must be one its row
-//! offers; anything else, a target included, is `bad_request` and writes nothing.
+//! a settings change never carries those edits in with it. It turns down what
+//! [`crate::uxview::settings::refusal`] turns down before the modal, against the policy in force
+//! when it runs, and writes nothing then.
 //!
 //! The file keeps its comments and order where it can ([`crate::policy::edit`]). It is
 //! replaced whole through a file beside it, so a reader sees the old text or the new one.
@@ -18,14 +19,16 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
-use orch_contract::{ActionParams, ActionRequest, ActionResponse, MessageKey, Scalar, SettingKey};
+use orch_contract::{
+    ActionParams, ActionRequest, ActionResponse, JudgeDiversity, MessageKey, Scalar, SettingKey,
+};
 use orch_store::Connection;
 
 use super::apply::{Applied, ApplyFailure, apply, plan};
 use crate::control::{done, rejected};
 use crate::policy::edit;
 use crate::policy::snapshot::bundle_hash;
-use crate::uxview::settings::{SettingsInputs, change};
+use crate::uxview::settings::{SettingsInputs, refusal};
 
 const POLICY: &str = "policy.toml";
 /// Beside `policy.toml` while it is replaced. The bundle reader lists it as ignored.
@@ -104,8 +107,8 @@ fn answer(
 ///
 /// `done` when the value is applied, or was the value in force (then nothing is recorded);
 /// `rejected` with `conflict` when the folder is not the bundle applied last, before or while
-/// it is written; `rejected` with `bad_request` for a target, a key that is not a single value,
-/// a value its row does not offer, or a bundle the apply refuses.
+/// it is written; `rejected` as [`refusal`] answers under `judge`, the judge diversity the
+/// routes give now; `rejected` with `bad_request` for a bundle the apply refuses.
 ///
 /// # Errors
 /// A folder or file that cannot be read or written, or a database failure, for the socket to
@@ -114,36 +117,27 @@ pub fn act(
     conn: &mut Connection,
     dir: &Path,
     req: &ActionRequest,
+    judge: JudgeDiversity,
     now: f64,
 ) -> Option<Result<ActionResponse, ApplyFailure>> {
     let ActionParams::SettingsSet { key, value } = &req.params else {
         return None;
     };
-    Some(set(
-        conn,
-        dir,
-        req.request_id.clone(),
-        req.target.is_some(),
-        *key,
-        value,
-        now,
-    ))
+    Some(set(conn, dir, req, judge, *key, value, now))
 }
 
 fn set(
     conn: &mut Connection,
     dir: &Path,
-    id: String,
-    aimed: bool,
+    req: &ActionRequest,
+    judge: JudgeDiversity,
     key: SettingKey,
     value: &Scalar,
     now: f64,
 ) -> Result<ActionResponse, ApplyFailure> {
+    let id = req.request_id.clone();
     let bad = |id| Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest));
     let conflict = |id| Ok(rejected(id, "conflict", MessageKey::ErrorConflict));
-    if aimed {
-        return bad(id);
-    }
     let before = match plan(conn, dir) {
         Ok(p) => p,
         Err(ApplyFailure::Refused(_)) => return bad(id),
@@ -157,11 +151,10 @@ fn set(
         roles: &[],
         vendors: &[],
     };
-    let (Some(_), Some((section, name)), Some(new)) = (
-        change(&inputs, key, value),
-        file_path(key),
-        toml_value(value),
-    ) else {
+    if let Some(down) = refusal(&inputs, judge, req) {
+        return Ok(rejected(id, down.code(), down.message()));
+    }
+    let (Some((section, name)), Some(new)) = (file_path(key), toml_value(value)) else {
         return bad(id);
     };
     let old = before.files.get(POLICY).cloned().unwrap_or_default();
@@ -220,7 +213,9 @@ mod tests {
     }
 
     fn run(db: &mut Connection, dir: &Path, req: &ActionRequest) -> (ActionStatus, Option<String>) {
-        let r = act(db, dir, req, 9.0).unwrap().unwrap();
+        let r = act(db, dir, req, JudgeDiversity::CrossVendor, 9.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(r.request_id, "r1");
         assert!(r.result.is_none());
         (r.status, r.error.map(|e| e.code))
@@ -260,9 +255,9 @@ mod tests {
         assert_eq!(now.config.policy.quota.human_reserve_pct, 20);
 
         // A key the file lacks, in a table it lacks.
-        let req = request(K::RunMode, Scalar::Str("unattended".into()));
+        let req = request(K::SeedGuardrails, Scalar::Str("light".into()));
         assert_eq!(run(&mut db, dir.path(), &req), DONE);
-        assert!(text(dir.path()).ends_with("\n[run]\nmode = \"unattended\"\n"));
+        assert!(text(dir.path()).ends_with("\n[seed]\nguardrails = \"light\"\n"));
         assert_eq!(snapshots(&db), ["3"]);
 
         // The value in force: nothing to write or record, so the file is the same file.
@@ -305,6 +300,21 @@ mod tests {
             (TEMPLATE.to_string(), vec!["1".to_string()])
         );
 
+        // What the screen offers but the engine does not take now: the switch to unattended is
+        // the wizard's, and `main` needs a second judge.
+        let refused = (ActionStatus::Rejected, Some("refused".to_string()));
+        let req = request(K::RunMode, Scalar::Str("unattended".into()));
+        assert_eq!(run(&mut db, dir.path(), &req), refused);
+        let main = request(K::LandingDefault, Scalar::Str("main".into()));
+        let r = act(&mut db, dir.path(), &main, JudgeDiversity::SingleModel, 9.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.error.map(|e| e.code).as_deref(), Some("refused"));
+        assert_eq!(
+            (text(dir.path()), snapshots(&db)),
+            (TEMPLATE.to_string(), vec!["1".to_string()])
+        );
+
         // An edit not yet applied would be carried in with the setting.
         fs::write(dir.path().join("rubrics/strict.md"), "y\n").unwrap();
         let req = request(K::HumanReservePct, Scalar::Int(20));
@@ -327,7 +337,16 @@ mod tests {
             scope: "all".to_string(),
             target: None,
         };
-        assert!(act(&mut db, dir.path(), &other, 9.0).is_none());
+        assert!(
+            act(
+                &mut db,
+                dir.path(),
+                &other,
+                JudgeDiversity::CrossVendor,
+                9.0
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -340,7 +359,7 @@ mod tests {
         )
         .unwrap();
         let req = request(SettingKey::HumanReservePct, Scalar::Int(20));
-        let got = act(&mut db, dir.path(), &req, 9.0).unwrap();
+        let got = act(&mut db, dir.path(), &req, JudgeDiversity::CrossVendor, 9.0).unwrap();
         assert!(matches!(got, Err(ApplyFailure::Store(_))), "{got:?}");
         assert_eq!(
             (text(dir.path()), snapshots(&db)),
@@ -350,7 +369,7 @@ mod tests {
         // An unreadable folder is an error too, with nothing written.
         let rubrics = dir.path().join("rubrics");
         fs::set_permissions(&rubrics, fs::Permissions::from_mode(0o000)).unwrap();
-        let got = act(&mut db, dir.path(), &req, 9.0).unwrap();
+        let got = act(&mut db, dir.path(), &req, JudgeDiversity::CrossVendor, 9.0).unwrap();
         fs::set_permissions(&rubrics, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(got, Err(ApplyFailure::Io(_))), "{got:?}");
         assert_eq!(text(dir.path()), TEMPLATE);
