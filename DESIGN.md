@@ -4235,7 +4235,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 화면·기능 | 필요한 계약 | 시나리오 |
 |---|---|---|
 | 1단 확인 화면 | `DetectReport`, `OnboardProposal`, `Blocker` | `onboard_single_claude`, `onboard_two_clis`, `onboard_no_cli` |
-| 설정 `[o]`, 2단 승격 | `SettingsView`, `SettingRow.list`·`map`, `settings_set`, `settings_set_list`, `settings_pin`, `settings_promote`, `NEEDS_CONFIRM` 응답(`human_only`) | `settings_default`, `settings_weaken_human_only`, `promote_macos`, `promote_linux` |
+| 설정 `[o]`, 2단 승격 | `SettingsView`, `SettingRow.list`·`map`, `settings_set`, `settings_set_list`, `settings_pin`, `settings_promote`, `NEEDS_CONFIRM` 응답(`human_only`) | `settings_default`, `settings_codex_subscription`, `settings_weaken_human_only`, `promote_macos`, `promote_linux` |
 | 통합 점검 `doctor`(`U5`) | `DoctorReport`, `DoctorFinding`, `CliDetect`, `LimitRow`, `PersonalSkill` | `doctor_report` |
 | 사람 전용 확인 모달(`Enter`) | `NEEDS_CONFIRM` 응답, `ConfirmChallenge`(`human_only=true`), `confirm` | `confirm_modal_human_only` |
 | 화면 0 입력·역질문 | `Phase0Session`, `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder` |
