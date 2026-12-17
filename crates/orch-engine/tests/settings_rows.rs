@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use orch_contract::{RoleRouteView, SettingsView};
+use orch_engine::policy::init::template_text;
 use orch_engine::policy::schema::{POLICY, Policy, Problem, parse_policy, read_toml};
 use orch_engine::uxview::settings::{SettingsInputs, setting_rows};
 use serde_json::Value;
@@ -34,9 +35,10 @@ fn policy(text: &str) -> Policy {
 
 #[test]
 fn the_rows_are_the_mock_scenarios_rows() {
-    // The scenarios' settings: the §32.2 defaults with a 20% reserve, the first onboarding's
-    // `policy.toml` (§32.2 `[quota]`).
-    let settings = policy("[quota]\nhuman_reserve_pct = 20\n");
+    // The scenarios' settings: the `policy.toml` a new control folder gets, the §32.2
+    // defaults with the first onboarding's 20% reserve (§32.2 `[quota]`).
+    let settings = policy(template_text(POLICY).unwrap());
+    assert_eq!(settings.quota.human_reserve_pct, 20);
     for name in SCENARIOS {
         let s = scenario(name);
         let view: SettingsView = serde_json::from_value(s["queries"]["settings"].clone()).unwrap();
