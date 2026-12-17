@@ -1,7 +1,8 @@
 //! Parity of `orch_engine::policy::schema` and `orch_engine::policy::routes` with the frozen
 //! Python reference (`src/orch/control/schema.py`): concurrency-key names, one `policy.toml`
-//! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses, and one
-//! `aliases.toml` with one `routes.toml` read and resolved into offerings.
+//! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses or only
+//! TOML 1.1 allows, and one `aliases.toml` with one `routes.toml` read and resolved into
+//! offerings.
 //!
 //! The driver (`tests/parity/policy_driver.py`) builds seeded cases and prints each with the
 //! reference's answer. The engine holds no sentence, so this test words each problem the
@@ -472,30 +473,61 @@ fn secret_scans_match_the_reference() {
     assert!(found > 150, "{found} findings");
 }
 
+/// The reference's answer is a syntax problem.
+fn reference_refuses(c: &Value) -> bool {
+    let want = strings(&c["errors"]);
+    c["policy"].is_null() && want.len() == 1 && want[0].starts_with("policy.toml: TOML 문법 오류: ")
+}
+
 #[test]
 fn texts_tomllib_refuses_are_syntax_problems() {
     for c in cases("syntax") {
         let text = s(&c["text"]);
-        let want = strings(&c["errors"]);
-        assert!(
-            want.len() == 1 && want[0].starts_with("policy.toml: TOML 문법 오류: "),
-            "the reference refuses {text:?}: {want:?}"
-        );
-        let (policy, problems) = check(text);
-        assert!(policy.is_none(), "{text:?}");
-        assert!(
-            matches!(
-                problems.as_slice(),
-                [Problem {
-                    at: At::File,
-                    kind: ProblemKind::Syntax { .. },
-                    ..
-                }]
-            ),
-            "{text:?}: {problems:?}"
-        );
-        assert_eq!(ko(&problems[0]), "policy.toml: TOML 문법 오류: ");
+        assert!(reference_refuses(c), "the reference refuses {text:?}: {c}");
+        engine_refuses(text);
     }
+}
+
+/// The engine reads TOML 1.0 on every Python, as `tomllib` does on the project's Python 3.12
+/// (and `protected` does). `tomllib` reads TOML 1.1 from Python 3.15: run there, the
+/// reference takes these texts, and the engine still refuses them.
+#[test]
+fn texts_only_toml_1_1_allows_are_syntax_problems() {
+    let all = cases("toml_1_1");
+    let reads = REFERENCE["tomllib_reads_toml_1_1"]
+        .as_bool()
+        .expect("a bool");
+    for c in all {
+        let text = s(&c["text"]);
+        if reads {
+            assert!(
+                !c["policy"].is_null(),
+                "tomllib of Python {} reads TOML 1.1, {text:?}: {c}",
+                s(&REFERENCE["python"])
+            );
+        } else {
+            assert!(reference_refuses(c), "the reference refuses {text:?}: {c}");
+        }
+        engine_refuses(text);
+    }
+}
+
+/// The engine's answer is one syntax problem for the file.
+fn engine_refuses(text: &str) {
+    let (policy, problems) = check(text);
+    assert!(policy.is_none(), "{text:?}");
+    assert!(
+        matches!(
+            problems.as_slice(),
+            [Problem {
+                at: At::File,
+                kind: ProblemKind::Syntax { .. },
+                ..
+            }]
+        ),
+        "{text:?}: {problems:?}"
+    );
+    assert_eq!(ko(&problems[0]), "policy.toml: TOML 문법 오류: ");
 }
 
 #[test]
