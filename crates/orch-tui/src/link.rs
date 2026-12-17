@@ -522,7 +522,7 @@ impl<C: EngineClient> EngineLink<C> {
         if !now.is_finite() || now >= challenge.expires_at {
             return Err(LinkError::Expired);
         }
-        self.send(
+        self.send_with_grant(
             &ActionRequest {
                 request_id,
                 action: ActionKind::Confirm,
@@ -540,6 +540,7 @@ impl<C: EngineClient> EngineLink<C> {
             },
             Confirmation::Confirmed(challenge.op),
             pending.feedback_goal.as_deref(),
+            Some(&grant),
         )
     }
 
@@ -549,10 +550,24 @@ impl<C: EngineClient> EngineLink<C> {
         confirmation: Confirmation,
         feedback_goal: Option<&str>,
     ) -> Result<ActionResponse, LinkError> {
+        self.send_with_grant(request, confirmation, feedback_goal, None)
+    }
+
+    fn send_with_grant(
+        &mut self,
+        request: &ActionRequest,
+        confirmation: Confirmation,
+        feedback_goal: Option<&str>,
+        issued: Option<&Weak<()>>,
+    ) -> Result<ActionResponse, LinkError> {
         // Folder and settings checks can perform I/O after the initial access check.
         let (access, grant) = self.access_grant();
         if !access.permits(request.action) {
             return Err(LinkError::ReadOnly);
+        }
+        // A different lease can still permit writes, but cannot inherit consent.
+        if issued.is_some_and(|old| !old.ptr_eq(&grant)) {
+            return Err(LinkError::NoConfirmation);
         }
         let reply = self.client.act(request);
         let response = self.receive(reply)?;

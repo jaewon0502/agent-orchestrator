@@ -1034,6 +1034,33 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_change_at_dispatch_retires_the_confirmation() {
+        thread_local! {
+            static LEASED: Cell<bool> = const { Cell::new(true) };
+            static RELEASE_AFTER_READ: Cell<bool> = const { Cell::new(false) };
+        }
+        let mock = MockEngine::load("confirm_modal_human_only").unwrap();
+        let mut link = EngineLink::new(mock).with_access(|_| {
+            let leased = LEASED.get();
+            if RELEASE_AFTER_READ.take() {
+                LEASED.set(false);
+            }
+            LinkAccess::Operate { leased }
+        });
+        link.connect().unwrap();
+        let request = resume_request(link.snapshot().unwrap());
+        let id = link.act(&request).unwrap().challenge.unwrap().challenge_id;
+        let now = link.client_mut().now();
+
+        // Both observations allow writes, but the second belongs to a new grant.
+        RELEASE_AFTER_READ.set(true);
+        let result = link.confirm(&id, "old".into(), now);
+        assert_eq!(link.client_mut().requests(), std::slice::from_ref(&request));
+        assert_eq!(result, Err(LinkError::NoConfirmation));
+        assert!(link.challenge().is_none());
+    }
+
+    #[test]
     fn observing_a_downgrade_retires_the_dialog_even_when_access_returns_before_poll() {
         const WRITE: LinkAccess = LinkAccess::Operate { leased: true };
         thread_local! {
