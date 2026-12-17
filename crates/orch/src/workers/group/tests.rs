@@ -128,3 +128,24 @@ fn the_first_leader_is_reported_once_and_bad_ids_are_refused() {
     assert_eq!(group.take_spawned(), None);
     drop((first, second));
 }
+
+#[test]
+fn a_controlled_leader_relies_on_cancel_without_duplicate_signals() {
+    let group = Arc::new(Group::with_graces(SHORT, SHORT));
+    let cancel = group.cancel_handle();
+    assert!(!cancel.is_cancelled());
+    let mut child = polite();
+    let entered = group.enter_controlled(child.id()).unwrap();
+    assert_eq!(group.take_spawned(), Some(i64::from(child.id())));
+    assert!(group.take_started());
+    assert!(!group.take_started());
+    group.stop();
+    assert!(group.stop_requested());
+    assert!(cancel.is_cancelled());
+    // Cooperative cancellation belongs to the adapter: Group must not also signal the leader.
+    std::thread::sleep(SHORT * 3);
+    assert!(child.try_wait().unwrap().is_none());
+    drop(entered);
+    child.kill().unwrap();
+    child.wait().unwrap();
+}

@@ -435,6 +435,37 @@ fn a_failure_reported_by_a_stopped_worker_is_not_counted_against_the_card() {
 }
 
 #[test]
+fn a_worker_aborted_on_a_stop_file_before_the_next_tick_is_not_counted_as_infra() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    // Write the stop file and complete the worker with the pre-invoke Transient abort
+    // before any intermediate resident tick marks the claim.
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    pool.finish(0, WorkResult::Infra(WorkerFailure::Transient));
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    assert_eq!(row(&f, CARD).state, "stopped");
+    let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("superseded"));
+    assert!(!a.counts_as_failure);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert!(
+        read::kv_get(&f.conn, &format!("card:{CARD}:infra_streak"))
+            .unwrap()
+            .is_none_or(|v| v.is_null())
+    );
+    assert!(work::get_card_retry(&f.conn, CARD).unwrap().is_none());
+}
+
+#[test]
 fn startup_records_a_pending_stop_before_any_worker_can_run() {
     let Some(python) = pytest::python() else {
         return;
@@ -1480,4 +1511,63 @@ fn a_reused_group_id_is_left_alone_and_does_not_block_recovery() {
     opened.unwrap().step(&mut judge).unwrap();
     let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
     assert_eq!(old.outcome.as_deref(), Some("superseded"));
+}
+
+#[test]
+fn restart_holds_reassignment_when_a_trusted_live_worker_changed_cwd_outside_its_worktree() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    let worktree = f.paths.root.join("worktrees").join(&attempt);
+    let elsewhere = f.paths.root.join("elsewhere");
+    fs::DirBuilder::new().mode(0o700).create(&worktree).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&elsewhere)
+        .unwrap();
+    let began = epoch_now();
+    // Simulate a live worker whose group and trusted launch record match, but whose cwd
+    // moved outside its attempt worktree before the earlier manager died.
+    let child = in_group(&elsewhere);
+    let pgid = i64::from(child.id());
+    let group = i32::try_from(pgid).unwrap();
+    launch_record(&f, &attempt, child.id(), born(child.id()));
+    pool.groups.borrow_mut().push((attempt.clone(), pgid));
+    resident.step(&mut judge).unwrap();
+    drop(resident);
+    let reaper = reap(child);
+    began_at(&f, &attempt, began);
+
+    pool.busy.set(true);
+    let held = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed);
+    assert!(
+        held.is_err(),
+        "restart must hold reassignment while the trusted worker is still alive"
+    );
+    // Nothing outside the worktree was signalled.
+    assert!(
+        reaper
+            .recv_timeout(std::time::Duration::from_millis(150))
+            .is_err()
+    );
+    // Once that worker exits, restart recovers cleanly.
+    // SAFETY: plain signal to the group this test spawned.
+    unsafe {
+        libc::killpg(group, libc::SIGKILL);
+    }
+    reaper.recv().unwrap();
+    let mut restarted =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    restarted.step(&mut judge).unwrap();
+    let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("superseded"));
+    assert_eq!(pool.starts.borrow().len(), 1);
 }

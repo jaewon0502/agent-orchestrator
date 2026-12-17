@@ -520,25 +520,60 @@ pub(super) fn validate_environment(
 /// holds the worker's start, so a live process under the worker's id is checked against
 /// it, but once that process has ended too, what is left of a group under that id is
 /// trusted the same way.
-pub(super) fn stop_orphan(pgid: Option<i64>, started_at: f64, dirs: &[PathBuf]) -> bool {
+/// A trusted worker launch record (`.worker-<attempt>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Launched {
+    pub pgid: i64,
+    /// Present when the recorded worker PID is alive with the exact birth time
+    /// recorded by the launcher.
+    pub live: Option<(i32, u64)>,
+}
+
+pub(super) fn stop_orphan(
+    pgid: Option<i64>,
+    started_at: f64,
+    dirs: &[PathBuf],
+    trusted: Option<(i32, u64)>,
+) -> bool {
     // SAFETY: getpgrp and getuid cannot fail.
     let (own, uid) = unsafe { (libc::getpgrp(), i64::from(libc::getuid())) };
     // Each worker starts a group of its own, so these ids were never one.
     let pgid = pgid
         .and_then(|id| i32::try_from(id).ok())
         .filter(|&id| id > 1 && id != own);
-    if pgid.is_some_and(|id| group_gone(id.into())) {
+    let trusted_live =
+        trusted.filter(|&(tpid, tborn)| matches!(process::born(tpid), Ok(Some(b)) if b == tborn));
+    if pgid.is_some_and(|id| group_gone(id.into())) && trusted_live.is_none() {
         return true;
     }
     let dirs: Vec<_> = dirs.iter().filter_map(|dir| resolved(dir)).collect();
     let Ok(table) = crate::peercheck::process_table() else {
         return false;
     };
-    let seen = table
+    let mut saw_trusted = false;
+    let mut observed: Vec<Seen> = table
         .values()
-        .filter(|row| row.uid == uid && pgid.is_none_or(|id| row.pgid == i64::from(id)))
-        .map(|row| seen(row.pid, pgid, started_at, &dirs));
-    let Some(groups) = worker_groups(seen, own) else {
+        .filter(|row| {
+            row.uid == uid
+                && (pgid.is_none_or(|id| row.pgid == i64::from(id))
+                    || trusted_live.is_some_and(|(tpid, _)| row.pid == i64::from(tpid)))
+        })
+        .map(|row| {
+            if trusted_live.is_some_and(|(tpid, _)| row.pid == i64::from(tpid)) {
+                saw_trusted = true;
+            }
+            seen(row.pid, pgid, started_at, &dirs, trusted_live)
+        })
+        .collect();
+    // If a live trusted worker did not appear in the snapshot table yet is still
+    // alive under its recorded birth time, keep the attempt unresolved.
+    if !saw_trusted
+        && trusted_live
+            .is_some_and(|(tpid, tborn)| matches!(process::born(tpid), Ok(Some(b)) if b == tborn))
+    {
+        observed.push(Seen::Unproven);
+    }
+    let Some(groups) = worker_groups(observed, own) else {
         return false;
     };
     for &id in &groups {
@@ -584,9 +619,20 @@ enum Seen {
 // Linux reports a start to whole seconds of the boot time and clock ticks.
 const START_SLACK_S: f64 = 2.0;
 
-fn seen(pid: i64, group: Option<i32>, started_at: f64, dirs: &[PathBuf]) -> Seen {
+fn seen(
+    pid: i64,
+    group: Option<i32>,
+    started_at: f64,
+    dirs: &[PathBuf],
+    trusted: Option<(i32, u64)>,
+) -> Seen {
     let Ok(pid) = i32::try_from(pid) else {
         return Seen::Unknown;
+    };
+    let is_trusted_live = || {
+        trusted.is_some_and(|(tpid, tborn)| {
+            tpid == pid && matches!(process::born(pid), Ok(Some(b)) if b == tborn)
+        })
     };
     let (start, pgid) = match process::started(pid) {
         Ok(Some(found)) => found,
@@ -594,16 +640,26 @@ fn seen(pid: i64, group: Option<i32>, started_at: f64, dirs: &[PathBuf]) -> Seen
         Err(()) => return Seen::Unknown,
     };
     if group.is_some_and(|id| id != pgid) {
-        return Seen::Gone;
+        return if is_trusted_live() {
+            Seen::Unproven
+        } else {
+            Seen::Gone
+        };
     }
-    if start + START_SLACK_S < started_at {
+    if start + START_SLACK_S < started_at && !is_trusted_live() {
         return Seen::Other;
     }
     match process::cwd(pid) {
         Ok(Some(cwd)) if dirs.iter().any(|dir| cwd.starts_with(dir)) => {
             group.map_or(Seen::Unproven, |_| Seen::Worker(pgid))
         }
-        Ok(Some(_)) => Seen::Other,
+        Ok(Some(_)) => {
+            if is_trusted_live() {
+                Seen::Unproven
+            } else {
+                Seen::Other
+            }
+        }
         Ok(None) => Seen::Gone,
         Err(()) => Seen::Unknown,
     }
@@ -635,7 +691,7 @@ fn worker_groups(seen: impl IntoIterator<Item = Seen>, own: i32) -> Option<BTree
 /// than the record says (or whose start cannot be read) holds the worker's id: the
 /// worker's group had ended before the id could go to it. A worker that has ended may
 /// have left helpers in its group, so then the record still names that group.
-pub(super) fn launched_group(paths: &StatePaths, card: &str, attempt: &str) -> Option<i64> {
+pub(super) fn launched_worker(paths: &StatePaths, card: &str, attempt: &str) -> Option<Launched> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let path = paths.root.join(format!(".worker-{attempt}"));
@@ -655,18 +711,32 @@ pub(super) fn launched_group(paths: &StatePaths, card: &str, attempt: &str) -> O
         return None;
     };
     let pid = pid.parse::<i32>().ok().filter(|&id| id > 1)?;
-    (text.len() <= 256
+    if !(text.len() <= 256
         && manager.parse::<u32>().is_ok()
         && *c == card
         && *a == attempt
         && dev.parse::<u64>().ok() == Some(db.dev())
         && ino.parse::<u64>().ok() == Some(db.ino())
-        && matches!(harness, [] | ["claude" | "agy"])
-        // The launcher records the start on the clock process::born reads.
-        && born.parse::<u64>().is_ok_and(|born| {
-            matches!(process::born(pid), Ok(start) if start.is_none_or(|start| start == born))
-        }))
-    .then_some(i64::from(pid))
+        && matches!(harness, [] | ["claude" | "agy"]))
+    {
+        return None;
+    }
+    // The launcher records the start on the clock process::born reads.
+    let born = born.parse::<u64>().ok()?;
+    let live = match process::born(pid) {
+        Ok(Some(start)) if start == born => Some((pid, born)),
+        Ok(None) => None,
+        Ok(Some(_)) | Err(()) => return None,
+    };
+    Some(Launched {
+        pgid: i64::from(pid),
+        live,
+    })
+}
+
+#[cfg(test)]
+fn launched_group(paths: &StatePaths, card: &str, attempt: &str) -> Option<i64> {
+    launched_worker(paths, card, attempt).map(|l| l.pgid)
 }
 
 /// The start (seconds since the epoch) and group of a process, its working directory,
@@ -1106,7 +1176,9 @@ mod tests {
     use std::process::{Command, ExitStatus};
     use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-    use super::{Seen, launched_group, process, resolved, seen, stop_orphan, worker_groups};
+    use super::{
+        Seen, launched_group, launched_worker, process, resolved, seen, stop_orphan, worker_groups,
+    };
     use crate::state::{StatePaths, epoch_now};
 
     // A worker in its own group that names its directory only as its working directory,
@@ -1152,17 +1224,24 @@ mod tests {
         let began = epoch_now();
         let (pgid, status) = orphan(&worktree);
         // Another attempt's directory, or a start before this attempt: another program's.
-        assert!(stop_orphan(Some(pgid), began, std::slice::from_ref(&other)));
+        assert!(stop_orphan(
+            Some(pgid),
+            began,
+            std::slice::from_ref(&other),
+            None
+        ));
         assert!(stop_orphan(
             Some(pgid),
             began + 3600.0,
-            std::slice::from_ref(&worktree)
+            std::slice::from_ref(&worktree),
+            None
         ));
         assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
         assert!(stop_orphan(
             Some(pgid),
             began,
-            std::slice::from_ref(&worktree)
+            std::slice::from_ref(&worktree),
+            None
         ));
         assert_eq!(status.recv().unwrap().signal(), Some(libc::SIGKILL));
 
@@ -1174,7 +1253,8 @@ mod tests {
             assert!(!stop_orphan(
                 recorded,
                 began,
-                std::slice::from_ref(&worktree)
+                std::slice::from_ref(&worktree),
+                None
             ));
             assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
             stop(pgid, &status);
@@ -1205,15 +1285,15 @@ mod tests {
         let began = epoch_now() - 30.0;
         let (pgid, status) = orphan(&worktree);
         let group = i32::try_from(pgid).unwrap();
-        let editor = || seen(pgid, None, began, &dirs(&worktree));
+        let editor = || seen(pgid, None, began, &dirs(&worktree), None);
         // No recorded group: it may be the worker or the editor, so the attempt is held.
         assert_eq!(worker_groups([editor()], own), None);
         assert_eq!(worker_groups([Seen::Other, editor()], own), None);
         // Recorded as the attempt's group, the same process is its worker.
-        let worker = seen(pgid, Some(group), began, &dirs(&worktree));
+        let worker = seen(pgid, Some(group), began, &dirs(&worktree), None);
         assert_eq!(worker_groups([worker], own), Some([group].into()));
         // In another attempt's directory it is another program's.
-        let elsewhere = seen(pgid, None, began, &dirs(&other));
+        let elsewhere = seen(pgid, None, began, &dirs(&other), None);
         assert_eq!(worker_groups([elsewhere], own), Some([].into()));
         assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
         stop(pgid, &status);
@@ -1310,12 +1390,13 @@ mod tests {
         let began = epoch_now() - 30.0;
         let (pid, status) = orphan(&worktree);
         let editor = || {
-            let group = launched_group(&paths, "C00001", "A00001");
+            let launched = launched_worker(&paths, "C00001", "A00001");
             seen(
                 pid,
-                group.map(|id| i32::try_from(id).unwrap()),
+                launched.map(|l| i32::try_from(l.pgid).unwrap()),
                 began,
                 &dirs,
+                launched.and_then(|l| l.live),
             )
         };
         leave(
@@ -1335,5 +1416,64 @@ mod tests {
         assert_eq!(worker_groups([editor()], own), Some([group].into()));
         assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
         stop(pid, &status);
+    }
+
+    #[test]
+    fn a_trusted_worker_that_left_its_worktree_holds_recovery_until_it_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, dev, ino) = store(root.path());
+        let worktree = paths.root.join("worktrees").join("A00001");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let dirs = [resolved(&worktree).unwrap()];
+        let record = paths.root.join(".worker-A00001");
+        let began = epoch_now();
+        // Worker is alive with its recorded PID and birth time, but changed cwd outside worktree.
+        let (pid, status) = orphan(&elsewhere);
+        let start = born(pid);
+        leave(
+            &record,
+            &format!("41 C00001 A00001 {pid} {start} {dev} {ino}\n"),
+            0o600,
+        );
+        let launched = launched_worker(&paths, "C00001", "A00001").unwrap();
+        let group = i32::try_from(pid).unwrap();
+        assert_eq!(launched.pgid, pid);
+        assert_eq!(launched.live, Some((group, start)));
+        assert_eq!(
+            seen(pid, Some(group), began, &dirs, launched.live),
+            Seen::Unproven
+        );
+        // Recovery stays held without signalling a process outside the worktree.
+        assert!(!stop_orphan(
+            Some(pid),
+            began,
+            std::slice::from_ref(&worktree),
+            launched.live
+        ));
+        assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
+
+        // Without a matching birth record (reused PGID), the process outside the worktree is
+        // left alone and does not block recovery.
+        assert_eq!(seen(pid, Some(group), began, &dirs, None), Seen::Other);
+        assert!(stop_orphan(
+            Some(pid),
+            began,
+            std::slice::from_ref(&worktree),
+            None
+        ));
+        assert_eq!(status.try_recv(), Err(TryRecvError::Empty));
+
+        // Once the trusted worker actually exits, recovery proceeds cleanly.
+        stop(pid, &status);
+        let after = launched_worker(&paths, "C00001", "A00001").unwrap();
+        assert_eq!(after.live, None);
+        assert!(stop_orphan(
+            Some(pid),
+            began,
+            std::slice::from_ref(&worktree),
+            after.live
+        ));
     }
 }

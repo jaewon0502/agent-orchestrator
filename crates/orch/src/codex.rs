@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{
-    CodexAdapter, Failure as Refusal, LaunchSpec, LoginLease, Report, Role, RunFailure,
+    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, LoginLease, Report, Role, RunFailure,
+    Stop as CodexStop,
 };
 use orch_engine::manager::cli::{
     Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
@@ -207,15 +208,21 @@ impl Codex {
 
     fn invoke_role(&self, req: Request<'_>, role: Role) -> Result<Response, Failure> {
         let start = Instant::now();
+        let (cancel, stop) = match &self.group {
+            Some(group) => (group.cancel_handle(), group.stop_policy()),
+            None => (Cancel::new(), CodexStop::default()),
+        };
         self.run(
             req,
             role,
             || start.elapsed(),
             |spec, lease, prompt, remaining| {
-                spec.run_reserved(lease, prompt, remaining, |pid| {
+                spec.run_reserved_controlled(lease, prompt, remaining, &cancel, stop, |pid| {
                     // The leader leads its own group (process_group(0)), so its
                     // pid is the group id. Both guards drop before it is reaped.
-                    let entered = self.group.as_ref().and_then(|g| g.enter(pid));
+                    // The adapter drives cancellation via `cancel` and `stop`, so
+                    // the group records the leader without spawning a second stop loop.
+                    let entered = self.group.as_ref().and_then(|g| g.enter_controlled(pid));
                     let observed = match role {
                         Role::ReadOnly => None,
                         Role::WorkspaceWrite => self.monitor.as_ref().and_then(|(root, card)| {
@@ -223,6 +230,13 @@ impl Codex {
                         }),
                     };
                     (observed, entered)
+                })
+                .map(|report| Report {
+                    text: report.text.into_untrusted(),
+                    usage: report.usage,
+                    rollout_usage: report.rollout_usage,
+                    limits: report.limits,
+                    rollout_reports_chatgpt: report.rollout_reports_chatgpt,
                 })
             },
         )
@@ -636,5 +650,81 @@ mod tests {
             classify(Refusal::TaskFailed.into()),
             Failure::Task
         ));
+    }
+
+    #[test]
+    fn cancelling_during_login_aborts_promptly_and_never_spawns_worker() {
+        for delayed_success in [false, true] {
+            let f = Fixture::new();
+            let started = f.root.join("login-started");
+            let exec_ran = f.root.join("exec-ran");
+            let script = if delayed_success {
+                // Even if login succeeds right after stop, the worker must never start.
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  : > '{}'\n  sleep 0.05\n  printf 'Logged in using ChatGPT\\n'\n  exit 0\nfi\n: > '{}'\nexit 0\n",
+                    started.display(),
+                    exec_ran.display()
+                )
+            } else {
+                // A stalled login probe must end promptly instead of waiting out the turn timeout.
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"login\" ]; then\n  : > '{}'\n  exec sleep 30\nfi\n: > '{}'\nexit 0\n",
+                    started.display(),
+                    exec_ran.display()
+                )
+            };
+            fs::write(&f.exe, script).unwrap();
+            fs::set_permissions(&f.exe, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let group = Arc::new(Group::with_graces(
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+            ));
+            let mut binding = Codex::new(&f.exe, &f.route, &f.seats[..1])
+                .unwrap()
+                .with_group(Arc::clone(&group))
+                .try_reserve_home()
+                .unwrap()
+                .expect("reserved seat");
+            let work = f.work.clone();
+            let route = f.route.clone();
+            let started_at = Instant::now();
+            let handle = std::thread::spawn(move || {
+                binding.invoke(Request {
+                    workdir: &work,
+                    offering: &route,
+                    effort: Some("medium"),
+                    prompt: "task",
+                    timeout: Duration::from_secs(4),
+                })
+            });
+
+            let wait_until = Instant::now() + Duration::from_secs(3);
+            while !started.exists() {
+                assert!(Instant::now() < wait_until, "login probe did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            group.stop();
+            let result = handle.join().unwrap();
+            let elapsed = started_at.elapsed();
+
+            assert!(
+                matches!(result, Err(Failure::Infra(Timeout))),
+                "expected Timeout for delayed_success={delayed_success}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "cancellation waited too long: {elapsed:?}"
+            );
+            assert_eq!(group.take_spawned(), None);
+            assert!(!exec_ran.exists(), "worker exec should never have spawned");
+            assert!(
+                Codex::new(&f.exe, &f.route, &f.seats[..1])
+                    .unwrap()
+                    .has_free_home()
+                    .unwrap(),
+                "seat lease must be released after cancelled login"
+            );
+        }
     }
 }
