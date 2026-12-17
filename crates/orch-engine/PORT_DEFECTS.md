@@ -76,7 +76,7 @@
 | [P4b-15](#p4b-15) | 사람 소켓에 요청 전체 시간 제한이 없음 | 중간 | 옮김 | 없음 |
 | [P4b-16](#p4b-16) | 검사 실행부가 리더를 거둔 뒤 그룹을 죽임 | 낮음 | 옮김(검사 실행부) | 없음 |
 | [P4b-17](#p4b-17) | 앞쪽 프로세스 그룹을 모르면 조작 권한을 줌 | 낮음 | 옮김 | 없음 |
-| [P4b-18](#p4b-18) | 설정 TOML이 `nan`·`inf`를 받음 | 낮음 | 일부 고침(#171, `policy.toml`) | 없음 |
+| [P4b-18](#p4b-18) | 설정 TOML이 `nan`·`inf`를 받음 | 낮음 | 고침(#171, #172, #173) | 없음 |
 | [P3-A1](#p3-a1) | 복구 중 git 오류를 '조상 아님'으로 읽음 | 낮음 | 옮김 | 결정 대기 |
 | [P3-A2](#p3-a2) | 복구 중 `main` 읽기 오류를 'main 없음'으로 읽음 | 낮음 | 옮김 | 결정 대기 |
 | [P3-B1](#p3-b1) | 잠금 단계에서 'git 실패' 관찰을 받음 | 낮음 | `main`의 기계 | 없음 |
@@ -420,9 +420,9 @@
 
 - 참조: `src/orch/control/schema.py:151-162`, `src/orch/control/schema.py:276`, `src/orch/control/schema.py:691-694`
 - 결함: `<= 0`과 `< 0` 꼴 검사는 NaN에서 거짓이라 `hosts.toml`의 `memory_gib_hint`와 `usd_per_hour`가 NaN을 받는다. `inf`는 `transfer_time_to_gib_per_min`과 `cost_usd_thresholds`에서 받는다. 소유자가 쓰는 파일이라 오타 위험이지만, 용량 계산에 NaN이 들어가면 한도가 조용히 꺼진다.
-- Rust: `policy.toml` 몫은 고침(#171, `crates/orch-engine/src/policy/schema.rs`의 `read_toml`). `aliases.toml`·`routes.toml`도 같은 선행 검사를 쓴다(#172). 참조도 그 두 파일의 `nan`·`inf`는 형 오류로 거부했으므로 고친 결함은 없고, 문제 종류만 `non_finite`로 바뀐다(비교 시험 `GA-1`). `hosts.toml`은 아직 옮기지 않았고, 그 파일을 옮기는 PR이 같은 선행 검사를 쓰며 아래 회귀 시험에 `parse_hosts`를 더한다.
+- Rust: `policy.toml` 몫은 고침(#171, `crates/orch-engine/src/policy/schema.rs`의 `read_toml`). `aliases.toml`·`routes.toml`도 같은 선행 검사를 쓴다(#172). 참조도 그 두 파일의 `nan`·`inf`는 형 오류로 거부했으므로 고친 결함은 없고, 문제 종류만 `non_finite`로 바뀐다(비교 시험 `GA-1`). `hosts.toml` 몫도 고침(#173, `crates/orch-engine/src/policy/hosts.rs`의 `parse_hosts`가 같은 선행 검사를 쓴다).
 - 해야 할 동작: R8의 `toml::Table` 선행 검사에서, 형 디코드 전에 트리 어디에 있든 유한하지 않은 float를 자기 문제 코드로 거부한다.
-- 회귀 시험: `policy::schema::tests::non_finite_floats_are_refused`는 `parse_policy`에 `nan`, `inf`를 넣으면 `non_finite` 문제인지 본다. `parse_hosts`는 `hosts.toml`을 옮길 때 더한다.
+- 회귀 시험: `policy::schema::tests::non_finite_floats_are_refused`는 `parse_policy`와 `parse_hosts`에 `nan`, `inf`를 넣으면 `non_finite` 문제이고 그 키를 읽지 않는지 본다.
 - 비교 시험: `crates/orch-engine/tests/policy_parity.rs`의 `GA-1`.
 - 결정: 없음.
 
