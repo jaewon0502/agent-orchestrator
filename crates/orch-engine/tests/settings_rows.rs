@@ -1,11 +1,13 @@
 //! The settings rows against the Mock scenarios that show them (DESIGN.md §23.3, §27.10): the
-//! engine's rows for the scenario's settings are the scenario's rows, field for field.
+//! engine's rows for the scenario's settings are the scenario's rows, field for field. In the
+//! scenarios of 2-alpha the whole `settings` answer is the scenario's.
 
 use std::path::PathBuf;
 
+use orch_contract::CliDetect;
 use orch_contract::{RoleRouteView, SettingsView};
 use orch_engine::policy::schema::{POLICY, Policy, Problem, parse_policy, read_toml};
-use orch_engine::uxview::settings::{SettingsInputs, setting_rows};
+use orch_engine::uxview::settings::{SettingsInputs, promote_pending, setting_rows, settings_view};
 use serde_json::Value;
 
 /// The scenarios with a `settings` query.
@@ -58,5 +60,30 @@ fn the_rows_are_the_mock_scenarios_rows() {
             s["queries"]["settings"]["rows"],
             "{name}"
         );
+    }
+}
+
+#[test]
+fn the_settings_answer_is_the_mock_scenarios_answer() {
+    let settings = policy("[quota]\nhuman_reserve_pct = 20\n");
+    // The promotion wizard's scenarios (`promote_*`) come after 2-alpha.
+    for name in &SCENARIOS[..2] {
+        let s = scenario(name);
+        let want = &s["queries"]["settings"];
+        let roles: Vec<RoleRouteView> =
+            serde_json::from_value(s["snapshot"]["orchestration"]["roles"].clone()).unwrap();
+        let vendors = ["anthropic".to_string(), "google".to_string()];
+        // The CLIs are as the detection found them, which this view only passes on.
+        let clis: Vec<CliDetect> = serde_json::from_value(want["clis"].clone()).unwrap();
+        let view = settings_view(
+            &SettingsInputs {
+                policy: &settings,
+                roles: &roles,
+                vendors: &vendors,
+            },
+            clis,
+            promote_pending(),
+        );
+        assert_eq!(serde_json::to_value(&view).unwrap(), *want, "{name}");
     }
 }

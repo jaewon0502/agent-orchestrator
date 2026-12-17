@@ -27,12 +27,16 @@
 //!
 //! [`refusal`] turns a settings request down before any modal, as the Mock's answers do
 //! (`tests/settings_actions.rs`); [`op_label`] is the modal's line.
+//!
+//! [`settings_view`] is the `settings` query's answer: these rows, the CLIs the last detection
+//! found and the promotion steps.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use orch_contract::{
-    ActionParams, ActionRequest, JudgeDiversity, MessageKey, MessageRef, RoleRouteView, Scalar,
-    SettingChange, SettingKey, SettingOption, SettingRow, SettingShape,
+    ActionParams, ActionRequest, CliDetect, JudgeDiversity, MessageKey, MessageRef, PromoteStep,
+    PromoteStepState, RoleRouteView, Scalar, SettingChange, SettingKey, SettingOption, SettingRow,
+    SettingShape, SettingsView, StepStatus,
 };
 
 use crate::policy::schema::Policy;
@@ -170,6 +174,36 @@ fn vendor_label(vendor: &str) -> Option<MessageKey> {
         "anthropic" => Some(MessageKey::ValueVendorAnthropic),
         "google" => Some(MessageKey::ValueVendorGoogle),
         _ => None,
+    }
+}
+
+/// The promotion steps (§23.2) before any has run: each `pending`, with no detail. The wizard
+/// that runs them comes after 2-alpha (DECISIONS_2026-12-09 §4), so this is every promotion
+/// state the engine has until then.
+#[must_use]
+pub fn promote_pending() -> Vec<PromoteStepState> {
+    PromoteStep::ALL
+        .into_iter()
+        .map(|step| PromoteStepState {
+            step,
+            status: StepStatus::Pending,
+            detail: None,
+        })
+        .collect()
+}
+
+/// The `settings` query's answer (§27.10): [`setting_rows`], `clis` as the last CLI detection
+/// found them (§26.1), and `promote`.
+#[must_use]
+pub fn settings_view(
+    inputs: &SettingsInputs<'_>,
+    clis: Vec<CliDetect>,
+    promote: Vec<PromoteStepState>,
+) -> SettingsView {
+    SettingsView {
+        rows: setting_rows(inputs),
+        clis,
+        promote,
     }
 }
 
