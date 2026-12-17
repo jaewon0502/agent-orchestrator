@@ -13,7 +13,7 @@ mod feed;
 mod snapshot;
 mod todo;
 
-pub use feed::{Catchup, Feed, RING};
+pub use feed::{Catchup, Feed, HEARTBEAT_S, RING};
 pub use snapshot::{RECENT_MERGED, SnapshotError, snapshot};
 pub use todo::TodoVersions;
 

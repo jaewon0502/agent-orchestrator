@@ -688,7 +688,10 @@ impl Engine<'_> {
             });
             let now = self.now();
             checks.save_baselines(self.conn, &c.repo_id, now)?;
-            if super::runtime::pending_stop(checks.paths) {
+            // A stop of the card (or of everything) answered while the checks ran leaves the
+            // card where it is: its result neither moves it nor counts (§11.2).
+            self.refresh_routes()?;
+            if super::runtime::pending_stop(checks.paths) || self.stopped("card", &c.id) {
                 return Ok(());
             }
             match outcome {
