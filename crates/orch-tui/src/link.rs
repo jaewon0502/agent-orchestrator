@@ -127,6 +127,7 @@ pub struct EngineLink<C> {
     compatible: bool,
     read_access: Option<fn(&C) -> LinkAccess>,
     pending: Option<Pending>,
+    resume_rows: validate::ResumeRows,
     feedback: feedback::FeedbackLog,
     proofs: proof_failure::Failures,
 }
@@ -139,6 +140,7 @@ impl<C: EngineClient> EngineLink<C> {
             compatible: false,
             read_access: None,
             pending: None,
+            resume_rows: validate::ResumeRows::default(),
             feedback: feedback::FeedbackLog::default(),
             proofs: proof_failure::Failures::default(),
         }
@@ -195,6 +197,7 @@ impl<C: EngineClient> EngineLink<C> {
     fn disconnect(&mut self) {
         self.state = None;
         self.compatible = false;
+        self.resume_rows = validate::ResumeRows::default();
         self.feedback = feedback::FeedbackLog::default();
         self.cancel();
     }
@@ -250,6 +253,7 @@ impl<C: EngineClient> EngineLink<C> {
             }
             // Use the previous row version. A failed reduction reconnects and clears the binding.
             if let Some(snapshot) = state.current() {
+                self.resume_rows.observe(snapshot, &event.body);
                 self.proofs.observe(snapshot, &event.body);
             }
             match state.apply(&stream, event) {
@@ -393,6 +397,7 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::ReadOnly);
         }
         if request.request_id.trim().is_empty()
+            || self.resume_rows.stale(request)
             || request.action == ActionKind::Confirm
             || (request.action == ActionKind::ProofOpen) != screenshot.is_some()
             || request.action != request.params.action()
