@@ -1,0 +1,126 @@
+//! Provider actions carry identifiers, never credentials (§23.1–3, §27.5).
+use super::{models, validate};
+use orch_contract::{
+    ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionSpec,
+    ActionStatus, MessageKey, Scalar, Snapshot, TargetRef, ids::Kind,
+};
+
+// A versioned login row for one CLI must not block another CLI's onboarding.
+// Ambiguous rows still require a versioned request.
+pub(super) fn covers(spec: &ActionSpec, params: &P) -> bool {
+    let P::CredConnect { harness } = params else {
+        return true;
+    };
+    let mut selectors = spec.params.iter().filter(|p| p.name == "harness");
+    let Some(p) = selectors.next() else {
+        return true;
+    };
+    selectors.next().is_some()
+        || p.r#type != "choice"
+        || p.choices.is_empty()
+        || validate::offers(p, harness)
+}
+
+fn selected_harness(s: &Snapshot, r: &ActionRequest, harness: &str) -> bool {
+    // A login can also start directly during onboarding. Which CLIs can log in is the
+    // engine's decision, so there is no client list of names.
+    if !models::identifier(harness) {
+        return false;
+    }
+    let Some(id) = &r.item_id else {
+        return r.target.is_none();
+    };
+    let Some(item) = validate::item(s, id) else {
+        return false;
+    };
+    let mut specs = item.actions.iter().filter(|a| a.action == Some(r.action));
+    let Some(spec) = specs.next() else {
+        return false;
+    };
+    let mut params = spec.params.iter().filter(|p| p.name == "harness");
+    let Some(param) = params.next() else {
+        return false;
+    };
+    specs.next().is_none()
+        && params.next().is_none()
+        && param.r#type == "choice"
+        && param.choices.iter().filter(|c| c.value == harness).count() == 1
+}
+
+pub(super) fn valid(s: &Snapshot, r: &ActionRequest) -> bool {
+    if r.expect.merge_id.is_some() || r.expect.blueprint.is_some() {
+        return false;
+    }
+    let settings = r.item_id.is_none() && r.target.is_none();
+    match &r.params {
+        P::CredConnect { harness } => selected_harness(s, r, harness),
+        P::SettingsPromote { .. } => settings,
+        // The current routes need not contain a disabled offering.
+        P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
+            settings && models::identifier(offering_id)
+        }
+        _ => false,
+    }
+}
+
+// The challenge op was checked against the original request. A confirm carries its result.
+pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> bool {
+    match op {
+        ActionKind::SettingsPromote if response.status == ActionStatus::Done => {
+            response.error.is_none()
+                && matches!(response.result, Some(ActionResult::PromoteGuide { .. }))
+        }
+        ActionKind::SettingsPromote
+        | ActionKind::OfferingEnable
+        | ActionKind::OfferingDisable
+        | ActionKind::GoalSetApprovalMode => response.result.is_none(),
+        _ => !matches!(response.result, Some(ActionResult::PromoteGuide { .. })),
+    }
+}
+
+// Never start a command here. The engine supplies a structured login command for safe_suspend.
+pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bool {
+    match &r.params {
+        // The goal and session arrive later as events. Only the new goal can be an effect (§27.5).
+        P::Phase0Start { .. } => match (response.status, &response.result) {
+            (ActionStatus::Accepted | ActionStatus::Done, Some(ActionResult::Goal { goal_id })) => {
+                response.error.is_none()
+                    && TargetRef::new(Kind::Goal, goal_id).is_ok_and(|goal| {
+                        response.effects.is_empty()
+                            || response.effects.as_slice() == std::slice::from_ref(&goal)
+                    })
+            }
+            (ActionStatus::Rejected | ActionStatus::Stale, None) => true,
+            _ => false,
+        },
+        P::CredConnect { harness } => match (response.status, &response.result) {
+            (ActionStatus::Done, Some(ActionResult::SuspendCommand { argv, hint })) => {
+                response.error.is_none()
+                    // The engine may wrap the CLI (env, an orch helper), so the program
+                    // need not be named after the harness. argv is passed on unchanged.
+                    && argv.first().is_some_and(|exe| !exe.trim().is_empty())
+                    && argv.iter().all(|arg| !arg.chars().any(char::is_control))
+                    && hint.key == MessageKey::OnboardSuspendLogin
+                    && hint.args.len() == 1
+                    && matches!(hint.args.get("harness"), Some(Scalar::Str(id)) if id == harness)
+                    && hint.text_args.is_empty()
+            }
+            (ActionStatus::Rejected | ActionStatus::Stale, None) => true,
+            _ => false,
+        },
+        // The promotion guide belongs to the later confirm reply. `op_label` is display
+        // text, not authority: `send` binds the challenge to the op and requires the
+        // separate human-only confirmation.
+        P::SettingsPromote { .. }
+        | P::OfferingEnable { .. }
+        | P::OfferingDisable { .. }
+        | P::GoalSetApprovalMode { .. } => response.result.is_none(),
+        // Only a direct login can return a command. Promotion guides are checked above
+        // against the operation that opened the modal.
+        _ => match response.result {
+            Some(ActionResult::SuspendCommand { .. }) => false,
+            Some(ActionResult::PromoteGuide { .. }) => matches!(r.params, P::Confirm { .. }),
+            _ => true,
+        },
+    }
+}

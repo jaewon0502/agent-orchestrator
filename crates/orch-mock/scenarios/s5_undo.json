@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 [4] undo, choice 1 (last card): undo_last_merge for the goal with expect.merge_id of the briefing's last merge (M9, the end-to-end acceptance card C00029) asks the ordinary Enter modal, then the engine queues a revert on canonical main, the card goes held as human_undo with no strike (not a lineage failure) and a decide-now item whose Enter opens the three-tab diagnosis; the diagnosis shows the merged attempt that passed, the reverted diff and only hint (human-only) or skip (ordinary confirm); a second undo of the same merge is stale because only one step can be undone (DESIGN.md §25.6 [4 / u], §27.5 undo_last_merge, §27.10 FailureDiagnosis, U32).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

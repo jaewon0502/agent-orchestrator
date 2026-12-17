@@ -247,7 +247,7 @@ fn three_overlapping_invocations_finish_independently_and_match_their_claims() {
                     served_model: Some(reply.message),
                 },
                 Err(Failure::Infra(e)) => WorkResult::Infra(e),
-                Err(Failure::Task) => panic!("unexpected task failure"),
+                Err(_) => panic!("unexpected failure"),
             }
         })
         .unwrap();

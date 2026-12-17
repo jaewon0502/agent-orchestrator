@@ -207,7 +207,7 @@ fn main() -> io::Result<()> {
     assert!(settings.starts_with(root));
     let config = fs::read_to_string(settings)?;
     if claude {
-        assert!(has("--safe-mode") && has("--strict-mcp-config"));
+        assert!(has("--safe-mode") && has("--strict-mcp-config") && has("--no-session-persistence"));
         assert_eq!(has("--restricted"), judge);
         assert_eq!(option("--permission-prompts"), "none");
         assert_eq!(
@@ -285,6 +285,33 @@ fn main() -> io::Result<()> {
     }
     if prompt.contains("TAMPER") {
         fs::write(settings, "{}")?;
+    }
+    if prompt.contains("EXAMPLE_TOKEN") {
+        let example = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(4));
+        if claude {
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"fixture {example} AKIAABCDEFGHIJKLMNOP"}}]}}}}"#
+            );
+        } else {
+            println!(
+                r#"{{"event":"step_update","step_update":{{"status":"done","text":"fixture {example} AKIAABCDEFGHIJKLMNOP"}}}}"#
+            );
+        }
+        eprintln!("example diagnostic {example} AKIAABCDEFGHIJKLMNOP");
+    }
+    if prompt.contains("LEAK_STDOUT") {
+        if claude {
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"leaked registered-secret-value-42"}}]}}}}"#
+            );
+        } else {
+            println!(
+                r#"{{"event":"step_update","step_update":{{"status":"done","text":"leaked registered-secret-value-42"}}}}"#
+            );
+        }
+    }
+    if prompt.contains("LEAK_STDERR") {
+        eprintln!("leaked registered-secret-value-42");
     }
     let report = if judge {
         review(claude, &prompt)?

@@ -1,7 +1,7 @@
 {
   "about": "The agy login lapses during a run: an orchestration event drops the agy routes from the active ones and lists them as skipped with the login reason, verify falls back to the other tier of the same vendor so the judge badge turns yellow same-vendor, and agy_login shows in decide-now; Enter connects agy through a suspend command and the recheck finds the login, so the routes, the cross-vendor badge and the item come back, and an account whose usage is unknown is never a reason to skip (DESIGN.md §26.12 skipped routes, §26.1, §26.4 agy_login, §27.5 cred_connect and cli_recheck).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

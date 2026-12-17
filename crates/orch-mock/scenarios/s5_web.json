@@ -1,7 +1,7 @@
 {
   "about": "Screen 5 for a web goal in review mode: when the end-to-end acceptance card, the goal's last card, merges and the M3 proof bundle is ready, the goal enters briefing with a 'for your information' landing item, then the engine sends briefing_ready, which only raises a banner and the newest 'for your information' item (screen 5 opens when the person asks); the goal-done briefing carries the proof bundle and the hard-to-undo change inline while the diff stays one key away, the web quick-check block (command, 127.0.0.1 URL, smoke result), the not-yet-landed default landing target (the orch/G3 branch) and keys 2 land, 3 next feature goal, 4 undo; briefing_mark_read removes the unread item and expires the banner, and [3] opens screen 0 for a new goal in the same repository (DESIGN.md §25.6, §26.4, U30).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

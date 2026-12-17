@@ -1,7 +1,7 @@
 {
   "about": "Scene 6 (U34): reopening ten minutes after the foreground lease was lost. The engine paused for the lost lease (no new attempts) but let the attempt already running finish its work; the banner names both running goals it interrupted and their cards left, and because the lease was lost an away briefing comes up as one banner line though less than 30 minutes passed, its first item the most urgent decide-now line (the 1 button). Taking the lease back resumes nothing by itself; the screen sends recovery_resume for the banner's goals without asking, the ready cards of both goals start new attempts, the running attempt goes on as it was, and the held card and its unhold item stay for the person (DESIGN.md §22.3, §26.6, §27.5 recovery_resume, U34).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

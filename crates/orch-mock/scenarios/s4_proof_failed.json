@@ -1,7 +1,7 @@
 {
   "about": "A required M1 proof fails on the canonical main: proof_ready arrives but no M1 preview; proof_failed goes to decide-now with Enter add a fix card, r rerun and d the proof (a required HTTP check failed, a required DOM check of the M1 map is flaky, the M2 filter check is skipped) and no key passes over the proof; its title counts the failed and the flaky required proofs; rerunning after the environment is fixed is no longer flaky but still fails, then Enter adds a fix card to M1 with its acceptance test card and the preview keeps waiting (DESIGN.md §25.5 M1 preview, §26.4, §27.4, §27.5 U51, §27.8 rule 15).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "current",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,
@@ -406,7 +406,11 @@
           ],
           "premise_report": null,
           "one_way": [],
-          "package": null
+          "package": null,
+          "proof": {
+            "bundle_id": "b1",
+            "milestone": "M1"
+          }
         }
       }
     },
@@ -745,7 +749,11 @@
             ],
             "premise_report": null,
             "one_way": [],
-            "package": null
+            "package": null,
+            "proof": {
+              "bundle_id": "b2",
+              "milestone": "M1"
+            }
           }
         }
       ]

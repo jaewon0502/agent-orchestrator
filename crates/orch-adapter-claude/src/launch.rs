@@ -145,6 +145,7 @@ pub(super) fn build(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
         path(&settings)?,
         "--setting-sources",
         "",
+        "--no-session-persistence",
         "--exclude-dynamic-system-prompt-sections",
         "--safe-mode",
     ]);
@@ -284,6 +285,9 @@ fn argv_problems(launch: &Launch, want: &Launch) -> Vec<Problem> {
     }
     if !has("--strict-mcp-config") {
         errors.push(problem("flag_strict_mcp_missing"));
+    }
+    if !has("--no-session-persistence") {
+        errors.push(problem("flag_no_session_persistence_missing"));
     }
     if let Some(mode) = option(launch, "--permission-mode") {
         if mode == "bypassPermissions" {

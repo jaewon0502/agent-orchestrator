@@ -1,7 +1,7 @@
 {
   "about": "Gate weakening and the ratchet in an existing repository (U55, U49): the card's three attempts fail at the non-executing checks, one after another at gate_weakening (a skip added at tests/test_orders.py:42), ratchet_regressed (ruff F401 in src/api.py from the baseline 3 to 4) and gate_weakening again (an exception swallowed at src/api.py:58), each leaving its result line with the code and the file and line on the card row; the gates differ, so the v4 ladder ran and no premise review; the card is held and the diagnosis lists each attempt's check code, the last finding with its file and line, the diff and the check log, and a hint (1) lifts the hold through the human-only confirm (DESIGN.md §25.5 feed lines, §26.2, §27.8 rules 8 and 14, §27.10, §27.13 s4_gate_weakening).",
   "snapshot": {
-    "contract_version": "1.0",
+    "contract_version": "2.0",
     "run_id": "run-1",
     "seq": 0,
     "at": 1765400000.0,

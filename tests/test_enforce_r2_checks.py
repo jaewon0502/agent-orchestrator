@@ -287,12 +287,18 @@ def test_a_missing_test_executable_is_a_todo_not_retries(world: World) -> None:
     m = world.start(r2_factory=lambda host: r2)
     r2.fail = f"{dk.EXE_MISSING_KO}: pytest (r2_image 확인 필요)"
     _gid, ids = world.ready(m, "CH1")
+    # Only the chore card is checked: with the e2e card too, both checks can end in the
+    # same tick, before the place is down, and each card then has one failure.
+    world.ok(m, "stop", {"scope": "card", "target": ids[-1]})
     world.drive(m, lambda: bool(_notices(m, NoticeKind.R2_EXE_MISSING)), timeout=120)
     (todo,) = _notices(m, NoticeKind.R2_EXE_MISSING)
     assert todo.kind.value.startswith("setup_") and "pytest" in todo.text_ko and todo.level == "high"
     fails = [e for e in world.events(m, "check_failed") if e["payload"].get("infra")]
     assert len(fails) == 1 and not world.events(m, "held")
+    assert fails[0]["subjects"]["card"] == ids[0]
     assert store.get_r2_place(m.conn, "docker_local").down
+    # The card waits for the place; no check retry is counted for it.
+    assert "R2 장소(docker_local)를 지금 쓸 수 없어" in m.waiting_reason.get(ids[0], "")
 
 
 def test_a_runner_only_one_card_needs_holds_that_card_and_keeps_the_place_up(world: World) -> None:

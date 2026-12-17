@@ -1,5 +1,8 @@
 //! Bundled messages (§26.5). Substitution preserves the provenance of every text argument.
-use orch_contract::{DisplayText, Locale, MessageKey, MessageRef, PlainMessageRef, Scalar};
+use orch_contract::{
+    DisplayText, Locale, MessageKey, MessageRef, PlainMessageRef, Scalar, TextOrigin,
+};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -42,12 +45,49 @@ fn lookup<'a>(selected: &'a Catalog, english: &'a Catalog, key: &'a str) -> &'a 
         .map_or(key, String::as_str)
 }
 
-fn template(locale: Locale, key: MessageKey) -> &'static str {
+fn localized(locale: Locale, key: &'static str) -> &'static str {
     let selected = match locale {
         Locale::Ko => &KO,
         _ => &EN,
     };
-    lookup(selected, &EN, key.as_str())
+    lookup(selected, &EN, key)
+}
+
+fn template(locale: Locale, key: MessageKey) -> &'static str {
+    localized(locale, key.as_str())
+}
+
+/// No engine-provided reason is displayed when a peer is denied access.
+pub fn access_denied(locale: Locale) -> &'static str {
+    template(locale, MessageKey::ErrorDenied)
+}
+
+const SOURCES: [&str; 6] = [
+    "ui.source.engine",
+    "ui.source.human",
+    "ui.source.model",
+    "ui.source.worker",
+    "ui.source.external",
+    "ui.source.unknown",
+];
+
+pub(crate) fn source_label(locale: Locale, origin: TextOrigin) -> &'static str {
+    let key = match origin {
+        TextOrigin::Engine => SOURCES[0],
+        TextOrigin::Human => SOURCES[1],
+        TextOrigin::Model => SOURCES[2],
+        TextOrigin::Worker => SOURCES[3],
+        TextOrigin::External => SOURCES[4],
+        _ => SOURCES[5],
+    };
+    localized(locale, key)
+}
+
+const NO_REPORT: &str = "ui.doctor.no_report";
+
+/// Shown for an absent doctor report (§23.1). A lookup never initiates a scan.
+pub fn doctor_no_report(locale: Locale) -> &'static str {
+    localized(locale, NO_REPORT)
 }
 
 /// An interpolated message is a sequence of literals and typed values. Renderers must keep
@@ -55,8 +95,22 @@ fn template(locale: Locale, key: MessageKey) -> &'static str {
 #[derive(Debug, PartialEq)]
 pub enum Part<'a> {
     Literal(&'static str),
+    /// Engine facts only (§27.12). Use `format_value` for display. Worker and model
+    /// text must come through `Text` so the renderer can preserve its provenance.
     Value(&'a Scalar),
     Text(&'a DisplayText),
+}
+
+/// Render engine facts without quotes or grouping. An absent optional value
+/// occupies no space in the surrounding text.
+pub fn format_value(value: &Scalar) -> Cow<'_, str> {
+    match value {
+        Scalar::Null => Cow::Borrowed(""),
+        Scalar::Str(s) => Cow::Borrowed(s),
+        Scalar::Int(n) => Cow::Owned(n.to_string()),
+        Scalar::Float(n) => Cow::Owned(n.to_string()),
+        Scalar::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+    }
 }
 
 /// Only the original template is scanned. No attribute, index or formatting expressions.
@@ -125,14 +179,17 @@ pub fn label(locale: Locale, msg: &PlainMessageRef) -> Option<Vec<Part<'_>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_contract::TextOrigin;
     use std::collections::BTreeSet;
+
+    /// Keys owned by the TUI. They live under `ui.*`, which no `MessageKey` may use (§26.5).
+    fn tui_keys() -> impl Iterator<Item = &'static str> {
+        std::iter::once(NO_REPORT).chain(SOURCES)
+    }
 
     fn placeholders(key: MessageKey, text: &'static str) -> Option<BTreeSet<&'static str>> {
         let mut names = BTreeSet::new();
         substitute(text, |name| {
-            if matches!(name, "change" | "ecosystem" | "vendor" | "format_ok")
-                || !(key.args().contains(&name) || key.text_args().contains(&name))
+            if name == "vendor" || !(key.args().contains(&name) || key.text_args().contains(&name))
             {
                 return None;
             }
@@ -143,10 +200,141 @@ mod tests {
     }
 
     #[test]
+    fn approval_uses_the_requested_language() {
+        let msg = MessageRef {
+            key: MessageKey::ActionOneWayApproveLabel,
+            args: BTreeMap::new(),
+            text_args: BTreeMap::new(),
+        };
+        for (locale, expected) in [(Locale::Ko, "병합 허락"), (Locale::En, "Allow merge")] {
+            assert_eq!(message(locale, &msg), Some(vec![Part::Literal(expected)]));
+        }
+    }
+
+    #[test]
+    fn engine_values_keep_their_spelling_without_a_null_placeholder() {
+        for (value, expected) in [
+            (Scalar::Null, ""),
+            (Scalar::Str("001".into()), "001"),
+            (Scalar::Int(-12), "-12"),
+            (Scalar::Float(1.25), "1.25"),
+            (Scalar::Bool(true), "true"),
+            (Scalar::Bool(false), "false"),
+        ] {
+            assert_eq!(format_value(&value), expected);
+        }
+    }
+
+    #[test]
+    fn all_package_actions_keep_worker_text_and_distinguish_the_operation() {
+        for (key, ko, en) in [
+            (
+                MessageKey::TodoPackageRequestTitle,
+                "추가 요청",
+                "addition requested",
+            ),
+            (
+                MessageKey::TodoPackageRequestUpgradeTitle,
+                "버전 올림 요청",
+                "upgrade requested",
+            ),
+            (
+                MessageKey::TodoPackageRequestRemoveTitle,
+                "제거 요청",
+                "removal requested",
+            ),
+            (
+                MessageKey::TodoPackageAutoInstalledTitle,
+                "자동 설치",
+                "installed automatically",
+            ),
+            (
+                MessageKey::TodoPackageAutoInstalledUpgradeTitle,
+                "자동 버전 올림",
+                "upgraded automatically",
+            ),
+            (
+                MessageKey::TodoPackageAutoInstalledRemoveTitle,
+                "자동 제거",
+                "removed automatically",
+            ),
+        ] {
+            for (locale, expected) in [(Locale::Ko, ko), (Locale::En, en)] {
+                let package = DisplayText::new("example@{card_id}", TextOrigin::Worker);
+                let msg = MessageRef {
+                    key,
+                    args: BTreeMap::from([("card_id".into(), Scalar::Str("C00001".into()))]),
+                    text_args: BTreeMap::from([("package".into(), package.clone())]),
+                };
+                let parts = message(locale, &msg).unwrap();
+                assert!(parts.contains(&Part::Text(&package)));
+                assert!(parts.contains(&Part::Value(&msg.args["card_id"])));
+                assert!(
+                    template(locale, key).contains(expected),
+                    "{locale:?} {key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_branch_names_are_human_text_even_when_they_look_like_placeholders() {
+        for key in [
+            MessageKey::ConfirmLandingMain,
+            MessageKey::BriefLandingDoneMain,
+            MessageKey::BriefItemLandedMain,
+        ] {
+            let branch = DisplayText::new("release/{commits}", TextOrigin::Human);
+            let msg = MessageRef {
+                key,
+                args: key
+                    .args()
+                    .iter()
+                    .map(|&name| (name.to_owned(), Scalar::Int(2)))
+                    .collect(),
+                text_args: BTreeMap::from([("branch".into(), branch.clone())]),
+            };
+            for locale in Locale::ALL {
+                let parts = message(locale, &msg).unwrap();
+                assert!(parts.contains(&Part::Text(&branch)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_submission_format_mismatch_has_its_own_wording() {
+        for (locale, accepted, rejected) in [
+            (Locale::Ko, "형식 맞음", "형식 안 맞음"),
+            (Locale::En, "Format OK", "Wrong format"),
+        ] {
+            let ok = template(locale, MessageKey::ProofTitleLimitCheckSubmission);
+            let bad = template(locale, MessageKey::ProofTitleLimitCheckFormatMismatch);
+            assert!(
+                ok.contains(accepted) && !ok.contains(rejected),
+                "{locale:?}"
+            );
+            assert!(
+                bad.contains(rejected) && !bad.contains(accepted),
+                "{locale:?}"
+            );
+            assert!(ok.contains("{file}") && bad.contains("{file}"));
+        }
+    }
+
+    #[test]
     fn both_catalogs_match_the_contract_and_each_other() {
-        let expected: BTreeSet<_> = MessageKey::ALL.iter().map(|key| key.as_str()).collect();
+        // A list, not a set: a contract key equal to a TUI key must fail here, not collapse.
+        let mut expected: Vec<_> = MessageKey::ALL
+            .iter()
+            .map(|key| key.as_str())
+            .chain(tui_keys())
+            .collect();
+        expected.sort_unstable();
+        for pair in expected.windows(2) {
+            assert_ne!(pair[0], pair[1], "duplicate message key");
+        }
         for catalog in [&*KO, &*EN] {
-            let actual: BTreeSet<_> = catalog.keys().map(String::as_str).collect();
+            let actual: Vec<_> = catalog.keys().map(String::as_str).collect();
             assert_eq!(actual, expected);
         }
         for key in MessageKey::ALL {
@@ -155,6 +343,57 @@ mod tests {
                     .unwrap_or_else(|| panic!("invalid placeholders: {locale:?} {key:?}"))
             };
             assert_eq!(names(Locale::Ko), names(Locale::En), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn contract_keys_never_use_the_tui_namespace() {
+        for key in tui_keys() {
+            assert!(key.starts_with("ui."), "{key}");
+        }
+        for key in MessageKey::ALL {
+            let name = key.as_str();
+            assert!(!name.starts_with("ui."), "{key:?} uses the TUI-only ui.*");
+            assert!(
+                !tui_keys().any(|ui| ui == name),
+                "{key:?} collides with a TUI key"
+            );
+        }
+    }
+
+    #[test]
+    fn the_revert_notice_shows_the_branch_once_as_a_value() {
+        // The value looks like the placeholder; it must stay a value and never be re-expanded.
+        let msg = MessageRef {
+            key: MessageKey::BriefLandingRevertedBranch,
+            args: BTreeMap::from([("ref".into(), Scalar::Str("{ref}".into()))]),
+            text_args: BTreeMap::new(),
+        };
+        for locale in Locale::ALL {
+            let parts = message(locale, &msg).unwrap();
+            let values: Vec<_> = parts
+                .iter()
+                .filter(|part| !matches!(part, Part::Literal(_)))
+                .collect();
+            assert_eq!(values, [&Part::Value(&msg.args["ref"])], "{locale:?}");
+            for part in &parts {
+                if let Part::Literal(text) = part {
+                    assert!(!text.contains(['{', '}']), "{locale:?} {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_empty_report_is_static_and_uses_the_requested_language() {
+        for (locale, expected) in [
+            (Locale::Ko, "보고서가 없습니다"),
+            (Locale::En, "No diagnostic report"),
+        ] {
+            let notice = doctor_no_report(locale);
+            assert!(notice.contains(expected), "{locale:?}: {notice}");
+            assert!(notice.contains("orch doctor"));
+            assert!(!notice.contains(['{', '}']));
         }
     }
 
@@ -185,6 +424,12 @@ mod tests {
                     assert_eq!(label(locale, &plain).unwrap(), parts);
                 }
             }
+            msg.text_args.insert(
+                "unexpected".into(),
+                DisplayText::new("extra", TextOrigin::Worker),
+            );
+            assert!(message(Locale::En, &msg).is_none());
+            msg.text_args.remove("unexpected");
             msg.args.insert("unexpected".into(), Scalar::Null);
             assert!(message(Locale::En, &msg).is_none());
         }
@@ -192,11 +437,21 @@ mod tests {
 
     #[test]
     fn a_translation_can_omit_facts_but_cannot_print_enum_codes_or_expressions() {
+        let route = MessageKey::DiagnosisRouteOption;
+        assert!(route.args().contains(&"vendor"));
+        assert_eq!(placeholders(route, "{vendor}"), None);
+        assert_eq!(
+            placeholders(route, "{offering_id}"),
+            Some(BTreeSet::from(["offering_id"]))
+        );
         let key = MessageKey::TodoPackageRequestTitle;
-        assert_eq!(placeholders(key, "{name}"), Some(BTreeSet::from(["name"])));
+        assert_eq!(
+            placeholders(key, "{package}"),
+            Some(BTreeSet::from(["package"]))
+        );
         for invalid in [
-            "{change}",
-            "{ecosystem}",
+            "{name}",
+            "{version_spec}",
             "{unknown}",
             "{name.foo}",
             "{name[0]}",

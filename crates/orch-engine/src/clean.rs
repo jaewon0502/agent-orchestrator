@@ -22,7 +22,7 @@ static CONTROLS: LazyLock<Regex> =
 
 /// `session._strip_controls`: ANSI sequences out, tab to space, line and paragraph
 /// separators to newlines, other `\p{C}` characters out.
-fn strip_controls(text: &str) -> String {
+pub(crate) fn strip_controls(text: &str) -> String {
     let stripped = ANSI.replace_all(text, "");
     CONTROLS
         .replace_all(&stripped, "")
