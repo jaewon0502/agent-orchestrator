@@ -12,15 +12,18 @@
 //! keep them (a section written without its `[section]` header, for one) is `refused` and
 //! writes nothing, for the person to make in the file and apply. The file is read again just
 //! before it is replaced: one saved since the plan is `conflict`, and their text stays. It is
-//! replaced whole through a file beside it, so a reader sees the old text or the new one.
+//! replaced whole through a file beside it, so a reader sees the old text or the new one. That
+//! file is made for the one write, under a name no file has: a file already beside it is
+//! someone else's and stays.
 //! When the apply then records nothing, the old text goes back, unless the file changed again
 //! in the meantime.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use orch_contract::{ActionParams, ActionRequest, ActionResponse, MessageKey, Scalar, SettingKey};
 use orch_store::Connection;
@@ -32,8 +35,13 @@ use crate::policy::snapshot::bundle_hash;
 use crate::uxview::settings::{SettingsInputs, change};
 
 const POLICY: &str = "policy.toml";
-/// Beside `policy.toml` while it is replaced. The bundle reader lists it as ignored.
+/// The start of the name of the file beside `policy.toml` while it is replaced; the process id
+/// and a count follow. The bundle reader lists it as ignored.
 const POLICY_NEW: &str = ".policy.toml.new";
+/// The names tried for one write before it gives up: so many files there are not its own.
+const NAMES_TRIED: u64 = 16;
+/// The count of the names this process has tried.
+static NAMES: AtomicU64 = AtomicU64::new(0);
 
 /// `key`'s table and key in `policy.toml`: its wire name, as `quota.human_reserve_pct`.
 fn file_path(key: SettingKey) -> Option<(String, String)> {
@@ -52,31 +60,50 @@ fn toml_value(value: &Scalar) -> Option<toml::Value> {
     })
 }
 
-/// Replaces `path` with `text` through [`POLICY_NEW`] beside it, with its permission bits less
-/// what the umask takes. The folder was applied, so they hold no group or other write bit for
-/// the bundle reader to refuse.
+/// Replaces `path` with `text` through a file beside it that only this write makes, with its
+/// permission bits less what the umask takes. The folder was applied, so they hold no group or
+/// other write bit for the bundle reader to refuse.
 fn replace(path: &Path, text: &str) -> io::Result<()> {
+    replace_through(path, text, &NAMES)
+}
+
+fn replace_through(path: &Path, text: &str, names: &AtomicU64) -> io::Result<()> {
     let mode = fs::symlink_metadata(path)?.permissions().mode() & 0o777;
-    let new = path.with_file_name(POLICY_NEW);
-    match fs::remove_file(&new) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let written = write_then_rename(&new, mode, text, path);
+    let (new, file) = create_beside(path, mode, names)?;
+    let written = write_then_rename(file, text, &new, path);
     if written.is_err() {
+        // The file made above, and no other.
         let _ = fs::remove_file(&new);
     }
     written
 }
 
-fn write_then_rename(new: &Path, mode: u32, text: &str, path: &Path) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(new)?;
+/// Makes a file beside `path` under a [`POLICY_NEW`] name no file has. A name taken is left as
+/// it is and the next is tried, up to [`NAMES_TRIED`].
+fn create_beside(path: &Path, mode: u32, names: &AtomicU64) -> io::Result<(PathBuf, File)> {
+    let mut tried = 0;
+    loop {
+        let n = names.fetch_add(1, Ordering::Relaxed);
+        let new = path.with_file_name(format!("{POLICY_NEW}.{}.{n}", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&new)
+        {
+            Ok(file) => return Ok((new, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tried + 1 < NAMES_TRIED => {
+                tried += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn write_then_rename(mut file: File, text: &str, new: &Path, path: &Path) -> io::Result<()> {
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
+    drop(file);
     fs::rename(new, path)
 }
 
@@ -341,6 +368,21 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    /// The names in `dir` that start as the file `policy.toml` is replaced through, sorted.
+    fn beside(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(POLICY_NEW))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn read(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
     const DONE: (ActionStatus, Option<String>) = (ActionStatus::Done, None);
 
     #[test]
@@ -381,7 +423,7 @@ mod tests {
         assert_eq!(inode(dir.path()), was_file);
 
         assert_eq!(mode(&dir.path().join(POLICY)), was);
-        assert!(!dir.path().join(POLICY_NEW).exists());
+        assert_eq!(beside(dir.path()), Vec::<String>::new());
     }
 
     #[test]
@@ -465,10 +507,11 @@ mod tests {
         let path = dir.path().join(POLICY);
         fs::write(&path, "old\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        // A file left by a run that stopped halfway.
-        fs::write(dir.path().join(POLICY_NEW), "left\n").unwrap();
+        // A file beside it that no write made, under the name a write once used: it stays.
+        let draft = dir.path().join(POLICY_NEW);
+        fs::write(&draft, "independent draft\n").unwrap();
         replace(&path, "new\n").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+        assert_eq!(read(&path), "new\n");
         let now = mode(&path);
         assert_eq!(now & !0o640, 0, "never wider than it was: {now:o}");
         assert_eq!(
@@ -476,28 +519,104 @@ mod tests {
             0o600,
             "still the owner's to read and write: {now:o}"
         );
-        assert!(!dir.path().join(POLICY_NEW).exists());
+        assert_eq!(beside(dir.path()), [POLICY_NEW]);
+        assert_eq!(read(&draft), "independent draft\n");
 
         put_back(&path, "new\n", "old\n").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "old\n");
+        assert_eq!(read(&path), "old\n");
         fs::write(&path, "theirs\n").unwrap();
         put_back(&path, "new\n", "old\n").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "theirs\n");
+        assert_eq!(read(&path), "theirs\n");
+        assert_eq!(beside(dir.path()), [POLICY_NEW]);
 
-        // A file it cannot write leaves nothing beside it.
+        // A file it cannot make leaves the others as they were.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
         let got = replace(&path, "x\n");
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         assert!(got.is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "theirs\n");
-        // Nor does one it wrote but could not move into place.
+        assert_eq!(read(&path), "theirs\n");
+        assert_eq!(beside(dir.path()), [POLICY_NEW]);
+        assert_eq!(read(&draft), "independent draft\n");
+        // One it made but could not move into place goes; the one beside it stays.
         let folder = dir.path().join("sub");
         fs::create_dir(&folder).unwrap();
         let aside = folder.join("policy.toml");
         fs::create_dir(&aside).unwrap();
         fs::write(aside.join("x"), "x\n").unwrap();
+        fs::write(folder.join(POLICY_NEW), "independent draft\n").unwrap();
         assert!(replace(&aside, "x\n").is_err());
-        assert!(!folder.join(POLICY_NEW).exists());
+        assert_eq!(beside(&folder), [POLICY_NEW]);
+        assert_eq!(read(&folder.join(POLICY_NEW)), "independent draft\n");
+    }
+
+    /// A name a file already has is not this write's: that file is left as it is and the next
+    /// name is tried. When every name it may try is taken, it gives up and leaves them all.
+    #[test]
+    fn a_name_taken_is_left_and_the_next_tried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY);
+        fs::write(&path, "old\n").unwrap();
+        let name = |n: u64| format!("{POLICY_NEW}.{}.{n}", std::process::id());
+        for n in [0, 1] {
+            fs::write(dir.path().join(name(n)), "theirs\n").unwrap();
+        }
+        let names = AtomicU64::new(0);
+        replace_through(&path, "new\n", &names).unwrap();
+        assert_eq!(read(&path), "new\n");
+        assert_eq!(names.load(Ordering::Relaxed), 3);
+        assert_eq!(beside(dir.path()), [name(0), name(1)]);
+
+        let names = AtomicU64::new(100);
+        let taken: Vec<String> = (100..100 + NAMES_TRIED).map(name).collect();
+        for t in &taken {
+            fs::write(dir.path().join(t), "theirs\n").unwrap();
+        }
+        let got = replace_through(&path, "x\n", &names);
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(names.load(Ordering::Relaxed), 100 + NAMES_TRIED);
+        assert_eq!(read(&path), "new\n");
+        for t in taken.iter().chain(&[name(0), name(1)]) {
+            assert_eq!(read(&dir.path().join(t)), "theirs\n", "{t}");
+        }
+        assert_eq!(beside(dir.path()).len(), 2 + taken.len());
+        // The next name is free.
+        replace_through(&path, "x\n", &names).unwrap();
+        assert_eq!(read(&path), "x\n");
+        assert_eq!(beside(dir.path()).len(), 2 + taken.len());
+    }
+
+    /// A file the person keeps beside `policy.toml`, under the name a write once used: a
+    /// settings change leaves it, and so does one refused as a conflict (Team B, #192).
+    #[test]
+    fn a_file_kept_beside_the_policy_stays() {
+        let mut db = db();
+        let dir = applied(&mut db);
+        let draft = dir.path().join(POLICY_NEW);
+        fs::write(&draft, "independent draft\n").unwrap();
+        assert!(
+            !plan(&db, dir.path()).unwrap().changed,
+            "the bundle reader ignores it"
+        );
+        let req = request(SettingKey::HumanReservePct, Scalar::Int(30));
+        assert_eq!(run(&mut db, dir.path(), &req), DONE);
+        assert_eq!(snapshots(&db), ["2"]);
+        let now = plan(&db, dir.path()).unwrap();
+        assert_eq!(now.config.policy.quota.human_reserve_pct, 30);
+        assert_eq!(read(&draft), "independent draft\n");
+        assert_eq!(beside(dir.path()), [POLICY_NEW]);
+
+        // An edit not yet applied: `conflict`, the policy and the file beside it as they were.
+        fs::write(dir.path().join("rubrics/strict.md"), "y\n").unwrap();
+        let before = text(dir.path());
+        let req = request(SettingKey::HumanReservePct, Scalar::Int(50));
+        let conflict = (ActionStatus::Rejected, Some("conflict".to_string()));
+        assert_eq!(run(&mut db, dir.path(), &req), conflict);
+        assert_eq!(
+            (text(dir.path()), snapshots(&db)),
+            (before, vec!["2".to_string()])
+        );
+        assert_eq!(read(&draft), "independent draft\n");
+        assert_eq!(beside(dir.path()), [POLICY_NEW]);
     }
 
     #[test]
@@ -626,7 +745,7 @@ mod tests {
             (text(dir.path()), snapshots(&db)),
             (policy.to_string(), vec!["1".to_string()])
         );
-        assert!(!dir.path().join(POLICY_NEW).exists());
+        assert_eq!(beside(dir.path()), Vec::<String>::new());
 
         // A value that is there is replaced where it stands, its comment kept.
         let req = request(SettingKey::CreditsApiDailyCapUsd, Scalar::Float(2.0));
