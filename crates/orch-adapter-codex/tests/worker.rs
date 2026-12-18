@@ -534,6 +534,36 @@ fn model_text_cannot_forge_errors_and_usage_does_not_claim_a_served_model() {
 }
 
 #[test]
+fn malformed_tool_outcomes_cannot_count_as_success() {
+    for kind in ["command_execution", "file_change"] {
+        for (mut item, is_error) in [
+            (json!({"status":"completed","exit_code":0}), false),
+            (json!({"status":"completed"}), false),
+            (json!({"exit_code":0}), false),
+            (json!({"status":"completed","exit_code":null}), false),
+            (json!({"status":"failed","exit_code":null}), true),
+            (json!({"status":null,"exit_code":1}), true),
+            (json!({"status":"completed","exit_code":"1"}), true),
+            (json!({"status":"completed","exit_code":u64::MAX}), true),
+            (json!({"status":"completed","exit_code":false}), true),
+            (json!({"status":"completed","exit_code":0.5}), true),
+            (json!({"status":true,"exit_code":0}), true),
+            (json!({"status":1,"exit_code":0}), true),
+        ] {
+            item["type"] = json!(kind);
+            item["id"] = json!("tool-1");
+            let EventBody::ToolResult(result) =
+                one(&json!({"type":"item.completed","item":item}).to_string())
+            else {
+                panic!("{item}")
+            };
+            assert_eq!(result.tool_use_id.as_deref(), Some("tool-1"));
+            assert_eq!(result.is_error, is_error, "{item}");
+        }
+    }
+}
+
+#[test]
 fn every_stdout_object_reaches_the_leak_scan_once() {
     let secret = "sk-example-not-a-real-secret";
     for line in [

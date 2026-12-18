@@ -141,14 +141,14 @@ fn item(value: &Value) -> Vec<Event> {
         "agent_message" | "reasoning" | "todo_list" => Vec::new(),
         "command_execution" | "file_change" => {
             if completed {
-                // Any reported status but completion (failed, declined, ...) is not a
-                // success, even without an exit code.
+                // Missing or null fields carry no outcome. A reported value must be
+                // a completion status or an integer zero, even on a completed item.
+                let status = &item["status"];
+                let code = &item["exit_code"];
                 vec![event(EventBody::ToolResult(ToolResult {
                     tool_use_id: id,
-                    is_error: item["status"]
-                        .as_str()
-                        .is_some_and(|status| status != "completed")
-                        || item["exit_code"].as_i64().is_some_and(|code| code != 0),
+                    is_error: (!status.is_null() && status != "completed")
+                        || (!code.is_null() && code.as_i64() != Some(0)),
                 }))]
             } else if value["type"] == "item.started" {
                 let input = match kind {
