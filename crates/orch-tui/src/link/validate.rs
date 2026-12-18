@@ -3,10 +3,11 @@
 use super::{LinkError, decisions, diagnosis, workflow};
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
-    AnswerChoice, BlueprintRef, ConfirmChallenge, GoalPhase, ParamSpec, Snapshot, TargetRef,
-    TodoItem, TodoKind, UxEventBody as Event,
+    AnswerChoice, BlueprintRef, ConfirmChallenge, ConfirmNeed, ConfirmState, GoalPhase, ParamSpec,
+    Snapshot, TargetRef, TodoItem, TodoKind, UxEventBody as Event,
     ids::{Kind, parse_id},
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Keep only the identity of the proposed change, not user input or model text.
@@ -324,24 +325,127 @@ fn scoped_target(r: &ActionRequest, scope: &str, id: &str) -> bool {
     }
 }
 
+fn untyped_rows(s: &Snapshot) -> impl Iterator<Item = &TodoItem> {
+    items(s).filter(|i| i.kind == TodoKind::ResumeScope && i.target.is_none())
+}
+
+// A visible card can still be waiting for its typed todo after CardUpsert.
+fn untyped_stops(s: &Snapshot) -> impl Iterator<Item = (&str, &str)> {
+    s.engine.stops.iter().flat_map(move |stop| {
+        stop.targets.iter().filter_map(move |id| {
+            let typed_card = stop.scope == "card"
+                && s.cards.iter().any(|card| card.card_id == *id)
+                && items(s).any(|row| {
+                    row.kind == TodoKind::ResumeScope
+                        && row
+                            .target
+                            .as_ref()
+                            .is_some_and(|t| t.kind == Kind::Card && t.id == *id)
+                });
+            (!typed_card && matches!(stop.scope.as_str(), "card" | "vendor" | "offering"))
+                .then_some((stop.scope.as_str(), id.as_str()))
+        })
+    })
+}
+
+struct ResumeVersion {
+    version: i64,
+    // Cursor before the first stop change this row survived. None if the
+    // previous list was already incomplete, so we cannot identify its stop.
+    before_change: Option<i64>,
+}
+
+/// Health changes precede the corresponding todo deltas. A row must not
+/// acquire a provider that first appeared after that version of the row.
+#[derive(Default)]
+pub(super) struct ResumeRows {
+    rows: BTreeMap<String, ResumeVersion>,
+    // Cursor immediately before the current provider stop first appeared.
+    providers: BTreeMap<(String, String), i64>,
+}
+
+impl ResumeRows {
+    pub fn observe(&mut self, s: &Snapshot, event: &Event) {
+        match event {
+            Event::EngineHealth { engine } if engine.stops != s.engine.stops => {
+                let complete = untyped_stops(s).count() == untyped_rows(s).count();
+                for item in untyped_rows(s) {
+                    self.rows
+                        .entry(item.item_id.clone())
+                        .or_insert(ResumeVersion {
+                            version: item.version,
+                            before_change: complete.then_some(s.seq),
+                        });
+                }
+                self.providers.retain(|(scope, id), _| {
+                    engine
+                        .stops
+                        .iter()
+                        .any(|stop| &stop.scope == scope && stop.targets.contains(id))
+                });
+                for next in &engine.stops {
+                    if !matches!(next.scope.as_str(), "vendor" | "offering") {
+                        continue;
+                    }
+                    for id in &next.targets {
+                        if !s.engine.stops.iter().any(|old| {
+                            old.scope == next.scope
+                                && old.since == next.since
+                                && old.targets.contains(id)
+                        }) {
+                            self.providers
+                                .insert((next.scope.clone(), id.clone()), s.seq);
+                        }
+                    }
+                }
+            }
+            Event::TodoRemoved { item_id } => {
+                self.rows.remove(item_id);
+            }
+            Event::TodoUpsert { item }
+                if self
+                    .rows
+                    .get(&item.item_id)
+                    .is_some_and(|held| item.version > held.version) =>
+            {
+                self.rows.remove(&item.item_id);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn stale(&self, req: &ActionRequest) -> bool {
+        let (
+            Some(row),
+            P::Resume {
+                scope,
+                target: Some(id),
+            },
+        ) = (&req.item_id, &req.params)
+        else {
+            return false;
+        };
+        let Some(held) = self.rows.get(row) else {
+            return false;
+        };
+        req.target.is_none()
+            && held.before_change.is_none_or(|seq| {
+                self.providers
+                    .get(&(scope.clone(), id.clone()))
+                    .is_some_and(|changed| *changed >= seq)
+            })
+    }
+}
+
 fn stopped_target(s: &Snapshot, r: &ActionRequest, scope: &str, id: &str) -> bool {
     if !scoped_target(r, scope, id) {
         return false;
     }
     if r.item_id.is_some() && r.target.is_none() {
-        // Neither vendors nor offerings have a TargetRef kind. An untyped row
-        // cannot distinguish two such targets, even across different scopes.
-        let mut candidates = s
-            .engine
-            .stops
-            .iter()
-            .filter(|stop| matches!(stop.scope.as_str(), "vendor" | "offering"))
-            .flat_map(|stop| {
-                stop.targets
-                    .iter()
-                    .map(|target| (stop.scope.as_str(), target.as_str()))
-            });
-        return candidates.next() == Some((scope, id)) && candidates.next().is_none();
+        // Never infer a provider from an opaque item id or a translated message.
+        return matches!(scope, "vendor" | "offering")
+            && untyped_rows(s).count() == 1
+            && untyped_stops(s).eq([(scope, id)]);
     }
     s.engine
         .stops
@@ -673,57 +777,38 @@ pub(super) fn check(
         return Ok(Confirmation::Never);
     }
 
-    // Only lifting a full stop is human-only (§26.4, §27.5); an ordinary queue pause is not.
-    // Trust neither a row's flags nor the reply to lower it while the snapshot shows the stop.
-    let lifts_full_stop = matches!(&r.params, P::Resume { scope, .. } if scope == "all")
-        && (s.engine.stops.iter().any(|stop| stop.scope == "all")
-            || row.is_some_and(|(i, _)| i.kind == TodoKind::ResumeAll));
-    Ok(
-        if r.action.always_human_only()
-            || specs.iter().flatten().any(|a| a.human_only)
-            || lifts_full_stop
-            || matches!(&r.params, P::Se4Decide { decision, .. } if decision != "reject")
-        {
-            Confirmation::Human
-        } else if specs.iter().flatten().any(|a| a.needs_confirm)
-            || (matches!(r.params, P::OneWayApprove { .. })
-                && row.is_some_and(|(i, _)| i.kind == TodoKind::Unhold))
-            || matches!(
-                r.params,
-                P::Se4Decide { .. }
-                    | P::GoalSetApprovalMode { .. }
-                    | P::OfferingEnable { .. }
-                    | P::OfferingDisable { .. }
-                    | P::HoldSkipCard { .. }
-                    | P::LandingApply { .. }
-                    | P::UndoGoal { .. }
-                    | P::UndoLastMerge { .. }
-                    | P::BlueprintCancel {}
-                    | P::ArenaPick { .. }
-                    | P::ArenaDropGraft { .. }
-            )
-            || confirm_modal(&r.params)
-        {
-            Confirmation::Required
-        } else {
-            Confirmation::Optional
-        },
-    )
+    // The snapshot can establish a minimum even when the row omits its flags.
+    // The settings query supplies option-specific information later (§23.3).
+    let state = ConfirmState {
+        lifts_full_stop: matches!(&r.params, P::Resume { scope, .. } if scope == "all")
+            && (s.engine.stops.iter().any(|stop| stop.scope == "all")
+                || row.is_some_and(|(i, _)| i.kind == TodoKind::ResumeAll)),
+        releases_one_way_hold: row.is_some_and(|(i, _)| i.kind == TodoKind::Unhold),
+        ..ConfirmState::default()
+    };
+    Ok(minimum_confirmation(&r.params, state, &specs))
 }
 
-/// §27.5 'no (confirm modal)': these actions always need a confirmation, whatever a row or
-/// menu says. Until this table lives in the contract beside `ActionKind::always_human_only`,
-/// keep it in step by hand. A separate predicate, so the rule is testable without a valid
-/// request and other confirmation lists in `check` may overlap it.
-fn confirm_modal(params: &P) -> bool {
-    matches!(
-        params,
-        P::GoalSetApprovalMode { .. }
-            | P::SettingsSetList { .. }
-            | P::SettingsPin { .. }
-            | P::OfferingEnable { .. }
-            | P::OfferingDisable { .. }
-    )
+/// A row, menu or diagnostic action can raise the contract minimum (§27.5).
+fn minimum_confirmation(
+    params: &P,
+    state: ConfirmState,
+    specs: &[Option<&ActionSpec>],
+) -> Confirmation {
+    let mut need = params.confirm_need(state);
+    for spec in specs.iter().flatten() {
+        if spec.human_only {
+            return Confirmation::Human;
+        }
+        if spec.needs_confirm {
+            need = need.max(ConfirmNeed::Enter);
+        }
+    }
+    match need {
+        ConfirmNeed::None => Confirmation::Optional,
+        ConfirmNeed::Enter => Confirmation::Required,
+        ConfirmNeed::HumanOnly => Confirmation::Human,
+    }
 }
 
 #[cfg(test)]
@@ -776,6 +861,51 @@ mod tests {
     }
 
     #[test]
+    fn neutral_settings_require_confirmation_without_menu_flags() {
+        let params = P::SettingsSet {
+            key: SettingKey::UiMouse,
+            value: orch_contract::Scalar::Bool(false),
+        };
+        let minimum = minimum_confirmation(&params, ConfirmState::default(), &[]);
+        assert!(matches!(minimum, Confirmation::Required));
+        assert!(!minimum.allows(&reply(None)));
+        assert!(minimum.allows(&reply(Some(false))));
+    }
+
+    #[test]
+    fn run_mode_needs_a_human_before_reading_setting_options() {
+        let snapshot = orch_mock::MockEngine::load("settings_default")
+            .unwrap()
+            .scenario_start();
+        let request = ActionRequest {
+            request_id: "run-mode".into(),
+            action: ActionKind::SettingsSet,
+            params: P::SettingsSet {
+                key: SettingKey::RunMode,
+                value: orch_contract::Scalar::Str("unattended".into()),
+            },
+            item_id: None,
+            target: None,
+            expect: orch_contract::Expect {
+                snapshot_seq: Some(snapshot.seq),
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        let ordinary: ActionSpec = serde_json::from_value(json!({
+            "action":"settings_set","label":{"key":"action.settings_set.label"},
+            "key":"enter","human_only":false,"needs_confirm":true,"destructive":false
+        }))
+        .unwrap();
+        let minimum = check(&snapshot, &request, Some(&ordinary)).unwrap();
+        assert!(matches!(minimum, Confirmation::Human));
+        assert!(!minimum.allows(&reply(None)));
+        assert!(!minimum.allows(&reply(Some(false))));
+        assert!(minimum.allows(&reply(Some(true))));
+    }
+
+    #[test]
     fn section_27_5_confirm_modal_actions_cannot_skip_their_confirmation() {
         for params in [
             P::GoalSetApprovalMode {
@@ -798,17 +928,18 @@ mod tests {
             },
         ] {
             let op = params.action();
-            // A confirm modal, not a human-only one.
-            assert!(confirm_modal(&params) && !op.always_human_only(), "{op:?}");
-            // `check` maps the predicate to `Required`: a reply that skips the challenge is
-            // refused, an ordinary challenge is accepted.
-            assert!(!Confirmation::Required.allows(&reply(None)), "{op:?}");
-            assert!(Confirmation::Required.allows(&reply(Some(false))), "{op:?}");
+            let minimum = minimum_confirmation(&params, ConfirmState::default(), &[]);
+            assert!(matches!(minimum, Confirmation::Required), "{op:?}");
+            assert!(!minimum.allows(&reply(None)), "{op:?}");
+            assert!(minimum.allows(&reply(Some(false))), "{op:?}");
         }
         let plain = P::Pause {
             scope: "all".into(),
             target: None,
         };
-        assert!(!confirm_modal(&plain));
+        assert!(matches!(
+            minimum_confirmation(&plain, ConfirmState::default(), &[]),
+            Confirmation::Optional
+        ));
     }
 }

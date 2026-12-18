@@ -20,7 +20,10 @@ impl Engine<'_> {
     /// # Errors
     /// Propagates store failures. An inaccessible directory stays on the retry list.
     pub fn sweep_kept_worktrees(&mut self, all_finished: bool) -> Result<usize> {
-        let Some(root) = self.worker.worktree_root() else {
+        let Some(root) = self
+            .worktrees
+            .or_else(|| self.worker.as_deref().and_then(|w| w.worktree_root()))
+        else {
             return Ok(0);
         };
         let Some(Value::Object(mut entries)) = read::kv_get(self.conn, KEPT)? else {

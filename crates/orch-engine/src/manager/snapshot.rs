@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use orch_store::read::AttemptRow;
 use regex::Regex;
 
-use crate::gitops::{Canonical, CanonicalError, DEFAULT_TEXT_LIMIT, Run, WIP_PREFIX};
+use crate::gitops::{Canonical, CanonicalError, DEFAULT_MAX_FILE_BYTES, Run, WIP_PREFIX};
 use crate::pystr::{py_lines, py_strip};
 use crate::redact;
 
@@ -74,8 +74,12 @@ pub(super) fn safe_output(
         if change.is_symlink || change.status == "D" {
             continue;
         }
-        let blob = git.blob_text(&oid, DEFAULT_TEXT_LIMIT)?;
-        if !blob.binary && !collect_findings(&blob.text, &mut pieces) {
+        // Secret masking: read the whole file, not the reference's first 256 KiB, or a
+        // secret past that point is never seen. A collected file is never larger than the
+        // collector's limit; one that is (copied whole from the start tree) cannot be
+        // scanned and so is not safe.
+        let blob = git.blob_text(&oid, DEFAULT_MAX_FILE_BYTES)?;
+        if !blob.binary && (blob.truncated || !collect_findings(&blob.text, &mut pieces)) {
             return Ok(false);
         }
     }
@@ -115,7 +119,9 @@ pub(super) fn safe_output(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gitops::{CollectOpts, Git, GitOptions};
+    use crate::gitops::{CollectOpts, DEFAULT_TEXT_LIMIT, FILE_MODE, Git, GitOptions, TreeEntry};
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
     use std::fs;
 
     #[test]
@@ -156,6 +162,64 @@ mod tests {
         )?;
         let new = git.collect_tree(&files, &CollectOpts::default())?;
         assert!(!safe_snapshot(&git, &start, &new)?);
+        Ok(())
+    }
+
+    fn bare(tmp: &std::path::Path) -> Result<Canonical, Box<dyn std::error::Error>> {
+        let git = Git::new(&tmp.join("config"), GitOptions::default())?;
+        let repo = tmp.join("repo.git");
+        git.run(
+            &["init", "--bare", "-q", repo.to_str().unwrap()],
+            &Run::default(),
+        )?;
+        Ok(Canonical::new(git, &repo))
+    }
+
+    #[test]
+    fn a_large_file_is_scanned_to_its_end() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let git = bare(tmp.path())?;
+        let files = tmp.path().join("files");
+        fs::create_dir(&files)?;
+        let start = git.collect_tree(&files, &CollectOpts::default())?;
+
+        // Past the first DEFAULT_TEXT_LIMIT bytes, as a generated lockfile can be.
+        let filler = "filler line\n".repeat(30_000);
+        assert!(filler.len() as u64 > DEFAULT_TEXT_LIMIT);
+        fs::write(files.join("big.lock"), &filler)?;
+        let large = git.collect_tree(&files, &CollectOpts::default())?;
+        assert!(safe_snapshot(&git, &start, &large)?);
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        fs::write(files.join("big.lock"), format!("{filler}{token}\n"))?;
+        let leak = git.collect_tree(&files, &CollectOpts::default())?;
+        assert!(!safe_snapshot(&git, &start, &leak)?);
+        assert!(!safe_output(&git, &start, &leak, "done")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_too_large_to_scan_is_not_safe() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let git = bare(tmp.path())?;
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty)?;
+        let start = git.collect_tree(&empty, &CollectOpts::default())?;
+        // One byte past the collector's own file limit, written straight into the store.
+        let data = vec![b'x'; usize::try_from(DEFAULT_MAX_FILE_BYTES)? + 1];
+        let oid = git.run(
+            &["hash-object", "-w", "--stdin"],
+            Run {
+                input: Some(&data),
+                ..Run::default()
+            },
+        )?;
+        let entry = TreeEntry {
+            mode: FILE_MODE.into(),
+            kind: "blob".into(),
+            oid: String::from_utf8(oid.stdout)?.trim().to_owned(),
+        };
+        let huge = git.write_tree(&BTreeMap::from([(OsString::from("huge.dat"), entry)]))?;
+        assert!(!safe_snapshot(&git, &start, &huge)?);
         Ok(())
     }
 }

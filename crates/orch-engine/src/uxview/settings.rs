@@ -2,7 +2,7 @@
 //! [`SettingKey`], in the order of the §23.3 table (items 1 to 9), each with the value in force,
 //! the values it offers and what choosing each one does to the setting's strength.
 //!
-//! The grade is the engine's (§23.3 '보안 등급은 엔진이 코드로 정한다'): `weaken` asks for the
+//! The engine determines the grade (DESIGN.md §23.3): `weaken` asks for the
 //! human-only modal, `strengthen` and `neutral` for the plain one. A choice weakens when it lies
 //! further than the value in force along its key's weakening order: a higher API cap, API use
 //! `always`, approval `auto`, a smaller reserve, the API fallback on, landing on `main`, lighter

@@ -49,14 +49,18 @@ pub(super) struct Config {
     pub verifiers: Vec<Offering>,
     pub all: Vec<Offering>,
     pub mode: Mode,
+    pub snapshot: Snapshot,
+}
+
+#[derive(PartialEq)]
+pub(super) struct Snapshot {
+    pub hash: String,
     pub files: Files,
     pub applied_at: f64,
 }
 
-fn applied(conn: &Connection, role: &str) -> Option<Config> {
-    if !WORKER_ROLES.contains(&role) {
-        return None;
-    }
+// Reading an applied check policy does not depend on worker availability.
+pub(super) fn snapshot_of(conn: &Connection) -> Option<Snapshot> {
     let (hash, raw, applied_at): (String, String, f64) = conn
         .query_row(
             "SELECT hash, files, applied_at FROM policy_snapshots ORDER BY id DESC LIMIT 1",
@@ -65,10 +69,19 @@ fn applied(conn: &Connection, role: &str) -> Option<Config> {
         )
         .ok()?;
     let files: Files = serde_json::from_str(&raw).ok()?;
-    if hash != bundle_hash(&files) {
+    (hash == bundle_hash(&files)).then_some(Snapshot {
+        hash,
+        files,
+        applied_at,
+    })
+}
+
+fn applied(conn: &Connection, role: &str) -> Option<Config> {
+    if !WORKER_ROLES.contains(&role) {
         return None;
     }
-    let config = parse_control(&files).ok()?;
+    let snapshot = snapshot_of(conn)?;
+    let config = parse_control(&snapshot.files).ok()?;
     // hosts.toml `[hosts.mac] enabled = false` closes Mac admission.
     if config
         .hosts
@@ -92,8 +105,7 @@ fn applied(conn: &Connection, role: &str) -> Option<Config> {
             MemoryMode::Max => Mode::Max,
             MemoryMode::Normal => Mode::Normal,
         },
-        files,
-        applied_at,
+        snapshot,
     })
 }
 
