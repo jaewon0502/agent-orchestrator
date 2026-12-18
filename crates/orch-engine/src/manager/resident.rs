@@ -871,7 +871,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             )?;
             // Applied from the socket during this turn: the next step goes on with the new
             // policy, without the wait an unchanged turn gets.
-            if !runtime::policy_current(&self.conn, &config) {
+            if !runtime::policy_current(&self.conn, &config.snapshot.hash) {
                 return Ok(true);
             }
             if turn != previous && turn != Turn::Idle {
@@ -984,7 +984,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 checked = true;
                 // Applied while the preflight or the baseline ran: nothing starts with the
                 // policy read before, and the next step checks again with the new one.
-                if !runtime::policy_current(&self.conn, &config) {
+                if !runtime::policy_current(&self.conn, &config.snapshot.hash) {
                     return Ok(false);
                 }
             }

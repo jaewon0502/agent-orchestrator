@@ -106,6 +106,15 @@ impl EngineFacts {
         self.verify_share_target = policy.quality.verify_share_target;
         self
     }
+
+    /// The language the default `[ui] locale = "auto"` gives for the system's `LANG`
+    /// (§32.2), the other settings kept: what a screen shows before any `policy.toml` is
+    /// applied.
+    #[must_use]
+    pub fn with_language(mut self, lang: Option<&str>) -> Self {
+        self.modes.locale = locale_of(Policy::default().ui.locale, lang);
+        self
+    }
 }
 
 /// `[ui] locale` as a screen shows it: `auto` is Korean when `lang` names Korean (`ko`,

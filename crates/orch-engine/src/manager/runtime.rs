@@ -481,13 +481,13 @@ pub(super) fn full_test(
         .map_err(|_| Error::Invalid("invalid full test criterion"))
 }
 
-/// Whether no other policy was applied since `config` was read. A person may apply a plan
-/// from the human socket while a preflight, a baseline or a check runs (DESIGN.md §27.4):
-/// the resident then uses nothing it read before, and its next step starts over with the
-/// new policy. A snapshot that cannot be read is no new policy: [`validate_environment`]
-/// refuses it as before.
-pub(super) fn policy_current(conn: &orch_store::Connection, config: &applied::Config) -> bool {
-    applied::snapshot_of(conn).is_none_or(|s| s == config.snapshot)
+/// Whether no other policy was applied since the one with `hash` was read. A person may
+/// apply a plan from the human socket while a preflight, a baseline or a check runs
+/// (DESIGN.md §27.4): the resident then uses nothing it read or found before, and its next
+/// step starts over with the new policy. A snapshot that cannot be read is no new policy:
+/// [`validate_environment`] refuses it as before.
+pub(super) fn policy_current(conn: &orch_store::Connection, hash: &str) -> bool {
+    applied::snapshot_of(conn).is_none_or(|s| s.hash == hash)
 }
 
 // A baseline or a test can run for a long time. Revalidate before dispatch.
@@ -1116,7 +1116,9 @@ pub(super) fn advance(
     if let (Some(finish), Some(config)) = (finish, &config) {
         // Applied from the resident's socket while the check ran: the verifier does not
         // start with the policy read before, and the next turn goes on with the new one.
-        if matches!(finish, ReviewMode::Resident { .. }) && !policy_current(engine.conn, config) {
+        if matches!(finish, ReviewMode::Resident { .. })
+            && !policy_current(engine.conn, &config.snapshot.hash)
+        {
             return Ok(Turn::Idle);
         }
         validate_environment(engine.conn, engine.git, c, config)?;

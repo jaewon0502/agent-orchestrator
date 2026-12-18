@@ -2689,7 +2689,7 @@ fn a_person_applies_the_control_folder_from_the_socket_once_they_confirm_it() {
         .serve_humans_with_control(
             operate(),
             control.path().to_owned(),
-            Some("ko_KR.UTF-8".into()),
+            Some("en_US.UTF-8".into()),
         )
         .unwrap();
     let socket = f.paths.human_socket();
@@ -2701,6 +2701,10 @@ fn a_person_applies_the_control_folder_from_the_socket_once_they_confirm_it() {
         .human_reserve_pct;
     assert_ne!(before, 30);
     assert_eq!(reserve(&socket), before);
+    // `[ui] locale = "auto"` follows the language the manager was given, before any apply
+    // too.
+    let locale = |socket: &Path| ask(socket, SNAPSHOT)["result"]["modes"]["locale"].clone();
+    assert_eq!(locale(&socket), "en");
     let hash = plan(&f.conn, control.path()).unwrap().hash;
     let asked = answer_while_waiting(&mut resident, &socket, apply_line("r-1", &hash));
     assert_eq!(asked["result"]["status"], "needs_confirm", "{asked}");
@@ -2714,8 +2718,7 @@ fn a_person_applies_the_control_folder_from_the_socket_once_they_confirm_it() {
     assert!(!plan(&f.conn, control.path()).unwrap().changed);
     assert!(!shows_plan(&ask(&socket, SNAPSHOT)));
     assert_eq!(reserve(&socket), 30);
-    // `[ui] locale = "auto"` follows the language the manager was given.
-    assert_eq!(ask(&socket, SNAPSHOT)["result"]["modes"]["locale"], "ko");
+    assert_eq!(locale(&socket), "en");
     // A step reads the folder again: still nothing to apply, and what was applied shows.
     resident.step(&mut Judges::default()).unwrap();
     assert!(!shows_plan(&ask(&socket, SNAPSHOT)));
@@ -2739,7 +2742,11 @@ fn a_plan_confirmed_while_the_dispatch_probes_the_environment_starts_nothing_unt
     let mut resident =
         Resident::open(&f.paths, "R1", &wrapper, &pool, &mut measure, &Fixed).unwrap();
     resident
-        .serve_humans_with_control(operate(), control.path().to_owned(), None)
+        .serve_humans_with_control(
+            operate(),
+            control.path().to_owned(),
+            Some("ko_KR.UTF-8".into()),
+        )
         .unwrap();
     let socket = f.paths.human_socket();
     let hash = plan(&f.conn, control.path()).unwrap().hash;
@@ -2756,6 +2763,7 @@ fn a_plan_confirmed_while_the_dispatch_probes_the_environment_starts_nothing_unt
     assert!(pool.starts.borrow().is_empty());
     assert_eq!(pool.binds.get(), 0);
     assert_eq!(reserve(&socket), 30);
+    assert_eq!(ask(&socket, SNAPSHOT)["result"]["modes"]["locale"], "ko");
     // The next step checks again with the applied policy and starts the card.
     resident.step(&mut judge).unwrap();
     assert!(!resident.stopping());
@@ -2860,18 +2868,88 @@ fn a_plan_confirmed_while_a_check_runs_is_checked_again_and_judged_with_it() {
     assert_eq!(confirmed["result"]["status"], "done", "{confirmed}");
     assert!(!plan(&f.conn, control.path()).unwrap().changed);
     assert!(!resident.stopping());
-    // The check ran to its end; the verifier did not start with the policy read before.
-    assert_eq!(row(&f, CARD).state, "judging");
-    assert_eq!(judge.results.len(), 1);
-    // The next step checks again with the applied policy, and the one after judges.
-    resident.step(&mut judge).unwrap();
-    assert!(!resident.stopping());
+    // The check's result was the old policy's: the card is still to be checked, and the
+    // verifier did not start.
     assert_eq!(row(&f, CARD).state, "checking");
     assert_eq!(judge.results.len(), 1);
+    // The next step checks the same attempt with the applied policy, then judges it.
     resident.step(&mut judge).unwrap();
     assert!(!resident.stopping());
     assert!(judge.results.is_empty());
     assert_eq!(row(&f, CARD).state, "merged");
+}
+
+#[test]
+fn a_check_failed_while_a_plan_is_confirmed_counts_only_once_checked_with_the_new_policy() {
+    use orch_engine::manager::apply::plan;
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_slow.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let f = Registered::with_card(spec);
+    // The baseline passes; the tree the worker wrote fails.
+    let tree = one_file(
+        &f.git,
+        "test_slow.py",
+        b"import pathlib, time\n\ndef test_slow():\n    time.sleep(2)\n    \
+          assert not pathlib.Path('notes.txt').exists()\n",
+    );
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let control = applied_but_reserve_30(&f.conn);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident
+        .serve_humans_with_control(operate(), control.path().to_owned(), None)
+        .unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let socket = f.paths.human_socket();
+    let hash = plan(&f.conn, control.path()).unwrap().hash;
+    let asked = answer_while_waiting(&mut resident, &socket, apply_line("r-1", &hash));
+    let line = confirm_line("r-2", &asked);
+    let db = f.paths.db();
+    let person = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let conn = orch_store::open(&db).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while read::get_card(&conn, CARD).unwrap().unwrap().state != "checking" {
+                assert!(Instant::now() < deadline, "the check never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ask(&socket, &line)
+        }
+    });
+    resident.step(&mut judge).unwrap();
+    let confirmed = person.join().unwrap();
+    assert_eq!(confirmed["result"]["status"], "done", "{confirmed}");
+    assert!(!plan(&f.conn, control.path()).unwrap().changed);
+    // The failure found under the policy read before neither counts nor moves the card.
+    let strikes = || work::open_strikes(&f.conn, "L1").unwrap().len();
+    assert_eq!(strikes(), 0);
+    assert_eq!(row(&f, CARD).state, "checking");
+    assert_eq!(pool.starts.borrow().len(), 1);
+    // The next step checks the same attempt with the applied policy: that failure counts.
+    resident.step(&mut judge).unwrap();
+    assert!(!resident.stopping());
+    assert_eq!(strikes(), 1);
+    assert_eq!(row(&f, CARD).state, "ready");
+    assert_eq!(pool.starts.borrow().len(), 1);
 }
 
 #[test]

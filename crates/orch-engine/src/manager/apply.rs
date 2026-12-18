@@ -88,11 +88,6 @@ impl From<StoreError> for ApplyFailure {
     }
 }
 
-/// The plan for the control folder `dir` against the last applied snapshot
-/// (`Manager._plan`).
-///
-/// # Errors
-/// [`ApplyFailure::Refused`], [`ApplyFailure::Io`], or a database failure.
 /// The `policy.toml` settings of the last applied snapshot, which the screens show (§32.2):
 /// `None` before the first apply, or when that snapshot cannot be read.
 #[must_use]
@@ -103,6 +98,11 @@ pub fn applied_policy(conn: &Connection) -> Option<schema::Policy> {
         .map(|c| c.policy)
 }
 
+/// The plan for the control folder `dir` against the last applied snapshot
+/// (`Manager._plan`).
+///
+/// # Errors
+/// [`ApplyFailure::Refused`], [`ApplyFailure::Io`], or a database failure.
 pub fn plan(conn: &Connection, dir: &Path) -> Result<ApplyPlan, ApplyFailure> {
     let last = records::latest_policy_snapshot(conn)?;
     let plan = prepare_apply(dir, last.as_ref().map(|s| &s.files))?;

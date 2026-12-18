@@ -171,14 +171,15 @@ struct Control {
 }
 
 impl Control {
-    /// `facts` with the settings of the last applied policy (§32.2) and the plan the folder
-    /// holds now in place of theirs. Changes not applied yet show only in the plan. A plan
+    /// `facts` with the settings of the last applied policy (§32.2), or before any the
+    /// language of the default `auto`, and the plan the folder holds now in place of theirs. Changes not applied yet show only in the plan. A plan
     /// shown already keeps the time it was first shown; one that cannot be read, or changes
     /// nothing, is no row.
     fn read(&self, conn: &Connection, facts: &EngineFacts, now: f64) -> EngineFacts {
         let mut read = match crate::manager::apply::applied_policy(conn) {
             Some(policy) => facts.clone().with_policy(&policy, self.lang.as_deref()),
-            None => facts.clone(),
+            // Nothing applied yet: the defaults, the language as `auto` gives it.
+            None => facts.clone().with_language(self.lang.as_deref()),
         };
         let mut shown = lock(&self.shown);
         read.pending_apply = shown.take();
@@ -1204,11 +1205,15 @@ mod tests {
             )
             .unwrap();
             let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let english = Board::reading(dir.path().to_owned(), Some("en_US.UTF-8".into()));
             let mut conn = db();
             let facts = EngineFacts::new("run-1", NOW);
             board.publish(&conn, &facts, NOW).unwrap();
-            // Nothing applied yet: the defaults, though the folder says otherwise.
+            english.publish(&conn, &facts, NOW).unwrap();
+            // Nothing applied yet: the defaults, though the folder says otherwise, in the
+            // language the default `auto` gives (§32.2).
             assert_eq!(shown_settings(&board), (20, Locale::Ko));
+            assert_eq!(shown_settings(&english), (20, Locale::En));
             let hash = plan(&conn, dir.path()).unwrap().hash;
             let asked = board
                 .answer(&mut conn, &facts, &apply("r-1", &hash), 0, NOW)
@@ -1231,7 +1236,6 @@ mod tests {
             assert_eq!(shown_settings(&board), (30, Locale::Ko));
             assert!(shown(&board).is_some());
             // `auto` follows the system's language.
-            let english = Board::reading(dir.path().to_owned(), Some("en_US.UTF-8".into()));
             english.publish(&conn, &facts, NOW + 3.0).unwrap();
             assert_eq!(shown_settings(&english), (30, Locale::En));
         }

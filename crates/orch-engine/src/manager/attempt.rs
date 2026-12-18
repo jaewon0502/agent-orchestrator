@@ -694,6 +694,15 @@ impl Engine<'_> {
             if super::runtime::pending_stop(checks.paths) || self.stopped("card", &c.id) {
                 return Ok(());
             }
+            // So does a policy applied from the socket meanwhile (§27.4): the result is the
+            // old policy's, and the next step checks the same attempt with the new one.
+            if self.pump.is_some()
+                && place
+                    .local_policy()
+                    .is_some_and(|hash| !super::runtime::policy_current(self.conn, hash))
+            {
+                return Ok(());
+            }
             match outcome {
                 Ok(None) | Err(Error::Pin(acceptance::PinError::Lock(LockError::Busy(_)))) => {
                     return Ok(());

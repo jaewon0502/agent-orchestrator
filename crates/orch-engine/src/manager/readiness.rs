@@ -77,6 +77,11 @@ impl Place {
         }
     }
 
+    /// The hash of the policy a local place's checks were set up with; `None` on a host.
+    pub(super) fn local_policy(&self) -> Option<&str> {
+        self.local_policy.as_deref()
+    }
+
     pub(super) fn is_local(&self) -> bool {
         self.local_policy.is_some()
     }
