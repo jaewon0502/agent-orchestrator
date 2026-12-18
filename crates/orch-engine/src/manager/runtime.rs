@@ -1094,7 +1094,11 @@ pub(super) fn advance(
         Some(pump) => Some(pump),
         None => None,
     };
-    if pending_stop(paths) {
+    // A stop of everything or of this card, also one answered during the preflight,
+    // leaves the card where it is before any check starts (the dispatch's claim reads the
+    // stops the same way).
+    engine.refresh_routes()?;
+    if pending_stop(paths) || engine.stopped("card", card) {
         return Ok(Turn::Idle);
     }
     if matches!(c.state, CardState::Checking | CardState::RedCheck) {

@@ -2827,7 +2827,14 @@ fn a_card_stopped_while_its_check_environment_is_probed_is_answered_at_once() {
         },
     });
     let mut f = Registered::with_card(spec);
-    let tree = one_file(&f.git, "test_ok.py", b"def test_ok():\n    pass\n");
+    // Each run of the test adds a line.
+    let runs = f.paths.root.join("test-runs");
+    let test = format!(
+        "def test_ok():\n    with open({:?}, 'a') as runs:\n        runs.write('run\\n')\n",
+        runs.to_str().unwrap()
+    );
+    let count = || fs::read_to_string(&runs).map_or(0, |s| s.lines().count());
+    let tree = one_file(&f.git, "test_ok.py", test.as_bytes());
     let initial = f.git.commit_for_tree(&tree, None).unwrap();
     f.git.set_ref(MAIN, &initial).unwrap();
     let pool = Script::default();
@@ -2853,7 +2860,8 @@ fn a_card_stopped_while_its_check_environment_is_probed_is_answered_at_once() {
     let (stop, took) = person.join().unwrap();
     assert_eq!(stop["result"]["status"], "done", "{stop}");
     assert!(took < Duration::from_secs(1), "{took:?}");
-    // As for a stop during the check: the card stays and nothing counts.
+    // The check does not start: the card stays and nothing counts.
+    assert_eq!(count(), 0);
     assert_eq!(row(&f, CARD).state, "checking");
     let checked = |f: &Registered| -> i64 {
         f.conn
@@ -2873,6 +2881,7 @@ fn a_card_stopped_while_its_check_environment_is_probed_is_answered_at_once() {
     .unwrap();
     clock.0.set(Fixed.now() + 11.);
     resident.step(&mut judge).unwrap();
+    assert_eq!(count(), 1);
     assert_eq!(checked(&f), 1);
     assert_eq!(row(&f, CARD).state, "merged");
 }
