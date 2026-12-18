@@ -840,6 +840,8 @@ pub enum MessageKey {
     ValueVendorAnthropic,
     #[serde(rename = "value.vendor.google")]
     ValueVendorGoogle,
+    #[serde(rename = "value.vendor.openai")]
+    ValueVendorOpenai,
     #[serde(rename = "value.offering")]
     ValueOffering,
     #[serde(rename = "value.pin_auto")]
@@ -1049,7 +1051,7 @@ pub enum MessageKey {
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 515] = [
+    pub const ALL: [MessageKey; 516] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1462,6 +1464,7 @@ impl MessageKey {
         MessageKey::ValueUsd,
         MessageKey::ValueVendorAnthropic,
         MessageKey::ValueVendorGoogle,
+        MessageKey::ValueVendorOpenai,
         MessageKey::ValueOffering,
         MessageKey::ValuePinAuto,
         MessageKey::ValuePackageApprove,
@@ -2024,6 +2027,7 @@ impl MessageKey {
             MessageKey::ValueUsd => "value.usd",
             MessageKey::ValueVendorAnthropic => "value.vendor.anthropic",
             MessageKey::ValueVendorGoogle => "value.vendor.google",
+            MessageKey::ValueVendorOpenai => "value.vendor.openai",
             MessageKey::ValueOffering => "value.offering",
             MessageKey::ValuePinAuto => "value.pin_auto",
             MessageKey::ValuePackageApprove => "value.package.approve",
@@ -2598,6 +2602,7 @@ impl MessageKey {
             MessageKey::ValueUsd => &["usd"],
             MessageKey::ValueVendorAnthropic => &[],
             MessageKey::ValueVendorGoogle => &[],
+            MessageKey::ValueVendorOpenai => &[],
             MessageKey::ValueOffering => &["offering_id"],
             MessageKey::ValuePinAuto => &[],
             MessageKey::ValuePackageApprove => &[],
@@ -3121,6 +3126,7 @@ impl MessageKey {
             MessageKey::ValueUsd => &[],
             MessageKey::ValueVendorAnthropic => &[],
             MessageKey::ValueVendorGoogle => &[],
+            MessageKey::ValueVendorOpenai => &[],
             MessageKey::ValueOffering => &[],
             MessageKey::ValuePinAuto => &[],
             MessageKey::ValuePackageApprove => &[],
