@@ -1,6 +1,5 @@
 //! Sampling and admission for the single local R1 place (§17.2–17.5).
-//! A synchronous worker ends before the next tick, so the loop itself has
-//! no outstanding reservations. A supervisor can supply its own to Places.
+//! The resident supervisor supplies outstanding reservations on each tick.
 
 use orch_store::write;
 use serde_json::json;
@@ -23,6 +22,7 @@ pub struct Places<'a> {
     state: Option<ShedState>,
     blocked: Vec<&'static str>,
     reported: Vec<&'static str>,
+    reservations: Vec<Reservation>,
 }
 
 impl<'a> Places<'a> {
@@ -39,6 +39,7 @@ impl<'a> Places<'a> {
             state: None,
             blocked: Vec::new(),
             reported: Vec::new(),
+            reservations: Vec::new(),
         }
     }
 
@@ -54,6 +55,7 @@ impl<'a> Places<'a> {
     }
 
     pub fn sample(&mut self, now: f64, reservations: &[Reservation]) -> Option<&ShedState> {
+        reservations.clone_into(&mut self.reservations);
         if self.due(now) {
             self.sampled_at = Some(now);
             self.point = (self.measure)();
@@ -123,7 +125,7 @@ impl<'a> Places<'a> {
 const LOW_DISK: &str = "free disk below the floor";
 
 // Stable descriptions suppress duplicate board events as measurements fluctuate.
-fn reason(why: &Why) -> &'static str {
+pub(super) fn reason(why: &Why) -> &'static str {
     match why {
         Why::NoSample => "no measurement available",
         Why::Stale { .. } => "stale measurement",
@@ -155,16 +157,46 @@ impl<'a> Engine<'a> {
 
     pub(super) fn may_start_worker(&mut self, peak: i64) -> Result<bool> {
         let now = self.now();
-        let Some(places) = &mut self.places else {
-            return Ok(true);
+        let limits: &mut dyn Admission = match (&mut self.places, &mut self.admission) {
+            (Some(p), _) => p,
+            (_, Some(p)) => *p,
+            _ => return Ok(true),
         };
-        if places.admit(now, &[], peak) {
-            places.reported.clear();
-            return Ok(true);
+        let (allowed, low_disk) = limits.check(self.conn, now, peak)?;
+        if low_disk {
+            self.sweep_kept_worktrees(true)?;
         }
-        if places.blocked != places.reported {
-            let reasons = places.blocked.iter().take(5).collect::<Vec<_>>();
-            write(self.conn, |tx| {
+        Ok(allowed)
+    }
+}
+
+// Borrow the supervisor's measurements across short-lived engine phases.
+pub(super) trait Admission {
+    fn check(
+        &mut self,
+        conn: &mut orch_store::Connection,
+        now: f64,
+        peak: i64,
+    ) -> Result<(bool, bool)>;
+}
+
+impl Admission for Places<'_> {
+    fn check(
+        &mut self,
+        conn: &mut orch_store::Connection,
+        now: f64,
+        peak: i64,
+    ) -> Result<(bool, bool)> {
+        let reservations = std::mem::take(&mut self.reservations);
+        let allowed = self.admit(now, &reservations, peak);
+        self.reservations = reservations;
+        if allowed {
+            self.reported.clear();
+            return Ok((true, false));
+        }
+        if self.blocked != self.reported {
+            let reasons = self.blocked.iter().take(5).collect::<Vec<_>>();
+            write(conn, |tx| {
                 event(
                     tx,
                     "admission_blocked",
@@ -174,11 +206,8 @@ impl<'a> Engine<'a> {
                     now,
                 )
             })?;
-            places.reported.clone_from(&places.blocked);
+            self.reported.clone_from(&self.blocked);
         }
-        if places.blocked.contains(&LOW_DISK) {
-            self.sweep_kept_worktrees(true)?;
-        }
-        Ok(false)
+        Ok((false, self.blocked.contains(&LOW_DISK)))
     }
 }

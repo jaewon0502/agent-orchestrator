@@ -82,8 +82,8 @@ impl BlobHasher {
     #[must_use]
     pub fn hexdigest(self) -> String {
         match self.0 {
-            Inner::Sha1(h) => hex(&h.finish()),
-            Inner::Sha256(h) => hex(&h.finalize()),
+            Inner::Sha1(h) => crate::hex::encode(&h.finish()),
+            Inner::Sha256(h) => crate::hex::encode(&h.finalize()),
         }
     }
 }
@@ -94,14 +94,6 @@ pub fn blob_id(format: ObjectFormat, data: &[u8]) -> String {
     let mut h = BlobHasher::new(format, data.len() as u64);
     h.update(data);
     h.hexdigest()
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 struct Sha1 {
@@ -204,7 +196,7 @@ mod tests {
     fn sha1(data: &[u8]) -> String {
         let mut h = Sha1::new();
         h.update(data);
-        hex(&h.finish())
+        crate::hex::encode(&h.finish())
     }
 
     #[test]
@@ -219,7 +211,10 @@ mod tests {
         for _ in 0..1000 {
             h.update(&[b'a'; 1000]);
         }
-        assert_eq!(hex(&h.finish()), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+        assert_eq!(
+            crate::hex::encode(&h.finish()),
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+        );
     }
 
     #[test]

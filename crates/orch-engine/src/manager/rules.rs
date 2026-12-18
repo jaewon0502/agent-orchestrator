@@ -26,6 +26,15 @@ pub fn build_cards_of<'a>(test_card: &Card, repo_cards: &'a [Card]) -> Vec<&'a C
         .collect()
 }
 
+/// Placement and pin narrowing still need a cancelled sibling's paths.
+/// Its test IDs and preview are inactive (checking.red_check_builds).
+pub(super) fn red_check_builds<'a>(test: &Card, cards: &'a [Card]) -> Vec<&'a Card> {
+    cards
+        .iter()
+        .filter(|c| build_acceptance(c, test).is_some())
+        .collect()
+}
+
 fn test_acceptances<'a>(
     card: &'a Card,
     repo_cards: &'a [Card],
@@ -213,4 +222,81 @@ fn helper_globs(glob: &str, under: &[&str], others: &[&String]) -> Vec<String> {
         }
     }
     unique(out.iter())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CardSpec;
+
+    fn card(id: &str, kind: CardKind, tests: &[&str]) -> Card {
+        let mut spec = CardSpec::new(id, kind, id, "do it");
+        if !tests.is_empty() {
+            spec.acceptance = Some(Acceptance {
+                card: "C00009".into(),
+                paths: vec!["tests/acceptance/**".into()],
+                test_ids: tests.iter().map(|&t| t.to_owned()).collect(),
+            });
+        }
+        Card::new(id, "G1", "R1", "L1", spec, CardState::Ready)
+    }
+
+    fn struck(card: Option<&str>, tests: &[&str]) -> StrikeRow {
+        StrikeRow {
+            id: 1,
+            lineage_id: "L1".into(),
+            card_id: card.map(str::to_owned),
+            test_ids: tests.iter().map(|&t| t.to_owned()).collect(),
+            attempt_id: None,
+            verdict_id: None,
+            reason: None,
+            created_at: 0.0,
+            cleared_at: None,
+        }
+    }
+
+    // test_only_the_struck_card_or_a_covering_build_restarts_a_streak in the reference.
+    #[test]
+    fn only_the_struck_card_or_a_covering_build_answers_a_strike() {
+        let one = card("C00001", CardKind::Chore, &[]);
+        let two = card("C00002", CardKind::Chore, &[]);
+        let cards = [one.clone(), two.clone()];
+        let own = struck(Some("C00001"), &[]);
+        assert!(answered(&one, &own, &cards));
+        assert!(!answered(&two, &own, &cards));
+
+        // A plan card answers nothing, not even its own strikes (§9.3).
+        let plan = card("C00001", CardKind::Plan, &[]);
+        assert!(!answered(&plan, &own, &cards));
+
+        // A build answers another card's strike only when its test ids cover the struck ones.
+        let mul = struck(Some("C00002"), &["test_mul"]);
+        let build = card("C00001", CardKind::Build, &["test_div"]);
+        assert!(!answered(&build, &mul, &cards));
+        let covering = card("C00001", CardKind::Build, &["test_mul", "test_mul_zero"]);
+        assert!(answered(&covering, &mul, &cards));
+        let two_tests = struck(Some("C00002"), &["test_mul", "test_add"]);
+        assert!(
+            !answered(&covering, &two_tests, &cards),
+            "every struck id must be covered"
+        );
+        // The same ids on a card that is not a build answer nothing.
+        let chore = card("C00001", CardKind::Chore, &["test_mul"]);
+        assert!(!answered(&chore, &mul, &cards));
+
+        // A strike counted before schema 3 (no card recorded) is answered by any card.
+        assert!(answered(&two, &struck(None, &[]), &cards));
+    }
+
+    #[test]
+    fn a_strike_of_a_merged_cancelled_or_unknown_card_is_answered_by_any_card() {
+        let one = card("C00001", CardKind::Chore, &[]);
+        let theirs = struck(Some("C00002"), &[]);
+        for state in [CardState::Merged, CardState::Cancelled] {
+            let mut two = card("C00002", CardKind::Chore, &[]);
+            two.state = state;
+            assert!(answered(&one, &theirs, &[one.clone(), two]));
+        }
+        assert!(answered(&one, &theirs, std::slice::from_ref(&one)));
+    }
 }

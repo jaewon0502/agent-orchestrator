@@ -18,10 +18,12 @@
 //! is the one the reference would have shown.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs::{self, DirEntry, Metadata, OpenOptions};
 use std::io::{self, Read as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -90,6 +92,9 @@ pub fn read_bundle(dir: &Path) -> io::Result<Bundle> {
 
 /// [`read_bundle`] with `owner` as the user every folder and file must belong to.
 ///
+/// The folder is looked up, listed and named by its path as `pathlib.Path` writes it
+/// ([`py_path`]), so `link/` or `link/.` is the link itself and `file/` the file.
+///
 /// # Errors
 ///
 /// As [`read_bundle`].
@@ -99,10 +104,11 @@ pub fn read_bundle_owned_by(dir: &Path, owner: u32) -> io::Result<Bundle> {
         ignored: Vec::new(),
         problems: Vec::new(),
     };
-    if !check_dir(dir, &py_path(dir), owner, &mut bundle.problems)? {
+    let dir = py_path(dir);
+    if !check_dir(&dir, &dir.to_string_lossy(), owner, &mut bundle.problems)? {
         return Ok(bundle);
     }
-    for (name, entry) in entries(dir)? {
+    for (name, entry) in entries(&dir)? {
         let kind = entry.file_type()?;
         if kind.is_symlink() {
             push(&mut bundle.problems, &name, At::File, ProblemKind::Symlink);
@@ -249,18 +255,25 @@ fn read_file(
     }
 }
 
-/// `str(pathlib.Path(path))`: no `.` part but a lone one, no trailing `/`.
-fn py_path(path: &Path) -> String {
+/// `pathlib.Path(path)`: no `.` part but a lone one, no trailing `/`, and a leading `//` kept
+/// as POSIX leaves it (three or more are one). Lexical: `..` and the names' bytes stay, and
+/// no link is followed.
+fn py_path(path: &Path) -> PathBuf {
     let parts: Vec<_> = path
         .components()
         .filter(|c| *c != Component::CurDir)
         .collect();
     if parts.is_empty() {
-        return ".".to_string();
+        return PathBuf::from(".");
     }
-    let mut out = std::path::PathBuf::new();
-    out.extend(parts);
-    out.to_string_lossy().into_owned()
+    let out: PathBuf = parts.into_iter().collect();
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.starts_with(b"//") && !bytes.starts_with(b"///") {
+        let mut two = OsString::from("/");
+        two.push(out.as_os_str());
+        return PathBuf::from(two);
+    }
+    out
 }
 
 /// Reads the folder and checks it whole: [`read_bundle`], then [`plan_apply`].
@@ -687,8 +700,13 @@ mod tests {
             ("/a/b/", "/a/b"),
             ("a/../b", "a/../b"),
             ("a/./b/.", "a/b"),
+            ("//a/b/", "//a/b"),
+            ("///a/b/", "/a/b"),
+            ("//", "//"),
+            ("//.", "//"),
+            ("///", "/"),
         ] {
-            assert_eq!(py_path(Path::new(path)), want, "{path:?}");
+            assert_eq!(py_path(Path::new(path)).to_string_lossy(), want, "{path:?}");
         }
     }
 
@@ -752,7 +770,7 @@ mod tests {
     #[test]
     fn hashes_are_the_references() {
         assert_eq!(
-            bundle_hash(&files(&[("a.md", "\"\\\x01\x7f값\n\t"), ("b", "")])),
+            bundle_hash(&files(&[("a.md", "\"\\\x01\x7f\u{AC12}\n\t"), ("b", "")])),
             "a44d9113350b8ef3ceb1624f4115a3dc468707531ea2188bfd37b993c736368a"
         );
         assert_eq!(

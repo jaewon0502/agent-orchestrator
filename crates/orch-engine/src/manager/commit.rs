@@ -135,6 +135,14 @@ pub(super) fn record_conflict(
                 Level::Info,
             )
         };
+        // The next attempt is judged on its own tree, like the reference's cleared
+        // judge state after a conflict.
+        orch_store::write::kv_set(
+            tx,
+            &format!("card:{}:judge_target", row.card_id),
+            &Value::Null,
+            now,
+        )?;
         if let Some(h) = handoff {
             h.save(tx, &reason, now)?;
         }

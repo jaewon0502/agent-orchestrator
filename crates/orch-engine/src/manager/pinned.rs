@@ -81,7 +81,7 @@ fn verify(mut file: File, entry: &Value) -> Result<(), WorkerFailure> {
         }
         hash.update(&block[..n]);
     }
-    let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let hex = crate::hex::encode(&hash.finalize());
     if entry["sha256"] != format!("sha256:{hex}") {
         return Err(Drift);
     }

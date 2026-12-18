@@ -61,6 +61,7 @@ pub(super) fn sample() -> Board {
         ]
         .map(|(id, agent, title, stage, issue, detail)| Job {
             id: id.into(),
+            memory_key: None,
             agent: agent.into(),
             title: title.into(),
             stage,
@@ -146,6 +147,7 @@ impl Maedeup {
             ] {
                 board.jobs.push(Job {
                     id: id.into(),
+                    memory_key: None,
                     agent: agent.into(),
                     title: title.into(),
                     stage,

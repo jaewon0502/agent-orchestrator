@@ -1,15 +1,23 @@
 //! The screen's view of one event stream (DESIGN.md §27.6). No transport or engine access.
 use orch_contract::{ReduceError, Snapshot, UxEvent, reduce};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// An opaque identity for a single subscription. Reconnecting to the same engine run
 /// must still distinguish queued events from the old stream.
 #[derive(Clone)]
-pub struct StreamId(Arc<()>);
+pub struct StreamId(Weak<()>);
+
+impl StreamId {
+    // Only ScreenState owns the subscription. Queued events and cached
+    // suggestions must not keep it alive across a disconnect.
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
 
 /// Only a synchronized snapshot can supply visible rows or targets for UI actions.
 pub struct ScreenState {
-    stream: StreamId,
+    stream: Arc<()>,
     current: Option<Snapshot>,
 }
 
@@ -35,18 +43,18 @@ pub enum Update {
 impl ScreenState {
     pub fn new(snapshot: Snapshot) -> Self {
         Self {
-            stream: StreamId(Arc::new(())),
+            stream: Arc::new(()),
             current: Some(snapshot),
         }
     }
 
     /// Capture this once when subscribing and tag every queued event with it.
     pub fn stream_id(&self) -> StreamId {
-        self.stream.clone()
+        StreamId(Arc::downgrade(&self.stream))
     }
 
     pub(crate) fn on_stream(&self, stream: &StreamId) -> bool {
-        Arc::ptr_eq(&self.stream.0, &stream.0)
+        Weak::ptr_eq(&Arc::downgrade(&self.stream), &stream.0)
     }
 
     /// No stale rows or resume cursor are exposed during a resync.
