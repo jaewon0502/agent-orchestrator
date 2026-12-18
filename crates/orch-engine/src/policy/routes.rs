@@ -117,6 +117,15 @@ pub(super) fn alias_name(name: &str) -> bool {
 /// The categories come from the `regex` crate's Unicode tables, which may be of another
 /// Unicode version than the Python that runs the reference: a character assigned in one
 /// version and not the other is unassigned (`Cn`) in only one of them.
+/// A model name the Codex launcher passes on (`orch-adapter-codex` `valid_options`): at most
+/// 160 bytes of ASCII letters, digits and `._-/`.
+fn codex_model(model: &str) -> bool {
+    model.len() <= 160
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+}
+
 fn space_or_unprintable(c: char) -> bool {
     static OTHER_OR_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]$").expect("a fixed pattern")
@@ -264,7 +273,10 @@ fn alias_entry(
         );
         return None;
     }
-    if model.starts_with('-') || model.chars().any(space_or_unprintable) {
+    if model.starts_with('-')
+        || model.chars().any(space_or_unprintable)
+        || (harness == "codex" && !codex_model(model))
+    {
         push(
             problems,
             ALIASES,
@@ -705,9 +717,15 @@ mod tests {
             &tree(
                 ALIASES,
                 &format!(
-                    "{ALIASES_OK}[harness.codex.writer]\nmodel = \"test-model\"\nvendor = \"openai\"\n\
+                    "{ALIASES_OK}[harness.codex.writer]\nmodel = \"gpt/4-test.v2\"\nvendor = \"openai\"\n\
                  [harness.codex.wrong]\nmodel = \"m\"\nvendor = \"anthropic\"\n\
-                 [harness.claude.gpt]\nmodel = \"m\"\nvendor = \"openai\"\n"
+                 [harness.claude.gpt]\nmodel = \"m\"\nvendor = \"openai\"\n\
+                 [harness.codex.longest]\nmodel = \"{m160}\"\nvendor = \"openai\"\n\
+                 [harness.codex.long]\nmodel = \"{m160}m\"\nvendor = \"openai\"\n\
+                 [harness.codex.colon]\nmodel = \"gpt:bad\"\nvendor = \"openai\"\n\
+                 [harness.codex.accent]\nmodel = \"gpt-\u{e9}\"\nvendor = \"openai\"\n\
+                 [harness.claude.colon]\nmodel = \"claude:ok\"\nvendor = \"anthropic\"\n",
+                    m160 = "m".repeat(160)
                 ),
                 &mut problems,
             ),
@@ -733,9 +751,16 @@ mod tests {
         let resolved = resolve_offerings(&entries, &aliases, &mut problems);
         let (a, r) = (ALIASES, ROUTES);
         let o = |i: usize, k: &str| format!("roles.test.offerings[{i}]{k}");
+        // The Codex launcher's names only: no `:`, no non-ASCII and at most 160 bytes. The
+        // other harnesses keep theirs.
+        assert_eq!(aliases["codex"]["longest"].model.len(), 160);
+        assert_eq!(aliases["claude"]["colon"].model, "claude:ok");
         let mut want = vec![
             key(a, "harness.codex.wrong.vendor", "wrong_vendor"),
             key(a, "harness.claude.gpt.vendor", "wrong_vendor"),
+            key(a, "harness.codex.long.model", "bad_model_name"),
+            key(a, "harness.codex.colon.model", "bad_model_name"),
+            key(a, "harness.codex.accent.model", "bad_model_name"),
             key(r, &o(2, ".effort"), "effort_missing"),
             key(r, &o(3, ".effort"), "unknown_effort"),
             key(r, &o(4, ".route"), "api_route"),
@@ -757,7 +782,7 @@ mod tests {
         );
         assert_eq!(test[0].limit_owner, "openai:subscription");
         assert_eq!(test[0].model_vendor, "openai");
-        assert_eq!(test[0].model, "test-model");
+        assert_eq!(test[0].model, "gpt/4-test.v2");
         assert!(problems.iter().any(|p| p.kind
             == ProblemKind::EffortMissing {
                 harness: "codex".into()
