@@ -635,8 +635,37 @@ fn rejects_drift_missing_evidence_and_nonzero_exits_without_disclosing_output() 
         ("drift", Failure::Drift),
         ("web-search", Failure::Drift),
     ] {
-        assert_eq!(spec.run(mode, TIME).err(), Some(expected), "{mode}");
+        // A previous drift must not reject the next run before the worker starts.
+        let f = Fixture::new();
+        let released = Cell::new(false);
+        let result = f.spec().run_observed(mode, TIME, observe(&f, &released));
+        assert_eq!(result.err().map(|e| e.reason), Some(expected), "{mode}");
+        assert!(released.get(), "worker not observed: {mode}");
     }
+}
+
+#[test]
+fn stdout_eof_exposes_a_forbidden_unterminated_event_before_worker_exit() {
+    let f = Fixture::new();
+    let released = Cell::new(false);
+    let result = f.spec().run_controlled(
+        "web-search-eof",
+        TIME,
+        &Cancel::new(),
+        Stop::IMMEDIATE,
+        observe(&f, &released),
+    );
+    assert_eq!(result.err().unwrap().reason, Failure::Drift);
+    assert!(released.get());
+    File::open(&f.login).unwrap().try_lock().unwrap();
+}
+
+#[test]
+fn stdout_eof_does_not_finalize_a_rollout_the_worker_is_still_writing() {
+    let f = Fixture::new();
+    let report = f.spec().run("late-rollout", TIME).unwrap();
+    assert_eq!(report.usage.unwrap().input, 12);
+    assert_eq!(report.rollout_usage.unwrap().input, 340);
 }
 
 #[test]

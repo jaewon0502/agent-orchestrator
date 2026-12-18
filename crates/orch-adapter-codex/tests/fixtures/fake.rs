@@ -3,6 +3,7 @@ use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -139,6 +140,12 @@ fn check_managed_worker(home: &Path, args: &[String]) {
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["--fixture-ready"] {
+        return;
+    }
+    if args == ["--finish-rollout"] {
+        // Stdout now points at the partial log instead of the adapter's pipe.
+        std::thread::sleep(Duration::from_millis(350));
+        println!("}}");
         return;
     }
     if args == ["--linger"] {
@@ -336,6 +343,7 @@ fn main() {
         std::io::stdout().flush().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(350));
     }
+    let mut delayed_log = None;
     if mode != "missing" {
         let dir = home.join("sessions").join(today());
         fs::create_dir_all(&dir).unwrap();
@@ -390,7 +398,14 @@ fn main() {
             ));
             events.push('\n');
         }
-        if mode == "limit-observed" || mode == "limit-no-context" {
+        if mode == "late-rollout" {
+            fs::write(
+                &log,
+                format!("{events}{}", count.strip_suffix('}').unwrap()),
+            )
+            .unwrap();
+            delayed_log = Some(fs::OpenOptions::new().append(true).open(log).unwrap());
+        } else if mode == "limit-observed" || mode == "limit-no-context" {
             let full = count.replace("45.5", "100");
             fs::write(log, format!("{events}{full}\n")).unwrap();
         } else {
@@ -411,11 +426,20 @@ fn main() {
     }
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
-    if mode == "web-search" {
+    if matches!(mode.as_str(), "web-search" | "web-search-eof") {
         // Item shape of `codex exec --json`; the managed config disables this tool.
-        println!(
-            r#"{{"type":"item.started","item":{{"id":"item_0","type":"web_search","query":"example"}}}}"#
-        );
+        let event = r#"{"type":"item.started","item":{"id":"item_0","type":"web_search","query":"example"}}"#;
+        if mode == "web-search-eof" {
+            print!("{event}");
+            std::io::stdout().flush().unwrap();
+            // Close just the stdout pipe, leaving the worker and stderr alive.
+            let err = std::process::Command::new(env::current_exe().unwrap())
+                .arg("--linger")
+                .stdout(std::process::Stdio::null())
+                .exec();
+            panic!("could not linger: {err}");
+        }
+        println!("{event}");
     }
     if matches!(mode.as_str(), "limit-observed" | "limit-no-context") {
         println!(r#"{{"type":"turn.failed","error":{{"message":"UsageLimitReached"}}}}"#);
@@ -476,6 +500,14 @@ fn main() {
         println!(
             r#"{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens":0,"output_tokens":2}}}}"#
         );
+    }
+    if let Some(log) = delayed_log {
+        std::io::stdout().flush().unwrap();
+        let err = std::process::Command::new(env::current_exe().unwrap())
+            .arg("--finish-rollout")
+            .stdout(log)
+            .exec();
+        panic!("could not finish the rollout: {err}");
     }
     if mode == "drift-after-completion" {
         std::io::stdout().flush().unwrap();
