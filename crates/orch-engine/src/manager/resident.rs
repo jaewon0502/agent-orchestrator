@@ -229,6 +229,10 @@ struct Humans {
 
 impl Drop for Humans {
     fn drop(&mut self) {
+        // Whoever still waits for the manager is answered without it before the server
+        // shuts the connections, which would lose the answer: a person who asked for a
+        // full stop would then leave its file a second time.
+        self.desk.close();
         self.stopper.stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -513,14 +517,25 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.stopping = true;
         }
         self.share_groups();
+        // Asked during the step: answered now, before an executable whose manager stopped
+        // ends and takes the socket with it.
+        self.answer_waiting();
         self.publish();
         result
     }
 
     fn tick(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
         let now = self.clock.now();
-        let stopped = record_stop(&self.paths, &mut self.conn, now);
-        let full_stop = stopped.as_ref().is_ok_and(|&s| s) || runtime::pending_stop(&self.paths);
+        let (stopped, pending) = {
+            // A full stop from the socket leaves its file and hands its ticket on under
+            // this lock: one recorded from its file here is answered after the tick.
+            let _file = self.humans.as_ref().map(|h| h.desk.board().stop_file());
+            (
+                record_stop(&self.paths, &mut self.conn, now),
+                runtime::pending_stop(&self.paths),
+            )
+        };
+        let full_stop = stopped.as_ref().is_ok_and(|&s| s) || pending;
         self.stopping |= full_stop;
         if full_stop {
             // A full stop ends every worker before collecting completions, so an

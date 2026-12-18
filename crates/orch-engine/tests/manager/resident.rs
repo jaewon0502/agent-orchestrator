@@ -2074,6 +2074,183 @@ fn a_person_is_answered_between_steps() {
     assert!(pool.starts.borrow().is_empty());
 }
 
+/// A clock that, once held, stops the next `now` until it is let go, and for no longer
+/// than [`Holding::LONGEST`].
+#[derive(Default)]
+struct Holding {
+    held: std::sync::Mutex<bool>,
+    waiting: std::sync::atomic::AtomicBool,
+    moved: std::sync::Condvar,
+}
+
+/// Lets its clock go when dropped, also by a thread that panics before it means to.
+struct Held<'a>(&'a Holding);
+
+impl Holding {
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(20);
+
+    fn hold(&self) -> Held<'_> {
+        *self.held.lock().unwrap() = true;
+        Held(self)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        *self.0.held.lock().unwrap() = false;
+        self.0.moved.notify_all();
+    }
+}
+
+impl Clock for Holding {
+    fn now(&self) -> f64 {
+        let held = self.held.lock().unwrap();
+        if *held {
+            self.waiting
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let (_held, waited) = self
+            .moved
+            .wait_timeout_while(held, Self::LONGEST, |held| *held)
+            .unwrap();
+        assert!(!waited.timed_out(), "the clock was never let go");
+        1234.0
+    }
+}
+
+#[test]
+fn a_held_clock_goes_when_its_holder_fails() {
+    use std::time::{Duration, Instant};
+
+    let clock = Holding::default();
+    let started = Instant::now();
+    std::thread::scope(|s| {
+        let held = clock.hold();
+        let holder = s.spawn(move || {
+            let _held = held;
+            panic!("the holder fails before it lets go");
+        });
+        assert_eq!(clock.now(), 1234.0);
+        assert!(holder.join().is_err());
+    });
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_full_stop_its_file_ends_the_manager_with_still_gets_its_answer() {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let clock = Holding::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    // Nothing runs. The step answers no one and then stops at its first `now`: the stop
+    // comes then, and its file is there before the manager reads the time. The step then
+    // reads the file only once the stop's ticket waits (`Board::stop_file`). A person who
+    // fails lets the clock go all the same, and the step ends.
+    let held = clock.hold();
+    let (step, answer) = std::thread::scope(|s| {
+        let person = s.spawn(|| {
+            let held = held;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !clock.waiting.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "the step never asked the time");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut c = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            c.write_all(format!("{}\n", act_line("stop")).as_bytes())
+                .unwrap();
+            while !f.paths.stop_request().is_file() {
+                assert!(Instant::now() < deadline, "the stop left no file");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(held);
+            let mut answer = String::new();
+            std::io::BufReader::new(c).read_line(&mut answer).unwrap();
+            answer
+        });
+        let step = resident.step(&mut judge).unwrap();
+        // The executable ends as soon as the manager stopped.
+        if step == Step::Stopped {
+            drop(resident);
+        }
+        (step, person.join().unwrap())
+    });
+    assert_eq!(step, Step::Stopped);
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect(&answer);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["result"]["status"], "done", "{answer}");
+    assert_eq!(read::active_stops(&f.conn).unwrap().len(), 1);
+    let told: i64 = f
+        .conn
+        .query_row(
+            "SELECT count(*) FROM events WHERE kind='stopped'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(told, 1);
+    assert!(!socket.exists());
+    assert!(!f.paths.stop_request().exists());
+}
+
+#[test]
+fn a_full_stop_still_waiting_when_the_manager_ends_is_accepted_and_keeps_its_file() {
+    use std::io::{BufRead, Write};
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    let person = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let mut c = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            c.write_all(format!("{}\n", act_line("stop")).as_bytes())
+                .unwrap();
+            let mut answer = String::new();
+            std::io::BufReader::new(c).read_line(&mut answer).unwrap();
+            answer
+        }
+    });
+    // Asked after the manager's last step: it ends before taking the stop in.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f.paths.stop_request().is_file() {
+        assert!(Instant::now() < deadline, "the stop left no file");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    drop(resident);
+    let answer = person.join().unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect(&answer);
+    assert_eq!(answer["result"]["status"], "accepted", "{answer}");
+    // Not held for the stop's own wait.
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!socket.exists());
+    // The next manager records the stop from its file.
+    assert!(f.paths.stop_request().is_file());
+    assert!(read::active_stops(&f.conn).unwrap().is_empty());
+}
+
 #[test]
 fn an_action_asked_while_no_one_waits_is_answered_before_the_next_step() {
     use std::io::{BufRead, Write};

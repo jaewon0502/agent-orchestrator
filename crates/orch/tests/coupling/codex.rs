@@ -382,6 +382,22 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     );
     assert_eq!(judge.spend(), None);
     second.unlock().unwrap();
+    // While the CLI runs its group is the manager's, so the human socket's peer check
+    // refuses a peer in it (DESIGN.md §2.1); it leaves with the CLI.
+    let groups = orch_engine::manager::resident::Groups::default();
+    let mut counted = Verifier::new(&exe, &seats).with_groups(groups.clone());
+    let (verdict, seen) =
+        crate::watching_groups(&groups, || counted.try_judge(job(), "passed SLOW"));
+    assert_eq!(
+        verdict,
+        Ok(Verdict {
+            pass: true,
+            served_model: None
+        })
+    );
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen.iter().all(|&g| g > 1), "{seen:?}");
+    assert!(groups.current().is_empty());
     // A pending stop refuses the run before its CLI starts, so it has no row either.
     let state = orch_engine::state::StatePaths::new(private_dir(root.0.join("state")));
     fs::write(state.stop_request(), "").unwrap();
