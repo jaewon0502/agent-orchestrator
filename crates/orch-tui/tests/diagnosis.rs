@@ -364,3 +364,30 @@ fn releasing_a_one_way_hold_requires_confirmation_and_cannot_release_other_holds
     let (mut link, _) = connected(&data);
     assert_eq!(link.act(&req), Err(LinkError::Protocol));
 }
+
+#[test]
+fn diagnosis_checks_test_names_even_in_later_attempts() {
+    let mut mock = MockEngine::load("hold_three_strikes").unwrap();
+    let attempts = mock
+        .query("diagnosis", &json!({"card_id":"C00014"}))
+        .unwrap()["attempts"]
+        .clone();
+    for origin in ["worker", "model", "engine"] {
+        let mut data = scenario();
+        let report = &mut data["queries"]["diagnosis"];
+        report["attempts"] = attempts.clone();
+        // Keep the first attempt valid and the middle attempt empty.
+        report["attempts"][2]["failed_tests"][0]["origin"] = json!(origin);
+        serde_json::from_value::<orch_contract::FailureDiagnosis>(report.clone()).unwrap();
+        let (mut link, item) = connected(&data);
+        let result = link.diagnosis(&item);
+        if origin == "worker" {
+            assert_eq!(result.unwrap().report().attempts.len(), 3);
+            assert!(link.writable());
+        } else {
+            assert!(matches!(result, Err(LinkError::Protocol)), "{origin}");
+            assert!(link.snapshot().is_none());
+        }
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
