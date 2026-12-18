@@ -154,7 +154,8 @@ fn check_red_on_base(t: &Template, red_on_base: &BTreeMap<R, BasePolarity>) -> R
 }
 
 /// A hillclimb blueprint's M2 stop names a metric check of its verification spec, and its M3
-/// cites required proofs: a `metric` one on that check and a `limit_check` (§27.7, §27.8).
+/// cites two required proofs: a `metric` one on that check and a `limit_check` with the limits
+/// it checks (§27.7, §27.8). M3 may cite more proofs, required or not, that the spec has.
 fn check_hillclimb(bp: &Blueprint) -> Result<(), String> {
     let work = &bp.contracts.work.milestones;
     let spec = &bp.contracts.verification;
@@ -182,19 +183,18 @@ fn check_hillclimb(bp: &Blueprint) -> Result<(), String> {
             .iter()
             .find(|p| &p.proof_id == id)
             .ok_or(format!("M3 cites {id:?}, which is no proof"))?;
-        if !step.required {
-            return Err(format!("M3 cites {id:?}, which is not required"));
-        }
         cited.push(step);
+    }
+    if !cited.iter().any(|p| {
+        p.required && p.kind == P::Metric && p.expect.metric_check.as_deref() == Some(metric)
+    }) {
+        return Err(format!("M3 cites no required metric proof on {metric:?}"));
     }
     if !cited
         .iter()
-        .any(|p| p.kind == P::Metric && p.expect.metric_check.as_deref() == Some(metric))
+        .any(|p| p.required && p.kind == P::LimitCheck && p.expect.limits.is_some())
     {
-        return Err(format!("M3 cites no metric proof on {metric:?}"));
-    }
-    if !cited.iter().any(|p| p.kind == P::LimitCheck) {
-        return Err("M3 cites no limit_check proof".into());
+        return Err("M3 cites no required limit_check proof with its limits".into());
     }
     Ok(())
 }
@@ -358,6 +358,33 @@ fn a_hillclimb_blueprint_needs_its_metric_check_and_its_m3_proofs() {
         }
         assert!(check_hillclimb(&optional).is_err(), "{kind:?} optional");
     }
+
+    // A limit_check proof that is still cited and required, but has no limits to check.
+    let mut no_limits = bp.clone();
+    for p in &mut no_limits.contracts.verification.proofs {
+        if p.kind == P::LimitCheck {
+            p.expect.limits = None;
+        }
+    }
+    assert!(check_hillclimb(&no_limits).is_err());
+
+    // An optional proof M3 cites next to the two required ones is allowed.
+    let mut extra = bp.clone();
+    let mut optional = extra
+        .contracts
+        .verification
+        .proofs
+        .iter()
+        .find(|p| p.kind == P::Metric)
+        .unwrap()
+        .clone();
+    optional.proof_id = "confirm_metric_extra".into();
+    optional.required = false;
+    extra.contracts.verification.proofs.push(optional);
+    extra.contracts.work.milestones[2]
+        .proofs
+        .push("confirm_metric_extra".into());
+    assert_eq!(check_hillclimb(&extra), Ok(()));
 
     // A metric proof on some other check.
     let mut elsewhere = bp;
