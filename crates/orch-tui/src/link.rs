@@ -4,7 +4,8 @@ use crate::state::{ScreenState, Update};
 use orch_client::{ClientError, EngineClient, same_major};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
-    CONTRACT_VERSION, ConfirmChallenge, Expect, QUERIES, Snapshot, TargetRef, UxEventBody,
+    CONTRACT_VERSION, ConfirmChallenge, EngineState, Expect, QUERIES, Snapshot, TargetRef,
+    UxEventBody,
     ids::{Kind, format_id, parse_id},
 };
 use serde_json::Value;
@@ -261,6 +262,9 @@ impl<C: EngineClient> EngineLink<C> {
         let version = self.receive(reply)?;
         let reply = self.client.snapshot();
         let snapshot = self.receive(reply)?;
+        if snapshot.engine.state == EngineState::Offline {
+            return Err(LinkError::Offline);
+        }
         self.compatible = same_major(&version, CONTRACT_VERSION)
             && same_major(&snapshot.contract_version, CONTRACT_VERSION);
         self.proofs.reconnect(&version, &snapshot);
@@ -292,6 +296,14 @@ impl<C: EngineClient> EngineLink<C> {
                 Update::RequestSnapshot(_) => return self.connect(),
                 Update::Ignored => continue,
                 Update::Applied => {
+                    // Recovery needs a new handshake. A later event in this batch
+                    // cannot authorize input from the disconnected session.
+                    if let UxEventBody::EngineHealth { engine } = &event.body
+                        && engine.state == EngineState::Offline
+                    {
+                        self.disconnect();
+                        return Err(LinkError::Offline);
+                    }
                     if let UxEventBody::TodoUpsert { item } = &event.body {
                         self.proofs.remember(item);
                     }
