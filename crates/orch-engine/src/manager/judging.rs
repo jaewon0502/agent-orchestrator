@@ -16,6 +16,7 @@ use crate::events::Level;
 use crate::gitops::{WIP_PREFIX, content_id};
 use crate::mergeq;
 use crate::model::{Card, CardKind, HoldKind};
+use crate::policy::control;
 use crate::router::{self, Diversity};
 
 /// judging.py: the second self-contradicting verdict on one candidate holds the card.
@@ -305,14 +306,7 @@ impl Engine<'_> {
         }
         let rubric_version = rubric.as_deref().map_or_else(
             || "default".to_owned(),
-            |text| {
-                let digest: String = Sha256::digest(text.as_bytes())
-                    .iter()
-                    .take(6)
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                format!("default@{digest}")
-            },
+            |text| control::rubric_version(control::DEFAULT_RUBRIC, text),
         );
         let review = Review {
             git: self.git,
