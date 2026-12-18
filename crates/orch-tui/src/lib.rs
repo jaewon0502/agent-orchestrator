@@ -3,6 +3,8 @@
 //! `orch-mock` (docs/RUST_ARCHITECTURE.md §5 rule 1).
 
 pub mod i18n;
+pub mod input;
+pub mod interaction;
 pub mod link;
 pub mod maedeup;
 pub mod state;

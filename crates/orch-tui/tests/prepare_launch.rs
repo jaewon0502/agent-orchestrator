@@ -246,14 +246,27 @@ fn manual_launch_starts_arena_attempts_and_surfaces_the_split_decision() {
             .any(|c| c.attempt_mode == Some(AttemptMode::Arena) && c.arena_peer.is_some())
     );
     assert_eq!(s.todo.decide_now[0].kind, TodoKind::ArenaResult);
-    // The current scenario offers a confirmed pick but replies Done immediately.
-    // Reject that shortcut. A corrected scenario must require an explicit confirmation.
+    let now = s.at;
+    let row = s.todo.decide_now[0].clone();
     let req = request(s, pick("G1", 1));
-    match link.act(&req) {
-        Err(LinkError::Protocol) => assert!(!link.writable() && link.snapshot().is_none()),
-        Ok(reply) => assert_eq!(reply.status, ActionStatus::NeedsConfirm),
-        other => panic!("unexpected pick response: {other:?}"),
-    }
+    assert_eq!(link.act(&req).unwrap().status, ActionStatus::NeedsConfirm);
+    let challenge = link.challenge().unwrap().clone();
+    assert_eq!(challenge.op, ActionKind::ArenaPick);
+    assert!(!challenge.human_only);
+    assert_eq!(link.snapshot().unwrap().todo.decide_now[0], row);
+    let reply = link
+        .confirm(&challenge.challenge_id, "confirm".into(), now + 1.0)
+        .unwrap();
+    assert_eq!(reply.status, ActionStatus::Done);
+    assert!(link.challenge().is_none());
+    poll_changes(&mut link);
+    let todo = &link.snapshot().unwrap().todo;
+    assert!(!todo.decide_now.iter().any(|i| i.item_id == row.item_id));
+    assert!(
+        todo.fyi
+            .iter()
+            .any(|i| i.item_id == row.item_id && i.version > row.version)
+    );
 }
 
 fn pick(goal: &str, option: i64) -> P {

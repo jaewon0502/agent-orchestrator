@@ -171,7 +171,7 @@ fn item(value: &Value) -> Vec<Event> {
 pub(super) fn stderr(text: &str) -> Vec<Event> {
     // Earlier warnings may belong to a retry that succeeded. Never put the raw diagnostic
     // in an event: it can contain local paths, user input or credential material.
-    let last = text.trim_end().lines().next_back().unwrap_or_default();
+    let last = output::last_diagnostic(text);
     let kind = if version::is_upgrade_required(last) {
         ErrorKind::UpgradeRequired
     } else {

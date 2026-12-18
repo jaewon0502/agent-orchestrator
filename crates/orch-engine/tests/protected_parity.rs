@@ -5,7 +5,8 @@
 //! the reference's answer: glob matching, overlap and cover (folded and not), literal
 //! prefixes, the protected list, shadow and hijack modules, shadow-probe parsing, and
 //! `pyproject.toml` and `package.json` pairs. It also prints the reference's constant lists
-//! and Python's case folding of every code point.
+//! and Python's case folding of every code point. Globs only the Rust lists hold are planned
+//! departures ([`ADDED`], with their paths in [`PLANNED_PATHS`]).
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
@@ -57,6 +58,69 @@ fn strings(v: &Value) -> Vec<String> {
 fn cases(key: &str) -> &'static [Value] {
     REFERENCE[key].as_array().expect("cases")
 }
+
+/// Planned departures: globs only the Rust lists hold, by id, list and globs, one line of
+/// reason each. Every other entry of the lists, and their order, is the reference's.
+const ADDED: &[(&str, &str, &[&str])] = &[
+    // Codex reads AGENTS.override.md ahead of AGENTS.md, as the next worker's instructions.
+    ("GA-5", "AGENT_CONFIG_GLOBS", &["**/AGENTS.override.md"]),
+    // Cargo's own config can run every test binary through a runner or change its flags.
+    (
+        "GA-6",
+        "TEST_CONFIG_GLOBS",
+        &["**/.cargo/config.toml", "**/.cargo/config"],
+    ),
+    // Linter and type-checker configs decide which findings fail a check.
+    (
+        "GA-7",
+        "TEST_CONFIG_GLOBS",
+        &[
+            "**/ruff.toml",
+            "**/.ruff.toml",
+            "**/.flake8",
+            "**/.pylintrc",
+            "**/pylintrc",
+            "**/mypy.ini",
+            "**/.mypy.ini",
+            "**/pyrightconfig.json",
+            "**/.importlinter",
+            "**/eslint.config.*",
+            "**/.eslintrc",
+            "**/.eslintrc.*",
+            "**/.eslintignore",
+            "**/biome.json",
+            "**/biome.jsonc",
+            "**/clippy.toml",
+            "**/.clippy.toml",
+            "**/.golangci.yml",
+            "**/.golangci.yaml",
+            "**/.golangci.toml",
+            "**/.golangci.json",
+            "**/staticcheck.conf",
+        ],
+    ),
+];
+
+fn is_added(glob: &str) -> bool {
+    ADDED.iter().any(|(_, _, globs)| globs.contains(&glob))
+}
+
+/// Paths of the planned departures, with the reason the Rust list gives (the reference
+/// gives none).
+const PLANNED_PATHS: &[(&str, &str, &str)] = &[
+    ("GA-5", "AGENTS.override.md", p::AGENT_CONFIG),
+    ("GA-5", "svc/Agents.Override.md", p::AGENT_CONFIG),
+    ("GA-6", ".cargo/config.toml", p::TEST_CONFIG),
+    ("GA-6", "crates/x/.cargo/config", p::TEST_CONFIG),
+    ("GA-7", "ruff.toml", p::TEST_CONFIG),
+    ("GA-7", "src/.flake8", p::TEST_CONFIG),
+    ("GA-7", "mypy.ini", p::TEST_CONFIG),
+    ("GA-7", "pyrightconfig.json", p::TEST_CONFIG),
+    ("GA-7", "web/eslint.config.mjs", p::TEST_CONFIG),
+    ("GA-7", "web/.eslintrc.json", p::TEST_CONFIG),
+    ("GA-7", "clippy.toml", p::TEST_CONFIG),
+    ("GA-7", "svc/.golangci.yml", p::TEST_CONFIG),
+];
 
 #[test]
 fn globs_match_the_reference() {
@@ -241,7 +305,14 @@ fn constants_match_the_reference() {
         ("RUNNER_GLOBS", p::RUNNER_GLOBS),
     ];
     for (name, list) in ours {
-        assert_eq!(strings(&consts[name]), list, "{name}");
+        let (extra, rest): (Vec<&str>, Vec<&str>) = list.iter().partition(|g| is_added(g));
+        assert_eq!(strings(&consts[name]), rest, "{name}");
+        let planned: Vec<&str> = ADDED
+            .iter()
+            .filter(|(_, l, _)| *l == name)
+            .flat_map(|(_, _, globs)| globs.iter().copied())
+            .collect();
+        assert_eq!(extra, planned, "{name}: the planned additions");
     }
     assert_eq!(
         strings(&consts["PACKAGE_JSON_TEST_KEYS"]),
@@ -261,14 +332,41 @@ fn constants_match_the_reference() {
             .collect()
     };
     let protected: Vec<(String, String)> = p::protected()
+        .filter(|(g, _)| !is_added(g))
         .map(|(g, r)| (g.to_string(), r.to_string()))
         .collect();
     assert_eq!(pairs(&consts["PROTECTED"]), protected);
     let with_acc: Vec<(String, String)> = p::protected_globs(&["tests/acc/**", "x"])
         .into_iter()
+        .filter(|(g, _)| !is_added(g))
         .map(|(g, r)| (g, r.to_string()))
         .collect();
     assert_eq!(pairs(&consts["PROTECTED_GLOBS_ACC"]), with_acc);
+}
+
+#[test]
+fn planned_departures_protect_their_paths() {
+    for (id, path, reason) in PLANNED_PATHS {
+        assert_eq!(
+            p::is_protected::<&str>(path, &[]),
+            Some(*reason),
+            "{id} {path}"
+        );
+    }
+    // Left as the reference has them: package manifests are dependency files (sizing), not
+    // protected whole; build scripts are product code; formatter and compiler configs do not
+    // decide which findings fail.
+    for path in [
+        "Cargo.toml",
+        "go.mod",
+        "build.rs",
+        "src/build.rs",
+        "rustfmt.toml",
+        ".prettierrc",
+        "tsconfig.json",
+    ] {
+        assert_eq!(p::is_protected::<&str>(path, &[]), None, "{path}");
+    }
 }
 
 /// Every code point folds as Python folds it, except one that either side's Unicode does
