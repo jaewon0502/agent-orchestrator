@@ -116,6 +116,34 @@ fn preview_requires_an_issued_id_and_rejects_ambiguous_ownership() {
 }
 
 #[test]
+fn a_padded_preview_id_cannot_hide_a_different_card_owner() {
+    let mut s = snapshot();
+    // Both are build cards, so the role alone cannot distinguish G1 from G2.
+    let planned = s.phase0[0]
+        .plan
+        .as_mut()
+        .unwrap()
+        .cards
+        .iter_mut()
+        .find(|c| c.kind == CardKind::Build)
+        .unwrap();
+    planned.card_id = Some("C000034".into());
+    let mut link = connected(&s);
+    for id in ["C00034", "C000034"] {
+        assert_eq!(
+            link.act(&card(id, "claude-build")),
+            Err(LinkError::InvalidAction),
+            "{id}"
+        );
+    }
+    assert!(link.client_mut().requests().is_empty());
+    assert!(link.snapshot().is_some());
+    let other = card("C00032", "claude-build");
+    assert_eq!(link.act(&other).unwrap().status, ActionStatus::Done);
+    assert_eq!(link.client_mut().requests(), &[other]);
+}
+
+#[test]
 fn cancelled_duplicate_and_conflicting_card_rows_cannot_select_a_model() {
     let mut s = snapshot();
     let reject = |s: &Snapshot, req: &ActionRequest| {
@@ -131,6 +159,12 @@ fn cancelled_duplicate_and_conflicting_card_rows_cannot_select_a_model() {
     let mut duplicate = s.clone();
     duplicate.cards.push(s.cards[index].clone());
     reject(&duplicate, &current);
+    duplicate.cards.last_mut().unwrap().card_id = "C000034".into();
+    reject(&duplicate, &current);
+    let mut padded = s.clone();
+    padded.cards[index].card_id = "C000034".into();
+    reject(&padded, &card("C000034", "claude-build"));
+    reject(&padded, &current);
 
     let preview = card("C00991", "agy-test");
     let planned = &mut s.phase0[0].plan.as_mut().unwrap().cards;
