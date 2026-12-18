@@ -1,8 +1,8 @@
 //! Parity of `orch_engine::policy::schema` and `orch_engine::policy::routes` with the frozen
 //! Python reference (`src/orch/control/schema.py`): concurrency-key names, one `policy.toml`
 //! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses or only
-//! TOML 1.1 allows, and one `aliases.toml` with one `routes.toml` read and resolved into
-//! offerings.
+//! TOML 1.1 allows, one `aliases.toml` with one `routes.toml` read and resolved into
+//! offerings, and one `hosts.toml`.
 //!
 //! The driver (`tests/parity/policy_driver.py`) builds seeded cases and prints each with the
 //! reference's answer. The engine holds no sentence, so this test words each problem the
@@ -21,11 +21,13 @@
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+use orch_engine::policy::hosts::{self as hs, HostConfig, HostKind};
 use orch_engine::policy::routes as rt;
 use orch_engine::policy::schema::{self as sc, At, Number, Policy, Problem, ProblemKind, Type};
 use orch_engine::router::Offering;
@@ -165,6 +167,43 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         sc::ROUTES,
         "roles = nan\n",
         &["routes.toml roles non_finite"],
+    ),
+    // hosts.toml: the reference took the first four and reported the last two otherwise.
+    (
+        "GA-1",
+        sc::HOSTS,
+        "[hosts.m]\nkind = \"mac\"\nmemory_gib_hint = nan\n",
+        &["hosts.toml hosts.m.memory_gib_hint non_finite"],
+    ),
+    (
+        "GA-1",
+        sc::HOSTS,
+        "[hosts.m]\nkind = \"mac\"\nmemory_gib_hint = inf\n",
+        &["hosts.toml hosts.m.memory_gib_hint non_finite"],
+    ),
+    (
+        "GA-1",
+        sc::HOSTS,
+        "[hosts.v]\nkind = \"ssh_vm\"\nssh_target = \"vm\"\nusd_per_hour = nan\n",
+        &["hosts.toml hosts.v.usd_per_hour non_finite"],
+    ),
+    (
+        "GA-1",
+        sc::HOSTS,
+        "[hosts.v]\nkind = \"ssh_vm\"\nssh_target = \"vm\"\nusd_per_hour = inf\n",
+        &["hosts.toml hosts.v.usd_per_hour non_finite"],
+    ),
+    (
+        "GA-1",
+        sc::HOSTS,
+        "[hosts.m]\nkind = \"mac\"\nmemory_gib_hint = -inf\n",
+        &["hosts.toml hosts.m.memory_gib_hint non_finite"],
+    ),
+    (
+        "GA-1",
+        sc::HOSTS,
+        "[hosts.v]\nkind = \"ssh_vm\"\nssh_target = \"vm\"\nagy_worker_users = [nan]\n",
+        &["hosts.toml hosts.v.agy_worker_users[0] non_finite"],
     ),
     (
         "GA-2",
@@ -399,9 +438,42 @@ fn ko(p: &Problem) -> String {
             sc::ROUTES,
             uses.join(", ")
         ),
+        ProblemKind::BadHostName => "장소 이름은 영문, 숫자, _, -만 씁니다".to_string(),
+        ProblemKind::HostKindMissing => format!("빠졌습니다. {} 중 하나를 적으세요", host_kinds()),
+        ProblemKind::UnknownHostKind { got } => {
+            format!("{} 중 하나여야 합니다 (지금 {})", host_kinds(), py_str(got))
+        }
+        ProblemKind::NotPositive => "0보다 커야 합니다".to_string(),
+        ProblemKind::Negative => "0 이상이어야 합니다".to_string(),
+        ProblemKind::ImageMissing => {
+            "빠졌습니다. 테스트 도구를 넣어 만든 R2 이미지 이름을 적으세요".to_string()
+        }
+        ProblemKind::BadImage { got } => {
+            format!("이미지 이름 꼴이 아닙니다 (지금 {})", py_str(got))
+        }
+        ProblemKind::SshTargetMissing => "빠졌습니다. user@host 꼴로 적으세요".to_string(),
+        ProblemKind::BadSshTarget { got } => format!(
+            "user@host 꼴(254자까지)이어야 하고 '-'나 '['로 시작하거나 '%'를 쓸 수 없습니다 \
+             (지금 {})",
+            py_str(got)
+        ),
+        ProblemKind::BadUnixUsers => "유닉스 사용자 이름 목록이어야 합니다".to_string(),
+        ProblemKind::DuplicateUnixUsers => "같은 이름이 두 번 있습니다".to_string(),
+        ProblemKind::BadParent { got } => format!(
+            "같은 파일의 다른 장소 이름이어야 합니다 (지금 {})",
+            py_str(got)
+        ),
+        ProblemKind::TwoMacs { ids } => format!(
+            "kind = \"mac\" 장소는 하나만 둡니다 (지금 {})",
+            ids.join(", ")
+        ),
         other => panic!("no reference sentence for {other:?}"),
     };
     format!("{}{at}: {what}", p.file)
+}
+
+fn host_kinds() -> String {
+    HostKind::ALL.map(HostKind::as_str).join(", ")
 }
 
 fn sorted(mut v: Vec<String>) -> Vec<String> {
@@ -441,6 +513,36 @@ fn bundle(aliases_text: &str, routes_text: &str) -> Bundle {
         aliases,
         offerings,
     }
+}
+
+fn read_hosts(text: &str) -> (BTreeMap<String, HostConfig>, Vec<Problem>) {
+    let mut problems = Vec::new();
+    let doc = sc::read_toml(sc::HOSTS, text, &mut problems).expect("TOML");
+    (hs::parse_hosts(&doc, &mut problems), problems)
+}
+
+fn hosts_json(hosts: &BTreeMap<String, HostConfig>) -> Value {
+    let mut map = serde_json::Map::new();
+    for (id, h) in hosts {
+        map.insert(
+            id.clone(),
+            json!({
+                "id": h.id,
+                "kind": h.kind.as_str(),
+                "enabled": h.enabled,
+                "memory_gib_hint": h.memory_gib_hint,
+                "r2_image": h.r2_image,
+                "ssh_target": h.ssh_target,
+                "provider": h.provider,
+                "usd_per_hour": h.usd_per_hour,
+                "spot": h.spot,
+                "managed": h.managed,
+                "parent": h.parent,
+                "agy_worker_users": h.agy_worker_users,
+            }),
+        );
+    }
+    Value::Object(map)
 }
 
 fn policy_json(p: &Policy) -> Value {
@@ -609,6 +711,8 @@ fn departures_differ_from_the_reference_as_the_table_says() {
         assert_eq!(s(&reference["text"]), *text);
         let problems = if *file == sc::POLICY {
             check(text).1
+        } else if *file == sc::HOSTS {
+            read_hosts(text).1
         } else {
             bundle(s(&reference["aliases_text"]), s(&reference["routes_text"])).problems
         };
@@ -797,6 +901,58 @@ fn effort_levels_and_tables_are_the_references() {
         .cloned()
         .collect();
     assert_eq!(off, rt::OFF_HARNESSES);
+    let kinds: Vec<&str> = HostKind::ALL.map(HostKind::as_str).to_vec();
+    assert_eq!(strings(&r["host_kinds"]), kinds);
+    for kind in HostKind::ALL {
+        assert_eq!(
+            strings(&r["host_keys"][kind.as_str()]),
+            kind.keys(),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn hosts_match_the_reference() {
+    let all = cases("hosts");
+    assert!(all.len() >= 1500);
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut clean, mut places) = (0, 0);
+    for c in all {
+        let text = s(&c["text"]);
+        let (hosts, problems) = read_hosts(text);
+        assert_eq!(
+            sorted(problems.iter().map(ko).collect()),
+            sorted(strings(&c["errors"])),
+            "{text}"
+        );
+        assert_eq!(hosts_json(&hosts), c["hosts"], "{text}");
+        seen.extend(problems.iter().map(|p| p.kind.code()));
+        clean += usize::from(problems.is_empty() && !hosts.is_empty());
+        places += hosts.len();
+    }
+    for code in [
+        "concurrency_key",
+        "unknown_key",
+        "wrong_type",
+        "bad_host_name",
+        "host_kind_missing",
+        "unknown_host_kind",
+        "not_positive",
+        "negative",
+        "image_missing",
+        "bad_image",
+        "ssh_target_missing",
+        "bad_ssh_target",
+        "bad_unix_users",
+        "duplicate_unix_users",
+        "bad_parent",
+        "two_macs",
+    ] {
+        assert!(seen.contains(code), "no case has {code}");
+    }
+    assert!(clean > 100, "{clean} clean files with places");
+    assert!(places > 1000, "{places} places read");
 }
 
 /// Both read an integer within i64 alike; past either bound the reference reads it and the

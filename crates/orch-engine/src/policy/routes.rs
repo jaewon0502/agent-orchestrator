@@ -83,8 +83,8 @@ fn route_names() -> Vec<&'static str> {
 }
 
 /// The reference's `^[A-Za-z0-9_-]{1,64}$` under `re.match`: its `$` also matches before a
-/// final newline, so one is allowed at the end.
-fn alias_name(name: &str) -> bool {
+/// final newline, so one is allowed at the end. Alias and place names follow it.
+pub(super) fn alias_name(name: &str) -> bool {
     let core = name.strip_suffix('\n').unwrap_or(name);
     (1..=64).contains(&core.len())
         && core

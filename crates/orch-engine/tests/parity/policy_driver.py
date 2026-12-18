@@ -10,7 +10,9 @@ each case with the reference's answer:
   Python 3.15;
 - one ``aliases.toml`` and one ``routes.toml`` through the reference's steps for them
   (``tomllib``, the banned-key walk, ``parse_routes``, ``parse_aliases``,
-  ``resolve_offerings``): the error list, the entries, the aliases and the offerings.
+  ``resolve_offerings``): the error list, the entries, the aliases and the offerings;
+- one ``hosts.toml`` through ``tomllib``, the banned-key walk and ``parse_hosts``: the error
+  list and the places.
 
 It also prints the type names and the tables the reference's sentences use. The test sends,
 on standard input, the files and texts of its departure table
@@ -516,6 +518,8 @@ def departure(file: str, text: str) -> dict[str, object]:
     """One departure text, with the reference's errors; the bundle's other file is a good one."""
     if file == s.POLICY:
         return {"file": file, "text": text, "errors": check_policy(text)["errors"]}
+    if file == s.HOSTS:
+        return {"file": file, "text": text, "errors": check_hosts(text)["errors"]}
     aliases_text, routes_text = (text, GOOD_ROUTES_TEXT) if file == s.ALIASES else (GOOD_ALIASES_TEXT, text)
     answer = check_routes(aliases_text, routes_text)
     return {"file": file, "text": text, **{k: answer[k] for k in ("aliases_text", "routes_text", "errors")}}
@@ -533,6 +537,8 @@ def tables() -> dict[str, object]:
         "role_names": list(s.ROLE_NAMES),
         "commander_roles": list(s.COMMANDER_ROLES),
         "model_hint": dict(s._MODEL_HINT),
+        "host_kinds": list(s.HOST_KINDS),
+        "host_keys": {k: list(v) for k, v in s.HOST_KEYS.items()},
     }
 
 
@@ -543,6 +549,129 @@ def routes_cases() -> list[dict[str, object]]:
         texts = [dumps(aliases_doc(clean)), dumps(routes_doc(clean))]
         out.append(check_routes(*texts))
     return out
+
+
+# ------------------------------------------------------------------------- hosts cases
+
+HOST_IDS = ["mac", "m2", "vm1", "vm-2", "d_l", "dr", "bad name", "x" * 65, "slots", "ok\n"]
+HOST_VALUES: dict[str, list[object]] = {
+    "kind": [*s.HOST_KINDS, *s.HOST_KINDS, "Mac", "vm", "", 3],
+    "enabled": [True, False, 1, "yes"],
+    "memory_gib_hint": [8, 16.5, 0, -1, 0.0, 2**63 - 1, True, "8"],
+    "r2_image": ["orch-r2:latest", "ghcr.io/me/r2@sha256:ab", "x\n", "-bad", "", "a b", ".x", 3],
+    "ssh_target": [
+        "me@vm1",
+        "vm1",
+        "me@[::1]",
+        "[::1]",
+        "a.b-c_d@host:22",
+        "-oProxy",
+        "a%b",
+        "@x",
+        "x@",
+        "a@b@c",
+        "a" * 254,
+        "a" * 255,
+        "me@vm1\n",
+        "",
+        5,
+    ],
+    "provider": ["hetzner", "", 1],
+    "usd_per_hour": [0, 0.5, 2, -0.1, -1, "1"],
+    "spot": [True, False, 0],
+    "managed": [True, False, "no"],
+    "parent": [*HOST_IDS[:6], "", "gone", 7],
+    "agy_worker_users": [
+        [],
+        ["agy1"],
+        ["agy1", "agy2"],
+        ["agy1", "agy1"],
+        ["Bob"],
+        ["bob\n"],
+        ["_x"],
+        ["a" * 32],
+        ["a" * 33],
+        [1],
+        "agy1",
+    ],
+}
+GOOD_HOSTS: dict[str, dict[str, object]] = {
+    "mac": {"kind": "mac", "memory_gib_hint": 32},
+    "d_l": {"kind": "docker_local", "r2_image": "orch-r2:latest", "enabled": True},
+    "vm1": {"kind": "ssh_vm", "ssh_target": "me@vm1", "usd_per_hour": 0.5, "agy_worker_users": ["agy1"]},
+    "dr": {
+        "kind": "docker_remote",
+        "r2_image": "ghcr.io/me/r2@sha256:ab",
+        "ssh_target": "me@vm1",
+        "parent": "vm1",
+        "managed": True,
+    },
+}
+
+
+def host_entry(host_id: str) -> object:
+    if RNG.random() < 0.05:
+        return RNG.choice(WRONG[:9])
+    if host_id in GOOD_HOSTS and RNG.random() < 0.4:
+        entry = dict(GOOD_HOSTS[host_id])
+        if RNG.random() < 0.5:
+            k = RNG.choice(sorted(HOST_VALUES))
+            entry[k] = RNG.choice(HOST_VALUES[k])
+        return entry
+    entry: dict[str, object] = {}
+    if RNG.random() < 0.93:
+        entry["kind"] = RNG.choice(HOST_VALUES["kind"])
+    kind = entry.get("kind")
+    keys = (
+        s.HOST_KEYS.get(kind, s.HOST_KEYS["docker_remote"]) if isinstance(kind, str) else s.HOST_KEYS["mac"]
+    )
+    for k in keys[1:]:
+        if RNG.random() < 0.45:
+            entry[k] = RNG.choice(HOST_VALUES[k])
+    # A place usually has what its kind needs, so the later checks are reached.
+    if kind in s.DOCKER_KINDS and "r2_image" not in entry and RNG.random() < 0.7:
+        entry["r2_image"] = RNG.choice(HOST_VALUES["r2_image"][:2])
+    if kind in s.REMOTE_KINDS and "ssh_target" not in entry and RNG.random() < 0.7:
+        entry["ssh_target"] = RNG.choice(HOST_VALUES["ssh_target"][:3])
+    if RNG.random() < 0.08:
+        k = RNG.choice(s.HOST_KEYS["docker_remote"][1:])
+        entry[k] = RNG.choice(HOST_VALUES[k])
+    if RNG.random() < 0.05:
+        entry[RNG.choice(OTHER_NAMES + BANNED_NAMES)] = 1
+    return entry
+
+
+def hosts_doc() -> dict[str, object]:
+    if RNG.random() < 0.2:
+        ids = set(RNG.sample(sorted(GOOD_HOSTS), RNG.randint(1, 4)))
+        if "dr" in ids:
+            ids.add("vm1")
+        # Names in sorted order: the engine keeps a table's keys sorted, and the list of
+        # mac places in a sentence comes in the file's order in the reference.
+        return {"hosts": {i: dict(GOOD_HOSTS[i]) for i in sorted(ids)}}
+    hosts = {i: host_entry(i) for i in sorted(RNG.sample(HOST_IDS, RNG.randint(0, 4)))}
+    if RNG.random() < 0.1:
+        hosts["m2"] = {"kind": "mac"}
+        hosts = dict(sorted(hosts.items()))
+    doc: dict[str, object] = {"hosts": hosts}
+    if RNG.random() < 0.04:
+        doc = {"hosts": RNG.choice(WRONG[:8])}
+    if RNG.random() < 0.06:
+        doc[RNG.choice(OTHER_NAMES)] = 1
+    return doc
+
+
+def check_hosts(text: str) -> dict[str, object]:
+    """The steps ``parse_control`` takes for hosts.toml."""
+    errors: list[str] = []
+    doc = tomllib.loads(text)
+    s._ban_walk(s.HOSTS, doc, "", errors)
+    hosts = s.parse_hosts(doc, errors)
+    return {"text": text, "errors": errors, "hosts": {i: dataclasses.asdict(h) for i, h in hosts.items()}}
+
+
+def hosts_cases() -> list[dict[str, object]]:
+    return [check_hosts(dumps(hosts_doc())) for _ in range(1500)]
 
 
 def scan(name: str, text: str) -> dict[str, object]:
@@ -567,6 +696,7 @@ def main() -> None:
                 "tomllib_reads_toml_1_1": sys.version_info >= (3, 15),
                 "toml_1_1": [check_policy(text) for text in TOML_1_1],
                 "routes": routes_cases(),
+                "hosts": hosts_cases(),
                 # Only the errors: the reference's policy would hold the infinities.
                 "departures": [departure(d["file"], d["text"]) for d in departures],
                 "bounds": [check_policy(text) for text in sent.get("bounds", [])],
