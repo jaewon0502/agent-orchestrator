@@ -8,6 +8,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use orch_contract::text::is_terminal_safe;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionStatus, ControlApplyRef, DisplayText, Expect,
     Level, MessageKey, TextOrigin, TodoItem, TodoKind, Urgency,
@@ -269,6 +270,60 @@ fn a_plan_that_changes_only_line_breaks_shows_the_file_and_the_change() {
     );
     facts.note_plan(Some(&plan(&db, dir.path()).unwrap()), 15.0);
     assert!(rows(&db, &facts, &mut versions).is_empty());
+}
+
+#[test]
+fn files_that_differ_only_where_a_screen_changes_text_still_look_different() {
+    let mut db = db();
+    let dir = folder();
+    let mut facts = EngineFacts::new("run-1", 1.0);
+    let mut versions = TodoVersions::new();
+    let rubric = dir.path().join("rubrics/default.md");
+    // Team B (#239): a written-out escape and the character it names, a tab and a space, a
+    // character a screen drops, a space other than U+0020, a composed and a decomposed letter.
+    let cases = [
+        ("x\\r\n", "x\r\n"),
+        ("x\r\n", "x\\r\n"),
+        ("x\\u{1b}\n", "x\u{1b}\n"),
+        ("x\u{1b}\n", "x\\u{1b}\n"),
+        ("a\tb\n", "a b\n"),
+        ("ab\n", "a\u{200b}b\n"),
+        ("a b\n", "a\u{a0}b\n"),
+        ("caf\u{e9}\n", "cafe\u{301}\n"),
+    ];
+    let mut now = 10.0;
+    for (before, after) in cases {
+        now += 10.0;
+        fs::write(&rubric, before).unwrap();
+        let applied = plan(&db, dir.path()).unwrap();
+        if applied.changed {
+            assert_eq!(
+                answer(&mut db, dir.path(), &applied.hash, now),
+                (ActionStatus::Done, None)
+            );
+        }
+        fs::write(&rubric, after).unwrap();
+        let next = plan(&db, dir.path()).unwrap();
+        assert!(next.changed, "{before:?} -> {after:?}");
+        facts.note_plan(Some(&next), now + 1.0);
+        let [row] = rows(&db, &facts, &mut versions).try_into().unwrap();
+        assert_eq!(hash_of(&row), next.hash);
+        // A screen draws the plan's text as it is, and its two sides differ.
+        let shown = detail(&row).unwrap();
+        assert!(shown == next.review_text && is_terminal_safe(shown));
+        let (_, hunk) = shown.split_once("\n@@ ").expect("a hunk");
+        let side = |mark: char| -> Vec<&str> {
+            hunk.lines()
+                .skip(1)
+                .filter_map(|l| l.strip_prefix(mark))
+                .collect()
+        };
+        let (removed, added) = (side('-'), side('+'));
+        assert!(
+            !removed.is_empty() && !added.is_empty() && removed != added,
+            "{before:?} -> {after:?}: {shown}"
+        );
+    }
 }
 
 #[test]
