@@ -100,15 +100,24 @@ impl Install {
 
     /// [`Self::manager`] with `env` set as well.
     fn manager_with(&self, env: &[(&str, &str)]) -> Manager {
-        let child = self
-            .command(ORCH)
+        let mut command = self.resident();
+        command.envs(env.iter().copied());
+        self.started(command)
+    }
+
+    /// The command of the resident manager, its errors read back.
+    fn resident(&self) -> Command {
+        let mut command = self.command(ORCH);
+        command
             .args(["__manager", "--resident-local", "R1", "/usr/bin/python3"])
-            .envs(env.iter().copied())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut manager = Manager(child);
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// The manager `command` starts, once its socket is there.
+    fn started(&self, mut command: Command) -> Manager {
+        let mut manager = Manager(command.spawn().unwrap());
         let deadline = Instant::now() + WAIT;
         while !self.socket().exists() {
             if let Some(status) = manager.0.try_wait().unwrap() {
@@ -419,6 +428,166 @@ fn the_manager_shows_the_settings_applied_last_in_its_language() {
         thread::sleep(Duration::from_millis(200));
     };
     assert_eq!(modes["locale"], "ko", "{modes}");
+    assert!(manager.running());
+}
+
+/// Sends each of `lines` to the manager's socket from a process of its own, as a person at a
+/// terminal when `terminal`, and returns the answers in order.
+fn ask(install: &Install, terminal: bool, lines: &[String]) -> Vec<Value> {
+    const ASK: &str = "import socket, sys\n\
+for line in sys.argv[2:]:\n    \
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n    \
+    s.settimeout(10)\n    \
+    s.connect(sys.argv[1])\n    \
+    s.sendall(line.encode() + b'\\n')\n    \
+    print(s.makefile().readline().strip(), flush=True)\n    \
+    s.close()\n";
+    let helper = install.0.join("ask.py");
+    fs::write(&helper, ASK).unwrap();
+    let socket = install.socket();
+    let mut argv = vec![
+        "/usr/bin/python3",
+        helper.to_str().unwrap(),
+        socket.to_str().unwrap(),
+    ];
+    argv.extend(lines.iter().map(String::as_str));
+    let ran = install.detached(&argv, terminal);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    // Under `script` the terminal's own echo can come before an answer on its line.
+    let answers: Vec<Value> = ran
+        .stdout
+        .lines()
+        .filter_map(|l| l.find('{').map(|at| &l[at..]))
+        .map(|l| serde_json::from_str(l.trim()).unwrap())
+        .collect();
+    assert_eq!(answers.len(), lines.len(), "{ran:?}");
+    answers
+}
+
+const SNAPSHOT: &str = r#"{"v":1,"id":"q-1","op":"ux_query","args":{"name":"snapshot"}}"#;
+
+fn act(id: &str, action: &str, item: &str, params: &str) -> String {
+    format!(
+        r#"{{"v":1,"id":"a-1","op":"ux_act","args":{{"request_id":"{id}","action":"{action}","item_id":{item},"target":null,"params":{{"kind":"{action}",{params}}},"expect":{{}}}}}}"#
+    )
+}
+
+/// Whether `snapshot` shows the `control_apply:all` row.
+fn shows_plan(snapshot: &Value) -> bool {
+    let todo = &snapshot["result"]["todo"];
+    ["decide_now", "fyi"]
+        .iter()
+        .flat_map(|list| todo[list].as_array().unwrap().iter())
+        .any(|item| item["item_id"] == "control_apply:all")
+}
+
+#[test]
+fn a_person_applies_the_control_folder_at_the_manager_socket() {
+    let install = Install::new();
+    let config = install.0.join("cfg");
+    private_dir(&config);
+    let control = config.join("control");
+    control_folder(&control);
+    fs::write(
+        control.join("policy.toml"),
+        "[quota]\nhuman_reserve_pct = 30\n",
+    )
+    .unwrap();
+    let mut manager = install.manager_with(&[
+        ("ORCH_CONFIG_HOME", config.to_str().unwrap()),
+        ("LANG", "en_US.UTF-8"),
+    ]);
+    let modes = |snapshot: &Value| {
+        assert_eq!(snapshot["ok"], true, "{snapshot}");
+        let modes = &snapshot["result"]["modes"];
+        (modes["human_reserve_pct"].clone(), modes["locale"].clone())
+    };
+    // DESIGN.md §32.2: before any apply, the defaults in the language `auto` gives `LANG`;
+    // §27.4: the folder's plan shows as a row.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let snapshot = &ask(&install, false, &[SNAPSHOT.into()])[0];
+        assert_eq!(modes(snapshot), (20.into(), "en".into()), "{snapshot}");
+        if shows_plan(snapshot) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the plan never showed: {snapshot}"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+    // The row's hash, sent only to a screen of this contract version.
+    let conn = orch_store::open(install.0.join("orch.db")).unwrap();
+    let hash = orch_engine::manager::apply::plan(&conn, &control)
+        .unwrap()
+        .hash;
+    // A person asks to apply it: a modal first, nothing applied yet.
+    let apply = act(
+        "r-1",
+        "control_apply",
+        r#""control_apply:all""#,
+        &format!(r#""plan_hash":"{hash}""#),
+    );
+    let asked = ask(&install, true, &[apply, SNAPSHOT.into()]);
+    assert_eq!(asked[0]["result"]["status"], "needs_confirm", "{asked:?}");
+    assert_eq!(
+        asked[0]["result"]["challenge"]["human_only"], true,
+        "{asked:?}"
+    );
+    assert_eq!(modes(&asked[1]), (20.into(), "en".into()));
+    assert!(shows_plan(&asked[1]));
+    // They confirm it: applied, the row gone and the reserve the folder's.
+    let challenge = &asked[0]["result"]["challenge"]["challenge_id"];
+    let confirm = act(
+        "r-2",
+        "confirm",
+        "null",
+        &format!(r#""challenge_id":{challenge}"#),
+    );
+    let confirmed = ask(&install, true, &[confirm, SNAPSHOT.into()]);
+    assert_eq!(confirmed[0]["result"]["status"], "done", "{confirmed:?}");
+    assert!(!shows_plan(&confirmed[1]));
+    assert_eq!(modes(&confirmed[1]), (30.into(), "en".into()));
+    // A later step reads the folder and the applied policy again: the same.
+    thread::sleep(Duration::from_millis(1500));
+    let later = &ask(&install, false, &[SNAPSHOT.into()])[0];
+    assert!(!shows_plan(later));
+    assert_eq!(modes(later), (30.into(), "en".into()));
+    assert!(manager.running());
+}
+
+#[test]
+fn a_configuration_root_of_another_user_keeps_the_manager_from_starting() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let install = Install::new();
+    // `/usr` is the superuser's: nothing to check where the test runs as the superuser.
+    let foreign = Path::new("/usr");
+    if foreign.metadata().unwrap().uid() == install.0.metadata().unwrap().uid() {
+        return;
+    }
+    // The root itself, or this user's link to it.
+    let link = install.0.join("cfg-link");
+    symlink(foreign, &link).unwrap();
+    for root in [foreign, &link] {
+        let mut command = install.resident();
+        command.env("ORCH_CONFIG_HOME", root);
+        let mut manager = Manager(command.spawn().unwrap());
+        assert!(!manager.ended().success(), "{root:?}");
+        let err = std::io::read_to_string(manager.0.stderr.take().unwrap()).unwrap();
+        assert_eq!(err, "manager configuration root owned by another user\n");
+        assert!(!install.socket().exists());
+    }
+}
+
+#[test]
+fn a_manager_without_home_finds_its_configuration_under_the_account_home() {
+    // The state root is the test's; the configuration root, under the account's home, is
+    // only read.
+    let install = Install::new();
+    let mut command = install.resident();
+    command.env_remove("HOME");
+    let mut manager = install.started(command);
     assert!(manager.running());
 }
 

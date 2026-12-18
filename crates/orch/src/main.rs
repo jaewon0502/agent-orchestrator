@@ -31,7 +31,9 @@ fn state_paths() -> Result<StatePaths, Error> {
 }
 
 /// The control folder the resident applies from (DESIGN.md §27.4), with the checks of
-/// [`state_paths`].
+/// [`state_paths`]. Without `HOME` the configuration root is under the home the password
+/// database gives, as in the reference's `Paths.default`. A root that is there must be this
+/// user's, and what a symlink root points to as well (DESIGN.md, first run, P1a).
 fn control_dir() -> Result<PathBuf, Error> {
     for key in [orch_engine::state::CONFIG_ENV, "HOME"] {
         if matches!(env::var(key), Err(env::VarError::NotUnicode(_))) {
@@ -39,8 +41,16 @@ fn control_dir() -> Result<PathBuf, Error> {
         }
     }
     let cwd = env::current_dir().map_err(|_| Error::Invalid("working directory unavailable"))?;
-    orch_engine::state::control_dir_from_env(|name| env::var(name).ok(), &cwd, None)
-        .ok_or(Error::Invalid("manager configuration unavailable"))
+    let home = orch_engine::peercheck::own_home();
+    let root =
+        orch_engine::state::config_root_from_env(|name| env::var(name).ok(), &cwd, home.as_deref())
+            .ok_or(Error::Invalid("manager configuration unavailable"))?;
+    if !orch_engine::state::root_owned_or_absent(&root) {
+        return Err(Error::Invalid(
+            "manager configuration root owned by another user",
+        ));
+    }
+    Ok(root.join("control"))
 }
 
 fn dispatch(
