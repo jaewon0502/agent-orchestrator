@@ -1,5 +1,4 @@
-//! Global pause. Applying a pending settings change stays closed until the contract
-//! says how a row supplies its plan hash (§27.4–5).
+//! Global pause and the row-bound plan for applying a settings change (§27.4–5).
 use orch_contract::{ActionParams as P, ActionRequest, ActionStatus, Expect, TargetRef, ids::Kind};
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, LinkError};
@@ -29,9 +28,17 @@ fn connected(reply: Value) -> EngineLink<MockEngine> {
     )
 }
 
-fn with_hashes(mut reply: Value, params: Value) -> EngineLink<MockEngine> {
+fn with_hashes(reply: Value, params: Value) -> EngineLink<MockEngine> {
+    with_row(reply, params, |_| {})
+}
+
+fn with_row(
+    mut reply: Value,
+    params: Value,
+    edit: impl FnOnce(&mut Value),
+) -> EngineLink<MockEngine> {
     let mut snapshot = json!(
-        MockEngine::load("settings_default")
+        MockEngine::load("control_apply_review")
             .unwrap()
             .scenario_start()
     );
@@ -42,6 +49,7 @@ fn with_hashes(mut reply: Value, params: Value) -> EngineLink<MockEngine> {
         "actions":[{"action":"control_apply","key":"enter","label":{"key":"action.control_apply.label"},
             "human_only":true,"needs_confirm":true,"destructive":false,"params":params}]
     }]);
+    edit(&mut snapshot["todo"]["decide_now"][0]);
     reply["request_id"] = json!("");
     let data = json!({"about":"Global controls", "snapshot":snapshot, "responses":[
         {"match":{"action":"pause"},"response":{"request_id":"","status":"done"}},
@@ -107,25 +115,65 @@ fn control_apply_is_refused_even_with_a_proposed_choice_row() {
 
 #[test]
 fn control_apply_stays_closed_when_unbound_or_invalid() {
-    let mut link = connected(challenge(true));
-    let mut stale = apply("abc");
+    let hash = "a".repeat(64);
+    let mut link = with_plan(challenge(true), &hash);
+    let mut stale = apply(&hash);
     stale.expect.item_version = Some(2);
     let unbound = request(P::ControlApply {
-        plan_hash: "abc".into(),
+        plan_hash: hash.clone(),
     });
     let mut missing = with_hashes(challenge(true), json!([]));
-    assert_eq!(missing.act(&apply("abc")), Err(LinkError::InvalidAction));
+    assert_eq!(missing.act(&apply(&hash)), Err(LinkError::InvalidAction));
     assert!(missing.client_mut().requests().is_empty());
+    let mut targeted = apply(&hash);
+    targeted.target = Some(TargetRef::new(Kind::Goal, "G1").unwrap());
     for bad in [
         stale,
         unbound,
+        targeted,
         apply(""),
         apply(" "),
         apply("a\nb"),
-        apply("different"),
+        apply(&"b".repeat(64)),
     ] {
         assert_eq!(link.act(&bad), Err(LinkError::InvalidAction));
     }
     assert!(link.client_mut().requests().is_empty());
     assert!(link.challenge().is_none() && link.writable());
+    assert_eq!(
+        link.act(&apply(&hash)).unwrap().status,
+        ActionStatus::NeedsConfirm
+    );
+}
+
+fn with_plan(reply: Value, hash: &str) -> EngineLink<MockEngine> {
+    with_row(reply, json!([]), |row| {
+        row["detail"] = json!({"text":"policy.toml: 20 -> 30", "origin":"human",
+            "tainted":false,"truncated":false});
+        row["control_apply"] = json!({"plan_hash":hash});
+    })
+}
+
+#[test]
+fn even_a_matching_plan_must_be_a_lowercase_sha256() {
+    for hash in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+    ] {
+        let mut link = with_plan(challenge(true), &hash);
+        assert_eq!(link.act(&apply(&hash)), Err(LinkError::InvalidAction));
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn control_apply_never_accepts_a_bypassed_human_confirmation() {
+    let hash = "a".repeat(64);
+    for reply in [challenge(false), json!({"status":"done"})] {
+        let mut link = with_plan(reply, &hash);
+        assert_eq!(link.act(&apply(&hash)), Err(LinkError::Protocol));
+        assert!(link.challenge().is_none() && !link.writable());
+    }
 }

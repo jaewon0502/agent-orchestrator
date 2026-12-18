@@ -2828,7 +2828,7 @@ ML 목표의 구동 증거 블록 예:
 | `se4_approval`, `se4_unknown`(P1b 창구, P3 브로커) | 지금 결정 | `Enter` 대상·해시 보기(승인은 사람 전용 확인) | v4 같음 |
 | `credential_missing`, `token_age`, `agy_login`, `offering_token` | 지금 결정 | `Enter` 연결 단계 | v4 `token_*`, `agy_login`, `offering_token` |
 | `no_cross_verifier`, `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
-| `control_apply`(손으로 고친 TOML) | 지금 결정 | `Enter` 바뀐 내용과 반영 | v4 `policy_apply` |
+| `control_apply`(손으로 고친 TOML) | 지금 결정 | 바뀐 내용을 보고 `Enter`로 행의 계획 해시를 보내 반영을 확인한다. 해시가 없으면 보기만 한다(§27.4). | v4 `policy_apply` |
 | `commander_mass_action`, `decision_confirm`(P1b, P2) | 지금 결정 | 첫 판 TUI에는 없음. CLI(`orch veto`·`undo`·`decision confirm`)는 v4 그대로(결정 확정은 tty에서 `Enter` 사람 확인, §30 X25) | v4 지휘관 대량 조치 대기(§16.7)·`orch decision confirm` |
 | `daemon_missing`(무인 상주인데 데몬이 내려감) | 지금 결정 | `Enter` 다시 등록 | v4 `launchd` |
 | `state_root_instructions` | 지금 결정 | `Enter` 안내 | v4 같음 |
@@ -3051,7 +3051,7 @@ ML 목표의 구동 증거 블록 예:
 - **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `StatusJson` 스키마를 만드는 `schemars`이고 선택 기능 `schema`로만 들어오며 `xtask`만 켠다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`(§27.14, §30 X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`(§32.1).
 - **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`, 구조체 중복 필드를 거절하는 serde derive, 맵 안 중복 키를 거절하는 맵 역직렬화([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 6절)와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
 - **쓸 때도 같은 규칙:** 디코드가 거절하는 규칙(`TargetRef.id`가 그 종류의 정규 id, `ActionSpec`은 `action`·`query`·`copy` 가운데 정확히 하나, `ActionRequest.params`는 그 `action`의 구조체)은 인코드도 같은 오류로 거절한다. 필드가 공개라 만든 뒤 고친 값도, 받는 쪽이 아니라 보내는 쪽에서 실패한다. `DisplayText`만은 거절하지 않고 고쳐 쓴다(§27.2 규칙 (1)).
-- **판 고정 뒤 더한 칸:** 옛 판 피어는 모르는 키를 거절하고 그 키의 `null`도 거절한다. 그래서 판 고정 뒤 더한 `Option` 칸은 `None`이면 키를 쓰지 않고, 엔진은 값이 있어도 `ux_hello`의 `contract_match`가 참인 피어에게만 그 칸을 보낸다. 읽을 때는 키가 없거나 `null`이면 `None`이다. 그 밖의 `None`은 위대로 `null`로 쓴다. 이런 칸은 계약 시험의 목록(`ADDED_LATER`)에 있고, 지금은 `TodoItem.proof`(§27.4) 하나다.
+- **판 고정 뒤 더한 칸:** 옛 판 피어는 모르는 키를 거절하고 그 키의 `null`도 거절한다. 그래서 판 고정 뒤 더한 `Option` 칸은 `None`이면 키를 쓰지 않고, 엔진은 값이 있어도 `ux_hello`의 `contract_match`가 참인 피어에게만 그 칸을 보낸다. 읽을 때는 키가 없거나 `null`이면 `None`이다. 그 밖의 `None`은 위대로 `null`로 쓴다. 이런 칸은 계약 시험의 목록(`ADDED_LATER`)에 있고, 지금은 `TodoItem.proof`와 `TodoItem.control_apply`(§27.4) 둘이다.
 - **태그 유니언:** 변형마다 `kind` 필드를 둔다(`VerificationSpec.checks`, `UxEvent.body`, `ActionRequest.params`, `OutputBlock`).
 - **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, §27.4)만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`, `orch-contract`의 선택 기능 `schema`를 `xtask`가 켜서) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절 5번).
 - **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모에서 계산)이고, 메모 폴더는 `crates/orch-contract/changes/`다.
@@ -3354,8 +3354,10 @@ class TodoItem:
     one_way: tuple[OneWayFlag, ...] = ()           # kind=one_way_review일 때만(§27.3)
     package: PackageRequest | None = None          # kind=package_request·package_auto_installed일 때만(§27.9). 제목에 없는 생태계는 TUI가 여기서 그린다(§27.12)
     proof: ProofFailedRef | None = None            # kind=proof_failed이고 proof_rerun·proof_fix_card를 단 행만: 이 행이 말하는 묶음. None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
+    control_apply: ControlApplyRef | None = None   # kind=control_apply이고 control_apply 동작을 단 행만: detail이 보여 주는 바로 그 계획의 해시. None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
 
 class ProofFailedRef: bundle_id: str; milestone: Milestone   # proof_rerun·proof_fix_card의 bundle_id는 여기서 온다
+class ControlApplyRef: plan_hash: str   # control_apply의 plan_hash는 여기서 온다(64자리 소문자 16진수)
 
 class TodoBoard: decide_now: tuple[TodoItem, ...]; fyi: tuple[TodoItem, ...]
 
@@ -3388,6 +3390,7 @@ class StatusJson:                    # `orch status --json`. 자유 글(DisplayT
 
 - **`lesson_suggest`(`U50`):** 묶는 기준과 화면은 §26.4이고, 완료 브리핑(§25.6)의 교훈 줄도 같은 `ActionSpec`이다. 기존 저장소에 빠진 기본 가드레일(`U49`)은 첫 목표의 완료 브리핑 뒤 한 번만 같은 항목으로 뜬다(`source="setup"`, 서명 `guardrail_missing:<rule_id>`, `occurrences=0`). 받아들이면 정리 카드의 기준은 "켠 가드레일이 지금 트리에서 통과"다. 기존 위반은 같은 목표의 정리 카드가 고치거나 래칫 기준선(§27.8 규칙 8)으로 두고, 억지로 켜지 않는다.
 - **`proof_failed`(`U51`):** 카드의 필수 증거 실패는 항목 없이 작업 실패로 세어 다시 시도한다(3연속이면 `unhold`). 필수 마일스톤 증거(병합된 `main`)가 떨어지면 M1 미리 보기나 완료 브리핑(M3이면 착지)이 막히고 '지금 결정'에 뜬다. 못 돈 증거와 흔들린 증거도 통과가 아니다(§27.8 규칙 15). 증거를 건너뛰는 키는 없다. 행의 `proof`(`ProofFailedRef`)가 그 행이 말하는 묶음과 마일스톤이다. 엔진은 현재 목표의 `proof_failed` 행 가운데 `proof_rerun`·`proof_fix_card`를 단 행(지금은 '지금 결정' 행)에만 채우고, 증거 보기만 단 참고·정리 메모에는 두지 않는다. 묶음이나 마일스톤이 바뀌면 `version`을 올린다. 화면은 `proof_rerun`·`proof_fix_card`의 `bundle_id`를 이 칸에서 가져오므로, 다시 붙은 뒤에도 최신 행만으로 다시 돌리기·고치기를 한 번 보낼 수 있다. 지난 질의나 이벤트 재전송으로 묶음을 되살리지 않는다. 칸이 없는 행(이 칸 전의 엔진이나 `contract_match`가 거짓인 연결)에서는 같은 구독에서 받은 그 목표의 유효한 `proof_ready`가 없으면 두 키를 막는다.
+- **`control_apply`(손으로 고친 제어 파일):** 엔진이 제어 폴더의 TOML을 읽어 반영할 계획을 만들고, 행의 `detail`에 바뀐 내용을, `control_apply`(`ControlApplyRef`)에 같은 계획의 `plan_hash`를 싣는다. 계획이 바뀌면 `version`을 올린다. 화면은 `Enter`에서 행의 `item_id`와 이 해시로 대상 없는 `control_apply{plan_hash}`를 보내고, 해시를 `detail` 글에서 읽지 않는다. 사람 전용 확인(§27.5)을 받은 뒤 파일이 바뀌어 계획이 달라졌으면 엔진은 아무것도 반영하지 않고 `rejected`(`conflict`)로 답하며, 새 내용과 새 해시로 행을 다시 올려 사람이 다시 확인한다. 칸이 없는 행(이 칸 전의 엔진이나 `contract_match`가 거짓인 연결)에서는 바뀐 내용만 보여 주고 `Enter`로 보내지 않는다.
 - **`arena_result`(`U53`):** 보통은 고른 안과 가져오기 카드로 이미 진행하므로(§27.7) 바꿀 때만 `p`·`x`를 누른다. 두 작성 쪽 판정자가 모두 자기 안을 골라 정하지 못한 경우(§27.14)만 `urgency=decide_now`이고, 사람이 `p`로 고르기 전에는 어느 안도 병합하지 않는다.
 - **`one_way_review`(`U57`, §30 X35):** 언제 뜨는지는 §27.3이고, 펼친 모양은 `TodoItem.one_way`(`OneWayFlag`, §27.3)다. `Enter`·`x`는 중립 1키(사람 전용 확인 아님)다. `Auto`에는 이 항목이 없다(v4 §11.1 그대로).
 - **`hillclimb_decision`(`U53`, §30 X36):** M2가 목표치에 못 닿은 채 실험 예산(`HillclimbStop`, §27.7)을 다 쓰면 뜬다.
@@ -3496,7 +3499,7 @@ class ActionResponse:
 | `cred_connect` | `harness` | v4 `cred_add` 확장 | 아니요 | `SuspendCommand{argv, hint}`(TUI가 `safe_suspend` 안에서 실행, 값은 TUI를 거치지 않음) |
 | `cli_recheck` | `harness` | 새 `detect` | 아니요 | `CliDetect` |
 | `offering_enable`, `offering_disable` | `offering_id` | v4 같은 Op | 아니요(확인 모달) | - |
-| `control_apply` | `plan_hash` | v4 `policy_apply` | 예 | - |
+| `control_apply` | `plan_hash`(행의 `TodoItem.control_apply`에서, §27.4) | v4 `policy_apply` | 예 | - |
 | `briefing_mark_read`, `todo_dismiss` | `briefing_id` / `item_id`(참고·정리만) | 새 `ux_misc` | 아니요 | - |
 | `confirm` | `challenge_id` | 새 `confirm`(도전은 원래 요청 해시에 묶인 1회용) | -(이것이 확인 모달의 답) | 원래 액션의 응답 |
 
@@ -4241,9 +4244,10 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 화면·기능 | 필요한 계약 | 시나리오 |
 |---|---|---|
 | 1단 확인 화면 | `DetectReport`, `OnboardProposal`, `Blocker` | `onboard_single_claude`, `onboard_two_clis`, `onboard_no_cli` |
-| 설정 `[o]`, 2단 승격 | `SettingsView`, `SettingRow.list`·`map`, `settings_set`, `settings_set_list`, `settings_pin`, `settings_promote`, `NEEDS_CONFIRM` 응답(`human_only`) | `settings_default`, `settings_weaken_human_only`, `promote_macos`, `promote_linux` |
+| 설정 `[o]`, 2단 승격 | `SettingsView`, `SettingRow.list`·`map`, `settings_set`, `settings_set_list`, `settings_pin`, `settings_promote`, `NEEDS_CONFIRM` 응답(`human_only`) | `settings_default`, `settings_codex_subscription`, `settings_weaken_human_only`, `promote_macos`, `promote_linux` |
 | 통합 점검 `doctor`(`U5`) | `DoctorReport`, `DoctorFinding`, `CliDetect`, `LimitRow`, `PersonalSkill` | `doctor_report` |
 | 사람 전용 확인 모달(`Enter`) | `NEEDS_CONFIRM` 응답, `ConfirmChallenge`(`human_only=true`), `confirm` | `confirm_modal_human_only` |
+| 손으로 고친 제어 파일 반영 | `TodoItem(control_apply)`와 그 `control_apply`(`ControlApplyRef`), `control_apply{plan_hash}`, `NEEDS_CONFIRM`(`human_only`), `rejected`(`conflict`) | `control_apply_review`(확인 뒤 파일이 바뀌어 `conflict` → 새 내용·새 해시로 다시 확인 → 반영), `control_apply_old_engine`(이전 계약 판: 칸 없는 행, 보내지 않음) |
 | 화면 0 입력·역질문 | `Phase0Session`, `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder` |
 | 화면 1 | `Blueprint`, `Violation`, `blueprint_*`, `countdown` | `s1_web`, `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_stale_confirm`, `s1_violations` |
 | 화면 1 플레이북 자동 매칭(`U53`) | `PlaybookKind`, `Blueprint.playbook`·`playbook_reason`·`playbook_auto`, `blueprint_set_playbook`, 플레이북별 `VerificationSpec` 기본값 | `s1_playbook_auto`(스택 추적을 붙인 입력에서 `bugfix`를 고름) |

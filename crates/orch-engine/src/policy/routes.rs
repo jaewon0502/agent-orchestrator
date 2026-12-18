@@ -109,14 +109,6 @@ pub(super) fn alias_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Python's `str.isspace() or not str.isprintable()`. Python calls a character unprintable
-/// when the Unicode database puts it in Other or Separator, but for the ASCII space, and every
-/// character it calls white space is in one of those (a control or a separator), the ASCII
-/// space too: so the characters of those categories, the ASCII space with them.
-///
-/// The categories come from the `regex` crate's Unicode tables, which may be of another
-/// Unicode version than the Python that runs the reference: a character assigned in one
-/// version and not the other is unassigned (`Cn`) in only one of them.
 /// A model name the Codex launcher passes on (`orch-adapter-codex` `valid_options`): at most
 /// 160 bytes of ASCII letters, digits and `._-/`.
 fn codex_model(model: &str) -> bool {
@@ -126,6 +118,14 @@ fn codex_model(model: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
 }
 
+/// Python's `str.isspace() or not str.isprintable()`. Python calls a character unprintable
+/// when the Unicode database puts it in Other or Separator, but for the ASCII space, and every
+/// character it calls white space is in one of those (a control or a separator), the ASCII
+/// space too: so the characters of those categories, the ASCII space with them.
+///
+/// The categories come from the `regex` crate's Unicode tables, which may be of another
+/// Unicode version than the Python that runs the reference: a character assigned in one
+/// version and not the other is unassigned (`Cn`) in only one of them.
 fn space_or_unprintable(c: char) -> bool {
     static OTHER_OR_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]$").expect("a fixed pattern")
