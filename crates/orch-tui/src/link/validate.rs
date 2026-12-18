@@ -1,6 +1,6 @@
 //! Local checks against the last synchronized contract rows (§27.4–5).
 //! The engine still validates the request against its own current state.
-use super::{LinkError, decisions, diagnosis, workflow};
+use super::{LinkError, decisions, diagnosis, id_number, workflow};
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
     AnswerChoice, BlueprintRef, ConfirmChallenge, ConfirmNeed, ConfirmState, GoalPhase, ParamSpec,
@@ -123,6 +123,27 @@ impl Pending {
             && &next.item_id == id
         {
             return item(s, id) != Some(next);
+        }
+        // A second owner can appear while the menu waits for confirmation.
+        // The selected card and its own session are checked below.
+        if let Some(id) = &self.model_card {
+            match event {
+                Event::CardUpsert { card } if &card.card_id != id => {
+                    return id_number(&card.card_id, Kind::Card) == id_number(id, Kind::Card);
+                }
+                Event::Phase0Update { session }
+                    if self.session_goal.as_ref() != Some(&session.goal_id) =>
+                {
+                    let number = id_number(id, Kind::Card);
+                    return session.plan.as_ref().is_some_and(|plan| {
+                        plan.cards
+                            .iter()
+                            .filter_map(|c| c.card_id.as_deref())
+                            .any(|other| id_number(other, Kind::Card) == number)
+                    });
+                }
+                _ => {}
+            }
         }
         let row_card = match &self.item {
             Some((_, _, Some(target))) if target.kind == Kind::Card => Some(&target.id),
