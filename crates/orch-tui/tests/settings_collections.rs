@@ -109,15 +109,16 @@ fn fixture(
         ActionParams::SettingsPin { .. } => "parser.pins",
         _ => "quota.save_order",
     };
-    fixture_at(change, key, edit)
+    fixture_at("settings_default", change, key, edit)
 }
 
 fn fixture_at(
+    scenario: &str,
     change: &ActionRequest,
     key: &str,
     edit: impl FnOnce(&mut Value, &mut Value),
 ) -> EngineLink<MockEngine> {
-    let mut source = MockEngine::load("settings_default").unwrap();
+    let mut source = MockEngine::load(scenario).unwrap();
     let mut view = source.query("settings", &json!({})).unwrap();
     let row = view["rows"]
         .as_array_mut()
@@ -168,6 +169,37 @@ fn codex_subscription_offers_one_localized_openai_choice_across_roles() {
             i18n::message(locale, &choice.label),
             Some(vec![Part::Literal("OpenAI")])
         );
+    }
+}
+
+#[test]
+fn codex_subscription_keeps_the_vendor_and_role_offering_distinct() {
+    let scenario = "settings_codex_subscription";
+    let mut link = connected(scenario);
+    for change in [
+        order(&["codex-a"]),
+        pin("build", Some("openai")),
+        pin("plan", Some("codex-a")),
+        pin("test", Some("codex-a")),
+    ] {
+        assert_eq!(
+            link.act(&change),
+            Err(LinkError::InvalidAction),
+            "{change:?}"
+        );
+    }
+    assert!(link.client_mut().requests().is_empty());
+
+    for (change, key) in [
+        (order(&["openai", "google"]), "quota.save_order"),
+        (pin("build", Some("codex-a")), "parser.pins"),
+        (pin("verify", Some("codex-a")), "parser.pins"),
+    ] {
+        let mut link = fixture_at(scenario, &change, key, |_, _| {});
+        let reply = link.act(&change).unwrap();
+        assert_eq!(reply.status, ActionStatus::NeedsConfirm);
+        assert!(!reply.challenge.unwrap().human_only);
+        assert_eq!(link.client_mut().requests(), &[change]);
     }
 }
 
@@ -370,7 +402,7 @@ fn scalar_settings_cannot_carry_collections_or_option_roles() {
         ("/map", json!({"plan":"agy-a"})),
         ("/options/0/entry", json!("plan")),
     ] {
-        let mut link = fixture_at(&change, "ui.mouse", |row, _| {
+        let mut link = fixture_at("settings_default", &change, "ui.mouse", |row, _| {
             *row.pointer_mut(path).unwrap() = value;
         });
         assert_eq!(link.act(&change), Err(LinkError::Protocol), "{path}");

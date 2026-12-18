@@ -87,6 +87,29 @@ fn worker_launch_pins_the_route_and_checks_the_managed_home() {
 }
 
 #[test]
+fn subscription_model_is_checked_at_build_and_precheck() {
+    let mut request = spec();
+    request.model = format!("A0._-/{}", "z".repeat(154));
+    assert_eq!(request.model.len(), 160);
+    let mut launch = ADAPTER.build_launch(&request).unwrap();
+    let slot = launch.argv.iter().position(|a| a == "--model").unwrap() + 1;
+    assert_eq!(launch.argv[slot], request.model);
+    assert!(ADAPTER.precheck(&launch).is_empty());
+
+    let over = format!("{}x", request.model);
+    for invalid in [over.as_str(), "", "-x", "x:y", "x y", "xé"] {
+        request.model = invalid.into();
+        assert!(ADAPTER.build_launch(&request).is_err(), "{invalid:?}");
+        launch.argv[slot] = invalid.into();
+        let problems = ADAPTER.precheck(&launch);
+        assert!(
+            matches!(problems.as_slice(), [p] if p.code == "codex_command"),
+            "{invalid:?}: {problems:?}"
+        );
+    }
+}
+
+#[test]
 fn unsupported_features_cannot_be_silently_dropped() {
     let invalid: &[fn(&mut LaunchSpec)] = &[
         |s| s.role = Role::Commander,

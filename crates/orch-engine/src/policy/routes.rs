@@ -15,6 +15,12 @@
 //! The reference refused such a value too, as the wrong type, so the same files are refused
 //! with another problem.
 //!
+//! Planned difference from the reference (DECISIONS_2026-12-09.md §4 item 2): Codex is on.
+//! The reference turns the `codex` harness off; here it runs on the `codex_chatgpt`
+//! subscription route (`openai:subscription`) with `openai` models, and its offerings name
+//! an effort, one the Codex adapter takes, as the snapshot reader in `manager/applied.rs`
+//! already reads them. The API routes stay refused, `openai_api` with them.
+//!
 //! [`read_toml`]: super::schema::read_toml
 
 use std::collections::BTreeMap;
@@ -30,23 +36,25 @@ use crate::pystr::py_strip;
 use crate::router::Offering;
 
 /// The harnesses an offering may name.
-pub const HARNESSES: [&str; 2] = ["claude", "agy"];
-/// Harnesses of the design that the person turned off (§4.1); naming one is its own
-/// problem.
-pub const OFF_HARNESSES: [&str; 1] = ["codex"];
+pub const HARNESSES: [&str; 3] = ["claude", "agy", "codex"];
 /// The vendors a model may come from (§4.2).
-pub const VENDORS: [&str; 2] = ["anthropic", "google"];
-/// Effort levels from least to most. Both harnesses take all of them (the reference's
+pub const VENDORS: [&str; 3] = ["anthropic", "google", "openai"];
+/// Claude's and agy's effort levels from least to most (the reference's
 /// `adapters/claude.py` `EFFORT_LEVELS` and `adapters/agy.py` `EFFORTS`).
 pub const EFFORT_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Codex's effort levels from least to most, the ones its adapter passes on
+/// (`orch-adapter-codex` `valid_options`).
+pub const CODEX_EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
 
 /// The vendors an alias of `harness` may name. The Claude CLI serves Anthropic models only;
 /// agy can also call Claude models (§4.2), so P1a-DEFAULT lets its aliases name either.
+/// Codex runs OpenAI models.
 #[must_use]
 pub fn harness_vendors(harness: &str) -> &'static [&'static str] {
     match harness {
         "claude" => &["anthropic"],
         "agy" => &["google", "anthropic"],
+        "codex" => &["openai"],
         _ => &[],
     }
 }
@@ -54,18 +62,27 @@ pub fn harness_vendors(harness: &str) -> &'static [&'static str] {
 /// The effort levels `harness` takes, from least to most.
 #[must_use]
 pub fn efforts(harness: &str) -> &'static [&'static str] {
-    if HARNESSES.contains(&harness) {
-        &EFFORT_ORDER
-    } else {
-        &[]
+    match harness {
+        "claude" | "agy" => &EFFORT_ORDER,
+        "codex" => &CODEX_EFFORTS,
+        _ => &[],
     }
 }
 
-/// A route: its name, the harness it runs on and the limit bundle it draws from. P1a has the
-/// two subscription routes only.
-pub const ROUTE_TABLE: [(&str, &str, &str); 2] = [
+/// Whether an offering of `harness` must name its effort. Codex reads the user's own
+/// defaults for what it is not told (DESIGN §1 item 2), so its worker config states the
+/// effort (§7.2) and the adapter takes no offering without one.
+#[must_use]
+pub fn effort_required(harness: &str) -> bool {
+    harness == "codex"
+}
+
+/// A route: its name, the harness it runs on and the limit bundle it draws from. The
+/// subscription routes only.
+pub const ROUTE_TABLE: [(&str, &str, &str); 3] = [
     ("claude_plan", "claude", "anthropic:subscription"),
     ("google_plan", "agy", "google:subscription"),
+    ("codex_chatgpt", "codex", "openai:subscription"),
 ];
 /// Pay-per-use API routes of the design, refused until P3 (§4.5, §14 P3).
 pub const API_ROUTES: [&str; 3] = ["anthropic_api", "gemini_api", "openai_api"];
@@ -100,6 +117,15 @@ pub(super) fn alias_name(name: &str) -> bool {
 /// The categories come from the `regex` crate's Unicode tables, which may be of another
 /// Unicode version than the Python that runs the reference: a character assigned in one
 /// version and not the other is unassigned (`Cn`) in only one of them.
+/// A model name the Codex launcher passes on (`orch-adapter-codex` `valid_options`): at most
+/// 160 bytes of ASCII letters, digits and `._-/`.
+fn codex_model(model: &str) -> bool {
+    model.len() <= 160
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+}
+
 fn space_or_unprintable(c: char) -> bool {
     static OTHER_OR_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]$").expect("a fixed pattern")
@@ -122,17 +148,6 @@ pub type Aliases = BTreeMap<String, BTreeMap<String, Alias>>;
 
 /// Whether `name` is a harness an offering may name, reporting it at `at` when not.
 fn harness_name(file: &str, at: At, name: &str, problems: &mut Vec<Problem>) -> bool {
-    if OFF_HARNESSES.contains(&name) {
-        push(
-            problems,
-            file,
-            at,
-            ProblemKind::HarnessOff {
-                harness: name.to_string(),
-            },
-        );
-        return false;
-    }
     if !HARNESSES.contains(&name) {
         push(
             problems,
@@ -258,7 +273,10 @@ fn alias_entry(
         );
         return None;
     }
-    if model.starts_with('-') || model.chars().any(space_or_unprintable) {
+    if model.starts_with('-')
+        || model.chars().any(space_or_unprintable)
+        || (harness == "codex" && !codex_model(model))
+    {
         push(
             problems,
             ALIASES,
@@ -483,6 +501,17 @@ fn route_entry(
         );
         return None;
     }
+    if effort.is_none() && effort_required(harness) {
+        push(
+            problems,
+            ROUTES,
+            key("effort"),
+            ProblemKind::EffortMissing {
+                harness: harness.to_string(),
+            },
+        );
+        return None;
+    }
     if let Some(effort) = effort
         && !efforts(harness).contains(&effort)
     {
@@ -655,7 +684,6 @@ mod tests {
         let a = ALIASES;
         assert_eq!(codes(&problems), {
             let mut want = vec![
-                key(a, "harness.codex", "harness_off"),
                 key(a, "harness.gemini", "unknown_harness"),
                 key(a, "harness.claude.bad name", "bad_alias_name"),
                 key(a, "harness.claude.g.vendor", "wrong_vendor"),
@@ -678,6 +706,87 @@ mod tests {
         assert!(aliases["claude"].contains_key("ok\n"));
         assert_eq!(aliases["agy"]["empty"].model, "");
         assert_eq!(aliases["claude"].len(), 1);
+        // Codex is on (DECISIONS_2026-12-09.md §4 item 2).
+        assert_eq!(aliases["codex"]["x"].vendor, "openai");
+    }
+
+    #[test]
+    fn codex_runs_on_its_subscription_route_with_a_named_effort() {
+        let mut problems = Vec::new();
+        let aliases = parse_aliases(
+            &tree(
+                ALIASES,
+                &format!(
+                    "{ALIASES_OK}[harness.codex.writer]\nmodel = \"gpt/4-test.v2\"\nvendor = \"openai\"\n\
+                 [harness.codex.wrong]\nmodel = \"m\"\nvendor = \"anthropic\"\n\
+                 [harness.claude.gpt]\nmodel = \"m\"\nvendor = \"openai\"\n\
+                 [harness.codex.longest]\nmodel = \"{m160}\"\nvendor = \"openai\"\n\
+                 [harness.codex.long]\nmodel = \"{m160}m\"\nvendor = \"openai\"\n\
+                 [harness.codex.colon]\nmodel = \"gpt:bad\"\nvendor = \"openai\"\n\
+                 [harness.codex.accent]\nmodel = \"gpt-\u{e9}\"\nvendor = \"openai\"\n\
+                 [harness.claude.colon]\nmodel = \"claude:ok\"\nvendor = \"anthropic\"\n",
+                    m160 = "m".repeat(160)
+                ),
+                &mut problems,
+            ),
+            &mut problems,
+        );
+        let codex = |route: &str, effort: &str| {
+            format!("{{ harness = \"codex\", route = \"{route}\", model = \"writer\"{effort} }}")
+        };
+        let offerings = [
+            codex("codex_chatgpt", ", effort = \"high\""),
+            codex("codex_chatgpt", ", effort = \"none\""),
+            codex("codex_chatgpt", ""),
+            codex("codex_chatgpt", ", effort = \"max\""),
+            codex("openai_api", ", effort = \"high\""),
+            codex("claude_plan", ", effort = \"high\""),
+            "{ harness = \"claude\", route = \"codex_chatgpt\", model = \"opus\" }".to_string(),
+        ];
+        let text = routes_ok("").replace(
+            "[roles.test]\nofferings = [",
+            &format!("[roles.test]\nofferings = [{}, ", offerings.join(", ")),
+        );
+        let entries = parse_routes(&tree(ROUTES, &text, &mut problems), &mut problems);
+        let resolved = resolve_offerings(&entries, &aliases, &mut problems);
+        let (a, r) = (ALIASES, ROUTES);
+        let o = |i: usize, k: &str| format!("roles.test.offerings[{i}]{k}");
+        // The Codex launcher's names only: no `:`, no non-ASCII and at most 160 bytes. The
+        // other harnesses keep theirs.
+        assert_eq!(aliases["codex"]["longest"].model.len(), 160);
+        assert_eq!(aliases["claude"]["colon"].model, "claude:ok");
+        let mut want = vec![
+            key(a, "harness.codex.wrong.vendor", "wrong_vendor"),
+            key(a, "harness.claude.gpt.vendor", "wrong_vendor"),
+            key(a, "harness.codex.long.model", "bad_model_name"),
+            key(a, "harness.codex.colon.model", "bad_model_name"),
+            key(a, "harness.codex.accent.model", "bad_model_name"),
+            key(r, &o(2, ".effort"), "effort_missing"),
+            key(r, &o(3, ".effort"), "unknown_effort"),
+            key(r, &o(4, ".route"), "api_route"),
+            key(r, &o(5, ".route"), "route_harness"),
+            key(r, &o(6, ".route"), "route_harness"),
+        ];
+        want.sort();
+        assert_eq!(codes(&problems), want);
+        let test = &resolved.iter().find(|r| r.0 == "test").expect("test").1;
+        let ids: Vec<&str> = test.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "codex.codex_chatgpt.writer.high",
+                "codex.codex_chatgpt.writer.none",
+                "claude.claude_plan.opus.none",
+                "agy.google_plan.gpro.max",
+            ]
+        );
+        assert_eq!(test[0].limit_owner, "openai:subscription");
+        assert_eq!(test[0].model_vendor, "openai");
+        assert_eq!(test[0].model, "gpt/4-test.v2");
+        assert!(problems.iter().any(|p| p.kind
+            == ProblemKind::EffortMissing {
+                harness: "codex".into()
+            }));
     }
 
     #[test]
