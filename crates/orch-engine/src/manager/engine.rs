@@ -82,12 +82,19 @@ pub struct Engine<'a> {
     pub(super) offerings: &'a [Offering],
     pub(super) verifiers: &'a [Offering],
     pub(super) all_offerings: &'a [Offering],
-    pub(super) worker: &'a mut dyn Worker,
+    pub(super) worker: Option<&'a mut dyn Worker>,
     pub(super) checker: Option<&'a mut dyn Checker>,
     pub(super) judge: Option<&'a mut dyn Judge>,
-    pub(super) rubric_version: &'a str,
+    pub(super) live_judge: Option<&'a mut dyn super::ports::LiveJudge>,
+    /// Answers people while a check or a verifier runs on a helper thread (resident only).
+    pub(super) pump: Option<&'a mut dyn super::ports::Pump>,
+    /// Explicit local turns must not pick another card or verifier.
+    pub(super) local: Option<&'a super::checker::Checks<'a>>,
+    pub(super) expected_verifier: Option<&'a str>,
     clock: &'a dyn Clock,
     pub(super) places: Option<super::places::Places<'a>>,
+    pub(super) admission: Option<&'a mut dyn super::places::Admission>,
+    pub(super) worktrees: Option<&'a std::path::Path>,
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
     unavailable: orch_store::routes::Unavailable,
@@ -105,18 +112,19 @@ impl<'a> Engine<'a> {
         offerings: &'a [Offering],
         ports: Ports<'a>,
     ) -> Self {
-        let mut engine = Self::worker_only(conn, repo, git, offerings, ports.worker, ports.clock);
+        let mut engine =
+            Self::for_phase(conn, repo, git, offerings, Some(ports.worker), ports.clock);
         engine.checker = Some(ports.checker);
         engine.judge = Some(ports.judge);
         engine
     }
 
-    pub(super) fn worker_only(
+    pub(super) fn for_phase(
         conn: &'a mut Connection,
         repo: &'a str,
         git: &'a Canonical,
         offerings: &'a [Offering],
-        worker: &'a mut dyn Worker,
+        worker: Option<&'a mut dyn Worker>,
         clock: &'a dyn Clock,
     ) -> Self {
         Self {
@@ -129,9 +137,14 @@ impl<'a> Engine<'a> {
             worker,
             checker: None,
             judge: None,
-            rubric_version: "default",
+            live_judge: None,
+            pump: None,
+            local: None,
+            expected_verifier: None,
             clock,
             places: None,
+            admission: None,
+            worktrees: None,
             retry_at: BTreeMap::new(),
             stops: Vec::new(),
             unavailable: Default::default(),
@@ -146,15 +159,6 @@ impl<'a> Engine<'a> {
     #[must_use]
     pub fn with_verifiers(mut self, verifiers: &'a [Offering]) -> Self {
         self.verifiers = verifiers;
-        self
-    }
-
-    /// The applied rubric's version, recorded on each verdict: `<name>@<12 hex digits>`, as
-    /// `ControlConfig::rubric_version` gives it and the reference's judging job carries it. An
-    /// engine given its routes directly, with no applied config, records `default`.
-    #[must_use]
-    pub fn with_rubric_version(mut self, version: &'a str) -> Self {
-        self.rubric_version = version;
         self
     }
 
@@ -192,6 +196,17 @@ impl<'a> Engine<'a> {
         self.stops
             .iter()
             .any(|s| s.scope == "all" || (s.scope == scope && s.target.as_deref() == Some(id)))
+    }
+
+    pub(super) fn refresh_routes(&mut self) -> Result<()> {
+        self.stops = read::active_stops(self.conn)?;
+        self.unavailable = orch_store::routes::unavailable(self.conn, self.now())?;
+        Ok(())
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.local
+            .is_some_and(|checks| super::runtime::pending_stop(checks.paths))
     }
 
     pub(super) fn available(&self, o: &Offering) -> bool {
@@ -412,7 +427,7 @@ impl<'a> Engine<'a> {
         first.map_or(Ok(changed), Err)
     }
 
-    fn promote(&mut self, target: Option<&str>) -> Result<bool> {
+    pub(super) fn promote(&mut self, target: Option<&str>) -> Result<bool> {
         if target.is_none() {
             self.sweep_kept_worktrees(false)?;
         }

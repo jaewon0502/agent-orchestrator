@@ -137,12 +137,10 @@ impl<C: EngineClient> EngineLink<C> {
         let mut human = matches!(minimum, Confirmation::Human);
         match &request.params {
             ActionParams::SettingsSet { value, .. } => {
-                if key == SettingKey::RunMode {
-                    if !matches!(value, Scalar::Str(v) if RunMode::ALL.iter().any(|m| m.as_str() == v))
-                    {
-                        return Err(invalid);
-                    }
-                    human = true;
+                if key == SettingKey::RunMode
+                    && !matches!(value, Scalar::Str(v) if RunMode::ALL.iter().any(|m| m.as_str() == v))
+                {
+                    return Err(invalid);
                 }
                 // For direct input the engine classifies the proposed value.
                 if !row.options.is_empty() {

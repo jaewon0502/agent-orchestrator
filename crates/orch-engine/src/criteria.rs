@@ -143,8 +143,10 @@ pub fn random_junit_path(dir: &str) -> Option<String> {
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bits))
         .ok()?;
-    let hex: String = bits.iter().map(|b| format!("{b:02x}")).collect();
-    Some(join(dir, &format!("junit-{hex}.xml")))
+    Some(join(
+        dir,
+        &format!("junit-{}.xml", crate::hex::encode(&bits)),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +201,7 @@ fn before_dashdash(argv: &[String], extra: &[String]) -> Vec<String> {
 }
 
 fn cut(text: &str, chars: usize) -> String {
-    text.chars().take(chars).collect()
+    crate::pystr::py_prefix(text, chars).to_owned()
 }
 
 fn refuse_output(flag: Option<&str>) -> Result<(), Refused> {

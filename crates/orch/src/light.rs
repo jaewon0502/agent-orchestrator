@@ -1,0 +1,656 @@
+//! The light paths of DESIGN §22.4: `orch status [--json]` and `orch stop`.
+//! Both call `orch-client` only. They start no screen, engine or model and
+//! leave the terminal mode alone (§29 boundary test 2). They never print text
+//! the manager or the store supplied: ids and enum names pass a strict check.
+//! What they say comes from `messages/{ko,en}.toml`, so this file holds no
+//! sentence of either language.
+
+use orch_client::{ClientError, StatusReport, StopOutcome};
+use orch_contract::{ActionResponse, ActionStatus, Locale, StatusJson};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::process::ExitCode;
+use std::sync::LazyLock;
+
+pub(crate) const USAGE: &str = "orch status [--json]\norch stop";
+
+/// The settings' default (§32.2), for what is said before any status is read.
+const DEFAULT_LOCALE: Locale = Locale::Ko;
+
+/// Every message the light paths print, by its key in `messages/*.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Msg {
+    StatusUnread,
+    StatusNotInstalled,
+    StatusNotJson,
+    StopDone,
+    StopAccepted,
+    StopRefused,
+    StopUnclear,
+    StopRequested,
+    StopAlreadyRequested,
+    StopNoFile,
+    StopAgentCli,
+    StopFailed,
+    WhyBusy,
+    WhyOffline,
+    WhyDenied,
+    WhyOther,
+    SummaryManager,
+    SummaryOnline,
+    SummaryOffline,
+    SummaryCounters,
+    SummaryStops,
+    SummaryNoStops,
+    SummaryPaused,
+    SummaryGoals,
+    SummaryGoal,
+    SummaryTodo,
+    SummaryItem,
+}
+
+impl Msg {
+    #[cfg(test)]
+    const ALL: [Msg; 27] = [
+        Msg::StatusUnread,
+        Msg::StatusNotInstalled,
+        Msg::StatusNotJson,
+        Msg::StopDone,
+        Msg::StopAccepted,
+        Msg::StopRefused,
+        Msg::StopUnclear,
+        Msg::StopRequested,
+        Msg::StopAlreadyRequested,
+        Msg::StopNoFile,
+        Msg::StopAgentCli,
+        Msg::StopFailed,
+        Msg::WhyBusy,
+        Msg::WhyOffline,
+        Msg::WhyDenied,
+        Msg::WhyOther,
+        Msg::SummaryManager,
+        Msg::SummaryOnline,
+        Msg::SummaryOffline,
+        Msg::SummaryCounters,
+        Msg::SummaryStops,
+        Msg::SummaryNoStops,
+        Msg::SummaryPaused,
+        Msg::SummaryGoals,
+        Msg::SummaryGoal,
+        Msg::SummaryTodo,
+        Msg::SummaryItem,
+    ];
+
+    const fn key(self) -> &'static str {
+        match self {
+            Msg::StatusUnread => "status_unread",
+            Msg::StatusNotInstalled => "status_not_installed",
+            Msg::StatusNotJson => "status_not_json",
+            Msg::StopDone => "stop_done",
+            Msg::StopAccepted => "stop_accepted",
+            Msg::StopRefused => "stop_refused",
+            Msg::StopUnclear => "stop_unclear",
+            Msg::StopRequested => "stop_requested",
+            Msg::StopAlreadyRequested => "stop_already_requested",
+            Msg::StopNoFile => "stop_no_file",
+            Msg::StopAgentCli => "stop_agent_cli",
+            Msg::StopFailed => "stop_failed",
+            Msg::WhyBusy => "why_busy",
+            Msg::WhyOffline => "why_offline",
+            Msg::WhyDenied => "why_denied",
+            Msg::WhyOther => "why_other",
+            Msg::SummaryManager => "summary_manager",
+            Msg::SummaryOnline => "summary_online",
+            Msg::SummaryOffline => "summary_offline",
+            Msg::SummaryCounters => "summary_counters",
+            Msg::SummaryStops => "summary_stops",
+            Msg::SummaryNoStops => "summary_no_stops",
+            Msg::SummaryPaused => "summary_paused",
+            Msg::SummaryGoals => "summary_goals",
+            Msg::SummaryGoal => "summary_goal",
+            Msg::SummaryTodo => "summary_todo",
+            Msg::SummaryItem => "summary_item",
+        }
+    }
+}
+
+type Catalog = BTreeMap<String, String>;
+
+static KO: LazyLock<Catalog> = LazyLock::new(|| catalog(include_str!("../messages/ko.toml")));
+static EN: LazyLock<Catalog> = LazyLock::new(|| catalog(include_str!("../messages/en.toml")));
+
+fn catalog(source: &str) -> Catalog {
+    let table: toml::Table = source.parse().expect("bundled messages are TOML");
+    table
+        .into_iter()
+        .map(|(key, value)| match value {
+            toml::Value::String(text) if !text.trim().is_empty() => (key, text),
+            _ => panic!("expected a nonempty message for {key}"),
+        })
+        .collect()
+}
+
+/// `msg` in `locale`, its placeholders filled from `args`. A key missing from
+/// the locale falls back to English, then to the key itself.
+fn say(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
+    let selected = match locale {
+        Locale::Ko => &*KO,
+        _ => &*EN,
+    };
+    let template = selected
+        .get(msg.key())
+        .or_else(|| EN.get(msg.key()))
+        .map_or(msg.key(), String::as_str);
+    let mut text = template.to_owned();
+    for (name, value) in args {
+        text = text.replace(&format!("{{{name}}}"), value);
+    }
+    text
+}
+
+/// One line of `msg`, for a reply.
+fn line(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
+    say(locale, msg, args) + "\n"
+}
+
+/// What one light command prints, and its exit code.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Reply {
+    pub(crate) code: u8,
+    pub(crate) out: String,
+    pub(crate) err: String,
+}
+
+impl Reply {
+    fn out(code: u8, out: String) -> Self {
+        Self {
+            code,
+            out,
+            err: String::new(),
+        }
+    }
+
+    fn err(code: u8, err: String) -> Self {
+        Self {
+            code,
+            out: String::new(),
+            err,
+        }
+    }
+
+    pub(crate) fn emit(self) -> ExitCode {
+        // A reader that left (`orch status | head`) does not change the result.
+        let _ = std::io::stdout().write_all(self.out.as_bytes());
+        let _ = std::io::stderr().write_all(self.err.as_bytes());
+        ExitCode::from(self.code)
+    }
+}
+
+pub(crate) fn status(json: bool) -> Reply {
+    status_reply(
+        orch_client::state_root().and_then(|root| orch_client::status(&root)),
+        json,
+    )
+}
+
+pub(crate) fn stop() -> Reply {
+    stop_reply(orch_client::state_root().and_then(|root| orch_client::stop(&root)))
+}
+
+/// DESIGN §22.4: 0 when the manager answered, 3 when the store was read
+/// without it, 4 when there is no installation, 1 when nothing was read.
+fn status_reply(report: Result<StatusReport, ClientError>, json: bool) -> Reply {
+    let l = DEFAULT_LOCALE;
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            let why = say(l, why(&error), &[]);
+            return Reply::err(1, line(l, Msg::StatusUnread, &[("why", &why)]));
+        }
+    };
+    let code = report.exit_code();
+    let Some(status) = report.status.as_ref() else {
+        return Reply::err(code, line(l, Msg::StatusNotInstalled, &[]));
+    };
+    if !json {
+        return Reply::out(code, summary(status, code == 0));
+    }
+    match report.to_json() {
+        Ok(Some(doc)) => Reply::out(code, doc + "\n"),
+        _ => Reply::err(1, line(status.modes.locale, Msg::StatusNotJson, &[])),
+    }
+}
+
+fn stop_reply(outcome: Result<StopOutcome, ClientError>) -> Reply {
+    let l = DEFAULT_LOCALE;
+    match outcome {
+        Ok(StopOutcome::Answered(reply)) => answered(&reply),
+        Ok(StopOutcome::Requested) => Reply::err(3, line(l, Msg::StopRequested, &[])),
+        Ok(StopOutcome::AlreadyRequested) => Reply::err(3, line(l, Msg::StopAlreadyRequested, &[])),
+        Err(ClientError::Offline(_)) => Reply::err(3, line(l, Msg::StopNoFile, &[])),
+        // The caller check refuses a stop from under an agent CLI (§2.1) with
+        // the same kind as an unreadable installation.
+        Err(ClientError::Protocol(_)) => Reply::err(1, line(l, Msg::StopAgentCli, &[])),
+        Err(error) => {
+            let why = say(l, why(&error), &[]);
+            Reply::err(1, line(l, Msg::StopFailed, &[("why", &why)]))
+        }
+    }
+}
+
+/// §27.5: a stop that was done or accepted carries no error, no challenge
+/// (needs_confirm only) and no result (a stop has none). An answer that does is
+/// not taken as either: exit 1, nothing on stdout, and nothing sent again.
+fn answered(reply: &ActionResponse) -> Reply {
+    let l = DEFAULT_LOCALE;
+    let clean = reply.error.is_none() && reply.challenge.is_none() && reply.result.is_none();
+    match reply.status {
+        ActionStatus::Done if clean => Reply::out(0, line(l, Msg::StopDone, &[])),
+        ActionStatus::Accepted if clean => Reply::out(0, line(l, Msg::StopAccepted, &[])),
+        ActionStatus::Done | ActionStatus::Accepted => {
+            Reply::err(1, line(l, Msg::StopUnclear, &[]))
+        }
+        _ => {
+            let code = reply.error.as_ref().map_or("unknown", |e| plain(&e.code));
+            Reply::err(1, line(l, Msg::StopRefused, &[("code", code)]))
+        }
+    }
+}
+
+fn why(error: &ClientError) -> Msg {
+    match error {
+        e if e.is_busy() => Msg::WhyBusy,
+        ClientError::Offline(_) => Msg::WhyOffline,
+        ClientError::AccessDenied => Msg::WhyDenied,
+        _ => Msg::WhyOther,
+    }
+}
+
+/// An id or wire name as received, or `?` when it is not plainly one.
+fn plain(s: &str) -> &str {
+    let ok = (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'));
+    if ok { s } else { "?" }
+}
+
+/// The human `orch status`: counts, stops and the queue pause, goals and to-do
+/// items, one per line, with the contract's wire names. A pause shows without
+/// its reason (render.py `_pause_text`).
+fn summary(s: &StatusJson, online: bool) -> String {
+    let l = s.modes.locale;
+    let c = &s.counters;
+    let answer = say(
+        l,
+        if online {
+            Msg::SummaryOnline
+        } else {
+            Msg::SummaryOffline
+        },
+        &[],
+    );
+    let n = |v: i64| v.to_string();
+    let mut out = vec![
+        say(
+            l,
+            Msg::SummaryManager,
+            &[("answer", &answer), ("state", s.engine.state.as_str())],
+        ),
+        say(
+            l,
+            Msg::SummaryCounters,
+            &[
+                ("merged", &n(c.merged_today)),
+                ("running", &n(c.running)),
+                ("judging", &n(c.judging)),
+                ("queue", &n(c.merge_queue)),
+                ("held", &n(c.held)),
+                ("human", &n(c.waiting_human)),
+            ],
+        ),
+    ];
+    let mut stops: Vec<String> = s
+        .engine
+        .stops
+        .iter()
+        .map(|stop| {
+            let targets: Vec<&str> = stop.targets.iter().map(|t| plain(t)).collect();
+            if targets.is_empty() {
+                plain(&stop.scope).to_owned()
+            } else {
+                format!("{} {}", plain(&stop.scope), targets.join(" "))
+            }
+        })
+        .collect();
+    if s.engine.paused_reason.is_some() {
+        stops.push(say(l, Msg::SummaryPaused, &[]));
+    }
+    let stops = if stops.is_empty() {
+        say(l, Msg::SummaryNoStops, &[])
+    } else {
+        stops.join(", ")
+    };
+    out.push(say(l, Msg::SummaryStops, &[("stops", &stops)]));
+    out.push(say(
+        l,
+        Msg::SummaryGoals,
+        &[("count", &s.goals.len().to_string())],
+    ));
+    for g in &s.goals {
+        out.push(say(
+            l,
+            Msg::SummaryGoal,
+            &[
+                ("goal", plain(&g.goal_id)),
+                ("phase", g.phase.as_str()),
+                ("merged", &n(g.cards_merged)),
+                ("total", &n(g.cards_total)),
+                ("held", &n(g.held)),
+            ],
+        ));
+    }
+    out.push(say(
+        l,
+        Msg::SummaryTodo,
+        &[("count", &s.todo.len().to_string())],
+    ));
+    for t in &s.todo {
+        out.push(say(
+            l,
+            Msg::SummaryItem,
+            &[
+                ("item", plain(&t.item_id)),
+                ("kind", t.kind.as_str()),
+                ("urgency", t.urgency.as_str()),
+            ],
+        ));
+    }
+    out.join("\n") + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_contract::CONTRACT_VERSION;
+    use serde_json::json;
+
+    fn ko(msg: Msg) -> String {
+        say(Locale::Ko, msg, &[])
+    }
+
+    fn sample() -> StatusJson {
+        serde_json::from_value(json!({
+            "contract_version": CONTRACT_VERSION, "at": 2.0,
+            "engine": {"state": "running", "run_id": "r", "started_at": 1.0,
+                "heartbeat_age_s": 0.0, "lease": "held",
+                "stops": [{"scope": "all", "targets": [], "since": 1.0},
+                          {"scope": "card", "targets": ["C00001", "\u{1b}[2J"], "since": 1.0}],
+                "paused_reason": null},
+            "modes": {"run_mode": "foreground", "judge_diversity": "cross_vendor",
+                "approval_default": "review_important", "locale": "ko",
+                "onboarding_tier": 1, "human_reserve_pct": 20},
+            "counters": {"merged_today": 1, "running": 2, "judging": 3, "merge_queue": 4,
+                "held": 5, "waiting_human": 6},
+            "limits": [],
+            "goals": [{"goal_id": "G1", "phase": "running", "playbook": "feature",
+                "cards_total": 5, "cards_merged": 1, "held": 3}],
+            "todo": [{"item_id": "T1", "kind": "unhold", "urgency": "decide_now",
+                "target": {"kind": "C", "id": "C00001"}}]
+        }))
+        .unwrap()
+    }
+
+    fn reply(fields: serde_json::Value) -> Box<ActionResponse> {
+        let mut doc = json!({"request_id": "0".repeat(32)});
+        doc.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        Box::new(serde_json::from_value(doc).unwrap())
+    }
+
+    /// Hangul syllables and jamo, the letters R5 keeps out of source.
+    fn hangul(c: char) -> bool {
+        matches!(c, '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{ac00}'..='\u{d7a3}')
+    }
+
+    #[test]
+    fn this_file_holds_no_sentence_and_both_catalogs_hold_every_message() {
+        let source = include_str!("light.rs");
+        assert!(!source.chars().any(hangul), "a Hangul literal in light.rs");
+        let keys: Vec<&str> = Msg::ALL.iter().map(|m| m.key()).collect();
+        for catalog in [&*KO, &*EN] {
+            assert_eq!(catalog.keys().map(String::as_str).collect::<Vec<_>>(), {
+                let mut sorted = keys.clone();
+                sorted.sort_unstable();
+                sorted
+            });
+        }
+        let holes = |t: &str| -> Vec<String> {
+            t.split('{')
+                .skip(1)
+                .map(|rest| rest.split('}').next().unwrap().to_owned())
+                .collect()
+        };
+        for key in keys {
+            assert_eq!(holes(&KO[key]), holes(&EN[key]), "{key}");
+            assert!(EN[key].is_ascii(), "{key}");
+            // A layout without words, such as an item line, reads the same in both.
+            assert!(KO[key].chars().any(hangul) || KO[key] == EN[key], "{key}");
+        }
+    }
+
+    #[test]
+    fn a_message_fills_its_holes_and_falls_back_to_english() {
+        assert_eq!(
+            say(Locale::En, Msg::StopRefused, &[("code", "forbidden")]),
+            "The manager did not accept the stop (forbidden)."
+        );
+        assert!(ko(Msg::StopRefused).contains("{code}"));
+        assert!(!say(Locale::Ko, Msg::StopRefused, &[("code", "x")]).contains("{code}"));
+    }
+
+    #[test]
+    fn the_summary_names_counts_stops_goals_and_items_but_never_raw_text() {
+        let text = summary(&sample(), true);
+        let expected = [
+            say(
+                Locale::Ko,
+                Msg::SummaryManager,
+                &[("answer", &ko(Msg::SummaryOnline)), ("state", "running")],
+            ),
+            say(
+                Locale::Ko,
+                Msg::SummaryCounters,
+                &[
+                    ("merged", "1"),
+                    ("running", "2"),
+                    ("judging", "3"),
+                    ("queue", "4"),
+                    ("held", "5"),
+                    ("human", "6"),
+                ],
+            ),
+            say(
+                Locale::Ko,
+                Msg::SummaryStops,
+                &[("stops", "all, card C00001 ?")],
+            ),
+            say(Locale::Ko, Msg::SummaryGoals, &[("count", "1")]),
+            say(
+                Locale::Ko,
+                Msg::SummaryGoal,
+                &[
+                    ("goal", "G1"),
+                    ("phase", "running"),
+                    ("merged", "1"),
+                    ("total", "5"),
+                    ("held", "3"),
+                ],
+            ),
+            say(Locale::Ko, Msg::SummaryTodo, &[("count", "1")]),
+            say(
+                Locale::Ko,
+                Msg::SummaryItem,
+                &[
+                    ("item", "T1"),
+                    ("kind", "unhold"),
+                    ("urgency", "decide_now"),
+                ],
+            ),
+        ];
+        assert_eq!(text, expected.join("\n") + "\n");
+        assert!(!text.contains('\u{1b}'));
+        assert!(summary(&sample(), false).contains(&ko(Msg::SummaryOffline)));
+        let mut english = sample();
+        english.modes.locale = Locale::En;
+        assert!(summary(&english, true).is_ascii());
+        let mut empty = sample();
+        empty.engine.stops.clear();
+        empty.goals.clear();
+        empty.todo.clear();
+        let none = say(
+            Locale::Ko,
+            Msg::SummaryStops,
+            &[("stops", &ko(Msg::SummaryNoStops))],
+        );
+        assert!(summary(&empty, true).contains(&format!("\n{none}\n")));
+    }
+
+    #[test]
+    fn a_queue_pause_shows_without_its_reason() {
+        let mut paused = sample();
+        paused.engine.stops.clear();
+        paused.engine.paused_reason = Some("human \u{1b}[2J secret".into());
+        let only = say(
+            Locale::Ko,
+            Msg::SummaryStops,
+            &[("stops", &ko(Msg::SummaryPaused))],
+        );
+        let text = summary(&paused, false);
+        assert!(text.contains(&format!("\n{only}\n")), "{text}");
+        assert!(!text.contains("secret") && !text.contains('\u{1b}'));
+        let mut both = sample();
+        both.engine.stops.truncate(1);
+        both.engine.paused_reason = Some("human".into());
+        let stops = format!("all, {}", ko(Msg::SummaryPaused));
+        let line = say(Locale::Ko, Msg::SummaryStops, &[("stops", &stops)]);
+        assert!(summary(&both, true).contains(&format!("\n{line}\n")));
+    }
+
+    #[test]
+    fn plain_keeps_ids_and_wire_names_only() {
+        for ok in ["G1", "C00001", "decide_now", "a.b:c-d"] {
+            assert_eq!(plain(ok), ok);
+        }
+        for bad in ["", "two words", "\u{1b}[2J", "\u{c904}", &"x".repeat(65)] {
+            assert_eq!(plain(bad), "?");
+        }
+    }
+
+    #[test]
+    fn an_unread_status_is_exit_one_with_a_fixed_reason() {
+        let busy = status_reply(Err(ClientError::Offline("engine busy".into())), true);
+        assert_eq!(busy.code, 1);
+        assert!(busy.out.is_empty());
+        assert!(busy.err.contains(&ko(Msg::WhyBusy)));
+        for error in [
+            ClientError::Protocol("secret /path".into()),
+            ClientError::ServerInternal,
+            ClientError::AccessDenied,
+            ClientError::Offline("/private/path".into()),
+        ] {
+            let r = status_reply(Err(error), false);
+            assert_eq!(r.code, 1);
+            assert!(!r.err.contains("path"));
+        }
+    }
+
+    #[test]
+    fn a_clean_stop_answer_is_exit_zero() {
+        let done = stop_reply(Ok(StopOutcome::Answered(reply(json!({"status": "done"})))));
+        assert_eq!(done, Reply::out(0, ko(Msg::StopDone) + "\n"));
+        let accepted = stop_reply(Ok(StopOutcome::Answered(reply(
+            json!({"status": "accepted"}),
+        ))));
+        assert_eq!(accepted, Reply::out(0, ko(Msg::StopAccepted) + "\n"));
+    }
+
+    #[test]
+    fn a_done_or_accepted_stop_with_more_in_it_is_not_taken_for_one() {
+        let error = json!({"code": "forbidden", "message": {"key": "error.denied"}});
+        let challenge = json!({"challenge_id": "c1", "op": "stop",
+            "op_label": {"key": "todo.resume_all.title"}, "human_only": true, "expires_at": 9.0});
+        let result = json!({"kind": "goal", "goal_id": "G1"});
+        for status in ["done", "accepted"] {
+            for (field, value) in [
+                ("error", &error),
+                ("challenge", &challenge),
+                ("result", &result),
+            ] {
+                let answer = reply(json!({"status": status, field: value}));
+                let r = stop_reply(Ok(StopOutcome::Answered(answer)));
+                assert_eq!(
+                    r,
+                    Reply::err(1, ko(Msg::StopUnclear) + "\n"),
+                    "{status} {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_stop_names_its_code_only_when_plain() {
+        for status in ["rejected", "stale"] {
+            let answer = reply(json!({"status": status,
+                "error": {"code": "forbidden", "message": {"key": "error.denied"}}}));
+            let r = stop_reply(Ok(StopOutcome::Answered(answer)));
+            let refused = line(DEFAULT_LOCALE, Msg::StopRefused, &[("code", "forbidden")]);
+            assert_eq!(r, Reply::err(1, refused));
+        }
+        let odd = reply(json!({"status": "rejected",
+            "error": {"code": "\u{1b}]0;title\u{7}", "message": {"key": "error.denied"}}}));
+        let r = stop_reply(Ok(StopOutcome::Answered(odd)));
+        assert_eq!(
+            r.err,
+            line(DEFAULT_LOCALE, Msg::StopRefused, &[("code", "?")])
+        );
+        let r = stop_reply(Ok(StopOutcome::Answered(reply(json!({"status": "stale"})))));
+        assert_eq!(
+            r.err,
+            line(DEFAULT_LOCALE, Msg::StopRefused, &[("code", "unknown")])
+        );
+    }
+
+    #[test]
+    fn a_stop_without_an_answer_says_whether_a_request_file_was_left() {
+        let cases = [
+            (Ok(StopOutcome::Requested), 3, Msg::StopRequested),
+            (
+                Ok(StopOutcome::AlreadyRequested),
+                3,
+                Msg::StopAlreadyRequested,
+            ),
+            (
+                Err(ClientError::Offline("cannot persist".into())),
+                3,
+                Msg::StopNoFile,
+            ),
+            (
+                Err(ClientError::Protocol(
+                    "stop unavailable under an agent CLI".into(),
+                )),
+                1,
+                Msg::StopAgentCli,
+            ),
+        ];
+        for (outcome, code, msg) in cases {
+            assert_eq!(stop_reply(outcome), Reply::err(code, ko(msg) + "\n"));
+        }
+        let denied = stop_reply(Err(ClientError::AccessDenied));
+        let why = ko(Msg::WhyDenied);
+        assert_eq!(
+            denied,
+            Reply::err(1, line(Locale::Ko, Msg::StopFailed, &[("why", &why)]))
+        );
+    }
+}
