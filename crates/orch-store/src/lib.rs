@@ -4,12 +4,13 @@
 //! Ported from the Python reference `src/orch/store/` (crates/orch-engine/PORTING.md S1):
 //! opening the database, applying migrations, the read queries the human socket and
 //! `orch status` need, and the writes of a stop or pause (S2a), and the writes of the manager loop (S5a,
-//! [`work`]).
+//! [`work`]), and what `orch policy apply` records (S5b, [`policy`]).
 
 pub mod canon;
 pub mod db;
 pub mod error;
 pub mod notices;
+pub mod policy;
 pub mod read;
 pub mod routes;
 pub mod slop;
