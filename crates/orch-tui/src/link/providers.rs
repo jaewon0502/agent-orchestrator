@@ -130,6 +130,21 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
             _ => false,
         },
         P::ControlApply { .. } => valid_control_apply(response),
+        // Validate before a stale reply triggers a refresh or success consumes the row.
+        // A rerun delivers its bundle via proof_ready. Only a fix reports violations (§27.5).
+        P::ProofRerun { .. } | P::ProofFixCard { .. } => {
+            let valid_result = match response.result {
+                None => true,
+                Some(ActionResult::Violations { .. }) => matches!(r.params, P::ProofFixCard { .. }),
+                _ => false,
+            };
+            valid_result
+                && match response.status {
+                    ActionStatus::Accepted | ActionStatus::Done => response.error.is_none(),
+                    ActionStatus::Rejected | ActionStatus::Stale => true,
+                    _ => false,
+                }
+        }
         // The promotion guide belongs to the later confirm reply. `op_label` is display
         // text, not authority: `send` binds the challenge to the op and requires the
         // separate human-only confirmation.

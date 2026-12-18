@@ -1,14 +1,15 @@
 //! Proof decisions use the displayed row, or a live milestone signal for old rows (§27.4).
 use orch_contract::{
-    ActionParams, ActionRequest, ActionStatus, BlueprintRef, Expect, Milestone, TodoItem, Urgency,
-    UxEventBody,
+    ActionKind, ActionParams, ActionRequest, ActionStatus, BlueprintRef, Expect, Milestone,
+    TodoItem, Urgency, UxEventBody,
 };
 use orch_mock::{MockEngine, Scenario, ScriptStep, scenario_dir};
 use orch_tui::link::{
     EngineLink, LinkError,
-    ProofDecision::{FixCard, Rerun},
+    ProofDecision::{self, FixCard, Rerun},
     ProofTarget,
 };
+use serde_json::{Value, json};
 
 fn failure(mock: MockEngine) -> EngineLink<MockEngine> {
     let mut link = EngineLink::new(mock);
@@ -730,4 +731,178 @@ fn only_a_bound_signal_constrains_a_legacy_bundle_query() {
     );
     assert_eq!(link.failed_proof_id(&row), None);
     assert!(link.client_mut().requests().is_empty());
+}
+
+fn with_decision_reply(decision: ProofDecision, mut reply: Value) -> EngineLink<MockEngine> {
+    let mut data = scenario();
+    let rule = &mut data.responses[0];
+    rule.when.action = match decision {
+        Rerun => ActionKind::ProofRerun,
+        FixCard => ActionKind::ProofFixCard,
+    };
+    // Keep b1 on screen until a later engine event.
+    rule.events.clear();
+    let retry = rule.clone();
+    reply["request_id"] = json!("");
+    rule.response = serde_json::from_value(reply).unwrap();
+    data.responses.push(retry);
+    failure(MockEngine::new(data).unwrap())
+}
+
+fn assert_invalid_decision_reply(decision: ProofDecision, reply: Value) {
+    let mut link = with_decision_reply(decision, reply);
+    let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+    assert_eq!(
+        link.decide_proof("try".into(), &row, "b1", decision),
+        Err(LinkError::Protocol)
+    );
+    assert!(link.snapshot().is_none() && !link.writable());
+    link.connect().unwrap();
+    assert_eq!(link.failed_proof_id(&row), Some("b1"));
+    assert_eq!(link.client_mut().requests().len(), 1);
+    assert_eq!(
+        link.decide_proof("manual".into(), &row, "b1", decision)
+            .unwrap()
+            .status,
+        ActionStatus::Accepted
+    );
+    assert_eq!(link.client_mut().requests().len(), 2);
+}
+
+#[test]
+fn a_success_with_an_error_cannot_consume_a_proof_decision() {
+    for decision in [Rerun, FixCard] {
+        for status in ["accepted", "done"] {
+            assert_invalid_decision_reply(
+                decision,
+                json!({
+                    "status":status, "error":{"code":"refused","message":{"key":"error.refused"}}
+                }),
+            );
+        }
+    }
+}
+
+#[test]
+fn proof_decisions_reject_unrelated_results() {
+    for decision in [Rerun, FixCard] {
+        for status in ["accepted", "done", "rejected", "stale"] {
+            assert_invalid_decision_reply(
+                decision,
+                json!({"status":status,"result":{"kind":"goal","goal_id":"G1"}}),
+            );
+        }
+    }
+    assert_invalid_decision_reply(
+        Rerun,
+        json!({
+            "status":"done","result":{"kind":"violations","violations":[]}
+        }),
+    );
+}
+
+#[test]
+fn a_refused_fix_can_report_violations_without_consuming_the_decision() {
+    let mut link = with_decision_reply(
+        FixCard,
+        json!({
+            "status":"rejected","error":{"code":"refused","message":{"key":"error.refused"}},
+            "result":{"kind":"violations","violations":[]}
+        }),
+    );
+    let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+    let reply = link
+        .decide_proof("fix".into(), &row, "b1", FixCard)
+        .unwrap();
+    assert_eq!(reply.status, ActionStatus::Rejected);
+    assert!(matches!(
+        reply.result,
+        Some(orch_contract::ActionResult::Violations { .. })
+    ));
+    assert!(link.writable());
+    assert_eq!(link.failed_proof_id(&row), Some("b1"));
+}
+
+#[test]
+fn a_valid_decision_stays_consumed_when_the_row_survives_reconnect() {
+    for decision in [Rerun, FixCard] {
+        for status in ["accepted", "done"] {
+            let mut reply = json!({"status":status});
+            if decision == FixCard && status == "done" {
+                reply["result"] = json!({"kind":"violations","violations":[]});
+            }
+            let mut link = with_decision_reply(decision, reply);
+            let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+            link.decide_proof("act".into(), &row, "b1", decision)
+                .unwrap();
+            link.connect().unwrap();
+            assert_eq!(link.snapshot().unwrap().todo.decide_now[0], row);
+            for again in [Rerun, FixCard] {
+                assert_eq!(
+                    link.decide_proof("again".into(), &row, "b1", again),
+                    Err(LinkError::InvalidAction)
+                );
+            }
+            assert_eq!(link.client_mut().requests().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn only_the_latest_bundle_can_be_used_after_a_bad_or_stale_reply() {
+    for malformed in [true, false] {
+        let mut data = scenario();
+        let response = &mut data.responses[0].response;
+        response.status = ActionStatus::Stale;
+        if malformed {
+            response.result = Some(orch_contract::ActionResult::Goal {
+                goal_id: "G1".into(),
+            });
+        }
+        let mut link = failure(MockEngine::new(data).unwrap());
+        let old = link.snapshot().unwrap().todo.decide_now[0].clone();
+        let reply = link.act(&rerun(&old, "b1"));
+        if malformed {
+            assert_eq!(reply, Err(LinkError::Protocol));
+            assert!(link.snapshot().is_none());
+            link.connect().unwrap();
+        } else {
+            assert_eq!(reply.unwrap().status, ActionStatus::Stale);
+        }
+        let current = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(current.version, 2);
+        assert_eq!(link.failed_proof_id(&current), Some("b2"));
+        for row in [&old, &current] {
+            assert_eq!(
+                link.decide_proof("old".into(), row, "b1", FixCard),
+                Err(LinkError::InvalidAction)
+            );
+        }
+        assert_eq!(link.client_mut().requests().len(), 1);
+        assert_eq!(
+            link.decide_proof("new".into(), &current, "b2", FixCard)
+                .unwrap()
+                .status,
+            ActionStatus::Accepted
+        );
+        assert_eq!(link.client_mut().requests().len(), 2);
+    }
+}
+
+#[test]
+fn a_malformed_stale_reply_is_rejected_before_a_refresh_can_mask_it() {
+    let mut data = scenario();
+    let mut engine = data.snapshot.engine.clone();
+    engine.state = orch_contract::EngineState::Offline;
+    let rule = &mut data.responses[0];
+    rule.response.status = ActionStatus::Stale;
+    rule.response.result = Some(orch_contract::ActionResult::Goal {
+        goal_id: "G1".into(),
+    });
+    rule.events = vec![UxEventBody::EngineHealth { engine }];
+    let mut link = failure(MockEngine::new(data).unwrap());
+    let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+    assert_eq!(link.act(&rerun(&row, "b1")), Err(LinkError::Protocol));
+    assert_eq!(link.connect(), Err(LinkError::Offline));
+    assert_eq!(link.client_mut().requests().len(), 1);
 }
