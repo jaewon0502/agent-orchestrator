@@ -120,6 +120,40 @@ fn malformed_or_mismatched_responses_disconnect_without_acknowledgement() {
 }
 
 #[test]
+fn single_briefings_allow_empty_but_not_reversed_periods() {
+    let mut data = scenario("away");
+    data["queries"]["briefing"]["period_from"] = json!(50.0);
+    let mut link = connected(&data);
+    let report = link.briefing("B7").unwrap();
+    assert_eq!(report.period_from, report.period_to);
+    assert!(link.client_mut().requests().is_empty());
+
+    data["queries"]["briefing"]["period_from"] = json!(51.0);
+    let mut link = connected(&data);
+    assert_eq!(link.briefing("B7"), Err(LinkError::Protocol));
+    assert!(link.snapshot().is_none());
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn reversed_displayed_periods_cannot_acknowledge_or_start_landing() {
+    let mut link = connected(&landing());
+    let mut report = link.briefing("B7").unwrap();
+    report.period_from = report.period_to + 1.0;
+    assert_eq!(
+        link.mark_briefing_read("read".into(), &report),
+        Err(LinkError::InvalidAction)
+    );
+    assert_eq!(
+        link.request_landing("apply".into(), &report, LandingTarget::Main),
+        Err(LinkError::InvalidAction)
+    );
+    assert!(link.writable());
+    assert!(link.challenge().is_none());
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
 fn acknowledgement_uses_the_matching_row_and_rejects_ambiguous_rows() {
     let mut data = scenario("morning");
     let row = |id: &str, briefing: &str| {

@@ -98,8 +98,10 @@ fn only_the_current_completion_briefing_can_offer_a_merge_to_undo() {
             .filter(|s| s.action == Some(ActionKind::UndoLastMerge))
             .cloned(),
     );
+    let mut reversed = displayed.clone();
+    reversed.period_from = reversed.period_to + 1.0;
     for invalid in [
-        stale, other_goal, away, missing, wrong_kind, no_offer, ambiguous,
+        stale, other_goal, away, missing, wrong_kind, no_offer, ambiguous, reversed,
     ] {
         assert_eq!(
             link.request_undo_last_merge("invalid".into(), &invalid),
