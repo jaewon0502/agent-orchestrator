@@ -143,6 +143,29 @@ pub fn parse_control(files: &BTreeMap<String, String>) -> Result<ControlConfig, 
     } else {
         Vec::new()
     };
+    // A pin names an offering of its role (§32.2 `parser.pins`); checked only on routes and
+    // aliases that have no problem of their own, which leave the offerings unknown.
+    if !problems
+        .iter()
+        .any(|p| p.file == ROUTES || p.file == ALIASES)
+    {
+        for (role, id) in &policy.parser.pins {
+            let offered = resolved
+                .iter()
+                .find(|(r, _)| *r == role.as_str())
+                .is_some_and(|(_, items)| items.iter().any(|o| &o.id == id));
+            if !offered {
+                push(
+                    &mut problems,
+                    POLICY,
+                    At::Key(format!("parser.pins.{role}")),
+                    ProblemKind::PinNotInRole {
+                        offering: id.clone(),
+                    },
+                );
+            }
+        }
+    }
     let mut rubrics = BTreeMap::new();
     let prefix = format!("{RUBRIC_DIR}/");
     for (name, text) in files {
@@ -310,6 +333,72 @@ mod tests {
 
     fn file(name: &str, code: &'static str) -> (String, At, &'static str) {
         (name.to_string(), At::File, code)
+    }
+
+    fn pins(files: &mut BTreeMap<String, String>, pins: &str) {
+        files.insert(
+            POLICY.to_string(),
+            format!("[parser]\npins = {{ {pins} }}\n"),
+        );
+    }
+
+    fn pin_problems(problems: &[Problem]) -> Vec<(String, At, &'static str)> {
+        codes(problems)
+            .into_iter()
+            .filter(|(_, _, code)| *code == "pin_not_in_role")
+            .collect()
+    }
+
+    #[test]
+    fn a_pin_names_an_offering_of_its_role() {
+        let mut files = good(&routes(VERIFY_BOTH, ""));
+        pins(
+            &mut files,
+            "verify = \"agy.google_plan.gpro.none\", build = \"claude.claude_plan.opus.none\"",
+        );
+        let config = parse_control(&files).expect("each pin is an offering of its role");
+        assert_eq!(config.policy.parser.pins.len(), 2);
+
+        pins(
+            &mut files,
+            "build = \"agy.google_plan.gpro.none\", plan = \"claude.claude_plan.opus.none\", \
+             chore = \"claude.claude_plan.opus.high\"",
+        );
+        let problems = parse_control(&files).unwrap_err();
+        let at = |role: &str| At::Key(format!("parser.pins.{role}"));
+        assert_eq!(
+            codes(&problems),
+            vec![
+                (POLICY.to_string(), at("build"), "pin_not_in_role"),
+                (POLICY.to_string(), at("chore"), "pin_not_in_role"),
+            ]
+        );
+        assert!(matches!(
+            &problems[0].kind,
+            ProblemKind::PinNotInRole { offering } if offering == "agy.google_plan.gpro.none"
+        ));
+
+        // Routes or aliases with a problem leave the offerings unknown: no pin is checked.
+        let mut broken = files.clone();
+        broken.insert(
+            ROUTES.to_string(),
+            routes(VERIFY_BOTH, "[roles.bogus]\nofferings = []\n"),
+        );
+        let problems = parse_control(&broken).unwrap_err();
+        assert!(!problems.is_empty());
+        assert_eq!(pin_problems(&problems), vec![]);
+        let mut broken = files.clone();
+        broken.insert(
+            ALIASES.to_string(),
+            format!(
+                "{ALIASES_OK}[harness.claude.\"a b\"]\nmodel = \"m\"\nvendor = \"anthropic\"\n"
+            ),
+        );
+        let problems = parse_control(&broken).unwrap_err();
+        assert!(problems.iter().any(|p| p.file == ALIASES));
+        assert_eq!(pin_problems(&problems), vec![]);
+        broken.remove(ALIASES);
+        assert_eq!(pin_problems(&parse_control(&broken).unwrap_err()), vec![]);
     }
 
     #[test]

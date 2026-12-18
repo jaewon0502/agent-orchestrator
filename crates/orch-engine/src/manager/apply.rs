@@ -5,7 +5,8 @@
 //! [`plan`] reads the control folder against the last applied snapshot, as `orch policy diff`
 //! shows it. [`apply`] plans again and records the plan only when its hash is the one the
 //! person looked at: the snapshot, the offerings, the hosts and the event, in one
-//! transaction. An unchanged bundle records nothing.
+//! transaction. An unchanged bundle records nothing. [`act`] answers the screen's
+//! `control_apply` action with it.
 //!
 //! What the reference does after recording is not here: it loads the config again, checks R2
 //! again, copies the policy into the adapters, asks for an agy login check and sets up new
@@ -17,6 +18,7 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
+use orch_contract::{ActionParams, ActionRequest, ActionResponse, MessageKey};
 use orch_store::policy::{self as records, Host};
 use orch_store::routes::Offering as OfferingRow;
 use orch_store::{Connection, StoreError};
@@ -24,6 +26,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 
+use crate::control::{done, rejected};
 use crate::events::{self, EmitError, Level};
 use crate::policy::hosts::HostConfig;
 use crate::policy::schema::{self, At, Problem, ProblemKind};
@@ -248,9 +251,48 @@ fn host_order(files: &Files) -> Vec<String> {
     ids.into_iter().map(toml::Spanned::into_inner).collect()
 }
 
+/// Answers a `control_apply` action (DESIGN §27.5; the reference's `_op_policy_apply`) on the
+/// control folder `dir`. `None` for any other action. The request comes here after the confirm
+/// gate: `control_apply` always takes the human-only modal (§27.5, [`crate::human::confirm`]).
+///
+/// The answers are the reference's: `done` when the plan is recorded or is the bundle applied
+/// last (§27.5 gives the action no `result`), `rejected` with `conflict` when the folder's plan
+/// is no longer `plan_hash` (the files changed after the person looked), and `rejected` with
+/// `bad_request` when the bundle is refused. The refused bundle's problems are not in the
+/// answer: the reference put them in its sentence, and the contract has no keys for them yet.
+/// A request with a target is `bad_request` as well, since the action has none.
+///
+/// # Errors
+/// An unreadable folder or a database failure, for the socket to answer `internal`; nothing is
+/// recorded then.
+pub fn act(
+    conn: &mut Connection,
+    dir: &Path,
+    req: &ActionRequest,
+    now: f64,
+) -> Option<Result<ActionResponse, ApplyFailure>> {
+    let ActionParams::ControlApply { plan_hash } = &req.params else {
+        return None;
+    };
+    let id = req.request_id.clone();
+    if req.target.is_some() {
+        return Some(Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest)));
+    }
+    Some(match apply(conn, dir, plan_hash, now) {
+        Ok(_) => Ok(done(id)),
+        Err(ApplyFailure::Refused(_)) => {
+            Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest))
+        }
+        Err(ApplyFailure::Stale { .. }) => Ok(rejected(id, "conflict", MessageKey::ErrorConflict)),
+        Err(e) => Err(e),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orch_contract::ids::Kind;
+    use orch_contract::{ActionStatus, Expect, TargetRef};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -506,5 +548,97 @@ mod tests {
             ["0"]
         );
         assert_eq!(rows(&db, "SELECT count(*) || '' FROM events"), ["0"]);
+    }
+
+    fn control_apply(plan_hash: &str) -> ActionRequest {
+        let params = ActionParams::ControlApply {
+            plan_hash: plan_hash.to_string(),
+        };
+        ActionRequest {
+            request_id: "r1".to_string(),
+            action: params.action(),
+            item_id: None,
+            target: None,
+            params,
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        }
+    }
+
+    fn answer(r: &ActionResponse) -> (ActionStatus, Option<&str>) {
+        (r.status, r.error.as_ref().map(|e| e.code.as_str()))
+    }
+
+    #[test]
+    fn a_control_apply_answers_as_the_reference_does() {
+        let mut db = db();
+        let dir = folder("[hosts.mac]\nkind = 'mac'\n", ROUTES);
+        let hash = plan(&db, dir.path()).unwrap().hash;
+        let snapshots = |db: &Connection| rows(db, "SELECT count(*) || '' FROM policy_snapshots");
+
+        // The files changed after the person looked: nothing is recorded.
+        let r = act(&mut db, dir.path(), &control_apply(&"0".repeat(64)), 1.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer(&r), (ActionStatus::Rejected, Some("conflict")));
+        assert_eq!(r.error.unwrap().message.key, MessageKey::ErrorConflict);
+        assert_eq!(snapshots(&db), ["0"]);
+
+        // A request with a target: the action has none.
+        let mut aimed = control_apply(&hash);
+        aimed.target = Some(TargetRef::new(Kind::Card, "C00001").unwrap());
+        let r = act(&mut db, dir.path(), &aimed, 1.5).unwrap().unwrap();
+        assert_eq!(answer(&r), (ActionStatus::Rejected, Some("bad_request")));
+        assert_eq!(snapshots(&db), ["0"]);
+
+        let r = act(&mut db, dir.path(), &control_apply(&hash), 2.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer(&r), (ActionStatus::Done, None));
+        assert_eq!((r.request_id.as_str(), r.result.is_none()), ("r1", true));
+        assert_eq!(snapshots(&db), ["1"]);
+        // The same plan again is the bundle applied last: done, and nothing more recorded.
+        let r = act(&mut db, dir.path(), &control_apply(&hash), 3.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer(&r), (ActionStatus::Done, None));
+        assert_eq!(snapshots(&db), ["1"]);
+
+        let refused = folder("[hosts.mac]\nkind = 'mac'\n", "[roles.plan]\n");
+        let r = act(&mut db, refused.path(), &control_apply(&hash), 4.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer(&r), (ActionStatus::Rejected, Some("bad_request")));
+        assert_eq!(r.error.unwrap().message.key, MessageKey::ErrorBadRequest);
+        assert_eq!(snapshots(&db), ["1"]);
+
+        // Any other action is not this one's.
+        let mut other = control_apply(&hash);
+        other.params = ActionParams::Pause {
+            scope: "all".to_string(),
+            target: None,
+        };
+        assert!(act(&mut db, dir.path(), &other, 5.0).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_an_error_for_the_socket() {
+        let mut db = db();
+        let dir = folder("[hosts.mac]\nkind = 'mac'\n", ROUTES);
+        let hash = plan(&db, dir.path()).unwrap().hash;
+        // A folder it may not list is an error the reference lets out too.
+        let rubrics = dir.path().join("rubrics");
+        fs::set_permissions(&rubrics, fs::Permissions::from_mode(0o000)).unwrap();
+        let got = act(&mut db, dir.path(), &control_apply(&hash), 1.0).unwrap();
+        fs::set_permissions(&rubrics, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(got, Err(ApplyFailure::Io(_))), "{got:?}");
+        assert_eq!(
+            rows(&db, "SELECT count(*) || '' FROM policy_snapshots"),
+            ["0"]
+        );
     }
 }
