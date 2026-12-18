@@ -290,3 +290,98 @@ fn a_recheck_cannot_accept_a_request_and_report_an_error_at_once() {
         assert_eq!(link.client_mut().requests().len(), 1);
     }
 }
+
+fn rejects_detect(report: Value) {
+    // The message keys decode individually. Their role in this report is the error.
+    serde_json::from_value::<orch_contract::DetectReport>(report.clone()).unwrap();
+    let mut data = scenario();
+    data["queries"]["detect"] = report;
+    let mut link = connected(data);
+    assert_eq!(link.detect(), Err(LinkError::Protocol));
+    assert!(link.snapshot().is_none());
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn onboarding_examples_and_detection_only_blockers_remain_readable() {
+    for name in [
+        "onboard_no_cli",
+        "onboard_single_claude",
+        "onboard_two_clis",
+    ] {
+        let mut link = EngineLink::new(MockEngine::load(name).unwrap());
+        link.connect().unwrap();
+        link.detect().unwrap();
+        assert!(link.client_mut().requests().is_empty());
+    }
+
+    let mut data = scenario();
+    let report = &mut data["queries"]["detect"];
+    report["terminal"]["select_bypass"] = json!("onboard.select_bypass.shift_drag");
+    report["proposal"]["warnings"] = json!([{"key":"onboard.warn.version_untested",
+        "args":{"harness":"codex","min_version":"1.0"}}]);
+    report["blockers"] = json!([{"code":"agent_terminal",
+        "message":{"key":"onboard.check.agent_terminal"},
+        "fix":{"key":"onboard.fix.agent_terminal"}}]);
+    let mut link = connected(data);
+    link.detect().unwrap();
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn a_warning_cannot_replace_the_terminal_selection_hint() {
+    let mut report = scenario()["queries"]["detect"].take();
+    report["terminal"]["select_bypass"] = json!("onboard.warn.single_judge");
+    rejects_detect(report);
+}
+
+#[test]
+fn every_proposal_warning_needs_a_warning_key_and_its_arguments() {
+    for invalid in [
+        json!({"key":"onboard.fix.no_cli"}),
+        json!({"key":"onboard.warn.version_untested","args":{"harness":"codex"}}),
+        json!({"key":"onboard.warn.single_judge","args":{"extra":1}}),
+        json!({"key":"onboard.warn.single_judge",
+            "text_args":{"extra":{"text":"note","origin":"human","tainted":false}}}),
+    ] {
+        let mut report = scenario()["queries"]["detect"].take();
+        report["proposal"]["warnings"] = json!([{"key":"onboard.warn.single_judge"}, invalid]);
+        rejects_detect(report);
+    }
+}
+
+#[test]
+fn blocker_messages_and_fixes_must_describe_the_same_problem() {
+    let blocker = json!({"code":"no_cli","message":{"key":"onboard.check.no_cli"},
+        "fix":{"key":"onboard.fix.no_cli"}});
+    let mut report = scenario()["queries"]["detect"].take();
+    report["blockers"] = json!([blocker, {"code":"git_missing",
+        "message":{"key":"onboard.check.git_missing","args":{"min_version":"2.4"}},
+        "fix":{"key":"onboard.fix.git_missing","args":{"min_version":"2.4"}}}]);
+    for (field, key) in [
+        ("message", "onboard.check.agent_terminal"),
+        ("fix", "onboard.fix.agent_terminal"),
+    ] {
+        let mut bad = report.clone();
+        bad["blockers"][0][field]["key"] = json!(key);
+        rejects_detect(bad);
+    }
+    let mut valid = scenario();
+    valid["queries"]["detect"] = report.clone();
+    connected(valid).detect().unwrap();
+    for (field, invalid) in [
+        ("code", json!("no_cli")),
+        (
+            "fix",
+            json!({"key":"onboard.fix.git_missing","args":{"min_version":"2.5"}}),
+        ),
+    ] {
+        let mut bad = report.clone();
+        bad["blockers"][1][field] = invalid;
+        rejects_detect(bad);
+    }
+    for field in ["message", "fix"] {
+        report["blockers"][1][field]["args"] = json!({});
+    }
+    rejects_detect(report);
+}

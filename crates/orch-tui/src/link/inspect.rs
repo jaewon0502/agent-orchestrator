@@ -2,7 +2,7 @@
 use super::{EngineLink, LinkError};
 use orch_client::EngineClient;
 use orch_contract::{
-    ActionParams, ActionResponse, ActionResult, ActionStatus, CliDetect, DetectReport,
+    ActionParams, ActionResponse, ActionResult, ActionStatus, CliDetect, DetectReport, MessageRef,
     OrchestrationView,
 };
 use serde_json::json;
@@ -15,11 +15,41 @@ pub(super) fn valid_cli(cli: &CliDetect) -> bool {
     valid_harness(&cli.harness) && cli.model_tiers.is_none_or(|n| n >= 0)
 }
 
+// Onboarding messages have engine-provided scalar arguments only (§27.10).
+fn valid_notice(message: &MessageRef) -> bool {
+    message.text_args.is_empty()
+        && message
+            .args
+            .keys()
+            .map(String::as_str)
+            .eq(message.key.args().iter().copied())
+}
+
+fn valid_detect_messages(report: &DetectReport) -> bool {
+    report
+        .terminal
+        .select_bypass
+        .as_str()
+        .starts_with("onboard.select_bypass.")
+        && report.proposal.warnings.iter().all(|warning| {
+            warning.key.as_str().starts_with("onboard.warn.") && valid_notice(warning)
+        })
+        && report.blockers.iter().all(|blocker| {
+            let code = Some(blocker.code.as_str());
+            blocker.message.key.as_str().strip_prefix("onboard.check.") == code
+                && blocker.fix.key.as_str().strip_prefix("onboard.fix.") == code
+                && valid_notice(&blocker.message)
+                && valid_notice(&blocker.fix)
+                && blocker.message.args == blocker.fix.args
+        })
+}
+
 impl<C: EngineClient> EngineLink<C> {
     pub fn detect(&mut self) -> Result<DetectReport, LinkError> {
         let reply = self.query("detect", &json!({}))?;
         if let Ok(report) = serde_json::from_value::<DetectReport>(reply)
             && report.clis.iter().all(valid_cli)
+            && valid_detect_messages(&report)
             && report.folder.dirty_files.is_none_or(|n| n >= 0)
             && report.docker.memory_gib.is_none_or(|n| n >= 0.0)
             && (0..=100).contains(&report.proposal.human_reserve_pct)
