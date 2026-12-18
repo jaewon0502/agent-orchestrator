@@ -167,10 +167,30 @@ fn with_current<T: PartialOrd + Copy>(steps: &[T], current: T) -> Vec<T> {
     all
 }
 
-/// `value.percent` takes a whole percent.
-#[allow(clippy::cast_possible_truncation)]
+/// `value.percent` takes a whole percent when `share * 100` is exact, and otherwise shifts the
+/// decimal point by two places so fractional shares stay distinct from nearby whole steps.
 fn percent(share: f64) -> Scalar {
-    Scalar::Int((share * 100.0).round() as i64)
+    let text = share.abs().to_string();
+    let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
+    let mut digits = String::with_capacity(int.len() + 2);
+    digits.push_str(int);
+    let mut frac_chars = frac.chars();
+    digits.push(frac_chars.next().unwrap_or('0'));
+    digits.push(frac_chars.next().unwrap_or('0'));
+    let rest = frac_chars.as_str().trim_end_matches('0');
+    let Ok(whole) = digits.parse::<i64>() else {
+        return Scalar::Str(share.to_string());
+    };
+    let sign = if share.is_sign_negative() && share != 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    if rest.is_empty() {
+        Scalar::Int(if sign.is_empty() { whole } else { -whole })
+    } else {
+        Scalar::Str(format!("{sign}{whole}.{rest}"))
+    }
 }
 
 fn vendor_label(vendor: &str) -> Option<MessageKey> {
@@ -1421,5 +1441,60 @@ mod tests {
             let name = serde_json::to_value(setting_label(row.key)).unwrap();
             assert_eq!(name, format!("setting.{}", row.key.as_str()));
         }
+    }
+
+    #[test]
+    fn fractional_verify_share_keeps_a_distinct_label_from_nearby_whole_steps() {
+        let mut p = Policy::default();
+        p.quality.verify_share_target = 0.704;
+        let inputs = SettingsInputs {
+            policy: &p,
+            roles: &[],
+            vendors: &[],
+        };
+        let row = setting_rows(&inputs)
+            .into_iter()
+            .find(|r| r.key == SettingKey::VerifyShareTarget)
+            .unwrap();
+        assert_eq!(row.value, Scalar::Float(0.704));
+        let labels: Vec<(&Scalar, &Scalar)> = row
+            .options
+            .iter()
+            .map(|o| {
+                assert_eq!(o.label.key, MessageKey::ValuePercent);
+                (&o.value, &o.label.args["value"])
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                (&Scalar::Float(0.5), &Scalar::Int(50)),
+                (&Scalar::Float(0.6), &Scalar::Int(60)),
+                (&Scalar::Float(0.7), &Scalar::Int(70)),
+                (&Scalar::Float(0.704), &Scalar::Str("70.4".into())),
+                (&Scalar::Float(0.8), &Scalar::Int(80)),
+            ]
+        );
+        for value in [0.7, 0.704] {
+            let params = ActionParams::SettingsSet {
+                key: SettingKey::VerifyShareTarget,
+                value: Scalar::Float(value),
+            };
+            assert_eq!(setting_change(&inputs, &params), SettingChange::Neutral);
+        }
+        assert_eq!(
+            setting_change(
+                &inputs,
+                &ActionParams::SettingsSet {
+                    key: SettingKey::VerifyShareTarget,
+                    value: Scalar::Float(0.705),
+                }
+            ),
+            SettingChange::Weakens
+        );
+        assert_eq!(percent(0.57), Scalar::Int(57));
+        assert_eq!(percent(0.7005), Scalar::Str("70.05".into()));
+        assert_eq!(percent(0.005), Scalar::Str("0.5".into()));
+        assert_eq!(percent(1.0), Scalar::Int(100));
     }
 }

@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +38,7 @@ use super::apply::{Applied, ApplyFailure, apply, plan};
 use crate::control::{done, rejected};
 use crate::policy::edit;
 use crate::policy::snapshot::bundle_hash;
-use crate::uxview::settings::{SettingsInputs, refusal};
+use crate::uxview::settings::{SettingsInputs, refusal, setting_rows};
 
 const POLICY: &str = "policy.toml";
 /// The start of the name of the file beside `policy.toml` while it is replaced; the process id
@@ -149,12 +149,67 @@ fn write_then_rename(mut file: File, text: &str, new: &Path, path: &Path) -> io:
     fs::rename(new, path)
 }
 
+/// Reads `path` as a regular file without following a link, so a link swapped in after the
+/// plan is treated as a conflict rather than followed or replaced.
+enum CurrentPolicy {
+    Text(String),
+    Conflict,
+}
+
+fn read_current(path: &Path) -> io::Result<CurrentPolicy> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) => {
+            return Ok(CurrentPolicy::Conflict);
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if meta.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+    }
+    if !meta.is_file() {
+        return Ok(CurrentPolicy::Conflict);
+    }
+    let mut text = String::new();
+    match file.read_to_string(&mut text) {
+        Ok(_) => Ok(CurrentPolicy::Text(text)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(CurrentPolicy::Conflict),
+        Err(e) => Err(e),
+    }
+}
+
 /// Puts `old` back in `path` when it still holds `ours`.
 fn put_back(path: &Path, ours: &str, old: &str) -> io::Result<()> {
-    if fs::read_to_string(path)? == ours {
+    if matches!(read_current(path)?, CurrentPolicy::Text(text) if text == ours) {
         replace(path, old)?;
     }
     Ok(())
+}
+
+/// Whether `params` asks for the value already in force in `inputs`, regardless of how the
+/// TOML file spells it (single vs double quotes, omitted default, multi-line array layout).
+fn already_applied(inputs: &SettingsInputs<'_>, params: &ActionParams) -> bool {
+    let rows = setting_rows(inputs);
+    match params {
+        ActionParams::SettingsSet { key, value } => rows
+            .iter()
+            .find(|r| r.key == *key)
+            .is_some_and(|r| r.value == *value),
+        ActionParams::SettingsSetList { key, values } => rows
+            .iter()
+            .find(|r| r.key == *key)
+            .is_some_and(|r| r.list == *values),
+        ActionParams::SettingsPin { role, offering_id } => rows
+            .iter()
+            .find(|r| r.key == SettingKey::ParserPins)
+            .is_some_and(|r| r.map.get(role) == offering_id.as_ref()),
+        _ => false,
+    }
 }
 
 /// The answer to the apply of the written file: `done` when it is recorded, and as
@@ -282,6 +337,9 @@ fn stage(
     let Some(place) = place else {
         return bad(id);
     };
+    if already_applied(&inputs, &req.params) {
+        return Ok(Next::answer(done(id)));
+    }
     let old = before.files.get(POLICY).cloned().unwrap_or_default();
     let tables: Vec<&str> = place.tables.iter().map(String::as_str).collect();
     let Ok(edited) = edit::set_in(&old, &tables, &place.key, place.value.as_ref()) else {
@@ -318,11 +376,10 @@ fn write(
         new,
     } = staged;
     let path = dir.join(POLICY);
-    // Saved since the plan, or taken away: theirs stays, and nothing is applied.
-    match fs::read_to_string(&path) {
-        Ok(text) if text == old => {}
-        Ok(_) => return Ok(conflict(id)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(conflict(id)),
+    // Saved since the plan, taken away, or swapped for a link: theirs stays, and nothing is applied.
+    match read_current(&path) {
+        Ok(CurrentPolicy::Text(text)) if text == old => {}
+        Ok(CurrentPolicy::Text(_) | CurrentPolicy::Conflict) => return Ok(conflict(id)),
         Err(e) => return Err(ApplyFailure::Io(e)),
     }
     replace(&path, &new).map_err(ApplyFailure::Io)?;
@@ -1058,5 +1115,126 @@ mod tests {
                 vec!["2".to_string()]
             )
         );
+    }
+
+    #[test]
+    fn reselecting_an_applied_value_leaves_the_file_and_snapshots_untouched() {
+        for (ui_line, ask, expect_rewrite, want_snaps) in [
+            ("locale = 'ko' # retain\n", "ko", false, vec!["1"]),
+            ("locale = \"ko\" # retain\n", "ko", false, vec!["1"]),
+            ("", "auto", false, vec!["1"]),
+            ("locale = 'ko'\n", "en", true, vec!["2"]),
+        ] {
+            let mut db = db();
+            let policy = TEMPLATE.replace("[ui]\n", &format!("[ui]\n{ui_line}"));
+            let dir = applied_with(&mut db, &policy);
+            let req = request(SettingKey::UiLocale, Scalar::Str(ask.into()));
+            assert_eq!(run(&mut db, dir.path(), &req), DONE, "{ui_line:?} -> {ask}");
+            assert_eq!(snapshots(&db), want_snaps, "{ui_line:?} -> {ask}");
+            if expect_rewrite {
+                assert_ne!(text(dir.path()), policy);
+                assert_eq!(
+                    plan(&db, dir.path()).unwrap().config.policy.ui.locale,
+                    crate::policy::schema::LocaleSetting::En
+                );
+            } else {
+                assert_eq!(text(dir.path()), policy, "{ui_line:?} -> {ask}");
+            }
+        }
+    }
+
+    #[test]
+    fn interior_array_comments_are_preserved_or_refused() {
+        let with_comment = TEMPLATE.replace(
+            "[quota]\n",
+            "[quota]\nsave_order = [\n  \"google\", # keep me\n  \"anthropic\",\n] # after array\n",
+        );
+        let list_req = |values: &[&str]| ActionRequest {
+            request_id: "r1".into(),
+            action: orch_contract::ActionKind::SettingsSetList,
+            item_id: None,
+            target: None,
+            params: ActionParams::SettingsSetList {
+                key: SettingKey::QuotaSaveOrder,
+                values: values.iter().map(|s| (*s).to_string()).collect(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        let refused = (ActionStatus::Rejected, Some("refused".to_string()));
+
+        // Same order: Done, original bytes and single snapshot kept.
+        let mut db1 = db();
+        let dir1 = applied_with(&mut db1, &with_comment);
+        assert_eq!(
+            run(&mut db1, dir1.path(), &list_req(&["google", "anthropic"])),
+            DONE
+        );
+        assert_eq!(text(dir1.path()), with_comment);
+        assert_eq!(snapshots(&db1), ["1"]);
+
+        // Reversed order with an interior comment: refused, file and DB untouched.
+        let mut db2 = db();
+        let dir2 = applied_with(&mut db2, &with_comment);
+        assert_eq!(
+            run(&mut db2, dir2.path(), &list_req(&["anthropic", "google"])),
+            refused
+        );
+        assert_eq!(text(dir2.path()), with_comment);
+        assert_eq!(snapshots(&db2), ["1"]);
+
+        // Without interior comments (trailing outside comment only): applied and outer comment kept.
+        let without_interior = TEMPLATE.replace(
+            "[quota]\n",
+            "[quota]\nsave_order = [\"google\", \"anthropic\"] # after array\n",
+        );
+        let mut db3 = db();
+        let dir3 = applied_with(&mut db3, &without_interior);
+        assert_eq!(
+            run(&mut db3, dir3.path(), &list_req(&["anthropic", "google"])),
+            DONE
+        );
+        assert!(text(dir3.path()).contains("# after array"));
+        assert_eq!(snapshots(&db3), ["2"]);
+        assert_eq!(
+            plan(&db3, dir3.path())
+                .unwrap()
+                .config
+                .policy
+                .quota
+                .save_order,
+            ["anthropic", "google"]
+        );
+    }
+
+    #[test]
+    fn a_symlink_swapped_in_before_write_is_a_conflict() {
+        let mut db = db();
+        let dir = applied(&mut db);
+        let path = dir.path().join(POLICY);
+        let target = dir.path().join("outside.toml");
+        fs::write(&target, TEMPLATE).unwrap();
+        let s = staged(
+            &db,
+            dir.path(),
+            SettingKey::HumanReservePct,
+            Scalar::Int(30),
+        );
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let r = write(&mut db, dir.path(), s, 9.0).unwrap();
+        assert_eq!(code(&r), (ActionStatus::Rejected, Some("conflict")));
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(read(&target), TEMPLATE);
+        assert_eq!(snapshots(&db), ["1"]);
     }
 }

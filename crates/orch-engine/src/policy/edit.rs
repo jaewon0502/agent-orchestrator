@@ -178,6 +178,11 @@ fn in_place(text: &str, tables: &[&str], key: &str, value: Option<&Value>) -> Op
     let table = table?;
     let value = match (entry(entries, key), value) {
         (Some((_, v)), Some(value)) => {
+            // Replacing a multi-line value (such as an array) that holds an interior `#`
+            // comment would drop that comment: fall back so the caller sees `kept_layout = false`.
+            if has_toml_comment(&text[v.span()]) {
+                return None;
+            }
             let mut out = text.to_owned();
             out.replace_range(v.span(), &value.to_string());
             return Some(out);
@@ -201,6 +206,65 @@ fn in_place(text: &str, tables: &[&str], key: &str, value: Option<&Value>) -> Op
         }
     }
     Some(out)
+}
+
+/// Whether `slice` (a TOML value span) contains a `#` comment outside any TOML string literal.
+fn has_toml_comment(slice: &str) -> bool {
+    let b = slice.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'#' => return true,
+            b'"' if b[i..].starts_with(b"\"\"\"") => {
+                i += 3;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 2;
+                    } else if b[i..].starts_with(b"\"\"\"") {
+                        i += 3;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' if b[i..].starts_with(b"'''") => {
+                i += 3;
+                while i < b.len() {
+                    if b[i..].starts_with(b"'''") {
+                        i += 3;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 2;
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// `text` without the line of the key at `key` and its value at `value`, when nothing but a
