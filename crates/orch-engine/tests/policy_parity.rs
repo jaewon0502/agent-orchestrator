@@ -1407,6 +1407,22 @@ fn folders(root: &Path, restore: &mut Restore) -> Vec<Folder> {
         false,
         None,
     );
+    // pathlib keeps a leading `//` (POSIX leaves its meaning to the system) and makes three
+    // or more one `/`: the folder's name in the problem is the same.
+    let missing = root.join("missing");
+    let missing = missing.to_str().expect("a UTF-8 temporary path");
+    add(
+        "missing, from //",
+        format!("/{missing}").into(),
+        false,
+        None,
+    );
+    add(
+        "missing, from ///",
+        format!("//{missing}").into(),
+        false,
+        None,
+    );
     add("through a file", good.join("policy.toml/sub"), false, None);
     put(&root.join("plain"), "", 0o644);
     add("a file", root.join("plain"), false, None);
