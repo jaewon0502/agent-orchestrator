@@ -62,7 +62,9 @@ fn norm(s: &str) -> String {
 }
 
 fn parts(s: &str) -> Vec<&str> {
-    s.split(['-', '@', '/', ':'])
+    // `.` and `_` separate parts too (the reference splits on `-@/:` only), so one version
+    // spelled "x-4.5", "x_4_5" or "x-4-5" is one model to the merge gate.
+    s.split(['-', '@', '/', ':', '.', '_'])
         .filter(|p| !p.is_empty())
         .collect()
 }
@@ -81,8 +83,10 @@ pub fn lacks_cross_verifier(worker: &Offering, verifiers: &[Offering]) -> bool {
 ///
 /// One name being the other plus a `-` or `@` suffix is the same model ("x-4-5" and
 /// "x-4-5-20251101"), and so is a CLI alias found as whole name parts in a served id
-/// ("sonnet" and "claude-sonnet-5-20260101"). Erring this way can only downgrade a verdict
-/// to same-model, never fake diversity.
+/// ("sonnet" and "claude-sonnet-5-20260101"), and so are two names with the same parts
+/// ("x-4.5" and "x-4-5"). Erring this way can only downgrade a verdict to same-model, never
+/// fake diversity: a PASS from the worker's own model under another spelling stays
+/// same-model and cannot open the merge gate.
 #[must_use]
 pub fn same_model(a: &str, b: &str) -> bool {
     let (x, y) = (norm(a), norm(b));
@@ -105,7 +109,9 @@ pub fn same_model(a: &str, b: &str) -> bool {
     }
     let (s, l) = (parts(short), parts(long));
     let n = s.len();
-    0 < n && n < l.len() && l.windows(n).any(|w| w == s.as_slice())
+    // The reference needs strictly fewer parts; equal parts are one name spelled with other
+    // separators.
+    0 < n && n <= l.len() && l.windows(n).any(|w| w == s.as_slice())
 }
 
 /// The diversity of a verdict from (vendor, model) of the build and of the verifier
@@ -289,6 +295,20 @@ mod tests {
         assert!(!same_model("x-4", "x-45"));
         assert_eq!(
             diversity(("anthropic", "opus"), ("google", "opus-2026")),
+            Diversity::SameModelFresh
+        );
+    }
+
+    #[test]
+    fn one_version_spelled_two_ways_is_the_same_model() {
+        assert!(same_model("x-4.5", "x-4-5"));
+        assert!(same_model("x_4_5", "X-4-5"));
+        assert!(same_model("x-4.5", "x-4-5-20251101"));
+        assert!(same_model("x-4-5", "x/4:5"));
+        assert!(!same_model("x-4.5", "x-45"));
+        // The merge gate then cannot count a PASS from the worker's own model as another's.
+        assert_eq!(
+            diversity(("anthropic", "x-4.5"), ("google", "x-4-5")),
             Diversity::SameModelFresh
         );
     }

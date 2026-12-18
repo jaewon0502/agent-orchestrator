@@ -1,5 +1,9 @@
-//! One bounded, read-only transaction on the human socket (DESIGN §27.12).
-//! No subscription, lease or action, including when the peer grants those rights.
+//! Human socket transport (DESIGN §27.12). The one-shot read-only paths do not
+//! subscribe, hold a lease or act, including when the peer grants those rights.
+mod json;
+mod live;
+mod stream;
+pub use live::SocketClient;
 
 use crate::ClientError;
 use orch_contract::{CONTRACT_VERSION, DisplayText, MessageRef, Snapshot};
@@ -33,9 +37,19 @@ const VERSION: u8 = 1;
 /// strings never become error messages.
 pub fn read_snapshot(path: &Path) -> Result<Snapshot, ClientError> {
     let deadline = Instant::now() + TIMEOUT;
+    let (mut stream, hello) = handshake(path, deadline)?;
+    snapshot(&mut stream, &hello, deadline)
+}
+
+fn handshake(path: &Path, deadline: Instant) -> Result<(UnixStream, Hello), ClientError> {
     let mut stream = connect(path, deadline).map_err(offline)?;
+    let hello = greet(&mut stream, deadline)?;
+    Ok((stream, hello))
+}
+
+fn greet(stream: &mut UnixStream, deadline: Instant) -> Result<Hello, ClientError> {
     let hello: Hello = request(
-        &mut stream,
+        stream,
         deadline,
         "hello",
         "ux_hello",
@@ -44,12 +58,49 @@ pub fn read_snapshot(path: &Path) -> Result<Snapshot, ClientError> {
     if hello.protocol != VERSION
         || crate::major(&hello.contract_version).is_none()
         || hello.contract_match != (hello.contract_version == CONTRACT_VERSION)
-        || !matches!(hello.level.as_str(), "readonly" | "stop_only" | "operate")
     {
         return Err(protocol());
     }
+    Ok(hello)
+}
+
+// A stale socket from an exited manager is equivalent to an absent one.
+// After connecting, even a timeout or bad handshake must not authorize a
+// local read behind a running manager's back.
+pub(crate) fn status_snapshot(path: &Path) -> Result<Option<Snapshot>, ClientError> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut stream = match connect(path, deadline) {
+        Ok(stream) => stream,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(offline(e)),
+    };
+    let hello = greet(&mut stream, deadline)?;
+    snapshot(&mut stream, &hello, deadline).map(Some)
+}
+
+pub(crate) fn stop(
+    path: &Path,
+    request: &orch_contract::ActionRequest,
+) -> Result<orch_contract::ActionResponse, ClientError> {
+    let deadline = Instant::now() + TIMEOUT;
+    let (mut stream, hello) = handshake(path, deadline)?;
+    live::act(&mut stream, deadline, &hello, request)
+}
+
+fn snapshot(
+    stream: &mut UnixStream,
+    hello: &Hello,
+    deadline: Instant,
+) -> Result<Snapshot, ClientError> {
     let snapshot: Snapshot = request(
-        &mut stream,
+        stream,
         deadline,
         "snapshot",
         "ux_query",
@@ -65,8 +116,20 @@ pub fn read_snapshot(path: &Path) -> Result<Snapshot, ClientError> {
     Ok(snapshot)
 }
 
+/// P0 has no UX handshake. This is an explicit, separate read-only protocol,
+/// never a retry after the resident endpoint has refused a request.
+pub(crate) fn read_p0_status<T: DeserializeOwned>(path: &Path) -> Result<T, ClientError> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut stream = connect(path, deadline).map_err(offline)?;
+    request(&mut stream, deadline, "status", "status", json!({}))
+}
+
 fn protocol() -> ClientError {
     ClientError::Protocol("invalid human socket response".into())
+}
+
+fn lease_conflict() -> ClientError {
+    ClientError::Offline("lease unavailable".into())
 }
 
 fn offline(error: io::Error) -> ClientError {
@@ -95,7 +158,11 @@ fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-fn ready(stream: &impl std::os::fd::AsFd, flags: PollFlags, deadline: Instant) -> io::Result<()> {
+pub(crate) fn ready(
+    stream: &impl std::os::fd::AsFd,
+    flags: PollFlags,
+    deadline: Instant,
+) -> io::Result<()> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -124,7 +191,23 @@ fn request<T: DeserializeOwned>(
     op: &str,
     args: Value,
 ) -> Result<T, ClientError> {
+    write_request(stream, deadline, id, op, args)?;
+    decode(&read_reply(stream, deadline)?, id)
+}
+
+fn write_request(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    id: &str,
+    op: &str,
+    args: Value,
+) -> Result<(), ClientError> {
     let outgoing = format!("{}\n", json!({"v": VERSION, "id":id, "op":op, "args":args}));
+    if outgoing.len() > MAX_LINE {
+        return Err(ClientError::Protocol(
+            "human socket request too large".into(),
+        ));
+    }
     let mut remaining = outgoing.as_bytes();
     while !remaining.is_empty() {
         ready(stream, PollFlags::OUT, deadline).map_err(offline)?;
@@ -133,8 +216,8 @@ fn request<T: DeserializeOwned>(
             Ok(n) => remaining = &remaining[n..],
             Err(e) if retry(&e) => continue,
             Err(e) => {
-                // A full accept queue can send a refusal and close before hello is
-                // written. Only accept a pre-request refusal, never a success.
+                // An early refusal may be waiting even after a write failure.
+                // Never allow the offline stop path after a denial.
                 if op == "ux_hello"
                     && matches!(
                         e.kind(),
@@ -150,7 +233,8 @@ fn request<T: DeserializeOwned>(
             }
         }
     }
-    decode(&read_reply(stream, deadline)?, id)
+
+    Ok(())
 }
 
 fn read_reply(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, ClientError> {
@@ -180,13 +264,36 @@ fn read_reply(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, Cli
     Err(protocol())
 }
 
+/// Permissions granted to this terminal by the human socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketAccess {
+    /// Only the snapshot is available.
+    ReadOnly,
+    /// Snapshot, stream and emergency stop only.
+    StopOnly,
+    /// Normal screen access, subject to contract compatibility.
+    Operate,
+}
+
+impl<'de> Deserialize<'de> for SocketAccess {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // The hello level is a string. A tagged object must never grant access.
+        match String::deserialize(d)?.as_str() {
+            "readonly" => Ok(Self::ReadOnly),
+            "stop_only" => Ok(Self::StopOnly),
+            "operate" => Ok(Self::Operate),
+            _ => Err(serde::de::Error::custom("invalid human socket level")),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hello {
     protocol: u8,
     contract_version: String,
     contract_match: bool,
-    level: String,
+    level: SocketAccess,
     #[serde(rename = "reason")]
     _reason: String,
     #[serde(rename = "agent")]
@@ -207,17 +314,26 @@ struct Reply<T> {
     v: u8,
     id: String,
     ok: bool,
-    #[serde(default, deserialize_with = "object")]
+    #[serde(default, deserialize_with = "present")]
     result: Option<T>,
-    #[serde(default, deserialize_with = "object")]
-    error: Option<Refusal>,
+    #[serde(default, deserialize_with = "present")]
+    error: Option<Object<Refusal>>,
 }
+
+// A present null must fail deserialization, not become an absent field.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
+struct Object<T>(#[serde(deserialize_with = "object")] T);
 
 // Require an object when the field is present: null or a positional struct
 // (a sequence of field values) is not a valid payload.
-fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
     struct Object<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
         type Value = T;
@@ -229,10 +345,13 @@ fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
         }
     }
     d.deserialize_map(Object(std::marker::PhantomData))
-        .map(Some)
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, ClientError> {
+    envelope::<Object<T>>(bytes, expected_id).map(|result| result.0)
+}
+
+fn envelope<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, ClientError> {
     // Decode directly into the contract. Going through serde_json::Value
     // first would silently discard duplicate fields and duplicate map keys.
     if !bytes.trim_ascii_start().starts_with(b"{") {
@@ -245,11 +364,16 @@ fn decode<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, Cli
     }
     match (reply.ok, reply.result, reply.error) {
         (true, Some(data), None) => Ok(data),
-        (false, None, Some(err)) => Err(match err.code.as_str() {
+        (false, None, Some(Object(err))) => Err(match err.code.as_str() {
             "busy" => ClientError::Offline(ClientError::BUSY_REASON.into()),
             "too_large" => ClientError::ResponseTooLarge,
             "internal" => ClientError::ServerInternal,
-            "not_found" => ClientError::UnknownQuery("snapshot".into()),
+            "conflict" if expected_id == "subscribe" || expected_id.starts_with("lease-") => {
+                lease_conflict()
+            }
+            "not_found" if orch_contract::QUERIES.contains(&expected_id) => {
+                ClientError::UnknownQuery(expected_id.into())
+            }
             "denied" => ClientError::AccessDenied,
             _ => protocol(),
         }),
@@ -258,7 +382,7 @@ fn decode<T: DeserializeOwned>(bytes: &[u8], expected_id: &str) -> Result<T, Cli
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         io::{BufRead, BufReader},
@@ -267,14 +391,14 @@ mod tests {
         thread,
     };
 
-    fn hello() -> Value {
+    pub(crate) fn hello() -> Value {
         json!({"v":1,"id":"hello","ok":true,"result":{
             "protocol":1,"contract_version":CONTRACT_VERSION,"contract_match":true,
             "level":"readonly","reason":"test"
         }})
     }
 
-    fn snapshot() -> Value {
+    pub(crate) fn snapshot() -> Value {
         json!({"v":1,"id":"snapshot","ok":true,"result":{
             "contract_version":CONTRACT_VERSION,"run_id":"r","seq":3,"at":42.0,
             "modes":{"run_mode":"foreground","judge_diversity":"cross_vendor",
@@ -291,6 +415,28 @@ mod tests {
             "limits":[],"places":[],"goals":[],"cards":[],"todo":{"decide_now":[],"fyi":[]},
             "phase0":[],"recovery":null,"banners":[],"unread_briefings":0
         }})
+    }
+
+    // Close `peer` and wait until `stream` sees the hang-up. A test spawning a
+    // child at that moment hands it a copy of every descriptor until exec, so
+    // the socket can outlive the drop; meanwhile a write still succeeds and the
+    // client reads the queued reply as if the request had been answered.
+    fn hang_up(peer: UnixStream, stream: &UnixStream) {
+        drop(peer);
+        let deadline = Instant::now() + TIMEOUT;
+        let now = Timespec::try_from(Duration::ZERO).unwrap();
+        loop {
+            let mut fds = [PollFd::new(stream, PollFlags::IN)];
+            match poll(&mut fds, Some(&now)) {
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(err) => panic!("poll: {err}"),
+            }
+            if fds[0].revents().contains(PollFlags::HUP) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the peer never hung up");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     // A real listener exercises the connect path. Assert the complete request
@@ -414,6 +560,24 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_never_subscribes_even_with_operate_access() {
+        let mut reply = hello();
+        for level in ["readonly", "operate", "stop_only"] {
+            reply["result"]["level"] = json!(level);
+            serve(&[format!("{reply}\n"), format!("{}\n", snapshot())]).unwrap();
+        }
+        for level in [
+            json!("invalid"),
+            json!({"operate": null}),
+            json!({"stop_only": null}),
+            json!({"readonly": null}),
+        ] {
+            reply["result"]["level"] = level;
+            assert_eq!(serve(&[format!("{reply}\n")]).unwrap_err(), protocol());
+        }
+    }
+
+    #[test]
     fn busy_is_offline_and_untrusted_error_text_is_not_displayed() {
         let busy = br#"{"v":1,"id":"-","ok":false,"error":{"code":"busy","message":{"key":"error.busy","args":{"path":"sensitive"}}}}"#;
         let Err(err @ ClientError::Offline(_)) = decode::<Hello>(busy, "hello") else {
@@ -433,7 +597,7 @@ mod tests {
             let (mut stream, mut peer) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
             writeln!(peer, "{line}").unwrap();
-            drop(peer);
+            hang_up(peer, &stream);
             let Err(err) = request::<Hello>(
                 &mut stream,
                 Instant::now() + TIMEOUT,
@@ -460,7 +624,7 @@ mod tests {
         let (mut stream, mut peer) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
         writeln!(peer, "{denied}").unwrap();
-        drop(peer);
+        hang_up(peer, &stream);
         let err = request::<Hello>(
             &mut stream,
             Instant::now() + TIMEOUT,
@@ -488,6 +652,29 @@ mod tests {
             let reply = serve(&[format!("{}\n", hello()), format!("{line}\n")]);
             assert_eq!(reply.unwrap_err(), expected);
         }
+    }
+
+    #[test]
+    fn an_early_denial_is_final_even_when_hello_cannot_be_written() {
+        let denied = json!({"v":1,"id":"-","ok":false,"error":{
+            "code":"denied","message":{"key":"error.denied","args":{"reason":"sensitive"}}
+        }});
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        writeln!(peer, "{denied}").unwrap();
+        hang_up(peer, &stream);
+        let Err(ClientError::AccessDenied) = greet(&mut stream, Instant::now() + TIMEOUT) else {
+            panic!("a wire denial must not authorize the offline stop path")
+        };
+    }
+
+    #[test]
+    fn a_snapshot_conflict_is_not_a_lease_conflict() {
+        let bytes = br#"{"v":1,"id":"snapshot","ok":false,"error":{"code":"conflict","message":{"key":"error.conflict"}}}"#;
+        assert_eq!(
+            decode::<Snapshot>(bytes, "snapshot").unwrap_err(),
+            protocol()
+        );
     }
 
     #[test]
