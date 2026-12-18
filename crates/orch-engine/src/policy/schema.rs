@@ -47,7 +47,7 @@ pub const ALIASES: &str = "aliases.toml";
 /// The four TOML files of a control bundle, in the order they are checked.
 pub const TOML_FILES: [&str; 4] = [POLICY, ROUTES, HOSTS, ALIASES];
 
-/// Keys that fix a concurrency count (§14 P1a, §4.3 step 2 "고정된 동시 개수는 없다").
+/// Keys that fix a concurrency count, which the design leaves unfixed (§14 P1a, §4.3 step 2).
 pub const BANNED_CONCURRENCY_KEYS: [&str; 8] = [
     "max_workers",
     "concurrency",
