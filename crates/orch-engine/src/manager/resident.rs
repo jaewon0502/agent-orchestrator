@@ -874,7 +874,20 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn ready(&mut self, config: &Config) -> Result<bool> {
-        let runner = runtime::runner(&self.paths, &self.python)?;
+        // People are answered during the preflight and the baseline run. Workers may be
+        // running: a stop answered now reaches them at the next step.
+        let mut answering = self.humans.as_ref().map(|h| Answering {
+            desk: &h.desk,
+            facts: &h.facts,
+            clock: self.clock,
+            running: self.running.len() as i64,
+        });
+        let (paths, python) = (&self.paths, &self.python);
+        let runner = super::ports::aside(
+            answering.as_mut().map(|a| a as &mut dyn Pump),
+            &mut self.conn,
+            || runtime::runner(paths, python),
+        )?;
         let Some(full) = runtime::full_test(&self.conn, &self.repo)? else {
             return Ok(true);
         };
@@ -887,14 +900,6 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.baseline.as_ref() == Some(&input) {
             return Ok(true);
         }
-        // People are answered during the baseline run too. Workers may be running: a stop
-        // answered now reaches them at the next step.
-        let mut answering = self.humans.as_ref().map(|h| Answering {
-            desk: &h.desk,
-            facts: &h.facts,
-            clock: self.clock,
-            running: self.running.len() as i64,
-        });
         let git = &self.git;
         let usable = super::ports::aside(
             answering.as_mut().map(|a| a as &mut dyn Pump),

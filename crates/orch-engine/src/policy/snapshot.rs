@@ -18,8 +18,10 @@
 //! is the one the reference would have shown.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs::{self, DirEntry, Metadata, OpenOptions};
 use std::io::{self, Read as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
@@ -253,8 +255,9 @@ fn read_file(
     }
 }
 
-/// `pathlib.Path(path)`: no `.` part but a lone one, no trailing `/`. Lexical: `..` and the
-/// names' bytes stay, and no link is followed.
+/// `pathlib.Path(path)`: no `.` part but a lone one, no trailing `/`, and a leading `//` kept
+/// as POSIX leaves it (three or more are one). Lexical: `..` and the names' bytes stay, and
+/// no link is followed.
 fn py_path(path: &Path) -> PathBuf {
     let parts: Vec<_> = path
         .components()
@@ -263,7 +266,14 @@ fn py_path(path: &Path) -> PathBuf {
     if parts.is_empty() {
         return PathBuf::from(".");
     }
-    parts.into_iter().collect()
+    let out: PathBuf = parts.into_iter().collect();
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.starts_with(b"//") && !bytes.starts_with(b"///") {
+        let mut two = OsString::from("/");
+        two.push(out.as_os_str());
+        return PathBuf::from(two);
+    }
+    out
 }
 
 /// Reads the folder and checks it whole: [`read_bundle`], then [`plan_apply`].
@@ -690,6 +700,11 @@ mod tests {
             ("/a/b/", "/a/b"),
             ("a/../b", "a/../b"),
             ("a/./b/.", "a/b"),
+            ("//a/b/", "//a/b"),
+            ("///a/b/", "/a/b"),
+            ("//", "//"),
+            ("//.", "//"),
+            ("///", "/"),
         ] {
             assert_eq!(py_path(Path::new(path)).to_string_lossy(), want, "{path:?}");
         }
