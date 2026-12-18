@@ -146,8 +146,14 @@ fn playbook_choice_is_independent_of_automatic_confirmation() {
     let change = request(P::BlueprintSetPlaybook {
         playbook: PlaybookKind::Feature,
     });
-    assert_eq!(link.act(&change).unwrap().status, ActionStatus::Done);
+    let previous = bp(&link).version;
+    assert!(matches!(
+        link.act(&change).unwrap().status,
+        ActionStatus::Accepted | ActionStatus::Done
+    ));
+    assert_eq!(bp(&link).version, previous);
     poll(&mut link);
+    assert!(bp(&link).version > previous);
     assert_eq!(bp(&link).playbook, PlaybookKind::Feature);
     assert!(!bp(&link).playbook_auto);
     assert!(bp(&link).confirmed.is_none());

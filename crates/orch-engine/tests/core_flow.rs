@@ -1,6 +1,7 @@
 //! The acceptance/build pair of tests/e2e/test_e2e_flow.py, plus the goal's required
 //! end-to-end card. Only the Rust test executable acts as a worker or judge.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::{env, fs, path::Path};
@@ -14,6 +15,7 @@ use orch_engine::{
         ports::*,
     },
     mergeq::MAIN_REF,
+    policy::snapshot::bundle_hash,
     router::Offering,
 };
 use orch_store::{Connection, read, work};
@@ -167,6 +169,7 @@ impl Adapter for Fake {
                 cache_read: 3,
                 ..Usage::default()
             },
+            files_read: Default::default(),
         })
     }
 }
@@ -357,12 +360,23 @@ fn run_flow(late: bool) {
     let root = tempdir().unwrap();
     let (git, mut conn, base) = setup(root.path());
     let routes = [offering("one", "writer"), offering("two", "reviewer")];
-    // What `ControlConfig::rubric_version` gives a `rubrics/default.md` holding `x\n`.
-    let digest: String = Sha256::digest(b"x\n")
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let rubric = format!("default@{}", &digest[..12]);
+    // The late flow applies a policy whose default rubric holds `x\n`: the judge reads it and
+    // each verdict records its version, what `ControlConfig::rubric_version` gives it. The
+    // other flow applies none, and its verdicts record `default`.
+    let rubric = if late {
+        let files = BTreeMap::from([("rubrics/default.md".to_string(), "x\n".to_string())]);
+        orch_store::write(&mut conn, |tx| {
+            orch_store::policy::insert_policy_snapshot(tx, &bundle_hash(&files), &files, 1.0)
+        })
+        .unwrap();
+        let digest: String = Sha256::digest(b"x\n")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("default@{}", &digest[..12])
+    } else {
+        "default".to_string()
+    };
     let worktrees = tempdir().unwrap();
     let mut worker = CliWorker {
         adapter: Fake,
@@ -376,9 +390,8 @@ fn run_flow(late: bool) {
             judge: &mut Fake,
             clock: &Fake,
         };
-        let mut engine = Engine::new(&mut conn, "R1", &git, &routes[..1], ports)
-            .with_verifiers(&routes[1..])
-            .with_rubric_version(&rubric);
+        let mut engine =
+            Engine::new(&mut conn, "R1", &git, &routes[..1], ports).with_verifiers(&routes[1..]);
         let mut cards = parse_cards(CARDS).unwrap();
         // The missing end-to-end card rejects the whole batch without using ids.
         let refused = engine.add_cards("G1", &cards[..2]).unwrap();

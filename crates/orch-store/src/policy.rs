@@ -195,7 +195,7 @@ mod tests {
                 ..offering("a", "m2")
             };
             upsert_offerings(tx, &[changed], 2.0)?;
-            let cfg = json!({"kind": "mac", "enabled": true, "note": "한글"});
+            let cfg = json!({"kind": "mac", "enabled": true, "note": "é"});
             upsert_hosts(
                 tx,
                 &[Host {
@@ -235,7 +235,7 @@ mod tests {
         );
         assert_eq!(
             rows(&conn, "SELECT config || ' ' || in_config FROM hosts"),
-            [r#"{"enabled":true,"kind":"mac","note":"한글"} 0"#]
+            [r#"{"enabled":true,"kind":"mac","note":"é"} 0"#]
         );
         assert_eq!(
             rows(&conn, "SELECT files FROM policy_snapshots WHERE id = 1"),
