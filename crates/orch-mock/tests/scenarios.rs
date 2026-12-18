@@ -4866,6 +4866,68 @@ mod onboarding_settings_recovery {
     }
 
     #[test]
+    fn settings_codex_subscription_offers_openai_once_in_the_save_order() {
+        // §27.10 `quota.save_order`: a vendor whose subscription route is connected is offered
+        // once, by its own name, however many roles the route serves. The pins offer the route
+        // only in the roles that use it, and every other row is that of settings_default.
+        let mut mock = MockEngine::load("settings_codex_subscription").unwrap();
+        let v = settings_of(&mut mock);
+        let mut base = MockEngine::load("settings_default").unwrap();
+        let d = settings_of(&mut base);
+        let s = |t: &str| Scalar::Str(t.into());
+        let row = |view: &SettingsView, k: SettingKey| {
+            view.rows.iter().find(|r| r.key == k).unwrap().clone()
+        };
+        let order = row(&v, SettingKey::QuotaSaveOrder);
+        let offered: Vec<(Scalar, MessageKey)> = order
+            .options
+            .iter()
+            .map(|o| (o.value.clone(), o.label.key))
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                (s("anthropic"), MessageKey::ValueVendorAnthropic),
+                (s("google"), MessageKey::ValueVendorGoogle),
+                (s("openai"), MessageKey::ValueVendorOpenai),
+            ]
+        );
+        assert!(order.list.is_empty(), "unset, as in settings_default");
+        let pins = row(&v, SettingKey::ParserPins);
+        let codex: Vec<Option<&str>> = pins
+            .options
+            .iter()
+            .filter(|o| o.value == s("codex-a"))
+            .map(|o| o.entry.as_deref())
+            .collect();
+        assert_eq!(codex, [Some("build"), Some("verify")]);
+        let without = |rows: Vec<SettingRow>| -> Vec<SettingRow> {
+            rows.into_iter()
+                .map(|mut r| {
+                    r.options
+                        .retain(|o| o.value != s("openai") && o.value != s("codex-a"));
+                    r
+                })
+                .collect()
+        };
+        assert_eq!(without(v.rows.clone()), without(d.rows));
+        // The Codex CLI is connected with its subscription: its limits come from its own run
+        // stream and its models from what it serves (§27.10 `CliDetect`).
+        let codex = v.clis.iter().find(|c| c.harness == "codex").unwrap();
+        assert_eq!(
+            (
+                codex.login,
+                codex.credential.as_str(),
+                codex.quota_source,
+                codex.catalog_source.as_str()
+            ),
+            (LoginState::Ok, "ok", QuotaSource::Passive, "observed")
+        );
+        let harnesses: Vec<&str> = v.clis.iter().map(|c| c.harness.as_str()).collect();
+        assert_eq!(harnesses, ["claude", "agy", "codex"]);
+    }
+
+    #[test]
     fn settings_weaken_human_only_asks_the_person_only_for_weakening_changes_even_in_auto() {
         let mut mock = MockEngine::load("settings_weaken_human_only").unwrap();
         let view = settings_of(&mut mock);

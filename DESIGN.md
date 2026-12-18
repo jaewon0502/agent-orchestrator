@@ -4244,7 +4244,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 화면·기능 | 필요한 계약 | 시나리오 |
 |---|---|---|
 | 1단 확인 화면 | `DetectReport`, `OnboardProposal`, `Blocker` | `onboard_single_claude`, `onboard_two_clis`, `onboard_no_cli` |
-| 설정 `[o]`, 2단 승격 | `SettingsView`, `SettingRow.list`·`map`, `settings_set`, `settings_set_list`, `settings_pin`, `settings_promote`, `NEEDS_CONFIRM` 응답(`human_only`) | `settings_default`, `settings_weaken_human_only`, `promote_macos`, `promote_linux` |
+| 설정 `[o]`, 2단 승격 | `SettingsView`, `SettingRow.list`·`map`, `settings_set`, `settings_set_list`, `settings_pin`, `settings_promote`, `NEEDS_CONFIRM` 응답(`human_only`) | `settings_default`, `settings_codex_subscription`, `settings_weaken_human_only`, `promote_macos`, `promote_linux` |
 | 통합 점검 `doctor`(`U5`) | `DoctorReport`, `DoctorFinding`, `CliDetect`, `LimitRow`, `PersonalSkill` | `doctor_report` |
 | 사람 전용 확인 모달(`Enter`) | `NEEDS_CONFIRM` 응답, `ConfirmChallenge`(`human_only=true`), `confirm` | `confirm_modal_human_only` |
 | 손으로 고친 제어 파일 반영 | `TodoItem(control_apply)`와 그 `control_apply`(`ControlApplyRef`), `control_apply{plan_hash}`, `NEEDS_CONFIRM`(`human_only`), `rejected`(`conflict`) | `control_apply_review`(확인 뒤 파일이 바뀌어 `conflict` → 새 내용·새 해시로 다시 확인 → 반영), `control_apply_old_engine`(이전 계약 판: 칸 없는 행, 보내지 않음) |
