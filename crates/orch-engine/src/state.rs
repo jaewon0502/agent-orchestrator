@@ -17,6 +17,47 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Overrides the state root, for tests and for a second install on the same machine.
 pub const STATE_ENV: &str = "ORCH_STATE_HOME";
+/// Overrides the configuration root (`~/.config/agent-orchestrator`), as [`STATE_ENV`] does the
+/// state root.
+pub const CONFIG_ENV: &str = "ORCH_CONFIG_HOME";
+
+/// The control folder the person edits and `control_apply` applies (DESIGN.md §27.4; the
+/// reference's `Paths.control`): `control` under `$ORCH_CONFIG_HOME`, else under
+/// `$HOME/.config/agent-orchestrator`, made absolute with the `~` rules of
+/// [`StatePaths::from_env`]. `None` where that gives no state root either.
+#[must_use]
+pub fn control_dir_from_env(
+    get: impl Fn(&str) -> Option<String>,
+    cwd: &Path,
+    db_home: Option<&str>,
+) -> Option<PathBuf> {
+    root_from_env(&get, cwd, db_home, CONFIG_ENV, ".config/agent-orchestrator")
+        .map(|root| root.join("control"))
+}
+
+/// `$env` if set and not empty, else `default` under the home, with a leading `~` expanded
+/// from that home and a relative path taken from `cwd`.
+fn root_from_env(
+    get: &dyn Fn(&str) -> Option<String>,
+    cwd: &Path,
+    db_home: Option<&str>,
+    env: &str,
+    default: &str,
+) -> Option<PathBuf> {
+    let nonempty = |v: Option<String>| v.filter(|s| !s.is_empty());
+    let home = nonempty(get("HOME")).or_else(|| db_home.map(str::to_string));
+    let raw = match nonempty(get(env)) {
+        Some(s) => s,
+        None => format!("{}/{default}", home.clone()?),
+    };
+    let expanded = match raw.strip_prefix('~') {
+        None => raw,
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home?),
+        Some(_) => return None,
+    };
+    let p = PathBuf::from(expanded);
+    Some(if p.is_absolute() { p } else { cwd.join(p) })
+}
 
 /// Files and folders under the state root (`~/.local/state/agent-orchestrator`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,19 +86,14 @@ impl StatePaths {
         cwd: &Path,
         db_home: Option<&str>,
     ) -> Option<Self> {
-        let nonempty = |v: Option<String>| v.filter(|s| !s.is_empty());
-        let home = nonempty(get("HOME")).or_else(|| db_home.map(str::to_string));
-        let raw = match nonempty(get(STATE_ENV)) {
-            Some(s) => s,
-            None => format!("{}/.local/state/agent-orchestrator", home.clone()?),
-        };
-        let expanded = match raw.strip_prefix('~') {
-            None => raw,
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home?),
-            Some(_) => return None,
-        };
-        let p = PathBuf::from(expanded);
-        Some(Self::new(if p.is_absolute() { p } else { cwd.join(p) }))
+        root_from_env(
+            &get,
+            cwd,
+            db_home,
+            STATE_ENV,
+            ".local/state/agent-orchestrator",
+        )
+        .map(Self::new)
     }
 
     #[must_use]
@@ -314,5 +350,51 @@ mod tests {
         // A `~` that is not leading is an explicit relative path, as in the client's `resolve`.
         let p = StatePaths::from_env(env(&[(STATE_ENV, "./~literal/s")]), cwd, None);
         assert_eq!(p.unwrap().root, cwd.join("./~literal/s"));
+    }
+
+    #[test]
+    fn the_control_folder_follows_the_configuration_root() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+        let cwd = Path::new("/w");
+        let dir = |pairs, db| control_dir_from_env(env(pairs), cwd, db);
+        assert_eq!(
+            dir(&[("HOME", "/h")], None).unwrap(),
+            Path::new("/h/.config/agent-orchestrator/control")
+        );
+        // The state override does not move the configuration.
+        assert_eq!(
+            dir(&[("HOME", "/h"), (STATE_ENV, "/s")], None).unwrap(),
+            Path::new("/h/.config/agent-orchestrator/control")
+        );
+        assert_eq!(
+            dir(&[("HOME", "/h"), (CONFIG_ENV, "/c")], None).unwrap(),
+            Path::new("/c/control")
+        );
+        assert_eq!(
+            dir(&[("HOME", "/h"), (CONFIG_ENV, "")], None).unwrap(),
+            Path::new("/h/.config/agent-orchestrator/control")
+        );
+        assert_eq!(
+            dir(&[("HOME", "/h"), (CONFIG_ENV, "~/c")], None).unwrap(),
+            Path::new("/h/c/control")
+        );
+        assert_eq!(
+            dir(&[(CONFIG_ENV, "rel")], None).unwrap(),
+            Path::new("/w/rel/control")
+        );
+        assert_eq!(
+            dir(&[("HOME", "")], Some("/db")).unwrap(),
+            Path::new("/db/.config/agent-orchestrator/control")
+        );
+        assert_eq!(dir(&[], None), None);
+        assert_eq!(dir(&[(CONFIG_ENV, "~/c")], None), None);
+        assert_eq!(dir(&[("HOME", "/h"), (CONFIG_ENV, "~user/c")], None), None);
     }
 }

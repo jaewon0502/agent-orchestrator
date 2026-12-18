@@ -95,9 +95,15 @@ impl Install {
 
     /// The resident manager, once its socket is there.
     fn manager(&self) -> Manager {
+        self.manager_with(&[])
+    }
+
+    /// [`Self::manager`] with `env` set as well.
+    fn manager_with(&self, env: &[(&str, &str)]) -> Manager {
         let child = self
             .command(ORCH)
             .args(["__manager", "--resident-local", "R1", "/usr/bin/python3"])
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -242,7 +248,9 @@ impl Drop for Manager {
 #[test]
 fn a_person_at_a_terminal_stops_the_manager_that_answers_status() {
     let install = Install::new();
-    let mut manager = install.manager();
+    // The words it answers with are the manager's: `[ui] locale = "auto"` follows its
+    // `LANG` (DESIGN.md §32.2).
+    let mut manager = install.manager_with(&[("LANG", "ko_KR.UTF-8")]);
 
     // Without a terminal a caller may read: the manager answers, exit 0.
     let json = install.detached(&[ORCH, "status", "--json"], false);
@@ -305,6 +313,135 @@ fn a_caller_under_an_agent_cli_is_not_answered() {
 }
 
 /// One action for the client to send: `pause` or a full `stop`.
+/// A control folder at `dir` whose plan applies: every offering its routes name has an alias,
+/// and another vendor verifies.
+fn control_folder(dir: &Path) {
+    const ROUTES: &str = "\
+[roles.plan]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.test]\nofferings = [{ harness = 'codex', route = 'codex_chatgpt', model = 'writer', effort = 'high' }]\n\
+[roles.build]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.verify]\nofferings = [\n  { harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' },\n  \
+{ harness = 'agy', route = 'google_plan', model = 'other' },\n]\n\
+[roles.chore]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n";
+    const ALIASES: &str = "\
+[harness.codex.writer]\nmodel = 'test-model'\nvendor = 'openai'\n\
+[harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n\
+[harness.agy.other]\nmodel = 'other-model'\nvendor = 'google'\n";
+    private_dir(dir);
+    private_dir(&dir.join("rubrics"));
+    for (name, text) in [
+        ("routes.toml", ROUTES),
+        ("aliases.toml", ALIASES),
+        ("hosts.toml", "[hosts.mac]\nkind = 'mac'\n"),
+        ("policy.toml", ""),
+        ("rubrics/default.md", "x\n"),
+    ] {
+        fs::write(dir.join(name), text).unwrap();
+    }
+}
+
+#[test]
+fn the_manager_shows_the_plan_of_the_control_folder_under_its_configuration() {
+    let install = Install::new();
+    let mut manager = install.manager();
+    let waiting = || {
+        let json = install.detached(&[ORCH, "status", "--json"], false);
+        assert_eq!(json.code, 0, "{json:?}");
+        json.json()["todo"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["item_id"] == "control_apply:all")
+    };
+    // No folder: nothing to apply.
+    assert!(!waiting());
+    let config = install.0.join(".config");
+    private_dir(&config);
+    private_dir(&config.join("agent-orchestrator"));
+    control_folder(&config.join("agent-orchestrator/control"));
+    // DESIGN.md §27.4: a later step reads the folder and shows its plan.
+    let deadline = Instant::now() + WAIT;
+    while !waiting() {
+        assert!(Instant::now() < deadline, "the plan never showed");
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(manager.running());
+}
+
+#[test]
+fn the_manager_shows_the_settings_applied_last_in_its_language() {
+    use orch_contract::{ActionParams, ActionRequest, ActionStatus, Expect};
+    use orch_engine::manager::apply;
+
+    let install = Install::new();
+    let config = install.0.join(".config");
+    private_dir(&config);
+    private_dir(&config.join("agent-orchestrator"));
+    let control = config.join("agent-orchestrator/control");
+    control_folder(&control);
+    fs::write(
+        control.join("policy.toml"),
+        "[quota]\nhuman_reserve_pct = 30\n",
+    )
+    .unwrap();
+    let mut conn = orch_store::open(install.0.join("orch.db")).unwrap();
+    let plan_hash = apply::plan(&conn, &control).unwrap().hash;
+    let req = ActionRequest {
+        request_id: "r-1".into(),
+        action: orch_contract::ActionKind::ControlApply,
+        item_id: Some("control_apply:all".into()),
+        target: None,
+        params: ActionParams::ControlApply { plan_hash },
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let applied = apply::act(&mut conn, &control, &req, 2.0).unwrap().unwrap();
+    assert_eq!(applied.status, ActionStatus::Done, "{applied:?}");
+    let mut manager = install.manager_with(&[("LANG", "ko_KR.UTF-8")]);
+    // DESIGN.md §32.2: the applied reserve, and `[ui] locale = "auto"` in the manager's
+    // language.
+    let deadline = Instant::now() + WAIT;
+    let modes = loop {
+        let json = install.detached(&[ORCH, "status", "--json"], false);
+        assert_eq!(json.code, 0, "{json:?}");
+        let modes = json.json()["modes"].clone();
+        if modes["human_reserve_pct"] == 30 {
+            break modes;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the applied reserve never showed: {modes}"
+        );
+        thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(modes["locale"], "ko", "{modes}");
+    assert!(manager.running());
+}
+
+#[test]
+fn a_configuration_path_that_is_not_text_keeps_the_manager_from_starting() {
+    use std::os::unix::ffi::OsStringExt;
+    let install = Install::new();
+    let child = install
+        .command(ORCH)
+        .args(["__manager", "--resident-local", "R1", "/usr/bin/python3"])
+        .env("ORCH_CONFIG_HOME", std::ffi::OsString::from_vec(vec![255]))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A manager that starts anyway is killed when the test fails.
+    let mut manager = Manager(child);
+    assert!(!manager.ended().success());
+    let err = std::io::read_to_string(manager.0.stderr.take().unwrap()).unwrap();
+    assert_eq!(err, "invalid manager configuration path\n");
+    assert!(!install.socket().exists());
+}
+
 fn action(kind: orch_contract::ActionKind, id: &str) -> orch_contract::ActionRequest {
     use orch_contract::{ActionKind, ActionParams, ActionRequest, Expect};
     let params = match kind {
