@@ -1,0 +1,1210 @@
+//! Executable stages of pipeline.run_checks on disposable local copies.
+//! Only the stage, classification and counts leave this module. Test output,
+//! JUnit messages and test names are untrusted.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+
+use super::checker::Report;
+use super::local::{Local, Problem, Run};
+use super::ports::{Check, CheckResult};
+use super::{nonexec, pytest_collect, rules};
+use crate::acceptance::{self, Pin};
+use crate::criteria::{self, DoneCriterion, FlakyDecision, Reason};
+use crate::gitops::{self, Canonical, CanonicalError, glob_text};
+use crate::junit::{self, CaseStatus, JunitReport, PYTEST};
+use crate::model::{Card, CardKind, CardState};
+use crate::pystr::py_strip;
+use crate::{protected, testfiles};
+
+const RED: &str = "red_check";
+const ACCEPTANCE: &str = "acceptance";
+const FULL: &str = "full_test";
+
+// A pending preview or unsupported runner cannot be credited as a pass.
+// Keep this distinct from a task failure and from transient execution trouble.
+enum Stop {
+    Pending,
+    Report(Report),
+}
+
+type Checked<T> = Result<T, Stop>;
+
+fn failed(stage: &'static str, reason: &str, failures: usize) -> Stop {
+    Stop::Report(Report {
+        result: CheckResult::Fail(reason.into()),
+        stage,
+        failures,
+        flaky: 0,
+    })
+}
+
+fn problem(stage: &'static str, reason: &str) -> Stop {
+    Stop::Report(Report {
+        result: CheckResult::CardProblem(reason.into()),
+        stage,
+        failures: 0,
+        flaky: 0,
+    })
+}
+
+fn infra(stage: &'static str) -> Stop {
+    Stop::Report(Report {
+        result: CheckResult::Infra("local checks could not complete".into()),
+        stage,
+        failures: 0,
+        flaky: 0,
+    })
+}
+
+impl From<CanonicalError> for Stop {
+    fn from(_: CanonicalError) -> Self {
+        infra("manager")
+    }
+}
+
+pub(super) fn run(
+    local: &Local,
+    job: &Check<'_>,
+    full_test: Option<&DoneCriterion>,
+    builds: &[&Card],
+    baselines: &super::baseline::Baselines,
+) -> Option<Report> {
+    let result = if job.card.spec.kind == CardKind::Test && !job.recheck {
+        red(local, job, full_test, builds).map(|()| 0)
+    } else {
+        acceptance_and_full(local, job, full_test, baselines)
+    };
+    match result {
+        Ok(flaky) => Some(Report {
+            result: CheckResult::Pass,
+            stage: "done",
+            failures: 0,
+            flaky,
+        }),
+        Err(Stop::Report(report)) => Some(report),
+        Err(Stop::Pending) => None,
+    }
+}
+
+fn execute(
+    local: &Local,
+    git: &Canonical,
+    tree: &str,
+    criterion: &DoneCriterion,
+    stage: &'static str,
+    baseline: bool,
+) -> Checked<Run> {
+    if criterion.runner != PYTEST {
+        return Err(Stop::Pending);
+    }
+    local
+        .run(git, tree, criterion, baseline)
+        .and_then(|run| {
+            if baseline && !run.usable_baseline() {
+                Err(Problem::Infra)
+            } else {
+                Ok(run)
+            }
+        })
+        .map_err(|error| match error {
+            Problem::Infra => infra(stage),
+            Problem::Invalid => problem(stage, "invalid local test command"),
+            Problem::Failed if baseline => infra(stage),
+            Problem::Failed => failed(stage, "test command returned no trustworthy result", 1),
+        })
+}
+
+// A required ID applies to every criterion which collected it. Charge an
+// entirely missing ID to the first criterion so it cannot disappear.
+fn assign(required: &[String], runs: &[Run]) -> Vec<Vec<String>> {
+    let mut assigned = vec![Vec::new(); runs.len()];
+    for id in required {
+        let mut found = false;
+        for (run, ids) in runs.iter().zip(&mut assigned) {
+            if !criteria::match_test_ids(id, &run.report).is_empty() {
+                ids.push(id.clone());
+                found = true;
+            }
+        }
+        if !found && let Some(first) = assigned.first_mut() {
+            first.push(id.clone());
+        }
+    }
+    assigned
+}
+
+fn acceptance_and_full(
+    local: &Local,
+    job: &Check<'_>,
+    full_test: Option<&DoneCriterion>,
+    baselines: &super::baseline::Baselines,
+) -> Checked<usize> {
+    let spec = &job.card.spec;
+    let git = job.git;
+    if matches!(spec.kind, CardKind::Build | CardKind::Test) && job.pin.is_none() {
+        return Err(infra(ACCEPTANCE));
+    }
+    let mut tree = job.tree.to_owned();
+    if let Some(pin) = job.pin {
+        tree = git.overlay(&tree, &pin.tree, &pin.paths)?;
+    }
+    if spec.kind != CardKind::Plan {
+        tree = git.overlay(&tree, job.base_tree, protected::TEST_CONFIG_GLOBS)?;
+    }
+    if let Some(pin) = job.pin {
+        if spec.kind == CardKind::Build {
+            tree = without_new_tests(job, tree, pin, full_test)?;
+        }
+        if !acceptance::verify_hashes(git, &tree, &pin.file_hashes, Some(&pin.paths))?.is_empty() {
+            return Err(infra(ACCEPTANCE));
+        }
+    }
+    let runs = spec
+        .done_criteria
+        .iter()
+        .map(|c| execute(local, git, &tree, c, ACCEPTANCE, false))
+        .collect::<Checked<Vec<_>>>()?;
+    evaluate(
+        &spec.done_criteria,
+        &runs,
+        job.required_test_ids,
+        spec.kind == CardKind::Build,
+    )?;
+    if let Some(full) = full_test {
+        let paths = job.pin.map_or(&[][..], |pin| pin.paths.as_slice());
+        let mut pinned = HashSet::new();
+        if !paths.is_empty() {
+            for change in git.changes::<&str>(job.base_tree, &tree, &[])? {
+                let path = glob_text(&change.path);
+                if gitops::matches_any(&path, paths).map_err(|_| infra(FULL))? {
+                    pinned.insert(path.into_owned());
+                }
+            }
+        }
+        // pipeline._full_test: the base tree's runs come from the job's
+        // baseline cache, in order, and are measured only once (DN-13).
+        let mut base_runs = 0;
+        return compare_full(job.required_test_ids, paths, &pinned, |baseline| {
+            if baseline {
+                base_runs += 1;
+                baselines.run(job.base_tree, base_runs - 1, || {
+                    execute(local, git, job.base_tree, full, FULL, true).map(|run| run.report)
+                })
+            } else {
+                execute(local, git, &tree, full, FULL, false).map(|run| run.report)
+            }
+        });
+    }
+    Ok(0)
+}
+
+// A second line of defense for build cards. Even if nonexec missed a
+// newly added test outside the pin, never run it alongside the real tests.
+fn without_new_tests(
+    job: &Check<'_>,
+    tree: String,
+    pin: &Pin,
+    full: Option<&DoneCriterion>,
+) -> Checked<String> {
+    let git = job.git;
+    let collect = pytest_collect::from_entries(
+        git,
+        &git.ls_tree(job.from_tree)?,
+        job.card.spec.done_criteria.iter().chain(full),
+    )?;
+    let mut dropped = Vec::new();
+    for c in git.changes::<&str>(job.base_tree, &tree, &[])? {
+        let path = glob_text(&c.path);
+        if c.status == "A"
+            && !protected::matches_any(&path, &pin.paths, true)
+            && (testfiles::is_test_file(&path, &collect.test_roots)
+                || protected::matches_any(&path, &collect.test_globs, true)
+                || (protected::matches_any(&path, &collect.doctest_globs, true)
+                    && nonexec::doctest(git, &c)?))
+        {
+            dropped.push(c.path);
+        }
+    }
+    if dropped.is_empty() {
+        return Ok(tree);
+    }
+    let mut entries = git.ls_tree(&tree)?;
+    for path in dropped {
+        entries.remove(&path);
+    }
+    Ok(git.write_tree(&entries)?)
+}
+
+fn evaluate(
+    criteria: &[DoneCriterion],
+    runs: &[Run],
+    required: &[String],
+    build: bool,
+) -> Checked<()> {
+    let mut failures = 0;
+    let mut only_short = build;
+    for ((criterion, run), ids) in criteria.iter().zip(runs).zip(assign(required, runs)) {
+        let exit = i64::from(run.exit);
+        let report = Some(&run.report);
+        let result = criteria::evaluate(criterion, report, &ids, Some(exit));
+        if result.passed {
+            continue;
+        }
+        failures += result.reasons.len();
+        // tests_min_shortfall: only a pure shortfall is a build card
+        // problem. Missing acceptance IDs still count as a task failure.
+        let mut lenient = criterion.clone();
+        lenient.expect.tests_min = 0;
+        let empty = run.report.collected() == run.report.skipped();
+        let code = if criterion.runner == PYTEST && exit == 5 && empty {
+            0
+        } else {
+            exit
+        };
+        only_short &= result
+            .reasons
+            .iter()
+            .any(|r| matches!(r, Reason::TooFewRan { .. }))
+            && criteria::evaluate(&lenient, report, &ids, Some(code)).passed;
+    }
+    if failures == 0 {
+        Ok(())
+    } else if only_short {
+        Err(problem(
+            ACCEPTANCE,
+            "build criteria require more tests than can run",
+        ))
+    } else {
+        Err(failed(ACCEPTANCE, "acceptance criteria failed", failures))
+    }
+}
+
+fn file(id: &str) -> &str {
+    id.split_once("::").map_or(id, |(f, _)| f)
+}
+
+fn is_acceptance(id: &str, required: &[String], paths: &[String]) -> bool {
+    protected::matches_any(file(id), paths, true)
+        || required.iter().any(|r| {
+            let r = py_strip(r);
+            !r.is_empty()
+                && [id, criteria::strip_params(id)].iter().any(|t| {
+                    *t == r
+                        || t.strip_suffix(r)
+                            .is_some_and(|prefix| prefix.ends_with("::"))
+                })
+        })
+}
+
+fn compare_full(
+    required: &[String],
+    paths: &[String],
+    pinned: &HashSet<String>,
+    mut run: impl FnMut(bool) -> Checked<JunitReport>,
+) -> Checked<usize> {
+    use CaseStatus::{Error, Failed, Passed};
+    let base = run(true)?;
+    let candidate = run(false)?;
+    let outcomes = candidate.by_id();
+    let broken: Vec<_> = base
+        .cases
+        .iter()
+        .filter(|case| {
+            case.status == Passed
+                && outcomes
+                    .get(case.id.as_str())
+                    .is_none_or(|c| c.status != Passed)
+        })
+        .map(|case| case.id.as_str())
+        .collect();
+    // A build cannot change any pinned file. Failures, load errors and
+    // previously passing tests lost from a changed pin belong to the card.
+    let pinned_id = |id: &str| pinned.contains(file(id));
+    if candidate
+        .cases
+        .iter()
+        .any(|c| matches!(c.status, Error | Failed) && pinned_id(&c.id))
+        || candidate.collection_errors.iter().any(|id| pinned_id(id))
+        || broken.iter().any(|id| pinned_id(id))
+    {
+        return Err(problem(
+            FULL,
+            "a pinned test failed or disappeared from the full suite",
+        ));
+    }
+    let reasons = criteria::compare_with_baseline(&base, &candidate);
+    if reasons.iter().any(|r| {
+        matches!(
+            r,
+            Reason::CollectionErrors { .. } | Reason::SkippedGrew { .. }
+        )
+    }) {
+        return Err(failed(
+            FULL,
+            "full suite collection or skip regression",
+            reasons.len(),
+        ));
+    }
+    if broken.is_empty() {
+        return Ok(0);
+    }
+    // §5 and pipeline._full_test: two further candidate runs, then three
+    // further base runs. Keep only the statuses for affected IDs.
+    let mut reruns = |baseline: bool, count: usize| -> Checked<Vec<Vec<Option<CaseStatus>>>> {
+        let mut statuses = vec![Vec::with_capacity(count + 1); broken.len()];
+        for (id, values) in broken.iter().zip(&mut statuses) {
+            values.push(if baseline {
+                Some(Passed)
+            } else {
+                outcomes.get(id).map(|c| c.status)
+            });
+        }
+        for _ in 0..count {
+            let report = match run(baseline) {
+                Ok(report) => Some(report),
+                Err(Stop::Report(Report {
+                    result: CheckResult::Fail(_),
+                    ..
+                })) if !baseline => None,
+                Err(other) => return Err(other),
+            };
+            let by_id = report.as_ref().map(JunitReport::by_id).unwrap_or_default();
+            for (id, values) in broken.iter().zip(&mut statuses) {
+                values.push(by_id.get(id).map(|c| c.status));
+            }
+        }
+        Ok(statuses)
+    };
+    let on_candidate = reruns(false, criteria::FLAKY_RUNS - 1)?;
+    let on_base = reruns(true, criteria::FLAKY_RUNS)?;
+    let mut flaky = 0;
+    let mut regression = false;
+    for (i, id) in broken.iter().enumerate() {
+        match criteria::flaky_decision(
+            is_acceptance(id, required, paths),
+            &on_base[i],
+            &on_candidate[i],
+        ) {
+            Some(FlakyDecision::Flaky) => flaky += 1,
+            Some(FlakyDecision::Pass) => {}
+            Some(FlakyDecision::TaskFail) | None => regression = true,
+        }
+    }
+    if regression {
+        Err(Stop::Report(Report {
+            stage: FULL,
+            result: CheckResult::Fail(
+                "tests passing on the base regressed on the candidate".into(),
+            ),
+            failures: 1,
+            flaky,
+        }))
+    } else {
+        Ok(flaky)
+    }
+}
+
+fn red(
+    local: &Local,
+    job: &Check<'_>,
+    full_test: Option<&DoneCriterion>,
+    builds: &[&Card],
+) -> Checked<()> {
+    let spec = &job.card.spec;
+    let base = job.red_base_tree.unwrap_or(job.base_tree);
+    let tree = job.git.overlay(base, job.tree, &spec.owns_paths)?;
+    if tree == base || spec.owns_paths.is_empty() {
+        return Err(failed(RED, "the test card did not change its own tests", 1));
+    }
+    if spec.done_criteria.is_empty() {
+        return Err(failed(RED, "the test card has no red check", 1));
+    }
+    let runs = spec
+        .done_criteria
+        .iter()
+        .map(|c| execute(local, job.git, &tree, c, RED, false))
+        .collect::<Checked<Vec<_>>>()?;
+    check_red(&spec.done_criteria, &runs, job.required_test_ids)?;
+
+    let changes = job.git.changes::<&str>(base, &tree, &[])?;
+    if builds.iter().any(|b| b.state != CardState::Cancelled) {
+        let written = changes
+            .iter()
+            .filter(|c| c.new_blob.is_some())
+            .map(|c| glob_text(&c.path).into_owned())
+            .collect();
+        let entries = job.git.ls_tree(&tree)?;
+        let own = spec
+            .acceptance
+            .as_ref()
+            .map_or(&[][..], |a| a.paths.as_slice());
+        placement(&runs, &written, own, builds, |path| {
+            entries.contains_key(OsStr::new(path))
+        })?;
+        previews(local, job, builds, &runs, &written)?;
+    }
+
+    if let Some(full) = full_test {
+        // U7. A rewrite in place may legitimately turn a passing case red.
+        // Dropping it or skipping it would prevent every build from merging.
+        let touched: HashSet<_> = changes
+            .iter()
+            .filter(|c| c.old_blob.is_some())
+            .map(|c| glob_text(&c.path).into_owned())
+            .collect();
+        if !touched.is_empty() {
+            if full.runner != PYTEST {
+                return Err(Stop::Pending);
+            }
+            check_removed(&touched, |baseline| {
+                local.run(job.git, if baseline { base } else { &tree }, full, baseline)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+// pipeline._removed_base_tests. Only this auxiliary comparison can be
+// unmeasurable. A build must still pass the mandatory full suite.
+fn check_removed(
+    touched: &HashSet<String>,
+    mut run: impl FnMut(bool) -> Result<Run, Problem>,
+) -> Checked<()> {
+    let mut measure = |baseline| match run(baseline) {
+        Ok(run) => Ok(Some(run.report)),
+        Err(Problem::Failed) => Ok(None),
+        Err(Problem::Infra) => Err(infra(RED)),
+        Err(Problem::Invalid) => Err(problem(RED, "invalid local test command")),
+    };
+    let Some(base) = measure(true)? else {
+        return Ok(());
+    };
+    let mut wanted = base
+        .cases
+        .iter()
+        .filter(|c| c.status == CaseStatus::Passed && touched.contains(file(&c.id)))
+        .peekable();
+    if wanted.peek().is_none() {
+        return Ok(());
+    }
+    let Some(candidate) = measure(false)? else {
+        return Ok(());
+    };
+    let by_id = candidate.by_id();
+    if wanted.any(|c| {
+        by_id
+            .get(c.id.as_str())
+            .is_none_or(|c| c.status == CaseStatus::Skipped)
+    }) {
+        return Err(failed(
+            RED,
+            "a previously passing test was removed or skipped",
+            1,
+        ));
+    }
+    Ok(())
+}
+
+fn check_red(criteria: &[DoneCriterion], runs: &[Run], required: &[String]) -> Checked<()> {
+    let mut failures = 0;
+    for ((criterion, run), mut ids) in criteria.iter().zip(runs).zip(assign(required, runs)) {
+        if ids.is_empty() {
+            ids.extend(run.report.cases.iter().map(|c| c.id.clone()));
+        }
+        failures += criteria::red_check(criterion, Some(&run.report), &ids)
+            .reasons
+            .len();
+    }
+    if failures == 0 {
+        Ok(())
+    } else {
+        Err(failed(
+            RED,
+            "required tests did not fail in their test bodies",
+            failures,
+        ))
+    }
+}
+
+fn placement(
+    runs: &[Run],
+    written: &HashSet<String>,
+    own: &[String],
+    builds: &[&Card],
+    exists: impl Fn(&str) -> bool,
+) -> Checked<()> {
+    let active = builds
+        .iter()
+        .filter(|b| b.state != CardState::Cancelled)
+        .filter_map(|b| b.spec.acceptance.as_ref());
+    if !active.clone().any(|a| !a.test_ids.is_empty()) {
+        return Ok(());
+    }
+    for target in active {
+        for id in &target.test_ids {
+            let mut files = runs
+                .iter()
+                .flat_map(|r| criteria::match_test_ids(id, &r.report))
+                .filter_map(|case| case.id.split_once("::").map(|(f, _)| f))
+                .filter(|f| exists(f))
+                .peekable();
+            if files.peek().is_some()
+                && files.all(|f| {
+                    written.contains(f) && !protected::matches_any(f, &target.paths, false)
+                })
+            {
+                return Err(failed(
+                    RED,
+                    "a required test is outside its build's acceptance paths",
+                    1,
+                ));
+            }
+        }
+    }
+    let shared = |f: &str| {
+        protected::matches_any(f, own, false)
+            && !builds
+                .iter()
+                .filter_map(|b| b.spec.acceptance.as_ref())
+                .any(|a| protected::matches_any(f, &a.paths, false))
+    };
+    let mut seen = HashSet::new();
+    for case in runs.iter().flat_map(|r| &r.report.cases) {
+        let Some((f, _)) = case.id.split_once("::").filter(|(f, _)| exists(f)) else {
+            continue;
+        };
+        seen.insert(f);
+        if matches!(case.status, CaseStatus::Failed | CaseStatus::Error)
+            && written.contains(f)
+            && shared(f)
+            && !testfiles::runs_as_test(f)
+        {
+            return Err(failed(RED, "a failing test is in a shared helper file", 1));
+        }
+    }
+    if written.iter().any(|f| {
+        shared(f)
+            && testfiles::runs_as_test(f)
+            && testfiles::language(f) == Some("python")
+            && !seen.contains(f.as_str())
+    }) {
+        return Err(failed(
+            RED,
+            "an uncollected test file would be left out of all builds",
+            1,
+        ));
+    }
+    Ok(())
+}
+
+// DN-18. Before endorsing the red result, run each build's own criteria
+// with only the files that build would carry. Pending previews are never
+// credited as a red pass. An issue with the build's own criteria is not
+// a reason to give the test worker a strike.
+fn previews(
+    local: &Local,
+    job: &Check<'_>,
+    builds: &[&Card],
+    red_runs: &[Run],
+    written: &HashSet<String>,
+) -> Checked<()> {
+    let cards: Vec<Card> = builds.iter().map(|b| (*b).clone()).collect();
+    let paths = rules::test_card_paths(job.card, &cards);
+    let git = job.git;
+    // Check jobs supply immutable trees. preview_pin needs a commit to
+    // parent the preview, so use an unreferenced commit of that exact tree.
+    // Neither commit is published to an acceptance ref.
+    let base = git.commit_for_tree(job.base_tree, None)?;
+    let full = acceptance::preview_pin(
+        git,
+        &acceptance::PinInput {
+            card_id: &job.card.id,
+            base_commit: &base,
+            test_result_tree: job.tree,
+            acceptance_paths: &paths,
+            lock: Some(super::engine::LOCK),
+        },
+    )
+    .map_err(|_| infra(RED))?;
+    for build in rules::build_cards_of(job.card, &cards) {
+        let criteria = &build.spec.done_criteria;
+        let tests = build.spec.acceptance.as_ref().ok_or(Stop::Pending)?;
+        if criteria.is_empty() {
+            return Err(Stop::Pending);
+        }
+        let pin = rules::build_card_pin(&full, build, job.card, &cards).map_err(|_| infra(RED))?;
+        let start = git.overlay(job.base_tree, &pin.tree, &pin.paths)?;
+        let tree = git.overlay(&start, job.base_tree, protected::TEST_CONFIG_GLOBS)?;
+        let collected = pytest_collect::pytest_collect(git, &tree, criteria)?;
+        let mut preview = Vec::new();
+        for c in criteria {
+            if pytest_collect::stops_early(&c.argv, collected.stops_early) || c.runner != PYTEST {
+                return Err(Stop::Pending);
+            }
+            match local.run(git, &tree, c, false) {
+                Ok(run) => preview.push(run),
+                Err(Problem::Infra) => return Err(infra(RED)),
+                Err(Problem::Invalid | Problem::Failed) => return Err(Stop::Pending),
+            }
+        }
+        preview_results(
+            &preview,
+            criteria,
+            red_runs,
+            &tests.test_ids,
+            written,
+            &pin.paths,
+            &build.spec.owns_paths,
+        )?;
+    }
+    Ok(())
+}
+
+// DN-18: a missing module can be the very product the build will provide.
+// Only classify it as expected when the build itself has a matching path.
+// Possible providers among other dependencies require the full preview graph.
+fn build_can_supply(module: &str, test: &str, owns: &[String]) -> bool {
+    if module
+        .split('.')
+        .any(|p| p.is_empty() || p.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let rel = module.replace('.', "/");
+    let dirs = test.match_indices('/').map(|(i, _)| &test[..=i]);
+    ["", "src/"].into_iter().chain(dirs).any(|root| {
+        let stems = [format!("{root}{rel}.py"), format!("{root}{rel}/**")];
+        owns.iter().any(|g| {
+            stems
+                .iter()
+                .any(|base| protected::globs_may_overlap(g, base, true))
+        })
+    })
+}
+
+fn preview_results(
+    preview: &[Run],
+    criteria: &[DoneCriterion],
+    red_runs: &[Run],
+    listed: &[String],
+    written: &HashSet<String>,
+    paths: &[String],
+    owns: &[String],
+) -> Checked<()> {
+    let mut listed_files = HashSet::new();
+    for id in listed {
+        let mut found = false;
+        for case in preview
+            .iter()
+            .flat_map(|r| criteria::match_test_ids(id, &r.report))
+        {
+            found = true;
+            if written.contains(file(&case.id))
+                && (case.status == CaseStatus::Passed
+                    || case.xpass_strict
+                    || (matches!(case.status, CaseStatus::Skipped | CaseStatus::Error)
+                        && junit::import_error(&case.message).is_none()))
+            {
+                return Err(failed(
+                    RED,
+                    "a listed test is not red on its build's start tree",
+                    1,
+                ));
+            }
+        }
+        if !found {
+            // The build may need another dependency or a revised command.
+            return Err(Stop::Pending);
+        }
+        for case in red_runs
+            .iter()
+            .flat_map(|r| criteria::match_test_ids(id, &r.report))
+        {
+            listed_files.insert(file(&case.id));
+        }
+    }
+    if preview.iter().zip(criteria).any(|(r, c)| {
+        !r.report.collection_errors.is_empty()
+            || (r.report.collected() as i64) < c.expect.tests_min
+            || r.report.cases.iter().any(|case| {
+                case.status != CaseStatus::Passed
+                    && junit::import_error(&case.message)
+                        .is_some_and(|(module, _)| !build_can_supply(&module, file(&case.id), owns))
+            })
+    }) {
+        // Resolving import ownership and dependency availability requires
+        // repository-wide preview evidence. Leave that case undecided.
+        return Err(Stop::Pending);
+    }
+    let seen: HashSet<_> = preview
+        .iter()
+        .flat_map(|r| &r.report.cases)
+        .map(|c| file(&c.id))
+        .collect();
+    for case in red_runs.iter().flat_map(|r| &r.report.cases) {
+        let f = file(&case.id);
+        if matches!(case.status, CaseStatus::Failed | CaseStatus::Error)
+            && written.contains(f)
+            && protected::matches_any(f, paths, false)
+            && !listed_files.contains(f)
+            && !seen.contains(f)
+        {
+            return Err(failed(
+                RED,
+                "the build would carry a failing test file it never runs",
+                1,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::junit::CaseResult;
+    use crate::junit::CaseStatus::{Error, Failed, Passed, Skipped};
+    use crate::model::{Acceptance, CardSpec};
+
+    fn criterion(min: i64) -> DoneCriterion {
+        DoneCriterion {
+            runner: PYTEST.into(),
+            argv: vec!["pytest".into()],
+            expect: criteria::Expect {
+                tests_min: min,
+                failed: 0,
+                skipped: 0,
+            },
+        }
+    }
+
+    fn sample(cases: &[(&str, CaseStatus)]) -> Run {
+        Run {
+            exit: i32::from(
+                cases
+                    .iter()
+                    .any(|(_, status)| matches!(status, Failed | Error)),
+            ),
+            report: JunitReport {
+                format: PYTEST,
+                cases: cases
+                    .iter()
+                    .map(|(id, status)| CaseResult {
+                        id: (*id).into(),
+                        status: *status,
+                        xfail: false,
+                        xpass_strict: false,
+                        retried: false,
+                        message: String::new(),
+                    })
+                    .collect(),
+                collection_errors: vec![],
+                collection_missing: vec![],
+                deselected: 0,
+            },
+        }
+    }
+
+    fn task_failure<T>(result: Checked<T>, expected: &'static str) -> bool {
+        matches!(result, Err(Stop::Report(Report {
+            result: CheckResult::Fail(_), stage, failures, ..
+        })) if stage == expected && failures != 0)
+    }
+
+    fn card_problem<T>(result: Checked<T>, expected: &'static str) -> bool {
+        matches!(result, Err(Stop::Report(Report {
+            result: CheckResult::CardProblem(_), stage, failures: 0, ..
+        })) if stage == expected)
+    }
+
+    #[test]
+    fn a_required_id_is_checked_in_every_matching_criterion() {
+        let a = sample(&[("a.py::test_one[0]", Passed)]);
+        let b = sample(&[("b.py::test_one[1]", Passed), ("b.py::test_two", Passed)]);
+        let runs = [a, b];
+        let ids = ["test_one".into(), "test_two".into(), "missing".into()];
+        assert_eq!(
+            assign(&ids, &runs),
+            [["test_one", "missing"], ["test_one", "test_two"]]
+        );
+        let cs = [criterion(1), criterion(1)];
+        assert!(evaluate(&cs, &runs, &ids[..2], true).is_ok());
+        assert!(task_failure(evaluate(&cs, &runs, &ids, true), ACCEPTANCE));
+    }
+
+    #[test]
+    fn only_a_pure_build_minimum_shortfall_is_a_card_problem() {
+        let cs = [criterion(2)];
+        let passing = [sample(&[("test_one", Passed)])];
+        let required = ["test_one".into()];
+        assert!(card_problem(
+            evaluate(&cs, &passing, &required, true),
+            ACCEPTANCE
+        ));
+        assert!(task_failure(
+            evaluate(&cs, &passing, &required, false),
+            ACCEPTANCE
+        ));
+        let mut runs = [sample(&[])];
+        runs[0].exit = 5;
+        assert!(card_problem(evaluate(&cs, &runs, &[], true), ACCEPTANCE));
+        assert!(task_failure(
+            evaluate(&cs, &runs, &required, true),
+            ACCEPTANCE
+        ));
+        runs[0].exit = 4;
+        assert!(task_failure(evaluate(&cs, &runs, &[], true), ACCEPTANCE));
+        runs[0].exit = 5;
+        runs[0].report.collection_errors.push("tests.py".into());
+        assert!(task_failure(evaluate(&cs, &runs, &[], true), ACCEPTANCE));
+    }
+
+    #[test]
+    fn red_requires_body_failures_including_unassigned_criteria() {
+        let cs = [criterion(1), criterion(1)];
+        let required = ["test_one".into()];
+        let mut runs = [
+            sample(&[("test_one", Failed)]),
+            sample(&[("test_other", Failed)]),
+        ];
+        assert!(check_red(&cs, &runs, &required).is_ok());
+        for status in [Passed, Skipped, Error] {
+            runs[1] = sample(&[("test_other", status)]);
+            assert!(task_failure(check_red(&cs, &runs, &required), RED));
+        }
+        runs[1] = sample(&[("test_other", Failed)]);
+        runs[1].report.cases[0].xpass_strict = true;
+        assert!(task_failure(check_red(&cs, &runs, &required), RED));
+    }
+
+    fn dependent(id: &str, path: &str, test: &str, state: CardState) -> Card {
+        let mut spec = CardSpec::new(id, CardKind::Build, "Build", "Implement");
+        spec.acceptance = Some(Acceptance {
+            card: "C1".into(),
+            paths: vec![path.into()],
+            test_ids: vec![test.into()],
+        });
+        Card::new(id, "G1", "R1", "L1", spec, state)
+    }
+
+    #[test]
+    fn a_missing_report_cannot_prove_a_test_was_removed() {
+        let touched = HashSet::from(["test_calc.py".into()]);
+        let id = "test_calc.py::test_add";
+        for missing_base in [true, false] {
+            let result = check_removed(&touched, |base| {
+                if base == missing_base {
+                    Err(Problem::Failed)
+                } else {
+                    Ok(sample(&[(id, Passed)]))
+                }
+            });
+            assert!(result.is_ok());
+        }
+        for status in [None, Some(Skipped), Some(Failed)] {
+            let result = check_removed(&touched, |base| {
+                if base {
+                    return Ok(sample(&[(id, Passed)]));
+                }
+                Ok(status.map_or_else(|| sample(&[]), |s| sample(&[(id, s)])))
+            });
+            if status == Some(Failed) {
+                assert!(result.is_ok());
+            } else {
+                assert!(task_failure(result, RED));
+            }
+        }
+        assert!(matches!(
+            check_removed(&touched, |_| Err(Problem::Infra)),
+            Err(Stop::Report(Report {
+                result: CheckResult::Infra(_),
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn placement_checks_written_files_only_and_distinguishes_helpers() {
+        let build = dependent("B1", "src/**", "test_one", CardState::Waiting);
+        let own = ["tests/**".into()];
+        let runs = [sample(&[("tests/foo.py::test_one", Failed)])];
+        let mut written = HashSet::new();
+        assert!(placement(&runs, &written, &own, &[&build], |_| true).is_ok());
+        written.insert("tests/foo.py".into());
+        assert!(task_failure(
+            placement(&runs, &written, &own, &[&build], |_| true),
+            RED
+        ));
+        let build = dependent("B1", "tests/foo.py", "test_one", CardState::Waiting);
+        assert!(placement(&runs, &written, &own, &[&build], |_| true).is_ok());
+        written.insert("tests/test_data.py".into());
+        assert!(task_failure(
+            placement(&runs, &written, &own, &[&build], |_| true),
+            RED
+        ));
+    }
+
+    #[test]
+    fn cancelled_siblings_reserve_paths_without_requiring_tests_or_previews() {
+        // test_review3_integ.test_rule_b_counts_a_cancelled_build_cards_paths_like_build_card_pin
+        let test = Card::new(
+            "C1",
+            "G1",
+            "R1",
+            "L1",
+            CardSpec::new("test", CardKind::Test, "Test", "Specify"),
+            CardState::RedCheck,
+        );
+        let cards = [
+            dependent("B1", "tests/a/**", "test_a", CardState::Waiting),
+            dependent("B2", "tests/b/**", "test_b", CardState::Cancelled),
+        ];
+        let runs = [sample(&[
+            ("tests/a/test_a.py::test_a", Failed),
+            ("tests/b/check_b.py::test_b", Failed),
+        ])];
+        let mut written = HashSet::from(["tests/a/test_a.py".into(), "tests/b/check_b.py".into()]);
+        let own = ["tests/**".into()];
+        let all = rules::red_check_builds(&test, &cards);
+        let active = rules::build_cards_of(&test, &cards);
+        assert_eq!(all.len(), 2);
+        assert_eq!(active.len(), 1);
+        assert_eq!(rules::test_card_ids(&test, &cards), ["test_a"]);
+        assert!(placement(&runs, &written, &own, &all, |_| true).is_ok());
+        assert!(task_failure(
+            placement(&runs, &written, &own, &active, |_| true),
+            RED
+        ));
+        written.insert("tests/common/test_unused.py".into());
+        assert!(task_failure(
+            placement(&runs, &written, &own, &all, |_| true),
+            RED
+        ));
+        assert!(placement(&runs, &written, &own, &all[1..], |_| true).is_ok());
+    }
+
+    #[test]
+    fn preview_distinguishes_a_missing_product_from_an_unresolved_dependency() {
+        let mut run = sample(&[("test_a.py::test_one", Failed)]);
+        run.report.cases[0].message = "ModuleNotFoundError: No module named 'calc.api'".into();
+        let preview = |owns: &str| {
+            preview_results(
+                std::slice::from_ref(&run),
+                &[criterion(1)],
+                std::slice::from_ref(&run),
+                &["test_one".into()],
+                &HashSet::from(["test_a.py".into()]),
+                &["test_a.py".into()],
+                &[owns.into()],
+            )
+        };
+        assert!(preview("src/calc/*.py").is_ok());
+        assert!(matches!(preview("src/other.py"), Err(Stop::Pending)));
+    }
+
+    #[test]
+    fn a_preview_cannot_credit_a_vacuous_or_missing_test() {
+        let red = [sample(&[("test_a.py::test_one", Failed)])];
+        let written = HashSet::from(["test_a.py".to_string()]);
+        let preview = |cases: &[(&str, CaseStatus)]| {
+            preview_results(
+                &[sample(cases)],
+                &[criterion(1)],
+                &red,
+                &["test_one".into()],
+                &written,
+                &["test_a.py".into()],
+                &[],
+            )
+        };
+        assert!(preview(&[("test_a.py::test_one", Failed)]).is_ok());
+        assert!(matches!(preview(&[]), Err(Stop::Pending)));
+        assert!(task_failure(
+            preview(&[("test_a.py::test_one", Passed)]),
+            RED
+        ));
+    }
+
+    #[test]
+    fn a_changed_pin_turns_full_suite_regressions_into_card_problems_without_retries() {
+        let pinned = HashSet::from(["a.py".to_string()]);
+        let id = "a.py::test_one";
+        let mut bad_import = sample(&[]).report;
+        bad_import.collection_errors.push("a.py".into());
+        for candidate in [
+            bad_import,
+            sample(&[]).report,
+            sample(&[(id, Failed)]).report,
+            sample(&[(id, Skipped)]).report,
+            sample(&[(id, Passed), ("a.py::test_new", Error)]).report,
+        ] {
+            let mut calls = Vec::new();
+            let result = compare_full(&[], &[], &pinned, |baseline| {
+                calls.push(baseline);
+                Ok(if baseline {
+                    sample(&[(id, Passed)]).report
+                } else {
+                    candidate.clone()
+                })
+            });
+            assert!(card_problem(result, FULL));
+            assert_eq!(calls, [true, false]);
+        }
+    }
+
+    #[test]
+    fn skip_growth_is_never_resolved_by_flaky_reruns() {
+        let mut calls = Vec::new();
+        let result = compare_full(&[], &[], &HashSet::new(), |baseline| {
+            calls.push(baseline);
+            Ok(sample(&[("test_one", if baseline { Passed } else { Skipped })]).report)
+        });
+        assert!(task_failure(result, FULL));
+        assert_eq!(calls, [true, false]);
+    }
+
+    #[test]
+    fn flaky_comparison_repeats_two_then_three_and_never_excuses_acceptance() {
+        for (required, paths, pass) in [
+            (vec![], vec![], true),
+            (vec!["test_one".into()], vec![], false),
+            (vec![], vec!["tests/**".into()], false),
+        ] {
+            let mut calls = Vec::new();
+            let result = compare_full(&required, &paths, &HashSet::new(), |baseline| {
+                calls.push(baseline);
+                let status = if matches!(calls.len(), 2 | 6) {
+                    Failed
+                } else {
+                    Passed
+                };
+                Ok(sample(&[("tests/a.py::test_one[0]", status)]).report)
+            });
+            assert_eq!(result.ok(), pass.then_some(1));
+            assert_eq!(calls, [true, false, false, false, true, true, true]);
+        }
+    }
+
+    #[test]
+    fn count_flaky_tests_even_when_another_test_regresses() {
+        let mut total = 0;
+        let result = compare_full(&[], &[], &HashSet::new(), |baseline| {
+            total += 1;
+            let mixed = if matches!(total, 2 | 6) {
+                Failed
+            } else {
+                Passed
+            };
+            Ok(sample(&[
+                ("unstable", mixed),
+                ("regression", if baseline { Passed } else { Failed }),
+            ])
+            .report)
+        });
+        assert!(matches!(
+            result,
+            Err(Stop::Report(Report {
+                result: CheckResult::Fail(_),
+                stage: FULL,
+                flaky: 1,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn real_pytest_runs_the_pin_and_detects_a_regression_outside_acceptance() {
+        use crate::gitops::{CollectOpts, Git, GitOptions};
+        use std::fs;
+
+        let Some(local) = super::super::local::test_local() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo.git");
+        let git = Git::new(&temp.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", repo.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &repo);
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = |add: &str, sub: &str| {
+            fs::write(
+                dir.path().join("calc.py"),
+                format!("def add(a, b):\n    return {add}\n\ndef sub(a, b):\n    return {sub}\n"),
+            )
+            .unwrap();
+            git.collect_tree(dir.path(), &CollectOpts::default())
+                .unwrap()
+        };
+        fs::write(
+            dir.path().join("test_old.py"),
+            "from calc import sub\n\ndef test_old():\n    assert sub(6, 2) == 4\n",
+        )
+        .unwrap();
+        let base = snapshot("0", "a - b");
+        let commit = git.commit_for_tree(&base, None).unwrap();
+        fs::write(
+            dir.path().join("test_new.py"),
+            "from calc import add\n\ndef test_new():\n    assert add(3, 4) == 7\n",
+        )
+        .unwrap();
+        let start = snapshot("0", "a - b");
+        let paths = ["test_new.py".to_owned()];
+        let ids = ["test_new.py::test_new".to_owned()];
+        let pin = acceptance::pin(
+            &git,
+            &acceptance::PinInput {
+                card_id: "C00001",
+                base_commit: &commit,
+                test_result_tree: &start,
+                acceptance_paths: &paths,
+                lock: None,
+            },
+        )
+        .unwrap();
+        let mut spec = CardSpec::new("build", CardKind::Build, "Add", "Support addition");
+        let mut target = criterion(1);
+        target.argv.extend(paths.clone());
+        spec.done_criteria.push(target);
+        spec.owns_paths.push("calc.py".into());
+        spec.acceptance = Some(Acceptance {
+            card: "C00001".into(),
+            paths: paths.to_vec(),
+            test_ids: ids.to_vec(),
+        });
+        let card = Card::new("C00002", "G1", "R1", "L1", spec, CardState::Checking);
+        let check = |tree: &str| {
+            let job = Check {
+                git: &git,
+                card: &card,
+                attempt_id: "A00001",
+                base_tree: &base,
+                red_base_tree: None,
+                pin: Some(&pin),
+                from_tree: &start,
+                tree,
+                recheck: true,
+                acceptance_paths: &paths,
+                test_ids: &ids,
+                required_test_ids: &ids,
+            };
+            run(&local, &job, Some(&criterion(1)), &[], &Default::default()).unwrap()
+        };
+        let missing_fix = check(&snapshot("a", "a - b"));
+        assert_eq!(missing_fix.stage, ACCEPTANCE);
+        assert!(matches!(missing_fix.result, CheckResult::Fail(_)));
+        let regression = check(&snapshot("a + b", "0"));
+        assert_eq!(regression.stage, FULL);
+        assert!(matches!(regression.result, CheckResult::Fail(_)));
+        let fixed = check(&snapshot("a + b", "a - b"));
+        assert_eq!(fixed.result, CheckResult::Pass);
+        assert_eq!(
+            git.ref_value(&pin.git_ref).unwrap().as_deref(),
+            Some(pin.commit.as_str())
+        );
+    }
+}
