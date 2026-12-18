@@ -2456,6 +2456,19 @@ fn the_running_workers_groups_are_kept_for_the_peer_check() {
         }
     }
 
+    /// Whether a process group exists on this host, as the manager asks before it reviews.
+    fn alive(group: i64) -> bool {
+        let group = libc::pid_t::try_from(group).unwrap();
+        // SAFETY: signal zero only asks whether the group exists.
+        let found = unsafe { libc::kill(-group, 0) } == 0;
+        found || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    // The verifier does not start while the worker's recorded group is alive, so the
+    // worker's group is one no process has: above the process ids of any host (99999 on
+    // macOS, 2^22 on Linux). A small number can be a live group of the host's.
+    const WORKER: i64 = 1 << 30;
+    assert!(!alive(WORKER), "group {WORKER} is alive on this host");
+
     let Some(python) = pytest::python() else {
         return;
     };
@@ -2469,29 +2482,58 @@ fn the_running_workers_groups_are_kept_for_the_peer_check() {
     assert!(groups.current().is_empty());
     // A worker that reports its group as it starts is counted once the step that
     // started it ends.
-    pool.start_group.set(Some(4242));
+    pool.start_group.set(Some(WORKER));
     resident.step(&mut judge).unwrap();
     pool.start_group.set(None);
-    assert_eq!(groups.current(), [4242].into());
+    assert_eq!(groups.current(), [WORKER].into());
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
     // Group 1 is never a worker's own, and another attempt's is not this manager's.
     pool.groups
         .borrow_mut()
         .extend([("A-other".into(), 4343), (attempt, 1)]);
     resident.step(&mut judge).unwrap();
-    assert_eq!(groups.current(), [4242].into());
+    assert_eq!(groups.current(), [WORKER].into());
     // A judge's CLI counts while it runs.
     let judging = groups.enter(5151);
-    assert_eq!(groups.current(), [4242, 5151].into());
+    assert_eq!(groups.current(), [WORKER, 5151].into());
     drop(judging);
-    assert_eq!(groups.current(), [4242].into());
+    assert_eq!(groups.current(), [WORKER].into());
     // The collected worker is gone before the verifier that follows it starts.
-    pool.finish(0, pool.run(0, &f, Action::Write));
+    let ran = pool.run(0, &f, Action::Write);
+    let ran_as = format!("{ran:?}");
+    let ran_as = ran_as.split(['(', ' ', '{']).next().unwrap().to_owned();
+    pool.finish(0, ran);
     let mut peek = Peek(groups.clone(), None);
-    resident.step(&mut peek).unwrap();
-    assert_eq!(peek.1, Some([].into()), "the verifier ran in this step");
-    assert_eq!(resident.active(), 0);
-    assert!(groups.current().is_empty());
+    let stepped = resident.step(&mut peek).unwrap();
+    // What the verifier's start depends on in this step, should it not start.
+    let tried = read::list_attempts_for_card(&f.conn, CARD)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut checks = f
+        .conn
+        .prepare("SELECT purpose, outcome FROM check_results WHERE attempt_id = ? ORDER BY id")
+        .unwrap();
+    let checks: Vec<(String, String)> = checks
+        .query_map([&tried.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let seen = format!(
+        "worker {ran_as}, step {stepped:?}, card {}, attempt {:?} ended {:?} in group {:?} \
+         (alive: {}), checks {checks:?}",
+        row(&f, CARD).state,
+        tried.outcome,
+        tried.ended_at,
+        tried.pgid,
+        tried.pgid.is_some_and(alive),
+    );
+    let Some(counted) = peek.1 else {
+        panic!("the verifier did not start in this step: {seen}");
+    };
+    assert!(counted.is_empty(), "the verifier saw {counted:?}: {seen}");
+    assert_eq!(resident.active(), 0, "{seen}");
+    assert!(groups.current().is_empty(), "{seen}");
 }
 
 #[test]
