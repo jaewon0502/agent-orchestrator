@@ -4,7 +4,8 @@ use crate::state::{ScreenState, Update};
 use orch_client::{ClientError, EngineClient, same_major};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
-    CONTRACT_VERSION, ConfirmChallenge, Expect, QUERIES, Snapshot, TargetRef, UxEventBody,
+    CONTRACT_VERSION, ConfirmChallenge, EngineState, Expect, QUERIES, Snapshot, TargetRef,
+    UxEventBody,
     ids::{Kind, format_id, parse_id},
 };
 use serde_json::Value;
@@ -128,6 +129,7 @@ pub struct EngineLink<C> {
     client: C,
     state: Option<ScreenState>,
     compatible: bool,
+    contract_match: bool,
     read_access: Option<fn(&C) -> LinkAccess>,
     input_grant: Mutex<(LinkAccess, Arc<()>)>,
     pending: Option<(Weak<()>, Pending)>,
@@ -142,6 +144,7 @@ impl<C: EngineClient> EngineLink<C> {
             client,
             state: None,
             compatible: false,
+            contract_match: false,
             read_access: None,
             input_grant: Mutex::new((LinkAccess::ReadOnly, Arc::new(()))),
             pending: None,
@@ -228,6 +231,7 @@ impl<C: EngineClient> EngineLink<C> {
     fn disconnect(&mut self) {
         self.state = None;
         self.compatible = false;
+        self.contract_match = false;
         self.resume_rows = validate::ResumeRows::default();
         self.feedback = feedback::FeedbackLog::default();
         self.cancel();
@@ -261,9 +265,15 @@ impl<C: EngineClient> EngineLink<C> {
         let version = self.receive(reply)?;
         let reply = self.client.snapshot();
         let snapshot = self.receive(reply)?;
+        if snapshot.engine.state == EngineState::Offline {
+            return Err(LinkError::Offline);
+        }
         self.compatible = same_major(&version, CONTRACT_VERSION)
             && same_major(&snapshot.contract_version, CONTRACT_VERSION);
-        self.proofs.reconnect(&version, &snapshot);
+        // Row references added after the contract was fixed require an exact match (§27.1).
+        self.contract_match =
+            version == CONTRACT_VERSION && snapshot.contract_version == CONTRACT_VERSION;
+        self.proofs.reconnect(&snapshot);
         self.state = Some(ScreenState::new(snapshot));
         Ok(Sync::Snapshot)
     }
@@ -292,6 +302,14 @@ impl<C: EngineClient> EngineLink<C> {
                 Update::RequestSnapshot(_) => return self.connect(),
                 Update::Ignored => continue,
                 Update::Applied => {
+                    // Recovery needs a new handshake. A later event in this batch
+                    // cannot authorize input from the disconnected session.
+                    if let UxEventBody::EngineHealth { engine } = &event.body
+                        && engine.state == EngineState::Offline
+                    {
+                        self.disconnect();
+                        return Err(LinkError::Offline);
+                    }
                     if let UxEventBody::TodoUpsert { item } = &event.body {
                         self.proofs.remember(item);
                     }
@@ -430,6 +448,7 @@ impl<C: EngineClient> EngineLink<C> {
         }
         if request.request_id.trim().is_empty()
             || self.resume_rows.stale(request)
+            || (request.action == ActionKind::ControlApply && !self.contract_match)
             || request.action == ActionKind::Confirm
             || (request.action == ActionKind::ProofOpen) != screenshot.is_some()
             || request.action != request.params.action()

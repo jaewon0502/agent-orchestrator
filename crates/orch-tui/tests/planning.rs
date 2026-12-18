@@ -122,6 +122,31 @@ fn plan_rejects_ambiguous_or_foreign_card_ids_and_negative_counts() {
 }
 
 #[test]
+fn an_id_issued_only_in_a_preview_still_belongs_to_its_goal() {
+    let path = scenario_dir().join("home_metric_isolation_weak.json");
+    let mut data: Scenario = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let session = &mut data.snapshot.phase0[0];
+    assert_eq!(session.goal_id, "G2");
+    let plan = session.plan.as_mut().unwrap();
+    plan.cards[0].card_id = Some("C00991".into());
+    data.queries.insert("plan".into(), json!(plan));
+    let mut link = record(MockEngine::new(data).unwrap());
+
+    // The Mock returns the same preview for either goal. Only G2 owns its issued ID.
+    let own = link.plan("G2").unwrap();
+    assert_eq!(own.cards[0].card_id.as_deref(), Some("C00991"));
+    assert_eq!(link.plan("G1"), Err(LinkError::Protocol));
+    assert!(link.snapshot().is_none());
+    assert_eq!(
+        link.client_mut().sent,
+        [
+            ("plan".into(), json!({"goal_id":"G2"})),
+            ("plan".into(), json!({"goal_id":"G1"})),
+        ]
+    );
+}
+
+#[test]
 fn a_missing_plan_does_not_disconnect() {
     let mut link = record(MockEngine::load("s4_hillclimb_decision").unwrap());
     assert_eq!(link.plan("G1"), Err(LinkError::UnknownQuery));
