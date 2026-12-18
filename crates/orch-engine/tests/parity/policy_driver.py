@@ -1,0 +1,360 @@
+"""Python side of the control schema parity test (crates/orch-engine/tests/policy_parity.rs).
+
+Runs the frozen reference ``src/orch/control/schema.py`` on seeded cases and prints, as JSON,
+each case with the reference's answer:
+- ``is_concurrency_key`` on names built from the banned parts, separators and cases;
+- one ``policy.toml`` text through the steps ``parse_control`` takes for a file (``tomllib``,
+  the banned-key walk, ``parse_policy``): the error list and the policy it builds;
+- ``_secret_scan`` on texts with token-shaped strings on chosen lines;
+- texts ``tomllib`` refuses, and texts only TOML 1.1 allows, which ``tomllib`` reads from
+  Python 3.15.
+
+It also prints the type names the reference's sentences use. The test sends, on standard
+input, the texts of its departure table (``{"departures": [text, ...]}``); the driver answers
+them the same way under ``departures``. It may also send ``bounds`` (texts answered like the
+policy cases, with the policy) and ``secret_departures`` (``[name, text]`` pairs answered by
+``_secret_scan``). Token-shaped strings are made at run time, here and in the test, so this
+file holds no secret-shaped literal.
+
+Usage: python3 -I policy_driver.py <repository>/src < departures.json
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime
+import json
+import random
+import re
+import string
+import sys
+import tomllib
+
+if sys.version_info < (3, 12):  # noqa: UP036 (the python3 on PATH may be older)
+    sys.exit(f"python3 is {sys.version.split()[0]}; the orch reference needs Python 3.12 or newer")
+if len(sys.argv) != 2:
+    sys.exit(__doc__)
+sys.path.insert(0, sys.argv[1])
+
+from orch.control import schema as s  # noqa: E402
+
+RNG = random.Random(20261217)
+B62 = string.ascii_letters + string.digits
+
+# ------------------------------------------------------------------------- TOML writer
+
+BARE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def key(k: str) -> str:
+    return k if BARE.fullmatch(k) else json.dumps(k, ensure_ascii=False)
+
+
+def value(v: object) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, datetime.date):
+        return v.isoformat()
+    if isinstance(v, list):
+        return "[" + ", ".join(value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{key(k)} = {value(x)}" for k, x in v.items()) + " }"
+    raise TypeError(v)
+
+
+def dumps(doc: dict[str, object]) -> str:
+    """Root values first, then one [section] per table; deeper tables are inline."""
+    lines = [f"{key(k)} = {value(v)}" for k, v in doc.items() if not isinstance(v, dict)]
+    for k, v in doc.items():
+        if isinstance(v, dict):
+            lines.append(f"[{key(k)}]")
+            lines += [f"{key(kk)} = {value(vv)}" for kk, vv in v.items()]
+    return "".join(line + "\n" for line in lines)
+
+
+# ------------------------------------------------------------------------- policy cases
+
+BOOLS = [True, False]
+#: Per key: good values, values of the right type its check refuses, values that test the
+#: wording of the number they quote.
+VALUES: dict[str, list[object]] = {
+    "memory.mode": ["max", "normal", "MAX", "", "fast", "it's", "정상"],
+    "quota.aimd_enabled": BOOLS,
+    "quota.reserve_at_90pct": BOOLS,
+    "quota.human_reserve_pct": [0, 20, 50, -1, 51, 100, 2**62],
+    "credits.allow_claude_overage_fallback": BOOLS,
+    "credits.allow_google_ai_credits": BOOLS,
+    "agy.login_homes": [1, 2, 8, 0, 9, -3],
+    "merge_queue.backpressure_enabled": BOOLS,
+    "merge_queue.backpressure_threshold_min": [1, 60, 0, -5, 10**12],
+    "placement.transfer_time_to_gib_per_min": [
+        0.25,
+        1,
+        2.5,
+        3,
+        0,
+        0.0,
+        -0.0,
+        -0.5,
+        -1,
+        1e-05,
+        0.0001,
+        1e16,
+        1e15,
+        123456.789,
+        1.5e-07,
+    ],
+    "placement.mac_large_artifact_wait_max_min": [0, 30, -1, 7],
+    "commander.soft_guard_mode": ["warn", "reject", "Warn", "block", ""],
+    "alerts.cost_usd_thresholds": [
+        [],
+        [20.0, 50.0, 100.0],
+        [1, 2, 3],
+        [5],
+        [0],
+        [-1, 2],
+        [3, 2],
+        [1, 1.0],
+        [1.5, 1.5000001],
+        [True],
+        ["a"],
+        [1, [2]],
+        [0.1, 0.2, 1e16],
+        [2**63 - 1, 9.3e18],
+        [1, {"a": 1}],
+    ],
+    "alerts.webhook_url_keychain_ref": ["", "orch-webhook", "https://hooks.example/x", "a://b", ":// "],
+    "alerts.notify_on_goal_complete": BOOLS,
+    "remote_control.enabled": BOOLS,
+    "ui.intent_enabled": BOOLS,
+}
+WRONG: list[object] = [
+    True,
+    0,
+    -2,
+    1.5,
+    "x",
+    "",
+    [],
+    [1],
+    {},
+    {"a": 1},
+    datetime.date(1979, 5, 27),
+    [{"b": "c"}],
+]
+BANNED_NAMES = ["max_workers", "workerSlots", "MAX_PARALLEL", "num-concurrent", "Slots", "x.workers"]
+OTHER_NAMES = ["extra", "mode2", "Mode", "로그", "a b", "worker", "slot", ""]
+
+
+def nested_banned() -> object:
+    name = RNG.choice(BANNED_NAMES)
+    return RNG.choice([{name: 1}, [{name: True}], {"inner": {name: "x"}}, [1, {"k": [{name: 2}]}]])
+
+
+def accepted(section: str, name: str, v: object) -> bool:
+    errors: list[str] = []
+    s.parse_policy({section: {name: v}}, errors)
+    return not errors
+
+
+#: The values of VALUES the reference accepts, for files with no problem.
+GOOD = {k: [v for v in vals if accepted(*k.split("."), v)] for k, vals in VALUES.items()}
+
+
+def section_value(section: str, keys: dict[str, object], clean: bool) -> object:
+    table: dict[str, object] = {}
+    for name in keys:
+        if RNG.random() < 0.55:
+            r = RNG.random()
+            if clean:
+                table[name] = RNG.choice(GOOD[f"{section}.{name}"])
+            elif r < 0.75:
+                table[name] = RNG.choice(VALUES[f"{section}.{name}"])
+            elif r < 0.93:
+                table[name] = RNG.choice(WRONG)
+            else:
+                table[name] = nested_banned()
+    if clean:
+        return table
+    if RNG.random() < 0.12:
+        table[RNG.choice(OTHER_NAMES)] = RNG.choice([1, "x", True, nested_banned()])
+    if RNG.random() < 0.06:
+        table[RNG.choice(BANNED_NAMES)] = RNG.choice([3, {"a": 1}])
+    return table
+
+
+def policy_doc() -> dict[str, object]:
+    clean = RNG.random() < 0.15
+    doc: dict[str, object] = {}
+    for section, (_cls, keys) in s._POLICY_SPEC.items():
+        if RNG.random() < 0.6:
+            wrong = not clean and RNG.random() < 0.05
+            doc[section] = RNG.choice(WRONG[:9]) if wrong else section_value(section, keys, clean)
+    if clean:
+        return doc
+    if RNG.random() < 0.15:
+        doc[RNG.choice(OTHER_NAMES + ["memoryx", "Quota"])] = RNG.choice([1, {"a": True}, [1]])
+    if RNG.random() < 0.08:
+        doc[RNG.choice(BANNED_NAMES)] = RNG.choice([3, {"a": 1}, nested_banned()])
+    return doc
+
+
+def check_policy(text: str) -> dict[str, object]:
+    """The steps ``parse_control`` takes for policy.toml."""
+    errors: list[str] = []
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        errors.append(f"{s.POLICY}: TOML 문법 오류: {e}")
+        return {"text": text, "errors": errors, "policy": None}
+    s._ban_walk(s.POLICY, doc, "", errors)
+    policy = s.parse_policy(doc, errors)
+    return {"text": text, "errors": errors, "policy": dataclasses.asdict(policy)}
+
+
+def policy_cases() -> list[dict[str, object]]:
+    out = []
+    for _ in range(1500):
+        text = dumps(policy_doc())
+        tomllib.loads(text)  # the writer only writes TOML the reference reads
+        out.append(check_policy(text))
+    return out
+
+
+# ------------------------------------------------------------------------- other cases
+
+PARTS = [
+    "max",
+    "worker",
+    "workers",
+    "slot",
+    "slots",
+    "parallel",
+    "parallelism",
+    "concurrent",
+    "concurrency",
+    "num",
+    "x1",
+    "limit",
+    "in",
+    "Workers",
+    "SLOTS",
+    "Parallel",
+]
+SEPARATORS = ["_", "-", "", ".", " ", "__", "é", "1"]
+
+
+def concurrency_names() -> list[list[object]]:
+    names = sorted(s.BANNED_CONCURRENCY_KEYS) + [
+        "MAX_WORKERS",
+        "maxWorkers",
+        "MaxConcurrent",
+        "workerSlots",
+        "ABCWorkers",
+        "abcWorkers",
+        "parallelx",
+        "inconcurrent",
+        "WORKERSx",
+        "ÉSlots",
+        "a1Parallelism",
+        "Ｗorkers",
+        "",
+        "_",
+    ]
+    for _ in range(600):
+        n = RNG.randint(1, 3)
+        name = ""
+        for i in range(n):
+            part = RNG.choice(PARTS)
+            if RNG.random() < 0.3:
+                part = part.capitalize()
+            name += (RNG.choice(SEPARATORS) if i else "") + part
+        names.append(name)
+    return [[name, s.is_concurrency_key(name)] for name in names]
+
+
+def tokens() -> list[str]:
+    return [
+        "gh" + "p" + "_" + "".join(RNG.choice(B62) for _ in range(36)),
+        "AK" + "IA" + "".join(RNG.choice(string.ascii_uppercase + string.digits) for _ in range(16)),
+        "sk-" + "ant-" + "api03-" + "".join(RNG.choice(B62 + "-_") for _ in range(32)),
+        "h" + "f_" + "".join(RNG.choice(B62) for _ in range(34)),
+    ]
+
+
+def secret_cases() -> list[dict[str, object]]:
+    out = []
+    filler = ["[quota]", "aimd_enabled = true", "# a note", "", 'mode = "max"', '설명 = "한국어"']
+    for i in range(200):
+        lines = [RNG.choice(filler) for _ in range(RNG.randint(0, 8))]
+        for _ in range(RNG.randint(0, 3)):
+            at = RNG.randint(0, len(lines))
+            tok = RNG.choice(tokens())
+            lines.insert(at, RNG.choice([f'x = "{tok}"', tok, f"# {tok} and more", f"a = '{tok}' b"]))
+        text = "\n".join(lines) + RNG.choice(["", "\n"])
+        name = RNG.choice([s.POLICY, s.HOSTS, "rubrics/default.md"]) if i % 3 else s.ROUTES
+        errors: list[str] = []
+        s._secret_scan(name, text, errors)
+        out.append({"name": name, "text": text, "errors": errors})
+    return out
+
+
+# Refused by tomllib on every Python.
+SYNTAX = [
+    "a = \n",
+    "[x\n",
+    "a = 1\na = 2\n",
+    "d = 1979-05-27T07:32:60Z\n",
+    "d = 0000-01-01\n",
+    "[quota]\n[quota]\n",
+    "a.b = 1\na = 2\n",
+    "x = 1__0\n",
+    "s = 'it''s'\n",
+]
+# Allowed by TOML 1.1 only: tomllib refuses them up to Python 3.14 and reads them from 3.15.
+TOML_1_1 = [
+    "x = { a = 1,\n b = 2 }\n",
+    "x = { a = 1, }\n",
+    "t = 07:32\n",
+    'e = "\\e"\n',
+    'h = "\\x41"\n',
+]
+
+
+def scan(name: str, text: str) -> dict[str, object]:
+    errors: list[str] = []
+    s._secret_scan(name, text, errors)
+    return {"name": name, "text": text, "errors": errors}
+
+
+def main() -> None:
+    sent = json.load(sys.stdin)
+    departures = sent["departures"]
+    print(
+        json.dumps(
+            {
+                "type_names": {t.__name__: name for t, name in s._TYPE_NAMES.items()},
+                "concurrency_keys": concurrency_names(),
+                "policy": policy_cases(),
+                "secrets": secret_cases(),
+                "syntax": [check_policy(text) for text in SYNTAX],
+                "python": sys.version.split()[0],
+                "tomllib_reads_toml_1_1": sys.version_info >= (3, 15),
+                "toml_1_1": [check_policy(text) for text in TOML_1_1],
+                # The policy is left out: the reference builds one holding the infinities.
+                "departures": [{"text": text, "errors": check_policy(text)["errors"]} for text in departures],
+                "bounds": [check_policy(text) for text in sent.get("bounds", [])],
+                "secret_departures": [scan(name, text) for name, text in sent.get("secret_departures", [])],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+main()
