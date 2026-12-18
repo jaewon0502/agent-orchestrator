@@ -6,6 +6,7 @@
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -119,8 +120,11 @@ impl Install {
 
     /// Runs `argv` where neither this test nor whatever runs it (an agent CLI, say) is
     /// among its ancestors, since the peer check reads the caller's ancestry: a shell
-    /// starts it in the background and exits, so it is reparented. With `terminal`,
-    /// `script` gives it a pseudo-terminal it leads, as a person's shell would.
+    /// starts it in the background and exits, so it is reparented. The shell starts a
+    /// session of its own, so `argv` has no controlling terminal even when this test runs
+    /// at one (under `script`, say), where it would be the terminal's foreground group.
+    /// With `terminal`, `script` gives it a pseudo-terminal it leads, as a person's shell
+    /// would.
     fn detached(&self, argv: &[&str], terminal: bool) -> Ran {
         let id = RandomState::new().hash_one(());
         let out = self.0.join(format!("ran-{id:016x}"));
@@ -142,8 +146,17 @@ impl Install {
                 .concat()
             };
         }
-        let status = self
-            .command("/bin/sh")
+        let mut shell = self.command("/bin/sh");
+        // SAFETY: setsid is async-signal-safe and touches no memory of this process.
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let status = shell
             .arg("-c")
             .arg(r#"( "$@" >"$0.out" 2>"$0.err" </dev/null; echo $? >"$0.tmp"; mv "$0.tmp" "$0.rc" ) &"#)
             .arg(&out)
@@ -290,3 +303,4 @@ fn a_caller_under_an_agent_cli_is_not_answered() {
     assert!(manager.running());
     assert!(!install.0.join("stop-request").exists());
 }
+
