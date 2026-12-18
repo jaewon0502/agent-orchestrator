@@ -4,26 +4,24 @@
 
 use orch_store::{Connection, canon::dumps, read};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
-use super::{applied::Config, codec};
+use super::{applied::Snapshot, codec, ports::Check};
+use crate::model::{CardKind, CardState, DoneCriterion};
 use crate::{gitops::Canonical, mergeq::MAIN_REF};
 
 fn digest(s: &str) -> String {
-    Sha256::digest(s)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::hex::sha256(s)
 }
 
-struct Place {
+pub(super) struct Place {
     id: String,
     image: String,
     image_id: String,
-    shadows: Vec<String>,
+    local_policy: Option<String>,
+    pub shadows: Vec<String>,
 }
 
-fn place(conn: &Connection, config: &Config, now: f64) -> Option<Place> {
+pub(super) fn place(conn: &Connection, config: &Snapshot, now: f64) -> Option<Place> {
     let doc: toml::Table = toml::from_str(config.files.get("hosts.toml")?).ok()?;
     let hosts = doc.get("hosts")?.as_table()?;
     let mut query = conn
@@ -59,28 +57,104 @@ fn place(conn: &Connection, config: &Config, now: f64) -> Option<Place> {
             id,
             image: image.into(),
             image_id: row.get(3).ok()?,
+            local_policy: None,
             shadows: serde_json::from_str(&row.get::<_, String>(4).ok()?).ok()?,
         });
     }
     None
 }
 
-fn baseline_key(mut place: Place, criterion: &Value) -> Option<String> {
-    let c = codec::criterion(criterion).ok()?;
-    place.shadows.sort();
-    let inputs = json!({
-        "full_test": {
-            "runner": c.runner, "argv": c.argv,
-            "expect": {"tests_min": c.expect.tests_min, "failed": c.expect.failed, "skipped": c.expect.skipped}
-        },
-        "place": {
-            "host": place.id, "image": place.image, "image_id": place.image_id,
+const CHECK_RULES_VERSION: u32 = 1;
+
+impl Place {
+    pub(super) fn local(runner: &super::local::Local, policy: &Snapshot) -> Self {
+        Self {
+            id: "local".into(),
+            image: String::new(),
+            image_id: runner.identity().into(),
+            local_policy: Some(policy.hash.clone()),
+            shadows: runner.shadows().to_vec(),
+        }
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.local_policy.is_some()
+    }
+
+    fn parts(&self) -> Value {
+        let mut shadows: Vec<_> = self.shadows.iter().map(String::as_str).collect();
+        shadows.sort_unstable();
+        if let Some(policy) = &self.local_policy {
+            return json!({
+                "runner": "local-pytest-v1", "environment": self.image_id,
+                "policy": policy,
+                "shadows": digest(&shadows.join("\n")),
+            });
+        }
+        json!({
+            "host": self.id, "image": self.image, "image_id": self.image_id,
             "memory_mb": 2048, "cpus": 2.0, "pids": 512, "timeout_s": 1800.0,
-            "workdir": "/work", "junit_dir": "/out", "shadows": digest(&place.shadows.join("\n"))
-        },
-        "rules": 1,
+            "workdir": "/work", "junit_dir": "/out", "shadows": digest(&shadows.join("\n"))
+        })
+    }
+
+    // r2places.check_key: red checks of a test card and candidate rechecks
+    // are distinct. Other cards may share a result across phases.
+    pub(super) fn check_key(
+        &self,
+        job: &Check<'_>,
+        full: Option<&DoneCriterion>,
+        builds: &[&crate::model::Card],
+    ) -> String {
+        let phase = match (job.card.spec.kind, job.recheck) {
+            (CardKind::Test, true) => "merge",
+            (CardKind::Test, false) => "attempt",
+            _ => "",
+        };
+        let mut inputs = json!({
+            "spec": codec::spec_sha256(&job.card.spec),
+            "phase": phase,
+            "base_tree": job.red_base_tree.unwrap_or(job.base_tree),
+            "pin": job.pin.map(|p| json!({
+                "commit": p.commit, "tree": p.tree, "paths": p.paths, "hashes": p.file_hashes,
+            })),
+            "full_test": full.map(codec::criterion_value),
+            "acc_paths": job.acceptance_paths,
+            "goal_ids": job.test_ids,
+            "place": self.parts(),
+            "rules": CHECK_RULES_VERSION,
+        });
+        if self.is_local() && job.card.spec.kind == CardKind::Test {
+            let mut previews: Vec<_> = builds
+                .iter()
+                .map(|b| {
+                    (
+                        &b.id,
+                        b.state == CardState::Cancelled,
+                        codec::spec_sha256(&b.spec),
+                    )
+                })
+                .collect();
+            previews.sort_unstable();
+            inputs["build_previews"] = json!(previews);
+        }
+        format!("ck1:{}", digest(&dumps(&inputs)))
+    }
+}
+
+fn baseline_key(place: Place, criterion: &Value) -> Option<String> {
+    let c = codec::criterion(criterion).ok()?;
+    Some(full_test_key(&place, &c))
+}
+
+/// r2places `_baseline_key`: the stored baseline's config key.
+pub(super) fn full_test_key(place: &Place, c: &DoneCriterion) -> String {
+    let inputs = json!({
+        "full_test": codec::criterion_value(c),
+        "place": place.parts(),
+        "rules": CHECK_RULES_VERSION,
     });
-    Some(format!("ck1:{}", digest(&dumps(&inputs))))
+    format!("ck1:{}", digest(&dumps(&inputs)))
 }
 
 fn usable(raw: &str) -> Option<bool> {
@@ -103,7 +177,7 @@ fn usable(raw: &str) -> Option<bool> {
 
 pub(super) fn ready(
     conn: &Connection,
-    config: &Config,
+    config: &Snapshot,
     git: &Canonical,
     repo: &str,
     now: f64,

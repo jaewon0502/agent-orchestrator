@@ -2,7 +2,7 @@
 use super::{models, validate};
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionSpec,
-    ActionStatus, MessageKey, Scalar, Snapshot,
+    ActionStatus, MessageKey, Scalar, Snapshot, TargetRef, ids::Kind,
 };
 
 // A versioned login row for one CLI must not block another CLI's onboarding.
@@ -81,6 +81,18 @@ pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> b
 // Never start a command here. The engine supplies a structured login command for safe_suspend.
 pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bool {
     match &r.params {
+        // The goal and session arrive later as events. Only the new goal can be an effect (§27.5).
+        P::Phase0Start { .. } => match (response.status, &response.result) {
+            (ActionStatus::Accepted | ActionStatus::Done, Some(ActionResult::Goal { goal_id })) => {
+                response.error.is_none()
+                    && TargetRef::new(Kind::Goal, goal_id).is_ok_and(|goal| {
+                        response.effects.is_empty()
+                            || response.effects.as_slice() == std::slice::from_ref(&goal)
+                    })
+            }
+            (ActionStatus::Rejected | ActionStatus::Stale, None) => true,
+            _ => false,
+        },
         P::CredConnect { harness } => match (response.status, &response.result) {
             (ActionStatus::Done, Some(ActionResult::SuspendCommand { argv, hint })) => {
                 response.error.is_none()

@@ -18,6 +18,8 @@
 //!   in code ([`host_app_exec`]).
 //! - `ps` fields are read with ASCII digits, and a number too large for `i64` makes its line
 //!   unreadable (skipped) where Python kept a big integer.
+//! - A peer on a terminal whose foreground group `ps` cannot tell is read-only
+//!   (`terminal_foreground_unknown`) where the reference let it operate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -280,9 +282,15 @@ pub fn process_table() -> Result<ProcTable, ProcessTableError> {
         .spawn()
         .map_err(|e| ProcessTableError(format!("ps could not run: {e}")))?;
     let mut stdout = child.stdout.take().expect("piped");
+    // Bound ps output so a pathological process table cannot exhaust manager memory.
+    const MAX_PS_BYTES: u64 = 16 * 1024 * 1024;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut stdout, &mut buf).map(|_| buf)
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(&mut stdout, MAX_PS_BYTES + 1),
+            &mut buf,
+        )
+        .map(|_| buf)
     });
     let deadline = Instant::now() + Duration::from_secs(PS_TIMEOUT_S);
     let status = loop {
@@ -294,17 +302,26 @@ pub fn process_table() -> Result<ProcTable, ProcessTableError> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return Err(ProcessTableError(format!(
                     "ps timed out after {PS_TIMEOUT_S}s"
                 )));
             }
-            Err(e) => return Err(ProcessTableError(format!("ps wait: {e}"))),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(ProcessTableError(format!("ps wait: {e}")));
+            }
         }
     };
     let out = reader
         .join()
         .map_err(|_| ProcessTableError("ps reader panicked".into()))?
         .map_err(|e| ProcessTableError(format!("ps output: {e}")))?;
+    if out.len() as u64 > MAX_PS_BYTES {
+        return Err(ProcessTableError("ps output exceeded 16 MiB limit".into()));
+    }
     if !status.success() {
         return Err(ProcessTableError(format!(
             "ps exited {}",
@@ -617,18 +634,35 @@ pub struct HumanCheck {
     pub manager_spawned_pgids: BTreeSet<i64>,
     /// The manager's own pid.
     pub manager_pid: i64,
-    /// A peer outside its terminal's foreground group is read-only.
+    /// A peer outside (or not known to be in) its terminal's foreground group is read-only.
     pub require_foreground: bool,
     /// The manager user's home (from the password database), for `~/Applications`.
     pub own_home: Option<String>,
 }
 
+impl HumanCheck {
+    /// The check for the manager running in this process: its uid, pid and home, and
+    /// operate only from a terminal's foreground group. No spawned groups yet.
+    #[must_use]
+    pub fn this_manager() -> Self {
+        Self {
+            // SAFETY: getuid has no preconditions.
+            my_uid: i64::from(unsafe { libc::getuid() }),
+            manager_spawned_pgids: BTreeSet::new(),
+            manager_pid: i64::from(std::process::id()),
+            require_foreground: true,
+            own_home: own_home(),
+        }
+    }
+}
+
 /// The verdict for a connection on the human socket (DESIGN.md §2.1, §18.1).
 ///
 /// deny: another uid; the peer or an ancestor is an agent CLI, sits in a manager-spawned
-/// process group, or is the manager. readonly: no controlling terminal, not the terminal's
-/// foreground group, or an ancestry cut before pid 1. stop-only: an agent host app in the
-/// chain and no agent CLI. operate: none of these. Several at once: the most restrictive.
+/// process group, or is the manager. readonly: no controlling terminal, not (or not known to
+/// be) the terminal's foreground group, or an ancestry cut before pid 1. stop-only: an agent
+/// host app in the chain and no agent CLI. operate: none of these. Several at once: the most
+/// restrictive.
 #[must_use]
 pub fn check_human_peer(ident: &PeerIdentity, table: &ProcTable, ck: &HumanCheck) -> PeerVerdict {
     let own_home = ck.own_home.as_deref();
@@ -687,14 +721,18 @@ pub fn check_human_peer(ident: &PeerIdentity, table: &ProcTable, ck: &HumanCheck
     }
     if row.tty.is_none() {
         readonly.push("no_controlling_tty".to_string());
-    } else if let Some(tpgid) = row.tpgid
-        && ck.require_foreground
-        && tpgid != row.pgid
-    {
-        readonly.push(format!(
-            "not_terminal_foreground:pgid={},tpgid={tpgid}",
-            row.pgid
-        ));
+    } else if ck.require_foreground {
+        match row.tpgid {
+            // Fail closed: operate needs the peer to be its terminal's foreground group (the
+            // person at it), and a group `ps` cannot tell does not show that, so the peer is
+            // read-only like one with no terminal. The reference let it operate.
+            None => readonly.push(format!("terminal_foreground_unknown:pgid={}", row.pgid)),
+            Some(tpgid) if tpgid != row.pgid => readonly.push(format!(
+                "not_terminal_foreground:pgid={},tpgid={tpgid}",
+                row.pgid
+            )),
+            Some(_) => {}
+        }
     }
     if !reaches_root(&chain) {
         let last = chain.last().expect("the peer's own row");
@@ -974,6 +1012,17 @@ mod tests {
     }
 
     #[test]
+    fn this_manager_checks_for_this_process_with_the_foreground_rule() {
+        let ck = HumanCheck::this_manager();
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(ck.my_uid, i64::from(unsafe { libc::getuid() }));
+        assert_eq!(ck.manager_pid, i64::from(std::process::id()));
+        assert!(ck.require_foreground);
+        assert!(ck.manager_spawned_pgids.is_empty());
+        assert_eq!(ck.own_home, own_home());
+    }
+
+    #[test]
     fn live_process_table_holds_this_process_and_its_ancestry() {
         let table = process_table().unwrap();
         let me = i64::from(std::process::id());
@@ -994,6 +1043,44 @@ mod tests {
         assert!(!same_process(&id(1, Some(7)), &id(1, Some(8))));
         assert!(!same_process(&id(1, Some(7)), &id(1, None)));
         assert!(!same_process(&id(1, None), &id(2, None)));
+    }
+
+    #[test]
+    fn a_terminal_with_an_unknown_foreground_group_is_read_only() {
+        let row = |pid, ppid, tty: Option<&str>, tpgid| ProcRow {
+            pid,
+            ppid,
+            pgid: pid,
+            uid: 501,
+            tty: tty.map(str::to_string),
+            comm: "python3".into(),
+            args: "python3 orch".into(),
+            tpgid,
+        };
+        let table: ProcTable = [row(1, 0, None, None), row(4130, 1, Some("ttys001"), None)]
+            .into_iter()
+            .map(|r| (r.pid, r))
+            .collect();
+        let ident = PeerIdentity {
+            pid: 4130,
+            uid: 501,
+            pidversion: None,
+        };
+        let mut ck = HumanCheck {
+            my_uid: 501,
+            manager_pid: 900,
+            require_foreground: true,
+            ..HumanCheck::default()
+        };
+        let v = check_human_peer(&ident, &table, &ck);
+        assert_eq!(v.level, PeerLevel::ReadOnly);
+        assert_eq!(v.reasons, ["terminal_foreground_unknown:pgid=4130"]);
+        assert_eq!(v.code(), "terminal_foreground_unknown");
+        ck.require_foreground = false;
+        assert_eq!(
+            check_human_peer(&ident, &table, &ck).level,
+            PeerLevel::Operate
+        );
     }
 
     #[test]
