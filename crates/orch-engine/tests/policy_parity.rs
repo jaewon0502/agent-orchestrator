@@ -14,6 +14,13 @@
 //! The departure table (`WHY`, `DEPARTURES`) holds the cases where the engine answers
 //! differently on purpose (PORT_DEFECTS.md §2). The test sends their texts to the driver,
 //! and each must get the engine answer the table gives and an answer the reference does not.
+//! GA-2 is the integer range, whose bounds `integers_read_up_to_i64_bounds` also fixes. The
+//! secret scan's departures, GA-3 and GA-4, are the redaction port's (`tests/redact_parity.rs`
+//! GA-3, GA-4), which `secret_scan_departures_are_the_redaction_ports` checks in a control
+//! file. GA-5, the router's (`tests/router_parity.rs` GA-1), is a whole bundle's:
+//! `bundle_departures_are_the_routers` checks it. GA-6 is Codex, on in the engine and off
+//! in the reference: its rows read Codex aliases and routes, and the tables and harness
+//! lists are compared without it.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
@@ -43,6 +50,28 @@ const WHY: &[(&str, &str)] = &[
     ),
     (
         "GA-2",
+        "integers are the `toml` crate's i64: a text with an integer outside \
+         i64::MIN..=i64::MAX is a syntax problem, where `tomllib` reads any integer; no \
+         control key needs one that large",
+    ),
+    (
+        "GA-3",
+        "tests/redact_parity.rs GA-3: the secret scan finds a random-looking URL password; \
+         the reference has no URL pattern",
+    ),
+    (
+        "GA-4",
+        "tests/redact_parity.rs GA-4: the secret scan finds a JSON web token; the reference \
+         has no JWT pattern",
+    ),
+    (
+        "GA-5",
+        "tests/router_parity.rs GA-1: the bundle checks compare models with the router's \
+         `same_model`, where `.` and `_` split name parts as `-` does, so `x-4-5` and `x-4.5` \
+         are one model; the reference takes them for two",
+    ),
+    (
+        "GA-6",
         "DECISIONS_2026-12-09.md §4 item 2: Codex is on. The reference turns the codex \
          harness off; the engine takes it on the codex_chatgpt subscription route with openai \
          models and an effort the Codex adapter takes, which it must name, as \
@@ -51,7 +80,7 @@ const WHY: &[(&str, &str)] = &[
 ];
 
 /// A routes.toml of the driver's good alias for every role, `test` with a Codex offering
-/// after it (GA-2).
+/// after it (GA-6).
 macro_rules! codex_routes {
     ($codex:literal) => {
         concat!(
@@ -63,6 +92,72 @@ macro_rules! codex_routes {
             "[roles.chore]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"opus\" }]\n",
         )
     };
+}
+
+/// The bundle checks' departure (GA-5): build, test and chore on a Claude alias `x-4-5`
+/// (anthropic), the only verifier an agy alias `x-4.5` (google). The engine finds one model
+/// under two vendors and no verifier of another model for each judged role.
+fn bundle_departures() -> Vec<(&'static str, BTreeMap<String, String>, Vec<&'static str>)> {
+    let claude = "{ harness = \"claude\", route = \"claude_plan\", model = \"cx\" }";
+    let agy = "{ harness = \"agy\", route = \"google_plan\", model = \"gx\" }";
+    let routes: String = rt::ROLE_NAMES
+        .iter()
+        .map(|role| {
+            let o = if *role == "verify" { agy } else { claude };
+            format!("[roles.{role}]\nofferings = [{o}]\n")
+        })
+        .collect();
+    let files = [
+        (
+            sc::ALIASES,
+            "[harness.agy.gx]\nmodel = \"x-4.5\"\nvendor = \"google\"\n\
+             [harness.claude.cx]\nmodel = \"x-4-5\"\nvendor = \"anthropic\"\n"
+                .to_string(),
+        ),
+        (sc::HOSTS, "[hosts.mac]\nkind = \"mac\"\n".to_string()),
+        (sc::POLICY, String::new()),
+        (sc::ROUTES, routes),
+        ("rubrics/default.md", "judge\n".to_string()),
+    ]
+    .into_iter()
+    .map(|(n, t)| (n.to_string(), t))
+    .collect();
+    vec![(
+        "GA-5",
+        files,
+        vec![
+            "aliases.toml harness.agy.gx same_model_other_vendor",
+            "routes.toml roles.build no_cross_verifier",
+            "routes.toml roles.chore no_cross_verifier",
+            "routes.toml roles.test no_cross_verifier",
+        ],
+    )]
+}
+
+/// Integers at and just past i64's bounds, under a key that takes any integer from 1 up.
+const I64_MAX: &str = "[merge_queue]\nbackpressure_threshold_min = 9223372036854775807\n";
+const I64_MIN: &str = "[merge_queue]\nbackpressure_threshold_min = -9223372036854775808\n";
+const PAST_MAX: &str = "[merge_queue]\nbackpressure_threshold_min = 9223372036854775808\n";
+const PAST_MIN: &str = "[merge_queue]\nbackpressure_threshold_min = -9223372036854775809\n";
+
+/// The secret scan's departures (GA-3, GA-4): a control file's comment holding a URL
+/// password or a JSON web token, made at run time as `tests/redact_parity.rs` makes them.
+fn secret_departures() -> Vec<(&'static str, String, &'static str)> {
+    let pw = "Zx8qL2mN5pR7tV9wY3bC";
+    let jwt = format!(
+        "eyJ{}.eyJ{}.{}",
+        "hbGc".repeat(4),
+        "zdWI".repeat(4),
+        "Sf_x-".repeat(4)
+    );
+    vec![
+        (
+            "GA-3",
+            format!("# mirror: https://bob:{pw}@git.example.com/r.git\n[quota]\n"),
+            "url_password",
+        ),
+        ("GA-4", format!("[quota]\n# id={jwt};\n"), "jwt"),
+    ]
 }
 
 /// The cases: id, file, its text, the engine's problems as `<file> <where> <code>`. For
@@ -186,20 +281,32 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
     ),
     (
         "GA-2",
+        sc::POLICY,
+        PAST_MAX,
+        &["policy.toml File toml_syntax"],
+    ),
+    (
+        "GA-2",
+        sc::POLICY,
+        PAST_MIN,
+        &["policy.toml File toml_syntax"],
+    ),
+    (
+        "GA-6",
         sc::ALIASES,
         "[harness.claude.opus]\nmodel = \"claude-opus-5-5\"\nvendor = \"anthropic\"\n\
          [harness.codex.writer]\nmodel = \"test-model\"\nvendor = \"openai\"\n",
         &[],
     ),
     (
-        "GA-2",
+        "GA-6",
         sc::ALIASES,
         "[harness.claude.opus]\nmodel = \"claude-opus-5-5\"\nvendor = \"anthropic\"\n\
          [harness.codex.writer]\nmodel = \"test-model\"\nvendor = \"anthropic\"\n",
         &["aliases.toml harness.codex.writer.vendor wrong_vendor"],
     ),
     (
-        "GA-2",
+        "GA-6",
         sc::ROUTES,
         codex_routes!(
             "{ harness = \"codex\", route = \"codex_chatgpt\", model = \"writer\", effort = \"high\" }"
@@ -207,13 +314,13 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         &["aliases.toml Table(\"harness.codex.writer\") alias_missing"],
     ),
     (
-        "GA-2",
+        "GA-6",
         sc::ROUTES,
         codex_routes!("{ harness = \"codex\", route = \"codex_chatgpt\", model = \"writer\" }"),
         &["routes.toml roles.test.offerings[1].effort effort_missing"],
     ),
     (
-        "GA-2",
+        "GA-6",
         sc::ROUTES,
         codex_routes!(
             "{ harness = \"codex\", route = \"codex_chatgpt\", model = \"writer\", effort = \"max\" }"
@@ -221,7 +328,7 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         &["routes.toml roles.test.offerings[1].effort unknown_effort"],
     ),
     (
-        "GA-2",
+        "GA-6",
         sc::ROUTES,
         codex_routes!(
             "{ harness = \"codex\", route = \"openai_api\", model = \"writer\", effort = \"high\" }"
@@ -235,7 +342,20 @@ static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
         .iter()
         .map(|d| json!({ "file": d.1, "text": d.2 }))
         .collect();
-    run_driver(&json!({ "departures": departures }))
+    let secrets: Vec<(&str, String)> = secret_departures()
+        .into_iter()
+        .map(|(_, text, _)| (sc::POLICY, text))
+        .collect();
+    let bundles: Vec<BTreeMap<String, String>> = bundle_departures()
+        .into_iter()
+        .map(|(_, files, _)| files)
+        .collect();
+    run_driver(&json!({
+        "departures": departures,
+        "bounds": [I64_MAX, I64_MIN],
+        "secret_departures": secrets,
+        "bundle_departures": bundles,
+    }))
 });
 
 /// The driver's answer to `input`, sent on its standard input.
@@ -423,7 +543,7 @@ fn ko(p: &Problem) -> String {
             py_str(got),
             without_codex(allowed).join(", ")
         ),
-        // The reference has no sentence for it: Codex is off there (GA-2).
+        // The reference has no sentence for it: Codex is off there (GA-6).
         ProblemKind::EffortMissing { harness } => format!("{harness}에는 effort를 적어야 합니다"),
         ProblemKind::RouteHarness { route, harness } => {
             format!("\"{route}\"는 {harness} 하네스로만 씁니다")
@@ -745,6 +865,10 @@ fn engine_refuses(text: &str) {
 fn departures_differ_from_the_reference_as_the_table_says() {
     let answers = cases("departures");
     assert_eq!(answers.len(), DEPARTURES.len());
+    // The integer bounds (GA-2, read again by `integers_read_up_to_i64_bounds`) and the
+    // Codex rows (GA-6) are separate ids, each with all its rows.
+    let rows = |id: &str| DEPARTURES.iter().filter(|d| d.0 == id).count();
+    assert_eq!((rows("GA-2"), rows("GA-6")), (2, 6));
     for ((id, file, text, engine), reference) in DEPARTURES.iter().zip(answers) {
         assert!(WHY.iter().any(|(w, _)| w == id), "{id} has a reason");
         assert_eq!(s(&reference["file"]), *file);
@@ -941,6 +1065,18 @@ fn bundles_match_the_reference() {
         refused_on_apply > 300 && refused_on_apply + 50 < built,
         "{refused_on_apply} of {built} refused on apply"
     );
+    // A concurrency key named twice, by a quoted key and in its table, is one problem; two
+    // different keys are two. The cases above compared both with the reference.
+    for (policy, want) in [
+        ("\"ui.workers\" = 1\n[ui]\nworkers = 2\n", 1),
+        ("[ui]\nworkers = 2\nslots = 3\n", 2),
+    ] {
+        let c = all
+            .iter()
+            .find(|c| c["files"][sc::POLICY] == policy)
+            .unwrap_or_else(|| panic!("the driver sends {policy:?}"));
+        assert_eq!(strings(&c["errors"]).len(), want, "{c}");
+    }
 }
 
 #[test]
@@ -1000,7 +1136,7 @@ fn aliases_and_routes_match_the_reference() {
 #[test]
 fn effort_levels_and_tables_are_the_references() {
     let r = &REFERENCE["tables"];
-    // GA-2: Codex, off in the reference, is on; everything else is the reference's.
+    // GA-6: Codex, off in the reference, is on; everything else is the reference's.
     let off: Vec<String> = r["off_harnesses"]
         .as_object()
         .expect("a map")
@@ -1470,10 +1606,118 @@ fn folders_match_the_reference() {
     ));
 }
 
-/// A list of the engine's harnesses or routes as the reference has it: without Codex (GA-2).
+/// A list of the engine's harnesses or routes as the reference has it: without Codex (GA-6).
 fn without_codex<'a>(list: &[&'a str]) -> Vec<&'a str> {
     list.iter()
         .copied()
         .filter(|x| !matches!(*x, "codex" | "codex_chatgpt"))
         .collect()
+}
+
+/// Both read an integer within i64 alike; past either bound the reference reads it and the
+/// engine refuses the text (GA-2).
+#[test]
+fn integers_read_up_to_i64_bounds() {
+    let bounds = cases("bounds");
+    assert_eq!(bounds.len(), 2);
+    for (c, (text, want)) in bounds
+        .iter()
+        .zip([(I64_MAX, i64::MAX), (I64_MIN, i64::MIN)])
+    {
+        assert_eq!(s(&c["text"]), text);
+        let (policy, problems) = check(text);
+        let policy = policy.expect("the engine reads an i64");
+        assert_eq!(
+            sorted(problems.iter().map(ko).collect()),
+            sorted(strings(&c["errors"])),
+            "{text}"
+        );
+        assert_eq!(policy_json(&policy), c["policy"], "{text}");
+        if want == i64::MAX {
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(policy.merge_queue.backpressure_threshold_min, want);
+        }
+    }
+    let past: Vec<&Value> = DEPARTURES
+        .iter()
+        .zip(cases("departures"))
+        .filter(|(d, _)| d.0 == "GA-2")
+        .map(|(_, reference)| reference)
+        .collect();
+    assert_eq!(past.len(), 2);
+    // Past i64::MAX the reference takes the value with no problem; past i64::MIN it reads
+    // it and finds it too small.
+    assert_eq!(s(&past[0]["text"]), PAST_MAX);
+    assert!(strings(&past[0]["errors"]).is_empty(), "{}", past[0]);
+    assert_eq!(s(&past[1]["text"]), PAST_MIN);
+    assert_eq!(
+        strings(&past[1]["errors"]),
+        [
+            "policy.toml merge_queue.backpressure_threshold_min: 1 이상이어야 합니다 \
+          (지금 -9223372036854775809)"
+        ]
+    );
+}
+
+/// The engine's secret scan is the redaction port's `find`, so it finds what that port
+/// finds and the reference's patterns miss (GA-3, GA-4): one problem on the line, where the
+/// reference finds none.
+#[test]
+fn secret_scan_departures_are_the_redaction_ports() {
+    let answers = cases("secret_departures");
+    let ours = secret_departures();
+    assert_eq!(answers.len(), ours.len());
+    for ((id, text, kind), reference) in ours.into_iter().zip(answers) {
+        assert!(WHY.iter().any(|(w, _)| *w == id), "{id} has a reason");
+        assert_eq!(s(&reference["text"]), text);
+        assert!(
+            strings(&reference["errors"]).is_empty(),
+            "{id}: {reference}"
+        );
+        let mut problems = Vec::new();
+        sc::secret_scan(sc::POLICY, &text, &mut problems);
+        let line = text.lines().position(|l| l.starts_with('#')).unwrap() + 1;
+        assert_eq!(
+            problems,
+            [Problem {
+                file: sc::POLICY.into(),
+                at: At::Line(line),
+                kind: ProblemKind::Secret { kind },
+            }],
+            "{id}"
+        );
+    }
+}
+
+/// The whole-bundle checks find what the router's `same_model` finds (GA-5): the reference
+/// takes the bundle, and the engine refuses it on apply with the problems the table gives.
+#[test]
+fn bundle_departures_are_the_routers() {
+    let answers = cases("bundle_departures");
+    let ours = bundle_departures();
+    assert_eq!(answers.len(), ours.len());
+    for ((id, files, engine), reference) in ours.into_iter().zip(answers) {
+        assert!(WHY.iter().any(|(w, _)| *w == id), "{id} has a reason");
+        assert_eq!(reference["errors"], json!([]), "{id}: {reference}");
+        assert_eq!(reference["apply"], json!([]), "{id}: {reference}");
+        let config = ct::parse_control(&files).expect("the schema takes the bundle");
+        assert_eq!(config_json(&config), reference["config"], "{id}");
+        let got = sorted(
+            ct::apply_problems(&config)
+                .iter()
+                .map(|p| {
+                    let at = match &p.at {
+                        At::Key(k) => k.clone(),
+                        other => format!("{other:?}"),
+                    };
+                    format!("{} {at} {}", p.file, p.kind.code())
+                })
+                .collect(),
+        );
+        assert_eq!(
+            got,
+            sorted(engine.iter().map(|x| (*x).to_string()).collect()),
+            "{id}"
+        );
+    }
 }

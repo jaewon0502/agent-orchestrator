@@ -172,11 +172,18 @@ pub fn stop(
         ),
         Some(t) => (subjects_of(scope.as_str()), json!({ "target": t })),
     };
+    // A stop already in force is the same stop: the stop-request file and the screen's
+    // request for one full stop both reach here, and it is recorded once (§11.2).
+    let again = read::active_stops(tx)?
+        .iter()
+        .any(|s| s.scope == scope.as_str() && s.target.as_deref() == target);
     let stop_id = store::add_stop(tx, scope, target, now)?;
     let Value::Object(payload) = payload else {
         unreachable!("a JSON object literal")
     };
-    events::emit(tx, "stopped", Level::Warn, &subjects, &payload, now)?;
+    if !again {
+        events::emit(tx, "stopped", Level::Warn, &subjects, &payload, now)?;
+    }
     Ok(Stopped {
         scope,
         target: target.map(str::to_string),
@@ -218,7 +225,7 @@ fn message(key: MessageKey) -> MessageRef {
     }
 }
 
-fn rejected(request_id: String, code: &str, key: MessageKey) -> ActionResponse {
+pub(crate) fn rejected(request_id: String, code: &str, key: MessageKey) -> ActionResponse {
     ActionResponse {
         request_id,
         status: ActionStatus::Rejected,
@@ -552,11 +559,12 @@ mod tests {
         assert_eq!(ev[0].1, "warn");
         assert_eq!(ev[0].2, r#"{"scope":"all"}"#);
         assert_eq!(ev[0].3, r#"{"attempts":3,"reason":"human"}"#);
-        // A second full stop reuses the row.
+        // A second full stop is the same stop: it reuses the row and is not told again.
         act(&mut conn, &stop_req("all", None), 0, 6.0)
             .expect("handled")
             .expect("ok");
         assert_eq!(stops(&conn).len(), 1);
+        assert_eq!(events(&conn).len(), 1);
     }
 
     #[test]

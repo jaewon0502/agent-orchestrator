@@ -12,10 +12,8 @@
 //! These functions only touch git, under the repository lock; they never open the DB, so
 //! they may run in worker threads.
 //!
-//! The title is cleaned as `session.clean_text` cleans it. That needs Unicode tables this
-//! crate does not have yet for text other than ASCII, so a card whose title is not ASCII is
-//! refused ([`Refused::TitleNotAscii`]) rather than given a different subject, as
-//! `events::emit` does with its payload.
+//! The title is cleaned as `session.clean_text` cleans it, for any script: a Korean title
+//! goes into the subject as it is. The trailers carry manager ids only.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -25,10 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orch_contract::ids::{Kind, parse_id};
 use regex::Regex;
-use sha2::{Digest, Sha256};
 
 use super::{Candidate, conflict_counts, sensitive_reason};
-use crate::events::clean_text_ascii;
+use crate::clean::clean_text;
 use crate::gitops::{
     BadGlob, Canonical, CanonicalError, Change, DEFAULT_TEXT_LIMIT, GITLINK_MODE, GitError,
     LockError, Run, TreeEntry, content_id, glob_text, matches_any,
@@ -74,8 +71,6 @@ pub enum Refused {
     HashMismatch(String),
     /// `with_verdict` on a candidate without a commit.
     NoCommit,
-    /// The title is not ASCII (see the module documentation).
-    TitleNotAscii,
 }
 
 impl fmt::Display for Refused {
@@ -103,7 +98,6 @@ impl fmt::Display for Refused {
                 "{c}: pinned acceptance files do not match the recorded hashes"
             ),
             Self::NoCommit => f.write_str("candidate has no commit"),
-            Self::TitleNotAscii => f.write_str("card title is not ASCII"),
         }
     }
 }
@@ -225,27 +219,35 @@ fn check_ids(card: &Card, stamp: &Stamp<'_>) -> Result<(), Refused> {
 }
 
 /// The stored card title as one clean line for a commit subject (§16.7 cleaning).
-///
-/// # Errors
-/// [`Refused::TitleNotAscii`] (see the module documentation).
-pub fn one_line_title(title: &str) -> Result<String, Refused> {
-    let clean = clean_text_ascii(title).ok_or(Refused::TitleNotAscii)?;
-    let mut flat = clean.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.len() > TITLE_MAX {
-        flat.truncate(TITLE_MAX - 1);
+#[must_use]
+pub fn one_line_title(title: &str) -> String {
+    // Python's `str.split()`. Its whitespace differs from Rust's only in `\x1c`-`\x1f`,
+    // control characters that cleaning has already removed.
+    let mut flat = clean_text(title)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Count and cut in characters like the reference: cleaning turns `<` and `>` into
+    // three-byte guillemets, so a byte cut could land inside one.
+    if flat.chars().nth(TITLE_MAX).is_some() {
+        let keep = flat
+            .char_indices()
+            .nth(TITLE_MAX - 1)
+            .map_or(flat.len(), |(i, _)| i);
+        flat.truncate(keep);
         flat.truncate(flat.trim_end().len());
         flat.push('\u{2026}');
     }
-    Ok(flat)
+    flat
 }
 
-fn subject(card: &Card) -> Result<String, Refused> {
-    let title = one_line_title(&card.spec.title)?;
-    Ok(if title.is_empty() {
+fn subject(card: &Card) -> String {
+    let title = one_line_title(&card.spec.title);
+    if title.is_empty() {
         format!("orch: {}", card.id)
     } else {
         format!("orch: {} {title}", card.id)
-    })
+    }
 }
 
 /// A missing verdict or attempt is written as `none`, so the three trailers are always there.
@@ -342,14 +344,6 @@ fn sensitive_hits(canonical: &Canonical, changes: &[Change]) -> Result<Vec<Strin
     Ok(out)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
 /// (patch-id, sha256 of the diff text, content id) of `tree_a -> tree_b`. A diff without
 /// hunks gets `diff-sha256:<hex>` as its patch-id; an empty diff gives `("", sha256 of
 /// nothing, "")`. Caller holds the lock.
@@ -360,7 +354,7 @@ fn patch_and_sha<S: AsRef<str>>(
     exclude: &[S],
 ) -> Result<(String, String, String)> {
     let diff = canonical.diff_text(tree_a, tree_b, exclude)?;
-    let digest = hex(&Sha256::digest(&diff));
+    let digest = crate::hex::sha256(&diff);
     if diff.is_empty() {
         return Ok((String::new(), digest, String::new()));
     }
@@ -469,7 +463,7 @@ pub fn build_candidate(canonical: &Canonical, input: &BuildInput<'_>) -> Result<
         }
     }
     check_ids(card, &input.stamp)?;
-    let subject = subject(card)?;
+    let subject = subject(card);
     let _guard = canonical.lock(input.lock_timeout)?;
     let main_old = canonical.rev_parse(input.main_ref)?;
     let base = canonical.rev_parse(&format!("{}^{{commit}}", input.base_commit))?;
@@ -534,7 +528,7 @@ pub fn build_e2e_candidate(canonical: &Canonical, input: &E2eInput<'_>) -> Resul
         .or(card.acceptance_ref.as_deref().filter(|p| !p.is_empty()))
         .ok_or_else(|| Refused::NotPinned(card.id.clone()))?;
     check_ids(card, &input.stamp)?;
-    let subject = subject(card)?;
+    let subject = subject(card);
     let _guard = canonical.lock(input.lock_timeout)?;
     let main_old = canonical.rev_parse(input.main_ref)?;
     let base = canonical.rev_parse(&format!("{}^{{commit}}", input.base_commit))?;
@@ -730,4 +724,41 @@ pub fn predict_conflicts(
         paths.push((id.clone(), set));
     }
     Ok(conflict_counts(&paths))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_line_title;
+
+    /// Expected values come from `orch.mergeq.one_line_title` under Python 3.13.
+    #[test]
+    fn titles_are_cut_in_characters_like_the_reference() {
+        let a = |n| "a".repeat(n);
+        let cases = [
+            (
+                format!("{}{}", a(60), "<".repeat(10)),
+                format!("{}{}", a(60), "\u{2039}".repeat(10)),
+            ),
+            (
+                format!("{}<<<<", a(70)),
+                format!("{}\u{2039}\u{2026}", a(70)),
+            ),
+            ("<".repeat(80), format!("{}\u{2026}", "\u{2039}".repeat(71))),
+            ("ab ".repeat(40), format!("{}ab\u{2026}", "ab ".repeat(23))),
+            // Korean titles (Python 3.14): one line, Unicode spaces split, cut in characters.
+            ("가".repeat(80), format!("{}\u{2026}", "가".repeat(71))),
+            (
+                "  메모\u{3000}정리 \n <초안>  ".to_owned(),
+                "메모 정리 \u{2039}초안\u{203a}".to_owned(),
+            ),
+            (
+                "가나 ".repeat(30),
+                format!("{}가나\u{2026}", "가나 ".repeat(23)),
+            ),
+            ("x\u{1680}y".to_owned(), "x y".to_owned()),
+        ];
+        for (title, want) in cases {
+            assert_eq!(one_line_title(&title), want, "{title}");
+        }
+    }
 }

@@ -752,7 +752,7 @@ mod tests {
     #[test]
     fn hashes_are_the_references() {
         assert_eq!(
-            bundle_hash(&files(&[("a.md", "\"\\\x01\x7f값\n\t"), ("b", "")])),
+            bundle_hash(&files(&[("a.md", "\"\\\x01\x7f\u{AC12}\n\t"), ("b", "")])),
             "a44d9113350b8ef3ceb1624f4115a3dc468707531ea2188bfd37b993c736368a"
         );
         assert_eq!(

@@ -552,10 +552,13 @@ def test_external_stop_is_superseded(env):
         if isinstance(ev, Init):
             stop.set()
 
-    res = env.run(stop_event=stop, on_event=on_event)
+    # The fake CLI answers SIGINT with exit 130. FAST's 0.5 s grace can run out on a loaded
+    # runner before it does, and the SIGTERM that follows leaves no exit code; this call gives
+    # SIGINT room so the 130 below is what the CLI chose.
+    res = env.run(stop_event=stop, on_event=on_event, sigint_grace=3.0)
     assert res.stop_reason is proc.StopReason.EXTERNAL and res.killed_by_manager and not res.timed_out
     assert res.outcome is Outcome.SUPERSEDED and not res.counts_as_failure
-    assert res.exit_code == 130
+    assert (res.exit_code, res.term_signal) == (130, None)
 
 
 def test_shed_is_resource_pressure(env):
