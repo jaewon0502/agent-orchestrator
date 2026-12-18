@@ -251,11 +251,17 @@ impl LaunchSpec<'_> {
             }
             turn.feed(data, eof)?;
             if let Some(id) = turn.thread_id() {
-                rollout.observe(&launch, id, eof)?;
+                rollout.observe(&launch, id, false)?;
             }
             Ok(())
         });
         let (exit, stderr) = result.map_err(|reason| turn.refusal(reason))?;
+        // Stdout EOF ends the event stream, but the worker can still append to its log.
+        if let Some(id) = turn.thread_id() {
+            rollout
+                .observe(&launch, id, true)
+                .map_err(|reason| turn.refusal(reason))?;
+        }
         launch
             .check_config()
             .map_err(|reason| turn.refusal(reason))?;
@@ -485,7 +491,12 @@ impl Streams<'_> {
         }
         if !self.out_eof {
             match self.stdout.read(&mut self.buf[..]) {
-                Ok(0) => self.out_eof = true,
+                Ok(0) => {
+                    self.out_eof = true;
+                    // A final JSON event need not end in a newline. The worker may
+                    // keep running with stderr open after closing this pipe.
+                    consume(&[], true)?;
+                }
                 Ok(n) => {
                     consume(&self.buf[..n], false)?;
                     progress = true;
@@ -593,7 +604,6 @@ fn pump<G>(
             if status.success() && !io.input.is_empty() {
                 return Err(Failure::Io);
             }
-            consume(&[], true)?;
             return Ok((status, std::mem::take(&mut io.diagnostics)));
         }
         // A busy pipe must not postpone configuration checks or late rollout discovery.
