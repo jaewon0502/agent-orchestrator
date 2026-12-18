@@ -2,6 +2,7 @@
 
 mod added;
 mod applied;
+pub mod apply;
 mod attempt;
 mod backpressure;
 mod baseline;

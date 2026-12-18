@@ -3,7 +3,8 @@
 //! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses or only
 //! TOML 1.1 allows, one `aliases.toml` with one `routes.toml` read and resolved into
 //! offerings, one `hosts.toml`, whole bundles with the checks `orch policy apply` adds, the
-//! diff and hash of two bundles, and control folders on disk read and prepared for an apply.
+//! diff and hash of two bundles, control folders on disk read and prepared for an apply, and
+//! applies recorded in a database (`orch_engine::manager::apply`).
 //!
 //! The driver (`tests/parity/policy_driver.py`) builds seeded cases and prints each with the
 //! reference's answer. The engine holds no sentence, so this test words each problem the
@@ -31,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+use orch_engine::manager::apply::{self as ap, Applied, ApplyFailure};
 use orch_engine::policy::control as ct;
 use orch_engine::policy::hosts::{self as hs, HostConfig, HostKind};
 use orch_engine::policy::routes as rt;
@@ -1635,6 +1637,182 @@ fn without_codex<'a>(list: &[&'a str]) -> Vec<&'a str> {
         .copied()
         .filter(|x| !matches!(*x, "codex" | "codex_chatgpt"))
         .collect()
+}
+
+/// The folders of [`applies_match_the_reference`]: the good folder with `edits` (a file name
+/// to its new text) applied.
+fn apply_folder(dir: &Path, edits: &[(&str, &str)]) {
+    good_folder(dir);
+    for (name, text) in edits {
+        put(&dir.join(name), text, 0o644);
+    }
+}
+
+/// Places of every kind, out of id order, with the values the reference turns into floats or
+/// nothing (`8`, `0`, `""`).
+const HOSTS_FIRST: &str = "\
+[hosts.zz]\nkind = \"docker_local\"\nenabled = true\nmemory_gib_hint = 8\nr2_image = \"checks:1\"\n\
+[hosts.mac]\nkind = \"mac\"\n\
+[hosts.aa]\nkind = \"ssh_vm\"\nssh_target = \"ci@build-1\"\nmemory_gib_hint = 0.5\n\
+usd_per_hour = 0\nprovider = \"\"\nspot = true\nparent = \"\"\nagy_worker_users = [\"w1\", \"w2\"]\n";
+const HOSTS_SECOND: &str = "\
+[hosts.mac]\nkind = \"mac\"\nenabled = false\n\
+[hosts.bb]\nkind = \"docker_remote\"\nssh_target = \"ops@r2\"\nr2_image = \"r2:2\"\n\
+managed = true\nusd_per_hour = 1.25\nprovider = \"cloud\"\n\
+[hosts.zz]\nkind = \"docker_local\"\nr2_image = \"checks:2\"\n";
+
+fn apply_answer(got: Result<Applied, ApplyFailure>) -> Value {
+    match got {
+        Ok(Applied::Unchanged { hash }) => json!({"changed": false, "hash": hash}),
+        Ok(Applied::Recorded { snapshot_id, hash }) => {
+            json!({"changed": true, "snapshot_id": snapshot_id, "hash": hash})
+        }
+        Err(ApplyFailure::Refused(_)) => json!({"refused": true}),
+        Err(ApplyFailure::Stale { .. }) => json!({"stale": true}),
+        Err(e) => panic!("apply failed: {e}"),
+    }
+}
+
+/// Applies of folders that change offerings and places, take them back, are refused or go
+/// stale, run here and through the reference on new databases; each step's answer and every
+/// row of the tables an apply writes must be the same, row order included.
+#[test]
+fn applies_match_the_reference() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let aliases = GOOD_FOLDER
+        .iter()
+        .find(|(name, _)| *name == sc::ALIASES)
+        .map(|(_, text)| *text)
+        .expect("aliases");
+    let opus_moved = aliases.replace("claude-opus-5-5", "claude-opus-5-6");
+    let with_sonnet = format!(
+        "{aliases}[harness.claude.sonnet]\nmodel = \"claude-sonnet-5-5\"\nvendor = \"anthropic\"\n"
+    );
+    let sonnet_verifies = folder_routes("opus").replace(
+        "[roles.verify]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"opus\" }]",
+        "[roles.verify]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"sonnet\", effort = \"high\" }]",
+    );
+    assert!(sonnet_verifies.contains("sonnet"));
+    // Every role but chore: refused for the missing role, not for its syntax.
+    let no_chore: String = folder_routes("gpro")
+        .split_inclusive("[roles.")
+        .filter(|table| !table.starts_with("chore]"))
+        .collect::<String>()
+        .trim_end_matches("[roles.")
+        .to_string();
+    assert!(!no_chore.contains("chore") && toml::from_str::<toml::Table>(&no_chore).is_ok());
+    let folders: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("first", vec![(sc::HOSTS, HOSTS_FIRST)]),
+        (
+            "second",
+            vec![
+                (sc::HOSTS, HOSTS_SECOND),
+                (sc::ALIASES, &opus_moved),
+                ("rubrics/strict.md", "더 엄격하게, 한 번 더\n"),
+            ],
+        ),
+        ("refused", vec![(sc::ROUTES, &no_chore)]),
+        (
+            "sonnet",
+            vec![(sc::ALIASES, &with_sonnet), (sc::ROUTES, &sonnet_verifies)],
+        ),
+    ];
+    for (name, edits) in &folders {
+        apply_folder(&root.path().join(name), edits);
+    }
+    // (folder, whether to send a hash that is not the plan's, time)
+    let steps = [
+        ("first", true, 100.25),
+        ("first", false, 101.5),
+        ("first", false, 102.75),
+        ("second", false, 104.0),
+        ("refused", false, 105.125),
+        ("sonnet", false, 106.0),
+        ("first", false, 107.5),
+    ];
+    let stale = "0".repeat(64);
+
+    let here = root.path().join("rust.db");
+    let mut conn = orch_store::open(&here).expect("open");
+    orch_store::migrate(&mut conn).expect("migrate");
+    let got: Vec<Value> = steps
+        .iter()
+        .map(|(name, wrong, now)| {
+            let dir = root.path().join(name);
+            let hash = match ap::plan(&conn, &dir) {
+                Ok(plan) if !wrong => plan.hash,
+                _ => stale.clone(),
+            };
+            apply_answer(ap::apply(&mut conn, &dir, &hash, *now))
+        })
+        .collect();
+    drop(conn);
+
+    let there = root.path().join("python.db");
+    let given = json!({"applies": {
+        "db": there,
+        "steps": steps.iter().map(|(name, wrong, now)| json!({
+            "path": root.path().join(name),
+            "hash": if *wrong { Some(&stale) } else { None },
+            "now": now,
+        })).collect::<Vec<_>>(),
+    }});
+    let want = run_driver(&given);
+    assert_eq!(
+        Value::Array(got.clone()),
+        want["applies"],
+        "each step's answer"
+    );
+    let shapes: Vec<&str> = got
+        .iter()
+        .map(|a| {
+            if a["stale"] == true {
+                "stale"
+            } else if a["refused"] == true {
+                "refused"
+            } else if a["changed"] == true {
+                "recorded"
+            } else {
+                "unchanged"
+            }
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            "stale",
+            "recorded",
+            "unchanged",
+            "recorded",
+            "refused",
+            "recorded",
+            "recorded"
+        ]
+    );
+
+    let a = run_driver(&json!({"dump": here}))["dump"].clone();
+    let b = run_driver(&json!({"dump": there}))["dump"].clone();
+    for table in [
+        "policy_snapshots",
+        "offerings",
+        "hosts",
+        "events",
+        "id_counters",
+    ] {
+        assert_eq!(a[table], b[table], "table {table}");
+    }
+    let hosts: Vec<&str> = a["hosts"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| s(&r[0]))
+        .collect();
+    assert_eq!(
+        hosts,
+        ["zz", "mac", "aa", "bb"],
+        "first written in the files' order"
+    );
+    assert_eq!(a["events"].as_array().map(Vec::len), Some(4));
 }
 
 /// Both read an integer within i64 alike; past either bound the reference reads it and the

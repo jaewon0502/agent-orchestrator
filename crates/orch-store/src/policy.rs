@@ -1,5 +1,6 @@
 //! What `orch policy apply` records (DESIGN §19.3; port of the v4 reference
-//! `store/repo.py`: `insert_policy_snapshot`, `upsert_offerings`, `upsert_hosts`).
+//! `store/repo.py`: `insert_policy_snapshot`, `latest_policy_snapshot`, `upsert_offerings`,
+//! `upsert_hosts`).
 //!
 //! The caller holds the transaction (PORTING.md R6): apply records the snapshot, the
 //! offerings and the hosts together, or none of them. Rows go in the order given, which is
@@ -7,12 +8,12 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::params;
 use rusqlite::types::Value as Sql;
+use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 use crate::routes::Offering;
-use crate::{StoreError, Transaction, canon};
+use crate::{Connection, StoreError, Transaction, canon};
 
 /// One `hosts.toml` entry: its kind and whether it is on, and the whole entry as JSON (the
 /// reference stores `dataclasses.asdict` of its `HostConfig`).
@@ -45,6 +46,43 @@ pub fn insert_policy_snapshot(
         params![hash, canon::dumps(&files), now],
     )?;
     Ok(tx.last_insert_rowid())
+}
+
+/// The last applied snapshot's id and files.
+pub struct Snapshot {
+    pub id: i64,
+    pub hash: String,
+    pub files: BTreeMap<String, String>,
+    pub applied_at: f64,
+}
+
+/// The snapshot recorded last, if any.
+///
+/// # Errors
+/// A database failure, or files that are not a JSON object of texts
+/// ([`StoreError::BadJson`]).
+pub fn latest_policy_snapshot(conn: &Connection) -> Result<Option<Snapshot>, StoreError> {
+    let row: Option<(i64, String, String, f64)> = conn
+        .query_row(
+            "SELECT id, hash, files, applied_at FROM policy_snapshots ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    row.map(|(id, hash, files, applied_at)| {
+        let files = serde_json::from_str(&files).map_err(|_| StoreError::BadJson {
+            table: "policy_snapshots",
+            column: "files",
+            id: id.to_string(),
+        })?;
+        Ok(Snapshot {
+            id,
+            hash,
+            files,
+            applied_at,
+        })
+    })
+    .transpose()
 }
 
 /// Stores the offerings of an applied config. Disabled flags survive; offerings missing from
@@ -171,9 +209,22 @@ mod tests {
             upsert_hosts(tx, &[], 3.0)?;
             let files = BTreeMap::from([("routes.toml".to_string(), "x = \"é\"\n".to_string())]);
             assert_eq!(insert_policy_snapshot(tx, "h", &files, 3.0)?, 1);
+            assert_eq!(insert_policy_snapshot(tx, "h2", &BTreeMap::new(), 4.0)?, 2);
             Ok(())
         })
         .unwrap();
+        let last = latest_policy_snapshot(&conn).unwrap().unwrap();
+        assert_eq!(
+            (last.id, last.hash.as_str(), last.applied_at),
+            (2, "h2", 4.0)
+        );
+        assert!(last.files.is_empty());
+        conn.execute("UPDATE policy_snapshots SET files = '[]' WHERE id = 2", [])
+            .unwrap();
+        assert!(matches!(
+            latest_policy_snapshot(&conn),
+            Err(StoreError::BadJson { id, .. }) if id == "2"
+        ));
         assert_eq!(
             rows(
                 &conn,
@@ -187,7 +238,7 @@ mod tests {
             [r#"{"enabled":true,"kind":"mac","note":"é"} 0"#]
         );
         assert_eq!(
-            rows(&conn, "SELECT files FROM policy_snapshots"),
+            rows(&conn, "SELECT files FROM policy_snapshots WHERE id = 1"),
             [r#"{"routes.toml":"x = \"é\"\n"}"#]
         );
     }

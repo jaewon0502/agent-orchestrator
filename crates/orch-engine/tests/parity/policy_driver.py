@@ -21,6 +21,12 @@ Given ``{"folders": [{"path": ..., "other_owner": ..., "last": ...}, ...]}`` ins
 answers only those: ``snapshot.read_bundle`` on each control folder the test made (as
 another user when ``other_owner``), and ``snapshot.prepare_apply`` against ``last``.
 
+Given ``{"applies": {"db": ..., "steps": [{"path": ..., "hash": ..., "now": ...}, ...]}}``,
+it runs the records of ``orch policy apply`` (``Manager._plan`` and ``_op_policy_apply`` in
+``manager/ops.py``, up to the ``policy_applied`` event) on a new database, one step a folder,
+``hash`` null meaning the hash just planned; it prints each step's answer. Given
+``{"dump": ...}``, it prints the rows of the tables an apply writes in a database.
+
 It also prints the type names and the tables the reference's sentences use. The test sends,
 on standard input, the files and texts of its departure table
 (``{"departures": [{"file": ..., "text": ...}, ...]}``); the driver answers them the same way
@@ -53,8 +59,11 @@ if len(sys.argv) != 2:
     sys.exit(__doc__)
 sys.path.insert(0, sys.argv[1])
 
+from orch import events  # noqa: E402
 from orch.control import schema as s  # noqa: E402
 from orch.control import snapshot as sn  # noqa: E402
+from orch.store import db as store_db  # noqa: E402
+from orch.store import repo as store  # noqa: E402
 
 RNG = random.Random(20261217)
 B62 = string.ascii_letters + string.digits
@@ -971,8 +980,55 @@ def folder_case(path: str, other_owner: bool, last: dict[str, str] | None) -> di
         os.getuid = real
 
 
+# ------------------------------------------------------------------------- apply steps
+
+APPLY_TABLES = ("policy_snapshots", "offerings", "hosts", "events", "id_counters")
+
+
+def apply_step(conn: store.Connection, path: str, want: str | None, now: float) -> dict[str, object]:
+    """``_op_policy_apply`` without the manager: the plan, the hash check and the records."""
+    try:
+        plan = sn.prepare_apply(Path(path), store.latest_policy_snapshot(conn))
+    except s.ControlError:
+        return {"refused": True}
+    if plan.hash != (plan.hash if want is None else want):
+        return {"stale": True}
+    if not plan.changed:
+        return {"changed": False, "hash": plan.hash}
+    with conn:
+        sid = store.insert_policy_snapshot(conn, plan.hash, plan.files, now=now)
+        store.upsert_offerings(conn, plan.config.offerings(), now=now)
+        store.upsert_hosts(conn, {h.id: dataclasses.asdict(h) for h in plan.config.hosts.values()}, now=now)
+        events.emit(
+            conn,
+            events.Kind.POLICY_APPLIED,
+            events.Level.INFO,
+            subject_ids={},
+            payload={"snapshot": sid, "hash": plan.hash[:16]},
+            now=now,
+        )
+    return {"changed": True, "snapshot_id": sid, "hash": plan.hash}
+
+
+def applies(given: dict[str, object]) -> list[dict[str, object]]:
+    conn = store_db.open_db(given["db"])
+    store_db.migrate(conn)
+    return [apply_step(conn, st["path"], st["hash"], st["now"]) for st in given["steps"]]
+
+
+def dump(path: str) -> dict[str, list[list[object]]]:
+    conn = store_db.open_db(path, readonly=True)
+    return {t: [list(r) for r in conn.execute(f'SELECT * FROM "{t}" ORDER BY rowid')] for t in APPLY_TABLES}
+
+
 def main() -> None:
     sent = json.load(sys.stdin)
+    if "applies" in sent:
+        print(json.dumps({"applies": applies(sent["applies"])}, ensure_ascii=False))
+        return
+    if "dump" in sent:
+        print(json.dumps({"dump": dump(sent["dump"])}, ensure_ascii=False))
+        return
     if "folders" in sent:
         folders = [folder_case(f["path"], f["other_owner"], f["last"]) for f in sent["folders"]]
         print(json.dumps({"folders": folders}, ensure_ascii=False))
