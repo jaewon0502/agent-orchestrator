@@ -17,9 +17,10 @@
 //! these rows for the `policy.toml` a new control folder gets, the §32.2 defaults with a 20%
 //! reserve (`tests/settings_rows.rs`).
 //!
-//! `quota.save_order` offers the vendors with a subscription route connected. The contract has
-//! a label for `anthropic` and `google` only (`value.vendor.<vendor>`), so another vendor is
-//! not offered until it has one.
+//! `quota.save_order` offers the vendors with a subscription route connected
+//! ([`subscription_vendors`]), each once by its `value.vendor.<vendor>` label, in the order of
+//! the route table (`anthropic`, `google`, `openai`). A vendor with only an API key has no
+//! subscription route, so it is not offered (§27).
 
 use std::collections::BTreeMap;
 
@@ -27,7 +28,9 @@ use orch_contract::{
     MessageKey, MessageRef, RoleRouteView, Scalar, SettingKey, SettingOption, SettingRow,
 };
 
+use crate::policy::routes::ROUTE_TABLE;
 use crate::policy::schema::Policy;
+use crate::router::Offering;
 
 /// The API daily caps offered, in dollars (§23.3 item 1, U11).
 pub const API_CAP_STEPS: [f64; 3] = [2.0, 5.0, 10.0];
@@ -161,8 +164,38 @@ fn vendor_label(vendor: &str) -> Option<MessageKey> {
     match vendor {
         "anthropic" => Some(MessageKey::ValueVendorAnthropic),
         "google" => Some(MessageKey::ValueVendorGoogle),
+        "openai" => Some(MessageKey::ValueVendorOpenai),
         _ => None,
     }
+}
+
+/// The vendors of the subscription routes, once each, in the route table's order.
+fn route_vendors() -> Vec<&'static str> {
+    let mut vendors = Vec::new();
+    for (_, _, owner) in ROUTE_TABLE {
+        if let Some(vendor) = owner.strip_suffix(":subscription")
+            && !vendors.contains(&vendor)
+        {
+            vendors.push(vendor);
+        }
+    }
+    vendors
+}
+
+/// The vendors a save order can name (§27): those with an offering on a subscription route,
+/// once each however many roles use one, in the route table's order. An offering on an API
+/// route draws from no subscription, so a vendor with only an API key is not one.
+#[must_use]
+pub fn subscription_vendors(offerings: &[Offering]) -> Vec<String> {
+    route_vendors()
+        .into_iter()
+        .filter(|v| {
+            offerings
+                .iter()
+                .any(|o| o.limit_owner.strip_suffix(":subscription") == Some(*v))
+        })
+        .map(String::from)
+        .collect()
 }
 
 /// The rows of `SettingsView` (§27.10), in the §23.3 order.
@@ -229,12 +262,16 @@ pub fn setting_rows(inputs: &SettingsInputs<'_>) -> Vec<SettingRow> {
         ..row(
             K::QuotaSaveOrder,
             Scalar::Null,
-            inputs
-                .vendors
-                .iter()
+            route_vendors()
+                .into_iter()
+                .filter(|v| inputs.vendors.iter().any(|c| c == v))
                 .filter_map(|v| {
                     let label = vendor_label(v)?;
-                    Some(choice(Scalar::Str(v.clone()), message(label, &[]), NEUTRAL))
+                    Some(choice(
+                        Scalar::Str(v.to_string()),
+                        message(label, &[]),
+                        NEUTRAL,
+                    ))
                 })
                 .collect(),
         )
@@ -535,6 +572,57 @@ mod tests {
         assert_eq!(premise.options[1].label.key, MessageKey::ValueOff);
     }
 
+    fn offering(harness: &str, route: &str, vendor: &str, limit_owner: &str) -> Offering {
+        Offering {
+            id: Offering::make_id(harness, route, "m", Some("high")),
+            harness: harness.into(),
+            route: route.into(),
+            model_alias: "m".into(),
+            model: "m".into(),
+            effort: Some("high".into()),
+            model_vendor: vendor.into(),
+            limit_owner: limit_owner.into(),
+        }
+    }
+
+    #[test]
+    fn each_subscription_vendor_is_offered_once_and_an_api_key_alone_is_not() {
+        let claude = offering(
+            "claude",
+            "claude_plan",
+            "anthropic",
+            "anthropic:subscription",
+        );
+        let codex = offering("codex", "codex_chatgpt", "openai", "openai:subscription");
+        let agy = offering("agy", "google_plan", "google", "google:subscription");
+        // Codex serves two roles, listed before the others: once, in the route table's order.
+        let served = [codex.clone(), claude.clone(), codex, agy];
+        assert_eq!(
+            subscription_vendors(&served),
+            ["anthropic", "google", "openai"]
+        );
+        // On the API route Codex draws from no subscription: openai is not offered, though
+        // the model is still openai's.
+        let api = offering("codex", "openai_api", "openai", "");
+        assert_eq!(subscription_vendors(&[claude, api]), ["anthropic"]);
+        assert!(subscription_vendors(&[]).is_empty());
+
+        let order = |vendors: &[&str]| {
+            let r = rows(&Policy::default(), &[], vendors);
+            grades(of(&r, SettingKey::QuotaSaveOrder))
+                .into_iter()
+                .map(|(v, _)| v)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&["openai", "anthropic", "openai"]),
+            [s("anthropic"), s("openai")]
+        );
+        assert!(order(&["mistral"]).is_empty());
+        // Every subscription route's vendor has its label.
+        assert!(route_vendors().iter().all(|v| vendor_label(v).is_some()));
+    }
+
     #[test]
     fn the_save_order_and_the_pins_carry_their_value_and_offer_what_is_connected() {
         let mut p = Policy::default();
@@ -553,10 +641,14 @@ mod tests {
         let order = of(&r, SettingKey::QuotaSaveOrder);
         assert_eq!((&order.value, order.map.is_empty()), (&Scalar::Null, true));
         assert_eq!(order.list, ["google", "openai"]);
-        // No label for openai yet: it is not offered.
+        // In the route table's order, not the given one.
         assert_eq!(
             grades(order),
-            [(s("anthropic"), NEUTRAL), (s("google"), NEUTRAL)]
+            [
+                (s("anthropic"), NEUTRAL),
+                (s("google"), NEUTRAL),
+                (s("openai"), NEUTRAL)
+            ]
         );
         let pins = of(&r, SettingKey::ParserPins);
         assert_eq!((&pins.value, pins.list.is_empty()), (&Scalar::Null, true));
