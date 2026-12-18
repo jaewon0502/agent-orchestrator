@@ -22,7 +22,7 @@
 //! agent CLI it was found inside (the reference named it). Naming it again needs a contract
 //! change that gives `error.denied` a text argument.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -286,11 +286,29 @@ impl Shared {
         self.conns.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Shuts every open connection down, which ends a read under way, then waits at most
-    /// `wait` for all of them to give their slots back.
+    /// Shuts every open connection down, which ends a read under way, and waits at most
+    /// `wait` for all of them to give their slots back. A connection answering a line it
+    /// read before the stop is shut only once that answer is written, or once `wait` has
+    /// passed: an action may have run, and its asker would otherwise take it for unanswered.
     fn end_conns(&self, wait: Duration) {
         let deadline = Instant::now() + wait;
         let mut conns = self.conns();
+        for (id, conn) in &conns.open {
+            if !conns.answering.contains(id) {
+                let _ = conn.shutdown(Shutdown::Both);
+            }
+        }
+        while !conns.answering.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            conns = self
+                .conn_done
+                .wait_timeout(conns, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
         for conn in conns.open.values() {
             let _ = conn.shutdown(Shutdown::Both);
         }
@@ -313,6 +331,35 @@ impl Shared {
 struct Conns {
     next_id: u64,
     open: HashMap<u64, Arc<UnixStream>>,
+    /// The connections answering a line, from the line read to its answer written.
+    answering: HashSet<u64>,
+}
+
+/// A connection answering one line it read. Once the server is stopping no answer starts,
+/// so a line read then is not acted on; one under way is waited for (`Shared::end_conns`).
+struct Answering<'a> {
+    shared: &'a Shared,
+    id: u64,
+}
+
+impl<'a> Answering<'a> {
+    /// `None` once the server is stopping. The stop is read under the lock `end_conns`
+    /// holds as it picks the connections to shut at once.
+    fn begin(shared: &'a Shared, id: u64) -> Option<Self> {
+        let mut conns = shared.conns();
+        if shared.stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        conns.answering.insert(id);
+        Some(Self { shared, id })
+    }
+}
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.shared.conns().answering.remove(&self.id);
+        self.shared.conn_done.notify_all();
+    }
 }
 
 /// One connection's slot, given back when dropped: by its thread as it ends, panicking or not,
@@ -427,10 +474,13 @@ impl HumanServer {
     ///
     /// Before it returns (stopped, or stopping because the listener failed) it shuts every
     /// open connection down, as the reference's `close` does (`src/orch/human/server.py:401`),
-    /// and waits up to [`STOP_WAIT`] for their threads. A thread still inside a handler call
-    /// then is left to finish that call alone: its connection is already shut, so its answer
-    /// is lost and it reads nothing more. Waiting without a limit would let one handler that
-    /// never returns hold the stop for good; the reference bounds its joins too.
+    /// and waits up to [`STOP_WAIT`] for their threads. A connection answering a line it read
+    /// before the stop is shut once that answer is written: the action may have run (a full
+    /// stop recorded, its file taken), and an asker without its answer would leave the stop
+    /// file again. A thread still inside a handler call when [`STOP_WAIT`] has passed is left
+    /// to finish that call alone: its connection is shut then, so its answer is lost and it
+    /// reads nothing more. Waiting without a limit would let one handler that never returns
+    /// hold the stop for good; the reference bounds its joins too.
     ///
     /// # Errors
     /// The listener failing (not a peer going away).
@@ -476,7 +526,7 @@ impl HumanServer {
             let _ = std::thread::Builder::new()
                 .name("orch-human-conn".into())
                 .spawn(move || {
-                    serve_conn(&slot.shared, &conn);
+                    serve_conn(&slot.shared, &conn, slot.id);
                     let _ = conn.shutdown(Shutdown::Both);
                     drop(slot);
                 });
@@ -776,7 +826,7 @@ fn context(shared: &Shared, conn: &UnixStream) -> PeerContext {
         .unwrap_or_else(|_| PeerContext::new(None, PeerVerdict::deny("peer_check_failed:panic")))
 }
 
-fn serve_conn(shared: &Shared, conn: &UnixStream) {
+fn serve_conn(shared: &Shared, conn: &UnixStream, id: u64) {
     let peer = context(shared, conn);
     let read_timeout = if peer.level == PeerLevel::Deny {
         shared.opts.read_timeout.min(DENY_READ_TIMEOUT)
@@ -804,25 +854,32 @@ fn serve_conn(shared: &Shared, conn: &UnixStream) {
         };
         // The stop may have come while this read waited, and Linux still hands out what
         // was queued before the shutdown: a line read now is not acted on.
-        if shared.stop.load(Ordering::SeqCst) {
+        let Some(answering) = Answering::begin(shared, id) else {
             return;
-        }
-        match handle_line(shared, &line, &peer) {
+        };
+        let source = match handle_line(shared, &line, &peer) {
             Outcome::Line(l) => {
                 if w.write_all(&l).is_err() {
                     return;
                 }
+                None
             }
             Outcome::Close(l) => {
                 let _ = w.write_all(&l);
                 return;
             }
             Outcome::Stream(l, source) => {
-                if w.write_all(&l).is_ok() {
-                    stream(shared, conn, reader, source);
+                if w.write_all(&l).is_err() {
+                    return;
                 }
-                return;
+                Some(source)
             }
+        };
+        // A stream answers nothing more of its own: the stop ends it with the rest.
+        drop(answering);
+        if let Some(source) = source {
+            stream(shared, conn, reader, source);
+            return;
         }
     }
 }
@@ -1203,6 +1260,27 @@ mod tests {
         acts: AtomicI64,
         /// Counts the slow query's starts and ends: 1 while one runs, 2 once it is done.
         slow: AtomicI64,
+        /// An action with the request id `hold` waits here until it is let go.
+        held: Mutex<Option<bool>>,
+        moved: Condvar,
+    }
+
+    impl Fake {
+        /// Waits until an action with the request id `hold` is held.
+        fn wait_held(&self) {
+            let held = self.held.lock().unwrap();
+            let (held, waited) = self
+                .moved
+                .wait_timeout_while(held, Duration::from_secs(10), |h| h.is_none())
+                .unwrap();
+            assert!(!waited.timed_out(), "no action was held");
+            assert_eq!(*held, Some(true));
+        }
+
+        fn let_go(&self) {
+            *self.held.lock().unwrap() = Some(false);
+            self.moved.notify_all();
+        }
     }
 
     impl Handler for Fake {
@@ -1228,6 +1306,16 @@ mod tests {
 
         fn act(&self, req: ActionRequest, _: &PeerContext) -> Result<ActionResponse, WireError> {
             self.acts.fetch_add(1, Ordering::SeqCst);
+            if req.request_id == "hold" {
+                let mut held = self.held.lock().unwrap();
+                *held = Some(true);
+                self.moved.notify_all();
+                let (_held, waited) = self
+                    .moved
+                    .wait_timeout_while(held, Duration::from_secs(10), |h| *h == Some(true))
+                    .unwrap();
+                assert!(!waited.timed_out(), "the held action was never let go");
+            }
             Ok(ActionResponse {
                 request_id: "whatever".into(),
                 status: ActionStatus::Accepted,
@@ -1788,6 +1876,37 @@ mod tests {
         assert!(at_eof(&mut r));
         s.stop();
         assert_eq!(fake.acts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_answer_under_way_when_the_stop_comes_is_still_sent() {
+        // Team B on PR #213: the manager had answered, the connection's thread had not
+        // written it yet, and the stop shut the connection first. The action ran, so its
+        // answer is still the one to give.
+        let s = Running::start(PeerLevel::Operate, 4);
+        let fake = Arc::clone(&s.fake);
+        let (mut c, mut r) = s.connect();
+        let line =
+            act_line("a", "pause").replace(r#""request_id":"r-1""#, r#""request_id":"hold""#);
+        c.write_all(line.as_bytes()).unwrap();
+        c.write_all(b"\n").unwrap();
+        fake.wait_held();
+        let t = Instant::now();
+        s.stopper.stop();
+        // Past a poll: the accept loop has seen the stop and the connections are being shut.
+        std::thread::sleep(POLL * 3);
+        fake.let_go();
+        let v = read(&mut r);
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["result"]["request_id"], "hold", "{v}");
+        // Nothing more is read once it is written.
+        let _ = c.write_all(act_line("b", "pause").as_bytes());
+        let _ = c.write_all(b"\n");
+        assert!(at_eof(&mut r));
+        let (server, _dir) = s.stop();
+        assert!(t.elapsed() < STOP_WAIT, "{:?}", t.elapsed());
+        assert!(server.shared.conns().open.is_empty());
+        assert_eq!(fake.acts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
