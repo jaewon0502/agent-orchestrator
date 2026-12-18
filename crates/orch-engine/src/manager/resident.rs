@@ -405,7 +405,9 @@ impl<'a, P: Pool> Resident<'a, P> {
 
     /// [`Self::serve_humans`], and apply the plan of the control folder `control` when a
     /// person confirms `control_apply` there (DESIGN.md §27.4). The screens are shown that
-    /// plan, read again after every step and action, while it changes something.
+    /// plan while it changes something, and the settings of the last applied policy in the
+    /// language `lang` (the system's `LANG`) gives `[ui] locale = "auto"` (§32.2), both read
+    /// again after every step and action.
     ///
     /// # Errors
     /// As [`Self::serve_humans`].
@@ -413,8 +415,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         &mut self,
         opts: ServerOptions,
         control: PathBuf,
+        lang: Option<String>,
     ) -> Result<()> {
-        self.serve(opts, Board::reading(control))
+        self.serve(opts, Board::reading(control, lang))
     }
 
     fn serve(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
@@ -866,6 +869,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                     pump: answering.as_mut().map(|a| a as &mut dyn Pump),
                 }),
             )?;
+            // Applied from the socket during this turn: the next step goes on with the new
+            // policy, without the wait an unchanged turn gets.
+            if !runtime::policy_current(&self.conn, &config) {
+                return Ok(true);
+            }
             if turn != previous && turn != Turn::Idle {
                 return Ok(true);
             }
@@ -974,6 +982,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 }
                 self.baseline_retry = None;
                 checked = true;
+                // Applied while the preflight or the baseline ran: nothing starts with the
+                // policy read before, and the next step checks again with the new one.
+                if !runtime::policy_current(&self.conn, &config) {
+                    return Ok(false);
+                }
             }
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
             self.places.set_mode(config.mode);

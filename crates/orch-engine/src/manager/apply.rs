@@ -93,6 +93,16 @@ impl From<StoreError> for ApplyFailure {
 ///
 /// # Errors
 /// [`ApplyFailure::Refused`], [`ApplyFailure::Io`], or a database failure.
+/// The `policy.toml` settings of the last applied snapshot, which the screens show (§32.2):
+/// `None` before the first apply, or when that snapshot cannot be read.
+#[must_use]
+pub fn applied_policy(conn: &Connection) -> Option<schema::Policy> {
+    let snapshot = super::applied::snapshot_of(conn)?;
+    crate::policy::control::parse_control(&snapshot.files)
+        .ok()
+        .map(|c| c.policy)
+}
+
 pub fn plan(conn: &Connection, dir: &Path) -> Result<ApplyPlan, ApplyFailure> {
     let last = records::latest_policy_snapshot(conn)?;
     let plan = prepare_apply(dir, last.as_ref().map(|s| &s.files))?;

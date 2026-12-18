@@ -162,18 +162,24 @@ pub struct Board {
     control: Option<Control>,
 }
 
-/// A control folder and the plan the screens were last shown from it.
+/// A control folder, the system's `LANG` and the plan the screens were last shown from the
+/// folder.
 struct Control {
     dir: PathBuf,
+    lang: Option<String>,
     shown: Mutex<Option<PendingApply>>,
 }
 
 impl Control {
-    /// `facts` with the plan the folder holds now in place of theirs. A plan shown already
-    /// keeps the time it was first shown; one that cannot be read, or changes nothing, is no
-    /// row.
+    /// `facts` with the settings of the last applied policy (§32.2) and the plan the folder
+    /// holds now in place of theirs. Changes not applied yet show only in the plan. A plan
+    /// shown already keeps the time it was first shown; one that cannot be read, or changes
+    /// nothing, is no row.
     fn read(&self, conn: &Connection, facts: &EngineFacts, now: f64) -> EngineFacts {
-        let mut read = facts.clone();
+        let mut read = match crate::manager::apply::applied_policy(conn) {
+            Some(policy) => facts.clone().with_policy(&policy, self.lang.as_deref()),
+            None => facts.clone(),
+        };
         let mut shown = lock(&self.shown);
         read.pending_apply = shown.take();
         read.note_plan(
@@ -261,13 +267,15 @@ impl Board {
     }
 
     /// A board whose manager applies the plan of the control folder `dir` on `control_apply`,
-    /// and whose feed shows that plan while it changes something (DESIGN.md §27.4): every
-    /// [`Self::publish`] reads the folder again.
+    /// and whose feed shows that plan while it changes something (DESIGN.md §27.4), and the
+    /// settings of the last applied policy, the language as `lang` (the system's `LANG`)
+    /// gives it for `[ui] locale = "auto"`: every [`Self::publish`] reads both again.
     #[must_use]
-    pub fn reading(dir: PathBuf) -> Self {
+    pub fn reading(dir: PathBuf, lang: Option<String>) -> Self {
         Self {
             control: Some(Control {
                 dir,
+                lang,
                 shown: Mutex::default(),
             }),
             ..Self::default()
@@ -289,8 +297,9 @@ impl Board {
     }
 
     /// Starts the feed, or brings it up to date and wakes the streams when it moved.
-    /// Returns the events sent. With a control folder ([`Self::reading`]) the plan the
-    /// feed shows is the one the folder holds now, not the one in `facts`.
+    /// Returns the events sent. With a control folder ([`Self::reading`]) the settings and
+    /// the plan the feed shows are the last applied policy's and the one the folder holds
+    /// now, not those in `facts`.
     ///
     /// # Errors
     /// The database could not be read.
@@ -1054,7 +1063,7 @@ mod tests {
         #[test]
         fn a_plan_waits_for_a_person_and_is_applied_once_they_confirm_it() {
             let dir = folder(HOSTS, ROUTES);
-            let board = Board::reading(dir.path().to_owned());
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
             assert_eq!(board.control(), Some(dir.path()));
             let mut conn = db();
             let facts = EngineFacts::new("run-1", NOW);
@@ -1118,7 +1127,7 @@ mod tests {
         #[test]
         fn a_plan_changed_behind_its_modal_is_a_conflict_and_shows_with_its_own_hash() {
             let dir = folder(HOSTS, ROUTES);
-            let board = Board::reading(dir.path().to_owned());
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
             let mut conn = db();
             let facts = EngineFacts::new("run-1", NOW);
             board.publish(&conn, &facts, NOW).unwrap();
@@ -1153,7 +1162,7 @@ mod tests {
         fn a_folder_unreadable_at_its_confirmation_is_internal_and_asked_for_again() {
             use std::os::unix::fs::PermissionsExt;
             let dir = folder(HOSTS, ROUTES);
-            let board = Board::reading(dir.path().to_owned());
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
             let mut conn = db();
             let facts = EngineFacts::new("run-1", NOW);
             let hash = plan(&conn, dir.path()).unwrap().hash;
@@ -1176,6 +1185,55 @@ mod tests {
                 .answer(&mut conn, &facts, &apply("r-3", &hash), 0, NOW + 3.0)
                 .unwrap();
             assert_eq!(asked.status, ActionStatus::NeedsConfirm, "{asked:?}");
+        }
+
+        /// The reserve and the language the board's feed shows.
+        fn shown_settings(board: &Board) -> (i64, orch_contract::Locale) {
+            let feed = lock(&board.feed);
+            let modes = &feed.as_ref().expect("a feed").snapshot().modes;
+            (modes.human_reserve_pct, modes.locale)
+        }
+
+        #[test]
+        fn the_screens_show_the_settings_applied_last_not_those_still_in_the_folder() {
+            use orch_contract::Locale;
+            let dir = folder(HOSTS, ROUTES);
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 30\n",
+            )
+            .unwrap();
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            board.publish(&conn, &facts, NOW).unwrap();
+            // Nothing applied yet: the defaults, though the folder says otherwise.
+            assert_eq!(shown_settings(&board), (20, Locale::Ko));
+            let hash = plan(&conn, dir.path()).unwrap().hash;
+            let asked = board
+                .answer(&mut conn, &facts, &apply("r-1", &hash), 0, NOW)
+                .unwrap();
+            let challenge = asked.challenge.expect("a challenge").challenge_id;
+            assert_eq!(shown_settings(&board), (20, Locale::Ko));
+            let done = board
+                .answer(&mut conn, &facts, &confirm("r-2", &challenge), 0, NOW + 1.0)
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            // Shown by the time the answer is given, in the language `LANG` gives `auto`.
+            assert_eq!(shown_settings(&board), (30, Locale::Ko));
+            // A later change waits in the folder: the screens keep what was applied.
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 40\n",
+            )
+            .unwrap();
+            board.publish(&conn, &facts, NOW + 2.0).unwrap();
+            assert_eq!(shown_settings(&board), (30, Locale::Ko));
+            assert!(shown(&board).is_some());
+            // `auto` follows the system's language.
+            let english = Board::reading(dir.path().to_owned(), Some("en_US.UTF-8".into()));
+            english.publish(&conn, &facts, NOW + 3.0).unwrap();
+            assert_eq!(shown_settings(&english), (30, Locale::En));
         }
 
         #[test]
@@ -1206,7 +1264,7 @@ mod tests {
             let dir = folder(HOSTS, ROUTES);
             let other = folder(HOSTS, ROUTES);
             fs::write(other.path().join("rubrics/default.md"), "z\n").unwrap();
-            let board = Board::reading(dir.path().to_owned());
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
             let conn = db();
             let mut facts = EngineFacts::new("run-1", NOW);
             facts.note_plan(Some(&plan(&conn, other.path()).unwrap()), NOW);
