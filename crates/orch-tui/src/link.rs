@@ -4,10 +4,11 @@ use crate::state::{ScreenState, Update};
 use orch_client::{ClientError, EngineClient, same_major};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
-    CONTRACT_VERSION, ConfirmChallenge, Expect, QUERIES, Snapshot, TargetRef,
+    CONTRACT_VERSION, ConfirmChallenge, Expect, QUERIES, Snapshot, TargetRef, UxEventBody,
     ids::{Kind, format_id, parse_id},
 };
 use serde_json::Value;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Refuse a malformed request id, or an alias such as `G01`, before anything is sent.
 /// Replies echo the request and are compared as strings, so only the `format_id` spelling
@@ -36,6 +37,7 @@ mod insights;
 mod planning;
 pub use history::DiffTarget;
 
+mod autocomplete;
 mod briefing;
 mod decisions;
 mod diagnosis;
@@ -57,6 +59,7 @@ mod workflow;
 mod models;
 mod providers;
 
+pub use autocomplete::{Completions, InputFrame};
 pub use decisions::{PackageDecision, Se4Decision};
 pub use diagnosis::Diagnosis;
 pub use feedback::{FeedbackState, FeedbackUpdate};
@@ -126,7 +129,9 @@ pub struct EngineLink<C> {
     state: Option<ScreenState>,
     compatible: bool,
     read_access: Option<fn(&C) -> LinkAccess>,
-    pending: Option<Pending>,
+    input_grant: Mutex<(LinkAccess, Arc<()>)>,
+    pending: Option<(Weak<()>, Pending)>,
+    resume_rows: validate::ResumeRows,
     feedback: feedback::FeedbackLog,
     proofs: proof_failure::Failures,
 }
@@ -138,7 +143,9 @@ impl<C: EngineClient> EngineLink<C> {
             state: None,
             compatible: false,
             read_access: None,
+            input_grant: Mutex::new((LinkAccess::ReadOnly, Arc::new(()))),
             pending: None,
+            resume_rows: validate::ResumeRows::default(),
             feedback: feedback::FeedbackLog::default(),
             proofs: proof_failure::Failures::default(),
         }
@@ -149,6 +156,9 @@ impl<C: EngineClient> EngineLink<C> {
     #[must_use]
     pub fn with_access(mut self, read_access: fn(&C) -> LinkAccess) -> Self {
         self.read_access = Some(read_access);
+        if !self.writable() {
+            self.cancel();
+        }
         self
     }
 
@@ -162,17 +172,32 @@ impl<C: EngineClient> EngineLink<C> {
     }
 
     fn access(&self) -> LinkAccess {
-        if !self.compatible || self.snapshot().is_none() {
-            return LinkAccess::ReadOnly;
-        }
-        self.peer_access()
+        self.access_grant().0
     }
 
-    fn peer_access(&self) -> LinkAccess {
-        self.read_access
+    fn access_grant(&self) -> (LinkAccess, Weak<()>) {
+        if !self.compatible || self.snapshot().is_none() {
+            return (LinkAccess::ReadOnly, Weak::new());
+        }
+        self.peer_grant()
+    }
+
+    // The transport may revoke access without advancing the stream. Only the
+    // link owns the grant, so a later restoration cannot revive queued input.
+    fn peer_grant(&self) -> (LinkAccess, Weak<()>) {
+        let access = self
+            .read_access
             .map_or(LinkAccess::Operate { leased: true }, |read| {
                 read(&self.client)
-            })
+            });
+        let mut grant = self
+            .input_grant
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if grant.0 != access {
+            *grant = (access, Arc::new(()));
+        }
+        (access, Arc::downgrade(&grant.1))
     }
 
     pub fn writable(&self) -> bool {
@@ -184,8 +209,16 @@ impl<C: EngineClient> EngineLink<C> {
         self.access().permits(ActionKind::Stop)
     }
 
+    // A read-only observation can retire the input grant between two polls.
+    // Restoring write access must not restore a dialog from the old grant.
+    fn pending_for(&self, grant: &Weak<()>) -> Option<&Pending> {
+        let (issued, pending) = self.pending.as_ref()?;
+        issued.ptr_eq(grant).then_some(pending)
+    }
+
     pub fn challenge(&self) -> Option<&ConfirmChallenge> {
-        self.pending.as_ref().map(|p| p.challenge.as_ref())
+        self.pending_for(&self.access_grant().1)
+            .map(|p| p.challenge.as_ref())
     }
 
     pub fn cancel(&mut self) {
@@ -195,15 +228,15 @@ impl<C: EngineClient> EngineLink<C> {
     fn disconnect(&mut self) {
         self.state = None;
         self.compatible = false;
+        self.resume_rows = validate::ResumeRows::default();
         self.feedback = feedback::FeedbackLog::default();
-        self.proofs = proof_failure::Failures::default();
         self.cancel();
     }
 
     fn receive<T>(&mut self, result: Result<T, ClientError>) -> Result<T, LinkError> {
         // A transport can revoke access without changing the event cursor.
         // Restoring it must never restore consent from the previous session state.
-        if self.pending.is_some() && !self.writable() {
+        if !self.writable() {
             self.cancel();
         }
         match result {
@@ -230,6 +263,7 @@ impl<C: EngineClient> EngineLink<C> {
         let snapshot = self.receive(reply)?;
         self.compatible = same_major(&version, CONTRACT_VERSION)
             && same_major(&snapshot.contract_version, CONTRACT_VERSION);
+        self.proofs.reconnect(&version, &snapshot);
         self.state = Some(ScreenState::new(snapshot));
         Ok(Sync::Snapshot)
     }
@@ -241,7 +275,7 @@ impl<C: EngineClient> EngineLink<C> {
         let state = self.state.as_mut().ok_or(LinkError::Offline)?;
         let stream = state.stream_id();
         for event in &events {
-            if let Some(pending) = &self.pending
+            if let Some((_, pending)) = &self.pending
                 && state
                     .current()
                     .is_some_and(|s| pending.superseded(s, &event.body))
@@ -250,16 +284,23 @@ impl<C: EngineClient> EngineLink<C> {
             }
             // Use the previous row version. A failed reduction reconnects and clears the binding.
             if let Some(snapshot) = state.current() {
+                self.resume_rows.observe(snapshot, &event.body);
                 self.proofs.observe(snapshot, &event.body);
             }
-            if let Update::RequestSnapshot(_) = state.apply(&stream, event) {
+            match state.apply(&stream, event) {
                 // A fresh snapshot replaces the whole batch, including its unused tail.
-                return self.connect();
+                Update::RequestSnapshot(_) => return self.connect(),
+                Update::Ignored => continue,
+                Update::Applied => {
+                    if let UxEventBody::TodoUpsert { item } = &event.body {
+                        self.proofs.remember(item);
+                    }
+                }
             }
             self.feedback.observe(&event.body);
             // A replaced or removed row invalidates its challenge immediately, even
             // when the same ID reappears later in this batch. Heartbeats do not.
-            if let Some(pending) = &self.pending
+            if let Some((_, pending)) = &self.pending
                 && !state.current().is_some_and(|s| pending.current(s))
             {
                 self.pending = None;
@@ -274,7 +315,7 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::UnknownQuery);
         }
         // A major mismatch disables writes, but does not downgrade the peer's queries.
-        if name != "snapshot" && !matches!(self.peer_access(), LinkAccess::Operate { .. }) {
+        if name != "snapshot" && !matches!(self.peer_grant().0, LinkAccess::Operate { .. }) {
             self.cancel();
             return Err(LinkError::ReadOnly);
         }
@@ -382,11 +423,13 @@ impl<C: EngineClient> EngineLink<C> {
         screenshot: Option<&std::path::Path>,
     ) -> Result<ActionResponse, LinkError> {
         let current = self.snapshot().ok_or(LinkError::Offline)?;
-        if !self.access().permits(request.action) {
+        let (access, grant) = self.access_grant();
+        if !access.permits(request.action) {
             self.cancel();
             return Err(LinkError::ReadOnly);
         }
         if request.request_id.trim().is_empty()
+            || self.resume_rows.stale(request)
             || request.action == ActionKind::Confirm
             || (request.action == ActionKind::ProofOpen) != screenshot.is_some()
             || request.action != request.params.action()
@@ -419,7 +462,7 @@ impl<C: EngineClient> EngineLink<C> {
             self.cancel();
             return self.send(request, confirmation, None);
         }
-        if self.pending.is_some() {
+        if self.pending_for(&grant).is_some() {
             return Err(LinkError::InvalidAction);
         }
         let minimum = validate::check(current, request, menu)?;
@@ -460,7 +503,8 @@ impl<C: EngineClient> EngineLink<C> {
         request_id: String,
         now: f64,
     ) -> Result<ActionResponse, LinkError> {
-        if !self.writable() {
+        let (access, grant) = self.access_grant();
+        if !matches!(access, LinkAccess::Operate { .. }) {
             self.cancel();
             return Err(LinkError::ReadOnly);
         }
@@ -468,17 +512,17 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::InvalidAction);
         }
         if self
-            .challenge()
-            .is_none_or(|c| c.challenge_id != displayed_id)
+            .pending_for(&grant)
+            .is_none_or(|p| p.challenge.challenge_id != displayed_id)
         {
             return Err(LinkError::NoConfirmation);
         }
-        let pending = self.pending.take().ok_or(LinkError::NoConfirmation)?;
+        let (_, pending) = self.pending.take().ok_or(LinkError::NoConfirmation)?;
         let challenge = pending.challenge;
         if !now.is_finite() || now >= challenge.expires_at {
             return Err(LinkError::Expired);
         }
-        self.send(
+        self.send_with_grant(
             &ActionRequest {
                 request_id,
                 action: ActionKind::Confirm,
@@ -496,6 +540,7 @@ impl<C: EngineClient> EngineLink<C> {
             },
             Confirmation::Confirmed(challenge.op),
             pending.feedback_goal.as_deref(),
+            Some(&grant),
         )
     }
 
@@ -505,9 +550,24 @@ impl<C: EngineClient> EngineLink<C> {
         confirmation: Confirmation,
         feedback_goal: Option<&str>,
     ) -> Result<ActionResponse, LinkError> {
+        self.send_with_grant(request, confirmation, feedback_goal, None)
+    }
+
+    fn send_with_grant(
+        &mut self,
+        request: &ActionRequest,
+        confirmation: Confirmation,
+        feedback_goal: Option<&str>,
+        issued: Option<&Weak<()>>,
+    ) -> Result<ActionResponse, LinkError> {
         // Folder and settings checks can perform I/O after the initial access check.
-        if !self.access().permits(request.action) {
+        let (access, grant) = self.access_grant();
+        if !access.permits(request.action) {
             return Err(LinkError::ReadOnly);
+        }
+        // A different lease can still permit writes, but cannot inherit consent.
+        if issued.is_some_and(|old| !old.ptr_eq(&grant)) {
+            return Err(LinkError::NoConfirmation);
         }
         let reply = self.client.act(request);
         let response = self.receive(reply)?;
@@ -543,16 +603,12 @@ impl<C: EngineClient> EngineLink<C> {
         if response.status == ActionStatus::Stale {
             self.connect()?;
         } else if let Some(challenge) = &response.challenge {
-            if !self.writable() {
+            if !self.writable() || grant.strong_count() == 0 {
                 return Err(LinkError::ReadOnly);
             }
             let current = self.snapshot().ok_or(LinkError::Offline)?;
-            self.pending = Some(Pending::new(
-                challenge.clone(),
-                request,
-                current,
-                feedback_goal,
-            )?);
+            let pending = Pending::new(challenge.clone(), request, current, feedback_goal)?;
+            self.pending = Some((grant, pending));
         }
         Ok(response)
     }

@@ -42,6 +42,8 @@ pub const KNOWN: &[&str] = &[
 const EDGES: &[(&str, &str)] = &[
     ("orch", "orch-tui"),
     ("orch", "orch-client"),
+    // The executable reads the contract's types to wire `orch status` and `orch stop`.
+    ("orch", "orch-contract"),
     ("orch", "orch-engine"),
     ("orch", "orch-adapter-claude"),
     ("orch", "orch-adapter-agy"),
@@ -64,8 +66,14 @@ const EDGES: &[(&str, &str)] = &[
     ("xtask", "orch-contract"),
 ];
 
-/// Edges of §5 allowed only as a dev-dependency (rule 1: the TUI tests against the Mock).
-const DEV_EDGES: &[(&str, &str)] = &[("orch-tui", "orch-mock")];
+/// Edges of §5 allowed only as a dev-dependency: the TUI tests against the Mock (rule 1), and
+/// the executable's coupling tests start the engine over a test database and replay the Mock's
+/// scenarios.
+const DEV_EDGES: &[(&str, &str)] = &[
+    ("orch-tui", "orch-mock"),
+    ("orch", "orch-mock"),
+    ("orch", "orch-store"),
+];
 
 /// Rule 2: the external crates orch-contract may use.
 const CONTRACT_EXTERNAL: &[&str] = &["serde", "serde_json"];
@@ -918,6 +926,46 @@ mod tests {
         find(&mut ws, "orch-engine")
             .deps
             .push(dep("orch-mock", Kind::Dev));
+        assert_eq!(rules(&ws), vec![Rule::Graph]);
+    }
+
+    #[test]
+    fn the_executable_uses_the_contract_and_tests_with_the_mock_and_the_store() {
+        let mut ws = full_design();
+        let orch = find(&mut ws, "orch");
+        orch.deps.retain(|d| {
+            !matches!(
+                d.name.as_str(),
+                "orch-contract" | "orch-mock" | "orch-store"
+            )
+        });
+        orch.deps.push(dep("orch-contract", Kind::Normal));
+        orch.deps.push(dep("orch-mock", Kind::Dev));
+        orch.deps.push(dep("orch-store", Kind::Dev));
+        let v = check(&ws);
+        assert!(v.is_empty(), "{v:?}");
+        // Only as dev-dependencies: the executable itself never runs the Mock or opens the
+        // database past the engine and the client.
+        for (to, kind) in [
+            ("orch-mock", Kind::Normal),
+            ("orch-mock", Kind::Build),
+            ("orch-store", Kind::Normal),
+            ("orch-store", Kind::Build),
+        ] {
+            let mut ws = full_design();
+            find(&mut ws, "orch").deps.push(dep(to, kind));
+            assert_eq!(rules(&ws), vec![Rule::Graph], "orch -> {to} ({kind:?})");
+        }
+        // The other crates gain nothing: the engine still may not test against the Mock.
+        let mut ws = full_design();
+        find(&mut ws, "orch-engine")
+            .deps
+            .push(dep("orch-mock", Kind::Dev));
+        assert_eq!(rules(&ws), vec![Rule::Graph]);
+        let mut ws = full_design();
+        find(&mut ws, "orch")
+            .deps
+            .push(dep("orch-mergeq", Kind::Dev));
         assert_eq!(rules(&ws), vec![Rule::Graph]);
     }
 
