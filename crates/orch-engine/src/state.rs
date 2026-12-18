@@ -38,7 +38,8 @@ pub fn config_root_from_env(
 /// Whether `root` is this user's or not there yet: the root itself and, for a symlink, what
 /// it points to. A manager does not start on a configuration or state root of another user
 /// (DESIGN.md, first run, P1a; the reference's `Paths.check_root_owner`). An owner that
-/// cannot be read is not this user's.
+/// cannot be read is not this user's. `root` is read as `pathlib.Path` reads it, as the
+/// reference's `Paths.default` does, so a trailing `/` or `/.` still names the link itself.
 #[must_use]
 pub fn root_owned_or_absent(root: &Path) -> bool {
     // SAFETY: getuid has no preconditions.
@@ -47,6 +48,8 @@ pub fn root_owned_or_absent(root: &Path) -> bool {
 
 fn owned_or_absent_by(root: &Path, uid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
+    // `lstat` of `link/` or `link/.` is of what the link points to.
+    let root = crate::policy::snapshot::py_path(root);
     let owned = |meta: std::io::Result<std::fs::Metadata>| match meta {
         Ok(meta) => meta.uid() == uid,
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -397,6 +400,15 @@ mod tests {
         if superuser != me {
             assert!(!owned_or_absent_by(&to_root, me));
             assert!(!owned_or_absent_by(Path::new("/"), me));
+            // The link is this user's, not the superuser's, however its name ends.
+            let link_as = |end: &str| PathBuf::from(format!("{}{end}", to_root.display()));
+            for end in ["", "/", "/.", "//", "/./", "/./."] {
+                assert!(!owned_or_absent_by(&link_as(end), superuser), "{end:?}");
+            }
+            // `..` is kept: `to-usr/..` is the parent of `/usr`, not this folder.
+            let to_usr = dir.path().join("to-usr");
+            symlink("/usr", &to_usr).unwrap();
+            assert!(!owned_or_absent_by(&to_usr.join(".."), me));
         }
         // A link that points nowhere yet is its owner's.
         let dangling = dir.path().join("dangling");

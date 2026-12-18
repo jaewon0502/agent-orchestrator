@@ -262,7 +262,7 @@ fn read_file(
 /// `pathlib.Path(path)`: no `.` part but a lone one, no trailing `/`, and a leading `//` kept
 /// as POSIX leaves it (three or more are one). Lexical: `..` and the names' bytes stay, and
 /// no link is followed.
-fn py_path(path: &Path) -> PathBuf {
+pub(crate) fn py_path(path: &Path) -> PathBuf {
     let parts: Vec<_> = path
         .components()
         .filter(|c| *c != Component::CurDir)
