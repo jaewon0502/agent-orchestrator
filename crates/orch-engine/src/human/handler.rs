@@ -130,6 +130,9 @@ pub struct Board {
     /// How many requests may be running or failed at once.
     room: usize,
     landed: Condvar,
+    /// Held while a full stop leaves its file and hands its ticket on, and while the
+    /// manager reads that file ([`Self::stop_file`]).
+    stop_file: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -190,6 +193,7 @@ impl Default for Board {
             taken: Mutex::default(),
             room: TAKEN_KEPT,
             landed: Condvar::new(),
+            stop_file: Mutex::new(()),
         }
     }
 }
@@ -203,6 +207,14 @@ impl Board {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Hold while reading the stop-request file. A full stop from the socket leaves its
+    /// file and hands its ticket to the manager under the same lock, so a stop recorded
+    /// from its file has its ticket waiting already, and the manager answers it before it
+    /// ends.
+    pub fn stop_file(&self) -> MutexGuard<'_, ()> {
+        lock(&self.stop_file)
     }
 
     /// Starts the feed, or brings it up to date and wakes the streams when it moved.
@@ -431,6 +443,11 @@ impl EngineHandler {
         req: ActionRequest,
         wait: Duration,
     ) -> Option<Result<ActionResponse, WireError>> {
+        self.send(req).and_then(|sent| sent.wait(wait))
+    }
+
+    /// Hands `req` to the manager thread; `None` when no one takes actions any more.
+    fn send(&self, req: ActionRequest) -> Option<Sent> {
         let (reply, answer) = mpsc::sync_channel(1);
         let state = Arc::new(AtomicU8::new(PENDING));
         let ticket = Ticket {
@@ -438,24 +455,8 @@ impl EngineHandler {
             state: Arc::clone(&state),
             reply,
         };
-        if self.inbox.send(Inbox::Human(ticket)).is_err() {
-            return None;
-        }
-        match answer.recv_timeout(wait) {
-            Ok(result) => Some(result),
-            Err(RecvTimeoutError::Timeout) => {
-                if state
-                    .compare_exchange(PENDING, WITHDRAWN, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    return None;
-                }
-                // Started: it will finish, and a retry would run it twice. Its answer is
-                // still the one to give, so wait for it.
-                answer.recv().ok()
-            }
-            Err(RecvTimeoutError::Disconnected) => None,
-        }
+        self.inbox.send(Inbox::Human(ticket)).ok()?;
+        Some(Sent { answer, state })
     }
 
     /// A request [`Board::take`] let run.
@@ -467,16 +468,21 @@ impl EngineHandler {
             let id = req.request_id.clone();
             // Running workers and verifiers see the file at once (§31 I3). A file already
             // there is the same request; anything else in its place (a directory, a link)
-            // the manager refuses, so it is no request at all.
-            let left = match crate::control::write_stop_file(&self.stop_file, (self.now)()) {
-                Ok(true) => true,
-                Ok(false) => self
-                    .stop_file
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_file()),
-                Err(_) => false,
+            // the manager refuses, so it is no request at all. The manager reads the file
+            // only before the file is there or once the ticket waits for it.
+            let (left, sent) = {
+                let _file = self.board.stop_file();
+                let left = match crate::control::write_stop_file(&self.stop_file, (self.now)()) {
+                    Ok(true) => true,
+                    Ok(false) => self
+                        .stop_file
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_file()),
+                    Err(_) => false,
+                };
+                (left, self.send(req))
             };
-            return match self.forward(req, self.stop_wait) {
+            return match sent.and_then(|sent| sent.wait(self.stop_wait)) {
                 Some(result) => result,
                 // The manager records this stop from its file.
                 None if left => Ok(ActionResponse {
@@ -493,6 +499,36 @@ impl EngineHandler {
         }
         self.forward(req, self.human_wait)
             .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)))
+    }
+}
+
+/// An action handed to the manager thread, and the way its answer comes back.
+struct Sent {
+    answer: Receiver<Result<ActionResponse, WireError>>,
+    state: Arc<AtomicU8>,
+}
+
+impl Sent {
+    /// The manager's answer when it starts on the action within `wait`; once it has
+    /// started, however long it takes. `None` when it did not start in time, and so never
+    /// will.
+    fn wait(self, wait: Duration) -> Option<Result<ActionResponse, WireError>> {
+        match self.answer.recv_timeout(wait) {
+            Ok(result) => Some(result),
+            Err(RecvTimeoutError::Timeout) => {
+                if self
+                    .state
+                    .compare_exchange(PENDING, WITHDRAWN, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    return None;
+                }
+                // Started: it will finish, and a retry would run it twice. Its answer is
+                // still the one to give, so wait for it.
+                self.answer.recv().ok()
+            }
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
     }
 }
 
@@ -1357,6 +1393,38 @@ mod tests {
         assert_eq!(stopped.unwrap().status, ActionStatus::Accepted);
         assert_eq!(paused.unwrap_err().code, ErrorCode::Busy);
         assert!(desk.next(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn a_manager_reading_the_stop_file_finds_a_full_stop_with_its_ticket_or_not_at_all() {
+        let f = Fixture::new();
+        let (mut handler, desk) = f.pair();
+        handler.stop_wait = Duration::from_secs(10);
+        let mut conn = f.conn();
+        let stopped = std::thread::scope(|s| {
+            // While the manager reads the file, a stop leaves nothing yet.
+            let reading = desk.board().stop_file();
+            let stopped = s.spawn(|| handler.act(stop("all", None), &peer()));
+            std::thread::sleep(SHORT * 3);
+            assert!(!f.stop_file.exists());
+            assert!(desk.next(Duration::ZERO).is_none());
+            drop(reading);
+            // Its file shows only with its ticket waiting.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let _reading = desk.board().stop_file();
+                if f.stop_file.exists() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the stop left no file");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let ticket = desk.next(Duration::ZERO).expect("its ticket");
+            assert!(ticket.answer(|req| answer(&mut conn, desk.board(), req, 0, 2_000.0)));
+            stopped.join().unwrap()
+        });
+        assert_eq!(stopped.unwrap().status, ActionStatus::Done);
+        assert_eq!(read::active_stops(&conn).unwrap().len(), 1);
     }
 
     #[test]
