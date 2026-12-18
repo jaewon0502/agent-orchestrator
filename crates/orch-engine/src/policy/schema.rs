@@ -257,6 +257,68 @@ pub enum ProblemKind {
     NotRising,
     /// A keychain item name that is a URL (holds `://`).
     UrlNotKeychainItem,
+    /// A key the entry must have.
+    Missing,
+    /// A harness of the design that the person turned off.
+    HarnessOff {
+        harness: String,
+    },
+    /// A harness that is not one of [`super::routes::HARNESSES`].
+    UnknownHarness {
+        got: String,
+    },
+    /// An alias name that is not 1 to 64 ASCII letters, digits, `_` or `-`. `got` is the
+    /// name when it is a value (`routes.toml`), `None` when it is the key itself.
+    BadAliasName {
+        got: Option<String>,
+    },
+    /// A vendor the alias's harness does not serve.
+    WrongVendor {
+        harness: String,
+        allowed: &'static [&'static str],
+        got: String,
+    },
+    /// A model name that starts with `-` or holds white space or an unprintable character.
+    BadModelName,
+    /// A role every bundle names, absent.
+    MissingRole,
+    /// A role whose `offerings` list is empty.
+    EmptyOfferings,
+    /// The same offering twice in one role.
+    DuplicateOffering {
+        id: String,
+    },
+    /// A pay-per-use API route, refused until P3.
+    ApiRoute {
+        route: String,
+        allowed: Vec<&'static str>,
+    },
+    /// A route that does not exist.
+    UnknownRoute {
+        got: String,
+        allowed: Vec<&'static str>,
+    },
+    /// A route named with another harness than its own.
+    RouteHarness {
+        route: String,
+        harness: &'static str,
+    },
+    /// An effort level the harness does not take.
+    UnknownEffort {
+        harness: String,
+        allowed: &'static [&'static str],
+        got: String,
+    },
+    /// An alias `routes.toml` uses that `aliases.toml` does not have; `uses` are the
+    /// places that name it.
+    AliasMissing {
+        uses: Vec<String>,
+    },
+    /// An alias with no model yet that `routes.toml` uses.
+    AliasModelEmpty {
+        harness: String,
+        uses: Vec<String>,
+    },
 }
 
 impl ProblemKind {
@@ -276,6 +338,21 @@ impl ProblemKind {
             ProblemKind::NotPositiveNumbers => "not_positive_numbers",
             ProblemKind::NotRising => "not_rising",
             ProblemKind::UrlNotKeychainItem => "url_not_keychain_item",
+            ProblemKind::Missing => "missing",
+            ProblemKind::HarnessOff { .. } => "harness_off",
+            ProblemKind::UnknownHarness { .. } => "unknown_harness",
+            ProblemKind::BadAliasName { .. } => "bad_alias_name",
+            ProblemKind::WrongVendor { .. } => "wrong_vendor",
+            ProblemKind::BadModelName => "bad_model_name",
+            ProblemKind::MissingRole => "missing_role",
+            ProblemKind::EmptyOfferings => "empty_offerings",
+            ProblemKind::DuplicateOffering { .. } => "duplicate_offering",
+            ProblemKind::ApiRoute { .. } => "api_route",
+            ProblemKind::UnknownRoute { .. } => "unknown_route",
+            ProblemKind::RouteHarness { .. } => "route_harness",
+            ProblemKind::UnknownEffort { .. } => "unknown_effort",
+            ProblemKind::AliasMissing { .. } => "alias_missing",
+            ProblemKind::AliasModelEmpty { .. } => "alias_model_empty",
         }
     }
 }
@@ -289,7 +366,7 @@ pub struct Problem {
     pub kind: ProblemKind,
 }
 
-fn push(problems: &mut Vec<Problem>, file: &str, at: At, kind: ProblemKind) {
+pub(super) fn push(problems: &mut Vec<Problem>, file: &str, at: At, kind: ProblemKind) {
     problems.push(Problem {
         file: file.to_string(),
         at,
@@ -369,7 +446,13 @@ fn finite(value: &Value) -> bool {
 
 /// Whether `value` is a `ty`, reporting it at `at` when not. A value that is not
 /// [`finite`] is passed over without a problem.
-fn typed(file: &str, at: At, value: &Value, ty: Type, problems: &mut Vec<Problem>) -> bool {
+pub(super) fn typed(
+    file: &str,
+    at: At,
+    value: &Value,
+    ty: Type,
+    problems: &mut Vec<Problem>,
+) -> bool {
     if !finite(value) {
         return false;
     }
@@ -399,7 +482,7 @@ pub fn secret_scan(file: &str, text: &str, problems: &mut Vec<Problem>) {
 
 /// Every key of `table` that is not in `allowed`, but for concurrency keys, which
 /// [`read_toml`] reports.
-fn unknown_keys(
+pub(super) fn unknown_keys(
     file: &str,
     path: &str,
     table: &Table,

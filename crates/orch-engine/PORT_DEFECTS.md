@@ -420,7 +420,7 @@
 
 - 참조: `src/orch/control/schema.py:151-162`, `src/orch/control/schema.py:276`, `src/orch/control/schema.py:691-694`
 - 결함: `<= 0`과 `< 0` 꼴 검사는 NaN에서 거짓이라 `hosts.toml`의 `memory_gib_hint`와 `usd_per_hour`가 NaN을 받는다. `inf`는 `transfer_time_to_gib_per_min`과 `cost_usd_thresholds`에서 받는다. 소유자가 쓰는 파일이라 오타 위험이지만, 용량 계산에 NaN이 들어가면 한도가 조용히 꺼진다.
-- Rust: `policy.toml` 몫은 고침(#171, `crates/orch-engine/src/policy/schema.rs`의 `read_toml`). `hosts.toml`은 아직 옮기지 않았고, 그 파일을 옮기는 PR이 같은 선행 검사를 쓰며 아래 회귀 시험에 `parse_hosts`를 더한다.
+- Rust: `policy.toml` 몫은 고침(#171, `crates/orch-engine/src/policy/schema.rs`의 `read_toml`). `aliases.toml`·`routes.toml`도 같은 선행 검사를 쓴다(#172). 참조도 그 두 파일의 `nan`·`inf`는 형 오류로 거부했으므로 고친 결함은 없고, 문제 종류만 `non_finite`로 바뀐다(비교 시험 `GA-1`). `hosts.toml`은 아직 옮기지 않았고, 그 파일을 옮기는 PR이 같은 선행 검사를 쓰며 아래 회귀 시험에 `parse_hosts`를 더한다.
 - 해야 할 동작: R8의 `toml::Table` 선행 검사에서, 형 디코드 전에 트리 어디에 있든 유한하지 않은 float를 자기 문제 코드로 거부한다.
 - 회귀 시험: `policy::schema::tests::non_finite_floats_are_refused`는 `parse_policy`에 `nan`, `inf`를 넣으면 `non_finite` 문제인지 본다. `parse_hosts`는 `hosts.toml`을 옮길 때 더한다.
 - 비교 시험: `crates/orch-engine/tests/policy_parity.rs`의 `GA-1`.

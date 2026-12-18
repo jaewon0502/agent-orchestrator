@@ -2,6 +2,8 @@
 //! into a policy snapshot (DESIGN §4.1, §4.2, §19; port of the v4 reference
 //! `src/orch/control/`).
 //!
-//! [`schema`] reads and checks the files' contents (PORTING.md R8).
+//! [`schema`] reads and checks the files' contents (PORTING.md R8) and `policy.toml`;
+//! [`routes`] reads `aliases.toml` and `routes.toml` and resolves the offerings.
 
+pub mod routes;
 pub mod schema;
