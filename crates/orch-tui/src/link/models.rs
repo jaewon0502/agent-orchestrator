@@ -1,8 +1,8 @@
 //! Model changes use contract IDs and routes, never plan slugs or display labels (§27.14).
-use super::workflow::current_goal;
+use super::{id_number, require_id, workflow::current_goal};
 use orch_contract::{
     ActionParams as P, ActionRequest, CardKind, CardState, GoalModelOverride, ModelPreset,
-    RoleRouteView, Snapshot,
+    RoleRouteView, Snapshot, ids::Kind,
 };
 
 // An issued ID can be visible both in the plan and in the card table during launch.
@@ -11,10 +11,16 @@ pub(super) fn card_identity<'a>(
     r: &ActionRequest,
     id: &str,
 ) -> Option<(CardKind, &'a str)> {
-    let mut rows = s.cards.iter().filter(|c| c.card_id == id);
+    // Requests must use the canonical spelling. Count aliases when checking
+    // for duplicate owners in both the live table and the plan.
+    let number = require_id(id, Kind::Card).ok()?;
+    let matches = |value: &str| id_number(value, Kind::Card) == Some(number);
+    let mut rows = s.cards.iter().filter(|c| matches(&c.card_id));
     let row = rows.next();
     if rows.next().is_some()
-        || row.is_some_and(|c| matches!(c.state, CardState::Merged | CardState::Cancelled))
+        || row.is_some_and(|c| {
+            c.card_id != id || matches!(c.state, CardState::Merged | CardState::Cancelled)
+        })
     {
         return None;
     }
@@ -27,9 +33,10 @@ pub(super) fn card_identity<'a>(
                 .flat_map(|plan| &plan.cards)
                 .map(move |c| (p, c))
         })
-        .filter(|(_, c)| c.card_id.as_deref() == Some(id));
+        .filter(|(_, c)| c.card_id.as_deref().is_some_and(matches));
     if let Some((session, card)) = planned.next() {
         if planned.next().is_some()
+            || card.card_id.as_deref() != Some(id)
             || row.is_some_and(|c| c.goal_id != session.goal_id || c.kind != card.kind)
             || current_goal(s, r, &session.goal_id)? != session.phase
         {
