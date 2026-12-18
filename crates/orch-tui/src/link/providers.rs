@@ -71,6 +71,7 @@ pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> b
                 && matches!(response.result, Some(ActionResult::PromoteGuide { .. }))
         }
         ActionKind::SettingsPromote
+        | ActionKind::ControlApply
         | ActionKind::OfferingEnable
         | ActionKind::OfferingDisable
         | ActionKind::GoalSetApprovalMode => response.result.is_none(),
@@ -112,6 +113,7 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
         // text, not authority: `send` binds the challenge to the op and requires the
         // separate human-only confirmation.
         P::SettingsPromote { .. }
+        | P::ControlApply { .. }
         | P::OfferingEnable { .. }
         | P::OfferingDisable { .. }
         | P::GoalSetApprovalMode { .. } => response.result.is_none(),

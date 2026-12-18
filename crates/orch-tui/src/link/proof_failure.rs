@@ -3,8 +3,8 @@ use super::{Confirmation, EngineLink, LinkError, decisions, proof, validate};
 use orch_client::EngineClient;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, BriefingScope,
-    CONTRACT_VERSION, Milestone, ProofFailedRef, Snapshot, TodoItem, TodoKind, Urgency,
-    UxEventBody as Event, ids::Kind,
+    Milestone, ProofFailedRef, Snapshot, TodoItem, TodoKind, Urgency, UxEventBody as Event,
+    ids::Kind,
 };
 use std::collections::HashMap;
 
@@ -41,7 +41,6 @@ pub(super) struct Failures {
     // Accepted or inconsistent versions stay blocked across reconnect and replay in a run.
     revisions: HashMap<String, ProofRevision>,
     run_id: String,
-    contract_match: bool,
 }
 
 fn failed_goal(item: &TodoItem) -> Option<&str> {
@@ -50,10 +49,8 @@ fn failed_goal(item: &TodoItem) -> Option<&str> {
 }
 
 impl Failures {
-    pub(super) fn reconnect(&mut self, hello: &str, snapshot: &Snapshot) {
+    pub(super) fn reconnect(&mut self, snapshot: &Snapshot) {
         self.signals.clear();
-        self.contract_match =
-            hello == CONTRACT_VERSION && snapshot.contract_version == CONTRACT_VERSION;
         if self.run_id != snapshot.run_id {
             self.revisions.clear();
             self.run_id.clone_from(&snapshot.run_id);
@@ -214,7 +211,7 @@ impl<C: EngineClient> EngineLink<C> {
             return None;
         }
         if let Some(reference) = &row.proof {
-            return (self.proofs.contract_match && proof::valid_id(&reference.bundle_id))
+            return (self.contract_match && proof::valid_id(&reference.bundle_id))
                 .then_some(reference.bundle_id.as_str());
         }
         let signal = self.proofs.signals.get(goal)?;

@@ -128,6 +128,7 @@ pub struct EngineLink<C> {
     client: C,
     state: Option<ScreenState>,
     compatible: bool,
+    contract_match: bool,
     read_access: Option<fn(&C) -> LinkAccess>,
     input_grant: Mutex<(LinkAccess, Arc<()>)>,
     pending: Option<(Weak<()>, Pending)>,
@@ -142,6 +143,7 @@ impl<C: EngineClient> EngineLink<C> {
             client,
             state: None,
             compatible: false,
+            contract_match: false,
             read_access: None,
             input_grant: Mutex::new((LinkAccess::ReadOnly, Arc::new(()))),
             pending: None,
@@ -228,6 +230,7 @@ impl<C: EngineClient> EngineLink<C> {
     fn disconnect(&mut self) {
         self.state = None;
         self.compatible = false;
+        self.contract_match = false;
         self.resume_rows = validate::ResumeRows::default();
         self.feedback = feedback::FeedbackLog::default();
         self.cancel();
@@ -263,7 +266,10 @@ impl<C: EngineClient> EngineLink<C> {
         let snapshot = self.receive(reply)?;
         self.compatible = same_major(&version, CONTRACT_VERSION)
             && same_major(&snapshot.contract_version, CONTRACT_VERSION);
-        self.proofs.reconnect(&version, &snapshot);
+        // Row references added after the contract was fixed require an exact match (§27.1).
+        self.contract_match =
+            version == CONTRACT_VERSION && snapshot.contract_version == CONTRACT_VERSION;
+        self.proofs.reconnect(&snapshot);
         self.state = Some(ScreenState::new(snapshot));
         Ok(Sync::Snapshot)
     }
@@ -430,6 +436,7 @@ impl<C: EngineClient> EngineLink<C> {
         }
         if request.request_id.trim().is_empty()
             || self.resume_rows.stale(request)
+            || (request.action == ActionKind::ControlApply && !self.contract_match)
             || request.action == ActionKind::Confirm
             || (request.action == ActionKind::ProofOpen) != screenshot.is_some()
             || request.action != request.params.action()
