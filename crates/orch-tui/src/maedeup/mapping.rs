@@ -286,11 +286,11 @@ pub(super) fn worker_card(agent: &str, id: &str) -> String {
 
 // Count affected cards once and preserve every pending decision in its
 // priority order. Keep host failures and independent requests separate.
-fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow]) {
+fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow], engine_blocked: bool) {
     let mut by_card = HashMap::new();
     let mut explained = HashSet::new();
     let blockers = &mut board.blockers;
-    if board.stopped {
+    if engine_blocked {
         blockers.push(format!("엔진 {}", board.status));
     }
     for (i, (item, decision)) in todos.iter().zip(&board.decisions).enumerate() {
@@ -300,7 +300,7 @@ fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow]) {
             _ => &decision.title,
         };
         let reason = format!("{action} · {} · 결정 {}번", decision.age, i + 1);
-        if board.stopped && matches!(item.kind, TodoKind::ResumeAll | TodoKind::ResumePause) {
+        if engine_blocked && matches!(item.kind, TodoKind::ResumeAll | TodoKind::ResumePause) {
             blockers[0].push_str(&format!(" · {reason}"));
         } else if let Some(id) = affected_card(item) {
             let row = *by_card.entry(id).or_insert_with(|| {
@@ -347,10 +347,13 @@ fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow]) {
 
 pub(super) fn project(snapshot: &Snapshot) -> Board {
     let all_stopped = snapshot.engine.stops.iter().any(|stop| stop.scope == "all");
-    let stopped = matches!(
-        snapshot.engine.state,
-        EngineState::Paused | EngineState::Stopped | EngineState::Offline
-    ) || all_stopped;
+    // A queue pause blocks new attempts but leaves running cards alone (§26.7).
+    let stopped = all_stopped
+        || matches!(
+            snapshot.engine.state,
+            EngineState::Stopped | EngineState::Offline
+        );
+    let engine_blocked = stopped || snapshot.engine.state == EngineState::Paused;
     let status = match snapshot.engine.state {
         EngineState::Running | EngineState::Paused if all_stopped => "전체 정지",
         EngineState::Running => "실행 중",
@@ -402,14 +405,14 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
         decisions: todos.iter().map(|item| decision(item, snapshot)).collect(),
         ..Board::default()
     };
-    group_blockers(&mut board, &todos, &snapshot.cards);
-    place_constraints(&mut board, snapshot);
+    group_blockers(&mut board, &todos, &snapshot.cards, engine_blocked);
+    place_constraints(&mut board, snapshot, engine_blocked);
     board
 }
 
-fn place_constraints(board: &mut Board, snapshot: &Snapshot) {
+fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: bool) {
     // Surface admission failures even when there are also pending decisions.
-    // An engine-wide stop retains the first row. Host capacity and worker
+    // A pause or full stop retains the first row. Host capacity and worker
     // usage are independent; a large process alone is not a blocker.
     let mut seen = HashSet::new();
     let mut places = Vec::new();
@@ -446,7 +449,7 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot) {
             });
         }
     }
-    let first = usize::from(board.stopped);
+    let first = usize::from(engine_blocked);
     board.blockers.splice(first..first, places);
 }
 
