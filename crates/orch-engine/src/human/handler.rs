@@ -26,23 +26,25 @@
 //! sent, the feed sends one `heartbeat` every [`HEARTBEAT`], whatever the manager thread is
 //! doing.
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionStatus, LeaseState, UxEvent,
+    ActionParams, ActionRequest, ActionResponse, ActionStatus, ConfirmState, LeaseState,
+    MessageKey, MessageRef, UxEvent,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
 
-use super::confirm::{ConfirmGate, request_hash};
+use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
-use crate::uxview::{Catchup, EngineFacts, Feed, HEARTBEAT_S, SnapshotError};
+use crate::uxview::{Catchup, EngineFacts, Feed, HEARTBEAT_S, PendingApply, SnapshotError};
 
 /// How long an action waits for the manager thread (the reference's `HUMAN_TIMEOUT_S`).
 pub const HUMAN_WAIT: Duration = Duration::from_secs(4);
@@ -99,6 +101,28 @@ impl Ticket {
     }
 }
 
+fn message(key: MessageKey) -> MessageRef {
+    MessageRef {
+        key,
+        args: BTreeMap::new(),
+        text_args: BTreeMap::new(),
+    }
+}
+
+/// A challenge id never given before (§27.5): eight random bytes, then a count of the ids this
+/// process gave. Without randomness the count alone still tells them apart, and a new process
+/// has no challenge open.
+fn fresh_challenge_id() -> String {
+    static GIVEN: AtomicU64 = AtomicU64::new(0);
+    let mut random = [0u8; 8];
+    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random));
+    format!(
+        "ch-{}-{}",
+        crate::hex::encode(&random),
+        GIVEN.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 fn refused(req: &ActionRequest) -> ActionResponse {
     crate::control::rejected(
         req.request_id.clone(),
@@ -133,6 +157,39 @@ pub struct Board {
     /// Held while a full stop leaves its file and hands its ticket on, and while the
     /// manager reads that file ([`Self::stop_file`]).
     stop_file: Mutex<()>,
+    /// The control folder whose plan `control_apply` applies (DESIGN.md §27.4). Without one
+    /// `control_apply` is refused.
+    control: Option<Control>,
+}
+
+/// A control folder, the system's `LANG` and the plan the screens were last shown from the
+/// folder.
+struct Control {
+    dir: PathBuf,
+    lang: Option<String>,
+    shown: Mutex<Option<PendingApply>>,
+}
+
+impl Control {
+    /// `facts` with the settings of the last applied policy (§32.2), or before any the
+    /// language of the default `auto`, and the plan the folder holds now in place of theirs. Changes not applied yet show only in the plan. A plan
+    /// shown already keeps the time it was first shown; one that cannot be read, or changes
+    /// nothing, is no row.
+    fn read(&self, conn: &Connection, facts: &EngineFacts, now: f64) -> EngineFacts {
+        let mut read = match crate::manager::apply::applied_policy(conn) {
+            Some(policy) => facts.clone().with_policy(&policy, self.lang.as_deref()),
+            // Nothing applied yet: the defaults, the language as `auto` gives it.
+            None => facts.clone().with_language(self.lang.as_deref()),
+        };
+        let mut shown = lock(&self.shown);
+        read.pending_apply = shown.take();
+        read.note_plan(
+            crate::manager::apply::plan(conn, &self.dir).ok().as_ref(),
+            now,
+        );
+        shown.clone_from(&read.pending_apply);
+        read
+    }
 }
 
 #[derive(Default)]
@@ -194,6 +251,7 @@ impl Default for Board {
             room: TAKEN_KEPT,
             landed: Condvar::new(),
             stop_file: Mutex::new(()),
+            control: None,
         }
     }
 }
@@ -209,6 +267,28 @@ impl Board {
         Self::default()
     }
 
+    /// A board whose manager applies the plan of the control folder `dir` on `control_apply`,
+    /// and whose feed shows that plan while it changes something (DESIGN.md §27.4), and the
+    /// settings of the last applied policy, the language as `lang` (the system's `LANG`)
+    /// gives it for `[ui] locale = "auto"`: every [`Self::publish`] reads both again.
+    #[must_use]
+    pub fn reading(dir: PathBuf, lang: Option<String>) -> Self {
+        Self {
+            control: Some(Control {
+                dir,
+                lang,
+                shown: Mutex::default(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// The control folder this board's manager applies, if any.
+    #[must_use]
+    pub fn control(&self) -> Option<&Path> {
+        self.control.as_ref().map(|c| c.dir.as_path())
+    }
+
     /// Hold while reading the stop-request file. A full stop from the socket leaves its
     /// file and hands its ticket to the manager under the same lock, so a stop recorded
     /// from its file has its ticket waiting already, and the manager answers it before it
@@ -218,7 +298,9 @@ impl Board {
     }
 
     /// Starts the feed, or brings it up to date and wakes the streams when it moved.
-    /// Returns the events sent.
+    /// Returns the events sent. With a control folder ([`Self::reading`]) the settings and
+    /// the plan the feed shows are the last applied policy's and the one the folder holds
+    /// now, not those in `facts`.
     ///
     /// # Errors
     /// The database could not be read.
@@ -228,6 +310,14 @@ impl Board {
         facts: &EngineFacts,
         now: f64,
     ) -> Result<usize, SnapshotError> {
+        let read;
+        let facts = match &self.control {
+            Some(control) => {
+                read = control.read(conn, facts, now);
+                &read
+            }
+            None => facts,
+        };
         let mut feed = lock(&self.feed);
         let sent = match feed.as_mut() {
             Some(feed) => feed.refresh(conn, facts, now)?,
@@ -248,15 +338,19 @@ impl Board {
     }
 
     /// The manager's answer to one action, on the manager thread: stop and pause as
-    /// [`crate::control::act`] records them; anything else is refused until its port lands.
-    /// The feed is brought up to date before the answer is kept by `request_id` (§27.5) and
-    /// returned, so whoever gets it, its asker or a copy of the request, sees what it did. A
-    /// request kept already gets its answer without running again. No action handled here
-    /// asks for a confirmation (§27.5's table), so the gate's challenges join with the first
-    /// one that does.
+    /// [`crate::control::act`] records them, `control_apply` as
+    /// [`crate::manager::apply::act`] applies the control folder's plan (§27.4), anything
+    /// else refused until its port lands. An action whose row of §27.5's table asks for a
+    /// modal is not run: the gate answers `needs_confirm` with a challenge and keeps it, and
+    /// `confirm` runs it (`super::confirm`). The feed is brought up to date before the answer
+    /// is kept by `request_id` (§27.5) and returned, so whoever gets it, its asker or a copy
+    /// of the request, sees what it did: an applied plan has left its row. A request kept
+    /// already gets its answer without running again.
     ///
     /// # Errors
-    /// A database failure, answered `internal` and not kept, so a retry runs.
+    /// A database failure, or a control folder that cannot be read, answered `internal` and
+    /// not kept, so a retry runs. A `confirm` has spent its challenge by then: its retry is
+    /// `confirm_expired`, and the plan is asked for again.
     pub fn answer(
         &self,
         conn: &mut Connection,
@@ -265,17 +359,66 @@ impl Board {
         running: i64,
         now: f64,
     ) -> Result<ActionResponse, WireError> {
-        if let Some(kept) = lock(&self.gate).answered(req) {
-            return Ok(kept);
-        }
-        let response = match crate::control::act(conn, req, running, now) {
+        let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
+            // Of the actions this manager runs, only `control_apply` asks for a modal; the
+            // others need none whatever the state, so the default state is theirs.
+            let admitted = lock(&self.gate).admit(
+                req,
+                |_| ConfirmState::default(),
+                now,
+                || Ask {
+                    challenge_id: fresh_challenge_id(),
+                    op_label: message(MessageKey::ActionControlApplyLabel),
+                },
+            );
+            match admitted {
+                Admit::Answer(answer) => return Ok(*answer),
+                Admit::Run(run) => Some(run),
+            }
+        } else {
+            if let Some(kept) = lock(&self.gate).answered(req) {
+                return Ok(kept);
+            }
+            None
+        };
+        let response = match run.as_deref().map(|run| self.run(conn, run, running, now)) {
             Some(Ok(response)) => response,
-            Some(Err(_)) => return Err(WireError::new(ErrorCode::Internal)),
+            Some(Err(())) => return Err(WireError::new(ErrorCode::Internal)),
             None => refused(req),
         };
         // A feed that cannot be read now is brought up to date after the step.
         let _ = self.publish(conn, facts, now);
         Ok(lock(&self.gate).finish(req, response))
+    }
+
+    /// Whether this manager runs `params`: a stop or a pause, and `control_apply` with a
+    /// control folder.
+    fn runs(&self, params: &ActionParams) -> bool {
+        match params {
+            ActionParams::Stop { .. } | ActionParams::Pause { .. } => true,
+            ActionParams::ControlApply { .. } => self.control.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Runs an action [`Self::runs`] admitted, or one a confirmation released.
+    fn run(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        running: i64,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if let Some(done) = crate::control::act(conn, req, running, now) {
+            return done.map_err(drop);
+        }
+        match self
+            .control()
+            .map(|dir| crate::manager::apply::act(conn, dir, req, now))
+        {
+            Some(Some(done)) => done.map_err(drop),
+            _ => Ok(refused(req)),
+        }
     }
 
     /// What a request gets before it does anything (§27.5). The same request gets the answer
@@ -686,8 +829,14 @@ impl Desk {
     /// A connected handler and desk around one board.
     #[must_use]
     pub fn pair(stop_file: PathBuf, now: fn() -> f64) -> (EngineHandler, Self) {
+        Self::pair_with(stop_file, now, Board::new())
+    }
+
+    /// [`Self::pair`] around `board`, such as one [`Board::reading`] a control folder.
+    #[must_use]
+    pub fn pair_with(stop_file: PathBuf, now: fn() -> f64, board: Board) -> (EngineHandler, Self) {
         let (send, inbox) = mpsc::channel();
-        let board = Arc::new(Board::new());
+        let board = Arc::new(board);
         (
             EngineHandler::new(Arc::clone(&board), send, stop_file, now),
             Self { inbox, board },
@@ -837,6 +986,305 @@ mod tests {
             if let Some(ticket) = desk.next(Duration::from_millis(10)) {
                 ticket.answer(|req| answer(conn, desk.board(), req, 0, 2_000.0));
             }
+        }
+    }
+
+    mod control_folder {
+        use std::fs;
+
+        use orch_contract::ActionKind;
+
+        use super::super::*;
+        use crate::human::confirm::TTL_S;
+        use crate::manager::apply::plan;
+        use crate::manager::apply::tests::{ROUTES, db, folder};
+
+        const NOW: f64 = 1_765_400_000.0;
+        const HOSTS: &str = "[hosts.mac]\nkind = 'mac'\n";
+
+        fn act(id: &str, params: ActionParams) -> ActionRequest {
+            ActionRequest {
+                request_id: id.into(),
+                action: params.action(),
+                item_id: matches!(params, ActionParams::ControlApply { .. })
+                    .then(|| "control_apply:all".into()),
+                target: None,
+                params,
+                expect: orch_contract::Expect {
+                    snapshot_seq: None,
+                    item_version: None,
+                    blueprint: None,
+                    merge_id: None,
+                },
+            }
+        }
+
+        fn apply(id: &str, plan_hash: &str) -> ActionRequest {
+            act(
+                id,
+                ActionParams::ControlApply {
+                    plan_hash: plan_hash.into(),
+                },
+            )
+        }
+
+        fn confirm(id: &str, challenge_id: &str) -> ActionRequest {
+            act(
+                id,
+                ActionParams::Confirm {
+                    challenge_id: challenge_id.into(),
+                },
+            )
+        }
+
+        /// The plan hash of the `control_apply` row the board's feed shows, if any.
+        fn shown(board: &Board) -> Option<String> {
+            let feed = lock(&board.feed);
+            let todo = &feed.as_ref().expect("a feed").snapshot().todo;
+            let rows: Vec<_> = todo
+                .decide_now
+                .iter()
+                .chain(&todo.fyi)
+                .filter(|i| i.item_id == "control_apply:all")
+                .collect();
+            assert!(rows.len() <= 1, "{rows:?}");
+            rows.first().map(|i| {
+                i.control_apply
+                    .as_ref()
+                    .expect("its plan")
+                    .plan_hash
+                    .clone()
+            })
+        }
+
+        fn code(r: &ActionResponse) -> Option<&str> {
+            r.error.as_ref().map(|e| e.code.as_str())
+        }
+
+        #[test]
+        fn a_plan_waits_for_a_person_and_is_applied_once_they_confirm_it() {
+            let dir = folder(HOSTS, ROUTES);
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            assert_eq!(board.control(), Some(dir.path()));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            board.publish(&conn, &facts, NOW).unwrap();
+            let hash = plan(&conn, dir.path()).unwrap().hash;
+            assert_eq!(shown(&board).as_deref(), Some(hash.as_str()));
+
+            let asked = board
+                .answer(&mut conn, &facts, &apply("r-1", &hash), 0, NOW)
+                .unwrap();
+            assert_eq!(asked.status, ActionStatus::NeedsConfirm, "{asked:?}");
+            assert_eq!(asked.request_id, "r-1");
+            let challenge = asked.challenge.clone().expect("a challenge");
+            assert_eq!(challenge.op, ActionKind::ControlApply);
+            assert!(challenge.human_only);
+            assert_eq!(challenge.op_label.key, MessageKey::ActionControlApplyLabel);
+            assert!(challenge.op_label.args.is_empty() && challenge.op_label.text_args.is_empty());
+            assert!((challenge.expires_at - (NOW + TTL_S)).abs() < 1e-9);
+            // Asked, not applied.
+            assert!(plan(&conn, dir.path()).unwrap().changed);
+            assert_eq!(shown(&board).as_deref(), Some(hash.as_str()));
+            // The same request again is the same modal.
+            let again = board
+                .answer(&mut conn, &facts, &apply("r-1", &hash), 0, NOW + 1.0)
+                .unwrap();
+            assert_eq!(again, asked);
+            // Another request is another modal, never one a person may be looking at.
+            let other = board
+                .answer(&mut conn, &facts, &apply("r-9", &hash), 0, NOW + 1.0)
+                .unwrap();
+            let other = other.challenge.expect("a challenge").challenge_id;
+            assert_ne!(other, challenge.challenge_id);
+
+            let done = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("r-2", &challenge.challenge_id),
+                    0,
+                    NOW + 2.0,
+                )
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert_eq!(done.request_id, "r-2");
+            assert!(!plan(&conn, dir.path()).unwrap().changed);
+            // The answer is given once the feed no longer shows the plan.
+            assert_eq!(shown(&board), None);
+            // A challenge is spent once.
+            let late = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("r-3", &challenge.challenge_id),
+                    0,
+                    NOW + 3.0,
+                )
+                .unwrap();
+            assert_eq!(code(&late), Some("confirm_expired"), "{late:?}");
+        }
+
+        #[test]
+        fn a_plan_changed_behind_its_modal_is_a_conflict_and_shows_with_its_own_hash() {
+            let dir = folder(HOSTS, ROUTES);
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            board.publish(&conn, &facts, NOW).unwrap();
+            let first = plan(&conn, dir.path()).unwrap().hash;
+            let asked = board
+                .answer(&mut conn, &facts, &apply("r-1", &first), 0, NOW)
+                .unwrap();
+            let challenge = asked.challenge.expect("a challenge").challenge_id;
+            fs::write(dir.path().join("rubrics/default.md"), "y\n").unwrap();
+            let refused = board
+                .answer(&mut conn, &facts, &confirm("r-2", &challenge), 0, NOW + 1.0)
+                .unwrap();
+            assert_eq!(refused.status, ActionStatus::Rejected, "{refused:?}");
+            assert_eq!(code(&refused), Some("conflict"));
+            let second = plan(&conn, dir.path()).unwrap();
+            assert!(second.changed);
+            assert_ne!(second.hash, first);
+            assert_eq!(shown(&board), Some(second.hash.clone()));
+
+            let asked = board
+                .answer(&mut conn, &facts, &apply("r-3", &second.hash), 0, NOW + 2.0)
+                .unwrap();
+            let challenge = asked.challenge.expect("a new challenge").challenge_id;
+            let done = board
+                .answer(&mut conn, &facts, &confirm("r-4", &challenge), 0, NOW + 3.0)
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert_eq!(shown(&board), None);
+        }
+
+        #[test]
+        fn a_folder_unreadable_at_its_confirmation_is_internal_and_asked_for_again() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = folder(HOSTS, ROUTES);
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            let hash = plan(&conn, dir.path()).unwrap().hash;
+            let asked = board
+                .answer(&mut conn, &facts, &apply("r-1", &hash), 0, NOW)
+                .unwrap();
+            let challenge = asked.challenge.expect("a challenge").challenge_id;
+            let rubrics = dir.path().join("rubrics");
+            fs::set_permissions(&rubrics, fs::Permissions::from_mode(0o000)).unwrap();
+            let failed = board.answer(&mut conn, &facts, &confirm("r-2", &challenge), 0, NOW + 1.0);
+            fs::set_permissions(&rubrics, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(failed.unwrap_err().code, ErrorCode::Internal);
+            // Not kept: the retry is looked at again, and its challenge is spent.
+            let again = board
+                .answer(&mut conn, &facts, &confirm("r-2", &challenge), 0, NOW + 2.0)
+                .unwrap();
+            assert_eq!(code(&again), Some("confirm_expired"), "{again:?}");
+            assert!(plan(&conn, dir.path()).unwrap().changed);
+            let asked = board
+                .answer(&mut conn, &facts, &apply("r-3", &hash), 0, NOW + 3.0)
+                .unwrap();
+            assert_eq!(asked.status, ActionStatus::NeedsConfirm, "{asked:?}");
+        }
+
+        /// The reserve and the language the board's feed shows.
+        fn shown_settings(board: &Board) -> (i64, orch_contract::Locale) {
+            let feed = lock(&board.feed);
+            let modes = &feed.as_ref().expect("a feed").snapshot().modes;
+            (modes.human_reserve_pct, modes.locale)
+        }
+
+        #[test]
+        fn the_screens_show_the_settings_applied_last_not_those_still_in_the_folder() {
+            use orch_contract::Locale;
+            let dir = folder(HOSTS, ROUTES);
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 30\n",
+            )
+            .unwrap();
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let english = Board::reading(dir.path().to_owned(), Some("en_US.UTF-8".into()));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            board.publish(&conn, &facts, NOW).unwrap();
+            english.publish(&conn, &facts, NOW).unwrap();
+            // Nothing applied yet: the defaults, though the folder says otherwise, in the
+            // language the default `auto` gives (§32.2).
+            assert_eq!(shown_settings(&board), (20, Locale::Ko));
+            assert_eq!(shown_settings(&english), (20, Locale::En));
+            let hash = plan(&conn, dir.path()).unwrap().hash;
+            let asked = board
+                .answer(&mut conn, &facts, &apply("r-1", &hash), 0, NOW)
+                .unwrap();
+            let challenge = asked.challenge.expect("a challenge").challenge_id;
+            assert_eq!(shown_settings(&board), (20, Locale::Ko));
+            let done = board
+                .answer(&mut conn, &facts, &confirm("r-2", &challenge), 0, NOW + 1.0)
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            // Shown by the time the answer is given, in the language `LANG` gives `auto`.
+            assert_eq!(shown_settings(&board), (30, Locale::Ko));
+            // A later change waits in the folder: the screens keep what was applied.
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 40\n",
+            )
+            .unwrap();
+            board.publish(&conn, &facts, NOW + 2.0).unwrap();
+            assert_eq!(shown_settings(&board), (30, Locale::Ko));
+            assert!(shown(&board).is_some());
+            // `auto` follows the system's language.
+            english.publish(&conn, &facts, NOW + 3.0).unwrap();
+            assert_eq!(shown_settings(&english), (30, Locale::En));
+        }
+
+        #[test]
+        fn without_a_folder_nothing_is_applied_and_no_modal_opens() {
+            let board = Board::new();
+            assert_eq!(board.control(), None);
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            let refused = board
+                .answer(&mut conn, &facts, &apply("r-1", "h"), 0, NOW)
+                .unwrap();
+            assert_eq!(code(&refused), Some("refused"), "{refused:?}");
+            assert!(refused.challenge.is_none());
+            let unknown = board
+                .answer(&mut conn, &facts, &confirm("r-2", "ch-none"), 0, NOW)
+                .unwrap();
+            assert_eq!(code(&unknown), Some("challenge_unknown"), "{unknown:?}");
+            // The facts' own plan is shown when the board reads no folder.
+            let dir = folder(HOSTS, ROUTES);
+            let mut with_plan = facts.clone();
+            with_plan.note_plan(plan(&conn, dir.path()).ok().as_ref(), NOW);
+            board.publish(&conn, &with_plan, NOW).unwrap();
+            assert_eq!(shown(&board), Some(plan(&conn, dir.path()).unwrap().hash));
+        }
+
+        #[test]
+        fn the_folder_not_the_facts_decides_the_row_and_a_shown_plan_keeps_its_time() {
+            let dir = folder(HOSTS, ROUTES);
+            let other = folder(HOSTS, ROUTES);
+            fs::write(other.path().join("rubrics/default.md"), "z\n").unwrap();
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let conn = db();
+            let mut facts = EngineFacts::new("run-1", NOW);
+            facts.note_plan(Some(&plan(&conn, other.path()).unwrap()), NOW);
+            board.publish(&conn, &facts, NOW).unwrap();
+            let hash = plan(&conn, dir.path()).unwrap().hash;
+            assert_ne!(
+                Some(&hash),
+                facts.pending_apply.as_ref().map(|p| &p.plan_hash)
+            );
+            assert_eq!(shown(&board), Some(hash));
+            // Read again later, the same plan is the same row: nothing to send.
+            assert_eq!(board.publish(&conn, &facts, NOW + 30.0).unwrap(), 0);
+            // A folder that cannot be read is no row.
+            fs::write(dir.path().join("routes.toml"), "not toml [").unwrap();
+            board.publish(&conn, &facts, NOW + 31.0).unwrap();
+            assert_eq!(shown(&board), None);
         }
     }
 

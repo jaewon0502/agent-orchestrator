@@ -88,6 +88,16 @@ impl From<StoreError> for ApplyFailure {
     }
 }
 
+/// The `policy.toml` settings of the last applied snapshot, which the screens show (§32.2):
+/// `None` before the first apply, or when that snapshot cannot be read.
+#[must_use]
+pub fn applied_policy(conn: &Connection) -> Option<schema::Policy> {
+    let snapshot = super::applied::snapshot_of(conn)?;
+    crate::policy::control::parse_control(&snapshot.files)
+        .ok()
+        .map(|c| c.policy)
+}
+
 /// The plan for the control folder `dir` against the last applied snapshot
 /// (`Manager._plan`).
 ///
@@ -289,7 +299,7 @@ pub fn act(
 }
 
 #[cfg(test)]
-pub(in crate::manager) mod tests {
+pub(crate) mod tests {
     use super::*;
     use orch_contract::ids::Kind;
     use orch_contract::{ActionStatus, Expect, TargetRef};
@@ -324,7 +334,7 @@ pub(in crate::manager) mod tests {
         assert!(host_order(&Files::new()).is_empty());
     }
 
-    pub(in crate::manager) const ROUTES: &str = "\
+    pub(crate) const ROUTES: &str = "\
 [roles.plan]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
 [roles.test]\nofferings = [{ harness = 'codex', route = 'codex_chatgpt', model = 'writer', effort = 'high' }]\n\
 [roles.build]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
@@ -336,7 +346,7 @@ pub(in crate::manager) mod tests {
 [harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n\
 [harness.agy.other]\nmodel = 'other-model'\nvendor = 'google'\n";
 
-    pub(in crate::manager) fn folder(hosts: &str, routes: &str) -> tempfile::TempDir {
+    pub(crate) fn folder(hosts: &str, routes: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir(dir.path().join("rubrics")).unwrap();
@@ -352,7 +362,7 @@ pub(in crate::manager) mod tests {
         dir
     }
 
-    pub(in crate::manager) fn db() -> Connection {
+    pub(crate) fn db() -> Connection {
         let mut db = Connection::open_in_memory().unwrap();
         orch_store::migrate(&mut db).unwrap();
         db

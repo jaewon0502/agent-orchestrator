@@ -19,7 +19,7 @@ use super::{backpressure, rules};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
-use crate::human::handler::{Desk, Ticket};
+use crate::human::handler::{Board, Desk, Ticket};
 use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
 use crate::model::{Card, CardKind, CardState, kind_str};
 use crate::peercheck::HumanCheck;
@@ -400,8 +400,29 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// The socket cannot be bound (another manager answers, or its directory is not
     /// private), its thread cannot start, or the first snapshot cannot be read.
     pub fn serve_humans(&mut self, opts: ServerOptions) -> Result<()> {
+        self.serve(opts, Board::new())
+    }
+
+    /// [`Self::serve_humans`], and apply the plan of the control folder `control` when a
+    /// person confirms `control_apply` there (DESIGN.md §27.4). The screens are shown that
+    /// plan while it changes something, and the settings of the last applied policy in the
+    /// language `lang` (the system's `LANG`) gives `[ui] locale = "auto"` (§32.2), both read
+    /// again after every step and action.
+    ///
+    /// # Errors
+    /// As [`Self::serve_humans`].
+    pub fn serve_humans_with_control(
+        &mut self,
+        opts: ServerOptions,
+        control: PathBuf,
+        lang: Option<String>,
+    ) -> Result<()> {
+        self.serve(opts, Board::reading(control, lang))
+    }
+
+    fn serve(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
         let now = self.clock.now();
-        let (handler, desk) = Desk::pair(self.paths.stop_request(), epoch_now);
+        let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
         let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
         desk.board()
             .publish(&self.conn, &facts, now)
@@ -848,6 +869,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                     pump: answering.as_mut().map(|a| a as &mut dyn Pump),
                 }),
             )?;
+            // Applied from the socket during this turn: the next step goes on with the new
+            // policy, without the wait an unchanged turn gets.
+            if !runtime::policy_current(&self.conn, &config.snapshot) {
+                return Ok(true);
+            }
             if turn != previous && turn != Turn::Idle {
                 return Ok(true);
             }
@@ -956,6 +982,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 }
                 self.baseline_retry = None;
                 checked = true;
+                // Applied while the preflight or the baseline ran: nothing starts with the
+                // policy read before, and the next step checks again with the new one.
+                if !runtime::policy_current(&self.conn, &config.snapshot) {
+                    return Ok(false);
+                }
             }
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
             self.places.set_mode(config.mode);

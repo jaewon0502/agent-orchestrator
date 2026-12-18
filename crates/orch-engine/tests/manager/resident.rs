@@ -2539,13 +2539,580 @@ fn scoped_stop(id: &str, scope: &str, target: &str) -> String {
 
 /// Ask `line` while the resident waits between steps, as the executable's loop does.
 fn ask_while_waiting(resident: &mut Resident<'_, &Script>, socket: &std::path::Path, line: String) {
+    let answer = answer_while_waiting(resident, socket, line);
+    assert_eq!(answer["result"]["status"], "done", "{answer}");
+}
+
+/// What the manager answers `line` with while it waits between steps.
+fn answer_while_waiting(
+    resident: &mut Resident<'_, &Script>,
+    socket: &std::path::Path,
+    line: String,
+) -> serde_json::Value {
     let person = std::thread::spawn({
         let socket = socket.to_owned();
         move || ask(&socket, &line)
     });
     resident.wait(std::time::Duration::from_millis(1200));
-    let answer = person.join().unwrap();
-    assert_eq!(answer["result"]["status"], "done", "{answer}");
+    person.join().unwrap()
+}
+
+/// A control folder whose plan applies: every offering its routes name has an alias, and
+/// another vendor verifies.
+fn control_folder() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    const ROUTES: &str = "\
+[roles.plan]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.test]\nofferings = [{ harness = 'codex', route = 'codex_chatgpt', model = 'writer', effort = 'high' }]\n\
+[roles.build]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.verify]\nofferings = [\n  { harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' },\n  \
+{ harness = 'agy', route = 'google_plan', model = 'other' },\n]\n\
+[roles.chore]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n";
+    const ALIASES: &str = "\
+[harness.codex.writer]\nmodel = 'test-model'\nvendor = 'openai'\n\
+[harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n\
+[harness.agy.other]\nmodel = 'other-model'\nvendor = 'google'\n";
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir(dir.path().join("rubrics")).unwrap();
+    for (name, text) in [
+        ("routes.toml", ROUTES),
+        ("aliases.toml", ALIASES),
+        ("hosts.toml", "[hosts.mac]\nkind = 'mac'\n"),
+        ("policy.toml", ""),
+        ("rubrics/default.md", "x\n"),
+    ] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    dir
+}
+
+/// Whether the snapshot `answer` shows the control folder's plan waiting.
+fn shows_plan(answer: &serde_json::Value) -> bool {
+    assert_eq!(answer["ok"], true, "{answer}");
+    let todo = &answer["result"]["todo"];
+    ["decide_now", "fyi"].iter().any(|list| {
+        todo[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["item_id"] == "control_apply:all")
+    })
+}
+
+fn act_params(id: &str, action: &str, item: &str, params: &str) -> String {
+    format!(
+        r#"{{"v":1,"id":"a-1","op":"ux_act","args":{{"request_id":"{id}","action":"{action}","item_id":{item},"target":null,"params":{{"kind":"{action}",{params}}},"expect":{{}}}}}}"#
+    )
+}
+
+/// `control_apply` for the plan with `hash`, as request `id`.
+fn apply_line(id: &str, hash: &str) -> String {
+    act_params(
+        id,
+        "control_apply",
+        r#""control_apply:all""#,
+        &format!(r#""plan_hash":"{hash}""#),
+    )
+}
+
+/// `confirm` of the challenge in the answer `asked`, as request `id`.
+fn confirm_line(id: &str, asked: &serde_json::Value) -> String {
+    assert_eq!(asked["result"]["status"], "needs_confirm", "{asked}");
+    let challenge = &asked["result"]["challenge"]["challenge_id"];
+    act_params(
+        id,
+        "confirm",
+        "null",
+        &format!(r#""challenge_id":{challenge}"#),
+    )
+}
+
+/// A control folder whose plan applies and sets the reserve to 30 (the default is 20).
+fn reserve_30() -> TempDir {
+    let control = control_folder();
+    fs::write(
+        control.path().join("policy.toml"),
+        "[quota]\nhuman_reserve_pct = 30\n",
+    )
+    .unwrap();
+    control
+}
+
+/// A control folder holding what `conn` applied last, but the reserve at 30: a plan that
+/// changes only that setting.
+fn applied_but_reserve_30(conn: &Connection) -> TempDir {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let applied = orch_store::policy::latest_policy_snapshot(conn)
+        .unwrap()
+        .expect("an applied policy");
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    for (name, text) in &applied.files {
+        let path = dir.path().join(name);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path.parent().unwrap())
+            .unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let policy = applied.files.get("policy.toml").map_or("", String::as_str);
+    assert!(!policy.contains("[quota]"), "{policy}");
+    fs::write(
+        dir.path().join("policy.toml"),
+        format!("{policy}\n[quota]\nhuman_reserve_pct = 30\n"),
+    )
+    .unwrap();
+    dir
+}
+
+/// The files `conn` applied last, as [`applied_but_reserve_30`] found them: writing them back
+/// into its folder makes a plan that undoes the reserve.
+fn applied_files(conn: &Connection) -> (String, std::collections::BTreeMap<String, String>) {
+    let applied = orch_store::policy::latest_policy_snapshot(conn)
+        .unwrap()
+        .expect("an applied policy");
+    (applied.hash, applied.files)
+}
+
+/// Applies the plan of `control` from the socket as a person would, `control_apply` and then
+/// `confirm` as requests `ids`, on a connection of its own: for a thread while the manager
+/// is busy. Returns the answer to the `confirm`.
+fn apply_now(socket: &Path, db: &Path, control: &Path, ids: (&str, &str)) -> serde_json::Value {
+    let conn = orch_store::open(db).unwrap();
+    let hash = orch_engine::manager::apply::plan(&conn, control)
+        .unwrap()
+        .hash;
+    let asked = ask(socket, &apply_line(ids.0, &hash));
+    ask(socket, &confirm_line(ids.1, &asked))
+}
+
+/// Applies the reserve of `control` and then undoes it, the folder's `policy.toml` written
+/// back as `files` holds it: the policy is the one applied before, with a later time.
+fn apply_and_undo(
+    socket: &Path,
+    db: &Path,
+    control: &Path,
+    (hash, files): &(String, std::collections::BTreeMap<String, String>),
+) {
+    let applied = apply_now(socket, db, control, ("r-1", "r-2"));
+    assert_eq!(applied["result"]["status"], "done", "{applied}");
+    match files.get("policy.toml") {
+        Some(text) => fs::write(control.join("policy.toml"), text).unwrap(),
+        None => fs::remove_file(control.join("policy.toml")).unwrap(),
+    }
+    let conn = orch_store::open(db).unwrap();
+    assert_eq!(
+        &orch_engine::manager::apply::plan(&conn, control)
+            .unwrap()
+            .hash,
+        hash
+    );
+    let undone = apply_now(socket, db, control, ("r-3", "r-4"));
+    assert_eq!(undone["result"]["status"], "done", "{undone}");
+}
+
+fn reserve(socket: &Path) -> serde_json::Value {
+    let snapshot = ask(socket, SNAPSHOT);
+    snapshot["result"]["modes"]["human_reserve_pct"].clone()
+}
+
+#[test]
+fn a_person_applies_the_control_folder_from_the_socket_once_they_confirm_it() {
+    use orch_engine::manager::apply::plan;
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let control = reserve_30();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident
+        .serve_humans_with_control(
+            operate(),
+            control.path().to_owned(),
+            Some("en_US.UTF-8".into()),
+        )
+        .unwrap();
+    let socket = f.paths.human_socket();
+    assert!(shows_plan(&ask(&socket, SNAPSHOT)));
+    // What was applied shows; what the folder says, only once it is applied.
+    let before = orch_engine::manager::apply::applied_policy(&f.conn)
+        .unwrap()
+        .quota
+        .human_reserve_pct;
+    assert_ne!(before, 30);
+    assert_eq!(reserve(&socket), before);
+    // `[ui] locale = "auto"` follows the language the manager was given, before any apply
+    // too.
+    let locale = |socket: &Path| ask(socket, SNAPSHOT)["result"]["modes"]["locale"].clone();
+    assert_eq!(locale(&socket), "en");
+    let hash = plan(&f.conn, control.path()).unwrap().hash;
+    let asked = answer_while_waiting(&mut resident, &socket, apply_line("r-1", &hash));
+    assert_eq!(asked["result"]["status"], "needs_confirm", "{asked}");
+    let challenge = &asked["result"]["challenge"];
+    assert_eq!(challenge["op"], "control_apply", "{asked}");
+    assert_eq!(challenge["human_only"], true, "{asked}");
+    assert!(plan(&f.conn, control.path()).unwrap().changed);
+    assert!(shows_plan(&ask(&socket, SNAPSHOT)));
+    assert_eq!(reserve(&socket), before);
+    ask_while_waiting(&mut resident, &socket, confirm_line("r-2", &asked));
+    assert!(!plan(&f.conn, control.path()).unwrap().changed);
+    assert!(!shows_plan(&ask(&socket, SNAPSHOT)));
+    assert_eq!(reserve(&socket), 30);
+    assert_eq!(locale(&socket), "en");
+    // A step reads the folder again: still nothing to apply, and what was applied shows.
+    resident.step(&mut Judges::default()).unwrap();
+    assert!(!shows_plan(&ask(&socket, SNAPSHOT)));
+    assert_eq!(reserve(&socket), 30);
+}
+
+#[test]
+fn a_plan_confirmed_while_the_dispatch_probes_the_environment_starts_nothing_until_the_next_step() {
+    use orch_engine::manager::apply::plan;
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (wrapper, slow, started) = slow_python(dir.path(), &python);
+    let f = Registered::new();
+    let control = applied_but_reserve_30(&f.conn);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &wrapper, &pool, &mut measure, &Fixed).unwrap();
+    resident
+        .serve_humans_with_control(
+            operate(),
+            control.path().to_owned(),
+            Some("ko_KR.UTF-8".into()),
+        )
+        .unwrap();
+    let socket = f.paths.human_socket();
+    let hash = plan(&f.conn, control.path()).unwrap().hash;
+    let asked = answer_while_waiting(&mut resident, &socket, apply_line("r-1", &hash));
+    fs::write(&slow, "").unwrap();
+    let person = ask_when_started(socket.clone(), started, slow, confirm_line("r-2", &asked));
+    // The preflight read the policy before it was applied: nothing starts with it, and the
+    // manager does not stop.
+    resident.step(&mut judge).unwrap();
+    let (confirmed, _) = person.join().unwrap();
+    assert_eq!(confirmed["result"]["status"], "done", "{confirmed}");
+    assert!(!plan(&f.conn, control.path()).unwrap().changed);
+    assert!(!resident.stopping());
+    assert!(pool.starts.borrow().is_empty());
+    assert_eq!(pool.binds.get(), 0);
+    assert_eq!(reserve(&socket), 30);
+    assert_eq!(ask(&socket, SNAPSHOT)["result"]["modes"]["locale"], "ko");
+    // The next step checks again with the applied policy and starts the card.
+    resident.step(&mut judge).unwrap();
+    assert!(!resident.stopping());
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn a_policy_broken_while_the_dispatch_probes_the_environment_still_stops_the_dispatch() {
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (wrapper, slow, started) = slow_python(dir.path(), &python);
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &wrapper, &pool, &mut measure, &Fixed).unwrap();
+    fs::write(&slow, "").unwrap();
+    let db = f.paths.db();
+    let breaker = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "the preflight never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let conn = orch_store::open(&db).unwrap();
+        conn.execute(
+            "UPDATE policy_snapshots SET hash = 'bad' \
+             WHERE id = (SELECT max(id) FROM policy_snapshots)",
+            [],
+        )
+        .unwrap();
+        fs::remove_file(&slow).unwrap();
+    });
+    // No policy was applied: the snapshot that cannot be read is refused as before.
+    assert!(resident.step(&mut Judges::default()).is_err());
+    breaker.join().unwrap();
+    assert!(resident.stopping());
+    assert!(pool.starts.borrow().is_empty());
+}
+
+#[test]
+fn a_plan_confirmed_while_a_check_runs_is_checked_again_and_judged_with_it() {
+    use orch_engine::manager::apply::plan;
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_slow.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let f = Registered::with_card(spec);
+    let tree = one_file(
+        &f.git,
+        "test_slow.py",
+        b"import time\n\ndef test_slow():\n    time.sleep(2)\n",
+    );
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let control = applied_but_reserve_30(&f.conn);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident
+        .serve_humans_with_control(operate(), control.path().to_owned(), None)
+        .unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let socket = f.paths.human_socket();
+    let hash = plan(&f.conn, control.path()).unwrap().hash;
+    let asked = answer_while_waiting(&mut resident, &socket, apply_line("r-1", &hash));
+    let line = confirm_line("r-2", &asked);
+    let db = f.paths.db();
+    let person = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let conn = orch_store::open(&db).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while read::get_card(&conn, CARD).unwrap().unwrap().state != "checking" {
+                assert!(Instant::now() < deadline, "the check never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ask(&socket, &line)
+        }
+    });
+    resident.step(&mut judge).unwrap();
+    let confirmed = person.join().unwrap();
+    assert_eq!(confirmed["result"]["status"], "done", "{confirmed}");
+    assert!(!plan(&f.conn, control.path()).unwrap().changed);
+    assert!(!resident.stopping());
+    // The check's result was the old policy's: the card is still to be checked, and the
+    // verifier did not start.
+    assert_eq!(row(&f, CARD).state, "checking");
+    assert_eq!(judge.results.len(), 1);
+    // The next step checks the same attempt with the applied policy, then judges it.
+    resident.step(&mut judge).unwrap();
+    assert!(!resident.stopping());
+    assert!(judge.results.is_empty());
+    assert_eq!(row(&f, CARD).state, "merged");
+}
+
+#[test]
+fn a_check_failed_while_a_plan_is_confirmed_counts_only_once_checked_with_the_new_policy() {
+    use orch_engine::manager::apply::plan;
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_slow.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let f = Registered::with_card(spec);
+    // The baseline passes; the tree the worker wrote fails.
+    let tree = one_file(
+        &f.git,
+        "test_slow.py",
+        b"import pathlib, time\n\ndef test_slow():\n    time.sleep(2)\n    \
+          assert not pathlib.Path('notes.txt').exists()\n",
+    );
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let control = applied_but_reserve_30(&f.conn);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident
+        .serve_humans_with_control(operate(), control.path().to_owned(), None)
+        .unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let socket = f.paths.human_socket();
+    let hash = plan(&f.conn, control.path()).unwrap().hash;
+    let asked = answer_while_waiting(&mut resident, &socket, apply_line("r-1", &hash));
+    let line = confirm_line("r-2", &asked);
+    let db = f.paths.db();
+    let person = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let conn = orch_store::open(&db).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while read::get_card(&conn, CARD).unwrap().unwrap().state != "checking" {
+                assert!(Instant::now() < deadline, "the check never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ask(&socket, &line)
+        }
+    });
+    resident.step(&mut judge).unwrap();
+    let confirmed = person.join().unwrap();
+    assert_eq!(confirmed["result"]["status"], "done", "{confirmed}");
+    assert!(!plan(&f.conn, control.path()).unwrap().changed);
+    // The failure found under the policy read before neither counts nor moves the card.
+    let strikes = || work::open_strikes(&f.conn, "L1").unwrap().len();
+    assert_eq!(strikes(), 0);
+    assert_eq!(row(&f, CARD).state, "checking");
+    assert_eq!(pool.starts.borrow().len(), 1);
+    // The next step checks the same attempt with the applied policy: that failure counts.
+    resident.step(&mut judge).unwrap();
+    assert!(!resident.stopping());
+    assert_eq!(strikes(), 1);
+    assert_eq!(row(&f, CARD).state, "ready");
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn a_plan_applied_and_undone_while_the_dispatch_probes_the_environment_starts_nothing_yet() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (wrapper, slow, started) = slow_python(dir.path(), &python);
+    let f = Registered::new();
+    let before = applied_files(&f.conn);
+    let control = applied_but_reserve_30(&f.conn);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &wrapper, &pool, &mut measure, &Fixed).unwrap();
+    resident
+        .serve_humans_with_control(operate(), control.path().to_owned(), None)
+        .unwrap();
+    let reserve_before = reserve(&f.paths.human_socket());
+    fs::write(&slow, "").unwrap();
+    let (socket, db, folder) = (
+        f.paths.human_socket(),
+        f.paths.db(),
+        control.path().to_owned(),
+    );
+    let person = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the preflight never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        apply_and_undo(&socket, &db, &folder, &before);
+        fs::remove_file(&slow).unwrap();
+    });
+    // The policy is the one read before, but applied anew: nothing starts with what was
+    // read, and the manager does not stop.
+    resident.step(&mut judge).unwrap();
+    person.join().unwrap();
+    assert!(!resident.stopping());
+    assert!(pool.starts.borrow().is_empty());
+    let socket = f.paths.human_socket();
+    assert_eq!(reserve(&socket), reserve_before);
+    resident.step(&mut judge).unwrap();
+    assert!(!resident.stopping());
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn a_check_failed_while_a_plan_is_applied_and_undone_counts_only_once_checked_again() {
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_slow.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let f = Registered::with_card(spec);
+    let tree = one_file(
+        &f.git,
+        "test_slow.py",
+        b"import pathlib, time\n\ndef test_slow():\n    time.sleep(2)\n    \
+          assert not pathlib.Path('notes.txt').exists()\n",
+    );
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let before = applied_files(&f.conn);
+    let control = applied_but_reserve_30(&f.conn);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident
+        .serve_humans_with_control(operate(), control.path().to_owned(), None)
+        .unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let (socket, db, folder) = (
+        f.paths.human_socket(),
+        f.paths.db(),
+        control.path().to_owned(),
+    );
+    let person = std::thread::spawn(move || {
+        let conn = orch_store::open(&db).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while read::get_card(&conn, CARD).unwrap().unwrap().state != "checking" {
+            assert!(Instant::now() < deadline, "the check never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        apply_and_undo(&socket, &db, &folder, &before);
+    });
+    resident.step(&mut judge).unwrap();
+    person.join().unwrap();
+    // The failure found before the policy was applied anew neither counts nor moves the
+    // card, and the manager does not stop.
+    let strikes = || work::open_strikes(&f.conn, "L1").unwrap().len();
+    assert!(!resident.stopping());
+    assert_eq!(strikes(), 0);
+    assert_eq!(row(&f, CARD).state, "checking");
+    resident.step(&mut judge).unwrap();
+    assert!(!resident.stopping());
+    assert_eq!(strikes(), 1);
+    assert_eq!(row(&f, CARD).state, "ready");
+    assert_eq!(pool.starts.borrow().len(), 1);
 }
 
 #[test]
