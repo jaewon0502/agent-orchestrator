@@ -1409,13 +1409,15 @@ mod tests {
             assert!(!f.stop_file.exists());
             assert!(desk.next(Duration::ZERO).is_none());
             drop(reading);
-            // Its file shows only with its ticket waiting.
+            // Its file shows only with its ticket waiting. Each look holds the manager's lock;
+            // the wait between looks does not, or the stop could not take it to write.
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let _reading = desk.board().stop_file();
+                let reading = desk.board().stop_file();
                 if f.stop_file.exists() {
                     break;
                 }
+                drop(reading);
                 assert!(Instant::now() < deadline, "the stop left no file");
                 std::thread::sleep(Duration::from_millis(1));
             }
