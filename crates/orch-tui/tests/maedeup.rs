@@ -431,6 +431,37 @@ fn snapshots_keep_counts_and_progress_visible_and_local_samples_separate() {
 }
 
 #[test]
+fn queue_pause_keeps_running_cards_visible_until_a_full_stop() {
+    use orch_tui::link::ExitChoice;
+
+    let mut link = EngineLink::new(MockEngine::load("exit_foreground_busy").unwrap());
+    link.connect().unwrap();
+    let mut ui = Maedeup::from_snapshot(link.snapshot());
+    ui.set_preferences(Preferences {
+        timeline: true,
+        ..ui.preferences()
+    });
+    press(&mut ui, Enter);
+
+    link.exit_choice("pause".into(), ExitChoice::Pause).unwrap();
+    link.poll().unwrap();
+    ui.refresh(link.snapshot());
+    let paused = screen(&ui, 128, 36);
+    assert!(paused.contains("엔진 일시정지") && paused.contains("실행 2"));
+    assert!(!paused.contains("전체 멈춤"));
+    assert!(paused.contains("병목 1건") && paused.contains("일시정지 해제"));
+    for id in ["C00013", "C00015"] {
+        let row = paused.lines().find(|line| line.contains(id)).unwrap();
+        assert!(row.contains("실행 중") && row.contains('◐'), "{row}");
+    }
+
+    let stopped = MockEngine::load("confirm_modal_human_only").unwrap();
+    ui.refresh(Some(stopped.state()));
+    let home = screen(&ui, 128, 36);
+    assert!(home.contains("전체 멈춤") && home.contains("전체 정지 해제"));
+}
+
+#[test]
 fn a_demo_goal_is_local_and_typed_shortcuts_are_literal() {
     let mut ui = Maedeup::demo();
     press(&mut ui, Enter);

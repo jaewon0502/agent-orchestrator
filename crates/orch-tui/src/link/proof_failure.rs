@@ -3,8 +3,8 @@ use super::{Confirmation, EngineLink, LinkError, decisions, proof, validate};
 use orch_client::EngineClient;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, BriefingScope,
-    CONTRACT_VERSION, Milestone, ProofFailedRef, Snapshot, TodoItem, TodoKind, Urgency,
-    UxEventBody as Event, ids::Kind,
+    Milestone, ProofFailedRef, Snapshot, TodoItem, TodoKind, Urgency, UxEventBody as Event,
+    ids::Kind,
 };
 use std::collections::HashMap;
 
@@ -41,7 +41,6 @@ pub(super) struct Failures {
     // Accepted or inconsistent versions stay blocked across reconnect and replay in a run.
     revisions: HashMap<String, ProofRevision>,
     run_id: String,
-    contract_match: bool,
 }
 
 fn failed_goal(item: &TodoItem) -> Option<&str> {
@@ -50,10 +49,8 @@ fn failed_goal(item: &TodoItem) -> Option<&str> {
 }
 
 impl Failures {
-    pub(super) fn reconnect(&mut self, hello: &str, snapshot: &Snapshot) {
+    pub(super) fn reconnect(&mut self, snapshot: &Snapshot) {
         self.signals.clear();
-        self.contract_match =
-            hello == CONTRACT_VERSION && snapshot.contract_version == CONTRACT_VERSION;
         if self.run_id != snapshot.run_id {
             self.revisions.clear();
             self.run_id.clone_from(&snapshot.run_id);
@@ -214,7 +211,7 @@ impl<C: EngineClient> EngineLink<C> {
             return None;
         }
         if let Some(reference) = &row.proof {
-            return (self.proofs.contract_match && proof::valid_id(&reference.bundle_id))
+            return (self.contract_match && proof::valid_id(&reference.bundle_id))
                 .then_some(reference.bundle_id.as_str());
         }
         let signal = self.proofs.signals.get(goal)?;
@@ -222,6 +219,29 @@ impl<C: EngineClient> EngineLink<C> {
             return None;
         };
         (id == &row.item_id && *version == row.version).then_some(signal.bundle_id.as_str())
+    }
+
+    // A current failure names a goal milestone, never a card candidate. Use the
+    // same binding as a decision, including a live signal for pre-reference rows.
+    pub(super) fn matches_failure(&self, bundle: &orch_contract::ProofBundle) -> bool {
+        let Some(snapshot) = self.snapshot() else {
+            return false;
+        };
+        snapshot.todo.decide_now.iter().all(|row| {
+            let Some(goal) = failed_goal(row) else {
+                return true;
+            };
+            if self.failed_proof_id(row) != Some(bundle.bundle_id.as_str()) {
+                return true;
+            }
+            let milestone = match &row.proof {
+                Some(reference) => Some(reference.milestone),
+                None => self.proofs.signals.get(goal).map(|signal| signal.milestone),
+            };
+            bundle.card_id.is_none()
+                && goal == bundle.goal_id
+                && milestone == Some(bundle.milestone)
+        })
     }
 
     pub fn decide_proof(
