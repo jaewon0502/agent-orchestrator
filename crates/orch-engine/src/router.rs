@@ -69,6 +69,16 @@ fn parts(s: &str) -> Vec<&str> {
         .collect()
 }
 
+/// No offering in `verifiers` is another model than `worker` (`router.lacks_cross_verifier`,
+/// §8.4 decision 3): a verdict on that worker's output could never be a merging PASS (DN-24).
+/// True when there is no verifier at all.
+#[must_use]
+pub fn lacks_cross_verifier(worker: &Offering, verifiers: &[Offering]) -> bool {
+    verifiers
+        .iter()
+        .all(|v| same_model(&worker.model, &v.model))
+}
+
 /// Whether two model names name the same model, erring towards "same" (`router.same_model`).
 ///
 /// One name being the other plus a `-` or `@` suffix is the same model ("x-4-5" and
