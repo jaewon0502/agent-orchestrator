@@ -11,7 +11,7 @@ pub(super) fn valid_harness(harness: &str) -> bool {
     !harness.trim().is_empty() && !harness.chars().any(char::is_control)
 }
 
-fn valid_cli(cli: &CliDetect) -> bool {
+pub(super) fn valid_cli(cli: &CliDetect) -> bool {
     valid_harness(&cli.harness) && cli.model_tiers.is_none_or(|n| n >= 0)
 }
 
@@ -71,7 +71,11 @@ pub(super) fn valid_recheck(harness: &str, response: &ActionResponse) -> bool {
                 && detect.harness == harness
                 && valid_cli(detect)
         }
-        None => response.status != ActionStatus::Done,
+        None => match response.status {
+            ActionStatus::Rejected | ActionStatus::Stale => true,
+            ActionStatus::Accepted => response.error.is_none(),
+            _ => false,
+        },
         _ => false,
     }
 }

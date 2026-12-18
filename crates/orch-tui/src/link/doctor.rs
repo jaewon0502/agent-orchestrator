@@ -10,7 +10,14 @@ impl<C: EngineClient> EngineLink<C> {
     pub fn doctor(&mut self) -> Result<DoctorReport, LinkError> {
         let reply = self.query("doctor", &json!({}))?;
         match serde_json::from_value::<DoctorReport>(reply) {
-            Ok(report) if valid_findings(&report) => Ok(report),
+            Ok(report)
+                if report.clis.iter().all(super::inspect::valid_cli)
+                    && report.docker.memory_gib.is_none_or(|n| n >= 0.0)
+                    && super::skills::valid_catalog(&report.skills)
+                    && valid_findings(&report) =>
+            {
+                Ok(report)
+            }
             _ => {
                 self.disconnect();
                 Err(LinkError::Protocol)

@@ -320,3 +320,66 @@ fn mismatched_hashes_request_a_refresh_instead_of_mutating_the_selection() {
     data["queries"]["skills"] = json!({});
     assert_eq!(connected(data).skills(), Err(LinkError::Protocol));
 }
+
+#[test]
+fn skill_decisions_reject_foreign_results_and_conflicting_errors() {
+    for (index, exclude) in [(0_usize, false), (1, true)] {
+        for issue in ["goal", "done", "accepted", "rejected", "stale"] {
+            let mut data = scenario();
+            let reply = &mut data["responses"][index]["response"];
+            if issue == "goal" {
+                reply["result"] = json!({"kind":"goal","goal_id":"G1"});
+            } else {
+                reply["status"] = json!(issue);
+                reply["error"] = json!({"code":"refused","message":{"key":"error.refused"}});
+            }
+            let mut link = connected(data);
+            let result = if exclude {
+                link.set_skill_excluded("exclude".into(), "K1", true)
+            } else {
+                link.act(&confirm(&["K1"], &["a"]))
+            };
+            match issue {
+                "rejected" | "stale" => {
+                    let reply = result.unwrap();
+                    let expected = if issue == "stale" {
+                        ActionStatus::Stale
+                    } else {
+                        ActionStatus::Rejected
+                    };
+                    assert_eq!(reply.status, expected);
+                    assert!(reply.error.is_some());
+                    assert!(link.writable());
+                }
+                _ => {
+                    assert_eq!(result, Err(LinkError::Protocol), "{exclude} {issue}");
+                    assert!(link.snapshot().is_none());
+                }
+            }
+            assert_eq!(link.client_mut().requests().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_exclusion_still_cannot_return_a_goal() {
+    let mut data = scenario();
+    let now = data["snapshot"]["at"].as_f64().unwrap();
+    data["responses"][1]["response"] = json!({"request_id":"","status":"needs_confirm",
+        "challenge":{"challenge_id":"exclude","op":"skill_set_excluded","human_only":false,
+            "op_label":{"key":"action.skill_set_excluded.label"},"expires_at":now + 60.0}});
+    data["responses"].as_array_mut().unwrap().push(json!({
+        "match":{"action":"confirm"},
+        "response":{"request_id":"","status":"done","result":{"kind":"goal","goal_id":"G1"}}
+    }));
+    let mut link = connected(data);
+    let reply = link.set_skill_excluded("ask".into(), "K1", true).unwrap();
+    assert_eq!(reply.status, ActionStatus::NeedsConfirm);
+    assert_eq!(
+        link.confirm("exclude", "accept".into(), now),
+        Err(LinkError::Protocol)
+    );
+    assert!(link.snapshot().is_none());
+    assert!(link.challenge().is_none());
+    assert_eq!(link.client_mut().requests().len(), 2);
+}

@@ -76,9 +76,11 @@ fn valid_control_apply(response: &ActionResponse) -> bool {
 // The challenge op was checked against the original request. A confirm carries its result.
 pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> bool {
     match op {
-        ActionKind::SettingsSet | ActionKind::SettingsSetList | ActionKind::SettingsPin => {
-            valid_setting_change(response)
-        }
+        ActionKind::SettingsSet
+        | ActionKind::SettingsSetList
+        | ActionKind::SettingsPin
+        | ActionKind::SkillsConfirm
+        | ActionKind::SkillSetExcluded => valid_change_reply(response),
         ActionKind::SettingsPromote if response.status == ActionStatus::Done => {
             response.error.is_none()
                 && matches!(response.result, Some(ActionResult::PromoteGuide { .. }))
@@ -95,9 +97,11 @@ pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> b
 // Never start a command here. The engine supplies a structured login command for safe_suspend.
 pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bool {
     match &r.params {
-        P::SettingsSet { .. } | P::SettingsSetList { .. } | P::SettingsPin { .. } => {
-            valid_setting_change(response)
-        }
+        P::SettingsSet { .. }
+        | P::SettingsSetList { .. }
+        | P::SettingsPin { .. }
+        | P::SkillsConfirm { .. }
+        | P::SkillSetExcluded { .. } => valid_change_reply(response),
         // The goal and session arrive later as events. Only the new goal can be an effect (§27.5).
         P::Phase0Start { .. } => match (response.status, &response.result) {
             (ActionStatus::Accepted | ActionStatus::Done, Some(ActionResult::Goal { goal_id })) => {
@@ -143,9 +147,9 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
     }
 }
 
-// Neither a settings change nor its confirmation has a result payload (§27.5).
+// Settings and skill changes have no result payload, including after confirmation.
 // An error can accompany a refusal or stale state, never a prompt or success.
-fn valid_setting_change(response: &ActionResponse) -> bool {
+fn valid_change_reply(response: &ActionResponse) -> bool {
     response.result.is_none()
         && match response.status {
             ActionStatus::Rejected | ActionStatus::Stale => true,
