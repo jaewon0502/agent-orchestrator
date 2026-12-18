@@ -90,7 +90,15 @@ class BuildJudge(JudgeFake):
                 check=False,
             )
             if look.returncode != 0:
-                return RunResult(exit_code=look.returncode, stderr_tail=look.stderr, pid=4242, pgid=4242)
+                # proc.run turns the stderr into events too: the refusal is classified as
+                # it is for a worker (cli_refused_launch, a version signal).
+                return RunResult(
+                    exit_code=look.returncode,
+                    events=list(adapter.parse_stderr(look.stderr)),
+                    stderr_tail=look.stderr,
+                    pid=4242,
+                    pgid=4242,
+                )
         return super().__call__(launch, adapter, **kw)
 
 
