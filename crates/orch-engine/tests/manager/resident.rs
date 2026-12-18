@@ -2873,11 +2873,10 @@ fn a_plan_confirmed_while_a_check_runs_is_checked_again_and_judged_with_it() {
         },
     });
     let f = Registered::with_card(spec);
-    let tree = one_file(
-        &f.git,
-        "test_slow.py",
-        b"import time\n\ndef test_slow():\n    time.sleep(2)\n",
-    );
+    // The check ends only once the person is done.
+    let held = tempfile::tempdir().unwrap();
+    let hold = held.path().join("hold");
+    let tree = one_file(&f.git, "test_slow.py", &held_test(&hold, ""));
     let initial = f.git.commit_for_tree(&tree, None).unwrap();
     f.git.set_ref(MAIN, &initial).unwrap();
     let control = applied_but_reserve_30(&f.conn);
@@ -2892,6 +2891,7 @@ fn a_plan_confirmed_while_a_check_runs_is_checked_again_and_judged_with_it() {
         .unwrap();
     resident.step(&mut judge).unwrap();
     pool.finish(0, pool.run(0, &f, Action::Write));
+    fs::write(&hold, "").unwrap();
     let socket = f.paths.human_socket();
     let hash = plan(&f.conn, control.path()).unwrap().hash;
     let asked = answer_while_waiting(&mut resident, &socket, apply_line("r-1", &hash));
@@ -2906,7 +2906,9 @@ fn a_plan_confirmed_while_a_check_runs_is_checked_again_and_judged_with_it() {
                 assert!(Instant::now() < deadline, "the check never started");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            ask(&socket, &line)
+            let answer = ask(&socket, &line);
+            fs::remove_file(&hold).unwrap();
+            answer
         }
     });
     resident.step(&mut judge).unwrap();
@@ -2944,13 +2946,12 @@ fn a_check_failed_while_a_plan_is_confirmed_counts_only_once_checked_with_the_ne
         },
     });
     let f = Registered::with_card(spec);
-    // The baseline passes; the tree the worker wrote fails.
-    let tree = one_file(
-        &f.git,
-        "test_slow.py",
-        b"import pathlib, time\n\ndef test_slow():\n    time.sleep(2)\n    \
-          assert not pathlib.Path('notes.txt').exists()\n",
-    );
+    // The check ends only once the person is done; the baseline passes, the tree the worker
+    // wrote fails.
+    let held = tempfile::tempdir().unwrap();
+    let hold = held.path().join("hold");
+    let test = held_test(&hold, "    assert not pathlib.Path('notes.txt').exists()\n");
+    let tree = one_file(&f.git, "test_slow.py", &test);
     let initial = f.git.commit_for_tree(&tree, None).unwrap();
     f.git.set_ref(MAIN, &initial).unwrap();
     let control = applied_but_reserve_30(&f.conn);
@@ -2964,6 +2965,7 @@ fn a_check_failed_while_a_plan_is_confirmed_counts_only_once_checked_with_the_ne
         .unwrap();
     resident.step(&mut judge).unwrap();
     pool.finish(0, pool.run(0, &f, Action::Write));
+    fs::write(&hold, "").unwrap();
     let socket = f.paths.human_socket();
     let hash = plan(&f.conn, control.path()).unwrap().hash;
     let asked = answer_while_waiting(&mut resident, &socket, apply_line("r-1", &hash));
@@ -2978,7 +2980,9 @@ fn a_check_failed_while_a_plan_is_confirmed_counts_only_once_checked_with_the_ne
                 assert!(Instant::now() < deadline, "the check never started");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            ask(&socket, &line)
+            let answer = ask(&socket, &line);
+            fs::remove_file(&hold).unwrap();
+            answer
         }
     });
     resident.step(&mut judge).unwrap();
@@ -3066,12 +3070,12 @@ fn a_check_failed_while_a_plan_is_applied_and_undone_counts_only_once_checked_ag
         },
     });
     let f = Registered::with_card(spec);
-    let tree = one_file(
-        &f.git,
-        "test_slow.py",
-        b"import pathlib, time\n\ndef test_slow():\n    time.sleep(2)\n    \
-          assert not pathlib.Path('notes.txt').exists()\n",
-    );
+    // The check ends only once the person is done; the baseline passes, the tree the worker
+    // wrote fails.
+    let held = tempfile::tempdir().unwrap();
+    let hold = held.path().join("hold");
+    let test = held_test(&hold, "    assert not pathlib.Path('notes.txt').exists()\n");
+    let tree = one_file(&f.git, "test_slow.py", &test);
     let initial = f.git.commit_for_tree(&tree, None).unwrap();
     f.git.set_ref(MAIN, &initial).unwrap();
     let before = applied_files(&f.conn);
@@ -3086,6 +3090,7 @@ fn a_check_failed_while_a_plan_is_applied_and_undone_counts_only_once_checked_ag
         .unwrap();
     resident.step(&mut judge).unwrap();
     pool.finish(0, pool.run(0, &f, Action::Write));
+    fs::write(&hold, "").unwrap();
     let (socket, db, folder) = (
         f.paths.human_socket(),
         f.paths.db(),
@@ -3099,6 +3104,7 @@ fn a_check_failed_while_a_plan_is_applied_and_undone_counts_only_once_checked_ag
             std::thread::sleep(Duration::from_millis(10));
         }
         apply_and_undo(&socket, &db, &folder, &before);
+        fs::remove_file(&hold).unwrap();
     });
     resident.step(&mut judge).unwrap();
     person.join().unwrap();
@@ -3331,16 +3337,19 @@ fn a_card_stopped_while_its_check_runs_keeps_its_place_and_is_checked_after_the_
     assert_eq!(row(&f, CARD).state, "merged");
 }
 
-/// A Python that, while `slow` exists, marks `started` and then waits 2 s before it runs:
-/// each preflight of the check environment takes that long.
+/// A Python that, while `slow` exists, marks `started` and then waits until `slow` is gone
+/// (at most 30 s) before it runs: a preflight of the check environment that ends only once
+/// the person is done.
 fn slow_python(dir: &Path, python: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let wrapper = dir.join("python3");
     let (slow, started) = (dir.join("slow"), dir.join("started"));
+    let slow_text = slow.display();
     fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nif [ -e '{}' ]; then touch '{}'; sleep 2; fi\nexec '{}' \"$@\"\n",
-            slow.display(),
+            "#!/bin/sh\nif [ -e '{slow_text}' ]; then\n  touch '{}'\n  i=0\n  \
+             while [ -e '{slow_text}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n\
+             fi\nexec '{}' \"$@\"\n",
             started.display(),
             python.display()
         ),
@@ -3348,6 +3357,17 @@ fn slow_python(dir: &Path, python: &Path) -> (PathBuf, PathBuf, PathBuf) {
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     (wrapper, slow, started)
+}
+
+/// A slow pytest file: its test waits while `hold` exists (at most 30 s) and then runs the
+/// lines `then`, so a check that starts while `hold` is there ends only once it is gone.
+fn held_test(hold: &Path, then: &str) -> Vec<u8> {
+    format!(
+        "import pathlib, time\n\ndef test_slow():\n    deadline = time.monotonic() + 30\n    \
+         while pathlib.Path({hold:?}).exists() and time.monotonic() < deadline:\n        \
+         time.sleep(0.05)\n{then}"
+    )
+    .into_bytes()
 }
 
 /// Waits for `started`, then sends `line` and returns the answer with the time it took. The
