@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,10 +27,11 @@ from orch.manager import core as core_mod
 from orch.manager.repos import kv_infra
 from orch.manager.schedule import CLI_UPGRADE_KO
 from orch.model import CardState, GoalState
+from orch.proc import RunResult
 from orch.store import repo as store
 from orch.types import Outcome
 from test_manager_admission import ONE_ROUTE
-from test_manager_fakes import World, chore, crit
+from test_manager_fakes import JudgeFake, World, chore, crit
 from test_owner_manager import about, offerings_of, todo
 
 CAP = claude_mod.CAPABILITY
@@ -37,6 +39,9 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 UPGRADE_LINE = "Claude Code {v} is no longer supported. Please update to continue."
 #: The updater's leftover of the previous build (agy 1.5.25 named it like this, 2026-12-07).
 OLD_NAME = "claude.1796614029660099000.old"
+#: Set in the environment of a judge's look at the build it launches: the build answers
+#: as it answers orch's launch, and stops there (it runs no fake CLI after).
+JUDGE_LOOK = "ORCH_TEST_JUDGE_LOOK"
 SECOND_E2E = "from pathlib import Path\n\n\ndef test_flow2():\n    assert Path('notes/CH2/a.txt').exists()\n"
 
 SCRIPT = """#!{python} -IS
@@ -58,8 +63,35 @@ if {mode!r} == "glitch" and os.path.exists({flag!r}):
 if {mode!r} == "upgrade":
     sys.stderr.write({line!r} + "\\n")
     raise SystemExit(1)
+if os.environ.get({look!r}) == "1":
+    raise SystemExit(0)
 os.execv({launcher!r}, [{launcher!r}, *args])
 """
+
+
+class BuildJudge(JudgeFake):
+    """The world's judge fake, but a claude judge first launches the pinned build with its
+    argv: a build the vendor broke refuses its judge as it refuses the workers.
+
+    The plain fake runs no CLI, so a judge on such a build looks like a run that works, and
+    one that ends after the build was stopped clears the stop (``note_attempt``). Only for
+    a build that is broken for every launch: a refusal one card's worker causes leaves its
+    judges working (``test_one_card_alone_cannot_reject_a_tested_version``)."""
+
+    def __call__(self, launch: Any, adapter: Any, **kw: Any) -> RunResult:
+        if adapter.harness == "claude":
+            look = subprocess.run(
+                list(launch.argv),
+                env={**os.environ, JUDGE_LOOK: "1"},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if look.returncode != 0:
+                return RunResult(exit_code=look.returncode, stderr_tail=look.stderr, pid=4242, pgid=4242)
+        return super().__call__(launch, adapter, **kw)
 
 
 class Rig:
@@ -88,6 +120,7 @@ class Rig:
                 line=UPGRADE_LINE.format(v=v),
                 flag=str(flag or self.pathbin / "no-flag"),
                 launcher=str(self.world.bin / "claude"),
+                look=JUDGE_LOOK,
             ),
             "utf-8",
         )
@@ -303,6 +336,7 @@ def test_a_drift_with_nothing_to_go_back_to_stops_that_cli_until_a_newer_one(rig
     """A tested version the vendor broke, nothing before it: the same signal on a second
     card stops claude (review safety-1: one card alone does not); agy keeps running."""
     w = rig.world
+    w.judge = BuildJudge()  # the broken build refuses its judges too: none clears the stop
     rig.build("2.1.337", "drift")
     assert rig.store.ensure_pinned(CAP).ok
     m = rig.start()
