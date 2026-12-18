@@ -58,6 +58,9 @@ pub struct ApplyPlan {
     pub hash: String,
     /// [`diff`] from the last applied snapshot; empty when no line differs.
     pub diff_text: String,
+    /// [`review_diff`] from the last applied snapshot: what a person confirming this plan is
+    /// shown, never empty when the plan is `changed`.
+    pub review_text: String,
     /// No snapshot was applied yet, or its hash differs.
     pub changed: bool,
     pub ignored: Vec<String>,
@@ -305,6 +308,7 @@ pub fn plan_apply(bundle: Bundle, last: Option<&Files>) -> Result<ApplyPlan, Vec
     Ok(ApplyPlan {
         config,
         diff_text: diff(last, &bundle.files),
+        review_text: review_diff(last, &bundle.files),
         changed: last.is_none_or(|l| bundle_hash(l) != hash),
         hash,
         files: bundle.files,
@@ -339,18 +343,83 @@ pub fn diff(applied: Option<&Files>, current: &Files) -> String {
         if a == b {
             continue;
         }
-        let side = |text: Option<&String>, dir: &str| {
-            text.map_or_else(|| "/dev/null".to_string(), |_| format!("{dir}/{name}"))
-        };
         unified_diff(
             &lines(a.map_or("", String::as_str)),
             &lines(b.map_or("", String::as_str)),
-            &side(a, "applied"),
-            &side(b, "current"),
+            &side(a, "applied", name),
+            &side(b, "current", name),
             &mut out,
         );
     }
     out
+}
+
+/// [`diff`] as a person confirming an apply reads it (DESIGN.md §27.4): every file whose text
+/// changed, line by line as written. A line break is a line's end only at `\n`, a last line
+/// without one is marked as `git diff` marks it, and a control character is written as its
+/// escape, since a screen strips it. So a text that differs only in its line breaks, and an
+/// empty file added or removed, which [`diff`] leaves out, still name their file and what
+/// changed. Not empty when any file differs.
+#[must_use]
+pub fn review_diff(applied: Option<&Files>, current: &Files) -> String {
+    let none = Files::new();
+    let applied = applied.unwrap_or(&none);
+    let names: BTreeSet<&String> = applied.keys().chain(current.keys()).collect();
+    let mut out = String::new();
+    for name in names {
+        let (a, b) = (applied.get(name), current.get(name));
+        if a == b {
+            continue;
+        }
+        out.push_str(&format!(
+            "--- {}\n+++ {}\n",
+            side(a, "applied", name),
+            side(b, "current", name)
+        ));
+        let (a, b) = (
+            written_lines(a.map_or("", String::as_str)),
+            written_lines(b.map_or("", String::as_str)),
+        );
+        hunks(
+            &a,
+            &b,
+            &grouped_opcodes(&Matcher::new(&a, &b).opcodes()),
+            &mut out,
+        );
+    }
+    out
+}
+
+/// `name` under `dir`, or `/dev/null` for a side without the file.
+fn side(text: Option<&String>, dir: &str, name: &str) -> String {
+    text.map_or_else(|| "/dev/null".to_string(), |_| format!("{dir}/{name}"))
+}
+
+/// The lines of `text` split at `\n` only, each shown with its control characters escaped
+/// and ending in `\n`; a last line without one is followed by `git diff`'s marker.
+fn written_lines(text: &str) -> Vec<String> {
+    text.split_inclusive('\n')
+        .map(|line| {
+            let (body, ended) = line
+                .strip_suffix('\n')
+                .map_or((line, false), |body| (body, true));
+            let mut shown: String = body
+                .chars()
+                .map(|c| {
+                    if c.is_control() && c != '\t' {
+                        c.escape_default().collect()
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
+            shown.push('\n');
+            if !ended {
+                shown.push_str("\\ No newline at end of file\n");
+            }
+            shown
+        })
+        .collect()
 }
 
 /// `str.splitlines(keepends=True)`, each line ending in `\n` (one is added where missing).
@@ -377,6 +446,11 @@ fn unified_diff(a: &[String], b: &[String], from: &str, to: &str, out: &mut Stri
         return;
     }
     out.push_str(&format!("--- {from}\n+++ {to}\n"));
+    hunks(a, b, &groups, out);
+}
+
+/// The hunks of a unified diff of `a` to `b`, one per group of [`grouped_opcodes`].
+fn hunks(a: &[String], b: &[String], groups: &[Vec<Op>], out: &mut String) {
     for group in groups {
         let (first, last) = (group[0], group[group.len() - 1]);
         out.push_str(&format!(
@@ -664,6 +738,51 @@ mod tests {
         // Only the line breaks differ, and every line ends in "\n" once split.
         assert_eq!(one("p", "a\rb\x0bc", "a\r\nb\x0bc\n"), "");
         assert_eq!(diff(None, &Files::new()), "");
+    }
+
+    fn review(name: &str, a: &str, b: &str) -> String {
+        review_diff(Some(&files(&[(name, a)])), &files(&[(name, b)]))
+    }
+
+    #[test]
+    fn a_review_shows_every_changed_file_as_written() {
+        // Lines that end in a line break: the reference's text.
+        let (a, b) = ("a\n\tb\nc\n", "a\n\tx\nc\n");
+        assert_eq!(review("p.toml", a, b), one("p.toml", a, b));
+        // A last line without a line break is marked as `git diff` marks it, kept as context.
+        assert_eq!(one("r.md", "x\n", "x"), "");
+        assert_eq!(
+            review("r.md", "x\n", "x"),
+            "--- applied/r.md\n+++ current/r.md\n@@ -1 +1 @@\n-x\n+x\n\\ No newline at end of file\n"
+        );
+        assert_eq!(
+            review("r.md", "a\nb\nc", "a\nx\nc"),
+            "--- applied/r.md\n+++ current/r.md\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n\\ No newline at end of file\n"
+        );
+        // A carriage return the reference ends a line at, alone or before `\n`, written as
+        // its escape.
+        assert_eq!(one("r.md", "a\rb\n", "a\r\nb\n"), "");
+        assert_eq!(
+            review("r.md", "a\rb\n", "a\r\nb\n"),
+            "--- applied/r.md\n+++ current/r.md\n@@ -1 +1,2 @@\n-a\\rb\n+a\\r\n+b\n"
+        );
+        assert_eq!(
+            review("r.md", "a\u{b}\n", "a\u{c}\n"),
+            "--- applied/r.md\n+++ current/r.md\n@@ -1 +1 @@\n-a\\u{b}\n+a\\u{c}\n"
+        );
+        // An empty file added or removed: its name, with no line.
+        let none = Files::new();
+        let empty = files(&[("e.md", "")]);
+        assert_eq!(diff(Some(&none), &empty), "");
+        assert_eq!(
+            review_diff(Some(&none), &empty),
+            "--- /dev/null\n+++ current/e.md\n"
+        );
+        assert_eq!(
+            review_diff(Some(&empty), &none),
+            "--- applied/e.md\n+++ /dev/null\n"
+        );
+        assert_eq!(review_diff(Some(&empty), &empty), "");
     }
 
     #[test]

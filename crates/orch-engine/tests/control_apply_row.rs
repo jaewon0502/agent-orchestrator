@@ -131,8 +131,15 @@ fn the_row_carries_the_plan_it_shows_and_a_plan_changed_since_comes_back_as_a_ne
             plan_hash: first.hash.clone()
         })
     );
+    // Every file is shown, the empty policy.toml too, which the reference's diff leaves out.
     let shown = row.detail.as_ref().unwrap();
-    assert_eq!(shown.text(), first.diff_text);
+    assert_eq!(shown.text(), first.review_text);
+    assert!(
+        first
+            .review_text
+            .contains("--- /dev/null\n+++ current/policy.toml\n")
+    );
+    assert!(!first.diff_text.contains("policy.toml"));
     assert_eq!(
         (shown.origin(), shown.tainted(), shown.truncated()),
         (TextOrigin::Human, false, false)
@@ -180,8 +187,8 @@ fn the_row_carries_the_plan_it_shows_and_a_plan_changed_since_comes_back_as_a_ne
         ("control_apply:all", 2, 10.0)
     );
     assert_eq!(hash_of(&again), second.hash);
-    assert_eq!(detail(&again), Some(second.diff_text.as_str()));
-    assert!(second.diff_text.contains("+human_reserve_pct = 30"));
+    assert_eq!(detail(&again), Some(second.review_text.as_str()));
+    assert!(second.review_text.contains("+human_reserve_pct = 30"));
 
     // The hash the row now carries applies; then nothing waits.
     assert_eq!(
@@ -211,20 +218,65 @@ fn the_row_carries_the_plan_it_shows_and_a_plan_changed_since_comes_back_as_a_ne
 }
 
 #[test]
-fn a_plan_whose_text_shows_nothing_or_too_much_still_carries_its_hash() {
+fn a_plan_that_changes_only_line_breaks_shows_the_file_and_the_change() {
+    let mut db = db();
+    let dir = folder();
+    let mut facts = EngineFacts::new("run-1", 1.0);
+    let mut versions = TodoVersions::new();
+    let first = plan(&db, dir.path()).unwrap();
+    assert_eq!(
+        answer(&mut db, dir.path(), &first.hash, 10.0),
+        (ActionStatus::Done, None)
+    );
+
+    // The rubric's last line break goes. The reference's diff shows nothing; the row names the
+    // file and shows what went, so a screen can send the confirmation (§27.4).
+    fs::write(dir.path().join("rubrics/default.md"), "x").unwrap();
+    let second = plan(&db, dir.path()).unwrap();
+    assert!(second.changed && second.diff_text.is_empty());
+    facts.note_plan(Some(&second), 11.0);
+    let [row] = rows(&db, &facts, &mut versions).try_into().unwrap();
+    assert_eq!(
+        detail(&row),
+        Some(
+            "--- applied/rubrics/default.md\n+++ current/rubrics/default.md\n@@ -1 +1 @@\n\
+             -x\n+x\n\\ No newline at end of file\n"
+        )
+    );
+    assert_eq!((row.version, hash_of(&row)), (1, second.hash.as_str()));
+
+    // A line ending with a carriage return shows it written out, as a screen strips it.
+    fs::write(dir.path().join("rubrics/default.md"), "x\r\n").unwrap();
+    let third = plan(&db, dir.path()).unwrap();
+    facts.note_plan(Some(&third), 12.0);
+    let [again] = rows(&db, &facts, &mut versions).try_into().unwrap();
+    assert_eq!(
+        detail(&again),
+        Some(
+            "--- applied/rubrics/default.md\n+++ current/rubrics/default.md\n@@ -1 +1 @@\n-x\n+x\\r\n"
+        )
+    );
+    assert_eq!((again.version, hash_of(&again)), (2, third.hash.as_str()));
+
+    // The hash shown before is refused, the one shown now applies, and then nothing waits.
+    assert_eq!(
+        answer(&mut db, dir.path(), &second.hash, 13.0),
+        (ActionStatus::Rejected, Some("conflict".to_owned()))
+    );
+    assert_eq!(
+        answer(&mut db, dir.path(), &third.hash, 14.0),
+        (ActionStatus::Done, None)
+    );
+    facts.note_plan(Some(&plan(&db, dir.path()).unwrap()), 15.0);
+    assert!(rows(&db, &facts, &mut versions).is_empty());
+}
+
+#[test]
+fn a_plan_too_long_to_show_is_cut_and_still_carries_its_hash() {
     let db = db();
     let mut versions = TodoVersions::new();
     let mut facts = EngineFacts::new("run-1", 1.0);
     let hash = "a".repeat(64);
-    facts.pending_apply = Some(PendingApply {
-        plan_hash: hash.clone(),
-        diff: String::new(),
-        since: 5.0,
-    });
-    // Only line breaks changed: nothing to show, but the plan still waits.
-    let [row] = rows(&db, &facts, &mut versions).try_into().unwrap();
-    assert_eq!((row.detail.is_none(), hash_of(&row)), (true, hash.as_str()));
-
     let long = "+x\n".repeat(1_000);
     facts.pending_apply = Some(PendingApply {
         plan_hash: hash.clone(),
@@ -232,10 +284,11 @@ fn a_plan_whose_text_shows_nothing_or_too_much_still_carries_its_hash() {
         since: 5.0,
     });
     let [row] = rows(&db, &facts, &mut versions).try_into().unwrap();
+    assert_eq!(hash_of(&row), hash);
     let shown = row.detail.unwrap();
     assert!(shown.truncated() && long.starts_with(shown.text()));
     assert_eq!(shown.text().chars().count(), 2_000);
-    assert_eq!(row.version, 2);
+    assert_eq!(row.version, 1);
 }
 
 #[test]
@@ -249,7 +302,7 @@ fn a_plan_is_waiting_only_while_it_changes_something() {
         facts.pending_apply,
         Some(PendingApply {
             plan_hash: first.hash.clone(),
-            diff: first.diff_text.clone(),
+            diff: first.review_text.clone(),
             since: 10.0,
         })
     );

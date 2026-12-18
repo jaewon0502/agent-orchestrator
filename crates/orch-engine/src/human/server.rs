@@ -16,9 +16,9 @@
 //! a minute per (reason, op, agent). A handler that panics is answered `internal`, without the
 //! panic's text (it may quote paths or worker output).
 //!
-//! The fields added to the contract after it was fixed (§27.1 '판 고정 뒤 더한 칸':
-//! `TodoItem.proof` and `TodoItem.control_apply`) go only to a connection whose `ux_hello`
-//! gave this contract version (`contract_match: true`). A peer of another version, or one that
+//! The fields added to the contract after it was fixed (DESIGN.md §27.1: `TodoItem.proof` and
+//! `TodoItem.control_apply`) go only to a connection whose `ux_hello` gave this contract
+//! version (`contract_match: true`). A peer of another version, or one that
 //! has not said hello, refuses a key it does not know, so its snapshots and `todo_upsert`
 //! events leave them out.
 //!

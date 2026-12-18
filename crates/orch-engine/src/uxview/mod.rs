@@ -56,7 +56,8 @@ pub struct EngineFacts {
 pub struct PendingApply {
     /// The plan's hash, which `control_apply{plan_hash}` names ([`ApplyPlan::hash`]).
     pub plan_hash: String,
-    /// The plan's changes from the applied snapshot ([`ApplyPlan::diff_text`]).
+    /// The plan's changes from the applied snapshot as a person reviews them
+    /// ([`ApplyPlan::review_text`]): every changed file, so not empty.
     pub diff: String,
     /// When the manager first found the files differing from what was applied.
     pub since: f64,
@@ -88,7 +89,7 @@ impl EngineFacts {
         let since = self.pending_apply.as_ref().map_or(now, |p| p.since);
         self.pending_apply = plan.filter(|p| p.changed).map(|p| PendingApply {
             plan_hash: p.hash.clone(),
-            diff: p.diff_text.clone(),
+            diff: p.review_text.clone(),
             since,
         });
     }

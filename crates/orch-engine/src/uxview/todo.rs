@@ -256,8 +256,9 @@ fn apply_row(pending: &PendingApply) -> TodoItem {
         pending.since,
         vec![action],
     );
-    // The person wrote these files; what they changed is theirs to review.
-    item.detail = (!pending.diff.is_empty()).then(|| shown(&pending.diff, TextOrigin::Human));
+    // The person wrote these files; what they changed is theirs to review. A screen sends the
+    // confirmation only with this text shown (§27.4), and a changed plan always has some.
+    item.detail = Some(shown(&pending.diff, TextOrigin::Human));
     item.control_apply = Some(ControlApplyRef {
         plan_hash: pending.plan_hash.clone(),
     });
