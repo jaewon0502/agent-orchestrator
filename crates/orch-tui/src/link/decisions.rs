@@ -174,6 +174,26 @@ impl<C: EngineClient> EngineLink<C> {
         Ok(())
     }
 
+    /// Enter on a reviewed control plan requests its human-only confirmation (§27.4).
+    pub fn control_apply(
+        &mut self,
+        request_id: String,
+        displayed: &TodoItem,
+    ) -> Result<ActionResponse, LinkError> {
+        self.check_displayed(displayed)?;
+        let plan = displayed
+            .control_apply
+            .as_ref()
+            .ok_or(LinkError::InvalidAction)?;
+        self.act(&request(
+            request_id,
+            displayed,
+            ActionParams::ControlApply {
+                plan_hash: plan.plan_hash.clone(),
+            },
+        ))
+    }
+
     /// Continue the current goal's experiments or take its best result to M3 (§25.4).
     pub fn decide_hillclimb(
         &mut self,

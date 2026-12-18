@@ -197,11 +197,18 @@ fn the_display_text_scan_sees_every_field() {
     // each writes no key while it is `None`, because a peer built before it refuses the key,
     // `null` included. None is in a type the scan above covers, and each sample holds a value,
     // so the field is on the wire wherever a scan looks.
-    const ADDED_LATER: [(&str, &str); 1] = [("src/todo.rs", "pub proof: Option<ProofFailedRef>,")];
+    const ADDED_LATER: [(&str, &str); 2] = [
+        ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
+        ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
+    ];
     const SKIP_NONE: &str = r#"#[serde(default, skip_serializing_if = "Option::is_none")]"#;
     assert!(
         samples::todo_item().proof.is_some(),
         "TodoItem.proof sample"
+    );
+    assert!(
+        samples::todo_item().control_apply.is_some(),
+        "TodoItem.control_apply sample"
     );
     let (mut seen, mut later) = (0, 0);
     for (path, text) in contract_sources() {

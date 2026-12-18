@@ -275,6 +275,7 @@ fn row(
         one_way: Vec::new(),
         package: None,
         proof: None,
+        control_apply: None,
     }
 }
 
