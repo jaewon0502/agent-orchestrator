@@ -304,3 +304,105 @@ fn a_caller_under_an_agent_cli_is_not_answered() {
     assert!(!install.0.join("stop-request").exists());
 }
 
+/// One action for the client to send: `pause` or a full `stop`.
+fn action(kind: orch_contract::ActionKind, id: &str) -> orch_contract::ActionRequest {
+    use orch_contract::{ActionKind, ActionParams, ActionRequest, Expect};
+    let params = match kind {
+        ActionKind::Pause => ActionParams::Pause {
+            scope: "all".into(),
+            target: None,
+        },
+        _ => ActionParams::Stop {
+            scope: "all".into(),
+            target: None,
+        },
+    };
+    ActionRequest {
+        request_id: id.into(),
+        action: kind,
+        item_id: None,
+        target: None,
+        params,
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    }
+}
+
+#[test]
+fn an_answer_slower_than_two_seconds_still_reaches_the_client() {
+    use orch_client::{EngineClient, SocketClient};
+    use orch_contract::{ActionKind, ActionResponse, ActionStatus};
+    use orch_engine::human::handler::{Desk, HUMAN_WAIT, STOP_WAIT};
+    use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions};
+    use orch_engine::peercheck::{PeerLevel, PeerVerdict};
+    use std::sync::Arc;
+
+    // The manager's own socket and handler, with a manager thread that is slow: it starts
+    // on a pause after 2.5 s, and never on a full stop, which is accepted once the
+    // handler stops waiting for it.
+    let id = RandomState::new().hash_one(());
+    let root = Path::new("/tmp").join(format!("orch-sl-{id:016x}"));
+    private_dir(&root);
+    let install = Install(root.canonicalize().unwrap());
+    let stop_file = install.0.join("stop-request");
+    let (handler, desk) = Desk::pair(stop_file.clone(), || 1_765_400_000.0);
+    let server = HumanServer::bind(
+        &install.socket(),
+        Arc::new(handler),
+        ServerOptions::new(Arc::new(|_: &std::os::unix::net::UnixStream| {
+            PeerContext::new(
+                None,
+                PeerVerdict {
+                    level: PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })),
+    )
+    .unwrap();
+    let stopper = server.stopper();
+    let serving = thread::spawn(move || server.serve());
+    let slow = Duration::from_millis(2500);
+    assert!(slow < HUMAN_WAIT);
+    let manager = thread::spawn(move || {
+        let pause = desk.next(WAIT).expect("the pause");
+        thread::sleep(slow);
+        assert!(pause.answer(|req| Ok(ActionResponse {
+            request_id: req.request_id.clone(),
+            status: ActionStatus::Done,
+            receipt: None,
+            error: None,
+            challenge: None,
+            effects: Vec::new(),
+            result: None,
+        })));
+        let stop = desk.next(WAIT).expect("the stop");
+        thread::sleep(STOP_WAIT + Duration::from_secs(1));
+        // The handler gave up on it first, and accepted the stop from its file.
+        assert!(!stop.answer(|_| unreachable!()));
+    });
+
+    let mut client = SocketClient::new(install.socket());
+    client.hello().unwrap();
+    let started = Instant::now();
+    let paused = client.act(&action(ActionKind::Pause, "r-pause")).unwrap();
+    let took = started.elapsed();
+    assert_eq!(paused.status, ActionStatus::Done, "{paused:?}");
+    assert!(took >= slow, "{took:?}");
+    let started = Instant::now();
+    let stopped = client.act(&action(ActionKind::Stop, "r-stop")).unwrap();
+    let took = started.elapsed();
+    assert_eq!(stopped.status, ActionStatus::Accepted, "{stopped:?}");
+    assert!(took >= STOP_WAIT, "{took:?}");
+    assert!(stop_file.is_file());
+
+    manager.join().unwrap();
+    stopper.stop();
+    serving.join().unwrap().unwrap();
+    assert!(!install.socket().exists());
+}
