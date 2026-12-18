@@ -347,10 +347,12 @@ impl Turn {
         evidence: Rollout,
     ) -> Result<Report<UntrustedText>, RunFailure> {
         let failure = self.failure.or_else(|| {
-            if self.unclassified_error {
+            // A failed exit can supply the final reason on stderr. A retry alone
+            // cannot explain an unclassified error, and a clean exit cannot clear it.
+            if success && self.unclassified_error {
                 return Some(Failure::TaskFailed);
             }
-            let interrupted = self.reconnecting && !self.completed;
+            let interrupted = self.reconnecting && !self.completed && !self.unclassified_error;
             if success {
                 return interrupted.then_some(Failure::Transient);
             }
@@ -446,6 +448,58 @@ mod tests {
                 .unwrap();
             let refusal = turn.finish(false, b"", Rollout::default()).err().unwrap();
             assert_eq!(refusal.reason, expected, "{first} / {last}");
+            assert!(refusal.limits.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_final_diagnostic_can_refine_a_generic_error_on_failed_exit() {
+        let generic = r#"{"type":"error","message":"request failed"}"#;
+        let completed = r#"{"type":"turn.completed"}"#;
+        let auth = r#"{"type":"turn.failed","error":{"status":401}}"#;
+        let retry = r#"{"type":"turn.failed","error":{"status":529}}"#;
+        let model = r#"{"type":"error","code":"model_not_found"}"#;
+        let quota = "UsageLimitReached";
+        for (last, success, stderr, expected) in [
+            ("", false, quota, Failure::LimitReached),
+            (
+                "",
+                false,
+                "unauthorized\nContent-Type: text/plain",
+                Failure::LoginRequired,
+            ),
+            ("", false, "HTTP 429\nRetry-After: 60", Failure::Transient),
+            (
+                "",
+                false,
+                "UsageLimitReached\nworker exited",
+                Failure::TaskFailed,
+            ),
+            (
+                "",
+                false,
+                "UsageLimitReached\n\nRetry-After: 60",
+                Failure::TaskFailed,
+            ),
+            (completed, true, quota, Failure::TaskFailed),
+            (
+                r#"{"type":"error","status":429}"#,
+                false,
+                "",
+                Failure::TaskFailed,
+            ),
+            (auth, false, quota, Failure::LoginRequired),
+            (retry, false, quota, Failure::Transient),
+            (model, false, quota, Failure::TaskFailed),
+        ] {
+            let mut turn = Turn::default();
+            turn.feed(format!("{BEGIN}{generic}\n{last}").as_bytes(), true)
+                .unwrap();
+            let refusal = turn
+                .finish(success, stderr.as_bytes(), Rollout::default())
+                .err()
+                .unwrap();
+            assert_eq!(refusal.reason, expected, "{last} / {stderr}");
             assert!(refusal.limits.is_empty());
         }
     }
