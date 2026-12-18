@@ -232,6 +232,9 @@ fn job(card: &CardRow) -> Option<Job> {
             let activity = match verb {
                 Some(ActivityVerb::Editing) => "고치기",
                 Some(ActivityVerb::Reading) => "읽기",
+                Some(ActivityVerb::Running) => "명령",
+                Some(ActivityVerb::Compacting) => "문맥 정리",
+                Some(ActivityVerb::Idle) => "응답 기다림",
                 Some(ActivityVerb::Testing) => "테스트",
                 Some(ActivityVerb::WaitingLimit) => "한도 대기",
                 Some(ActivityVerb::Retrying) => "재시도",
@@ -262,6 +265,12 @@ fn job(card: &CardRow) -> Option<Job> {
                 && metrics::valid_id(id, Kind::Attempt)
         })
         .map(|id| metrics::worker_label(agent, &card.card_id, id));
+    // The engine decides when a running card is idle (§26.2). Its last
+    // activity can be much more recent than the start of the attempt.
+    let seconds = match (card.state, card.activity.as_ref()) {
+        (Running, Some(line)) if line.verb == ActivityVerb::Idle => Some(line.idle_s),
+        _ => card.elapsed_s,
+    };
     Some(Job {
         id: plain(&card.card_id),
         memory_key,
@@ -270,9 +279,7 @@ fn job(card: &CardRow) -> Option<Job> {
         stage,
         issue: matches!(card.state, Held | WaitingEnv | Stopped)
             || (card.state == Running && verb == Some(ActivityVerb::WaitingLimit)),
-        detail: card
-            .elapsed_s
-            .map_or_else(|| action.into(), |s| format!("{action} · {s}초")),
+        detail: seconds.map_or_else(|| action.into(), |s| format!("{action} · {s}초")),
     })
 }
 
@@ -475,6 +482,57 @@ fn host_memory(free_gib: Option<f64>, pressure: Option<&str>) -> String {
 mod tests {
     use super::*;
     use orch_mock::MockEngine;
+
+    #[test]
+    fn only_idle_uses_the_time_since_the_last_activity() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut card = mock
+            .state()
+            .cards
+            .iter()
+            .find(|c| c.state == CardState::Running && c.activity.is_some())
+            .unwrap()
+            .clone();
+        for (verb, elapsed, expected) in [
+            (ActivityVerb::Idle, Some(340), "응답 기다림 · 65초"),
+            (ActivityVerb::Idle, None, "응답 기다림 · 65초"),
+            (ActivityVerb::Compacting, Some(340), "문맥 정리 · 340초"),
+            (ActivityVerb::Compacting, None, "문맥 정리"),
+            (ActivityVerb::Reading, Some(340), "읽기 · 340초"),
+        ] {
+            let line = card.activity.as_mut().unwrap();
+            line.verb = verb;
+            line.idle_s = 65;
+            card.elapsed_s = elapsed;
+            let row = job(&card).unwrap();
+            assert_eq!(row.detail, expected);
+            assert!(!row.issue);
+        }
+        card.activity.as_mut().unwrap().verb = ActivityVerb::Idle;
+        card.state = CardState::Checking;
+        assert_eq!(job(&card).unwrap().detail, "검사 중 · 340초");
+    }
+
+    #[test]
+    fn a_reported_shell_command_is_distinct_from_unspecified_activity() {
+        let mock = MockEngine::load("package_auto_logged").unwrap();
+        let mut card = mock
+            .state()
+            .cards
+            .iter()
+            .find(|c| {
+                c.activity
+                    .as_ref()
+                    .is_some_and(|line| line.verb == ActivityVerb::Running)
+            })
+            .unwrap()
+            .clone();
+        card.elapsed_s = Some(300);
+        assert_eq!(job(&card).unwrap().detail, "명령 · 300초");
+        card.activity = None;
+        assert_eq!(job(&card).unwrap().detail, "실행 중 · 300초");
+    }
+
     #[test]
     fn snapshot_preserves_decisions_and_proof_without_guessing_rss() {
         let mock = MockEngine::load("home_running").unwrap();
