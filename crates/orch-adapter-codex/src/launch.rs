@@ -1,8 +1,11 @@
 //! One manager-provisioned ChatGPT login per active CLI (DESIGN.md §6.3, §7.2, §17.6).
-use crate::Failure;
-use rustix::fs::OFlags;
+use crate::{Failure, worker};
+use rustix::fs::{
+    AtFlags, Mode, OFlags, RenameFlags, open, openat, renameat_with, statat, unlinkat,
+};
+use rustix::io::Errno;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -50,6 +53,11 @@ inherit = "none"
 set = { PATH = "/usr/bin:/bin:/usr/sbin:/sbin" }
 "#;
 
+pub(crate) enum Admission<'a> {
+    Standalone(Option<LoginLease>),
+    Worker { lease: LoginLease, schema: &'a str },
+}
+
 pub(crate) struct Prepared<'a> {
     pub spec: &'a LaunchSpec<'a>,
     pub login: PathBuf,
@@ -58,12 +66,45 @@ pub(crate) struct Prepared<'a> {
     executable_meta: fs::Metadata,
     workdir_meta: fs::Metadata,
     sandbox_home: TempDir,
+    schema: Option<String>,
     lease: LoginLease,
 }
 
-struct LoginLease(File);
+/// A single managed login directory, held from admission through child cleanup.
+/// Move it into `LaunchSpec::run_reserved` or drop it to cancel admission.
+#[must_use]
+pub struct LoginLease(File);
 
 impl LoginLease {
+    /// Reserve the registered (device, inode) without waiting, writing settings
+    /// or starting a CLI. An occupied seat is the only retryable alternative.
+    pub fn try_reserve(login: &Path, expected: (u64, u64)) -> Result<Self, Failure> {
+        if !login.is_absolute() {
+            return Err(Failure::InvalidHome);
+        }
+        let resolved = login.canonicalize().map_err(|_| Failure::InvalidHome)?;
+        protect_personal_home(&resolved)?;
+        let file = File::from(
+            open(
+                login,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| Failure::InvalidHome)?,
+        );
+        let meta = file.metadata().map_err(|_| Failure::InvalidHome)?;
+        if !private(&meta) || (meta.dev(), meta.ino()) != expected {
+            return Err(Failure::InvalidHome);
+        }
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => Failure::HomeBusy,
+            _ => Failure::InvalidHome,
+        })?;
+        let lease = Self(file);
+        lease.check(login)?;
+        Ok(lease)
+    }
+
     fn check(&self, login: &Path) -> Result<(), Failure> {
         let locked = self.0.metadata().map_err(|_| Failure::InvalidHome)?;
         let current = login.symlink_metadata().map_err(|_| Failure::InvalidHome)?;
@@ -121,6 +162,15 @@ fn is_personal_home(login: &Path, homes: &[PathBuf]) -> bool {
         .any(|path| path == login || path.canonicalize().is_ok_and(|target| target == login))
 }
 
+fn protect_personal_home(login: &Path) -> Result<(), Failure> {
+    let homes = personal_homes(std::env::home_dir(), std::env::var_os("CODEX_HOME"))
+        .ok_or(Failure::InvalidLaunch)?;
+    if is_personal_home(login, &homes) {
+        return Err(Failure::InvalidLaunch);
+    }
+    Ok(())
+}
+
 pub(crate) fn valid_options(model: &str, effort: &str) -> bool {
     !model.is_empty()
         && !model.starts_with('-')
@@ -165,33 +215,76 @@ pub(crate) const FIXED_ENV: [(&str, &str); 4] = [
     ("GIT_TERMINAL_PROMPT", "0"),
 ];
 
-/// Never leave a partial file: write a private temporary file next to it and link it
-/// into place only if no `config.toml` exists, so a failed write cannot cause lasting drift.
+/// Stage a complete private file and publish it without replacing any existing entry.
+/// All names are relative to the locked directory, even if a parent is renamed.
 fn install_config(
-    dir: &Path,
+    dir: &File,
     write: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> Result<(), Failure> {
-    match dir.join("config.toml").symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        // An existing entry, even a link, is checked rather than replaced.
-        Ok(_) => return Ok(()),
+    let name = "config.toml";
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => return Ok(()), // check_config validates the existing entry.
+        Err(Errno::NOENT) => {}
         Err(_) => return Err(Failure::InvalidHome),
     }
-    let mut temp = tempfile::Builder::new()
-        .prefix(".config.toml.")
-        .permissions(fs::Permissions::from_mode(0o600))
-        .tempfile_in(dir)
-        .map_err(|_| Failure::InvalidHome)?;
-    write(temp.as_file_mut()).map_err(|_| Failure::Io)?;
-    match temp.persist_noclobber(dir.join("config.toml")) {
-        Ok(_) => Ok(()),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(_) => Err(Failure::InvalidHome),
+    let mut nonce = [0; 8];
+    File::open("/dev/urandom")
+        .and_then(|mut rng| rng.read_exact(&mut nonce))
+        .map_err(|_| Failure::Io)?;
+    let temp = format!(".config.toml.{:016x}", u64::from_ne_bytes(nonce));
+    let mut file = File::from(
+        openat(
+            dir,
+            temp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| Failure::InvalidHome)?,
+    );
+    let result = match write(&mut file) {
+        Ok(()) => match renameat_with(dir, temp.as_str(), dir, name, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::EXIST) => Ok(()),
+            Err(_) => Err(Failure::InvalidHome),
+        },
+        Err(_) => Err(Failure::Io),
+    };
+    unlinkat(dir, temp.as_str(), AtFlags::empty()).map_err(|_| Failure::Io)?;
+    result
+}
+
+// TMPDIR can be a relative path or a link into a protected directory.
+// Check the resolved parent before creating either per-run directory.
+fn worker_tempdir(parent: &Path, login: &Path, workdir: &Path) -> Result<TempDir, Failure> {
+    let root = parent.canonicalize().map_err(|_| Failure::Io)?;
+    if root.starts_with(login) || root.starts_with(workdir) || root.to_str().is_none() {
+        return Err(Failure::InvalidLaunch);
     }
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)
+        .map_err(|_| Failure::Io)
 }
 
 impl<'a> LaunchSpec<'a> {
     pub(crate) fn prepare(&'a self) -> Result<Prepared<'a>, Failure> {
+        self.prepare_with_lease(Admission::Standalone(None))
+    }
+
+    pub(crate) fn prepare_with_lease(
+        &'a self,
+        admission: Admission<'_>,
+    ) -> Result<Prepared<'a>, Failure> {
+        let (reservation, schema) = match admission {
+            Admission::Standalone(lease) => (lease, None),
+            Admission::Worker { lease, schema } => {
+                if !matches!(self.role, Role::WorkspaceWrite) {
+                    return Err(Failure::InvalidLaunch);
+                }
+                let text = worker::schema_text(schema).ok_or(Failure::InvalidLaunch)?;
+                (Some(lease), Some(text))
+            }
+        };
         if !self.executable.is_absolute()
             || !self.login_home.is_absolute()
             || !self.workdir.is_absolute()
@@ -228,23 +321,20 @@ impl<'a> LaunchSpec<'a> {
         {
             return Err(Failure::InvalidLaunch);
         }
-        let homes = personal_homes(std::env::home_dir(), std::env::var_os("CODEX_HOME"))
-            .ok_or(Failure::InvalidLaunch)?;
-        if is_personal_home(&login, &homes) {
-            return Err(Failure::InvalidLaunch);
-        }
-        let lease = File::open(&login).map_err(|_| Failure::InvalidHome)?;
-        let meta = lease.metadata().map_err(|_| Failure::InvalidHome)?;
-        if !meta.is_dir() || !private(&meta) {
-            return Err(Failure::InvalidHome);
-        }
-        lease.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => Failure::HomeBusy,
-            _ => Failure::InvalidHome,
-        })?;
-        let lease = LoginLease(lease);
-        lease.check(&login)?;
-        let sandbox_home = tempfile::tempdir().map_err(|_| Failure::Io)?;
+        let lease = if let Some(lease) = reservation {
+            // The directory or its contents may have changed since admission.
+            protect_personal_home(&login)?;
+            lease.check(&login)?;
+            lease
+        } else {
+            let meta = login.symlink_metadata().map_err(|_| Failure::InvalidHome)?;
+            LoginLease::try_reserve(&login, (meta.dev(), meta.ino()))?
+        };
+        let sandbox_home = if schema.is_some() {
+            worker_tempdir(&std::env::temp_dir(), &login, &workdir)?
+        } else {
+            tempfile::tempdir().map_err(|_| Failure::Io)?
+        };
         let launch = Prepared {
             spec: self,
             login,
@@ -253,6 +343,7 @@ impl<'a> LaunchSpec<'a> {
             executable_meta,
             workdir_meta,
             sandbox_home,
+            schema,
             lease,
         };
         launch.ensure_config()?;
@@ -262,7 +353,7 @@ impl<'a> LaunchSpec<'a> {
 
 impl Prepared<'_> {
     fn ensure_config(&self) -> Result<(), Failure> {
-        install_config(&self.login, |file| file.write_all(CONFIG.as_bytes()))?;
+        install_config(&self.lease.0, |file| file.write_all(CONFIG.as_bytes()))?;
         self.check_launch()
     }
 
@@ -293,11 +384,15 @@ impl Prepared<'_> {
     /// Never replace the user's settings, follow a link, or accept MCP/profile additions.
     pub fn check_config(&self) -> Result<(), Failure> {
         self.lease.check(&self.login).map_err(|_| Failure::Drift)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-            .open(self.login.join("config.toml"))
-            .map_err(|_| Failure::Drift)?;
+        let file = File::from(
+            openat(
+                &self.lease.0,
+                "config.toml",
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| Failure::Drift)?,
+        );
         let meta = file.metadata().map_err(|_| Failure::Drift)?;
         let mut content = Vec::new();
         if !meta.is_file()
@@ -335,21 +430,68 @@ impl Prepared<'_> {
         cmd
     }
 
-    pub fn worker(&self) -> Command {
+    /// Stage any schema only after the probe, in a sibling of the temporary
+    /// home. The caller keeps the directory guard until the worker is reaped.
+    pub fn worker(&self) -> Result<(Command, Option<TempDir>), Failure> {
         let mut cmd = self.command();
-        cmd.args(worker_args(
+        let Some(schema) = &self.schema else {
+            cmd.args(worker_args(
+                self.spec.role,
+                self.spec.model,
+                self.spec.effort,
+            ));
+            return Ok((cmd, None));
+        };
+        let root = self
+            .sandbox_home
+            .path()
+            .parent()
+            .ok_or(Failure::InvalidLaunch)?;
+        let dir = worker_tempdir(root, &self.login, &self.workdir)?;
+        let path = dir.path().join(worker::SCHEMA_FILE);
+        let name = path.to_str().ok_or(Failure::InvalidLaunch)?;
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| Failure::Io)?;
+        file.write_all(schema.as_bytes()).map_err(|_| Failure::Io)?;
+        cmd.args(worker::exec_args(
             self.spec.role,
             self.spec.model,
             self.spec.effort,
+            Some(name),
         ));
-        cmd
+        Ok((cmd, Some(dir)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn worker_scratch_rejects_aliases_into_the_login_and_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().canonicalize().unwrap();
+        let login = parent.join("seat");
+        let work = parent.join("work");
+        for protected in [&login, &work] {
+            let nested = protected.join("nested");
+            fs::create_dir_all(&nested).unwrap();
+            let link = protected.with_extension("link");
+            symlink(&nested, &link).unwrap();
+            for path in [protected, &nested, &link] {
+                assert!(matches!(
+                    worker_tempdir(path, &login, &work),
+                    Err(Failure::InvalidLaunch)
+                ));
+            }
+            assert_eq!(fs::read_dir(nested).unwrap().count(), 0);
+        }
+    }
 
     #[test]
     fn credential_metadata_excludes_aliases_and_non_files_but_allows_login_rotation() {
@@ -468,24 +610,64 @@ mod tests {
     fn a_failed_settings_write_leaves_no_partial_file_behind() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
+        let locked = File::open(dir.path()).unwrap();
         let failing = |file: &mut File| {
             file.write_all(&CONFIG.as_bytes()[..10])?;
             Err(std::io::Error::other("disk full"))
         };
-        assert_eq!(install_config(dir.path(), failing), Err(Failure::Io));
+        assert_eq!(install_config(&locked, failing), Err(Failure::Io));
         assert!(!config.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         // The next attempt installs the complete, private file.
         let write = |file: &mut File| file.write_all(CONFIG.as_bytes());
-        assert_eq!(install_config(dir.path(), write), Ok(()));
+        assert_eq!(install_config(&locked, write), Ok(()));
         assert_eq!(fs::read(&config).unwrap(), CONFIG.as_bytes());
         let meta = config.symlink_metadata().unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(meta.nlink(), 1);
         // An existing file is never replaced.
         fs::write(&config, "# person's settings").unwrap();
-        assert_eq!(install_config(dir.path(), write), Ok(()));
+        assert_eq!(install_config(&locked, write), Ok(()));
         assert_eq!(fs::read(&config).unwrap(), b"# person's settings");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn installing_settings_stays_inside_the_reserved_directory_during_a_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("seat");
+        let moved = root.path().join("moved");
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        let meta = login.metadata().unwrap();
+        let lease = LoginLease::try_reserve(&login, (meta.dev(), meta.ino())).unwrap();
+        install_config(&lease.0, |file| {
+            fs::rename(&login, &moved)?;
+            fs::create_dir(&login)?;
+            file.write_all(CONFIG.as_bytes())
+        })
+        .unwrap();
+        assert_eq!(lease.check(&login), Err(Failure::InvalidHome));
+        assert_eq!(fs::read_dir(&login).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(moved.join("config.toml")).unwrap(),
+            CONFIG.as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_competing_config_wins_without_being_overwritten_or_leaving_a_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = File::open(dir.path()).unwrap();
+        let config = dir.path().join("config.toml");
+        install_config(&locked, |file| {
+            file.write_all(CONFIG.as_bytes())?;
+            assert!(!config.exists());
+            fs::write(&config, b"settings from another writer")
+        })
+        .unwrap();
+        assert_eq!(fs::read(config).unwrap(), b"settings from another writer");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -516,6 +698,8 @@ mod tests {
         let replacement = work.join("replacement");
         fs::write(&replacement, "").unwrap();
         symlink(replacement, &link).unwrap();
-        assert_eq!(launch.worker().get_program(), expected.as_os_str());
+        let (cmd, schema) = launch.worker().unwrap();
+        assert!(schema.is_none());
+        assert_eq!(cmd.get_program(), expected.as_os_str());
     }
 }

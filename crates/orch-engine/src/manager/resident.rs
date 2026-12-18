@@ -1,0 +1,1069 @@
+//! One installation lock, one database writer, and owned claims for local
+//! workers. Only the manager thread may apply a completion or advance main.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use orch_store::{Connection, read, work};
+
+use super::applied::{self, Config};
+use super::claim::{Claim, StopKind};
+use super::end_mark::EndMark;
+use super::engine::{Engine, Error, Result};
+use super::places::Places;
+use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
+use super::runtime::{self, PhaseContext, ReviewMode, Turn};
+use super::{backpressure, rules};
+use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
+use crate::criteria::DoneCriterion;
+use crate::gitops::Canonical;
+use crate::human::handler::{Desk, Ticket};
+use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
+use crate::model::{Card, CardKind, CardState, kind_str};
+use crate::peercheck::HumanCheck;
+use crate::router::Offering;
+use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
+use crate::uxview::EngineFacts;
+
+/// Identifiers are copied from the issued claim by the supervisor.
+#[must_use]
+pub struct Completion {
+    pub card_id: String,
+    pub attempt_id: String,
+    pub offering_id: String,
+    pub result: WorkResult,
+}
+
+/// The application owns the threads and account leases. A pool must join
+/// outstanding threads on drop, before the installation lock is released.
+pub trait Pool {
+    type Bound;
+
+    /// Reserve a seat on this exact route. None means it is currently busy.
+    ///
+    /// # Errors
+    /// An unusable binding must never be substituted with a different account.
+    fn bind(
+        &mut self,
+        card: &str,
+        offering: &Offering,
+    ) -> std::result::Result<Option<Self::Bound>, WorkerFailure>;
+
+    /// # Errors
+    /// No thread was started. The manager closes the attempt as infrastructure.
+    fn start(
+        &mut self,
+        bound: Self::Bound,
+        claim: Arc<Claim>,
+    ) -> std::result::Result<(), WorkerFailure>;
+
+    fn try_join(&mut self) -> Option<Completion>;
+
+    /// Physical footprint by attempt. Absent measurements reserve the full peak.
+    fn measurements(&self) -> Vec<(String, i64)> {
+        Vec::new()
+    }
+
+    /// Process groups of workers that started since the last call, by attempt. The
+    /// manager records them so a restart after a crash can stop the orphans.
+    fn spawned(&mut self) -> Vec<(String, i64)> {
+        Vec::new()
+    }
+
+    /// Attempts whose CLI started and passed its init check since the last call: the
+    /// §17.3 "stable" signal. Until a new worker is stable for 30 s (or 2 minutes
+    /// passed), the next admission waits.
+    fn initialized(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// A person stopped all work (§11.2) or memory pressure shed this attempt (§17.5):
+    /// end its worker process group now. The claim is already marked; the completion
+    /// still arrives through [`Self::try_join`] and keeps the partial work for the
+    /// next attempt.
+    fn cancel(&mut self, _attempt_id: &str) {}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Progress,
+    Idle,
+    Draining,
+    Stopped,
+}
+
+struct Running {
+    claim: Arc<Claim>,
+    config: Config,
+    peak: i64,
+}
+
+// Only a collectable pre-dispatch baseline can be shared by waiting
+// workers. Neither acceptance nor the merge recheck uses this shortcut.
+#[derive(PartialEq)]
+struct Baseline {
+    tree: String,
+    environment: String,
+    policy: String,
+    full: DoneCriterion,
+}
+
+// Persist the human request before recovery or completion processing. Keep
+// the file visible to already issued claims until the final handoff has ended.
+fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bool> {
+    let stopped = read::active_stops(conn)?.iter().any(|s| s.scope == "all");
+    match paths.stop_request().symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stopped),
+        _ => return Err(Error::Invalid("invalid stop request")),
+    }
+    if !stopped {
+        let running = read::list_running_attempts(conn)?.len() as i64;
+        orch_store::write(conn, |tx| {
+            crate::control::stop(tx, "all", None, running, now)
+                .map(|_| ())
+                .map_err(|_| orch_store::StoreError::Invalid("cannot record manager stop"))
+        })?;
+    }
+    Ok(true)
+}
+
+/// A foreground supervisor for one registered repository. The pool is
+/// deliberately dropped first and the installation lock last.
+pub struct Resident<'a, P> {
+    pool: P,
+    running: BTreeMap<String, Running>,
+    conn: Connection,
+    git: Arc<Canonical>,
+    paths: StatePaths,
+    repo: String,
+    python: PathBuf,
+    worktrees: PathBuf,
+    clock: &'a dyn Clock,
+    places: Places<'a>,
+    delays: runtime::Delays,
+    /// Hourly board checks and source comparisons (core.py `_setup_tick`).
+    setup: super::setup::Setup,
+    baseline: Option<Baseline>,
+    baseline_retry: Option<f64>,
+    binding_retry: BTreeMap<String, f64>,
+    stopping: bool,
+    /// The human socket, once [`Resident::serve_humans`] bound it. Stopped before the lock
+    /// goes.
+    humans: Option<Humans>,
+    /// The process group of each running attempt whose worker reported one.
+    pgids: BTreeMap<String, i64>,
+    groups: Groups,
+    _lock: ManagerLock,
+}
+
+/// The process groups the manager started and that still run, for the human socket's peer
+/// check (DESIGN.md §2.1; the reference's `_spawned_pgids`): its workers', updated as soon as
+/// a step dispatches or collects one, and those of judges and other jobs that join with
+/// [`Groups::enter`] while they run. One that left the manager's process tree is still known
+/// by its group.
+#[derive(Clone, Debug, Default)]
+pub struct Groups(Arc<Mutex<Members>>);
+
+#[derive(Debug, Default)]
+struct Members {
+    workers: BTreeSet<i64>,
+    others: BTreeMap<u64, i64>,
+    next: u64,
+}
+
+impl Groups {
+    #[must_use]
+    pub fn current(&self) -> BTreeSet<i64> {
+        let members = self.lock();
+        let mut all = members.workers.clone();
+        all.extend(members.others.values().copied());
+        all
+    }
+
+    /// Count `pgid` among the manager's groups until the returned guard drops: a judge's CLI
+    /// or another job the manager started outside its worker pool.
+    #[must_use]
+    pub fn enter(&self, pgid: i64) -> Member {
+        let mut members = self.lock();
+        members.next += 1;
+        let id = members.next;
+        members.others.insert(id, pgid);
+        Member {
+            groups: self.clone(),
+            id,
+        }
+    }
+
+    fn set(&self, groups: BTreeSet<i64>) {
+        self.lock().workers = groups;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Members> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One group in [`Groups`] until it drops.
+#[derive(Debug)]
+pub struct Member {
+    groups: Groups,
+    id: u64,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.groups.lock().others.remove(&self.id);
+    }
+}
+
+/// A resident's human socket: the server thread and the manager thread's end of its inbox.
+struct Humans {
+    desk: Desk,
+    facts: EngineFacts,
+    stopper: Stopper,
+    thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl Drop for Humans {
+    fn drop(&mut self) {
+        // Whoever still waits for the manager is answered without it before the server
+        // shuts the connections, which would lose the answer: a person who asked for a
+        // full stop would then leave its file a second time.
+        self.desk.close();
+        self.stopper.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Answers people from inside a check, a verifier's wait or the baseline run before a
+/// dispatch. Checks and verifiers run only once every worker was collected; the baseline
+/// run may have workers running, counted in `running`.
+struct Answering<'b> {
+    desk: &'b Desk,
+    facts: &'b EngineFacts,
+    clock: &'b dyn Clock,
+    running: i64,
+}
+
+impl Pump for Answering<'_> {
+    fn begin(&mut self, conn: &mut Connection) {
+        // A feed that cannot be read now is brought up to date after the step.
+        let _ = self
+            .desk
+            .board()
+            .publish(conn, self.facts, self.clock.now());
+    }
+
+    fn serve(&mut self, conn: &mut Connection, wait: Duration) {
+        if let Some(ticket) = self.desk.next(wait) {
+            let now = self.clock.now();
+            reply(self.desk, self.facts, conn, ticket, self.running, now);
+        }
+    }
+}
+
+/// Answer one action on the manager thread ([`crate::human::handler::Board::answer`]): the
+/// feed shows what
+/// it did before the answer goes out.
+fn reply(
+    desk: &Desk,
+    facts: &EngineFacts,
+    conn: &mut Connection,
+    ticket: Ticket,
+    running: i64,
+    now: f64,
+) {
+    ticket.answer(|req| desk.board().answer(conn, facts, req, running, now));
+}
+
+impl<'a, P: Pool> Resident<'a, P> {
+    /// Recover committed work before allowing any new dispatch. A possibly
+    /// live child of a previous manager must be reconciled by its supervisor.
+    ///
+    /// # Errors
+    /// A busy or invalid installation, an unresolved process, or failed recovery.
+    pub fn open(
+        paths: &StatePaths,
+        repo: &str,
+        python: &Path,
+        pool: P,
+        measure: &'a mut dyn FnMut() -> Option<MacPoint>,
+        clock: &'a dyn Clock,
+    ) -> Result<Self> {
+        if !python.is_absolute() {
+            return Err(Error::Invalid("an absolute Python executable is required"));
+        }
+        let (lock, mut conn) = runtime::lock_state(paths)?;
+        let stopping = record_stop(paths, &mut conn, clock.now())?;
+        let git = Arc::new(runtime::registered(paths, &conn, repo)?);
+        if work::get_committing(&conn, None)?
+            .iter()
+            .any(|row| row.repo_id != repo)
+        {
+            return Err(Error::Invalid("another repository needs merge recovery"));
+        }
+        let worktrees = paths.root.join("worktrees");
+        let unresolved = || Error::Invalid("unresolved worker from an earlier manager");
+        let mut left = Vec::new();
+        for attempt in read::list_running_attempts(&conn)? {
+            if crate::gitops::check_attempt_id(&attempt.id).is_err() {
+                return Err(unresolved());
+            }
+            let Some(card) = read::get_card(&conn, &attempt.card_id)?.filter(|c| c.repo_id == repo)
+            else {
+                return Err(unresolved());
+            };
+            let dirs = [
+                paths.root.join("attempts").join(&attempt.id),
+                worktrees.join(&attempt.id),
+            ];
+            let present = !matches!(dirs[1].symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+            // A worker starts only once its directory exists. Its group is the one the store
+            // recorded, else the one the launcher recorded at the spawn. Without either, a
+            // process of ours in that directory keeps the attempt unresolved.
+            let launched = runtime::launched_worker(paths, &attempt.card_id, &attempt.id);
+            let pgid = attempt.pgid.or(launched.map(|l| l.pgid));
+            let trusted_live = launched.and_then(|l| l.live);
+            if (pgid.is_some()
+                || trusted_live.is_some()
+                || (present && EndMark::load(&conn, &attempt.id)?.is_none()))
+                && !runtime::stop_orphan(pgid, attempt.started_at, &dirs, trusted_live)
+            {
+                return Err(unresolved());
+            }
+            if present {
+                left.push((card, attempt.id));
+            }
+        }
+        let mut engine = Engine::for_phase(&mut conn, repo, &git, &[], None, clock);
+        // No worker is left in these directories: keep them for inspection and sweep them
+        // later, like a failed final snapshot's.
+        for (card, id) in &left {
+            engine.record_kept_worktree(&super::codec::card_from_row(card)?, id)?;
+        }
+        engine.recover()?;
+        Ok(Self {
+            pool,
+            running: BTreeMap::new(),
+            conn,
+            git,
+            paths: paths.clone(),
+            repo: repo.into(),
+            python: python.into(),
+            worktrees,
+            clock,
+            places: Places::new(measure, Mode::Max),
+            delays: runtime::Delays::default(),
+            setup: super::setup::Setup::for_state(paths),
+            baseline: None,
+            baseline_retry: None,
+            binding_retry: BTreeMap::new(),
+            stopping,
+            humans: None,
+            pgids: BTreeMap::new(),
+            groups: Groups::default(),
+            _lock: lock,
+        })
+    }
+
+    /// The running workers' process groups, kept current after each step.
+    #[must_use]
+    pub fn groups(&self) -> Groups {
+        self.groups.clone()
+    }
+
+    /// The human socket's peer check for this manager (DESIGN.md §2.1): this process's
+    /// uid, pid and home, the foreground rule, and the running workers' groups read
+    /// again on each connection.
+    #[must_use]
+    pub fn peer_check(&self) -> PeerCheck {
+        let groups = self.groups.clone();
+        live_peer_check(HumanCheck::this_manager(), move || groups.current())
+    }
+
+    fn share_groups(&mut self) {
+        let running = &self.running;
+        self.pgids.retain(|id, _| running.contains_key(id));
+        self.groups.set(self.pgids.values().copied().collect());
+    }
+
+    /// Bind the installation's human socket (DESIGN.md §27.12) and answer it from now on:
+    /// queries and streams on the server's threads, actions on this one, between steps
+    /// ([`Self::wait`], [`Self::step`]) and while a check or a verifier runs.
+    ///
+    /// # Errors
+    /// The socket cannot be bound (another manager answers, or its directory is not
+    /// private), its thread cannot start, or the first snapshot cannot be read.
+    pub fn serve_humans(&mut self, opts: ServerOptions) -> Result<()> {
+        let now = self.clock.now();
+        let (handler, desk) = Desk::pair(self.paths.stop_request(), epoch_now);
+        let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        desk.board()
+            .publish(&self.conn, &facts, now)
+            .map_err(|_| Error::Invalid("cannot read the human feed"))?;
+        let server = HumanServer::bind(&self.paths.human_socket(), Arc::new(handler), opts)
+            .map_err(|_| Error::Invalid("cannot bind the human socket"))?;
+        let stopper = server.stopper();
+        let thread = std::thread::Builder::new()
+            .name("orch-human".into())
+            .spawn(move || server.serve())
+            .map_err(|_| Error::Invalid("cannot start the human socket"))?;
+        self.humans = Some(Humans {
+            desk,
+            facts,
+            stopper,
+            thread: Some(thread),
+        });
+        Ok(())
+    }
+
+    /// Wait up to `wait` before the next step, answering every action that arrives
+    /// meanwhile. Without a human socket this only sleeps.
+    pub fn wait(&mut self, wait: Duration) {
+        let Some(humans) = self.humans.as_ref() else {
+            std::thread::sleep(wait);
+            return;
+        };
+        let deadline = Instant::now() + wait;
+        let running = self.running.len() as i64;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(ticket) = humans.desk.next(left) else {
+                return;
+            };
+            let now = self.clock.now();
+            reply(
+                &humans.desk,
+                &humans.facts,
+                &mut self.conn,
+                ticket,
+                running,
+                now,
+            );
+            if left.is_zero() {
+                return;
+            }
+        }
+    }
+
+    /// Answer the actions already waiting, before a step reads the database.
+    fn answer_waiting(&mut self) {
+        let Some(humans) = self.humans.as_ref() else {
+            return;
+        };
+        let running = self.running.len() as i64;
+        while let Some(ticket) = humans.desk.next(Duration::ZERO) {
+            let now = self.clock.now();
+            reply(
+                &humans.desk,
+                &humans.facts,
+                &mut self.conn,
+                ticket,
+                running,
+                now,
+            );
+        }
+    }
+
+    /// Bring the screens' feed up to date after a step. A recorded stop or pause already
+    /// shows as `paused` (`EngineFacts::state`).
+    fn publish(&mut self) {
+        let Some(humans) = self.humans.as_mut() else {
+            return;
+        };
+        humans.facts.lease = humans.desk.board().lease_state();
+        // A feed that cannot be read now is brought up to date after the next step.
+        let _ = humans
+            .desk
+            .board()
+            .publish(&self.conn, &humans.facts, self.clock.now());
+    }
+
+    #[must_use]
+    pub fn active(&self) -> usize {
+        self.running.len()
+    }
+
+    /// Stop admitting work and finish collecting already issued claims.
+    pub fn request_stop(&mut self) {
+        self.stopping = true;
+    }
+
+    /// Whether the manager has stopped admitting work, after a stop request or an
+    /// error that [`Self::step`] does not recover from.
+    #[must_use]
+    pub fn stopping(&self) -> bool {
+        self.stopping
+    }
+
+    /// Collect every available completion and advance the next eligible card.
+    /// Call again after a short wait on Idle or Draining.
+    ///
+    /// # Errors
+    /// Every failed tick. Like the reference, a git, pin, candidate or commit failure
+    /// leaves the manager running: the card it concerned was already backed off or held,
+    /// so call again. An inconsistent completion, a changed installation or a store
+    /// error refuses further dispatch ([`Self::stopping`]); outstanding claims may still
+    /// be drained.
+    pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
+        self.answer_waiting();
+        let result = self.tick(judge);
+        if result.as_ref().is_err_and(|e| !recoverable(e)) {
+            self.stopping = true;
+        }
+        self.share_groups();
+        // Asked during the step: answered now, before an executable whose manager stopped
+        // ends and takes the socket with it.
+        self.answer_waiting();
+        self.publish();
+        result
+    }
+
+    fn tick(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
+        let now = self.clock.now();
+        let (stopped, pending) = {
+            // A full stop from the socket leaves its file and hands its ticket on under
+            // this lock: one recorded from its file here is answered after the tick.
+            let _file = self.humans.as_ref().map(|h| h.desk.board().stop_file());
+            (
+                record_stop(&self.paths, &mut self.conn, now),
+                runtime::pending_stop(&self.paths),
+            )
+        };
+        let full_stop = stopped.as_ref().is_ok_and(|&s| s) || pending;
+        self.stopping |= full_stop;
+        if full_stop {
+            // A full stop ends every worker before collecting completions, so an
+            // attempt aborted on the stop file is finished as superseded/stopped
+            // rather than counted as an infrastructure failure.
+            self.mark_full_stop();
+        }
+        self.stop_scoped()?;
+        let (mut changed, collect_stopped) = self.collect()?;
+        self.record_groups()?;
+        self.share_groups();
+        for id in self.pool.initialized() {
+            if self.running.contains_key(&id) {
+                self.places.gate.record_stable(&id, now);
+            }
+        }
+        let stopped = stopped? || collect_stopped;
+        write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
+            .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
+        if self.stopping {
+            return Ok(if self.running.is_empty() {
+                if stopped {
+                    let path = self.paths.stop_request();
+                    if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                Step::Stopped
+            } else {
+                Step::Draining
+            });
+        }
+        let paused = crate::control::paused(&self.conn)?;
+        let mut engine = step_engine(
+            &mut self.conn,
+            &self.repo,
+            &self.git,
+            &self.worktrees,
+            None,
+            self.clock,
+        );
+        engine.refresh_routes()?;
+        if !work::get_committing(engine.conn, Some(&self.repo))?.is_empty() {
+            changed |= engine.recover_merges()?.0;
+            if !work::get_committing(engine.conn, Some(&self.repo))?.is_empty() {
+                return Ok(Step::Idle);
+            }
+        }
+        changed |= engine.settle_goals(!paused, None)?;
+        // core.py runs the setup phase every tick. The engine is new each
+        // tick, so its setup state lives here between ticks.
+        engine.setup = std::mem::take(&mut self.setup);
+        if std::mem::take(&mut self.delays.source_due) {
+            engine.request_source_compare();
+        }
+        let setup = engine.setup_tick();
+        self.setup = std::mem::take(&mut engine.setup);
+        changed |= setup?;
+        changed |= engine.promote(None)?;
+        let mut cards = engine.cards()?;
+        cards.sort_by(|a, b| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        self.delays.later.retain(|_, deadline| *deadline > now);
+        self.sample(now)?;
+        // Local pytest and blind reviews are synchronous. Prioritize draining
+        // parallel workers over blocking their completion on a long check.
+        if self.running.is_empty() {
+            if self.resume(&cards, judge, paused)? {
+                return Ok(Step::Progress);
+            }
+        } else if cards.iter().any(|c| {
+            matches!(
+                c.state,
+                CardState::Checking
+                    | CardState::RedCheck
+                    | CardState::Judging
+                    | CardState::Queued
+                    | CardState::Merging
+            ) && !self.delays.later.contains_key(&c.id)
+        }) {
+            // Finish the current batch before admitting more. A steady
+            // backlog must not prevent a completed card from being reviewed.
+            return Ok(if changed { Step::Progress } else { Step::Idle });
+        }
+        if !paused && !runtime::pending_stop(&self.paths) && self.places.gate.may_decide(now) {
+            changed |= self.dispatch(&cards)?;
+            // A worker that reported its group at its start is known before the next step.
+            self.record_groups()?;
+            self.share_groups();
+        }
+        Ok(if changed { Step::Progress } else { Step::Idle })
+    }
+
+    fn record_groups(&mut self) -> Result<()> {
+        let groups: Vec<_> = self
+            .pool
+            .spawned()
+            .into_iter()
+            .filter(|(id, pgid)| *pgid > 1 && self.running.contains_key(id))
+            .collect();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        self.pgids.extend(groups.iter().cloned());
+        orch_store::write(&mut self.conn, |tx| {
+            groups
+                .iter()
+                .try_for_each(|(id, pgid)| work::set_attempt_pgid(tx, id, *pgid))
+        })?;
+        Ok(())
+    }
+
+    // §17.5: at stage 3, shed one attempt every 20 s. It is stopped like a full stop,
+    // but its card is ready again and the attempt does not count.
+    fn sample(&mut self, now: f64) -> Result<()> {
+        let measured: BTreeMap<_, _> = self.pool.measurements().into_iter().collect();
+        let reservations = self
+            .running
+            .iter()
+            .map(|(id, running)| Reservation {
+                attempt_id: id.clone(),
+                expected_peak: running.peak,
+                current: measured.get(id).copied().unwrap_or(0).max(0),
+                memory_max: None,
+            })
+            .collect::<Vec<_>>();
+        let Some(state) = self.places.sample(now, &reservations).cloned() else {
+            return Ok(());
+        };
+        if !state.shed_now {
+            return Ok(());
+        }
+        let candidates: Vec<_> = self
+            .running
+            .iter()
+            .filter(|(_, r)| !r.claim.stop_requested())
+            .map(|(id, r)| ShedCandidate {
+                attempt_id: id.clone(),
+                started_at: r.claim.inputs.started_at,
+                priority: 0,
+                recent_progress: 0.0,
+                duplicate_suspect: false,
+                merging: false,
+                judge: false,
+                broker_action: false,
+                commander: false,
+            })
+            .collect();
+        let Some(victim) = pick_victim(&candidates) else {
+            return Ok(());
+        };
+        let id = victim.attempt_id.clone();
+        let running = &self.running[&id];
+        running.claim.request_stop(StopKind::Shed);
+        self.pool.cancel(&id);
+        self.places.record_shed(now);
+        let card = running.claim.work().card.id.clone();
+        let reasons: Vec<_> = state
+            .reasons
+            .iter()
+            .map(super::places::reason)
+            .take(5)
+            .collect();
+        orch_store::write(&mut self.conn, |tx| {
+            super::engine::event(
+                tx,
+                "shed",
+                crate::events::Level::Warn,
+                &[("attempt", &id), ("card", &card), ("host", "mac")],
+                serde_json::json!({"stage": state.stage, "reasons": reasons}),
+                now,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// §11.2: a person's card, offering or vendor stop ends the running attempts it names, as
+    /// a full stop ends them all. The stop is in the store once it was answered.
+    fn stop_scoped(&mut self) -> Result<()> {
+        if self.running.is_empty() {
+            return Ok(());
+        }
+        let stops = read::active_stops(&self.conn)?;
+        for (id, running) in &self.running {
+            if running.claim.stop_requested() {
+                continue;
+            }
+            let job = running.claim.work();
+            let named = stops.iter().any(|s| {
+                let target = s.target.as_deref();
+                match s.scope.as_str() {
+                    "card" => target == Some(job.card.id.as_str()),
+                    "offering" => target == Some(job.offering.id.as_str()),
+                    "vendor" => target == Some(job.offering.model_vendor.as_str()),
+                    _ => false,
+                }
+            });
+            if named {
+                running.claim.request_stop(StopKind::Scoped);
+                self.pool.cancel(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_full_stop(&mut self) {
+        for (id, running) in &self.running {
+            if running.claim.stop_kind() != Some(StopKind::All) {
+                running.claim.request_stop(StopKind::All);
+                self.pool.cancel(id);
+            }
+        }
+    }
+
+    fn collect(&mut self) -> Result<(bool, bool)> {
+        let mut changed = false;
+        let mut recorded_stop = false;
+        let mut first_error = None;
+        while let Some(done) = self.pool.try_join() {
+            // A stop file may arrive while draining completions; persist it and
+            // mark every running claim before applying an abort as infra.
+            if !self.stopping && runtime::pending_stop(&self.paths) {
+                match record_stop(&self.paths, &mut self.conn, self.clock.now()) {
+                    Ok(true) => {
+                        self.stopping = true;
+                        recorded_stop = true;
+                        self.mark_full_stop();
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
+            // A completed earlier generation cannot consume a current claim.
+            let Some(running) = self.running.remove(&done.attempt_id) else {
+                continue;
+            };
+            self.places.gate.record_ended(&done.attempt_id);
+            let job = running.claim.work();
+            if job.card.id != done.card_id || job.offering.id != done.offering_id {
+                first_error.get_or_insert(Error::Invalid("worker completion identity mismatch"));
+                continue;
+            }
+            match self.finish(&running, done.result) {
+                Ok(()) => changed = true,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        first_error.map_or(Ok((changed, recorded_stop)), Err)
+    }
+
+    fn finish(&mut self, running: &Running, result: WorkResult) -> Result<()> {
+        step_engine(
+            &mut self.conn,
+            &self.repo,
+            &self.git,
+            &self.worktrees,
+            Some(&running.config),
+            self.clock,
+        )
+        .finish_claim(&running.claim, result)
+    }
+
+    fn resume(&mut self, cards: &[Card], judge: &mut dyn LiveJudge, paused: bool) -> Result<bool> {
+        for card in cards {
+            let previous = match card.state {
+                CardState::Checking | CardState::RedCheck => Turn::Checking,
+                CardState::Judging if !paused => Turn::Judging,
+                CardState::Queued | CardState::Merging if !paused => Turn::Queued,
+                _ => continue,
+            };
+            if self.delays.later.contains_key(&card.id)
+                || (previous == Turn::Queued
+                    && self
+                        .delays
+                        .probe_after
+                        .is_some_and(|at| self.clock.now() < at))
+                || !self.eligible(card)?
+            {
+                continue;
+            }
+            let attempt = read::list_attempts_for_card(&self.conn, &card.id)?
+                .pop()
+                .ok_or(Error::Invalid("missing saved worker attempt"))?;
+            let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            self.places.set_mode(config.mode);
+            runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+            let mut answering = self.humans.as_ref().map(|h| Answering {
+                desk: &h.desk,
+                facts: &h.facts,
+                clock: self.clock,
+                running: 0,
+            });
+            let turn = runtime::advance(
+                PhaseContext {
+                    paths: &self.paths,
+                    conn: &mut self.conn,
+                    canonical: &self.git,
+                    clock: self.clock,
+                },
+                card,
+                &attempt.id,
+                Some(&self.python),
+                Some(ReviewMode::Resident {
+                    judge,
+                    places: &mut self.places,
+                    delays: &mut self.delays,
+                    pump: answering.as_mut().map(|a| a as &mut dyn Pump),
+                }),
+            )?;
+            if turn != previous && turn != Turn::Idle {
+                return Ok(true);
+            }
+            // Unsupported criteria and temporary verifier failures leave the
+            // original result in place. Do not spin or starve independent work.
+            let delay = if turn == Turn::Judging { 60.0 } else { 10.0 };
+            self.delays
+                .later
+                .entry(card.id.clone())
+                .or_insert(self.clock.now() + delay);
+        }
+        Ok(false)
+    }
+
+    fn eligible(&self, c: &Card) -> Result<bool> {
+        Ok(!runtime::pending_stop(&self.paths)
+            && !read::active_stops(&self.conn)?.iter().any(|s| {
+                s.scope == "all" || (s.scope == "card" && s.target.as_deref() == Some(&c.id))
+            })
+            && read::get_goal(&self.conn, &c.goal_id)?
+                .is_some_and(|g| g.state == "active" && g.repo_id == self.repo)
+            && work::get_card_retry(&self.conn, &c.id)?
+                .is_none_or(|r| r.not_before <= self.clock.now()))
+    }
+
+    fn ready(&mut self, config: &Config) -> Result<bool> {
+        let runner = runtime::runner(&self.paths, &self.python)?;
+        let Some(full) = runtime::full_test(&self.conn, &self.repo)? else {
+            return Ok(true);
+        };
+        let input = Baseline {
+            tree: self.git.tree_of(crate::mergeq::MAIN_REF)?,
+            environment: runner.identity().to_owned(),
+            policy: config.snapshot.hash.clone(),
+            full,
+        };
+        if self.baseline.as_ref() == Some(&input) {
+            return Ok(true);
+        }
+        // People are answered during the baseline run too. Workers may be running: a stop
+        // answered now reaches them at the next step.
+        let mut answering = self.humans.as_ref().map(|h| Answering {
+            desk: &h.desk,
+            facts: &h.facts,
+            clock: self.clock,
+            running: self.running.len() as i64,
+        });
+        let git = &self.git;
+        let usable = super::ports::aside(
+            answering.as_mut().map(|a| a as &mut dyn Pump),
+            &mut self.conn,
+            || {
+                runner
+                    .run(git, &input.tree, &input.full, true)
+                    .is_ok_and(|run| run.usable_baseline())
+            },
+        );
+        if !usable || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree {
+            return Ok(false);
+        }
+        self.baseline = Some(input);
+        Ok(true)
+    }
+
+    fn dispatch(&mut self, cards: &[Card]) -> Result<bool> {
+        let now = self.clock.now();
+        if self.baseline_retry.is_some_and(|until| now < until) {
+            return Ok(false);
+        }
+        self.binding_retry.retain(|_, until| now < *until);
+        let mut checked = false;
+        for card in cards.iter().filter(|c| c.state == CardState::Ready) {
+            if self.delays.later.contains_key(&card.id)
+                || !self.eligible(card)?
+                || !rules::deps_ready(card, cards)
+            {
+                continue;
+            }
+            let mut config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            config
+                .workers
+                .retain(|o| !self.binding_retry.contains_key(&o.id));
+            if config.workers.is_empty() {
+                continue;
+            }
+            let policy = config
+                .snapshot
+                .files
+                .get("policy.toml")
+                .map_or("", String::as_str);
+            if card.spec.kind == CardKind::Build
+                && backpressure::blocked(&self.conn, &self.repo, policy) != Some(false)
+            {
+                continue;
+            }
+            if !checked {
+                runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+                if !self.ready(&config)? {
+                    self.baseline_retry = Some(self.clock.now() + 30.0);
+                    return Ok(false);
+                }
+                self.baseline_retry = None;
+                checked = true;
+            }
+            runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+            self.places.set_mode(config.mode);
+            self.sample(self.clock.now())?;
+            let mut engine = step_engine(
+                &mut self.conn,
+                &self.repo,
+                &self.git,
+                &self.worktrees,
+                Some(&config),
+                self.clock,
+            );
+            engine.admission = Some(&mut self.places);
+            let mut bound = None;
+            let mut unavailable = None;
+            let claim = engine.claim_worker(&self.git, &card.id, |route| {
+                if runtime::pending_stop(&self.paths) {
+                    return false;
+                }
+                match self.pool.bind(&card.id, route) {
+                    Ok(seat) => bound = seat,
+                    Err(failure) => unavailable = Some((failure, route.clone())),
+                }
+                bound.is_some() && !runtime::pending_stop(&self.paths)
+            })?;
+            if let Some((failure, route)) = unavailable {
+                let now = self.clock.now();
+                let (reason, delay) = match failure {
+                    WorkerFailure::LoginRequired => ("worker login required", 60.0),
+                    WorkerFailure::Drift => ("worker binding unavailable", 60.0),
+                    _ => ("temporary worker binding failure", 30.0),
+                };
+                // A missing local adapter must not keep winning the ladder
+                // or permanently disable routes used by another installation.
+                self.binding_retry.insert(route.id.clone(), now + delay);
+                orch_store::write(&mut self.conn, |tx| {
+                    if matches!(
+                        failure,
+                        WorkerFailure::LimitReached | WorkerFailure::LimitUntil(_)
+                    ) {
+                        failure.apply_route(tx, &route, config.workers.iter(), now)?;
+                    }
+                    super::engine::event(
+                        tx,
+                        "admission_blocked",
+                        crate::events::Level::Warn,
+                        &[("host", "mac")],
+                        serde_json::json!({"reasons":[reason]}),
+                        now,
+                    )
+                })?;
+            }
+            let Some(claim) = claim else { continue };
+            let claim = Arc::new(claim);
+            let job = claim.work();
+            let id = job.attempt_id.to_owned();
+            let peak = prior_peak(&job.offering.harness, card.spec.kind, None, None);
+            let running = Running {
+                claim,
+                config,
+                peak,
+            };
+            self.places.gate.record_admit(&id, self.clock.now());
+            let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;
+            match self.pool.start(seat, Arc::clone(&running.claim)) {
+                Ok(()) => {
+                    self.running.insert(id, running);
+                }
+                Err(WorkerFailure::Transient) if runtime::pending_stop(&self.paths) => {
+                    self.places.gate.record_ended(&id);
+                    if record_stop(&self.paths, &mut self.conn, self.clock.now())? {
+                        self.stopping = true;
+                        self.mark_full_stop();
+                    }
+                    running.claim.request_stop(StopKind::All);
+                    self.finish(&running, WorkResult::Stopped { tree: None })?;
+                }
+                Err(failure) => {
+                    self.places.gate.record_ended(&id);
+                    self.finish(&running, WorkResult::Infra(failure))?;
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+/// A tick failure that concerns one card's git work, which the next tick retries or has
+/// already held, rather than the manager's own state.
+fn recoverable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Git(_) | Error::Pin(_) | Error::Candidate(_) | Error::Commit(_)
+    )
+}
+
+/// The engine for one resident step. It never runs a worker itself: workers are
+/// claimed and finished here, and each keeps its work under `worktrees`. With a
+/// policy snapshot it uses that snapshot's worker and verifier routes.
+fn step_engine<'a>(
+    conn: &'a mut Connection,
+    repo: &'a str,
+    git: &'a Canonical,
+    worktrees: &'a Path,
+    config: Option<&'a Config>,
+    clock: &'a dyn Clock,
+) -> Engine<'a> {
+    let (workers, verifiers) = config.map_or((&[][..], &[][..]), |c| {
+        (c.workers.as_slice(), c.verifiers.as_slice())
+    });
+    let mut engine =
+        Engine::for_phase(conn, repo, git, workers, None, clock).with_verifiers(verifiers);
+    engine.worktrees = Some(worktrees);
+    engine
+}

@@ -82,6 +82,8 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 
 **R3. 작업 스레드가 보내는 것은 클로저가 아니라 타입 있는 메시지.** Python은 작업 스레드가 `post(callback)`으로 메인 스레드에서 돌 클로저를 보낸다. Rust에서는 `enum Inbox { AttemptEnded, JudgeEnded, CheckEnded, CliFollow, AgyLogin, Human { request, reply } … }`를 `std::sync::mpsc`로 보낸다. DB를 쓰는 것은 여전히 메인 스레드 하나다(§2.2). 메인 루프는 `recv_timeout(tick_s)`로 기다려 새 메시지가 오면 1초를 기다리지 않고 곧바로 깨어나며, 오래 걸리는 I/O(git, 하위 프로세스, 모델 호출)는 절대 메인 스레드에서 직접 돌리지 않고 작업 스레드로 넘긴다. 그래야 `orch stop` 요청이 느린 `tick()` 뒤에 밀리지 않는다(§31 I3). 받은 메시지와 시계만 있으면 한 세션을 그대로 다시 돌릴 수 있어, 나중에 기록·재생 디버깅을 붙일 자리가 생긴다.
 
+지금 판(S5b 2-alpha α09, `human::handler`): 사람용 소켓의 `snapshot` 질의와 구독은 소켓 스레드가 답한다. 관리 프로그램 스레드가 걸음마다 올려 두는 `Board`(O4의 이벤트 피드와 화면 임대 하나)를 읽을 뿐 DB에는 손대지 않는다. 액션은 `Inbox::Human`으로 관리 프로그램 스레드에 넘기고 답을 4초(`HUMAN_TIMEOUT_S`), 정지는 2초(`STOP_ANSWER_S`)까지 기다린다. 그동안 시작하지 못한 액션은 거둬들이고 `busy`로 답하므로, 다시 보내도 두 번 돌지 않는다. 이미 시작한 액션은 끝까지 기다린다. 전체 정지는 소켓 스레드가 정지 요청 파일부터 남기고 넘긴다. 돌고 있는 작업자와 검증기가 그 파일을 곧바로 보고, 관리 프로그램이 제때 답하지 못해도 `accepted`로 답한다(참조의 `_stop_off_main`). 관리 프로그램 스레드는 걸음 시작과 걸음 사이(`Resident::wait`)에 받은 액션을 처리한다. 로컬 검사(`checks.run`), 병합 재검사, 검증기 호출(`try_judge`)은 보조 스레드에서 돌리고, 그동안 관리 프로그램 스레드는 같은 연결로 액션을 처리한다(`ports::aside`, `Pump`). 그래서 DB를 쓰는 스레드는 여전히 하나다. 위 `Inbox`의 작업 결과 메시지(`AttemptEnded` 등)는 아직 없고, 작업자 완료는 지금처럼 `Pool::try_join`으로 걷는다. git 호출은 아직 관리 프로그램 스레드에서 돈다. 실행 파일이 소켓을 열고(`Resident::serve_humans`) 걸음 사이에 `wait`를 부르는 연결은 `crates/orch`의 공용 PR로 따로 올린다.
+
 **R4. 주입하던 함수는 trait으로.** Python은 `footprint`, `peer_check`, `awake`, `identity`, 시계를 호출 가능한 값으로 넣는다. Rust에서는 `Clock`, `Measure`, `Spawner`, `Git` trait과 계약에 이미 있는 플랫폼 trait(§27.11)을 쓴다. 시험은 가짜 구현으로 돌고, 진짜 `claude`·`codex`·`agy`는 부르지 않는다.
 
 **R5. 엔진은 한국어 문장을 만들지 않는다.** Python 엔진은 `text_ko`, `MSG_LOCKED`, "메모리 압박으로 덜어냄" 같은 화면 문장을 직접 만든다. v5 계약에서 엔진은 문구 키와 인자(`MessageRef`, `DisplayText`)만 보내고 글은 TUI가 로케일로 만든다. 엔진 로그는 영어다. "엔진 소스에 한글 리터럴 없음"은 사람이 기억할 규칙이 아니라 검사로 둔다(DESIGN §0): 엔진 쪽 크레이트(`orch-engine`, `orch-store`, `orch-adapter-claude`, `orch-adapter-agy`, `orch-client`)의 비테스트 `src/` 코드(`#[cfg(test)]` 모듈 제외)에 한글 문자열 리터럴이 있으면 실패하는 시험을 S2에 넣는다(한글 경로 NFC/NFD나 `DisplayText` 시험 픽스처는 `tests/`나 `#[cfg(test)]`에 둔다. V3 DDL의 `notices.text_ko` 열 이름은 기존 DB 호환으로만 남기고 Rust 엔진은 쓰지 않는다).
@@ -108,7 +110,11 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 
 **O4. 스냅숏과 이벤트는 쓰는 자리에서 낸다.** `Snapshot`은 O3의 투영에서 만들고, `UxEvent`는 DB에 쓰는 같은 트랜잭션 커밋 직후에 낸다(시간 경과로 바뀌는 `limit_upsert`·`countdown`·임대 만료 이벤트도 틱에서 낸다). 그래서 `seq`는 커밋 순서와 같게 오르고, DB를 주기적으로 비교해 변화를 찾지 않는다. 최근 1,000개 이벤트를 링 버퍼에 두고 넘치면 `resync_required`를 보낸다(§27.6). 구독자는 메모리 큐에서 이벤트를 받고, 5초마다 오는 `ux_lease`는 DB를 건드리지 않는다. 이벤트 누락 여부는 §27.6의 리듀서 일치 시험("스냅숏 N + 그 뒤 이벤트 = 새로 받은 스냅숏")으로 막는다.
 
+지금 판(S5b 2-alpha α08b, `uxview::Feed`): 쓰기 한 번마다가 아니라 관리 프로그램의 한 걸음(틱, 카드 파일, 사람의 액션)이 끝날 때마다 `refresh`가 지난 스냅숏과 새 스냅숏의 차이를 이벤트로 낸다. 이 연결의 새 쓰기(`Connection::total_changes`)도, 다른 연결의 커밋(`PRAGMA data_version`)도 없고 관리 프로그램의 사실과 날짜가 같으면 표를 읽지 않고 끝난다. 새 스냅숏은 아직 DB에서 만들고(O3의 메모리 투영은 아직 없음), 낸 이벤트를 계약의 리듀서로 지난 스냅숏에 적용해 새 스냅숏과 같은지 매번 확인한 뒤 보낸다. 같지 않거나 이벤트로 나를 수 없는 변화(목표가 빠짐 등)면 `resync_required` 하나를 보낸다. 투영이 생기면 `refresh` 안에서 DB 읽기만 바꾼다.
+
 **O5. git 호출 수를 먼저 센다.** git은 계속 CLI로 부른다. `gitops.py`는 의도적으로 사람의 시스템·전역 설정과 훅을 끈 채(`GIT_CONFIG_NOSYSTEM=1`, `core.hooksPath=/dev/null`, `fsmonitor=false`) plumbing 명령만 실행하며, `merge-tree --write-tree`·`patch-id --verbatim`·`update-ref` CAS·`fast-import`·reftable 등 git 2.38+ 동작과 `orch-mergeq-model`이 검증한 CAS 의미를 그대로 지키려면 `git` CLI를 유지하는 편이 안전하다. libgit2나 gix를 들이면 큰 의존성과 함께 모델이 보지 않는 두 번째 ref·잠금·병합 구현이 생긴다. Python은 이미 `cat-file --batch`/`--batch-check`와 일부 `update-ref --stdin`을 쓰지만 `cat-file -e`/`-s`와 단발 `update-ref`가 남아 있으므로, 시도 한 번·병합 한 번의 호출 수를 가짜 `Git`으로 먼저 센 뒤에 줄인다. 단, `orch-mergeq`의 단일 ref CAS `update-ref`는 `Swapped`/`Lost`/`Failed` 판정 의미를 흐리지 않게 배치 트랜잭션과 섞지 않는다. `Git` trait 뒤에 두어 나중에 구현을 바꿀 수 있게 한다.
+
+첫 측정(2026-12-12, git 2.43, Python 3.13): `tests/measure/git_calls.py`로 `tests/test_manager_flow.py`의 두 시험을 재면 카드 둘인 목표가 git 391번, 카드 다섯인 목표가 896번(세 번 재어 894~896)이다. 둘의 차이를 3으로 나눈 약 167번이 첫 시도에 통과하는 카드 하나의 몫이다. 가장 큰 덩어리는 `rev-parse`(896번 중 374번)이고, 그중 328번은 40자 객체 id 28개에 `^{tree}`·`^{commit}`을 거듭 묻는 호출이다. 객체 id가 가리키는 트리는 바뀌지 않으므로 `Canonical` 하나 안에서 이 답을 기억하면 약 3분의 1이 준다(`reclaim`이 객체를 지울 수 있으니 그 뒤에는 기억을 비운다). 다음은 `cat-file -s`(37번)와 단발 `cat-file blob`(39번)을 이미 있는 `--batch` 하나로 모으는 것이다. 둘 다 S5에서 시도·병합 흐름을 옮긴 뒤 Rust 쪽 가짜 `Git`으로 다시 세어 이 표를 고친다.
 
 **O6. 작업자 출력 읽기.** Python은 자식 프로세스마다 stdout·stderr·stdin 스레드 셋을 둔다. 동시 작업자가 수십 개라 Rust에서도 같은 스레드 구조로 충분하다. 다른 점은 둘이다. 줄을 읽을 때 단순 `BufRead::read_until`은 개행 없는 거대한 줄에서 메모리를 제한하지 못하므로, `Read::take(MAX_LINE_BYTES + 1)`(또는 고정 버퍼 청크 읽기)으로 한 줄 상한을 강제하고 상한을 넘긴 나머지는 다음 개행까지 버리며 잘림을 표시한다. Claude stream-json은 필요한 칸만 읽는 구조체로 해석하고 모르는 종류는 `Unknown`으로 넘기되, JSON 문자열에 이스케이프(`\n`, `\"`)가 흔하므로 텍스트 필드는 `&str` 대신 `Cow<'a, str>`(또는 `String`)을 쓴다. 작업자 수가 늘어 스레드 수가 문제로 재어지면 그때 poll 루프 하나로 바꾼다.
 
@@ -119,7 +125,7 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 | O1 status 시동 | import 108ms, 실행 0.12초 이상 | 중앙값 20ms 미만 | 20회 실행 중앙값 |
 | O2 측정 샘플 | 샘플마다 프로세스 2~3개 | 프로세스 0개 | 샘플 지연 p50·p99 |
 | O3 틱 비용 | 미측정 | 첫 측정 뒤 | 틱 시간, 틱당 SQL 수 |
-| O5 git 호출 | 미측정 | 첫 측정 뒤 | 시도·병합당 git 프로세스 수 |
+| O5 git 호출 | 첫 시도에 통과하는 카드 하나에 약 167번(시도 39, 검사 68, 판정 13, 병합 47) | 첫 측정 뒤 | 시도·병합당 git 프로세스 수(`tests/measure/git_calls.py`) |
 | O7 상주 메모리 | 미측정 | 첫 측정 뒤 | 대기·작업 N개 RSS |
 
 ## 5. 외부 의존성 (S0a의 `c/` PR로 선언)
@@ -140,14 +146,27 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 | `tempfile` | `tempfile` | `orch-engine`, `orch-store`(dev), 어댑터 | `detect`·`cliver`·`gitops`·`runners` 임시 폴더와 전 크레이트 시험 |
 | `threading`, `queue`, `select`, `socket` | 표준 라이브러리 | `orch-engine`, `orch-client` | |
 | `secrets`, `uuid`, `datetime`, `shlex`, `configparser`, `difflib` | 표준 라이브러리·작은 자체 구현 | `orch-engine`, 어댑터 | `/dev/urandom`으로 토큰·UUIDv4, RFC3339 시각 변환, POSIX 셸 분리, pytest INI, 정책 unified diff. 별도 크레이트 없이 두어 `a2`에서 `Cargo.lock`이 바뀌지 않게 한다 |
-| `ast`, `tokenize` | 미정 | `orch-engine` | 6절 질문 1 |
+| `ast`, `tokenize` | `ruff_python_parser`·`ruff_python_ast`·`ruff_text_size` 0.0.24, `unicode-ident` | `orch-engine` | 6절 질문 1의 (가). 파이썬을 띄우지 않는다. 문법·식별자·표준 라이브러리 목록·코덱 표는 3.13에 맞춘다(`manager/python/`) |
 
 ## 6. 열린 질문
 
 1. **대상 저장소의 Python 소스 분석.** `checks/static.py`(1,354줄)와 `acceptance.py`는 사람 저장소의 Python 파일을 `ast`·`tokenize`로 해석한다. 선택지는 셋이다. (가) crates.io의 Python 해석기 크레이트: 새 문법에서 Python과 어긋날 위험이 있다. (나) 변경된 파일에 `.py`가 있을 때만 대상 저장소의 `python3`를 `-I -S`로 한 번 띄워(파일마다 띄우지 않고 stdin 배치 처리, 시간 제한·프로세스 그룹 종료) 엔진이 싣고 다니는 작은 검사 스크립트로 `ast`·`tokenize`를 돌린다: `ast`·PEP 263 인코딩 의미가 정확히 같고, Python 판이 이미 'R2의 Python이 관리 프로그램 것보다 새로우면 해석 못 함'(`python_unparsable`)을 걱정한 문제가 줄어든다. 저장소 코드는 실행하지 않지만 `-I -S`가 빠지면 가상 환경의 `.pth`가 돌 수 있으므로 이것을 시험으로 막고, Python 저장소인데 `python3`가 없으면 통과시키지 않고 `python_unparsable`로 실패한다(§27.8 '못 돌림 ≠ 통과'). (다) tree-sitter-python: C 빌드가 붙는다. S3에서 정하며 (나)를 먼저 검토한다.
+   - 2026-12-14 (나)로 정했다(PR #88). 비실행 단계는 검사마다 운영자 `python3`를 개인 복사 폴더에서 `-I -S -B -c`로 한 번 띄워 `static.scan`처럼 파일 전체를 해석하고 추가된 줄의 결과만 남긴다. 참조와 일부러 다른 점: 관리 프로그램이 아닌 운영자 Python의 문법 판과 `stdlib_module_names`를 쓴다. 색인용 다른 `.py`가 64 MiB를 넘으면 읽지 못한 것으로 본다. 로컬 Python이 없거나 Rust의 인코딩 선언 해석이 Python과 다르면 실패로 내지 않고 대기(Pending)로 둔다. 줄 규칙 실패가 이미 있어도 AST 검사를 돌려 실패 수가 참조와 같다.
+   - 2026-12-14 다시 정해 (가)로 바꿨다. AGENTS.md의 '새 코드는 전부 Rust'(2026-12-09 소유자 결정)에 맞추려는 것이며, 소유자가 `ruff_python_parser`를 골랐다. 의존성 추가는 별도 `c/` PR(#130)로 올렸다. 이제 엔진은 어디서도 Python을 띄우지 않고, `manager/python_checks.py`는 지웠다. Rust 판(`manager/python/`)은 얼린 참조 `checks/static.py` 333–1186행과 `pipeline.repo_module_names`를 옮긴 것이며 한국어 메시지는 키로 바꿨다. 줄 규칙 실패가 이미 있어도 AST 검사를 돌려 실패 수가 참조와 같고, `.py` 변경도 검사가 끝까지 완료된다.
+   - 참조와 일부러 다른 점:
+     - 문법: ruff가 받는 3.14 문법(t-string 등)도 해석된 것으로 본다. `<>`(FLUFL)는 거절한다. 괄호 중첩은 200단, f-string 안 괄호는 199단, 들여쓰기는 99단까지 받아 CPython과 같지만, 그 밖의 깊이 한도는 CPython의 재귀 한도 대신 문법 깊이 10,000으로 어림한다.
+     - 인코딩: UTF-8(BOM 포함), Latin-1, ASCII만 직접 푼다. 다른 PEP 263 선언이 있는 파일은 가로채기 파일을 포함해 모두 `python_unparsable`로 낸다. 코덱 별칭과 표준 라이브러리 모듈 이름은 CPython 3.13 표를 고정해 싣는다(`python/tables.rs`).
+     - 식별자: `unicode-ident`에서 유니코드 15.1 뒤에 들어온 문자 87구간을 빼서, 모든 코드포인트에서 Python 3.13의 `str.isidentifier`와 같다(시험이 개수를 센다). `Cargo.lock`이 `unicode-ident`를 올리면 이 표를 다시 만든다.
+     - 깊은 속성 사슬: 참조의 재귀 `_chain`·`_dotted`는 `RecursionError`로 죽지만 Rust는 반복문이라 끝까지 본다.
+     - pytest 플러그인 모듈: 기준 시험 설정이 `-p`로 불러오는 모듈은 줄 규칙과 AST 검사 모두 가로채기 파일로 보고 제품 규칙(`tripwire`)을 걸지 않는다(PR #101). 참조의 `static.scan`은 플러그인 목록을 받지 않아 이런 파일에 `tripwire`를 내지만, `conftest.py` 같은 다른 가로채기 파일은 참조도 제품 규칙에서 뺀다. 가로채기 자체는 두 쪽 모두 `import_hijack`으로 낸다. `check_parity`의 플러그인 사례는 이 차이(`rust_drops`)만 빼고 비교한다.
+   - 확인: 시험 `check_parity`(참조 `nonexec_stage`와 같은 Git 트리로 비교)에 더해, 표준 라이브러리 등 1,391개 파일을 새 제품·시험·앱 모듈·편집으로 넣은 5,564건과, 규칙을 건드리는 조각을 끼운 변이본 5,564건(참조 발견 6,801건)에서 실패 목록이 개수까지 참조와 같았다.
 2. **P0 적합성·유료 시험 도구(`dev/`, 6,666줄).** CLI 동작을 보는 시험이라 언어와 상관없다. Python 판을 지울 때까지는 `orch-p0`를 그대로 쓰고, 지우는 PR 전에 `xtask`로 옮긴다([DESIGN.md](../../DESIGN.md) §28.1).
 3. **2026-12-07 점검에서 남은 소유자 결정 넷**(card_problem 보류의 unhold 거절, `blocked` 시도를 판정으로 보낼지, 단계 사다리 모양, 빈 후보의 수락 테스트만 병합)은 핵심 관리 루프 동작에 걸리므로 S5a 착수 전에 다시 꺼내 확정한다.
 4. **팀 B 합류 지점(S0b, S2b, S4).** `orch-harness`의 `WorkerAdapter` trait·정규화 이벤트(S0b)와 `orch-client`의 유닉스 소켓 전송·`ux_lease` 경계(S2b)는 `orch-adapter-codex`·`orch-tui` `EngineLink`와 맞물리므로 `c/` PR에서 팀 B와 먼저 맞춘다. S4 어댑터 이식 전에는 팀 B의 Python 판 실제 CLI 첫 실행 기록(결정 기록 4절 4번)을 받아 반영한다.
+5. **관리자 감시가 관리자를 알아보는 방법(`manager/watch.rs`).** `is_our_manager`는 `ps` 명령줄을 공백으로 나눈 결과가 실제 실행 형태(`PYTHON [옵션] -m orch.manager`, `orch __manager --resident-local REPO PYTHON`)와 정확히 맞을 때만 관리자로 본다(`tests/watch_parity.rs` GA-1~GA-3, PR #101). 두 가지가 남았다.
+   - 경로에 공백이 있으면 진짜 관리자도 알아보지 못한다. `ps`는 인자를 공백으로 이어 붙여 보여 주므로 `My Projects/.venv/bin/python` 같은 인터프리터, 그런 폴더에서 `cargo run`으로 띄운 `orch`, 공백이 든 `PYTHON` 인자는 원래 인자로 되돌릴 수 없다. 이때 감시는 "no live manager"로 판정해 신호를 보내지 않는다. 하트비트가 멈춘 관리자를 끝내지 못하니 launchd `KeepAlive`가 다시 띄워 주지도 않는다. 참조 구현은 이런 실행도 관리자로 봤다. uv가 관리하는 Python으로 만든 가상 환경은 `ps`에 가상 환경 경로가 그대로 찍혀 영향을 받고, Homebrew·Xcode 프레임워크 빌드와 그것으로 만든 가상 환경은 공백 없는 `Python.app` 경로가 찍혀 영향이 없다.
+   - 같은 사용자의 다른 진짜 관리자가 오래된 잠금의 pid를 다시 쓰면 구별하지 못한다. 다른 설치의 `python -m orch.manager`나 다른 저장소의 `orch __manager --resident-local R2 /abs/python`이 그렇다. 참조 구현도 같다.
+   - 고칠 방향은 둘이다. `ps` 대신 커널에서 인자를 하나씩 읽거나(macOS `sysctl` `KERN_PROCARGS2`, Linux `/proc/PID/cmdline`, 둘 다 NUL로 나뉜다), 프로세스 시작 시각을 잠금 파일 시각과 비교한다. 어느 쪽이든 `ProcRow`와 `peercheck`의 프로세스 표를 같이 고쳐야 한다. Rust 감시에는 아직 실제 `Runtime` 구현이 없으니 연결할 때 정하고, 그때까지는 모호하면 신호를 보내지 않는 쪽을 유지한다.
 
 ## 7. 검증
 

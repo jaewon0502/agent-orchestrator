@@ -1,0 +1,244 @@
+//! Synchronous boundaries of the manager. Implementations do not own the database.
+//! The worker and checker exchange git tree ids with the manager, never working directories.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::{gitops::Canonical, model::Card, router::Offering};
+
+#[derive(Clone, Copy)]
+pub struct Work<'a> {
+    pub git: &'a Canonical,
+    pub card: &'a Card,
+    pub cards: &'a [Card],
+    pub goal_prompt: &'a str,
+    pub full_test: Option<&'a crate::model::DoneCriterion>,
+    pub handoff: Option<&'a serde_json::Value>,
+    pub e2e_after_build: bool,
+    pub attempt_id: &'a str,
+    pub offering: &'a Offering,
+    pub effort: Option<&'a str>,
+    pub base_sha: &'a str,
+    /// Main with the build's own acceptance files. Checks always compare against this.
+    pub start_tree: &'a str,
+    /// Continue blocked work only when the original start tree still matches.
+    pub seed_tree: Option<&'a str>,
+    /// Set by the manager when it ends this attempt: a person's full stop or memory
+    /// shedding. Zero while the attempt may run.
+    pub stop: Option<&'a AtomicU8>,
+}
+
+impl Work<'_> {
+    /// Whether the manager ended this attempt (§11.2, §17.5).
+    #[must_use]
+    pub fn stop_requested(&self) -> bool {
+        self.stop
+            .is_some_and(|flag| flag.load(Ordering::Acquire) != 0)
+    }
+}
+
+/// The adapter reports categories only. Never store raw CLI diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerFailure {
+    Transient,
+    Timeout,
+    LoginRequired,
+    ModelUnavailable,
+    BillingBlocked,
+    Drift,
+    LimitReached,
+    /// Account-wide reset in seconds since the Unix epoch.
+    LimitUntil(i64),
+    /// A 429 with an affirmative quota probe. The manager counts prior
+    /// worker and judge refusals for this card before choosing the retry.
+    AgyQuotaLeft,
+    /// Explicit provider content refusal. Never counts as a task strike.
+    PolicyBlock,
+    Snapshot,
+    SensitiveOutput,
+    /// A judge's pass that cannot be shown to cover the whole change: the
+    /// prompt left out a file the judge did not read in the snapshot, or one
+    /// it could not name (DN-26).
+    Unverified,
+    /// A judge's PASS that lists a high finding contradicts itself (DN-08).
+    PassWithHigh,
+    /// Deterministic verifier failure (post-tool timeout, tool cap, runaway,
+    /// R0 refusal, or missing structured verdict): exclude the verifier route
+    /// for 15 minutes (`JUDGE_EXCLUDE_S`) instead of retrying every 60 seconds.
+    VerifierError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkResult {
+    /// A CLI turn, with validated status (if any) and independent usage evidence.
+    Collected(Box<super::cli::Collected>),
+    Succeeded {
+        tree: String,
+        served_model: Option<String>,
+    },
+    Blocked {
+        tree: Option<String>,
+        reason: String,
+    },
+    /// A counted task failure.
+    Failed(String),
+    /// A refusal or infrastructure failure never spends a task strike.
+    Infra(WorkerFailure),
+    /// The manager ended the turn (a full stop or memory shedding). The tree is the
+    /// final snapshot of the partial work, if one could be taken; the next attempt
+    /// continues from it.
+    Stopped { tree: Option<String> },
+}
+
+pub trait Worker {
+    /// The manager-owned directory for retained CLI attempts, if any.
+    fn worktree_root(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    fn run(&mut self, job: Work<'_>) -> WorkResult;
+}
+
+pub struct Check<'a> {
+    pub git: &'a Canonical,
+    pub card: &'a Card,
+    pub attempt_id: &'a str,
+    /// Main at the start of this attempt or recheck, before laying over the pin.
+    pub base_tree: &'a str,
+    pub pin: Option<&'a crate::acceptance::Pin>,
+    /// Red checks after an earlier build use main with this goal's builds undone.
+    pub red_base_tree: Option<&'a str>,
+    pub from_tree: &'a str,
+    pub tree: &'a str,
+    /// False for an attempt (including a test card's red check), true before a merge.
+    pub recheck: bool,
+    pub acceptance_paths: &'a [String],
+    pub test_ids: &'a [String],
+    pub required_test_ids: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckResult {
+    Pass,
+    Fail(String),
+    CardProblem(String),
+    Infra(String),
+}
+
+pub trait Checker {
+    fn check(&mut self, job: Check<'_>) -> CheckResult;
+}
+
+pub struct Review<'a> {
+    pub git: &'a Canonical,
+    pub card: &'a Card,
+    pub goal_prompt: &'a str,
+    pub attempt_id: &'a str,
+    pub offering: &'a Offering,
+    pub from_tree: &'a str,
+    pub tree: &'a str,
+    /// The exact patch being judged, with the build's pinned tests left out.
+    pub diff: &'a [u8],
+    /// The applied default rubric (control `rubrics/default.md`).
+    pub rubric: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub pass: bool,
+    pub served_model: Option<String>,
+}
+
+pub trait Judge {
+    fn judge(&mut self, job: Review<'_>) -> Verdict;
+}
+
+pub trait LiveJudge: Send {
+    /// Infrastructure failure is never a negative verdict.
+    ///
+    /// # Errors
+    /// The verifier failed to produce a trusted decision.
+    fn try_judge(&mut self, job: Review<'_>, check_summary: &str)
+    -> Result<Verdict, WorkerFailure>;
+
+    fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
+
+    /// The model usage of the run `try_judge` just made, for its ledger row (§12): what the
+    /// verifier reported when it answered, an answer or a measured turn that was then
+    /// refused included, and 0 tokens when its CLI was spawned but reported none, whether
+    /// or not its init passed.
+    /// `None` only for a run whose CLI was never spawned, never an earlier run's usage.
+    fn spend(&self) -> Option<super::cli::Usage> {
+        None
+    }
+}
+
+impl<T: Judge + Send + ?Sized> LiveJudge for T {
+    fn try_judge(
+        &mut self,
+        job: Review<'_>,
+        _check_summary: &str,
+    ) -> Result<Verdict, WorkerFailure> {
+        Ok(self.judge(job))
+    }
+}
+
+pub trait Clock {
+    /// Seconds since the Unix epoch.
+    fn now(&self) -> f64;
+}
+
+pub struct Ports<'a> {
+    pub worker: &'a mut dyn Worker,
+    pub checker: &'a mut dyn Checker,
+    pub judge: &'a mut dyn Judge,
+    pub clock: &'a dyn Clock,
+}
+
+/// Answers people while the manager thread waits for a check or a verifier (PORTING.md R3,
+/// decision 29 of the S5b plan): the slow part runs on a helper thread, the manager thread
+/// keeps the only database writer and serves the human inbox until it returns.
+pub trait Pump {
+    /// Before the slow part starts: show the screens the state it runs in.
+    fn begin(&mut self, conn: &mut orch_store::Connection);
+    /// Answer what arrives within `wait`, on `conn`. No transaction is open.
+    fn serve(&mut self, conn: &mut orch_store::Connection, wait: std::time::Duration);
+}
+
+/// How long the manager thread waits on its inbox between looks at the helper thread.
+const ASIDE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Runs `work` on a helper thread while `pump` answers people on this one; without a pump,
+/// or when no thread can be started, runs it here. A panic in `work` is this thread's.
+pub(super) fn aside<'p, T: Send>(
+    pump: Option<&mut (dyn Pump + 'p)>,
+    conn: &mut orch_store::Connection,
+    work: impl FnOnce() -> T + Send,
+) -> T {
+    let Some(pump) = pump else {
+        return work();
+    };
+    pump.begin(conn);
+    let slot = std::sync::Mutex::new(Some(work));
+    let take = || {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the work runs once")
+    };
+    std::thread::scope(|s| {
+        let helper = std::thread::Builder::new()
+            .name("orch-aside".into())
+            .spawn_scoped(s, || take()());
+        let Ok(helper) = helper else {
+            return take()();
+        };
+        while !helper.is_finished() {
+            pump.serve(conn, ASIDE_POLL);
+        }
+        helper
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}

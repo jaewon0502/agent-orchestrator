@@ -14,6 +14,14 @@ pub(crate) fn py_space(c: char) -> bool {
     c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
 }
 
+/// `text[:chars]`: the first `chars` characters, never cutting one.
+pub(crate) fn py_prefix(text: &str, chars: usize) -> &str {
+    match text.char_indices().nth(chars) {
+        Some((at, _)) => &text[..at],
+        None => text,
+    }
+}
+
 /// Python's `str.strip()`.
 pub(crate) fn py_strip(text: &str) -> &str {
     text.trim_matches(py_space)
@@ -171,6 +179,38 @@ pub(crate) fn py_fsum(values: impl IntoIterator<Item = f64>) -> f64 {
         total += c;
     }
     total
+}
+
+/// Python's `repr()` of a `str`, for messages that quote a value the way the reference
+/// does. Escapes follow Python for ASCII and Latin-1 (control characters, the no-break and
+/// soft hyphen); other characters are written as they are, where Python would escape the
+/// ones it does not count as printable.
+pub(crate) fn py_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c < ' ' || ('\x7f'..='\u{a0}').contains(&c) || c == '\u{ad}' => {
+                out.push_str(&format!("\\x{:02x}", u32::from(c)));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
 }
 
 #[cfg(test)]
