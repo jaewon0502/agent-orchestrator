@@ -8,10 +8,10 @@ mod rollout;
 mod run;
 mod worker;
 
-pub use launch::{LaunchSpec, Role};
+pub use launch::{LaunchSpec, LoginLease, Role};
 pub use output::{Report, UntrustedText, Usage};
 pub use rollout::Limit;
-pub use run::{Cancel, Stop};
+pub use run::{Cancel, Stop, install_turn_supervisor};
 pub use worker::CodexAdapter;
 
 /// No raw CLI diagnostics, model output, or local paths in error messages.
@@ -36,6 +36,12 @@ pub enum Failure {
 #[derive(Debug)]
 pub struct RunFailure {
     pub reason: Failure,
+    /// Counts parsed from stdout's `turn.completed` before refusal, for accounting
+    /// only. Never substitute rollout totals or infer that the answer was accepted.
+    /// A mid-stream refusal can race with stdout. Only a completion already
+    /// parsed when the refusal occurs counts, even if more output arrives
+    /// during shutdown. Later protocol errors do not erase the first counts.
+    pub usage: Option<Usage>,
     pub limits: Vec<Limit>,
     /// As on a successful report, a login probe alone does not attest the route.
     pub rollout_reports_chatgpt: bool,
@@ -45,6 +51,7 @@ impl From<Failure> for RunFailure {
     fn from(reason: Failure) -> Self {
         Self {
             reason,
+            usage: None,
             limits: Vec::new(),
             rollout_reports_chatgpt: false,
         }

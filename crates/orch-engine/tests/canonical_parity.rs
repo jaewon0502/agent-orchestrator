@@ -4,8 +4,9 @@
 //! `tests/parity/canonical_driver.py` builds a source repository with plumbing (fixed
 //! dates and names, so every object id is the same each run), runs a list of operations on
 //! its own side directory and prints each with the reference's answer. This test runs the
-//! same list, in order, on a side directory of its own next to it, and compares. A few
-//! checks of `Git::stream` that need no reference follow.
+//! same list, in order, on a side directory of its own next to it, and compares. An
+//! operation the driver marks with a `GA-n` id departs on purpose: [`PLANNED`] holds the
+//! Rust answer. A few checks of `Git::stream` that need no reference follow.
 //!
 //! Needs python3 3.12 or newer and git on PATH; the test fails rather than skips without
 //! them.
@@ -196,6 +197,16 @@ impl Side {
                 std::fs::remove_file(path("path"))?;
                 Value::Null
             }
+            "chmod" => {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = u32::try_from(a["mode"].as_u64().expect("mode")).expect("mode");
+                std::fs::set_permissions(path("path"), std::fs::Permissions::from_mode(mode))?;
+                Value::Null
+            }
+            "truncate" => {
+                std::fs::File::create(path("path"))?.set_len(a["size"].as_u64().expect("size"))?;
+                Value::Null
+            }
             "listdir" => {
                 let mut names: Vec<String> = std::fs::read_dir(path("path"))?
                     .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
@@ -374,6 +385,53 @@ fn is_oid(v: &Value) -> bool {
         .is_some_and(|t| t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The Rust answer of an operation that departs from the reference on purpose.
+enum Planned {
+    /// The reference's problems, then these.
+    More(&'static [&'static str]),
+    /// An OS error with this number (`None`: an error of the port's own, without one).
+    OsError(Option<i32>),
+}
+
+/// Planned departures of the canonical integrity check (§7.1). The driver marks each
+/// departing operation with its id; the Rust answer is asserted here, one line of reason.
+const PLANNED: &[(&str, &str, Planned)] = &[
+    (
+        "GA-1",
+        "a link in place of packed-refs would make git read refs from outside the repository",
+        Planned::More(&["packed-refs: unexpected symlink"]),
+    ),
+    (
+        "GA-2",
+        "a link in objects/info (a commit graph git trusts) would be read from outside",
+        Planned::More(&["objects/info: unexpected symlink commit-graph"]),
+    ),
+    (
+        "GA-3",
+        "a hooks directory that cannot be listed fails closed; os.walk passes over it",
+        Planned::OsError(Some(libc::EACCES)),
+    ),
+    (
+        "GA-4",
+        "a file over the 16 MiB fingerprint cap fails closed instead of being read whole",
+        Planned::OsError(None),
+    ),
+];
+
+fn planned(id: &str, want: &Value) -> Value {
+    let Some((_, _, rust)) = PLANNED.iter().find(|(g, _, _)| *g == id) else {
+        panic!("unknown planned departure {id}");
+    };
+    match rust {
+        Planned::More(extra) => {
+            let mut problems = want.as_array().expect("the reference's problems").clone();
+            problems.extend(extra.iter().map(|p| Value::from(*p)));
+            Value::Array(problems)
+        }
+        Planned::OsError(errno) => json!({"err": "OSError", "errno": errno}),
+    }
+}
+
 #[test]
 fn canonical_operations_match() {
     let reference = &*REFERENCE;
@@ -389,6 +447,7 @@ fn canonical_operations_match() {
     };
     let mut results: Vec<Value> = Vec::new();
     let mut seen: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut departed = Vec::new();
     for (k, o) in reference.ops.iter().enumerate() {
         let op = s(&o["op"]);
         let got = match side.resolve(&o["args"], &results) {
@@ -400,7 +459,10 @@ fn canonical_operations_match() {
         };
         let want = &o["want"];
         let ctx = || format!("operation {k}: {op} {}", o["args"]);
-        if o.get("fuzzy").is_some() {
+        if let Some(id) = o.get("ga").and_then(Value::as_str) {
+            assert_eq!(got, planned(id, want), "{} ({id})", ctx());
+            departed.push(id.to_owned());
+        } else if o.get("fuzzy").is_some() {
             assert!(is_oid(want) && is_oid(&got), "{}: {want} / {got}", ctx());
         } else if want.get("err").and_then(Value::as_str) == Some("OSError") {
             assert_eq!(got["err"], "OSError", "{}: {got}", ctx());
@@ -424,6 +486,15 @@ fn canonical_operations_match() {
     // Every operation of the list worked at least once.
     for (op, (ok, _)) in &seen {
         assert!(*ok > 0, "{op} never worked");
+    }
+    // Every planned departure ran; the driver leaves GA-3 out for root, who lists anything.
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    for (id, _, _) in PLANNED {
+        assert!(
+            departed.iter().any(|d| d == id) || (root && *id == "GA-3"),
+            "{id} never ran"
+        );
     }
     assert!(
         seen.len() >= 39,

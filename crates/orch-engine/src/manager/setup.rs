@@ -25,6 +25,20 @@ pub(super) struct Setup {
     source_due: bool,
 }
 
+impl Setup {
+    /// Setup checks that outlive one engine, as a resident manager needs.
+    pub(super) fn for_state(paths: &StatePaths) -> Self {
+        Self {
+            paths: Some(paths.clone()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn source_due(&self) -> bool {
+        self.source_due
+    }
+}
+
 impl Engine<'_> {
     /// Enable instruction-file warnings for the given manager state directory.
     #[must_use]

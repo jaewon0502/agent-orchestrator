@@ -1,5 +1,8 @@
 //! Screen 0 must never turn an unavailable or ambiguous folder into a start request.
-use orch_contract::{ActionParams, ActionRequest, Expect, FolderKind};
+#[path = "support/queries.rs"]
+mod queries;
+
+use orch_contract::{ActionParams, ActionRequest, ActionStatus, Expect, FolderKind};
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, LinkError};
 use serde_json::{Value, json};
@@ -11,6 +14,10 @@ fn connected(mock: MockEngine) -> EngineLink<MockEngine> {
 }
 
 fn with_queries(queries: Value) -> MockEngine {
+    scenario(queries, json!([]))
+}
+
+fn scenario(queries: Value, responses: Value) -> MockEngine {
     let snapshot = MockEngine::load("s0_plain_folder")
         .unwrap()
         .scenario_start();
@@ -19,6 +26,7 @@ fn with_queries(queries: Value) -> MockEngine {
             "about": "Folder query variations before phase0_start",
             "snapshot": snapshot,
             "queries": queries,
+            "responses": responses,
         })
         .to_string(),
     )
@@ -88,9 +96,55 @@ fn empty_and_git_only_forward_here() {
         }
         assert!(link.client_mut().requests().is_empty());
         let request = start("here");
-        // This synthetic scenario has no scripted reply. Check delivery only.
-        link.act(&request).unwrap();
+        // The unscripted Mock refusal must reach screen 0 without disconnecting it.
+        let reply = link.act(&request).unwrap();
+        assert_eq!(reply.status, ActionStatus::Rejected);
+        assert!(reply.error.is_some() && link.writable());
         assert_eq!(link.client_mut().requests(), &[request]);
+    }
+}
+
+fn start_reply(mut response: Value) -> EngineLink<MockEngine> {
+    response["request_id"] = json!("");
+    connected(scenario(
+        json!({"folder": folder("empty")}),
+        json!([{"match":{"action":"phase0_start"}, "response":response}]),
+    ))
+}
+
+#[test]
+fn screen_zero_accepts_a_new_goal_but_waits_for_its_events() {
+    for status in [ActionStatus::Accepted, ActionStatus::Done] {
+        for effects in [json!([]), json!([{"kind":"G", "id":"G1"}])] {
+            let mut link = start_reply(json!({
+                "status": status, "result": {"kind":"goal", "goal_id":"G1"}, "effects": effects
+            }));
+            assert_eq!(link.act(&start("here")).unwrap().status, status);
+            let snapshot = link.snapshot().unwrap();
+            assert!(snapshot.goals.is_empty() && snapshot.phase0.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_successful_start_must_name_one_valid_goal_and_no_other_effect() {
+    let result = json!({"kind":"goal", "goal_id":"G1"});
+    let goal = json!({"kind":"G", "id":"G1"});
+    let error = json!({"code":"refused", "message":{"key":"error.refused"}});
+    for status in [ActionStatus::Accepted, ActionStatus::Done] {
+        for reply in [
+            json!({"status":status}),
+            json!({"status":status, "result":{"kind":"workspace_path", "path":"."}}),
+            json!({"status":status, "result":{"kind":"goal", "goal_id":"R1"}}),
+            json!({"status":status, "result":{"kind":"goal", "goal_id":"G01"}}),
+            json!({"status":status, "result":result, "error":error}),
+            json!({"status":status, "result":result, "effects":[{"kind":"G", "id":"G2"}]}),
+            json!({"status":status, "result":result, "effects":[goal, goal]}),
+        ] {
+            let mut link = start_reply(reply);
+            assert_eq!(link.act(&start("here")), Err(LinkError::Protocol));
+            assert!(link.snapshot().is_none());
+        }
     }
 }
 
@@ -119,4 +173,16 @@ fn missing_or_malformed_queries_never_fall_back_to_here() {
         assert!(link.client_mut().requests().is_empty());
         assert!(link.snapshot().is_none());
     }
+}
+
+#[test]
+fn the_resident_engine_receives_the_screens_absolute_folder() {
+    let mut link = queries::record(with_queries(json!({"folder": folder("refused")})));
+    assert_eq!(link.act(&start("here")), Err(LinkError::InvalidAction));
+    let [(name, args)] = link.client_mut().sent.as_slice() else {
+        panic!("expected a single folder check");
+    };
+    assert_eq!(name, "folder");
+    let sent = std::path::Path::new(args["path"].as_str().unwrap());
+    assert!(sent.is_absolute() && sent == std::env::current_dir().unwrap());
 }
