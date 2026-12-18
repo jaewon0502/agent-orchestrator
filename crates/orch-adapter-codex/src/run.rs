@@ -1,6 +1,8 @@
 //! The status probe and one worker share the same exclusive login-home lease.
 use crate::{
-    Failure, LaunchSpec, Report, RunFailure, UntrustedText, launch::Prepared, output::Turn,
+    Failure, LaunchSpec, LoginLease, Report, RunFailure, UntrustedText,
+    launch::{Admission, Prepared},
+    output::Turn,
     rollout::Rollout,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -10,10 +12,24 @@ use rustix::process::{
 };
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+type TurnSupervisor = fn(Command, Duration) -> std::io::Result<Command>;
+static TURN_SUPERVISOR: OnceLock<TurnSupervisor> = OnceLock::new();
+
+/// Install the host's process wrapper before starting any turns. The wrapper
+/// receives the prepared command and the time left after login. The worker must
+/// stay in the wrapper's process group so shutdown signals reach both of them.
+/// Login probes are never wrapped. Returns false if the host already installed
+/// a wrapper.
+#[must_use]
+pub fn install_turn_supervisor(supervisor: TurnSupervisor) -> bool {
+    TURN_SUPERVISOR.set(supervisor).is_ok()
+}
 
 /// Cooperative cancellation shared between the engine and one run. A cancelled run is
 /// stopped like a timed-out one (see [`Stop`]) and reports [`Failure::Timeout`]: the
@@ -105,6 +121,48 @@ impl LaunchSpec<'_> {
         .map(Report::into_legacy)
     }
 
+    /// Consume an admission reservation. No second lock is acquired and a
+    /// different login directory is rejected before writing settings.
+    pub fn run_reserved<G>(
+        &self,
+        lease: LoginLease,
+        prompt: &str,
+        timeout: Duration,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report, RunFailure> {
+        self.run_reserved_controlled(
+            lease,
+            prompt,
+            timeout,
+            &Cancel::default(),
+            Stop::default(),
+            observe,
+        )
+        .map(Report::into_legacy)
+    }
+
+    /// Run a reserved R1 worker with the same feature restrictions as the harness.
+    /// Only inline JSON objects are accepted. The worker receives its own private
+    /// schema file after the login probe, and the prompt once on stdin followed by EOF.
+    pub fn run_reserved_worker<G>(
+        &self,
+        lease: LoginLease,
+        prompt: &str,
+        timeout: Duration,
+        schema: &str,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report, RunFailure> {
+        self.run_with_lease(
+            Admission::Worker { lease, schema },
+            prompt,
+            timeout,
+            &Cancel::default(),
+            Stop::default(),
+            observe,
+        )
+        .map(Report::into_legacy)
+    }
+
     /// [`Self::run_observed`] with a cancellation handle and an explicit stop policy.
     /// `orch stop` and replacement cancel through `cancel`; the observed process group
     /// id lets the engine record the attempt and clean up orphans after a restart.
@@ -119,6 +177,46 @@ impl LaunchSpec<'_> {
         stop: Stop,
         observe: impl FnOnce(u32) -> G,
     ) -> Result<Report<UntrustedText>, RunFailure> {
+        self.run_with_lease(
+            Admission::Standalone(None),
+            prompt,
+            timeout,
+            cancel,
+            stop,
+            observe,
+        )
+    }
+
+    /// Apply the same stop policy while holding a reservation from admission.
+    /// The lease is consumed even if the launch is refused or already cancelled.
+    pub fn run_reserved_controlled<G>(
+        &self,
+        lease: LoginLease,
+        prompt: &str,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
+        self.run_with_lease(
+            Admission::Standalone(Some(lease)),
+            prompt,
+            timeout,
+            cancel,
+            stop,
+            observe,
+        )
+    }
+
+    fn run_with_lease<G>(
+        &self,
+        admission: Admission<'_>,
+        prompt: &str,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
         let until = deadline(timeout)?;
         until
             .checked_add(stop.interrupt_grace)
@@ -127,36 +225,57 @@ impl LaunchSpec<'_> {
         if prompt.trim().is_empty() {
             return Err(Failure::InvalidLaunch.into());
         }
-        let launch = self.prepare()?;
+        if cancel.is_cancelled() || Instant::now() >= until {
+            return Err(Failure::Timeout.into());
+        }
+        let launch = self.prepare_with_lease(admission)?;
         login(&launch, until, cancel)?;
+        // Keep the directory alive until pump has stopped and reaped the group.
+        let (mut command, _schema_dir) = launch.worker()?;
+        if let Some(&supervise) = TURN_SUPERVISOR.get() {
+            let remaining = until.saturating_duration_since(Instant::now());
+            command = wrap_turn(command, remaining, cancel, supervise)?;
+        }
         let mut turn = Turn::default();
         let mut rollout = Rollout::starting_now();
         let control = Control {
             until,
             cancel,
             stop,
+            stderr_policy: StderrPolicy::Tail,
         };
-        let result = pump(
-            launch.worker(),
-            prompt.as_bytes(),
-            control,
-            observe,
-            |data, eof| {
-                // Empty non-final reads are periodic ticks, even before thread.started.
-                if data.is_empty() && !eof {
-                    launch.check_config()?;
-                }
-                turn.feed(data, eof)?;
-                if let Some(id) = turn.thread_id() {
-                    rollout.observe(&launch, id, eof)?;
-                }
-                Ok(())
-            },
-        );
-        let (exit, stderr) = result?;
-        launch.check_config()?;
+        let result = pump(command, prompt.as_bytes(), control, observe, |data, eof| {
+            // Empty non-final reads are periodic ticks, even before thread.started.
+            if data.is_empty() && !eof {
+                launch.check_config()?;
+            }
+            turn.feed(data, eof)?;
+            if let Some(id) = turn.thread_id() {
+                rollout.observe(&launch, id, eof)?;
+            }
+            Ok(())
+        });
+        let (exit, stderr) = result.map_err(|reason| turn.refusal(reason))?;
+        launch
+            .check_config()
+            .map_err(|reason| turn.refusal(reason))?;
         turn.finish(exit.success(), &stderr, rollout)
     }
+}
+
+fn wrap_turn(
+    command: Command,
+    remaining: Duration,
+    cancel: &Cancel,
+    supervise: TurnSupervisor,
+) -> Result<Command, Failure> {
+    if remaining.is_zero() || cancel.is_cancelled() {
+        return Err(Failure::Timeout);
+    }
+    let mut wrapped = supervise(command, remaining).map_err(|_| Failure::Io)?;
+    // The observer and shutdown path must address the wrapper's group.
+    wrapped.process_group(0);
+    Ok(wrapped)
 }
 
 fn deadline(timeout: Duration) -> Result<Instant, Failure> {
@@ -172,6 +291,7 @@ fn login(launch: &Prepared<'_>, until: Instant, cancel: &Cancel) -> Result<(), F
         cancel,
         // The probe holds no turn or rollout worth flushing.
         stop: Stop::IMMEDIATE,
+        stderr_policy: StderrPolicy::Complete,
     };
     let (status, stderr) = pump(
         launch.status(),
@@ -202,8 +322,10 @@ fn login(launch: &Prepared<'_>, until: Instant, cancel: &Cancel) -> Result<(), F
     }
 }
 
+const OUTPUT_LIMIT: usize = 64 * 1024;
+
 fn append(dest: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Failure> {
-    if dest.len() + bytes.len() > 64 * 1024 {
+    if dest.len() + bytes.len() > OUTPUT_LIMIT {
         return Err(Failure::OutputTooLarge);
     }
     dest.extend_from_slice(bytes);
@@ -223,10 +345,18 @@ fn next_idle(idle: Duration) -> Duration {
     (idle * 2).min(OBSERVE_EVERY)
 }
 
+enum StderrPolicy {
+    /// Login evidence must be complete on both streams to rule out conflicting routes.
+    Complete,
+    /// Workers can produce verbose diagnostics. Drain everything and retain just the tail.
+    Tail,
+}
+
 struct Control<'a> {
     until: Instant,
     cancel: &'a Cancel,
     stop: Stop,
+    stderr_policy: StderrPolicy,
 }
 
 struct Worker<G> {
@@ -320,6 +450,7 @@ struct Streams<'a> {
     input: &'a [u8],
     stdout: ChildStdout,
     stderr: ChildStderr,
+    stderr_policy: StderrPolicy,
     out_eof: bool,
     err_eof: bool,
     diagnostics: Vec<u8>,
@@ -367,10 +498,11 @@ impl Streams<'_> {
             match self.stderr.read(&mut self.buf[..]) {
                 Ok(0) => self.err_eof = true,
                 Ok(n) => {
-                    // Drain the entire stream, retaining only the tail for classification.
-                    let discard = (self.diagnostics.len() + n).saturating_sub(64 * 1024);
-                    self.diagnostics.drain(..discard);
-                    self.diagnostics.extend_from_slice(&self.buf[..n]);
+                    if let StderrPolicy::Tail = self.stderr_policy {
+                        let discard = (self.diagnostics.len() + n).saturating_sub(OUTPUT_LIMIT);
+                        self.diagnostics.drain(..discard);
+                    }
+                    append(&mut self.diagnostics, &self.buf[..n])?;
                     progress = true;
                 }
                 Err(e) if retry(&e) => {}
@@ -434,6 +566,7 @@ fn pump<G>(
         input,
         stdout: worker.child.stdout.take().ok_or(Failure::Io)?,
         stderr: worker.child.stderr.take().ok_or(Failure::Io)?,
+        stderr_policy: control.stderr_policy,
         out_eof: false,
         err_eof: false,
         diagnostics: Vec::new(),
@@ -485,6 +618,21 @@ fn retry(e: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_supervisor_call_when_login_used_the_deadline_or_the_turn_was_cancelled() {
+        let cancelled = Cancel::new();
+        cancelled.cancel();
+        for (remaining, cancel) in [
+            (Duration::ZERO, Cancel::new()),
+            (Duration::from_secs(1), cancelled),
+        ] {
+            let result = wrap_turn(Command::new("fake-worker"), remaining, &cancel, |_, _| {
+                panic!("supervisor called for a stopped turn")
+            });
+            assert!(matches!(result, Err(Failure::Timeout)));
+        }
+    }
 
     #[test]
     fn a_worker_with_closed_outputs_is_polled_with_growing_idle_periods() {

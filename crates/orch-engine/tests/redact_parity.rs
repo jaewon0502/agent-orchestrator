@@ -5,7 +5,8 @@
 //! case-insensitive look-alikes mixed in, and prints each with the reference's findings
 //! and redaction. This test asks the port the same and compares: `find` (kind, span,
 //! fingerprint, registered), `redact`, `redact_obj`, registered secrets and fingerprints,
-//! `looks_random` and the short-secret refusal. It also checks that the port's white space
+//! `looks_random` and the short-secret refusal, apart from the departures listed in
+//! `departures` (GA-1 to GA-4). It also checks that the port's white space
 //! class and `\d` match the characters Python's `\s` and `\d` match, apart from characters
 //! the reference's or the `regex` crate's Unicode database does not know.
 //!
@@ -123,14 +124,123 @@ fn registered_secrets_and_fingerprints_match_the_reference() {
     );
 }
 
+/// Keys the port masks and the reference does not (GA-2).
+const ADDED_KEYS: [&str; 5] = [
+    "aws_secret_access_key",
+    "cookie",
+    "private_key",
+    "set-cookie",
+    "token",
+];
+
+/// The port's intentional departures from the reference: id, reason, input and the port's
+/// own answer. `with_departures` applies GA-1 and GA-2 to the reference's answers on the
+/// seeded objects; the seeded texts hold no URL password or JSON web token (GA-3, GA-4).
+fn departures() -> Vec<(&'static str, &'static str, Value, Value)> {
+    let gh = format!("ghp_{}", "a1B2".repeat(9));
+    let pw = "Zx8qL2mN5pR7tV9wY3bC";
+    let jwt = format!(
+        "eyJ{}.eyJ{}.{}",
+        "hbGc".repeat(4),
+        "zdWI".repeat(4),
+        "Sf_x-".repeat(4)
+    );
+    let masked = "[REDACTED:sensitive_field]";
+    vec![
+        (
+            "GA-1",
+            "a sensitive key's value is masked whole, also after a partial pattern match",
+            json!({"authorization": format!("Basic {gh} tail"), "api_key": gh}),
+            json!({"authorization": masked, "api_key": "[REDACTED:github_token]"}),
+        ),
+        (
+            "GA-2",
+            "token, cookie, private key and AWS secret keys are sensitive; counters are not",
+            json!({"TOKEN": "plainvalue", "Cookie": "a=plainvalue", "max_tokens": "40960000"}),
+            json!({"TOKEN": masked, "Cookie": masked, "max_tokens": "40960000"}),
+        ),
+        (
+            "GA-3",
+            "a random-looking URL password is masked; the reference has no URL pattern",
+            json!(format!("https://bob:{pw}@git.example.com/r.git")),
+            json!("https://bob:[REDACTED:url_password]@git.example.com/r.git"),
+        ),
+        (
+            "GA-4",
+            "a JSON web token is masked; the reference has no JWT pattern",
+            json!(format!("id={jwt};")),
+            json!("id=[REDACTED:jwt];"),
+        ),
+    ]
+}
+
+#[test]
+fn departures_from_the_reference_give_the_ports_answer() {
+    for (id, reason, input, port) in departures() {
+        assert_eq!(redact::redact_obj(&input), port, "{id}: {reason}");
+    }
+    let reference: BTreeSet<&str> = list(&REFERENCE["sensitive_keys"]).iter().map(s).collect();
+    let port: BTreeSet<&str> = redact::SENSITIVE_KEYS.into_iter().collect();
+    assert!(reference.is_subset(&port), "GA-2 only adds keys");
+    assert_eq!(
+        port.difference(&reference).copied().collect::<Vec<_>>(),
+        ADDED_KEYS,
+        "GA-2"
+    );
+}
+
+/// `^\[REDACTED:[a-z_]+\]$` as Python reads it.
+fn is_marker(s: &str) -> bool {
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    s.strip_prefix("[REDACTED:")
+        .and_then(|r| r.strip_suffix(']'))
+        .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+}
+
+/// The reference's answer `reference` for `input` with GA-1 and GA-2 applied: a string of
+/// at least 8 characters under a sensitive key, which the patterns did not turn into one
+/// whole marker, is masked whole.
+fn with_departures(input: &Value, reference: &Value) -> Value {
+    match (input, reference) {
+        (Value::Object(i), Value::Object(r)) => {
+            let mut out = r.clone();
+            for (k, v) in i {
+                let key = redact::redact(k);
+                let Some(rv) = r.get(&key) else { continue };
+                let new = match (v, rv) {
+                    (Value::String(v), Value::String(rv))
+                        if redact::SENSITIVE_KEYS.contains(&k.to_lowercase().as_str())
+                            && v.chars().count() >= redact::MIN_SECRET_LEN
+                            && !is_marker(v)
+                            && !is_marker(rv) =>
+                    {
+                        json!("[REDACTED:sensitive_field]")
+                    }
+                    _ => with_departures(v, rv),
+                };
+                out.insert(key, new);
+            }
+            Value::Object(out)
+        }
+        (Value::Array(i), Value::Array(r)) if i.len() == r.len() => Value::Array(
+            i.iter()
+                .zip(r)
+                .map(|(a, b)| with_departures(a, b))
+                .collect(),
+        ),
+        _ => reference.clone(),
+    }
+}
+
 #[test]
 fn redact_obj_matches_the_reference() {
     let mut failures = Vec::new();
     for case in list(&REFERENCE["objects"]) {
         let got = redact::redact_obj(&case[0]);
-        if got != case[1] {
+        let want = with_departures(&case[0], &case[1]);
+        if got != want {
             failures.push(format!(
-                "redact_obj({}):\n  port      {got}\n  reference {}",
+                "redact_obj({}):\n  port      {got}\n  reference {}\n  with GA   {want}",
                 case[0], case[1]
             ));
         }

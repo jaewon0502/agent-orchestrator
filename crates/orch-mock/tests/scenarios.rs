@@ -5472,6 +5472,23 @@ mod home_orchestration_peek {
         let running: Vec<&CardRow> = st.cards.iter().filter(|c| c.state == S::Running).collect();
         let o = &st.orchestration;
 
+        // agy reports a selection at startup but never attests the serving model.
+        for m in st
+            .cards
+            .iter()
+            .filter_map(|c| c.model.as_ref())
+            .chain(o.roles.iter().flat_map(|r| &r.models))
+        {
+            if m.harness == "agy" {
+                assert!(m.served.is_empty(), "{at}: agy cannot report served models");
+                assert_ne!(
+                    m.confidence,
+                    ModelConfidence::ServedConfirmed,
+                    "{at}: agy cannot reach ServedConfirmed"
+                );
+            }
+        }
+
         let c = &st.counters;
         assert_eq!(
             (

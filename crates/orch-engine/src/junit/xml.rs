@@ -27,6 +27,7 @@
 //!
 //! Errors carry a short reason only: the reference's line and column are not reproduced.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// Expat's name tables: inclusive ranges of the characters that may start a name and that
@@ -36,6 +37,11 @@ pub use super::xml_names::{NAME_CHAR, NAME_START};
 /// The namespace name the `xml` prefix is bound to.
 pub const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
+/// Cap cumulative expanded `{uri}local` bytes per document so a large namespace URI
+/// repeated across many short tags cannot amplify a bounded XML file into OOM.
+const MIN_EXPANDED_NAME_BYTES: usize = 64 * 1024;
+const MAX_EXPANDED_NAME_BYTES: usize = 64 * 1024 * 1024;
+const EXPANDED_NAME_MULTIPLIER: usize = 16;
 
 /// A document expat would refuse, with a short reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,8 +194,26 @@ struct Parser<'s> {
     i: usize,
     elements: Vec<Element>,
     open: Vec<Open>,
-    /// Namespace declarations in scope, (prefix, name); `""` is the default namespace.
-    scopes: Vec<(String, String)>,
+    /// Namespace declarations in scope, in order, as prefixes; `""` is the default
+    /// namespace. Truncating it ends the scopes of the elements it outlived.
+    scopes: Vec<String>,
+    /// Each prefix's names, innermost last, so a lookup does not walk every declaration.
+    bound: HashMap<String, Vec<String>>,
+    expanded_bytes: usize,
+    max_expanded_bytes: usize,
+}
+
+/// Past this many attributes in one tag, duplicates are found with a set instead of a scan.
+const ATTR_SCAN_MAX: usize = 8;
+
+/// Whether `key` is already in `seen`, adding it if not: a scan while the tag is short,
+/// a set once it is long.
+fn repeated(seen: &[(String, String)], set: &mut Option<HashSet<String>>, key: &str) -> bool {
+    if seen.len() < ATTR_SCAN_MAX {
+        return seen.iter().any(|(k, _)| k == key);
+    }
+    let set = set.get_or_insert_with(|| seen.iter().map(|(k, _)| k.clone()).collect());
+    !set.insert(key.to_owned())
 }
 
 const E_TOKEN: XmlError = XmlError("not well-formed");
@@ -204,6 +228,12 @@ pub fn parse(src: &str) -> Result<Document, XmlError> {
         elements: Vec::new(),
         open: Vec::new(),
         scopes: Vec::new(),
+        bound: HashMap::new(),
+        expanded_bytes: 0,
+        max_expanded_bytes: text
+            .len()
+            .saturating_mul(EXPANDED_NAME_MULTIPLIER)
+            .clamp(MIN_EXPANDED_NAME_BYTES, MAX_EXPANDED_NAME_BYTES),
     };
     if let Some(enc) = p.declaration()? {
         let lower = enc.to_ascii_lowercase();
@@ -560,37 +590,59 @@ impl<'s> Parser<'s> {
         if value.contains('}') {
             return Err(XmlError("syntax error"));
         }
-        self.scopes.push((prefix.to_owned(), value));
+        self.scopes.push(prefix.to_owned());
+        self.bound.entry(prefix.to_owned()).or_default().push(value);
         Ok(())
+    }
+
+    /// End every declaration after the first `len`.
+    fn unscope(&mut self, len: usize) {
+        for prefix in self.scopes.drain(len..) {
+            if let Some(names) = self.bound.get_mut(&prefix) {
+                names.pop();
+            }
+        }
     }
 
     fn lookup(&self, prefix: &str) -> Option<&str> {
         if prefix == "xml" {
             return Some(XML_NS);
         }
-        self.scopes
-            .iter()
-            .rev()
-            .find(|(p, _)| p == prefix)
-            .map(|(_, uri)| uri.as_str())
+        self.bound
+            .get(prefix)
+            .and_then(|names| names.last())
+            .map(String::as_str)
     }
 
-    fn expand(uri: &str, local: &str) -> String {
-        if uri.is_empty() {
-            local.to_owned()
+    fn expand(&mut self, uri: &str, local: &str) -> Result<String, XmlError> {
+        let len = if uri.is_empty() {
+            local.len()
         } else {
-            format!("{{{uri}}}{local}")
+            uri.len().saturating_add(local.len()).saturating_add(2)
+        };
+        let next = self.expanded_bytes.saturating_add(len);
+        if next > self.max_expanded_bytes {
+            return Err(XmlError("expanded name limit exceeded"));
+        }
+        self.expanded_bytes = next;
+        if uri.is_empty() {
+            Ok(local.to_owned())
+        } else {
+            Ok(format!("{{{uri}}}{local}"))
         }
     }
 
-    fn resolve(&self, qname: &str, element: bool) -> Result<String, XmlError> {
+    fn resolve(&mut self, qname: &str, element: bool) -> Result<String, XmlError> {
         match qname.split_once(':') {
-            Some((prefix, local)) => match self.lookup(prefix) {
-                Some(uri) if !prefix.is_empty() => Ok(Self::expand(uri, local)),
+            Some((prefix, local)) => match self.lookup(prefix).map(str::to_owned) {
+                Some(uri) if !prefix.is_empty() => self.expand(&uri, local),
                 _ => Err(XmlError("unbound prefix")),
             },
-            None if element => Ok(Self::expand(self.lookup("").unwrap_or(""), qname)),
-            None => Ok(qname.to_owned()),
+            None if element => {
+                let uri = self.lookup("").unwrap_or("").to_owned();
+                self.expand(&uri, qname)
+            }
+            None => self.expand("", qname),
         }
     }
 
@@ -599,6 +651,7 @@ impl<'s> Parser<'s> {
         self.i += 1;
         let qname = self.qname()?;
         let mut raw: Vec<(String, String)> = Vec::new();
+        let mut raw_set = None;
         let empty = loop {
             let ws = self.skip_s();
             if self.starts("/>") {
@@ -620,7 +673,7 @@ impl<'s> Parser<'s> {
             self.expect('=')?;
             self.skip_s();
             let value = self.attr_value()?;
-            if raw.iter().any(|(n, _)| *n == name) {
+            if repeated(&raw, &mut raw_set, &name) {
                 return Err(XmlError("duplicate attribute"));
             }
             raw.push((name, value));
@@ -638,9 +691,10 @@ impl<'s> Parser<'s> {
         }
         let tag = self.resolve(&qname, true)?;
         let mut attrs: Vec<(String, String)> = Vec::with_capacity(plain.len());
+        let mut attr_set = None;
         for (name, value) in plain {
             let key = self.resolve(&name, false)?;
-            if attrs.iter().any(|(k, _)| *k == key) {
+            if repeated(&attrs, &mut attr_set, &key) {
                 return Err(XmlError("duplicate attribute"));
             }
             attrs.push((key, value));
@@ -656,7 +710,7 @@ impl<'s> Parser<'s> {
             end: idx + 1,
         });
         if empty {
-            self.scopes.truncate(scope_len);
+            self.unscope(scope_len);
         } else {
             self.open.push(Open {
                 idx,
@@ -670,7 +724,7 @@ impl<'s> Parser<'s> {
 
     fn close(&mut self) {
         let top = self.open.pop().expect("an open element");
-        self.scopes.truncate(top.scope_len);
+        self.unscope(top.scope_len);
         self.elements[top.idx].end = self.elements.len();
     }
 
@@ -791,6 +845,43 @@ mod tests {
         ] {
             assert!(parse(doc).is_err(), "{doc:?}");
         }
+    }
+
+    #[test]
+    fn long_tags_parse_in_linear_time() {
+        // Thousands of attributes, and as many prefixes declared on one tag: a scan per
+        // attribute made both quadratic.
+        let n = 20_000;
+        let plain: String = (0..n).map(|i| format!(" a{i}=\"v\"")).collect();
+        let prefixed: String = (0..n)
+            .map(|i| format!(" xmlns:p{i}=\"urn:{i}\" p{i}:a=\"v\""))
+            .collect();
+        for doc in [
+            format!("<s{plain}/>"),
+            format!("<s{prefixed}><c p0:b=\"w\"/></s>"),
+        ] {
+            let started = std::time::Instant::now();
+            let parsed = parse(&doc).unwrap();
+            assert!(std::time::Duration::from_secs(2) > started.elapsed());
+            assert_eq!(parsed.elements[0].attrs.len(), n);
+        }
+        let dup = format!("<s{plain} a{}=\"v\"/>", n - 1);
+        assert_eq!(parse(&dup).unwrap_err(), XmlError("duplicate attribute"));
+        let clash = format!("<s{prefixed} xmlns:q=\"urn:0\" q:a=\"v\"/>");
+        assert_eq!(parse(&clash).unwrap_err(), XmlError("duplicate attribute"));
+        // A prefix bound in a child goes out of scope with it.
+        assert!(parse("<s><c xmlns:p=\"urn:x\"/><d p:a=\"v\"/></s>").is_err());
+    }
+
+    #[test]
+    fn namespace_uri_amplification_is_bounded() {
+        let uri = "u".repeat(4096);
+        let children = "<a/>".repeat(200);
+        let doc = format!("<r xmlns=\"{uri}\">{children}</r>");
+        assert_eq!(
+            parse(&doc).unwrap_err(),
+            XmlError("expanded name limit exceeded")
+        );
     }
 
     #[test]

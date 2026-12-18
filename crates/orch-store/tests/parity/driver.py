@@ -602,7 +602,7 @@ def work(conn: store.Connection, script: list[list]) -> list:
                 reason=a["reason"],
                 result_tree=a["result_tree"],
                 counts_as_failure=a["counts_as_failure"],
-                usage=store.AttemptUsage(**u),
+                usage=None if u is None else store.AttemptUsage(**u),
                 ended_at=a["ended_at"],
             )
         if op == "set_attempt_content_id":
