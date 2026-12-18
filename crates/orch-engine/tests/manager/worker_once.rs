@@ -52,6 +52,8 @@ fn apply_files(conn: &Connection, policy: &str, at: i64, with_rubric: bool) {
     apply_files_with_routes(conn, DEFAULT_ROUTES, policy, at, with_rubric);
 }
 
+/// A bundle as `orch policy apply` takes one: `routes_toml` with the critic for every role
+/// it leaves out, and the default rubric unless `with_rubric` is false.
 fn apply_files_with_routes(
     conn: &Connection,
     routes_toml: &str,
@@ -59,8 +61,16 @@ fn apply_files_with_routes(
     at: i64,
     with_rubric: bool,
 ) {
+    let mut routes = routes_toml.to_string();
+    for role in ["plan", "test", "build", "verify", "chore"] {
+        if !routes.contains(&format!("[roles.{role}]")) {
+            routes.push_str(&format!(
+                "[roles.{role}]\nofferings = [{{ harness=\"claude\", route=\"claude_plan\", model=\"critic\" }}]\n"
+            ));
+        }
+    }
     let mut files = std::collections::BTreeMap::from([
-        ("routes.toml", routes_toml),
+        ("routes.toml", routes.as_str()),
         (
             "aliases.toml",
             r#"
