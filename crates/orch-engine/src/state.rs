@@ -17,6 +17,69 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Overrides the state root, for tests and for a second install on the same machine.
 pub const STATE_ENV: &str = "ORCH_STATE_HOME";
+/// Overrides the configuration root (`~/.config/agent-orchestrator`), as [`STATE_ENV`] does the
+/// state root.
+pub const CONFIG_ENV: &str = "ORCH_CONFIG_HOME";
+
+/// The configuration root (the reference's `Paths.config_root`), whose `control` folder the
+/// person edits and `control_apply` applies (DESIGN.md §27.4): `$ORCH_CONFIG_HOME`, else
+/// `$HOME/.config/agent-orchestrator`, the home `db_home` (the password database's) when
+/// `HOME` is not set, made absolute with the `~` rules of [`StatePaths::from_env`]. `None`
+/// where that gives no state root either.
+#[must_use]
+pub fn config_root_from_env(
+    get: impl Fn(&str) -> Option<String>,
+    cwd: &Path,
+    db_home: Option<&str>,
+) -> Option<PathBuf> {
+    root_from_env(&get, cwd, db_home, CONFIG_ENV, ".config/agent-orchestrator")
+}
+
+/// Whether `root` is this user's or not there yet: the root itself and, for a symlink, what
+/// it points to. A manager does not start on a configuration or state root of another user
+/// (DESIGN.md, first run, P1a; the reference's `Paths.check_root_owner`). An owner that
+/// cannot be read is not this user's. `root` is read as `pathlib.Path` reads it, as the
+/// reference's `Paths.default` does, so a trailing `/` or `/.` still names the link itself.
+#[must_use]
+pub fn root_owned_or_absent(root: &Path) -> bool {
+    // SAFETY: getuid has no preconditions.
+    owned_or_absent_by(root, unsafe { libc::getuid() })
+}
+
+fn owned_or_absent_by(root: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // `lstat` of `link/` or `link/.` is of what the link points to.
+    let root = crate::policy::snapshot::py_path(root);
+    let owned = |meta: std::io::Result<std::fs::Metadata>| match meta {
+        Ok(meta) => meta.uid() == uid,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    owned(root.symlink_metadata()) && owned(root.metadata())
+}
+
+/// `$env` if set and not empty, else `default` under the home, with a leading `~` expanded
+/// from that home and a relative path taken from `cwd`.
+fn root_from_env(
+    get: &dyn Fn(&str) -> Option<String>,
+    cwd: &Path,
+    db_home: Option<&str>,
+    env: &str,
+    default: &str,
+) -> Option<PathBuf> {
+    let nonempty = |v: Option<String>| v.filter(|s| !s.is_empty());
+    let home = nonempty(get("HOME")).or_else(|| db_home.map(str::to_string));
+    let raw = match nonempty(get(env)) {
+        Some(s) => s,
+        None => format!("{}/{default}", home.clone()?),
+    };
+    let expanded = match raw.strip_prefix('~') {
+        None => raw,
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home?),
+        Some(_) => return None,
+    };
+    let p = PathBuf::from(expanded);
+    Some(if p.is_absolute() { p } else { cwd.join(p) })
+}
 
 /// Files and folders under the state root (`~/.local/state/agent-orchestrator`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,19 +108,14 @@ impl StatePaths {
         cwd: &Path,
         db_home: Option<&str>,
     ) -> Option<Self> {
-        let nonempty = |v: Option<String>| v.filter(|s| !s.is_empty());
-        let home = nonempty(get("HOME")).or_else(|| db_home.map(str::to_string));
-        let raw = match nonempty(get(STATE_ENV)) {
-            Some(s) => s,
-            None => format!("{}/.local/state/agent-orchestrator", home.clone()?),
-        };
-        let expanded = match raw.strip_prefix('~') {
-            None => raw,
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home?),
-            Some(_) => return None,
-        };
-        let p = PathBuf::from(expanded);
-        Some(Self::new(if p.is_absolute() { p } else { cwd.join(p) }))
+        root_from_env(
+            &get,
+            cwd,
+            db_home,
+            STATE_ENV,
+            ".local/state/agent-orchestrator",
+        )
+        .map(Self::new)
     }
 
     #[must_use]
@@ -314,5 +372,95 @@ mod tests {
         // A `~` that is not leading is an explicit relative path, as in the client's `resolve`.
         let p = StatePaths::from_env(env(&[(STATE_ENV, "./~literal/s")]), cwd, None);
         assert_eq!(p.unwrap().root, cwd.join("./~literal/s"));
+    }
+
+    #[test]
+    fn a_root_of_another_user_or_one_that_points_to_one_is_not_owned() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let me = dir.path().metadata().unwrap().uid();
+        let mine = dir.path().join("mine");
+        std::fs::create_dir(&mine).unwrap();
+        assert!(owned_or_absent_by(&mine, me));
+        assert!(!owned_or_absent_by(&mine, me + 1));
+        // Not there yet: the manager makes it.
+        assert!(owned_or_absent_by(&dir.path().join("none"), me + 1));
+        // Any other failure to read it is not: the reference stops there too.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(!owned_or_absent_by(&file.join("root"), me));
+        // A link of this user to this user's folder.
+        let to_mine = dir.path().join("to-mine");
+        symlink(&mine, &to_mine).unwrap();
+        assert!(owned_or_absent_by(&to_mine, me));
+        // A link of this user to a folder of another: `/` is the superuser's.
+        let to_root = dir.path().join("to-root");
+        symlink("/", &to_root).unwrap();
+        let superuser = Path::new("/").metadata().unwrap().uid();
+        if superuser != me {
+            assert!(!owned_or_absent_by(&to_root, me));
+            assert!(!owned_or_absent_by(Path::new("/"), me));
+            // The link is this user's, not the superuser's, however its name ends.
+            let link_as = |end: &str| PathBuf::from(format!("{}{end}", to_root.display()));
+            for end in ["", "/", "/.", "//", "/./", "/./."] {
+                assert!(!owned_or_absent_by(&link_as(end), superuser), "{end:?}");
+            }
+            // `..` is kept: `to-usr/..` is the parent of `/usr`, not this folder.
+            let to_usr = dir.path().join("to-usr");
+            symlink("/usr", &to_usr).unwrap();
+            assert!(!owned_or_absent_by(&to_usr.join(".."), me));
+        }
+        // A link that points nowhere yet is its owner's.
+        let dangling = dir.path().join("dangling");
+        symlink(dir.path().join("later"), &dangling).unwrap();
+        assert!(owned_or_absent_by(&dangling, me));
+        assert!(!owned_or_absent_by(&dangling, me + 1));
+        assert!(root_owned_or_absent(&mine));
+    }
+
+    #[test]
+    fn the_configuration_root_follows_its_variable_and_the_home() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+        let cwd = Path::new("/w");
+        let dir = |pairs, db| config_root_from_env(env(pairs), cwd, db);
+        assert_eq!(
+            dir(&[("HOME", "/h")], None).unwrap(),
+            Path::new("/h/.config/agent-orchestrator")
+        );
+        // The state override does not move the configuration.
+        assert_eq!(
+            dir(&[("HOME", "/h"), (STATE_ENV, "/s")], None).unwrap(),
+            Path::new("/h/.config/agent-orchestrator")
+        );
+        assert_eq!(
+            dir(&[("HOME", "/h"), (CONFIG_ENV, "/c")], None).unwrap(),
+            Path::new("/c")
+        );
+        assert_eq!(
+            dir(&[("HOME", "/h"), (CONFIG_ENV, "")], None).unwrap(),
+            Path::new("/h/.config/agent-orchestrator")
+        );
+        assert_eq!(
+            dir(&[("HOME", "/h"), (CONFIG_ENV, "~/c")], None).unwrap(),
+            Path::new("/h/c")
+        );
+        assert_eq!(
+            dir(&[(CONFIG_ENV, "rel")], None).unwrap(),
+            Path::new("/w/rel")
+        );
+        assert_eq!(
+            dir(&[("HOME", "")], Some("/db")).unwrap(),
+            Path::new("/db/.config/agent-orchestrator")
+        );
+        assert_eq!(dir(&[], None), None);
+        assert_eq!(dir(&[(CONFIG_ENV, "~/c")], None), None);
+        assert_eq!(dir(&[("HOME", "/h"), (CONFIG_ENV, "~user/c")], None), None);
     }
 }

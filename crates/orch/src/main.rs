@@ -15,7 +15,7 @@ use orch_engine::state::StatePaths;
 use orch_tui::maedeup::terminal;
 
 mod light;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn state_paths() -> Result<StatePaths, Error> {
@@ -28,6 +28,29 @@ fn state_paths() -> Result<StatePaths, Error> {
     let cwd = env::current_dir().map_err(|_| Error::Invalid("working directory unavailable"))?;
     StatePaths::from_env(|name| env::var(name).ok(), &cwd, None)
         .ok_or(Error::Invalid("manager state unavailable"))
+}
+
+/// The control folder the resident applies from (DESIGN.md §27.4), with the checks of
+/// [`state_paths`]. Without `HOME` the configuration root is under the home the password
+/// database gives, as in the reference's `Paths.default`. A root that is there must be this
+/// user's, and what a symlink root points to as well (DESIGN.md, first run, P1a).
+fn control_dir() -> Result<PathBuf, Error> {
+    for key in [orch_engine::state::CONFIG_ENV, "HOME"] {
+        if matches!(env::var(key), Err(env::VarError::NotUnicode(_))) {
+            return Err(Error::Invalid("invalid manager configuration path"));
+        }
+    }
+    let cwd = env::current_dir().map_err(|_| Error::Invalid("working directory unavailable"))?;
+    let home = orch_engine::peercheck::own_home();
+    let root =
+        orch_engine::state::config_root_from_env(|name| env::var(name).ok(), &cwd, home.as_deref())
+            .ok_or(Error::Invalid("manager configuration unavailable"))?;
+    if !orch_engine::state::root_owned_or_absent(&root) {
+        return Err(Error::Invalid(
+            "manager configuration root owned by another user",
+        ));
+    }
+    Ok(root.join("control"))
 }
 
 fn dispatch(
@@ -79,6 +102,7 @@ fn dispatch(
 fn resident(repo: &str, python: &Path) -> Result<(), Error> {
     runtime::install_stop_handlers()?;
     let paths = state_paths()?;
+    let control = control_dir()?;
     let mut measure = sample::local;
     let mut manager = Resident::open(
         &paths,
@@ -92,7 +116,10 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
     let mut judge = ManagedJudge::new(&paths).with_groups(manager.groups());
     // DESIGN.md §22.4: `orch status` and `orch stop` ask this manager first.
     let check = manager.peer_check();
-    manager.serve_humans(ServerOptions::new(check))?;
+    // DESIGN.md §27.4: the screens see the control folder's plan and confirm it here, and
+    // §32.2: the settings applied last, `[ui] locale = "auto"` in this process's language.
+    let lang = env::var("LANG").ok();
+    manager.serve_humans_with_control(ServerOptions::new(check), control, lang)?;
     let mut ticks = Ticks {
         manager: &mut manager,
         judge: &mut judge,

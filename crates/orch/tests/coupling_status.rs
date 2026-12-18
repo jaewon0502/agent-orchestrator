@@ -95,14 +95,29 @@ impl Install {
 
     /// The resident manager, once its socket is there.
     fn manager(&self) -> Manager {
-        let child = self
-            .command(ORCH)
+        self.manager_with(&[])
+    }
+
+    /// [`Self::manager`] with `env` set as well.
+    fn manager_with(&self, env: &[(&str, &str)]) -> Manager {
+        let mut command = self.resident();
+        command.envs(env.iter().copied());
+        self.started(command)
+    }
+
+    /// The command of the resident manager, its errors read back.
+    fn resident(&self) -> Command {
+        let mut command = self.command(ORCH);
+        command
             .args(["__manager", "--resident-local", "R1", "/usr/bin/python3"])
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut manager = Manager(child);
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// The manager `command` starts, once its socket is there.
+    fn started(&self, mut command: Command) -> Manager {
+        let mut manager = Manager(command.spawn().unwrap());
         let deadline = Instant::now() + WAIT;
         while !self.socket().exists() {
             if let Some(status) = manager.0.try_wait().unwrap() {
@@ -242,7 +257,9 @@ impl Drop for Manager {
 #[test]
 fn a_person_at_a_terminal_stops_the_manager_that_answers_status() {
     let install = Install::new();
-    let mut manager = install.manager();
+    // The words it answers with are the manager's: `[ui] locale = "auto"` follows its
+    // `LANG` (DESIGN.md §32.2).
+    let mut manager = install.manager_with(&[("LANG", "ko_KR.UTF-8")]);
 
     // Without a terminal a caller may read: the manager answers, exit 0.
     let json = install.detached(&[ORCH, "status", "--json"], false);
@@ -305,6 +322,295 @@ fn a_caller_under_an_agent_cli_is_not_answered() {
 }
 
 /// One action for the client to send: `pause` or a full `stop`.
+/// A control folder at `dir` whose plan applies: every offering its routes name has an alias,
+/// and another vendor verifies.
+fn control_folder(dir: &Path) {
+    const ROUTES: &str = "\
+[roles.plan]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.test]\nofferings = [{ harness = 'codex', route = 'codex_chatgpt', model = 'writer', effort = 'high' }]\n\
+[roles.build]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.verify]\nofferings = [\n  { harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' },\n  \
+{ harness = 'agy', route = 'google_plan', model = 'other' },\n]\n\
+[roles.chore]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n";
+    const ALIASES: &str = "\
+[harness.codex.writer]\nmodel = 'test-model'\nvendor = 'openai'\n\
+[harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n\
+[harness.agy.other]\nmodel = 'other-model'\nvendor = 'google'\n";
+    private_dir(dir);
+    private_dir(&dir.join("rubrics"));
+    for (name, text) in [
+        ("routes.toml", ROUTES),
+        ("aliases.toml", ALIASES),
+        ("hosts.toml", "[hosts.mac]\nkind = 'mac'\n"),
+        ("policy.toml", ""),
+        ("rubrics/default.md", "x\n"),
+    ] {
+        fs::write(dir.join(name), text).unwrap();
+    }
+}
+
+#[test]
+fn the_manager_shows_the_plan_of_the_control_folder_under_its_configuration() {
+    let install = Install::new();
+    let mut manager = install.manager();
+    let waiting = || {
+        let json = install.detached(&[ORCH, "status", "--json"], false);
+        assert_eq!(json.code, 0, "{json:?}");
+        json.json()["todo"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["item_id"] == "control_apply:all")
+    };
+    // No folder: nothing to apply.
+    assert!(!waiting());
+    let config = install.0.join(".config");
+    private_dir(&config);
+    private_dir(&config.join("agent-orchestrator"));
+    control_folder(&config.join("agent-orchestrator/control"));
+    // DESIGN.md §27.4: a later step reads the folder and shows its plan.
+    let deadline = Instant::now() + WAIT;
+    while !waiting() {
+        assert!(Instant::now() < deadline, "the plan never showed");
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(manager.running());
+}
+
+#[test]
+fn the_manager_shows_the_settings_applied_last_in_its_language() {
+    use orch_contract::{ActionParams, ActionRequest, ActionStatus, Expect};
+    use orch_engine::manager::apply;
+
+    let install = Install::new();
+    let config = install.0.join(".config");
+    private_dir(&config);
+    private_dir(&config.join("agent-orchestrator"));
+    let control = config.join("agent-orchestrator/control");
+    control_folder(&control);
+    fs::write(
+        control.join("policy.toml"),
+        "[quota]\nhuman_reserve_pct = 30\n",
+    )
+    .unwrap();
+    let mut conn = orch_store::open(install.0.join("orch.db")).unwrap();
+    let plan_hash = apply::plan(&conn, &control).unwrap().hash;
+    let req = ActionRequest {
+        request_id: "r-1".into(),
+        action: orch_contract::ActionKind::ControlApply,
+        item_id: Some("control_apply:all".into()),
+        target: None,
+        params: ActionParams::ControlApply { plan_hash },
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let applied = apply::act(&mut conn, &control, &req, 2.0).unwrap().unwrap();
+    assert_eq!(applied.status, ActionStatus::Done, "{applied:?}");
+    let mut manager = install.manager_with(&[("LANG", "ko_KR.UTF-8")]);
+    // DESIGN.md §32.2: the applied reserve, and `[ui] locale = "auto"` in the manager's
+    // language.
+    let deadline = Instant::now() + WAIT;
+    let modes = loop {
+        let json = install.detached(&[ORCH, "status", "--json"], false);
+        assert_eq!(json.code, 0, "{json:?}");
+        let modes = json.json()["modes"].clone();
+        if modes["human_reserve_pct"] == 30 {
+            break modes;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the applied reserve never showed: {modes}"
+        );
+        thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(modes["locale"], "ko", "{modes}");
+    assert!(manager.running());
+}
+
+/// Sends each of `lines` to the manager's socket from a process of its own, as a person at a
+/// terminal when `terminal`, and returns the answers in order.
+fn ask(install: &Install, terminal: bool, lines: &[String]) -> Vec<Value> {
+    const ASK: &str = "import socket, sys\n\
+for line in sys.argv[2:]:\n    \
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n    \
+    s.settimeout(10)\n    \
+    s.connect(sys.argv[1])\n    \
+    s.sendall(line.encode() + b'\\n')\n    \
+    print(s.makefile().readline().strip(), flush=True)\n    \
+    s.close()\n";
+    let helper = install.0.join("ask.py");
+    fs::write(&helper, ASK).unwrap();
+    let socket = install.socket();
+    let mut argv = vec![
+        "/usr/bin/python3",
+        helper.to_str().unwrap(),
+        socket.to_str().unwrap(),
+    ];
+    argv.extend(lines.iter().map(String::as_str));
+    let ran = install.detached(&argv, terminal);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    // Under `script` the terminal's own echo can come before an answer on its line.
+    let answers: Vec<Value> = ran
+        .stdout
+        .lines()
+        .filter_map(|l| l.find('{').map(|at| &l[at..]))
+        .map(|l| serde_json::from_str(l.trim()).unwrap())
+        .collect();
+    assert_eq!(answers.len(), lines.len(), "{ran:?}");
+    answers
+}
+
+const SNAPSHOT: &str = r#"{"v":1,"id":"q-1","op":"ux_query","args":{"name":"snapshot"}}"#;
+
+fn act(id: &str, action: &str, item: &str, params: &str) -> String {
+    format!(
+        r#"{{"v":1,"id":"a-1","op":"ux_act","args":{{"request_id":"{id}","action":"{action}","item_id":{item},"target":null,"params":{{"kind":"{action}",{params}}},"expect":{{}}}}}}"#
+    )
+}
+
+/// Whether `snapshot` shows the `control_apply:all` row.
+fn shows_plan(snapshot: &Value) -> bool {
+    let todo = &snapshot["result"]["todo"];
+    ["decide_now", "fyi"]
+        .iter()
+        .flat_map(|list| todo[list].as_array().unwrap().iter())
+        .any(|item| item["item_id"] == "control_apply:all")
+}
+
+#[test]
+fn a_person_applies_the_control_folder_at_the_manager_socket() {
+    let install = Install::new();
+    let config = install.0.join("cfg");
+    private_dir(&config);
+    let control = config.join("control");
+    control_folder(&control);
+    fs::write(
+        control.join("policy.toml"),
+        "[quota]\nhuman_reserve_pct = 30\n",
+    )
+    .unwrap();
+    let mut manager = install.manager_with(&[
+        ("ORCH_CONFIG_HOME", config.to_str().unwrap()),
+        ("LANG", "en_US.UTF-8"),
+    ]);
+    let modes = |snapshot: &Value| {
+        assert_eq!(snapshot["ok"], true, "{snapshot}");
+        let modes = &snapshot["result"]["modes"];
+        (modes["human_reserve_pct"].clone(), modes["locale"].clone())
+    };
+    // DESIGN.md §32.2: before any apply, the defaults in the language `auto` gives `LANG`;
+    // §27.4: the folder's plan shows as a row.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let snapshot = &ask(&install, false, &[SNAPSHOT.into()])[0];
+        assert_eq!(modes(snapshot), (20.into(), "en".into()), "{snapshot}");
+        if shows_plan(snapshot) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the plan never showed: {snapshot}"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+    // The row's hash, sent only to a screen of this contract version.
+    let conn = orch_store::open(install.0.join("orch.db")).unwrap();
+    let hash = orch_engine::manager::apply::plan(&conn, &control)
+        .unwrap()
+        .hash;
+    // A person asks to apply it: a modal first, nothing applied yet.
+    let apply = act(
+        "r-1",
+        "control_apply",
+        r#""control_apply:all""#,
+        &format!(r#""plan_hash":"{hash}""#),
+    );
+    let asked = ask(&install, true, &[apply, SNAPSHOT.into()]);
+    assert_eq!(asked[0]["result"]["status"], "needs_confirm", "{asked:?}");
+    assert_eq!(
+        asked[0]["result"]["challenge"]["human_only"], true,
+        "{asked:?}"
+    );
+    assert_eq!(modes(&asked[1]), (20.into(), "en".into()));
+    assert!(shows_plan(&asked[1]));
+    // They confirm it: applied, the row gone and the reserve the folder's.
+    let challenge = &asked[0]["result"]["challenge"]["challenge_id"];
+    let confirm = act(
+        "r-2",
+        "confirm",
+        "null",
+        &format!(r#""challenge_id":{challenge}"#),
+    );
+    let confirmed = ask(&install, true, &[confirm, SNAPSHOT.into()]);
+    assert_eq!(confirmed[0]["result"]["status"], "done", "{confirmed:?}");
+    assert!(!shows_plan(&confirmed[1]));
+    assert_eq!(modes(&confirmed[1]), (30.into(), "en".into()));
+    // A later step reads the folder and the applied policy again: the same.
+    thread::sleep(Duration::from_millis(1500));
+    let later = &ask(&install, false, &[SNAPSHOT.into()])[0];
+    assert!(!shows_plan(later));
+    assert_eq!(modes(later), (30.into(), "en".into()));
+    assert!(manager.running());
+}
+
+#[test]
+fn a_configuration_root_of_another_user_keeps_the_manager_from_starting() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let install = Install::new();
+    // `/usr` is the superuser's: nothing to check where the test runs as the superuser.
+    let foreign = Path::new("/usr");
+    if foreign.metadata().unwrap().uid() == install.0.metadata().unwrap().uid() {
+        return;
+    }
+    // The root itself, or this user's link to it.
+    let link = install.0.join("cfg-link");
+    symlink(foreign, &link).unwrap();
+    for root in [foreign, &link] {
+        let mut command = install.resident();
+        command.env("ORCH_CONFIG_HOME", root);
+        let mut manager = Manager(command.spawn().unwrap());
+        assert!(!manager.ended().success(), "{root:?}");
+        let err = std::io::read_to_string(manager.0.stderr.take().unwrap()).unwrap();
+        assert_eq!(err, "manager configuration root owned by another user\n");
+        assert!(!install.socket().exists());
+    }
+}
+
+#[test]
+fn a_manager_without_home_finds_its_configuration_under_the_account_home() {
+    // The state root is the test's; the configuration root, under the account's home, is
+    // only read.
+    let install = Install::new();
+    let mut command = install.resident();
+    command.env_remove("HOME");
+    let mut manager = install.started(command);
+    assert!(manager.running());
+}
+
+#[test]
+fn a_configuration_path_that_is_not_text_keeps_the_manager_from_starting() {
+    use std::os::unix::ffi::OsStringExt;
+    let install = Install::new();
+    let child = install
+        .command(ORCH)
+        .args(["__manager", "--resident-local", "R1", "/usr/bin/python3"])
+        .env("ORCH_CONFIG_HOME", std::ffi::OsString::from_vec(vec![255]))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A manager that starts anyway is killed when the test fails.
+    let mut manager = Manager(child);
+    assert!(!manager.ended().success());
+    let err = std::io::read_to_string(manager.0.stderr.take().unwrap()).unwrap();
+    assert_eq!(err, "invalid manager configuration path\n");
+    assert!(!install.socket().exists());
+}
+
 fn action(kind: orch_contract::ActionKind, id: &str) -> orch_contract::ActionRequest {
     use orch_contract::{ActionKind, ActionParams, ActionRequest, Expect};
     let params = match kind {
