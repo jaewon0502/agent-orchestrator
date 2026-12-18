@@ -33,8 +33,11 @@ which it wrote.
 It also prints the type names and the tables the reference's sentences use. The test sends,
 on standard input, the files and texts of its departure table
 (``{"departures": [{"file": ..., "text": ...}, ...]}``); the driver answers them the same way
-under ``departures``, with a good file for the other half of an alias and route bundle.
-Token-shaped strings are made at run time, so this file holds no secret-shaped literal.
+under ``departures``, with a good file for the other half of an alias and route bundle. It
+may also send ``bounds`` (policy texts answered like the policy cases, with the policy),
+``secret_departures`` (``[name, text]`` pairs answered by ``_secret_scan``) and
+``bundle_departures`` (bundles answered like the bundle cases). Token-shaped strings are
+made at run time, here and in the test, so this file holds no secret-shaped literal.
 
 Usage: python3 -I policy_driver.py <repository>/src < departures.json
 """
@@ -357,7 +360,7 @@ TOML_1_1 = [
 
 # ------------------------------------------------------------------------- aliases and routes
 
-# No "codex": the engine has it on, the reference off (the test's GA-2 departures).
+# No "codex": the engine has it on, the reference off (the test's GA-6 departures).
 HARNESS_NAMES = ["claude", "agy", "opencode", "gemini", "Claude", "workers"]
 ALIAS_NAMES = [
     "opus",
@@ -797,10 +800,28 @@ def check_bundle(files: dict[str, str]) -> dict[str, object]:
     return {"files": files, "errors": [], "config": config_json(config), "apply": s.apply_problems(config)}
 
 
+def good_bundle(policy: str) -> dict[str, str]:
+    """The good alias, route and hosts files and the default rubric, with ``policy``."""
+    return {
+        s.ALIASES: GOOD_ALIASES_TEXT,
+        s.HOSTS: GOOD_HOSTS_TEXT,
+        s.POLICY: policy,
+        s.ROUTES: GOOD_ROUTES_TEXT,
+        s.rubric_file(s.DEFAULT_RUBRIC): "판정 기준\n",
+    }
+
+
+# One concurrency key named twice, by a quoted key and in its table: ``ControlError`` keeps
+# one of two equal errors. Two different keys stay two.
+REPEATED = ['"ui.workers" = 1\n[ui]\nworkers = 2\n', "[ui]\nworkers = 2\nslots = 3\n"]
+
+
 def bundle_cases() -> list[dict[str, object]]:
-    return [check_bundle(bundle_files()) for _ in range(1000)] + [
-        check_bundle(apply_files()) for _ in range(500)
-    ]
+    return (
+        [check_bundle(bundle_files()) for _ in range(1000)]
+        + [check_bundle(apply_files()) for _ in range(500)]
+        + [check_bundle(good_bundle(policy)) for policy in REPEATED]
+    )
 
 
 # ------------------------------------------------------------------------- diff cases
@@ -919,6 +940,12 @@ def diff_cases() -> list[dict[str, object]]:
     return [diff_case(*diff_pair()) for _ in range(700)] + [diff_case(*big_pair()) for _ in range(150)]
 
 
+def scan(name: str, text: str) -> dict[str, object]:
+    errors: list[str] = []
+    s._secret_scan(name, text, errors)
+    return {"name": name, "text": text, "errors": errors}
+
+
 # ------------------------------------------------------------------------- folder cases
 
 
@@ -1010,21 +1037,21 @@ def templates(control: str) -> dict[str, object]:
 
 
 def main() -> None:
-    given = json.load(sys.stdin)
-    if "templates" in given:
-        print(json.dumps({"templates": templates(given["templates"])}, ensure_ascii=False))
+    sent = json.load(sys.stdin)
+    if "templates" in sent:
+        print(json.dumps({"templates": templates(sent["templates"])}, ensure_ascii=False))
         return
-    if "applies" in given:
-        print(json.dumps({"applies": applies(given["applies"])}, ensure_ascii=False))
+    if "applies" in sent:
+        print(json.dumps({"applies": applies(sent["applies"])}, ensure_ascii=False))
         return
-    if "dump" in given:
-        print(json.dumps({"dump": dump(given["dump"])}, ensure_ascii=False))
+    if "dump" in sent:
+        print(json.dumps({"dump": dump(sent["dump"])}, ensure_ascii=False))
         return
-    if "folders" in given:
-        folders = [folder_case(f["path"], f["other_owner"], f["last"]) for f in given["folders"]]
+    if "folders" in sent:
+        folders = [folder_case(f["path"], f["other_owner"], f["last"]) for f in sent["folders"]]
         print(json.dumps({"folders": folders}, ensure_ascii=False))
         return
-    departures = given["departures"]
+    departures = sent["departures"]
     print(
         json.dumps(
             {
@@ -1043,6 +1070,9 @@ def main() -> None:
                 "diffs": diff_cases(),
                 # Only the errors: the reference's policy would hold the infinities.
                 "departures": [departure(d["file"], d["text"]) for d in departures],
+                "bounds": [check_policy(text) for text in sent.get("bounds", [])],
+                "secret_departures": [scan(name, text) for name, text in sent.get("secret_departures", [])],
+                "bundle_departures": [check_bundle(files) for files in sent.get("bundle_departures", [])],
             },
             ensure_ascii=False,
         )
