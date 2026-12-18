@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 use crate::control::{done, rejected};
 use crate::events::{self, EmitError, Level};
 use crate::policy::hosts::HostConfig;
-use crate::policy::schema::Problem;
+use crate::policy::schema::{self, At, Problem, ProblemKind};
 use crate::policy::snapshot::{ApplyError, ApplyPlan, Files, prepare_apply};
 
 /// What [`apply`] did.
@@ -95,7 +95,36 @@ impl From<StoreError> for ApplyFailure {
 /// [`ApplyFailure::Refused`], [`ApplyFailure::Io`], or a database failure.
 pub fn plan(conn: &Connection, dir: &Path) -> Result<ApplyPlan, ApplyFailure> {
     let last = records::latest_policy_snapshot(conn)?;
-    Ok(prepare_apply(dir, last.as_ref().map(|s| &s.files))?)
+    let plan = prepare_apply(dir, last.as_ref().map(|s| &s.files))?;
+    let problems = unnamed_offerings(&plan);
+    if problems.is_empty() {
+        Ok(plan)
+    } else {
+        Err(ApplyFailure::Refused(problems))
+    }
+}
+
+/// The policy parser takes an alias as the reference does, a final line break too, but an
+/// offering id holding one is no event subject, and the reader gives no routes for a bundle
+/// with one ([`super::applied`]). So the bundle is refused before anything is written, with
+/// the check `emit` makes: one problem for each such alias, at its key in `aliases.toml`, as
+/// the parser marks an alias name it does not take.
+fn unnamed_offerings(plan: &ApplyPlan) -> Vec<Problem> {
+    let mut problems: Vec<Problem> = Vec::new();
+    for o in plan.config.offerings() {
+        if events::subject_ok("offering", &o.id) {
+            continue;
+        }
+        let problem = Problem {
+            file: schema::ALIASES.to_string(),
+            at: At::Key(format!("harness.{}.{}", o.harness, o.model_alias)),
+            kind: ProblemKind::BadAliasName { got: None },
+        };
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    problems
 }
 
 /// Plans `dir` again and records it when its hash is `plan_hash` and it differs from the last
@@ -418,6 +447,86 @@ pub(in crate::manager) mod tests {
         assert_eq!(
             super::super::applied::routes(&db, "test").unwrap().workers[0].id,
             "claude.claude_plan.critic.max"
+        );
+    }
+
+    /// Every row of `table`, each column quoted, in row order.
+    fn dump(db: &Connection, table: &str) -> Vec<String> {
+        let columns = rows(
+            db,
+            &format!("SELECT name FROM pragma_table_info('{table}')"),
+        );
+        assert!(!columns.is_empty(), "{table}");
+        let row = columns
+            .iter()
+            .map(|c| format!("quote({c})"))
+            .collect::<Vec<_>>()
+            .join(" || '|' || ");
+        rows(db, &format!("SELECT {row} FROM {table} ORDER BY rowid"))
+    }
+
+    /// The parser takes an alias ending in a line break, as the reference does, but the
+    /// offering id it makes is no event subject (#181). After a sound apply, a folder that
+    /// brings one is refused, even with its own hash: the snapshot, offerings, places and
+    /// events stay as they were, and the test role still reads its route.
+    #[test]
+    fn an_alias_no_event_can_name_is_refused_and_what_was_applied_stays() {
+        let mut db = db();
+        let hosts = "[hosts.box]\nkind = 'docker_local'\nr2_image = 'checks:1'\n[hosts.mac]\nkind = 'mac'\n";
+        let dir = folder(hosts, ROUTES);
+        let first = plan(&db, dir.path()).unwrap();
+        apply(&mut db, dir.path(), &first.hash, 5.0).unwrap();
+        let tables = ["policy_snapshots", "offerings", "hosts", "events"];
+        let before: Vec<Vec<String>> = tables.iter().map(|t| dump(&db, t)).collect();
+        assert_eq!(
+            before.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1, 3, 2, 1]
+        );
+
+        let aliases = ALIASES.replace("[harness.codex.writer]", r#"[harness.codex."writer\n"]"#);
+        // The chore role takes the alias too, with another effort: two offerings, one alias.
+        let routes = ROUTES.replace("model = 'writer'", r#"model = "writer\n""#).replace(
+            "[roles.chore]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]",
+            "[roles.chore]\nofferings = [{ harness = 'codex', route = 'codex_chatgpt', model = \"writer\\n\", effort = 'low' }]",
+        );
+        let bad = folder(hosts, &routes);
+        fs::write(bad.path().join("aliases.toml"), aliases).unwrap();
+        let id = "codex.codex_chatgpt.writer\n.high";
+        let last = records::latest_policy_snapshot(&db).unwrap().unwrap();
+        let parsed = prepare_apply(bad.path(), Some(&last.files)).unwrap();
+        assert!(parsed.changed);
+        let ids: Vec<String> = parsed
+            .config
+            .offerings()
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert!(ids.iter().any(|i| i == id), "{ids:?}");
+        assert!(
+            ids.iter().any(|i| i == "codex.codex_chatgpt.writer\n.low"),
+            "{ids:?}"
+        );
+        assert!(!events::subject_ok("offering", id));
+
+        let want = [Problem {
+            file: "aliases.toml".to_string(),
+            at: At::Key("harness.codex.writer\n".to_string()),
+            kind: ProblemKind::BadAliasName { got: None },
+        }];
+        let Err(ApplyFailure::Refused(problems)) = plan(&db, bad.path()) else {
+            panic!("the plan is refused");
+        };
+        assert_eq!(problems, want);
+        let Err(ApplyFailure::Refused(problems)) = apply(&mut db, bad.path(), &parsed.hash, 6.0)
+        else {
+            panic!("the apply is refused");
+        };
+        assert_eq!(problems, want);
+        let after: Vec<Vec<String>> = tables.iter().map(|t| dump(&db, t)).collect();
+        assert_eq!(after, before);
+        assert_eq!(
+            super::super::applied::routes(&db, "test").unwrap().workers[0].id,
+            "codex.codex_chatgpt.writer.high"
         );
     }
 

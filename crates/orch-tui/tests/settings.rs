@@ -29,13 +29,22 @@ fn row(key: SettingKey, old: Scalar, new: Scalar, security: &str) -> Value {
 }
 
 fn connected(rows: Value, status: &str, human: bool) -> EngineLink<MockEngine> {
+    with_label(
+        rows,
+        status,
+        human,
+        json!({"key":"action.settings_set.label"}),
+    )
+}
+
+fn with_label(rows: Value, status: &str, human: bool, label: Value) -> EngineLink<MockEngine> {
     let snap = MockEngine::load("settings_default")
         .unwrap()
         .scenario_start();
     let mut response = json!({"request_id":"","status":status});
     if status == "needs_confirm" {
         response["challenge"] = json!({"challenge_id":"set","op":"settings_set","human_only":human,
-            "op_label":{"key":"action.settings_set.label"},"expires_at":snap.at+90.0});
+            "op_label":label,"expires_at":snap.at+90.0});
     }
     let data = json!({"about":"Settings changes","snapshot":snap,
         "queries":{"settings":{"rows":rows,"clis":[],"promote":[]}},
@@ -44,6 +53,91 @@ fn connected(rows: Value, status: &str, human: bool) -> EngineLink<MockEngine> {
     let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
     link.connect().unwrap();
     link
+}
+
+const LOWER: &str = "confirm.setting.quota.human_reserve_pct.lower";
+const RAISE: &str = "confirm.setting.credits.api_daily_cap_usd.raise";
+
+#[test]
+fn numeric_setting_prompts_show_the_requested_amount() {
+    for (key, old, new, label) in [
+        (
+            SettingKey::HumanReservePct,
+            Scalar::Int(20),
+            Scalar::Int(10),
+            json!({"key":LOWER,"args":{"value":10}}),
+        ),
+        (
+            SettingKey::CreditsApiDailyCapUsd,
+            Scalar::Float(5.0),
+            Scalar::Float(10.0),
+            json!({"key":RAISE,"args":{"usd":"10"}}),
+        ),
+        (
+            SettingKey::CreditsApiDailyCapUsd,
+            Scalar::Float(5.0),
+            Scalar::Float(7.5),
+            json!({"key":RAISE,"args":{"usd":"7.5"}}),
+        ),
+    ] {
+        let rows = json!([row(key, old, new.clone(), "weaken")]);
+        let mut link = with_label(rows, "needs_confirm", true, label.clone());
+        let now = link.snapshot().unwrap().at;
+        let reply = link.act(&change(key, new)).unwrap();
+        assert_eq!(reply.status, ActionStatus::NeedsConfirm);
+        let prompt = link.challenge().unwrap();
+        assert_eq!(
+            prompt.op_label,
+            serde_json::from_value::<orch_contract::MessageRef>(label).unwrap()
+        );
+        assert_eq!(
+            link.confirm("set", "ack".into(), now).unwrap().status,
+            ActionStatus::Done
+        );
+    }
+}
+
+#[test]
+fn numeric_setting_prompts_reject_misleading_amounts_before_confirmation() {
+    for (key, old, new, labels) in [
+        (
+            SettingKey::HumanReservePct,
+            Scalar::Int(20),
+            Scalar::Int(10),
+            [
+                json!({"key":LOWER,"args":{"value":20}}),
+                json!({"key":LOWER,"args":{"value":"10"}}),
+                json!({"key":LOWER}),
+                json!({"key":LOWER,"args":{"value":10,"extra":true}}),
+                json!({"key":RAISE,"args":{"usd":"10"}}),
+            ],
+        ),
+        (
+            SettingKey::CreditsApiDailyCapUsd,
+            Scalar::Float(5.0),
+            Scalar::Float(10.0),
+            [
+                json!({"key":RAISE,"args":{"usd":"5"}}),
+                json!({"key":RAISE,"args":{"usd":10.0}}),
+                json!({"key":RAISE}),
+                json!({"key":RAISE,"args":{"usd":"10"},
+                "text_args":{"extra":{"text":"note","origin":"human","tainted":false}}}),
+                json!({"key":LOWER,"args":{"value":10}}),
+            ],
+        ),
+    ] {
+        let rows = json!([row(key, old, new.clone(), "weaken")]);
+        let request = change(key, new);
+        for label in labels {
+            let mut link = with_label(rows.clone(), "needs_confirm", true, label.clone());
+            let now = link.snapshot().unwrap().at;
+            assert_eq!(link.act(&request), Err(LinkError::Protocol), "{label}");
+            assert!(link.challenge().is_none());
+            assert!(link.snapshot().is_none());
+            assert!(link.confirm("set", "ack".into(), now).is_err());
+            assert_eq!(link.client_mut().requests(), std::slice::from_ref(&request));
+        }
+    }
 }
 
 #[test]

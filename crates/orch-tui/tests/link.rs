@@ -259,10 +259,31 @@ impl EngineClient for Faults {
         if self.fault == "bad snapshot" {
             s.contract_version = "??".into();
         }
+        if self.fault == "offline snapshot" {
+            s.engine.state = EngineState::Offline;
+        }
         Ok(s)
     }
 
     fn events(&mut self, seq: i64) -> Result<Vec<UxEvent>, ClientError> {
+        if matches!(self.fault, "offline" | "offline then running") {
+            let s = self.mock.state();
+            let health = |seq, state| {
+                let mut engine = s.engine.clone();
+                engine.state = state;
+                UxEvent {
+                    seq,
+                    at: s.at,
+                    run_id: s.run_id.clone(),
+                    body: UxEventBody::EngineHealth { engine },
+                }
+            };
+            let mut events = vec![health(seq + 1, EngineState::Offline)];
+            if self.fault == "offline then running" {
+                events.push(health(seq + 2, EngineState::Running));
+            }
+            return Ok(events);
+        }
         if matches!(self.fault, "new version" | "removed" | "heartbeat") {
             let s = self.mock.state();
             let mut item = s.todo.decide_now[0].clone();
@@ -330,6 +351,58 @@ fn with_fault(fault: &'static str) -> EngineLink<Faults> {
     });
     link.connect().unwrap();
     link
+}
+
+#[test]
+fn an_offline_snapshot_cannot_grant_input() {
+    let mut link = EngineLink::new(Faults {
+        fault: "offline snapshot",
+        snapshots: 0,
+        mock: MockEngine::load("confirm_modal_human_only").unwrap(),
+    });
+    let handshake = link.connect();
+    assert!(!link.writable());
+    assert_eq!(handshake, Err(LinkError::Offline));
+    assert!(link.snapshot().is_none());
+    assert!(link.client_mut().mock.requests().is_empty());
+}
+
+#[test]
+fn an_offline_event_retires_the_dialog_even_if_the_batch_ends_online() {
+    let change = request(
+        "req-1",
+        None,
+        ActionParams::SettingsSetList {
+            key: orch_contract::SettingKey::QuotaSaveOrder,
+            values: vec!["google".into(), "anthropic".into()],
+        },
+    );
+    for fault in ["offline", "offline then running"] {
+        let mut link = EngineLink::new(Faults {
+            fault,
+            snapshots: 0,
+            mock: MockEngine::load("settings_weaken_human_only").unwrap(),
+        });
+        link.connect().unwrap();
+        link.act(&change).unwrap();
+        let id = link.challenge().unwrap().challenge_id.clone();
+        let now = link.client_mut().mock.now();
+
+        let update = link.poll();
+        assert!(link.challenge().is_none(), "{fault} kept the confirmation");
+        assert!(!link.writable());
+        assert_eq!(update, Err(LinkError::Offline), "{fault}");
+        assert!(link.snapshot().is_none());
+        assert_eq!(link.poll(), Err(LinkError::Offline));
+        link.client_mut().fault = "none";
+        assert_eq!(link.connect(), Ok(Sync::Snapshot));
+        assert!(link.writable());
+        assert_eq!(
+            link.confirm(&id, "req-2".into(), now),
+            Err(LinkError::NoConfirmation)
+        );
+        assert_eq!(link.client_mut().mock.requests().len(), 1);
+    }
 }
 
 #[test]

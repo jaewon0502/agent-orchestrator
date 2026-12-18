@@ -81,10 +81,27 @@ fn valid_row(row: &SettingRow) -> bool {
     }
 }
 
-// These two prompts name the requested setting as `setting.<key>`. Their proposed
-// values come from the request.
 pub(super) fn valid_label(params: &ActionParams, label: &MessageRef) -> bool {
     let key = match params {
+        // The reserve prompt displays an integer. The cap prompt displays the
+        // requested float as a decimal string, just like the USD option.
+        ActionParams::SettingsSet { key, value } => {
+            let valid = match label.key {
+                MessageKey::ConfirmSettingQuotaHumanReservePctLower => {
+                    *key == SettingKey::HumanReservePct
+                        && matches!(value, Scalar::Int(_))
+                        && label.args.get("value") == Some(value)
+                }
+                MessageKey::ConfirmSettingCreditsApiDailyCapUsdRaise => {
+                    *key == SettingKey::CreditsApiDailyCapUsd
+                        && matches!(value, Scalar::Float(usd)
+                            if label.args.get("usd") == Some(&Scalar::Str(usd.to_string())))
+                }
+                _ => return true,
+            };
+            return valid && label.args.len() == 1 && label.text_args.is_empty();
+        }
+        // Collection prompts name the setting. Their values come from the request.
         ActionParams::SettingsSetList { key, .. } => *key,
         ActionParams::SettingsPin { .. } => SettingKey::ParserPins,
         _ => return true,
