@@ -37,6 +37,7 @@ pub mod rules;
 pub mod runtime;
 pub mod sample;
 mod seed;
+pub mod settings;
 mod setup;
 pub mod setup_checks;
 mod snapshot;

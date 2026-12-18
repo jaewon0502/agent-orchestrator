@@ -6,12 +6,16 @@
 //! where it stands. A missing key goes on the line after its section's `[section]` header, and
 //! a missing section goes at the end of the text as a new `[section]`.
 //!
+//! [`set_in`] does the same under a table path such as `[parser.pins]`, and also takes a key
+//! away: the key's line goes when nothing else is on it.
+//!
 //! The text is read back after the edit and must equal the old table with that one value set.
 //! When it does not, or when the section is written another way (an inline table, dotted keys),
 //! the whole table is written out again instead: still the same values, but without the
 //! comments and in the serializer's order. [`Edited::kept_layout`] says which happened.
 
 use std::fmt;
+use std::ops::Range;
 
 use toml::de::{DeTable, DeValue};
 use toml::{Table, Value};
@@ -54,22 +58,58 @@ impl std::error::Error for EditError {}
 /// [`EditError`]: `text` is not TOML, `section` is another kind of value, or the result does
 /// not read back.
 pub fn set(text: &str, section: &str, key: &str, value: &Value) -> Result<Edited, EditError> {
+    set_in(text, &[section], key, Some(value))
+}
+
+/// `text` with `key = value` in the table at `tables` (`["parser", "pins"]` is
+/// `[parser.pins]`), or without `key` when `value` is `None`. Taking away a key that is not
+/// there leaves the text as it is. All names are bare keys, and `tables` is not empty.
+///
+/// # Errors
+/// As [`set`]; [`EditError::NotATable`] names the first of `tables` that is another kind of
+/// value.
+pub fn set_in(
+    text: &str,
+    tables: &[&str],
+    key: &str,
+    value: Option<&Value>,
+) -> Result<Edited, EditError> {
     let old: Table = toml::from_str(text).map_err(EditError::Parse)?;
-    let mut want = old;
-    match want
-        .entry(section.to_owned())
-        .or_insert_with(|| Value::Table(Table::new()))
-    {
-        Value::Table(t) => {
-            t.insert(key.to_owned(), value.clone());
+    let want = wanted(old, tables, key, value)?;
+    finish(in_place(text, tables, key, value), &want)
+}
+
+/// `old` with the edit made.
+fn wanted(
+    mut old: Table,
+    tables: &[&str],
+    key: &str,
+    value: Option<&Value>,
+) -> Result<Table, EditError> {
+    let mut table = &mut old;
+    for (i, name) in tables.iter().enumerate() {
+        if value.is_none() && !table.contains_key(*name) {
+            return Ok(old);
         }
-        _ => {
+        let entry = table
+            .entry((*name).to_owned())
+            .or_insert_with(|| Value::Table(Table::new()));
+        let Value::Table(next) = entry else {
             return Err(EditError::NotATable {
-                section: section.to_owned(),
+                section: tables[..=i].join("."),
             });
+        };
+        table = next;
+    }
+    match value {
+        Some(v) => {
+            table.insert(key.to_owned(), v.clone());
+        }
+        None => {
+            table.remove(key);
         }
     }
-    finish(in_place(text, section, key, value), &want)
+    Ok(old)
 }
 
 /// The edit in the text when it reads back as `want`, else `want` written out again.
@@ -97,34 +137,60 @@ fn reads_as(text: &str, want: &Table) -> bool {
     toml::from_str::<Table>(text).is_ok_and(|t| t == *want)
 }
 
-/// The edit in the text itself, or `None` when the section is not written in a way it knows.
-fn in_place(text: &str, section: &str, key: &str, value: &Value) -> Option<String> {
+/// The entry `name` of `table`.
+fn entry<'t, 'i>(
+    table: &'t DeTable<'i>,
+    name: &str,
+) -> Option<(
+    &'t toml::Spanned<toml::de::DeString<'i>>,
+    &'t toml::Spanned<DeValue<'i>>,
+)> {
+    table.iter().find(|(k, _)| &**k.get_ref() == name)
+}
+
+/// The edit in the text itself, or `None` when the tables are not written in a way it knows.
+fn in_place(text: &str, tables: &[&str], key: &str, value: Option<&Value>) -> Option<String> {
     let doc = DeTable::parse(text).ok()?;
-    let found = doc
-        .get_ref()
-        .iter()
-        .find(|(k, _)| &**k.get_ref() == section)
-        .map(|(_, v)| v);
-    let Some(table) = found else {
-        let mut out = text.to_owned();
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&format!("[{section}]\n{key} = {value}\n"));
-        return Some(out);
-    };
-    let DeValue::Table(entries) = table.get_ref() else {
-        return None;
-    };
-    if let Some((_, v)) = entries.iter().find(|(k, _)| &**k.get_ref() == key) {
-        let span = v.span();
-        let mut out = text.to_owned();
-        out.replace_range(span, &value.to_string());
-        return Some(out);
+    let mut entries = doc.get_ref();
+    let mut table = None;
+    for name in tables {
+        let Some((_, found)) = entry(entries, name) else {
+            // Nothing to take away; a value goes in a new table at the end.
+            let Some(value) = value else {
+                return Some(text.to_owned());
+            };
+            let mut out = text.to_owned();
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("[{}]\n{key} = {value}\n", tables.join(".")));
+            return Some(out);
+        };
+        let DeValue::Table(inner) = found.get_ref() else {
+            return None;
+        };
+        entries = inner;
+        table = Some(found);
     }
+    let table = table?;
+    let value = match (entry(entries, key), value) {
+        (Some((_, v)), Some(value)) => {
+            // Replacing a multi-line value (such as an array) that holds an interior `#`
+            // comment would drop that comment: fall back so the caller sees `kept_layout = false`.
+            if has_toml_comment(&text[v.span()]) {
+                return None;
+            }
+            let mut out = text.to_owned();
+            out.replace_range(v.span(), &value.to_string());
+            return Some(out);
+        }
+        (Some((k, v)), None) => return without_line(text, k.span(), v.span()),
+        (None, None) => return Some(text.to_owned()),
+        (None, Some(value)) => value,
+    };
     // A `[section]` header: the table's span is the header's.
     let header = table.span();
     if !text[header.clone()].starts_with('[') {
@@ -139,6 +205,84 @@ fn in_place(text: &str, section: &str, key: &str, value: &Value) -> Option<Strin
             out.push_str(&line);
         }
     }
+    Some(out)
+}
+
+/// Whether `slice` (a TOML value span) contains a `#` comment outside any TOML string literal.
+fn has_toml_comment(slice: &str) -> bool {
+    let b = slice.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'#' => return true,
+            b'"' if b[i..].starts_with(b"\"\"\"") => {
+                i += 3;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 2;
+                    } else if b[i..].starts_with(b"\"\"\"") {
+                        i += 3;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' if b[i..].starts_with(b"'''") => {
+                i += 3;
+                while i < b.len() {
+                    if b[i..].starts_with(b"'''") {
+                        i += 3;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 2;
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// `text` without the line of the key at `key` and its value at `value`, when nothing but a
+/// comment shares that line.
+fn without_line(text: &str, key: Range<usize>, value: Range<usize>) -> Option<String> {
+    let start = text[..key.start].rfind('\n').map_or(0, |n| n + 1);
+    if !text[start..key.start].trim().is_empty() {
+        return None;
+    }
+    let end = text[value.end..]
+        .find('\n')
+        .map_or(text.len(), |n| value.end + n + 1);
+    let rest = text[value.end..end].trim();
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return None;
+    }
+    let mut out = text.to_owned();
+    out.replace_range(start..end, "");
     Some(out)
 }
 
@@ -326,10 +470,14 @@ mod tests {
             "[quota.sub]\nx = 1\n",
             "quota = 5\n",
         ] {
-            assert_eq!(in_place(text, "quota", "b", &two), None, "{text:?}");
+            assert_eq!(
+                in_place(text, &["quota"], "b", Some(&two)),
+                None,
+                "{text:?}"
+            );
         }
         assert_eq!(
-            in_place("[quota]\n", "quota", "b", &two).as_deref(),
+            in_place("[quota]\n", &["quota"], "b", Some(&two)).as_deref(),
             Some("[quota]\nb = 2\n")
         );
     }
@@ -373,6 +521,128 @@ mod tests {
         assert_eq!(
             EditError::NoRoundTrip.to_string(),
             "the edited text does not read back"
+        );
+    }
+
+    fn pins(text: &str, role: &str, value: Option<&str>) -> Edited {
+        let value = value.map(str_value);
+        set_in(text, &["parser", "pins"], role, value.as_ref()).unwrap()
+    }
+
+    #[test]
+    fn a_key_under_a_table_path_is_set_where_it_stands_or_under_its_header() {
+        for (text, role, id, want) in [
+            (
+                "[parser.pins]\nbuild = \"a\" # b\n",
+                "build",
+                "c",
+                "[parser.pins]\nbuild = \"c\" # b\n",
+            ),
+            (
+                "[parser.pins]\nbuild = \"a\"\n",
+                "verify",
+                "v",
+                "[parser.pins]\nverify = \"v\"\nbuild = \"a\"\n",
+            ),
+            (
+                "[parser]\nenabled = true\n",
+                "build",
+                "c",
+                "[parser]\nenabled = true\n\n[parser.pins]\nbuild = \"c\"\n",
+            ),
+            (
+                "[ui]\n",
+                "build",
+                "c",
+                "[ui]\n\n[parser.pins]\nbuild = \"c\"\n",
+            ),
+            (
+                "[parser]\npins = { build = \"a\" }\n",
+                "build",
+                "c",
+                "[parser]\npins = { build = \"c\" }\n",
+            ),
+        ] {
+            let got = pins(text, role, Some(id));
+            assert!(got.kept_layout, "{text:?}");
+            assert_eq!(got.text, want, "{text:?}");
+        }
+        // No header to go under: written out again, with the same values.
+        let got = pins("[parser]\npins = { build = \"a\" }\n", "verify", Some("v"));
+        assert!(!got.kept_layout);
+        assert_eq!(
+            toml::from_str::<Table>(&got.text).unwrap(),
+            toml::from_str::<Table>("[parser.pins]\nbuild = \"a\"\nverify = \"v\"\n").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_key_taken_away_takes_its_line_with_it() {
+        for (text, want) in [
+            (
+                "[parser.pins]\nbuild = \"a\" # b\nverify = \"v\"\n",
+                "[parser.pins]\nverify = \"v\"\n",
+            ),
+            (
+                "[parser.pins]\nverify = \"v\"\n  build = \"a\"",
+                "[parser.pins]\nverify = \"v\"\n",
+            ),
+            (
+                "[parser.pins]\r\nbuild = 'a'\r\nverify = 'v'\r\n",
+                "[parser.pins]\r\nverify = 'v'\r\n",
+            ),
+            // Nothing to take away.
+            (
+                "[parser.pins]\nverify = \"v\"\n",
+                "[parser.pins]\nverify = \"v\"\n",
+            ),
+            (
+                "[parser]\nenabled = true # e\n",
+                "[parser]\nenabled = true # e\n",
+            ),
+            ("", ""),
+        ] {
+            let got = pins(text, "build", None);
+            assert!(got.kept_layout, "{text:?}");
+            assert_eq!(got.text, want, "{text:?}");
+        }
+        // A key that shares its line, or is written as a dotted key: written out again.
+        for text in [
+            "[parser]\npins = { build = \"a\", verify = \"v\" }\n",
+            "[parser]\npins.build = \"a\"\npins.verify = \"v\"\n",
+        ] {
+            let got = pins(text, "build", None);
+            assert!(!got.kept_layout, "{text:?}");
+            assert_eq!(
+                toml::from_str::<Table>(&got.text).unwrap(),
+                toml::from_str::<Table>("[parser.pins]\nverify = \"v\"\n").unwrap(),
+                "{text:?}"
+            );
+        }
+        assert_eq!(without_line("a = 1, b = 2\n", 0..1, 4..5), None);
+        assert_eq!(without_line("x a = 1\n", 2..3, 6..7), None);
+    }
+
+    #[test]
+    fn a_table_on_the_path_that_is_not_a_table_writes_nothing() {
+        let one = Value::Integer(1);
+        for (text, section) in [
+            ("parser = 5\n", "parser"),
+            ("[parser]\npins = 5\n", "parser.pins"),
+        ] {
+            assert!(
+                matches!(set_in(text, &["parser", "pins"], "a", Some(&one)), Err(EditError::NotATable { section: s }) if s == section),
+                "{text:?}"
+            );
+        }
+        // Taking a key out of a table that is not there changes nothing.
+        let got = set_in("[ui]\n", &["parser", "pins"], "a", None).unwrap();
+        assert_eq!(
+            got,
+            Edited {
+                text: "[ui]\n".into(),
+                kept_layout: true
+            }
         );
     }
 }
