@@ -90,8 +90,12 @@ def test_full_stop_ends_the_running_judge_and_drops_its_answer(world: World) -> 
     assert j.stopped == [True]
     assert world.state(m, cid) is CardState.JUDGING  # the card keeps its state
     assert verdicts(m, cid) == []
-    dropped = [e for e in world.events(m, "verdict") if e["payload"].get("reason") == judging.STOP_DROPPED_KO]
-    assert dropped and dropped[0]["subjects"]["card"] == cid
+    # The card's own drop under the stop, wherever another card's judge ended first.
+    assert [
+        e
+        for e in world.events(m, "verdict")
+        if e["subjects"].get("card") == cid and e["payload"].get("reason") == judging.STOP_DROPPED_KO
+    ]
     assert not store.kv_get(m.conn, judging.KV_JUDGE_RUNS)  # the record went with the run
     for _ in range(3):  # nothing is judged again while stopped
         m.tick()
