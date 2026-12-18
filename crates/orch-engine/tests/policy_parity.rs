@@ -14,6 +14,10 @@
 //! The departure table (`WHY`, `DEPARTURES`) holds the cases where the engine answers
 //! differently on purpose (PORT_DEFECTS.md §2). The test sends their texts to the driver,
 //! and each must get the engine answer the table gives and an answer the reference does not.
+//! GA-2 is the integer range, whose bounds `integers_read_up_to_i64_bounds` also fixes. The
+//! secret scan's departures, GA-3 and GA-4, are the redaction port's (`tests/redact_parity.rs`
+//! GA-3, GA-4), which `secret_scan_departures_are_the_redaction_ports` checks in a control
+//! file.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
@@ -33,13 +37,57 @@ use orch_engine::router::Offering;
 use serde_json::{Value, json};
 
 /// Why the engine departs from the reference.
-const WHY: &[(&str, &str)] = &[(
-    "GA-1",
-    "PORT_DEFECTS.md P4b-18: a nan or an infinity anywhere in a control file is refused with \
-     its own problem, and a value holding one outside any table is not read further (a \
-     table still is); the reference took NaN behind `<=`/`<` checks and infinities where \
-     only a lower bound applies",
-)];
+const WHY: &[(&str, &str)] = &[
+    (
+        "GA-1",
+        "PORT_DEFECTS.md P4b-18: a nan or an infinity anywhere in a control file is refused \
+         with its own problem, and a value holding one outside any table is not read further \
+         (a table still is); the reference took NaN behind `<=`/`<` checks and infinities \
+         where only a lower bound applies",
+    ),
+    (
+        "GA-2",
+        "integers are the `toml` crate's i64: a text with an integer outside \
+         i64::MIN..=i64::MAX is a syntax problem, where `tomllib` reads any integer; no \
+         control key needs one that large",
+    ),
+    (
+        "GA-3",
+        "tests/redact_parity.rs GA-3: the secret scan finds a random-looking URL password; \
+         the reference has no URL pattern",
+    ),
+    (
+        "GA-4",
+        "tests/redact_parity.rs GA-4: the secret scan finds a JSON web token; the reference \
+         has no JWT pattern",
+    ),
+];
+
+/// Integers at and just past i64's bounds, under a key that takes any integer from 1 up.
+const I64_MAX: &str = "[merge_queue]\nbackpressure_threshold_min = 9223372036854775807\n";
+const I64_MIN: &str = "[merge_queue]\nbackpressure_threshold_min = -9223372036854775808\n";
+const PAST_MAX: &str = "[merge_queue]\nbackpressure_threshold_min = 9223372036854775808\n";
+const PAST_MIN: &str = "[merge_queue]\nbackpressure_threshold_min = -9223372036854775809\n";
+
+/// The secret scan's departures (GA-3, GA-4): a control file's comment holding a URL
+/// password or a JSON web token, made at run time as `tests/redact_parity.rs` makes them.
+fn secret_departures() -> Vec<(&'static str, String, &'static str)> {
+    let pw = "Zx8qL2mN5pR7tV9wY3bC";
+    let jwt = format!(
+        "eyJ{}.eyJ{}.{}",
+        "hbGc".repeat(4),
+        "zdWI".repeat(4),
+        "Sf_x-".repeat(4)
+    );
+    vec![
+        (
+            "GA-3",
+            format!("# mirror: https://bob:{pw}@git.example.com/r.git\n[quota]\n"),
+            "url_password",
+        ),
+        ("GA-4", format!("[quota]\n# id={jwt};\n"), "jwt"),
+    ]
+}
 
 /// The cases: id, file, its text, the engine's problems as `<file> <where> <code>`. For
 /// `aliases.toml` or `routes.toml` the driver gives the bundle's other file, a good one.
@@ -160,6 +208,18 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         "[hosts.v]\nkind = \"ssh_vm\"\nssh_target = \"vm\"\nagy_worker_users = [nan]\n",
         &["hosts.toml hosts.v.agy_worker_users[0] non_finite"],
     ),
+    (
+        "GA-2",
+        sc::POLICY,
+        PAST_MAX,
+        &["policy.toml File toml_syntax"],
+    ),
+    (
+        "GA-2",
+        sc::POLICY,
+        PAST_MIN,
+        &["policy.toml File toml_syntax"],
+    ),
 ];
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
@@ -177,11 +237,20 @@ static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
         .iter()
         .map(|d| json!({ "file": d.1, "text": d.2 }))
         .collect();
+    let secrets: Vec<(&str, String)> = secret_departures()
+        .into_iter()
+        .map(|(_, text, _)| (sc::POLICY, text))
+        .collect();
+    let sent = json!({
+        "departures": departures,
+        "bounds": [I64_MAX, I64_MIN],
+        "secret_departures": secrets,
+    });
     child
         .stdin
         .take()
         .expect("stdin")
-        .write_all(json!({ "departures": departures }).to_string().as_bytes())
+        .write_all(sent.to_string().as_bytes())
         .expect("the driver reads the departures");
     let out = child.wait_with_output().expect("the driver runs");
     assert!(
@@ -1035,4 +1104,79 @@ fn diffs_and_hashes_match_the_reference() {
         autojunk >= 20,
         "{autojunk} cases where difflib's autojunk changes the diff"
     );
+}
+
+/// Both read an integer within i64 alike; past either bound the reference reads it and the
+/// engine refuses the text (GA-2).
+#[test]
+fn integers_read_up_to_i64_bounds() {
+    let bounds = cases("bounds");
+    assert_eq!(bounds.len(), 2);
+    for (c, (text, want)) in bounds
+        .iter()
+        .zip([(I64_MAX, i64::MAX), (I64_MIN, i64::MIN)])
+    {
+        assert_eq!(s(&c["text"]), text);
+        let (policy, problems) = check(text);
+        let policy = policy.expect("the engine reads an i64");
+        assert_eq!(
+            sorted(problems.iter().map(ko).collect()),
+            sorted(strings(&c["errors"])),
+            "{text}"
+        );
+        assert_eq!(policy_json(&policy), c["policy"], "{text}");
+        if want == i64::MAX {
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(policy.merge_queue.backpressure_threshold_min, want);
+        }
+    }
+    let past: Vec<&Value> = DEPARTURES
+        .iter()
+        .zip(cases("departures"))
+        .filter(|(d, _)| d.0 == "GA-2")
+        .map(|(_, reference)| reference)
+        .collect();
+    assert_eq!(past.len(), 2);
+    // Past i64::MAX the reference takes the value with no problem; past i64::MIN it reads
+    // it and finds it too small.
+    assert_eq!(s(&past[0]["text"]), PAST_MAX);
+    assert!(strings(&past[0]["errors"]).is_empty(), "{}", past[0]);
+    assert_eq!(s(&past[1]["text"]), PAST_MIN);
+    assert_eq!(
+        strings(&past[1]["errors"]),
+        [
+            "policy.toml merge_queue.backpressure_threshold_min: 1 이상이어야 합니다 \
+          (지금 -9223372036854775809)"
+        ]
+    );
+}
+
+/// The engine's secret scan is the redaction port's `find`, so it finds what that port
+/// finds and the reference's patterns miss (GA-3, GA-4): one problem on the line, where the
+/// reference finds none.
+#[test]
+fn secret_scan_departures_are_the_redaction_ports() {
+    let answers = cases("secret_departures");
+    let ours = secret_departures();
+    assert_eq!(answers.len(), ours.len());
+    for ((id, text, kind), reference) in ours.into_iter().zip(answers) {
+        assert!(WHY.iter().any(|(w, _)| *w == id), "{id} has a reason");
+        assert_eq!(s(&reference["text"]), text);
+        assert!(
+            strings(&reference["errors"]).is_empty(),
+            "{id}: {reference}"
+        );
+        let mut problems = Vec::new();
+        sc::secret_scan(sc::POLICY, &text, &mut problems);
+        let line = text.lines().position(|l| l.starts_with('#')).unwrap() + 1;
+        assert_eq!(
+            problems,
+            [Problem {
+                file: sc::POLICY.into(),
+                at: At::Line(line),
+                kind: ProblemKind::Secret { kind },
+            }],
+            "{id}"
+        );
+    }
 }

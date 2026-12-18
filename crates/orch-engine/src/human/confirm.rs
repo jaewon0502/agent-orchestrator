@@ -105,14 +105,10 @@ impl ConfirmGate {
         now: f64,
         ask: impl FnOnce() -> Ask,
     ) -> Admit {
-        let hash = request_hash(req);
-        if let Some(kept) = self.answers.iter().find(|k| k.request_id == req.request_id) {
-            return Admit::Answer(Box::new(if kept.hash == hash {
-                kept.response.clone()
-            } else {
-                rejected(&req.request_id, "bad_request", MessageKey::ErrorBadRequest)
-            }));
+        if let Some(answer) = self.answered(req) {
+            return Admit::Answer(Box::new(answer));
         }
+        let hash = request_hash(req);
         self.expire(now);
         if let ActionParams::Confirm { challenge_id } = &req.params {
             return match self.pending.remove(challenge_id) {
@@ -194,6 +190,22 @@ impl ConfirmGate {
             result: None,
         };
         Admit::Answer(Box::new(self.keep(req, hash, response)))
+    }
+
+    /// The answer kept for `req.request_id`, if any: the same answer for the same request, and
+    /// `rejected` (`bad_request`) for another request sent with that id. A caller asks this
+    /// before anything the request would do.
+    #[must_use]
+    pub fn answered(&self, req: &ActionRequest) -> Option<ActionResponse> {
+        let kept = self
+            .answers
+            .iter()
+            .find(|k| k.request_id == req.request_id)?;
+        Some(if kept.hash == request_hash(req) {
+            kept.response.clone()
+        } else {
+            rejected(&req.request_id, "bad_request", MessageKey::ErrorBadRequest)
+        })
     }
 
     /// The answer to `received` (the request the screen sent, a `confirm` included) after
