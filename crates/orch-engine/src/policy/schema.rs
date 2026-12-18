@@ -374,6 +374,28 @@ pub enum ProblemKind {
         offering: String,
         model: String,
     },
+    /// The control folder is not there.
+    DirMissing,
+    /// A symbolic link in the control folder, or the folder itself one.
+    Symlink,
+    /// Where a folder must be, something else.
+    NotDir,
+    /// A folder or file owned by another user.
+    NotOwned,
+    /// A folder or file its group or other users may write.
+    WritableByOthers,
+    /// A file that would not open; `errno` says why.
+    CannotOpen {
+        errno: i32,
+    },
+    /// A FIFO, device or folder where a file must be.
+    NotRegularFile,
+    /// A file over the size limit, `max_kib` KiB.
+    TooLarge {
+        max_kib: u64,
+    },
+    /// A file that is not UTF-8 text.
+    NotUtf8,
 }
 
 impl ProblemKind {
@@ -426,6 +448,15 @@ impl ProblemKind {
             ProblemKind::DefaultRubricMissing => "default_rubric_missing",
             ProblemKind::SameModelOtherVendor { .. } => "same_model_other_vendor",
             ProblemKind::NoCrossVerifier { .. } => "no_cross_verifier",
+            ProblemKind::DirMissing => "dir_missing",
+            ProblemKind::Symlink => "symlink",
+            ProblemKind::NotDir => "not_dir",
+            ProblemKind::NotOwned => "not_owned",
+            ProblemKind::WritableByOthers => "writable_by_others",
+            ProblemKind::CannotOpen { .. } => "cannot_open",
+            ProblemKind::NotRegularFile => "not_regular_file",
+            ProblemKind::TooLarge { .. } => "too_large",
+            ProblemKind::NotUtf8 => "not_utf8",
         }
     }
 }
