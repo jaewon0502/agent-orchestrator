@@ -168,6 +168,8 @@ fn scan(
 }
 
 pub(super) struct Checks<'a> {
+    /// The applied policy the checks were set up with, when they run locally.
+    pub policy: Option<&'a super::applied::Snapshot>,
     pub place: Option<Place>,
     pub local: Option<super::local::Local>,
     pub full_test: Option<DoneCriterion>,

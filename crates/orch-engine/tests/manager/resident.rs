@@ -2667,6 +2667,52 @@ fn applied_but_reserve_30(conn: &Connection) -> TempDir {
     dir
 }
 
+/// The files `conn` applied last, as [`applied_but_reserve_30`] found them: writing them back
+/// into its folder makes a plan that undoes the reserve.
+fn applied_files(conn: &Connection) -> (String, std::collections::BTreeMap<String, String>) {
+    let applied = orch_store::policy::latest_policy_snapshot(conn)
+        .unwrap()
+        .expect("an applied policy");
+    (applied.hash, applied.files)
+}
+
+/// Applies the plan of `control` from the socket as a person would, `control_apply` and then
+/// `confirm` as requests `ids`, on a connection of its own: for a thread while the manager
+/// is busy. Returns the answer to the `confirm`.
+fn apply_now(socket: &Path, db: &Path, control: &Path, ids: (&str, &str)) -> serde_json::Value {
+    let conn = orch_store::open(db).unwrap();
+    let hash = orch_engine::manager::apply::plan(&conn, control)
+        .unwrap()
+        .hash;
+    let asked = ask(socket, &apply_line(ids.0, &hash));
+    ask(socket, &confirm_line(ids.1, &asked))
+}
+
+/// Applies the reserve of `control` and then undoes it, the folder's `policy.toml` written
+/// back as `files` holds it: the policy is the one applied before, with a later time.
+fn apply_and_undo(
+    socket: &Path,
+    db: &Path,
+    control: &Path,
+    (hash, files): &(String, std::collections::BTreeMap<String, String>),
+) {
+    let applied = apply_now(socket, db, control, ("r-1", "r-2"));
+    assert_eq!(applied["result"]["status"], "done", "{applied}");
+    match files.get("policy.toml") {
+        Some(text) => fs::write(control.join("policy.toml"), text).unwrap(),
+        None => fs::remove_file(control.join("policy.toml")).unwrap(),
+    }
+    let conn = orch_store::open(db).unwrap();
+    assert_eq!(
+        &orch_engine::manager::apply::plan(&conn, control)
+            .unwrap()
+            .hash,
+        hash
+    );
+    let undone = apply_now(socket, db, control, ("r-3", "r-4"));
+    assert_eq!(undone["result"]["status"], "done", "{undone}");
+}
+
 fn reserve(socket: &Path) -> serde_json::Value {
     let snapshot = ask(socket, SNAPSHOT);
     snapshot["result"]["modes"]["human_reserve_pct"].clone()
@@ -2945,6 +2991,123 @@ fn a_check_failed_while_a_plan_is_confirmed_counts_only_once_checked_with_the_ne
     assert_eq!(row(&f, CARD).state, "checking");
     assert_eq!(pool.starts.borrow().len(), 1);
     // The next step checks the same attempt with the applied policy: that failure counts.
+    resident.step(&mut judge).unwrap();
+    assert!(!resident.stopping());
+    assert_eq!(strikes(), 1);
+    assert_eq!(row(&f, CARD).state, "ready");
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn a_plan_applied_and_undone_while_the_dispatch_probes_the_environment_starts_nothing_yet() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (wrapper, slow, started) = slow_python(dir.path(), &python);
+    let f = Registered::new();
+    let before = applied_files(&f.conn);
+    let control = applied_but_reserve_30(&f.conn);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &wrapper, &pool, &mut measure, &Fixed).unwrap();
+    resident
+        .serve_humans_with_control(operate(), control.path().to_owned(), None)
+        .unwrap();
+    let reserve_before = reserve(&f.paths.human_socket());
+    fs::write(&slow, "").unwrap();
+    let (socket, db, folder) = (
+        f.paths.human_socket(),
+        f.paths.db(),
+        control.path().to_owned(),
+    );
+    let person = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the preflight never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        apply_and_undo(&socket, &db, &folder, &before);
+        fs::remove_file(&slow).unwrap();
+    });
+    // The policy is the one read before, but applied anew: nothing starts with what was
+    // read, and the manager does not stop.
+    resident.step(&mut judge).unwrap();
+    person.join().unwrap();
+    assert!(!resident.stopping());
+    assert!(pool.starts.borrow().is_empty());
+    let socket = f.paths.human_socket();
+    assert_eq!(reserve(&socket), reserve_before);
+    resident.step(&mut judge).unwrap();
+    assert!(!resident.stopping());
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+#[test]
+fn a_check_failed_while_a_plan_is_applied_and_undone_counts_only_once_checked_again() {
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_slow.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let f = Registered::with_card(spec);
+    let tree = one_file(
+        &f.git,
+        "test_slow.py",
+        b"import pathlib, time\n\ndef test_slow():\n    time.sleep(2)\n    \
+          assert not pathlib.Path('notes.txt').exists()\n",
+    );
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let before = applied_files(&f.conn);
+    let control = applied_but_reserve_30(&f.conn);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident
+        .serve_humans_with_control(operate(), control.path().to_owned(), None)
+        .unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let (socket, db, folder) = (
+        f.paths.human_socket(),
+        f.paths.db(),
+        control.path().to_owned(),
+    );
+    let person = std::thread::spawn(move || {
+        let conn = orch_store::open(&db).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while read::get_card(&conn, CARD).unwrap().unwrap().state != "checking" {
+            assert!(Instant::now() < deadline, "the check never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        apply_and_undo(&socket, &db, &folder, &before);
+    });
+    resident.step(&mut judge).unwrap();
+    person.join().unwrap();
+    // The failure found before the policy was applied anew neither counts nor moves the
+    // card, and the manager does not stop.
+    let strikes = || work::open_strikes(&f.conn, "L1").unwrap().len();
+    assert!(!resident.stopping());
+    assert_eq!(strikes(), 0);
+    assert_eq!(row(&f, CARD).state, "checking");
     resident.step(&mut judge).unwrap();
     assert!(!resident.stopping());
     assert_eq!(strikes(), 1);
