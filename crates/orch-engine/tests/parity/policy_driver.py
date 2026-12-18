@@ -1,7 +1,7 @@
 """Python side of the control schema parity test (crates/orch-engine/tests/policy_parity.rs).
 
-Runs the frozen reference ``src/orch/control/schema.py`` on seeded cases and prints, as JSON,
-each case with the reference's answer:
+Runs the frozen reference ``src/orch/control/schema.py`` and ``snapshot.py`` on seeded cases and
+prints, as JSON, each case with the reference's answer:
 - ``is_concurrency_key`` on names built from the banned parts, separators and cases;
 - one ``policy.toml`` text through the steps ``parse_control`` takes for a file (``tomllib``,
   the banned-key walk, ``parse_policy``): the error list and the policy it builds;
@@ -13,7 +13,9 @@ each case with the reference's answer:
   ``resolve_offerings``): the error list, the entries, the aliases and the offerings;
 - one ``hosts.toml`` through ``tomllib``, the banned-key walk and ``parse_hosts``: the error
   list and the places;
-- one bundle through ``parse_control``, and ``apply_problems`` on the config it builds.
+- one bundle through ``parse_control``, and ``apply_problems`` on the config it builds;
+- two bundles through ``snapshot.diff`` and ``snapshot.bundle_hash``, and whether
+  ``difflib``'s autojunk changes the diff of a file in them.
 
 It also prints the type names and the tables the reference's sentences use. The test sends,
 on standard input, the files and texts of its departure table
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import difflib
 import json
 import random
 import re
@@ -45,6 +48,7 @@ if len(sys.argv) != 2:
 sys.path.insert(0, sys.argv[1])
 
 from orch.control import schema as s  # noqa: E402
+from orch.control import snapshot as sn  # noqa: E402
 
 RNG = random.Random(20261217)
 B62 = string.ascii_letters + string.digits
@@ -800,6 +804,122 @@ def bundle_cases() -> list[dict[str, object]]:
     )
 
 
+# ------------------------------------------------------------------------- diff cases
+
+DIFF_NAMES = [
+    s.POLICY,
+    s.ROUTES,
+    s.HOSTS,
+    s.ALIASES,
+    "rubrics/default.md",
+    "rubrics/strict.md",
+    "rubrics/한글.md",
+]
+DIFF_LINES = [
+    "",
+    "[a]",
+    "x = 1",
+    'y = "값"',
+    "# 주석",
+    "}",
+    "  - item",
+    "\t탭",
+    'q = "\\"\\\\"',
+    "\x00\x1f\x7f",
+    "😀",
+]
+# Mostly "\n", and every other break str.splitlines knows.
+BREAKS = ["\n"] * 14 + ["\r\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+POPULAR = ["", "}", "  end", "x = 1"]
+
+
+def diff_line(vocab: list[str]) -> str:
+    return RNG.choice(vocab) + RNG.choice(BREAKS)
+
+
+def diff_text(count: int, vocab: list[str]) -> str:
+    text = "".join(diff_line(vocab) for _ in range(count))
+    return text.rstrip("\n") if RNG.random() < 0.3 else text
+
+
+def edited(text: str, vocab: list[str], edits: int) -> str:
+    """Lines inserted, deleted, replaced or moved."""
+    lines = text.splitlines(keepends=True)
+    for _ in range(RNG.randint(0, edits)):
+        r, at = RNG.random(), RNG.randint(0, len(lines))
+        if r < 0.35:
+            lines[at:at] = [diff_line(vocab) for _ in range(RNG.randint(1, 3))]
+        elif r < 0.65:
+            del lines[at : at + RNG.randint(1, 3)]
+        elif r < 0.9:
+            lines[at : at + 1] = [diff_line(vocab)]
+        else:
+            block = lines[at : at + RNG.randint(1, 5)]
+            del lines[at : at + len(block)]
+            to = RNG.randint(0, len(lines))
+            lines[to:to] = block
+    return "".join(lines)
+
+
+def diff_pair() -> tuple[dict[str, str] | None, dict[str, str]]:
+    """Bundles of up to 30 lines a file: files kept, edited, rewritten, removed and added."""
+    names = RNG.sample(DIFF_NAMES, RNG.randint(0, 4))
+    vocab = DIFF_LINES + [f"line {i}" for i in range(RNG.randint(0, 40))]
+    applied = {n: diff_text(RNG.randint(0, 30), vocab) for n in names}
+    current: dict[str, str] = {}
+    for n in names:
+        r = RNG.random()
+        if r < 0.1:
+            continue
+        if r < 0.25:
+            current[n] = applied[n]
+        elif r < 0.85:
+            current[n] = edited(applied[n], vocab, 4)
+        else:
+            current[n] = diff_text(RNG.randint(0, 30), vocab)
+    for n in RNG.sample([x for x in DIFF_NAMES if x not in names], RNG.randint(0, 2)):
+        current[n] = diff_text(RNG.randint(0, 10), vocab)
+    return (None if RNG.random() < 0.1 else applied), current
+
+
+def big_pair() -> tuple[dict[str, str], dict[str, str]]:
+    """One rubric of 150 to 700 lines, half of them a few popular lines (difflib's autojunk
+    leaves a line out of its index when a file of 200 lines or more has it often)."""
+    n = RNG.randint(150, 700)
+    text = "".join(
+        (RNG.choice(POPULAR) if RNG.random() < 0.5 else f"line {RNG.randint(0, n)}") + "\n" for _ in range(n)
+    )
+    vocab = POPULAR + [f"new {i}" for i in range(20)]
+    return {"rubrics/default.md": text}, {"rubrics/default.md": edited(text, vocab, 12)}
+
+
+def autojunk_matters(applied: dict[str, str] | None, current: dict[str, str]) -> bool:
+    before = applied or {}
+    for name in set(before) | set(current):
+        a, b = sn._lines(before.get(name) or ""), sn._lines(current.get(name) or "")
+        if (
+            difflib.SequenceMatcher(None, a, b).get_opcodes()
+            != difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+        ):
+            return True
+    return False
+
+
+def diff_case(applied: dict[str, str] | None, current: dict[str, str]) -> dict[str, object]:
+    return {
+        "applied": applied,
+        "current": current,
+        "diff": sn.diff(applied, current),
+        "hash_applied": None if applied is None else sn.bundle_hash(applied),
+        "hash_current": sn.bundle_hash(current),
+        "autojunk_matters": autojunk_matters(applied, current),
+    }
+
+
+def diff_cases() -> list[dict[str, object]]:
+    return [diff_case(*diff_pair()) for _ in range(700)] + [diff_case(*big_pair()) for _ in range(150)]
+
+
 def scan(name: str, text: str) -> dict[str, object]:
     errors: list[str] = []
     s._secret_scan(name, text, errors)
@@ -824,6 +944,7 @@ def main() -> None:
                 "routes": routes_cases(),
                 "hosts": hosts_cases(),
                 "bundles": bundle_cases(),
+                "diffs": diff_cases(),
                 # Only the errors: the reference's policy would hold the infinities.
                 "departures": [departure(d["file"], d["text"]) for d in departures],
                 "bounds": [check_policy(text) for text in sent.get("bounds", [])],

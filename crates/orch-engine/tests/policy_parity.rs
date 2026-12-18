@@ -1,8 +1,9 @@
-//! Parity of `orch_engine::policy::schema` and `orch_engine::policy::routes` with the frozen
-//! Python reference (`src/orch/control/schema.py`): concurrency-key names, one `policy.toml`
+//! Parity of `orch_engine::policy` with the frozen Python reference
+//! (`src/orch/control/schema.py`, `snapshot.py`): concurrency-key names, one `policy.toml`
 //! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses or only
 //! TOML 1.1 allows, one `aliases.toml` with one `routes.toml` read and resolved into
-//! offerings, one `hosts.toml`, and whole bundles with the checks `orch policy apply` adds.
+//! offerings, one `hosts.toml`, whole bundles with the checks `orch policy apply` adds, and
+//! the diff and hash of two bundles.
 //!
 //! The driver (`tests/parity/policy_driver.py`) builds seeded cases and prints each with the
 //! reference's answer. The engine holds no sentence, so this test words each problem the
@@ -32,6 +33,7 @@ use orch_engine::policy::control as ct;
 use orch_engine::policy::hosts::{self as hs, HostConfig, HostKind};
 use orch_engine::policy::routes as rt;
 use orch_engine::policy::schema::{self as sc, At, Number, Policy, Problem, ProblemKind, Type};
+use orch_engine::policy::snapshot::{self as sn, Files};
 use orch_engine::router::Offering;
 use serde_json::{Value, json};
 
@@ -930,12 +932,7 @@ fn bundles_match_the_reference() {
     let mut seen = std::collections::BTreeSet::new();
     let (mut built, mut refused_on_apply) = (0, 0);
     for c in all {
-        let files: BTreeMap<String, String> = c["files"]
-            .as_object()
-            .expect("files")
-            .iter()
-            .map(|(name, text)| (name.clone(), s(text).to_string()))
-            .collect();
+        let files = files_of(&c["files"]);
         let case = format!("{files:#?}");
         match ct::parse_control(&files) {
             Err(problems) => {
@@ -1135,6 +1132,42 @@ fn hosts_match_the_reference() {
     }
     assert!(clean > 100, "{clean} clean files with places");
     assert!(places > 1000, "{places} places read");
+}
+
+fn files_of(v: &Value) -> Files {
+    v.as_object()
+        .expect("files")
+        .iter()
+        .map(|(name, text)| (name.clone(), s(text).to_string()))
+        .collect()
+}
+
+#[test]
+fn diffs_and_hashes_match_the_reference() {
+    let all = cases("diffs");
+    assert!(all.len() >= 850);
+    let (mut shown, mut changed_unseen, mut autojunk) = (0, 0, 0);
+    for c in all {
+        let current = files_of(&c["current"]);
+        let applied = (!c["applied"].is_null()).then(|| files_of(&c["applied"]));
+        let case = format!("{applied:#?}\n->\n{current:#?}");
+        let diff = sn::diff(applied.as_ref(), &current);
+        assert_eq!(diff, s(&c["diff"]), "{case}");
+        assert_eq!(sn::bundle_hash(&current), s(&c["hash_current"]), "{case}");
+        if let Some(a) = &applied {
+            assert_eq!(sn::bundle_hash(a), s(&c["hash_applied"]), "{case}");
+        }
+        shown += usize::from(!diff.is_empty());
+        changed_unseen += usize::from(diff.is_empty() && applied.as_ref() != Some(&current));
+        autojunk += usize::from(c["autojunk_matters"] == json!(true));
+    }
+    assert!(shown > 600, "{shown} diffs shown");
+    // Line breaks only, or an empty file added: no diff, a new hash.
+    assert!(changed_unseen >= 5, "{changed_unseen} changes with no diff");
+    assert!(
+        autojunk >= 20,
+        "{autojunk} cases where difflib's autojunk changes the diff"
+    );
 }
 
 /// Both read an integer within i64 alike; past either bound the reference reads it and the

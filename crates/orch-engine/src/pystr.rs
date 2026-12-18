@@ -39,6 +39,23 @@ pub(crate) fn py_split(text: &str) -> impl Iterator<Item = &str> {
 
 /// Python's `str.splitlines()`.
 pub(crate) fn py_lines(text: &str) -> Vec<&str> {
+    line_spans(text)
+        .into_iter()
+        .map(|(start, end, _)| &text[start..end])
+        .collect()
+}
+
+/// Python's `str.splitlines(keepends=True)`.
+pub(crate) fn py_lines_keepends(text: &str) -> Vec<&str> {
+    line_spans(text)
+        .into_iter()
+        .map(|(start, _, next)| &text[start..next])
+        .collect()
+}
+
+/// Each line's start, the end of its text and the end of its line break, as Python's
+/// `str.splitlines()` breaks lines.
+fn line_spans(text: &str) -> Vec<(usize, usize, usize)> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut chars = text.char_indices().peekable();
@@ -56,7 +73,6 @@ pub(crate) fn py_lines(text: &str) -> Vec<&str> {
                 | '\u{2029}'
         );
         if brk {
-            out.push(&text[start..i]);
             let mut end = i + c.len_utf8();
             if c == '\r'
                 && let Some(&(j, '\n')) = chars.peek()
@@ -64,11 +80,12 @@ pub(crate) fn py_lines(text: &str) -> Vec<&str> {
                 chars.next();
                 end = j + 1;
             }
+            out.push((start, i, end));
             start = end;
         }
     }
     if start < text.len() {
-        out.push(&text[start..]);
+        out.push((start, text.len(), text.len()));
     }
     out
 }
@@ -231,5 +248,11 @@ mod tests {
             ["a", "b", "c"]
         );
         assert_eq!(py_lines("a\r\nb\x1dc"), ["a", "b", "c"]);
+        assert_eq!(
+            py_lines_keepends("a\r\nb\x1dc\r\r\n\u{2028}"),
+            ["a\r\n", "b\x1d", "c\r", "\r\n", "\u{2028}"]
+        );
+        assert_eq!(py_lines_keepends("x"), ["x"]);
+        assert_eq!(py_lines_keepends(""), Vec::<&str>::new());
     }
 }
