@@ -25,6 +25,15 @@
 //! NaN where a check is a `<=` or `<` comparison and an infinity where only a lower bound
 //! applies.
 //!
+//! Integers are the `toml` crate's `i64`: a text holding an integer outside
+//! `i64::MIN..=i64::MAX` is a syntax problem, where `tomllib` reads any integer and the
+//! reference takes `9223372036854775808` under a key with no upper bound. No control key
+//! needs a value that large (GA-2 in `tests/policy_parity.rs`).
+//!
+//! The secret scan is [`redact::find`]'s, so it also finds the URL passwords and JSON web
+//! tokens that port finds and the reference's `_secret_scan` misses (GA-3 and GA-4 of
+//! `tests/redact_parity.rs`, which `tests/policy_parity.rs` checks in a control file).
+//!
 //! Two smaller differences, neither changing which bundles pass:
 //! - Within a table, problems come in key order: [`toml::Table`] keeps its keys sorted,
 //!   where the reference's `dict` keeps the file's order.
@@ -373,7 +382,8 @@ fn typed(file: &str, at: At, value: &Value, ty: Type, problems: &mut Vec<Problem
 
 /// Secrets never live in control files (§19.1): an apply copies the files into the
 /// database. Each token-pattern match is a problem on its line (P1a-DEFAULT: a hit refuses
-/// the bundle).
+/// the bundle). The patterns are [`redact::find`]'s, the reference's and more (see the
+/// module notes).
 pub fn secret_scan(file: &str, text: &str, problems: &mut Vec<Problem>) {
     for f in redact::find(text) {
         let before = text.as_bytes().get(..f.start).unwrap_or_default();

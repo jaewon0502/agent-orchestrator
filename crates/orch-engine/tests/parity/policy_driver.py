@@ -11,7 +11,9 @@ each case with the reference's answer:
 
 It also prints the type names the reference's sentences use. The test sends, on standard
 input, the texts of its departure table (``{"departures": [text, ...]}``); the driver answers
-them the same way under ``departures``. Token-shaped strings are made at run time, so this
+them the same way under ``departures``. It may also send ``bounds`` (texts answered like the
+policy cases, with the policy) and ``secret_departures`` (``[name, text]`` pairs answered by
+``_secret_scan``). Token-shaped strings are made at run time, here and in the test, so this
 file holds no secret-shaped literal.
 
 Usage: python3 -I policy_driver.py <repository>/src < departures.json
@@ -325,8 +327,15 @@ TOML_1_1 = [
 ]
 
 
+def scan(name: str, text: str) -> dict[str, object]:
+    errors: list[str] = []
+    s._secret_scan(name, text, errors)
+    return {"name": name, "text": text, "errors": errors}
+
+
 def main() -> None:
-    departures = json.load(sys.stdin)["departures"]
+    sent = json.load(sys.stdin)
+    departures = sent["departures"]
     print(
         json.dumps(
             {
@@ -340,6 +349,8 @@ def main() -> None:
                 "toml_1_1": [check_policy(text) for text in TOML_1_1],
                 # The policy is left out: the reference builds one holding the infinities.
                 "departures": [{"text": text, "errors": check_policy(text)["errors"]} for text in departures],
+                "bounds": [check_policy(text) for text in sent.get("bounds", [])],
+                "secret_departures": [scan(name, text) for name, text in sent.get("secret_departures", [])],
             },
             ensure_ascii=False,
         )
