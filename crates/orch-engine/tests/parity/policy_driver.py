@@ -21,10 +21,10 @@ It also prints the type names and the tables the reference's sentences use. The 
 on standard input, the files and texts of its departure table
 (``{"departures": [{"file": ..., "text": ...}, ...]}``); the driver answers them the same way
 under ``departures``, with a good file for the other half of an alias and route bundle. It
-may also send ``bounds`` (policy texts answered like the policy cases, with the policy) and
-``secret_departures`` (``[name, text]`` pairs answered by ``_secret_scan``). Token-shaped
-strings are made at run time, here and in the test, so this file holds no secret-shaped
-literal.
+may also send ``bounds`` (policy texts answered like the policy cases, with the policy),
+``secret_departures`` (``[name, text]`` pairs answered by ``_secret_scan``) and
+``bundle_departures`` (bundles answered like the bundle cases). Token-shaped strings are
+made at run time, here and in the test, so this file holds no secret-shaped literal.
 
 Usage: python3 -I policy_driver.py <repository>/src < departures.json
 """
@@ -780,10 +780,28 @@ def check_bundle(files: dict[str, str]) -> dict[str, object]:
     return {"files": files, "errors": [], "config": config_json(config), "apply": s.apply_problems(config)}
 
 
+def good_bundle(policy: str) -> dict[str, str]:
+    """The good alias, route and hosts files and the default rubric, with ``policy``."""
+    return {
+        s.ALIASES: GOOD_ALIASES_TEXT,
+        s.HOSTS: GOOD_HOSTS_TEXT,
+        s.POLICY: policy,
+        s.ROUTES: GOOD_ROUTES_TEXT,
+        s.rubric_file(s.DEFAULT_RUBRIC): "판정 기준\n",
+    }
+
+
+# One concurrency key named twice, by a quoted key and in its table: ``ControlError`` keeps
+# one of two equal errors. Two different keys stay two.
+REPEATED = ['"ui.workers" = 1\n[ui]\nworkers = 2\n', "[ui]\nworkers = 2\nslots = 3\n"]
+
+
 def bundle_cases() -> list[dict[str, object]]:
-    return [check_bundle(bundle_files()) for _ in range(1000)] + [
-        check_bundle(apply_files()) for _ in range(500)
-    ]
+    return (
+        [check_bundle(bundle_files()) for _ in range(1000)]
+        + [check_bundle(apply_files()) for _ in range(500)]
+        + [check_bundle(good_bundle(policy)) for policy in REPEATED]
+    )
 
 
 # ------------------------------------------------------------------------- diff cases
@@ -931,6 +949,7 @@ def main() -> None:
                 "departures": [departure(d["file"], d["text"]) for d in departures],
                 "bounds": [check_policy(text) for text in sent.get("bounds", [])],
                 "secret_departures": [scan(name, text) for name, text in sent.get("secret_departures", [])],
+                "bundle_departures": [check_bundle(files) for files in sent.get("bundle_departures", [])],
             },
             ensure_ascii=False,
         )
