@@ -241,7 +241,6 @@ impl Editor {
         if safe.len() > MAX_BYTES {
             return Err(());
         }
-        chips.retain(|chip| boundary(&safe, chip.bytes.start) && boundary(&safe, chip.bytes.end));
         self.chips = chips;
         self.text = safe;
         self.set_cursor(cursor);
@@ -280,8 +279,8 @@ impl Editor {
         }
         self.text.replace_range(range.clone(), text);
         let end = range.start + text.len();
-        // An edit inside a paste expands that chip into ordinary editable text.
-        // A splice may also join two clusters, e.g. when removing a line break.
+        // A chip owns the exact UTF-8 bytes pasted, even when a combining mark
+        // joins a neighboring glyph. Only an edit inside the chip expands it.
         self.chips.retain_mut(|old| {
             if old.bytes.start >= range.end {
                 old.bytes.start = old.bytes.start - range.end + end;
@@ -289,10 +288,10 @@ impl Editor {
             } else if old.bytes.end > range.start {
                 return false;
             }
-            boundary(&self.text, old.bytes.start) && boundary(&self.text, old.bytes.end)
+            true
         });
         let aligned = boundary(&self.text, end);
-        if chip && aligned && boundary(&self.text, range.start) {
+        if chip {
             let i = self.chips.partition_point(|c| c.bytes.end <= range.start);
             self.chips.insert(
                 i,
@@ -367,24 +366,19 @@ impl Editor {
             Left | Right => self.cursor = step(&self.text, self.cursor, key == Right),
             Delete | Backspace => {
                 let forward = key == Delete;
-                let edge = self
-                    .chips
-                    .iter()
-                    .find_map(|chip| {
-                        let (a, b) = (chip.bytes.start, chip.bytes.end);
-                        match (forward, self.cursor) {
-                            (true, i) if i == a => Some(b),
-                            (false, i) if i == b => Some(a),
-                            _ => None,
-                        }
-                    })
-                    .unwrap_or_else(|| step(&self.text, self.cursor, forward));
-                self.replace(
-                    self.cursor.min(edge)..self.cursor.max(edge),
-                    "",
-                    false,
-                    false,
-                );
+                let edge = step(&self.text, self.cursor, forward);
+                let glyph = self.cursor.min(edge)..self.cursor.max(edge);
+                // The caret moves over whole graphemes. When a chip edge is
+                // inside this glyph, leave the adjacent typed bytes intact.
+                let chip = self.chips.iter().find(|chip| {
+                    if forward {
+                        glyph.contains(&chip.bytes.start)
+                    } else {
+                        glyph.start < chip.bytes.end && chip.bytes.end <= glyph.end
+                    }
+                });
+                let range = chip.map_or(glyph, |c| c.bytes.clone());
+                self.replace(range, "", false, false);
             }
             _ => return false,
         }
@@ -622,6 +616,41 @@ mod tests {
             .map(|c| &draft.text()[c.bytes.clone()])
             .collect::<Vec<_>>();
         assert_eq!(contents, ["앞\n칩", "👩🏽‍💻\n끝"]);
+    }
+
+    #[test]
+    fn a_paste_owns_only_its_bytes_when_it_joins_a_neighboring_grapheme() {
+        for (left, pasted, right) in [
+            ("e", "\u{301}\nB", ""),
+            ("ᄀ", "ᅡ\n끝", ""),
+            ("", "A\ne", "\u{301}"),
+            ("e", "\u{301}\n👩\u{200d}", "💻"),
+        ] {
+            let mut draft = Editor::default();
+            draft.insert(&format!("{left}{right}"));
+            draft.set_cursor(left.len());
+            assert_eq!(draft.insert_paste(pasted, true), Ok(false));
+            let range = left.len()..left.len() + pasted.len();
+            assert_eq!(draft.current_paste(), Some(range.clone()));
+            assert_eq!(&draft.text()[range.clone()], pasted);
+            assert!(boundary(draft.text(), draft.cursor()));
+            draft.key(Backspace, 1);
+            assert_eq!(draft.text(), format!("{left}{right}"));
+            assert!(draft.chips().is_empty());
+            assert!(boundary(draft.text(), draft.cursor()));
+        }
+    }
+
+    #[test]
+    fn editing_a_joined_chip_preserves_the_surrounding_text() {
+        let mut draft = Editor::default();
+        draft.insert("e");
+        draft.insert_paste("\u{301}\nB", true).unwrap();
+        draft.insert("!");
+        let range = draft.current_paste().unwrap();
+        assert_eq!(draft.edit_paste(range, "new\nlines"), Ok((true, false)));
+        assert_eq!(draft.text(), "enew\nlines!");
+        assert_eq!(draft.cursor(), draft.text().len());
     }
 
     #[test]
