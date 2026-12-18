@@ -115,7 +115,12 @@ impl<C: EngineClient> EngineLink<C> {
     pub fn settings(&mut self) -> Result<SettingsView, LinkError> {
         let reply = self.query("settings", &json!({}))?;
         match serde_json::from_value::<SettingsView>(reply) {
-            Ok(view) if view.rows.iter().all(valid_row) => Ok(view),
+            Ok(view)
+                if view.rows.iter().all(valid_row)
+                    && view.clis.iter().all(super::inspect::valid_cli) =>
+            {
+                Ok(view)
+            }
             _ => {
                 self.disconnect();
                 Err(LinkError::Protocol)

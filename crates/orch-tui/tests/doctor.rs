@@ -197,15 +197,20 @@ fn inconsistent_reports_are_never_exposed_as_diagnostic_advice() {
 }
 
 // §27.10 does not say when the engine raises `docker_unavailable` (it may add a memory
-// floor), so neither the Docker fields nor that finding disconnect a report.
+// floor), so accept any nonnegative memory size with or without a finding.
 #[test]
 fn docker_findings_follow_the_engine_rule_not_a_tui_rule() {
-    for case in ["running but too small", "down without a finding"] {
+    for case in [
+        "running but too small",
+        "down without a finding",
+        "zero memory",
+    ] {
         let mut link = report_fixture(|report| match case {
             "running but too small" => {
                 report["docker"]["running"] = json!(true);
                 report["docker"]["memory_gib"] = json!(1.0);
             }
+            "zero memory" => report["docker"]["memory_gib"] = json!(0.0),
             _ => report["findings"]
                 .as_array_mut()
                 .unwrap()
@@ -216,9 +221,33 @@ fn docker_findings_follow_the_engine_rule_not_a_tui_rule() {
             .findings
             .iter()
             .any(|f| f.code == "docker_unavailable");
-        assert_eq!(flagged, case == "running but too small", "{case}");
-        assert_eq!(report.docker.running, flagged, "{case}");
+        assert_eq!(flagged, case != "down without a finding", "{case}");
+        assert_eq!(
+            report.docker.running,
+            case == "running but too small",
+            "{case}"
+        );
         assert!(link.snapshot().is_some());
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn a_stored_report_checks_its_own_cli_and_skill_data() {
+    for issue in ["tiers", "memory", "alias", "size", "hash"] {
+        let mut link = report_fixture(|report| {
+            match issue {
+                "tiers" => report["clis"][0]["model_tiers"] = json!(-1),
+                "memory" => report["docker"]["memory_gib"] = json!(-1.0),
+                "alias" => report["skills"][1]["skill_id"] = json!("K01"),
+                "size" => report["skills"][0]["size_bytes"] = json!(-1),
+                _ => report["skills"][0]["sha256"] = json!("x".repeat(64)),
+            }
+            // Each case is well typed. The invalid value must be caught by the link.
+            serde_json::from_value::<DoctorReport>(report.clone()).unwrap();
+        });
+        assert_eq!(link.doctor(), Err(LinkError::Protocol), "{issue}");
+        assert!(link.snapshot().is_none());
         assert!(link.client_mut().requests().is_empty());
     }
 }
