@@ -16,7 +16,8 @@
 //! GA-2 is the integer range, whose bounds `integers_read_up_to_i64_bounds` also fixes. The
 //! secret scan's departures, GA-3 and GA-4, are the redaction port's (`tests/redact_parity.rs`
 //! GA-3, GA-4), which `secret_scan_departures_are_the_redaction_ports` checks in a control
-//! file.
+//! file. GA-5, the router's (`tests/router_parity.rs` GA-1), is a whole bundle's:
+//! `bundle_departures_are_the_routers` checks it.
 //!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
@@ -59,7 +60,53 @@ const WHY: &[(&str, &str)] = &[
         "tests/redact_parity.rs GA-4: the secret scan finds a JSON web token; the reference \
          has no JWT pattern",
     ),
+    (
+        "GA-5",
+        "tests/router_parity.rs GA-1: the bundle checks compare models with the router's \
+         `same_model`, where `.` and `_` split name parts as `-` does, so `x-4-5` and `x-4.5` \
+         are one model; the reference takes them for two",
+    ),
 ];
+
+/// The bundle checks' departure (GA-5): build, test and chore on a Claude alias `x-4-5`
+/// (anthropic), the only verifier an agy alias `x-4.5` (google). The engine finds one model
+/// under two vendors and no verifier of another model for each judged role.
+fn bundle_departures() -> Vec<(&'static str, BTreeMap<String, String>, Vec<&'static str>)> {
+    let claude = "{ harness = \"claude\", route = \"claude_plan\", model = \"cx\" }";
+    let agy = "{ harness = \"agy\", route = \"google_plan\", model = \"gx\" }";
+    let routes: String = rt::ROLE_NAMES
+        .iter()
+        .map(|role| {
+            let o = if *role == "verify" { agy } else { claude };
+            format!("[roles.{role}]\nofferings = [{o}]\n")
+        })
+        .collect();
+    let files = [
+        (
+            sc::ALIASES,
+            "[harness.agy.gx]\nmodel = \"x-4.5\"\nvendor = \"google\"\n\
+             [harness.claude.cx]\nmodel = \"x-4-5\"\nvendor = \"anthropic\"\n"
+                .to_string(),
+        ),
+        (sc::HOSTS, "[hosts.mac]\nkind = \"mac\"\n".to_string()),
+        (sc::POLICY, String::new()),
+        (sc::ROUTES, routes),
+        ("rubrics/default.md", "judge\n".to_string()),
+    ]
+    .into_iter()
+    .map(|(n, t)| (n.to_string(), t))
+    .collect();
+    vec![(
+        "GA-5",
+        files,
+        vec![
+            "aliases.toml harness.agy.gx same_model_other_vendor",
+            "routes.toml roles.build no_cross_verifier",
+            "routes.toml roles.chore no_cross_verifier",
+            "routes.toml roles.test no_cross_verifier",
+        ],
+    )]
+}
 
 /// Integers at and just past i64's bounds, under a key that takes any integer from 1 up.
 const I64_MAX: &str = "[merge_queue]\nbackpressure_threshold_min = 9223372036854775807\n";
@@ -239,10 +286,15 @@ static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
         .into_iter()
         .map(|(_, text, _)| (sc::POLICY, text))
         .collect();
+    let bundles: Vec<BTreeMap<String, String>> = bundle_departures()
+        .into_iter()
+        .map(|(_, files, _)| files)
+        .collect();
     let sent = json!({
         "departures": departures,
         "bounds": [I64_MAX, I64_MIN],
         "secret_departures": secrets,
+        "bundle_departures": bundles,
     });
     child
         .stdin
@@ -931,6 +983,18 @@ fn bundles_match_the_reference() {
         refused_on_apply > 300 && refused_on_apply + 50 < built,
         "{refused_on_apply} of {built} refused on apply"
     );
+    // A concurrency key named twice, by a quoted key and in its table, is one problem; two
+    // different keys are two. The cases above compared both with the reference.
+    for (policy, want) in [
+        ("\"ui.workers\" = 1\n[ui]\nworkers = 2\n", 1),
+        ("[ui]\nworkers = 2\nslots = 3\n", 2),
+    ] {
+        let c = all
+            .iter()
+            .find(|c| c["files"][sc::POLICY] == policy)
+            .unwrap_or_else(|| panic!("the driver sends {policy:?}"));
+        assert_eq!(strings(&c["errors"]).len(), want, "{c}");
+    }
 }
 
 #[test]
@@ -1143,6 +1207,39 @@ fn secret_scan_departures_are_the_redaction_ports() {
                 at: At::Line(line),
                 kind: ProblemKind::Secret { kind },
             }],
+            "{id}"
+        );
+    }
+}
+
+/// The whole-bundle checks find what the router's `same_model` finds (GA-5): the reference
+/// takes the bundle, and the engine refuses it on apply with the problems the table gives.
+#[test]
+fn bundle_departures_are_the_routers() {
+    let answers = cases("bundle_departures");
+    let ours = bundle_departures();
+    assert_eq!(answers.len(), ours.len());
+    for ((id, files, engine), reference) in ours.into_iter().zip(answers) {
+        assert!(WHY.iter().any(|(w, _)| *w == id), "{id} has a reason");
+        assert_eq!(reference["errors"], json!([]), "{id}: {reference}");
+        assert_eq!(reference["apply"], json!([]), "{id}: {reference}");
+        let config = ct::parse_control(&files).expect("the schema takes the bundle");
+        assert_eq!(config_json(&config), reference["config"], "{id}");
+        let got = sorted(
+            ct::apply_problems(&config)
+                .iter()
+                .map(|p| {
+                    let at = match &p.at {
+                        At::Key(k) => k.clone(),
+                        other => format!("{other:?}"),
+                    };
+                    format!("{} {at} {}", p.file, p.kind.code())
+                })
+                .collect(),
+        );
+        assert_eq!(
+            got,
+            sorted(engine.iter().map(|x| (*x).to_string()).collect()),
             "{id}"
         );
     }
