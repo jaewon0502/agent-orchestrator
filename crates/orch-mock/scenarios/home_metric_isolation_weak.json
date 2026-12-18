@@ -858,6 +858,50 @@
                     "failed": 0,
                     "skipped": 0
                   }
+                },
+                {
+                  "kind": "metric",
+                  "check_id": "cv_acc",
+                  "predict": {
+                    "argv": [
+                      "uv",
+                      "run",
+                      "python",
+                      "-m",
+                      "submission.predict"
+                    ],
+                    "cwd": ".",
+                    "env": [],
+                    "timeout_s": 900,
+                    "display": "uv run python -m submission.predict"
+                  },
+                  "scorer": {
+                    "scorer_id": "accuracy",
+                    "sha256": "sha256:scorer-acc"
+                  },
+                  "holdout": {
+                    "dataset_id": "competition-holdout",
+                    "sha256": "sha256:holdout-g2"
+                  },
+                  "metric_name": "accuracy",
+                  "direction": "maximize",
+                  "baseline": 0.88,
+                  "improvement": {
+                    "mode": "seed_std_k",
+                    "k": 2.0
+                  },
+                  "seeds": 3,
+                  "folds": {
+                    "select": [
+                      0,
+                      1,
+                      2,
+                      3
+                    ],
+                    "confirm": [
+                      4
+                    ]
+                  }
                 }
               ],
               "m1_checks": [
@@ -867,7 +911,78 @@
               "network": "none",
               "gpu": "none",
               "metric_scoring": "docker",
-              "proofs": [],
+              "proofs": [
+                {
+                  "proof_id": "confirm_metric",
+                  "kind": "metric",
+                  "path": "success",
+                  "area": null,
+                  "command": {
+                    "argv": [
+                      "uv",
+                      "run",
+                      "python",
+                      "-m",
+                      "submission.predict"
+                    ],
+                    "cwd": ".",
+                    "env": [],
+                    "timeout_s": 900,
+                    "display": "uv run python -m submission.predict"
+                  },
+                  "route": null,
+                  "ui": [],
+                  "stdin": null,
+                  "transitions": [],
+                  "expect": {
+                    "http": [],
+                    "dom": [],
+                    "exit_code": null,
+                    "stdout_contains": [],
+                    "metric_check": "cv_acc",
+                    "limits": null
+                  },
+                  "required": true
+                },
+                {
+                  "proof_id": "confirm_limits",
+                  "kind": "limit_check",
+                  "path": "success",
+                  "area": null,
+                  "command": {
+                    "argv": [
+                      "uv",
+                      "run",
+                      "python",
+                      "-m",
+                      "submission.predict"
+                    ],
+                    "cwd": ".",
+                    "env": [],
+                    "timeout_s": 900,
+                    "display": "uv run python -m submission.predict"
+                  },
+                  "route": null,
+                  "ui": [],
+                  "stdin": null,
+                  "transitions": [],
+                  "expect": {
+                    "http": [],
+                    "dom": [],
+                    "exit_code": null,
+                    "stdout_contains": [],
+                    "metric_check": null,
+                    "limits": {
+                      "runtime_s": 900,
+                      "memory_mib": 4096,
+                      "file_mb": null,
+                      "format": "csv",
+                      "per_day": null
+                    }
+                  },
+                  "required": true
+                }
+              ],
               "red_on_base": {
                 "experiment": "must_fail"
               },
@@ -957,7 +1072,10 @@
                     "truncated": false
                   },
                   "done_when": [],
-                  "proofs": [],
+                  "proofs": [
+                    "confirm_metric",
+                    "confirm_limits"
+                  ],
                   "hillclimb": null
                 }
               ],
