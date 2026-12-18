@@ -94,6 +94,7 @@ pub(crate) struct Turn {
     text: Option<String>,
     usage: Option<Usage>,
     failure: Option<Failure>,
+    unclassified_error: bool,
     reconnecting: bool,
 }
 
@@ -286,8 +287,13 @@ impl Turn {
         let bad = Failure::MalformedOutput;
         match v["type"].as_str().ok_or(bad)? {
             "error" | "turn.failed" => {
-                let reason = failure(stream_error(&v).0);
-                if v["type"] == "error" && reason == Failure::Transient && !self.completed {
+                let kind = stream_error(&v).0;
+                let reason = failure(kind);
+                if v["type"] == "error" && !self.completed && kind == ErrorKind::Unknown {
+                    // A generic failure can precede the precise turn.failed reason.
+                    // Keep it as a fallback even if a completion follows.
+                    self.unclassified_error = true;
+                } else if v["type"] == "error" && reason == Failure::Transient && !self.completed {
                     self.reconnecting = true;
                 } else if self.failure.is_none() || self.failure == Some(Failure::Transient) {
                     self.failure = Some(reason);
@@ -341,7 +347,12 @@ impl Turn {
         evidence: Rollout,
     ) -> Result<Report<UntrustedText>, RunFailure> {
         let failure = self.failure.or_else(|| {
-            let interrupted = self.reconnecting && !self.completed;
+            // A failed exit can supply the final reason on stderr. A retry alone
+            // cannot explain an unclassified error, and a clean exit cannot clear it.
+            if success && self.unclassified_error {
+                return Some(Failure::TaskFailed);
+            }
+            let interrupted = self.reconnecting && !self.completed && !self.unclassified_error;
             if success {
                 return interrupted.then_some(Failure::Transient);
             }
@@ -405,6 +416,92 @@ mod tests {
         turn.feed(&[], true).unwrap();
         assert_eq!(turn.text.as_deref(), Some("한글"));
         assert!(turn.completed);
+    }
+
+    #[test]
+    fn a_generic_error_does_not_hide_the_terminal_refusal() {
+        let generic = r#"{"type":"error","message":"request failed"}"#;
+        let quota = r#"{"type":"turn.failed","error":{"code":"usage_limit_reached"}}"#;
+        let billing = r#"{"type":"turn.failed","error":{"code":"billing_error"}}"#;
+        let model = r#"{"type":"error","code":"model_not_found"}"#;
+        let auth = r#"{"type":"error","status":401}"#;
+        for (first, last, expected) in [
+            (generic, quota, Failure::LimitReached),
+            (generic, billing, Failure::LimitReached),
+            (
+                generic,
+                r#"{"type":"turn.failed","error":{"status":401}}"#,
+                Failure::LoginRequired,
+            ),
+            (
+                generic,
+                r#"{"type":"turn.failed","error":{"status":429}}"#,
+                Failure::Transient,
+            ),
+            (model, quota, Failure::TaskFailed),
+            (auth, quota, Failure::LoginRequired),
+            (generic, "", Failure::TaskFailed),
+            (generic, r#"{"type":"turn.completed"}"#, Failure::TaskFailed),
+        ] {
+            let mut turn = Turn::default();
+            turn.feed(format!("{BEGIN}{first}\n{last}").as_bytes(), true)
+                .unwrap();
+            let refusal = turn.finish(false, b"", Rollout::default()).err().unwrap();
+            assert_eq!(refusal.reason, expected, "{first} / {last}");
+            assert!(refusal.limits.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_final_diagnostic_can_refine_a_generic_error_on_failed_exit() {
+        let generic = r#"{"type":"error","message":"request failed"}"#;
+        let completed = r#"{"type":"turn.completed"}"#;
+        let auth = r#"{"type":"turn.failed","error":{"status":401}}"#;
+        let retry = r#"{"type":"turn.failed","error":{"status":529}}"#;
+        let model = r#"{"type":"error","code":"model_not_found"}"#;
+        let quota = "UsageLimitReached";
+        for (last, success, stderr, expected) in [
+            ("", false, quota, Failure::LimitReached),
+            (
+                "",
+                false,
+                "unauthorized\nContent-Type: text/plain",
+                Failure::LoginRequired,
+            ),
+            ("", false, "HTTP 429\nRetry-After: 60", Failure::Transient),
+            (
+                "",
+                false,
+                "UsageLimitReached\nworker exited",
+                Failure::TaskFailed,
+            ),
+            (
+                "",
+                false,
+                "UsageLimitReached\n\nRetry-After: 60",
+                Failure::TaskFailed,
+            ),
+            (completed, true, quota, Failure::TaskFailed),
+            (
+                r#"{"type":"error","status":429}"#,
+                false,
+                "",
+                Failure::TaskFailed,
+            ),
+            (auth, false, quota, Failure::LoginRequired),
+            (retry, false, quota, Failure::Transient),
+            (model, false, quota, Failure::TaskFailed),
+        ] {
+            let mut turn = Turn::default();
+            turn.feed(format!("{BEGIN}{generic}\n{last}").as_bytes(), true)
+                .unwrap();
+            let refusal = turn
+                .finish(success, stderr.as_bytes(), Rollout::default())
+                .err()
+                .unwrap();
+            assert_eq!(refusal.reason, expected, "{last} / {stderr}");
+            assert!(refusal.limits.is_empty());
+        }
     }
 
     #[test]

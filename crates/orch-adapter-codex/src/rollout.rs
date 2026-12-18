@@ -4,7 +4,7 @@ use rustix::fs::OFlags;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,19 +35,51 @@ pub(crate) struct Rollout {
 struct RolloutFile {
     file: File,
     path: PathBuf,
+    predates_worker: bool,
+    session_record: Option<SessionRecord>,
+}
+
+// Retain the range and the verified claim, not the session text.
+struct SessionRecord {
+    start: u64,
+    len: usize,
+    chatgpt: bool,
 }
 
 impl RolloutFile {
     // A cached descriptor can still read a removed or replaced file. Its previously
     // parsed records are valid only while the same single-link log keeps growing.
-    fn check(&mut self) -> Result<(), Failure> {
+    fn check(&mut self) -> Result<u64, Failure> {
         let opened = self.file.metadata().map_err(|_| Failure::Drift)?;
         let current = self.path.symlink_metadata().map_err(|_| Failure::Drift)?;
+        let position = self.file.stream_position().map_err(|_| Failure::Io)?;
         if !current.is_file()
             || current.nlink() != 1
             || (current.dev(), current.ino()) != (opened.dev(), opened.ino())
-            || current.len() < self.file.stream_position().map_err(|_| Failure::Io)?
+            || current.len() < position
         {
+            return Err(Failure::Drift);
+        }
+        Ok(position)
+    }
+
+    // A truncate and rewrite can keep the inode and length. At EOF recheck the session
+    // that owns the accumulated evidence, without rescanning a long-running worker's log.
+    fn check_session(&self, launch: &Prepared<'_>, id: &str) -> Result<(), Failure> {
+        let Some(row) = &self.session_record else {
+            return Ok(());
+        };
+        let mut line = vec![0; row.len];
+        self.file
+            .read_exact_at(&mut line, row.start)
+            .map_err(|_| Failure::Drift)?;
+        let record: Value = serde_json::from_slice(&line).map_err(|_| Failure::Drift)?;
+        if line.last() != Some(&b'\n') || record["type"] != "session_meta" {
+            return Err(Failure::Drift);
+        }
+        let mut observed = Rollout::default();
+        observed.record(record, launch, id)?;
+        if observed.chatgpt != row.chatgpt {
             return Err(Failure::Drift);
         }
         Ok(())
@@ -170,6 +202,17 @@ fn check_service_tier(settings: &Value) -> Result<(), Failure> {
     }
 }
 
+// Some filesystems only report whole seconds. When available, the creation time
+// also distinguishes a previous thread's file that was appended to before discovery.
+fn predates_launch(start: SystemTime, modified: SystemTime, created: Option<SystemTime>) -> bool {
+    let old = |time| {
+        start
+            .duration_since(time)
+            .is_ok_and(|age| age > Duration::from_secs(1))
+    };
+    old(modified) || created.is_some_and(old)
+}
+
 impl Rollout {
     /// A rollout tracker for a worker that starts now.
     pub(crate) fn starting_now() -> Self {
@@ -223,7 +266,17 @@ impl Rollout {
                 .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
                 .open(&path)
                 .map_err(|_| Failure::Drift)?;
-            self.file = Some(RolloutFile { file, path });
+            let meta = file.metadata().map_err(|_| Failure::Io)?;
+            let modified = meta.modified().map_err(|_| Failure::Io)?;
+            let predates_worker = self
+                .started
+                .is_some_and(|start| predates_launch(start, modified, meta.created().ok()));
+            self.file = Some(RolloutFile {
+                file,
+                path,
+                predates_worker,
+                session_record: None,
+            });
         }
         Ok(())
     }
@@ -235,7 +288,15 @@ impl Rollout {
         let Some(mut log) = self.file.take() else {
             return Ok(());
         };
-        log.check()?;
+        let position = log.check()?;
+        if log.predates_worker {
+            // Withhold evidence, but let finish preserve an explicit CLI refusal.
+            self.file = Some(log);
+            return Ok(());
+        }
+        let mut tail_start = position
+            .checked_sub(self.tail.len() as u64)
+            .ok_or(Failure::Drift)?;
         let mut chunk = [0; 32 * 1024];
         // Limit work per poll while the child is active. Never follow an unbounded writer.
         let mut remaining = if eof { 64 * 1024 * 1024 } else { 512 * 1024 };
@@ -249,9 +310,18 @@ impl Rollout {
             while let Some(end) = self.tail[offset..].iter().position(|&b| b == b'\n') {
                 let v: Value = serde_json::from_slice(&self.tail[offset..offset + end])
                     .map_err(|_| Failure::MalformedOutput)?;
+                let had_session = self.session;
                 self.record(v, launch, id)?;
+                if !had_session && self.session {
+                    log.session_record = Some(SessionRecord {
+                        start: tail_start + offset as u64,
+                        len: end + 1,
+                        chatgpt: self.chatgpt,
+                    });
+                }
                 offset += end + 1;
             }
+            tail_start += offset as u64;
             self.tail.drain(..offset);
             if self.tail.len() > 4 * 1024 * 1024 {
                 return Err(Failure::OutputTooLarge);
@@ -259,6 +329,7 @@ impl Rollout {
         }
         if eof {
             log.check()?;
+            log.check_session(launch, id)?;
             if remaining == 0 {
                 return Err(Failure::OutputTooLarge);
             }
@@ -399,16 +470,21 @@ mod tests {
         list.iter().map(|d| d.to_string()).collect()
     }
 
+    fn session_file(launch: &Prepared<'_>) -> PathBuf {
+        let dir = launch.login.join("sessions").join(&around_today()[1]);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-test-id.jsonl");
+        let meta = r#"{"type":"session_meta","payload":{"id":"id","model_provider":"openai"}}"#;
+        let context = r#"{"type":"turn_context","payload":{"model":"test-model","approval_policy":"never","sandbox_policy":{"type":"read-only"}}}"#;
+        fs::write(&path, format!("{meta}\n{context}\n")).unwrap();
+        path
+    }
+
     // Observe an already valid session twice without starting a worker or using a timer.
     fn observe_after(change: impl FnOnce(&Path), eof: bool) -> Result<bool, Failure> {
         with_launch(|launch| {
-            let dir = launch.login.join("sessions").join(&around_today()[1]);
-            fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("rollout-test-id.jsonl");
-            let meta = r#"{"type":"session_meta","payload":{"id":"id","model_provider":"openai"}}"#;
-            let context = r#"{"type":"turn_context","payload":{"model":"test-model","approval_policy":"never","sandbox_policy":{"type":"read-only"}}}"#;
-            fs::write(&path, format!("{meta}\n{context}\n")).unwrap();
-            let mut rollout = Rollout::default();
+            let mut rollout = Rollout::starting_now();
+            let path = session_file(launch);
             rollout.observe(launch, "id", false).unwrap();
             rollout.verify().unwrap();
             change(&path);
@@ -517,6 +593,88 @@ mod tests {
                 Rollout::default().observe(launch, "id", true),
                 Err(Failure::Drift)
             );
+        });
+    }
+
+    #[test]
+    fn a_same_length_rewrite_cannot_keep_the_previous_session() {
+        let rewrite = |path: &Path| {
+            let before = fs::read_to_string(path).unwrap();
+            let after = before.replace(r#""id":"id""#, r#""id":"xx""#);
+            assert_ne!(before, after);
+            assert_eq!(before.len(), after.len());
+            fs::write(path, after).unwrap();
+        };
+        assert_eq!(observe_after(rewrite, true), Err(Failure::Drift));
+    }
+
+    #[test]
+    fn file_times_allow_rounding_but_a_new_append_does_not_reset_creation() {
+        let start = UNIX_EPOCH + Duration::from_secs(100);
+        let rounded = start - Duration::from_secs(1);
+        let old = rounded - Duration::from_nanos(1);
+        assert!(!predates_launch(start, rounded, None));
+        assert!(!predates_launch(start, start, Some(rounded)));
+        assert!(predates_launch(start, start, Some(old)));
+        assert!(predates_launch(start, old, None));
+    }
+
+    #[test]
+    fn removing_an_auth_claim_in_place_invalidates_the_session() {
+        with_launch(|launch| {
+            let mut tracker = Rollout::starting_now();
+            let path = session_file(launch);
+            let original = fs::read_to_string(&path)
+                .unwrap()
+                .replace(r#""id":"id""#, r#""id":"id","auth_mode":"chatgpt""#);
+            fs::write(&path, &original).unwrap();
+            tracker.observe(launch, "id", false).unwrap();
+            assert!(tracker.chatgpt);
+            fs::write(path, original.replace("auth_mode", "other_key")).unwrap();
+            assert_eq!(tracker.observe(launch, "id", true), Err(Failure::Drift));
+        });
+    }
+
+    #[test]
+    fn a_log_from_before_the_worker_cannot_supply_its_evidence() {
+        with_launch(|launch| {
+            let path = session_file(launch);
+            let mut tracker = Rollout::starting_now();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(tracker.started.unwrap() - Duration::from_secs(60))
+                .unwrap();
+            tracker.observe(launch, "id", false).unwrap();
+            // Later writes cannot turn the old session into the current one.
+            OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(b"{}\n")
+                .unwrap();
+            tracker.observe(launch, "id", true).unwrap();
+            assert_eq!(tracker.verify(), Err(Failure::Drift));
+            assert!(!tracker.session && !tracker.context);
+        });
+    }
+
+    #[test]
+    fn a_split_session_header_after_another_record_is_rechecked_at_exit() {
+        with_launch(|launch| {
+            let mut tracker = Rollout::starting_now();
+            let path = session_file(launch);
+            let body = fs::read_to_string(&path).unwrap();
+            // The first poll ends inside session_meta at 512 KiB.
+            let before = format!(r#"{{"padding":"{}"}}"#, "x".repeat(512 * 1024 - 32));
+            fs::write(&path, format!("{before}\n{body}")).unwrap();
+            tracker.observe(launch, "id", false).unwrap();
+            assert!(!tracker.session && !tracker.tail.is_empty());
+            tracker.observe(launch, "id", false).unwrap();
+            tracker.verify().unwrap();
+            tracker.observe(launch, "id", true).unwrap();
+            tracker.verify().unwrap();
         });
     }
 

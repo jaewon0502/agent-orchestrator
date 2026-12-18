@@ -373,6 +373,13 @@ pub fn todo_item() -> TodoItem {
         one_way: vec![one_way_flag()],
         package: Some(package_request()),
         proof: Some(proof_failed_ref()),
+        control_apply: Some(control_apply_ref()),
+    }
+}
+
+pub fn control_apply_ref() -> ControlApplyRef {
+    ControlApplyRef {
+        plan_hash: "s".to_owned(),
     }
 }
 
@@ -2458,9 +2465,16 @@ pub fn check_every_type() {
     super::checks::check_struct::<ActionSpec>(&action_spec_copy(), &["action", "query", "params"]);
     super::checks::check_struct::<PremiseReport>(&premise_report(), &[]);
     super::checks::check_struct::<ProofFailedRef>(&proof_failed_ref(), &[]);
+    super::checks::check_struct::<ControlApplyRef>(&control_apply_ref(), &[]);
     super::checks::check_struct::<TodoItem>(
         &todo_item(),
-        &["premise_report", "one_way", "package", "proof"],
+        &[
+            "premise_report",
+            "one_way",
+            "package",
+            "proof",
+            "control_apply",
+        ],
     );
     super::checks::check_struct::<TodoBoard>(&todo_board(), &[]);
     super::checks::check_struct::<GoalStatus>(&goal_status(), &[]);

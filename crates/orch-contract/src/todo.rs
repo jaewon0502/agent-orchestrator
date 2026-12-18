@@ -280,6 +280,15 @@ pub struct ProofFailedRef {
     pub milestone: Milestone,
 }
 
+/// DESIGN.md §27.4 `ControlApplyRef`: the plan a `control_apply` row shows, so a screen sends
+/// `control_apply{plan_hash}` from the row alone, with the hash of the changes the person saw on
+/// that row (change note `20261217-todo-control-apply-ref.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlApplyRef {
+    pub plan_hash: String,
+}
+
 /// DESIGN.md §27.4 `TodoItem`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -308,6 +317,10 @@ pub struct TodoItem {
     /// `contract_version` is its own (§27.1 '판 고정 뒤 더한 칸').
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<ProofFailedRef>,
+    /// Added after the contract was fixed, as `proof` is: on a `control_apply` row that carries
+    /// the `control_apply` action only, and only to a peer of this contract version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_apply: Option<ControlApplyRef>,
 }
 
 /// DESIGN.md §27.4 `TodoBoard`.
