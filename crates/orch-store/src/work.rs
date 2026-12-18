@@ -841,7 +841,9 @@ pub struct Finish<'a> {
     pub reason: Option<&'a str>,
     pub result_tree: Option<&'a str>,
     pub counts_as_failure: bool,
-    pub usage: Usage<'a>,
+    /// `None` when the attempt's usage was not measured: its usage columns stay NULL (the
+    /// reference writes zeros), so the slop report counts it as unmeasured, not as free.
+    pub usage: Option<Usage<'a>>,
     pub ended_at: f64,
 }
 
@@ -855,7 +857,7 @@ pub fn finish_attempt(
     attempt_id: &str,
     f: &Finish<'_>,
 ) -> Result<bool, StoreError> {
-    let u = &f.usage;
+    let u = f.usage.as_ref();
     Ok(tx.execute(
         "UPDATE attempts SET ended_at = ?, outcome = ?, reason = ?, result_tree = ?, \
          counts_as_failure = ?, served_model = ?, tokens_in = ?, tokens_out = ?, \
@@ -867,15 +869,55 @@ pub fn finish_attempt(
             f.reason,
             f.result_tree,
             i64::from(f.counts_as_failure),
+            u.and_then(|u| u.served_model),
+            u.map(|u| u.tokens_in),
+            u.map(|u| u.tokens_out),
+            u.map(|u| u.cache_read_tokens),
+            u.map(|u| u.cache_write_tokens),
+            u.and_then(|u| u.usd_est),
+            attempt_id
+        ],
+    )? == 1)
+}
+
+/// One model call in the §12 ledger: a worker turn (`attempt_id` set) or a judge run
+/// (no attempt row; its verdict keeps the cost), as `ledger_append` in the reference.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LedgerRow<'a> {
+    pub attempt_id: Option<&'a str>,
+    pub offering_id: &'a str,
+    pub usage: Usage<'a>,
+    pub duration_s: Option<f64>,
+}
+
+/// Append a ledger row; returns its id.
+///
+/// # Errors
+/// A database failure.
+pub fn ledger_append(
+    tx: &Transaction<'_>,
+    row: &LedgerRow<'_>,
+    ts: f64,
+) -> Result<i64, StoreError> {
+    let u = &row.usage;
+    tx.execute(
+        "INSERT INTO ledger(ts, attempt_id, offering_id, served_model, tokens_in, tokens_out, \
+         cache_read_tokens, cache_write_tokens, usd_est, duration_s) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            ts,
+            row.attempt_id,
+            row.offering_id,
             u.served_model,
             u.tokens_in,
             u.tokens_out,
             u.cache_read_tokens,
             u.cache_write_tokens,
             u.usd_est,
-            attempt_id
+            row.duration_s
         ],
-    )? == 1)
+    )?;
+    Ok(tx.last_insert_rowid())
 }
 
 /// Record the attempt's `content_id` (an empty id is stored as NULL).
@@ -908,6 +950,74 @@ pub fn set_attempt_size(
         params![size, attempt_id],
     )?;
     require(n, "attempt", attempt_id)
+}
+
+// -------------------------------------------------------------------------- DN-12 evidence
+
+/// Record the same-seat usage probe for a worker that ended with a 429.
+///
+/// # Errors
+/// A missing attempt or a database failure.
+pub fn set_attempt_agy_429(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    quota_left: Option<bool>,
+) -> Result<(), StoreError> {
+    let n = tx.execute(
+        "UPDATE attempts SET agy_429_quota_left = ? WHERE id = ?",
+        params![quota_left, attempt_id],
+    )?;
+    require(n, "attempt", attempt_id)
+}
+
+const JUDGE_AGY_429: &str = "judge_agy_429_quota_left";
+
+/// Count positive probes on this card across both roles, including judge
+/// refusals that produced no verdict. Exclude the worker being classified.
+///
+/// # Errors
+/// A database failure.
+pub fn agy_429_quota_left_count(
+    conn: &crate::Connection,
+    card_id: &str,
+    before_attempt: Option<&str>,
+) -> Result<i64, StoreError> {
+    Ok(conn.query_row(
+        "SELECT (SELECT count(*) FROM attempts \
+         WHERE card_id = ?1 AND agy_429_quota_left = 1 AND id IS NOT ?2) + \
+         (SELECT count(*) FROM judge_problems WHERE card_id = ?1 AND code = ?3)",
+        params![card_id, before_attempt, JUDGE_AGY_429],
+        |row| row.get(0),
+    )?)
+}
+
+/// Record a positive quota probe for a judge run, never a verdict.
+///
+/// # Errors
+/// A database failure.
+pub fn record_judge_agy_429(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    attempt_id: &str,
+    candidate_sha: Option<&str>,
+    offering_id: &str,
+    outcome: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO judge_problems(card_id, attempt_id, candidate_sha, offering_id, \
+         code, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![
+            card_id,
+            attempt_id,
+            candidate_sha,
+            offering_id,
+            JUDGE_AGY_429,
+            outcome,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------- verdicts
@@ -1483,9 +1593,110 @@ pub fn attempt_end_mark(
         .transpose()
 }
 
+/// A completed, reproducible check. Infrastructure errors and card problems
+/// have no result to reuse (store.repo.put_check_result, DN-13).
+pub struct CheckRecord<'a> {
+    pub repo_id: &'a str,
+    pub purpose: &'a str,
+    pub from_tree: &'a str,
+    pub tree: &'a str,
+    pub config_key: &'a str,
+    pub outcome: &'a str,
+    pub report: &'a Value,
+    pub card_id: Option<&'a str>,
+    pub attempt_id: Option<&'a str>,
+    pub checked_at: f64,
+}
+
+/// Refresh the evidence for the same inputs without changing its row id.
+///
+/// # Errors
+/// A database failure.
+pub fn put_check_result(tx: &Transaction<'_>, r: &CheckRecord<'_>) -> Result<i64, StoreError> {
+    Ok(tx.query_row(
+        "INSERT INTO check_results(repo_id, purpose, from_tree, tree, config_key, outcome, report,
+             card_id, attempt_id, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(repo_id, purpose, from_tree, tree, config_key) DO UPDATE SET
+             outcome = excluded.outcome, report = excluded.report, card_id = excluded.card_id,
+             attempt_id = excluded.attempt_id, checked_at = excluded.checked_at RETURNING id",
+        params![
+            r.repo_id,
+            r.purpose,
+            r.from_tree,
+            r.tree,
+            r.config_key,
+            r.outcome,
+            dumps(r.report),
+            r.card_id,
+            r.attempt_id,
+            r.checked_at
+        ],
+        |row| row.get(0),
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_replace_only_the_exact_input_key() -> Result<(), StoreError> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::migrate(&mut db)?;
+        crate::write(&mut db, |tx| {
+            tx.execute_batch(
+                "INSERT INTO repos(id, source_path, canonical_path, default_branch, created_at)
+                     VALUES ('R1', 'src', 'r.git', 'main', 1);",
+            )?;
+            let mut row = CheckRecord {
+                repo_id: "R1",
+                purpose: "attempt",
+                from_tree: "base",
+                tree: "candidate",
+                config_key: "ck1:first",
+                outcome: "pass",
+                report: &serde_json::json!({"stage": "done"}),
+                card_id: Some("C00001"),
+                attempt_id: Some("A1"),
+                checked_at: 1.,
+            };
+            let first = put_check_result(tx, &row)?;
+            row.outcome = "fail";
+            row.attempt_id = Some("A2");
+            row.checked_at = 2.;
+            let report = serde_json::json!({"stage": "nonexec", "failures": 2});
+            row.report = &report;
+            assert_eq!(put_check_result(tx, &row)?, first);
+            for other in [
+                CheckRecord {
+                    from_tree: "other",
+                    ..row
+                },
+                CheckRecord {
+                    tree: "other",
+                    ..row
+                },
+                CheckRecord {
+                    config_key: "ck1:second",
+                    ..row
+                },
+                CheckRecord {
+                    purpose: "recheck",
+                    ..row
+                },
+            ] {
+                assert_ne!(put_check_result(tx, &other)?, first);
+            }
+            let changed: bool = tx.query_row(
+                "SELECT outcome='fail' AND attempt_id='A2' AND checked_at=2 AND report=?
+                 FROM check_results WHERE id=?",
+                (dumps(&report), first),
+                |r| r.get(0),
+            )?;
+            assert!(changed);
+            Ok(())
+        })
+    }
 
     #[test]
     fn retries_are_scoped_replaced_and_cleared() -> Result<(), StoreError> {

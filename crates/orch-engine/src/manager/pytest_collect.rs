@@ -117,11 +117,8 @@ pub(super) fn from_entries<'a>(
     let mut extra = BTreeSet::new();
     for c in criteria.into_iter().filter(|c| c.runner == PYTEST) {
         result.plugins.extend(plugins(&c.argv));
-        for (i, arg) in c.argv.iter().enumerate() {
-            picks_config |= picks_own_config(arg);
-            if arg.starts_with('-') || (i > 0 && VALUE_OPTIONS.contains(&c.argv[i - 1].as_str())) {
-                continue;
-            }
+        picks_config |= c.argv.iter().any(|arg| picks_own_config(arg));
+        for arg in path_args(&c.argv) {
             let path = arg.split("::").next().unwrap_or("");
             let norm = path
                 .strip_prefix("./")
@@ -154,12 +151,19 @@ pub(super) fn from_entries<'a>(
 }
 
 // The first path at or after the directory prefix is enough in a sorted tree.
-fn is_directory(entries: &BTreeMap<OsString, TreeEntry>, name: &str) -> bool {
+pub(super) fn is_directory(entries: &BTreeMap<OsString, TreeEntry>, name: &str) -> bool {
     let prefix = format!("{name}/");
     entries
         .range(OsString::from(&prefix)..)
         .next()
         .is_some_and(|(p, _)| glob_text(p).starts_with(&prefix))
+}
+
+pub(super) fn path_args(argv: &[String]) -> impl Iterator<Item = &str> {
+    argv.iter().enumerate().filter_map(|(i, arg)| {
+        (!arg.starts_with('-') && (i == 0 || !VALUE_OPTIONS.contains(&argv[i - 1].as_str())))
+            .then_some(arg.as_str())
+    })
 }
 
 fn picks_own_config(arg: &str) -> bool {
@@ -307,7 +311,7 @@ fn plugins(args: &[String]) -> impl Iterator<Item = String> {
     })
 }
 
-fn stops_early(args: &[String], mut stops: bool) -> bool {
+pub(super) fn stops_early(args: &[String], mut stops: bool) -> bool {
     let args = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
     for (i, arg) in args.iter().enumerate() {
         let next = args.get(i + 1).map_or("", String::as_str);
