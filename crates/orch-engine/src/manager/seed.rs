@@ -24,27 +24,37 @@ pub(super) fn prepare(job: &Work<'_>) -> (String, Vec<String>) {
 fn prepare_seed(job: &Work<'_>, seed: &str) -> Result<(String, Vec<String>), CanonicalError> {
     let mut entries = job.git.ls_tree(seed)?;
     let start = job.git.ls_tree(job.start_tree)?;
-    let (acceptance, _) = goal_inputs(job.card, job.cards);
-
-    // A config read failure leaves only the independent restrictions in
-    // force. Doctest text globs alone are never enough to deny a write.
-    let collect = if job.card.spec.kind == CardKind::Build {
-        let criteria = job.card.spec.done_criteria.iter().chain(job.full_test);
-        pytest_collect::from_entries(job.git, &start, criteria).ok()
-    } else {
-        None
-    };
-    let globs = write_deny_globs(
-        job.card.spec.kind,
-        &acceptance,
-        collect.as_ref().map_or(&[], |c| c.test_globs.as_slice()),
-        collect.as_ref().map(|c| c.test_roots.as_slice()),
-    );
+    let globs = restrictions(job, Some(&start));
     let reset = restore(&mut entries, &start, &globs);
     if reset.is_empty() {
         return Ok((seed.to_owned(), reset));
     }
     Ok((job.git.write_tree(&entries)?, reset))
+}
+
+pub(super) fn restrictions(job: &Work<'_>, start: Option<&Entries>) -> Vec<String> {
+    let (acceptance, _) = goal_inputs(job.card, job.cards);
+
+    // A config read failure leaves only the independent restrictions in
+    // force. Doctest text globs alone are never enough to deny a write.
+    let collect =
+        if job.card.spec.kind == CardKind::Build {
+            let criteria = job.card.spec.done_criteria.iter().chain(job.full_test);
+            match start {
+                Some(entries) => pytest_collect::from_entries(job.git, entries, criteria).ok(),
+                None => job.git.ls_tree(job.start_tree).ok().and_then(|entries| {
+                    pytest_collect::from_entries(job.git, &entries, criteria).ok()
+                }),
+            }
+        } else {
+            None
+        };
+    write_deny_globs(
+        job.card.spec.kind,
+        &acceptance,
+        collect.as_ref().map_or(&[], |c| c.test_globs.as_slice()),
+        collect.as_ref().map(|c| c.test_roots.as_slice()),
+    )
 }
 
 fn restore(seed: &mut Entries, start: &Entries, globs: &[String]) -> Vec<String> {
@@ -252,6 +262,7 @@ mod tests {
             base_sha: &start,
             start_tree: &start,
             seed_tree: Some(&seed),
+            stop: None,
         };
         let (tree, paths) = prepare(&job);
         assert_eq!(

@@ -170,10 +170,8 @@
               "alias": "default",
               "requested": "model-strong-g",
               "reported": "model-strong-g",
-              "served": [
-                "model-strong-g"
-              ],
-              "confidence": "served_confirmed",
+              "served": [],
+              "confidence": "cli_reported",
               "effort": "high",
               "mismatch": false
             },

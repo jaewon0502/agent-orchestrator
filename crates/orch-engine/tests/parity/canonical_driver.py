@@ -454,6 +454,28 @@ def build_ops(ids: dict[str, str]) -> list[dict[str, Any]]:
     )
     op("check_integrity", baseline={})
 
+    # Planned departures (GA-n in canonical_parity.rs, which asserts the Rust answer): the
+    # port also checks the kind of the files git rewrites itself, and fails closed on a
+    # directory it cannot list and on a file over its 16 MiB fingerprint cap.
+    def planned(ga: str, k: int) -> None:
+        ops[k]["ga"] = ga
+
+    op("symlink", path=f"{canon}/packed-refs", target="/elsewhere")
+    planned("GA-1", op("check_integrity", baseline=ref(base)))
+    op("unlink", path=f"{canon}/packed-refs")
+    op("symlink", path=f"{canon}/objects/info/commit-graph", target="/elsewhere")
+    planned("GA-2", op("check_integrity", baseline=ref(base)))
+    op("unlink", path=f"{canon}/objects/info/commit-graph")
+    if os.geteuid() != 0:  # root lists any directory
+        op("mkdir", path=f"{canon}/hooks/locked")
+        op("chmod", path=f"{canon}/hooks/locked", mode=0)
+        planned("GA-3", op("check_integrity", baseline=ref(base)))
+        op("chmod", path=f"{canon}/hooks/locked", mode=0o755)
+    op("truncate", path=f"{canon}/hooks/big", size=(16 << 20) + 1)
+    planned("GA-4", op("check_integrity", baseline=ref(base)))
+    op("unlink", path=f"{canon}/hooks/big")
+    op("check_integrity", baseline=ref(base))
+
     return ops
 
 
@@ -548,6 +570,13 @@ def call(name: str, a: dict[str, Any]) -> Any:
             return None
         case "unlink":
             os.unlink(a["path"])
+            return None
+        case "chmod":
+            os.chmod(a["path"], a["mode"])
+            return None
+        case "truncate":
+            with open(a["path"], "wb") as f:
+                f.truncate(a["size"])
             return None
         case "listdir":
             return sorted(os.listdir(a["path"]))

@@ -2,6 +2,7 @@
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,8 +80,67 @@ fn today() -> String {
     format!("{y:04}/{m:02}/{d:02}")
 }
 
+// A managed worker must see the restricted command and private schema even
+// before stdin is released by the manager's process-group observer.
+fn check_managed_worker(home: &Path, args: &[String]) {
+    let path = args[18].as_str();
+    assert!(
+        args == [
+            "exec",
+            "--json",
+            "--strict-config",
+            "--color",
+            "never",
+            "--sandbox",
+            "workspace-write",
+            "--model",
+            "test-model",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "--disable",
+            "apps",
+            "--disable",
+            "memories",
+            "--disable",
+            "multi_agent",
+            "--output-schema",
+            path,
+            "-",
+        ]
+    );
+    let file = Path::new(path);
+    let dir = file.parent().unwrap();
+    assert!(file.is_absolute() && file.file_name().unwrap() == "codex-output-schema.json");
+    for root in [
+        home.to_owned(),
+        env::current_dir().unwrap(),
+        PathBuf::from(env::var_os("HOME").unwrap()),
+        PathBuf::from(env::var_os("TMPDIR").unwrap()),
+    ] {
+        assert!(
+            !dir.canonicalize()
+                .unwrap()
+                .starts_with(root.canonicalize().unwrap())
+        );
+    }
+    let parent = dir.symlink_metadata().unwrap();
+    let meta = file.symlink_metadata().unwrap();
+    assert!(parent.is_dir() && parent.mode() & 0o777 == 0o700);
+    assert!(meta.is_file() && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        r#"{"additionalProperties":false,"properties":{"status":{"enum":["done","blocked"],"type":"string"}},"required":["status"],"type":"object"}"#
+    );
+    fs::write(home.join("schema-path"), path).unwrap();
+    fs::write(home.join("schema-ready"), "").unwrap();
+}
+
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["--fixture-ready"] {
+        return;
+    }
     if args == ["--linger"] {
         std::thread::sleep(std::time::Duration::from_secs(30));
         return;
@@ -110,8 +170,15 @@ fn main() {
         assert!(config.contains(setting));
     }
     if args == ["login", "status"] {
+        if home.join("expect-prompt").exists() {
+            fs::write(home.join("probe-ran"), "").unwrap();
+        }
         if let Ok(change) = fs::read_to_string(home.join("probe-change")) {
             match change.as_str() {
+                "wait-for-cancel" => {
+                    fs::write(home.join("probe-ready"), "").unwrap();
+                    std::thread::sleep(Duration::from_secs(30));
+                }
                 "replace-program" => {
                     let program = env::current_exe().unwrap();
                     let original = program.with_extension("original");
@@ -129,6 +196,14 @@ fn main() {
                         eprintln!("Logged in with an API key");
                         return;
                     }
+                }
+                "padded" | "padded-conflict" => {
+                    println!("Logged in using ChatGPT");
+                    if change == "padded-conflict" {
+                        eprintln!("Logged in with an API key");
+                    }
+                    std::io::stderr().write_all(&[b' '; 64 * 1024]).unwrap();
+                    return;
                 }
                 "change-after-output" => {
                     println!("Logged in using ChatGPT");
@@ -154,6 +229,10 @@ fn main() {
         return;
     }
 
+    let expected_prompt = fs::read_to_string(home.join("expect-prompt")).ok();
+    if expected_prompt.is_some() {
+        check_managed_worker(&home, &args);
+    }
     if home.join("probe-change").exists() {
         fs::write(home.join("worker-ran"), "").unwrap();
     }
@@ -193,6 +272,20 @@ fn main() {
             .any(|p| p == ["-c", "model_reasoning_effort=\"high\""])
     );
 
+    let schema = args.windows(2).find(|pair| pair[0] == "--output-schema");
+    if let Some(prompt) = expected_prompt {
+        assert_eq!(mode, prompt);
+        fs::write(home.join("prompt-eof"), "").unwrap();
+    } else if let Some(pair) = schema {
+        assert_eq!(mode, "build\n한글");
+        assert_eq!(
+            fs::read_to_string(&pair[1]).unwrap(),
+            r#"{"type":"object"}"#
+        );
+        for feature in ["apps", "memories", "multi_agent"] {
+            assert!(args.windows(2).any(|p| p == ["--disable", feature]));
+        }
+    }
     if mode == "timeout" {
         std::thread::sleep(std::time::Duration::from_secs(30));
     }
@@ -269,7 +362,7 @@ fn main() {
                 context.replace("\"payload\":{", "\"payload\":{\"auth_mode\":\"api\",")
             }
             "tier" => context.replace("\"payload\":{", "\"payload\":{\"service_tier\":\"fast\","),
-            "partial" => {
+            "partial" | "terminal" => {
                 context.replace("\"payload\":{", "\"payload\":{\"auth_mode\":\"chatgpt\",")
             }
             _ => context,
@@ -279,7 +372,10 @@ fn main() {
         } else {
             count
         };
-        let mut events = if mode == "limit-no-context" {
+        let mut events = if matches!(
+            mode.as_str(),
+            "limit-no-context" | "no-context" | "no-context-no-usage"
+        ) {
             format!("{meta}\n")
         } else {
             format!("{meta}\n{context}\n")
@@ -346,15 +442,53 @@ fn main() {
     if mode == "terminal" {
         println!(r#"{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}"#);
     }
-    println!(
-        r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"완료 · UsageLimitReached"}}}}"#
-    );
-    if mode != "incomplete" {
+    if mode == "old-limit" || mode == "limit-then-auth" {
+        eprintln!("UsageLimitReached");
+        if mode == "limit-then-auth" {
+            eprintln!("unauthorized\n");
+        } else {
+            eprintln!("worker exited\n");
+        }
+        exit(1);
+    }
+    if mode == "empty-text" {
+        println!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":""}}}}"#);
+    } else if schema.is_some() {
+        println!(
+            r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{{\"status\":\"done\"}}"}}}}"#
+        );
+    } else {
+        println!(
+            r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"완료 · UsageLimitReached"}}}}"#
+        );
+    }
+    if mode == "bad-usage" {
+        println!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":1,"cached_input_tokens":2,"output_tokens":2}}}}"#
+        );
+    } else if mode == "failed-counts" {
+        println!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens":5,"output_tokens":2,"reasoning_output_tokens":1}}}}"#
+        );
+    } else if mode == "no-context-no-usage" {
+        println!(r#"{{"type":"turn.completed"}}"#);
+    } else if mode != "incomplete" {
         println!(
             r#"{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens":0,"output_tokens":2}}}}"#
         );
     }
-    if mode == "failed" {
+    if mode == "drift-after-completion" {
+        std::io::stdout().flush().unwrap();
+        fs::write(home.join("config.toml"), "# changed after completion").unwrap();
+    }
+    if mode == "duplicate-completion" {
+        println!(r#"{{"type":"turn.completed"}}"#);
+    }
+    if mode == "timeout-after-completion" {
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+    if matches!(mode.as_str(), "failed" | "failed-counts") {
         exit(1);
     }
 }

@@ -167,6 +167,7 @@ impl Adapter for Fake {
                 cache_read: 3,
                 ..Usage::default()
             },
+            files_read: Default::default(),
         })
     }
 }

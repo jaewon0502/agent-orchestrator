@@ -18,10 +18,14 @@ orch-store = { workspace = true }
 libc = { workspace = true }
 quick-xml = { workspace = true }
 regex = { workspace = true }
+ruff_python_ast = { workspace = true }
+ruff_python_parser = { workspace = true }
+ruff_text_size = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
+unicode-ident = { workspace = true }
 unicode-normalization = { workspace = true }
