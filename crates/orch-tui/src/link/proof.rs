@@ -43,6 +43,24 @@ pub(super) fn valid_bundle(bundle: &ProofBundle) -> bool {
 }
 
 impl<C: EngineClient> EngineLink<C> {
+    // A live failure names a goal milestone, never a card candidate. A historical
+    // bundle with no matching decision still needs only its own query target.
+    fn matches_failure(&self, bundle: &ProofBundle) -> bool {
+        let Some(snapshot) = self.snapshot() else {
+            return false;
+        };
+        snapshot.todo.decide_now.iter().all(|row| {
+            let Some(reference) = &row.proof else {
+                return true;
+            };
+            reference.bundle_id != bundle.bundle_id
+                || self.failed_proof_id(row) != Some(bundle.bundle_id.as_str())
+                || (bundle.card_id.is_none()
+                    && reference.milestone == bundle.milestone
+                    && row.target.as_ref().is_some_and(|t| t.id == bundle.goal_id))
+        })
+    }
+
     pub fn proof(&mut self, target: ProofTarget<'_>) -> Result<ProofBundle, LinkError> {
         let args = match target {
             ProofTarget::Bundle(id) if valid_id(id) => json!({"bundle_id":id}),
@@ -65,6 +83,7 @@ impl<C: EngineClient> EngineLink<C> {
         let reply = self.query("proof", &args)?;
         if let Ok(bundle) = serde_json::from_value::<ProofBundle>(reply)
             && valid_bundle(&bundle)
+            && self.matches_failure(&bundle)
             && match target {
                 ProofTarget::Bundle(id) => bundle.bundle_id == id,
                 ProofTarget::Goal(id, milestone) => {

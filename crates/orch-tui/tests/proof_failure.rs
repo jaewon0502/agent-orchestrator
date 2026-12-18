@@ -664,3 +664,43 @@ fn replaying_an_older_row_cannot_replace_an_unhandled_newer_version() {
     link.poll().unwrap();
     assert_eq!(link.failed_proof_id(&original), Some("b1"));
 }
+
+#[test]
+fn a_bundle_named_by_a_failure_must_describe_that_goal_milestone() {
+    for (field, value) in [
+        ("goal_id", "G2"),
+        ("milestone", "M2"),
+        ("card_id", "C00009"),
+    ] {
+        let mut data = scenario();
+        data.queries.get_mut("proof").unwrap()[field] = value.into();
+        let mut link = failure(MockEngine::new(data).unwrap());
+        let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(link.failed_proof_id(&row), Some("b1"));
+        assert_eq!(
+            link.proof(ProofTarget::Bundle("b1")),
+            Err(LinkError::Protocol),
+            "{field}"
+        );
+        assert!(link.snapshot().is_none());
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn a_current_failure_does_not_restrict_unrelated_history() {
+    let mut link = official();
+    let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+    let bundle = link.proof(ProofTarget::Bundle("b1")).unwrap();
+    assert_eq!(bundle.milestone, Milestone::M1);
+    assert_eq!(link.failed_proof_id(&row), Some("b1"));
+
+    let mut data = scenario();
+    let proof = data.queries.get_mut("proof").unwrap();
+    proof["bundle_id"] = "older".into();
+    proof["milestone"] = "M2".into();
+    let mut link = failure(MockEngine::new(data).unwrap());
+    let history = link.proof(ProofTarget::Bundle("older")).unwrap();
+    assert_eq!(history.milestone, Milestone::M2);
+    assert_eq!(link.failed_proof_id(&row), Some("b1"));
+}
