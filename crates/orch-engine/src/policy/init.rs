@@ -4,7 +4,7 @@
 //!
 //! The templates ship as files under the crate's `templates/control/`, the reference's own
 //! texts but for the Codex guidance of `routes.toml` and `aliases.toml`: Codex is on, on the
-//! ChatGPT subscription route (GA-2, DECISIONS_2026-12-09.md §4 item 2), where the
+//! ChatGPT subscription route (GA-6, DECISIONS_2026-12-09.md §4 item 2), where the
 //! reference keeps it off with an example on an API route. A file already there is never
 //! written over, a link included.
 //!
@@ -165,7 +165,7 @@ mod tests {
         *text = text.replace(from, to);
     }
 
-    /// GA-2: the commented Codex example of `routes.toml` and `aliases.toml`, uncommented and
+    /// GA-6: the commented Codex example of `routes.toml` and `aliases.toml`, uncommented and
     /// its model named, is an offering on the ChatGPT subscription route that `orch policy
     /// apply` takes. Left as shipped, there is no Codex offering.
     #[test]

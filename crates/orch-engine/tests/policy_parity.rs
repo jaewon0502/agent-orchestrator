@@ -27,7 +27,7 @@
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -343,7 +343,7 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
 
 /// The templates whose text departs from the reference's, with the id of why: the
 /// reference's `routes.toml` keeps Codex off and its example on an API route.
-const TEMPLATE_DEPARTURES: &[(&str, &str)] = &[("GA-2", sc::ROUTES), ("GA-2", sc::ALIASES)];
+const TEMPLATE_DEPARTURES: &[(&str, &str)] = &[("GA-6", sc::ROUTES), ("GA-6", sc::ALIASES)];
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
     let departures: Vec<Value> = DEPARTURES
@@ -873,6 +873,8 @@ fn engine_refuses(text: &str) {
 fn departures_differ_from_the_reference_as_the_table_says() {
     let answers = cases("departures");
     assert_eq!(answers.len(), DEPARTURES.len());
+    let ids: BTreeSet<&str> = WHY.iter().map(|r| r.0).collect();
+    assert_eq!(ids.len(), WHY.len(), "each reason has its own id");
     // The integer bounds (GA-2, read again by `integers_read_up_to_i64_bounds`) and the
     // Codex rows (GA-6) are separate ids, each with all its rows.
     let rows = |id: &str| DEPARTURES.iter().filter(|d| d.0 == id).count();
@@ -1849,6 +1851,11 @@ fn templates_are_the_references_and_written_alike() {
 
     assert_eq!(json!(init::TEMPLATE_FILES), want["files"]);
     let departs = |name: &str| TEMPLATE_DEPARTURES.iter().any(|d| d.1 == name);
+    let why: BTreeMap<&str, &str> = TEMPLATE_DEPARTURES.iter().map(|d| (d.1, d.0)).collect();
+    assert_eq!(
+        why,
+        BTreeMap::from([(sc::ROUTES, "GA-6"), (sc::ALIASES, "GA-6")])
+    );
     for (id, _) in TEMPLATE_DEPARTURES {
         assert!(WHY.iter().any(|(w, _)| w == id), "{id} has a reason");
     }
