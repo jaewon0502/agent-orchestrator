@@ -1,7 +1,10 @@
 //! List and map settings use the current row, role and confirmation (§27.5, §27.10).
 use orch_client::EngineClient;
-use orch_contract::{ActionParams, ActionRequest, ActionStatus, Expect, Scalar, SettingKey};
-use orch_mock::MockEngine;
+use orch_contract::{
+    ActionError, ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult,
+    ActionStatus, Expect, Scalar, SettingKey,
+};
+use orch_mock::{MockEngine, Scenario, scenario_dir};
 use orch_tui::link::{EngineLink, LinkError};
 use serde_json::{Value, json};
 
@@ -451,5 +454,115 @@ fn disconnected_routes_can_be_cleared_without_blocking_other_settings() {
             ActionStatus::NeedsConfirm
         );
         assert_eq!(link.client_mut().requests(), &[change]);
+    }
+}
+
+fn changes() -> [(&'static str, ActionRequest); 3] {
+    let scalar = request(ActionParams::SettingsSet {
+        key: SettingKey::SeedGuardrails,
+        value: Scalar::Str("light".into()),
+    });
+    [
+        ("ch-s3", scalar),
+        ("ch-s4", order(&["google", "anthropic"])),
+        ("ch-s5", pin("verify", Some("agy-a"))),
+    ]
+}
+
+// Keep the official choices and challenge bindings, changing only the reply under test.
+fn reply_to(
+    change: &ActionRequest,
+    id: &str,
+    confirm: bool,
+    edit: impl FnOnce(&mut ActionResponse),
+) -> (EngineLink<MockEngine>, Result<ActionResponse, LinkError>) {
+    let file = scenario_dir().join("settings_weaken_human_only.json");
+    let mut data: Scenario = serde_json::from_reader(std::fs::File::open(file).unwrap()).unwrap();
+    let entry = data
+        .responses
+        .iter_mut()
+        .find(|r| {
+            if confirm {
+                r.when.action == ActionKind::Confirm
+                    && r.when
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("challenge_id"))
+                        .is_some_and(|v| v == id)
+            } else {
+                r.response
+                    .challenge
+                    .as_ref()
+                    .is_some_and(|c| c.challenge_id == id)
+            }
+        })
+        .unwrap();
+    edit(&mut entry.response);
+    let mut link = EngineLink::new(MockEngine::new(data).unwrap());
+    link.connect().unwrap();
+    let now = link.snapshot().unwrap().at;
+    let mut answer = link.act(change);
+    if confirm {
+        assert_eq!(answer.unwrap().challenge.unwrap().challenge_id, id);
+        answer = link.confirm(id, "ack".into(), now);
+    }
+    (link, answer)
+}
+
+fn bad_request() -> ActionError {
+    serde_json::from_value(json!({"code":"bad_request","message":{"key":"error.bad_request"}}))
+        .unwrap()
+}
+
+#[test]
+fn setting_changes_cannot_offer_or_acknowledge_a_conflicting_reply() {
+    for (id, change) in changes() {
+        for status in [
+            ActionStatus::NeedsConfirm,
+            ActionStatus::Done,
+            ActionStatus::Accepted,
+        ] {
+            let confirm = status != ActionStatus::NeedsConfirm;
+            let (link, answer) = reply_to(&change, id, confirm, |reply| {
+                reply.status = status;
+                reply.error = Some(bad_request());
+            });
+            assert_eq!(answer, Err(LinkError::Protocol), "{id} {status:?}");
+            assert!(link.challenge().is_none() && !link.writable());
+        }
+    }
+}
+
+#[test]
+fn neither_step_of_a_setting_change_can_return_an_unrelated_goal() {
+    for (id, change) in changes() {
+        for confirm in [false, true] {
+            let (link, answer) = reply_to(&change, id, confirm, |reply| {
+                reply.result = Some(ActionResult::Goal {
+                    goal_id: "G1".into(),
+                });
+            });
+            assert_eq!(answer, Err(LinkError::Protocol), "{id} confirm={confirm}");
+            assert!(link.challenge().is_none() && !link.writable());
+        }
+    }
+}
+
+#[test]
+fn setting_changes_preserve_legitimate_rejections_and_stale_replies() {
+    for (id, change) in changes() {
+        for confirm in [false, true] {
+            for status in [ActionStatus::Rejected, ActionStatus::Stale] {
+                let (link, answer) = reply_to(&change, id, confirm, |reply| {
+                    reply.status = status;
+                    reply.challenge = None;
+                    reply.error = Some(bad_request());
+                });
+                let reply = answer.unwrap();
+                assert_eq!(reply.status, status);
+                assert_eq!(reply.error, Some(bad_request()));
+                assert!(link.challenge().is_none() && link.writable());
+            }
+        }
     }
 }
