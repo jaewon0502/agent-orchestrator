@@ -32,6 +32,15 @@
 //! `tab_title_badge`. The reference refuses them as unknown keys. The other v5 keys
 //! (`[credits]`, `quota.save_order`, `[parser]`, `[skills]`) are still unknown here.
 //!
+//! Integers are the `toml` crate's `i64`: a text holding an integer outside
+//! `i64::MIN..=i64::MAX` is a syntax problem, where `tomllib` reads any integer and the
+//! reference takes `9223372036854775808` under a key with no upper bound. No control key
+//! needs a value that large (GA-2 in `tests/policy_parity.rs`).
+//!
+//! The secret scan is [`redact::find`]'s, so it also finds the URL passwords and JSON web
+//! tokens that port finds and the reference's `_secret_scan` misses (GA-3 and GA-4 of
+//! `tests/redact_parity.rs`, which `tests/policy_parity.rs` checks in a control file).
+//!
 //! Two smaller differences, neither changing which bundles pass:
 //! - Within a table, problems come in key order: [`toml::Table`] keeps its keys sorted,
 //!   where the reference's `dict` keeps the file's order.
@@ -55,7 +64,7 @@ pub const ALIASES: &str = "aliases.toml";
 /// The four TOML files of a control bundle, in the order they are checked.
 pub const TOML_FILES: [&str; 4] = [POLICY, ROUTES, HOSTS, ALIASES];
 
-/// Keys that fix a concurrency count (§14 P1a, §4.3 step 2 "고정된 동시 개수는 없다").
+/// Keys that fix a concurrency count, which the design leaves unfixed (§14 P1a, §4.3 step 2).
 pub const BANNED_CONCURRENCY_KEYS: [&str; 8] = [
     "max_workers",
     "concurrency",
@@ -574,7 +583,8 @@ pub(super) fn typed(
 
 /// Secrets never live in control files (§19.1): an apply copies the files into the
 /// database. Each token-pattern match is a problem on its line (P1a-DEFAULT: a hit refuses
-/// the bundle).
+/// the bundle). The patterns are [`redact::find`]'s, the reference's and more (see the
+/// module notes).
 pub fn secret_scan(file: &str, text: &str, problems: &mut Vec<Problem>) {
     for f in redact::find(text) {
         let before = text.as_bytes().get(..f.start).unwrap_or_default();

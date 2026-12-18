@@ -1,11 +1,11 @@
 //! Read-only projection of the current contract snapshot. No display string is an action.
-use super::{Board, Decision, Goal, Job, Resource};
+use super::{Board, Decision, Goal, Job, Resource, metrics};
 use crate::i18n::{self, Part};
 use orch_contract::{
-    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, Locale, MessageRef,
-    PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
+    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, Locale, MessageKey,
+    MessageRef, PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // §27.2: sanitize again at the screen boundary, including identifiers and model fields.
 pub(super) fn plain(value: &str) -> String {
@@ -248,29 +248,47 @@ fn job(card: &CardRow) -> Option<Job> {
         Merging => (6, "병합 중"),
         _ => (7, "단계 미상"),
     };
-    let agent = match card.model.as_ref().map(|m| m.harness.as_str()) {
-        Some("claude") => "C",
-        Some("codex") => "X",
-        Some("agy") => "G",
-        _ => "—",
-    };
+    let agent = card
+        .model
+        .as_ref()
+        .map_or("—", |m| metrics::agent_code(&m.harness));
+    let memory_key = card
+        .attempt_id
+        .as_deref()
+        .filter(|id| {
+            card.state == Running
+                && matches!(card.place.as_deref(), Some("local" | "mac"))
+                && metrics::valid_id(&card.card_id, Kind::Card)
+                && metrics::valid_id(id, Kind::Attempt)
+        })
+        .map(|id| metrics::worker_label(agent, &card.card_id, id));
     Some(Job {
         id: plain(&card.card_id),
+        memory_key,
         title: plain(&card.title.text),
         agent: agent.into(),
         stage,
         issue: matches!(card.state, Held | WaitingEnv | Stopped)
-            || verb == Some(ActivityVerb::WaitingLimit),
+            || (card.state == Running && verb == Some(ActivityVerb::WaitingLimit)),
         detail: card
             .elapsed_s
             .map_or_else(|| action.into(), |s| format!("{action} · {s}초")),
     })
 }
 
+pub(super) fn worker_card(agent: &str, id: &str) -> String {
+    if matches!(agent, "C" | "X" | "G") {
+        format!("{agent}·{id}")
+    } else {
+        id.to_owned()
+    }
+}
+
 // Count affected cards once and preserve every pending decision in its
 // priority order. Keep host failures and independent requests separate.
 fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow]) {
     let mut by_card = HashMap::new();
+    let mut explained = HashSet::new();
     let blockers = &mut board.blockers;
     if board.stopped {
         blockers.push(format!("엔진 {}", board.status));
@@ -285,10 +303,19 @@ fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow]) {
         if board.stopped && matches!(item.kind, TodoKind::ResumeAll | TodoKind::ResumePause) {
             blockers[0].push_str(&format!(" · {reason}"));
         } else if let Some(id) = affected_card(item) {
-            let (row, _) = *by_card.entry(id).or_insert_with(|| {
+            let row = *by_card.entry(id).or_insert_with(|| {
                 blockers.push(plain(id));
-                (blockers.len() - 1, item.kind)
+                blockers.len() - 1
             });
+            match item.kind {
+                TodoKind::Unhold => {
+                    explained.insert((id, CardState::Held));
+                }
+                TodoKind::ResumeScope => {
+                    explained.insert((id, CardState::Stopped));
+                }
+                _ => {}
+            }
             blockers[row].push_str(&format!(" · {reason}"));
         } else if let Some(target) = &item.target {
             blockers.push(format!("{} · {reason}", plain(&target.id)));
@@ -298,20 +325,20 @@ fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow]) {
     }
     for card in cards {
         let Some(row) = job(card) else { continue };
-        if row.issue {
-            if let Some(&(index, kind)) = by_card.get(card.card_id.as_str()) {
-                // Preserve a distinct symptom on the same row, e.g. a
-                // package decision and its card waiting for an environment.
-                if !matches!(
-                    (kind, card.state),
-                    (TodoKind::Unhold, CardState::Held)
-                        | (TodoKind::ResumeScope, CardState::Stopped)
-                ) {
-                    blockers[index].push_str(&format!(" · {}", row.detail));
-                }
-            } else {
-                blockers.push(format!("{} · {}", row.id, row.detail));
+        if let Some(&index) = by_card.get(card.card_id.as_str()) {
+            if row.agent != "—" {
+                blockers[index] = worker_card(&row.agent, &blockers[index]);
             }
+            // A second decision may already explain the card status.
+            if row.issue && !explained.contains(&(card.card_id.as_str(), card.state)) {
+                blockers[index].push_str(&format!(" · {}", row.detail));
+            }
+        } else if row.issue {
+            blockers.push(format!(
+                "{} · {}",
+                worker_card(&row.agent, &row.id),
+                row.detail
+            ));
         }
         board.jobs.push(row);
     }
@@ -357,6 +384,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
         stopped,
         merged: snapshot.counters.merged_today,
         running: Some(snapshot.counters.running),
+        queue: Some((snapshot.counters.judging, snapshot.counters.merge_queue)),
         heartbeat_age: snapshot
             .engine
             .heartbeat_age_s
@@ -375,41 +403,74 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
         ..Board::default()
     };
     group_blockers(&mut board, &todos, &snapshot.cards);
-    for p in &snapshot.places {
+    place_constraints(&mut board, snapshot);
+    board
+}
+
+fn place_constraints(board: &mut Board, snapshot: &Snapshot) {
+    // Surface admission failures even when there are also pending decisions.
+    // An engine-wide stop retains the first row. Host capacity and worker
+    // usage are independent; a large process alone is not a blocker.
+    let mut seen = HashSet::new();
+    let mut places = Vec::new();
+    let mut resources: HashMap<&str, usize> = HashMap::new();
+    let mut rows: Vec<_> = snapshot.places.iter().collect();
+    rows.sort_by_key(|p| p.blocked_reason.is_none());
+    for p in rows {
         let name = plain(&p.place);
-        if let Some(reason) = &p.blocked_reason {
-            board.blockers.push(format!(
+        let blocked = p.blocked_reason.as_ref();
+        if let Some(reason) = blocked
+            && seen.insert((p.place.as_str(), reason.key))
+        {
+            places.push(format!(
                 "{name} · {}",
                 notice(snapshot.modes.locale, reason)
             ));
         }
-        let mut note = p
-            .free_gib
-            .filter(|g| g.is_finite() && *g >= 0.)
-            .map_or_else(|| "여유 미상".into(), |g| format!("여유 {g:.1} GiB"));
-        if let Some(pressure) = &p.pressure {
-            let level = match pressure.as_str() {
-                "normal" => "정상",
-                "warning" | "warn" => "주의",
-                "critical" => "위험",
-                value => value,
-            };
-            note.push_str(&format!(" · {}", plain(level)))
+        let note = if blocked.is_some_and(|r| r.key == MessageKey::PlaceBlockedStaleSample) {
+            "측정 만료 · 여유 미상".into()
+        } else {
+            host_memory(p.free_gib, p.pressure.as_deref())
+        };
+        if let Some(&index) = resources.get(p.place.as_str()) {
+            let previous = &mut board.resources[index];
+            if previous.note != note {
+                previous.note = "여유 미상 · 측정값 불일치".into();
+            }
+        } else {
+            resources.insert(&p.place, board.resources.len());
+            board.resources.push(Resource {
+                name,
+                used_gib: None,
+                note,
+            });
         }
-        // Place memory is free host capacity, never per-agent RSS.
-        board.resources.push(Resource {
-            name,
-            used_gib: None,
-            note,
-        });
     }
-    board
+    let first = usize::from(board.stopped);
+    board.blockers.splice(first..first, places);
+}
+
+fn host_memory(free_gib: Option<f64>, pressure: Option<&str>) -> String {
+    let mut note = match free_gib.filter(|g| g.is_finite() && *g >= 0.) {
+        Some(g) if g > 0. && g < 0.1 => format!("여유 {:.1} MiB", g * 1024.),
+        Some(g) => format!("여유 {g:.1} GiB"),
+        None => "여유 미상".into(),
+    };
+    if let Some(level) = pressure {
+        let level = match level {
+            "normal" => "정상",
+            "warning" | "warn" => "주의",
+            "critical" => "위험",
+            value => value,
+        };
+        note.push_str(&format!(" · {}", plain(level)));
+    }
+    note
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_contract::MessageKey;
     use orch_mock::MockEngine;
     #[test]
     fn snapshot_preserves_decisions_and_proof_without_guessing_rss() {

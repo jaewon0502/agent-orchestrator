@@ -67,6 +67,7 @@ orch (실행 파일)
  ├─> orch-tui ─────> orch-client ─> orch-contract
  │       └─────────────────────────> orch-contract
  ├─> orch-client
+ ├─> orch-contract
  ├─> orch-engine ─┬> orch-contract
  │                ├> orch-store
  │                ├> orch-mergeq
@@ -76,6 +77,10 @@ orch (실행 파일)
 orch-client ─> orch-store (관리 프로그램이 없을 때 status를 읽기 전용 DB로 만든다)
 orch-mock ──> orch-client, orch-contract
 orch-mergeq-model ─> orch-mergeq
+
+시험 의존만:
+orch-tui ··> orch-mock
+orch ······> orch-mock, orch-store (결합 시험이 시험 DB 위에 엔진을 띄우고 Mock 시나리오를 재생한다)
 ```
 
 어댑터는 엔진이 아니라 실행 파일이 엔진에 꽂는다. 그래서 엔진 시험은 가짜 어댑터로 돌고, 팀 B가 Codex 크레이트를 고쳐도 엔진 코드는 바뀌지 않는다.

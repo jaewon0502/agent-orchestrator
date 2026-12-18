@@ -1,12 +1,12 @@
 //! Snapshot polling is isolated from drawing and input. No command, lease,
 //! discovery or registration is sent to the daemon.
-use orch_client::{ClientError, same_major};
-use orch_contract::{CONTRACT_VERSION, Locale, Snapshot};
-use orch_tui::i18n;
-use orch_tui::maedeup::{
+use super::{
     Maedeup,
     metrics::{AgentMemory, AttemptMap},
 };
+use crate::i18n;
+use orch_client::{ClientError, same_major};
+use orch_contract::{CONTRACT_VERSION, Locale, Snapshot};
 use std::{
     fs,
     io::{self, Read},
@@ -16,7 +16,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const INTERVAL: Duration = Duration::from_secs(2);
+const SOCKET_INTERVAL: Duration = Duration::from_secs(2);
+const LOCAL_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_AGE: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const NO_STATUS: &str = "로컬 상태 확인 불가 · 다시 연결 중";
 const INVALID: &str = "응답 형식 오류 · 다시 연결 중";
 const DISCONNECTED: &str = "연결 끊김 · 다시 연결 중";
 const BUSY: &str = "엔진이 바쁩니다 · 다시 연결 중";
@@ -31,10 +35,98 @@ pub struct Observer {
     attempts: AttemptMap,
     locale: Locale,
     cursor: Option<(String, i64)>,
+    installation: Option<Installation>,
 }
 
-pub struct Frame {
-    state: Option<Snapshot>,
+struct Installation {
+    root: PathBuf,
+    socket_seen: bool,
+    p0: bool,
+}
+
+#[cfg(unix)]
+impl Installation {
+    // An absent socket is the only reason to consult the local store. Once a
+    // socket or unusable endpoint is seen, retry that path for this session.
+    fn use_local(&mut self, socket: &Path) -> io::Result<bool> {
+        let present = self.socket_present(socket);
+        if !matches!(present, Ok(false)) {
+            self.socket_seen = true;
+        }
+        present.map(|_| !self.socket_seen)
+    }
+
+    fn local_frame(&mut self, socket: &Path) -> io::Result<Option<Frame>> {
+        if !self.p0 && !self.socket_seen && !self.use_local(socket)? {
+            self.p0 = orch_client::local::has_p0_worker(&self.root);
+        }
+        if self.p0 {
+            self.socket_seen = true;
+            return Ok(Some(match self.socket_present(socket)? {
+                false => Frame::unavailable(DISCONNECTED, true),
+                true => match orch_client::local::read_p0(&self.root, socket) {
+                    Ok(status) => Frame {
+                        state: Some(State::Local(Box::new(status))),
+                        memory: None,
+                        notice: None,
+                        at: Instant::now(),
+                    },
+                    Err(ClientError::Offline(_)) => Frame::unavailable(DISCONNECTED, true),
+                    Err(_) => Frame::unavailable(INVALID, true),
+                },
+            }));
+        }
+        if !self.use_local(socket)? {
+            return Ok(None);
+        }
+        let status = orch_client::local::read(&self.root);
+        // A resident manager may have appeared during the read.
+        if !self.use_local(socket)? {
+            return Ok(None);
+        }
+        Ok(Some(match status {
+            Ok(status) => Frame {
+                state: Some(State::Local(Box::new(status))),
+                memory: None,
+                notice: None,
+                at: Instant::now(),
+            },
+            Err(_) => Frame::unavailable(NO_STATUS, true),
+        }))
+    }
+
+    fn socket_present(&self, socket: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::FileTypeExt;
+        let invalid = || io::Error::other("invalid manager endpoint");
+        let relative = socket.strip_prefix(&self.root).map_err(|_| invalid())?;
+        let mut path = self.root.clone();
+        for part in std::iter::once(None).chain(relative.components().map(Some)) {
+            if let Some(part) = part {
+                let std::path::Component::Normal(name) = part else {
+                    return Err(invalid());
+                };
+                path.push(name);
+            }
+            match path.symlink_metadata() {
+                Ok(m) if path == socket && m.file_type().is_socket() => return Ok(true),
+                Ok(m) if m.is_dir() && path != socket => {}
+                Ok(_) => return Err(invalid()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(invalid())
+    }
+}
+
+enum State {
+    Socket(Box<Snapshot>),
+    #[cfg(unix)]
+    Local(Box<orch_client::local::Status>),
+}
+
+pub(super) struct Frame {
+    state: Option<State>,
     memory: Option<Vec<AgentMemory>>,
     notice: Option<&'static str>,
     at: Instant,
@@ -50,8 +142,13 @@ impl Frame {
         }
     }
 
-    pub fn apply(self, ui: &mut Maedeup) {
-        ui.refresh(self.state.as_ref());
+    pub(super) fn apply(self, ui: &mut Maedeup) {
+        match self.state {
+            Some(State::Socket(snapshot)) => ui.refresh(Some(&snapshot)),
+            #[cfg(unix)]
+            Some(State::Local(status)) => ui.refresh_local(&status),
+            None => ui.refresh(None),
+        }
         if let Some(rows) = self.memory {
             ui.set_local_memory(rows);
         }
@@ -82,10 +179,61 @@ impl Observer {
             attempts: AttemptMap::default(),
             locale: Locale::Ko,
             cursor: None,
+            installation: None,
         }
     }
 
-    pub fn sample(&mut self) -> Frame {
+    #[cfg(unix)]
+    pub(super) fn installation(root: PathBuf, socket: PathBuf) -> Self {
+        Self {
+            installation: Some(Installation {
+                root,
+                socket_seen: false,
+                p0: false,
+            }),
+            ..Self::new(socket, None)
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn p0(mut self) -> Self {
+        if let Some(i) = &mut self.installation {
+            i.p0 = true;
+        }
+        self
+    }
+
+    fn managed(&self) -> bool {
+        self.registry.is_some() || self.installation.is_some()
+    }
+
+    fn interval(&self) -> Duration {
+        if self.installation.as_ref().is_some_and(|i| !i.socket_seen) {
+            LOCAL_INTERVAL
+        } else {
+            SOCKET_INTERVAL
+        }
+    }
+
+    pub(super) fn sample(&mut self) -> Frame {
+        let at = Instant::now();
+        let mut frame = self.read();
+        if at.elapsed() >= MAX_AGE {
+            return Frame::unavailable(LATE, self.managed());
+        }
+        frame.at = at;
+        frame
+    }
+
+    fn read(&mut self) -> Frame {
+        #[cfg(unix)]
+        if let Some(installation) = &mut self.installation {
+            match installation.local_frame(&self.path) {
+                Err(_) => return Frame::unavailable(INVALID, true),
+                Ok(Some(frame)) => return frame,
+                Ok(None) => {}
+            }
+        }
         #[cfg(unix)]
         let result = orch_client::read_snapshot(&self.path);
         #[cfg(not(unix))]
@@ -94,7 +242,7 @@ impl Observer {
     }
 
     fn project(&mut self, result: Result<Snapshot, ClientError>) -> Frame {
-        let managed = self.registry.is_some();
+        let managed = self.managed();
         let state = match result {
             Ok(s) if s.engine.state == orch_contract::EngineState::Offline => {
                 return Frame::unavailable(DISCONNECTED, managed);
@@ -132,17 +280,33 @@ impl Observer {
             };
             rows
         });
+        #[cfg(unix)]
+        let memory = memory.or_else(|| {
+            self.installation.as_ref().map(|i| {
+                orch_client::local::registered(&i.root, &state)
+                    .into_iter()
+                    .map(|r| AgentMemory {
+                        label: super::metrics::worker_label(
+                            super::metrics::agent_code(&r.harness),
+                            &r.card,
+                            &r.attempt,
+                        ),
+                        bytes: r.bytes,
+                    })
+                    .collect()
+            })
+        });
         Frame {
-            state: Some(state),
-            memory,
+            state: Some(State::Socket(Box::new(state))),
+            memory: memory.or_else(|| managed.then(Vec::new)),
             notice,
             at: Instant::now(),
         }
     }
 
-    pub fn start(mut self) -> io::Result<Feed> {
+    pub(super) fn start(mut self) -> io::Result<Feed> {
         let (tx, rx) = mpsc::sync_channel(1);
-        let managed = self.registry.is_some();
+        let managed = self.managed();
         let (shutdown, stop) = mpsc::channel();
         thread::Builder::new()
             .name("maedeup-view".into())
@@ -153,7 +317,7 @@ impl Observer {
                         break;
                     }
                     if !matches!(
-                        stop.recv_timeout(INTERVAL),
+                        stop.recv_timeout(self.interval()),
                         Err(mpsc::RecvTimeoutError::Timeout)
                     ) {
                         break;
@@ -170,7 +334,7 @@ impl Observer {
     }
 }
 
-pub struct Feed {
+pub(super) struct Feed {
     rx: Receiver<Frame>,
     managed: bool,
     last: Instant,
@@ -180,7 +344,7 @@ pub struct Feed {
 }
 
 impl Feed {
-    pub fn poll(&mut self, ui: &mut Maedeup) {
+    pub(super) fn poll(&mut self, ui: &mut Maedeup) {
         let mut latest = None;
         loop {
             match self.rx.try_recv() {
@@ -198,7 +362,7 @@ impl Feed {
         if let Some(ref f) = latest {
             self.last = f.at;
         }
-        if self.last.elapsed() >= Duration::from_secs(5) {
+        if self.last.elapsed() >= MAX_AGE {
             if !self.expired {
                 Frame::unavailable(LATE, self.managed).apply(ui);
             }
@@ -271,6 +435,82 @@ mod tests {
     }
 
     #[test]
+    fn automatic_lookup_never_reverts_to_the_store_after_a_socket_or_a_refusal() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("md-route-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("s");
+        let mut observer = Observer::installation(root.clone(), path.clone());
+        assert_eq!(observer.interval(), LOCAL_INTERVAL);
+        assert_eq!(observer.sample().notice, Some(NO_STATUS));
+        assert!(root.read_dir().unwrap().next().is_none());
+
+        let server = UnixListener::bind(&path).unwrap();
+        let peer = thread::spawn(move || {
+            let (mut sock, _) = server.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            BufReader::new(&sock).read_line(&mut String::new()).unwrap();
+            sock.write_all(b"not a protocol response\n").unwrap();
+        });
+        assert_eq!(observer.sample().notice, Some(INVALID));
+        peer.join().unwrap();
+        assert_eq!(observer.interval(), SOCKET_INTERVAL);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(observer.sample().notice, Some(DISCONNECTED));
+
+        let mut other = Observer::installation(root.clone(), path.clone());
+        symlink(root.join("missing"), &path).unwrap();
+        assert_eq!(other.sample().notice, Some(INVALID));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(other.sample().notice, Some(DISCONNECTED));
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn automatic_frames_clear_local_samples_on_source_changes_and_expiry() {
+        let mut observer = Observer::installation("unused".into(), "unused/s".into());
+        let state = MockEngine::load("home_running").unwrap().state().clone();
+        let mut ui = Maedeup::from_snapshot(None);
+        ui.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let old = || {
+            vec![AgentMemory {
+                label: "stale".into(),
+                bytes: Some(512),
+            }]
+        };
+        ui.set_local_memory(old());
+        observer.project(Ok(state.clone())).apply(&mut ui);
+        assert!(ui.local.is_empty());
+        assert!(screen(&ui).contains("C00012"));
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (shutdown, _stop) = mpsc::channel();
+        let mut feed = Feed {
+            rx,
+            managed: true,
+            last: Instant::now(),
+            expired: false,
+            _shutdown: shutdown,
+        };
+        ui.set_local_memory(old());
+        let mut delayed = observer.project(Ok(state.clone()));
+        delayed.at -= MAX_AGE;
+        tx.send(delayed).unwrap();
+        feed.poll(&mut ui);
+        assert!(ui.local.is_empty());
+        let stale = screen(&ui);
+        assert!(stale.contains(LATE) && !stale.contains("C00012"));
+
+        tx.send(observer.project(Ok(state))).unwrap();
+        feed.poll(&mut ui);
+        assert!(screen(&ui).contains("C00012"));
+        ui.set_local_memory(old());
+        drop(tx);
+        feed.poll(&mut ui);
+        assert!(ui.local.is_empty() && !screen(&ui).contains("C00012"));
+    }
+
+    #[test]
     fn socket_to_terminal_is_read_only_and_drops_stale_workers() {
         let dir = std::env::temp_dir().join(format!("md-sock-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -280,9 +520,10 @@ mod tests {
         let mut s = MockEngine::load("home_running").unwrap().state().clone();
         s.contract_version = CONTRACT_VERSION.into();
         let sent = s.clone();
+        let child = super::super::metrics::TestWorker::ready();
         fs::write(
             &map,
-            json!({"run_id":s.run_id, "workers":[{"attempt_id":"A31","pid":std::process::id()}]})
+            json!({"run_id":s.run_id, "workers":[{"attempt_id":"A31","pid":child.pid()}]})
                 .to_string(),
         )
         .unwrap();

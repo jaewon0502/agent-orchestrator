@@ -1,4 +1,4 @@
-//! A proof decision needs both the displayed failure and its live milestone signal (§27.5).
+//! Proof decisions use the displayed row, or a live milestone signal for old rows (§27.4).
 use orch_contract::{
     ActionParams, ActionRequest, ActionStatus, BlueprintRef, Expect, Milestone, TodoItem, Urgency,
     UxEventBody,
@@ -43,7 +43,7 @@ fn rerun(item: &TodoItem, id: &str) -> ActionRequest {
 
 #[test]
 fn rerun_and_fix_use_successive_bundles_and_consume_each_decision_once() {
-    let mut link = official();
+    let mut link = failure(MockEngine::new(legacy_scenario()).unwrap());
     let first = link.snapshot().unwrap().todo.decide_now[0].clone();
     assert_eq!(first.version, 1);
     assert_eq!(link.failed_proof_id(&first), Some("b1"));
@@ -155,7 +155,7 @@ fn unrelated_expectations_do_not_consume_the_live_proof_signal() {
 
 #[test]
 fn reconnect_and_historical_queries_cannot_restore_a_lost_signal() {
-    let mut link = official();
+    let mut link = failure(MockEngine::new(legacy_scenario()).unwrap());
     let row = link.snapshot().unwrap().todo.decide_now[0].clone();
     assert_eq!(link.failed_proof_id(&row), Some("b1"));
     link.connect().unwrap();
@@ -175,9 +175,193 @@ fn scenario() -> Scenario {
     serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap()
 }
 
+fn legacy_scenario() -> Scenario {
+    let mut data = scenario();
+    data.snapshot.contract_version = "2.3".into();
+    for event in data
+        .script
+        .iter_mut()
+        .map(|s| &mut s.event)
+        .chain(data.responses.iter_mut().flat_map(|r| &mut r.events))
+    {
+        if let UxEventBody::TodoUpsert { item } = event {
+            item.proof = None;
+        }
+    }
+    data
+}
+
+#[test]
+fn a_fresh_snapshot_alone_can_rerun_then_fix_the_replacement_once() {
+    let mut mock = MockEngine::load("s4_proof_failed").unwrap();
+    mock.play_to_end().unwrap();
+    let mut link = EngineLink::new(mock);
+    for (bundle, decision) in [("b1", Rerun), ("b2", FixCard)] {
+        link.connect().unwrap();
+        let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(link.failed_proof_id(&row), Some(bundle));
+        let response = link
+            .decide_proof(bundle.into(), &row, bundle, decision)
+            .unwrap();
+        assert_eq!(response.status, ActionStatus::Accepted);
+        assert_eq!(link.failed_proof_id(&row), None);
+        assert_eq!(
+            link.act(&rerun(&row, bundle)),
+            Err(LinkError::InvalidAction)
+        );
+        assert_eq!(
+            link.decide_proof("again".into(), &row, bundle, FixCard),
+            Err(LinkError::InvalidAction)
+        );
+    }
+    let [retry, fix] = link.client_mut().requests() else {
+        panic!("one request per row")
+    };
+    assert_eq!(
+        retry.params,
+        ActionParams::ProofRerun {
+            bundle_id: "b1".into()
+        }
+    );
+    assert_eq!(
+        fix.params,
+        ActionParams::ProofFixCard {
+            bundle_id: "b2".into()
+        }
+    );
+    assert_eq!(
+        (retry.expect.item_version, fix.expect.item_version),
+        (Some(1), Some(2))
+    );
+}
+
+#[test]
+fn reconnect_before_the_engine_refreshes_a_consumed_row_does_not_rearm_it() {
+    let mut data = scenario();
+    data.responses[0].events.clear();
+    let mut link = failure(MockEngine::new(data).unwrap());
+    let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+    assert_eq!(
+        link.act(&rerun(&row, "b1")).unwrap().status,
+        ActionStatus::Accepted
+    );
+    link.connect().unwrap();
+    assert_eq!(link.snapshot().unwrap().todo.decide_now[0], row);
+    assert_eq!(link.failed_proof_id(&row), None);
+    assert_eq!(
+        link.decide_proof("again".into(), &row, "b1", FixCard),
+        Err(LinkError::InvalidAction)
+    );
+    assert_eq!(link.client_mut().requests().len(), 1);
+
+    // A new run can reuse the same item ID and version.
+    let mut next = scenario();
+    next.snapshot.run_id = "run-2".into();
+    next.snapshot
+        .engine
+        .run_id
+        .clone_from(&next.snapshot.run_id);
+    *link.client_mut() = MockEngine::new(next).unwrap();
+    link.client_mut().play_to_end().unwrap();
+    link.connect().unwrap();
+    assert_eq!(link.failed_proof_id(&row), Some("b1"));
+}
+
+#[test]
+fn replaying_a_removed_row_cannot_repeat_a_completed_decision() {
+    let mut data = scenario();
+    data.responses[0].response.status = ActionStatus::Done;
+    data.responses[0].events = vec![
+        data.responses[1].events[0].clone(), // Remove the failure.
+        data.script[1].event.clone(),        // Replay the original row.
+    ];
+    let mut link = failure(MockEngine::new(data).unwrap());
+    let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+    // The Mock has no fix response for b1. A rejected decision leaves the row usable.
+    assert_eq!(
+        link.decide_proof("fix".into(), &row, "b1", FixCard)
+            .unwrap()
+            .status,
+        ActionStatus::Rejected
+    );
+    assert_eq!(
+        link.act(&rerun(&row, "b1")).unwrap().status,
+        ActionStatus::Done
+    );
+    link.poll().unwrap();
+    assert_eq!(link.snapshot().unwrap().todo.decide_now[0], row);
+    assert_eq!(link.act(&rerun(&row, "b1")), Err(LinkError::InvalidAction));
+    assert_eq!(link.client_mut().requests().len(), 2);
+}
+
+#[test]
+fn a_ref_needs_matching_versions_a_current_goal_and_a_decision_action() {
+    for issue in ["old peer", "missing goal", "view only"] {
+        let mut data = scenario();
+        let UxEventBody::TodoUpsert { item } = &mut data.script[1].event else {
+            panic!()
+        };
+        match issue {
+            "old peer" => data.snapshot.contract_version = "2.3".into(),
+            "missing goal" => item.target.as_mut().unwrap().id = "G2".into(),
+            _ => item.actions.retain(|a| a.action.is_none()),
+        }
+        let mut link = failure(MockEngine::new(data).unwrap());
+        let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(link.failed_proof_id(&row), None, "{issue}");
+        assert_eq!(link.act(&rerun(&row, "b1")), Err(LinkError::InvalidAction));
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn a_reference_takes_precedence_over_signals_and_never_falls_back_if_invalid() {
+    for id in ["another", "", "  ", "bad\n"] {
+        let mut data = scenario();
+        let UxEventBody::TodoUpsert { item } = &mut data.script[1].event else {
+            panic!()
+        };
+        item.proof.as_mut().unwrap().bundle_id = id.into();
+        let mut link = failure(MockEngine::new(data).unwrap());
+        let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(link.failed_proof_id(&row), (id == "another").then_some(id));
+        assert_eq!(link.act(&rerun(&row, "b1")), Err(LinkError::InvalidAction));
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn a_reconnected_decision_requires_the_exact_goal_item_version_and_bundle() {
+    let mut link = official();
+    link.connect().unwrap();
+    let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+    let valid = rerun(&row, "b1");
+    let mut goal = valid.clone();
+    goal.target.as_mut().unwrap().id = "G2".into();
+    let mut item = valid.clone();
+    item.item_id = Some("proof_failed:G2".into());
+    let mut version = valid.clone();
+    version.expect.item_version = Some(row.version + 1);
+    for bad in [goal, item, version, rerun(&row, "b2")] {
+        assert_eq!(link.act(&bad), Err(LinkError::InvalidAction));
+    }
+    assert_eq!(
+        link.decide_proof("wrong".into(), &row, "b2", FixCard),
+        Err(LinkError::InvalidAction)
+    );
+    let mut stale = row.clone();
+    stale.proof.as_mut().unwrap().milestone = Milestone::M2;
+    assert_eq!(
+        link.decide_proof("stale".into(), &stale, "b1", Rerun),
+        Err(LinkError::InvalidAction)
+    );
+    assert!(link.client_mut().requests().is_empty());
+    assert_eq!(link.act(&valid).unwrap().status, ActionStatus::Accepted);
+}
+
 #[test]
 fn an_unrelated_ready_event_cannot_authorize_a_refreshed_failure() {
-    let mut data = scenario();
+    let mut data = legacy_scenario();
     let mut events = data.responses[0].events.clone();
     let UxEventBody::ProofReady { milestone, .. } = &mut events[0] else {
         panic!()
@@ -207,7 +391,7 @@ fn an_unrelated_ready_event_cannot_authorize_a_refreshed_failure() {
 #[test]
 fn an_unrelated_ready_event_keeps_a_bound_failure_usable() {
     for issue in ["other milestone", "malformed bundle"] {
-        let mut data = scenario();
+        let mut data = legacy_scenario();
         let mut ready = data.responses[0].events[0].clone();
         let UxEventBody::ProofReady {
             milestone,
@@ -255,7 +439,7 @@ fn a_rerun_needs_one_new_signal_for_the_same_milestone() {
         "different row",
         "replayed",
     ] {
-        let mut data = scenario();
+        let mut data = legacy_scenario();
         let events = &mut data.responses[0].events;
         let mut ready = events.remove(0);
         let UxEventBody::ProofReady {
@@ -306,7 +490,7 @@ fn a_rerun_needs_one_new_signal_for_the_same_milestone() {
 #[test]
 fn neither_an_informational_row_nor_a_card_candidate_can_authorize_a_rerun() {
     for fyi in [true, false] {
-        let mut scenario = scenario();
+        let mut scenario = if fyi { scenario() } else { legacy_scenario() };
         for step in &mut scenario.script {
             match &mut step.event {
                 UxEventBody::TodoUpsert { item } if fyi => item.urgency = Urgency::Fyi,
@@ -329,4 +513,154 @@ fn neither_an_informational_row_nor_a_card_candidate_can_authorize_a_rerun() {
         assert_eq!(link.act(&rerun(&row, "b1")), Err(LinkError::InvalidAction));
         assert!(link.client_mut().requests().is_empty());
     }
+}
+
+#[test]
+fn a_changed_proof_needs_a_new_version_even_after_reconnect() {
+    for change_milestone in [false, true] {
+        let mut data = scenario();
+        let mut replacement = data.script[1].clone();
+        let UxEventBody::TodoUpsert { item } = &mut replacement.event else {
+            panic!()
+        };
+        let proof = item.proof.as_mut().unwrap();
+        if change_milestone {
+            proof.milestone = Milestone::M2;
+        } else {
+            proof.bundle_id = "b2".into();
+        }
+        let bundle = proof.bundle_id.clone();
+        replacement.after_s = 21.;
+        data.script.push(replacement.clone());
+        let UxEventBody::TodoUpsert { item } = &mut replacement.event else {
+            panic!()
+        };
+        item.version += 1;
+        replacement.after_s = 22.;
+        data.script.push(replacement);
+
+        let mut link = failure(MockEngine::new(data).unwrap());
+        let old = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(link.failed_proof_id(&old), Some("b1"));
+        link.client_mut().advance(1.).unwrap();
+        link.poll().unwrap();
+        let current = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_ne!(old.proof, current.proof);
+        assert_eq!(link.failed_proof_id(&current), None);
+        link.connect().unwrap();
+        assert_eq!(link.failed_proof_id(&current), None);
+        for id in ["b1", "b2"] {
+            assert_eq!(
+                link.act(&rerun(&current, id)),
+                Err(LinkError::InvalidAction)
+            );
+        }
+        assert!(link.client_mut().requests().is_empty());
+
+        link.client_mut().advance(1.).unwrap();
+        link.poll().unwrap();
+        let updated = &link.snapshot().unwrap().todo.decide_now[0];
+        assert_eq!(updated.version, old.version + 1);
+        assert_eq!(link.failed_proof_id(updated), Some(bundle.as_str()));
+    }
+}
+
+#[test]
+fn removing_a_row_or_missing_an_event_cannot_hide_a_proof_change() {
+    for reconnect in [false, true] {
+        let mut data = scenario();
+        let mut restored = data.script[1].clone();
+        restored.after_s = 21.;
+        let remove = data.responses[1].events[0].clone();
+        data.script.push(ScriptStep {
+            after_s: 21.,
+            event: remove.clone(),
+        });
+        data.script.push(restored.clone());
+        let UxEventBody::TodoUpsert { item } = &mut restored.event else {
+            panic!()
+        };
+        item.proof.as_mut().unwrap().bundle_id = "b2".into();
+        data.script.push(ScriptStep {
+            after_s: 22.,
+            event: remove,
+        });
+        restored.after_s = 22.;
+        data.script.push(restored.clone());
+        let UxEventBody::TodoUpsert { item } = &mut restored.event else {
+            panic!()
+        };
+        item.version += 1;
+        restored.after_s = 23.;
+        data.script.push(restored);
+
+        let mut link = failure(MockEngine::new(data).unwrap());
+        let original = link.snapshot().unwrap().todo.decide_now[0].clone();
+        link.client_mut().advance(1.).unwrap();
+        link.poll().unwrap();
+        assert_eq!(link.failed_proof_id(&original), Some("b1"));
+
+        link.client_mut().advance(1.).unwrap();
+        if reconnect {
+            link.connect().unwrap();
+        } else {
+            link.poll().unwrap();
+        }
+        let changed = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(changed.version, original.version);
+        assert_ne!(changed.proof, original.proof);
+        assert_eq!(link.failed_proof_id(&changed), None);
+        assert_eq!(
+            link.act(&rerun(&changed, "b2")),
+            Err(LinkError::InvalidAction)
+        );
+        assert!(link.client_mut().requests().is_empty());
+
+        link.client_mut().advance(1.).unwrap();
+        link.poll().unwrap();
+        let fresh = &link.snapshot().unwrap().todo.decide_now[0];
+        assert_eq!(link.failed_proof_id(fresh), Some("b2"));
+    }
+}
+
+#[test]
+fn replaying_an_older_row_cannot_replace_an_unhandled_newer_version() {
+    let mut data = scenario();
+    let UxEventBody::TodoUpsert { item } = &mut data.script[1].event else {
+        panic!()
+    };
+    item.version = 2;
+    let remove = data.responses[1].events[0].clone();
+    let mut older = scenario().script[1].clone();
+    older.after_s = 21.;
+    data.script.push(ScriptStep {
+        after_s: 21.,
+        event: remove,
+    });
+    data.script.push(older);
+    let mut restored = data.script[1].clone();
+    restored.after_s = 22.;
+    data.script.push(restored);
+
+    let mut link = failure(MockEngine::new(data).unwrap());
+    let original = link.snapshot().unwrap().todo.decide_now[0].clone();
+    assert_eq!(link.failed_proof_id(&original), Some("b1"));
+    link.client_mut().advance(1.).unwrap();
+    link.poll().unwrap();
+    for reconnect in [false, true] {
+        if reconnect {
+            link.connect().unwrap();
+        }
+        let stale = link.snapshot().unwrap().todo.decide_now[0].clone();
+        assert_eq!(stale.version, 1);
+        assert_eq!(link.failed_proof_id(&stale), None);
+        assert_eq!(
+            link.act(&rerun(&stale, "b1")),
+            Err(LinkError::InvalidAction)
+        );
+        assert!(link.client_mut().requests().is_empty());
+    }
+    link.client_mut().advance(1.).unwrap();
+    link.poll().unwrap();
+    assert_eq!(link.failed_proof_id(&original), Some("b1"));
 }

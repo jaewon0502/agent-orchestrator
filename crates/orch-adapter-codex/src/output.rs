@@ -179,6 +179,43 @@ fn classify(message: &str) -> Failure {
     failure(diagnostic(message))
 }
 
+// Limit lookback to response metadata. An arbitrary "error: ..." line can
+// describe a different attempt even when no JSON retry event was emitted.
+fn response_header(line: &str) -> bool {
+    let Some((name, value)) = line.trim_start().split_once(':') else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let metadata = matches!(
+        name.as_str(),
+        "retry-after"
+            | "date"
+            | "server"
+            | "connection"
+            | "cache-control"
+            | "vary"
+            | "expires"
+            | "via"
+            | "transfer-encoding"
+    ) || name.starts_with("content-")
+        || name.starts_with("x-");
+    metadata
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !value.trim().is_empty()
+        && diagnostic(value) == ErrorKind::Unknown
+}
+
+/// Strip only the trailing response headers. The next line, even a blank
+/// separator, ends the search so an older retry cannot replace the final error.
+pub(crate) fn last_diagnostic(stderr: &str) -> &str {
+    stderr
+        .trim_end()
+        .lines()
+        .rev()
+        .find(|line| !response_header(line))
+        .unwrap_or_default()
+}
+
 pub(crate) fn stream_error(event: &Value) -> (ErrorKind, Option<u16>) {
     let error = event.get("error").unwrap_or(event);
     let field = |key: &str| error.get(key).unwrap_or(&event[key]);
@@ -290,8 +327,15 @@ impl Turn {
         Ok(())
     }
 
+    pub fn refusal(&self, reason: Failure) -> RunFailure {
+        RunFailure {
+            usage: self.usage,
+            ..RunFailure::from(reason)
+        }
+    }
+
     pub fn finish(
-        self,
+        mut self,
         success: bool,
         stderr: &[u8],
         evidence: Rollout,
@@ -302,46 +346,32 @@ impl Turn {
                 return interrupted.then_some(Failure::Transient);
             }
             let diagnostics = String::from_utf8_lossy(stderr);
-            if !interrupted {
-                return Some(classify(&diagnostics));
-            }
-            // The stderr tail can include diagnostics from earlier retries. Only
-            // its last nonblank line can explain why the process finally exited.
-            let last = diagnostics
-                .trim_end()
-                .lines()
-                .next_back()
-                .unwrap_or_default();
-            Some(match classify(last) {
-                Failure::TaskFailed => Failure::Transient,
+            Some(match classify(last_diagnostic(&diagnostics)) {
+                Failure::TaskFailed if interrupted => Failure::Transient,
                 reason => reason,
             })
         });
         if let Some(reason) = failure {
             // A refusal can arrive before thread.started or turn_context. Keep
             // the refusal, but never attribute unverifiable windows to this run.
-            return Err(
-                if matches!(reason, Failure::LimitReached | Failure::Transient)
-                    && evidence.verify().is_ok()
-                {
-                    RunFailure {
-                        reason,
-                        limits: evidence.limits,
-                        rollout_reports_chatgpt: evidence.chatgpt,
-                    }
-                } else {
-                    reason.into()
-                },
-            );
+            let mut refusal = self.refusal(reason);
+            if matches!(reason, Failure::LimitReached | Failure::Transient)
+                && evidence.verify().is_ok()
+            {
+                refusal.limits = evidence.limits;
+                refusal.rollout_reports_chatgpt = evidence.chatgpt;
+            }
+            return Err(refusal);
         }
         if !self.completed {
-            return Err(Failure::MalformedOutput.into());
+            return Err(self.refusal(Failure::MalformedOutput));
         }
         let text = self
             .text
+            .take()
             .filter(|s| !s.trim().is_empty())
-            .ok_or(Failure::MalformedOutput)?;
-        evidence.verify()?;
+            .ok_or_else(|| self.refusal(Failure::MalformedOutput))?;
+        evidence.verify().map_err(|reason| self.refusal(reason))?;
         Ok(Report {
             text: UntrustedText(text),
             usage: self.usage.or(evidence.usage),
@@ -448,6 +478,82 @@ mod tests {
         }
         for message in ["request 429", "HTTP 4290", "status 1529", "HTTP 529abc"] {
             assert_eq!(classify(message), Failure::TaskFailed, "{message}");
+        }
+    }
+
+    #[test]
+    fn trailing_response_headers_preserve_only_the_last_diagnostic() {
+        use crate::CodexAdapter;
+        use orch_harness::{EventBody, WorkerAdapter};
+
+        for (stderr, expected) in [
+            (
+                "HTTP 429 Too Many Requests\n  Retry-After: 60",
+                ErrorKind::RateLimit,
+            ),
+            (
+                "HTTP/1.1 429 Too Many Requests\nRetry-After: Mon, 14 Dec 2026 12:00:00 GMT",
+                ErrorKind::RateLimit,
+            ),
+            (
+                "UsageLimitReached\nHTTP/2 529\r\nretry-after: 0\r\n",
+                ErrorKind::Overloaded,
+            ),
+            (
+                "HTTP/2 429\r\nContent-Type: application/json\r\nRetry-After: 60\r\n",
+                ErrorKind::RateLimit,
+            ),
+            (
+                "HTTP 529\nRetry-After: 60\nX-Request-Id: abc",
+                ErrorKind::Overloaded,
+            ),
+            (
+                "HTTP 429\nDate: Mon, 14 Dec 2026 12:00:00 GMT\nContent-Length: 0",
+                ErrorKind::RateLimit,
+            ),
+            (
+                "HTTP 429\nHTTP/1.1 401 Unauthorized\nContent-Type: application/json\nX-Request-Id: abc",
+                ErrorKind::Auth,
+            ),
+            (
+                "HTTP 529\nunauthorized\n\nContent-Type: application/json",
+                ErrorKind::Unknown,
+            ),
+            ("HTTP 429\n\nRetry-After: 60", ErrorKind::Unknown),
+            (
+                "HTTP 429\nContent-Type mismatch: expected json",
+                ErrorKind::Unknown,
+            ),
+            ("HTTP 429\nRetry-After:", ErrorKind::Unknown),
+            ("HTTP 429\nerror: worker exited", ErrorKind::Unknown),
+            (
+                "HTTP 529\nRetry-After: 60\nfatal: worker exited",
+                ErrorKind::Unknown,
+            ),
+            ("HTTP 429\nRetry-After: 60\nunauthorized", ErrorKind::Auth),
+            ("HTTP 429\nRetry-After: unauthorized", ErrorKind::Auth),
+            (
+                "HTTP 429\nworker exited\nRetry-After: 60",
+                ErrorKind::Unknown,
+            ),
+        ] {
+            assert_eq!(
+                Turn::default()
+                    .finish(false, stderr.as_bytes(), Rollout::default())
+                    .err()
+                    .map(|error| error.reason),
+                Some(failure(expected)),
+                "{stderr}"
+            );
+            let events = CodexAdapter.parse_stderr(stderr);
+            if expected == ErrorKind::Unknown {
+                assert!(events.is_empty(), "{stderr}");
+            } else {
+                assert!(
+                    matches!(&events[0].body, EventBody::Error(e) if e.kind == expected),
+                    "{stderr}"
+                );
+            }
         }
     }
 

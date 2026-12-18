@@ -107,7 +107,9 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         if !p.details && p.expanded && count > 0 {
             focused(ui, rows, b, decision.saturating_sub(5) as usize);
         }
-        let msg = if data.jobs.is_empty() {
+        let msg = if data.partial && data.jobs.is_empty() {
+            "  현재 표시할 실행·대기 카드가 없습니다."
+        } else if data.jobs.is_empty() {
             "  열린 카드가 없습니다."
         } else {
             "  d 카드 펼치기   o 화면 설정"
@@ -347,6 +349,14 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         ("전체 멈춤".into(), RED)
     } else if ui.celebration.is_some() {
         ("병합 완료 · 두 카드 시작".into(), WHITE)
+    } else if data.single_turn {
+        if data.unconfirmed != 0 {
+            (format!("연결 미확인 {}건", data.unconfirmed), GOLD)
+        } else if data.blockers.is_empty() {
+            ("작업 현황".into(), TEXT)
+        } else {
+            ("대기 원인 확인".into(), GOLD)
+        }
     } else if count == 0 {
         ("검토할 결정 없음".into(), TEXT)
     } else if r.width >= 44 {
@@ -361,7 +371,15 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     };
     row(b, r, y, Line::from(vec![span(name, c), span(state, WHITE)]));
     let cards = data.jobs.len();
-    let mut summary = if let Some(running) = data.running {
+    let mut summary = if data.partial {
+        match data.running {
+            Some(0) if data.unconfirmed != 0 => format!("표시 {cards}장"),
+            Some(n) => format!("실행 {n} · 표시 {cards}장"),
+            None => format!("표시 {cards}장"),
+        }
+    } else if data.single_turn && data.unconfirmed != 0 && data.running == Some(0) {
+        format!("열린 카드 {cards}장")
+    } else if let Some(running) = data.running {
         if r.width < 38 {
             format!("실행 {running} · 열림 {cards}")
         } else {
@@ -392,6 +410,14 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
                 "Enter로 결정 사유를 확인하세요."
             } else {
                 "Enter로 변경 내용을 확인하세요."
+            }
+        } else if data.unconfirmed > 0 {
+            "실행 기록과 프로세스 연결 확인 필요"
+        } else if data.single_turn && data.blockers.is_empty() {
+            if ui.local.is_empty() {
+                "실행 중 메모리를 표시합니다."
+            } else {
+                "t 키로 작업자별 메모리 확인"
             }
         } else if data.blockers.is_empty() {
             "검토할 항목이 생기면 알려드릴게요."
@@ -546,7 +572,20 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
     };
     let w = inner.width;
     let timeline = plan.timeline_width(a.width + 2, ui.prefs);
-    let title = ((w - 12 - timeline) / 2).min(38);
+    // Labels supplied by --agent-pid cannot contain the middle dot. Only a
+    // current, validated card + attempt pair can produce a row key.
+    let reading = |job: &super::Job| {
+        let key = job.memory_key.as_ref()?;
+        ui.local.iter().find(|sample| &sample.label == key)
+    };
+    let memory =
+        if ui.prefs.memory && !ui.local.is_empty() && jobs.iter().any(|job| reading(job).is_some())
+        {
+            11
+        } else {
+            0
+        };
+    let title = ((w - 12 - timeline - memory) / 2).min(38);
     let flow = 12 + title;
     let status = if !framed {
         format!("{}–{} / {}", start + 1, (start + visible).min(total), total)
@@ -567,7 +606,22 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
             MUTED,
         );
     }
-    line(b, area(inner, flow + timeline, 0, w, 1), 0, status, MUTED);
+    let memory_column = |y| area(inner, w - memory, y, memory, 1);
+    clipped(
+        b,
+        area(inner, flow + timeline, 0, w - memory - flow - timeline, 1),
+        0,
+        &status,
+        MUTED,
+    );
+    if memory > 0 {
+        row(
+            b,
+            memory_column(0),
+            0,
+            Line::from(span("메모리", MUTED)).right_aligned(),
+        );
+    }
     if legend {
         let mut key = Line::from(vec![span(
             if timeline == 35 {
@@ -579,7 +633,14 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
         )]);
         key.push_span(span("C Claude   ", CLAUDE));
         key.push_span(span("X Codex   ", CODEX));
-        key.push_span(span("G Gemini", GEMINI));
+        key.push_span(span(
+            if ui.source == Source::Demo {
+                "G Gemini"
+            } else {
+                "G agy"
+            },
+            GEMINI,
+        ));
         row(b, inner, inner.height - 1, key);
     }
     for (i, j) in jobs.iter().skip(start).take(visible).enumerate() {
@@ -646,21 +707,57 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
         } else {
             detail
         };
-        paint(b, flow + timeline, w, status, tint);
+        let mut available = w - flow - timeline;
+        if memory > 0
+            && let Some(sample) = reading(j)
+        {
+            available -= memory;
+            let value = measurement(sample.bytes);
+            let tint = if sample.bytes.is_some() { WHITE } else { MUTED };
+            row(
+                b,
+                memory_column(y),
+                0,
+                Line::from(span(value, tint)).right_aligned(),
+            );
+        }
+        let status = if available < 16 && !j.issue && memory > 0 {
+            if status.ends_with("연결 미확인") {
+                "연결 미확인"
+            } else {
+                status
+                    .split_once(" · ")
+                    .map_or(status, |(action, _)| action)
+            }
+        } else {
+            status
+        };
+        paint(b, flow + timeline, available, status, tint);
     }
 }
 
 fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let demo = ui.source == Source::Demo;
     let local = !ui.local.is_empty();
+    let measured = ui.local.iter().filter(|item| item.bytes.is_some()).count();
     let header = if local {
-        format!(" 로컬 프로세스 · {} · 실측 ", metrics::METRIC)
+        if measured == 0 {
+            " 로컬 프로세스 · 메모리 측정 불가 ".into()
+        } else {
+            format!(
+                " 메모리 · {} · 하위 포함 · 실측 {measured}/{} ",
+                metrics::METRIC,
+                ui.local.len()
+            )
+        }
     } else if demo {
         if a.width >= 74 {
             " 에이전트 메모리 · GiB · 예시 · 최댓값 기준 ".into()
         } else {
             " 메모리 · GiB · 예시 ".into()
         }
+    } else if ui.board.single_turn {
+        " 에이전트 메모리 ".into()
     } else {
         " 호스트 메모리 · 에이전트별 측정 없음 ".into()
     };
@@ -668,13 +765,19 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         panel(b, a, span(header, TEXT), EDGE)
     } else {
         let label = if local {
-            "메모리 실측  "
+            if measured > 0 {
+                "메모리 실측  "
+            } else {
+                "측정 불가  "
+            }
         } else if demo {
             if a.width >= 53 {
                 "메모리 예시 · GiB  "
             } else {
                 "램 예시 GiB "
             }
+        } else if ui.board.single_turn {
+            "메모리  "
         } else {
             "호스트 메모리 "
         };
@@ -683,29 +786,29 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         area(a, x, 0, a.width - x, 1)
     };
     if local {
-        let mut entries = Line::default();
-        for (i, item) in ui.local.iter().enumerate() {
-            let label = format!("{} {}  ", item.label, measurement(item.bytes));
-            let part = span(label, agent_color(&item.label));
-            if entries.width() + part.width() + if i + 1 == ui.local.len() { 0 } else { 5 }
-                > usize::from(r.width)
-            {
-                entries.push_span(span("… t", MUTED));
-                break;
-            }
-            entries.push_span(part);
-        }
-        row(b, r, 0, entries);
+        local_memory(ui, r, b);
         return;
     }
     let data = &ui.board.resources;
     let Some(first) = data.first() else {
-        line(b, r, 0, "측정값 없음", MUTED);
+        line(
+            b,
+            r,
+            0,
+            if ui.board.single_turn {
+                "측정할 로컬 작업자 없음"
+            } else {
+                "측정값 없음"
+            },
+            MUTED,
+        );
         return;
     };
     if !demo {
         let summary = if r.width >= 55 {
-            format!("{}   ·   {}   ·   t 상세", first.note, first.name)
+            format!("{}   ·   {}   ·   t 상세", first.name, first.note)
+        } else if data.len() > 1 || first.name != "local" {
+            format!("{} · {}", first.name, first.note)
         } else {
             first.note.clone()
         };
@@ -736,4 +839,47 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
             row(b, area(r, x, 0, width, 1), 0, label);
         }
     }
+}
+
+// Prioritize the largest measured worker on the one-line summary. Preserve
+// the stable input order in the scrollable view while readings change.
+fn local_memory(ui: &Maedeup, r: Rect, b: &mut Buffer) {
+    let mut workers = ui.local.iter().collect::<Vec<_>>();
+    workers.sort_by_key(|item| std::cmp::Reverse(item.bytes));
+    let mut x = 0;
+    let mut rest = String::new();
+    for (i, item) in workers.into_iter().enumerate() {
+        let remaining = ui.local.len() - i - 1;
+        let tail = if remaining == 0 {
+            String::new()
+        } else {
+            format!(" +{remaining} t")
+        };
+        let value = format!(" {}", measurement(item.bytes));
+        let value_width = Line::from(value.as_str()).width() as u16;
+        let available = r.width.saturating_sub(x + tail.len() as u16 + value_width);
+        let width = Line::from(item.label.as_str()).width();
+        if i != 0 && (available == 0 || width > usize::from(available)) {
+            break;
+        }
+        let width = width.min(usize::from(available)) as u16;
+        clipped(
+            b,
+            area(r, x, 0, width, 1),
+            0,
+            &item.label,
+            agent_color(&item.label),
+        );
+        x += width;
+        line(
+            b,
+            area(r, x, 0, r.width - x, 1),
+            0,
+            &value,
+            if item.bytes.is_some() { WHITE } else { MUTED },
+        );
+        x += value_width + 2;
+        rest = tail;
+    }
+    row(b, r, 0, Line::from(span(rest, MUTED)).right_aligned());
 }
