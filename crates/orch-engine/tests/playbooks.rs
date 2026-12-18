@@ -3,7 +3,8 @@
 //! the 2-beta coupling tests compare the engine with) following its row.
 
 use orch_contract::{
-    BasePolarity, Blueprint, Milestone, MilestoneRole as R, PlaybookKind as K, ProofKind as P,
+    BasePolarity, Blueprint, Check, Milestone, MilestoneRole as R, PlaybookKind as K,
+    ProofKind as P,
 };
 use orch_engine::playbooks::{
     DefaultProofs, MIN_EXPERIMENTS, Surface, TEMPLATES, Template, polarity, template,
@@ -152,11 +153,58 @@ fn check_red_on_base(t: &Template, red_on_base: &BTreeMap<R, BasePolarity>) -> R
     Ok(())
 }
 
+/// A hillclimb blueprint's M2 stop names a metric check of its verification spec, and its M3
+/// cites required proofs: a `metric` one on that check and a `limit_check` (§27.7, §27.8).
+fn check_hillclimb(bp: &Blueprint) -> Result<(), String> {
+    let work = &bp.contracts.work.milestones;
+    let spec = &bp.contracts.verification;
+    let metric = work
+        .iter()
+        .find(|m| m.milestone == Milestone::M2)
+        .and_then(|m| m.hillclimb.as_ref())
+        .map(|stop| stop.metric_check.as_str())
+        .ok_or("M2 has no hillclimb stop")?;
+    if !spec
+        .checks
+        .iter()
+        .any(|c| matches!(c, Check::MetricCheck(m) if m.check_id == metric))
+    {
+        return Err(format!("M2 names {metric:?}, which is no metric check"));
+    }
+    let m3 = work
+        .iter()
+        .find(|m| m.milestone == Milestone::M3)
+        .ok_or("no M3")?;
+    let mut cited = Vec::new();
+    for id in &m3.proofs {
+        let step = spec
+            .proofs
+            .iter()
+            .find(|p| &p.proof_id == id)
+            .ok_or(format!("M3 cites {id:?}, which is no proof"))?;
+        if !step.required {
+            return Err(format!("M3 cites {id:?}, which is not required"));
+        }
+        cited.push(step);
+    }
+    if !cited
+        .iter()
+        .any(|p| p.kind == P::Metric && p.expect.metric_check.as_deref() == Some(metric))
+    {
+        return Err(format!("M3 cites no metric proof on {metric:?}"));
+    }
+    if !cited.iter().any(|p| p.kind == P::LimitCheck) {
+        return Err("M3 cites no limit_check proof".into());
+    }
+    Ok(())
+}
+
 #[test]
 fn every_mock_blueprint_follows_its_template() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../orch-mock/scenarios");
     let mut seen = BTreeSet::new();
     let mut checked = 0;
+    let mut hillclimbs = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|e| e != "json") {
@@ -192,11 +240,21 @@ fn every_mock_blueprint_follows_its_template() {
                     bp.playbook
                 );
             }
+            if bp.playbook == K::Hillclimb && bp.confirmed.is_some() {
+                if let Err(err) = check_hillclimb(&bp) {
+                    panic!("{name}: {err}");
+                }
+                hillclimbs += 1;
+            }
             seen.insert(bp.playbook.as_str());
             checked += 1;
         }
     }
     assert!(checked >= 30, "only {checked} blueprints");
+    assert!(
+        hillclimbs >= 6,
+        "only {hillclimbs} confirmed hillclimb blueprints"
+    );
     let all: BTreeSet<&str> = K::ALL.iter().map(|k| k.as_str()).collect();
     assert_eq!(seen, all, "the scenarios show every playbook");
 }
@@ -231,4 +289,82 @@ fn red_on_base_omission_defaults_to_must_fail() {
     let mut extra_role = only_lock;
     extra_role.insert(R::Demo, BasePolarity::MustFail);
     assert!(check_red_on_base(t, &extra_role).is_err());
+}
+
+#[test]
+fn a_hillclimb_blueprint_needs_its_metric_check_and_its_m3_proofs() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../orch-mock/scenarios/s4_hillclimb_decision.json");
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut found = Vec::new();
+    blueprints(&raw, &mut found);
+    let bp = found
+        .into_iter()
+        .find(|bp| bp.playbook == K::Hillclimb)
+        .expect("s4_hillclimb_decision has a hillclimb blueprint");
+    assert_eq!(check_hillclimb(&bp), Ok(()));
+
+    // Without the metric check M2 names.
+    let mut no_check = bp.clone();
+    no_check
+        .contracts
+        .verification
+        .checks
+        .retain(|c| !matches!(c, Check::MetricCheck(_)));
+    assert!(check_hillclimb(&no_check).is_err());
+
+    // With a metric check, but under another name than the one M2 names.
+    let mut renamed = bp.clone();
+    for c in &mut renamed.contracts.verification.checks {
+        if let Check::MetricCheck(m) = c {
+            m.check_id = "cv_other".into();
+        }
+    }
+    assert!(check_hillclimb(&renamed).is_err());
+
+    // M3 citing a proof the spec does not have, next to the two it needs.
+    let mut ghost = bp.clone();
+    ghost.contracts.work.milestones[2]
+        .proofs
+        .push("confirm_ghost".into());
+    assert!(check_hillclimb(&ghost).is_err());
+
+    // Without either proof M3 cites, or with one no longer required.
+    for kind in [P::Metric, P::LimitCheck] {
+        let mut no_proof = bp.clone();
+        let spec = &mut no_proof.contracts.verification;
+        let id = spec
+            .proofs
+            .iter()
+            .find(|p| p.kind == kind)
+            .unwrap()
+            .proof_id
+            .clone();
+        spec.proofs.retain(|p| p.proof_id != id);
+        assert!(check_hillclimb(&no_proof).is_err(), "{kind:?} removed");
+
+        let mut uncited = bp.clone();
+        let m3 = &mut uncited.contracts.work.milestones[2];
+        assert_eq!(m3.milestone, Milestone::M3);
+        m3.proofs.retain(|p| p != &id);
+        assert!(check_hillclimb(&uncited).is_err(), "{kind:?} not cited");
+
+        let mut optional = bp.clone();
+        for p in &mut optional.contracts.verification.proofs {
+            if p.kind == kind {
+                p.required = false;
+            }
+        }
+        assert!(check_hillclimb(&optional).is_err(), "{kind:?} optional");
+    }
+
+    // A metric proof on some other check.
+    let mut elsewhere = bp;
+    for p in &mut elsewhere.contracts.verification.proofs {
+        if p.kind == P::Metric {
+            p.expect.metric_check = Some("cv_other".into());
+        }
+    }
+    assert!(check_hillclimb(&elsewhere).is_err());
 }
