@@ -65,6 +65,7 @@ impl<C: EngineClient> EngineLink<C> {
         let reply = self.query("proof", &args)?;
         if let Ok(bundle) = serde_json::from_value::<ProofBundle>(reply)
             && valid_bundle(&bundle)
+            && self.matches_failure(&bundle)
             && match target {
                 ProofTarget::Bundle(id) => bundle.bundle_id == id,
                 ProofTarget::Goal(id, milestone) => {

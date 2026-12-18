@@ -109,15 +109,16 @@ fn fixture(
         ActionParams::SettingsPin { .. } => "parser.pins",
         _ => "quota.save_order",
     };
-    fixture_at(change, key, edit)
+    fixture_at("settings_default", change, key, edit)
 }
 
 fn fixture_at(
+    scenario: &str,
     change: &ActionRequest,
     key: &str,
     edit: impl FnOnce(&mut Value, &mut Value),
 ) -> EngineLink<MockEngine> {
-    let mut source = MockEngine::load("settings_default").unwrap();
+    let mut source = MockEngine::load(scenario).unwrap();
     let mut view = source.query("settings", &json!({})).unwrap();
     let row = view["rows"]
         .as_array_mut()
@@ -138,6 +139,110 @@ fn fixture_at(
     let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
     link.connect().unwrap();
     link
+}
+
+fn save_order(link: &mut EngineLink<MockEngine>) -> orch_contract::SettingRow {
+    link.settings()
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|row| row.key == SettingKey::QuotaSaveOrder)
+        .unwrap()
+}
+
+#[test]
+fn codex_subscription_offers_one_localized_openai_choice_across_roles() {
+    use orch_contract::{Locale, MessageKey};
+    use orch_tui::i18n::{self, Part};
+
+    let mut link = connected("settings_codex_subscription");
+    let row = save_order(&mut link);
+    let mut matches = row
+        .options
+        .iter()
+        .filter(|option| matches!(&option.value, Scalar::Str(id) if id == "openai"));
+    let choice = matches.next().expect("the connected subscription");
+    assert!(matches.next().is_none());
+    assert_eq!(choice.label.key, MessageKey::ValueVendorOpenai);
+    for locale in Locale::ALL {
+        assert_eq!(
+            i18n::message(locale, &choice.label),
+            Some(vec![Part::Literal("OpenAI")])
+        );
+    }
+}
+
+#[test]
+fn codex_subscription_keeps_the_vendor_and_role_offering_distinct() {
+    let scenario = "settings_codex_subscription";
+    let mut link = connected(scenario);
+    for change in [
+        order(&["codex-a"]),
+        pin("build", Some("openai")),
+        pin("plan", Some("codex-a")),
+        pin("test", Some("codex-a")),
+    ] {
+        assert_eq!(
+            link.act(&change),
+            Err(LinkError::InvalidAction),
+            "{change:?}"
+        );
+    }
+    assert!(link.client_mut().requests().is_empty());
+
+    for (change, key) in [
+        (order(&["openai", "google"]), "quota.save_order"),
+        (pin("build", Some("codex-a")), "parser.pins"),
+        (pin("verify", Some("codex-a")), "parser.pins"),
+    ] {
+        let mut link = fixture_at(scenario, &change, key, |_, _| {});
+        let reply = link.act(&change).unwrap();
+        assert_eq!(reply.status, ActionStatus::NeedsConfirm);
+        assert!(!reply.challenge.unwrap().human_only);
+        assert_eq!(link.client_mut().requests(), &[change]);
+    }
+}
+
+#[test]
+fn an_openai_api_ledger_does_not_enable_a_subscription_choice() {
+    // The API account appears in limits, but has no subscription route (§27.10).
+    let mut source = MockEngine::load("settings_default").unwrap();
+    let settings = source.query("settings", &json!({})).unwrap();
+    let data = json!({
+        "about": "OpenAI API only",
+        "snapshot": source.scenario_start(),
+        "quota": [{
+            "account": "openai:api", "vendor": "openai",
+            "unobserved_source": "ledger", "observations": []
+        }],
+        "queries": {"settings": settings}
+    });
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    assert!(link.snapshot().unwrap().limits.iter().any(|limit| {
+        limit.vendor == "openai" && limit.source == orch_contract::QuotaSource::Ledger
+    }));
+    assert!(
+        save_order(&mut link)
+            .options
+            .iter()
+            .all(|option| !matches!(&option.value, Scalar::Str(id) if id == "openai"))
+    );
+    assert_eq!(link.act(&order(&["openai"])), Err(LinkError::InvalidAction));
+    assert!(link.client_mut().requests().is_empty());
+}
+
+#[test]
+fn a_disconnected_openai_subscription_can_be_cleared_but_not_reselected() {
+    let clear = order(&[]);
+    let mut link = fixture(&clear, |row, _| row["list"] = json!(["openai"]));
+    assert_eq!(save_order(&mut link).list, ["openai"]);
+    assert_eq!(link.act(&order(&["openai"])), Err(LinkError::InvalidAction));
+    assert!(link.client_mut().requests().is_empty());
+    let reply = link.act(&clear).unwrap();
+    assert_eq!(reply.status, ActionStatus::NeedsConfirm);
+    assert!(!reply.challenge.unwrap().human_only);
+    assert_eq!(link.client_mut().requests(), &[clear]);
 }
 
 #[test]
@@ -297,7 +402,7 @@ fn scalar_settings_cannot_carry_collections_or_option_roles() {
         ("/map", json!({"plan":"agy-a"})),
         ("/options/0/entry", json!("plan")),
     ] {
-        let mut link = fixture_at(&change, "ui.mouse", |row, _| {
+        let mut link = fixture_at("settings_default", &change, "ui.mouse", |row, _| {
             *row.pointer_mut(path).unwrap() = value;
         });
         assert_eq!(link.act(&change), Err(LinkError::Protocol), "{path}");
