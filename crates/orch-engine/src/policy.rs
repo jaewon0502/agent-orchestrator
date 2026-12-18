@@ -4,10 +4,12 @@
 //!
 //! [`schema`] reads and checks the files' contents (PORTING.md R8) and `policy.toml`;
 //! [`routes`] reads `aliases.toml` and `routes.toml` and resolves the offerings; [`hosts`]
-//! reads `hosts.toml`; [`control`] checks the whole bundle; [`snapshot`] hashes and diffs it.
+//! reads `hosts.toml`; [`control`] checks the whole bundle; [`snapshot`] hashes and diffs it;
+//! [`init`] writes the templates of a new control folder.
 
 pub mod control;
 pub mod hosts;
+pub mod init;
 pub mod routes;
 pub mod schema;
 pub mod snapshot;

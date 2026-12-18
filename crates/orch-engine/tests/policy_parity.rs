@@ -3,8 +3,9 @@
 //! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses or only
 //! TOML 1.1 allows, one `aliases.toml` with one `routes.toml` read and resolved into
 //! offerings, one `hosts.toml`, whole bundles with the checks `orch policy apply` adds, the
-//! diff and hash of two bundles, control folders on disk read and prepared for an apply, and
-//! applies recorded in a database (`orch_engine::manager::apply`).
+//! diff and hash of two bundles, control folders on disk read and prepared for an apply,
+//! applies recorded in a database (`orch_engine::manager::apply`), and the templates
+//! `orch init` writes (`orch_engine::policy::init`).
 //!
 //! The driver (`tests/parity/policy_driver.py`) builds seeded cases and prints each with the
 //! reference's answer. The engine holds no sentence, so this test words each problem the
@@ -26,7 +27,7 @@
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -35,6 +36,7 @@ use std::sync::LazyLock;
 use orch_engine::manager::apply::{self as ap, Applied, ApplyFailure};
 use orch_engine::policy::control as ct;
 use orch_engine::policy::hosts::{self as hs, HostConfig, HostKind};
+use orch_engine::policy::init;
 use orch_engine::policy::routes as rt;
 use orch_engine::policy::schema::{self as sc, At, Number, Policy, Problem, ProblemKind, Type};
 use orch_engine::policy::snapshot::{self as sn, Files};
@@ -338,6 +340,10 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         &["routes.toml roles.test.offerings[1].route api_route"],
     ),
 ];
+
+/// The templates whose text departs from the reference's, with the id of why: the
+/// reference's `routes.toml` keeps Codex off and its example on an API route.
+const TEMPLATE_DEPARTURES: &[(&str, &str)] = &[("GA-6", sc::ROUTES), ("GA-6", sc::ALIASES)];
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
     let departures: Vec<Value> = DEPARTURES
@@ -867,6 +873,8 @@ fn engine_refuses(text: &str) {
 fn departures_differ_from_the_reference_as_the_table_says() {
     let answers = cases("departures");
     assert_eq!(answers.len(), DEPARTURES.len());
+    let ids: BTreeSet<&str> = WHY.iter().map(|r| r.0).collect();
+    assert_eq!(ids.len(), WHY.len(), "each reason has its own id");
     // The integer bounds (GA-2, read again by `integers_read_up_to_i64_bounds`) and the
     // Codex rows (GA-6) are separate ids, each with all its rows.
     let rows = |id: &str| DEPARTURES.iter().filter(|d| d.0 == id).count();
@@ -1519,6 +1527,12 @@ fn folders(root: &Path, restore: &mut Restore) -> Vec<Folder> {
     put(&same.join(sc::ROUTES), folder_routes("opus"), 0o644);
     add("no verifier of another model", same, false, None);
 
+    let fresh = root.join("templates");
+    make_dir(&fresh, 0o700);
+    make_dir(&fresh.join("rubrics"), 0o700);
+    init::write_templates(&fresh).expect("the templates");
+    add("the templates orch init writes", fresh, false, None);
+
     let shut = root.join("unlistable");
     good_folder(&shut);
     make_dir(&shut, 0o300);
@@ -1813,6 +1827,86 @@ fn applies_match_the_reference() {
         "first written in the files' order"
     );
     assert_eq!(a["events"].as_array().map(Vec::len), Some(4));
+}
+
+/// The templates and what `orch init` writes of them into a control folder that already holds
+/// a file of the person's, a link, and a folder where a template goes: the same list, the same
+/// texts but those of [`TEMPLATE_DEPARTURES`], the same files written and kept, with the same
+/// modes and the bytes of each side's text.
+#[test]
+fn templates_are_the_references_and_written_alike() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let root = tempfile::tempdir().expect("a temp dir");
+    let prepare = |name: &str| {
+        let control = root.path().join(name);
+        make_dir(&control.join("rubrics"), 0o700);
+        put(&control.join(sc::POLICY), "# 내 정책\n", 0o644);
+        symlink(root.path().join("nowhere"), control.join(sc::HOSTS)).expect("a link");
+        make_dir(&control.join(sc::ALIASES), 0o700);
+        control
+    };
+    let (here, there) = (prepare("here"), prepare("there"));
+    let got = init::write_templates(&here).expect("written");
+    let want = run_driver(&json!({ "templates": there }))["templates"].clone();
+
+    assert_eq!(json!(init::TEMPLATE_FILES), want["files"]);
+    let departs = |name: &str| TEMPLATE_DEPARTURES.iter().any(|d| d.1 == name);
+    let why: BTreeMap<&str, &str> = TEMPLATE_DEPARTURES.iter().map(|d| (d.1, d.0)).collect();
+    assert_eq!(
+        why,
+        BTreeMap::from([(sc::ROUTES, "GA-6"), (sc::ALIASES, "GA-6")])
+    );
+    for (id, _) in TEMPLATE_DEPARTURES {
+        assert!(WHY.iter().any(|(w, _)| w == id), "{id} has a reason");
+    }
+    for name in init::TEMPLATE_FILES {
+        let (ours, theirs) = (init::template_text(name), want["texts"][name].as_str());
+        assert!(theirs.is_some(), "{name}");
+        if departs(name) {
+            assert_ne!(ours, theirs, "{name} departs");
+        } else {
+            assert_eq!(ours, theirs, "{name}");
+        }
+    }
+    let names: Vec<String> = got
+        .written
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&here)
+                .expect("inside")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(json!(names), want["written"]);
+    assert_eq!(names, ["routes.toml", "rubrics/default.md"]);
+    assert_eq!(
+        got.kept,
+        [sc::POLICY, sc::HOSTS, sc::ALIASES].map(|n| here.join(n))
+    );
+    for name in init::TEMPLATE_FILES {
+        let (a, b) = (here.join(name), there.join(name));
+        let (ma, mb) = (
+            std::fs::symlink_metadata(&a).expect("there"),
+            std::fs::symlink_metadata(&b).expect("there"),
+        );
+        assert_eq!(ma.file_type(), mb.file_type(), "{name}");
+        assert_eq!(ma.permissions().mode(), mb.permissions().mode(), "{name}");
+        // A departing template each side wrote holds that side's text; anything else, a
+        // file of the person's kept in place of one included, is the same on both sides.
+        if ma.is_file() && departs(name) && got.written.contains(&a) {
+            let (ours, theirs) = (std::fs::read_to_string(&a), std::fs::read_to_string(&b));
+            assert_eq!(ours.ok().as_deref(), init::template_text(name), "{name}");
+            assert_eq!(
+                theirs.ok().as_deref(),
+                want["texts"][name].as_str(),
+                "{name}"
+            );
+        } else if ma.is_file() {
+            assert_eq!(std::fs::read(&a).ok(), std::fs::read(&b).ok(), "{name}");
+        }
+    }
+    assert!(!root.path().join("nowhere").exists());
 }
 
 /// Both read an integer within i64 alike; past either bound the reference reads it and the

@@ -25,7 +25,10 @@ Given ``{"applies": {"db": ..., "steps": [{"path": ..., "hash": ..., "now": ...}
 it runs the records of ``orch policy apply`` (``Manager._plan`` and ``_op_policy_apply`` in
 ``manager/ops.py``, up to the ``policy_applied`` event) on a new database, one step a folder,
 ``hash`` null meaning the hash just planned; it prints each step's answer. Given
-``{"dump": ...}``, it prints the rows of the tables an apply writes in a database.
+``{"dump": ...}``, it prints the rows of the tables an apply writes in a database. Given
+``{"templates": ...}``, a control folder, it writes the templates there as ``orch init`` does
+(``init._write_new`` of each of ``init.TEMPLATE_FILES``) and prints the list, the texts and
+which it wrote.
 
 It also prints the type names and the tables the reference's sentences use. The test sends,
 on standard input, the files and texts of its departure table
@@ -60,6 +63,7 @@ if len(sys.argv) != 2:
 sys.path.insert(0, sys.argv[1])
 
 from orch import events  # noqa: E402
+from orch.control import init as control_init  # noqa: E402
 from orch.control import schema as s  # noqa: E402
 from orch.control import snapshot as sn  # noqa: E402
 from orch.store import db as store_db  # noqa: E402
@@ -1021,8 +1025,22 @@ def dump(path: str) -> dict[str, list[list[object]]]:
     return {t: [list(r) for r in conn.execute(f'SELECT * FROM "{t}" ORDER BY rowid')] for t in APPLY_TABLES}
 
 
+def templates(control: str) -> dict[str, object]:
+    """The template part of ``init.init``, on a control folder the test made."""
+    names = list(control_init.TEMPLATE_FILES)
+    written = [n for n in names if control_init._write_new(Path(control) / n, control_init.template_text(n))]
+    return {
+        "files": names,
+        "texts": {n: control_init.template_text(n) for n in names},
+        "written": written,
+    }
+
+
 def main() -> None:
     sent = json.load(sys.stdin)
+    if "templates" in sent:
+        print(json.dumps({"templates": templates(sent["templates"])}, ensure_ascii=False))
+        return
     if "applies" in sent:
         print(json.dumps({"applies": applies(sent["applies"])}, ensure_ascii=False))
         return
