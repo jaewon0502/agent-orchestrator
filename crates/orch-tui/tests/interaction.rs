@@ -388,6 +388,38 @@ fn legacy_enter_bursts_cannot_submit_across_a_redaction_or_palette_transition() 
 }
 
 #[test]
+fn palette_enter_cannot_activate_the_todo_behind_it() {
+    let mut s = Session::new();
+    assert_eq!(s.ui.focus(), Focus::Todo);
+    assert_eq!(s.send(ctrl('p')), Intent::None);
+    s.type_text("마우스");
+    assert_eq!(s.send(key(Enter)), Intent::Command(Command::ToggleMouse));
+    assert_eq!(s.ui.modal(), None);
+    s.now += Duration::from_millis(50);
+    assert_eq!(s.send(key(Enter)), Intent::None);
+    s.now += Duration::from_millis(750);
+    assert_eq!(s.send(key(Enter)), Intent::Activate(Focus::Todo));
+}
+
+#[test]
+fn palette_enter_cannot_confirm_the_quit_dialog_it_opens() {
+    let mut s = Session::new();
+    assert_eq!(s.send(ctrl('p')), Intent::None);
+    s.type_text("나가기");
+    assert_eq!(s.send(key(Enter)), Intent::None);
+    assert_eq!(s.ui.modal(), Some(Modal::Quit));
+    s.now += Duration::from_millis(50);
+    assert_eq!(s.send(key(Enter)), Intent::None);
+    let release = Event::Key(KeyEvent::new_with_kind(
+        Enter,
+        M::NONE,
+        KeyEventKind::Release,
+    ));
+    assert_eq!(s.send(release), Intent::None);
+    assert_eq!(s.send(key(Enter)), Intent::DialogKey(Modal::Quit, Enter));
+}
+
+#[test]
 fn paste_is_inert_bounded_and_cannot_be_resubmitted_by_repeats_or_late_acks() {
     let mut s = Session::new();
     let payload = "한글\r\n\tfn main() { }\n!qㅑ\x1b]52;c;abc\x07";

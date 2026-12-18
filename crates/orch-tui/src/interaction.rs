@@ -207,6 +207,7 @@ pub struct Interaction {
     last_interrupt: Option<Instant>,
     last_enter: Option<Instant>,
     guard_submit: bool,
+    guard_palette_enter: bool,
     // Some(true) means the submitted draft has not been edited since dispatch.
     submitted: Option<bool>,
 }
@@ -284,6 +285,7 @@ impl Interaction {
 
     fn edited(&mut self) {
         self.guard_submit = false;
+        self.guard_palette_enter = false;
         self.editor_scrolled = false;
         self.mouse.remove_region(Focus::Input);
         self.mouse.clear_selection();
@@ -488,13 +490,15 @@ impl Interaction {
         }
         if kind == KeyEventKind::Press && code != Enter {
             self.guard_submit = false;
+            self.guard_palette_enter = false;
         }
         // Legacy terminals report a held Enter as a stream of presses. Never
         // let a short burst accept a new challenge, skip a redaction review,
-        // or submit the draft that was behind a dialog.
+        // submit a covered draft or activate the destination of a palette command.
         if code == Enter && modifiers.is_empty() {
             let previous = self.last_enter.replace(now);
             let guarded = self.modal == Some(Modal::Confirmation)
+                || self.guard_palette_enter
                 || (self.guard_submit && self.modal.is_none() && self.focus() == Focus::Input);
             if guarded
                 && previous
@@ -503,6 +507,7 @@ impl Interaction {
                 return Intent::None;
             }
             self.guard_submit = self.modal.is_some();
+            self.guard_palette_enter = false;
         }
         let typing = self.modal == Some(Modal::Commands)
             || (self.modal.is_none() && self.home.focus() == Focus::Input);
@@ -661,6 +666,7 @@ impl Interaction {
             KeyCode::Enter => {
                 let selected = self.palette.results().nth(self.palette.index);
                 if let Some(command) = selected {
+                    self.guard_palette_enter = true;
                     let _ = self.close();
                     return self.command(command);
                 }

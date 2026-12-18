@@ -1,6 +1,6 @@
 //! Local checks against the last synchronized contract rows (§27.4–5).
 //! The engine still validates the request against its own current state.
-use super::{LinkError, decisions, diagnosis, workflow};
+use super::{LinkError, decisions, diagnosis, id_number, workflow};
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
     AnswerChoice, BlueprintRef, ConfirmChallenge, ConfirmNeed, ConfirmState, GoalPhase, ParamSpec,
@@ -123,6 +123,27 @@ impl Pending {
             && &next.item_id == id
         {
             return item(s, id) != Some(next);
+        }
+        // A second owner can appear while the menu waits for confirmation.
+        // The selected card and its own session are checked below.
+        if let Some(id) = &self.model_card {
+            match event {
+                Event::CardUpsert { card } if &card.card_id != id => {
+                    return id_number(&card.card_id, Kind::Card) == id_number(id, Kind::Card);
+                }
+                Event::Phase0Update { session }
+                    if self.session_goal.as_ref() != Some(&session.goal_id) =>
+                {
+                    let number = id_number(id, Kind::Card);
+                    return session.plan.as_ref().is_some_and(|plan| {
+                        plan.cards
+                            .iter()
+                            .filter_map(|c| c.card_id.as_deref())
+                            .any(|other| id_number(other, Kind::Card) == number)
+                    });
+                }
+                _ => {}
+            }
         }
         let row_card = match &self.item {
             Some((_, _, Some(target))) if target.kind == Kind::Card => Some(&target.id),
@@ -628,9 +649,37 @@ pub(super) fn check(
                             .is_some_and(|id| stopped_target(s, r, scope, id))
                 }
         }
-        // Fail closed: §27.4–5 do not yet say how a row supplies `plan_hash`, and no
-        // official scenario shows it. Nothing is sent until the contract defines it.
-        P::ControlApply { .. } => false,
+        P::ControlApply { plan_hash } => {
+            let (item, spec) = row.ok_or(invalid)?;
+            // Neither the detail text nor a choice parameter supplies the plan (§27.4).
+            item.kind == TodoKind::ControlApply
+                && decisions::actionable(s, item)
+                && !item.item_id.trim().is_empty()
+                && item.target.is_none()
+                && r.expect.blueprint.is_none()
+                && r.expect.merge_id.is_none()
+                && item
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| !d.text.trim().is_empty())
+                && spec.key == "enter"
+                && spec.params.is_empty()
+                && spec.human_only
+                && spec.needs_confirm
+                && item
+                    .actions
+                    .iter()
+                    .filter(|a| a.key == "enter" || a.action == Some(ActionKind::ControlApply))
+                    .count()
+                    == 1
+                && item.control_apply.as_ref().is_some_and(|plan| {
+                    &plan.plan_hash == plan_hash
+                        && plan_hash.len() == 64
+                        && plan_hash
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+        }
         P::GoalSetApprovalMode { .. } | P::GoalFollowup { .. } => workflow::valid_goal_action(s, r),
         P::CardSetModel { .. } | P::GoalSetModels { .. } => super::models::valid(s, r),
         P::SettingsPromote { .. }

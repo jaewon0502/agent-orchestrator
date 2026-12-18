@@ -31,6 +31,7 @@ const ACTED: &[&str] = &[
     "brief_away",
     "brief_morning",
     "confirm_modal_human_only",
+    "control_apply_review",
     "exit_foreground_busy",
     "feedback_applied",
     "feedback_archived",
@@ -421,6 +422,7 @@ fn mismatched_contract_version_scenarios_omit_proof_key_in_snapshot_and_events()
     let mut upserts = 0usize;
     let mut snapshot_rows = 0usize;
     let mut saw_brief_away_proof_failed = false;
+    let mut saw_old_control_apply = false;
     for name in scenario_names().unwrap() {
         let mut mock = MockEngine::load(&name).unwrap();
         mock.play_to_end().unwrap();
@@ -440,6 +442,15 @@ fn mismatched_contract_version_scenarios_omit_proof_key_in_snapshot_and_events()
                     !obj.contains_key("proof"),
                     "{name} ({hello}): snapshot todo.{list} must omit `proof`"
                 );
+                assert!(
+                    !obj.contains_key("control_apply"),
+                    "{name} ({hello}): snapshot todo.{list} must omit `control_apply`"
+                );
+                if name == "control_apply_old_engine"
+                    && obj.get("kind").and_then(|k| k.as_str()) == Some("control_apply")
+                {
+                    saw_old_control_apply = true;
+                }
                 if name == "brief_away"
                     && obj.get("kind").and_then(|k| k.as_str()) == Some("proof_failed")
                 {
@@ -453,8 +464,8 @@ fn mismatched_contract_version_scenarios_omit_proof_key_in_snapshot_and_events()
                 let ev_v = serde_json::to_value(event).unwrap();
                 let obj = ev_v["body"]["item"].as_object().unwrap();
                 assert!(
-                    !obj.contains_key("proof"),
-                    "{name} ({hello}): todo_upsert must omit `proof`"
+                    !obj.contains_key("proof") && !obj.contains_key("control_apply"),
+                    "{name} ({hello}): todo_upsert must omit `proof` and `control_apply`"
                 );
             }
         }
@@ -464,6 +475,179 @@ fn mismatched_contract_version_scenarios_omit_proof_key_in_snapshot_and_events()
         saw_brief_away_proof_failed,
         "expected brief_away (older contract_version) to exercise a proof_failed row without `proof`"
     );
+    assert!(
+        saw_old_control_apply,
+        "expected control_apply_old_engine to exercise a control_apply row without its plan"
+    );
+}
+
+#[test]
+fn a_control_apply_row_carries_its_plan_exactly_when_it_offers_the_apply() {
+    // §27.4 `TodoItem.control_apply`: the engine fills it on the `control_apply` rows that carry
+    // the `control_apply` action, with the hash of the plan whose changes the row shows, and the
+    // screen sends `control_apply{plan_hash}` with that hash. Read from the files, so the start
+    // snapshot and every scripted response's events are seen.
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    fn walk<'v>(v: &'v Value, out: &mut Vec<&'v serde_json::Map<String, Value>>) {
+        match v {
+            Value::Object(m) => {
+                out.push(m);
+                m.values().for_each(|x| walk(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let hex = |h: &str| {
+        h.len() == 64
+            && h.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    let (mut rows, mut answers) = (0, 0);
+    for name in scenario_names().unwrap() {
+        let path = orch_mock::scenario_dir().join(format!("{name}.json"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let resolved = MockEngine::load(&name)
+            .unwrap()
+            .state()
+            .contract_version
+            .clone();
+        let mut objects = Vec::new();
+        walk(&v, &mut objects);
+        let mut plans: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let todo = |m: &&&serde_json::Map<String, Value>| {
+            ["item_id", "version", "actions"]
+                .iter()
+                .all(|k| m.contains_key(*k))
+        };
+        for m in objects.iter().filter(todo) {
+            let kind = m["kind"].as_str();
+            if kind != Some("control_apply") {
+                assert!(
+                    !m.contains_key("control_apply"),
+                    "{name}: a {kind:?} row with a control_apply ref"
+                );
+                continue;
+            }
+            rows += 1;
+            let item = m["item_id"].as_str().unwrap();
+            let applies = m["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["action"].as_str() == Some("control_apply"));
+            let plan = m.get("control_apply");
+            assert!(
+                !plan.is_some_and(Value::is_null),
+                "{name}: {item} must omit `control_apply` rather than writing null"
+            );
+            // §27.1 '판 고정 뒤 더한 칸': only a connection of this contract version gets it.
+            assert_eq!(
+                plan.is_some(),
+                applies && resolved == CONTRACT_VERSION,
+                "{name}: {item} carries its plan exactly when it offers the apply at {resolved}"
+            );
+            let Some(plan) = plan else { continue };
+            let hash = plan["plan_hash"].as_str().unwrap();
+            assert!(hex(hash), "{name}: {item}: {hash} is not a plan hash");
+            assert!(
+                !m["detail"].is_null(),
+                "{name}: {item} shows the changes its plan applies"
+            );
+            plans.entry(item).or_default().insert(hash);
+        }
+        for r in v["responses"].as_array().into_iter().flatten() {
+            let m = r["match"].as_object().unwrap();
+            if m.get("action").and_then(Value::as_str) != Some("control_apply") {
+                continue;
+            }
+            answers += 1;
+            let item = m["item_id"].as_str().unwrap();
+            let hash = m["params"]["plan_hash"].as_str();
+            assert!(
+                hash.is_some_and(|h| plans.get(item).is_some_and(|p| p.contains(h))),
+                "{name}: a scripted control_apply for {item} names {hash:?}, not a plan its rows carry"
+            );
+        }
+    }
+    assert!(
+        rows >= 3 && answers >= 2,
+        "{rows} control_apply rows, {answers} answers"
+    );
+}
+
+#[test]
+fn control_apply_review_sends_the_rows_plan_and_asks_again_after_a_conflict() {
+    // §27.4 `control_apply`, §27.5: Enter sends `control_apply{plan_hash}` from the row, the
+    // human-only modal follows, and a file changed after the confirmation is a `conflict` that
+    // applies nothing and shows the new changes for a new confirmation.
+    let mut mock = MockEngine::load("control_apply_review").unwrap();
+    assert_eq!(mock.hello().unwrap(), CONTRACT_VERSION);
+    let start = mock.snapshot().unwrap();
+    let row = start.todo.decide_now[0].clone();
+    assert_eq!((row.kind, row.version), (TodoKind::ControlApply, 1));
+    let enter = &row.actions[0];
+    assert_eq!(
+        (enter.key.as_str(), enter.action, enter.human_only),
+        ("enter", Some(ActionKind::ControlApply), true)
+    );
+    let send = |mock: &mut MockEngine, id: &str, row: &TodoItem| {
+        let plan = row.control_apply.as_ref().expect("the row's plan");
+        mock.act(&request(
+            id,
+            ActionKind::ControlApply,
+            Some(&row.item_id),
+            ActionParams::ControlApply {
+                plan_hash: plan.plan_hash.clone(),
+            },
+        ))
+        .unwrap()
+    };
+    let confirm = |mock: &mut MockEngine, id: &str, r: ActionResponse| {
+        assert_eq!(r.status, ActionStatus::NeedsConfirm);
+        let challenge = r.challenge.unwrap();
+        assert!(challenge.human_only && challenge.op == ActionKind::ControlApply);
+        mock.act(&request(
+            id,
+            ActionKind::Confirm,
+            None,
+            ActionParams::Confirm {
+                challenge_id: challenge.challenge_id,
+            },
+        ))
+        .unwrap()
+    };
+
+    let asked = send(&mut mock, "a1", &row);
+    assert!(
+        mock.events(start.seq).unwrap().is_empty(),
+        "nothing before the confirmation"
+    );
+    let refused = confirm(&mut mock, "a2", asked);
+    assert_eq!(
+        (
+            refused.status,
+            refused.error.as_ref().map(|e| e.code.as_str())
+        ),
+        (ActionStatus::Rejected, Some("conflict"))
+    );
+    let again = mock.state().todo.decide_now[0].clone();
+    assert_eq!(
+        (again.item_id.as_str(), again.version),
+        ("control_apply", 2)
+    );
+    assert_ne!(again.control_apply, row.control_apply, "a new plan");
+    assert_ne!(again.detail, row.detail, "its changes shown again");
+    assert_eq!(mock.state().modes, start.modes, "nothing applied");
+
+    let asked = send(&mut mock, "a3", &again);
+    let done = confirm(&mut mock, "a4", asked);
+    assert_eq!(done.status, ActionStatus::Done);
+    let end = mock.state();
+    assert!(end.todo.decide_now.is_empty());
+    assert_eq!(end.modes.human_reserve_pct, 30);
+    all_used(&mock);
 }
 
 #[test]
@@ -4679,6 +4863,68 @@ mod onboarding_settings_recovery {
         let steps: Vec<(PromoteStep, StepStatus)> =
             v.promote.iter().map(|s| (s.step, s.status)).collect();
         assert_eq!(steps, PromoteStep::ALL.map(|s| (s, StepStatus::Pending)));
+    }
+
+    #[test]
+    fn settings_codex_subscription_offers_openai_once_in_the_save_order() {
+        // §27.10 `quota.save_order`: a vendor whose subscription route is connected is offered
+        // once, by its own name, however many roles the route serves. The pins offer the route
+        // only in the roles that use it, and every other row is that of settings_default.
+        let mut mock = MockEngine::load("settings_codex_subscription").unwrap();
+        let v = settings_of(&mut mock);
+        let mut base = MockEngine::load("settings_default").unwrap();
+        let d = settings_of(&mut base);
+        let s = |t: &str| Scalar::Str(t.into());
+        let row = |view: &SettingsView, k: SettingKey| {
+            view.rows.iter().find(|r| r.key == k).unwrap().clone()
+        };
+        let order = row(&v, SettingKey::QuotaSaveOrder);
+        let offered: Vec<(Scalar, MessageKey)> = order
+            .options
+            .iter()
+            .map(|o| (o.value.clone(), o.label.key))
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                (s("anthropic"), MessageKey::ValueVendorAnthropic),
+                (s("google"), MessageKey::ValueVendorGoogle),
+                (s("openai"), MessageKey::ValueVendorOpenai),
+            ]
+        );
+        assert!(order.list.is_empty(), "unset, as in settings_default");
+        let pins = row(&v, SettingKey::ParserPins);
+        let codex: Vec<Option<&str>> = pins
+            .options
+            .iter()
+            .filter(|o| o.value == s("codex-a"))
+            .map(|o| o.entry.as_deref())
+            .collect();
+        assert_eq!(codex, [Some("build"), Some("verify")]);
+        let without = |rows: Vec<SettingRow>| -> Vec<SettingRow> {
+            rows.into_iter()
+                .map(|mut r| {
+                    r.options
+                        .retain(|o| o.value != s("openai") && o.value != s("codex-a"));
+                    r
+                })
+                .collect()
+        };
+        assert_eq!(without(v.rows.clone()), without(d.rows));
+        // The Codex CLI is connected with its subscription: its limits come from its own run
+        // stream and its models from what it serves (§27.10 `CliDetect`).
+        let codex = v.clis.iter().find(|c| c.harness == "codex").unwrap();
+        assert_eq!(
+            (
+                codex.login,
+                codex.credential.as_str(),
+                codex.quota_source,
+                codex.catalog_source.as_str()
+            ),
+            (LoginState::Ok, "ok", QuotaSource::Passive, "observed")
+        );
+        let harnesses: Vec<&str> = v.clis.iter().map(|c| c.harness.as_str()).collect();
+        assert_eq!(harnesses, ["claude", "agy", "codex"]);
     }
 
     #[test]
