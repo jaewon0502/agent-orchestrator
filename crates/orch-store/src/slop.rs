@@ -1,0 +1,204 @@
+//! Where worker tokens went: a read-only summary of ended attempts (§12 cost per merged
+//! card). It changes nothing and needs no lock, so `orch status` can open it read-only.
+//!
+//! An attempt the checks or the verifier rejected keeps its worker outcome (`succeeded`)
+//! and gets a strike row, so a strike, not the outcome, marks the attempt as failed.
+
+use rusqlite::{Connection, params};
+
+use crate::StoreError;
+
+/// What became of the tokens of one ended attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Bucket {
+    /// A clean attempt of a card that merged.
+    Delivered,
+    /// Struck by the checks or the verifier, or an outcome that counts as a failure (§5).
+    Failed,
+    /// Ended without a result and without a strike (quota, transient, superseded, ...).
+    Uncounted,
+    /// A clean attempt of a card that was cancelled.
+    Abandoned,
+    /// A clean attempt of a card that is still open.
+    Pending,
+}
+
+impl Bucket {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+            Self::Uncounted => "uncounted",
+            Self::Abandoned => "abandoned",
+            Self::Pending => "pending",
+        }
+    }
+
+    /// Spending that has produced nothing that merged and will not.
+    #[must_use]
+    pub fn is_waste(self) -> bool {
+        matches!(self, Self::Failed | Self::Uncounted | Self::Abandoned)
+    }
+}
+
+/// Token totals of a group of attempts. `tokens` is input, output and cache writes;
+/// cache reads are kept apart because they cost far less.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spend {
+    pub attempts: i64,
+    pub tokens: i64,
+    pub cache_read: i64,
+    pub usd_est: f64,
+    /// Attempts with no recorded usage (counted in `attempts`, not in the totals).
+    pub unmeasured: i64,
+}
+
+impl Spend {
+    fn add(&mut self, row: &Row) {
+        self.attempts += 1;
+        if row.measured {
+            self.tokens += row.tokens;
+            self.cache_read += row.cache_read;
+        } else {
+            self.unmeasured += 1;
+        }
+        self.usd_est += row.usd_est;
+    }
+}
+
+/// The slop report.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlopReport {
+    /// By bucket, in [`Bucket`] order; a bucket with no attempts is left out.
+    pub by_bucket: Vec<(Bucket, Spend)>,
+    /// By the attempt's recorded outcome, sorted by outcome text.
+    pub by_outcome: Vec<(String, Spend)>,
+    pub total: Spend,
+    pub merged_cards: i64,
+    /// Every attempt of the merged cards, failed ones included.
+    pub merged_card_spend: Spend,
+    /// Verifier runs recorded at or after `since` (`attempts` counts runs). A verdict's
+    /// ledger row names no attempt, so this is a total, not split by bucket.
+    pub judge: Spend,
+}
+
+impl SlopReport {
+    /// Tokens of all attempts of merged cards per merged card.
+    #[must_use]
+    pub fn tokens_per_merged_card(&self) -> Option<f64> {
+        #[allow(clippy::cast_precision_loss)]
+        (self.merged_cards > 0)
+            .then(|| self.merged_card_spend.tokens as f64 / self.merged_cards as f64)
+    }
+
+    /// Share of measured tokens in the waste buckets.
+    #[must_use]
+    pub fn waste_share(&self) -> Option<f64> {
+        let waste: i64 = self
+            .by_bucket
+            .iter()
+            .filter(|(b, _)| b.is_waste())
+            .map(|(_, s)| s.tokens)
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        (self.total.tokens > 0).then(|| waste as f64 / self.total.tokens as f64)
+    }
+}
+
+struct Row {
+    outcome: String,
+    card_state: String,
+    failed: bool,
+    measured: bool,
+    tokens: i64,
+    cache_read: i64,
+    usd_est: f64,
+}
+
+impl Row {
+    fn bucket(&self) -> Bucket {
+        if self.failed {
+            Bucket::Failed
+        } else if self.outcome != "succeeded" {
+            Bucket::Uncounted
+        } else {
+            match self.card_state.as_str() {
+                "merged" => Bucket::Delivered,
+                "cancelled" => Bucket::Abandoned,
+                _ => Bucket::Pending,
+            }
+        }
+    }
+}
+
+/// Summarize the attempts that ended and started at or after `since` (all when `None`).
+///
+/// # Errors
+/// A database failure, or a `since` that is not a number.
+pub fn report(conn: &Connection, since: Option<f64>) -> Result<SlopReport, StoreError> {
+    // SQLite binds NaN as NULL, so every comparison would be false and the report would
+    // say that nothing was spent. Refuse it instead of showing an empty report.
+    if since.is_some_and(f64::is_nan) {
+        return Err(StoreError::Invalid("since is not a number"));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT a.outcome, c.state, \
+                a.counts_as_failure = 1 OR EXISTS \
+                    (SELECT 1 FROM lineage_strikes s WHERE s.attempt_id = a.id), \
+                a.tokens_in IS NOT NULL OR a.tokens_out IS NOT NULL, \
+                COALESCE(a.tokens_in, 0) + COALESCE(a.tokens_out, 0) \
+                    + COALESCE(a.cache_write_tokens, 0), \
+                COALESCE(a.cache_read_tokens, 0), COALESCE(a.usd_est, 0), c.id \
+         FROM attempts a JOIN cards c ON c.id = a.card_id \
+         WHERE a.ended_at IS NOT NULL AND a.started_at >= ? \
+         ORDER BY a.started_at, a.id",
+    )?;
+    let rows = stmt.query_map(params![since.unwrap_or(f64::NEG_INFINITY)], |r| {
+        Ok((
+            Row {
+                outcome: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                card_state: r.get(1)?,
+                failed: r.get(2)?,
+                measured: r.get(3)?,
+                tokens: r.get(4)?,
+                cache_read: r.get(5)?,
+                usd_est: r.get(6)?,
+            },
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+    let mut buckets = std::collections::BTreeMap::<Bucket, Spend>::new();
+    let mut outcomes = std::collections::BTreeMap::<String, Spend>::new();
+    let mut merged = std::collections::BTreeSet::<String>::new();
+    let mut out = SlopReport::default();
+    for row in rows {
+        let (row, card) = row?;
+        buckets.entry(row.bucket()).or_default().add(&row);
+        outcomes.entry(row.outcome.clone()).or_default().add(&row);
+        out.total.add(&row);
+        if row.card_state == "merged" {
+            merged.insert(card);
+            out.merged_card_spend.add(&row);
+        }
+    }
+    out.by_bucket = buckets.into_iter().collect();
+    out.by_outcome = outcomes.into_iter().collect();
+    out.merged_cards = i64::try_from(merged.len()).unwrap_or(i64::MAX);
+    out.judge = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(tokens_in + tokens_out + cache_write_tokens), 0), \
+                COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(usd_est), 0) \
+         FROM ledger WHERE attempt_id IS NULL AND ts >= ?",
+        params![since.unwrap_or(f64::NEG_INFINITY)],
+        |r| {
+            Ok(Spend {
+                attempts: r.get(0)?,
+                tokens: r.get(1)?,
+                cache_read: r.get(2)?,
+                usd_est: r.get(3)?,
+                unmeasured: 0,
+            })
+        },
+    )?;
+    Ok(out)
+}
