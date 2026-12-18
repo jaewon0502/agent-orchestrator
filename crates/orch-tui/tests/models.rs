@@ -233,10 +233,30 @@ fn model_confirmation_tracks_the_selected_card_plan_and_goal() {
         .clone();
     cancelled.state = CardState::Cancelled;
     let active = card("C00032", "claude-build");
+    let planned = |id: &str| {
+        let mut session = s.phase0[0].clone();
+        session.plan.as_mut().unwrap().cards[1].card_id = Some(id.into());
+        json!({"kind":"phase0_update","session":session})
+    };
+    let mut alias = s
+        .cards
+        .iter()
+        .find(|c| c.card_id == "C00032")
+        .unwrap()
+        .clone();
+    alias.card_id = "C000032".into();
     let cancel_goal =
         json!({"kind":"goal_phase","goal_id":"G1","prev":"running","phase":"cancelled"});
     let removed = json!({"kind":"card_removed","card_id":"C00032"});
     for (req, event, retained) in [
+        (active.clone(), planned("C00032"), false),
+        (active.clone(), planned("C000032"), false),
+        (active.clone(), planned("C00992"), true),
+        (
+            active.clone(),
+            json!({"kind":"card_upsert","card":alias}),
+            false,
+        ),
         (active.clone(), removed.clone(), false),
         (
             active.clone(),
