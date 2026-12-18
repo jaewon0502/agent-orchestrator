@@ -2666,6 +2666,14 @@ fn a_stop_of_one_card_offering_or_vendor_ends_only_the_workers_it_names() {
 fn a_card_stopped_while_its_check_runs_keeps_its_place_and_is_checked_after_the_resume() {
     use std::time::{Duration, Instant};
 
+    /// Lets the check end when dropped, also when the person's thread fails.
+    struct Release(PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, "");
+        }
+    }
+
     let Some(python) = pytest::python() else {
         return;
     };
@@ -2680,12 +2688,18 @@ fn a_card_stopped_while_its_check_runs_keeps_its_place_and_is_checked_after_the_
         },
     });
     let mut f = Registered::with_card(spec);
-    // The stop goes once the check's own process runs, so it is answered while the check
-    // runs, whatever the host took to prepare it.
+    // The stop goes once the check's own process runs, and the check ends only after the
+    // stop is answered (or after 30 s): the answer comes while the check runs, whatever
+    // the host took to prepare it.
     let mark = f.paths.root.join("check-started");
+    let release = f.paths.root.join("check-release");
     let test = format!(
-        "import pathlib, time\n\ndef test_slow():\n    pathlib.Path({:?}).touch()\n    time.sleep(2)\n",
-        mark.to_str().unwrap()
+        "import pathlib, time\n\ndef test_slow():\n    pathlib.Path({:?}).touch()\n    \
+         release, deadline = pathlib.Path({:?}), time.monotonic() + 30\n    \
+         while not release.exists() and time.monotonic() < deadline:\n        \
+         time.sleep(0.01)\n",
+        mark.to_str().unwrap(),
+        release.to_str().unwrap()
     );
     let tree = one_file(&f.git, "test_slow.py", test.as_bytes());
     let initial = f.git.commit_for_tree(&tree, None).unwrap();
@@ -2702,6 +2716,7 @@ fn a_card_stopped_while_its_check_runs_keeps_its_place_and_is_checked_after_the_
     pool.finish(0, pool.run(0, &f, Action::Write));
     let socket = f.paths.human_socket();
     let person = std::thread::spawn(move || {
+        let _release = Release(release);
         let deadline = Instant::now() + Duration::from_secs(30);
         while !mark.exists() {
             assert!(Instant::now() < deadline, "the check never started");
