@@ -31,7 +31,9 @@
 //! integers keep every digit (`2**64` and `2**64 + 1` differ, as in Python) and `NaN` equals
 //! `NaN` as the reference's shared decoder constant does. A parse the reference accepts and
 //! this one refuses (or the other way) counts as a change, the strict side: here a lone
-//! surrogate escape or nesting deeper than `pyjson` allows.
+//! surrogate escape or nesting deeper than `pyjson` allows. The test-config and agent-config
+//! lists also hold globs the reference lacks (cargo's config, linter configs,
+//! `AGENTS.override.md`), marked where they stand.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -330,6 +332,37 @@ pub const TEST_CONFIG_GLOBS: &[&str] = &[
     "**/babel.config.*",
     "**/.babelrc",
     "**/.babelrc.*",
+    // Not in the reference. Cargo's own config, read from every directory up from the
+    // package, can run each test binary through a runner or change its flags.
+    "**/.cargo/config.toml",
+    "**/.cargo/config",
+    // Not in the reference. Linter and type-checker configs decide which findings fail a
+    // check, so as with test config only a plan card may loosen them. Formatter configs and
+    // `tsconfig.json` (mostly build settings) stay out, and so do package manifests: they
+    // are dependency files (`sizing`), and pyproject.toml and package.json are protected
+    // only in their test tables.
+    "**/ruff.toml",
+    "**/.ruff.toml",
+    "**/.flake8",
+    "**/.pylintrc",
+    "**/pylintrc",
+    "**/mypy.ini",
+    "**/.mypy.ini",
+    "**/pyrightconfig.json",
+    "**/.importlinter",
+    "**/eslint.config.*",
+    "**/.eslintrc",
+    "**/.eslintrc.*",
+    "**/.eslintignore",
+    "**/biome.json",
+    "**/biome.jsonc",
+    "**/clippy.toml",
+    "**/.clippy.toml",
+    "**/.golangci.yml",
+    "**/.golangci.yaml",
+    "**/.golangci.toml",
+    "**/.golangci.json",
+    "**/staticcheck.conf",
 ];
 
 /// Snapshots and recorded fixtures (§9.3).
@@ -388,6 +421,8 @@ pub const AGENT_CONFIG_GLOBS: &[&str] = &[
     ".devcontainer/**",
     ".devcontainer.json",
     ".vscode/tasks.json",
+    // Not in the reference: Codex reads it ahead of AGENTS.md.
+    "**/AGENTS.override.md",
 ];
 
 /// The runner image directory (§7.2).

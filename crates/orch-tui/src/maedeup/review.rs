@@ -136,6 +136,7 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
     let board = &ui.board;
     let total = board.blockers.len();
     let title = match ui.source {
+        Source::Snapshot if board.partial => format!("병목 {total}건 · P0 실행·대기 현황"),
         Source::Snapshot => format!("병목 {total}건 · 같은 카드는 한 건으로 표시"),
         Source::Offline => "병목 미확인 · 자원 현황".into(),
         Source::Demo => format!("대기 원인 {total}건  ·  자원 현황"),
@@ -177,6 +178,24 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
         }
         lines.push(Line::default());
     }
+    // The counters describe work in progress, not independent failures.
+    if let Some((judging, queued)) = board.queue
+        && (judging > 0 || queued > 0)
+    {
+        lines.push(Line::from(span(
+            format!("판정 중 {judging}장 · 병합 대기열 {queued}장"),
+            MUTED,
+        )));
+    }
+    if board.unconfirmed > 0 {
+        lines.push(Line::from(span(
+            format!(
+                "실행 기록 {}건은 프로세스가 확인되지 않아 실측에서 제외했습니다.",
+                board.unconfirmed
+            ),
+            GOLD,
+        )));
+    }
     if let Some(seconds) = board.heartbeat_age {
         lines.push(Line::from(span(
             format!("엔진 응답 신호 · {seconds}초 전 (상태 수신 시점)"),
@@ -186,13 +205,24 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
     }
     if !ui.local.is_empty() {
         lines.push(Line::from(span(
-            format!("로컬 프로세스 · {} · 단일 PID", metrics::METRIC),
+            format!("로컬 메모리 · {} · 하위 프로세스 포함", metrics::METRIC),
             WHITE,
         )));
+        if board.single_turn || board.jobs.iter().any(|job| job.memory_key.is_some()) {
+            lines.push(Line::from(vec![
+                span("C Claude   ", CLAUDE),
+                span("X Codex   ", CODEX),
+                span("G agy (Gemini 등)", GEMINI),
+            ]));
+        }
         for item in &ui.local {
             lines.push(Line::from(vec![
                 span(item.label.as_str(), agent_color(&item.label)),
-                span(format!("   {}", measurement(item.bytes)), TEXT),
+                if item.bytes.is_some() {
+                    span(format!("   {}", measurement(item.bytes)), TEXT)
+                } else {
+                    span("   측정 불가", MUTED)
+                },
             ]));
         }
         lines.push(Line::default());
