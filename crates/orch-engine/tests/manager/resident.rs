@@ -2074,7 +2074,8 @@ fn a_person_is_answered_between_steps() {
     assert!(pool.starts.borrow().is_empty());
 }
 
-/// A clock that, once held, stops the next `now` until it is let go.
+/// A clock that, once held, stops the next `now` until it is let go, and for no longer
+/// than [`Holding::LONGEST`].
 #[derive(Default)]
 struct Holding {
     held: std::sync::Mutex<bool>,
@@ -2082,27 +2083,57 @@ struct Holding {
     moved: std::sync::Condvar,
 }
 
-impl Holding {
-    fn hold(&self) {
-        *self.held.lock().unwrap() = true;
-    }
+/// Lets its clock go when dropped, also by a thread that panics before it means to.
+struct Held<'a>(&'a Holding);
 
-    fn let_go(&self) {
-        *self.held.lock().unwrap() = false;
-        self.moved.notify_all();
+impl Holding {
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(20);
+
+    fn hold(&self) -> Held<'_> {
+        *self.held.lock().unwrap() = true;
+        Held(self)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        *self.0.held.lock().unwrap() = false;
+        self.0.moved.notify_all();
     }
 }
 
 impl Clock for Holding {
     fn now(&self) -> f64 {
-        let mut held = self.held.lock().unwrap();
-        while *held {
+        let held = self.held.lock().unwrap();
+        if *held {
             self.waiting
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            held = self.moved.wait(held).unwrap();
         }
+        let (_held, waited) = self
+            .moved
+            .wait_timeout_while(held, Self::LONGEST, |held| *held)
+            .unwrap();
+        assert!(!waited.timed_out(), "the clock was never let go");
         1234.0
     }
+}
+
+#[test]
+fn a_held_clock_goes_when_its_holder_fails() {
+    use std::time::{Duration, Instant};
+
+    let clock = Holding::default();
+    let started = Instant::now();
+    std::thread::scope(|s| {
+        let held = clock.hold();
+        let holder = s.spawn(move || {
+            let _held = held;
+            panic!("the holder fails before it lets go");
+        });
+        assert_eq!(clock.now(), 1234.0);
+        assert!(holder.join().is_err());
+    });
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -2124,10 +2155,13 @@ fn a_full_stop_its_file_ends_the_manager_with_still_gets_its_answer() {
     resident.serve_humans(operate()).unwrap();
     let socket = f.paths.human_socket();
     // Nothing runs. The step answers no one and then stops at its first `now`: the stop
-    // comes then, and its file is there before the manager reads the time.
-    clock.hold();
+    // comes then, and its file is there before the manager reads the time. The step then
+    // reads the file only once the stop's ticket waits (`Board::stop_file`). A person who
+    // fails lets the clock go all the same, and the step ends.
+    let held = clock.hold();
     let (step, answer) = std::thread::scope(|s| {
         let person = s.spawn(|| {
+            let held = held;
             let deadline = Instant::now() + Duration::from_secs(10);
             while !clock.waiting.load(Ordering::SeqCst) {
                 assert!(Instant::now() < deadline, "the step never asked the time");
@@ -2141,7 +2175,7 @@ fn a_full_stop_its_file_ends_the_manager_with_still_gets_its_answer() {
                 assert!(Instant::now() < deadline, "the stop left no file");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            clock.let_go();
+            drop(held);
             let mut answer = String::new();
             std::io::BufReader::new(c).read_line(&mut answer).unwrap();
             answer
