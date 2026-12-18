@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, DirEntry, Metadata, OpenOptions};
 use std::io::{self, Read as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -90,6 +90,9 @@ pub fn read_bundle(dir: &Path) -> io::Result<Bundle> {
 
 /// [`read_bundle`] with `owner` as the user every folder and file must belong to.
 ///
+/// The folder is looked up, listed and named by its path as `pathlib.Path` writes it
+/// ([`py_path`]), so `link/` or `link/.` is the link itself and `file/` the file.
+///
 /// # Errors
 ///
 /// As [`read_bundle`].
@@ -99,10 +102,11 @@ pub fn read_bundle_owned_by(dir: &Path, owner: u32) -> io::Result<Bundle> {
         ignored: Vec::new(),
         problems: Vec::new(),
     };
-    if !check_dir(dir, &py_path(dir), owner, &mut bundle.problems)? {
+    let dir = py_path(dir);
+    if !check_dir(&dir, &dir.to_string_lossy(), owner, &mut bundle.problems)? {
         return Ok(bundle);
     }
-    for (name, entry) in entries(dir)? {
+    for (name, entry) in entries(&dir)? {
         let kind = entry.file_type()?;
         if kind.is_symlink() {
             push(&mut bundle.problems, &name, At::File, ProblemKind::Symlink);
@@ -249,18 +253,17 @@ fn read_file(
     }
 }
 
-/// `str(pathlib.Path(path))`: no `.` part but a lone one, no trailing `/`.
-fn py_path(path: &Path) -> String {
+/// `pathlib.Path(path)`: no `.` part but a lone one, no trailing `/`. Lexical: `..` and the
+/// names' bytes stay, and no link is followed.
+fn py_path(path: &Path) -> PathBuf {
     let parts: Vec<_> = path
         .components()
         .filter(|c| *c != Component::CurDir)
         .collect();
     if parts.is_empty() {
-        return ".".to_string();
+        return PathBuf::from(".");
     }
-    let mut out = std::path::PathBuf::new();
-    out.extend(parts);
-    out.to_string_lossy().into_owned()
+    parts.into_iter().collect()
 }
 
 /// Reads the folder and checks it whole: [`read_bundle`], then [`plan_apply`].
@@ -688,7 +691,7 @@ mod tests {
             ("a/../b", "a/../b"),
             ("a/./b/.", "a/b"),
         ] {
-            assert_eq!(py_path(Path::new(path)), want, "{path:?}");
+            assert_eq!(py_path(Path::new(path)).to_string_lossy(), want, "{path:?}");
         }
     }
 

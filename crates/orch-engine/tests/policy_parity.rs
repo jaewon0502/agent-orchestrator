@@ -1331,6 +1331,13 @@ fn folders(root: &Path, restore: &mut Restore) -> Vec<Folder> {
     add("a file", root.join("plain"), false, None);
     symlink(&good, root.join("link")).expect("symlink");
     add("a link", root.join("link"), false, None);
+    // A trailing `/` or `/.` names the same path: the link, the file and the folder still.
+    add("a link, then /", root.join("link/"), false, None);
+    add("a link, then /.", root.join("link/."), false, None);
+    add("a file, then /", root.join("plain/"), false, None);
+    add("a file, then /.", root.join("plain/."), false, None);
+    add("good, then /", root.join("good/"), false, None);
+    add("good, then /.", root.join("good/."), false, None);
 
     let loose = root.join("loose");
     good_folder(&loose);
@@ -1489,8 +1496,8 @@ fn folders_match_the_reference() {
         }
     }
     assert_eq!(
-        planned, 3,
-        "the good folder against no, the same and another snapshot"
+        planned, 5,
+        "the good folder against no, the same and another snapshot, and named with / and /."
     );
     let mut must = vec![
         "dir_missing",
