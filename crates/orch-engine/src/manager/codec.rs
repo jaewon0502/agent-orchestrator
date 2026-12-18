@@ -7,7 +7,6 @@ use orch_store::read::{CardRow, GoalRow};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::criteria::{DoneCriterion, Expect};
 use crate::model::{
@@ -34,6 +33,18 @@ fn strs(v: &[String]) -> Value {
     Value::Array(v.iter().cloned().map(Value::String).collect())
 }
 
+pub(super) fn criterion_value(c: &DoneCriterion) -> Value {
+    json!({
+        "runner": c.runner,
+        "argv": strs(&c.argv),
+        "expect": {
+            "tests_min": c.expect.tests_min,
+            "failed": c.expect.failed,
+            "skipped": c.expect.skipped,
+        },
+    })
+}
+
 /// `asdict(spec)`: the `cards.spec` column.
 #[must_use]
 pub fn spec_to_value(spec: &CardSpec) -> Value {
@@ -41,21 +52,7 @@ pub fn spec_to_value(spec: &CardSpec) -> Value {
         Value::Null,
         |a| json!({"card": a.card, "paths": strs(&a.paths), "test_ids": strs(&a.test_ids)}),
     );
-    let criteria: Vec<Value> = spec
-        .done_criteria
-        .iter()
-        .map(|c| {
-            json!({
-                "runner": c.runner,
-                "argv": strs(&c.argv),
-                "expect": {
-                    "tests_min": c.expect.tests_min,
-                    "failed": c.expect.failed,
-                    "skipped": c.expect.skipped,
-                },
-            })
-        })
-        .collect();
+    let criteria: Vec<Value> = spec.done_criteria.iter().map(criterion_value).collect();
     json!({
         "slug": spec.slug,
         "kind": kind_str(spec.kind),
@@ -81,8 +78,7 @@ pub fn spec_to_value(spec: &CardSpec) -> Value {
 /// fingerprint.
 #[must_use]
 pub fn spec_sha256(spec: &CardSpec) -> String {
-    let digest = Sha256::digest(dumps(&spec_to_value(spec)).as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    crate::hex::sha256(dumps(&spec_to_value(spec)))
 }
 
 fn text_list(v: &Value, key: &str) -> Result<Vec<String>, String> {

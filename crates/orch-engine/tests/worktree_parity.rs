@@ -330,12 +330,33 @@ impl Side {
                     "materialize" => {
                         let hide = globs("hide");
                         let f = hide.as_ref().map(|g| matcher(g));
-                        Value::from(r.materialize(
+                        let commit = r.materialize(
                             s(&a["tree"]),
                             &path("dest"),
                             s(&a["branch"]),
                             f.as_ref().map(|f| f as &dyn Fn(&OsStr) -> bool),
-                        )?)
+                        )?;
+                        // A check copy writes the same files with no repository.
+                        if hide.is_none() {
+                            let copy = path("dest").with_extension("files");
+                            r.write_files(s(&a["tree"]), &copy)?;
+                            let files = |top: &Path| {
+                                walk(top).map(|rows| {
+                                    rows.into_iter()
+                                        .filter(|row| {
+                                            let name = unhex(s(&row[0]));
+                                            name != b".git" && !name.starts_with(b".git/")
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                            };
+                            assert_eq!(
+                                files(&copy).expect("walk copy"),
+                                files(&path("dest")).expect("walk checkout")
+                            );
+                            std::fs::remove_dir_all(&copy).expect("remove copy");
+                        }
+                        Value::from(commit)
                     }
                     "collect" => {
                         let keep = globs("keep");
