@@ -81,6 +81,7 @@ pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> b
         | ActionKind::SettingsPin
         | ActionKind::SkillsConfirm
         | ActionKind::SkillSetExcluded => valid_change_reply(response),
+        ActionKind::FeedbackSubmit => valid_feedback_reply(response),
         ActionKind::SettingsPromote if response.status == ActionStatus::Done => {
             response.error.is_none()
                 && matches!(response.result, Some(ActionResult::PromoteGuide { .. }))
@@ -102,6 +103,7 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
         | P::SettingsPin { .. }
         | P::SkillsConfirm { .. }
         | P::SkillSetExcluded { .. } => valid_change_reply(response),
+        P::FeedbackSubmit { .. } => valid_feedback_reply(response),
         // The goal and session arrive later as events. Only the new goal can be an effect (§27.5).
         P::Phase0Start { .. } => match (response.status, &response.result) {
             (ActionStatus::Accepted | ActionStatus::Done, Some(ActionResult::Goal { goal_id })) => {
@@ -147,7 +149,7 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
     }
 }
 
-// Settings and skill changes have no result payload, including after confirmation.
+// Settings, skill and feedback changes have no result payload, including after confirmation.
 // An error can accompany a refusal or stale state, never a prompt or success.
 fn valid_change_reply(response: &ActionResponse) -> bool {
     response.result.is_none()
@@ -158,4 +160,12 @@ fn valid_change_reply(response: &ActionResponse) -> bool {
             }
             _ => false,
         }
+}
+
+// A prompt or refusal cannot acknowledge feedback (§27.5).
+// FeedbackLog checks the required receipt and its id on success.
+fn valid_feedback_reply(response: &ActionResponse) -> bool {
+    valid_change_reply(response)
+        && (response.receipt.is_none()
+            || matches!(response.status, ActionStatus::Accepted | ActionStatus::Done))
 }
