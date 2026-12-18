@@ -226,6 +226,33 @@ impl Canonical {
     /// # Errors
     /// A bad revision or branch, `dest` not an empty directory, git or the file system
     /// failing.
+    /// Write `tree`'s files under the new empty directory `dest`, from raw
+    /// blobs, with no repository: a check copy needs only the files.
+    pub fn write_files(&self, tree: &str, dest: &Path) -> Result<()> {
+        let root = prepare_empty_dir(dest, 0o755)?;
+        let entries = self.ls_tree(tree)?;
+        self.write_entries(&root, &entries)
+    }
+
+    fn write_entries(&self, root: &Path, entries: &BTreeMap<OsString, TreeEntry>) -> Result<()> {
+        let mut writer = DirWriter::new(root, 0o755)?;
+        self.cat_file(false, |cat| {
+            for (path, e) in entries {
+                let parts = tree_parts(path.as_bytes())?;
+                if e.mode == GITLINK_MODE {
+                    writer.mkdir(&parts)?;
+                } else if e.mode == SYMLINK_MODE {
+                    writer.symlink(&parts, &cat.read(&e.oid)?)?;
+                } else {
+                    let mode = if e.mode == EXEC_MODE { 0o755 } else { 0o644 };
+                    let mut out = writer.create(&parts, mode)?;
+                    cat.chunks(&e.oid, |c| out.write_all(c))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn materialize(
         &self,
         tree: &str,
@@ -248,23 +275,7 @@ impl Canonical {
                 entries = shown;
             }
         }
-        let mut writer = DirWriter::new(&root, 0o755)?;
-        self.cat_file(false, |cat| {
-            for (path, e) in &entries {
-                let parts = tree_parts(path.as_bytes())?;
-                if e.mode == GITLINK_MODE {
-                    writer.mkdir(&parts)?;
-                } else if e.mode == SYMLINK_MODE {
-                    writer.symlink(&parts, &cat.read(&e.oid)?)?;
-                } else {
-                    let mode = if e.mode == EXEC_MODE { 0o755 } else { 0o644 };
-                    let mut out = writer.create(&parts, mode)?;
-                    cat.chunks(&e.oid, |c| out.write_all(c))?;
-                }
-            }
-            Ok(())
-        })?;
-        drop(writer);
+        self.write_entries(&root, &entries)?;
         let g = &self.git;
         let initial = format!("--initial-branch={branch}");
         g.run(
