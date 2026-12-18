@@ -11,6 +11,7 @@ use orch_store::Connection;
 
 use super::engine::{Error, Result};
 use crate::admission::Mode;
+use crate::events;
 use crate::policy::control::parse_control;
 use crate::policy::hosts::HostKind;
 use crate::policy::schema::MemoryMode;
@@ -90,10 +91,19 @@ fn applied(conn: &Connection, role: &str) -> Option<Config> {
     {
         return None;
     }
+    let configured = config.offerings();
+    // The policy parser takes an alias as the reference does, a final line break too, but
+    // an offering id holding one is no event subject: the failure handling of its run could
+    // write no event, and its whole transaction would be undone. No route is given for it.
+    if configured
+        .iter()
+        .any(|o| !events::subject_ok("offering", &o.id))
+    {
+        return None;
+    }
     // One row per distinct offering, shared by all its roles. The engine
     // checks disabled flags, stops and quota before choosing a route.
     let active = active_offerings(conn)?;
-    let configured = config.offerings();
     if configured.len() != active.len() || configured.iter().any(|o| active.get(&o.id) != Some(o)) {
         return None;
     }
@@ -340,5 +350,43 @@ mod tests {
             .unwrap();
             assert!(routes(&db, "test").is_err(), "{writer}");
         }
+    }
+
+    /// The policy parser takes an alias ending in a line break, as the reference does, but
+    /// the offering id it makes is no event subject: no route is given for it, even with a
+    /// registry row that agrees. The same alias without the line break still gives routes.
+    #[test]
+    fn an_alias_ending_in_a_line_break_gives_no_routes_even_when_the_registry_agrees() {
+        let aliases = ALIASES.replace("[harness.codex.writer]", "[harness.codex.\"writer\\n\"]");
+        let writer = WRITER.replace(r#"model = "writer""#, r#"model = "writer\n""#);
+        let files = Files::from([
+            ("routes.toml".into(), routes_toml().replace(WRITER, &writer)),
+            ("aliases.toml".into(), aliases),
+            ("hosts.toml".into(), String::new()),
+            ("policy.toml".into(), String::new()),
+            ("rubrics/default.md".into(), "x\n".into()),
+        ]);
+        let config = parse_control(&files).unwrap();
+        let id = "codex.codex_chatgpt.writer\n.high";
+        assert!(config.offerings().iter().any(|o| o.id == id));
+        assert!(!events::subject_ok("offering", id));
+        let db = fixture();
+        db.execute(
+            "INSERT INTO policy_snapshots(hash, files, applied_at) VALUES (?, ?, 1)",
+            (bundle_hash(&files), serde_json::to_string(&files).unwrap()),
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE offerings SET model_alias = 'writer' || char(10), id = ? WHERE harness = 'codex'",
+            [id],
+        )
+        .unwrap();
+        assert!(routes(&db, "test").is_err());
+        let db = fixture();
+        snapshot(&db, &routes_toml(), "", "");
+        assert_eq!(
+            routes(&db, "test").unwrap().workers[0].id,
+            "codex.codex_chatgpt.writer.high"
+        );
     }
 }
