@@ -46,14 +46,23 @@ def running_card(world: World, m: core.Manager) -> tuple[str, str]:
     return cid, aid
 
 
-def stop_from_the_socket(world: World, m: core.Manager, args: dict) -> tuple[threading.Thread, dict]:
+def op_from_the_socket(
+    world: World, m: core.Manager, op: str, args: dict, *, expect_qsize: int = 1, verified: bool = False
+) -> tuple[threading.Thread, dict]:
+    """Send a socket op from a worker thread and wait until it sits in the human queue."""
+    out: dict = {}
+    t = threading.Thread(target=lambda: out.update(resp=world.op(m, op, args, verified=verified)))
+    t.start()
+    until(lambda: m._human_q.qsize() >= expect_qsize)
+    return t, out
+
+
+def stop_from_the_socket(
+    world: World, m: core.Manager, args: dict, *, expect_qsize: int = 1
+) -> tuple[threading.Thread, dict]:
     """``orch stop`` as a socket thread sends it; returns once the request waits for the main
     loop, the attempts already told."""
-    out: dict = {}
-    t = threading.Thread(target=lambda: out.update(resp=world.op(m, "stop", args)))
-    t.start()
-    until(lambda: m._human_q.qsize() == 1)
-    return t, out
+    return op_from_the_socket(world, m, "stop", args, expect_qsize=expect_qsize)
 
 
 def finished(m: core.Manager, aid: str) -> bool:
@@ -114,15 +123,65 @@ def test_a_resume_before_the_workers_result_still_wakes_the_card(world, scope):
     assert store.active_stops(m.conn) == []
 
 
-def test_a_waiting_stop_covers_its_own_scope_only(world):
+@pytest.mark.parametrize(("first", "second"), [("card", "all"), ("all", "card")])
+@pytest.mark.parametrize("drain_first", [False, True])
+def test_a_second_stop_of_another_scope_still_holds_the_card_stopped(world, first, second, drain_first):
+    m = world.start()
+    cid, aid = running_card(world, m)
+    first_args = scope_args(first, cid)
+    second_args = scope_args(second, cid)
+    t1, out1 = stop_from_the_socket(world, m, first_args)
+    m._drain_human()
+    t1.join(10)
+    assert out1["resp"].ok, out1["resp"].error
+    world.ok(m, "resume", first_args, verified=True)
+    t2, out2 = stop_from_the_socket(world, m, second_args)
+    if drain_first:
+        m._drain_human()
+    until(lambda: finished(m, aid))
+    m.tick()
+    t2.join(10)
+    assert out2["resp"].ok, out2["resp"].error
+    assert world.state(m, cid) is CardState.STOPPED
+    assert [s.scope.value for s in store.active_stops(m.conn)] == [second]
+    assert m._stops_waiting == {}
+
+
+@pytest.mark.parametrize("scope", ["all", "card"])
+@pytest.mark.parametrize("drain_first", [False, True])
+def test_an_earlier_queued_resume_does_not_wake_a_card_covered_by_a_queued_stop(world, scope, drain_first):
+    m = world.start()
+    cid, aid = running_card(world, m)
+    args = scope_args(scope, cid)
+    t_res, out_res = op_from_the_socket(world, m, "resume", args, expect_qsize=1, verified=True)
+    t_stop, out_stop = stop_from_the_socket(world, m, args, expect_qsize=2)
+    if drain_first:
+        m._drain_human()
+    until(lambda: finished(m, aid))
+    m.tick()
+    t_res.join(10)
+    t_stop.join(10)
+    assert out_res["resp"].ok, out_res["resp"].error
+    assert out_res["resp"].result["lifted"] == 0
+    assert out_res["resp"].result["cards"] == 0
+    assert out_stop["resp"].ok, out_stop["resp"].error
+    assert world.state(m, cid) is CardState.STOPPED
+    assert [s.scope.value for s in store.active_stops(m.conn)] == [scope]
+    assert m._stops_waiting == {}
+
+
+def test_a_waiting_stop_covers_human_scopes_for_this_card_only(world):
     m = world.start()
     m._stops_waiting[1] = ("card", "C00001")
     m._stops_waiting[2] = ("offering", "claude.claude_plan.opus.max")
+    m._stops_waiting[3] = ("vendor", "anthropic")
     assert m.stop_waiting(core.STOP_CARD, "C00001")
+    assert m.stop_waiting(core.STOP_ALL, "C00001")
     assert not m.stop_waiting(core.STOP_CARD, "C00002")
-    assert not m.stop_waiting(core.STOP_ALL, "C00001")
+    assert not m.stop_waiting(core.STOP_ALL, "C00002")
     assert not m.stop_waiting(core.STOP_ROUTE, "C00001")
-    m._stops_waiting[3] = ("all", None)
+    m._stops_waiting[4] = ("all", None)
     assert m.stop_waiting(core.STOP_ALL, "C00002")
-    assert not m.stop_waiting(core.STOP_CARD, "C00002")
+    assert m.stop_waiting(core.STOP_CARD, "C00002")
+    assert not m.stop_waiting(core.STOP_ROUTE, "C00002")
     m._stops_waiting.clear()

@@ -1094,16 +1094,21 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
             return False
         return stat.S_ISREG(st.st_mode)
 
-    def stop_waiting(self, kind: str, card_id: str) -> bool:
-        """A person's stop that told the attempts off the main thread and waits in the human
-        queue for its record (``_stop_off_main``): a full stop for ``STOP_ALL``, a stop of
-        this card for ``STOP_CARD``. The results are drained before the human requests, so
-        a worker that exits at once is finished before its stop is recorded."""
+    def card_stop_waiting(self, card_id: str) -> bool:
+        """A full stop or a stop of ``card_id`` told the attempts off the main thread and
+        still waits in the human queue for its record. Other cards and offering/vendor
+        stops do not hold ``card_id`` stopped."""
         with self._stops_waiting_lock:
             waiting = list(self._stops_waiting.values())
-        if kind == STOP_ALL:
-            return any(scope == "all" for scope, _ in waiting)
-        return kind == STOP_CARD and ("card", card_id) in waiting
+        return any(scope == "all" or (scope == "card" and target == card_id) for scope, target in waiting)
+
+    def stop_waiting(self, kind: str, card_id: str) -> bool:
+        """A person's stop that told the attempts off the main thread and waits in the human
+        queue for its record (``_stop_off_main``): for either human stop kind (``STOP_ALL``
+        or ``STOP_CARD``), a waiting full stop or a waiting stop of this card holds it
+        stopped even if a second stop changed scope. The results are drained before the human
+        requests, so a worker that exits at once is finished before its stop is recorded."""
+        return kind in (STOP_ALL, STOP_CARD) and self.card_stop_waiting(card_id)
 
     def card_stopped(self, card_id: str, stops: list[store.Stop] | None = None) -> bool:
         stops = self.stops() if stops is None else stops
