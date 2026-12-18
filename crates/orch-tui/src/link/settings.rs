@@ -81,25 +81,45 @@ fn valid_row(row: &SettingRow) -> bool {
     }
 }
 
+// A scalar prompt can name the setting or describe a particular change (§27.5).
+// Match the requested value, leaving the security classification to the engine.
+fn scalar_label(key: SettingKey, value: &Scalar, label: &MessageRef) -> bool {
+    use MessageKey as M;
+    use SettingKey as K;
+    let named =
+        |setting, choice: &str| key == setting && matches!(value, Scalar::Str(v) if v == choice);
+    match label.key {
+        M::ConfirmSettingQuotaHumanReservePctLower => {
+            key == K::HumanReservePct
+                && matches!(value, Scalar::Int(_))
+                && label.args.len() == 1
+                && label.args.get("value") == Some(value)
+        }
+        M::ConfirmSettingCreditsApiDailyCapUsdRaise => {
+            key == K::CreditsApiDailyCapUsd
+                && label.args.len() == 1
+                && matches!(value, Scalar::Float(usd)
+                    if label.args.get("usd") == Some(&Scalar::Str(usd.to_string())))
+        }
+        _ if !label.args.is_empty() => false,
+        M::ActionSettingsSetLabel => true,
+        M::ConfirmSettingApprovalDefaultAuto => named(K::ApprovalDefault, "auto"),
+        M::ConfirmSettingRunModeForeground => named(K::RunMode, "foreground"),
+        M::ConfirmSettingCreditsAllowApiFallbackOn => {
+            key == K::AllowApiFallback && *value == Scalar::Bool(true)
+        }
+        M::ConfirmSettingCreditsApiUseWhenAlways => named(K::CreditsApiUseWhen, "always"),
+        M::ConfirmSettingLandingDefaultMain => named(K::LandingDefault, "main"),
+        M::ConfirmSettingSeedGuardrailsLight => named(K::SeedGuardrails, "light"),
+        M::ConfirmSettingSeedGuardrailsOff => named(K::SeedGuardrails, "off"),
+        _ => label.key.as_str().strip_prefix("setting.") == Some(key.as_str()),
+    }
+}
+
 pub(super) fn valid_label(params: &ActionParams, label: &MessageRef) -> bool {
     let key = match params {
-        // The reserve prompt displays an integer. The cap prompt displays the
-        // requested float as a decimal string, just like the USD option.
         ActionParams::SettingsSet { key, value } => {
-            let valid = match label.key {
-                MessageKey::ConfirmSettingQuotaHumanReservePctLower => {
-                    *key == SettingKey::HumanReservePct
-                        && matches!(value, Scalar::Int(_))
-                        && label.args.get("value") == Some(value)
-                }
-                MessageKey::ConfirmSettingCreditsApiDailyCapUsdRaise => {
-                    *key == SettingKey::CreditsApiDailyCapUsd
-                        && matches!(value, Scalar::Float(usd)
-                            if label.args.get("usd") == Some(&Scalar::Str(usd.to_string())))
-                }
-                _ => return true,
-            };
-            return valid && label.args.len() == 1 && label.text_args.is_empty();
+            return label.text_args.is_empty() && scalar_label(*key, value, label);
         }
         // Collection prompts name the setting. Their values come from the request.
         ActionParams::SettingsSetList { key, .. } => *key,
