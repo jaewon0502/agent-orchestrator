@@ -178,3 +178,86 @@ fn a_bad_history_reply_is_rejected_as_a_whole() {
         assert!(link.snapshot().is_none());
     }
 }
+
+fn reject_invalid_briefing(report: &serde_json::Value) {
+    // Both responses decode as Briefing. Only their context is wrong.
+    let typed: orch_contract::Briefing = serde_json::from_value(report.clone()).unwrap();
+    let mut data = scenario("brief_morning");
+    data.queries.insert("briefing".into(), report.clone());
+    let valid = &scenario("brief_away").queries["briefings"][1];
+    assert_ne!(valid["briefing_id"], report["briefing_id"]);
+    data.queries
+        .insert("briefings".into(), json!([valid, report]));
+    let mut single = record(MockEngine::new(data.clone()).unwrap());
+    assert!(single.writable());
+    assert_eq!(
+        single.mark_briefing_read("read".into(), &typed),
+        Err(LinkError::InvalidAction)
+    );
+    assert!(single.writable());
+    assert_eq!(
+        single.briefing(&typed.briefing_id),
+        Err(LinkError::Protocol)
+    );
+    assert!(single.snapshot().is_none());
+
+    let mut history = record(MockEngine::new(data).unwrap());
+    assert_eq!(history.briefings(2), Err(LinkError::Protocol));
+    assert!(history.snapshot().is_none());
+}
+
+#[test]
+fn only_a_goal_completion_can_describe_its_trusted_base() {
+    let mut link = record(MockEngine::load("s5_lesson_suggest").unwrap());
+    let completed = link.briefing("B7").unwrap();
+    assert!(completed.trusted_base.is_some());
+    let trusted_base = json!(completed.trusted_base);
+    assert_eq!(link.briefings(1).unwrap(), [completed]);
+    for name in ["brief_morning", "brief_away"] {
+        let mut report = scenario(name).queries["briefing"].clone();
+        assert!(report["trusted_base"].is_null());
+        report["trusted_base"] = trusted_base.clone();
+        reject_invalid_briefing(&report);
+    }
+}
+
+#[test]
+fn embedded_lessons_obey_the_same_rules_as_the_lesson_list() {
+    let base = scenario("s5_lesson_suggest").queries["briefing"].clone();
+    let lesson = &base["lessons"][0];
+    assert_eq!(lesson["lesson_id"], "N3");
+    for (field, bad) in [
+        ("lesson_id", json!("G1")),
+        ("state", json!("invalid")),
+        ("occurrences", json!(-1)),
+        ("source", json!("setup")),
+    ] {
+        let mut report = base.clone();
+        report["lessons"][0][field] = bad;
+        reject_invalid_briefing(&report);
+    }
+    let mut alias = lesson.clone();
+    alias["lesson_id"] = json!("N03");
+    let pair = json!([lesson, alias]);
+    let mut report = base;
+    report["lessons"] = pair;
+    reject_invalid_briefing(&report);
+}
+
+#[test]
+fn a_briefing_can_include_reset_and_setup_lessons() {
+    let mut data = scenario("s5_lesson_suggest");
+    let mut lessons = data.queries["lessons"].clone();
+    lessons[0]["state"] = json!("dismissed");
+    lessons[0]["occurrences"] = json!(0);
+    assert_eq!(lessons[1]["source"], "setup");
+    assert_eq!(lessons[1]["occurrences"], 0);
+    let mut report = data.queries["briefing"].clone();
+    report["lessons"] = lessons;
+    data.queries.insert("briefing".into(), report.clone());
+    data.queries.insert("briefings".into(), json!([report]));
+    let mut link = record(MockEngine::new(data).unwrap());
+    let displayed = link.briefing("B7").unwrap();
+    assert_eq!(displayed.lessons.len(), 2);
+    assert_eq!(link.briefings(1).unwrap(), [displayed]);
+}

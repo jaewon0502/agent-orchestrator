@@ -19,6 +19,8 @@ pub(super) fn valid_context(briefing: &Briefing) -> bool {
             .as_ref()
             .is_none_or(|id| parse_id(id, Some(Kind::Merge)).is_ok())
         && briefing.period_from <= briefing.period_to
+        && (briefing.scope == BriefingScope::GoalDone || briefing.trusted_base.is_none())
+        && super::insights::valid_lessons(&briefing.lessons)
         && briefing.proof.as_ref().is_none_or(|bundle| {
             proof::valid_bundle(bundle)
                 && bundle.card_id.is_none()

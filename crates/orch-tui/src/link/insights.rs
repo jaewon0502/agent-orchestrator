@@ -16,6 +16,15 @@ fn valid_lesson(item: &LessonCandidate) -> bool {
         }
 }
 
+// Standalone history and briefings use the same lesson records (§27.10).
+pub(super) fn valid_lessons(items: &[LessonCandidate]) -> bool {
+    let mut ids = HashSet::new();
+    items.iter().all(|item| {
+        valid_lesson(item)
+            && id_number(&item.lesson_id, Kind::Lesson).is_some_and(|id| ids.insert(id))
+    })
+}
+
 fn valid_arena(view: &ArenaOutcome) -> bool {
     let (left, right) = &view.attempt_ids;
     let (Some(a), Some(b)) = (
@@ -82,14 +91,7 @@ impl<C: EngineClient> EngineLink<C> {
         };
         self.checked_query("lessons", &args, |value| {
             let items = serde_json::from_value::<Vec<LessonCandidate>>(value).ok()?;
-            let mut ids = HashSet::new();
-            items
-                .iter()
-                .all(|item| {
-                    valid_lesson(item)
-                        && id_number(&item.lesson_id, Kind::Lesson).is_some_and(|id| ids.insert(id))
-                })
-                .then_some(items)
+            valid_lessons(&items).then_some(items)
         })
     }
 

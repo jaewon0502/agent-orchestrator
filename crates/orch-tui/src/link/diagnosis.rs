@@ -124,6 +124,11 @@ impl<C: EngineClient> EngineLink<C> {
                 .judge_notes
                 .iter()
                 .any(|note| note.origin != TextOrigin::Model)
+            || report
+                .attempts
+                .iter()
+                .flat_map(|attempt| &attempt.failed_tests)
+                .any(|test| test.origin != TextOrigin::Worker)
             || parse_id(&card.lineage_id, Some(Kind::Lineage)).is_err()
             || report
                 .premise_report
