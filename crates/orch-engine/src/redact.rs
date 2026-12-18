@@ -35,7 +35,11 @@ pub const REGISTERED: &str = "registered";
 pub const PEM_MAX_CHARS: usize = 16_384;
 
 /// Mapping keys whose string values are secrets whatever they look like ([`Redactor::redact_obj`]).
-pub const SENSITIVE_KEYS: [&str; 13] = [
+///
+/// A key matches whole, after lowercasing: usage counters such as `max_tokens` or
+/// `input_tokens` are not `token`. The last five are the port's own (secret masking); the
+/// reference has the first thirteen.
+pub const SENSITIVE_KEYS: [&str; 18] = [
     "authorization",
     "proxy-authorization",
     "x-api-key",
@@ -49,6 +53,11 @@ pub const SENSITIVE_KEYS: [&str; 13] = [
     "client_secret",
     "password",
     "secret",
+    "aws_secret_access_key",
+    "token",
+    "private_key",
+    "cookie",
+    "set-cookie",
 ];
 
 const RANK_REGISTERED: u8 = 3;
@@ -57,11 +66,7 @@ const RANK_REGISTERED: u8 = 3;
 #[must_use]
 pub fn fingerprint(secret: &str) -> String {
     let digest = Sha256::digest(secret.as_bytes());
-    let mut out = String::from("sha256:");
-    for b in &digest[..8] {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    format!("sha256:{}", crate::hex::encode(&digest[..8]))
 }
 
 // ------------------------------------------------------------------ pattern pieces
@@ -196,34 +201,41 @@ impl Pattern {
     }
 
     /// Every match as Python's `finditer` gives them, in text order.
+    ///
+    /// The scan stays linear in the text. Python checks its look-behind before the rest of
+    /// the pattern; here the core runs first, so when the look-behind fails at `start` the
+    /// scan skips the whole run of look-behind characters there: a start inside that run has
+    /// one of them before it and fails the same way.
     fn matches(&self, text: &str) -> Vec<Span> {
         let mut out = Vec::new();
         let mut pos = 0;
+        let mut pem_end = PemEnd::default();
         while pos <= text.len() {
-            let Some((start, span)) = self.match_from(text, pos) else {
+            let Some((start, step)) = self.match_from(text, pos, &mut pem_end) else {
                 break;
             };
-            match span {
-                Some(span) => {
+            let next = start + next_char(text, start).map_or(1, char::len_utf8);
+            pos = match step {
+                Step::Match(span) => {
                     out.push(span);
-                    pos = if span.end > start {
-                        span.end
-                    } else {
-                        start + next_char(text, start).map_or(1, char::len_utf8)
-                    };
+                    if span.end > start { span.end } else { next }
                 }
-                // The whole pattern fails at `start`: the scan goes on at the next character.
-                None => pos = start + next_char(text, start).map_or(1, char::len_utf8),
-            }
+                Step::Fail => next,
+                Step::FailBefore(class) => text[start..]
+                    .char_indices()
+                    .find(|&(_, c)| !class(c))
+                    .map_or(text.len() + 1, |(i, _)| start + i)
+                    .max(next),
+            };
         }
         out
     }
 
-    /// The first start at or after `pos` where the core matches, and the match if the whole
+    /// The first start at or after `pos` where the core matches, and whether the whole
     /// pattern holds there.
-    fn match_from(&self, text: &str, pos: usize) -> Option<(usize, Option<Span>)> {
+    fn match_from(&self, text: &str, pos: usize, pem_end: &mut PemEnd) -> Option<(usize, Step)> {
         match &self.core {
-            Core::Pem => pem_from(text, pos),
+            Core::Pem => pem_from(text, pos, pem_end),
             Core::Regex {
                 re,
                 not_after,
@@ -231,21 +243,35 @@ impl Pattern {
             } => {
                 let caps = re.captures_at(text, pos)?;
                 let m = caps.get(0).expect("group 0");
-                let ok = not_after.is_none_or(|f| !prev_char(text, m.start()).is_some_and(f))
-                    && after_holds(text, &caps, *after);
-                let span = ok.then(|| {
-                    let g = caps
-                        .get(self.group)
-                        .map_or((m.end(), m.end()), |g| (g.start(), g.end()));
-                    Span {
-                        end: m.end(),
-                        secret: g,
-                    }
-                });
-                Some((m.start(), span))
+                if let Some(f) = not_after
+                    && prev_char(text, m.start()).is_some_and(f)
+                {
+                    return Some((m.start(), Step::FailBefore(*f)));
+                }
+                if !after_holds(text, &caps, *after) {
+                    return Some((m.start(), Step::Fail));
+                }
+                let g = caps
+                    .get(self.group)
+                    .map_or((m.end(), m.end()), |g| (g.start(), g.end()));
+                let span = Span {
+                    end: m.end(),
+                    secret: g,
+                };
+                Some((m.start(), Step::Match(span)))
             }
         }
     }
+}
+
+/// What a pattern does at one start of its core.
+#[derive(Clone, Copy)]
+enum Step {
+    Match(Span),
+    /// The pattern fails at this start only.
+    Fail,
+    /// The look-behind fails: the character before the start is in this class.
+    FailBefore(fn(char) -> bool),
 }
 
 fn after_holds(text: &str, caps: &Captures<'_>, after: After) -> bool {
@@ -277,19 +303,43 @@ static PEM_LINES: LazyLock<Regex> = LazyLock::new(|| {
     .expect("pem")
 });
 
+/// The first END line at or after some offset, kept across the heads of one scan so that
+/// many heads before one far END line do not each search the rest of the text.
+#[derive(Default)]
+struct PemEnd {
+    /// The offset searched from and the first END match (start, end) at or after it.
+    found: Option<(usize, Option<(usize, usize)>)>,
+}
+
+impl PemEnd {
+    fn first_at(&mut self, text: &str, at: usize) -> Option<(usize, usize)> {
+        // A match found from an earlier offset that still starts at or after `at` is also
+        // the first one from `at`: nothing matched between the two.
+        if let Some((from, hit)) = self.found
+            && from <= at
+            && hit.is_none_or(|(s, _)| s >= at)
+        {
+            return hit;
+        }
+        let hit = PEM_END.find_at(text, at).map(|m| (m.start(), m.end()));
+        self.found = Some((at, hit));
+        hit
+    }
+}
+
 /// `HEAD(?:[\s\S]{0,PEM_MAX_CHARS}?END|LINES)`: the whole block when an END line starts
 /// within reach of the head, else the head and the lines after it.
-fn pem_from(text: &str, pos: usize) -> Option<(usize, Option<Span>)> {
+fn pem_from(text: &str, pos: usize, pem_end: &mut PemEnd) -> Option<(usize, Step)> {
     let head = PEM_HEAD.find_at(text, pos)?;
     let start = head.start();
-    if let Some(end) = PEM_END.find_at(text, head.end())
-        && text[head.end()..end.start()].chars().count() <= PEM_MAX_CHARS
+    if let Some((end_start, end_end)) = pem_end.first_at(text, head.end())
+        && within_chars(&text[head.end()..end_start], PEM_MAX_CHARS)
     {
         let span = Span {
-            end: end.end(),
-            secret: (start, end.end()),
+            end: end_end,
+            secret: (start, end_end),
         };
-        return Some((start, Some(span)));
+        return Some((start, Step::Match(span)));
     }
     let lines = PEM_LINES.find_at(text, start)?;
     debug_assert_eq!(lines.start(), start);
@@ -297,10 +347,16 @@ fn pem_from(text: &str, pos: usize) -> Option<(usize, Option<Span>)> {
         end: lines.end(),
         secret: (start, lines.end()),
     };
-    Some((start, Some(span)))
+    Some((start, Step::Match(span)))
 }
 
-/// The reference's `PATTERNS`, in its order.
+/// Whether `s` has at most `max` characters, looking at no more than `max + 1` of them.
+fn within_chars(s: &str, max: usize) -> bool {
+    s.len() <= max || s.chars().nth(max).is_none()
+}
+
+/// The reference's `PATTERNS`, in its order, then the port's own two (secret masking): URL
+/// passwords and JSON web tokens.
 pub static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
     let t = TOKEN;
     let not_token = Some(is_token as fn(char) -> bool);
@@ -480,6 +536,24 @@ pub static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         )
         .group1(true)
         .rank(2),
+        // The password of a URL's user info (scheme://user:password@host), when it looks
+        // random: placeholders such as `user:password@` in examples stay.
+        Pattern::new(
+            "url_password",
+            r#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/?#@\[\]"'<>\\]*:([^\s/?#@\[\]"'<>\\]+)@"#,
+            None,
+            After::Nothing,
+        )
+        .group1(true)
+        .rank(2),
+        // JSON web token: base64url header and payload, both JSON objects (`eyJ` is `{"`),
+        // and the signature, which an unsigned token leaves empty.
+        Pattern::new(
+            "jwt",
+            &format!(r"eyJ{t}{{8,}}\.eyJ{t}{{8,}}\.{t}*"),
+            not_token,
+            After::Nothing,
+        ),
     ]
 });
 
@@ -684,6 +758,25 @@ impl Redactor {
         findings
     }
 
+    /// Whether any secret value or fingerprint was registered on this redactor.
+    #[must_use]
+    pub fn has_secrets(&self) -> bool {
+        self.known.is_some() || !self.known_fps.is_empty()
+    }
+
+    /// Whether `text` contains a registered secret (exact value or registered
+    /// fingerprint), ignoring unregistered pattern-only matches.
+    #[must_use]
+    pub fn has_registered(&self, text: &str) -> bool {
+        if !self.has_secrets() {
+            return false;
+        }
+        if self.known.as_ref().is_some_and(|re| re.is_match(text)) {
+            return true;
+        }
+        self.find(text).iter().any(|f| f.registered)
+    }
+
     /// Replaces every finding with `[REDACTED:<kind>]`.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
@@ -701,7 +794,7 @@ impl Redactor {
     }
 
     /// A redacted copy of a JSON value. String values under a key in [`SENSITIVE_KEYS`] are
-    /// masked even when no pattern matches.
+    /// masked whole even when no pattern matches.
     #[must_use]
     pub fn redact_obj(&self, obj: &Value) -> Value {
         match obj {
@@ -720,11 +813,14 @@ impl Redactor {
 
     fn redact_value(&self, key: &str, value: &Value) -> Value {
         let redacted = self.redact_obj(value);
-        if let Value::String(s) = value
-            && redacted == *value
+        // Secret masking: a pattern that matched only part of the value leaves the rest of
+        // it, which may be the rest of the secret, so the value is masked whole unless one
+        // pattern already masked all of it (the reference keeps a partly masked value).
+        if let (Value::String(s), Value::String(r)) = (value, &redacted)
             && SENSITIVE_KEYS.contains(&key.to_lowercase().as_str())
             && s.chars().count() >= MIN_SECRET_LEN
             && !is_redaction_marker(s)
+            && !is_redaction_marker(r)
         {
             return Value::String("[REDACTED:sensitive_field]".into());
         }
@@ -786,6 +882,24 @@ mod tests {
     }
 
     #[test]
+    fn has_registered_ignores_unregistered_pattern_examples() {
+        let example = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(4));
+        let empty = Redactor::new([], []).unwrap();
+        assert!(!empty.has_secrets());
+        assert!(!empty.has_registered(&example));
+        assert!(!empty.has_registered("AKIAABCDEFGHIJKLMNOP"));
+
+        let live = Redactor::new(["live-secret-token-1234"], []).unwrap();
+        assert!(live.has_secrets());
+        assert!(!live.has_registered(&example));
+        assert!(live.has_registered("leaked live-secret-token-1234 here"));
+
+        let by_fp = Redactor::new([], [fingerprint(&example)]).unwrap();
+        assert!(by_fp.has_registered(&format!("token={example}")));
+        assert!(!by_fp.has_registered("AKIAABCDEFGHIJKLMNOP"));
+    }
+
+    #[test]
     fn generic_fields_need_random_values() {
         assert_eq!(
             redact("api_key = settings.ANTHROPIC_API_KEY"),
@@ -814,6 +928,25 @@ mod tests {
     }
 
     #[test]
+    fn failing_look_behind_runs_scan_in_linear_time() {
+        // Each prefix sits right after a token character, so every candidate fails its
+        // look-behind; a rescan from each one made this quadratic.
+        let runs = [
+            format!("x{}", "sk-ant-".repeat(40_000)),
+            format!("a{}", format!("ya29.{}.", "A".repeat(20)).repeat(8_000)),
+        ];
+        for text in &runs {
+            let started = std::time::Instant::now();
+            assert!(find(text).is_empty());
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "{}",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
     fn registered_secrets_and_objects() {
         assert_eq!(Redactor::new(["short"], []).unwrap_err(), ShortSecret);
         let r = Redactor::new(["hunter2hunter2"], []).unwrap();
@@ -831,5 +964,86 @@ mod tests {
         assert_eq!(out["n"], 1);
         assert!(is_redaction_marker("[REDACTED:x_y]\n"));
         assert!(!is_redaction_marker("[REDACTED:]"));
+    }
+
+    #[test]
+    fn a_sensitive_value_with_a_partial_match_is_masked_whole() {
+        let gh = format!("ghp_{}", "a1B2".repeat(9));
+        let v = serde_json::json!({
+            "Authorization": format!("{gh} plus-the-rest-of-it"),
+            "api_key": gh,
+        });
+        let out = redact_obj(&v);
+        assert_eq!(out["Authorization"], "[REDACTED:sensitive_field]");
+        // A value a pattern masks whole keeps the pattern's kind.
+        assert_eq!(out["api_key"], "[REDACTED:github_token]");
+        let r = Redactor::new(["hunter2hunter2"], []).unwrap();
+        let out = r.redact_obj(&serde_json::json!({"password": "hunter2hunter2 and more"}));
+        assert_eq!(out["password"], "[REDACTED:sensitive_field]");
+    }
+
+    #[test]
+    fn token_cookie_private_key_and_aws_secret_keys_are_sensitive() {
+        let v = serde_json::json!({
+            "token": "plainvalue",
+            "Cookie": "session=plainvalue",
+            "set-cookie": "id=plainvalue; Path=/",
+            "private_key": "plain value here",
+            "AWS_SECRET_ACCESS_KEY": "plainvalue",
+        });
+        let out = redact_obj(&v);
+        for key in v.as_object().unwrap().keys() {
+            assert_eq!(out[key], "[REDACTED:sensitive_field]", "{key}");
+        }
+    }
+
+    #[test]
+    fn usage_counters_are_not_sensitive() {
+        // Keys match whole (after lowercasing), so names that contain "token" stay.
+        let v = serde_json::json!({
+            "tokens_in": 1200,
+            "tokens_out": 340,
+            "input_tokens": "12345678",
+            "output_tokens": 20,
+            "max_tokens": "40960000",
+            "cache_read_tokens": 0,
+            "token_count": "12345678",
+            "tokens": "a list of words",
+            "usage": {"input_tokens": 100, "total_tokens": "123456789"},
+        });
+        assert_eq!(redact_obj(&v), v);
+    }
+
+    #[test]
+    fn url_passwords() {
+        let pw = "Zx8qL2mN5pR7tV9wY3bC";
+        assert_eq!(
+            redact(&format!("remote https://bob:{pw}@git.example.com/r.git")),
+            "remote https://bob:[REDACTED:url_password]@git.example.com/r.git"
+        );
+        assert_eq!(
+            redact(&format!("redis://:{pw}@cache:6379/0")),
+            "redis://:[REDACTED:url_password]@cache:6379/0"
+        );
+        // Placeholders, a user without a password and a port are not secrets.
+        for plain in [
+            "postgres://user:password@localhost:5432/app",
+            "ssh://git@github.com/org/repo.git",
+            "https://example.com:8443/path?q=1",
+        ] {
+            assert_eq!(redact(plain), plain);
+        }
+    }
+
+    #[test]
+    fn json_web_tokens() {
+        let part = |s: &str| s.repeat(4);
+        let jwt = format!("eyJ{}.eyJ{}.{}", part("hbGc"), part("zdWI"), part("Sf_x-"));
+        assert_eq!(
+            redact(&format!("cookie: id={jwt}; Path=/")),
+            "cookie: id=[REDACTED:jwt]; Path=/"
+        );
+        // Inside a longer token: not a token on its own.
+        assert_eq!(redact(&format!("x{jwt}")), format!("x{jwt}"));
     }
 }

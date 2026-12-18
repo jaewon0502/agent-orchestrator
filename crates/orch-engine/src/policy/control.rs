@@ -79,15 +79,24 @@ impl ControlConfig {
         out
     }
 
-    /// `<name>@<first 12 hex digits of the text's SHA-256>`, a verdict's `rubric_version`
-    /// (§8.5); `None` for a rubric the bundle does not have.
+    /// [`rubric_version`] of the bundle's rubric `name`; `None` for a rubric the bundle does
+    /// not have.
     #[must_use]
     pub fn rubric_version(&self, name: &str) -> Option<String> {
-        let text = self.rubrics.get(name)?;
-        let digest = Sha256::digest(text.as_bytes());
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        Some(format!("{name}@{}", &hex[..12]))
+        Some(rubric_version(name, self.rubrics.get(name)?))
     }
+}
+
+/// `<name>@<first 12 hex digits of the text's SHA-256>`, the `rubric_version` a verdict
+/// records for the rubric it was judged by (§8.5, control/schema.py `rubric_version`).
+#[must_use]
+pub fn rubric_version(name: &str, text: &str) -> String {
+    let hex: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{name}@{hex}")
 }
 
 /// Checks a bundle and builds its config: the TOML files (a missing or unreadable one is
@@ -96,7 +105,9 @@ impl ControlConfig {
 ///
 /// # Errors
 ///
-/// Every problem found, when there is one.
+/// Every problem found, when there is one, each once: of two equal problems (one key the
+/// file names twice, as a quoted key and in its table) the first stays, as the reference's
+/// `ControlError` keeps the first of equal errors.
 pub fn parse_control(files: &BTreeMap<String, String>) -> Result<ControlConfig, Vec<Problem>> {
     let mut problems = Vec::new();
     let mut docs: BTreeMap<&str, Table> = BTreeMap::new();
@@ -179,7 +190,7 @@ pub fn parse_control(files: &BTreeMap<String, String>) -> Result<ControlConfig, 
         );
     }
     if !problems.is_empty() {
-        return Err(problems);
+        return Err(first_of_each(problems));
     }
     let of = |role: &str| {
         resolved
@@ -201,6 +212,17 @@ pub fn parse_control(files: &BTreeMap<String, String>) -> Result<ControlConfig, 
         aliases,
         rubrics,
     })
+}
+
+/// `problems` without the repeats of an equal one, in order.
+fn first_of_each(problems: Vec<Problem>) -> Vec<Problem> {
+    let mut out: Vec<Problem> = Vec::with_capacity(problems.len());
+    for p in problems {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// The problems `orch policy diff|apply` and setup step 4 refuse on top of
@@ -468,6 +490,38 @@ mod tests {
                     "ssh_target_missing"
                 ),
                 file(ROUTES, "toml_syntax"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_equal_problem_comes_once() {
+        // A quoted key and a table key name the same concurrency key: one problem, as in
+        // the reference's `ControlError`.
+        let mut files = good(&routes(VERIFY_BOTH, ""));
+        files.insert(
+            POLICY.into(),
+            "\"ui.workers\" = 1\n[ui]\nworkers = 2\n".into(),
+        );
+        let problems = parse_control(&files).expect_err("a concurrency key");
+        let one = (
+            POLICY.to_string(),
+            At::Key("ui.workers".into()),
+            "concurrency_key",
+        );
+        assert_eq!(codes(&problems), vec![one.clone()]);
+        // Two different keys stay two.
+        files.insert(POLICY.into(), "[ui]\nworkers = 2\nslots = 3\n".into());
+        let problems = parse_control(&files).expect_err("two concurrency keys");
+        assert_eq!(
+            codes(&problems),
+            vec![
+                (
+                    POLICY.to_string(),
+                    At::Key("ui.slots".into()),
+                    "concurrency_key"
+                ),
+                one,
             ]
         );
     }

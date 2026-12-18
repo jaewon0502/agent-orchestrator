@@ -1,4 +1,4 @@
-"""Reference decisions, state reads and grace periods. All process calls are fakes."""
+"""Reference decisions, state reads, grace periods and manager identity. All process calls are fakes."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import sys
 from dataclasses import asdict
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, sys.argv[1])
 
 from orch.manager import watch  # noqa: E402
+from orch.peercheck import ProcRow  # noqa: E402
 
 
 def decisions():
@@ -67,6 +69,20 @@ def stop(grace, exit_at, gone_on):
     return [grace, exit_at, gone_on.name if gone_on else None, sent, elapsed, outcome]
 
 
+def identities(rows):
+    """``is_our_manager`` for pid 42 of uid 501 with each ``[comm, args]`` row. Its ``os``
+    is a fake while it runs, so the liveness probe reaches no process."""
+    real, watch.os = watch.os, SimpleNamespace(kill=lambda pid, sig: None, getuid=lambda: 501)
+    try:
+        out = []
+        for comm, args in rows:
+            row = ProcRow(pid=42, ppid=1, pgid=42, uid=501, tty=None, comm=comm, args=args)
+            out.append([comm, args, watch.is_our_manager(42, table=lambda row=row: {42: row})])
+        return out
+    finally:
+        watch.os = real
+
+
 json.dump(
     {
         "decisions": list(decisions()),
@@ -79,6 +95,7 @@ json.dump(
             stop(1.0, None, signal.SIGKILL),
             stop(0.0, None, None),
         ],
+        "identities": identities(json.loads(sys.argv[3])),
     },
     sys.stdout,
 )

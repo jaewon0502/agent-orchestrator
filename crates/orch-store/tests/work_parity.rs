@@ -755,14 +755,14 @@ fn run(conn: &mut orch_store::Connection, name: &str, a: &Value) -> Value {
                         reason: o("reason").as_deref(),
                         result_tree: o("result_tree").as_deref(),
                         counts_as_failure: a["counts_as_failure"].as_bool().expect("bool"),
-                        usage: w::Usage {
+                        usage: (!u.is_null()).then(|| w::Usage {
                             served_model: served.as_deref(),
                             tokens_in: n("tokens_in"),
                             tokens_out: n("tokens_out"),
                             cache_read_tokens: n("cache_read_tokens"),
                             cache_write_tokens: n("cache_write_tokens"),
                             usd_est: u["usd_est"].as_f64(),
-                        },
+                        }),
                         ended_at: f("ended_at"),
                     }
                 )?)
@@ -1035,4 +1035,80 @@ fn pass_lookup_rules_match_the_reference() {
     // The fresh same-model PASS: not for a merge, yes for a recheck, only for its content.
     assert!(finds[0].is_null() && !finds[1].is_null() && !finds[2].is_null() && finds[3].is_null());
     assert!(!finds[4].is_null(), "a cross-vendor PASS serves a merge");
+}
+
+/// Intended departures from the reference, each run through both stores: the id, why, the
+/// last op, the `attempts` cells of row A1 where the results differ, and the Rust and the
+/// reference value. With those cells set to the Rust value, the databases must match.
+#[test]
+fn intended_departures_from_the_reference() {
+    let now = 1_765_459_200.0;
+    let usage = [
+        "tokens_in",
+        "tokens_out",
+        "cache_read_tokens",
+        "cache_write_tokens",
+    ];
+    let departures = [(
+        "GA-1",
+        "an attempt that ended unmeasured keeps NULL usage, so the slop report counts it",
+        json!(["finish_attempt", {"attempt_id": "A1", "outcome": "transient", "reason": null,
+            "result_tree": null, "counts_as_failure": false, "usage": null, "ended_at": now}]),
+        &usage,
+        None::<i64>,
+        Some(0_i64),
+    )];
+    for (id, why, last, cells, ours, theirs) in departures {
+        let mut rng = Rng(7);
+        let ops = vec![
+            json!(["insert_repo", {"id": "R1", "source_path": "/s", "canonical_path": "/c",
+                "default_branch": "main", "remote_url": null, "public": null, "now": now}]),
+            json!(["insert_goal", {"id": "G1", "repo_id": "R1", "prompt": "p", "state": "active",
+                "milestone": null, "allowed_effects": [], "created_at": null, "now": now}]),
+            json!(["create_lineage", {"repo_id": "R1", "owns_paths": [], "test_ids": [], "now": now}]),
+            json!(["insert_cards", {"cards": [{"id": "C1", "goal_id": "G1", "repo_id": "R1",
+                "lineage_id": "L1", "spec": spec(&mut rng, "C1", &[], None), "state": "running",
+                "acceptance_ref": null, "acceptance_hashes": [], "hold_reason": null,
+                "hold_kind": null, "created_at": null}], "now": now}]),
+            json!(["insert_attempt", {"id": "A1", "card_id": "C1", "lineage_id": "L1",
+                "role": "build", "offering_id": "o", "host_id": "mac", "base_sha": "a".repeat(40),
+                "start_tree": "b".repeat(40), "started_at": now, "pgid": null}]),
+            last,
+        ];
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (here, there) = (dir.path().join("rust.db"), dir.path().join("python.db"));
+        let mut conn = orch_store::open(&here).expect("open");
+        orch_store::migrate(&mut conn).expect("migrate");
+        let got: Vec<Value> = ops
+            .iter()
+            .map(|op| run(&mut conn, op[0].as_str().expect("a name"), &op[1]))
+            .collect();
+        let want = reference("work", &there, &serde_json::to_string(&ops).expect("ops"));
+        assert_eq!(json!(got), want, "{id}: the op results");
+        let theirs_db = orch_store::Connection::open(&there).expect("open the reference db");
+        for cell in cells {
+            let read = |db: &orch_store::Connection| -> Option<i64> {
+                db.query_row(
+                    &format!("SELECT {cell} FROM attempts WHERE id = 'A1'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("the attempt row")
+            };
+            assert_eq!(read(&conn), ours, "{id} ({why}): Rust {cell}");
+            assert_eq!(read(&theirs_db), theirs, "{id}: reference {cell}");
+            theirs_db
+                .execute(
+                    &format!("UPDATE attempts SET {cell} = ?1 WHERE id = 'A1'"),
+                    [ours],
+                )
+                .expect("set the Rust value");
+        }
+        drop((conn, theirs_db));
+        assert_eq!(
+            reference("dump", &here, ""),
+            reference("dump", &there, ""),
+            "{id}: every other cell"
+        );
+    }
 }
