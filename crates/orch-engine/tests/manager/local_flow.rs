@@ -672,30 +672,66 @@ impl LiveJudge for Unread {
 }
 
 #[test]
-fn an_unverified_pass_or_a_missing_rubric_holds_the_card_without_a_strike() {
+fn an_unverified_pass_holds_the_card_without_a_strike() {
     let Some(python) = pytest::python() else {
         return;
     };
-    for with_rubric in [true, false] {
-        let f = Registered::new();
-        if !with_rubric {
-            apply_files(&f.conn, "", 2, false);
-        }
-        assert_eq!(f.dispatch().unwrap(), Turn::Checking);
-        let mut judge = Unread(0);
-        let _ = finish(&f, &python, CARD, &mut judge);
-        let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
-        assert_eq!(card.state, "held", "{with_rubric}");
-        assert_eq!(card.hold_kind.as_deref(), Some("infra"));
-        // The judge is not paid for when the rubric is missing.
-        assert_eq!(judge.0, usize::from(with_rubric));
-        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let mut judge = Unread(0);
+    let _ = finish(&f, &python, CARD, &mut judge);
+    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(card.state, "held");
+    assert_eq!(card.hold_kind.as_deref(), Some("infra"));
+    assert_eq!(judge.0, 1);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A snapshot without the default rubric is not one `orch policy apply` writes: the policy
+/// parser refuses it, so it gives no routes, before a worker starts or once one has finished.
+/// No worker or judge is paid for, the card stays where it is and nothing counts.
+#[test]
+fn a_snapshot_without_the_default_rubric_gives_no_routes() {
+    let unavailable = |turn: Result<Turn, Error>| {
         assert!(
-            work::latest_verdict_for_card(&f.conn, CARD)
-                .unwrap()
-                .is_none()
+            matches!(
+                turn,
+                Err(Error::Invalid("applied worker routes unavailable"))
+            ),
+            "{turn:?}"
         );
-    }
+    };
+    let f = Registered::new();
+    let state = |f: &Registered| read::get_card(&f.conn, CARD).unwrap().unwrap().state;
+    let before = state(&f);
+    apply_files(&f.conn, "", 2, false);
+    unavailable(f.dispatch());
+    f.untouched();
+    assert_eq!(state(&f), before);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    apply_files(&f.conn, "", 2, false);
+    let mut judge = Unread(0);
+    unavailable(finish(&f, &python, CARD, &mut judge));
+    assert_eq!(judge.0, 0);
+    assert_eq!(f.calls.get(), 1);
+    assert_eq!(state(&f), "checking");
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_none()
+    );
 }
 
 struct Contradicted(usize);

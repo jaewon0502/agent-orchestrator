@@ -171,16 +171,21 @@ fn is_config_name(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
+/// Whether an event may name `value` as its subject `key`: an id of the key's kind, or a
+/// config name for a [`NAME_SUBJECTS`] key.
+pub(crate) fn subject_ok(key: &str, value: &str) -> bool {
+    if let Some((_, kind)) = ID_SUBJECTS.iter().find(|(k, _)| *k == key) {
+        is_id(value, *kind)
+    } else if NAME_SUBJECTS.contains(&key) {
+        is_config_name(value)
+    } else {
+        false
+    }
+}
+
 fn check_subjects(subjects: &BTreeMap<String, String>) -> Result<(), EmitError> {
     for (key, value) in subjects {
-        let ok = if let Some((_, kind)) = ID_SUBJECTS.iter().find(|(k, _)| k == key) {
-            is_id(value, *kind)
-        } else if NAME_SUBJECTS.contains(&key.as_str()) {
-            is_config_name(value)
-        } else {
-            false
-        };
-        if !ok {
+        if !subject_ok(key, value) {
             return Err(EmitError::BadSubject(key.clone()));
         }
     }
