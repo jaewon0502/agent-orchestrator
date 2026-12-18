@@ -649,9 +649,37 @@ pub(super) fn check(
                             .is_some_and(|id| stopped_target(s, r, scope, id))
                 }
         }
-        // Fail closed: §27.4–5 do not yet say how a row supplies `plan_hash`, and no
-        // official scenario shows it. Nothing is sent until the contract defines it.
-        P::ControlApply { .. } => false,
+        P::ControlApply { plan_hash } => {
+            let (item, spec) = row.ok_or(invalid)?;
+            // Neither the detail text nor a choice parameter supplies the plan (§27.4).
+            item.kind == TodoKind::ControlApply
+                && decisions::actionable(s, item)
+                && !item.item_id.trim().is_empty()
+                && item.target.is_none()
+                && r.expect.blueprint.is_none()
+                && r.expect.merge_id.is_none()
+                && item
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| !d.text.trim().is_empty())
+                && spec.key == "enter"
+                && spec.params.is_empty()
+                && spec.human_only
+                && spec.needs_confirm
+                && item
+                    .actions
+                    .iter()
+                    .filter(|a| a.key == "enter" || a.action == Some(ActionKind::ControlApply))
+                    .count()
+                    == 1
+                && item.control_apply.as_ref().is_some_and(|plan| {
+                    &plan.plan_hash == plan_hash
+                        && plan_hash.len() == 64
+                        && plan_hash
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+        }
         P::GoalSetApprovalMode { .. } | P::GoalFollowup { .. } => workflow::valid_goal_action(s, r),
         P::CardSetModel { .. } | P::GoalSetModels { .. } => super::models::valid(s, r),
         P::SettingsPromote { .. }

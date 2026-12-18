@@ -11,7 +11,7 @@ pub enum DiffTarget<'a> {
     Card(&'a str),
 }
 
-fn valid_diff(view: &DiffView, path: Option<&str>) -> bool {
+pub(super) fn valid_diff(view: &DiffView, path: Option<&str>) -> bool {
     let mut paths = HashSet::new();
     !view.base_short.trim().is_empty()
         && !view.head_short.trim().is_empty()
@@ -64,9 +64,7 @@ impl<C: EngineClient> EngineLink<C> {
             let mut ids = HashSet::new();
             let valid = list.len() <= limit
                 && list.iter().all(|b| {
-                    b.period_from <= b.period_to
-                        && id_number(&b.briefing_id, Kind::Briefing)
-                            .is_some_and(|id| ids.insert(id))
+                    id_number(&b.briefing_id, Kind::Briefing).is_some_and(|id| ids.insert(id))
                         && briefing::valid_context(b)
                 });
             valid.then_some(list)

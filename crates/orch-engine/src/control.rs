@@ -225,6 +225,7 @@ fn message(key: MessageKey) -> MessageRef {
     }
 }
 
+/// A `rejected` answer with the error `code` and its sentence's key.
 pub(crate) fn rejected(request_id: String, code: &str, key: MessageKey) -> ActionResponse {
     ActionResponse {
         request_id,
@@ -234,6 +235,19 @@ pub(crate) fn rejected(request_id: String, code: &str, key: MessageKey) -> Actio
             code: code.to_string(),
             message: message(key),
         }),
+        challenge: None,
+        effects: Vec::new(),
+        result: None,
+    }
+}
+
+/// A `done` answer with no result.
+pub(crate) fn done(request_id: String) -> ActionResponse {
+    ActionResponse {
+        request_id,
+        status: ActionStatus::Done,
+        receipt: None,
+        error: None,
         challenge: None,
         effects: Vec::new(),
         result: None,
@@ -270,15 +284,6 @@ pub fn act(
     now: f64,
 ) -> Option<Result<ActionResponse, ControlError>> {
     let id = req.request_id.clone();
-    let done = |id: String| ActionResponse {
-        request_id: id,
-        status: ActionStatus::Done,
-        receipt: None,
-        error: None,
-        challenge: None,
-        effects: Vec::new(),
-        result: None,
-    };
     if matches!(
         req.params,
         ActionParams::Pause { .. } | ActionParams::Stop { .. }

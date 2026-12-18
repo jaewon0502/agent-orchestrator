@@ -1,11 +1,11 @@
 //! Read-only diagnosis and explicit recovery actions for one held card (§25.5, §27.10).
-use super::{EngineLink, LinkError, decisions, validate};
+use super::{EngineLink, LinkError, decisions, history, validate};
 use crate::state::StreamId;
 use LinkError::InvalidAction;
 use orch_client::EngineClient;
 use orch_contract::{
     ActionParams as P, ActionResponse, ActionSpec, CardRow, CardState, FailureDiagnosis, HoldBrief,
-    HoldKind, Snapshot, TodoItem, TodoKind, Urgency,
+    HoldKind, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency,
     ids::{Kind, parse_id},
 };
 use serde_json::json;
@@ -119,6 +119,11 @@ impl<C: EngineClient> EngineLink<C> {
         };
         if report.card_id != card.card_id
             || report.lineage_id != card.lineage_id
+            || !history::valid_diff(&report.diff, None)
+            || report
+                .judge_notes
+                .iter()
+                .any(|note| note.origin != TextOrigin::Model)
             || parse_id(&card.lineage_id, Some(Kind::Lineage)).is_err()
             || report
                 .premise_report

@@ -3,7 +3,9 @@
 //! through the checks a bundle's file gets, the secret scan, texts `tomllib` refuses or only
 //! TOML 1.1 allows, one `aliases.toml` with one `routes.toml` read and resolved into
 //! offerings, one `hosts.toml`, whole bundles with the checks `orch policy apply` adds, the
-//! diff and hash of two bundles, and control folders on disk read and prepared for an apply.
+//! diff and hash of two bundles, control folders on disk read and prepared for an apply,
+//! applies recorded in a database (`orch_engine::manager::apply`), and the templates
+//! `orch init` writes (`orch_engine::policy::init`).
 //!
 //! The driver (`tests/parity/policy_driver.py`) builds seeded cases and prints each with the
 //! reference's answer. The engine holds no sentence, so this test words each problem the
@@ -25,14 +27,16 @@
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
+use orch_engine::manager::apply::{self as ap, Applied, ApplyFailure};
 use orch_engine::policy::control as ct;
 use orch_engine::policy::hosts::{self as hs, HostConfig, HostKind};
+use orch_engine::policy::init;
 use orch_engine::policy::routes as rt;
 use orch_engine::policy::schema::{self as sc, At, Number, Policy, Problem, ProblemKind, Type};
 use orch_engine::policy::snapshot::{self as sn, Files};
@@ -76,6 +80,16 @@ const WHY: &[(&str, &str)] = &[
          harness off; the engine takes it on the codex_chatgpt subscription route with openai \
          models and an effort the Codex adapter takes, which it must name, as \
          manager/applied.rs reads snapshots",
+    ),
+    (
+        "GA-7",
+        "DESIGN.md §32.2: policy.toml takes the v5 keys the screens' settings use ([approval], \
+         [run], [landing], [quality], [seed], ui.locale, ui.mouse, ui.autocomplete, \
+         alerts.desktop, alerts.tab_title_badge, quota.save_order, the v5 [credits] keys, \
+         [parser], [skills]), all optional with the §32.2 defaults; the v4 reference refuses \
+         them as unknown keys. The policy.toml template orch init writes holds the first \
+         onboarding's 20% reserve where the reference's holds 0; a file without the key \
+         still reads 0",
     ),
 ];
 
@@ -335,6 +349,63 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         ),
         &["routes.toml roles.test.offerings[1].route api_route"],
     ),
+    (
+        "GA-7",
+        sc::POLICY,
+        "[approval]\ndefault = \"auto\"\n[run]\nmode = \"unattended\"\n[landing]\ndefault = \"main\"\n\
+         [quality]\npremise_review_after = 0\nverify_share_target = 0.5\narena = \"off\"\n\
+         [seed]\nguardrails = \"off\"\n[ui]\nlocale = \"en\"\nmouse = false\nautocomplete = false\n\
+         [alerts]\ndesktop = true\ntab_title_badge = false\n",
+        &[],
+    ),
+    (
+        "GA-7",
+        sc::POLICY,
+        "[quality]\npremise_review_after = 1\nverify_share_target = 1.5\n",
+        &[
+            "policy.toml quality.premise_review_after not_allowed_number",
+            "policy.toml quality.verify_share_target not_between",
+        ],
+    ),
+    (
+        "GA-7",
+        sc::POLICY,
+        "[ui]\nlocale = \"fr\"\nintent_enabled = false\n[landing]\ndefault = \"pr\"\n",
+        &[
+            "policy.toml ui.locale not_one_of",
+            "policy.toml landing.default not_one_of",
+        ],
+    ),
+    (
+        "GA-7",
+        sc::POLICY,
+        "[quota]\nhuman_reserve_pct = 20\nsave_order = [\"google\", \"anthropic\"]\n\
+         [credits]\nallow_api_fallback = true\napi_daily_cap_usd = 2.5\napi_use_when = \"always\"\n\
+         [parser]\nenabled = false\npins = { build = \"claude.claude_plan.opus.none\" }\n\
+         [skills]\nauto_scan = false\ndisabled = [\"K1\"]\n",
+        &[],
+    ),
+    (
+        "GA-7",
+        sc::POLICY,
+        "[quota]\nsave_order = [\"google\", \"google\"]\n[credits]\napi_daily_cap_usd = 0\n\
+         [parser]\npins = { review = \"x\" }\n[skills]\ndisabled = [\"\"]\n",
+        &[
+            "policy.toml quota.save_order not_distinct_choices",
+            "policy.toml credits.api_daily_cap_usd too_small",
+            "policy.toml parser.pins not_role_map",
+            "policy.toml skills.disabled not_distinct_skill_ids",
+        ],
+    ),
+];
+
+/// The templates whose text departs from the reference's, with the id of why: the
+/// reference's `routes.toml` keeps Codex off and its example on an API route, and its
+/// `policy.toml` keeps no reserve.
+const TEMPLATE_DEPARTURES: &[(&str, &str)] = &[
+    ("GA-6", sc::ROUTES),
+    ("GA-6", sc::ALIASES),
+    ("GA-7", sc::POLICY),
 ];
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
@@ -462,6 +533,26 @@ fn type_name(t: Type) -> String {
 }
 
 /// The reference's sentence for a problem.
+/// The sections and keys of `policy.toml` that only v5 has (GA-7).
+const V5_POLICY_NAMES: &[&str] = &[
+    "approval",
+    "run",
+    "landing",
+    "quality",
+    "seed",
+    "locale",
+    "mouse",
+    "autocomplete",
+    "desktop",
+    "tab_title_badge",
+    "save_order",
+    "allow_api_fallback",
+    "api_daily_cap_usd",
+    "api_use_when",
+    "parser",
+    "skills",
+];
+
 fn ko(p: &Problem) -> String {
     let at = match &p.at {
         At::File => String::new(),
@@ -482,9 +573,16 @@ fn ko(p: &Problem) -> String {
         ProblemKind::Secret { kind } => {
             format!("비밀값처럼 보이는 값({kind})이 있습니다. 비밀값은 키체인에 넣으세요")
         }
-        ProblemKind::UnknownKey { allowed } => {
-            format!("모르는 키입니다. 쓸 수 있는 키: {}", allowed.join(", "))
-        }
+        // The reference does not list the v5 policy keys (GA-7).
+        ProblemKind::UnknownKey { allowed } => format!(
+            "모르는 키입니다. 쓸 수 있는 키: {}",
+            allowed
+                .iter()
+                .filter(|k| !(p.file == sc::POLICY && V5_POLICY_NAMES.contains(k)))
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         ProblemKind::WrongType { want } => format!("{} 값이어야 합니다", type_name(*want)),
         ProblemKind::NotOneOf { allowed, got } => format!(
             "{} 중 하나여야 합니다 (지금 {})",
@@ -493,6 +591,27 @@ fn ko(p: &Problem) -> String {
         ),
         ProblemKind::NotBetween { lo, hi, got } => {
             format!("{lo}~{hi} 사이여야 합니다 (지금 {})", number(*got))
+        }
+        // The reference has no sentence for these: only v5 keys have the checks (GA-7).
+        ProblemKind::NotAllowedNumber { allowed, got } => {
+            let allowed: Vec<String> = allowed.iter().map(ToString::to_string).collect();
+            format!("{} 중 하나여야 합니다 (지금 {got})", allowed.join(" 또는 "))
+        }
+        ProblemKind::NotDistinctChoices { allowed } => {
+            format!(
+                "{} 중에서 겹치지 않게 적어야 합니다",
+                joined_quoted(allowed)
+            )
+        }
+        ProblemKind::NotDistinctSkillIds => "스킬 ID(K…)를 겹치지 않게 적어야 합니다".to_string(),
+        ProblemKind::NotRoleMap { roles } => {
+            format!(
+                "{} 역할마다 offering 하나를 적어야 합니다",
+                roles.join(", ")
+            )
+        }
+        ProblemKind::PinNotInRole { offering } => {
+            format!("이 역할의 offering이 아닙니다 ({})", py_str(offering))
         }
         ProblemKind::TooSmall { lo, strict, got } => {
             if *strict {
@@ -865,10 +984,13 @@ fn engine_refuses(text: &str) {
 fn departures_differ_from_the_reference_as_the_table_says() {
     let answers = cases("departures");
     assert_eq!(answers.len(), DEPARTURES.len());
-    // The integer bounds (GA-2, read again by `integers_read_up_to_i64_bounds`) and the
-    // Codex rows (GA-6) are separate ids, each with all its rows.
+    let ids: BTreeSet<&str> = WHY.iter().map(|r| r.0).collect();
+    assert_eq!(ids.len(), WHY.len(), "each reason has its own id");
+    // The integer bounds (GA-2, read again by `integers_read_up_to_i64_bounds`), the
+    // Codex rows (GA-6) and the v5 policy rows (GA-7) are separate ids, each with all its
+    // rows.
     let rows = |id: &str| DEPARTURES.iter().filter(|d| d.0 == id).count();
-    assert_eq!((rows("GA-2"), rows("GA-6")), (2, 6));
+    assert_eq!((rows("GA-2"), rows("GA-6"), rows("GA-7")), (2, 6, 5));
     for ((id, file, text, engine), reference) in DEPARTURES.iter().zip(answers) {
         assert!(WHY.iter().any(|(w, _)| w == id), "{id} has a reason");
         assert_eq!(s(&reference["file"]), *file);
@@ -1517,6 +1639,12 @@ fn folders(root: &Path, restore: &mut Restore) -> Vec<Folder> {
     put(&same.join(sc::ROUTES), folder_routes("opus"), 0o644);
     add("no verifier of another model", same, false, None);
 
+    let fresh = root.join("templates");
+    make_dir(&fresh, 0o700);
+    make_dir(&fresh.join("rubrics"), 0o700);
+    init::write_templates(&fresh).expect("the templates");
+    add("the templates orch init writes", fresh, false, None);
+
     let shut = root.join("unlistable");
     good_folder(&shut);
     make_dir(&shut, 0o300);
@@ -1635,6 +1763,266 @@ fn without_codex<'a>(list: &[&'a str]) -> Vec<&'a str> {
         .copied()
         .filter(|x| !matches!(*x, "codex" | "codex_chatgpt"))
         .collect()
+}
+
+/// The folders of [`applies_match_the_reference`]: the good folder with `edits` (a file name
+/// to its new text) applied.
+fn apply_folder(dir: &Path, edits: &[(&str, &str)]) {
+    good_folder(dir);
+    for (name, text) in edits {
+        put(&dir.join(name), text, 0o644);
+    }
+}
+
+/// Places of every kind, out of id order, with the values the reference turns into floats or
+/// nothing (`8`, `0`, `""`).
+const HOSTS_FIRST: &str = "\
+[hosts.zz]\nkind = \"docker_local\"\nenabled = true\nmemory_gib_hint = 8\nr2_image = \"checks:1\"\n\
+[hosts.mac]\nkind = \"mac\"\n\
+[hosts.aa]\nkind = \"ssh_vm\"\nssh_target = \"ci@build-1\"\nmemory_gib_hint = 0.5\n\
+usd_per_hour = 0\nprovider = \"\"\nspot = true\nparent = \"\"\nagy_worker_users = [\"w1\", \"w2\"]\n";
+const HOSTS_SECOND: &str = "\
+[hosts.mac]\nkind = \"mac\"\nenabled = false\n\
+[hosts.bb]\nkind = \"docker_remote\"\nssh_target = \"ops@r2\"\nr2_image = \"r2:2\"\n\
+managed = true\nusd_per_hour = 1.25\nprovider = \"cloud\"\n\
+[hosts.zz]\nkind = \"docker_local\"\nr2_image = \"checks:2\"\n";
+
+fn apply_answer(got: Result<Applied, ApplyFailure>) -> Value {
+    match got {
+        Ok(Applied::Unchanged { hash }) => json!({"changed": false, "hash": hash}),
+        Ok(Applied::Recorded { snapshot_id, hash }) => {
+            json!({"changed": true, "snapshot_id": snapshot_id, "hash": hash})
+        }
+        Err(ApplyFailure::Refused(_)) => json!({"refused": true}),
+        Err(ApplyFailure::Stale { .. }) => json!({"stale": true}),
+        Err(e) => panic!("apply failed: {e}"),
+    }
+}
+
+/// Applies of folders that change offerings and places, take them back, are refused or go
+/// stale, run here and through the reference on new databases; each step's answer and every
+/// row of the tables an apply writes must be the same, row order included.
+#[test]
+fn applies_match_the_reference() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let aliases = GOOD_FOLDER
+        .iter()
+        .find(|(name, _)| *name == sc::ALIASES)
+        .map(|(_, text)| *text)
+        .expect("aliases");
+    let opus_moved = aliases.replace("claude-opus-5-5", "claude-opus-5-6");
+    let with_sonnet = format!(
+        "{aliases}[harness.claude.sonnet]\nmodel = \"claude-sonnet-5-5\"\nvendor = \"anthropic\"\n"
+    );
+    let sonnet_verifies = folder_routes("opus").replace(
+        "[roles.verify]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"opus\" }]",
+        "[roles.verify]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"sonnet\", effort = \"high\" }]",
+    );
+    assert!(sonnet_verifies.contains("sonnet"));
+    // Every role but chore: refused for the missing role, not for its syntax.
+    let no_chore: String = folder_routes("gpro")
+        .split_inclusive("[roles.")
+        .filter(|table| !table.starts_with("chore]"))
+        .collect::<String>()
+        .trim_end_matches("[roles.")
+        .to_string();
+    assert!(!no_chore.contains("chore") && toml::from_str::<toml::Table>(&no_chore).is_ok());
+    let folders: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("first", vec![(sc::HOSTS, HOSTS_FIRST)]),
+        (
+            "second",
+            vec![
+                (sc::HOSTS, HOSTS_SECOND),
+                (sc::ALIASES, &opus_moved),
+                ("rubrics/strict.md", "더 엄격하게, 한 번 더\n"),
+            ],
+        ),
+        ("refused", vec![(sc::ROUTES, &no_chore)]),
+        (
+            "sonnet",
+            vec![(sc::ALIASES, &with_sonnet), (sc::ROUTES, &sonnet_verifies)],
+        ),
+    ];
+    for (name, edits) in &folders {
+        apply_folder(&root.path().join(name), edits);
+    }
+    // (folder, whether to send a hash that is not the plan's, time)
+    let steps = [
+        ("first", true, 100.25),
+        ("first", false, 101.5),
+        ("first", false, 102.75),
+        ("second", false, 104.0),
+        ("refused", false, 105.125),
+        ("sonnet", false, 106.0),
+        ("first", false, 107.5),
+    ];
+    let stale = "0".repeat(64);
+
+    let here = root.path().join("rust.db");
+    let mut conn = orch_store::open(&here).expect("open");
+    orch_store::migrate(&mut conn).expect("migrate");
+    let got: Vec<Value> = steps
+        .iter()
+        .map(|(name, wrong, now)| {
+            let dir = root.path().join(name);
+            let hash = match ap::plan(&conn, &dir) {
+                Ok(plan) if !wrong => plan.hash,
+                _ => stale.clone(),
+            };
+            apply_answer(ap::apply(&mut conn, &dir, &hash, *now))
+        })
+        .collect();
+    drop(conn);
+
+    let there = root.path().join("python.db");
+    let given = json!({"applies": {
+        "db": there,
+        "steps": steps.iter().map(|(name, wrong, now)| json!({
+            "path": root.path().join(name),
+            "hash": if *wrong { Some(&stale) } else { None },
+            "now": now,
+        })).collect::<Vec<_>>(),
+    }});
+    let want = run_driver(&given);
+    assert_eq!(
+        Value::Array(got.clone()),
+        want["applies"],
+        "each step's answer"
+    );
+    let shapes: Vec<&str> = got
+        .iter()
+        .map(|a| {
+            if a["stale"] == true {
+                "stale"
+            } else if a["refused"] == true {
+                "refused"
+            } else if a["changed"] == true {
+                "recorded"
+            } else {
+                "unchanged"
+            }
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            "stale",
+            "recorded",
+            "unchanged",
+            "recorded",
+            "refused",
+            "recorded",
+            "recorded"
+        ]
+    );
+
+    let a = run_driver(&json!({"dump": here}))["dump"].clone();
+    let b = run_driver(&json!({"dump": there}))["dump"].clone();
+    for table in [
+        "policy_snapshots",
+        "offerings",
+        "hosts",
+        "events",
+        "id_counters",
+    ] {
+        assert_eq!(a[table], b[table], "table {table}");
+    }
+    let hosts: Vec<&str> = a["hosts"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| s(&r[0]))
+        .collect();
+    assert_eq!(
+        hosts,
+        ["zz", "mac", "aa", "bb"],
+        "first written in the files' order"
+    );
+    assert_eq!(a["events"].as_array().map(Vec::len), Some(4));
+}
+
+/// The templates and what `orch init` writes of them into a control folder that already holds
+/// a file of the person's, a link, and a folder where a template goes: the same list, the same
+/// texts but those of [`TEMPLATE_DEPARTURES`], the same files written and kept, with the same
+/// modes and the bytes of each side's text.
+#[test]
+fn templates_are_the_references_and_written_alike() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let root = tempfile::tempdir().expect("a temp dir");
+    let prepare = |name: &str| {
+        let control = root.path().join(name);
+        make_dir(&control.join("rubrics"), 0o700);
+        put(&control.join(sc::POLICY), "# 내 정책\n", 0o644);
+        symlink(root.path().join("nowhere"), control.join(sc::HOSTS)).expect("a link");
+        make_dir(&control.join(sc::ALIASES), 0o700);
+        control
+    };
+    let (here, there) = (prepare("here"), prepare("there"));
+    let got = init::write_templates(&here).expect("written");
+    let want = run_driver(&json!({ "templates": there }))["templates"].clone();
+
+    assert_eq!(json!(init::TEMPLATE_FILES), want["files"]);
+    let departs = |name: &str| TEMPLATE_DEPARTURES.iter().any(|d| d.1 == name);
+    let why: BTreeMap<&str, &str> = TEMPLATE_DEPARTURES.iter().map(|d| (d.1, d.0)).collect();
+    assert_eq!(
+        why,
+        BTreeMap::from([
+            (sc::ROUTES, "GA-6"),
+            (sc::ALIASES, "GA-6"),
+            (sc::POLICY, "GA-7")
+        ])
+    );
+    for (id, _) in TEMPLATE_DEPARTURES {
+        assert!(WHY.iter().any(|(w, _)| w == id), "{id} has a reason");
+    }
+    for name in init::TEMPLATE_FILES {
+        let (ours, theirs) = (init::template_text(name), want["texts"][name].as_str());
+        assert!(theirs.is_some(), "{name}");
+        if departs(name) {
+            assert_ne!(ours, theirs, "{name} departs");
+        } else {
+            assert_eq!(ours, theirs, "{name}");
+        }
+    }
+    let names: Vec<String> = got
+        .written
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&here)
+                .expect("inside")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(json!(names), want["written"]);
+    assert_eq!(names, ["routes.toml", "rubrics/default.md"]);
+    assert_eq!(
+        got.kept,
+        [sc::POLICY, sc::HOSTS, sc::ALIASES].map(|n| here.join(n))
+    );
+    for name in init::TEMPLATE_FILES {
+        let (a, b) = (here.join(name), there.join(name));
+        let (ma, mb) = (
+            std::fs::symlink_metadata(&a).expect("there"),
+            std::fs::symlink_metadata(&b).expect("there"),
+        );
+        assert_eq!(ma.file_type(), mb.file_type(), "{name}");
+        assert_eq!(ma.permissions().mode(), mb.permissions().mode(), "{name}");
+        // A departing template each side wrote holds that side's text; anything else, a
+        // file of the person's kept in place of one included, is the same on both sides.
+        if ma.is_file() && departs(name) && got.written.contains(&a) {
+            let (ours, theirs) = (std::fs::read_to_string(&a), std::fs::read_to_string(&b));
+            assert_eq!(ours.ok().as_deref(), init::template_text(name), "{name}");
+            assert_eq!(
+                theirs.ok().as_deref(),
+                want["texts"][name].as_str(),
+                "{name}"
+            );
+        } else if ma.is_file() {
+            assert_eq!(std::fs::read(&a).ok(), std::fs::read(&b).ok(), "{name}");
+        }
+    }
+    assert!(!root.path().join("nowhere").exists());
 }
 
 /// Both read an integer within i64 alike; past either bound the reference reads it and the

@@ -164,6 +164,40 @@ fn a_mismatched_report_disconnects_without_sending_an_action() {
 }
 
 #[test]
+fn diagnosis_checks_the_embedded_diff_and_judge_origins() {
+    for case in ["valid", "hunks", "note", "parent", "count"] {
+        let mut data = scenario();
+        let report = &mut data["queries"]["diagnosis"];
+        report["diff"]["files"] = json!([{
+            "path":"src/lib.rs","status":"M","added":1,"removed":0,"truncated":false,
+            "hunks":{"text":"+ line","origin":"worker","tainted":true}
+        }]);
+        report["judge_notes"] = json!([{"text":"note","origin":"model","tainted":true}]);
+        // Both origins are tainted. Only the field's own role distinguishes them.
+        match case {
+            "hunks" => report["diff"]["files"][0]["hunks"]["origin"] = json!("model"),
+            "note" => report["judge_notes"][0]["origin"] = json!("worker"),
+            "parent" => report["diff"]["files"][0]["path"] = json!("../lib.rs"),
+            "count" => report["diff"]["files"][0]["added"] = json!(-1),
+            _ => {}
+        }
+        serde_json::from_value::<orch_contract::FailureDiagnosis>(report.clone()).unwrap();
+        let (mut link, item) = connected(&data);
+        let reply = link.diagnosis(&item);
+        if case == "valid" {
+            let diagnosis = reply.unwrap();
+            assert_eq!(diagnosis.report().diff.files.len(), 1);
+            assert_eq!(diagnosis.report().judge_notes.len(), 1);
+            assert!(link.writable());
+        } else {
+            assert!(matches!(reply, Err(LinkError::Protocol)), "{case}");
+            assert!(link.snapshot().is_none());
+        }
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
 fn identical_rows_after_reconnect_and_new_row_versions_require_a_fresh_diagnosis() {
     for reconnect in [false, true] {
         let mut data = scenario();

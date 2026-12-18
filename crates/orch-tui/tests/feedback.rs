@@ -1,5 +1,7 @@
 //! Feedback acknowledgements and progress are distinct from snapshot updates (§25.5).
-use orch_contract::{ActionParams, ActionStatus, GoalPhase, Scalar, TargetRef, ids::Kind};
+use orch_contract::{
+    ActionParams, ActionResponse, ActionStatus, GoalPhase, Scalar, TargetRef, ids::Kind,
+};
 use orch_mock::MockEngine;
 use orch_tui::link::{EngineLink, FeedbackState, LinkError, Sync};
 use serde_json::{Value, json};
@@ -154,8 +156,12 @@ fn success_requires_a_feedback_receipt() {
 }
 
 fn confirmable(events: Value, receipt: Value) -> EngineLink<MockEngine> {
+    connected(confirmation_steps(events, receipt))
+}
+
+fn confirmation_steps(events: Value, receipt: Value) -> Value {
     let now = MockEngine::load("s3_arena").unwrap().scenario_start().at;
-    connected(json!([
+    json!([
         {"match":{"action":"feedback_submit"},"response":{
             "request_id":"","status":"needs_confirm","challenge":{
                 "challenge_id":"feedback","op":"feedback_submit","human_only":true,
@@ -164,7 +170,108 @@ fn confirmable(events: Value, receipt: Value) -> EngineLink<MockEngine> {
         },"events":events},
         {"match":{"action":"confirm","params":{"challenge_id":"feedback"}},
             "response":{"request_id":"","status":"accepted","receipt":receipt}}
-    ]))
+    ])
+}
+
+fn refused() -> Value {
+    json!({"code":"refused","message":{"key":"error.refused"}})
+}
+
+fn with_reply(step: &Value, confirmed: bool) -> EngineLink<MockEngine> {
+    if !confirmed {
+        return connected(json!([step]));
+    }
+    let mut steps = confirmation_steps(json!([]), Value::Null);
+    steps[1]["response"] = step["response"].clone();
+    connected(steps)
+}
+
+fn submit(link: &mut EngineLink<MockEngine>, confirmed: bool) -> Result<ActionResponse, LinkError> {
+    let first = link.submit_feedback("ask".into(), "G1", "new idea");
+    if !confirmed {
+        return first;
+    }
+    assert_eq!(first.unwrap().status, ActionStatus::NeedsConfirm);
+    link.confirm("feedback", "ok".into(), link.snapshot().unwrap().at)
+}
+
+fn assert_invalid_reply(mut link: EngineLink<MockEngine>, confirmed: bool) {
+    let result = submit(&mut link, confirmed);
+    assert_eq!(result, Err(LinkError::Protocol));
+    assert!(link.feedback().is_empty() && link.challenge().is_none());
+    assert!(link.snapshot().is_none() && !link.writable());
+    assert_eq!(
+        link.client_mut().requests().len(),
+        if confirmed { 2 } else { 1 }
+    );
+}
+
+#[test]
+fn a_feedback_receipt_cannot_override_an_error_or_an_unrelated_result() {
+    for status in [ActionStatus::Accepted, ActionStatus::Done] {
+        for (field, value) in [
+            ("error", refused()),
+            ("result", json!({"kind":"goal","goal_id":"G1"})),
+        ] {
+            let mut direct = accepted("G1", "F12", json!([]));
+            direct["response"]["status"] = json!(status);
+            direct["response"][field] = value;
+            for confirmed in [false, true] {
+                assert_invalid_reply(with_reply(&direct, confirmed), confirmed);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_feedback_prompt_cannot_also_report_an_outcome() {
+    let accepted = accepted("G1", "F12", json!([]));
+    for (field, value) in [
+        ("receipt", accepted["response"]["receipt"].clone()),
+        ("error", refused()),
+        ("result", json!({"kind":"goal","goal_id":"G1"})),
+    ] {
+        let mut steps = confirmation_steps(json!([]), Value::Null);
+        steps[0]["response"][field] = value;
+        assert_invalid_reply(connected(steps), false);
+    }
+}
+
+#[test]
+fn declined_feedback_accepts_an_error_but_no_receipt() {
+    for status in [ActionStatus::Rejected, ActionStatus::Stale] {
+        let mut step = accepted("G1", "F12", json!([]));
+        step["response"]["status"] = json!(status);
+        step["response"]["error"] = refused();
+        for confirmed in [true, false] {
+            assert_invalid_reply(with_reply(&step, confirmed), confirmed);
+        }
+
+        step["response"]["receipt"] = Value::Null;
+        for confirmed in [false, true] {
+            let mut link = with_reply(&step, confirmed);
+            let reply = submit(&mut link, confirmed).unwrap();
+            assert_eq!(reply.status, status);
+            assert_eq!(reply.error.unwrap().code, "refused");
+            assert!(link.writable() && link.feedback().is_empty());
+        }
+    }
+}
+
+#[test]
+fn done_can_acknowledge_feedback_with_a_receipt() {
+    let mut step = accepted("G1", "F12", json!([]));
+    step["response"]["status"] = json!("done");
+    for confirmed in [false, true] {
+        let mut link = with_reply(&step, confirmed);
+        assert_eq!(
+            submit(&mut link, confirmed).unwrap().status,
+            ActionStatus::Done
+        );
+        assert_eq!(link.feedback().len(), 1);
+        assert_eq!(link.feedback()[0].receipt_id, "F12");
+        assert_eq!(link.feedback()[0].state, FeedbackState::Received);
+    }
 }
 
 #[test]
