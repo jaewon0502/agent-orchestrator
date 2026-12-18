@@ -48,11 +48,21 @@ impl<C: EngineClient> EngineLink<C> {
             .filter_map(|card| card.card_id.as_deref())
             .all(|id| id_number(id, Kind::Card).is_some_and(|id| issued.insert(id)));
         let snapshot = self.snapshot().ok_or(LinkError::Offline)?;
+        // An issued card can be in a preview before it appears in the card table.
+        // Compare by number in both places so padding cannot hide another owner.
+        let in_reply = |id: &str| id_number(id, Kind::Card).is_some_and(|n| issued.contains(&n));
         if !valid
             || snapshot.cards.iter().any(|card| {
-                // Snapshot rows match by number, so an alias cannot hide a conflict.
-                id_number(&card.card_id, Kind::Card).is_some_and(|n| issued.contains(&n))
-                    && id_number(&card.goal_id, Kind::Goal) != Some(goal)
+                in_reply(&card.card_id) && id_number(&card.goal_id, Kind::Goal) != Some(goal)
+            })
+            || snapshot.phase0.iter().any(|session| {
+                id_number(&session.goal_id, Kind::Goal) != Some(goal)
+                    && session.plan.as_ref().is_some_and(|preview| {
+                        preview
+                            .cards
+                            .iter()
+                            .any(|c| c.card_id.as_deref().is_some_and(in_reply))
+                    })
             })
         {
             self.disconnect();
