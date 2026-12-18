@@ -21,6 +21,7 @@ fn displayed(link: &Link) -> &TodoItem {
 fn enter(link: &mut Link, id: &str, row: &TodoItem) -> String {
     let count = link.client_mut().requests().len();
     let reply = link.control_apply(id.into(), row).unwrap();
+    assert_eq!(reply.request_id, id);
     assert_eq!(reply.status, ActionStatus::NeedsConfirm);
     let challenge = reply.challenge.unwrap();
     assert!(challenge.human_only);
@@ -29,6 +30,7 @@ fn enter(link: &mut Link, id: &str, row: &TodoItem) -> String {
     let sent = link.client_mut().requests();
     assert_eq!(sent.len(), count + 1);
     let request = &sent[count];
+    assert_eq!(request.request_id, id);
     assert_eq!(request.item_id.as_ref(), Some(&row.item_id));
     assert_eq!(request.expect.item_version, Some(row.version));
     assert!(request.target.is_none());
@@ -51,6 +53,8 @@ fn a_conflict_requires_reviewing_and_confirming_the_replacement_plan() {
     let now = link.client_mut().now();
     let old = enter(&mut link, "review-1", &first);
     let refused = link.confirm(&old, "confirm-1".into(), now).unwrap();
+    assert_eq!(refused.request_id, "confirm-1");
+    assert_eq!(link.client_mut().requests()[1].request_id, "confirm-1");
     assert_eq!(refused.status, ActionStatus::Rejected);
     assert_eq!(refused.error.unwrap().code, "conflict");
     assert!(link.challenge().is_none());
@@ -76,6 +80,8 @@ fn a_conflict_requires_reviewing_and_confirming_the_replacement_plan() {
     );
     assert_eq!(link.client_mut().requests().len(), 3);
     let reply = link.confirm(&current, "confirm-2".into(), now).unwrap();
+    assert_eq!(reply.request_id, "confirm-2");
+    assert_eq!(link.client_mut().requests()[3].request_id, "confirm-2");
     assert_eq!(reply.status, ActionStatus::Done);
     assert!(link.challenge().is_none());
     assert_eq!(link.poll(), Ok(Sync::Events(2)));
@@ -152,32 +158,54 @@ fn even_a_well_formed_hash_cannot_authorize_a_different_row_or_contract() {
     }
 }
 
+fn reject_malformed_reply(index: usize, change: impl FnOnce(&mut Scenario)) {
+    let path = scenario_dir().join("control_apply_review.json");
+    let mut data: Scenario = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    change(&mut data);
+    let mut link = Link::new(MockEngine::new(data).unwrap());
+    link.connect().unwrap();
+    let row = displayed(&link).clone();
+    let result = if index == 0 {
+        link.control_apply("apply".into(), &row)
+    } else {
+        let now = link.client_mut().now();
+        let id = enter(&mut link, "apply", &row);
+        link.confirm(&id, "confirm".into(), now)
+    };
+    assert_eq!(result, Err(LinkError::Protocol));
+    assert!(link.challenge().is_none() && !link.writable());
+}
+
 #[test]
 fn neither_step_of_control_apply_returns_a_goal() {
-    let path = scenario_dir().join("control_apply_review.json");
     for index in [0, 1] {
-        let mut data: Scenario =
-            serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
-        let reply = &mut data.responses[index].response;
-        reply.result = Some(ActionResult::Goal {
-            goal_id: "G1".into(),
+        reject_malformed_reply(index, |data| {
+            let reply = &mut data.responses[index].response;
+            reply.result = Some(ActionResult::Goal {
+                goal_id: "G1".into(),
+            });
+            if index == 1 {
+                reply.status = ActionStatus::Done;
+                reply.error = None;
+                data.responses[index].events.clear();
+            }
         });
-        if index == 1 {
-            reply.status = ActionStatus::Done;
-            reply.error = None;
-            data.responses[index].events.clear();
-        }
-        let mut link = Link::new(MockEngine::new(data).unwrap());
-        link.connect().unwrap();
-        let row = displayed(&link).clone();
-        let result = if index == 0 {
-            link.control_apply("apply".into(), &row)
-        } else {
-            let now = link.client_mut().now();
-            let id = enter(&mut link, "apply", &row);
-            link.confirm(&id, "confirm".into(), now)
-        };
-        assert_eq!(result, Err(LinkError::Protocol));
-        assert!(link.challenge().is_none() && !link.writable());
+    }
+}
+
+#[test]
+fn a_conflict_cannot_open_a_confirmation() {
+    reject_malformed_reply(0, |data| {
+        data.responses[0].response.error = data.responses[1].response.error.clone();
+    });
+}
+
+#[test]
+fn a_conflict_cannot_count_as_a_successful_confirmation() {
+    for status in [ActionStatus::Done, ActionStatus::Accepted] {
+        reject_malformed_reply(1, |data| {
+            data.responses[1].response.status = status;
+            data.responses[1].events.clear();
+        });
     }
 }

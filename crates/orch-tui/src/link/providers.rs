@@ -63,6 +63,16 @@ pub(super) fn valid(s: &Snapshot, r: &ActionRequest) -> bool {
     }
 }
 
+// A changed plan is a refusal, never a new challenge or a successful apply (§27.4).
+fn valid_control_apply(response: &ActionResponse) -> bool {
+    response.result.is_none()
+        && (response.error.is_none()
+            || matches!(
+                response.status,
+                ActionStatus::Rejected | ActionStatus::Stale
+            ))
+}
+
 // The challenge op was checked against the original request. A confirm carries its result.
 pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> bool {
     match op {
@@ -70,8 +80,8 @@ pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> b
             response.error.is_none()
                 && matches!(response.result, Some(ActionResult::PromoteGuide { .. }))
         }
+        ActionKind::ControlApply => valid_control_apply(response),
         ActionKind::SettingsPromote
-        | ActionKind::ControlApply
         | ActionKind::OfferingEnable
         | ActionKind::OfferingDisable
         | ActionKind::GoalSetApprovalMode => response.result.is_none(),
@@ -109,11 +119,11 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
             (ActionStatus::Rejected | ActionStatus::Stale, None) => true,
             _ => false,
         },
+        P::ControlApply { .. } => valid_control_apply(response),
         // The promotion guide belongs to the later confirm reply. `op_label` is display
         // text, not authority: `send` binds the challenge to the op and requires the
         // separate human-only confirmation.
         P::SettingsPromote { .. }
-        | P::ControlApply { .. }
         | P::OfferingEnable { .. }
         | P::OfferingDisable { .. }
         | P::GoalSetApprovalMode { .. } => response.result.is_none(),
