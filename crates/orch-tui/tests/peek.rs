@@ -257,3 +257,60 @@ fn a_log_page_must_match_the_requested_attempt_and_page() {
         assert!(link.snapshot().is_none());
     }
 }
+
+#[test]
+fn opening_a_peek_rejects_an_untainted_summary() {
+    let mut reply = batch(A, 0..2, 2);
+    reply["entries"][1]["summary"] = json!(DisplayText::new("summary", TextOrigin::Human));
+    let mut link = connected(reply);
+    assert!(matches!(
+        link.peek(CARD, A, Instant::now()),
+        Err(LinkError::Protocol)
+    ));
+    assert!(link.snapshot().is_none());
+    assert_eq!(link.client_mut().calls.len(), 1);
+}
+
+#[test]
+fn a_tainted_engine_summary_cannot_replace_the_last_good_timeline() {
+    let now = Instant::now();
+    let mut first = batch(A, 0..2, 2);
+    first["entries"][1]["summary"] = json!(DisplayText::new("summary", TextOrigin::Model));
+    let mut link = connected(first);
+    let mut peek = link.peek(CARD, A, now).unwrap();
+    let before = peek.view().clone();
+    let mut next = batch(A, 2..4, 4);
+    // Marking manager text as tainted does not make it a worker or model summary.
+    next["entries"][1]["summary"]["origin"] = json!("engine");
+    link.client_mut().reply = next;
+    assert_eq!(
+        link.poll_peek(&mut peek, now + SECOND),
+        Err(LinkError::Protocol)
+    );
+    assert_eq!(peek.view(), &before);
+    assert!(link.snapshot().is_none());
+}
+
+#[test]
+fn raw_log_checks_the_source_of_every_line() {
+    for origin in [
+        TextOrigin::Engine,
+        TextOrigin::Human,
+        TextOrigin::Model,
+        TextOrigin::External,
+    ] {
+        let mut link = connected(batch(A, 0..0, 0));
+        let peek = link.peek(CARD, A, Instant::now()).unwrap();
+        link.client_mut().reply = json!({
+            "attempt_id":A, "page":0, "pages":2,
+            "lines":[DisplayText::new("first", TextOrigin::Worker), DisplayText::new("second", origin)]
+        });
+        assert_eq!(
+            link.raw_log(&peek, 0),
+            Err(LinkError::Protocol),
+            "{origin:?}"
+        );
+        assert!(link.snapshot().is_none());
+        assert_eq!(link.client_mut().calls.len(), 2);
+    }
+}

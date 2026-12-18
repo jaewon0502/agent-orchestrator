@@ -3,7 +3,7 @@ use super::{EngineLink, LinkError};
 use crate::state::StreamId;
 use orch_client::EngineClient;
 use orch_contract::{
-    PeekView, RawLogPage,
+    PeekView, RawLogPage, TextOrigin,
     ids::{Kind, parse_id},
 };
 use serde_json::json;
@@ -57,10 +57,12 @@ impl<C: EngineClient> EngineLink<C> {
                     && batch.attempt_id == attempt
                     && batch.raw_pages >= 0
                     && batch.next_index >= since
-                    && batch
-                        .entries
-                        .iter()
-                        .all(|e| (0..=batch.next_index).contains(&e.index))
+                    // Match the display-only summary rules of the peek_testing scenario.
+                    && batch.entries.iter().all(|e| {
+                        (0..=batch.next_index).contains(&e.index)
+                            && e.summary.tainted
+                            && e.summary.origin != TextOrigin::Engine
+                    })
                     && batch.entries.is_sorted_by(|a, b| a.index < b.index) =>
             {
                 if batch.entries.len() > HISTORY {
@@ -119,7 +121,9 @@ impl<C: EngineClient> EngineLink<C> {
             Ok(log)
                 if log.attempt_id == view.attempt_id
                     && log.page == page
-                    && (0..log.pages).contains(&log.page) =>
+                    && (0..log.pages).contains(&log.page)
+                    // A cleaned log still contains worker output (§27.2).
+                    && log.lines.iter().all(|line| line.origin == TextOrigin::Worker) =>
             {
                 Ok(log)
             }
