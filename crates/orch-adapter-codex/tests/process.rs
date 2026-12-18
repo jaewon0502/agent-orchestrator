@@ -542,6 +542,24 @@ fn cancellation_or_expiry_before_launch_leaves_settings_untouched() {
 }
 
 #[test]
+fn invalid_models_fail_before_the_login_probe() {
+    let f = Fixture::new();
+    fs::write(f.login.join("expect-prompt"), "").unwrap();
+    let name = "x".repeat(161);
+    let mut spec = f.spec();
+    for invalid in [name.as_str(), "x:y", "xé"] {
+        spec.model = invalid;
+        assert_eq!(spec.check_login(TIME), Err(Failure::InvalidLaunch));
+        assert!(!f.login.join("config.toml").exists());
+        assert!(!f.login.join("probe-ran").exists());
+    }
+
+    spec.model = &name[..160];
+    assert_eq!(spec.check_login(TIME), Ok(()));
+    assert!(f.login.join("probe-ran").exists());
+}
+
+#[test]
 fn preflight_rejects_unmanaged_settings_busy_seats_and_unsafe_paths() {
     let f = Fixture::new();
     let spec = f.spec();
