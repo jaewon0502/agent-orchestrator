@@ -24,6 +24,7 @@ use orch_contract::{
 };
 
 use crate::policy::schema::{LocaleSetting, Policy};
+use crate::policy::snapshot::ApplyPlan;
 
 /// The verify-share target until settings are read (`[quality] verify_share_target`, §32.2).
 pub const DEFAULT_VERIFY_SHARE_TARGET: f64 = 0.7;
@@ -44,6 +45,21 @@ pub struct EngineFacts {
     pub modes: Modes,
     pub engine_version: String,
     pub verify_share_target: f64,
+    /// Control files that differ from the applied snapshot and could be applied: the
+    /// `control_apply` row (§27.4). `None` when they match, or cannot be applied as they are.
+    pub pending_apply: Option<PendingApply>,
+}
+
+/// A plan of the control folder that differs from what was applied (§27.4 `control_apply`).
+/// The row shows its changes and carries its hash, from this one plan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingApply {
+    /// The plan's hash, which `control_apply{plan_hash}` names ([`ApplyPlan::hash`]).
+    pub plan_hash: String,
+    /// The plan's changes from the applied snapshot ([`ApplyPlan::diff_text`]).
+    pub diff: String,
+    /// When the manager first found the files differing from what was applied.
+    pub since: f64,
 }
 
 impl EngineFacts {
@@ -60,7 +76,21 @@ impl EngineFacts {
             modes: default_modes(),
             engine_version: env!("CARGO_PKG_VERSION").to_owned(),
             verify_share_target: DEFAULT_VERIFY_SHARE_TARGET,
+            pending_apply: None,
         }
+    }
+
+    /// The control folder's plan as the manager read it at `now`: a plan that changes
+    /// something is waiting to be applied, and keeps the time it was first found while
+    /// the files go on changing. No plan (the files cannot be applied) or one that
+    /// changes nothing leaves nothing waiting.
+    pub fn note_plan(&mut self, plan: Option<&ApplyPlan>, now: f64) {
+        let since = self.pending_apply.as_ref().map_or(now, |p| p.since);
+        self.pending_apply = plan.filter(|p| p.changed).map(|p| PendingApply {
+            plan_hash: p.hash.clone(),
+            diff: p.diff_text.clone(),
+            since,
+        });
     }
 
     /// The settings of an applied `policy.toml` in place of the defaults (§32.2): the run

@@ -16,6 +16,12 @@
 //! a minute per (reason, op, agent). A handler that panics is answered `internal`, without the
 //! panic's text (it may quote paths or worker output).
 //!
+//! The fields added to the contract after it was fixed (§27.1 '판 고정 뒤 더한 칸':
+//! `TodoItem.proof` and `TodoItem.control_apply`) go only to a connection whose `ux_hello`
+//! gave this contract version (`contract_match: true`). A peer of another version, or one that
+//! has not said hello, refuses a key it does not know, so its snapshots and `todo_upsert`
+//! events leave them out.
+//!
 //! Difference from the reference: a refusal sends its `error.*` key alone, since §27.12 gives
 //! those keys no arguments. A `readonly` or `stop_only` peer still learns the reason and the
 //! agent from `ux_hello`, but a denied peer, closed after its one refusal, no longer hears which
@@ -38,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use orch_contract::{
     ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES, TextOrigin,
-    UxEvent,
+    UxEvent, UxEventBody,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -538,7 +544,7 @@ impl HumanServer {
     /// `ux_subscribe` is answered here without starting the stream.
     #[must_use]
     pub fn handle_line(&self, line: &[u8], peer: &PeerContext) -> Vec<u8> {
-        match handle_line(&self.shared, line, peer) {
+        match handle_line(&self.shared, line, peer, &mut Greeted::default()) {
             Outcome::Line(l) | Outcome::Close(l) => l,
             Outcome::Stream(l, _) => l,
         }
@@ -840,6 +846,7 @@ fn serve_conn(shared: &Shared, conn: &UnixStream, id: u64) {
     }
     let mut reader = LineReader::default();
     let mut w = conn;
+    let mut greeted = Greeted::default();
     while !shared.stop.load(Ordering::SeqCst) {
         let line = match reader.next(conn, Instant::now().checked_add(read_timeout)) {
             Ok(Some(l)) => l,
@@ -857,7 +864,7 @@ fn serve_conn(shared: &Shared, conn: &UnixStream, id: u64) {
         let Some(answering) = Answering::begin(shared, id) else {
             return;
         };
-        let source = match handle_line(shared, &line, &peer) {
+        let source = match handle_line(shared, &line, &peer, &mut greeted) {
             Outcome::Line(l) => {
                 if w.write_all(&l).is_err() {
                     return;
@@ -878,7 +885,7 @@ fn serve_conn(shared: &Shared, conn: &UnixStream, id: u64) {
         // A stream answers nothing more of its own: the stop ends it with the rest.
         drop(answering);
         if let Some(source) = source {
-            stream(shared, conn, reader, source);
+            stream(shared, conn, reader, source, greeted);
             return;
         }
     }
@@ -898,6 +905,7 @@ fn stream(
     conn: &UnixStream,
     mut reader: LineReader,
     mut source: Box<dyn EventSource>,
+    greeted: Greeted,
 ) {
     // The lease renewals keep the peer talking; a silent one is noticed by failed writes
     // (the source sends heartbeats), so the reader waits without a timeout.
@@ -986,8 +994,8 @@ fn stream(
         };
         // An event too large for one line is the source's bug; the screens resync on the
         // gap in `seq`, so it is skipped rather than ending the stream.
-        if let Some(ev) = ev
-            && let Ok(line) = stream_line(&ev)
+        if let Some(mut ev) = ev
+            && let Ok(line) = stream_line(greeted.event(&mut ev))
             && w.write_all(&line).is_err()
         {
             break;
@@ -997,7 +1005,43 @@ fn stream(
     let _ = reader_thread.join();
 }
 
-fn handle_line(shared: &Shared, line: &[u8], peer: &PeerContext) -> Outcome {
+/// What a connection's `ux_hello` said.
+#[derive(Clone, Copy, Debug, Default)]
+struct Greeted {
+    /// The peer named this contract version: it knows the fields added after the contract
+    /// was fixed.
+    current: bool,
+}
+
+impl Greeted {
+    /// A snapshot as this peer may read it.
+    fn snapshot(self, snapshot: &mut Value) {
+        if self.current {
+            return;
+        }
+        for list in ["/todo/decide_now", "/todo/fyi"] {
+            if let Some(Value::Array(items)) = snapshot.pointer_mut(list) {
+                for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                    item.remove("proof");
+                    item.remove("control_apply");
+                }
+            }
+        }
+    }
+
+    /// An event as this peer may read it.
+    fn event(self, ev: &mut UxEvent) -> &UxEvent {
+        if !self.current
+            && let UxEventBody::TodoUpsert { item } = &mut ev.body
+        {
+            item.proof = None;
+            item.control_apply = None;
+        }
+        ev
+    }
+}
+
+fn handle_line(shared: &Shared, line: &[u8], peer: &PeerContext, greeted: &mut Greeted) -> Outcome {
     let req = match decode_request(line) {
         Ok(r) => r,
         Err(e) => {
@@ -1013,7 +1057,7 @@ fn handle_line(shared: &Shared, line: &[u8], peer: &PeerContext) -> Outcome {
     if !allowed(peer.level, &req) {
         return Outcome::Line(refuse(shared, &req.id, Some(req.op), peer));
     }
-    dispatch(shared, &req, peer)
+    dispatch(shared, &req, peer, greeted)
 }
 
 /// Whether `level` may send `req`.
@@ -1082,13 +1126,19 @@ fn bad() -> WireError {
     WireError::new(ErrorCode::BadRequest)
 }
 
-fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext) -> Outcome {
+fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext, greeted: &mut Greeted) -> Outcome {
     let id = req.id.as_str();
     let call = |f: &dyn Fn() -> Result<Value, WireError>| {
         catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(internal()))
     };
     match req.op {
-        UxOp::Hello => Outcome::Line(reply(id, hello(&req.args, peer))),
+        UxOp::Hello => {
+            let result = hello(&req.args, peer);
+            if let Ok(v) = &result {
+                greeted.current = v["contract_match"] == Value::Bool(true);
+            }
+            Outcome::Line(reply(id, result))
+        }
         UxOp::Query => {
             let name = match req.args.get("name") {
                 Some(Value::String(n)) if QUERIES.contains(&n.as_str()) => n.as_str(),
@@ -1096,7 +1146,11 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext) -> Outcome {
             };
             let mut args = req.args.clone();
             args.remove("name");
-            Outcome::Line(reply(id, call(&|| shared.handler.query(name, &args, peer))))
+            let mut result = call(&|| shared.handler.query(name, &args, peer));
+            if let (Ok(v), "snapshot") = (&mut result, name) {
+                greeted.snapshot(v);
+            }
+            Outcome::Line(reply(id, result))
         }
         UxOp::Act => {
             let action: ActionRequest =
@@ -1254,6 +1308,48 @@ mod tests {
 
     /// The `since_seq` that makes [`Fake`] hand out a [`Bomb`].
     const BOMB_SEQ: i64 = 666;
+    /// The `since_seq` that makes [`Fake`] hand out [`Rows`].
+    const ROWS_SEQ: i64 = 777;
+
+    /// A to-do row with both fields added after the contract was fixed.
+    fn later_row(item_id: &str) -> Value {
+        json!({
+            "item_id": item_id, "version": 1, "kind": "control_apply", "urgency": "decide_now",
+            "level": "high", "target": null,
+            "title": {"key": "todo.control_apply.title", "args": {}, "text_args": {}},
+            "detail": null, "created_at": 1.0, "actions": [], "premise_report": null,
+            "one_way": [], "package": null,
+            "proof": {"bundle_id": "b1", "milestone": "M1"},
+            "control_apply": {"plan_hash": "a".repeat(64)},
+        })
+    }
+
+    /// Sends one `todo_upsert` of [`later_row`], then heartbeats.
+    struct Rows(i64);
+
+    impl EventSource for Rows {
+        fn next(&mut self, wait: Duration) -> Option<UxEvent> {
+            std::thread::sleep(wait.min(Duration::from_millis(20)));
+            self.0 += 1;
+            let body = if self.0 == ROWS_SEQ + 1 {
+                UxEventBody::TodoUpsert {
+                    item: serde_json::from_value(later_row("r")).unwrap(),
+                }
+            } else {
+                UxEventBody::Heartbeat {}
+            };
+            Some(UxEvent {
+                run_id: "run-1".into(),
+                seq: self.0,
+                at: 1_765_400_000.0,
+                body,
+            })
+        }
+
+        fn renew_lease(&mut self) -> bool {
+            false
+        }
+    }
 
     #[derive(Default)]
     struct Fake {
@@ -1263,6 +1359,8 @@ mod tests {
         /// An action with the request id `hold` waits here until it is let go.
         held: Mutex<Option<bool>>,
         moved: Condvar,
+        /// The snapshot's to-do board, when a test gives one.
+        todo: Mutex<Option<Value>>,
     }
 
     impl Fake {
@@ -1291,7 +1389,10 @@ mod tests {
             _: &PeerContext,
         ) -> Result<Value, WireError> {
             match name {
-                "snapshot" => Ok(json!({"seq": 7})),
+                "snapshot" => Ok(match &*self.todo.lock().unwrap() {
+                    Some(todo) => json!({"seq": 7, "todo": todo}),
+                    None => json!({"seq": 7}),
+                }),
                 "peek" if args.contains_key("boom") => panic!("leaks /secret/path"),
                 "peek" if args.contains_key("slow") => {
                     self.slow.fetch_add(1, Ordering::SeqCst);
@@ -1340,6 +1441,9 @@ mod tests {
         ) -> Result<Box<dyn EventSource>, WireError> {
             if since_seq == Some(BOMB_SEQ) {
                 return Ok(Box::new(Bomb));
+            }
+            if since_seq == Some(ROWS_SEQ) {
+                return Ok(Box::new(Rows(ROWS_SEQ)));
             }
             Ok(Box::new(Ticks {
                 n: since_seq.unwrap_or(0),
@@ -1580,6 +1684,133 @@ mod tests {
         assert_eq!(v["error"]["code"], "too_large");
         assert!(at_eof(&mut r));
         assert!(s.refusals.lock().unwrap().is_empty());
+        s.stop();
+    }
+
+    /// The to-do rows of a snapshot: which of the fields added later each one carries.
+    fn later_keys(snapshot: &Value) -> Vec<(String, bool, bool)> {
+        ["decide_now", "fyi"]
+            .iter()
+            .flat_map(|list| snapshot["result"]["todo"][list].as_array().unwrap().clone())
+            .map(|row| {
+                let m = row.as_object().unwrap();
+                let id = m["item_id"].as_str().unwrap().to_owned();
+                (id, m.contains_key("proof"), m.contains_key("control_apply"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_a_peer_of_this_contract_version_gets_the_fields_added_later() {
+        let s = Running::start(PeerLevel::Operate, 4);
+        *s.fake.todo.lock().unwrap() =
+            Some(json!({"decide_now": [later_row("a")], "fyi": [later_row("b")]}));
+        let snapshot = r#"{"v":1,"id":"q","op":"ux_query","args":{"name":"snapshot"}}"#;
+        let current = format!(
+            r#"{{"v":1,"id":"h","op":"ux_hello","args":{{"contract_version":"{CONTRACT_VERSION}"}}}}"#
+        );
+        let older = r#"{"v":1,"id":"h","op":"ux_hello","args":{"contract_version":"2.0"}}"#;
+        let both = |id: &str| (id.to_owned(), true, true);
+        let none = |id: &str| (id.to_owned(), false, false);
+        let (mut c, mut r) = s.connect();
+        // Before any hello, then after one of another version, and of none.
+        assert_eq!(
+            later_keys(&ask(&mut c, &mut r, snapshot)),
+            [none("a"), none("b")]
+        );
+        assert_eq!(
+            ask(&mut c, &mut r, older)["result"]["contract_match"],
+            false
+        );
+        assert_eq!(
+            later_keys(&ask(&mut c, &mut r, snapshot)),
+            [none("a"), none("b")]
+        );
+        // This version: the rows as the handler gave them. A later hello counts.
+        assert_eq!(
+            ask(&mut c, &mut r, &current)["result"]["contract_match"],
+            true
+        );
+        let v = ask(&mut c, &mut r, snapshot);
+        assert_eq!(later_keys(&v), [both("a"), both("b")]);
+        assert_eq!(v["result"]["todo"]["decide_now"][0], later_row("a"));
+        assert_eq!(
+            ask(&mut c, &mut r, older)["result"]["contract_match"],
+            false
+        );
+        assert_eq!(
+            later_keys(&ask(&mut c, &mut r, snapshot)),
+            [none("a"), none("b")]
+        );
+        let no_version = r#"{"v":1,"id":"h","op":"ux_hello"}"#;
+        assert_eq!(
+            ask(&mut c, &mut r, &current)["result"]["contract_match"],
+            true
+        );
+        assert_eq!(
+            ask(&mut c, &mut r, no_version)["result"]["contract_match"],
+            Value::Null
+        );
+        assert_eq!(
+            later_keys(&ask(&mut c, &mut r, snapshot)),
+            [none("a"), none("b")]
+        );
+        // Each connection by its own hello.
+        assert_eq!(
+            ask(&mut c, &mut r, &current)["result"]["contract_match"],
+            true
+        );
+        let (mut c2, mut r2) = s.connect();
+        assert_eq!(
+            later_keys(&ask(&mut c2, &mut r2, snapshot)),
+            [none("a"), none("b")]
+        );
+        assert_eq!(
+            later_keys(&ask(&mut c, &mut r, snapshot)),
+            [both("a"), both("b")]
+        );
+        // Everything else of a row is left as it was.
+        let mut stripped = later_row("a");
+        stripped.as_object_mut().unwrap().remove("proof");
+        stripped.as_object_mut().unwrap().remove("control_apply");
+        let v = ask(&mut c2, &mut r2, snapshot);
+        assert_eq!(v["result"]["todo"]["decide_now"][0], stripped);
+        assert_eq!(v["result"]["seq"], 7);
+        s.stop();
+    }
+
+    /// The first `todo_upsert` a subscription sends, after `hello` when one is given.
+    fn first_upsert(s: &Running, hello: Option<&str>) -> Value {
+        let (mut c, mut r) = s.connect();
+        if let Some(hello) = hello {
+            assert_eq!(ask(&mut c, &mut r, hello)["ok"], true);
+        }
+        let sub =
+            format!(r#"{{"v":1,"id":"s","op":"ux_subscribe","args":{{"since_seq":{ROWS_SEQ}}}}}"#);
+        assert_eq!(ask(&mut c, &mut r, &sub)["result"]["subscribed"], true);
+        // The source sends the row first; a few heartbeats may not come before it.
+        for _ in 0..50 {
+            let v = read(&mut r);
+            if v["event"]["body"]["kind"] == "todo_upsert" {
+                return v["event"]["body"]["item"].clone();
+            }
+        }
+        panic!("no todo_upsert came");
+    }
+
+    #[test]
+    fn a_stream_sends_the_fields_added_later_to_a_peer_of_this_version_only() {
+        let s = Running::start(PeerLevel::Operate, 4);
+        let current = format!(
+            r#"{{"v":1,"id":"h","op":"ux_hello","args":{{"contract_version":"{CONTRACT_VERSION}"}}}}"#
+        );
+        assert_eq!(first_upsert(&s, Some(&current)), later_row("r"));
+        let mut stripped = later_row("r");
+        stripped.as_object_mut().unwrap().remove("proof");
+        stripped.as_object_mut().unwrap().remove("control_apply");
+        let older = r#"{"v":1,"id":"h","op":"ux_hello","args":{"contract_version":"2.0"}}"#;
+        assert_eq!(first_upsert(&s, Some(older)), stripped);
+        assert_eq!(first_upsert(&s, None), stripped);
         s.stop();
     }
 

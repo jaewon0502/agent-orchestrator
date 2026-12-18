@@ -11,15 +11,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use orch_contract::ids::Kind;
 use orch_contract::{
-    ActionKind, ActionParams, ActionSpec, ConfirmNeed, ConfirmState, DisplayText, Level,
-    MessageKey, MessageRef, PlainMessageRef, Scalar, TargetRef, TextOrigin, TodoBoard, TodoItem,
-    TodoKind, Urgency,
+    ActionKind, ActionParams, ActionSpec, ConfirmNeed, ConfirmState, ControlApplyRef, DisplayText,
+    Level, MessageKey, MessageRef, PlainMessageRef, Scalar, TargetRef, TextOrigin, TodoBoard,
+    TodoItem, TodoKind, Urgency,
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
 use sha2::{Digest, Sha256};
 
-use super::shown;
+use super::{PendingApply, shown};
 
 /// The versions of the rows a manager run has shown (§27.4 `TodoItem.version`).
 ///
@@ -74,6 +74,7 @@ pub(super) struct Inputs<'a> {
     pub notices: &'a [Notice],
     /// The ids of the cards in the snapshot: a row names only those.
     pub cards: &'a BTreeSet<&'a str>,
+    pub pending_apply: Option<&'a PendingApply>,
 }
 
 pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
@@ -125,6 +126,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         if let Some(item) = notice_row(notice) {
             add(item);
         }
+    }
+    if let Some(pending) = inputs.pending_apply {
+        add(apply_row(pending));
     }
     let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.
@@ -228,6 +232,36 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         card.updated_at,
         vec![diagnosis],
     )
+}
+
+/// Control files waiting to be applied (§27.4 `control_apply`): the row shows the plan's
+/// changes and carries the same plan's hash, which `Enter` sends after the human-only modal
+/// (§27.5). A plan that changes again is the same row with its new changes and hash, so its
+/// version goes up.
+fn apply_row(pending: &PendingApply) -> TodoItem {
+    let params = ActionParams::ControlApply {
+        plan_hash: pending.plan_hash.clone(),
+    };
+    let action = action(
+        ActionKind::ControlApply,
+        MessageKey::ActionControlApplyLabel,
+        params.confirm_need(ConfirmState::default()),
+    );
+    let mut item = row(
+        item_id(TodoKind::ControlApply, "all"),
+        TodoKind::ControlApply,
+        Level::High,
+        None,
+        message(MessageKey::TodoControlApplyTitle, &[], Vec::new()),
+        pending.since,
+        vec![action],
+    );
+    // The person wrote these files; what they changed is theirs to review.
+    item.detail = (!pending.diff.is_empty()).then(|| shown(&pending.diff, TextOrigin::Human));
+    item.control_apply = Some(ControlApplyRef {
+        plan_hash: pending.plan_hash.clone(),
+    });
+    item
 }
 
 /// A notice whose kind is a to-do kind this version shows. §26.4 opens a guide with `Enter`
