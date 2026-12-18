@@ -637,14 +637,18 @@ class OpsMixin:
                 woken = [
                     c
                     for c in store.list_cards(self.conn, states=[CardState.STOPPED])
-                    if not self.card_stopped(c.id, partial)
+                    if not self.card_stopped(c.id, partial) and not self.card_stop_waiting(c.id)
                 ]
             else:
                 lifted = store.clear_stop(self.conn, store.StopScope(scope), target, now=now)
                 woken = []
                 if scope == "card":
                     c = store.get_card(self.conn, target)
-                    woken = [c] if c is not None and c.state is CardState.STOPPED else []
+                    woken = (
+                        [c]
+                        if c is not None and c.state is CardState.STOPPED and not self.card_stop_waiting(c.id)
+                        else []
+                    )
             for c in woken:
                 store.set_card_state(self.conn, c.id, CardState.WAITING, expect=CardState.STOPPED, now=now)
             self.emit(
