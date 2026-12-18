@@ -224,6 +224,29 @@ impl<C: EngineClient> EngineLink<C> {
         (id == &row.item_id && *version == row.version).then_some(signal.bundle_id.as_str())
     }
 
+    // A current failure names a goal milestone, never a card candidate. Use the
+    // same binding as a decision, including a live signal for pre-reference rows.
+    pub(super) fn matches_failure(&self, bundle: &orch_contract::ProofBundle) -> bool {
+        let Some(snapshot) = self.snapshot() else {
+            return false;
+        };
+        snapshot.todo.decide_now.iter().all(|row| {
+            let Some(goal) = failed_goal(row) else {
+                return true;
+            };
+            if self.failed_proof_id(row) != Some(bundle.bundle_id.as_str()) {
+                return true;
+            }
+            let milestone = match &row.proof {
+                Some(reference) => Some(reference.milestone),
+                None => self.proofs.signals.get(goal).map(|signal| signal.milestone),
+            };
+            bundle.card_id.is_none()
+                && goal == bundle.goal_id
+                && milestone == Some(bundle.milestone)
+        })
+    }
+
     pub fn decide_proof(
         &mut self,
         request_id: String,

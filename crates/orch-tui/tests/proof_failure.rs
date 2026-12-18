@@ -667,23 +667,25 @@ fn replaying_an_older_row_cannot_replace_an_unhandled_newer_version() {
 
 #[test]
 fn a_bundle_named_by_a_failure_must_describe_that_goal_milestone() {
-    for (field, value) in [
-        ("goal_id", "G2"),
-        ("milestone", "M2"),
-        ("card_id", "C00009"),
-    ] {
-        let mut data = scenario();
-        data.queries.get_mut("proof").unwrap()[field] = value.into();
-        let mut link = failure(MockEngine::new(data).unwrap());
-        let row = link.snapshot().unwrap().todo.decide_now[0].clone();
-        assert_eq!(link.failed_proof_id(&row), Some("b1"));
-        assert_eq!(
-            link.proof(ProofTarget::Bundle("b1")),
-            Err(LinkError::Protocol),
-            "{field}"
-        );
-        assert!(link.snapshot().is_none());
-        assert!(link.client_mut().requests().is_empty());
+    for template in [scenario(), legacy_scenario()] {
+        for (field, value) in [
+            ("goal_id", "G2"),
+            ("milestone", "M2"),
+            ("card_id", "C00009"),
+        ] {
+            let mut data = template.clone();
+            data.queries.get_mut("proof").unwrap()[field] = value.into();
+            let mut link = failure(MockEngine::new(data).unwrap());
+            let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+            assert_eq!(link.failed_proof_id(&row), Some("b1"));
+            assert_eq!(
+                link.proof(ProofTarget::Bundle("b1")),
+                Err(LinkError::Protocol),
+                "{field}"
+            );
+            assert!(link.snapshot().is_none());
+            assert!(link.client_mut().requests().is_empty());
+        }
     }
 }
 
@@ -703,4 +705,29 @@ fn a_current_failure_does_not_restrict_unrelated_history() {
     let history = link.proof(ProofTarget::Bundle("older")).unwrap();
     assert_eq!(history.milestone, Milestone::M2);
     assert_eq!(link.failed_proof_id(&row), Some("b1"));
+}
+
+#[test]
+fn only_a_bound_signal_constrains_a_legacy_bundle_query() {
+    let mut link = failure(MockEngine::new(legacy_scenario()).unwrap());
+    let row = link.snapshot().unwrap().todo.decide_now[0].clone();
+    assert!(row.proof.is_none());
+    assert_eq!(
+        link.proof(ProofTarget::Bundle("b1")).unwrap().milestone,
+        Milestone::M1
+    );
+    assert_eq!(link.failed_proof_id(&row), Some("b1"));
+
+    let mut data = legacy_scenario();
+    data.queries.get_mut("proof").unwrap()["milestone"] = "M2".into();
+    let mut link = failure(MockEngine::new(data).unwrap());
+    assert_eq!(link.failed_proof_id(&row), Some("b1"));
+    link.connect().unwrap();
+    assert_eq!(link.failed_proof_id(&row), None);
+    assert_eq!(
+        link.proof(ProofTarget::Bundle("b1")).unwrap().milestone,
+        Milestone::M2
+    );
+    assert_eq!(link.failed_proof_id(&row), None);
+    assert!(link.client_mut().requests().is_empty());
 }
