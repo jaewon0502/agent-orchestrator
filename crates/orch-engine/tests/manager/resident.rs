@@ -2539,13 +2539,117 @@ fn scoped_stop(id: &str, scope: &str, target: &str) -> String {
 
 /// Ask `line` while the resident waits between steps, as the executable's loop does.
 fn ask_while_waiting(resident: &mut Resident<'_, &Script>, socket: &std::path::Path, line: String) {
+    let answer = answer_while_waiting(resident, socket, line);
+    assert_eq!(answer["result"]["status"], "done", "{answer}");
+}
+
+/// What the manager answers `line` with while it waits between steps.
+fn answer_while_waiting(
+    resident: &mut Resident<'_, &Script>,
+    socket: &std::path::Path,
+    line: String,
+) -> serde_json::Value {
     let person = std::thread::spawn({
         let socket = socket.to_owned();
         move || ask(&socket, &line)
     });
     resident.wait(std::time::Duration::from_millis(1200));
-    let answer = person.join().unwrap();
-    assert_eq!(answer["result"]["status"], "done", "{answer}");
+    person.join().unwrap()
+}
+
+/// A control folder whose plan applies: every offering its routes name has an alias, and
+/// another vendor verifies.
+fn control_folder() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    const ROUTES: &str = "\
+[roles.plan]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.test]\nofferings = [{ harness = 'codex', route = 'codex_chatgpt', model = 'writer', effort = 'high' }]\n\
+[roles.build]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.verify]\nofferings = [\n  { harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' },\n  \
+{ harness = 'agy', route = 'google_plan', model = 'other' },\n]\n\
+[roles.chore]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n";
+    const ALIASES: &str = "\
+[harness.codex.writer]\nmodel = 'test-model'\nvendor = 'openai'\n\
+[harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n\
+[harness.agy.other]\nmodel = 'other-model'\nvendor = 'google'\n";
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir(dir.path().join("rubrics")).unwrap();
+    for (name, text) in [
+        ("routes.toml", ROUTES),
+        ("aliases.toml", ALIASES),
+        ("hosts.toml", "[hosts.mac]\nkind = 'mac'\n"),
+        ("policy.toml", ""),
+        ("rubrics/default.md", "x\n"),
+    ] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    dir
+}
+
+/// Whether the snapshot `answer` shows the control folder's plan waiting.
+fn shows_plan(answer: &serde_json::Value) -> bool {
+    assert_eq!(answer["ok"], true, "{answer}");
+    let todo = &answer["result"]["todo"];
+    ["decide_now", "fyi"].iter().any(|list| {
+        todo[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["item_id"] == "control_apply:all")
+    })
+}
+
+fn act_params(id: &str, action: &str, item: &str, params: &str) -> String {
+    format!(
+        r#"{{"v":1,"id":"a-1","op":"ux_act","args":{{"request_id":"{id}","action":"{action}","item_id":{item},"target":null,"params":{{"kind":"{action}",{params}}},"expect":{{}}}}}}"#
+    )
+}
+
+#[test]
+fn a_person_applies_the_control_folder_from_the_socket_once_they_confirm_it() {
+    use orch_engine::manager::apply::plan;
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let control = control_folder();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident
+        .serve_humans_with_control(operate(), control.path().to_owned())
+        .unwrap();
+    let socket = f.paths.human_socket();
+    assert!(shows_plan(&ask(&socket, SNAPSHOT)));
+    let hash = plan(&f.conn, control.path()).unwrap().hash;
+    let line = act_params(
+        "r-1",
+        "control_apply",
+        r#""control_apply:all""#,
+        &format!(r#""plan_hash":"{hash}""#),
+    );
+    let asked = answer_while_waiting(&mut resident, &socket, line);
+    assert_eq!(asked["result"]["status"], "needs_confirm", "{asked}");
+    let challenge = &asked["result"]["challenge"];
+    assert_eq!(challenge["op"], "control_apply", "{asked}");
+    assert_eq!(challenge["human_only"], true, "{asked}");
+    assert!(plan(&f.conn, control.path()).unwrap().changed);
+    assert!(shows_plan(&ask(&socket, SNAPSHOT)));
+    let line = act_params(
+        "r-2",
+        "confirm",
+        "null",
+        &format!(r#""challenge_id":{}"#, challenge["challenge_id"]),
+    );
+    ask_while_waiting(&mut resident, &socket, line);
+    assert!(!plan(&f.conn, control.path()).unwrap().changed);
+    assert!(!shows_plan(&ask(&socket, SNAPSHOT)));
+    // A step reads the folder again: still nothing to apply.
+    resident.step(&mut Judges::default()).unwrap();
+    assert!(!shows_plan(&ask(&socket, SNAPSHOT)));
 }
 
 #[test]

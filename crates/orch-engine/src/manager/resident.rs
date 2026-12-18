@@ -19,7 +19,7 @@ use super::{backpressure, rules};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
-use crate::human::handler::{Desk, Ticket};
+use crate::human::handler::{Board, Desk, Ticket};
 use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
 use crate::model::{Card, CardKind, CardState, kind_str};
 use crate::peercheck::HumanCheck;
@@ -400,8 +400,26 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// The socket cannot be bound (another manager answers, or its directory is not
     /// private), its thread cannot start, or the first snapshot cannot be read.
     pub fn serve_humans(&mut self, opts: ServerOptions) -> Result<()> {
+        self.serve(opts, Board::new())
+    }
+
+    /// [`Self::serve_humans`], and apply the plan of the control folder `control` when a
+    /// person confirms `control_apply` there (DESIGN.md §27.4). The screens are shown that
+    /// plan, read again after every step and action, while it changes something.
+    ///
+    /// # Errors
+    /// As [`Self::serve_humans`].
+    pub fn serve_humans_with_control(
+        &mut self,
+        opts: ServerOptions,
+        control: PathBuf,
+    ) -> Result<()> {
+        self.serve(opts, Board::reading(control))
+    }
+
+    fn serve(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
         let now = self.clock.now();
-        let (handler, desk) = Desk::pair(self.paths.stop_request(), epoch_now);
+        let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
         let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
         desk.board()
             .publish(&self.conn, &facts, now)
