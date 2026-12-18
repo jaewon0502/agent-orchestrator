@@ -18,8 +18,11 @@ each case with the reference's answer:
 It also prints the type names and the tables the reference's sentences use. The test sends,
 on standard input, the files and texts of its departure table
 (``{"departures": [{"file": ..., "text": ...}, ...]}``); the driver answers them the same way
-under ``departures``, with a good file for the other half of an alias and route bundle.
-Token-shaped strings are made at run time, so this file holds no secret-shaped literal.
+under ``departures``, with a good file for the other half of an alias and route bundle. It
+may also send ``bounds`` (policy texts answered like the policy cases, with the policy) and
+``secret_departures`` (``[name, text]`` pairs answered by ``_secret_scan``). Token-shaped
+strings are made at run time, here and in the test, so this file holds no secret-shaped
+literal.
 
 Usage: python3 -I policy_driver.py <repository>/src < departures.json
 """
@@ -779,8 +782,15 @@ def bundle_cases() -> list[dict[str, object]]:
     ]
 
 
+def scan(name: str, text: str) -> dict[str, object]:
+    errors: list[str] = []
+    s._secret_scan(name, text, errors)
+    return {"name": name, "text": text, "errors": errors}
+
+
 def main() -> None:
-    departures = json.load(sys.stdin)["departures"]
+    sent = json.load(sys.stdin)
+    departures = sent["departures"]
     print(
         json.dumps(
             {
@@ -798,6 +808,8 @@ def main() -> None:
                 "bundles": bundle_cases(),
                 # Only the errors: the reference's policy would hold the infinities.
                 "departures": [departure(d["file"], d["text"]) for d in departures],
+                "bounds": [check_policy(text) for text in sent.get("bounds", [])],
+                "secret_departures": [scan(name, text) for name, text in sent.get("secret_departures", [])],
             },
             ensure_ascii=False,
         )

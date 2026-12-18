@@ -4,9 +4,13 @@
 //! the simulated approval and pause paths are confined to the design preview.
 mod home;
 mod layout;
+mod live;
+#[cfg(unix)]
+mod local;
 pub mod metrics;
 mod review;
 mod settings;
+pub mod terminal;
 pub use settings::{Density, Preferences};
 use std::cell::Cell;
 mod mapping;
@@ -27,6 +31,9 @@ use ratatui::{
 #[derive(Default, Clone, Debug)]
 struct Board {
     run_id: Option<String>,
+    single_turn: bool,
+    partial: bool,
+    unconfirmed: usize,
     project: String,
     status: String,
     stopped: bool,
@@ -34,6 +41,7 @@ struct Board {
     goals: Vec<Goal>,
     running: Option<i64>,
     heartbeat_age: Option<u64>,
+    queue: Option<(i64, i64)>,
     decisions: Vec<Decision>,
     jobs: Vec<Job>,
     resources: Vec<Resource>,
@@ -49,6 +57,7 @@ struct Goal {
 #[derive(Default, Clone, Debug)]
 struct Job {
     id: String,
+    memory_key: Option<String>,
     agent: String,
     title: String,
     stage: usize,
@@ -184,7 +193,9 @@ impl Maedeup {
     }
 
     fn source_tag(&self) -> ratatui::text::Span<'static> {
-        if self.simulated_source && self.source == Source::Snapshot {
+        if self.board.single_turn {
+            theme::badge(" 로컬 · 읽기 전용 ", theme::WHITE)
+        } else if self.simulated_source && self.source == Source::Snapshot {
             theme::badge(" 모의 · 읽기 전용 ", theme::CODEX)
         } else {
             theme::tag(self.source)
@@ -202,6 +213,13 @@ impl Maedeup {
             Source::Offline
         };
         let board = snapshot.map(mapping::project).unwrap_or_default();
+        // A new snapshot must receive a fresh set of per-attempt readings.
+        // Explicit standalone --agent-pid labels never contain a middle dot.
+        self.local.retain(|row| !row.label.contains('·'));
+        self.replace_board(board);
+    }
+
+    fn replace_board(&mut self, board: Board) {
         let same_run = board.run_id.is_some() && board.run_id == self.board.run_id;
         let keep = self
             .board
@@ -255,8 +273,8 @@ impl Maedeup {
         self.prefs = prefs;
     }
 
-    /// Optional, separately labelled local measurements. Replace unavailable
-    /// readings with None on each sample; never assign them to snapshot rows.
+    /// Replace all local measurements. Only exact worker keys are eligible
+    /// for the per-card column. Standalone PID labels remain separate.
     pub fn set_local_memory(&mut self, samples: Vec<metrics::AgentMemory>) {
         self.local = samples
             .into_iter()

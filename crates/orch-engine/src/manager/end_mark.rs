@@ -10,10 +10,13 @@ use serde_json::{Value, json};
 use super::attempt::INFRA_LIMIT;
 use super::codec::enum_text;
 use super::engine::{event, key, state};
+use super::handoff::Handoff;
 use super::holds::{hold, strike};
 use crate::events::Level;
 use crate::model::{Card, HoldKind};
+use crate::pystr::py_prefix;
 use crate::redact::redact;
+use crate::router::Offering;
 
 pub(super) const SNAPSHOT_FAILED: &str = "cannot collect result tree";
 
@@ -39,6 +42,7 @@ pub(super) struct EndMark {
 
 pub(super) enum Source<'a> {
     Worker(Usage<'a>),
+    PolicyBlock(&'a str, &'a [Offering]),
     Restart,
 }
 
@@ -51,7 +55,7 @@ impl EndMark {
         }
     }
 
-    fn check(&self) -> bool {
+    pub fn check(&self) -> bool {
         self.outcome == Outcome::Succeeded
             && self.changed
             && self.result_tree.as_ref().is_some_and(|s| !s.is_empty())
@@ -65,7 +69,10 @@ impl EndMark {
         !self.leaked && (self.check() || self.blocked() || self.counts_as_failure)
     }
 
-    /// The end, its event, and the card/strike change are one transaction.
+    /// The end, its event, the handoff and the card/strike change are one transaction.
+    /// `handoff` is built from Git before the transaction (`Engine::end_handoff`); it
+    /// gets the usage this end reports, which the attempt row does not hold yet (§10).
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &self,
         tx: &Transaction<'_>,
@@ -73,27 +80,37 @@ impl EndMark {
         cards: &[Card],
         id: &str,
         source: Source<'_>,
+        handoff: Option<(Handoff, String)>,
         now: f64,
     ) -> Result<(), StoreError> {
         let reason = self
             .reason
             .as_deref()
-            .map(|s| redact(s).chars().take(500).collect::<String>());
+            .map(|s| py_prefix(&redact(s), 500).to_owned());
         let outcome = enum_text(&self.outcome);
-        let (usage, level, payload) = match source {
-            Source::Worker(served) => (
-                served,
-                Level::Info,
+        let worker = matches!(&source, Source::Worker(u) if *u != Usage::default());
+        let (level, payload) = match source {
+            // `_after_attempt`: a counted failure or a dropped leak is a warning.
+            Source::Worker(_) | Source::PolicyBlock(..) => (
+                if self.leaked || self.counts_as_failure {
+                    Level::Warn
+                } else {
+                    Level::Info
+                },
                 json!({"outcome":outcome,"changed":self.changed}),
             ),
             Source::Restart => (
-                Usage::default(),
                 Level::Warn,
                 json!({
                     "outcome":outcome, "counts":self.counts_as_failure, "recovered":true,
-                    "reason":reason.as_deref().filter(|s| s.is_ascii()).map(|s| s.chars().take(300).collect::<String>())
+                    "reason":reason.as_deref().filter(|s| s.is_ascii()).map(|s| py_prefix(s, 300))
                 }),
             ),
+        };
+        let (usage, policy) = match source {
+            Source::Worker(served) => (served, None),
+            Source::PolicyBlock(vendor, routes) => (Usage::default(), Some((vendor, routes))),
+            Source::Restart => (Usage::default(), None),
         };
         if !work::finish_attempt(
             tx,
@@ -103,11 +120,22 @@ impl EndMark {
                 reason: reason.as_deref(),
                 result_tree: self.result_tree.as_deref(),
                 counts_as_failure: self.counts_as_failure,
-                usage,
+                // An end with no reported usage stores no counts, not zeros (§12).
+                usage: worker.then(|| usage.clone()),
                 ended_at: now,
             },
         )? {
             return Ok(());
+        }
+        // §12: one ledger row per worker turn that reported usage, as in the reference.
+        if worker && let Some(a) = read::get_attempt(tx, id)? {
+            let row = work::LedgerRow {
+                attempt_id: Some(id),
+                offering_id: &a.offering_id,
+                usage: usage.clone(),
+                duration_s: Some((now - a.started_at).max(0.0)),
+            };
+            work::ledger_append(tx, &row, now)?;
         }
         if self.result_tree.as_ref().is_some_and(|s| !s.is_empty())
             && read::kv_get(tx, &key(c, "resume_seed"))?.is_some()
@@ -124,6 +152,31 @@ impl EndMark {
         )?;
         if self.check() {
             return state(tx, c, "checking", now);
+        }
+        if let Some((mut h, why)) = handoff {
+            h.spent(&usage);
+            h.save(tx, &why, now)?;
+        }
+        if let Some((vendor, routes)) = policy {
+            // Keep the refusal local to this card and model vendor. The same
+            // subscription can carry models from more than one vendor.
+            let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
+            retry.blocked_vendors.insert(vendor.into());
+            if !routes
+                .iter()
+                .any(|o| !retry.blocked_vendors.contains(&o.model_vendor))
+            {
+                return hold(
+                    tx,
+                    c,
+                    HoldKind::Infra,
+                    "provider refused the content and no other vendor is configured",
+                    None,
+                    None,
+                    now,
+                );
+            }
+            work::save_card_retry(tx, &c.id, &retry, now)?;
         }
         if !self.blocked() && !self.counts_as_failure {
             return self.infra(tx, c, id, now);
@@ -157,7 +210,10 @@ impl EndMark {
     /// also back off the card, without moving its lineage up the effort ladder.
     fn infra(&self, tx: &Transaction<'_>, c: &Card, id: &str, now: f64) -> Result<(), StoreError> {
         match self.outcome {
-            Outcome::AuthInvalid | Outcome::QuotaExhausted => return state(tx, c, "ready", now),
+            Outcome::AuthInvalid
+            | Outcome::QuotaExhausted
+            | Outcome::ModelUnavailable
+            | Outcome::BillingBlocked => return state(tx, c, "ready", now),
             Outcome::HarnessDrift => {
                 let repeated = read::list_attempts_for_card(tx, &c.id)?
                     .iter()
@@ -166,41 +222,59 @@ impl EndMark {
                     return state(tx, c, "ready", now);
                 }
             }
-            Outcome::Transient | Outcome::TimeoutInfra => {}
+            Outcome::Transient | Outcome::TimeoutInfra | Outcome::PolicyBlock => {}
             _ => return Err(StoreError::Invalid("unhandled attempt end mark")),
         }
-        let streak = key(c, "infra_streak");
-        let n = read::kv_get(tx, &streak)?
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0)
-            .saturating_add(1);
-        if n >= u64::from(INFRA_LIMIT) {
-            kv_set(tx, &streak, &json!(0), now)?;
-            let reason = self.reason.as_deref().unwrap_or_default();
-            return hold(
-                tx,
-                c,
-                HoldKind::Infra,
-                &format!("repeated infrastructure failure: {reason}"),
-                None,
-                None,
-                now,
-            );
-        }
-        kv_set(tx, &streak, &json!(n), now)?;
-        if self.leaked {
-            // A dropped result never becomes a seed and reveals no worker text.
-            return state(tx, c, "ready", now);
-        }
-        let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
-        retry.not_before = retry.not_before.max(now + 30.0 * f64::from(1 << (n - 1)));
-        // A failed local snapshot says nothing about the offering.
-        if self.reason.as_deref() != Some(SNAPSHOT_FAILED) {
-            let attempt =
-                read::get_attempt(tx, id)?.ok_or(StoreError::Invalid("missing attempt"))?;
-            retry.avoid.insert(attempt.offering_id);
-        }
-        work::save_card_retry(tx, &c.id, &retry, now)?;
-        state(tx, c, "ready", now)
+        retry_infra(
+            tx,
+            c,
+            now,
+            self.reason.as_deref().unwrap_or_default(),
+            Some((self, id)),
+        )
     }
+}
+
+/// Manager-side check errors share the infrastructure streak and delay, but
+/// provide no evidence against a worker offering.
+pub(super) fn retry_infra(
+    tx: &Transaction<'_>,
+    c: &Card,
+    now: f64,
+    reason: &str,
+    worker: Option<(&EndMark, &str)>,
+) -> Result<(), StoreError> {
+    let streak = key(c, "infra_streak");
+    let n = read::kv_get(tx, &streak)?
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .saturating_add(1);
+    if n >= u64::from(INFRA_LIMIT) {
+        kv_set(tx, &streak, &json!(0), now)?;
+        return hold(
+            tx,
+            c,
+            HoldKind::Infra,
+            &format!("repeated infrastructure failure: {reason}"),
+            None,
+            None,
+            now,
+        );
+    }
+    kv_set(tx, &streak, &json!(n), now)?;
+    if worker.is_some_and(|(mark, _)| mark.leaked || mark.outcome == Outcome::PolicyBlock) {
+        // A content refusal can move to a different vendor immediately.
+        return state(tx, c, "ready", now);
+    }
+    let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
+    retry.not_before = retry.not_before.max(now + 30.0 * f64::from(1 << (n - 1)));
+    // A failed local snapshot says nothing about the offering.
+    if let Some((mark, id)) = worker
+        && mark.reason.as_deref() != Some(SNAPSHOT_FAILED)
+    {
+        let attempt = read::get_attempt(tx, id)?.ok_or(StoreError::Invalid("missing attempt"))?;
+        retry.avoid.insert(attempt.offering_id);
+    }
+    work::save_card_retry(tx, &c.id, &retry, now)?;
+    state(tx, c, "ready", now)
 }

@@ -822,7 +822,7 @@ mod tests {
         ] {
             assert!(space_or_unprintable(c), "{c:?}");
         }
-        for c in ['a', '가', 'é', '-', '\u{301}'] {
+        for c in ['a', '\u{AC00}', 'é', '-', '\u{301}'] {
             assert!(!space_or_unprintable(c), "{c:?}");
         }
     }
