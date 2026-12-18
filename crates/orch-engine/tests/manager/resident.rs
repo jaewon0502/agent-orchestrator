@@ -2802,7 +2802,9 @@ fn a_plan_confirmed_while_the_dispatch_probes_the_environment_starts_nothing_unt
     // The preflight read the policy before it was applied: nothing starts with it, and the
     // manager does not stop.
     resident.step(&mut judge).unwrap();
-    let (confirmed, _) = person.join().unwrap();
+    let ended = person.join();
+    assert_released(dir.path());
+    let (confirmed, _) = ended.unwrap();
     assert_eq!(confirmed["result"]["status"], "done", "{confirmed}");
     assert!(!plan(&f.conn, control.path()).unwrap().changed);
     assert!(!resident.stopping());
@@ -2848,8 +2850,11 @@ fn a_policy_broken_while_the_dispatch_probes_the_environment_still_stops_the_dis
         fs::remove_file(&slow).unwrap();
     });
     // No policy was applied: the snapshot that cannot be read is refused as before.
-    assert!(resident.step(&mut Judges::default()).is_err());
-    breaker.join().unwrap();
+    let stepped = resident.step(&mut Judges::default());
+    let ended = breaker.join();
+    assert_released(dir.path());
+    ended.unwrap();
+    assert!(stepped.is_err());
     assert!(resident.stopping());
     assert!(pool.starts.borrow().is_empty());
 }
@@ -2912,7 +2917,9 @@ fn a_plan_confirmed_while_a_check_runs_is_checked_again_and_judged_with_it() {
         }
     });
     resident.step(&mut judge).unwrap();
-    let confirmed = person.join().unwrap();
+    let ended = person.join();
+    assert_released(held.path());
+    let confirmed = ended.unwrap();
     assert_eq!(confirmed["result"]["status"], "done", "{confirmed}");
     assert!(!plan(&f.conn, control.path()).unwrap().changed);
     assert!(!resident.stopping());
@@ -2986,7 +2993,9 @@ fn a_check_failed_while_a_plan_is_confirmed_counts_only_once_checked_with_the_ne
         }
     });
     resident.step(&mut judge).unwrap();
-    let confirmed = person.join().unwrap();
+    let ended = person.join();
+    assert_released(held.path());
+    let confirmed = ended.unwrap();
     assert_eq!(confirmed["result"]["status"], "done", "{confirmed}");
     assert!(!plan(&f.conn, control.path()).unwrap().changed);
     // The failure found under the policy read before neither counts nor moves the card.
@@ -3042,7 +3051,9 @@ fn a_plan_applied_and_undone_while_the_dispatch_probes_the_environment_starts_no
     // The policy is the one read before, but applied anew: nothing starts with what was
     // read, and the manager does not stop.
     resident.step(&mut judge).unwrap();
-    person.join().unwrap();
+    let ended = person.join();
+    assert_released(dir.path());
+    ended.unwrap();
     assert!(!resident.stopping());
     assert!(pool.starts.borrow().is_empty());
     let socket = f.paths.human_socket();
@@ -3107,7 +3118,9 @@ fn a_check_failed_while_a_plan_is_applied_and_undone_counts_only_once_checked_ag
         fs::remove_file(&hold).unwrap();
     });
     resident.step(&mut judge).unwrap();
-    person.join().unwrap();
+    let ended = person.join();
+    assert_released(held.path());
+    ended.unwrap();
     // The failure found before the policy was applied anew neither counts nor moves the
     // card, and the manager does not stop.
     let strikes = || work::open_strikes(&f.conn, "L1").unwrap().len();
@@ -3338,8 +3351,8 @@ fn a_card_stopped_while_its_check_runs_keeps_its_place_and_is_checked_after_the_
 }
 
 /// A Python that, while `slow` exists, marks `started` and then waits until `slow` is gone
-/// (at most 30 s) before it runs: a preflight of the check environment that ends only once
-/// the person is done.
+/// (at most 30 s, then it leaves `slow.expired` for [`assert_released`]) before it runs: a
+/// preflight of the check environment that ends only once the person is done.
 fn slow_python(dir: &Path, python: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let wrapper = dir.join("python3");
     let (slow, started) = (dir.join("slow"), dir.join("started"));
@@ -3348,7 +3361,8 @@ fn slow_python(dir: &Path, python: &Path) -> (PathBuf, PathBuf, PathBuf) {
         &wrapper,
         format!(
             "#!/bin/sh\nif [ -e '{slow_text}' ]; then\n  touch '{}'\n  i=0\n  \
-             while [ -e '{slow_text}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n\
+             while [ -e '{slow_text}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n  \
+             if [ -e '{slow_text}' ]; then touch '{slow_text}.expired'; fi\n\
              fi\nexec '{}' \"$@\"\n",
             started.display(),
             python.display()
@@ -3359,15 +3373,33 @@ fn slow_python(dir: &Path, python: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (wrapper, slow, started)
 }
 
-/// A slow pytest file: its test waits while `hold` exists (at most 30 s) and then runs the
-/// lines `then`, so a check that starts while `hold` is there ends only once it is gone.
+/// A slow pytest file: its test waits while `hold` exists (at most 30 s, then it leaves
+/// `hold.expired` for [`assert_released`]) and then runs the lines `then`, so a check that
+/// starts while `hold` is there ends only once it is gone.
 fn held_test(hold: &Path, then: &str) -> Vec<u8> {
     format!(
         "import pathlib, time\n\ndef test_slow():\n    deadline = time.monotonic() + 30\n    \
          while pathlib.Path({hold:?}).exists() and time.monotonic() < deadline:\n        \
-         time.sleep(0.05)\n{then}"
+         time.sleep(0.05)\n    \
+         if pathlib.Path({hold:?}).exists():\n        \
+         pathlib.Path({hold:?} + '.expired').touch()\n{then}"
     )
     .into_bytes()
+}
+
+/// Fails when a wait of [`slow_python`] or [`held_test`] in `dir` ran its 30 s out with its
+/// file still there: the runner was too slow for the person to be answered first, so what
+/// the test then finds is not what it checks.
+fn assert_released(dir: &Path) {
+    let expired: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".expired"))
+        .collect();
+    assert!(
+        expired.is_empty(),
+        "a hold ran out before the person was answered (a slow runner): {expired:?}"
+    );
 }
 
 /// Waits for `started`, then sends `line` and returns the answer with the time it took. The
@@ -3444,7 +3476,9 @@ fn a_card_stopped_while_its_check_environment_is_probed_is_answered_at_once() {
         scoped_stop("r-1", "card", CARD),
     );
     resident.step(&mut judge).unwrap();
-    let (stop, took) = person.join().unwrap();
+    let ended = person.join();
+    assert_released(dir.path());
+    let (stop, took) = ended.unwrap();
     assert_eq!(stop["result"]["status"], "done", "{stop}");
     assert!(took < Duration::from_secs(1), "{took:?}");
     // The check does not start: the card stays and nothing counts.
@@ -3492,7 +3526,9 @@ fn a_person_is_answered_while_the_dispatch_probes_the_environment() {
     fs::write(&slow, "").unwrap();
     let person = ask_when_started(f.paths.human_socket(), started, slow, act_line("pause"));
     resident.step(&mut judge).unwrap();
-    let (pause, took) = person.join().unwrap();
+    let ended = person.join();
+    assert_released(dir.path());
+    let (pause, took) = ended.unwrap();
     assert_eq!(pause["result"]["status"], "done", "{pause}");
     assert!(took < Duration::from_secs(1), "{took:?}");
     // The pause answered during the preflight holds the dispatch.
